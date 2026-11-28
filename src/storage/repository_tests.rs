@@ -11237,6 +11237,135 @@ async fn recommended_catalog_rows_do_not_grant_recent_playback_freshness_to_play
 }
 
 #[tokio::test]
+async fn recommended_catalog_rows_boost_current_and_previous_year_releases_including_ongoing_series()
+ {
+    let temp_dir = tempfile::tempdir().expect("temporary directory");
+    let config = Config {
+        http_addr: "127.0.0.1:8097".parse().expect("test address"),
+        config_dir: temp_dir.path().join("config"),
+    };
+    let database = Database::connect(&config).await.expect("database");
+    let user = SetupService::new(database.clone())
+        .expect("setup service")
+        .complete("Admin", "Admin", "correct password")
+        .await
+        .expect("setup");
+    let library = LibraryService::new(database.clone())
+        .create_library("Mixed", LibraryKind::Mixed, false)
+        .await
+        .expect("library");
+    let now: i64 = sqlx::query_scalar("SELECT unixepoch()")
+        .fetch_one(database.pool())
+        .await
+        .expect("current timestamp");
+    let current_year = i64::from(time::OffsetDateTime::now_utc().year());
+    let previous_year = current_year - 1;
+    let library_id = library.id.to_string();
+    let user_id = user.id.to_string();
+
+    let current_air_date = format!("{current_year}-10-12");
+    let previous_air_date = format!("{previous_year}-06-01");
+    let fixtures: [(&str, &str, Option<i64>, Option<&str>, f64); 7] = [
+        ("movie-current-year", "MOVIE", Some(current_year), None, 7.6),
+        (
+            "series-ongoing-current-year",
+            "SERIES",
+            Some(current_year - 4),
+            Some(current_air_date.as_str()),
+            7.4,
+        ),
+        (
+            "movie-previous-year",
+            "MOVIE",
+            Some(previous_year),
+            None,
+            7.4,
+        ),
+        (
+            "classic-high-rating",
+            "MOVIE",
+            Some(current_year - 8),
+            None,
+            9.0,
+        ),
+        (
+            "series-ended-previous-year",
+            "SERIES",
+            Some(current_year - 5),
+            Some(previous_air_date.as_str()),
+            7.1,
+        ),
+        (
+            "older-same-rating",
+            "MOVIE",
+            Some(current_year - 3),
+            Some("not-a-year"),
+            7.1,
+        ),
+        (
+            "played-current-year",
+            "MOVIE",
+            Some(current_year),
+            None,
+            8.4,
+        ),
+    ];
+
+    for (item_id, item_type, production_year, last_air_date, rating) in fixtures {
+        sqlx::query(
+            "INSERT INTO media_items (
+                    id, library_id, item_type, title, sort_title,
+                    production_year, last_air_date,
+                    identification_status, added_at, has_available_source, rating
+                 ) VALUES (?, ?, ?, ?, ?, ?, ?, 'LOCAL_CONFIRMED', ?, 1, ?)",
+        )
+        .bind(item_id)
+        .bind(&library_id)
+        .bind(item_type)
+        .bind(item_id)
+        .bind(item_id)
+        .bind(production_year)
+        .bind(last_air_date)
+        .bind(now - 15 * 86_400)
+        .bind(rating)
+        .execute(database.pool())
+        .await
+        .expect("media item");
+    }
+
+    sqlx::query(
+        "INSERT INTO user_item_state (user_id, item_id, is_played, last_played_at)
+         VALUES (?, 'played-current-year', 1, ?)",
+    )
+    .bind(&user_id)
+    .bind(now)
+    .execute(database.pool())
+    .await
+    .expect("played current-year item state");
+    refresh_recommendation_stats(&database).await;
+
+    let rows = database
+        .list_recommended_catalog_rows(&user_id, &[library_id], 0, 7)
+        .await
+        .expect("recommended catalog rows");
+
+    assert_eq!(
+        rows.iter()
+            .map(|row| row.item_id.as_str())
+            .collect::<Vec<_>>(),
+        [
+            "movie-current-year",
+            "series-ongoing-current-year",
+            "movie-previous-year",
+            "classic-high-rating",
+            "series-ended-previous-year",
+            "older-same-rating",
+            "played-current-year",
+        ]
+    );
+}
+
+#[tokio::test]
 async fn refresh_recommendation_stats_retains_seven_recent_batches_and_prunes_older_ones() {
     let temp_dir = tempfile::tempdir().expect("temporary directory");
     let config = Config {

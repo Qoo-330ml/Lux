@@ -2758,9 +2758,16 @@ impl Database {
         if library_ids.is_empty() {
             return Ok(Vec::new());
         }
+        const RECOMMENDATION_CURRENT_YEAR_BONUS: i64 = 18;
+        const RECOMMENDATION_PREVIOUS_YEAR_BONUS: i64 = 9;
+
         let max_function = self.scalar_max_function();
         let min_function = self.scalar_min_function();
         let median_rating = self.recommendation_rating_median(library_ids).await?;
+        let current_year = i64::from(time::OffsetDateTime::now_utc().year());
+        let previous_year = current_year - 1;
+        let current_year_prefix = current_year.to_string();
+        let previous_year_prefix = previous_year.to_string();
         let mut content_restriction_predicate = String::new();
         let mut content_restriction_binds = Vec::new();
         append_content_restriction_predicate(
@@ -2781,6 +2788,17 @@ impl Database {
                             + COALESCE(rs.favorite_score, 0)
                             + {min_function}(50.0, {max_function}(0.0,
                                 COALESCE(mi.rating, ?) * 5.0))
+                            + CASE
+                                WHEN COALESCE(mi.production_year, 0) >= ?
+                                  OR (mi.item_type = 'SERIES'
+                                      AND SUBSTR(LTRIM(COALESCE(mi.last_air_date, '')), 1, 4) = ?)
+                                THEN {RECOMMENDATION_CURRENT_YEAR_BONUS}
+                                WHEN mi.production_year = ?
+                                  OR (mi.item_type = 'SERIES'
+                                      AND SUBSTR(LTRIM(COALESCE(mi.last_air_date, '')), 1, 4) = ?)
+                                THEN {RECOMMENDATION_PREVIOUS_YEAR_BONUS}
+                                ELSE 0
+                              END
                             + COALESCE(rs.recent_playback_score, 0)
                             + {min_function}(7, {max_function}(0, 7 - CAST((unixepoch() - mi.added_at) / 86400 AS INTEGER)))
                             + CASE WHEN us.last_played_at IS NULL OR COALESCE(us.is_played, 0) = 1 THEN 0 ELSE
@@ -2842,8 +2860,12 @@ impl Database {
              ORDER BY ranked.recommendation_score DESC, mi.added_at DESC,
                       mi.sort_title, mi.id, ms.id, mt.stream_index"
         );
-        let mut binds = Vec::with_capacity(library_ids.len() + content_restriction_binds.len() + 4);
+        let mut binds = Vec::with_capacity(library_ids.len() + content_restriction_binds.len() + 8);
         binds.push(CatalogBind::Real(median_rating));
+        binds.push(CatalogBind::Integer(current_year));
+        binds.push(CatalogBind::Text(&current_year_prefix));
+        binds.push(CatalogBind::Integer(previous_year));
+        binds.push(CatalogBind::Text(&previous_year_prefix));
         binds.push(CatalogBind::Text(user_id));
         binds.extend(library_ids.iter().map(|value| CatalogBind::Text(value)));
         binds.extend(content_restriction_binds);
