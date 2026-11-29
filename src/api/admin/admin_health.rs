@@ -9,7 +9,7 @@ pub(crate) async fn admin_health(
     State(state): State<ReadyAppState>,
 ) -> Response {
     if let Err(response) = require_admin(&headers, &state, false).await {
-        return response;
+        return *response;
     }
     match admin_health_payload(&state).await {
         Ok(payload) => Json(payload).into_response(),

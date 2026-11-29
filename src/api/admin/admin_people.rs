@@ -81,7 +81,7 @@ pub(crate) async fn admin_list_people_index_rebuild(
     State(state): State<ReadyAppState>,
 ) -> Response {
     if let Err(response) = require_admin(&headers, &state, false).await {
-        return response;
+        return *response;
     }
     let (offset, limit) = match page_params(query.page, query.page_size) {
         Ok(params) => params,
@@ -122,7 +122,7 @@ pub(crate) async fn admin_queue_people_index_rebuild(
     State(state): State<ReadyAppState>,
 ) -> Response {
     if let Err(response) = require_admin(&headers, &state, true).await {
-        return response;
+        return *response;
     }
     let Ok(library_id) = library_id.parse::<crate::domain::ids::LibraryId>() else {
         return api_error(
@@ -190,7 +190,7 @@ pub(crate) async fn admin_cancel_people_index_rebuild(
     State(state): State<ReadyAppState>,
 ) -> Response {
     if let Err(response) = require_admin(&headers, &state, true).await {
-        return response;
+        return *response;
     }
     let Ok(library_id) = library_id.parse::<crate::domain::ids::LibraryId>() else {
         return api_error(
@@ -264,7 +264,7 @@ pub(crate) async fn admin_list_pending_person_matches(
     State(state): State<ReadyAppState>,
 ) -> Response {
     if let Err(response) = require_admin(&headers, &state, false).await {
-        return response;
+        return *response;
     }
     let (offset, limit) = match metadata_page_params(&query) {
         Ok(params) => params,
@@ -301,7 +301,7 @@ pub(crate) async fn admin_confirm_person_match(
     Json(request): Json<PersonMatchConfirmRequest>,
 ) -> Response {
     if let Err(response) = require_admin(&headers, &state, true).await {
-        return response;
+        return *response;
     }
     let people = state.people();
     let evidence_json = match serde_json::to_string(&request.evidence) {
@@ -363,7 +363,7 @@ pub(crate) async fn admin_reject_person_match(
     Json(request): Json<PersonMatchRejectRequest>,
 ) -> Response {
     if let Err(response) = require_admin(&headers, &state, true).await {
-        return response;
+        return *response;
     }
     let people = state.people();
     let evidence_json = match serde_json::to_string(&request.evidence) {
@@ -409,7 +409,7 @@ pub(crate) async fn admin_undo_person_match(
     Json(request): Json<PersonMatchRejectRequest>,
 ) -> Response {
     if let Err(response) = require_admin(&headers, &state, true).await {
-        return response;
+        return *response;
     }
     let people = state.people();
     let evidence_json = match serde_json::to_string(&request.evidence) {
@@ -456,7 +456,7 @@ pub(crate) async fn admin_split_person_identity(
     Json(request): Json<PersonIdentitySplitRequest>,
 ) -> Response {
     if let Err(response) = require_admin(&headers, &state, true).await {
-        return response;
+        return *response;
     }
     let people = state.people();
     let evidence_json = match serde_json::to_string(&request.evidence) {
@@ -516,7 +516,7 @@ pub(crate) async fn admin_set_person_field_locks(
     Json(request): Json<PersonFieldLocksRequest>,
 ) -> Response {
     if let Err(response) = require_admin(&headers, &state, true).await {
-        return response;
+        return *response;
     }
     let people = state.people();
     let evidence_json = match serde_json::to_string(&request.evidence) {
@@ -575,7 +575,7 @@ pub(crate) async fn admin_merge_people(
     Json(request): Json<PersonMergeRequest>,
 ) -> Response {
     if let Err(response) = require_admin(&headers, &state, true).await {
-        return response;
+        return *response;
     }
     let people = state.people();
     let evidence_json = match serde_json::to_string(&request.evidence) {

@@ -3119,9 +3119,9 @@ async fn startup_backfill_reparses_pre_upgrade_dual_nfos_and_merges_existing_peo
         let p = Sha256::digest(&pegasus2_nfo_bytes);
         let c = Sha256::digest(&pegasus2_movie_nfo_bytes);
         let mut h = Sha256::new();
-        h.update(&p);
+        h.update(p);
         h.update(b"\0movie.nfo\0");
-        h.update(&c);
+        h.update(c);
         h.finalize().to_vec()
     };
     let encode_hex = |bytes: &[u8]| bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();

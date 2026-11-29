@@ -21,7 +21,7 @@ pub(crate) async fn admin_database_diagnostics_status(
     State(state): State<ReadyAppState>,
 ) -> Response {
     if let Err(response) = require_admin(&headers, &state, false).await {
-        return response;
+        return *response;
     }
     let diagnostics = state.database_diagnostics();
     let mut response = Json(diagnostics.status().await).into_response();
@@ -37,7 +37,7 @@ pub(crate) async fn admin_start_database_diagnostics(
     State(state): State<ReadyAppState>,
 ) -> Response {
     if let Err(response) = require_admin(&headers, &state, true).await {
-        return response;
+        return *response;
     }
     let diagnostics = state.database_diagnostics();
     match diagnostics.request_collection().await {
@@ -66,7 +66,7 @@ pub(crate) async fn admin_export_database_diagnostics(
     State(state): State<ReadyAppState>,
 ) -> Response {
     if let Err(response) = require_admin(&headers, &state, false).await {
-        return response;
+        return *response;
     }
     let diagnostics = state.database_diagnostics();
     let Some(report) = diagnostics.report().await else {

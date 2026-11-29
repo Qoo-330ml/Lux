@@ -189,7 +189,7 @@ pub(crate) async fn admin_refresh_library_local_metadata(
     Json(request): Json<RefreshLocalMetadataRequest>,
 ) -> Response {
     if let Err(response) = require_admin(&headers, &state, true).await {
-        return response;
+        return *response;
     }
     let Ok(library_id) = library_id.parse::<crate::domain::ids::LibraryId>() else {
         return api_error(
@@ -257,7 +257,7 @@ pub(crate) async fn admin_start_library_reidentify(
     State(state): State<ReadyAppState>,
 ) -> Response {
     if let Err(response) = require_admin(&headers, &state, true).await {
-        return response;
+        return *response;
     }
     let Ok(library_id) = library_id.parse::<crate::domain::ids::LibraryId>() else {
         return api_error(
@@ -311,7 +311,7 @@ pub(crate) async fn admin_start_library_metadata_refresh(
     Json(request): Json<MetadataRefreshRequest>,
 ) -> Response {
     if let Err(response) = require_admin(&headers, &state, true).await {
-        return response;
+        return *response;
     }
     let Ok(library_id) = library_id.parse::<crate::domain::ids::LibraryId>() else {
         return api_error(
@@ -365,7 +365,7 @@ pub(crate) async fn admin_list_pending_metadata(
     State(state): State<ReadyAppState>,
 ) -> Response {
     if let Err(response) = require_admin(&headers, &state, false).await {
-        return response;
+        return *response;
     }
     let (offset, limit) = match metadata_page_params(&query) {
         Ok(params) => params,
@@ -392,7 +392,7 @@ pub(crate) async fn admin_list_metadata_reidentify(
     State(state): State<ReadyAppState>,
 ) -> Response {
     if let Err(response) = require_admin(&headers, &state, false).await {
-        return response;
+        return *response;
     }
     let (offset, limit) = match page_params(query.page, query.page_size) {
         Ok(params) => params,
@@ -449,7 +449,7 @@ pub(crate) async fn admin_start_metadata_reidentify(
     Json(request): Json<MetadataReidentifyRequest>,
 ) -> Response {
     if let Err(response) = require_admin(&headers, &state, true).await {
-        return response;
+        return *response;
     }
     if request
         .item_ids
@@ -494,7 +494,7 @@ pub(crate) async fn admin_confirm_metadata(
     Json(request): Json<MetadataBatchConfirmationRequest>,
 ) -> Response {
     if let Err(response) = require_admin(&headers, &state, true).await {
-        return response;
+        return *response;
     }
     if request.item_ids.is_empty() || request.item_ids.len() > 100 {
         return api_error(
@@ -592,7 +592,7 @@ pub(crate) async fn admin_merge_items(
     Json(request): Json<ItemMergeRequest>,
 ) -> Response {
     if let Err(response) = require_admin(&headers, &state, true).await {
-        return response;
+        return *response;
     }
     if !(2..=100).contains(&request.item_ids.len()) {
         return api_error(
@@ -678,7 +678,7 @@ pub(crate) async fn admin_get_metadata_reidentify(
     State(state): State<ReadyAppState>,
 ) -> Response {
     if let Err(response) = require_admin(&headers, &state, false).await {
-        return response;
+        return *response;
     }
     let reidentify = state.metadata_reidentify();
     match reidentify.get_job(&job_id).await {
@@ -693,7 +693,7 @@ pub(crate) async fn admin_retry_metadata_reidentify(
     State(state): State<ReadyAppState>,
 ) -> Response {
     if let Err(response) = require_admin(&headers, &state, true).await {
-        return response;
+        return *response;
     }
     let reidentify = state.metadata_reidentify();
     let job = match reidentify.retry_job(&job_id).await {
@@ -725,7 +725,7 @@ pub(crate) async fn admin_cancel_metadata_reidentify(
     State(state): State<ReadyAppState>,
 ) -> Response {
     if let Err(response) = require_admin(&headers, &state, true).await {
-        return response;
+        return *response;
     }
     let reidentify = state.metadata_reidentify();
     let previous = reidentify.get_job(&job_id).await.ok();
@@ -758,7 +758,7 @@ pub(crate) async fn admin_list_item_candidates(
     State(state): State<ReadyAppState>,
 ) -> Response {
     if let Err(response) = require_admin(&headers, &state, false).await {
-        return response;
+        return *response;
     }
     if item_id.parse::<crate::domain::ids::ItemId>().is_err() {
         return api_error(
@@ -798,7 +798,7 @@ pub(crate) async fn admin_search_item_candidates(
     Json(request): Json<MetadataCandidateSearchRequest>,
 ) -> Response {
     if let Err(response) = require_admin(&headers, &state, true).await {
-        return response;
+        return *response;
     }
     if item_id.parse::<crate::domain::ids::ItemId>().is_err() {
         return api_error(
@@ -842,7 +842,7 @@ pub(crate) async fn admin_list_item_images(
     State(state): State<ReadyAppState>,
 ) -> Response {
     if let Err(response) = require_admin(&headers, &state, false).await {
-        return response;
+        return *response;
     }
     if item_id.parse::<crate::domain::ids::ItemId>().is_err() {
         return api_error(
@@ -897,7 +897,7 @@ pub(crate) async fn admin_upload_item_image(
     body: axum::body::Bytes,
 ) -> Response {
     if let Err(response) = require_admin(&headers, &state, true).await {
-        return response;
+        return *response;
     }
     if item_id.parse::<crate::domain::ids::ItemId>().is_err() {
         return api_error(
@@ -945,7 +945,7 @@ pub(crate) async fn admin_delete_item_image(
     State(state): State<ReadyAppState>,
 ) -> Response {
     if let Err(response) = require_admin(&headers, &state, true).await {
-        return response;
+        return *response;
     }
     if item_id.parse::<crate::domain::ids::ItemId>().is_err()
         || image_id.parse::<uuid::Uuid>().is_err()
@@ -988,7 +988,7 @@ pub(crate) async fn admin_select_candidate(
     Json(request): Json<MetadataSelectionRequest>,
 ) -> Response {
     if let Err(response) = require_admin(&headers, &state, true).await {
-        return response;
+        return *response;
     }
     if item_id.parse::<crate::domain::ids::ItemId>().is_err() {
         return api_error(
@@ -1928,7 +1928,7 @@ pub(crate) async fn admin_start_item_metadata_refresh(
     Json(request): Json<MetadataRefreshRequest>,
 ) -> Response {
     if let Err(response) = require_admin(&headers, &state, true).await {
-        return response;
+        return *response;
     }
     let Ok(item_id) = item_id.parse::<crate::domain::ids::ItemId>() else {
         return api_error(

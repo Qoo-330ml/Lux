@@ -2903,14 +2903,12 @@ impl PluginService {
         let catalog = self.catalog_snapshot().await;
         let mut candidate_ids = Vec::new();
         let mut seen_candidate_ids = HashSet::new();
-        for plugin_id in [IP_HIOFD_PLUGIN_ID] {
-            if let Some(plugin) = catalog.get(plugin_id)
-                && is_ip_location_plugin(plugin)
-            {
-                let plugin_id = plugin_id.to_owned();
-                if seen_candidate_ids.insert(plugin_id.clone()) {
-                    candidate_ids.push(plugin_id);
-                }
+        if let Some(plugin) = catalog.get(IP_HIOFD_PLUGIN_ID)
+            && is_ip_location_plugin(plugin)
+        {
+            let plugin_id = IP_HIOFD_PLUGIN_ID.to_owned();
+            if seen_candidate_ids.insert(plugin_id.clone()) {
+                candidate_ids.push(plugin_id);
             }
         }
         for plugin in &catalog.plugins {

@@ -43,7 +43,7 @@ async fn admin_list_user_registrations(
     State(state): State<ReadyAppState>,
 ) -> Response {
     if let Err(response) = require_admin(&headers, &state, false).await {
-        return response;
+        return *response;
     }
     let database = state.database();
     match list_pending_user_registrations(
@@ -73,7 +73,7 @@ async fn admin_approve_user_registration(
 ) -> Response {
     let reviewer_user_id = match registration_reviewer_user_id(&headers, &state).await {
         Ok(user_id) => user_id,
-        Err(response) => return response,
+        Err(response) => return *response,
     };
     let database = state.database();
     match approve_pending_user_registration(
@@ -108,7 +108,7 @@ async fn admin_reject_user_registration(
 ) -> Response {
     let reviewer_user_id = match registration_reviewer_user_id(&headers, &state).await {
         Ok(user_id) => user_id,
-        Err(response) => return response,
+        Err(response) => return *response,
     };
     let database = state.database();
     match reject_pending_user_registration(
@@ -138,50 +138,60 @@ async fn admin_reject_user_registration(
 async fn registration_reviewer_user_id(
     headers: &HeaderMap,
     state: &ReadyAppState,
-) -> Result<String, Response> {
+) -> Result<String, Box<Response>> {
     if lux_api_key_from_headers(headers).is_some() {
-        return Err(api_error(
-            headers,
-            StatusCode::FORBIDDEN,
-            lux::ApiErrorCode::PermissionDenied,
-            "请使用管理员网页会话审核注册申请",
-        )
-        .into_response());
+        return Err(Box::new(
+            api_error(
+                headers,
+                StatusCode::FORBIDDEN,
+                lux::ApiErrorCode::PermissionDenied,
+                "请使用管理员网页会话审核注册申请",
+            )
+            .into_response(),
+        ));
     }
     require_admin_web_session(headers, state, true).await?;
     let Some(session_token) = request_cookie(headers, "lux_session") else {
-        return Err(api_error(
-            headers,
-            StatusCode::UNAUTHORIZED,
-            lux::ApiErrorCode::AuthenticationRequired,
-            "需要登录",
-        )
-        .into_response());
+        return Err(Box::new(
+            api_error(
+                headers,
+                StatusCode::UNAUTHORIZED,
+                lux::ApiErrorCode::AuthenticationRequired,
+                "需要登录",
+            )
+            .into_response(),
+        ));
     };
     let auth = state.auth();
     match auth.resolve(&session_token).await {
         Ok(Some(session)) if session.user.can_manage_server => Ok(session.user.id.to_string()),
-        Ok(Some(_)) => Err(api_error(
-            headers,
-            StatusCode::FORBIDDEN,
-            lux::ApiErrorCode::PermissionDenied,
-            "没有服务器管理权限",
-        )
-        .into_response()),
-        Ok(None) => Err(api_error(
-            headers,
-            StatusCode::UNAUTHORIZED,
-            lux::ApiErrorCode::AuthenticationRequired,
-            "需要登录",
-        )
-        .into_response()),
-        Err(_) => Err(api_error(
-            headers,
-            StatusCode::SERVICE_UNAVAILABLE,
-            lux::ApiErrorCode::DatabaseUnavailable,
-            "认证暂时不可用",
-        )
-        .into_response()),
+        Ok(Some(_)) => Err(Box::new(
+            api_error(
+                headers,
+                StatusCode::FORBIDDEN,
+                lux::ApiErrorCode::PermissionDenied,
+                "没有服务器管理权限",
+            )
+            .into_response(),
+        )),
+        Ok(None) => Err(Box::new(
+            api_error(
+                headers,
+                StatusCode::UNAUTHORIZED,
+                lux::ApiErrorCode::AuthenticationRequired,
+                "需要登录",
+            )
+            .into_response(),
+        )),
+        Err(_) => Err(Box::new(
+            api_error(
+                headers,
+                StatusCode::SERVICE_UNAVAILABLE,
+                lux::ApiErrorCode::DatabaseUnavailable,
+                "认证暂时不可用",
+            )
+            .into_response(),
+        )),
     }
 }
 

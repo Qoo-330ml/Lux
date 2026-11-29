@@ -135,7 +135,7 @@ pub(crate) async fn admin_search_item_danmaku(
     State(state): State<ReadyAppState>,
 ) -> Response {
     if let Err(response) = require_admin(&headers, &state, false).await {
-        return response;
+        return *response;
     }
     if item_id.parse::<crate::domain::ids::ItemId>().is_err() {
         return api_error(
@@ -208,7 +208,7 @@ pub(crate) async fn admin_start_manual_danmaku_match(
     Json(request): Json<ManualDanmakuMatchRequest>,
 ) -> Response {
     if let Err(response) = require_admin(&headers, &state, true).await {
-        return response;
+        return *response;
     }
     if item_id.parse::<crate::domain::ids::ItemId>().is_err() {
         return api_error(
@@ -260,7 +260,7 @@ pub(crate) async fn admin_delete_item_danmaku(
     State(state): State<ReadyAppState>,
 ) -> Response {
     if let Err(response) = require_admin(&headers, &state, true).await {
-        return response;
+        return *response;
     }
     if item_id.parse::<crate::domain::ids::ItemId>().is_err() {
         return api_error(

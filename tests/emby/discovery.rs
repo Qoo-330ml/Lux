@@ -62,8 +62,10 @@ async fn discovery_accepts_utf16le_and_derives_local_http_address()
     let mut buffer = [0_u8; 8192];
     let (length, _) = timeout(Duration::from_secs(1), client.recv_from(&mut buffer)).await??;
     let response_units: Vec<u16> = buffer[..length]
-        .chunks_exact(2)
-        .map(|chunk| u16::from_le_bytes([chunk[0], chunk[1]]))
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|&chunk| u16::from_le_bytes(chunk))
         .collect();
     let response_text = String::from_utf16(&response_units)?;
     let response: DiscoveryResponse = serde_json::from_str(&response_text)?;

@@ -1281,14 +1281,12 @@ fn canonicalize_raw_fingerprint(raw: &[u8]) -> Result<Vec<u8>, FingerprintError>
     if raw.is_empty() {
         return Err(FingerprintError::EmptyOutput);
     }
-    if raw.len() % std::mem::size_of::<u32>() != 0 {
+    let (chunks, remainder) = raw.as_chunks::<{ std::mem::size_of::<u32>() }>();
+    if !remainder.is_empty() {
         return Err(FingerprintError::MalformedOutput);
     }
     let mut canonical = Vec::with_capacity(raw.len());
-    for point in raw.chunks_exact(std::mem::size_of::<u32>()) {
-        let bytes: [u8; 4] = point
-            .try_into()
-            .map_err(|_| FingerprintError::MalformedOutput)?;
+    for &bytes in chunks {
         canonical.extend_from_slice(&u32::from_ne_bytes(bytes).to_le_bytes());
     }
     Ok(canonical)

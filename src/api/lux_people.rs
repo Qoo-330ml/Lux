@@ -15,7 +15,7 @@ pub(super) async fn lux_search_people(
 ) -> Response {
     let auth_principal = match require_web_principal(&headers, &state).await {
         Ok(principal) => principal,
-        Err(response) => return response,
+        Err(response) => return *response,
     };
     let principal = match emby_access_principal(&auth_principal, None) {
         Ok(principal) => principal,
@@ -83,7 +83,7 @@ pub(super) async fn lux_get_person_items(
 ) -> Response {
     let auth_principal = match require_web_principal(&headers, &state).await {
         Ok(principal) => principal,
-        Err(response) => return response,
+        Err(response) => return *response,
     };
     let principal = match emby_access_principal(&auth_principal, None) {
         Ok(principal) => principal,
@@ -165,7 +165,7 @@ pub(super) async fn lux_get_person(
 ) -> Response {
     let auth_principal = match require_web_principal(&headers, &state).await {
         Ok(principal) => principal,
-        Err(response) => return response,
+        Err(response) => return *response,
     };
     let principal = match emby_access_principal(&auth_principal, None) {
         Ok(principal) => principal,
@@ -231,10 +231,10 @@ pub(super) async fn lux_set_person_favorite(
 ) -> Response {
     let user = match require_web_user(&headers, &state).await {
         Ok(user) => user,
-        Err(response) => return response,
+        Err(response) => return *response,
     };
     if let Err(response) = require_web_csrf(&headers, &state).await {
-        return response;
+        return *response;
     }
     let library_ids = match state
         .access()
@@ -316,11 +316,11 @@ pub(super) async fn lux_update_person(
     Json(request): Json<LuxPersonUpdateRequest>,
 ) -> Response {
     if let Err(response) = require_admin(&headers, &state, true).await {
-        return response;
+        return *response;
     }
     let auth_principal = match require_web_principal(&headers, &state).await {
         Ok(principal) => principal,
-        Err(response) => return response,
+        Err(response) => return *response,
     };
     let principal = match emby_access_principal(&auth_principal, None) {
         Ok(principal) => principal,
@@ -474,7 +474,7 @@ async fn lux_get_person_image_inner(
     state: ReadyAppState,
 ) -> Response {
     if let Err(response) = require_web_principal(&headers, &state).await {
-        return response;
+        return *response;
     }
     let people = state.people();
     let image = match people

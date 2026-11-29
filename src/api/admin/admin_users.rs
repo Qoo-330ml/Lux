@@ -5,7 +5,7 @@ async fn admin_content_restriction_index_status(
     State(state): State<ReadyAppState>,
 ) -> Response {
     if let Err(response) = require_admin(&headers, &state, false).await {
-        return response;
+        return *response;
     }
     let database = state.database();
     match database.media_content_restriction_index_status().await {
@@ -133,7 +133,7 @@ async fn admin_list_user_permission_presets(
     State(state): State<ReadyAppState>,
 ) -> Response {
     if let Err(response) = require_admin(&headers, &state, false).await {
-        return response;
+        return *response;
     }
     let database = state.database();
     match crate::application::user_presets::list_user_permission_presets(database).await {
@@ -148,7 +148,7 @@ async fn admin_create_user_permission_preset(
     Json(request): Json<crate::application::user_presets::NewUserPermissionPresetInput>,
 ) -> Response {
     if let Err(response) = require_admin(&headers, &state, true).await {
-        return response;
+        return *response;
     }
     let database = state.database();
     match crate::application::user_presets::create_user_permission_preset(database, request).await {
@@ -175,7 +175,7 @@ async fn admin_update_user_permission_preset(
     Json(request): Json<UpdateUserPermissionPresetRequest>,
 ) -> Response {
     if let Err(response) = require_admin(&headers, &state, true).await {
-        return response;
+        return *response;
     }
     if request.version == 0 {
         return invalid_user_permission_preset_request(&headers);
@@ -212,7 +212,7 @@ async fn admin_delete_user_permission_preset(
     State(state): State<ReadyAppState>,
 ) -> Response {
     if let Err(response) = require_admin(&headers, &state, true).await {
-        return response;
+        return *response;
     }
     let Some(version) = query.version.filter(|version| *version > 0) else {
         return invalid_user_permission_preset_request(&headers);
@@ -246,7 +246,7 @@ async fn admin_apply_user_permission_preset(
     Json(request): Json<ApplyUserPermissionPresetRequest>,
 ) -> Response {
     if let Err(response) = require_admin(&headers, &state, true).await {
-        return response;
+        return *response;
     }
     let Ok(user_id) = user_id.parse::<crate::domain::ids::UserId>() else {
         return invalid_user_permission_preset_request(&headers);
@@ -282,7 +282,7 @@ async fn admin_batch_apply_user_permission_preset(
     Json(request): Json<BatchApplyUserPermissionPresetRequest>,
 ) -> Response {
     if let Err(response) = require_admin(&headers, &state, true).await {
-        return response;
+        return *response;
     }
     if request.user_ids.is_empty()
         || request.user_ids.len()
@@ -328,7 +328,7 @@ async fn admin_batch_update_user_status(
     Json(request): Json<BatchUserStatusRequest>,
 ) -> Response {
     if let Err(response) = require_admin(&headers, &state, true).await {
-        return response;
+        return *response;
     }
     if request.user_ids.is_empty()
         || request.user_ids.len()
@@ -383,7 +383,7 @@ async fn admin_preview_account_preferences_copy(
     >,
 ) -> Response {
     if let Err(response) = require_admin(&headers, &state, false).await {
-        return response;
+        return *response;
     }
     let database = state.database();
     let Some(source_user_id) = canonical_user_id(&request.source_user_id) else {
@@ -417,7 +417,7 @@ async fn admin_copy_account_preferences(
     >,
 ) -> Response {
     if let Err(response) = require_admin(&headers, &state, true).await {
-        return response;
+        return *response;
     }
     let database = state.database();
     let Some(source_user_id) = canonical_user_id(&request.source_user_id) else {
@@ -481,7 +481,7 @@ async fn admin_preview_user_permission_copy(
     body: Bytes,
 ) -> Response {
     if let Err(response) = require_admin(&headers, &state, false).await {
-        return response;
+        return *response;
     }
     let request = match parse_user_permission_copy_request::<
         crate::application::user_permission_copy::PreviewUserPermissionCopyInput,
@@ -505,7 +505,7 @@ async fn admin_apply_user_permission_copy(
     body: Bytes,
 ) -> Response {
     if let Err(response) = require_admin(&headers, &state, true).await {
-        return response;
+        return *response;
     }
     let request = match parse_user_permission_copy_request::<
         crate::application::user_permission_copy::ApplyUserPermissionCopyInput,
@@ -684,7 +684,7 @@ async fn admin_list_user_sessions(
     State(state): State<ReadyAppState>,
 ) -> Response {
     if let Err(response) = require_admin(&headers, &state, false).await {
-        return response;
+        return *response;
     }
     let Ok(user_id) = user_id.parse::<crate::domain::ids::UserId>() else {
         return api_error(
@@ -749,7 +749,7 @@ async fn admin_list_user_devices(
     State(state): State<ReadyAppState>,
 ) -> Response {
     if let Err(response) = require_admin(&headers, &state, false).await {
-        return response;
+        return *response;
     }
     let Ok(user_id) = user_id.parse::<crate::domain::ids::UserId>() else {
         return api_error(
@@ -848,7 +848,7 @@ async fn list_user_access_blacklist_rules(
 ) -> Response {
     let user_id = match validate_user_access_blacklist_scope(headers, state, user_id, false).await {
         Ok(user_id) => user_id,
-        Err(response) => return response,
+        Err(response) => return *response,
     };
     let database = state.database();
     let page = query.page.unwrap_or(1).max(1);
@@ -902,7 +902,7 @@ async fn create_user_access_blacklist_rule(
 ) -> Response {
     let user_id = match validate_user_access_blacklist_scope(headers, state, user_id, true).await {
         Ok(user_id) => user_id,
-        Err(response) => return response,
+        Err(response) => return *response,
     };
     let Some(rule_type) = crate::application::user_access_rules::UserAccessBlacklistRuleType::parse(
         &request.rule_type,
@@ -943,7 +943,7 @@ async fn create_user_access_blacklist_rule(
         )
         .await
     {
-        return response;
+        return *response;
     }
     let rule_id = uuid::Uuid::now_v7().to_string();
     let created_at = time::OffsetDateTime::now_utc().unix_timestamp();
@@ -1012,7 +1012,7 @@ async fn set_user_access_blacklist_rule_enabled(
 ) -> Response {
     let user_id = match validate_user_access_blacklist_scope(headers, state, user_id, true).await {
         Ok(user_id) => user_id,
-        Err(response) => return response,
+        Err(response) => return *response,
     };
     let database = state.database();
     let scope = user_id.as_deref().map_or(
@@ -1052,7 +1052,7 @@ async fn set_user_access_blacklist_rule_enabled(
         )
         .await
         {
-            return response;
+            return *response;
         }
     }
     match database
@@ -1077,34 +1077,38 @@ async fn ensure_user_access_rule_does_not_block_admin(
     scope_user_id: Option<&str>,
     rule_type: crate::application::user_access_rules::UserAccessBlacklistRuleType,
     rule_value: &str,
-) -> Result<(), Response> {
+) -> Result<(), Box<Response>> {
     // Shared API keys have no Web-session device or user identity and retain their
     // independent recovery path, so these rules do not apply to API-key requests.
     if lux_api_key_from_headers(headers).is_some() {
         return Ok(());
     }
     let Some(session_token) = request_cookie(headers, "lux_session") else {
-        return Err(api_error(
-            headers,
-            StatusCode::UNAUTHORIZED,
-            lux::ApiErrorCode::AuthenticationRequired,
-            "需要登录",
-        )
-        .into_response());
-    };
-    let auth = state.auth();
-    let session = match auth.resolve(&session_token).await {
-        Ok(Some(session)) => session,
-        Ok(None) => {
-            return Err(api_error(
+        return Err(Box::new(
+            api_error(
                 headers,
                 StatusCode::UNAUTHORIZED,
                 lux::ApiErrorCode::AuthenticationRequired,
                 "需要登录",
             )
-            .into_response());
+            .into_response(),
+        ));
+    };
+    let auth = state.auth();
+    let session = match auth.resolve(&session_token).await {
+        Ok(Some(session)) => session,
+        Ok(None) => {
+            return Err(Box::new(
+                api_error(
+                    headers,
+                    StatusCode::UNAUTHORIZED,
+                    lux::ApiErrorCode::AuthenticationRequired,
+                    "需要登录",
+                )
+                .into_response(),
+            ));
         }
-        Err(_) => return Err(StatusCode::SERVICE_UNAVAILABLE.into_response()),
+        Err(_) => return Err(Box::new(StatusCode::SERVICE_UNAVAILABLE.into_response())),
     };
     let current_user_id = session.user.id.to_string();
     if scope_user_id.is_some_and(|scope_user_id| scope_user_id != current_user_id) {
@@ -1115,7 +1119,7 @@ async fn ensure_user_access_rule_does_not_block_admin(
     {
         match admin_request_access_ip(headers, state).await {
             Ok(client_ip) => Some(client_ip),
-            Err(()) => return Err(user_access_blacklist_conflict(headers)),
+            Err(()) => return Err(Box::new(user_access_blacklist_conflict(headers))),
         }
     } else {
         None
@@ -1127,7 +1131,7 @@ async fn ensure_user_access_rule_does_not_block_admin(
         Some("lux web"),
         client_ip,
     ) {
-        Ok(true) | Err(_) => Err(user_access_blacklist_conflict(headers)),
+        Ok(true) | Err(_) => Err(Box::new(user_access_blacklist_conflict(headers))),
         Ok(false) => Ok(()),
     }
 }
@@ -1176,7 +1180,7 @@ async fn delete_user_access_blacklist_rule(
 ) -> Response {
     let user_id = match validate_user_access_blacklist_scope(headers, state, user_id, true).await {
         Ok(user_id) => user_id,
-        Err(response) => return response,
+        Err(response) => return *response,
     };
     let database = state.database();
     let scope = user_id.as_deref().map_or(
@@ -1204,7 +1208,7 @@ async fn validate_user_access_blacklist_scope(
     state: &ReadyAppState,
     user_id: Option<String>,
     require_csrf: bool,
-) -> Result<Option<String>, Response> {
+) -> Result<Option<String>, Box<Response>> {
     require_admin(headers, state, require_csrf).await?;
     let Some(user_id) = user_id else {
         return Ok(None);
@@ -1212,26 +1216,30 @@ async fn validate_user_access_blacklist_scope(
     let user_id = user_id
         .parse::<crate::domain::ids::UserId>()
         .map_err(|_| {
-            api_error(
-                headers,
-                StatusCode::BAD_REQUEST,
-                lux::ApiErrorCode::InvalidRequest,
-                "用户 ID 无效",
+            Box::new(
+                api_error(
+                    headers,
+                    StatusCode::BAD_REQUEST,
+                    lux::ApiErrorCode::InvalidRequest,
+                    "用户 ID 无效",
+                )
+                .into_response(),
             )
-            .into_response()
         })?
         .to_string();
     let database = state.database();
     match database.find_user_by_id(&user_id).await {
         Ok(Some(_)) => Ok(Some(user_id)),
-        Ok(None) => Err(api_error(
-            headers,
-            StatusCode::NOT_FOUND,
-            lux::ApiErrorCode::NotFound,
-            "用户不存在",
-        )
-        .into_response()),
-        Err(_) => Err(StatusCode::SERVICE_UNAVAILABLE.into_response()),
+        Ok(None) => Err(Box::new(
+            api_error(
+                headers,
+                StatusCode::NOT_FOUND,
+                lux::ApiErrorCode::NotFound,
+                "用户不存在",
+            )
+            .into_response(),
+        )),
+        Err(_) => Err(Box::new(StatusCode::SERVICE_UNAVAILABLE.into_response())),
     }
 }
 
@@ -1270,7 +1278,7 @@ async fn admin_revoke_user_session(
     State(state): State<ReadyAppState>,
 ) -> Response {
     if let Err(response) = require_admin(&headers, &state, true).await {
-        return response;
+        return *response;
     }
     let Ok(user_id) = user_id.parse::<crate::domain::ids::UserId>() else {
         return api_error(
@@ -1357,7 +1365,7 @@ async fn admin_list_user_emby_login_sessions(
     State(state): State<ReadyAppState>,
 ) -> Response {
     if let Err(response) = require_admin(&headers, &state, false).await {
-        return response;
+        return *response;
     }
     let Ok(user_id) = user_id.parse::<crate::domain::ids::UserId>() else {
         return api_error(
@@ -1419,7 +1427,7 @@ async fn admin_list_user_activity(
     State(state): State<ReadyAppState>,
 ) -> Response {
     if let Err(response) = require_admin(&headers, &state, false).await {
-        return response;
+        return *response;
     }
     let Ok(user_id) = user_id.parse::<crate::domain::ids::UserId>() else {
         return api_error(
@@ -1570,7 +1578,7 @@ async fn admin_list_playback_sessions(
     State(state): State<ReadyAppState>,
 ) -> Response {
     if let Err(response) = require_admin(&headers, &state, false).await {
-        return response;
+        return *response;
     }
     let database = state.database();
     let users = match state.user_store().list_users().await {
@@ -1610,7 +1618,7 @@ async fn admin_list_user_playback_sessions(
     State(state): State<ReadyAppState>,
 ) -> Response {
     if let Err(response) = require_admin(&headers, &state, false).await {
-        return response;
+        return *response;
     }
     let Ok(user_id) = user_id.parse::<crate::domain::ids::UserId>() else {
         return api_error(
@@ -1750,7 +1758,7 @@ async fn admin_stop_playback_session(
     State(state): State<ReadyAppState>,
 ) -> Response {
     if let Err(response) = require_admin(&headers, &state, true).await {
-        return response;
+        return *response;
     }
     stop_admin_playback_session(&headers, &state, &playback_id, None).await
 }
@@ -1761,7 +1769,7 @@ async fn admin_stop_user_playback_session(
     State(state): State<ReadyAppState>,
 ) -> Response {
     if let Err(response) = require_admin(&headers, &state, true).await {
-        return response;
+        return *response;
     }
     let Ok(user_id) = user_id.parse::<crate::domain::ids::UserId>() else {
         return api_error(
@@ -1796,7 +1804,7 @@ async fn admin_revoke_user_emby_login_session(
     State(state): State<ReadyAppState>,
 ) -> Response {
     if let Err(response) = require_admin(&headers, &state, true).await {
-        return response;
+        return *response;
     }
     let Ok(user_id) = user_id.parse::<crate::domain::ids::UserId>() else {
         return api_error(
@@ -1863,7 +1871,7 @@ async fn admin_revoke_all_user_emby_login_sessions(
     State(state): State<ReadyAppState>,
 ) -> Response {
     if let Err(response) = require_admin(&headers, &state, true).await {
-        return response;
+        return *response;
     }
     let Ok(user_id) = user_id.parse::<crate::domain::ids::UserId>() else {
         return api_error(
@@ -1998,7 +2006,7 @@ pub(crate) async fn admin_list_users(
     State(state): State<ReadyAppState>,
 ) -> Response {
     if let Err(response) = require_admin(&headers, &state, false).await {
-        return response;
+        return *response;
     }
     let users = state.user_store();
     let status = match query.status.as_deref().unwrap_or("all") {
@@ -2124,7 +2132,7 @@ pub(crate) async fn admin_get_user(
     State(state): State<ReadyAppState>,
 ) -> Response {
     if let Err(response) = require_admin(&headers, &state, false).await {
-        return response;
+        return *response;
     }
     let Ok(user_id) = user_id.parse::<crate::domain::ids::UserId>() else {
         return api_error(
@@ -2157,7 +2165,7 @@ pub(crate) async fn admin_get_user_account_preferences(
     State(state): State<ReadyAppState>,
 ) -> Response {
     if let Err(response) = require_admin(&headers, &state, false).await {
-        return response;
+        return *response;
     }
     let Ok(user_id) = user_id.parse::<crate::domain::ids::UserId>() else {
         return api_error(
@@ -2243,7 +2251,7 @@ pub(crate) async fn admin_update_user_profile(
     Json(request): Json<UpdateUserProfileRequest>,
 ) -> Response {
     if let Err(response) = require_admin(&headers, &state, true).await {
-        return response;
+        return *response;
     }
     let users = state.user_store();
     match users
@@ -2290,7 +2298,7 @@ pub(crate) async fn admin_get_user_playback_policy(
     State(state): State<ReadyAppState>,
 ) -> Response {
     if let Err(response) = require_admin(&headers, &state, false).await {
-        return response;
+        return *response;
     }
     let users = state.user_store();
     match users.get_playback_policy(&user_id).await {
@@ -2315,7 +2323,7 @@ pub(crate) async fn admin_set_user_playback_policy(
     Json(request): Json<SetUserPlaybackPolicyRequest>,
 ) -> Response {
     if let Err(response) = require_admin(&headers, &state, true).await {
-        return response;
+        return *response;
     }
     let users = state.user_store();
     let policy = crate::storage::UserPlaybackPolicy {
@@ -2363,7 +2371,7 @@ async fn admin_get_user_content_restrictions(
     State(state): State<ReadyAppState>,
 ) -> Response {
     if let Err(response) = require_admin(&headers, &state, false).await {
-        return response;
+        return *response;
     }
     let Ok(user_id) = user_id.parse::<crate::domain::ids::UserId>() else {
         return api_error(
@@ -2395,7 +2403,7 @@ async fn admin_update_user_content_restrictions(
     >,
 ) -> Response {
     if let Err(response) = require_admin(&headers, &state, true).await {
-        return response;
+        return *response;
     }
     let Ok(user_id) = user_id.parse::<crate::domain::ids::UserId>() else {
         return api_error(
@@ -2489,7 +2497,7 @@ pub(crate) async fn admin_list_user_library_access(
     State(state): State<ReadyAppState>,
 ) -> Response {
     if let Err(response) = require_admin(&headers, &state, false).await {
-        return response;
+        return *response;
     }
     let Ok(user_id) = user_id.parse::<crate::domain::ids::UserId>() else {
         return api_error(
@@ -2537,7 +2545,7 @@ pub(crate) async fn admin_replace_user_library_access(
     Json(request): Json<ReplaceLibraryAccessRequest>,
 ) -> Response {
     if let Err(response) = require_admin(&headers, &state, true).await {
-        return response;
+        return *response;
     }
     let user_id = match user_id.parse::<crate::domain::ids::UserId>() {
         Ok(id) => id.to_string(),
@@ -2657,7 +2665,7 @@ pub(crate) async fn admin_create_user(
     Json(request): Json<CreateUserRequest>,
 ) -> Response {
     if let Err(response) = require_admin(&headers, &state, true).await {
-        return response;
+        return *response;
     }
     let database = state.database();
     let users = state.user_store();
@@ -2737,7 +2745,7 @@ pub(crate) async fn admin_update_user(
     Json(request): Json<UpdateUserRequest>,
 ) -> Response {
     if let Err(response) = require_admin(&headers, &state, true).await {
-        return response;
+        return *response;
     }
     let users = state.user_store();
     match users
@@ -2795,7 +2803,7 @@ pub(crate) async fn admin_delete_user(
     State(state): State<ReadyAppState>,
 ) -> Response {
     if let Err(response) = require_admin(&headers, &state, true).await {
-        return response;
+        return *response;
     }
     let users = state.user_store();
     match users.soft_delete_user(&user_id).await {
@@ -2839,7 +2847,7 @@ pub(crate) async fn admin_restore_user(
     State(state): State<ReadyAppState>,
 ) -> Response {
     if let Err(response) = require_admin(&headers, &state, true).await {
-        return response;
+        return *response;
     }
     let users = state.user_store();
     match users.restore_deleted_user(&user_id).await {
@@ -2877,7 +2885,7 @@ pub(crate) async fn admin_purge_user(
     State(state): State<ReadyAppState>,
 ) -> Response {
     if let Err(response) = require_admin(&headers, &state, true).await {
-        return response;
+        return *response;
     }
     let users = state.user_store();
     let profile = match users.find_admin_profile_by_id(&user_id).await {
@@ -2993,7 +3001,7 @@ pub(crate) async fn admin_set_library_access(
     Json(request): Json<SetLibraryAccessRequest>,
 ) -> Response {
     if let Err(response) = require_admin(&headers, &state, true).await {
-        return response;
+        return *response;
     }
     let user_id = match user_id.parse::<crate::domain::ids::UserId>() {
         Ok(id) => id.to_string(),
@@ -3083,7 +3091,7 @@ pub(crate) async fn admin_get_user_avatar(
     State(state): State<ReadyAppState>,
 ) -> Response {
     if let Err(response) = require_admin(&headers, &state, false).await {
-        return response;
+        return *response;
     }
     let Ok(user_id) = user_id.parse::<crate::domain::ids::UserId>() else {
         return api_error(
@@ -3114,7 +3122,7 @@ pub(crate) async fn admin_update_user_avatar(
     body: Bytes,
 ) -> Response {
     if let Err(response) = require_admin(&headers, &state, true).await {
-        return response;
+        return *response;
     }
     let Ok(user_id) = user_id.parse::<crate::domain::ids::UserId>() else {
         return api_error(

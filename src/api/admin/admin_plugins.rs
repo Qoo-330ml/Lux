@@ -65,7 +65,7 @@ pub(crate) async fn admin_list_notification_providers(
     State(state): State<ReadyAppState>,
 ) -> Response {
     if let Err(response) = require_admin(&headers, &state, false).await {
-        return response;
+        return *response;
     }
     let (offset, limit) = match lux_page_params(&query) {
         Ok(params) => params,
@@ -92,7 +92,7 @@ pub(crate) async fn admin_list_chapter_sources(
     State(state): State<ReadyAppState>,
 ) -> Response {
     if let Err(response) = require_admin(&headers, &state, false).await {
-        return response;
+        return *response;
     }
     let (offset, limit) = match lux_page_params(&query) {
         Ok(params) => params,
@@ -132,7 +132,7 @@ pub(crate) async fn admin_plugin_store(
     State(state): State<ReadyAppState>,
 ) -> Response {
     if let Err(response) = require_admin(&headers, &state, false).await {
-        return response;
+        return *response;
     }
     let plugins = state.plugins();
     let urls = plugins.plugin_store_sources().await;
@@ -160,7 +160,7 @@ pub(crate) async fn admin_update_plugin_store(
     Json(request): Json<PluginStoreUpdateRequest>,
 ) -> Response {
     if let Err(response) = require_admin(&headers, &state, true).await {
-        return response;
+        return *response;
     }
     let plugins = state.plugins();
     let sources = if request.urls.is_empty() {
@@ -224,7 +224,7 @@ pub(crate) async fn admin_list_plugins_with_scope(
     installed_only: bool,
 ) -> Response {
     if let Err(response) = require_admin(&headers, &state, false).await {
-        return response;
+        return *response;
     }
     let (offset, limit) = match lux_page_params(&query) {
         Ok(params) => params,
@@ -256,7 +256,7 @@ pub(crate) async fn admin_install_plugin(
     State(state): State<ReadyAppState>,
 ) -> Response {
     if let Err(response) = require_admin(&headers, &state, true).await {
-        return response;
+        return *response;
     }
     let plugins = state.plugins();
     match plugins.install(&plugin_id).await {
@@ -291,7 +291,7 @@ pub(crate) async fn admin_update_plugin(
     State(state): State<ReadyAppState>,
 ) -> Response {
     if let Err(response) = require_admin(&headers, &state, true).await {
-        return response;
+        return *response;
     }
     let plugins = state.plugins();
     match plugins.update(&plugin_id).await {
@@ -317,7 +317,7 @@ pub(crate) async fn admin_uninstall_plugin(
     State(state): State<ReadyAppState>,
 ) -> Response {
     if let Err(response) = require_admin(&headers, &state, true).await {
-        return response;
+        return *response;
     }
     let plugins = state.plugins();
     if is_strm_media_info_plugin(&plugin_id)
@@ -355,7 +355,7 @@ pub(crate) async fn admin_update_plugin_enabled(
     Json(request): Json<PluginEnabledRequest>,
 ) -> Response {
     if let Err(response) = require_admin(&headers, &state, true).await {
-        return response;
+        return *response;
     }
     let plugins = state.plugins();
     if is_strm_media_info_plugin(&plugin_id)
@@ -409,7 +409,7 @@ pub(crate) async fn admin_update_plugin_config(
     Json(request): Json<PluginConfigRequest>,
 ) -> Response {
     if let Err(response) = require_admin(&headers, &state, true).await {
-        return response;
+        return *response;
     }
     let plugins = state.plugins();
     let is_strm_media_info = is_strm_media_info_plugin(&plugin_id);
@@ -484,7 +484,7 @@ pub(crate) async fn admin_upload_plugin_config_image(
     body: Bytes,
 ) -> Response {
     if let Err(response) = require_admin(&headers, &state, true).await {
-        return response;
+        return *response;
     }
     let plugins = state.plugins();
     match plugins
@@ -642,7 +642,7 @@ pub(crate) async fn admin_run_plugin(
     State(state): State<ReadyAppState>,
 ) -> Response {
     if let Err(response) = require_admin(&headers, &state, true).await {
-        return response;
+        return *response;
     }
     if plugin_id != crate::application::plugins::MEDIA_INFO_PLUGIN_ID {
         return api_error(

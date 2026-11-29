@@ -64,12 +64,15 @@ pub(super) fn relation_snapshot_checksum(bytes: &[u8]) -> String {
 }
 
 pub(super) fn decode_fingerprint(value: &str) -> Option<Vec<u8>> {
-    if value.is_empty() || value.len() % 2 != 0 {
+    if value.is_empty() {
         return None;
     }
-    let mut decoded = Vec::with_capacity(value.len() / 2);
-    let bytes = value.as_bytes();
-    for pair in bytes.chunks_exact(2) {
+    let (pairs, remainder) = value.as_bytes().as_chunks::<2>();
+    if !remainder.is_empty() {
+        return None;
+    }
+    let mut decoded = Vec::with_capacity(pairs.len());
+    for pair in pairs {
         let high = (pair[0] as char).to_digit(16)?;
         let low = (pair[1] as char).to_digit(16)?;
         decoded.push(((high << 4) | low) as u8);

@@ -9,7 +9,7 @@ pub(crate) async fn admin_dashboard(
     State(state): State<ReadyAppState>,
 ) -> Response {
     if let Err(response) = require_admin(&headers, &state, false).await {
-        return response;
+        return *response;
     }
     let database = state.database();
     let snapshot = match crate::application::admin_dashboard::load_admin_dashboard(

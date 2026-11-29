@@ -45,7 +45,7 @@ async fn admin_list_user_invitations(
     State(state): State<ReadyAppState>,
 ) -> Response {
     if let Err(response) = require_admin(&headers, &state, false).await {
-        return response;
+        return *response;
     }
     let database = state.database();
     let status = match query.status.as_deref() {
@@ -90,7 +90,7 @@ async fn admin_create_user_invitation(
     Json(request): Json<CreateAdminUserInvitationRequest>,
 ) -> Response {
     if let Err(response) = require_admin(&headers, &state, true).await {
-        return response;
+        return *response;
     }
     let database = state.database();
     let Some(config_dir) = state.config_dir.as_deref() else {
@@ -140,7 +140,7 @@ async fn admin_revoke_user_invitation(
     State(state): State<ReadyAppState>,
 ) -> Response {
     if let Err(response) = require_admin(&headers, &state, true).await {
-        return response;
+        return *response;
     }
     let database = state.database();
     match revoke_user_invitation(database, &invitation_id, current_unix_time()).await {
@@ -166,7 +166,7 @@ async fn admin_resend_user_invitation(
     State(state): State<ReadyAppState>,
 ) -> Response {
     if let Err(response) = require_admin(&headers, &state, true).await {
-        return response;
+        return *response;
     }
     let database = state.database();
     let idempotency_key = headers

@@ -67,7 +67,7 @@ pub(super) async fn lux_search(
 ) -> Response {
     let user = match require_web_user(&headers, &state).await {
         Ok(user) => user,
-        Err(response) => return response,
+        Err(response) => return *response,
     };
     let Some(raw_query) = query.q.as_deref() else {
         return StatusCode::BAD_REQUEST.into_response();
@@ -115,7 +115,7 @@ pub(super) async fn lux_search(
 pub(super) async fn lux_home(headers: HeaderMap, State(state): State<ReadyAppState>) -> Response {
     let user = match require_web_user(&headers, &state).await {
         Ok(user) => user,
-        Err(response) => return response,
+        Err(response) => return *response,
     };
     let home = state.home();
     let database = state.database();
@@ -206,7 +206,7 @@ pub(super) async fn lux_home_carousel(
 ) -> Response {
     let user = match require_web_user(&headers, &state).await {
         Ok(user) => user,
-        Err(response) => return response,
+        Err(response) => return *response,
     };
     let home = state.home();
     let database = state.database();
@@ -266,7 +266,7 @@ pub(super) async fn lux_list_home_library_latest(
 ) -> Response {
     let user = match require_web_user(&headers, &state).await {
         Ok(user) => user,
-        Err(response) => return response,
+        Err(response) => return *response,
     };
     let mut requested_library_ids = Vec::new();
     if let Some(query) = raw_query.0 {
@@ -438,7 +438,7 @@ pub(super) async fn lux_list_continue_watching(
 ) -> Response {
     let user = match require_web_user(&headers, &state).await {
         Ok(user) => user,
-        Err(response) => return response,
+        Err(response) => return *response,
     };
     let (offset, limit) = match page_params(
         Some(query.page.unwrap_or(1)),
@@ -486,7 +486,7 @@ pub(super) async fn lux_list_watch_history(
 ) -> Response {
     let user = match require_web_user(&headers, &state).await {
         Ok(user) => user,
-        Err(response) => return response,
+        Err(response) => return *response,
     };
     let (offset, limit) = match page_params(
         Some(query.page.unwrap_or(1)),
@@ -534,7 +534,7 @@ pub(super) async fn lux_list_library_latest(
 ) -> Response {
     let user = match require_web_user(&headers, &state).await {
         Ok(user) => user,
-        Err(response) => return response,
+        Err(response) => return *response,
     };
     let library_id = match library_id.parse::<crate::domain::ids::LibraryId>() {
         Ok(id) => id.to_string(),
@@ -702,7 +702,7 @@ pub(super) async fn lux_list_libraries(
 ) -> Response {
     let user = match require_web_user(&headers, &state).await {
         Ok(user) => user,
-        Err(response) => return response,
+        Err(response) => return *response,
     };
     let libraries = state.libraries();
     let access = state.access();
@@ -782,7 +782,7 @@ pub(super) async fn lux_library_cover(
 ) -> Response {
     let user = match require_web_user(&headers, &state).await {
         Ok(user) => user,
-        Err(response) => return response,
+        Err(response) => return *response,
     };
     let library_id = match library_id.parse::<crate::domain::ids::LibraryId>() {
         Ok(id) => id,
@@ -860,7 +860,7 @@ pub(super) async fn lux_list_favorites(
 ) -> Response {
     let user = match require_web_user(&headers, &state).await {
         Ok(user) => user,
-        Err(response) => return response,
+        Err(response) => return *response,
     };
     let (offset, limit) = match lux_page_params(&query) {
         Ok(params) => params,
@@ -912,7 +912,7 @@ pub(super) async fn lux_list_library_items(
 ) -> Response {
     let user = match require_web_user(&headers, &state).await {
         Ok(user) => user,
-        Err(response) => return response,
+        Err(response) => return *response,
     };
     let principal = AccessPrincipal::new(user.id, user.is_admin);
     let library_id = match library_id.parse::<crate::domain::ids::LibraryId>() {
@@ -1131,7 +1131,7 @@ pub(super) async fn lux_get_item(
 ) -> Response {
     let user = match require_web_user(&headers, &state).await {
         Ok(user) => user,
-        Err(response) => return response,
+        Err(response) => return *response,
     };
     let principal = AccessPrincipal::new(user.id, user.is_admin);
     let catalog = state.catalog();
@@ -1287,7 +1287,7 @@ pub(super) async fn lux_get_similar(
 ) -> Response {
     let user = match require_web_user(&headers, &state).await {
         Ok(user) => user,
-        Err(response) => return response,
+        Err(response) => return *response,
     };
     let limit = match lux_similar_limit(query.limit.as_deref(), query.page_size.as_deref()) {
         Ok(limit) => limit,
@@ -1519,7 +1519,7 @@ pub(super) async fn lux_list_tags(
 ) -> Response {
     let user = match require_web_user(&headers, &state).await {
         Ok(user) => user,
-        Err(response) => return response,
+        Err(response) => return *response,
     };
     let query = match LuxTagsQuery::parse(&raw_query) {
         Ok(query) => query,
@@ -1715,7 +1715,7 @@ pub(super) async fn lux_get_metadata(
 ) -> Response {
     let user = match require_web_user(&headers, &state).await {
         Ok(user) => user,
-        Err(response) => return response,
+        Err(response) => return *response,
     };
     if item_id.parse::<crate::domain::ids::ItemId>().is_err() {
         return api_error(
@@ -1757,7 +1757,7 @@ pub(super) async fn lux_update_metadata(
     Json(request): Json<UpdateItemMetadataRequest>,
 ) -> Response {
     if let Err(response) = require_admin(&headers, &state, true).await {
-        return response;
+        return *response;
     }
     if item_id.parse::<crate::domain::ids::ItemId>().is_err() {
         return api_error(
@@ -1877,7 +1877,7 @@ pub(super) async fn lux_get_children(
 ) -> Response {
     let user = match require_web_user(&headers, &state).await {
         Ok(user) => user,
-        Err(response) => return response,
+        Err(response) => return *response,
     };
     let (offset, limit) = match page_params(query.page, query.page_size) {
         Ok(params) => params,
@@ -1952,7 +1952,7 @@ pub(super) async fn lux_get_collection(
 ) -> Response {
     let user = match require_web_user(&headers, &state).await {
         Ok(user) => user,
-        Err(response) => return response,
+        Err(response) => return *response,
     };
     let (offset, limit) = match lux_page_params(&query) {
         Ok(params) => params,
@@ -2113,11 +2113,11 @@ pub(super) async fn lux_set_collection_source(
     Json(request): Json<LuxGlobalCollectionSourceRequest>,
 ) -> Response {
     if let Err(response) = require_web_csrf(&headers, &state).await {
-        return response;
+        return *response;
     }
     let user = match require_web_user(&headers, &state).await {
         Ok(user) => user,
-        Err(response) => return response,
+        Err(response) => return *response,
     };
     let catalog = state.catalog();
     match catalog
@@ -2147,7 +2147,7 @@ pub(super) async fn lux_image(
 ) -> Response {
     let user = match require_web_user(&headers, &state).await {
         Ok(user) => user,
-        Err(response) => return response,
+        Err(response) => return *response,
     };
     let width = match lux_image_variant_width(&state, &headers, query.w.as_deref()) {
         Ok(width) => width,
@@ -2183,7 +2183,7 @@ pub(super) async fn lux_image_at_index(
 ) -> Response {
     let user = match require_web_user(&headers, &state).await {
         Ok(user) => user,
-        Err(response) => return response,
+        Err(response) => return *response,
     };
     let Ok(image_index) = image_index.parse::<i64>() else {
         return StatusCode::BAD_REQUEST.into_response();
@@ -2307,7 +2307,7 @@ pub(super) async fn lux_list_item_images(
 ) -> Response {
     let user = match require_web_user(&headers, &state).await {
         Ok(user) => user,
-        Err(response) => return response,
+        Err(response) => return *response,
     };
     if item_id.parse::<crate::domain::ids::ItemId>().is_err() {
         return StatusCode::BAD_REQUEST.into_response();
@@ -2342,10 +2342,10 @@ pub(super) async fn lux_search_item_images(
 ) -> Response {
     let user = match require_web_user(&headers, &state).await {
         Ok(user) => user,
-        Err(response) => return response,
+        Err(response) => return *response,
     };
     if let Err(response) = require_web_csrf(&headers, &state).await {
-        return response;
+        return *response;
     }
     // Image search fans out to the external scraper, so it is a management action: any other
     // caller could otherwise drive arbitrary outbound metadata requests from a user session.
@@ -2408,7 +2408,7 @@ pub(super) async fn lux_select_item_image(
     Json(request): Json<ItemImageSelectRequest>,
 ) -> Response {
     if let Err(response) = require_admin(&headers, &state, true).await {
-        return response;
+        return *response;
     }
     if item_id.parse::<crate::domain::ids::ItemId>().is_err() {
         return api_error(
@@ -2458,7 +2458,7 @@ pub(super) async fn lux_subtitle(
 ) -> Response {
     let user = match require_web_user(&headers, &state).await {
         Ok(user) => user,
-        Err(response) => return response,
+        Err(response) => return *response,
     };
     let Ok(stream_index) = stream_index.parse::<i64>() else {
         return StatusCode::BAD_REQUEST.into_response();
@@ -2482,10 +2482,10 @@ pub(super) async fn lux_danmaku_info(
 ) -> Response {
     let user = match require_web_user(&headers, &state).await {
         Ok(user) => user,
-        Err(response) => return response,
+        Err(response) => return *response,
     };
     if let Err(response) = ensure_lux_item_visible(&state, &headers, &user, &item_id).await {
-        return response;
+        return *response;
     }
     let service = state.danmaku();
     match service
@@ -2514,10 +2514,10 @@ pub(super) async fn lux_danmaku_raw(
 ) -> Response {
     let user = match require_web_user(&headers, &state).await {
         Ok(user) => user,
-        Err(response) => return response,
+        Err(response) => return *response,
     };
     if let Err(response) = ensure_lux_item_visible(&state, &headers, &user, &item_id).await {
-        return response;
+        return *response;
     }
     let service = state.danmaku();
     match service
@@ -2567,27 +2567,31 @@ pub(super) async fn ensure_lux_item_visible(
     headers: &HeaderMap,
     user: &UserRecord,
     item_id: &str,
-) -> Result<(), Response> {
+) -> Result<(), Box<Response>> {
     let access = state.access();
     match access
         .can_view_item(AccessPrincipal::new(user.id, user.is_admin), item_id)
         .await
     {
         Ok(true) => Ok(()),
-        Ok(false) => Err(api_error(
-            headers,
-            StatusCode::NOT_FOUND,
-            lux::ApiErrorCode::NotFound,
-            "媒体条目不存在",
-        )
-        .into_response()),
-        Err(_) => Err(api_error(
-            headers,
-            StatusCode::SERVICE_UNAVAILABLE,
-            lux::ApiErrorCode::DatabaseUnavailable,
-            "媒体访问服务暂时不可用",
-        )
-        .into_response()),
+        Ok(false) => Err(Box::new(
+            api_error(
+                headers,
+                StatusCode::NOT_FOUND,
+                lux::ApiErrorCode::NotFound,
+                "媒体条目不存在",
+            )
+            .into_response(),
+        )),
+        Err(_) => Err(Box::new(
+            api_error(
+                headers,
+                StatusCode::SERVICE_UNAVAILABLE,
+                lux::ApiErrorCode::DatabaseUnavailable,
+                "媒体访问服务暂时不可用",
+            )
+            .into_response(),
+        )),
     }
 }
 
@@ -2659,7 +2663,7 @@ pub(super) async fn lux_stream(
 ) -> Response {
     let user = match require_web_user(&headers, &state).await {
         Ok(user) => user,
-        Err(response) => return response,
+        Err(response) => return *response,
     };
     serve_media_file(
         &state,
@@ -2682,7 +2686,7 @@ pub(super) async fn lux_download(
 ) -> Response {
     let user = match require_web_user(&headers, &state).await {
         Ok(user) => user,
-        Err(response) => return response,
+        Err(response) => return *response,
     };
     let access = state.access();
     let source = match access
@@ -4049,7 +4053,7 @@ async fn admit_emby_media_response(
             )
             .await
         {
-            return response;
+            return *response;
         }
     }
     if let Some((item_id, source_id)) = playback_probe_source {

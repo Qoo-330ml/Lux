@@ -1420,7 +1420,7 @@ pub fn setup_app_with_state(state: AppState) -> Router {
 async fn require_web_user(
     headers: &HeaderMap,
     state: &ReadyAppState,
-) -> Result<UserRecord, Response> {
+) -> Result<UserRecord, Box<Response>> {
     users::require_web_user(headers, state).await
 }
 
@@ -1429,18 +1429,18 @@ async fn require_web_user(
 async fn require_web_user_read_only(
     headers: &HeaderMap,
     state: &ReadyAppState,
-) -> Result<UserRecord, Response> {
+) -> Result<UserRecord, Box<Response>> {
     users::require_web_user_read_only(headers, state).await
 }
 
 async fn require_web_principal(
     headers: &HeaderMap,
     state: &ReadyAppState,
-) -> Result<crate::auth::users::AuthenticationPrincipal, Response> {
+) -> Result<crate::auth::users::AuthenticationPrincipal, Box<Response>> {
     users::require_web_principal(headers, state).await
 }
 
-async fn require_web_csrf(headers: &HeaderMap, state: &ReadyAppState) -> Result<(), Response> {
+async fn require_web_csrf(headers: &HeaderMap, state: &ReadyAppState) -> Result<(), Box<Response>> {
     users::require_web_csrf(headers, state).await
 }
 

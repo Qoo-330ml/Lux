@@ -151,7 +151,7 @@ pub(super) async fn emby_playback_info(
     if let Err(response) =
         check_web_playback_admission(&headers, admission_service, &user.id.to_string()).await
     {
-        return response;
+        return *response;
     }
     let runtime_ticks = sources.first().and_then(|(source_item, source)| {
         super::emby_catalog::emby_source_runtime_ticks(source_item, source)
@@ -2799,7 +2799,7 @@ pub(super) async fn lux_get_playback(
 ) -> Response {
     let user = match require_web_user(&headers, &state).await {
         Ok(user) => user,
-        Err(response) => return response,
+        Err(response) => return *response,
     };
     let access = state.access();
     match access
@@ -2843,7 +2843,7 @@ pub(super) async fn lux_list_playback_history(
 ) -> Response {
     let user = match require_web_user(&headers, &state).await {
         Ok(user) => user,
-        Err(response) => return response,
+        Err(response) => return *response,
     };
     let (offset, limit) = match page_params(query.page, query.page_size) {
         Ok(params) => params,
@@ -3743,7 +3743,7 @@ async fn serve_emby_transcoding_asset(
             )
             .await
         {
-            return response;
+            return *response;
         }
         return response;
     }
@@ -3791,7 +3791,7 @@ async fn serve_emby_transcoding_asset(
             admit_web_playback_hls_request(headers, service, &session, admission_policy.as_ref())
                 .await
     {
-        return response;
+        return *response;
     }
     response
 }
@@ -3869,14 +3869,14 @@ async fn check_web_playback_admission(
     headers: &HeaderMap,
     service: &crate::application::playback::session::WebPlaybackSessionService,
     user_id: &str,
-) -> Result<(), Response> {
+) -> Result<(), Box<Response>> {
     let result = service
         .check_playback_admission(user_id)
         .await
-        .map_err(|error| web_playback_error(headers, error))?
-        .ok_or_else(|| StatusCode::NOT_FOUND.into_response())?;
+        .map_err(|error| Box::new(web_playback_error(headers, error)))?
+        .ok_or_else(|| Box::new(StatusCode::NOT_FOUND.into_response()))?;
     if let Some(response) = playback_admission_error(headers, &result) {
-        return Err(response);
+        return Err(Box::new(response));
     }
     Ok(())
 }
@@ -3886,15 +3886,15 @@ pub(super) async fn admit_emby_direct_playback(
     state: &ReadyAppState,
     user_id: &str,
     play_session_id: &str,
-) -> Result<(), Response> {
+) -> Result<(), Box<Response>> {
     let service = state.web_playback();
     let result = service
         .admit_playback_session(user_id, play_session_id, None)
         .await
-        .map_err(|error| web_playback_error(headers, error))?
-        .ok_or_else(|| StatusCode::NOT_FOUND.into_response())?;
+        .map_err(|error| Box::new(web_playback_error(headers, error)))?
+        .ok_or_else(|| Box::new(StatusCode::NOT_FOUND.into_response()))?;
     if let Some(response) = playback_admission_error(headers, &result) {
-        return Err(response);
+        return Err(Box::new(response));
     }
     Ok(())
 }
@@ -3904,15 +3904,15 @@ async fn admit_web_playback_request(
     service: &crate::application::playback::session::WebPlaybackSessionService,
     session: &StoredWebPlaybackSession,
     policy: Option<&UserPlaybackPolicy>,
-) -> Result<(), Response> {
+) -> Result<(), Box<Response>> {
     let result = service
         .admit_playback_session(&session.user_id, &session.play_session_id, policy)
         .await
-        .map_err(|error| web_playback_error(headers, error))?
-        .ok_or_else(|| StatusCode::NOT_FOUND.into_response())?;
+        .map_err(|error| Box::new(web_playback_error(headers, error)))?
+        .ok_or_else(|| Box::new(StatusCode::NOT_FOUND.into_response()))?;
     if let Some(response) = playback_admission_error(headers, &result) {
         let _ = service.stop(&session.id, &session.user_id).await;
-        return Err(response);
+        return Err(Box::new(response));
     }
     Ok(())
 }
@@ -3930,18 +3930,18 @@ async fn admit_web_playback_hls_request(
     service: &crate::application::playback::session::WebPlaybackSessionService,
     session: &StoredWebPlaybackSession,
     policy: Option<&UserPlaybackPolicy>,
-) -> Result<(), Response> {
+) -> Result<(), Box<Response>> {
     match service
         .admit_playback_asset_request(&session.user_id, &session.play_session_id, policy)
         .await
-        .map_err(|error| web_playback_error(headers, error))?
+        .map_err(|error| Box::new(web_playback_error(headers, error)))?
     {
         PlaybackAssetAdmission::Fresh => Ok(()),
-        PlaybackAssetAdmission::NotFound => Err(StatusCode::NOT_FOUND.into_response()),
+        PlaybackAssetAdmission::NotFound => Err(Box::new(StatusCode::NOT_FOUND.into_response())),
         PlaybackAssetAdmission::Evaluated(result) => {
             if let Some(response) = playback_admission_error(headers, &result) {
                 let _ = service.stop(&session.id, &session.user_id).await;
-                return Err(response);
+                return Err(Box::new(response));
             }
             Ok(())
         }
@@ -3959,11 +3959,11 @@ async fn create_web_playback_session_json(
     audio_stream_index: Option<i64>,
     max_bitrate_bps: Option<i64>,
     max_height: Option<i64>,
-) -> Result<Value, Response> {
+) -> Result<Value, Box<Response>> {
     let source_kind = match source.source_kind.as_str() {
         "LOCAL_FILE" => PlaybackSourceKind::LocalFile,
         "STRM_URL" => PlaybackSourceKind::Strm,
-        _ => return Err(StatusCode::NOT_IMPLEMENTED.into_response()),
+        _ => return Err(Box::new(StatusCode::NOT_IMPLEMENTED.into_response())),
     };
     let service = state.web_playback();
     check_web_playback_admission(headers, service, &user.id.to_string()).await?;
@@ -4007,7 +4007,7 @@ async fn create_web_playback_session_json(
             &transcoding_settings,
         )
         .await
-        .map_err(|error| web_playback_error(headers, error))?;
+        .map_err(|error| Box::new(web_playback_error(headers, error)))?;
     let mut authorization_device_id = None;
     if !created.id.is_empty() {
         let (device_id, client_name) =
@@ -4017,7 +4017,7 @@ async fn create_web_playback_session_json(
                     let _ = service
                         .fail(&created.id, &user_id, "AUTHORIZATION_FAILED")
                         .await;
-                    return Err(web_playback_error(headers, error));
+                    return Err(Box::new(web_playback_error(headers, error)));
                 }
             };
         if let Err(error) = service
@@ -4032,7 +4032,7 @@ async fn create_web_playback_session_json(
             let _ = service
                 .fail(&created.id, &user_id, "AUTHORIZATION_FAILED")
                 .await;
-            return Err(web_playback_error(headers, error));
+            return Err(Box::new(web_playback_error(headers, error)));
         }
         authorization_device_id = device_id;
     }
@@ -4041,20 +4041,20 @@ async fn create_web_playback_session_json(
             let _ = service
                 .fail(&created.id, &user_id, "SOURCE_NOT_LOCAL")
                 .await;
-            return Err(StatusCode::NOT_IMPLEMENTED.into_response());
+            return Err(Box::new(StatusCode::NOT_IMPLEMENTED.into_response()));
         }
         let input = match canonical_local_media_path(&source.root_path, &source.relative_path).await
         {
             Ok(path) => path,
             Err(LocalPathError::Missing) => {
                 let _ = service.fail(&created.id, &user_id, "SOURCE_MISSING").await;
-                return Err(StatusCode::NOT_FOUND.into_response());
+                return Err(Box::new(StatusCode::NOT_FOUND.into_response()));
             }
             Err(LocalPathError::Forbidden) => {
                 let _ = service
                     .fail(&created.id, &user_id, "SOURCE_FORBIDDEN")
                     .await;
-                return Err(StatusCode::FORBIDDEN.into_response());
+                return Err(Box::new(StatusCode::FORBIDDEN.into_response()));
             }
         };
         let mut effective_tier = *tier;
@@ -4092,7 +4092,7 @@ async fn create_web_playback_session_json(
                 let _ = service
                     .fail(&created.id, &user_id, "HLS_START_FAILED")
                     .await;
-                return Err(web_playback_error(headers, error));
+                return Err(Box::new(web_playback_error(headers, error)));
             }
             match service
                 .restart_with_software(
@@ -4110,7 +4110,7 @@ async fn create_web_playback_session_json(
                     let _ = service
                         .fail(&created.id, &user_id, "SOFTWARE_FALLBACK_FAILED")
                         .await;
-                    return Err(web_playback_error(headers, fallback_error));
+                    return Err(Box::new(web_playback_error(headers, fallback_error)));
                 }
             }
         }
@@ -4135,7 +4135,7 @@ async fn create_web_playback_session_json(
             let _ = service
                 .fail(&created.id, &user_id, "SESSION_UPDATE_FAILED")
                 .await;
-            return Err(web_playback_error(headers, error));
+            return Err(Box::new(web_playback_error(headers, error)));
         }
     }
     let plan = match &created.plan {
@@ -4390,22 +4390,22 @@ async fn validate_web_audio_stream(
     item_id: &str,
     source_id: &str,
     requested: Option<i64>,
-) -> Result<Option<i64>, Response> {
+) -> Result<Option<i64>, Box<Response>> {
     let Some(index) = requested else {
         return Ok(None);
     };
     if index < 0 {
-        return Err(StatusCode::BAD_REQUEST.into_response());
+        return Err(Box::new(StatusCode::BAD_REQUEST.into_response()));
     }
     let catalog = state.catalog();
     let item = match catalog.find_item(principal, item_id).await {
         Ok(Some(item)) => item,
-        Ok(None) => return Err(StatusCode::NOT_FOUND.into_response()),
+        Ok(None) => return Err(Box::new(StatusCode::NOT_FOUND.into_response())),
         Err(CatalogError::Storage(_)) => {
-            return Err(StatusCode::SERVICE_UNAVAILABLE.into_response());
+            return Err(Box::new(StatusCode::SERVICE_UNAVAILABLE.into_response()));
         }
         Err(CatalogError::LibraryNotFound | CatalogError::AccessDenied) => {
-            return Err(StatusCode::NOT_FOUND.into_response());
+            return Err(Box::new(StatusCode::NOT_FOUND.into_response()));
         }
     };
     let Some(source) = item
@@ -4413,7 +4413,7 @@ async fn validate_web_audio_stream(
         .iter()
         .find(|source| source.id == source_id)
     else {
-        return Err(StatusCode::NOT_FOUND.into_response());
+        return Err(Box::new(StatusCode::NOT_FOUND.into_response()));
     };
     if source
         .streams
@@ -4422,7 +4422,7 @@ async fn validate_web_audio_stream(
     {
         Ok(Some(index))
     } else {
-        Err(StatusCode::BAD_REQUEST.into_response())
+        Err(Box::new(StatusCode::BAD_REQUEST.into_response()))
     }
 }
 
@@ -4433,10 +4433,10 @@ pub(super) async fn lux_create_web_playback_session(
 ) -> Response {
     let user = match require_web_user(&headers, &state).await {
         Ok(user) => user,
-        Err(response) => return response,
+        Err(response) => return *response,
     };
     if let Err(response) = require_web_csrf(&headers, &state).await {
-        return response;
+        return *response;
     }
     let access = state.access();
     let principal = AccessPrincipal::new(user.id, user.is_admin);
@@ -4466,7 +4466,7 @@ pub(super) async fn lux_create_web_playback_session(
     .await
     {
         Ok(index) => index,
-        Err(response) => return response,
+        Err(response) => return *response,
     };
     match create_web_playback_session_json(
         &headers,
@@ -4482,7 +4482,7 @@ pub(super) async fn lux_create_web_playback_session(
     .await
     {
         Ok(session) => Json(session).into_response(),
-        Err(response) => response,
+        Err(response) => *response,
     }
 }
 
@@ -4510,10 +4510,10 @@ pub(super) async fn lux_create_web_playback_bootstrap(
 ) -> Response {
     let user = match require_web_user(&headers, &state).await {
         Ok(user) => user,
-        Err(response) => return response,
+        Err(response) => return *response,
     };
     if let Err(response) = require_web_csrf(&headers, &state).await {
-        return response;
+        return *response;
     }
     let catalog = state.catalog();
     let access = state.access();
@@ -4571,7 +4571,7 @@ pub(super) async fn lux_create_web_playback_bootstrap(
     .await
     {
         Ok(index) => index,
-        Err(response) => return response,
+        Err(response) => return *response,
     };
     let session = match create_web_playback_session_json(
         &headers,
@@ -4587,7 +4587,7 @@ pub(super) async fn lux_create_web_playback_bootstrap(
     .await
     {
         Ok(session) => session,
-        Err(response) => return response,
+        Err(response) => return *response,
     };
     let playback = json!({
         "itemId": request.item_id,
@@ -4643,7 +4643,7 @@ pub(super) async fn lux_web_playback_direct(
         && let Err(response) =
             admit_web_playback_request(&headers, service, &session, admission_policy.as_ref()).await
     {
-        return response;
+        return *response;
     }
     // A signature proves the URL was issued, not that its user may still reach this server from
     // here: the live user policy is re-read on every asset request.
@@ -4744,7 +4744,7 @@ pub(super) async fn lux_web_playback_range(
     if let Err(response) =
         admit_web_playback_request(&headers, service, &session, admission_policy.as_ref()).await
     {
-        return response;
+        return *response;
     }
     let user_agent = headers
         .get("user-agent")
@@ -4866,7 +4866,7 @@ pub(super) async fn lux_web_playback_hls(
             )
             .await
         {
-            return response;
+            return *response;
         }
         return Response::builder()
             .status(StatusCode::OK)
@@ -4911,7 +4911,7 @@ pub(super) async fn lux_web_playback_hls(
             admit_web_playback_hls_request(&headers, service, &session, admission_policy.as_ref())
                 .await
     {
-        return response;
+        return *response;
     }
     let content_type = if asset.ends_with(".m4s") || asset.ends_with(".mp4") {
         "video/mp4"
@@ -4990,10 +4990,10 @@ pub(super) async fn lux_web_playback_event(
 ) -> Response {
     let user = match require_web_user(&headers, &state).await {
         Ok(user) => user,
-        Err(response) => return response,
+        Err(response) => return *response,
     };
     if let Err(response) = require_web_csrf(&headers, &state).await {
-        return response;
+        return *response;
     }
     let service = state.web_playback();
     let (claim, session) = match service
@@ -5204,10 +5204,10 @@ pub(super) async fn lux_web_playback_heartbeat(
 ) -> Response {
     let user = match require_web_user(&headers, &state).await {
         Ok(user) => user,
-        Err(response) => return response,
+        Err(response) => return *response,
     };
     if let Err(response) = require_web_csrf(&headers, &state).await {
-        return response;
+        return *response;
     }
     let service = state.web_playback();
     match service.heartbeat(&session_id, &user.id.to_string()).await {
@@ -5229,7 +5229,7 @@ pub(super) async fn lux_web_playback_stats(
 ) -> Response {
     let user = match require_web_user(&headers, &state).await {
         Ok(user) => user,
-        Err(response) => return response,
+        Err(response) => return *response,
     };
     let service = state.web_playback();
     match service.stats(&session_id, &user.id.to_string()).await {
@@ -5293,10 +5293,10 @@ pub(super) async fn lux_delete_web_playback_session(
 ) -> Response {
     let user = match require_web_user(&headers, &state).await {
         Ok(user) => user,
-        Err(response) => return response,
+        Err(response) => return *response,
     };
     if let Err(response) = require_web_csrf(&headers, &state).await {
-        return response;
+        return *response;
     }
     let service = state.web_playback();
     match service.stop(&session_id, &user.id.to_string()).await {
@@ -5343,10 +5343,10 @@ pub(super) async fn lux_post_progress(
 ) -> Response {
     let user = match require_web_user(&headers, &state).await {
         Ok(user) => user,
-        Err(response) => return response,
+        Err(response) => return *response,
     };
     if let Err(response) = require_web_csrf(&headers, &state).await {
-        return response;
+        return *response;
     }
     if request.position_ticks < 0 || request.duration_ticks.is_some_and(|duration| duration < 0) {
         return StatusCode::BAD_REQUEST.into_response();
@@ -5676,10 +5676,10 @@ pub(super) async fn lux_set_favorite(
 ) -> Response {
     let user = match require_web_user(&headers, &state).await {
         Ok(user) => user,
-        Err(response) => return response,
+        Err(response) => return *response,
     };
     if let Err(response) = require_web_csrf(&headers, &state).await {
-        return response;
+        return *response;
     }
     match apply_user_item_flag(
         &state,
@@ -5702,10 +5702,10 @@ pub(super) async fn lux_set_played(
 ) -> Response {
     let user = match require_web_user(&headers, &state).await {
         Ok(user) => user,
-        Err(response) => return response,
+        Err(response) => return *response,
     };
     if let Err(response) = require_web_csrf(&headers, &state).await {
-        return response;
+        return *response;
     }
     match apply_user_item_flag(
         &state,

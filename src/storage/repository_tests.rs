@@ -11265,7 +11265,8 @@ async fn recommended_catalog_rows_boost_current_and_previous_year_releases_inclu
 
     let current_air_date = format!("{current_year}-10-12");
     let previous_air_date = format!("{previous_year}-06-01");
-    let fixtures: [(&str, &str, Option<i64>, Option<&str>, f64); 7] = [
+    type RecommendationFixture<'a> = (&'a str, &'a str, Option<i64>, Option<&'a str>, f64);
+    let fixtures: [RecommendationFixture<'_>; 7] = [
         ("movie-current-year", "MOVIE", Some(current_year), None, 7.6),
         (
             "series-ongoing-current-year",
