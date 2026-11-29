@@ -479,6 +479,11 @@ impl ResourceMetrics {
 }
 
 #[derive(Debug, Serialize)]
+#[cfg_attr(feature = "ts-bindings", derive(ts_rs::TS))]
+#[cfg_attr(
+    feature = "ts-bindings",
+    ts(export, export_to = "web/src/lib/api/generated/")
+)]
 pub struct ResourceSnapshot {
     pub runtime_seconds: u64,
     pub cpu: CpuSnapshot,
@@ -489,6 +494,11 @@ pub struct ResourceSnapshot {
 }
 
 #[derive(Debug, Default, Serialize)]
+#[cfg_attr(feature = "ts-bindings", derive(ts_rs::TS))]
+#[cfg_attr(
+    feature = "ts-bindings",
+    ts(export, export_to = "web/src/lib/api/generated/")
+)]
 pub struct MetadataPerformanceSnapshot {
     pub counters: BTreeMap<String, u64>,
     #[serde(rename = "stageP95Ms")]
@@ -555,6 +565,11 @@ fn percentile95(samples: &VecDeque<u64>) -> Option<u64> {
 }
 
 #[derive(Debug, Serialize)]
+#[cfg_attr(feature = "ts-bindings", derive(ts_rs::TS))]
+#[cfg_attr(
+    feature = "ts-bindings",
+    ts(export, export_to = "web/src/lib/api/generated/")
+)]
 pub struct CpuSnapshot {
     pub available: bool,
     pub source: &'static str,
@@ -569,6 +584,11 @@ pub struct CpuSnapshot {
 }
 
 #[derive(Debug, Serialize)]
+#[cfg_attr(feature = "ts-bindings", derive(ts_rs::TS))]
+#[cfg_attr(
+    feature = "ts-bindings",
+    ts(export, export_to = "web/src/lib/api/generated/")
+)]
 pub struct MemorySnapshot {
     pub available: bool,
     pub source: &'static str,
@@ -584,6 +604,11 @@ pub struct MemorySnapshot {
 }
 
 #[derive(Debug, Serialize)]
+#[cfg_attr(feature = "ts-bindings", derive(ts_rs::TS))]
+#[cfg_attr(
+    feature = "ts-bindings",
+    ts(export, export_to = "web/src/lib/api/generated/")
+)]
 pub struct MediaStorageSnapshot {
     pub available: bool,
     pub source: &'static str,

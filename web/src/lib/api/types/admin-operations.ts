@@ -1,4 +1,5 @@
 import type { AdminIpLocation, MetadataRefreshMode } from "./common";
+import type { AdminHealthReport } from "../generated/AdminHealthReport";
 
 export type AdminEmbyMigrationConnection = {
   serverName?: string | null;
@@ -109,54 +110,7 @@ export type AdminEmbyMigrationPage<T> = {
   personFavorites?: T[];
 };
 
-export type AdminHealth = {
-  status: "ok" | "degraded" | string;
-  schemaVersion: number;
-  runtime: { seconds: number };
-  resources: {
-    cpu: {
-      available: boolean;
-      source: string;
-      usageCores: number | null;
-      capacityCores: number | null;
-      usagePercent: number | null;
-      limitCores: number | null;
-    };
-    memory: {
-      available: boolean;
-      source: string;
-      usedBytes: number | null;
-      limitBytes: number | null;
-      hostTotalBytes: number | null;
-      usagePercent: number | null;
-    };
-    mediaStorage: {
-      available: boolean;
-      source: string;
-      path: string;
-      totalBytes: number | null;
-      usedBytes: number | null;
-      availableBytes: number | null;
-      usagePercent: number | null;
-    };
-  };
-  database: { status: string; backend: "SQLITE" | "POSTGRESQL" | string; journalMode: string; writable: boolean };
-  config: { available: boolean; writable: boolean };
-  ffprobe: { available: boolean };
-  jobs: {
-    scanRunning: number;
-    scanFailed: number;
-    metadataReidentifyRunning: number;
-  };
-  libraries: Array<{
-    id: string;
-    name: string;
-    isEnabled: boolean;
-    rootCount: number;
-    availableRootCount: number;
-    writableRootCount: number;
-  }>;
-};
+export type AdminHealth = AdminHealthReport;
 
 export type AdminDashboard = {
   server: {

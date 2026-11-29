@@ -1,4 +1,8 @@
 import type { LibraryKind, PageResponse } from "./common";
+import type { ActorView } from "../generated/ActorView";
+
+export type { ActorView } from "../generated/ActorView";
+export type { LuxPeopleSearchResponse } from "../generated/LuxPeopleSearchResponse";
 
 export type Library = {
   id: string;
@@ -65,27 +69,8 @@ export type MediaSource = {
   chapters?: MediaChapter[];
 };
 
-export type MediaActor = {
-  id: string;
-  provider?: string | null;
-  name: string;
-  character?: string | null;
-  isFavorite?: boolean;
-  imageUrl?: string | null;
-  biography?: string | null;
-  birthday?: string | null;
-  deathday?: string | null;
-  knownForDepartment?: string | null;
-  placeOfBirth?: string | null;
-  providerIds?: Record<string, string>;
-  genres?: string[];
-  tags?: string[];
-  productionLocations?: string[];
-  premiereDate?: string | null;
-  productionYear?: number | null;
-  taglines?: string[];
-  dateCreated?: number | null;
-};
+export type MediaActor = Pick<ActorView, "id" | "name"> &
+  Partial<Omit<ActorView, "id" | "name">>;
 
 export type PersonDetail = MediaActor;
 
@@ -209,28 +194,9 @@ export type { LuxTag } from "../generated/LuxTag";
 
 export type { LuxTagsResponse } from "../generated/LuxTagsResponse";
 
-export type ImageSearchResult = {
-  id: string;
-  imageType: string;
-  imageIndex: number;
-  language?: string | null;
-  width?: number | null;
-  height?: number | null;
-  source: string;
-  url: string;
-};
+export type { ImageSearchResult } from "../generated/ImageSearchResult";
 
-export type ImageSearchResponse = {
-  images?: ImageSearchResult[];
-  /** Language codes the scraper returned for this image type before the language filter. */
-  availableLanguages?: string[];
-  /** How many scraper images the language filter removed from the result. */
-  filteredByLanguage?: number;
-  /** Normalized image types the scraper returned for the item (POSTER, LOGO, BACKDROP). */
-  availableImageTypes?: string[];
-  /** Display name of the scraper that answered, when known. */
-  source?: string | null;
-};
+export type { ImageSearchResponse } from "../generated/ImageSearchResponse";
 
 export type HomeResponse = {
   libraries?: Library[];

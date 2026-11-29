@@ -591,27 +591,43 @@ struct PersonManifestRestoreReport {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "ts-bindings", derive(ts_rs::TS))]
+#[cfg_attr(
+    feature = "ts-bindings",
+    ts(export, export_to = "web/src/lib/api/generated/")
+)]
 #[serde(rename_all = "camelCase")]
 pub struct ActorView {
     pub id: String,
     #[serde(skip)]
     pub(crate) lookup_id: String,
+    #[cfg_attr(feature = "ts-bindings", ts(optional = nullable))]
     pub provider: Option<String>,
     pub name: String,
+    #[cfg_attr(feature = "ts-bindings", ts(optional = nullable))]
     pub character: Option<String>,
     pub is_favorite: bool,
+    #[cfg_attr(feature = "ts-bindings", ts(optional = nullable))]
     pub date_created: Option<i64>,
+    #[cfg_attr(feature = "ts-bindings", ts(optional = nullable))]
     pub image_url: Option<String>,
+    #[cfg_attr(feature = "ts-bindings", ts(optional = nullable))]
     pub biography: Option<String>,
+    #[cfg_attr(feature = "ts-bindings", ts(optional = nullable))]
     pub birthday: Option<String>,
+    #[cfg_attr(feature = "ts-bindings", ts(optional = nullable))]
     pub deathday: Option<String>,
+    #[cfg_attr(feature = "ts-bindings", ts(optional = nullable))]
     pub known_for_department: Option<String>,
+    #[cfg_attr(feature = "ts-bindings", ts(optional = nullable))]
     pub place_of_birth: Option<String>,
     pub provider_ids: BTreeMap<String, String>,
     pub genres: Vec<String>,
     pub tags: Vec<String>,
     pub production_locations: Vec<String>,
+    #[cfg_attr(feature = "ts-bindings", ts(optional = nullable))]
     pub premiere_date: Option<String>,
+    #[cfg_attr(feature = "ts-bindings", ts(optional = nullable))]
     pub production_year: Option<i64>,
     pub taglines: Vec<String>,
 }

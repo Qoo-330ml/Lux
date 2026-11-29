@@ -573,7 +573,17 @@ pub(in super::super) async fn lux_list_library_latest(
                 .flat_map(|(_, items)| items)
                 .collect::<Vec<_>>();
             match lux_catalog_items_json_for_user(catalog, &user.id.to_string(), &items).await {
-                Ok(items) => Json(json!({ "items": items })).into_response(),
+                Ok(items) => {
+                    let total = items.len() as i64;
+                    Json(json!({
+                        "items": items,
+                        "total": total,
+                        "page": 1,
+                        "pageSize": HOME_LATEST_ITEMS_PER_LIBRARY,
+                        "hasNext": false,
+                    }))
+                    .into_response()
+                }
                 Err(_) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
             }
         }

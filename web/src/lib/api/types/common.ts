@@ -21,6 +21,10 @@ export type AdminIpLocation = {
 
 export type MetadataRefreshMode = "FILL_MISSING" | "FULL_REFRESH";
 
+export type { ApiError } from "../generated/ApiError";
+export type { ApiErrorCode } from "../generated/ApiErrorCode";
+export type { ApiErrorEnvelope } from "../generated/ApiErrorEnvelope";
+
 export type ApiErrorBody = {
   error?: {
     code?: string;

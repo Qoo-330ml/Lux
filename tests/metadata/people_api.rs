@@ -313,6 +313,9 @@ async fn lux_people_search_and_items_enforce_acl_and_aggregate_series_episodes()
     assert_eq!(search.status(), reqwest::StatusCode::OK);
     let search_body: Value = search.json().await?;
     assert_eq!(search_body["total"], 1);
+    assert_eq!(search_body["page"], 1);
+    assert_eq!(search_body["pageSize"], 12);
+    assert_eq!(search_body["hasNext"], false);
     assert_eq!(search_body["items"][0]["id"], "42");
 
     let english_search = client

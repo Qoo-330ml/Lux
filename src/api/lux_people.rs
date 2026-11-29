@@ -1,5 +1,20 @@
 use super::*;
 
+#[derive(Serialize)]
+#[cfg_attr(feature = "ts-bindings", derive(ts_rs::TS))]
+#[cfg_attr(
+    feature = "ts-bindings",
+    ts(export, export_to = "web/src/lib/api/generated/")
+)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct LuxPeopleSearchResponse {
+    has_next: bool,
+    items: Vec<crate::application::people::ActorView>,
+    page: i64,
+    page_size: i64,
+    total: i64,
+}
+
 #[derive(Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct LuxPeopleSearchQuery {
@@ -56,13 +71,17 @@ pub(super) async fn lux_search_people(
         .search_actors(&library_ids, raw_query, offset, limit)
         .await
     {
-        Ok((actors, total)) => Json(json!({
-            "items": actors,
-            "total": total,
-            "page": offset / limit + 1,
-            "pageSize": limit,
-        }))
-        .into_response(),
+        Ok((actors, total)) => {
+            let has_next = offset + (actors.len() as i64) < total;
+            Json(LuxPeopleSearchResponse {
+                has_next,
+                items: actors,
+                page: offset / limit + 1,
+                page_size: limit,
+                total,
+            })
+            .into_response()
+        }
         Err(PeopleError::InvalidComponent(_)) => api_error(
             &headers,
             StatusCode::BAD_REQUEST,
