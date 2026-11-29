@@ -1,0 +1,1034 @@
+use super::*;
+
+#[derive(Clone)]
+pub struct NfoWriteService {
+    pub(super) database: Database,
+    pub(super) config_dir: Option<PathBuf>,
+}
+
+impl NfoWriteService {
+    pub fn new(database: Database) -> Self {
+        Self {
+            database,
+            config_dir: None,
+        }
+    }
+
+    pub fn new_with_config_dir(database: Database, config_dir: PathBuf) -> Self {
+        Self {
+            database,
+            config_dir: Some(config_dir),
+        }
+    }
+
+    pub async fn read_item_projection(
+        &self,
+        item_id: &str,
+    ) -> Result<Option<LocalNfoProjection>, NfoWriteError> {
+        let target = match self.item_nfo_target(item_id).await {
+            Ok(target) => target,
+            // A missing/merged source or a series whose episodes sit directly under the library
+            // root has no sidecar NFO target to read.
+            Err(NfoWriteError::ItemNotFound) => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        self.read_item_projection_at_target(&target).await
+    }
+
+    /// Whether `item_id` already has a sidecar NFO a rating write could rewrite.
+    ///
+    /// This is the read-only twin of [`Self::write_item_ratings`]: the same target resolution,
+    /// but nothing is created, parsed or written, so a caller can skip upstream work for items
+    /// whose ratings could never be stored. Items that are not a movie, series or episode report
+    /// `false` because those are exactly the kinds the rating writer skips.
+    pub async fn item_has_nfo(&self, item_id: &str) -> Result<bool, NfoWriteError> {
+        let Some(kind) = self.database.find_media_item_kind(item_id).await? else {
+            return Ok(false);
+        };
+        if !matches!(kind.item_type.as_str(), "MOVIE" | "SERIES" | "EPISODE") {
+            return Ok(false);
+        }
+        let target = match self.item_nfo_target_for_kind(item_id, &kind).await {
+            Ok(target) => target,
+            // A source that vanished (or was never indexed) is "no NFO", not a sync failure.
+            Err(NfoWriteError::ItemNotFound) => return Ok(false),
+            Err(error) => return Err(error),
+        };
+        Ok(tokio::fs::metadata(&target)
+            .await
+            .map(|metadata| metadata.is_file())
+            .unwrap_or(false))
+    }
+
+    pub(crate) async fn read_item_projection_with_writeback_context_cached(
+        &self,
+        season_number: Option<i64>,
+        context: &StoredMediaWritebackContext,
+        cache: &LocalNfoProjectionCache,
+    ) -> Result<(Option<LocalNfoProjection>, bool), NfoWriteError> {
+        let Some(target) = self
+            .resolve_writeback_projection_target(season_number, context)
+            .await?
+        else {
+            return Ok((None, false));
+        };
+        let cell = {
+            let mut entries = cache.entries.lock().await;
+            entries
+                .entry(target.clone())
+                .or_insert_with(|| Arc::new(OnceCell::new()))
+                .clone()
+        };
+        let mut loaded = false;
+        let projection = cell
+            .get_or_init(|| async {
+                loaded = true;
+                self.read_item_projection_at_target(&target)
+                    .await
+                    .map_err(CachedNfoProjectionError::from_write_error)
+            })
+            .await;
+        let projection = projection
+            .clone()
+            .map_err(CachedNfoProjectionError::into_write_error)?;
+        Ok((projection, loaded))
+    }
+
+    pub(crate) async fn read_item_projection_with_writeback_context(
+        &self,
+        season_number: Option<i64>,
+        context: &crate::storage::StoredMediaWritebackContext,
+    ) -> Result<Option<LocalNfoProjection>, NfoWriteError> {
+        let Some(target) = self
+            .resolve_writeback_projection_target(season_number, context)
+            .await?
+        else {
+            return Ok(None);
+        };
+        self.read_item_projection_at_target(&target).await
+    }
+
+    pub(super) async fn resolve_writeback_projection_target(
+        &self,
+        season_number: Option<i64>,
+        context: &StoredMediaWritebackContext,
+    ) -> Result<Option<PathBuf>, NfoWriteError> {
+        let Some(source) = context.source.as_ref() else {
+            return Ok(None);
+        };
+        match self
+            .item_nfo_target_from_source(&context.item_type, season_number, source)
+            .await
+        {
+            Ok(target) => Ok(Some(target)),
+            Err(NfoWriteError::ItemNotFound) => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
+    pub(super) async fn read_item_projection_at_target(
+        &self,
+        target: &Path,
+    ) -> Result<Option<LocalNfoProjection>, NfoWriteError> {
+        let bytes = match fs::read(&target).await {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(io_error(target, error)),
+        };
+        parse_local_nfo_projection(&bytes)
+            .map(Some)
+            .map_err(NfoWriteError::Nfo)
+    }
+
+    pub async fn write_item_nfo(
+        &self,
+        item_id: &str,
+        patch: &NfoMetadata,
+    ) -> Result<NfoWriteReport, NfoWriteError> {
+        let target = self.item_nfo_target(item_id).await?;
+        let write = write_nfo_atomically_with_hook(&target, patch, None).await?;
+        self.finish_item_write(item_id, target, write).await
+    }
+
+    pub async fn write_item_movie_nfo(
+        &self,
+        item_id: &str,
+        patch: &MovieNfoMetadata,
+    ) -> Result<NfoWriteReport, NfoWriteError> {
+        let Some((item_type, season_number, sort_title, added_at, source)) = self
+            .database
+            .find_movie_nfo_writeback_context(item_id)
+            .await?
+        else {
+            return Err(NfoWriteError::ItemNotFound);
+        };
+        let source = source.ok_or(NfoWriteError::ItemNotFound)?;
+        let target = self
+            .item_nfo_target_from_source(&item_type, season_number, &source)
+            .await?;
+        let sort_title = non_empty(sort_title.as_deref()).map(str::to_owned);
+        let date_added = added_at.and_then(nfo_date_added);
+        let write = write_nfo_atomically_with_rewriter(
+            &target,
+            |original| {
+                let rich = rewrite_movie_nfo(original, patch)?;
+                rewrite_movie_nfo_auxiliary_fields(
+                    &rich,
+                    sort_title.as_deref(),
+                    date_added.as_deref(),
+                )
+            },
+            None,
+        )
+        .await?;
+        self.finish_item_write(item_id, target, write).await
+    }
+
+    pub async fn write_item_probe_details(
+        &self,
+        item_id: &str,
+        source_id: &str,
+        probe: &MediaProbeResult,
+    ) -> Result<bool, NfoWriteError> {
+        let Some((item_type, _, sort_title, added_at, writeback_source)) = self
+            .database
+            .find_movie_nfo_writeback_context(item_id)
+            .await?
+        else {
+            return Ok(false);
+        };
+        if item_type != "MOVIE" {
+            return Ok(false);
+        }
+        let Some(writeback_source) = writeback_source else {
+            return Ok(false);
+        };
+        let is_strm = Path::new(&writeback_source.relative_path)
+            .extension()
+            .and_then(|value| value.to_str())
+            .is_some_and(|extension| extension.eq_ignore_ascii_case("strm"));
+        if writeback_source.source_id != source_id || is_strm {
+            return Ok(false);
+        }
+        let target = self
+            .item_nfo_target_from_source("MOVIE", None, &writeback_source)
+            .await?;
+        let sort_title = non_empty(sort_title.as_deref()).map(str::to_owned);
+        let date_added = added_at.and_then(nfo_date_added);
+        let write = write_nfo_atomically_with_rewriter(
+            &target,
+            |original| {
+                let details = rewrite_nfo_probe_details(original, probe)?;
+                rewrite_movie_nfo_auxiliary_fields(
+                    &details,
+                    sort_title.as_deref(),
+                    date_added.as_deref(),
+                )
+            },
+            None,
+        )
+        .await?;
+        self.finish_item_write(item_id, target, write).await?;
+        Ok(true)
+    }
+
+    pub async fn write_item_series_nfo(
+        &self,
+        item_id: &str,
+        patch: &MovieNfoMetadata,
+    ) -> Result<NfoWriteReport, NfoWriteError> {
+        let target = self.item_nfo_target(item_id).await?;
+        let write = write_nfo_atomically_with_rewriter(
+            &target,
+            |original| rewrite_series_nfo(original, patch),
+            None,
+        )
+        .await?;
+        self.finish_item_write(item_id, target, write).await
+    }
+
+    pub(super) async fn finish_item_write(
+        &self,
+        item_id: &str,
+        target: PathBuf,
+        write: NfoFileWrite,
+    ) -> Result<NfoWriteReport, NfoWriteError> {
+        let NfoFileWrite {
+            content_fingerprint,
+            content,
+            changed,
+            file_fingerprint,
+        } = write;
+        if !changed {
+            let fingerprint = match file_fingerprint {
+                Some(fingerprint) => fingerprint,
+                None => nfo_fingerprint(&target)
+                    .await
+                    .map_err(|error| io_error(&target, error))?,
+            };
+            return Ok(NfoWriteReport {
+                path: target,
+                fingerprint,
+                content_fingerprint,
+                changed,
+            });
+        }
+        self.mirror_item_nfo_if_enabled(item_id, &target, &content)
+            .await?;
+        let fingerprint = nfo_fingerprint(&target)
+            .await
+            .map_err(|error| io_error(&target, error))?;
+        self.database
+            .sync_media_item_nfo_state(item_id, &content_fingerprint, &fingerprint)
+            .await?;
+        Ok(NfoWriteReport {
+            path: target,
+            fingerprint,
+            content_fingerprint,
+            changed,
+        })
+    }
+
+    pub(super) async fn mirror_item_nfo_if_enabled(
+        &self,
+        item_id: &str,
+        source: &Path,
+        content: &[u8],
+    ) -> Result<(), NfoWriteError> {
+        let Some(config_dir) = self.config_dir.as_deref() else {
+            return Ok(());
+        };
+        if !item_metadata_writeback_enabled(&self.database, item_id).await? {
+            return Ok(());
+        }
+        let metadata_root_path = metadata_root(config_dir);
+        reject_metadata_symlinks(&metadata_root_path).await?;
+        let metadata_directory = library_item_directory(config_dir, item_id)
+            .map_err(|error| NfoWriteError::InvalidMetadata(error.to_string()))?;
+        fs::create_dir_all(&metadata_directory)
+            .await
+            .map_err(|error| io_error(&metadata_directory, error))?;
+        reject_metadata_symlinks(&metadata_directory).await?;
+        let canonical_root = fs::canonicalize(&metadata_root_path)
+            .await
+            .map_err(|error| io_error(&metadata_root_path, error))?;
+        let canonical_directory = fs::canonicalize(&metadata_directory)
+            .await
+            .map_err(|error| io_error(&metadata_directory, error))?;
+        if !canonical_directory.starts_with(&canonical_root) {
+            return Err(NfoWriteError::PathOutsideRoot(canonical_directory));
+        }
+        let file_name = source
+            .file_name()
+            .ok_or_else(|| NfoWriteError::PathOutsideRoot(source.to_owned()))?;
+        let target = canonical_directory.join(file_name);
+        write_nfo_atomically_with_rewriter(&target, |_| Ok(content.to_owned()), None).await?;
+        Ok(())
+    }
+
+    pub(super) async fn item_nfo_target(&self, item_id: &str) -> Result<PathBuf, NfoWriteError> {
+        let kind = self
+            .database
+            .find_media_item_kind(item_id)
+            .await?
+            .ok_or(NfoWriteError::ItemNotFound)?;
+        self.item_nfo_target_for_kind(item_id, &kind).await
+    }
+
+    pub(super) async fn item_nfo_target_for_kind(
+        &self,
+        item_id: &str,
+        kind: &StoredMediaItemKind,
+    ) -> Result<PathBuf, NfoWriteError> {
+        let source = match kind.item_type.as_str() {
+            "MOVIE" | "EPISODE" | "VIDEO" => {
+                self.database
+                    .find_metadata_writeback_source_path(item_id)
+                    .await?
+            }
+            "SERIES" | "SEASON" => {
+                self.database
+                    .find_first_episode_source_path(item_id)
+                    .await?
+            }
+            _ => None,
+        }
+        .ok_or(NfoWriteError::ItemNotFound)?;
+        self.item_nfo_target_from_source(&kind.item_type, kind.season_number, &source)
+            .await
+    }
+
+    pub(super) async fn item_nfo_target_from_source(
+        &self,
+        item_type: &str,
+        season_number: Option<i64>,
+        source: &StoredMediaSourcePath,
+    ) -> Result<PathBuf, NfoWriteError> {
+        let root = fs::canonicalize(&source.root_path)
+            .await
+            .map_err(|error| io_error(Path::new(&source.root_path), error))?;
+        let media_path = root.join(&source.relative_path);
+        let media_path = fs::canonicalize(&media_path)
+            .await
+            .map_err(|error| io_error(&media_path, error))?;
+        if !media_path.starts_with(&root) {
+            return Err(NfoWriteError::PathOutsideRoot(media_path));
+        }
+        let directory = media_path
+            .parent()
+            .ok_or_else(|| NfoWriteError::PathOutsideRoot(media_path.clone()))?;
+        let directory = fs::canonicalize(directory)
+            .await
+            .map_err(|error| io_error(directory, error))?;
+        if !directory.starts_with(&root) {
+            return Err(NfoWriteError::PathOutsideRoot(directory));
+        }
+        let target = match item_type {
+            "MOVIE" => find_nfo_path(&media_path)
+                .await
+                .unwrap_or_else(|| directory.join("movie.nfo")),
+            "EPISODE" => find_episode_nfo_target(&media_path, &directory).await,
+            "VIDEO" => media_path.with_extension("nfo"),
+            "SERIES" => {
+                if let Some(series_dir) = series_directory(&root, &source.relative_path) {
+                    let series_dir = fs::canonicalize(&series_dir)
+                        .await
+                        .map_err(|error| io_error(&series_dir, error))?;
+                    if !series_dir.starts_with(&root) {
+                        return Err(NfoWriteError::PathOutsideRoot(series_dir));
+                    }
+                    series_dir.join("tvshow.nfo")
+                } else if directory != root {
+                    directory.join("tvshow.nfo")
+                } else {
+                    return Err(NfoWriteError::ItemNotFound);
+                }
+            }
+            "SEASON" => find_season_nfo_target(&directory, season_number).await,
+            _ => return Err(NfoWriteError::ItemNotFound),
+        };
+        let target_parent = target.parent().unwrap_or_else(|| Path::new("."));
+        let target_parent = fs::canonicalize(target_parent)
+            .await
+            .map_err(|error| io_error(target_parent, error))?;
+        if !target_parent.starts_with(&root) {
+            return Err(NfoWriteError::PathOutsideRoot(target_parent));
+        }
+        Ok(target)
+    }
+}
+
+#[derive(Clone)]
+pub struct MetadataWriteService {
+    pub(super) database: Database,
+    pub(super) nfo: NfoWriteService,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct MetadataWriteRequest {
+    pub title: String,
+    pub original_title: Option<String>,
+    pub overview: Option<String>,
+    pub production_year: Option<i32>,
+    pub locked_fields: BTreeSet<MetadataField>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct MetadataWriteResult {
+    pub title: String,
+    pub original_title: Option<String>,
+    pub overview: Option<String>,
+    pub production_year: Option<i32>,
+    pub locked_fields: BTreeSet<MetadataField>,
+}
+
+impl MetadataWriteService {
+    pub fn new(database: Database) -> Self {
+        Self {
+            nfo: NfoWriteService::new(database.clone()),
+            database,
+        }
+    }
+
+    pub fn new_with_config_dir(database: Database, config_dir: PathBuf) -> Self {
+        Self {
+            nfo: NfoWriteService::new_with_config_dir(database.clone(), config_dir),
+            database,
+        }
+    }
+
+    pub async fn write_item_metadata(
+        &self,
+        item_id: &str,
+        request: MetadataWriteRequest,
+    ) -> Result<MetadataWriteResult, NfoWriteError> {
+        self.write_item_metadata_with_options(item_id, request, false)
+            .await
+    }
+
+    /// Partial metadata write for editors that echo the whole item back (Emby `POST /Items/{Id}`).
+    ///
+    /// A client that echoes an unchanged field did not edit it, so its stored provenance survives.
+    /// Without this, every save from an Emby client would demote fields it never touched from the
+    /// source that filled them (`ScraperLocalized`, `Fallback`, ...) to `LocalNfo`.
+    pub async fn write_partial_item_metadata(
+        &self,
+        item_id: &str,
+        request: MetadataWriteRequest,
+    ) -> Result<MetadataWriteResult, NfoWriteError> {
+        self.write_item_metadata_with_options(item_id, request, true)
+            .await
+    }
+
+    pub(super) async fn write_item_metadata_with_options(
+        &self,
+        item_id: &str,
+        request: MetadataWriteRequest,
+        preserve_unchanged_provenance: bool,
+    ) -> Result<MetadataWriteResult, NfoWriteError> {
+        let current = self
+            .database
+            .find_media_item_metadata(item_id)
+            .await?
+            .ok_or(NfoWriteError::ItemNotFound)?;
+        let mut title = request.title.trim().to_owned();
+        if title.is_empty() {
+            return Err(NfoWriteError::InvalidMetadata(
+                "title must not be empty".to_owned(),
+            ));
+        }
+        if title.len() > 512 {
+            return Err(NfoWriteError::InvalidMetadata(
+                "title is too long".to_owned(),
+            ));
+        }
+        let original_title = normalize_metadata_text(request.original_title, 512)?;
+        let overview = normalize_metadata_text(request.overview, 256 * 1024)?;
+        if let Some(year) = request.production_year
+            && !(1800..=2200).contains(&year)
+        {
+            return Err(NfoWriteError::InvalidMetadata(
+                "production year is out of range".to_owned(),
+            ));
+        }
+
+        let previous = NfoMetadata {
+            title: Some(current.title),
+            original_title: current.original_title,
+            overview: current.overview,
+            production_year: current
+                .production_year
+                .and_then(|year| i32::try_from(year).ok()),
+        };
+        let mut state = MetadataState::from_persisted(
+            previous.clone(),
+            current.provenance_json.as_deref(),
+            current.locked_fields_json.as_deref(),
+        );
+        let previous_locked_fields = state.locked_fields.clone();
+        state.metadata = NfoMetadata {
+            title: Some(std::mem::take(&mut title)),
+            original_title: original_title.clone(),
+            overview: overview.clone(),
+            production_year: request.production_year,
+        };
+        state.locked_fields = request.locked_fields;
+        for field in [
+            MetadataField::Title,
+            MetadataField::OriginalTitle,
+            MetadataField::Overview,
+            MetadataField::ProductionYear,
+        ] {
+            // A partial write keeps the stored source of a field whose value and lock state did
+            // not change, so an echoed but untouched field is not demoted to `LocalNfo`.
+            let unchanged = preserve_unchanged_provenance
+                && metadata_field_value_unchanged(field, &state.metadata, &previous)
+                && state.locked_fields.contains(&field) == previous_locked_fields.contains(&field)
+                && state.provenance.contains_key(&field);
+            if unchanged {
+                continue;
+            }
+            let has_value = match field {
+                MetadataField::Title => state.metadata.title.is_some(),
+                MetadataField::OriginalTitle => state.metadata.original_title.is_some(),
+                MetadataField::Overview => state.metadata.overview.is_some(),
+                MetadataField::ProductionYear => state.metadata.production_year.is_some(),
+            };
+            if !has_value {
+                state.provenance.remove(&field);
+            } else if state.locked_fields.contains(&field) {
+                state.provenance.insert(field, MetadataSource::LockedLocal);
+            } else {
+                state.provenance.insert(field, MetadataSource::LocalNfo);
+            }
+        }
+
+        let report = self.nfo.write_item_nfo(item_id, &state.metadata).await?;
+        let provenance_json = state.provenance_json();
+        let locked_fields_json = state.locked_fields_json();
+        self.database
+            .update_media_item_metadata(MediaMetadataUpdate {
+                item_id,
+                title: state.metadata.title.as_deref().unwrap_or_default(),
+                original_title: state.metadata.original_title.as_deref(),
+                overview: state.metadata.overview.as_deref(),
+                production_year: state.metadata.production_year.map(i64::from),
+                premiere_date: None,
+                rating: None,
+                rating_source: None,
+                provider_ids_json: None,
+                metadata_fingerprint: &report.fingerprint,
+                provenance_json: &provenance_json,
+                locked_fields_json: &locked_fields_json,
+            })
+            .await?;
+        Ok(MetadataWriteResult {
+            title: state.metadata.title.unwrap_or_default(),
+            original_title: state.metadata.original_title,
+            overview: state.metadata.overview,
+            production_year: state.metadata.production_year,
+            locked_fields: state.locked_fields,
+        })
+    }
+}
+
+/// Whether `next` carries the same value as `previous` for one editable metadata field.
+///
+/// The caller passes values that already went through the same normalization as a stored item, so
+/// equal values mean the write did not touch the field.
+pub(super) fn metadata_field_value_unchanged(
+    field: MetadataField,
+    next: &NfoMetadata,
+    previous: &NfoMetadata,
+) -> bool {
+    match field {
+        MetadataField::Title => next.title == previous.title,
+        MetadataField::OriginalTitle => next.original_title == previous.original_title,
+        MetadataField::Overview => next.overview == previous.overview,
+        MetadataField::ProductionYear => next.production_year == previous.production_year,
+    }
+}
+
+pub(super) fn normalize_metadata_text(
+    value: Option<String>,
+    max_bytes: usize,
+) -> Result<Option<String>, NfoWriteError> {
+    let Some(value) = value else {
+        return Ok(None);
+    };
+    let value = value.trim().to_owned();
+    if value.is_empty() {
+        return Ok(None);
+    }
+    if value.len() > max_bytes {
+        return Err(NfoWriteError::InvalidMetadata(
+            "metadata field is too long".to_owned(),
+        ));
+    }
+    Ok(Some(value))
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct NfoWriteReport {
+    pub path: PathBuf,
+    pub fingerprint: Vec<u8>,
+    pub content_fingerprint: Vec<u8>,
+    pub changed: bool,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) struct NfoFileWrite {
+    pub(super) content_fingerprint: Vec<u8>,
+    pub(super) content: Vec<u8>,
+    pub(super) changed: bool,
+    pub(super) file_fingerprint: Option<Vec<u8>>,
+}
+
+pub(super) async fn write_nfo_atomically_with_hook(
+    target: &Path,
+    patch: &NfoMetadata,
+    before_replace: Option<fn(&Path) -> std::io::Result<()>>,
+) -> Result<NfoFileWrite, NfoWriteError> {
+    write_nfo_atomically_with_rewriter(
+        target,
+        |original| rewrite_nfo(original, patch),
+        before_replace,
+    )
+    .await
+}
+
+/// Reads an NFO file with a hard size bound and without opening non-regular files.
+///
+/// `fs::read` on a FIFO blocks until a writer appears, and an unbounded read can exhaust memory
+/// on a media directory the server does not fully control.
+pub(super) async fn read_nfo_bounded(target: &Path) -> Result<Option<Vec<u8>>, NfoWriteError> {
+    let metadata = match fs::metadata(target).await {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(source) => return Err(io_error(target, source)),
+    };
+    if !metadata.is_file() {
+        return Err(NfoWriteError::Io {
+            path: target.to_owned(),
+            source: std::io::Error::other("NFO target is not a regular file"),
+        });
+    }
+    if metadata.len() > MAX_LOCAL_NFO_BYTES as u64 {
+        return Err(NfoWriteError::TooLarge(target.to_owned()));
+    }
+    let file = fs::File::open(target)
+        .await
+        .map_err(|source| io_error(target, source))?;
+    let mut bytes = Vec::new();
+    file.take(MAX_LOCAL_NFO_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)
+        .await
+        .map_err(|source| io_error(target, source))?;
+    if bytes.len() > MAX_LOCAL_NFO_BYTES {
+        return Err(NfoWriteError::TooLarge(target.to_owned()));
+    }
+    Ok(Some(bytes))
+}
+
+pub(super) async fn write_nfo_atomically_with_rewriter<F>(
+    target: &Path,
+    rewrite: F,
+    before_replace: Option<fn(&Path) -> std::io::Result<()>>,
+) -> Result<NfoFileWrite, NfoWriteError>
+where
+    F: Fn(&[u8]) -> Result<Vec<u8>, NfoWriteError>,
+{
+    let _write_guard = acquire_nfo_target_write_lock(target).await;
+    let parent = target.parent().unwrap_or_else(|| Path::new("."));
+    let target_is_symlink = fs::symlink_metadata(target)
+        .await
+        .map(|metadata| metadata.file_type().is_symlink())
+        .unwrap_or(false);
+    if target_is_symlink {
+        return Err(NfoWriteError::SymlinkTarget(target.to_owned()));
+    }
+    let before = file_stamp(target).await?;
+    let file_fingerprint =
+        before.map(|stamp| nfo_fingerprint_from_stamp(target, stamp.size, stamp.modified_at));
+    let original = read_nfo_bounded(target).await?.unwrap_or_default();
+    let rewritten = rewrite(&original)?;
+    let write = NfoFileWrite {
+        content_fingerprint: nfo_content_fingerprint(&rewritten),
+        content: rewritten.clone(),
+        changed: rewritten != original,
+        file_fingerprint,
+    };
+    if !write.changed {
+        return Ok(write);
+    }
+    let temporary = parent.join(format!(".lux-{}.nfo.tmp", Uuid::now_v7()));
+    crate::application::internal_write::register(&temporary);
+    let result = async {
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temporary)
+            .await
+            .map_err(|source| io_error(&temporary, source))?;
+        file.write_all(&rewritten)
+            .await
+            .map_err(|source| io_error(&temporary, source))?;
+        file.sync_all()
+            .await
+            .map_err(|source| io_error(&temporary, source))?;
+        drop(file);
+        if let Some(before_replace) = before_replace {
+            before_replace(target).map_err(|source| io_error(target, source))?;
+        }
+        let current_stamp = file_stamp(target).await?;
+        let current_content = read_nfo_bounded(target).await?;
+        let unchanged = match (&before, current_content.as_ref()) {
+            (None, None) => true,
+            (Some(before), Some(current)) => current == &original && current_stamp == Some(*before),
+            _ => false,
+        };
+        if !unchanged {
+            return Err(NfoWriteError::ConcurrentModification(target.to_owned()));
+        }
+        crate::application::internal_write::register(target);
+        fs::rename(&temporary, target)
+            .await
+            .map_err(|source| io_error(target, source))?;
+        let directory = fs::File::open(parent)
+            .await
+            .map_err(|source| io_error(parent, source))?;
+        directory
+            .sync_all()
+            .await
+            .map_err(|source| io_error(parent, source))?;
+        crate::application::internal_write::finalize(
+            target,
+            crate::application::internal_write::file_stamp(target)
+                .await
+                .ok()
+                .flatten(),
+            &rewritten,
+        );
+        Ok(())
+    }
+    .await;
+    if result.is_err() {
+        let _ = fs::remove_file(&temporary).await;
+    }
+    result.map(|_| write)
+}
+
+pub(super) fn new_nfo(patch: &NfoMetadata, root_tag: &str) -> Result<Vec<u8>, NfoWriteError> {
+    let mut writer = Writer::new(Vec::new());
+    writer
+        .write_event(Event::Start(BytesStart::new(root_tag)))
+        .map_err(|error| NfoWriteError::InvalidXml(error.to_string()))?;
+    let mut updated = BTreeSet::new();
+    append_missing_fields(&mut writer, patch, &mut updated)?;
+    writer
+        .write_event(Event::End(BytesEnd::new(root_tag)))
+        .map_err(|error| NfoWriteError::InvalidXml(error.to_string()))?;
+    Ok(writer.into_inner())
+}
+
+pub(super) fn append_missing_fields(
+    writer: &mut Writer<Vec<u8>>,
+    patch: &NfoMetadata,
+    updated: &mut BTreeSet<MetadataField>,
+) -> Result<(), NfoWriteError> {
+    for field in [
+        MetadataField::Title,
+        MetadataField::OriginalTitle,
+        MetadataField::Overview,
+        MetadataField::ProductionYear,
+    ] {
+        if updated.contains(&field) {
+            continue;
+        }
+        if let Some(value) = patch_value(patch, field) {
+            write_field(writer, field, &value)?;
+            updated.insert(field);
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn write_field(
+    writer: &mut Writer<Vec<u8>>,
+    field: MetadataField,
+    value: &str,
+) -> Result<(), NfoWriteError> {
+    writer
+        .write_event(Event::Start(BytesStart::new(field_tag(field))))
+        .map_err(|error| NfoWriteError::InvalidXml(error.to_string()))?;
+    write_text(writer, value)?;
+    writer
+        .write_event(Event::End(BytesEnd::new(field_tag(field))))
+        .map_err(|error| NfoWriteError::InvalidXml(error.to_string()))?;
+    Ok(())
+}
+
+pub(super) fn write_text(writer: &mut Writer<Vec<u8>>, value: &str) -> Result<(), NfoWriteError> {
+    let escaped = escape(value).into_owned();
+    writer
+        .write_event(Event::Text(BytesText::from_escaped(escaped)))
+        .map_err(|error| NfoWriteError::InvalidXml(error.to_string()))?;
+    Ok(())
+}
+
+pub(super) fn patch_value(patch: &NfoMetadata, field: MetadataField) -> Option<String> {
+    match field {
+        MetadataField::Title => patch.title.clone(),
+        MetadataField::OriginalTitle => patch.original_title.clone(),
+        MetadataField::Overview => patch.overview.clone(),
+        MetadataField::ProductionYear => patch.production_year.map(|year| year.to_string()),
+    }
+    .filter(|value| !value.trim().is_empty())
+}
+
+pub(super) async fn find_episode_nfo_target(media_path: &Path, directory: &Path) -> PathBuf {
+    let same_name = media_path.with_extension("nfo");
+    if fs::try_exists(&same_name).await.unwrap_or(false) {
+        return same_name;
+    }
+    let episode_nfo = directory.join("episode.nfo");
+    if fs::try_exists(&episode_nfo).await.unwrap_or(false) {
+        return episode_nfo;
+    }
+    same_name
+}
+
+pub(super) async fn find_season_nfo_target(
+    directory: &Path,
+    season_number: Option<i64>,
+) -> PathBuf {
+    let number = season_number.unwrap_or_default();
+    let generic = directory.join("season.nfo");
+    if fs::try_exists(&generic).await.unwrap_or(false) {
+        return generic;
+    }
+    let names = if number == 0 {
+        vec!["specials.nfo".to_owned(), "season00.nfo".to_owned()]
+    } else {
+        vec![
+            format!("season{number:02}.nfo"),
+            format!("season{number}.nfo"),
+        ]
+    };
+    for name in &names {
+        let path = directory.join(name);
+        if fs::try_exists(&path).await.unwrap_or(false) {
+            return path;
+        }
+    }
+    directory.join(&names[0])
+}
+
+pub(super) fn field_for_tag(tag: &[u8]) -> Option<MetadataField> {
+    match tag {
+        b"title" => Some(MetadataField::Title),
+        b"originaltitle" | b"original_title" => Some(MetadataField::OriginalTitle),
+        b"year" => Some(MetadataField::ProductionYear),
+        b"plot" | b"overview" => Some(MetadataField::Overview),
+        _ => None,
+    }
+}
+
+pub(super) fn field_tag(field: MetadataField) -> &'static str {
+    match field {
+        MetadataField::Title => "title",
+        MetadataField::OriginalTitle => "originaltitle",
+        MetadataField::Overview => "plot",
+        MetadataField::ProductionYear => "year",
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct FileStamp {
+    pub(super) size: u64,
+    pub(super) modified_at: u128,
+}
+
+pub(super) async fn file_stamp(path: &Path) -> Result<Option<FileStamp>, NfoWriteError> {
+    let metadata = match fs::metadata(path).await {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(source) => return Err(io_error(path, source)),
+    };
+    let modified_at = metadata
+        .modified()
+        .ok()
+        .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+        .map(|duration| duration.as_nanos())
+        .unwrap_or_default();
+    Ok(Some(FileStamp {
+        size: metadata.len(),
+        modified_at,
+    }))
+}
+
+pub(super) fn io_error(path: &Path, source: std::io::Error) -> NfoWriteError {
+    NfoWriteError::Io {
+        path: path.to_owned(),
+        source,
+    }
+}
+
+pub(super) async fn reject_metadata_symlinks(path: &Path) -> Result<(), NfoWriteError> {
+    let mut current = Some(path.to_owned());
+    while let Some(candidate) = current {
+        match fs::symlink_metadata(&candidate).await {
+            Ok(metadata) if metadata.file_type().is_symlink() => {
+                return Err(NfoWriteError::SymlinkTarget(candidate));
+            }
+            Ok(metadata) if !metadata.is_dir() => {
+                return Err(NfoWriteError::Io {
+                    path: candidate,
+                    source: std::io::Error::new(
+                        std::io::ErrorKind::NotADirectory,
+                        "metadata path component is not a directory",
+                    ),
+                });
+            }
+            Ok(_) => return Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                current = candidate.parent().map(Path::to_owned);
+            }
+            Err(source) => return Err(io_error(&candidate, source)),
+        }
+    }
+    Ok(())
+}
+
+#[derive(Debug)]
+pub enum NfoWriteError {
+    Nfo(NfoError),
+    ItemNotFound,
+    InvalidMetadata(String),
+    InvalidXml(String),
+    Io {
+        path: PathBuf,
+        source: std::io::Error,
+    },
+    SymlinkTarget(PathBuf),
+    PathOutsideRoot(PathBuf),
+    /// The on-disk NFO exceeds the size this server is willing to parse or rewrite.
+    TooLarge(PathBuf),
+    ConcurrentModification(PathBuf),
+    Storage(StorageError),
+}
+
+impl fmt::Display for NfoWriteError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Nfo(error) => error.fmt(formatter),
+            Self::ItemNotFound => formatter.write_str("media item has no local media source"),
+            Self::InvalidMetadata(message) => formatter.write_str(message),
+            Self::InvalidXml(error) => write!(formatter, "NFO rewrite failed: {error}"),
+            Self::Io { path, source } => {
+                write!(formatter, "NFO write '{}': {source}", path.display())
+            }
+            Self::SymlinkTarget(path) => {
+                write!(formatter, "NFO target is a symlink: {}", path.display())
+            }
+            Self::TooLarge(path) => {
+                write!(
+                    formatter,
+                    "NFO file exceeds the {MAX_LOCAL_NFO_BYTES} byte limit: {}",
+                    path.display()
+                )
+            }
+            Self::PathOutsideRoot(path) => {
+                write!(
+                    formatter,
+                    "NFO path is outside the library root: {}",
+                    path.display()
+                )
+            }
+            Self::ConcurrentModification(path) => {
+                write!(formatter, "NFO changed while writing: {}", path.display())
+            }
+            Self::Storage(error) => error.fmt(formatter),
+        }
+    }
+}
+
+impl std::error::Error for NfoWriteError {}
+
+impl From<NfoError> for NfoWriteError {
+    fn from(error: NfoError) -> Self {
+        Self::Nfo(error)
+    }
+}
+
+impl From<StorageError> for NfoWriteError {
+    fn from(error: StorageError) -> Self {
+        Self::Storage(error)
+    }
+}
+
+pub(super) struct ActiveField {
+    pub(super) field: MetadataField,
+    pub(super) depth: usize,
+    pub(super) wrote_value: bool,
+}

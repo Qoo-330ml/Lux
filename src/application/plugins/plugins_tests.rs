@@ -1,0 +1,721 @@
+use super::*;
+
+#[cfg(test)]
+mod plugin_update_tests {
+    use serde_json::{Map, json};
+
+    use super::super::super::plugin_store::is_newer_version;
+    use super::{
+        PluginServiceError, TMDB_PLUGIN_ID, normalize_plugin_config_for_fields,
+        reject_direct_image_config_values, validate_config_values,
+    };
+    use crate::application::plugin_protocol::{PluginConfigField, PluginConfigOption};
+
+    #[test]
+    fn compares_numeric_plugin_versions_without_lexical_ordering() {
+        assert!(is_newer_version("0.2.0", "0.1.0"));
+        assert!(is_newer_version("0.10.0", "0.9.0"));
+        assert!(!is_newer_version("1.0.0", "1.0.1"));
+        assert!(!is_newer_version("1.0.0", "1.0.0"));
+    }
+
+    #[test]
+    fn compares_semver_prereleases_and_rejects_non_semver_versions() {
+        assert!(is_newer_version("1.0.0", "1.0.0-rc.1"));
+        assert!(!is_newer_version("1.0.0-rc.1", "1.0.0"));
+        assert!(!is_newer_version("1.0.0+build.2", "1.0.0+build.1"));
+        assert!(!is_newer_version("build-b", "build-a"));
+        assert!(!is_newer_version("1.0.1", "01.0.0"));
+    }
+
+    #[test]
+    fn normalizes_legacy_tmdb_regional_languages_to_language_groups() {
+        let language_options: Vec<PluginConfigOption> = [
+            ("zh-CN", "简体中文"),
+            ("zh-TW", "繁體中文"),
+            ("en-US", "英语 (English)"),
+        ]
+        .into_iter()
+        .map(|(value, label)| PluginConfigOption {
+            value: value.to_owned(),
+            label: label.to_owned(),
+        })
+        .collect();
+        let fields = vec![
+            PluginConfigField {
+                key: "preferredLanguage".to_owned(),
+                options: language_options.clone(),
+                ..PluginConfigField::default()
+            },
+            PluginConfigField {
+                key: "fallbackLanguages".to_owned(),
+                options: language_options,
+                multiple: true,
+                ..PluginConfigField::default()
+            },
+        ];
+        let values = Map::from_iter([
+            ("preferredLanguage".to_owned(), json!("en-GB")),
+            (
+                "fallbackLanguages".to_owned(),
+                json!(["zh-SG", "zh-HK", "en-AU"]),
+            ),
+        ]);
+
+        let normalized = normalize_plugin_config_for_fields(TMDB_PLUGIN_ID, &fields, values);
+
+        assert_eq!(normalized["preferredLanguage"], "en-US");
+        assert_eq!(normalized["fallbackLanguages"], json!(["zh-CN", "zh-TW"]));
+    }
+
+    #[test]
+    fn image_config_values_accept_only_opaque_sha256_asset_ids() {
+        let fields = vec![PluginConfigField {
+            key: "customImage".to_owned(),
+            input_type: "image".to_owned(),
+            ..PluginConfigField::default()
+        }];
+        let asset_id = format!("sha256:{}", "a".repeat(64));
+        let accepted = Map::from_iter([("customImage".to_owned(), json!(asset_id))]);
+        assert!(validate_config_values(&fields, &accepted).is_ok());
+
+        for value in [
+            json!("../secret"),
+            json!("https://images.example.com/custom.jpg"),
+            json!(format!("sha256:{}", "A".repeat(64))),
+            json!(format!("sha256:{}", "a".repeat(63))),
+            json!(null),
+        ] {
+            let values = Map::from_iter([("customImage".to_owned(), value)]);
+            assert!(matches!(
+                validate_config_values(&fields, &values),
+                Err(PluginServiceError::InvalidConfig)
+            ));
+        }
+    }
+
+    #[test]
+    fn generic_plugin_config_updates_cannot_set_host_managed_images() {
+        let fields = vec![PluginConfigField {
+            key: "customImage".to_owned(),
+            input_type: "image".to_owned(),
+            ..PluginConfigField::default()
+        }];
+        let values = Map::from_iter([(
+            "customImage".to_owned(),
+            json!(format!("sha256:{}", "a".repeat(64))),
+        )]);
+
+        assert!(matches!(
+            reject_direct_image_config_values(&fields, &values),
+            Err(PluginServiceError::InvalidConfig)
+        ));
+    }
+}
+
+#[cfg(test)]
+mod plugin_discovery_tests {
+    use serde_json::{Map, json};
+    use tempfile::tempdir;
+
+    use super::{PluginService, discover_plugin_catalog};
+    use crate::{
+        application::libraries::LibraryService, config::Config, library::LibraryKind,
+        storage::Database,
+    };
+
+    /// The login-background refresh loop must be stoppable: its handle used to be dropped.
+    #[tokio::test]
+    async fn the_login_background_worker_stops_on_shutdown()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let root = tempdir()?;
+        let config = Config {
+            http_addr: "127.0.0.1:8097".parse()?,
+            config_dir: root.path().join("config"),
+        };
+        let database = Database::connect(&config).await?;
+        let service = PluginService::new(database, config.config_dir.clone());
+        // The periodic wake is fifteen minutes away, so returning at all proves the stop signal
+        // reaches the loop.
+        assert!(
+            super::LOGIN_BACKGROUND_REFRESH_INTERVAL >= std::time::Duration::from_secs(300),
+            "the login background refresh must stay a slow fallback"
+        );
+        tokio::time::timeout(std::time::Duration::from_secs(2), service.shutdown())
+            .await
+            .expect("shutdown must stop the login background worker");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn discovers_a_catalog_through_the_async_boundary() {
+        let root = tempdir().expect("temporary plugin directory should be created");
+
+        let catalog = discover_plugin_catalog(root.path().to_owned(), None)
+            .await
+            .expect("plugin discovery should complete");
+
+        assert!(catalog.plugins.is_empty());
+        assert!(catalog.failures.is_empty());
+    }
+
+    #[tokio::test]
+    async fn writing_plugin_config_advances_the_scraper_client_revision()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let root = tempdir()?;
+        let config = Config {
+            http_addr: "127.0.0.1:8097".parse()?,
+            config_dir: root.path().join("config"),
+        };
+        let database = Database::connect(&config).await?;
+        let service = PluginService::new(database, config.config_dir.clone());
+        let revision = service.scraper_client_revision();
+
+        service
+            .write_plugin_config("org.example.scraper", &Map::new())
+            .await?;
+
+        assert_ne!(revision, service.scraper_client_revision());
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    const SCRAPER_STUB_PLUGIN_ID: &str = "org.example.scraper";
+
+    /// Installs a scraper stub whose `metadata.images` answer carries the width supplied by the
+    /// script, and returns a service that can call it.
+    #[cfg(unix)]
+    async fn install_scraper_stub(
+        root: &std::path::Path,
+        script: &str,
+    ) -> Result<PluginService, Box<dyn std::error::Error>> {
+        use std::os::unix::fs::PermissionsExt;
+
+        let config_dir = root.join("config");
+        let plugin_dir = config_dir.join(format!("plugins/{SCRAPER_STUB_PLUGIN_ID}"));
+        tokio::fs::create_dir_all(plugin_dir.join("binaries")).await?;
+        let entrypoint = plugin_dir.join("binaries/plugin");
+        tokio::fs::write(&entrypoint, script).await?;
+        tokio::fs::set_permissions(&entrypoint, std::fs::Permissions::from_mode(0o700)).await?;
+        tokio::fs::write(
+            plugin_dir.join("manifest.json"),
+            serde_json::to_vec_pretty(&json!({
+                "formatVersion": 1,
+                "id": SCRAPER_STUB_PLUGIN_ID,
+                "name": "Scraper stub",
+                "version": "1.0.0",
+                "apiVersion": 1,
+                "runtime": {"kind": "process", "entrypoint": "binaries/plugin"},
+                "type": "metadata",
+                "category": "SCRAPER",
+                "providerKey": "example",
+                "supportedItemTypes": ["Movie"],
+                "capabilities": ["metadata.images"],
+                "configFields": [{
+                    "key": "minWidth",
+                    "label": "Minimum width",
+                    "type": "number",
+                    "required": false,
+                    "defaultValue": 1000,
+                    "minimum": 0,
+                    "maximum": 8192
+                }],
+                "permissions": {"network": [], "filesystem": []},
+                "files": []
+            }))?,
+        )
+        .await?;
+
+        let config = Config {
+            http_addr: "127.0.0.1:8097".parse()?,
+            config_dir: config_dir.clone(),
+        };
+        let database = Database::connect(&config).await?;
+        let service =
+            PluginService::new_without_login_background_worker_for_test(database, config_dir);
+        service.install(SCRAPER_STUB_PLUGIN_ID).await?;
+        Ok(service)
+    }
+
+    /// Saving a scraper plugin's config must drop that plugin's cached responses.
+    ///
+    /// The stub answers `metadata.images` from the config file it receives through
+    /// `LUX_PLUGIN_CONFIG_PATH` and appends one line per real RPC, so the second call before the
+    /// config change proves the response cache is used and the call after it proves the plugin is
+    /// asked again.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn saving_scraper_config_invalidates_the_plugin_response_cache()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use crate::application::scraper::{ScraperImageRequest, ScraperItemType};
+
+        let root = tempdir()?;
+        let call_log = root.path().join("plugin-calls.log");
+        let script = r#"#!/bin/sh
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/^{"id":"\([^"]*\)".*/\1/p')
+  case "$line" in
+    *'"metadata.images"'*)
+      printf 'call\n' >> "__CALL_LOG__"
+      min_width=1000
+      if [ -f "$LUX_PLUGIN_CONFIG_PATH" ]; then
+        saved=$(sed -n 's/.*"minWidth"[[:space:]]*:[[:space:]]*\([0-9][0-9]*\).*/\1/p' "$LUX_PLUGIN_CONFIG_PATH")
+        if [ -n "$saved" ]; then min_width="$saved"; fi
+      fi
+      printf '{"id":"%s","result":{"images":[{"Type":"Poster","Url":"https://images.example.test/poster.jpg","Width":%s,"Height":1500}],"originalLanguageMode":false}}\n' "$id" "$min_width"
+      ;;
+    *)
+      printf '{"id":"%s","error":{"code":"PLUGIN_UNSUPPORTED_METHOD","message":"unsupported"}}\n' "$id"
+      ;;
+  esac
+done
+"#
+        .replace(
+            "__CALL_LOG__",
+            call_log.to_str().ok_or("non-utf8 call log path")?,
+        );
+        let service = install_scraper_stub(root.path(), &script).await?;
+        let client = service.scraper_client(SCRAPER_STUB_PLUGIN_ID).await?;
+        let request = || ScraperImageRequest::new(ScraperItemType::Movie, "603", "zh-CN");
+
+        let first = client.images(request()).await?;
+        assert_eq!(first.images[0].width, Some(1000));
+        let cached = client.images(request()).await?;
+        assert_eq!(cached.images[0].width, Some(1000));
+        let calls_before = tokio::fs::read_to_string(&call_log)
+            .await
+            .unwrap_or_default()
+            .lines()
+            .count();
+        assert_eq!(
+            calls_before, 1,
+            "the repeated call should hit the response cache instead of the plugin"
+        );
+
+        service
+            .update_dynamic_config(
+                SCRAPER_STUB_PLUGIN_ID,
+                serde_json::Map::from_iter([("minWidth".to_owned(), json!(1500))]),
+            )
+            .await?;
+
+        let refreshed = client.images(request()).await?;
+        assert_eq!(
+            refreshed.images[0].width,
+            Some(1500),
+            "the next scrape must use the saved plugin configuration"
+        );
+        let calls_after = tokio::fs::read_to_string(&call_log)
+            .await
+            .unwrap_or_default()
+            .lines()
+            .count();
+        assert_eq!(
+            calls_after, 2,
+            "the config change should force another plugin RPC"
+        );
+        Ok(())
+    }
+
+    /// A plugin process keeps the configuration it read when it started, so a scrape that runs
+    /// between the config write (and its first cache clear) and `restart()` can cache a response
+    /// produced under the old config. Restart must clear that response once the process has been
+    /// replaced, otherwise it survives until the 24h TTL.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn restart_clears_responses_produced_between_config_save_and_restart()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use crate::application::scraper::{ScraperImageRequest, ScraperItemType};
+
+        let root = tempdir()?;
+        let call_log = root.path().join("plugin-calls.log");
+        // Snapshot the config at process start, like a real plugin that reads
+        // `LUX_PLUGIN_CONFIG_PATH` once while starting up.
+        let script = r#"#!/bin/sh
+min_width=1000
+if [ -f "$LUX_PLUGIN_CONFIG_PATH" ]; then
+  saved=$(sed -n 's/.*"minWidth"[[:space:]]*:[[:space:]]*\([0-9][0-9]*\).*/\1/p' "$LUX_PLUGIN_CONFIG_PATH")
+  if [ -n "$saved" ]; then min_width="$saved"; fi
+fi
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/^{"id":"\([^"]*\)".*/\1/p')
+  case "$line" in
+    *'"metadata.images"'*)
+      printf 'call\n' >> "__CALL_LOG__"
+      printf '{"id":"%s","result":{"images":[{"Type":"Poster","Url":"https://images.example.test/poster.jpg","Width":%s,"Height":1500}],"originalLanguageMode":false}}\n' "$id" "$min_width"
+      ;;
+    *)
+      printf '{"id":"%s","error":{"code":"PLUGIN_UNSUPPORTED_METHOD","message":"unsupported"}}\n' "$id"
+      ;;
+  esac
+done
+"#
+        .replace(
+            "__CALL_LOG__",
+            call_log.to_str().ok_or("non-utf8 call log path")?,
+        );
+        let service = install_scraper_stub(root.path(), &script).await?;
+        let client = service.scraper_client(SCRAPER_STUB_PLUGIN_ID).await?;
+        let request = || ScraperImageRequest::new(ScraperItemType::Movie, "603", "zh-CN");
+
+        let first = client.images(request()).await?;
+        assert_eq!(first.images[0].width, Some(1000));
+
+        service
+            .update_dynamic_config(
+                SCRAPER_STUB_PLUGIN_ID,
+                serde_json::Map::from_iter([("minWidth".to_owned(), json!(1500))]),
+            )
+            .await?;
+        // The old process still answers with its startup snapshot after the immediate clear.
+        let stale = client.images(request()).await?;
+        assert_eq!(
+            stale.images[0].width,
+            Some(1000),
+            "the old process should still answer with the pre-change config"
+        );
+
+        service.restart(SCRAPER_STUB_PLUGIN_ID).await;
+
+        let refreshed = client.images(request()).await?;
+        assert_eq!(
+            refreshed.images[0].width,
+            Some(1500),
+            "restart must clear the response cached by the old process after it stops"
+        );
+        let calls = tokio::fs::read_to_string(&call_log)
+            .await
+            .unwrap_or_default()
+            .lines()
+            .count();
+        assert_eq!(calls, 3, "the post-restart call should reach a new process");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn listing_plugins_reads_library_options_once_per_plugin()
+    -> Result<(), Box<dyn std::error::Error>> {
+        const FIRST_PLUGIN_ID: &str = "org.lux.test-library-options-one";
+        const SECOND_PLUGIN_ID: &str = "org.lux.test-library-options-two";
+
+        let root = tempdir()?;
+        let config_dir = root.path().join("config");
+        for (plugin_id, name) in [
+            (FIRST_PLUGIN_ID, "Library options one"),
+            (SECOND_PLUGIN_ID, "Library options two"),
+        ] {
+            let plugin_dir = config_dir.join(format!("plugins/{plugin_id}/binaries"));
+            tokio::fs::create_dir_all(&plugin_dir).await?;
+            tokio::fs::write(plugin_dir.join("plugin"), b"placeholder").await?;
+            let task_type = format!("LIBRARY_OPTIONS_TASK_{}", plugin_id.replace('.', "_"));
+            tokio::fs::write(
+                config_dir.join(format!("plugins/{plugin_id}/manifest.json")),
+                serde_json::to_vec_pretty(&json!({
+                    "formatVersion": 1,
+                    "id": plugin_id,
+                    "name": name,
+                    "version": "1.0.0",
+                    "apiVersion": 1,
+                    "runtime": {"kind": "process", "entrypoint": "binaries/plugin"},
+                    "type": "metadata",
+                    "category": "SCRAPER",
+                    "capabilities": ["metadata.search"],
+                    "supportedItemTypes": ["Movie"],
+                    "configFields": [{
+                        "key": "libraryIds",
+                        "label": "媒体库",
+                        "type": "select",
+                        "multiple": true,
+                        "optionsSource": "media-libraries"
+                    }, {
+                        "key": "schedule",
+                        "label": "Schedule",
+                        "type": "text",
+                        "defaultValue": "0 2 * * *"
+                    }],
+                    "scheduledTasks": [{
+                        "taskType": task_type,
+                        "ownerType": "GLOBAL",
+                        "name": "Library options task",
+                        "description": "Library options task",
+                        "scheduleConfigKey": "schedule",
+                        "defaultSchedule": "0 2 * * *",
+                        "requiredConfigKeys": [],
+                        "resourceLimit": {}
+                    }],
+                    "permissions": {"network": [], "filesystem": []},
+                    "files": []
+                }))?,
+            )
+            .await?;
+        }
+
+        let config = Config {
+            http_addr: "127.0.0.1:8097".parse()?,
+            config_dir: config_dir.clone(),
+        };
+        let database = Database::connect(&config).await?;
+        LibraryService::new(database.clone())
+            .create_library("Movies", LibraryKind::Movie, false)
+            .await?;
+        let service = PluginService::new(database.clone(), config_dir);
+        service.install(FIRST_PLUGIN_ID).await?;
+        service.install(SECOND_PLUGIN_ID).await?;
+
+        database.reset_query_count();
+        let page = service.list_installed(0, 20).await?;
+
+        assert_eq!(page.plugins.len(), 2);
+        assert_eq!(
+            database.query_count(),
+            3,
+            "the library list and scraper associations should be loaded once per page"
+        );
+        database.reset_query_count();
+        service.sync_manifest_scheduled_tasks().await?;
+        assert_eq!(
+            database.query_count(),
+            13,
+            "scheduled task sync should reuse one library options snapshot"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn strm_resolver_availability_reads_installation_statuses_once()
+    -> Result<(), Box<dyn std::error::Error>> {
+        const FIRST_PLUGIN_ID: &str = "org.lux.test-strm-resolver-one";
+        const SECOND_PLUGIN_ID: &str = "org.lux.test-strm-resolver-two";
+
+        let root = tempdir()?;
+        let config_dir = root.path().join("config");
+        for (plugin_id, name) in [
+            (FIRST_PLUGIN_ID, "STRM resolver one"),
+            (SECOND_PLUGIN_ID, "STRM resolver two"),
+        ] {
+            let plugin_dir = config_dir.join(format!("plugins/{plugin_id}/binaries"));
+            tokio::fs::create_dir_all(&plugin_dir).await?;
+            tokio::fs::write(plugin_dir.join("plugin"), b"placeholder").await?;
+            tokio::fs::write(
+                config_dir.join(format!("plugins/{plugin_id}/manifest.json")),
+                serde_json::to_vec_pretty(&json!({
+                    "formatVersion": 1,
+                    "id": plugin_id,
+                    "name": name,
+                    "version": "1.0.0",
+                    "apiVersion": 1,
+                    "runtime": {"kind": "process", "entrypoint": "binaries/plugin"},
+                    "type": "strm_resolver",
+                    "category": "MEDIA",
+                    "capabilities": ["strm.resolve"],
+                    "permissions": {"network": [], "filesystem": []},
+                    "files": []
+                }))?,
+            )
+            .await?;
+        }
+
+        let config = Config {
+            http_addr: "127.0.0.1:8097".parse()?,
+            config_dir: config_dir.clone(),
+        };
+        let database = Database::connect(&config).await?;
+        let service = PluginService::new_without_login_background_worker_for_test(
+            database.clone(),
+            config_dir,
+        );
+        service.install(FIRST_PLUGIN_ID).await?;
+        service.install(SECOND_PLUGIN_ID).await?;
+
+        database.reset_query_count();
+        assert_eq!(
+            service.available_strm_resolver_ids().await?,
+            vec![FIRST_PLUGIN_ID, SECOND_PLUGIN_ID]
+        );
+        assert_eq!(
+            database.query_count(),
+            1,
+            "resolver availability should batch installation status reads"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn legacy_chapter_selection_migration_batches_library_updates()
+    -> Result<(), Box<dyn std::error::Error>> {
+        const PLUGIN_ID: &str = "org.lux.test-chapter-detector";
+
+        let root = tempdir()?;
+        let config_dir = root.path().join("config");
+        let plugin_dir = config_dir.join(format!("plugins/{PLUGIN_ID}/binaries"));
+        tokio::fs::create_dir_all(&plugin_dir).await?;
+        tokio::fs::write(plugin_dir.join("plugin"), b"placeholder").await?;
+        tokio::fs::write(
+            config_dir.join(format!("plugins/{PLUGIN_ID}/manifest.json")),
+            serde_json::to_vec_pretty(&json!({
+                "formatVersion": 1,
+                "id": PLUGIN_ID,
+                "name": "Test chapter detector",
+                "version": "1.0.0",
+                "apiVersion": 1,
+                "runtime": {"kind": "process", "entrypoint": "binaries/plugin"},
+                "type": "chapter_detector",
+                "category": "MEDIA",
+                "supportedMediaSourceKinds": ["LOCAL_FILE"],
+                "capabilities": ["chapters.detect"],
+                "permissions": {"network": [], "filesystem": []},
+                "files": []
+            }))?,
+        )
+        .await?;
+
+        let config = Config {
+            http_addr: "127.0.0.1:8097".parse()?,
+            config_dir: config_dir.clone(),
+        };
+        let database = Database::connect(&config).await?;
+        let libraries = LibraryService::new(database.clone());
+        let first = libraries
+            .create_library("Series one", LibraryKind::Series, false)
+            .await?;
+        let second = libraries
+            .create_library("Series two", LibraryKind::Series, false)
+            .await?;
+        let movie = libraries
+            .create_library("Movie", LibraryKind::Movie, false)
+            .await?;
+        let assigned = libraries
+            .create_library("Already assigned", LibraryKind::Series, false)
+            .await?;
+        sqlx::query("UPDATE libraries SET chapter_source_id = ? WHERE id = ?")
+            .bind("existing-source")
+            .bind(assigned.id.to_string())
+            .execute(database.pool())
+            .await?;
+        tokio::fs::create_dir_all(config_dir.join("plugin-config")).await?;
+        tokio::fs::write(
+            config_dir.join(format!("plugin-config/{PLUGIN_ID}.json")),
+            serde_json::to_vec(&json!({
+                "libraryIds": [
+                    first.id.to_string(),
+                    second.id.to_string(),
+                    movie.id.to_string(),
+                    assigned.id.to_string(),
+                    first.id.to_string()
+                ]
+            }))?,
+        )
+        .await?;
+
+        let service = PluginService::new_without_login_background_worker_for_test(
+            database.clone(),
+            config_dir,
+        );
+        service.install(PLUGIN_ID).await?;
+
+        database.reset_query_count();
+        service.migrate_legacy_chapter_source_selections().await?;
+        assert_eq!(
+            database.query_count(),
+            2,
+            "legacy chapter migration should batch library source updates"
+        );
+        for library_id in [first.id, second.id] {
+            let source: Option<String> =
+                sqlx::query_scalar("SELECT chapter_source_id FROM libraries WHERE id = ?")
+                    .bind(library_id.to_string())
+                    .fetch_one(database.pool())
+                    .await?;
+            assert_eq!(source.as_deref(), Some(PLUGIN_ID));
+        }
+        let movie_source: Option<String> =
+            sqlx::query_scalar("SELECT chapter_source_id FROM libraries WHERE id = ?")
+                .bind(movie.id.to_string())
+                .fetch_one(database.pool())
+                .await?;
+        assert!(movie_source.is_none());
+        let assigned_source: Option<String> =
+            sqlx::query_scalar("SELECT chapter_source_id FROM libraries WHERE id = ?")
+                .bind(assigned.id.to_string())
+                .fetch_one(database.pool())
+                .await?;
+        assert_eq!(assigned_source.as_deref(), Some("existing-source"));
+        Ok(())
+    }
+
+    /// The notification target credential is per destination, not plugin configuration. A notifier
+    /// that declares `secret` must still count as configured, and the credential field must be
+    /// exposed separately so the admin page can ask for it once per destination.
+    #[tokio::test]
+    async fn notification_providers_report_the_target_credential_separately()
+    -> Result<(), Box<dyn std::error::Error>> {
+        const PLUGIN_ID: &str = "org.lux.test-notifier-credential";
+
+        let root = tempdir()?;
+        let config_dir = root.path().join("config");
+        let plugin_dir = config_dir.join(format!("plugins/{PLUGIN_ID}/binaries"));
+        tokio::fs::create_dir_all(&plugin_dir).await?;
+        tokio::fs::write(plugin_dir.join("plugin"), b"placeholder").await?;
+        tokio::fs::write(
+            config_dir.join(format!("plugins/{PLUGIN_ID}/manifest.json")),
+            serde_json::to_vec_pretty(&json!({
+                "formatVersion": 1,
+                "id": PLUGIN_ID,
+                "name": "Test notifier",
+                "version": "1.0.0",
+                "apiVersion": 1,
+                "runtime": {"kind": "process", "entrypoint": "binaries/plugin"},
+                "type": "notification",
+                "category": "NOTIFICATION",
+                "capabilities": ["notification.send"],
+                "configFields": [{
+                    "key": "serverUrl",
+                    "label": "服务地址",
+                    "type": "text",
+                    "required": true
+                }, {
+                    "key": "secret",
+                    "label": "设备密钥",
+                    "type": "password",
+                    "required": true,
+                    "sensitive": true
+                }],
+                "permissions": {"network": [], "filesystem": []},
+                "files": []
+            }))?,
+        )
+        .await?;
+
+        let config = Config {
+            http_addr: "127.0.0.1:8097".parse()?,
+            config_dir: config_dir.clone(),
+        };
+        let database = Database::connect(&config).await?;
+        let service = PluginService::new_without_login_background_worker_for_test(
+            database.clone(),
+            config_dir,
+        );
+        service.install(PLUGIN_ID).await?;
+
+        let page = service.list_notification_plugins(0, 20).await?;
+
+        assert_eq!(page.plugins.len(), 1);
+        let view = &page.plugins[0];
+        assert!(
+            view.config_fields.iter().all(|field| field.key != "secret"),
+            "the target credential must not be plugin-level configuration"
+        );
+        let secret_field = view
+            .secret_field
+            .as_ref()
+            .expect("the credential metadata must be exposed");
+        assert_eq!(secret_field.key, "secret");
+        assert_eq!(secret_field.label, "设备密钥");
+        assert!(secret_field.required);
+        assert!(
+            view.configured,
+            "a missing per-destination credential must not mark the notifier unconfigured"
+        );
+        Ok(())
+    }
+}

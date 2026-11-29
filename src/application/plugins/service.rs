@@ -1,180 +1,4 @@
-use std::{
-    collections::{HashMap, HashSet},
-    fmt, io,
-    net::IpAddr,
-    path::{Path, PathBuf},
-    sync::{
-        Arc,
-        atomic::{AtomicBool, AtomicU64, Ordering},
-    },
-    time::Duration,
-};
-
-/// A plugin-backed Emby route must answer inside a normal HTTP request budget.
-const EMBY_ROUTE_REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
-
-use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
-use serde_json::{Map, Value, json};
-use tokio::{
-    fs,
-    io::AsyncWriteExt,
-    sync::{Mutex, RwLock},
-};
-use uuid::Uuid;
-
-use crate::network::is_public_address;
-use crate::{
-    application::provider_cache::ProviderResponseCache,
-    application::settings::login_background_plugin_id,
-    application::{
-        login_background_assets::{
-            LoginBackgroundAssetError, LoginBackgroundAssetStore, StoredLoginBackgroundAsset,
-        },
-        plugin_protocol::{
-            CHAPTER_DETECT_CAPABILITY, CHAPTER_DETECT_METHOD,
-            CHAPTER_FINGERPRINT_POINT_DURATION_TICKS, CHAPTER_FINGERPRINT_SAMPLE_RATE,
-            CHAPTER_LOOKUP_CAPABILITY, CHAPTER_LOOKUP_METHOD,
-            CONFIG_OPTIONS_SOURCE_MEDIA_LIBRARIES, ChapterDetectRpcRequest, ChapterDetectRpcResult,
-            ChapterLookupRpcRequest, ChapterLookupRpcResult, DANMAKU_FETCH_CAPABILITY,
-            DANMAKU_FETCH_METHOD, DANMAKU_MATCH_CAPABILITY, DANMAKU_MATCH_METHOD,
-            DANMAKU_SEARCH_CAPABILITY, DANMAKU_SEARCH_METHOD, DanmakuFetchResult,
-            DanmakuFetchRpcRequest, DanmakuMatchRpcRequest, DanmakuMatchRpcResult,
-            DanmakuMatchStatus, DanmakuSearchResult, DanmakuSearchRpcRequest,
-            EMBY_MIGRATION_CAPABILITY, IP_LOCATION_CAPABILITY, IpLocationRpcRequest,
-            IpLocationRpcResult, LOGIN_BACKGROUND_GET_CAPABILITY, LOGIN_BACKGROUND_GET_METHOD,
-            LoginBackgroundRpcResult, MEDIA_PROBE_CAPABILITY, METADATA_SEARCH_CAPABILITY,
-            MediaProbeRpcResult, MediaProbeRpcStreamType, NOTIFICATION_SEND_CAPABILITY,
-            NOTIFICATION_SEND_METHOD, NotificationSendRpcResult, PLUGIN_CATEGORY_MEDIA,
-            PLUGIN_CATEGORY_MIGRATION, PLUGIN_CATEGORY_NETWORK, PLUGIN_CATEGORY_NOTIFICATION,
-            PLUGIN_CATEGORY_SCRAPER, PLUGIN_CATEGORY_UTILITY, PLUGIN_TYPE_CHAPTER_DETECTOR,
-            PLUGIN_TYPE_DANMAKU, PLUGIN_TYPE_DATA_MIGRATION, PLUGIN_TYPE_IP_LOCATION,
-            PLUGIN_TYPE_LOGIN_BACKGROUND, PLUGIN_TYPE_NOTIFICATION, PLUGIN_TYPE_STRM_RESOLVER,
-            PluginConfigField, PluginConfigOption, PluginEmbyRouteRequest, PluginEmbyRouteResponse,
-            SECRET_CONFIG_FIELD_KEY, STRM_RESOLVE_CAPABILITY, STRM_RESOLVE_METHOD,
-            StrmResolveRpcRequest, StrmResolveRpcResult, StrmResolveStatus,
-            declares_danmaku_manual_match, is_valid_login_background_asset_id,
-        },
-        plugin_runtime::{DiscoveredPlugin, PluginCatalog, PluginRuntimeError, PluginSupervisor},
-        plugin_store::{
-            PluginStore, PluginStoreEntry, PluginStoreError, PluginStoreIndex, is_newer_version,
-            merge_catalogs,
-        },
-        probe::{MediaProbeResult, MediaStreamResult, StreamType},
-        schedule::{
-            DEFAULT_CHAPTER_DETECTION_SCHEDULE, DEFAULT_DANMAKU_MATCH_SCHEDULE,
-            DEFAULT_ONLINE_CHAPTER_DETECTION_SCHEDULE, DEFAULT_STRM_MEDIA_INFO_SCHEDULE,
-            RATINGS_SYNC_TASK_TYPE, validate_cron,
-        },
-        strm_target::{StrmTargetKind, classify_strm_target},
-    },
-    domain::ids::LibraryId,
-    storage::{Database, StorageError, StoredLibrary},
-};
-use tokio::sync::Notify;
-
-pub const MEDIA_INFO_PLUGIN_ID: &str = "org.lux.strm-media-info";
-pub const CHAPTER_DETECTOR_PLUGIN_ID: &str = "org.lux.intro-outro-detector";
-const THEINTRODB_CHAPTER_SOURCE_ID: &str = "org.lux.theintrodb-chapter-source";
-pub const MEDIA_INFO_LEGACY_PLUGIN_ID: &str = "org.lux.media-info";
-pub const IP_HIOFD_PLUGIN_ID: &str = "org.lux.ip-hiofd";
-pub const IP138_PLUGIN_ID: &str = "org.lux.qoo-ip138";
-pub const DANMAKU_PLUGIN_ID: &str = "org.lux.danmaku";
-pub const EMBY_MIGRATION_PLUGIN_ID: &str = "org.lux.emby-migration";
-const TMDB_PLUGIN_ID: &str = "org.lux.tmdb";
-const CONFIG_SOURCE_NONE: &str = "NONE";
-const CONFIG_SOURCE_PLUGIN: &str = "PLUGIN_CONFIG";
-const PLUGIN_CONFIG_DIR: &str = "plugin-config";
-const MEDIA_INFO_EXISTING_INFO_POLICY_KEY: &str = "existingInfoPolicy";
-const MEDIA_INFO_EXISTING_INFO_POLICY_SKIP: &str = "SKIP";
-const MEDIA_INFO_EXISTING_INFO_POLICY_OVERWRITE: &str = "OVERWRITE";
-/// Must exceed the plugin's own worst case (ffprobe 30s + duration ffprobe 30s + ffmpeg 60s) so the
-/// plugin reports its classified error instead of being killed mid-probe by the host.
-const MEDIA_PROBE_CALL_TIMEOUT: Duration = Duration::from_secs(130);
-const MAX_MEDIA_PROBE_THUMBNAIL_BYTES: usize = 8 * 1024 * 1024;
-pub const DEFAULT_STRM_THUMBNAIL_POSITION_PERCENT: i64 = 30;
-pub const MIN_STRM_THUMBNAIL_POSITION_PERCENT: i64 = 1;
-pub const MAX_STRM_THUMBNAIL_POSITION_PERCENT: i64 = 99;
-const LOGIN_BACKGROUND_REFRESH_INTERVAL: Duration = Duration::from_secs(5 * 60);
-const LOGIN_BACKGROUND_REFRESH_AFTER: i64 = 24 * 60 * 60;
-const LOGIN_BACKGROUND_CACHE_MAX_AGE: i64 = 48 * 60 * 60;
-const LOGIN_BACKGROUND_RETRY_BASE: i64 = 60;
-const LOGIN_BACKGROUND_RETRY_MAX: i64 = 6 * 60 * 60;
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct MediaInfoSettings {
-    pub library_ids: Vec<LibraryId>,
-    pub concurrency: i64,
-    pub include_ready: bool,
-    pub write_sidecars: bool,
-    pub media_info_enabled: bool,
-    pub thumbnail_enabled: bool,
-    pub thumbnail_position_percent: i64,
-    pub schedule: String,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct DanmakuSettings {
-    pub library_ids: Vec<String>,
-    pub match_original_filename: bool,
-    pub match_simplified_traditional_titles: bool,
-    pub match_english_title: bool,
-    pub concurrency: i64,
-    pub overwrite: bool,
-    pub schedule: String,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct ChapterDetectorSettings {
-    pub concurrency: i64,
-    pub intro_window_seconds: i64,
-    pub credits_window_seconds: i64,
-    pub match_threshold: u32,
-    pub schedule: String,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct MediaProbeOutput {
-    pub media: MediaProbeResult,
-    pub thumbnail_jpeg: Option<Vec<u8>>,
-}
-
-#[derive(Clone, Copy, Debug)]
-struct LoginBackgroundRefreshFailure {
-    attempts: u8,
-    retry_at: i64,
-    code: &'static str,
-}
-
-#[derive(Clone)]
-pub struct PluginService {
-    database: Database,
-    config_dir: PathBuf,
-    catalog: Arc<RwLock<PluginCatalog>>,
-    catalog_refresh_lock: Arc<Mutex<()>>,
-    scraper_client_revision: Arc<AtomicU64>,
-    dynamic_plugin_config_update_lock: Arc<Mutex<()>>,
-    supervisor: PluginSupervisor,
-    store: Option<PluginStore>,
-    provider_cache: ProviderResponseCache,
-    login_background_refresh_notify: Arc<Notify>,
-    login_background_refresh_worker_started: Arc<AtomicBool>,
-    /// Stop handle of the login-background refresh loop; `None` before it starts (and in tests that
-    /// deliberately build a service without it).
-    login_background_refresh_worker:
-        Arc<std::sync::Mutex<Option<crate::application::background_loop::BackgroundLoop>>>,
-    login_background_refresh_failures: Arc<Mutex<HashMap<String, LoginBackgroundRefreshFailure>>>,
-    login_background_asset_upload_lock: Arc<Mutex<()>>,
-    /// Deadline for one danmaku plugin RPC. Production keeps the supervisor default; tests lower
-    /// it so the timeout path does not have to wait the full 30 s.
-    danmaku_call_timeout: Duration,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct PluginEmbyRouteTarget {
-    pub plugin_id: String,
-    pub rpc_method: String,
-    pub capabilities: Vec<String>,
-}
+use super::*;
 
 impl PluginService {
     pub fn new(database: Database, config_dir: PathBuf) -> Self {
@@ -210,7 +34,7 @@ impl PluginService {
         self
     }
 
-    fn build_with_proxy(
+    pub(super) fn build_with_proxy(
         database: Database,
         config_dir: PathBuf,
         proxy_url: Option<String>,
@@ -258,7 +82,7 @@ impl PluginService {
         self.scraper_client_revision.fetch_add(1, Ordering::AcqRel);
     }
 
-    fn start_login_background_refresh_worker(&self) {
+    pub(super) fn start_login_background_refresh_worker(&self) {
         if tokio::runtime::Handle::try_current().is_err() {
             return;
         }
@@ -435,7 +259,7 @@ impl PluginService {
         }
     }
 
-    async fn login_background_plugin(
+    pub(super) async fn login_background_plugin(
         &self,
         plugin_id: &str,
     ) -> Result<DiscoveredPlugin, &'static str> {
@@ -466,7 +290,7 @@ impl PluginService {
         Ok(plugin.clone())
     }
 
-    async fn refresh_selected_login_background(&self, force: bool) {
+    pub(super) async fn refresh_selected_login_background(&self, force: bool) {
         let source = match self.database.login_background_source().await {
             Ok(Some(source)) => source,
             Ok(None) | Err(_) => return,
@@ -524,7 +348,7 @@ impl PluginService {
         }
     }
 
-    async fn refresh_login_background_plugin(
+    pub(super) async fn refresh_login_background_plugin(
         &self,
         plugin_id: &str,
         refreshed_at: i64,
@@ -606,7 +430,7 @@ impl PluginService {
         })
     }
 
-    async fn list_filtered(
+    pub(super) async fn list_filtered(
         &self,
         offset: i64,
         limit: i64,
@@ -1464,7 +1288,7 @@ impl PluginService {
     /// A response line above `plugin_runtime::MAX_PLUGIN_RESPONSE_BYTES` means the plugin answered
     /// with something unusable, not that the process is broken, so it surfaces as
     /// `InvalidResponse` (`PLUGIN_INVALID_RESPONSE`) instead of the unavailable/runtime bucket.
-    async fn call_danmaku_rpc(
+    pub(super) async fn call_danmaku_rpc(
         &self,
         method: &'static str,
         params: Value,
@@ -1659,7 +1483,9 @@ impl PluginService {
         }
     }
 
-    async fn available_strm_resolver_ids(&self) -> Result<Vec<String>, PluginServiceError> {
+    pub(super) async fn available_strm_resolver_ids(
+        &self,
+    ) -> Result<Vec<String>, PluginServiceError> {
         let mut plugin_ids = Vec::new();
         let catalog = self.catalog_snapshot().await;
         let resolver_plugins = catalog
@@ -2151,7 +1977,9 @@ impl PluginService {
         Ok(())
     }
 
-    async fn migrate_legacy_chapter_source_selections(&self) -> Result<(), PluginServiceError> {
+    pub(super) async fn migrate_legacy_chapter_source_selections(
+        &self,
+    ) -> Result<(), PluginServiceError> {
         let catalog = self.catalog_snapshot().await;
         let mut plugins = catalog
             .plugins
@@ -2335,7 +2163,7 @@ impl PluginService {
         Ok(())
     }
 
-    async fn config_fields_for_plugin(
+    pub(super) async fn config_fields_for_plugin(
         &self,
         plugin: &DiscoveredPlugin,
     ) -> Result<Vec<PluginConfigField>, PluginServiceError> {
@@ -2343,7 +2171,7 @@ impl PluginService {
             .await
     }
 
-    async fn config_fields_for_plugin_with_libraries(
+    pub(super) async fn config_fields_for_plugin_with_libraries(
         &self,
         plugin: &DiscoveredPlugin,
         libraries: Option<&[StoredLibrary]>,
@@ -2410,7 +2238,7 @@ impl PluginService {
         Ok(fields)
     }
 
-    async fn read_plugin_config(
+    pub(super) async fn read_plugin_config(
         &self,
         plugin_id: &str,
     ) -> Result<Map<String, Value>, PluginServiceError> {
@@ -2446,7 +2274,7 @@ impl PluginService {
         Ok(values)
     }
 
-    async fn write_plugin_config(
+    pub(super) async fn write_plugin_config(
         &self,
         plugin_id: &str,
         values: &Map<String, Value>,
@@ -2722,11 +2550,11 @@ impl PluginService {
             .map_err(PluginServiceError::Store)
     }
 
-    async fn catalog_snapshot(&self) -> PluginCatalog {
+    pub(super) async fn catalog_snapshot(&self) -> PluginCatalog {
         self.catalog.read().await.clone()
     }
 
-    async fn store_index(&self) -> PluginStoreIndex {
+    pub(super) async fn store_index(&self) -> PluginStoreIndex {
         let Some(store) = self.store.as_ref() else {
             return PluginStoreIndex {
                 format_version: 1,
@@ -2755,7 +2583,7 @@ impl PluginService {
         merge_catalogs(catalogs)
     }
 
-    async fn install_remote_package(
+    pub(super) async fn install_remote_package(
         &self,
         entry: &PluginStoreEntry,
         stop_running: bool,
@@ -2868,7 +2696,7 @@ impl PluginService {
         Ok(())
     }
 
-    async fn view_for_id(
+    pub(super) async fn view_for_id(
         &self,
         plugin_id: &str,
         installed: bool,
@@ -2881,7 +2709,10 @@ impl PluginService {
         self.dynamic_view(plugin, installed, enabled).await
     }
 
-    async fn plugin_state(&self, plugin_id: &str) -> Result<(bool, bool), PluginServiceError> {
+    pub(super) async fn plugin_state(
+        &self,
+        plugin_id: &str,
+    ) -> Result<(bool, bool), PluginServiceError> {
         let status = self.database.plugin_installation_status(plugin_id).await?;
         Ok((status.is_some(), status == Some(true)))
     }
@@ -2898,7 +2729,9 @@ impl PluginService {
         Ok(installed && enabled)
     }
 
-    async fn installed_other_ip_location_plugins(&self) -> Result<Vec<String>, PluginServiceError> {
+    pub(super) async fn installed_other_ip_location_plugins(
+        &self,
+    ) -> Result<Vec<String>, PluginServiceError> {
         let mut plugin_ids = Vec::new();
         let catalog = self.catalog_snapshot().await;
         let mut candidate_ids = Vec::new();
@@ -2934,7 +2767,7 @@ impl PluginService {
         Ok(plugin_ids)
     }
 
-    async fn dynamic_view(
+    pub(super) async fn dynamic_view(
         &self,
         plugin: &DiscoveredPlugin,
         installed: bool,
@@ -2944,7 +2777,7 @@ impl PluginService {
             .await
     }
 
-    async fn dynamic_view_with_library_options(
+    pub(super) async fn dynamic_view_with_library_options(
         &self,
         plugin: &DiscoveredPlugin,
         installed: bool,
@@ -2963,7 +2796,7 @@ impl PluginService {
             .await
     }
 
-    async fn dynamic_view_with_libraries(
+    pub(super) async fn dynamic_view_with_libraries(
         &self,
         plugin: &DiscoveredPlugin,
         installed: bool,
@@ -3053,7 +2886,7 @@ impl PluginService {
         })
     }
 
-    fn ensure_known_plugin(
+    pub(super) fn ensure_known_plugin(
         &self,
         plugin_id: &str,
         catalog: &PluginCatalog,
@@ -3065,7 +2898,7 @@ impl PluginService {
         }
     }
 
-    fn canonical_plugin_id(&self, plugin_id: &str, catalog: &PluginCatalog) -> String {
+    pub(super) fn canonical_plugin_id(&self, plugin_id: &str, catalog: &PluginCatalog) -> String {
         let plugin_id = plugin_id.trim();
         if plugin_id == MEDIA_INFO_LEGACY_PLUGIN_ID {
             MEDIA_INFO_PLUGIN_ID.to_owned()
@@ -3081,7 +2914,7 @@ impl PluginService {
     }
 }
 
-async fn discover_plugin_catalog(
+pub(super) async fn discover_plugin_catalog(
     plugin_dir: PathBuf,
     preferred_plugin: Option<(String, String)>,
 ) -> Result<PluginCatalog, PluginServiceError> {
@@ -3099,14 +2932,17 @@ async fn discover_plugin_catalog(
     })
 }
 
-fn plugin_uses_library_options(plugin: &DiscoveredPlugin) -> bool {
+pub(super) fn plugin_uses_library_options(plugin: &DiscoveredPlugin) -> bool {
     !is_chapter_detector_plugin(plugin)
         && plugin.manifest.config_fields.iter().any(|field| {
             field.options_source.as_deref() == Some(CONFIG_OPTIONS_SOURCE_MEDIA_LIBRARIES)
         })
 }
 
-fn normalize_plugin_config(plugin_id: &str, mut values: Map<String, Value>) -> Map<String, Value> {
+pub(super) fn normalize_plugin_config(
+    plugin_id: &str,
+    mut values: Map<String, Value>,
+) -> Map<String, Value> {
     if plugin_id == THEINTRODB_CHAPTER_SOURCE_ID
         && values.get("schedule").and_then(Value::as_str) == Some("0 5 * * 0")
     {
@@ -3135,7 +2971,10 @@ fn normalize_plugin_config(plugin_id: &str, mut values: Map<String, Value>) -> M
     values
 }
 
-fn normalize_tmdb_language_values(values: &mut Map<String, Value>, fields: &[PluginConfigField]) {
+pub(super) fn normalize_tmdb_language_values(
+    values: &mut Map<String, Value>,
+    fields: &[PluginConfigField],
+) {
     let options = fields
         .iter()
         .find(|field| field.key == "preferredLanguage")
@@ -3178,7 +3017,10 @@ fn normalize_tmdb_language_values(values: &mut Map<String, Value>, fields: &[Plu
     }
 }
 
-fn canonical_tmdb_language_value(language: &str, options: &[PluginConfigOption]) -> Option<String> {
+pub(super) fn canonical_tmdb_language_value(
+    language: &str,
+    options: &[PluginConfigOption],
+) -> Option<String> {
     let language = language.trim();
     if let Some(option) = options.iter().find(|option| option.value == language) {
         return Some(option.value.clone());
@@ -3208,7 +3050,7 @@ fn canonical_tmdb_language_value(language: &str, options: &[PluginConfigOption])
         .map(|option| option.value.clone())
 }
 
-fn normalize_plugin_config_for_fields(
+pub(super) fn normalize_plugin_config_for_fields(
     plugin_id: &str,
     fields: &[PluginConfigField],
     values: Map<String, Value>,
@@ -3234,7 +3076,7 @@ fn normalize_plugin_config_for_fields(
     values
 }
 
-fn validate_dynamic_plugin_config(
+pub(super) fn validate_dynamic_plugin_config(
     plugin_id: &str,
     values: &Map<String, Value>,
 ) -> Result<(), PluginServiceError> {
@@ -3250,7 +3092,7 @@ fn validate_dynamic_plugin_config(
         .map_err(|_| PluginServiceError::InvalidConfig)
 }
 
-fn config_value_is_present(value: Option<&Value>) -> bool {
+pub(super) fn config_value_is_present(value: Option<&Value>) -> bool {
     match value {
         Some(Value::String(value)) => !value.trim().is_empty(),
         Some(Value::Array(values)) => !values.is_empty(),
@@ -3260,7 +3102,9 @@ fn config_value_is_present(value: Option<&Value>) -> bool {
     }
 }
 
-fn media_info_schedule(values: &Map<String, Value>) -> Result<String, PluginServiceError> {
+pub(super) fn media_info_schedule(
+    values: &Map<String, Value>,
+) -> Result<String, PluginServiceError> {
     let schedule = values
         .get("schedule")
         .and_then(Value::as_str)
@@ -3270,7 +3114,7 @@ fn media_info_schedule(values: &Map<String, Value>) -> Result<String, PluginServ
     Ok(schedule.to_owned())
 }
 
-fn danmaku_schedule(values: &Map<String, Value>) -> Result<String, PluginServiceError> {
+pub(super) fn danmaku_schedule(values: &Map<String, Value>) -> Result<String, PluginServiceError> {
     let schedule = values
         .get("schedule")
         .and_then(Value::as_str)
@@ -3280,7 +3124,7 @@ fn danmaku_schedule(values: &Map<String, Value>) -> Result<String, PluginService
     Ok(schedule.to_owned())
 }
 
-fn chapter_detector_settings_from_values(
+pub(super) fn chapter_detector_settings_from_values(
     plugin_id: &str,
     fields: &[PluginConfigField],
     values: &Map<String, Value>,
@@ -3323,7 +3167,7 @@ fn chapter_detector_settings_from_values(
     })
 }
 
-fn optional_bool_config(
+pub(super) fn optional_bool_config(
     values: &Map<String, Value>,
     key: &str,
     default: bool,
@@ -3335,7 +3179,7 @@ fn optional_bool_config(
         .ok_or(PluginServiceError::InvalidConfig)
 }
 
-fn optional_i64_config(
+pub(super) fn optional_i64_config(
     values: &Map<String, Value>,
     key: &str,
     default: i64,
@@ -3352,7 +3196,11 @@ fn optional_i64_config(
         .ok_or(PluginServiceError::InvalidConfig)
 }
 
-fn remote_plugin_view(entry: &PluginStoreEntry, installed: bool, enabled: bool) -> PluginView {
+pub(super) fn remote_plugin_view(
+    entry: &PluginStoreEntry,
+    installed: bool,
+    enabled: bool,
+) -> PluginView {
     let enabled = installed && enabled;
     PluginView {
         id: entry.id.clone(),
@@ -3393,7 +3241,7 @@ fn remote_plugin_view(entry: &PluginStoreEntry, installed: bool, enabled: bool) 
     }
 }
 
-async fn remove_plugin_files(plugin: &DiscoveredPlugin) -> io::Result<()> {
+pub(super) async fn remove_plugin_files(plugin: &DiscoveredPlugin) -> io::Result<()> {
     if plugin.is_archive {
         remove_directory_if_present(&plugin.root_path).await?;
         remove_file_if_present(&plugin.source_path).await?;
@@ -3403,7 +3251,7 @@ async fn remove_plugin_files(plugin: &DiscoveredPlugin) -> io::Result<()> {
     Ok(())
 }
 
-async fn remove_plugin_config(config_dir: &Path, plugin_id: &str) -> io::Result<()> {
+pub(super) async fn remove_plugin_config(config_dir: &Path, plugin_id: &str) -> io::Result<()> {
     remove_file_if_present(&plugin_config_path(config_dir, plugin_id)).await?;
     if plugin_id == MEDIA_INFO_PLUGIN_ID {
         remove_file_if_present(&plugin_config_path(config_dir, MEDIA_INFO_LEGACY_PLUGIN_ID))
@@ -3412,7 +3260,7 @@ async fn remove_plugin_config(config_dir: &Path, plugin_id: &str) -> io::Result<
     Ok(())
 }
 
-async fn remove_directory_if_present(path: &Path) -> io::Result<()> {
+pub(super) async fn remove_directory_if_present(path: &Path) -> io::Result<()> {
     match fs::remove_dir_all(path).await {
         Ok(()) => Ok(()),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
@@ -3420,7 +3268,7 @@ async fn remove_directory_if_present(path: &Path) -> io::Result<()> {
     }
 }
 
-async fn remove_file_if_present(path: &Path) -> io::Result<()> {
+pub(super) async fn remove_file_if_present(path: &Path) -> io::Result<()> {
     match fs::remove_file(path).await {
         Ok(()) => Ok(()),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
@@ -3428,13 +3276,13 @@ async fn remove_file_if_present(path: &Path) -> io::Result<()> {
     }
 }
 
-fn plugin_config_path(config_dir: &Path, plugin_id: &str) -> PathBuf {
+pub(super) fn plugin_config_path(config_dir: &Path, plugin_id: &str) -> PathBuf {
     config_dir
         .join(PLUGIN_CONFIG_DIR)
         .join(format!("{plugin_id}.json"))
 }
 
-fn merge_default_config_values(
+pub(super) fn merge_default_config_values(
     fields: &[PluginConfigField],
     stored: Map<String, Value>,
 ) -> Map<String, Value> {
@@ -3448,7 +3296,7 @@ fn merge_default_config_values(
     values
 }
 
-fn public_config_values(
+pub(super) fn public_config_values(
     fields: &[PluginConfigField],
     values: &Map<String, Value>,
 ) -> Map<String, Value> {
@@ -3464,7 +3312,7 @@ fn public_config_values(
         .collect()
 }
 
-fn validate_config_values(
+pub(super) fn validate_config_values(
     fields: &[PluginConfigField],
     values: &Map<String, Value>,
 ) -> Result<Map<String, Value>, PluginServiceError> {
@@ -3540,7 +3388,7 @@ fn validate_config_values(
     Ok(normalized)
 }
 
-fn reject_direct_image_config_values(
+pub(super) fn reject_direct_image_config_values(
     fields: &[PluginConfigField],
     values: &Map<String, Value>,
 ) -> Result<(), PluginServiceError> {
@@ -3553,11 +3401,13 @@ fn reject_direct_image_config_values(
     Ok(())
 }
 
-fn login_background_asset_plugin_error(error: LoginBackgroundAssetError) -> PluginServiceError {
+pub(super) fn login_background_asset_plugin_error(
+    error: LoginBackgroundAssetError,
+) -> PluginServiceError {
     PluginServiceError::ImageAsset(error)
 }
 
-async fn remove_unreferenced_login_background_asset(
+pub(super) async fn remove_unreferenced_login_background_asset(
     assets: &LoginBackgroundAssetStore,
     uploaded: &StoredLoginBackgroundAsset,
 ) {
@@ -3568,1287 +3418,8 @@ async fn remove_unreferenced_login_background_asset(
     }
 }
 
-fn select_option_is_valid(field: &PluginConfigField, value: &Value) -> bool {
+pub(super) fn select_option_is_valid(field: &PluginConfigField, value: &Value) -> bool {
     value
         .as_str()
         .is_some_and(|value| field.options.iter().any(|option| option.value == value))
-}
-
-#[derive(Debug)]
-pub struct PluginPage {
-    pub plugins: Vec<PluginView>,
-    pub total: i64,
-    pub offset: i64,
-    pub limit: i64,
-}
-
-#[derive(Clone, Debug)]
-pub struct ChapterSourcePage {
-    pub sources: Vec<ChapterSourceView>,
-    pub total: i64,
-    pub offset: i64,
-    pub limit: i64,
-}
-
-#[derive(Clone, Debug)]
-pub struct ChapterSourceView {
-    pub id: String,
-    pub name: String,
-    pub description: String,
-    pub version: Option<String>,
-    pub capabilities: Vec<String>,
-    pub lookup: bool,
-    pub supported_media_source_kinds: Vec<String>,
-}
-
-#[derive(Debug)]
-pub struct PluginInstall {
-    pub plugin: PluginView,
-    pub was_installed: bool,
-}
-
-#[derive(Clone, Debug)]
-pub struct PluginView {
-    pub id: String,
-    pub name: String,
-    pub description: String,
-    pub category: String,
-    pub version: Option<String>,
-    pub runtime: Option<String>,
-    pub provider_key: Option<String>,
-    pub capabilities: Vec<String>,
-    pub status: String,
-    pub running: bool,
-    pub last_error: Option<String>,
-    pub installed: bool,
-    pub enabled: bool,
-    pub configured: bool,
-    pub available: bool,
-    pub unavailable_reason: Option<String>,
-    pub configurable: bool,
-    pub config_fields: Vec<PluginConfigField>,
-    /// Credential metadata for notification plugins: the target secret field declared by the
-    /// manifest. It is deliberately kept out of `config_fields`, because the value belongs to one
-    /// notification destination instead of the plugin's own configuration.
-    pub secret_field: Option<PluginConfigField>,
-    pub config_source: String,
-    pub config_values: serde_json::Map<String, Value>,
-    pub latest_version: Option<String>,
-    pub update_available: bool,
-}
-
-#[derive(Debug)]
-pub enum PluginServiceError {
-    UnknownPlugin(String),
-    Unavailable(String),
-    /// The installed plugin does not declare the capability the host asked for.
-    Unsupported(&'static str),
-    /// The host refused the caller's request before reaching the plugin. The payload is host-owned
-    /// text, so it never carries an upstream address, token or user input.
-    InvalidRequest(&'static str),
-    InvalidConfig,
-    NoUpdate,
-    InvalidResponse,
-    ImageAsset(LoginBackgroundAssetError),
-    ConfigIo(io::Error),
-    Runtime(PluginRuntimeError),
-    Store(PluginStoreError),
-    Storage(StorageError),
-}
-
-impl fmt::Display for PluginServiceError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::UnknownPlugin(plugin_id) => write!(formatter, "unknown plugin: {plugin_id}"),
-            Self::Unavailable(plugin_id) => {
-                write!(formatter, "plugin is unavailable: {plugin_id}")
-            }
-            Self::Unsupported(capability) => {
-                write!(
-                    formatter,
-                    "plugin capability is not supported: {capability}"
-                )
-            }
-            Self::InvalidRequest(reason) => {
-                write!(formatter, "invalid plugin request: {reason}")
-            }
-            Self::InvalidConfig => formatter.write_str("invalid plugin configuration"),
-            Self::NoUpdate => formatter.write_str("plugin is already up to date"),
-            Self::InvalidResponse => formatter.write_str("plugin returned an invalid response"),
-            Self::ImageAsset(error) => error.fmt(formatter),
-            Self::ConfigIo(error) => write!(formatter, "plugin configuration IO error: {error}"),
-            Self::Runtime(error) => error.fmt(formatter),
-            Self::Store(error) => error.fmt(formatter),
-            Self::Storage(error) => error.fmt(formatter),
-        }
-    }
-}
-
-impl std::error::Error for PluginServiceError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match self {
-            Self::ConfigIo(error) => Some(error),
-            Self::Runtime(error) => Some(error),
-            Self::Store(error) => Some(error),
-            Self::Storage(error) => Some(error),
-            Self::ImageAsset(error) => Some(error),
-            Self::UnknownPlugin(_)
-            | Self::Unavailable(_)
-            | Self::Unsupported(_)
-            | Self::InvalidRequest(_)
-            | Self::InvalidConfig
-            | Self::NoUpdate
-            | Self::InvalidResponse => None,
-        }
-    }
-}
-
-/// Maximum length of a client User-Agent forwarded to the media-info plugin.
-///
-/// The value is echoed verbatim, never trimmed or normalized, because providers that bind a link
-/// to the requesting UA compare it byte for byte.
-pub(crate) const MAX_MEDIA_PROBE_USER_AGENT_LEN: usize = 1024;
-
-/// Whether a client User-Agent can be forwarded verbatim.
-///
-/// Control characters are rejected because the value ends up as an ffprobe argv entry, and the
-/// length bound keeps a hostile client from inflating every probe request.
-pub(crate) fn valid_media_probe_user_agent(user_agent: &str) -> bool {
-    !user_agent.is_empty()
-        && user_agent.len() <= MAX_MEDIA_PROBE_USER_AGENT_LEN
-        && !user_agent.chars().any(char::is_control)
-}
-
-fn media_probe_params(
-    url: &str,
-    include_media_info: bool,
-    include_thumbnail: bool,
-    thumbnail_position_percent: i64,
-    user_agent: Option<&str>,
-) -> serde_json::Value {
-    let mut params = serde_json::json!({
-        "url": url,
-        "includeMediaInfo": include_media_info,
-        "includeThumbnail": include_thumbnail,
-        "thumbnailPositionPercent": thumbnail_position_percent,
-    });
-    if let Some(user_agent) = user_agent.filter(|value| valid_media_probe_user_agent(value))
-        && let Some(object) = params.as_object_mut()
-    {
-        object.insert(
-            "userAgent".to_owned(),
-            serde_json::Value::String(user_agent.to_owned()),
-        );
-    }
-    params
-}
-
-fn media_probe_output(response: MediaProbeRpcResult) -> Option<MediaProbeOutput> {
-    if response
-        .container
-        .as_ref()
-        .is_some_and(|value| value.len() > 128)
-        || response.source_size.is_some_and(|value| value < 0)
-        || response.duration_ticks.is_some_and(|value| value < 0)
-        || response.bitrate.is_some_and(|value| value < 0)
-        || response.streams.len() > 128
-    {
-        return None;
-    }
-    let mut indexes = HashSet::new();
-    let streams = response
-        .streams
-        .into_iter()
-        .map(|stream| {
-            if stream.stream_index < 0
-                || !indexes.insert(stream.stream_index)
-                || stream.codec.as_ref().is_some_and(|value| value.len() > 256)
-                || stream
-                    .language
-                    .as_ref()
-                    .is_some_and(|value| value.len() > 256)
-                || stream.title.as_ref().is_some_and(|value| value.len() > 512)
-                || serde_json::to_vec(&stream.details)
-                    .ok()
-                    .is_none_or(|value| value.len() > 512 * 1024)
-            {
-                return None;
-            }
-            let stream_type = match stream.stream_type {
-                MediaProbeRpcStreamType::Video => StreamType::Video,
-                MediaProbeRpcStreamType::Audio => StreamType::Audio,
-                MediaProbeRpcStreamType::Subtitle => StreamType::Subtitle,
-            };
-            Some(MediaStreamResult {
-                stream_index: stream.stream_index,
-                stream_type,
-                codec: stream.codec,
-                language: stream.language,
-                title: stream.title,
-                is_default: stream.is_default,
-                is_forced: stream.is_forced,
-                details: stream.details,
-            })
-        })
-        .collect::<Option<Vec<_>>>()?;
-    let thumbnail_jpeg = match response.thumbnail_jpeg_base64 {
-        Some(value)
-            if value.len() <= (MAX_MEDIA_PROBE_THUMBNAIL_BYTES * 4 / 3).saturating_add(4) =>
-        {
-            Some(BASE64.decode(value).ok()?)
-        }
-        Some(_) => return None,
-        None => None,
-    };
-    if thumbnail_jpeg
-        .as_ref()
-        .is_some_and(|value| !is_valid_jpeg(value))
-    {
-        return None;
-    }
-    Some(MediaProbeOutput {
-        media: MediaProbeResult {
-            container: response.container,
-            source_size: response.source_size,
-            duration_ticks: response.duration_ticks,
-            bitrate: response.bitrate,
-            streams,
-        },
-        thumbnail_jpeg,
-    })
-}
-
-fn is_valid_jpeg(bytes: &[u8]) -> bool {
-    bytes.len() <= MAX_MEDIA_PROBE_THUMBNAIL_BYTES
-        && bytes.len() >= 4
-        && bytes.starts_with(&[0xff, 0xd8])
-        && bytes.ends_with(&[0xff, 0xd9])
-}
-
-const MAX_IP_LOCATION_FIELD_CHARS: usize = 256;
-
-fn normalize_ip_location_result(
-    mut result: IpLocationRpcResult,
-    query_ip: IpAddr,
-) -> Option<IpLocationRpcResult> {
-    if result.ip.trim().parse::<IpAddr>().ok() != Some(query_ip) {
-        return None;
-    }
-    result.ip = query_ip.to_string();
-    result.country = normalize_ip_location_field(result.country);
-    result.province = normalize_ip_location_field(result.province);
-    result.city = normalize_ip_location_field(result.city);
-    result.district = normalize_ip_location_field(result.district);
-    result.street = normalize_ip_location_field(result.street);
-    result.isp = normalize_ip_location_field(result.isp);
-    result.latitude = normalize_ip_location_field(result.latitude);
-    result.longitude = normalize_ip_location_field(result.longitude);
-    Some(result)
-}
-
-fn normalize_ip_location_field(value: Option<String>) -> Option<String> {
-    let value = value?.trim().to_owned();
-    (!value.is_empty()
-        && value.chars().count() <= MAX_IP_LOCATION_FIELD_CHARS
-        && !value.chars().any(char::is_control))
-    .then_some(value)
-}
-
-pub fn validate_strm_resolver_url(value: &str) -> bool {
-    if value.chars().count() > 8 * 1024
-        || value.trim() != value
-        || value.chars().any(char::is_control)
-    {
-        return false;
-    }
-    let Some((_, authority_and_path)) = value.split_once("://") else {
-        return false;
-    };
-    if authority_and_path.starts_with('/') {
-        return false;
-    }
-    let Ok(url) = url::Url::parse(value) else {
-        return false;
-    };
-    matches!(url.scheme(), "http" | "https")
-        && url.host_str().is_some_and(|host| !host.is_empty())
-        && url.username().is_empty()
-        && url.password().is_none()
-        && url.fragment().is_none()
-}
-
-fn is_ip_location_plugin(plugin: &DiscoveredPlugin) -> bool {
-    plugin.manifest.plugin_type == PLUGIN_TYPE_IP_LOCATION
-        && plugin.manifest.category == PLUGIN_CATEGORY_NETWORK
-        && plugin
-            .manifest
-            .capabilities
-            .iter()
-            .any(|capability| capability == IP_LOCATION_CAPABILITY)
-}
-
-fn is_login_background_plugin(plugin: &DiscoveredPlugin) -> bool {
-    plugin.manifest.plugin_type == PLUGIN_TYPE_LOGIN_BACKGROUND
-        && plugin.manifest.category == PLUGIN_CATEGORY_UTILITY
-        && plugin.manifest.capabilities.as_slice() == [LOGIN_BACKGROUND_GET_CAPABILITY]
-        && !plugin.manifest.permissions.image_hosts.is_empty()
-}
-
-fn current_epoch_seconds() -> i64 {
-    crate::clock::unix_timestamp()
-}
-
-fn is_strm_resolver_plugin(plugin: &DiscoveredPlugin) -> bool {
-    plugin.manifest.plugin_type == PLUGIN_TYPE_STRM_RESOLVER
-        && plugin.manifest.category == crate::application::plugin_protocol::PLUGIN_CATEGORY_MEDIA
-        && plugin
-            .manifest
-            .capabilities
-            .iter()
-            .any(|capability| capability == STRM_RESOLVE_CAPABILITY)
-}
-
-fn is_danmaku_plugin(plugin: &DiscoveredPlugin) -> bool {
-    plugin.manifest.plugin_type == PLUGIN_TYPE_DANMAKU
-        && plugin.manifest.category == PLUGIN_CATEGORY_MEDIA
-        && plugin
-            .manifest
-            .capabilities
-            .iter()
-            .any(|capability| capability == DANMAKU_MATCH_CAPABILITY)
-}
-
-fn is_chapter_detector_plugin(plugin: &DiscoveredPlugin) -> bool {
-    plugin.manifest.plugin_type == PLUGIN_TYPE_CHAPTER_DETECTOR
-        && plugin.manifest.category == PLUGIN_CATEGORY_MEDIA
-        && plugin.manifest.capabilities.iter().any(|capability| {
-            capability == CHAPTER_DETECT_CAPABILITY || capability == CHAPTER_LOOKUP_CAPABILITY
-        })
-}
-
-fn is_chapter_lookup_plugin(plugin: &DiscoveredPlugin) -> bool {
-    is_chapter_detector_plugin(plugin)
-        && plugin
-            .manifest
-            .capabilities
-            .iter()
-            .any(|capability| capability == CHAPTER_LOOKUP_CAPABILITY)
-}
-
-fn is_notification_plugin(plugin: &DiscoveredPlugin) -> bool {
-    plugin.manifest.plugin_type == PLUGIN_TYPE_NOTIFICATION
-        && plugin.manifest.category == PLUGIN_CATEGORY_NOTIFICATION
-        && plugin
-            .manifest
-            .capabilities
-            .iter()
-            .any(|capability| capability == NOTIFICATION_SEND_CAPABILITY)
-}
-
-fn is_data_migration_plugin(plugin: &DiscoveredPlugin) -> bool {
-    plugin.manifest.plugin_type == PLUGIN_TYPE_DATA_MIGRATION
-        && plugin.manifest.category == PLUGIN_CATEGORY_MIGRATION
-        && plugin
-            .manifest
-            .capabilities
-            .iter()
-            .any(|capability| capability == EMBY_MIGRATION_CAPABILITY)
-}
-
-fn validate_chapter_detect_request(
-    request: &ChapterDetectRpcRequest,
-) -> Result<(), PluginServiceError> {
-    if !(2..=64).contains(&request.episodes.len())
-        || !(150_000_000..=3_000_000_000).contains(&request.intro_window_ticks)
-        || !(150_000_000..=6_000_000_000).contains(&request.credits_window_ticks)
-        || !(10_000_000..=1_200_000_000).contains(&request.minimum_match_duration_ticks)
-        || !request.match_threshold.is_finite()
-        || !(0.0..=1.0).contains(&request.match_threshold)
-    {
-        return Err(PluginServiceError::InvalidResponse);
-    }
-    let mut keys = HashSet::new();
-    for episode in &request.episodes {
-        let intro_bytes = BASE64.decode(&episode.intro_fingerprint_base64).ok();
-        let credits_bytes = BASE64.decode(&episode.credits_fingerprint_base64).ok();
-        if episode.key.is_empty()
-            || episode.key.len() > 128
-            || !keys.insert(episode.key.clone())
-            || episode.sample_rate != CHAPTER_FINGERPRINT_SAMPLE_RATE
-            || episode.fingerprint_point_duration_ticks != CHAPTER_FINGERPRINT_POINT_DURATION_TICKS
-            || episode.intro_window_start_ticks < 0
-            || episode.credits_window_start_ticks < 0
-            || !(1..=request.intro_window_ticks).contains(&episode.intro_window_duration_ticks)
-            || !(1..=request.credits_window_ticks).contains(&episode.credits_window_duration_ticks)
-            || episode.intro_fingerprint_base64.len() > 512 * 1024
-            || episode.credits_fingerprint_base64.len() > 512 * 1024
-            || intro_bytes.as_ref().is_none_or(|bytes| {
-                bytes.is_empty()
-                    || bytes.len() > 384 * 1024
-                    || bytes.len() % std::mem::size_of::<u32>() != 0
-            })
-            || credits_bytes.as_ref().is_none_or(|bytes| {
-                bytes.is_empty()
-                    || bytes.len() > 384 * 1024
-                    || bytes.len() % std::mem::size_of::<u32>() != 0
-            })
-        {
-            return Err(PluginServiceError::InvalidResponse);
-        }
-    }
-    Ok(())
-}
-
-fn validate_chapter_lookup_request(
-    request: &ChapterLookupRpcRequest,
-) -> Result<(), PluginServiceError> {
-    if !(1..=64).contains(&request.episodes.len()) {
-        return Err(PluginServiceError::InvalidResponse);
-    }
-    let mut keys = HashSet::new();
-    for episode in &request.episodes {
-        let valid_imdb = episode.imdb_id.as_deref().is_none_or(|value| {
-            !value.is_empty()
-                && value.len() <= 32
-                && value.starts_with("tt")
-                && value[2..]
-                    .chars()
-                    .all(|character| character.is_ascii_digit())
-        });
-        if episode.key.is_empty()
-            || episode.key.len() > 128
-            || !keys.insert(episode.key.clone())
-            || episode
-                .tmdb_id
-                .is_some_and(|value| !(1..=2_000_000_000).contains(&value))
-            || episode
-                .tvdb_id
-                .is_some_and(|value| !(1..=2_000_000_000).contains(&value))
-            || !valid_imdb
-            || !(0..=1000).contains(&episode.season_number)
-            || !(0..=10000).contains(&episode.episode_number)
-            || episode
-                .duration_ticks
-                .is_some_and(|value| !(1..=3_600_000_000_000).contains(&value))
-            || (episode.tmdb_id.is_none() && episode.tvdb_id.is_none() && episode.imdb_id.is_none())
-        {
-            return Err(PluginServiceError::InvalidResponse);
-        }
-    }
-    Ok(())
-}
-
-fn validate_chapter_lookup_result(
-    request: &ChapterLookupRpcRequest,
-    result: &ChapterLookupRpcResult,
-) -> Result<(), PluginServiceError> {
-    if result.markers.len() > request.episodes.len().saturating_mul(3) {
-        return Err(PluginServiceError::InvalidResponse);
-    }
-    let episodes = request
-        .episodes
-        .iter()
-        .map(|episode| (episode.key.as_str(), episode))
-        .collect::<std::collections::HashMap<_, _>>();
-    let mut marker_keys = HashSet::new();
-    for marker in &result.markers {
-        let Some(episode) = episodes.get(marker.key.as_str()) else {
-            return Err(PluginServiceError::InvalidResponse);
-        };
-        if marker.start_position_ticks < 0
-            || !marker.confidence.is_finite()
-            || !(0.0..=1.0).contains(&marker.confidence)
-            || marker
-                .name
-                .as_ref()
-                .is_some_and(|name| name.chars().count() > 256)
-            || !marker_keys.insert((marker.key.as_str(), marker.marker_type))
-            || episode
-                .duration_ticks
-                .is_some_and(|duration| marker.start_position_ticks > duration)
-        {
-            return Err(PluginServiceError::InvalidResponse);
-        }
-    }
-    Ok(())
-}
-
-fn validate_chapter_detect_result(
-    request: &ChapterDetectRpcRequest,
-    result: &ChapterDetectRpcResult,
-) -> Result<(), PluginServiceError> {
-    if result.markers.len() > request.episodes.len().saturating_mul(3) {
-        return Err(PluginServiceError::InvalidResponse);
-    }
-    let episodes = request
-        .episodes
-        .iter()
-        .map(|episode| (episode.key.as_str(), episode))
-        .collect::<std::collections::HashMap<_, _>>();
-    let mut marker_keys = HashSet::new();
-    for marker in &result.markers {
-        let Some(episode) = episodes.get(marker.key.as_str()) else {
-            return Err(PluginServiceError::InvalidResponse);
-        };
-        if marker.start_position_ticks < 0
-            || !marker.confidence.is_finite()
-            || !(0.0..=1.0).contains(&marker.confidence)
-            || marker
-                .name
-                .as_ref()
-                .is_some_and(|name| name.chars().count() > 256)
-        {
-            return Err(PluginServiceError::InvalidResponse);
-        }
-        if !marker_keys.insert((marker.key.as_str(), marker.marker_type)) {
-            return Err(PluginServiceError::InvalidResponse);
-        }
-        let valid_range = match marker.marker_type {
-            crate::application::plugin_protocol::ChapterDetectMarkerType::IntroStart
-            | crate::application::plugin_protocol::ChapterDetectMarkerType::IntroEnd => {
-                marker.start_position_ticks >= episode.intro_window_start_ticks
-                    && marker.start_position_ticks
-                        <= episode
-                            .intro_window_start_ticks
-                            .saturating_add(episode.intro_window_duration_ticks)
-            }
-            crate::application::plugin_protocol::ChapterDetectMarkerType::CreditsStart => {
-                marker.start_position_ticks >= episode.credits_window_start_ticks
-                    && marker.start_position_ticks
-                        <= episode
-                            .credits_window_start_ticks
-                            .saturating_add(episode.credits_window_duration_ticks)
-            }
-        };
-        if !valid_range {
-            return Err(PluginServiceError::InvalidResponse);
-        }
-    }
-    Ok(())
-}
-
-impl From<StorageError> for PluginServiceError {
-    fn from(error: StorageError) -> Self {
-        Self::Storage(error)
-    }
-}
-
-#[cfg(test)]
-mod plugin_update_tests {
-    use serde_json::{Map, json};
-
-    use super::super::plugin_store::is_newer_version;
-    use super::{
-        PluginServiceError, TMDB_PLUGIN_ID, normalize_plugin_config_for_fields,
-        reject_direct_image_config_values, validate_config_values,
-    };
-    use crate::application::plugin_protocol::{PluginConfigField, PluginConfigOption};
-
-    #[test]
-    fn compares_numeric_plugin_versions_without_lexical_ordering() {
-        assert!(is_newer_version("0.2.0", "0.1.0"));
-        assert!(is_newer_version("0.10.0", "0.9.0"));
-        assert!(!is_newer_version("1.0.0", "1.0.1"));
-        assert!(!is_newer_version("1.0.0", "1.0.0"));
-    }
-
-    #[test]
-    fn compares_semver_prereleases_and_rejects_non_semver_versions() {
-        assert!(is_newer_version("1.0.0", "1.0.0-rc.1"));
-        assert!(!is_newer_version("1.0.0-rc.1", "1.0.0"));
-        assert!(!is_newer_version("1.0.0+build.2", "1.0.0+build.1"));
-        assert!(!is_newer_version("build-b", "build-a"));
-        assert!(!is_newer_version("1.0.1", "01.0.0"));
-    }
-
-    #[test]
-    fn normalizes_legacy_tmdb_regional_languages_to_language_groups() {
-        let language_options: Vec<PluginConfigOption> = [
-            ("zh-CN", "简体中文"),
-            ("zh-TW", "繁體中文"),
-            ("en-US", "英语 (English)"),
-        ]
-        .into_iter()
-        .map(|(value, label)| PluginConfigOption {
-            value: value.to_owned(),
-            label: label.to_owned(),
-        })
-        .collect();
-        let fields = vec![
-            PluginConfigField {
-                key: "preferredLanguage".to_owned(),
-                options: language_options.clone(),
-                ..PluginConfigField::default()
-            },
-            PluginConfigField {
-                key: "fallbackLanguages".to_owned(),
-                options: language_options,
-                multiple: true,
-                ..PluginConfigField::default()
-            },
-        ];
-        let values = Map::from_iter([
-            ("preferredLanguage".to_owned(), json!("en-GB")),
-            (
-                "fallbackLanguages".to_owned(),
-                json!(["zh-SG", "zh-HK", "en-AU"]),
-            ),
-        ]);
-
-        let normalized = normalize_plugin_config_for_fields(TMDB_PLUGIN_ID, &fields, values);
-
-        assert_eq!(normalized["preferredLanguage"], "en-US");
-        assert_eq!(normalized["fallbackLanguages"], json!(["zh-CN", "zh-TW"]));
-    }
-
-    #[test]
-    fn image_config_values_accept_only_opaque_sha256_asset_ids() {
-        let fields = vec![PluginConfigField {
-            key: "customImage".to_owned(),
-            input_type: "image".to_owned(),
-            ..PluginConfigField::default()
-        }];
-        let asset_id = format!("sha256:{}", "a".repeat(64));
-        let accepted = Map::from_iter([("customImage".to_owned(), json!(asset_id))]);
-        assert!(validate_config_values(&fields, &accepted).is_ok());
-
-        for value in [
-            json!("../secret"),
-            json!("https://images.example.com/custom.jpg"),
-            json!(format!("sha256:{}", "A".repeat(64))),
-            json!(format!("sha256:{}", "a".repeat(63))),
-            json!(null),
-        ] {
-            let values = Map::from_iter([("customImage".to_owned(), value)]);
-            assert!(matches!(
-                validate_config_values(&fields, &values),
-                Err(PluginServiceError::InvalidConfig)
-            ));
-        }
-    }
-
-    #[test]
-    fn generic_plugin_config_updates_cannot_set_host_managed_images() {
-        let fields = vec![PluginConfigField {
-            key: "customImage".to_owned(),
-            input_type: "image".to_owned(),
-            ..PluginConfigField::default()
-        }];
-        let values = Map::from_iter([(
-            "customImage".to_owned(),
-            json!(format!("sha256:{}", "a".repeat(64))),
-        )]);
-
-        assert!(matches!(
-            reject_direct_image_config_values(&fields, &values),
-            Err(PluginServiceError::InvalidConfig)
-        ));
-    }
-}
-
-#[cfg(test)]
-mod plugin_discovery_tests {
-    use serde_json::{Map, json};
-    use tempfile::tempdir;
-
-    use super::{PluginService, discover_plugin_catalog};
-    use crate::{
-        application::libraries::LibraryService, config::Config, library::LibraryKind,
-        storage::Database,
-    };
-
-    /// The login-background refresh loop must be stoppable: its handle used to be dropped.
-    #[tokio::test]
-    async fn the_login_background_worker_stops_on_shutdown()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let root = tempdir()?;
-        let config = Config {
-            http_addr: "127.0.0.1:8097".parse()?,
-            config_dir: root.path().join("config"),
-        };
-        let database = Database::connect(&config).await?;
-        let service = PluginService::new(database, config.config_dir.clone());
-        // The periodic wake is fifteen minutes away, so returning at all proves the stop signal
-        // reaches the loop.
-        assert!(
-            super::LOGIN_BACKGROUND_REFRESH_INTERVAL >= std::time::Duration::from_secs(300),
-            "the login background refresh must stay a slow fallback"
-        );
-        tokio::time::timeout(std::time::Duration::from_secs(2), service.shutdown())
-            .await
-            .expect("shutdown must stop the login background worker");
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn discovers_a_catalog_through_the_async_boundary() {
-        let root = tempdir().expect("temporary plugin directory should be created");
-
-        let catalog = discover_plugin_catalog(root.path().to_owned(), None)
-            .await
-            .expect("plugin discovery should complete");
-
-        assert!(catalog.plugins.is_empty());
-        assert!(catalog.failures.is_empty());
-    }
-
-    #[tokio::test]
-    async fn writing_plugin_config_advances_the_scraper_client_revision()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let root = tempdir()?;
-        let config = Config {
-            http_addr: "127.0.0.1:8097".parse()?,
-            config_dir: root.path().join("config"),
-        };
-        let database = Database::connect(&config).await?;
-        let service = PluginService::new(database, config.config_dir.clone());
-        let revision = service.scraper_client_revision();
-
-        service
-            .write_plugin_config("org.example.scraper", &Map::new())
-            .await?;
-
-        assert_ne!(revision, service.scraper_client_revision());
-        Ok(())
-    }
-
-    #[cfg(unix)]
-    const SCRAPER_STUB_PLUGIN_ID: &str = "org.example.scraper";
-
-    /// Installs a scraper stub whose `metadata.images` answer carries the width supplied by the
-    /// script, and returns a service that can call it.
-    #[cfg(unix)]
-    async fn install_scraper_stub(
-        root: &std::path::Path,
-        script: &str,
-    ) -> Result<PluginService, Box<dyn std::error::Error>> {
-        use std::os::unix::fs::PermissionsExt;
-
-        let config_dir = root.join("config");
-        let plugin_dir = config_dir.join(format!("plugins/{SCRAPER_STUB_PLUGIN_ID}"));
-        tokio::fs::create_dir_all(plugin_dir.join("binaries")).await?;
-        let entrypoint = plugin_dir.join("binaries/plugin");
-        tokio::fs::write(&entrypoint, script).await?;
-        tokio::fs::set_permissions(&entrypoint, std::fs::Permissions::from_mode(0o700)).await?;
-        tokio::fs::write(
-            plugin_dir.join("manifest.json"),
-            serde_json::to_vec_pretty(&json!({
-                "formatVersion": 1,
-                "id": SCRAPER_STUB_PLUGIN_ID,
-                "name": "Scraper stub",
-                "version": "1.0.0",
-                "apiVersion": 1,
-                "runtime": {"kind": "process", "entrypoint": "binaries/plugin"},
-                "type": "metadata",
-                "category": "SCRAPER",
-                "providerKey": "example",
-                "supportedItemTypes": ["Movie"],
-                "capabilities": ["metadata.images"],
-                "configFields": [{
-                    "key": "minWidth",
-                    "label": "Minimum width",
-                    "type": "number",
-                    "required": false,
-                    "defaultValue": 1000,
-                    "minimum": 0,
-                    "maximum": 8192
-                }],
-                "permissions": {"network": [], "filesystem": []},
-                "files": []
-            }))?,
-        )
-        .await?;
-
-        let config = Config {
-            http_addr: "127.0.0.1:8097".parse()?,
-            config_dir: config_dir.clone(),
-        };
-        let database = Database::connect(&config).await?;
-        let service =
-            PluginService::new_without_login_background_worker_for_test(database, config_dir);
-        service.install(SCRAPER_STUB_PLUGIN_ID).await?;
-        Ok(service)
-    }
-
-    /// Saving a scraper plugin's config must drop that plugin's cached responses.
-    ///
-    /// The stub answers `metadata.images` from the config file it receives through
-    /// `LUX_PLUGIN_CONFIG_PATH` and appends one line per real RPC, so the second call before the
-    /// config change proves the response cache is used and the call after it proves the plugin is
-    /// asked again.
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn saving_scraper_config_invalidates_the_plugin_response_cache()
-    -> Result<(), Box<dyn std::error::Error>> {
-        use crate::application::scraper::{ScraperImageRequest, ScraperItemType};
-
-        let root = tempdir()?;
-        let call_log = root.path().join("plugin-calls.log");
-        let script = r#"#!/bin/sh
-while IFS= read -r line; do
-  id=$(printf '%s' "$line" | sed -n 's/^{"id":"\([^"]*\)".*/\1/p')
-  case "$line" in
-    *'"metadata.images"'*)
-      printf 'call\n' >> "__CALL_LOG__"
-      min_width=1000
-      if [ -f "$LUX_PLUGIN_CONFIG_PATH" ]; then
-        saved=$(sed -n 's/.*"minWidth"[[:space:]]*:[[:space:]]*\([0-9][0-9]*\).*/\1/p' "$LUX_PLUGIN_CONFIG_PATH")
-        if [ -n "$saved" ]; then min_width="$saved"; fi
-      fi
-      printf '{"id":"%s","result":{"images":[{"Type":"Poster","Url":"https://images.example.test/poster.jpg","Width":%s,"Height":1500}],"originalLanguageMode":false}}\n' "$id" "$min_width"
-      ;;
-    *)
-      printf '{"id":"%s","error":{"code":"PLUGIN_UNSUPPORTED_METHOD","message":"unsupported"}}\n' "$id"
-      ;;
-  esac
-done
-"#
-        .replace(
-            "__CALL_LOG__",
-            call_log.to_str().ok_or("non-utf8 call log path")?,
-        );
-        let service = install_scraper_stub(root.path(), &script).await?;
-        let client = service.scraper_client(SCRAPER_STUB_PLUGIN_ID).await?;
-        let request = || ScraperImageRequest::new(ScraperItemType::Movie, "603", "zh-CN");
-
-        let first = client.images(request()).await?;
-        assert_eq!(first.images[0].width, Some(1000));
-        let cached = client.images(request()).await?;
-        assert_eq!(cached.images[0].width, Some(1000));
-        let calls_before = tokio::fs::read_to_string(&call_log)
-            .await
-            .unwrap_or_default()
-            .lines()
-            .count();
-        assert_eq!(
-            calls_before, 1,
-            "the repeated call should hit the response cache instead of the plugin"
-        );
-
-        service
-            .update_dynamic_config(
-                SCRAPER_STUB_PLUGIN_ID,
-                serde_json::Map::from_iter([("minWidth".to_owned(), json!(1500))]),
-            )
-            .await?;
-
-        let refreshed = client.images(request()).await?;
-        assert_eq!(
-            refreshed.images[0].width,
-            Some(1500),
-            "the next scrape must use the saved plugin configuration"
-        );
-        let calls_after = tokio::fs::read_to_string(&call_log)
-            .await
-            .unwrap_or_default()
-            .lines()
-            .count();
-        assert_eq!(
-            calls_after, 2,
-            "the config change should force another plugin RPC"
-        );
-        Ok(())
-    }
-
-    /// A plugin process keeps the configuration it read when it started, so a scrape that runs
-    /// between the config write (and its first cache clear) and `restart()` can cache a response
-    /// produced under the old config. Restart must clear that response once the process has been
-    /// replaced, otherwise it survives until the 24h TTL.
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn restart_clears_responses_produced_between_config_save_and_restart()
-    -> Result<(), Box<dyn std::error::Error>> {
-        use crate::application::scraper::{ScraperImageRequest, ScraperItemType};
-
-        let root = tempdir()?;
-        let call_log = root.path().join("plugin-calls.log");
-        // Snapshot the config at process start, like a real plugin that reads
-        // `LUX_PLUGIN_CONFIG_PATH` once while starting up.
-        let script = r#"#!/bin/sh
-min_width=1000
-if [ -f "$LUX_PLUGIN_CONFIG_PATH" ]; then
-  saved=$(sed -n 's/.*"minWidth"[[:space:]]*:[[:space:]]*\([0-9][0-9]*\).*/\1/p' "$LUX_PLUGIN_CONFIG_PATH")
-  if [ -n "$saved" ]; then min_width="$saved"; fi
-fi
-while IFS= read -r line; do
-  id=$(printf '%s' "$line" | sed -n 's/^{"id":"\([^"]*\)".*/\1/p')
-  case "$line" in
-    *'"metadata.images"'*)
-      printf 'call\n' >> "__CALL_LOG__"
-      printf '{"id":"%s","result":{"images":[{"Type":"Poster","Url":"https://images.example.test/poster.jpg","Width":%s,"Height":1500}],"originalLanguageMode":false}}\n' "$id" "$min_width"
-      ;;
-    *)
-      printf '{"id":"%s","error":{"code":"PLUGIN_UNSUPPORTED_METHOD","message":"unsupported"}}\n' "$id"
-      ;;
-  esac
-done
-"#
-        .replace(
-            "__CALL_LOG__",
-            call_log.to_str().ok_or("non-utf8 call log path")?,
-        );
-        let service = install_scraper_stub(root.path(), &script).await?;
-        let client = service.scraper_client(SCRAPER_STUB_PLUGIN_ID).await?;
-        let request = || ScraperImageRequest::new(ScraperItemType::Movie, "603", "zh-CN");
-
-        let first = client.images(request()).await?;
-        assert_eq!(first.images[0].width, Some(1000));
-
-        service
-            .update_dynamic_config(
-                SCRAPER_STUB_PLUGIN_ID,
-                serde_json::Map::from_iter([("minWidth".to_owned(), json!(1500))]),
-            )
-            .await?;
-        // The old process still answers with its startup snapshot after the immediate clear.
-        let stale = client.images(request()).await?;
-        assert_eq!(
-            stale.images[0].width,
-            Some(1000),
-            "the old process should still answer with the pre-change config"
-        );
-
-        service.restart(SCRAPER_STUB_PLUGIN_ID).await;
-
-        let refreshed = client.images(request()).await?;
-        assert_eq!(
-            refreshed.images[0].width,
-            Some(1500),
-            "restart must clear the response cached by the old process after it stops"
-        );
-        let calls = tokio::fs::read_to_string(&call_log)
-            .await
-            .unwrap_or_default()
-            .lines()
-            .count();
-        assert_eq!(calls, 3, "the post-restart call should reach a new process");
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn listing_plugins_reads_library_options_once_per_plugin()
-    -> Result<(), Box<dyn std::error::Error>> {
-        const FIRST_PLUGIN_ID: &str = "org.lux.test-library-options-one";
-        const SECOND_PLUGIN_ID: &str = "org.lux.test-library-options-two";
-
-        let root = tempdir()?;
-        let config_dir = root.path().join("config");
-        for (plugin_id, name) in [
-            (FIRST_PLUGIN_ID, "Library options one"),
-            (SECOND_PLUGIN_ID, "Library options two"),
-        ] {
-            let plugin_dir = config_dir.join(format!("plugins/{plugin_id}/binaries"));
-            tokio::fs::create_dir_all(&plugin_dir).await?;
-            tokio::fs::write(plugin_dir.join("plugin"), b"placeholder").await?;
-            let task_type = format!("LIBRARY_OPTIONS_TASK_{}", plugin_id.replace('.', "_"));
-            tokio::fs::write(
-                config_dir.join(format!("plugins/{plugin_id}/manifest.json")),
-                serde_json::to_vec_pretty(&json!({
-                    "formatVersion": 1,
-                    "id": plugin_id,
-                    "name": name,
-                    "version": "1.0.0",
-                    "apiVersion": 1,
-                    "runtime": {"kind": "process", "entrypoint": "binaries/plugin"},
-                    "type": "metadata",
-                    "category": "SCRAPER",
-                    "capabilities": ["metadata.search"],
-                    "supportedItemTypes": ["Movie"],
-                    "configFields": [{
-                        "key": "libraryIds",
-                        "label": "媒体库",
-                        "type": "select",
-                        "multiple": true,
-                        "optionsSource": "media-libraries"
-                    }, {
-                        "key": "schedule",
-                        "label": "Schedule",
-                        "type": "text",
-                        "defaultValue": "0 2 * * *"
-                    }],
-                    "scheduledTasks": [{
-                        "taskType": task_type,
-                        "ownerType": "GLOBAL",
-                        "name": "Library options task",
-                        "description": "Library options task",
-                        "scheduleConfigKey": "schedule",
-                        "defaultSchedule": "0 2 * * *",
-                        "requiredConfigKeys": [],
-                        "resourceLimit": {}
-                    }],
-                    "permissions": {"network": [], "filesystem": []},
-                    "files": []
-                }))?,
-            )
-            .await?;
-        }
-
-        let config = Config {
-            http_addr: "127.0.0.1:8097".parse()?,
-            config_dir: config_dir.clone(),
-        };
-        let database = Database::connect(&config).await?;
-        LibraryService::new(database.clone())
-            .create_library("Movies", LibraryKind::Movie, false)
-            .await?;
-        let service = PluginService::new(database.clone(), config_dir);
-        service.install(FIRST_PLUGIN_ID).await?;
-        service.install(SECOND_PLUGIN_ID).await?;
-
-        database.reset_query_count();
-        let page = service.list_installed(0, 20).await?;
-
-        assert_eq!(page.plugins.len(), 2);
-        assert_eq!(
-            database.query_count(),
-            3,
-            "the library list and scraper associations should be loaded once per page"
-        );
-        database.reset_query_count();
-        service.sync_manifest_scheduled_tasks().await?;
-        assert_eq!(
-            database.query_count(),
-            13,
-            "scheduled task sync should reuse one library options snapshot"
-        );
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn strm_resolver_availability_reads_installation_statuses_once()
-    -> Result<(), Box<dyn std::error::Error>> {
-        const FIRST_PLUGIN_ID: &str = "org.lux.test-strm-resolver-one";
-        const SECOND_PLUGIN_ID: &str = "org.lux.test-strm-resolver-two";
-
-        let root = tempdir()?;
-        let config_dir = root.path().join("config");
-        for (plugin_id, name) in [
-            (FIRST_PLUGIN_ID, "STRM resolver one"),
-            (SECOND_PLUGIN_ID, "STRM resolver two"),
-        ] {
-            let plugin_dir = config_dir.join(format!("plugins/{plugin_id}/binaries"));
-            tokio::fs::create_dir_all(&plugin_dir).await?;
-            tokio::fs::write(plugin_dir.join("plugin"), b"placeholder").await?;
-            tokio::fs::write(
-                config_dir.join(format!("plugins/{plugin_id}/manifest.json")),
-                serde_json::to_vec_pretty(&json!({
-                    "formatVersion": 1,
-                    "id": plugin_id,
-                    "name": name,
-                    "version": "1.0.0",
-                    "apiVersion": 1,
-                    "runtime": {"kind": "process", "entrypoint": "binaries/plugin"},
-                    "type": "strm_resolver",
-                    "category": "MEDIA",
-                    "capabilities": ["strm.resolve"],
-                    "permissions": {"network": [], "filesystem": []},
-                    "files": []
-                }))?,
-            )
-            .await?;
-        }
-
-        let config = Config {
-            http_addr: "127.0.0.1:8097".parse()?,
-            config_dir: config_dir.clone(),
-        };
-        let database = Database::connect(&config).await?;
-        let service = PluginService::new_without_login_background_worker_for_test(
-            database.clone(),
-            config_dir,
-        );
-        service.install(FIRST_PLUGIN_ID).await?;
-        service.install(SECOND_PLUGIN_ID).await?;
-
-        database.reset_query_count();
-        assert_eq!(
-            service.available_strm_resolver_ids().await?,
-            vec![FIRST_PLUGIN_ID, SECOND_PLUGIN_ID]
-        );
-        assert_eq!(
-            database.query_count(),
-            1,
-            "resolver availability should batch installation status reads"
-        );
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn legacy_chapter_selection_migration_batches_library_updates()
-    -> Result<(), Box<dyn std::error::Error>> {
-        const PLUGIN_ID: &str = "org.lux.test-chapter-detector";
-
-        let root = tempdir()?;
-        let config_dir = root.path().join("config");
-        let plugin_dir = config_dir.join(format!("plugins/{PLUGIN_ID}/binaries"));
-        tokio::fs::create_dir_all(&plugin_dir).await?;
-        tokio::fs::write(plugin_dir.join("plugin"), b"placeholder").await?;
-        tokio::fs::write(
-            config_dir.join(format!("plugins/{PLUGIN_ID}/manifest.json")),
-            serde_json::to_vec_pretty(&json!({
-                "formatVersion": 1,
-                "id": PLUGIN_ID,
-                "name": "Test chapter detector",
-                "version": "1.0.0",
-                "apiVersion": 1,
-                "runtime": {"kind": "process", "entrypoint": "binaries/plugin"},
-                "type": "chapter_detector",
-                "category": "MEDIA",
-                "supportedMediaSourceKinds": ["LOCAL_FILE"],
-                "capabilities": ["chapters.detect"],
-                "permissions": {"network": [], "filesystem": []},
-                "files": []
-            }))?,
-        )
-        .await?;
-
-        let config = Config {
-            http_addr: "127.0.0.1:8097".parse()?,
-            config_dir: config_dir.clone(),
-        };
-        let database = Database::connect(&config).await?;
-        let libraries = LibraryService::new(database.clone());
-        let first = libraries
-            .create_library("Series one", LibraryKind::Series, false)
-            .await?;
-        let second = libraries
-            .create_library("Series two", LibraryKind::Series, false)
-            .await?;
-        let movie = libraries
-            .create_library("Movie", LibraryKind::Movie, false)
-            .await?;
-        let assigned = libraries
-            .create_library("Already assigned", LibraryKind::Series, false)
-            .await?;
-        sqlx::query("UPDATE libraries SET chapter_source_id = ? WHERE id = ?")
-            .bind("existing-source")
-            .bind(assigned.id.to_string())
-            .execute(database.pool())
-            .await?;
-        tokio::fs::create_dir_all(config_dir.join("plugin-config")).await?;
-        tokio::fs::write(
-            config_dir.join(format!("plugin-config/{PLUGIN_ID}.json")),
-            serde_json::to_vec(&json!({
-                "libraryIds": [
-                    first.id.to_string(),
-                    second.id.to_string(),
-                    movie.id.to_string(),
-                    assigned.id.to_string(),
-                    first.id.to_string()
-                ]
-            }))?,
-        )
-        .await?;
-
-        let service = PluginService::new_without_login_background_worker_for_test(
-            database.clone(),
-            config_dir,
-        );
-        service.install(PLUGIN_ID).await?;
-
-        database.reset_query_count();
-        service.migrate_legacy_chapter_source_selections().await?;
-        assert_eq!(
-            database.query_count(),
-            2,
-            "legacy chapter migration should batch library source updates"
-        );
-        for library_id in [first.id, second.id] {
-            let source: Option<String> =
-                sqlx::query_scalar("SELECT chapter_source_id FROM libraries WHERE id = ?")
-                    .bind(library_id.to_string())
-                    .fetch_one(database.pool())
-                    .await?;
-            assert_eq!(source.as_deref(), Some(PLUGIN_ID));
-        }
-        let movie_source: Option<String> =
-            sqlx::query_scalar("SELECT chapter_source_id FROM libraries WHERE id = ?")
-                .bind(movie.id.to_string())
-                .fetch_one(database.pool())
-                .await?;
-        assert!(movie_source.is_none());
-        let assigned_source: Option<String> =
-            sqlx::query_scalar("SELECT chapter_source_id FROM libraries WHERE id = ?")
-                .bind(assigned.id.to_string())
-                .fetch_one(database.pool())
-                .await?;
-        assert_eq!(assigned_source.as_deref(), Some("existing-source"));
-        Ok(())
-    }
-
-    /// The notification target credential is per destination, not plugin configuration. A notifier
-    /// that declares `secret` must still count as configured, and the credential field must be
-    /// exposed separately so the admin page can ask for it once per destination.
-    #[tokio::test]
-    async fn notification_providers_report_the_target_credential_separately()
-    -> Result<(), Box<dyn std::error::Error>> {
-        const PLUGIN_ID: &str = "org.lux.test-notifier-credential";
-
-        let root = tempdir()?;
-        let config_dir = root.path().join("config");
-        let plugin_dir = config_dir.join(format!("plugins/{PLUGIN_ID}/binaries"));
-        tokio::fs::create_dir_all(&plugin_dir).await?;
-        tokio::fs::write(plugin_dir.join("plugin"), b"placeholder").await?;
-        tokio::fs::write(
-            config_dir.join(format!("plugins/{PLUGIN_ID}/manifest.json")),
-            serde_json::to_vec_pretty(&json!({
-                "formatVersion": 1,
-                "id": PLUGIN_ID,
-                "name": "Test notifier",
-                "version": "1.0.0",
-                "apiVersion": 1,
-                "runtime": {"kind": "process", "entrypoint": "binaries/plugin"},
-                "type": "notification",
-                "category": "NOTIFICATION",
-                "capabilities": ["notification.send"],
-                "configFields": [{
-                    "key": "serverUrl",
-                    "label": "服务地址",
-                    "type": "text",
-                    "required": true
-                }, {
-                    "key": "secret",
-                    "label": "设备密钥",
-                    "type": "password",
-                    "required": true,
-                    "sensitive": true
-                }],
-                "permissions": {"network": [], "filesystem": []},
-                "files": []
-            }))?,
-        )
-        .await?;
-
-        let config = Config {
-            http_addr: "127.0.0.1:8097".parse()?,
-            config_dir: config_dir.clone(),
-        };
-        let database = Database::connect(&config).await?;
-        let service = PluginService::new_without_login_background_worker_for_test(
-            database.clone(),
-            config_dir,
-        );
-        service.install(PLUGIN_ID).await?;
-
-        let page = service.list_notification_plugins(0, 20).await?;
-
-        assert_eq!(page.plugins.len(), 1);
-        let view = &page.plugins[0];
-        assert!(
-            view.config_fields.iter().all(|field| field.key != "secret"),
-            "the target credential must not be plugin-level configuration"
-        );
-        let secret_field = view
-            .secret_field
-            .as_ref()
-            .expect("the credential metadata must be exposed");
-        assert_eq!(secret_field.key, "secret");
-        assert_eq!(secret_field.label, "设备密钥");
-        assert!(secret_field.required);
-        assert!(
-            view.configured,
-            "a missing per-destination credential must not mark the notifier unconfigured"
-        );
-        Ok(())
-    }
 }
