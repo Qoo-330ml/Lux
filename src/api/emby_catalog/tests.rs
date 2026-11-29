@@ -78,7 +78,7 @@ mod page_params_tests {
 }
 
 #[cfg(test)]
-mod tests {
+mod dto_tests {
     use std::collections::BTreeMap;
 
     use axum::http::StatusCode;
