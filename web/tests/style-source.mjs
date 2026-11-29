@@ -19,9 +19,13 @@ function queryNeedle(query) {
   return trimmed.startsWith("@media") ? trimmed : `@media ${trimmed}`;
 }
 
-// react.css is loaded by the app shell and route stylesheets after it, so keep
-// the base file first and let route files win, matching the browser cascade.
-const files = [baseStylesheet, ...walk(sourceRoot).sort().filter((file) => file !== baseStylesheet)];
+// Base styles (reset/tokens imported by react.css) come first, followed by
+// react.css and route stylesheets, matching the browser cascade.
+const stylesDir = path.join(sourceRoot, "styles") + path.sep;
+const allDiscovered = walk(sourceRoot).sort();
+const leadingStyles = allDiscovered.filter((file) => file.startsWith(stylesDir));
+const trailingStyles = allDiscovered.filter((file) => file !== baseStylesheet && !file.startsWith(stylesDir));
+const files = [...leadingStyles, baseStylesheet, ...trailingStyles];
 
 // Tests assert source-level CSS contracts. Route CSS is split out of react.css,
 // so expose every stylesheet as one searchable source.

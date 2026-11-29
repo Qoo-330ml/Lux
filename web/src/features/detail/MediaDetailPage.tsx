@@ -65,7 +65,7 @@ function MediaDetailContent({ media }: { media: MediaItem }) {
           <MediaEpisodesSection item={media}>
           {mediaTagline ? (
             <div className="lux-detail-tagline-wrap">
-              <div className="lux-detail-tagline lux-media-nfo-tagline font-serif">
+              <div className="lux-detail-tagline lux-media-nfo-tagline">
                 <span className="lux-tagline-quote" aria-hidden="true">“</span>
                 <span className="lux-tagline-text">{mediaTagline}</span>
                 <span className="lux-tagline-quote" aria-hidden="true">”</span>

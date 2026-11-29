@@ -1,6 +1,5 @@
-@layer theme, base, components, utilities;
-@import "tailwindcss/theme.css" layer(theme);
-@import "tailwindcss/preflight.css" layer(base);
+@layer base;
+@import "./styles/reset.css";
 @import "./lux-fonts.css";
 
 :root {
