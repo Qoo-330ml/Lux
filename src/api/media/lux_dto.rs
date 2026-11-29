@@ -26,12 +26,12 @@ pub(in super::super) fn page_params(
 }
 
 pub(in super::super) async fn lux_catalog_items_json_for_user(
-    database: &Database,
+    catalog: &CatalogService,
     user_id: &str,
     items: &[CatalogItem],
 ) -> Result<Vec<Value>, StorageError> {
     lux_catalog_items_json_for_user_with_projection(
-        database,
+        catalog,
         user_id,
         items,
         crate::application::catalog::CatalogItemProjection::Full,
@@ -40,23 +40,23 @@ pub(in super::super) async fn lux_catalog_items_json_for_user(
 }
 
 pub(in super::super) async fn lux_catalog_items_json_for_user_with_projection(
-    database: &Database,
+    catalog: &CatalogService,
     user_id: &str,
     items: &[CatalogItem],
     projection: crate::application::catalog::CatalogItemProjection,
 ) -> Result<Vec<Value>, StorageError> {
     let values =
-        lux_catalog_item_values_by_id_with_projection(database, user_id, items, projection).await?;
+        lux_catalog_item_values_by_id_with_projection(catalog, user_id, items, projection).await?;
     Ok(lux_catalog_items_from_values(items, &values))
 }
 
 pub(in super::super) async fn lux_catalog_item_values_by_id(
-    database: &Database,
+    catalog: &CatalogService,
     user_id: &str,
     items: &[CatalogItem],
 ) -> Result<HashMap<String, Value>, StorageError> {
     lux_catalog_item_values_by_id_with_projection(
-        database,
+        catalog,
         user_id,
         items,
         crate::application::catalog::CatalogItemProjection::Full,
@@ -65,7 +65,7 @@ pub(in super::super) async fn lux_catalog_item_values_by_id(
 }
 
 pub(in super::super) async fn lux_catalog_item_values_by_id_with_projection(
-    database: &Database,
+    catalog: &CatalogService,
     user_id: &str,
     items: &[CatalogItem],
     projection: crate::application::catalog::CatalogItemProjection,
@@ -77,11 +77,9 @@ pub(in super::super) async fn lux_catalog_item_values_by_id_with_projection(
             item_ids.push(item.id.clone());
         }
     }
-    let (states, pending_item_ids, local_metadata_pending_item_ids) = tokio::try_join!(
-        database.list_user_item_states(user_id, &item_ids),
-        database.list_pending_metadata_item_ids(&item_ids),
-        database.list_pending_local_metadata_item_ids(&item_ids),
-    )?;
+    let (states, pending_item_ids, local_metadata_pending_item_ids) = catalog
+        .load_user_item_projection_state(user_id, &item_ids)
+        .await?;
     Ok(items
         .iter()
         .map(|item| {
@@ -119,12 +117,12 @@ pub(in super::super) fn lux_catalog_items_from_values(
 }
 
 pub(in super::super) async fn lux_catalog_page_json_for_user(
-    database: &Database,
+    catalog: &CatalogService,
     user_id: &str,
     page: &CatalogPage,
 ) -> Result<Value, StorageError> {
     lux_catalog_page_json_for_user_with_projection(
-        database,
+        catalog,
         user_id,
         page,
         crate::application::catalog::CatalogItemProjection::Full,
@@ -133,13 +131,13 @@ pub(in super::super) async fn lux_catalog_page_json_for_user(
 }
 
 pub(in super::super) async fn lux_catalog_page_json_for_user_with_projection(
-    database: &Database,
+    catalog: &CatalogService,
     user_id: &str,
     page: &CatalogPage,
     projection: crate::application::catalog::CatalogItemProjection,
 ) -> Result<Value, StorageError> {
     let items =
-        lux_catalog_items_json_for_user_with_projection(database, user_id, &page.items, projection)
+        lux_catalog_items_json_for_user_with_projection(catalog, user_id, &page.items, projection)
             .await?;
     let mut body = json!({
         "items": items,

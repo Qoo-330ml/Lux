@@ -1028,7 +1028,7 @@ pub(in super::super) async fn lux_create_web_playback_bootstrap(
     };
     let user_id = user.id.to_string();
     let (detail_result, active_session_result) = tokio::join!(
-        load_lux_item_detail(&state, database, &item, &user_id),
+        load_lux_item_detail(&state, &item, &user_id),
         database.find_active_playback_session(&user_id, &request.item_id),
     );
     let detail = match detail_result {

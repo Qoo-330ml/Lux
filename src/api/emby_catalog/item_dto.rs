@@ -975,7 +975,7 @@ pub(in super::super) async fn emby_primary_image_aspect_ratio(
     item_id: &str,
 ) -> Option<f64> {
     if let Some((width, height)) = state
-        .database()
+        .catalog()
         .find_primary_image_dimensions(item_id)
         .await
         .ok()?
@@ -997,7 +997,7 @@ pub(in super::super) async fn emby_primary_image_aspect_ratio(
         return None;
     }
     let _ = state
-        .database()
+        .catalog()
         .set_item_image_dimensions(item_id, "POSTER", 0, width, height)
         .await;
     Some(f64::from(width) / f64::from(height))

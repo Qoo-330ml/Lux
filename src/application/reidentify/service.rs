@@ -1,6 +1,18 @@
 use super::*;
 
 impl MetadataReidentifyService {
+    pub(crate) async fn list_jobs(
+        &self,
+        status: Option<&str>,
+        offset: i64,
+        limit: i64,
+        include_pending: bool,
+    ) -> Result<Vec<crate::storage::StoredMetadataReidentifyJob>, StorageError> {
+        self.database
+            .list_metadata_reidentify_jobs(status, offset, limit, include_pending)
+            .await
+    }
+
     pub async fn shutdown(&self) {
         if let Some(dispatchers) = self.fill_missing_dispatchers.as_ref() {
             if let Some(workers) = dispatchers.shutdown().await {

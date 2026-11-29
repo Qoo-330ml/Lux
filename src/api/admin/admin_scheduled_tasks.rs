@@ -202,12 +202,10 @@ pub(crate) async fn admin_list_task_activity(
     if let Err(response) = require_admin(&headers, &state, false).await {
         return *response;
     }
-    let database = state.database();
-    let activities =
-        match crate::application::admin_task_activity::list_admin_task_activity(database).await {
-            Ok(activities) => activities,
-            Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
-        };
+    let activities = match state.scheduled_tasks().list_admin_task_activity().await {
+        Ok(activities) => activities,
+        Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+    };
     Json(json!({
         "activities": activities.iter().map(admin_task_activity_json).collect::<Vec<_>>()
     }))
@@ -246,11 +244,10 @@ pub(crate) async fn admin_list_library_pipeline_activity(
         }
     };
     let page = offset / page_size + 1;
-    let database = state.database();
-    match crate::application::admin_task_activity::list_admin_library_pipeline_activity(
-        database, page, page_size,
-    )
-    .await
+    match state
+        .scheduled_tasks()
+        .list_admin_library_pipeline_activity(page, page_size)
+        .await
     {
         Ok(activity) => Json(admin_library_pipeline_activity_json(&activity)).into_response(),
         Err(_) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
@@ -449,8 +446,11 @@ pub(crate) async fn admin_list_scheduled_tasks(
             .into_response();
         }
     };
-    let database = state.database();
-    match database.list_scheduled_task_configs(offset, limit).await {
+    match state
+        .scheduled_tasks()
+        .list_scheduled_task_configs(offset, limit)
+        .await
+    {
         Ok((tasks, total)) => Json(json!({
             "scheduledTasks": tasks.iter().map(scheduled_task_json).collect::<Vec<_>>(),
             "total": total,
@@ -488,8 +488,8 @@ pub(crate) async fn admin_list_scheduled_task_plans(
         .map(str::trim)
         .filter(|value| !value.is_empty())
         .map(str::to_ascii_uppercase);
-    let database = state.database();
-    match database
+    match state
+        .scheduled_tasks()
         .list_scheduled_task_plans(offset, limit, task_type.as_deref(), query.search.as_deref())
         .await
     {
@@ -550,7 +550,6 @@ pub(crate) async fn admin_create_scheduled_task_plan(
         Some(value) => Some(value.to_owned()),
         None => None,
     };
-    let database = state.database();
     let is_enabled = request.is_enabled.unwrap_or(schedule.is_some());
     let plan_request = crate::application::admin_scheduled_tasks::ScheduledTaskPlanCreate {
         task_type,
@@ -560,11 +559,10 @@ pub(crate) async fn admin_create_scheduled_task_plan(
         resource_limit: request.resource_limit,
         library_ids: request.library_ids,
     };
-    match crate::application::admin_scheduled_tasks::create_scheduled_task_plan(
-        database,
-        plan_request,
-    )
-    .await
+    match state
+        .scheduled_tasks()
+        .create_scheduled_task_plan(plan_request)
+        .await
     {
         Ok(Some(plan)) => (
             StatusCode::CREATED,
@@ -610,7 +608,6 @@ pub(crate) async fn admin_update_scheduled_task_plan(
     if let Err(response) = require_admin(&headers, &state, true).await {
         return *response;
     }
-    let database = state.database();
     let update = crate::application::admin_scheduled_tasks::ScheduledTaskPlanUpdate {
         name: request.name,
         schedule: request.schedule,
@@ -618,10 +615,10 @@ pub(crate) async fn admin_update_scheduled_task_plan(
         library_ids: request.library_ids,
         resource_limit: request.resource_limit,
     };
-    match crate::application::admin_scheduled_tasks::update_scheduled_task_plan(
-        database, &plan_id, update,
-    )
-    .await
+    match state
+        .scheduled_tasks()
+        .update_scheduled_task_plan(&plan_id, update)
+        .await
     {
         Ok(Some(plan)) => Json(json!({ "plan": scheduled_task_plan_json(&plan) })).into_response(),
         Ok(None) => StatusCode::NOT_FOUND.into_response(),
@@ -668,8 +665,11 @@ pub(crate) async fn admin_delete_scheduled_task_plan(
     if let Err(response) = require_admin(&headers, &state, true).await {
         return *response;
     }
-    let database = state.database();
-    match database.delete_scheduled_task_plan(&plan_id).await {
+    match state
+        .scheduled_tasks()
+        .delete_scheduled_task_plan(&plan_id)
+        .await
+    {
         Ok(true) => {
             record_audit_event(
                 &state,
@@ -708,13 +708,10 @@ pub(crate) async fn admin_run_scheduled_task_plan(
     if let Err(response) = require_admin(&headers, &state, true).await {
         return *response;
     }
-    let database = state.database();
-    let result = crate::application::admin_scheduled_tasks::run_scheduled_task_plan(
-        database,
-        Some(state.scheduled_tasks()),
-        &plan_id,
-    )
-    .await;
+    let result = state
+        .scheduled_tasks()
+        .run_scheduled_task_plan(&plan_id)
+        .await;
     let result = match result {
         Ok(result) => result,
         Err(crate::application::admin_scheduled_tasks::ScheduledTaskPlanRunError::NotFound) => {
@@ -841,13 +838,10 @@ pub(crate) async fn admin_upsert_scheduled_task(
         schedule: request.schedule,
         is_enabled: request.is_enabled,
     };
-    let task = match crate::application::admin_scheduled_tasks::update_scheduled_task_config(
-        Some(state.database()),
-        Some(state.libraries()),
-        Some(state.plugins()),
-        update,
-    )
-    .await
+    let task = match state
+        .scheduled_tasks()
+        .update_scheduled_task_config(state.libraries(), state.plugins(), update)
+        .await
     {
         Ok(task) => task,
         Err(crate::application::admin_scheduled_tasks::ScheduledTaskConfigUpdateError::TaskNotRegistered) => {

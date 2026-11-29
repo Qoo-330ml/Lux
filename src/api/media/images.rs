@@ -690,7 +690,7 @@ async fn update_emby_person_or_library_image(
     let internal_item_id = emby_internal_id(&item_id);
     if let Ok(library_id) = internal_item_id.parse::<crate::domain::ids::LibraryId>()
         && state
-            .database()
+            .catalog()
             .find_library(&library_id.to_string())
             .await
             .ok()

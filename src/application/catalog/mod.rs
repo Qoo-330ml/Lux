@@ -1389,3 +1389,163 @@ fn joined_local_path(root_path: &str, relative_path: &str) -> Option<String> {
 mod catalog_tests;
 mod collections_and_home;
 mod listing;
+
+impl CatalogService {
+    pub(crate) async fn load_user_item_projection_state(
+        &self,
+        user_id: &str,
+        item_ids: &[String],
+    ) -> Result<
+        (
+            HashMap<String, crate::storage::StoredUserItemState>,
+            HashSet<String>,
+            HashSet<String>,
+        ),
+        StorageError,
+    > {
+        tokio::try_join!(
+            self.database.list_user_item_states(user_id, item_ids),
+            self.database.list_pending_metadata_item_ids(item_ids),
+            self.database.list_pending_local_metadata_item_ids(item_ids),
+        )
+    }
+
+    pub(crate) async fn load_single_item_projection_state(
+        &self,
+        user_id: &str,
+        item_id: &str,
+    ) -> Result<(bool, bool, Option<crate::storage::StoredUserItemState>), StorageError> {
+        let ids = [item_id.to_owned()];
+        let (pending, local_pending, user_state) = tokio::try_join!(
+            self.database.list_pending_metadata_item_ids(&ids),
+            self.database.list_pending_local_metadata_item_ids(&ids),
+            self.database.find_user_item_state(user_id, item_id),
+        )?;
+        Ok((
+            pending.contains(item_id),
+            local_pending.contains(item_id),
+            user_state,
+        ))
+    }
+
+    pub(crate) async fn find_user_item_state(
+        &self,
+        user_id: &str,
+        item_id: &str,
+    ) -> Result<Option<crate::storage::StoredUserItemState>, StorageError> {
+        self.database.find_user_item_state(user_id, item_id).await
+    }
+
+    pub(crate) async fn set_user_item_played_and_sync(
+        &self,
+        user_id: &str,
+        item_id: &str,
+        played: bool,
+    ) -> Result<(), StorageError> {
+        self.database
+            .set_user_item_played(user_id, item_id, played)
+            .await?;
+        self.database
+            .sync_played_container_states(user_id, item_id)
+            .await?;
+        Ok(())
+    }
+
+    pub(crate) async fn set_user_item_favorite(
+        &self,
+        user_id: &str,
+        item_id: &str,
+        favorite: bool,
+    ) -> Result<(), StorageError> {
+        self.database
+            .set_user_item_favorite(user_id, item_id, favorite)
+            .await?;
+        Ok(())
+    }
+
+    pub(crate) async fn find_media_item_metadata(
+        &self,
+        item_id: &str,
+    ) -> Result<Option<crate::storage::StoredMediaMetadata>, StorageError> {
+        self.database.find_media_item_metadata(item_id).await
+    }
+
+    pub(crate) async fn read_media_strategy_settings(
+        &self,
+    ) -> Result<crate::application::settings::MediaStrategySettings, ()> {
+        crate::application::settings::read_media_strategy_settings(&self.database).await
+    }
+
+    pub(crate) async fn find_external_subtitle(
+        &self,
+        item_id: &str,
+        media_source_id: Option<&str>,
+        stream_index: i64,
+    ) -> Result<Option<crate::storage::StoredExternalSubtitle>, StorageError> {
+        self.database
+            .find_external_subtitle(item_id, media_source_id, stream_index)
+            .await
+    }
+
+    pub(crate) async fn list_subtitle_streams(
+        &self,
+        item_id: &str,
+        media_source_id: Option<&str>,
+        offset: i64,
+        limit: i64,
+    ) -> Result<Vec<crate::storage::StoredSubtitleStream>, StorageError> {
+        self.database
+            .list_subtitle_streams(item_id, media_source_id, offset, limit)
+            .await
+    }
+
+    pub(crate) async fn update_external_subtitle(
+        &self,
+        update: crate::storage::ExternalSubtitleUpdate<'_>,
+    ) -> Result<bool, StorageError> {
+        self.database.update_external_subtitle(update).await
+    }
+
+    pub(crate) async fn find_library(
+        &self,
+        library_id: &str,
+    ) -> Result<Option<crate::storage::StoredLibrary>, StorageError> {
+        self.database.find_library(library_id).await
+    }
+
+    pub(crate) async fn find_primary_image_dimensions(
+        &self,
+        item_id: &str,
+    ) -> Result<Option<(i32, i32)>, StorageError> {
+        self.database.find_primary_image_dimensions(item_id).await
+    }
+
+    pub(crate) async fn set_item_image_dimensions(
+        &self,
+        item_id: &str,
+        image_type: &str,
+        image_index: i64,
+        width: i32,
+        height: i32,
+    ) -> Result<(), StorageError> {
+        self.database
+            .set_item_image_dimensions(item_id, image_type, image_index, width, height)
+            .await
+    }
+
+    pub(crate) async fn list_admin_item_images(
+        &self,
+        image_writes: Option<&crate::application::images::ImageWriteService>,
+        item_id: &str,
+    ) -> Result<
+        Vec<crate::storage::StoredItemImage>,
+        crate::application::admin_media_mutations::AdminItemImageListError,
+    > {
+        crate::application::admin_media_mutations::list_admin_item_images(
+            Some(&self.database),
+            image_writes,
+            item_id,
+        )
+        .await
+    }
+}

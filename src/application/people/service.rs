@@ -708,6 +708,33 @@ impl PeopleService {
         self
     }
 
+    pub(crate) async fn find_user_person_favorite(
+        &self,
+        user_id: &str,
+        person_id: &str,
+    ) -> Result<bool, crate::storage::StorageError> {
+        let Some(database) = self.database.as_ref() else {
+            return Ok(false);
+        };
+        database.find_user_person_favorite(user_id, person_id).await
+    }
+
+    pub(crate) async fn set_user_person_favorite(
+        &self,
+        user_id: &str,
+        person_id: &str,
+        favorite: bool,
+    ) -> Result<(), crate::storage::StorageError> {
+        let Some(database) = self.database.as_ref() else {
+            return Err(crate::storage::StorageError::Conflict(
+                "people database is unavailable".to_owned(),
+            ));
+        };
+        database
+            .set_user_person_favorite(user_id, person_id, favorite)
+            .await
+    }
+
     async fn mark_person_manifest_restore_pending(&self) -> Result<(), PeopleError> {
         if let Some(database) = &self.database {
             database

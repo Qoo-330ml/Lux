@@ -11,10 +11,9 @@ pub(in super::super) async fn lux_get_item(
     };
     let principal = AccessPrincipal::new(user.id, user.is_admin);
     let catalog = state.catalog();
-    let database = state.database();
     match catalog.find_item(principal, &item_id).await {
         Ok(Some(item)) => {
-            match load_lux_item_detail(&state, database, &item, &user.id.to_string()).await {
+            match load_lux_item_detail(&state, &item, &user.id.to_string()).await {
                 Ok(mut detail) => {
                     // The local path is authorized by the same item ACL that gated the lookup
                     // above; it is never logged and is absent from list/search payloads.
@@ -205,10 +204,10 @@ pub(in super::super) async fn lux_get_similar(
         .into_response();
     };
     let principal = AccessPrincipal::new(user.id, user.is_admin);
-    let database = state.database();
     match similar_items_page(&state, principal, &item_id, offset, limit).await {
         Ok(Some(page)) => {
-            match lux_catalog_page_json_for_user(database, &user.id.to_string(), &page).await {
+            match lux_catalog_page_json_for_user(state.catalog(), &user.id.to_string(), &page).await
+            {
                 Ok(body) => Json(body).into_response(),
                 Err(_) => api_error(
                     &headers,
@@ -509,28 +508,14 @@ pub(in super::super) struct LuxItemDetail {
 
 pub(in super::super) async fn load_lux_item_detail(
     state: &ReadyAppState,
-    database: &Database,
     item: &CatalogItem,
     user_id: &str,
 ) -> Result<LuxItemDetail, ()> {
-    let (metadata_pending, local_metadata_pending, user_state, actors, nfo) = tokio::try_join!(
+    let ((metadata_pending, local_metadata_pending, user_state), actors, nfo) = tokio::try_join!(
         async {
-            database
-                .list_pending_metadata_item_ids(std::slice::from_ref(&item.id))
-                .await
-                .map(|item_ids| item_ids.contains(&item.id))
-                .map_err(|_| ())
-        },
-        async {
-            database
-                .list_pending_local_metadata_item_ids(std::slice::from_ref(&item.id))
-                .await
-                .map(|item_ids| item_ids.contains(&item.id))
-                .map_err(|_| ())
-        },
-        async {
-            database
-                .find_user_item_state(user_id, &item.id)
+            state
+                .catalog()
+                .load_single_item_projection_state(user_id, &item.id)
                 .await
                 .map_err(|_| ())
         },
@@ -614,8 +599,7 @@ pub(in super::super) async fn lux_get_metadata(
         Ok(false) => return StatusCode::NOT_FOUND.into_response(),
         Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
     }
-    let database = state.database();
-    match database.find_media_item_metadata(&item_id).await {
+    match state.catalog().find_media_item_metadata(&item_id).await {
         Ok(Some(metadata)) => Json(metadata_json(
             &metadata.title,
             metadata.original_title.as_deref(),
@@ -771,7 +755,6 @@ pub(in super::super) async fn lux_get_children(
         }
     };
     let catalog = state.catalog();
-    let database = state.database();
     let principal = AccessPrincipal::new(user.id, user.is_admin);
     let Some(parent) = (match catalog.find_item(principal, &item_id).await {
         Ok(parent) => parent,
@@ -811,7 +794,7 @@ pub(in super::super) async fn lux_get_children(
     };
     match result {
         Ok(page) => {
-            match lux_catalog_page_json_for_user(database, &user.id.to_string(), &page).await {
+            match lux_catalog_page_json_for_user(catalog, &user.id.to_string(), &page).await {
                 Ok(body) => Json(body).into_response(),
                 Err(_) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
             }
@@ -846,14 +829,13 @@ pub(in super::super) async fn lux_get_collection(
         }
     };
     let catalog = state.catalog();
-    let database = state.database();
     let principal = AccessPrincipal::new(user.id, user.is_admin);
     match catalog
         .find_global_collection_card(principal, &collection_id)
         .await
     {
         Ok(Some(card)) => {
-            let collection_state = match database
+            let collection_state = match catalog
                 .find_user_item_state(&user.id.to_string(), &card.item.id)
                 .await
             {
@@ -877,16 +859,13 @@ pub(in super::super) async fn lux_get_collection(
                 .iter()
                 .map(|member| member.item.clone())
                 .collect::<Vec<_>>();
-            let values = match lux_catalog_items_json_for_user(
-                database,
-                &user.id.to_string(),
-                &member_items,
-            )
-            .await
-            {
-                Ok(values) => values,
-                Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
-            };
+            let values =
+                match lux_catalog_items_json_for_user(catalog, &user.id.to_string(), &member_items)
+                    .await
+                {
+                    Ok(values) => values,
+                    Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+                };
             let items = values
                 .into_iter()
                 .zip(&page.members)
@@ -942,7 +921,7 @@ pub(in super::super) async fn lux_get_collection(
     if collection.item_type != "BOX_SET" {
         return StatusCode::NOT_FOUND.into_response();
     }
-    let collection_state = match database
+    let collection_state = match catalog
         .find_user_item_state(&user.id.to_string(), &collection.id)
         .await
     {
@@ -955,7 +934,7 @@ pub(in super::super) async fn lux_get_collection(
     {
         Ok(page) => {
             let items =
-                match lux_catalog_items_json_for_user(database, &user.id.to_string(), &page.items)
+                match lux_catalog_items_json_for_user(catalog, &user.id.to_string(), &page.items)
                     .await
                 {
                     Ok(items) => items,

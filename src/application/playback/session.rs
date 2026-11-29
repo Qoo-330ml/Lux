@@ -271,6 +271,23 @@ pub struct WebPlaybackSessionService {
     cleanup: WebPlaybackSessionCleanup,
 }
 
+impl WebPlaybackSessionService {
+    pub(crate) async fn find_web_playback_session(
+        &self,
+        session_id: &str,
+    ) -> Result<Option<crate::storage::StoredWebPlaybackSession>, StorageError> {
+        self.database.find_web_playback_session(session_id).await
+    }
+
+    pub(crate) async fn transcoding_history_page(
+        &self,
+        limit: i64,
+        offset: i64,
+    ) -> Result<(Vec<crate::storage::StoredTranscodingHistory>, i64), StorageError> {
+        self.database.transcoding_history_page(limit, offset).await
+    }
+}
+
 /// Wakes the reaper after a session was created, which is when the next deadline can move closer.
 fn notify_web_playback_sessions_changed(service: &WebPlaybackSessionService) {
     service.cleanup.wake.notify_one();

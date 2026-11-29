@@ -427,10 +427,10 @@ pub(crate) async fn admin_list_metadata_reidentify(
         )
         .into_response();
     }
-    let database = state.database();
     let include_pending = query_flag(query.include_pending.as_deref());
-    match database
-        .list_metadata_reidentify_jobs(status.as_deref(), offset, limit, include_pending)
+    match state
+        .metadata_reidentify()
+        .list_jobs(status.as_deref(), offset, limit, include_pending)
         .await
     {
         Ok(jobs) => Json(json!({
@@ -853,12 +853,10 @@ pub(crate) async fn admin_list_item_images(
         )
         .into_response();
     }
-    match crate::application::admin_media_mutations::list_admin_item_images(
-        Some(state.database()),
-        state.image_writes(),
-        &item_id,
-    )
-    .await
+    match state
+        .catalog()
+        .list_admin_item_images(state.image_writes(), &item_id)
+        .await
     {
         Ok(images) => Json(json!({
             "images": images.iter().map(|image| json!({
