@@ -1,0 +1,1391 @@
+use std::{
+    collections::{BTreeMap, HashMap, HashSet},
+    fmt,
+    path::Path,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering},
+    },
+    time::{Duration, Instant},
+};
+
+use tokio::sync::{Mutex, Notify, mpsc};
+
+use crate::{
+    application::access::{AccessError, AccessPrincipal, MediaAccessService},
+    application::catalog_read_model::{catalog_items_consumer, user_series_next_consumer},
+    application::recommendations::{
+        RECOMMENDATION_CANDIDATE_POOL, RECOMMENDATION_COOLDOWN_BATCHES,
+        RECOMMENDATION_FEATURED_LIMIT, RecommendationCandidate, current_recommendation_batch_key,
+        daily_recommendation_items_with_cooldown, recommendation_library_scope_key,
+    },
+    storage::{
+        CatalogFilterQuery, CatalogSearchQuery, CatalogSort as StorageCatalogSort, Database,
+        GLOBAL_COLLECTION_LIBRARY_ID, MediaFacetKind, RecentByLibraryReadModelQuery,
+        RecentReadModelQuery, ResumeItemsQuery, ResumePointerQuery, ResumeThresholds, StorageError,
+        StoredCatalogDetail, StoredCatalogRow, StoredMediaCertification, StoredMediaChapter,
+        StoredMediaFacet, UserContentRestrictions, WatchHistoryQuery,
+    },
+};
+
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+pub struct CatalogFilter {
+    pub item_types: Vec<String>,
+    pub excluded_item_types: Vec<String>,
+    pub item_ids: Option<Vec<String>>,
+    pub person_id: Option<String>,
+    pub media_source_ids: Option<Vec<String>>,
+    pub provider_id_equals: Option<Vec<(String, String)>>,
+    pub years: Vec<i64>,
+    /// Lower-cased genre keys (any-of), matched against `media_item_facets`.
+    pub genre_keys: Vec<String>,
+    pub studio_keys: Vec<String>,
+    pub is_played: Option<bool>,
+    pub is_favorite: Option<bool>,
+    /// Emby `Filters=IsResumable`: keep what the continue-watching list would offer the user.
+    pub is_resumable: bool,
+    pub min_date_last_saved: Option<i64>,
+    pub metadata_pending: bool,
+    pub sort_by: CatalogSort,
+    pub descending: bool,
+    pub include_total: bool,
+}
+
+impl Default for CatalogFilter {
+    fn default() -> Self {
+        Self {
+            item_types: Vec::new(),
+            excluded_item_types: Vec::new(),
+            item_ids: None,
+            person_id: None,
+            media_source_ids: None,
+            provider_id_equals: None,
+            years: Vec::new(),
+            genre_keys: Vec::new(),
+            studio_keys: Vec::new(),
+            is_played: None,
+            is_favorite: None,
+            is_resumable: false,
+            min_date_last_saved: None,
+            metadata_pending: false,
+            sort_by: CatalogSort::default(),
+            descending: false,
+            include_total: true,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+pub enum CatalogParentScope {
+    Root,
+    Item(String),
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
+pub enum CatalogSort {
+    #[default]
+    Name,
+    SortName,
+    DateCreated,
+    PremiereDate,
+    ProductionYear,
+    Rating,
+}
+
+#[derive(Clone)]
+pub struct CatalogService {
+    database: Database,
+    access: MediaAccessService,
+    library_page_cache: Arc<LibraryPageCache>,
+    search_flights: Arc<SearchFlightRegistry>,
+    recommendation_compute_lock: Arc<Mutex<()>>,
+    read_model_mode: ReadModelMode,
+    /// Set once the full rebuild watermark exists: the `on` paths must never read a half-built
+    /// derived table (the incremental consumer has the same gate).
+    read_model_ready: Arc<AtomicBool>,
+}
+
+/// Read-model rollout switch.
+///
+/// `on` is the default: the derived tables are maintained incrementally (`catalog_items_incremental@1`)
+/// so scans, metadata updates, deletions and merges reach the read paths within about a second.
+/// `off` keeps the authoritative queries, `shadow` serves the authoritative page while comparing the
+/// derived page and logging the difference (`LUX_READ_MODEL_MODE=off|shadow|on`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ReadModelMode {
+    Off,
+    Shadow,
+    On,
+}
+
+impl ReadModelMode {
+    pub fn parse(configured: Option<&str>) -> Self {
+        match configured
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "off" => Self::Off,
+            "shadow" => Self::Shadow,
+            _ => Self::On,
+        }
+    }
+
+    pub fn from_env() -> Self {
+        Self::parse(std::env::var("LUX_READ_MODEL_MODE").ok().as_deref())
+    }
+
+    /// Compact form for the shared atomic the library page cache keeps next to its owner.
+    fn as_u8(self) -> u8 {
+        match self {
+            Self::Off => 0,
+            Self::Shadow => 1,
+            Self::On => 2,
+        }
+    }
+
+    fn from_u8(value: u8) -> Self {
+        match value {
+            2 => Self::On,
+            1 => Self::Shadow,
+            _ => Self::Off,
+        }
+    }
+}
+
+const LIBRARY_PAGE_CACHE_TTL: Duration = Duration::from_secs(15);
+const LIBRARY_PAGE_REFRESH_DEBOUNCE: Duration = Duration::from_secs(2);
+const MAX_LIBRARY_PAGE_CACHE_ENTRIES: usize = 256;
+/// Upper bound on estimated heap bytes held across cached library pages. Emby pages can carry up
+/// to 1,000 full items with per-stream `details_json`, so an entry count cap alone is not enough.
+const MAX_LIBRARY_PAGE_CACHE_BYTES: usize = 32 * 1024 * 1024;
+// Cold pages are refreshed on demand; the background worker keeps only hot pages warm.
+const MAX_LIBRARY_PAGE_REFRESH_ENTRIES: usize = 64;
+const MAX_SEARCH_FLIGHTS: usize = 256;
+const DEFAULT_SEARCH_ITEM_TYPES: [&str; 2] = ["MOVIE", "SERIES"];
+/// Item kinds that can carry playback progress, so the watch history only lists playable leaves.
+const WATCH_HISTORY_ITEM_TYPES: [&str; 3] = ["MOVIE", "EPISODE", "VIDEO"];
+
+/// Server-side upper bound for one tag page.
+///
+/// The Lux tags endpoint uses this cap directly (`GET /api/v1/tags` accepts `pageSize` in
+/// `1..=TAGS_MAX_PAGE_LIMIT`), so 1000 is the effective page size of that route. The clamp below
+/// only protects a caller that skips its own validation and keeps the service entry point
+/// bounded.
+pub(crate) const TAGS_MAX_PAGE_LIMIT: i64 = 1_000;
+
+/// Keeps a tag page request inside `0..=TAGS_MAX_PAGE_LIMIT`.
+///
+/// Clamped instead of asserted: an out-of-range value from a caller that skipped its own
+/// validation costs a bounded query and a short page, never a panic in a request path.
+pub(crate) fn clamped_tags_page_limit(limit: i64) -> i64 {
+    limit.clamp(0, TAGS_MAX_PAGE_LIMIT)
+}
+
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+struct SearchFlightKey {
+    user_id: String,
+    is_admin: bool,
+    library_ids: Option<Vec<String>>,
+    parent_item_id: Option<String>,
+    query: String,
+    like_query: String,
+    item_types: Vec<String>,
+    content_restriction_version: Option<i64>,
+    offset: i64,
+    limit: i64,
+    include_total: bool,
+}
+
+/// Optional scope narrowing a catalog search to a single library or a parent container subtree.
+#[derive(Clone, Debug, Default, Eq, Hash, PartialEq)]
+pub enum CatalogSearchScope {
+    #[default]
+    AllAccessible,
+    Library(String),
+    ParentItem(String),
+}
+
+struct SearchFlight {
+    result: Mutex<Option<Arc<CatalogPage>>>,
+    completed: AtomicBool,
+    notify: Notify,
+}
+
+struct SearchFlightRegistry {
+    flights: Mutex<HashMap<SearchFlightKey, Arc<SearchFlight>>>,
+}
+
+enum SearchFlightHandle {
+    Leader(Arc<SearchFlight>),
+    Waiter(Arc<SearchFlight>),
+    Bypass,
+}
+
+impl SearchFlightRegistry {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            flights: Mutex::new(HashMap::new()),
+        })
+    }
+
+    async fn begin(&self, key: SearchFlightKey) -> (SearchFlightKey, SearchFlightHandle) {
+        let mut flights = self.flights.lock().await;
+        if let Some(flight) = flights.get(&key) {
+            return (key, SearchFlightHandle::Waiter(flight.clone()));
+        }
+        if flights.len() >= MAX_SEARCH_FLIGHTS {
+            return (key, SearchFlightHandle::Bypass);
+        }
+        let flight = Arc::new(SearchFlight {
+            result: Mutex::new(None),
+            completed: AtomicBool::new(false),
+            notify: Notify::new(),
+        });
+        flights.insert(key.clone(), flight.clone());
+        (key, SearchFlightHandle::Leader(flight))
+    }
+
+    async fn finish(
+        &self,
+        key: &SearchFlightKey,
+        flight: &Arc<SearchFlight>,
+        page: Option<Arc<CatalogPage>>,
+    ) {
+        *flight.result.lock().await = page;
+        flight.completed.store(true, Ordering::Release);
+        flight.notify.notify_waiters();
+        let mut flights = self.flights.lock().await;
+        if flights
+            .get(key)
+            .is_some_and(|current| Arc::ptr_eq(current, flight))
+        {
+            flights.remove(key);
+        }
+    }
+}
+
+impl SearchFlight {
+    async fn wait(&self) -> Option<Arc<CatalogPage>> {
+        if self.completed.load(Ordering::Acquire) {
+            return self.result.lock().await.clone();
+        }
+        {
+            let result = self.result.lock().await;
+            if self.completed.load(Ordering::Acquire) {
+                return result.clone();
+            }
+        }
+        let notified = self.notify.notified();
+        {
+            let result = self.result.lock().await;
+            if self.completed.load(Ordering::Acquire) {
+                return result.clone();
+            }
+        }
+        notified.await;
+        self.result.lock().await.clone()
+    }
+}
+
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+struct LibraryPageCacheKey {
+    user_id: String,
+    is_admin: bool,
+    library_id: String,
+    filter: CatalogFilter,
+    parent_scope: Option<CatalogParentScope>,
+    offset: i64,
+    limit: i64,
+    content_restriction_version: Option<i64>,
+    /// Cached pages differ by DTO projection: a card page is cached without stream rows, so it
+    /// must never be served to a full-projection request.
+    projection: CatalogItemProjection,
+}
+
+#[derive(Clone)]
+struct LibraryPageRequest {
+    principal: AccessPrincipal,
+    library_id: String,
+    filter: CatalogFilter,
+    parent_scope: Option<CatalogParentScope>,
+    offset: i64,
+    limit: i64,
+    content_restrictions: Option<UserContentRestrictions>,
+    projection: CatalogItemProjection,
+}
+
+struct CachedLibraryPage {
+    generation: u64,
+    refreshed_at: Instant,
+    page: Arc<CatalogPage>,
+}
+
+struct LibraryPageCacheEntry {
+    request: LibraryPageRequest,
+    value: Mutex<Option<CachedLibraryPage>>,
+    compute_lock: Mutex<()>,
+    last_accessed_at: std::sync::Mutex<Instant>,
+    estimated_bytes: AtomicUsize,
+}
+
+impl LibraryPageCacheEntry {
+    fn touch(&self) {
+        *self
+            .last_accessed_at
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Instant::now();
+    }
+
+    fn last_accessed(&self) -> Instant {
+        *self
+            .last_accessed_at
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+}
+
+struct LibraryPageCache {
+    generation: AtomicU64,
+    entries: Mutex<HashMap<LibraryPageCacheKey, Arc<LibraryPageCacheEntry>>>,
+    total_bytes: AtomicUsize,
+    max_bytes: AtomicUsize,
+    refresh_tx: mpsc::Sender<()>,
+    refresh_pending: AtomicBool,
+    /// The warm-up runs on its own [`CatalogService`], so the cache keeps the pieces it needs to
+    /// build that service with the owner's current configuration.
+    database: Database,
+    access: MediaAccessService,
+    search_flights: Arc<SearchFlightRegistry>,
+    read_model_ready: Arc<AtomicBool>,
+    /// The owner's read-model switch, as registered by [`CatalogService::with_read_model_mode`].
+    ///
+    /// The cache is shared through an `Arc`, so the last call wins for every handle of the same
+    /// service tree — which is what the app wiring does once at startup.
+    read_model_mode: AtomicU8,
+}
+
+impl LibraryPageCache {
+    fn new(
+        database: Database,
+        access: MediaAccessService,
+        search_flights: Arc<SearchFlightRegistry>,
+        read_model_ready: Arc<AtomicBool>,
+    ) -> Arc<Self> {
+        let (refresh_tx, mut refresh_rx) = mpsc::channel(1);
+        let cache = Arc::new(Self {
+            generation: AtomicU64::new(0),
+            entries: Mutex::new(HashMap::new()),
+            total_bytes: AtomicUsize::new(0),
+            max_bytes: AtomicUsize::new(MAX_LIBRARY_PAGE_CACHE_BYTES),
+            refresh_tx,
+            refresh_pending: AtomicBool::new(false),
+            database,
+            access,
+            search_flights,
+            read_model_ready,
+            read_model_mode: AtomicU8::new(ReadModelMode::Off.as_u8()),
+        });
+        let worker_cache = Arc::downgrade(&cache);
+        tokio::spawn(async move {
+            while refresh_rx.recv().await.is_some() {
+                while let Ok(Some(())) =
+                    tokio::time::timeout(LIBRARY_PAGE_REFRESH_DEBOUNCE, refresh_rx.recv()).await
+                {
+                }
+                let Some(cache) = worker_cache.upgrade() else {
+                    break;
+                };
+                cache.refresh_pending.store(false, Ordering::Release);
+                cache.refresh_all().await;
+            }
+        });
+        cache
+    }
+
+    #[cfg(test)]
+    fn set_max_bytes_for_tests(&self, max_bytes: usize) {
+        self.max_bytes.store(max_bytes, Ordering::Release);
+    }
+
+    #[cfg(test)]
+    async fn cached_entry_count(&self) -> usize {
+        self.entries.lock().await.len()
+    }
+
+    #[cfg(test)]
+    fn cached_total_bytes(&self) -> usize {
+        self.total_bytes.load(Ordering::Acquire)
+    }
+
+    /// Recompute the hot entries with a service built from the cache's own configuration.
+    ///
+    /// The worker used to build that service inline, which is how its read-model mode drifted
+    /// away from the owning service's (see `refresh_read_model_mode`).
+    async fn refresh_all(self: &Arc<Self>) {
+        let service = CatalogService {
+            database: self.database.clone(),
+            access: self.access.clone(),
+            library_page_cache: self.clone(),
+            search_flights: self.search_flights.clone(),
+            recommendation_compute_lock: Arc::new(Mutex::new(())),
+            read_model_mode: self.refresh_read_model_mode(),
+            read_model_ready: self.read_model_ready.clone(),
+        };
+        self.refresh_entries(&service).await;
+    }
+
+    fn set_read_model_mode(&self, mode: ReadModelMode) {
+        self.read_model_mode.store(mode.as_u8(), Ordering::Release);
+    }
+
+    /// The read-model mode the warm-up runs with.
+    ///
+    /// `on` and `off` are taken as-is so a warm page has the same source as the request path that
+    /// will read it. `shadow` is deliberately downgraded to `off`: shadow serves exactly the
+    /// authoritative page `off` serves, and only adds the comparison query plus the mismatch log.
+    /// A warm-up result is never compared by anyone, so running shadow here would pay a second
+    /// page query per warmed entry for a log line about a page that is then thrown away.
+    fn refresh_read_model_mode(&self) -> ReadModelMode {
+        match ReadModelMode::from_u8(self.read_model_mode.load(Ordering::Acquire)) {
+            ReadModelMode::Shadow => ReadModelMode::Off,
+            mode => mode,
+        }
+    }
+
+    fn evict_one_lru(
+        &self,
+        entries: &mut HashMap<LibraryPageCacheKey, Arc<LibraryPageCacheEntry>>,
+        protect: Option<&LibraryPageCacheKey>,
+    ) -> bool {
+        let victim = entries
+            .iter()
+            .filter(|(candidate_key, _)| {
+                protect.is_none_or(|protected| *candidate_key != protected)
+            })
+            .min_by_key(|(_, candidate)| candidate.last_accessed())
+            .map(|(candidate_key, _)| candidate_key.clone());
+        let Some(victim_key) = victim else {
+            return false;
+        };
+        if let Some(removed) = entries.remove(&victim_key) {
+            let released = removed.estimated_bytes.swap(0, Ordering::AcqRel);
+            self.total_bytes.fetch_sub(released, Ordering::AcqRel);
+            return true;
+        }
+        false
+    }
+
+    async fn record_entry_bytes(
+        &self,
+        key: &LibraryPageCacheKey,
+        entry: &Arc<LibraryPageCacheEntry>,
+        new_bytes: usize,
+    ) {
+        let mut entries = self.entries.lock().await;
+        let is_current = entries
+            .get(key)
+            .is_some_and(|stored| Arc::ptr_eq(stored, entry));
+        if !is_current {
+            return;
+        }
+        let previous = entry.estimated_bytes.swap(new_bytes, Ordering::AcqRel);
+        if new_bytes >= previous {
+            self.total_bytes
+                .fetch_add(new_bytes - previous, Ordering::AcqRel);
+        } else {
+            self.total_bytes
+                .fetch_sub(previous - new_bytes, Ordering::AcqRel);
+        }
+        let max_bytes = self.max_bytes.load(Ordering::Acquire);
+        while (entries.len() > MAX_LIBRARY_PAGE_CACHE_ENTRIES
+            || self.total_bytes.load(Ordering::Acquire) > max_bytes)
+            && entries.len() > 1
+            && self.evict_one_lru(&mut entries, Some(key))
+        {}
+    }
+
+    async fn entry(
+        &self,
+        key: LibraryPageCacheKey,
+        request: LibraryPageRequest,
+    ) -> Arc<LibraryPageCacheEntry> {
+        let mut entries = self.entries.lock().await;
+        if !entries.contains_key(&key) {
+            while entries.len() >= MAX_LIBRARY_PAGE_CACHE_ENTRIES
+                && self.evict_one_lru(&mut entries, None)
+            {}
+        }
+        entries
+            .entry(key)
+            .or_insert_with(|| {
+                Arc::new(LibraryPageCacheEntry {
+                    request,
+                    value: Mutex::new(None),
+                    compute_lock: Mutex::new(()),
+                    last_accessed_at: std::sync::Mutex::new(Instant::now()),
+                    estimated_bytes: AtomicUsize::new(0),
+                })
+            })
+            .clone()
+    }
+
+    fn schedule_refresh(&self) {
+        if self.refresh_pending.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        if self.refresh_tx.try_send(()).is_err() {
+            self.refresh_pending.store(false, Ordering::Release);
+        }
+    }
+
+    fn invalidate(&self) {
+        self.generation.fetch_add(1, Ordering::AcqRel);
+        self.schedule_refresh();
+    }
+
+    async fn get_or_load(
+        &self,
+        service: &CatalogService,
+        request: LibraryPageRequest,
+    ) -> Result<Arc<CatalogPage>, CatalogError> {
+        let key = LibraryPageCacheKey {
+            user_id: request.principal.user_id_string(),
+            is_admin: request.principal.is_admin,
+            library_id: request.library_id.clone(),
+            filter: request.filter.clone(),
+            parent_scope: request.parent_scope.clone(),
+            offset: request.offset,
+            limit: request.limit,
+            content_restriction_version: request
+                .content_restrictions
+                .as_ref()
+                .map(|restrictions| restrictions.version),
+            projection: request.projection,
+        };
+        let entry = self.entry(key.clone(), request).await;
+        entry.touch();
+        let generation = self.generation.load(Ordering::Acquire);
+        {
+            let cached = entry.value.lock().await;
+            if let Some(cached) = cached.as_ref() {
+                if cached.generation != generation
+                    || cached.refreshed_at.elapsed() >= LIBRARY_PAGE_CACHE_TTL
+                {
+                    self.schedule_refresh();
+                }
+                return Ok(Arc::clone(&cached.page));
+            }
+        }
+
+        let _compute_guard = entry.compute_lock.lock().await;
+        let generation = self.generation.load(Ordering::Acquire);
+        {
+            let cached = entry.value.lock().await;
+            if let Some(cached) = cached.as_ref() {
+                if cached.generation != generation
+                    || cached.refreshed_at.elapsed() >= LIBRARY_PAGE_CACHE_TTL
+                {
+                    self.schedule_refresh();
+                }
+                return Ok(Arc::clone(&cached.page));
+            }
+        }
+
+        let page = Arc::new(service.load_library_page(&entry.request).await?);
+        let estimated_bytes = estimate_catalog_page_bytes(&page);
+        *entry.value.lock().await = Some(CachedLibraryPage {
+            generation,
+            refreshed_at: Instant::now(),
+            page: Arc::clone(&page),
+        });
+        self.record_entry_bytes(&key, &entry, estimated_bytes).await;
+        Ok(page)
+    }
+
+    async fn refresh_entries(&self, service: &CatalogService) {
+        let entries = self
+            .entries
+            .lock()
+            .await
+            .iter()
+            .map(|(key, entry)| (key.clone(), entry.clone()))
+            .collect::<Vec<_>>();
+        let recently_accessed = entries
+            .into_iter()
+            .map(|(key, entry)| (entry.last_accessed(), (key, entry)))
+            .collect::<Vec<_>>();
+        let entries = take_recent_entries(recently_accessed, MAX_LIBRARY_PAGE_REFRESH_ENTRIES);
+        for (key, entry) in entries {
+            let Ok(_compute_guard) = entry.compute_lock.try_lock() else {
+                continue;
+            };
+            let generation = self.generation.load(Ordering::Acquire);
+            let cached = entry.value.lock().await;
+            if cached.as_ref().is_some_and(|cached| {
+                cached.generation == generation
+                    && cached.refreshed_at.elapsed() < LIBRARY_PAGE_CACHE_TTL
+            }) {
+                continue;
+            }
+            drop(cached);
+            match service.load_library_page(&entry.request).await {
+                Ok(page) if self.generation.load(Ordering::Acquire) == generation => {
+                    let page = Arc::new(page);
+                    let estimated_bytes = estimate_catalog_page_bytes(&page);
+                    *entry.value.lock().await = Some(CachedLibraryPage {
+                        generation,
+                        refreshed_at: Instant::now(),
+                        page,
+                    });
+                    self.record_entry_bytes(&key, &entry, estimated_bytes).await;
+                }
+                Ok(_) => self.schedule_refresh(),
+                Err(error) => tracing::debug!(%error, "library page cache refresh failed"),
+            }
+        }
+    }
+}
+
+fn estimate_option_str_bytes(value: &Option<String>) -> usize {
+    value.as_ref().map_or(0, String::len)
+}
+
+fn estimate_json_value_bytes(value: &serde_json::Value) -> usize {
+    match value {
+        serde_json::Value::Null | serde_json::Value::Bool(_) | serde_json::Value::Number(_) => {
+            std::mem::size_of::<serde_json::Value>()
+        }
+        serde_json::Value::String(text) => {
+            std::mem::size_of::<serde_json::Value>().saturating_add(text.len())
+        }
+        serde_json::Value::Array(items) => items
+            .iter()
+            .fold(std::mem::size_of::<serde_json::Value>(), |total, item| {
+                total.saturating_add(estimate_json_value_bytes(item))
+            }),
+        serde_json::Value::Object(map) => map.iter().fold(
+            std::mem::size_of::<serde_json::Value>(),
+            |total, (key, item)| {
+                total
+                    .saturating_add(key.len())
+                    .saturating_add(estimate_json_value_bytes(item))
+            },
+        ),
+    }
+}
+
+fn estimate_catalog_page_bytes(page: &CatalogPage) -> usize {
+    let mut bytes = std::mem::size_of::<CatalogPage>();
+    for item in &page.items {
+        bytes = bytes
+            .saturating_add(std::mem::size_of::<CatalogItem>())
+            .saturating_add(item.id.len())
+            .saturating_add(item.library_id.len())
+            .saturating_add(item.item_type.len())
+            .saturating_add(estimate_option_str_bytes(&item.parent_id))
+            .saturating_add(estimate_option_str_bytes(&item.series_id))
+            .saturating_add(estimate_option_str_bytes(&item.series_name))
+            .saturating_add(item.title.len())
+            .saturating_add(item.sort_title.len())
+            .saturating_add(estimate_option_str_bytes(&item.original_title))
+            .saturating_add(estimate_option_str_bytes(&item.overview))
+            .saturating_add(estimate_option_str_bytes(&item.premiere_date))
+            .saturating_add(estimate_option_str_bytes(&item.last_air_date))
+            .saturating_add(estimate_option_str_bytes(&item.status))
+            .saturating_add(estimate_option_str_bytes(&item.original_language))
+            .saturating_add(estimate_option_str_bytes(&item.rating_source))
+            .saturating_add(estimate_option_str_bytes(&item.poster_image_tag))
+            .saturating_add(estimate_option_str_bytes(&item.series_primary_image_tag))
+            .saturating_add(estimate_option_str_bytes(&item.series_logo_image_tag))
+            .saturating_add(estimate_option_str_bytes(&item.series_thumb_image_tag))
+            .saturating_add(estimate_option_str_bytes(&item.fanart_image_tag))
+            .saturating_add(estimate_option_str_bytes(&item.thumb_image_tag))
+            .saturating_add(estimate_option_str_bytes(&item.logo_image_tag))
+            .saturating_add(estimate_option_str_bytes(&item.banner_image_tag))
+            .saturating_add(estimate_option_str_bytes(&item.disc_image_tag))
+            .saturating_add(estimate_option_str_bytes(&item.art_image_tag))
+            .saturating_add(estimate_option_str_bytes(&item.wallpaper_image_tag));
+        for (provider, id) in &item.provider_ids {
+            bytes = bytes
+                .saturating_add(provider.len())
+                .saturating_add(id.len())
+                .saturating_add(48);
+        }
+        for tag in item
+            .series_fanart_image_tags
+            .iter()
+            .chain(item.fanart_image_tags.iter())
+        {
+            bytes = bytes
+                .saturating_add(std::mem::size_of::<String>())
+                .saturating_add(tag.len());
+        }
+        for source in &item.media_sources {
+            bytes = bytes
+                .saturating_add(std::mem::size_of::<CatalogSource>())
+                .saturating_add(source.id.len())
+                .saturating_add(source.source_kind.len())
+                .saturating_add(estimate_option_str_bytes(&source.file_name))
+                .saturating_add(estimate_option_str_bytes(&source.container))
+                .saturating_add(estimate_option_str_bytes(&source.external_url))
+                .saturating_add(estimate_option_str_bytes(&source.edition_name))
+                .saturating_add(estimate_option_str_bytes(&source.quality_label))
+                .saturating_add(source.probe_status.len());
+            for stream in &source.streams {
+                bytes = bytes
+                    .saturating_add(std::mem::size_of::<CatalogStream>())
+                    .saturating_add(stream.stream_type.len())
+                    .saturating_add(estimate_option_str_bytes(&stream.codec))
+                    .saturating_add(estimate_option_str_bytes(&stream.language))
+                    .saturating_add(estimate_option_str_bytes(&stream.title));
+                for (key, value) in &stream.details {
+                    bytes = bytes
+                        .saturating_add(key.len())
+                        .saturating_add(estimate_json_value_bytes(value))
+                        .saturating_add(48);
+                }
+            }
+            for chapter in &source.chapters {
+                bytes = bytes
+                    .saturating_add(std::mem::size_of::<CatalogChapter>())
+                    .saturating_add(estimate_option_str_bytes(&chapter.name))
+                    .saturating_add(chapter.marker_type.len());
+            }
+        }
+    }
+    bytes
+}
+
+fn take_recent_entries<T>(mut entries: Vec<(Instant, T)>, limit: usize) -> Vec<T> {
+    entries.sort_unstable_by(|(left, _), (right, _)| right.cmp(left));
+    entries
+        .into_iter()
+        .take(limit)
+        .map(|(_, entry)| entry)
+        .collect()
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct CatalogItemCounts {
+    pub movie_count: i64,
+    pub series_count: i64,
+    pub video_count: i64,
+    pub episode_count: i64,
+    pub box_set_count: i64,
+    pub item_count: i64,
+}
+
+pub fn normalize_search_query(value: &str) -> Option<String> {
+    let tokens = value
+        .split_whitespace()
+        .filter(|token| !token.is_empty())
+        .map(|token| format!("\"{}\"", token.replace('"', "\"\"")))
+        .collect::<Vec<_>>();
+    if tokens.is_empty() {
+        return None;
+    }
+    // A multi-word search should narrow results to items containing every
+    // token. The LIKE fallback already treats the full input as a phrase;
+    // keeping FTS on the same AND semantics prevents broad matches such as
+    // "Reference Movie 40" from returning every title containing "Movie".
+    Some(tokens.join(" AND "))
+}
+
+pub fn normalize_search_like_query(value: &str) -> Option<String> {
+    let value = value.trim();
+    if value.is_empty() {
+        return None;
+    }
+    // The SQL side declares `ESCAPE '!'`, which is portable across SQLite and PostgreSQL
+    // (a backslash is a plain character in SQLite LIKE).
+    let escaped = value
+        .replace('!', "!!")
+        .replace('%', "!%")
+        .replace('_', "!_");
+    Some(format!("%{escaped}%"))
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct CatalogPage {
+    pub items: Vec<CatalogItem>,
+    pub total: i64,
+    pub offset: i64,
+    pub limit: i64,
+    pub has_next: bool,
+    pub total_included: bool,
+}
+
+impl CatalogPage {
+    pub fn new(items: Vec<CatalogItem>, total: i64, offset: i64, limit: i64) -> Self {
+        let has_next = offset.saturating_add(items.len() as i64) < total;
+        Self {
+            items,
+            total,
+            offset,
+            limit,
+            has_next,
+            total_included: true,
+        }
+    }
+
+    pub fn without_total(items: Vec<CatalogItem>, offset: i64, limit: i64, has_next: bool) -> Self {
+        Self {
+            items,
+            total: 0,
+            offset,
+            limit,
+            has_next,
+            total_included: false,
+        }
+    }
+}
+
+/// Which catalogue item DTO a list response needs.
+///
+/// `Card` is the grid projection: it renders the item columns, the image tags and the preferred
+/// source duration, and omits `mediaSources`, `overview`, `providerIds` and the other detail
+/// fields. The storage layer uses the same distinction to pick the row projection, so a card page
+/// never pays for per-source media streams.
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
+pub enum CatalogItemProjection {
+    #[default]
+    Full,
+    Card,
+}
+
+impl CatalogItemProjection {
+    /// Row projection the list queries need for this DTO.
+    fn row_projection(self) -> crate::storage::CatalogRowProjection {
+        match self {
+            // The full DTO carries `mediaSources[].streams`, so the rows must hydrate them.
+            Self::Full => crate::storage::CatalogRowProjection::Full,
+            Self::Card => crate::storage::CatalogRowProjection::Summary,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct GlobalCollectionCard {
+    pub item: CatalogItem,
+    pub member_count: i64,
+    pub poster_item_id: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct GlobalCollectionPage {
+    pub cards: Vec<GlobalCollectionCard>,
+    pub total: i64,
+    pub offset: i64,
+    pub limit: i64,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct GlobalCollectionMember {
+    pub item: CatalogItem,
+    pub sources: Vec<GlobalCollectionSourceCopy>,
+    pub preferred_source_item_id: Option<String>,
+    pub preferred_media_source_id: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct GlobalCollectionMembersPage {
+    pub members: Vec<GlobalCollectionMember>,
+    pub total: i64,
+    pub offset: i64,
+    pub limit: i64,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct GlobalCollectionPlaybackSources {
+    pub copies: Vec<CatalogItem>,
+    pub preferred_source_item_id: Option<String>,
+    pub preferred_media_source_id: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct GlobalCollectionSourceCopy {
+    pub item_id: String,
+    pub library_id: String,
+    pub library_name: String,
+    pub title: String,
+    pub poster_image_tag: Option<String>,
+    pub versions: Vec<GlobalCollectionSourceVersion>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct GlobalCollectionSourceVersion {
+    pub id: String,
+    pub edition_name: Option<String>,
+    pub quality_label: Option<String>,
+    pub container: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct GlobalCollectionWorkSources {
+    work_item_id: String,
+    copies: Vec<GlobalCollectionSourceCopy>,
+    preferred_source_item_id: Option<String>,
+    preferred_media_source_id: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct CatalogItem {
+    pub id: String,
+    pub library_id: String,
+    pub item_type: String,
+    pub parent_id: Option<String>,
+    pub series_id: Option<String>,
+    pub series_name: Option<String>,
+    pub season_number: Option<i64>,
+    pub episode_number: Option<i64>,
+    pub title: String,
+    pub sort_title: String,
+    pub original_title: Option<String>,
+    pub overview: Option<String>,
+    pub premiere_date: Option<String>,
+    pub last_air_date: Option<String>,
+    pub status: Option<String>,
+    pub original_language: Option<String>,
+    pub provider_ids: BTreeMap<String, String>,
+    pub season_count: Option<i64>,
+    pub episode_count: Option<i64>,
+    pub production_year: Option<i64>,
+    pub rating: Option<f64>,
+    pub rating_source: Option<String>,
+    pub runtime_ticks: Option<i64>,
+    pub added_at: i64,
+    pub updated_at: i64,
+    pub poster_image_tag: Option<String>,
+    pub series_primary_image_tag: Option<String>,
+    pub series_fanart_image_tags: Vec<String>,
+    pub series_logo_image_tag: Option<String>,
+    pub series_thumb_image_tag: Option<String>,
+    pub fanart_image_tag: Option<String>,
+    pub fanart_image_tags: Vec<String>,
+    pub thumb_image_tag: Option<String>,
+    pub logo_image_tag: Option<String>,
+    pub banner_image_tag: Option<String>,
+    pub disc_image_tag: Option<String>,
+    pub art_image_tag: Option<String>,
+    pub wallpaper_image_tag: Option<String>,
+    pub media_sources: Vec<CatalogSource>,
+    pub(crate) has_recent_playback: bool,
+}
+
+impl RecommendationCandidate for CatalogItem {
+    fn candidate_key(&self) -> &str {
+        &self.id
+    }
+
+    fn candidate_kind(&self) -> &str {
+        &self.item_type
+    }
+
+    fn has_recent_playback(&self) -> bool {
+        self.has_recent_playback
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CatalogSource {
+    pub id: String,
+    pub source_kind: String,
+    pub file_name: Option<String>,
+    pub container: Option<String>,
+    pub size: Option<i64>,
+    pub external_url: Option<String>,
+    pub edition_name: Option<String>,
+    pub quality_label: Option<String>,
+    pub bitrate: Option<i64>,
+    pub duration_ticks: Option<i64>,
+    pub is_default: bool,
+    pub probe_status: String,
+    pub streams: Vec<CatalogStream>,
+    pub chapters: Vec<CatalogChapter>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CatalogChapter {
+    pub start_position_ticks: i64,
+    pub name: Option<String>,
+    pub marker_type: String,
+    pub chapter_index: i64,
+}
+
+impl From<&StoredMediaChapter> for CatalogChapter {
+    fn from(chapter: &StoredMediaChapter) -> Self {
+        Self {
+            start_position_ticks: chapter.start_position_ticks,
+            name: chapter.name.clone(),
+            marker_type: chapter.marker_type.clone(),
+            chapter_index: chapter.chapter_index,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CatalogStream {
+    pub index: i64,
+    pub stream_type: String,
+    pub codec: Option<String>,
+    pub language: Option<String>,
+    pub title: Option<String>,
+    pub is_external: bool,
+    pub is_default: bool,
+    pub is_forced: bool,
+    pub details: std::collections::BTreeMap<String, serde_json::Value>,
+}
+
+impl CatalogSource {
+    /// Version label without the part marker; parts of one file set share it.
+    pub fn version_key(&self) -> String {
+        self.split_part().0
+    }
+
+    /// Part number (`cd1` -> 1) when this source is one part of a multi-part version.
+    pub fn part_index(&self) -> Option<u32> {
+        self.split_part().1
+    }
+
+    fn split_part(&self) -> (String, Option<u32>) {
+        use crate::application::media_matching::split_part_marker;
+        let (label, part) = split_part_marker(self.edition_name.as_deref().unwrap_or_default());
+        let quality = self
+            .quality_label
+            .as_deref()
+            .unwrap_or_default()
+            .to_lowercase();
+        let label = label.to_lowercase();
+        if part.is_some() {
+            return (format!("{label}|{quality}"), part);
+        }
+        // Plain `Movie.1080p.cd1.mkv` files carry the marker only in the file name. The rest
+        // of the file name tells their versions apart (`Movie.4K.cd1.mkv` is another one).
+        let stem = self
+            .file_name
+            .as_deref()
+            .map(|name| name.rsplit_once('.').map_or(name, |(stem, _)| stem))
+            .unwrap_or_default();
+        match split_part_marker(stem) {
+            (stem_key, Some(part)) => (
+                format!("{label}|{quality}|{}", stem_key.to_lowercase()),
+                Some(part),
+            ),
+            (_, None) => (format!("{label}|{quality}"), None),
+        }
+    }
+}
+
+/// Number of parts that make up the version `source` belongs to (1 for a single file).
+pub fn catalog_source_part_count(sources: &[CatalogSource], source: &CatalogSource) -> usize {
+    if source.part_index().is_none() {
+        return 1;
+    }
+    let key = source.version_key();
+    sources
+        .iter()
+        .filter(|candidate| candidate.part_index().is_some() && candidate.version_key() == key)
+        .count()
+        .max(1)
+}
+
+/// Whether `source` belongs to the version of the default source: the default itself or,
+/// for a multi-part default, one of its other parts.
+pub fn belongs_to_default_version(sources: &[CatalogSource], source: &CatalogSource) -> bool {
+    if source.is_default {
+        return true;
+    }
+    let Some(default) = sources.iter().find(|candidate| candidate.is_default) else {
+        return false;
+    };
+    default.part_index().is_some()
+        && source.part_index().is_some()
+        && default.version_key() == source.version_key()
+}
+
+/// Keeps the parts of one version together, in part order, and makes sure only the
+/// first part of a version can be the default source.
+fn arrange_source_parts(sources: &mut Vec<CatalogSource>) {
+    if sources.len() < 2 {
+        return;
+    }
+    let mut groups: Vec<(String, Vec<CatalogSource>)> = Vec::new();
+    for source in sources.drain(..) {
+        let key = source.version_key();
+        match groups.iter_mut().find(|(group_key, members)| {
+            *group_key == key
+                && members.iter().any(|member| member.part_index().is_some())
+                && source.part_index().is_some()
+        }) {
+            Some((_, members)) => members.push(source),
+            None => groups.push((key, vec![source])),
+        }
+    }
+    for (_, members) in &mut groups {
+        members.sort_by_key(|member| member.part_index().unwrap_or(0));
+    }
+    let default_group = groups
+        .iter()
+        .position(|(_, members)| members.iter().any(|member| member.is_default));
+    for (_, members) in &mut groups {
+        for member in members.iter_mut() {
+            member.is_default = false;
+        }
+    }
+    let default_group = default_group.unwrap_or(0);
+    if let Some(first) = groups
+        .get_mut(default_group)
+        .and_then(|(_, members)| members.first_mut())
+    {
+        first.is_default = true;
+    }
+    sources.extend(groups.into_iter().flat_map(|(_, members)| members));
+}
+
+fn assemble_items(rows: Vec<StoredCatalogRow>) -> Vec<CatalogItem> {
+    let mut items = Vec::new();
+    for row in rows {
+        let item_index = match items
+            .iter()
+            .position(|item: &CatalogItem| item.id == row.item_id)
+        {
+            Some(index) => index,
+            None => {
+                items.push(CatalogItem {
+                    id: row.item_id.clone(),
+                    library_id: row.library_id.clone(),
+                    item_type: row.item_type.clone(),
+                    parent_id: row.parent_id.clone(),
+                    series_id: row.series_id.clone(),
+                    series_name: row.series_name.clone(),
+                    season_number: row.season_number,
+                    episode_number: row.episode_number,
+                    title: row.title.clone(),
+                    sort_title: row.sort_title.clone(),
+                    original_title: row.original_title.clone(),
+                    overview: row.overview.clone(),
+                    premiere_date: None,
+                    last_air_date: None,
+                    status: None,
+                    original_language: None,
+                    provider_ids: BTreeMap::new(),
+                    season_count: None,
+                    episode_count: None,
+                    production_year: row.production_year,
+                    rating: row.rating,
+                    rating_source: row.rating_source.clone(),
+                    runtime_ticks: row.runtime_ticks,
+                    added_at: row.added_at,
+                    updated_at: row.updated_at,
+                    poster_image_tag: row.poster_image_tag.clone(),
+                    series_primary_image_tag: None,
+                    series_fanart_image_tags: Vec::new(),
+                    series_logo_image_tag: None,
+                    series_thumb_image_tag: None,
+                    fanart_image_tag: row.fanart_image_tag.clone(),
+                    fanart_image_tags: row.fanart_image_tag.clone().into_iter().collect(),
+                    thumb_image_tag: row.thumb_image_tag.clone(),
+                    logo_image_tag: row.logo_image_tag.clone(),
+                    banner_image_tag: None,
+                    disc_image_tag: None,
+                    art_image_tag: None,
+                    wallpaper_image_tag: None,
+                    media_sources: Vec::new(),
+                    has_recent_playback: row.has_recent_playback,
+                });
+                items.len() - 1
+            }
+        };
+        let Some(source_id) = row.source_id else {
+            continue;
+        };
+        let item = &mut items[item_index];
+        let source_index = match item
+            .media_sources
+            .iter()
+            .position(|source| source.id == source_id)
+        {
+            Some(index) => index,
+            None => {
+                item.media_sources.push(CatalogSource {
+                    id: source_id,
+                    source_kind: row.source_kind.unwrap_or_else(|| "LOCAL_FILE".to_owned()),
+                    file_name: catalog_source_file_name(row.source_relative_path.as_deref()),
+                    container: row.container.clone(),
+                    size: row.size,
+                    external_url: row.external_url.clone(),
+                    edition_name: row.edition_name.clone(),
+                    quality_label: row.quality_label.clone(),
+                    bitrate: row.bitrate,
+                    duration_ticks: row.duration_ticks,
+                    is_default: row.is_default.unwrap_or(false),
+                    probe_status: row.probe_status.unwrap_or_else(|| "PENDING".to_owned()),
+                    streams: Vec::new(),
+                    chapters: Vec::new(),
+                });
+                item.media_sources.len() - 1
+            }
+        };
+        let Some(stream_id) = row.stream_id else {
+            continue;
+        };
+        let source = &mut item.media_sources[source_index];
+        if source
+            .streams
+            .iter()
+            .any(|stream| stream.index == row.stream_index.unwrap_or(-1))
+        {
+            continue;
+        }
+        source.streams.push(CatalogStream {
+            index: row.stream_index.unwrap_or(source.streams.len() as i64),
+            stream_type: row.stream_type.unwrap_or_else(|| "UNKNOWN".to_owned()),
+            codec: row.codec,
+            language: row.language,
+            title: row.stream_title,
+            is_external: row.stream_is_external.unwrap_or(false),
+            is_default: row.stream_is_default.unwrap_or(false),
+            is_forced: row.stream_is_forced.unwrap_or(false),
+            details: row
+                .stream_details_json
+                .as_deref()
+                .and_then(|value| serde_json::from_str(value).ok())
+                .unwrap_or_default(),
+        });
+        let _ = stream_id;
+    }
+    for item in &mut items {
+        arrange_source_parts(&mut item.media_sources);
+    }
+    items
+}
+
+fn catalog_source_file_name(relative_path: Option<&str>) -> Option<String> {
+    Path::new(relative_path?)
+        .file_name()?
+        .to_str()
+        .map(str::to_owned)
+}
+
+fn reorder_catalog_items(items: Vec<CatalogItem>, item_ids: &[String]) -> Vec<CatalogItem> {
+    let mut items_by_id = items
+        .into_iter()
+        .map(|item| (item.id.clone(), item))
+        .collect::<HashMap<_, _>>();
+    item_ids
+        .iter()
+        .filter_map(|item_id| items_by_id.remove(item_id))
+        .collect()
+}
+
+fn apply_catalog_details(
+    items: &mut [CatalogItem],
+    details: &HashMap<String, StoredCatalogDetail>,
+) {
+    for item in items {
+        if let Some(detail) = details.get(&item.id) {
+            apply_catalog_detail(item, detail);
+        }
+    }
+}
+
+fn apply_catalog_detail(item: &mut CatalogItem, detail: &StoredCatalogDetail) {
+    item.series_name = detail.series_name.clone();
+    item.premiere_date = detail.premiere_date.clone();
+    item.last_air_date = detail.last_air_date.clone();
+    item.status = detail.status.clone();
+    item.original_language = detail.original_language.clone();
+    item.provider_ids = provider_ids_from_json(detail.provider_ids_json.as_deref());
+    if item.item_type == "SERIES" || item.item_type == "SEASON" {
+        item.season_count = Some(detail.season_count);
+        item.episode_count = Some(detail.episode_count);
+    }
+}
+
+fn provider_ids_from_json(raw: Option<&str>) -> BTreeMap<String, String> {
+    raw.and_then(|value| {
+        serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(value).ok()
+    })
+    .map(|object| {
+        object
+            .into_iter()
+            .filter_map(|(name, value)| {
+                let id = value
+                    .as_str()
+                    .map(str::to_owned)
+                    .or_else(|| value.as_i64().map(|value| value.to_string()))?;
+                (!name.trim().is_empty() && !id.trim().is_empty()).then_some((name, id))
+            })
+            .collect()
+    })
+    .unwrap_or_default()
+}
+
+#[derive(Debug)]
+pub enum CatalogError {
+    LibraryNotFound,
+    AccessDenied,
+    Storage(StorageError),
+}
+
+impl fmt::Display for CatalogError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::LibraryNotFound => formatter.write_str("library not found"),
+            Self::AccessDenied => formatter.write_str("library access denied"),
+            Self::Storage(error) => error.fmt(formatter),
+        }
+    }
+}
+
+impl std::error::Error for CatalogError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::LibraryNotFound | Self::AccessDenied => None,
+            Self::Storage(error) => Some(error),
+        }
+    }
+}
+
+impl From<StorageError> for CatalogError {
+    fn from(error: StorageError) -> Self {
+        Self::Storage(error)
+    }
+}
+
+impl From<AccessError> for CatalogError {
+    fn from(error: AccessError) -> Self {
+        match error {
+            AccessError::Storage(error) => Self::Storage(error),
+        }
+    }
+}
+
+/// Joins an indexed library root and a relative entry path into an absolute UTF-8 path.
+///
+/// Returns `None` unless the root is absolute, the relative path is a non-empty chain of normal
+/// components, and the result stays under the root.
+fn joined_local_path(root_path: &str, relative_path: &str) -> Option<String> {
+    let root = std::path::Path::new(root_path);
+    let relative = std::path::Path::new(relative_path);
+    if !root.is_absolute()
+        || relative.as_os_str().is_empty()
+        || !relative
+            .components()
+            .all(|component| matches!(component, std::path::Component::Normal(_)))
+    {
+        return None;
+    }
+    let full_path = root.join(relative);
+    if !full_path.starts_with(root) {
+        return None;
+    }
+    full_path.to_str().map(str::to_owned)
+}
+
+#[cfg(test)]
+mod catalog_tests;
+mod collections_and_home;
+mod listing;
