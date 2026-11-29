@@ -1,7 +1,5 @@
 use super::*;
 
-use std::time::{SystemTime, UNIX_EPOCH};
-
 use crate::application::{
     settings::NewUserPermissions,
     user_registration::{
@@ -228,8 +226,5 @@ fn registration_error(headers: &HeaderMap, error: UserRegistrationReviewError) -
 }
 
 fn current_unix_time() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|duration| duration.as_secs().min(i64::MAX as u64) as i64)
-        .unwrap_or_default()
+    crate::clock::unix_timestamp()
 }

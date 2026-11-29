@@ -694,9 +694,7 @@ impl Database {
 
         let mut sources = HashMap::with_capacity(user_ids.len());
         for user_ids in user_ids.chunks(500) {
-            let placeholders = std::iter::repeat_n("?", user_ids.len())
-                .collect::<Vec<_>>()
-                .join(", ");
+            let placeholders = sql_placeholders(user_ids.len());
             let query = format!(
                 "SELECT user_id, preset_id, preset_name, preset_version, applied_at
                  FROM user_permission_preset_sources WHERE user_id IN ({placeholders})"
@@ -952,9 +950,7 @@ impl Database {
         }
         let mut users = Vec::new();
         for chunk in usernames.chunks(BATCH_INSERT_CHUNK_SIZE) {
-            let placeholders = std::iter::repeat_n("?", chunk.len())
-                .collect::<Vec<_>>()
-                .join(", ");
+            let placeholders = sql_placeholders(chunk.len());
             let query = format!(
                 "SELECT id, username_normalized, display_name, password_hash,
                         has_password,
@@ -1135,9 +1131,7 @@ impl Database {
             .collect::<Vec<_>>();
         let mut display_names = HashMap::with_capacity(unique_user_ids.len());
         for user_ids in unique_user_ids.chunks(500) {
-            let placeholders = std::iter::repeat_n("?", user_ids.len())
-                .collect::<Vec<_>>()
-                .join(", ");
+            let placeholders = sql_placeholders(user_ids.len());
             let query = format!("SELECT id, display_name FROM users WHERE id IN ({placeholders})");
             let mut statement = self.query_as::<UserDisplayNameRow>(sqlx::AssertSqlSafe(query));
             for user_id in user_ids {
@@ -2483,9 +2477,7 @@ impl Database {
             if chunk.is_empty() {
                 continue;
             }
-            let placeholders = std::iter::repeat_n("?", chunk.len())
-                .collect::<Vec<_>>()
-                .join(", ");
+            let placeholders = sql_placeholders(chunk.len());
             let query =
                 format!("SELECT id, username_normalized FROM users WHERE id IN ({placeholders})");
             let mut statement = self.query_as::<UserIdUsernameRow>(sqlx::AssertSqlSafe(query));
@@ -3035,9 +3027,7 @@ impl Database {
             if chunk.is_empty() {
                 continue;
             }
-            let placeholders = std::iter::repeat_n("?", chunk.len())
-                .collect::<Vec<_>>()
-                .join(", ");
+            let placeholders = sql_placeholders(chunk.len());
             let query = format!(
                 "SELECT access_user.id AS user_id, media_library.id AS library_id
                  FROM users access_user
@@ -3145,9 +3135,7 @@ impl Database {
             if chunk.is_empty() {
                 continue;
             }
-            let placeholders = std::iter::repeat_n("?", chunk.len())
-                .collect::<Vec<_>>()
-                .join(", ");
+            let placeholders = sql_placeholders(chunk.len());
             let query = format!(
                 "SELECT plugin_id, is_enabled
                  FROM installed_plugins
@@ -3227,9 +3215,7 @@ impl Database {
             if chunk.is_empty() {
                 continue;
             }
-            let placeholders = std::iter::repeat_n("?", chunk.len())
-                .collect::<Vec<_>>()
-                .join(", ");
+            let placeholders = sql_placeholders(chunk.len());
             let query = format!(
                 "SELECT item_id, position_ticks, is_played, is_favorite, hide_from_resume, play_count,
                         last_played_at, version
@@ -3629,7 +3615,7 @@ impl Database {
         user_ids: &[String],
         transaction: &mut sqlx::Transaction<'_, Any>,
     ) -> Result<HashMap<String, UserPermissionCopySnapshot>, StorageError> {
-        let placeholders = vec!["?"; user_ids.len()].join(", ");
+        let placeholders = sql_placeholders(user_ids.len());
         let user_sql = format!(
             "SELECT id, library_access_mode, can_download, can_play,
                     max_simultaneous_playbacks, allow_remux,
@@ -3770,7 +3756,7 @@ impl Database {
                     .library_ids
                     .chunks(PERMISSION_COPY_LIBRARY_QUERY_CHUNK_SIZE)
                 {
-                    let placeholders = vec!["?"; library_chunk.len()].join(", ");
+                    let placeholders = sql_placeholders(library_chunk.len());
                     let library_sql = format!(
                         "SELECT COUNT(*) FROM libraries
                          WHERE id IN ({placeholders}) AND is_enabled = 1
@@ -4338,9 +4324,7 @@ impl Database {
             if chunk.is_empty() {
                 continue;
             }
-            let placeholders = std::iter::repeat_n("?", chunk.len())
-                .collect::<Vec<_>>()
-                .join(", ");
+            let placeholders = sql_placeholders(chunk.len());
             let query = format!(
                 "SELECT user_id, library_id FROM user_library_order
                  WHERE user_id IN ({placeholders})
@@ -4374,9 +4358,7 @@ impl Database {
             if chunk.is_empty() {
                 continue;
             }
-            let placeholders = std::iter::repeat_n("?", chunk.len())
-                .collect::<Vec<_>>()
-                .join(", ");
+            let placeholders = sql_placeholders(chunk.len());
             let query = format!(
                 "SELECT user_id, use_admin_library_order FROM user_library_order_preferences
                  WHERE user_id IN ({placeholders})"
@@ -4410,9 +4392,7 @@ impl Database {
             if chunk.is_empty() {
                 continue;
             }
-            let placeholders = std::iter::repeat_n("?", chunk.len())
-                .collect::<Vec<_>>()
-                .join(", ");
+            let placeholders = sql_placeholders(chunk.len());
             let query = format!(
                 "SELECT user_id, configuration_json FROM user_emby_configuration
                  WHERE user_id IN ({placeholders})"
@@ -4551,9 +4531,7 @@ impl Database {
 
         const LIBRARY_ID_QUERY_CHUNK_SIZE: usize = 500;
         for library_id_chunk in library_ids.chunks(LIBRARY_ID_QUERY_CHUNK_SIZE) {
-            let placeholders = std::iter::repeat_n("?", library_id_chunk.len())
-                .collect::<Vec<_>>()
-                .join(", ");
+            let placeholders = sql_placeholders(library_id_chunk.len());
             let mut query = self.query(sqlx::AssertSqlSafe(format!(
                 "DELETE FROM library_scrapers WHERE library_id IN ({placeholders})"
             )));
@@ -4612,9 +4590,7 @@ impl Database {
             let cases = std::iter::repeat_n("WHEN ? THEN ?", library_chunk.len())
                 .collect::<Vec<_>>()
                 .join(" ");
-            let placeholders = std::iter::repeat_n("?", library_chunk.len())
-                .collect::<Vec<_>>()
-                .join(", ");
+            let placeholders = sql_placeholders(library_chunk.len());
             let mut query = self.query(sqlx::AssertSqlSafe(format!(
                 "UPDATE libraries
                  SET scraper_id = CASE id {cases} END, updated_at = unixepoch()
@@ -4799,9 +4775,7 @@ impl Database {
     ) -> Result<std::collections::HashMap<String, UserAccessSnapshot>, StorageError> {
         let mut snapshots = std::collections::HashMap::new();
         for chunk in user_ids.chunks(200) {
-            let placeholders = std::iter::repeat_n("?", chunk.len())
-                .collect::<Vec<_>>()
-                .join(", ");
+            let placeholders = sql_placeholders(chunk.len());
             let mode_query =
                 format!("SELECT id, library_access_mode FROM users WHERE id IN ({placeholders})");
             let mut mode_statement =

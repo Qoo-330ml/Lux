@@ -188,9 +188,7 @@ impl Database {
                     source,
                 })?;
 
-            let placeholders = std::iter::repeat_n("?", ids.len())
-                .collect::<Vec<_>>()
-                .join(", ");
+            let placeholders = sql_placeholders(ids.len());
             let delete_query = format!("DELETE FROM scan_job_events WHERE id IN ({placeholders})");
             let mut statement = self.query(sqlx::AssertSqlSafe(delete_query));
             for id in &ids {
@@ -352,9 +350,7 @@ impl Database {
                     source,
                 })?;
 
-            let placeholders = std::iter::repeat_n("?", ids.len())
-                .collect::<Vec<_>>()
-                .join(", ");
+            let placeholders = sql_placeholders(ids.len());
             let delete_query = format!("DELETE FROM audit_events WHERE id IN ({placeholders})");
             let mut statement = self.query(sqlx::AssertSqlSafe(delete_query));
             for id in &ids {
@@ -1349,9 +1345,7 @@ impl Database {
                 .await?;
             self.archive_playback_history_for_items(&mut transaction, &candidates)
                 .await?;
-            let placeholders = std::iter::repeat_n("?", candidates.len())
-                .collect::<Vec<_>>()
-                .join(", ");
+            let placeholders = sql_placeholders(candidates.len());
             let delete = format!("DELETE FROM media_items WHERE id IN ({placeholders})");
             let mut statement = self.query(sqlx::AssertSqlSafe(delete));
             for id in &candidates {
@@ -1486,9 +1480,7 @@ impl Database {
             if item_ids.is_empty() {
                 break;
             }
-            let placeholders = std::iter::repeat_n("?", item_ids.len())
-                .collect::<Vec<_>>()
-                .join(", ");
+            let placeholders = sql_placeholders(item_ids.len());
             let mut statement = self.query(sqlx::AssertSqlSafe(format!(
                 "UPDATE media_sources
                  SET is_default = CASE WHEN id = (

@@ -5,8 +5,8 @@ use std::{
     net::{IpAddr, SocketAddr},
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex as StdMutex, MutexGuard as StdMutexGuard, OnceLock, Weak},
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    sync::{Arc, Mutex as StdMutex, MutexGuard as StdMutexGuard, OnceLock},
+    time::{Duration, Instant, UNIX_EPOCH},
 };
 
 use reqwest::{Client, ClientBuilder, Url, header::CONTENT_TYPE};
@@ -16,7 +16,7 @@ use std::sync::atomic::AtomicUsize;
 use tokio::{
     fs::{self, OpenOptions},
     io::AsyncWriteExt,
-    sync::{Mutex, Notify, OwnedMutexGuard},
+    sync::{Notify, OwnedMutexGuard},
     time::sleep,
 };
 use uuid::Uuid;
@@ -67,7 +67,9 @@ pub(crate) const MAX_IMAGE_VARIANTS: usize = 4;
 
 static IMAGE_GLOBAL_DOWNLOAD_PERMITS: OnceLock<Arc<ImagePermitPool>> = OnceLock::new();
 static IMAGE_GLOBAL_WRITE_PERMITS: OnceLock<Arc<ImagePermitPool>> = OnceLock::new();
-static IMAGE_ITEM_WRITE_LOCKS: OnceLock<Mutex<HashMap<String, Weak<Mutex<()>>>>> = OnceLock::new();
+static IMAGE_ITEM_WRITE_LOCKS: std::sync::LazyLock<
+    crate::application::keyed_lock::KeyedAsyncLocks<String>,
+> = std::sync::LazyLock::new(crate::application::keyed_lock::KeyedAsyncLocks::new);
 struct ImagePermitPool {
     maximum: usize,
     active: std::sync::atomic::AtomicUsize,
@@ -172,19 +174,7 @@ fn global_image_write_permits() -> Arc<ImagePermitPool> {
 }
 
 pub(crate) async fn acquire_image_write_lock(item_id: &str) -> OwnedMutexGuard<()> {
-    let locks = IMAGE_ITEM_WRITE_LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
-    let lock = {
-        let mut locks = locks.lock().await;
-        locks.retain(|_, lock| lock.strong_count() > 0);
-        if let Some(lock) = locks.get(item_id).and_then(Weak::upgrade) {
-            lock
-        } else {
-            let lock = Arc::new(Mutex::new(()));
-            locks.insert(item_id.to_owned(), Arc::downgrade(&lock));
-            lock
-        }
-    };
-    lock.lock_owned().await
+    IMAGE_ITEM_WRITE_LOCKS.acquire(item_id).await
 }
 
 pub(crate) fn canonical_thumbnail_path(path: &Path) -> Option<PathBuf> {
@@ -3342,11 +3332,7 @@ fn content_tag(bytes: &[u8]) -> String {
 }
 
 fn current_unix_timestamp() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .ok()
-        .and_then(|duration| i64::try_from(duration.as_secs()).ok())
-        .unwrap_or_default()
+    crate::clock::unix_timestamp()
 }
 
 pub(crate) fn image_candidate_key(source: &str, image_type: &str, image_url: &str) -> String {

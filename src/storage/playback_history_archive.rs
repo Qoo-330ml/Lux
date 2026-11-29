@@ -81,9 +81,7 @@ impl Database {
         if item_ids.is_empty() {
             return Ok(0);
         }
-        let placeholders = std::iter::repeat_n("?", item_ids.len())
-            .collect::<Vec<_>>()
-            .join(", ");
+        let placeholders = sql_placeholders(item_ids.len());
         let scope = format!("e.item_id IN ({placeholders})");
         let binds = item_ids.iter().map(String::as_str).collect::<Vec<_>>();
         self.archive_playback_history_in_scope(transaction, &scope, &binds)
@@ -142,9 +140,7 @@ impl Database {
         let mut restored = 0_u64;
         for chunk in event_ids.chunks(PLAYBACK_HISTORY_RESTORE_CHUNK) {
             let mut transaction = self.begin_metadata_write_transaction().await?;
-            let placeholders = std::iter::repeat_n("?", chunk.len())
-                .collect::<Vec<_>>()
-                .join(", ");
+            let placeholders = sql_placeholders(chunk.len());
             let insert = format!(
                 "INSERT INTO playback_history_events (
                      id, user_id, item_id, event_type, position_ticks, duration_ticks,
@@ -243,9 +239,7 @@ impl Database {
             if chunk.is_empty() {
                 continue;
             }
-            let placeholders = std::iter::repeat_n("?", chunk.len())
-                .collect::<Vec<_>>()
-                .join(", ");
+            let placeholders = sql_placeholders(chunk.len());
             let query = format!("DELETE FROM playback_history_events WHERE id IN ({placeholders})");
             let mut statement = self.query(sqlx::AssertSqlSafe(query));
             for id in chunk {

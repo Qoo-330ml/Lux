@@ -1489,9 +1489,7 @@ impl Database {
             .map_err(self.sqlx_err())?;
         let mut claimed = Vec::with_capacity(rows.len());
         if !rows.is_empty() {
-            let placeholders = std::iter::repeat_n("?", rows.len())
-                .collect::<Vec<_>>()
-                .join(", ");
+            let placeholders = sql_placeholders(rows.len());
             let mut update = self.query_scalar::<String>(sqlx::AssertSqlSafe(format!(
                 "UPDATE thumbnail_scraper_retries
                  SET status = 'RUNNING', claimed_until = ?, updated_at = ?
@@ -1887,9 +1885,7 @@ impl Database {
         if library_ids.is_empty() {
             return Ok(HashMap::new());
         }
-        let placeholders = std::iter::repeat_n("?", library_ids.len())
-            .collect::<Vec<_>>()
-            .join(", ");
+        let placeholders = sql_placeholders(library_ids.len());
         let query = format!(
             "SELECT mi.library_id,
                     COUNT(CASE WHEN mi.item_type = 'MOVIE' THEN 1 END) AS movie_count,
@@ -1941,9 +1937,7 @@ impl Database {
             return Ok(StoredCatalogItemCounts::default());
         }
 
-        let library_placeholders = std::iter::repeat_n("?", library_ids.len())
-            .collect::<Vec<_>>()
-            .join(", ");
+        let library_placeholders = sql_placeholders(library_ids.len());
         let favorite_filter = is_favorite.map_or(String::new(), |_| {
             " AND COALESCE(
                 (SELECT state_filter.is_favorite
@@ -1964,9 +1958,7 @@ impl Database {
         let mut visible_collection_library_ids = Vec::new();
         let mut visible_collection_content_binds = Vec::new();
         if !content_restriction_predicate.is_empty() {
-            let collection_library_placeholders = std::iter::repeat_n("?", library_ids.len())
-                .collect::<Vec<_>>()
-                .join(", ");
+            let collection_library_placeholders = sql_placeholders(library_ids.len());
             let mut visible_member_content_predicate = String::new();
             append_content_restriction_predicate_for_item_alias(
                 &mut visible_member_content_predicate,
@@ -2016,23 +2008,11 @@ impl Database {
         for library_id in library_ids {
             statement = statement.bind(library_id);
         }
-        for bind in content_restriction_binds {
-            statement = match bind {
-                CatalogBind::Text(value) => statement.bind(value),
-                CatalogBind::Integer(value) => statement.bind(value),
-                CatalogBind::Real(value) => statement.bind(value),
-            };
-        }
+        statement = bind_catalog_values(statement, content_restriction_binds);
         for library_id in visible_collection_library_ids {
             statement = statement.bind(library_id);
         }
-        for bind in visible_collection_content_binds {
-            statement = match bind {
-                CatalogBind::Text(value) => statement.bind(value),
-                CatalogBind::Integer(value) => statement.bind(value),
-                CatalogBind::Real(value) => statement.bind(value),
-            };
-        }
+        statement = bind_catalog_values(statement, visible_collection_content_binds);
         if let Some(is_favorite) = is_favorite {
             statement = statement.bind(user_id).bind(database_flag(is_favorite));
         }
@@ -2098,13 +2078,7 @@ impl Database {
             .bind(GLOBAL_COLLECTION_LIBRARY_ID)
             .bind(database_flag(is_admin))
             .bind(user_id);
-        for bind in &content_restriction_binds {
-            statement = match bind {
-                CatalogBind::Text(value) => statement.bind(*value),
-                CatalogBind::Integer(value) => statement.bind(*value),
-                CatalogBind::Real(value) => statement.bind(*value),
-            };
-        }
+        statement = bind_catalog_values(statement, content_restriction_binds.iter().copied());
         if let Some(is_favorite) = is_favorite {
             statement = statement.bind(user_id).bind(database_flag(is_favorite));
         }
@@ -2176,23 +2150,15 @@ impl Database {
         {
             return Ok((Vec::new(), 0));
         }
-        let library_filter = library_ids.map(|ids| {
-            format!(
-                " AND mi.library_id IN ({})",
-                std::iter::repeat_n("?", ids.len())
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            )
-        });
+        let library_filter = library_ids
+            .map(|ids| format!(" AND mi.library_id IN ({})", sql_placeholders(ids.len())));
         let parent_scope_cte = search.parent_item_id.map_or("", |_| SCOPED_SEARCH_CTE);
         let parent_scope_filter = search
             .parent_item_id
             .map_or("", |_| SCOPED_SEARCH_PREDICATE);
         let item_type_filter = format!(
             " AND mi.item_type IN ({})",
-            std::iter::repeat_n("?", item_types.len())
-                .collect::<Vec<_>>()
-                .join(", ")
+            sql_placeholders(item_types.len())
         );
         let mut content_restriction_predicate = String::new();
         let mut content_restriction_binds = Vec::new();
@@ -2319,23 +2285,15 @@ impl Database {
         {
             return Ok((Vec::new(), 0));
         }
-        let library_filter = library_ids.map(|ids| {
-            format!(
-                " AND mi.library_id IN ({})",
-                std::iter::repeat_n("?", ids.len())
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            )
-        });
+        let library_filter = library_ids
+            .map(|ids| format!(" AND mi.library_id IN ({})", sql_placeholders(ids.len())));
         let parent_scope_cte = search.parent_item_id.map_or("", |_| SCOPED_SEARCH_CTE);
         let parent_scope_filter = search
             .parent_item_id
             .map_or("", |_| SCOPED_SEARCH_PREDICATE);
         let item_type_filter = format!(
             " AND mi.item_type IN ({})",
-            std::iter::repeat_n("?", item_types.len())
-                .collect::<Vec<_>>()
-                .join(", ")
+            sql_placeholders(item_types.len())
         );
         let mut content_restriction_predicate = String::new();
         let mut content_restriction_binds = Vec::new();
@@ -2399,13 +2357,7 @@ impl Database {
                     statement = statement.bind(library_id);
                 }
             }
-            for bind in bindings.content_restriction_binds {
-                statement = match bind {
-                    CatalogBind::Text(value) => statement.bind(*value),
-                    CatalogBind::Integer(value) => statement.bind(*value),
-                    CatalogBind::Real(value) => statement.bind(*value),
-                };
-            }
+            statement = bind_catalog_values(statement, bindings.content_restriction_binds);
         }
         if let Some(like_query) = bindings.like_query {
             // One binding for each LIKE branch in the query: title, original title, canonical sort
@@ -2421,13 +2373,7 @@ impl Database {
                     statement = statement.bind(library_id);
                 }
             }
-            for bind in bindings.content_restriction_binds {
-                statement = match bind {
-                    CatalogBind::Text(value) => statement.bind(*value),
-                    CatalogBind::Integer(value) => statement.bind(*value),
-                    CatalogBind::Real(value) => statement.bind(*value),
-                };
-            }
+            statement = bind_catalog_values(statement, bindings.content_restriction_binds);
         }
         let rows = statement
             .bind(clamped_search_page_limit(bindings.limit))
@@ -2471,9 +2417,7 @@ impl Database {
         } else {
             "mi.item_type IN ('SERIES', 'SEASON', 'BOX_SET')"
         };
-        let placeholders = std::iter::repeat_n("?", library_ids.len())
-            .collect::<Vec<_>>()
-            .join(", ");
+        let placeholders = sql_placeholders(library_ids.len());
         let mut content_restriction_predicate = String::new();
         let mut content_restriction_binds = Vec::new();
         append_content_restriction_predicate(
@@ -2525,23 +2469,13 @@ impl Database {
         for library_id in library_ids {
             count_statement = count_statement.bind(library_id);
         }
-        for bind in &content_restriction_binds {
-            count_statement = match bind {
-                CatalogBind::Text(value) => count_statement.bind(*value),
-                CatalogBind::Integer(value) => count_statement.bind(*value),
-                CatalogBind::Real(value) => count_statement.bind(*value),
-            };
-        }
+        count_statement =
+            bind_catalog_values(count_statement, content_restriction_binds.iter().copied());
         for library_id in library_ids {
             count_statement = count_statement.bind(library_id);
         }
-        for bind in &content_restriction_binds {
-            count_statement = match bind {
-                CatalogBind::Text(value) => count_statement.bind(*value),
-                CatalogBind::Integer(value) => count_statement.bind(*value),
-                CatalogBind::Real(value) => count_statement.bind(*value),
-            };
-        }
+        count_statement =
+            bind_catalog_values(count_statement, content_restriction_binds.iter().copied());
         let list_query = format!(
             "WITH visible_catalog AS (
                  SELECT mi.id, mi.library_id, mi.added_at, mi.sort_title
@@ -2589,23 +2523,13 @@ impl Database {
         for library_id in library_ids {
             list_statement = list_statement.bind(library_id);
         }
-        for bind in &content_restriction_binds {
-            list_statement = match bind {
-                CatalogBind::Text(value) => list_statement.bind(*value),
-                CatalogBind::Integer(value) => list_statement.bind(*value),
-                CatalogBind::Real(value) => list_statement.bind(*value),
-            };
-        }
+        list_statement =
+            bind_catalog_values(list_statement, content_restriction_binds.iter().copied());
         for library_id in library_ids {
             list_statement = list_statement.bind(library_id);
         }
-        for bind in &content_restriction_binds {
-            list_statement = match bind {
-                CatalogBind::Text(value) => list_statement.bind(*value),
-                CatalogBind::Integer(value) => list_statement.bind(*value),
-                CatalogBind::Real(value) => list_statement.bind(*value),
-            };
-        }
+        list_statement =
+            bind_catalog_values(list_statement, content_restriction_binds.iter().copied());
         let count_future = async {
             count_statement
                 .fetch_one(&self.pool)
@@ -2773,9 +2697,7 @@ impl Database {
             &mut content_restriction_binds,
             content_restrictions,
         );
-        let catalog_placeholders = std::iter::repeat_n("?", library_ids.len())
-            .collect::<Vec<_>>()
-            .join(", ");
+        let catalog_placeholders = sql_placeholders(library_ids.len());
         let query = format!(
             "WITH scored AS (
                  SELECT mi.id,
@@ -2886,9 +2808,7 @@ impl Database {
         if item_types.is_empty() {
             return Ok(0);
         }
-        let placeholders = std::iter::repeat_n("?", item_types.len())
-            .collect::<Vec<_>>()
-            .join(", ");
+        let placeholders = sql_placeholders(item_types.len());
         let mut content_restriction_predicate = String::new();
         let mut content_restriction_binds = Vec::new();
         append_content_restriction_predicate(
@@ -2908,13 +2828,7 @@ impl Database {
         for item_type in item_types {
             statement = statement.bind(item_type);
         }
-        for bind in content_restriction_binds {
-            statement = match bind {
-                CatalogBind::Text(value) => statement.bind(value),
-                CatalogBind::Integer(value) => statement.bind(value),
-                CatalogBind::Real(value) => statement.bind(value),
-            };
-        }
+        statement = bind_catalog_values(statement, content_restriction_binds);
         statement
             .fetch_one(&self.pool)
             .await
@@ -2937,9 +2851,7 @@ impl Database {
             content_restrictions,
             "child",
         );
-        let placeholders = std::iter::repeat_n("?", item_ids.len())
-            .collect::<Vec<_>>()
-            .join(", ");
+        let placeholders = sql_placeholders(item_ids.len());
         let query = format!(
             "SELECT parent.id,
                     COUNT(DISTINCT CASE
@@ -2961,13 +2873,7 @@ impl Database {
              GROUP BY parent.id"
         );
         let mut statement = self.query_as::<(String, i64)>(sqlx::AssertSqlSafe(query));
-        for bind in content_restriction_binds {
-            statement = match bind {
-                CatalogBind::Text(value) => statement.bind(value),
-                CatalogBind::Integer(value) => statement.bind(value),
-                CatalogBind::Real(value) => statement.bind(value),
-            };
-        }
+        statement = bind_catalog_values(statement, content_restriction_binds);
         for item_id in item_ids {
             statement = statement.bind(item_id);
         }
@@ -2986,9 +2892,7 @@ impl Database {
         if item_ids.is_empty() {
             return Ok(HashMap::new());
         }
-        let placeholders = std::iter::repeat_n("?", item_ids.len())
-            .collect::<Vec<_>>()
-            .join(", ");
+        let placeholders = sql_placeholders(item_ids.len());
         let query = format!(
             "SELECT parent.id,
                     COUNT(DISTINCT CASE
@@ -3051,9 +2955,7 @@ impl Database {
         if item_types.is_empty() {
             return Ok(Vec::new());
         }
-        let placeholders = std::iter::repeat_n("?", item_types.len())
-            .collect::<Vec<_>>()
-            .join(", ");
+        let placeholders = sql_placeholders(item_types.len());
         let item_order = sort
             .map(|(sort_by, descending)| catalog_item_order(sort_by, descending))
             .unwrap_or_else(|| {
@@ -3158,13 +3060,8 @@ impl Database {
         if let Some(season_id) = season_id {
             count_statement = count_statement.bind(season_id);
         }
-        for bind in &content_restriction_binds {
-            count_statement = match bind {
-                CatalogBind::Text(value) => count_statement.bind(*value),
-                CatalogBind::Integer(value) => count_statement.bind(*value),
-                CatalogBind::Real(value) => count_statement.bind(*value),
-            };
-        }
+        count_statement =
+            bind_catalog_values(count_statement, content_restriction_binds.iter().copied());
         let total = count_statement
             .fetch_one(&self.pool)
             .await
@@ -3185,13 +3082,8 @@ impl Database {
         if let Some(season_id) = season_id {
             list_statement = list_statement.bind(season_id);
         }
-        for bind in &content_restriction_binds {
-            list_statement = match bind {
-                CatalogBind::Text(value) => list_statement.bind(*value),
-                CatalogBind::Integer(value) => list_statement.bind(*value),
-                CatalogBind::Real(value) => list_statement.bind(*value),
-            };
-        }
+        list_statement =
+            bind_catalog_values(list_statement, content_restriction_binds.iter().copied());
         let rows = list_statement
             .bind(limit)
             .bind(offset)
@@ -3228,12 +3120,8 @@ impl Database {
         if query.library_ids.is_empty() || query.item_types.is_empty() {
             return Ok((Vec::new(), 0));
         }
-        let item_type_placeholders = std::iter::repeat_n("?", query.item_types.len())
-            .collect::<Vec<_>>()
-            .join(", ");
-        let library_placeholders = std::iter::repeat_n("?", query.library_ids.len())
-            .collect::<Vec<_>>()
-            .join(", ");
+        let item_type_placeholders = sql_placeholders(query.item_types.len());
+        let library_placeholders = sql_placeholders(query.library_ids.len());
         let mut content_restriction_predicate = String::new();
         let mut content_restriction_binds = Vec::new();
         append_content_restriction_predicate(
@@ -3378,12 +3266,8 @@ impl Database {
         if query.library_ids.is_empty() || query.item_types.is_empty() {
             return Ok(0);
         }
-        let item_type_placeholders = std::iter::repeat_n("?", query.item_types.len())
-            .collect::<Vec<_>>()
-            .join(", ");
-        let library_placeholders = std::iter::repeat_n("?", query.library_ids.len())
-            .collect::<Vec<_>>()
-            .join(", ");
+        let item_type_placeholders = sql_placeholders(query.item_types.len());
+        let library_placeholders = sql_placeholders(query.library_ids.len());
         let mut content_restriction_predicate = String::new();
         let mut content_restriction_binds = Vec::new();
         append_content_restriction_predicate(
@@ -3432,13 +3316,7 @@ impl Database {
         for library_id in query.library_ids {
             statement = statement.bind(library_id);
         }
-        for bind in &content_restriction_binds {
-            statement = match bind {
-                CatalogBind::Text(value) => statement.bind(*value),
-                CatalogBind::Integer(value) => statement.bind(*value),
-                CatalogBind::Real(value) => statement.bind(*value),
-            };
-        }
+        statement = bind_catalog_values(statement, content_restriction_binds.iter().copied());
         statement = statement.bind(query.played_percent);
         if include_next_unplayed_episode {
             statement = statement.bind(query.user_id);
@@ -3449,13 +3327,7 @@ impl Database {
             for library_id in query.library_ids {
                 statement = statement.bind(library_id);
             }
-            for bind in &content_restriction_binds {
-                statement = match bind {
-                    CatalogBind::Text(value) => statement.bind(*value),
-                    CatalogBind::Integer(value) => statement.bind(*value),
-                    CatalogBind::Real(value) => statement.bind(*value),
-                };
-            }
+            statement = bind_catalog_values(statement, content_restriction_binds.iter().copied());
         }
         statement
             .fetch_one(&self.pool)
@@ -3589,12 +3461,8 @@ impl Database {
         if library_ids.is_empty() || item_types.is_empty() {
             return Ok(0);
         }
-        let item_type_placeholders = std::iter::repeat_n("?", item_types.len())
-            .collect::<Vec<_>>()
-            .join(", ");
-        let library_placeholders = std::iter::repeat_n("?", library_ids.len())
-            .collect::<Vec<_>>()
-            .join(", ");
+        let item_type_placeholders = sql_placeholders(item_types.len());
+        let library_placeholders = sql_placeholders(library_ids.len());
         let series_predicate = series_id.map(|_| " AND mi.series_id = ?").unwrap_or("");
         let query = format!(
             "SELECT COUNT(*) FROM media_items mi
@@ -3644,13 +3512,7 @@ impl Database {
              {candidate_where}"
         );
         let mut count_statement = self.query_scalar::<i64>(sqlx::AssertSqlSafe(count_sql));
-        for bind in &candidate_binds {
-            count_statement = match bind {
-                CatalogBind::Text(value) => count_statement.bind(*value),
-                CatalogBind::Integer(value) => count_statement.bind(*value),
-                CatalogBind::Real(value) => count_statement.bind(*value),
-            };
-        }
+        count_statement = bind_catalog_values(count_statement, candidate_binds.iter().copied());
         let total = count_statement
             .fetch_one(&self.pool)
             .await
@@ -3729,12 +3591,8 @@ impl Database {
         if library_ids.is_empty() || item_types.is_empty() {
             return Ok(Vec::new());
         }
-        let item_type_placeholders = std::iter::repeat_n("?", item_types.len())
-            .collect::<Vec<_>>()
-            .join(", ");
-        let library_placeholders = std::iter::repeat_n("?", library_ids.len())
-            .collect::<Vec<_>>()
-            .join(", ");
+        let item_type_placeholders = sql_placeholders(item_types.len());
+        let library_placeholders = sql_placeholders(library_ids.len());
         let series_predicate = series_id.map(|_| " AND mi.series_id = ?").unwrap_or("");
         let query = format!(
             "SELECT mi.id AS item_id, mi.library_id, mi.item_type,
@@ -3833,13 +3691,7 @@ impl Database {
              {where_clause}"
         );
         let mut count_statement = self.query_scalar::<i64>(sqlx::AssertSqlSafe(count_query));
-        for bind in &filter_binds {
-            count_statement = match bind {
-                CatalogBind::Text(value) => count_statement.bind(*value),
-                CatalogBind::Integer(value) => count_statement.bind(*value),
-                CatalogBind::Real(value) => count_statement.bind(*value),
-            };
-        }
+        count_statement = bind_catalog_values(count_statement, filter_binds.iter().copied());
         let total_future = async {
             count_statement
                 .fetch_one(&self.pool)
@@ -3881,13 +3733,7 @@ impl Database {
              LIMIT ? OFFSET ?"
         );
         let mut list = self.query_as::<(String, String, i64)>(sqlx::AssertSqlSafe(list_query));
-        for bind in &filter_binds {
-            list = match bind {
-                CatalogBind::Text(value) => list.bind(*value),
-                CatalogBind::Integer(value) => list.bind(*value),
-                CatalogBind::Real(value) => list.bind(*value),
-            };
-        }
+        list = bind_catalog_values(list, filter_binds.iter().copied());
         let rows = list
             .bind(limit)
             .bind(offset)
@@ -3896,13 +3742,7 @@ impl Database {
             .map_err(self.sqlx_err())?;
         let count_query = format!("SELECT COUNT(DISTINCT facet.name_key) {from}");
         let mut count = self.query_scalar::<i64>(sqlx::AssertSqlSafe(count_query));
-        for bind in &filter_binds {
-            count = match bind {
-                CatalogBind::Text(value) => count.bind(*value),
-                CatalogBind::Integer(value) => count.bind(*value),
-                CatalogBind::Real(value) => count.bind(*value),
-            };
-        }
+        count = bind_catalog_values(count, filter_binds.iter().copied());
         let total = count.fetch_one(&self.pool).await.map_err(self.sqlx_err())?;
         Ok((
             rows.into_iter()
@@ -3965,13 +3805,7 @@ impl Database {
              LIMIT ? OFFSET ?"
         );
         let mut list = self.query_as::<(String, String, i64)>(sqlx::AssertSqlSafe(list_query));
-        for bind in &filter_binds {
-            list = match bind {
-                CatalogBind::Text(value) => list.bind(*value),
-                CatalogBind::Integer(value) => list.bind(*value),
-                CatalogBind::Real(value) => list.bind(*value),
-            };
-        }
+        list = bind_catalog_values(list, filter_binds.iter().copied());
         let rows = list
             .bind(limit)
             .bind(offset)
@@ -3980,13 +3814,7 @@ impl Database {
             .map_err(self.sqlx_err())?;
         let count_query = format!("SELECT COUNT(DISTINCT facet.name_key) {from}");
         let mut count = self.query_scalar::<i64>(sqlx::AssertSqlSafe(count_query));
-        for bind in &filter_binds {
-            count = match bind {
-                CatalogBind::Text(value) => count.bind(*value),
-                CatalogBind::Integer(value) => count.bind(*value),
-                CatalogBind::Real(value) => count.bind(*value),
-            };
-        }
+        count = bind_catalog_values(count, filter_binds.iter().copied());
         let total = count.fetch_one(&self.pool).await.map_err(self.sqlx_err())?;
         Ok((
             rows.into_iter()
@@ -4025,13 +3853,7 @@ impl Database {
              LIMIT ? OFFSET ?"
         );
         let mut list = self.query_as::<(i64, i64)>(sqlx::AssertSqlSafe(list_query));
-        for bind in &filter_binds {
-            list = match bind {
-                CatalogBind::Text(value) => list.bind(*value),
-                CatalogBind::Integer(value) => list.bind(*value),
-                CatalogBind::Real(value) => list.bind(*value),
-            };
-        }
+        list = bind_catalog_values(list, filter_binds.iter().copied());
         let rows = list
             .bind(limit)
             .bind(offset)
@@ -4040,13 +3862,7 @@ impl Database {
             .map_err(self.sqlx_err())?;
         let count_query = format!("SELECT COUNT(DISTINCT mi.production_year) {from}");
         let mut count = self.query_scalar::<i64>(sqlx::AssertSqlSafe(count_query));
-        for bind in &filter_binds {
-            count = match bind {
-                CatalogBind::Text(value) => count.bind(*value),
-                CatalogBind::Integer(value) => count.bind(*value),
-                CatalogBind::Real(value) => count.bind(*value),
-            };
-        }
+        count = bind_catalog_values(count, filter_binds.iter().copied());
         let total = count.fetch_one(&self.pool).await.map_err(self.sqlx_err())?;
         Ok((
             rows.into_iter()
@@ -4092,13 +3908,7 @@ impl Database {
              LIMIT ? OFFSET ?"
         );
         let mut list = self.query_as::<(String, i64)>(sqlx::AssertSqlSafe(list_query));
-        for bind in &filter_binds {
-            list = match bind {
-                CatalogBind::Text(value) => list.bind(*value),
-                CatalogBind::Integer(value) => list.bind(*value),
-                CatalogBind::Real(value) => list.bind(*value),
-            };
-        }
+        list = bind_catalog_values(list, filter_binds.iter().copied());
         let rows = list
             .bind(limit)
             .bind(offset)
@@ -4107,13 +3917,7 @@ impl Database {
             .map_err(self.sqlx_err())?;
         let count_query = format!("SELECT COUNT(DISTINCT rating.certification_code) {from}");
         let mut count = self.query_scalar::<i64>(sqlx::AssertSqlSafe(count_query));
-        for bind in &filter_binds {
-            count = match bind {
-                CatalogBind::Text(value) => count.bind(*value),
-                CatalogBind::Integer(value) => count.bind(*value),
-                CatalogBind::Real(value) => count.bind(*value),
-            };
-        }
+        count = bind_catalog_values(count, filter_binds.iter().copied());
         let total = count.fetch_one(&self.pool).await.map_err(self.sqlx_err())?;
         Ok((
             rows.into_iter()
@@ -4163,13 +3967,7 @@ impl Database {
         let rows_future = self.fetch_catalog_rows(&list_sql, &list_binds);
         let total_future = async {
             let mut statement = self.query_scalar::<i64>(sqlx::AssertSqlSafe(count_sql));
-            for bind in &count_binds {
-                statement = match bind {
-                    CatalogBind::Text(value) => statement.bind(*value),
-                    CatalogBind::Integer(value) => statement.bind(*value),
-                    CatalogBind::Real(value) => statement.bind(*value),
-                };
-            }
+            statement = bind_catalog_values(statement, count_binds.iter().copied());
             statement
                 .fetch_one(&self.pool)
                 .await
@@ -4188,13 +3986,7 @@ impl Database {
     ) -> Result<Vec<String>, StorageError> {
         let (query, binds) = similar_catalog_source_genres_query(source_item_id);
         let mut statement = self.query_scalar::<String>(sqlx::AssertSqlSafe(query));
-        for bind in &binds {
-            statement = match bind {
-                CatalogBind::Text(value) => statement.bind(*value),
-                CatalogBind::Integer(value) => statement.bind(*value),
-                CatalogBind::Real(value) => statement.bind(*value),
-            };
-        }
+        statement = bind_catalog_values(statement, binds.iter().copied());
         statement
             .fetch_all(&self.pool)
             .await
@@ -4254,13 +4046,7 @@ impl Database {
     ) -> Result<Vec<String>, StorageError> {
         let explain = format!("EXPLAIN QUERY PLAN {query}");
         let mut statement = self.query(sqlx::AssertSqlSafe(explain));
-        for bind in binds {
-            statement = match bind {
-                CatalogBind::Text(value) => statement.bind(*value),
-                CatalogBind::Integer(value) => statement.bind(*value),
-                CatalogBind::Real(value) => statement.bind(*value),
-            };
-        }
+        statement = bind_catalog_values(statement, binds);
         let rows = statement
             .fetch_all(&self.pool)
             .await
@@ -4288,13 +4074,7 @@ impl Database {
         let (query, binds) = filtered_catalog_list_query(filter, projection);
         let explain = format!("EXPLAIN QUERY PLAN {query}");
         let mut statement = self.query(sqlx::AssertSqlSafe(explain));
-        for bind in &binds {
-            statement = match bind {
-                CatalogBind::Text(value) => statement.bind(*value),
-                CatalogBind::Integer(value) => statement.bind(*value),
-                CatalogBind::Real(value) => statement.bind(*value),
-            };
-        }
+        statement = bind_catalog_values(statement, binds.iter().copied());
         let rows = statement
             .fetch_all(&self.pool)
             .await
@@ -4509,9 +4289,7 @@ impl Database {
             if item_ids.is_empty() {
                 continue;
             }
-            let placeholders = std::iter::repeat_n("?", item_ids.len())
-                .collect::<Vec<_>>()
-                .join(", ");
+            let placeholders = sql_placeholders(item_ids.len());
             let query = format!(
                 "SELECT mi.id AS item_id, mi.library_id, mi.item_type,
                         mi.parent_id, mi.series_id, mi.season_number, mi.episode_number,
@@ -4610,9 +4388,7 @@ impl Database {
             if item_ids.is_empty() {
                 continue;
             }
-            let placeholders = std::iter::repeat_n("?", item_ids.len())
-                .collect::<Vec<_>>()
-                .join(", ");
+            let placeholders = sql_placeholders(item_ids.len());
             let query = format!(
                 "SELECT mi.id AS item_id, mi.library_id, mi.item_type,
                         mi.parent_id, mi.series_id, mi.season_number, mi.episode_number,
@@ -4715,9 +4491,7 @@ impl Database {
             if item_ids.is_empty() {
                 continue;
             }
-            let placeholders = std::iter::repeat_n("?", item_ids.len())
-                .collect::<Vec<_>>()
-                .join(", ");
+            let placeholders = sql_placeholders(item_ids.len());
             let query = format!(
                 "SELECT mi.id AS item_id, mi.premiere_date, mi.last_air_date,
                         mi.status, mi.original_language, mi.provider_ids_json,
@@ -4772,9 +4546,7 @@ impl Database {
             if source_ids.is_empty() {
                 continue;
             }
-            let placeholders = std::iter::repeat_n("?", source_ids.len())
-                .collect::<Vec<_>>()
-                .join(", ");
+            let placeholders = sql_placeholders(source_ids.len());
             let query = format!(
                 "SELECT mc.media_source_id, mc.start_position_ticks, mc.name, mc.marker_type, mc.chapter_index
                  FROM media_chapters mc
@@ -4812,9 +4584,7 @@ impl Database {
             if source_ids.is_empty() {
                 continue;
             }
-            let placeholders = std::iter::repeat_n("?", source_ids.len())
-                .collect::<Vec<_>>()
-                .join(", ");
+            let placeholders = sql_placeholders(source_ids.len());
             let query = format!(
                 "SELECT media_source_id, start_position_ticks, name, chapter_index
                  FROM media_info_chapters WHERE media_source_id IN ({placeholders})
@@ -4869,13 +4639,7 @@ impl Database {
         read_resume_total: bool,
     ) -> Result<(Vec<StoredCatalogRow>, i64), StorageError> {
         let mut statement = self.query(sqlx::AssertSqlSafe(query));
-        for bind in binds {
-            statement = match bind {
-                CatalogBind::Text(value) => statement.bind(*value),
-                CatalogBind::Integer(value) => statement.bind(*value),
-                CatalogBind::Real(value) => statement.bind(*value),
-            };
-        }
+        statement = bind_catalog_values(statement, binds);
         let raw_rows = statement
             .fetch_all(&self.pool)
             .await
@@ -6227,9 +5991,7 @@ impl Database {
         }
         let mut counts = HashMap::with_capacity(library_ids.len());
         for chunk in library_ids.chunks(100) {
-            let placeholders = std::iter::repeat_n("?", chunk.len())
-                .collect::<Vec<_>>()
-                .join(", ");
+            let placeholders = sql_placeholders(chunk.len());
             let mut query = self.query_as::<StrmSourceCountRow>(sqlx::AssertSqlSafe(format!(
                 "SELECT l.id, COUNT(fe.id) AS total_count
                  FROM libraries l
@@ -6462,9 +6224,7 @@ impl Database {
             if chunk.is_empty() {
                 continue;
             }
-            let placeholders = std::iter::repeat_n("?", chunk.len())
-                .collect::<Vec<_>>()
-                .join(", ");
+            let placeholders = sql_placeholders(chunk.len());
             let query = format!(
                 "SELECT mi.id AS item_id, mi.item_type,
                         ms.id AS source_id, ms.item_id AS source_item_id,
@@ -6621,9 +6381,7 @@ impl Database {
     ) -> Result<Vec<StoredMediaSourcePath>, StorageError> {
         let mut paths = Vec::new();
         for source_ids in source_ids.chunks(500) {
-            let placeholders = std::iter::repeat_n("?", source_ids.len())
-                .collect::<Vec<_>>()
-                .join(", ");
+            let placeholders = sql_placeholders(source_ids.len());
             let query = format!(
                 "SELECT ms.id AS source_id, ms.item_id, ms.probe_status,
                         lr.canonical_path AS root_path, fe.relative_path
@@ -7147,9 +6905,7 @@ impl Database {
         let source_kind_placeholders = if supported_media_source_kinds.is_empty() {
             "NULL".to_owned()
         } else {
-            std::iter::repeat_n("?", supported_media_source_kinds.len())
-                .collect::<Vec<_>>()
-                .join(", ")
+            sql_placeholders(supported_media_source_kinds.len())
         };
         let query_with_fingerprint = format!(
             "SELECT ms.id AS source_id, episode.id AS item_id, season.id AS season_id,
@@ -7278,9 +7034,7 @@ impl Database {
         let source_kind_placeholders = if supported_media_source_kinds.is_empty() {
             "NULL".to_owned()
         } else {
-            std::iter::repeat_n("?", supported_media_source_kinds.len())
-                .collect::<Vec<_>>()
-                .join(", ")
+            sql_placeholders(supported_media_source_kinds.len())
         };
         let fingerprint_predicate = if require_fingerprint {
             "AND fe.fingerprint IS NOT NULL"
@@ -7421,9 +7175,7 @@ impl Database {
         let error_cases = std::iter::repeat_n("WHEN ? THEN ?", updates.len())
             .collect::<Vec<_>>()
             .join(" ");
-        let source_placeholders = std::iter::repeat_n("?", updates.len())
-            .collect::<Vec<_>>()
-            .join(", ");
+        let source_placeholders = sql_placeholders(updates.len());
         let status_query = format!(
             "UPDATE chapter_detection_job_items
              SET status = CASE source_id {status_cases} ELSE status END,
@@ -7659,9 +7411,7 @@ impl Database {
         let source_kind_placeholders = if supported_media_source_kinds.is_empty() {
             "NULL".to_owned()
         } else {
-            std::iter::repeat_n("?", supported_media_source_kinds.len())
-                .collect::<Vec<_>>()
-                .join(", ")
+            sql_placeholders(supported_media_source_kinds.len())
         };
         let query = format!(
             "SELECT cdi.source_id, cdi.season_id,
@@ -8194,32 +7944,14 @@ impl Database {
             .query_as::<GlobalCollectionCardRow>(sqlx::AssertSqlSafe(query))
             .bind(database_flag(is_admin))
             .bind(user_id);
-        for bind in &content_restriction_binds {
-            rows = match bind {
-                CatalogBind::Text(value) => rows.bind(*value),
-                CatalogBind::Integer(value) => rows.bind(*value),
-                CatalogBind::Real(value) => rows.bind(*value),
-            };
-        }
+        rows = bind_catalog_values(rows, content_restriction_binds.iter().copied());
         for _ in 0..2 {
             rows = rows.bind(database_flag(is_admin)).bind(user_id);
-            for bind in &content_restriction_binds {
-                rows = match bind {
-                    CatalogBind::Text(value) => rows.bind(*value),
-                    CatalogBind::Integer(value) => rows.bind(*value),
-                    CatalogBind::Real(value) => rows.bind(*value),
-                };
-            }
+            rows = bind_catalog_values(rows, content_restriction_binds.iter().copied());
         }
         rows = rows.bind(GLOBAL_COLLECTION_LIBRARY_ID);
         rows = rows.bind(database_flag(is_admin)).bind(user_id);
-        for bind in &content_restriction_binds {
-            rows = match bind {
-                CatalogBind::Text(value) => rows.bind(*value),
-                CatalogBind::Integer(value) => rows.bind(*value),
-                CatalogBind::Real(value) => rows.bind(*value),
-            };
-        }
+        rows = bind_catalog_values(rows, content_restriction_binds.iter().copied());
         rows = rows.bind(limit).bind(offset);
         let rows = rows.fetch_all(&self.pool).await.map_err(self.sqlx_err())?;
         let cards = rows.into_iter().map(StoredGlobalCollection::from).collect();
@@ -8300,13 +8032,7 @@ impl Database {
             .bind(database_flag(is_admin))
             .bind(user_id);
         let mut count = count;
-        for bind in &content_restriction_binds {
-            count = match bind {
-                CatalogBind::Text(value) => count.bind(*value),
-                CatalogBind::Integer(value) => count.bind(*value),
-                CatalogBind::Real(value) => count.bind(*value),
-            };
-        }
+        count = bind_catalog_values(count, content_restriction_binds.iter().copied());
         let total = count.fetch_one(&self.pool).await.map_err(self.sqlx_err())?;
 
         let rows = self
@@ -8320,13 +8046,7 @@ impl Database {
             .bind(database_flag(is_admin))
             .bind(user_id);
         let mut rows = rows;
-        for bind in &content_restriction_binds {
-            rows = match bind {
-                CatalogBind::Text(value) => rows.bind(*value),
-                CatalogBind::Integer(value) => rows.bind(*value),
-                CatalogBind::Real(value) => rows.bind(*value),
-            };
-        }
+        rows = bind_catalog_values(rows, content_restriction_binds.iter().copied());
         let rows = rows
             .bind(limit)
             .bind(offset)
@@ -8362,9 +8082,7 @@ impl Database {
         if work_item_ids.is_empty() {
             return Ok(Vec::new());
         }
-        let work_placeholders = std::iter::repeat_n("?", work_item_ids.len())
-            .collect::<Vec<_>>()
-            .join(", ");
+        let work_placeholders = sql_placeholders(work_item_ids.len());
         let library_access_filter = user_library_access_filter("source_item.library_id", true);
         let mut content_restriction_predicate = String::new();
         let mut content_restriction_binds = Vec::new();
@@ -8423,13 +8141,7 @@ impl Database {
             rows = rows.bind(work_item_id);
         }
         rows = rows.bind(database_flag(is_admin)).bind(user_id);
-        for bind in &content_restriction_binds {
-            rows = match bind {
-                CatalogBind::Text(value) => rows.bind(*value),
-                CatalogBind::Integer(value) => rows.bind(*value),
-                CatalogBind::Real(value) => rows.bind(*value),
-            };
-        }
+        rows = bind_catalog_values(rows, content_restriction_binds.iter().copied());
         let rows = rows.fetch_all(&self.pool).await.map_err(self.sqlx_err())?;
         Ok(rows
             .into_iter()
@@ -8530,13 +8242,7 @@ impl Database {
             .bind(preference.source_item_id)
             .bind(database_flag(preference.is_admin))
             .bind(preference.user_id);
-        for bind in &content_restriction_binds {
-            statement = match bind {
-                CatalogBind::Text(value) => statement.bind(*value),
-                CatalogBind::Integer(value) => statement.bind(*value),
-                CatalogBind::Real(value) => statement.bind(*value),
-            };
-        }
+        statement = bind_catalog_values(statement, content_restriction_binds.iter().copied());
         let result = statement
             .bind(preference.media_source_id)
             .bind(preference.media_source_id)
@@ -9513,9 +9219,7 @@ impl Database {
             if chunk.is_empty() {
                 continue;
             }
-            let placeholders = std::iter::repeat_n("?", chunk.len())
-                .collect::<Vec<_>>()
-                .join(", ");
+            let placeholders = sql_placeholders(chunk.len());
             let query = format!(
                 "SELECT item_id, fingerprint, bytes, updated_at
                  FROM media_item_nfo_cache
@@ -9564,9 +9268,7 @@ impl Database {
             if chunk.is_empty() {
                 continue;
             }
-            let placeholders = std::iter::repeat_n("?", chunk.len())
-                .collect::<Vec<_>>()
-                .join(", ");
+            let placeholders = sql_placeholders(chunk.len());
             let query = format!(
                 "SELECT item_id, json, fingerprint, bytes, updated_at
                  FROM media_item_nfo_cache
@@ -10626,9 +10328,7 @@ impl Database {
             .map(|item| item.item_id.as_str())
             .collect::<Vec<_>>();
         if !fallback_item_ids.is_empty() {
-            let placeholders = std::iter::repeat_n("?", fallback_item_ids.len())
-                .collect::<Vec<_>>()
-                .join(", ");
+            let placeholders = sql_placeholders(fallback_item_ids.len());
             let query = format!(
                 "UPDATE media_items SET poster_fallback_required = 0
                  WHERE id IN ({placeholders}) AND poster_fallback_required <> 0"
@@ -10848,9 +10548,7 @@ impl Database {
             if unique_urls.is_empty() {
                 continue;
             }
-            let placeholders = std::iter::repeat_n("?", unique_urls.len())
-                .collect::<Vec<_>>()
-                .join(", ");
+            let placeholders = sql_placeholders(unique_urls.len());
             let query = format!(
                 "SELECT source_url FROM item_images
                  WHERE item_id = ? AND image_type = ?
@@ -10905,9 +10603,7 @@ impl Database {
             if chunk.is_empty() {
                 continue;
             }
-            let placeholders = std::iter::repeat_n("?", chunk.len())
-                .collect::<Vec<_>>()
-                .join(", ");
+            let placeholders = sql_placeholders(chunk.len());
             let query = format!(
                 "SELECT ii.id, ii.item_id, ii.image_type, ii.image_index,
                         ii.local_path, ii.file_size, ii.content_tag, ii.source,
@@ -11063,9 +10759,7 @@ impl Database {
             if item_ids.is_empty() {
                 continue;
             }
-            let placeholders = std::iter::repeat_n("?", item_ids.len())
-                .collect::<Vec<_>>()
-                .join(", ");
+            let placeholders = sql_placeholders(item_ids.len());
             let query = format!(
                 "SELECT item_id, id, image_type, image_index
                  FROM item_images
@@ -11848,12 +11542,8 @@ fn catalog_list_union_selected_sql<'a>(
 fn watch_history_candidate_clause<'a>(
     query: &WatchHistoryQuery<'a>,
 ) -> (String, Vec<CatalogBind<'a>>) {
-    let item_type_placeholders = std::iter::repeat_n("?", query.item_types.len())
-        .collect::<Vec<_>>()
-        .join(", ");
-    let library_placeholders = std::iter::repeat_n("?", query.library_ids.len())
-        .collect::<Vec<_>>()
-        .join(", ");
+    let item_type_placeholders = sql_placeholders(query.item_types.len());
+    let library_placeholders = sql_placeholders(query.library_ids.len());
     let mut binds = Vec::with_capacity(query.item_types.len() + query.library_ids.len() + 4);
     binds.push(CatalogBind::Text(query.user_id));
     binds.extend(

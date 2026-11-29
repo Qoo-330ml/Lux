@@ -79,9 +79,7 @@ impl Database {
                     usize::from(capacity).saturating_sub(chunk.len()),
                 ),
                 Err(_) => {
-                    let placeholders = std::iter::repeat_n("?", chunk.len())
-                        .collect::<Vec<_>>()
-                        .join(", ");
+                    let placeholders = sql_placeholders(chunk.len());
                     let query = format!(
                         "SELECT fe.id, fe.relative_path, fe.entry_kind, fe.size, fe.modified_at,
                                 fe.device, fe.inode, fe.fingerprint, fe.last_seen_generation,
@@ -259,9 +257,7 @@ impl Database {
             return Ok(());
         }
         for chunk in entry_ids.chunks(500) {
-            let placeholders = std::iter::repeat_n("?", chunk.len())
-                .collect::<Vec<_>>()
-                .join(", ");
+            let placeholders = sql_placeholders(chunk.len());
             let query = format!(
                 "UPDATE filesystem_entries
                  SET is_missing = 0, updated_at = unixepoch()
@@ -294,9 +290,7 @@ impl Database {
             return Ok(());
         }
         for chunk in entry_ids.chunks(500) {
-            let placeholders = std::iter::repeat_n("?", chunk.len())
-                .collect::<Vec<_>>()
-                .join(", ");
+            let placeholders = sql_placeholders(chunk.len());
             let query = format!(
                 "UPDATE filesystem_entries
                  SET last_seen_generation = ?, is_missing = 0, updated_at = unixepoch()
@@ -533,9 +527,7 @@ impl Database {
             if paths.is_empty() {
                 continue;
             }
-            let placeholders = std::iter::repeat_n("?", paths.len())
-                .collect::<Vec<_>>()
-                .join(", ");
+            let placeholders = sql_placeholders(paths.len());
             let query = format!(
                 "UPDATE filesystem_entries
                  SET is_missing = 1, updated_at = unixepoch()
@@ -561,9 +553,7 @@ impl Database {
 
 #[cfg(all(test, feature = "performance-benchmarks"))]
 fn legacy_filesystem_entry_records_query(path_count: usize) -> String {
-    let placeholders = std::iter::repeat_n("?", path_count)
-        .collect::<Vec<_>>()
-        .join(", ");
+    let placeholders = sql_placeholders(path_count);
     format!(
         "SELECT fe.id, fe.relative_path, fe.entry_kind, fe.size, fe.modified_at,
                 fe.device, fe.inode, fe.fingerprint, fe.last_seen_generation,

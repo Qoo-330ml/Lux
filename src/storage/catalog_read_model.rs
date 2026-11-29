@@ -449,7 +449,7 @@ impl Database {
         if item_ids.is_empty() {
             return Ok(0);
         }
-        let placeholders = vec!["?"; item_ids.len()].join(", ");
+        let placeholders = sql_placeholders(item_ids.len());
         let sql = format!(
             "{CATALOG_ITEM_UPSERT_SELECT}mi.id IN ({placeholders}){CATALOG_ITEM_UPSERT_CONFLICT}"
         );
@@ -473,7 +473,7 @@ impl Database {
         if item_ids.is_empty() {
             return Ok(0);
         }
-        let placeholders = vec!["?"; item_ids.len()].join(", ");
+        let placeholders = sql_placeholders(item_ids.len());
         let sql = format!(
             "DELETE FROM catalog_items
              WHERE item_id IN ({placeholders})
@@ -642,15 +642,11 @@ impl Database {
             .to_owned(),
         ];
         if !item_types.is_empty() {
-            let placeholders = std::iter::repeat_n("?", item_types.len())
-                .collect::<Vec<_>>()
-                .join(", ");
+            let placeholders = sql_placeholders(item_types.len());
             conditions.push(format!("ci.item_type IN ({placeholders})"));
         }
         if !excluded_item_types.is_empty() {
-            let placeholders = std::iter::repeat_n("?", excluded_item_types.len())
-                .collect::<Vec<_>>()
-                .join(", ");
+            let placeholders = sql_placeholders(excluded_item_types.len());
             conditions.push(format!("ci.item_type NOT IN ({placeholders})"));
         }
         let where_clause = conditions.join(" AND ");
@@ -730,9 +726,7 @@ impl Database {
                 "ci.item_type IN ('SERIES', 'SEASON', 'BOX_SET')",
             )
         };
-        let placeholders = std::iter::repeat_n("?", query.library_ids.len())
-            .collect::<Vec<_>>()
-            .join(", ");
+        let placeholders = sql_placeholders(query.library_ids.len());
         let visible = format!(
             "ci.removed_at IS NULL AND ci.merged_into IS NULL AND (
                  ({available_types} AND ci.has_available_source = 1)
@@ -1055,9 +1049,7 @@ impl Database {
         if ids.is_empty() {
             return Ok(Vec::new());
         }
-        let placeholders = std::iter::repeat_n("?", ids.len())
-            .collect::<Vec<_>>()
-            .join(", ");
+        let placeholders = sql_placeholders(ids.len());
         let core_query = format!(
             "SELECT ci.item_id, ci.library_id, ci.item_type, ci.parent_id, ci.series_id,
                     ci.season_number, ci.episode_number, ci.title, ci.sort_title,

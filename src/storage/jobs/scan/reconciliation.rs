@@ -407,9 +407,7 @@ impl Database {
         }
         let mut discarded = 0_u64;
         for paths in batch.missing_paths.chunks(SCAN_DML_CHUNK_SIZE) {
-            let placeholders = std::iter::repeat_n("?", paths.len())
-                .collect::<Vec<_>>()
-                .join(", ");
+            let placeholders = crate::storage::repository::sql_placeholders(paths.len());
             let query = format!(
                 "DELETE FROM reconciliation_scan_entries
                  WHERE job_id = ? AND library_root_id = ?
@@ -449,9 +447,7 @@ impl Database {
             if chunk.is_empty() {
                 continue;
             }
-            let placeholders = std::iter::repeat_n("?", chunk.len())
-                .collect::<Vec<_>>()
-                .join(", ");
+            let placeholders = crate::storage::repository::sql_placeholders(chunk.len());
             let query = format!(
                 "UPDATE reconciliation_scan_entries
                  SET status = 'DONE'
@@ -494,9 +490,7 @@ impl Database {
         }
         let mut pending = HashSet::new();
         for chunk in paths.chunks(SCAN_DML_CHUNK_SIZE) {
-            let placeholders = std::iter::repeat_n("?", chunk.len())
-                .collect::<Vec<_>>()
-                .join(", ");
+            let placeholders = crate::storage::repository::sql_placeholders(chunk.len());
             let query = format!(
                 "SELECT relative_path
                  FROM reconciliation_scan_entries
@@ -675,9 +669,7 @@ impl Database {
             if paths.is_empty() {
                 continue;
             }
-            let placeholders = std::iter::repeat_n("?", paths.len())
-                .collect::<Vec<_>>()
-                .join(", ");
+            let placeholders = crate::storage::repository::sql_placeholders(paths.len());
             let query = format!(
                 "SELECT relative_path
                  FROM filesystem_entries

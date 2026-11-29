@@ -596,9 +596,7 @@ impl Database {
             if chunk.is_empty() {
                 continue;
             }
-            let placeholders = std::iter::repeat_n("?", chunk.len())
-                .collect::<Vec<_>>()
-                .join(", ");
+            let placeholders = sql_placeholders(chunk.len());
             let query = format!(
                 "SELECT media_items.id AS item_id,
                         libraries.media_strategy_json AS library_strategy,
@@ -673,9 +671,7 @@ impl Database {
         if library_ids.is_empty() {
             return Ok((Vec::new(), 0));
         }
-        let placeholders = std::iter::repeat_n("?", library_ids.len())
-            .collect::<Vec<_>>()
-            .join(", ");
+        let placeholders = sql_placeholders(library_ids.len());
         let total_query = format!(
             "SELECT COUNT(*)
              FROM media_items mi
@@ -824,9 +820,7 @@ impl Database {
             if chunk.is_empty() {
                 continue;
             }
-            let placeholders = std::iter::repeat_n("?", chunk.len())
-                .collect::<Vec<_>>()
-                .join(", ");
+            let placeholders = sql_placeholders(chunk.len());
             let query = format!(
                 "SELECT mi.id AS item_id, l.scraper_id AS legacy_scraper_id,
                         ls.scraper_id AS selected_scraper_id, ls.position, ls.role
@@ -1114,9 +1108,7 @@ impl Database {
             if chunk.is_empty() {
                 continue;
             }
-            let placeholders = std::iter::repeat_n("?", chunk.len())
-                .collect::<Vec<_>>()
-                .join(", ");
+            let placeholders = sql_placeholders(chunk.len());
             let query = format!(
                 "DELETE FROM media_chapters
                  WHERE media_source_id IN (
@@ -1602,9 +1594,7 @@ impl Database {
         sort_titles.sort_unstable();
         let mut movie_items = HashMap::new();
         for chunk in sort_titles.chunks(batch_size) {
-            let placeholders = std::iter::repeat_n("?", chunk.len())
-                .collect::<Vec<_>>()
-                .join(", ");
+            let placeholders = sql_placeholders(chunk.len());
             let query = format!(
                 "SELECT COALESCE(source_item.merged_into_item_id, source_item.id) AS id,
                         source_item.sort_title, source_item.production_year,
@@ -1686,9 +1676,7 @@ impl Database {
         identity_keys.sort_unstable();
         let mut folders = HashMap::new();
         for chunk in identity_keys.chunks(batch_size) {
-            let placeholders = std::iter::repeat_n("?", chunk.len())
-                .collect::<Vec<_>>()
-                .join(", ");
+            let placeholders = sql_placeholders(chunk.len());
             let query = format!(
                 "SELECT id, identity_key
                  FROM media_items
@@ -1828,9 +1816,7 @@ impl Database {
                         .filter(|folder| !folder_cache.contains_key(&folder.identity_key))
                         .collect::<Vec<_>>();
                     for unresolved_chunk in unresolved.chunks(batch_size) {
-                        let placeholders = std::iter::repeat_n("?", unresolved_chunk.len())
-                            .collect::<Vec<_>>()
-                            .join(", ");
+                        let placeholders = sql_placeholders(unresolved_chunk.len());
                         let query = format!(
                             "SELECT id, identity_key FROM media_items
                              WHERE item_type = 'FOLDER' AND identity_key IN ({placeholders})"
@@ -1981,9 +1967,7 @@ impl Database {
             let cases = std::iter::repeat_n("WHEN ? THEN ?", chunk.len())
                 .collect::<Vec<_>>()
                 .join(" ");
-            let ids = std::iter::repeat_n("?", chunk.len())
-                .collect::<Vec<_>>()
-                .join(", ");
+            let ids = sql_placeholders(chunk.len());
             let query = format!(
                 "UPDATE media_items
                  SET parent_id = CASE id {cases} END,
@@ -2018,9 +2002,7 @@ impl Database {
             let cases = std::iter::repeat_n("WHEN ? THEN ?", chunk.len())
                 .collect::<Vec<_>>()
                 .join(" ");
-            let ids = std::iter::repeat_n("?", chunk.len())
-                .collect::<Vec<_>>()
-                .join(", ");
+            let ids = sql_placeholders(chunk.len());
             let query = format!(
                 "UPDATE media_items
                  SET provider_ids_json = CASE id {cases} END,
@@ -2501,9 +2483,7 @@ impl Database {
             if chunk.is_empty() {
                 continue;
             }
-            let placeholders = std::iter::repeat_n("?", chunk.len())
-                .collect::<Vec<_>>()
-                .join(", ");
+            let placeholders = sql_placeholders(chunk.len());
             let mut statement = self.query(sqlx::AssertSqlSafe(format!(
                 "UPDATE media_items
                  SET poster_fallback_required = 1
@@ -2897,9 +2877,7 @@ impl Database {
             .cloned()
             .collect::<HashSet<_>>();
         if !strm_item_ids.is_empty() {
-            let placeholders = std::iter::repeat_n("?", strm_item_ids.len())
-                .collect::<Vec<_>>()
-                .join(", ");
+            let placeholders = sql_placeholders(strm_item_ids.len());
             let mut statement = self.query(sqlx::AssertSqlSafe(format!(
                 "UPDATE media_items
                  SET poster_fallback_required = 1
@@ -2934,9 +2912,7 @@ impl Database {
             if chunk.is_empty() {
                 continue;
             }
-            let placeholders = std::iter::repeat_n("?", chunk.len())
-                .collect::<Vec<_>>()
-                .join(", ");
+            let placeholders = sql_placeholders(chunk.len());
             let query = format!(
                 "SELECT id, identity_key, removed_at
                  FROM media_items WHERE identity_key IN ({placeholders})"
@@ -3044,9 +3020,7 @@ impl Database {
             let values = std::iter::repeat_n("(?, ?, ?, ?, ?, ?, ?, ?)", chunk.len())
                 .collect::<Vec<_>>()
                 .join(", ");
-            let placeholders = std::iter::repeat_n("?", chunk.len())
-                .collect::<Vec<_>>()
-                .join(", ");
+            let placeholders = sql_placeholders(chunk.len());
             let mut query = self.query(sqlx::AssertSqlSafe(format!(
                 "WITH revive(id, library_id, item_type, parent_id, series_id,
                               season_number, episode_number, absolute_number) AS (
@@ -3174,9 +3148,7 @@ impl Database {
         if pending_item_ids.is_empty() {
             return Ok(None);
         }
-        let placeholders = std::iter::repeat_n("?", pending_item_ids.len())
-            .collect::<Vec<_>>()
-            .join(", ");
+        let placeholders = sql_placeholders(pending_item_ids.len());
         let query = format!(
             "SELECT conflicting_item.id
              FROM media_items current_item
@@ -3418,9 +3390,7 @@ impl Database {
             if chunk.is_empty() {
                 continue;
             }
-            let placeholders = std::iter::repeat_n("?", chunk.len())
-                .collect::<Vec<_>>()
-                .join(", ");
+            let placeholders = sql_placeholders(chunk.len());
             let query = format!(
                 "SELECT mi.id AS item_id, mi.library_id AS library_id, mi.item_type, mi.title, mi.original_title, mi.overview,
                         mi.production_year, mi.premiere_date, mi.last_air_date, mi.status,
@@ -3471,9 +3441,7 @@ impl Database {
             if chunk.is_empty() {
                 continue;
             }
-            let placeholders = std::iter::repeat_n("?", chunk.len())
-                .collect::<Vec<_>>()
-                .join(", ");
+            let placeholders = sql_placeholders(chunk.len());
             let query = format!(
                 "SELECT mi.id AS item_id, mi.library_id AS library_id,
                         mi.item_type, mi.title, mi.original_title, mi.overview,
@@ -3817,9 +3785,7 @@ impl Database {
         }
         let library_filter = library_ids
             .map(|library_ids| {
-                let placeholders = std::iter::repeat_n("?", library_ids.len())
-                    .collect::<Vec<_>>()
-                    .join(", ");
+                let placeholders = sql_placeholders(library_ids.len());
                 format!(" AND mi.library_id IN ({placeholders})")
             })
             .unwrap_or_default();
@@ -3841,13 +3807,8 @@ impl Database {
         let mut count_statement = self
             .query_scalar::<i64>(sqlx::AssertSqlSafe(format!("SELECT COUNT(*) {from_where}")))
             .bind(collection_item_id);
-        for bind in &content_restriction_binds {
-            count_statement = match bind {
-                CatalogBind::Text(value) => count_statement.bind(*value),
-                CatalogBind::Integer(value) => count_statement.bind(*value),
-                CatalogBind::Real(value) => count_statement.bind(*value),
-            };
-        }
+        count_statement =
+            bind_catalog_values(count_statement, content_restriction_binds.iter().copied());
         if let Some(library_ids) = library_ids {
             for library_id in library_ids {
                 count_statement = count_statement.bind(library_id);
@@ -3865,13 +3826,8 @@ impl Database {
                  LIMIT ? OFFSET ?"
             )))
             .bind(collection_item_id);
-        for bind in &content_restriction_binds {
-            list_statement = match bind {
-                CatalogBind::Text(value) => list_statement.bind(*value),
-                CatalogBind::Integer(value) => list_statement.bind(*value),
-                CatalogBind::Real(value) => list_statement.bind(*value),
-            };
-        }
+        list_statement =
+            bind_catalog_values(list_statement, content_restriction_binds.iter().copied());
         if let Some(library_ids) = library_ids {
             for library_id in library_ids {
                 list_statement = list_statement.bind(library_id);
@@ -4050,9 +4006,7 @@ impl Database {
             if chunk.is_empty() {
                 continue;
             }
-            let placeholders = std::iter::repeat_n("?", chunk.len())
-                .collect::<Vec<_>>()
-                .join(", ");
+            let placeholders = sql_placeholders(chunk.len());
             let query = format!(
                 "DELETE FROM collection_items
                  WHERE collection_id = ? AND item_id IN ({placeholders})"

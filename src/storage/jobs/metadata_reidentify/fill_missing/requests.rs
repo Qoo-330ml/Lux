@@ -32,9 +32,7 @@ impl Database {
             if batch.is_empty() {
                 continue;
             }
-            let placeholders = std::iter::repeat_n("?", batch.len())
-                .collect::<Vec<_>>()
-                .join(", ");
+            let placeholders = crate::storage::repository::sql_placeholders(batch.len());
             let deferred_snapshot_predicates = batch
                 .iter()
                 .map(|request| {
@@ -328,9 +326,7 @@ impl Database {
 
         for (job_id, updates) in queued_updates {
             for batch in updates.chunks(100) {
-                let placeholders = std::iter::repeat_n("?", batch.len())
-                    .collect::<Vec<_>>()
-                    .join(", ");
+                let placeholders = crate::storage::repository::sql_placeholders(batch.len());
                 let fingerprint_cases = std::iter::repeat_n("WHEN ? THEN ?", batch.len())
                     .collect::<Vec<_>>()
                     .join(" ");

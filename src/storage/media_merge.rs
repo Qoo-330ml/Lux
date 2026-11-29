@@ -74,9 +74,7 @@ impl Database {
         let mut transaction = self.begin_metadata_write_transaction().await?;
         let mut roots_by_id = HashMap::<String, MergeRootItem>::with_capacity(item_ids.len());
         for batch in item_ids.chunks(MAX_MERGE_ROOTS_PER_QUERY) {
-            let placeholders = std::iter::repeat_n("?", batch.len())
-                .collect::<Vec<_>>()
-                .join(", ");
+            let placeholders = sql_placeholders(batch.len());
             let mut query = self.query(sqlx::AssertSqlSafe(format!(
                 "SELECT mi.id, mi.library_id, mi.item_type,
                         mi.merged_into_item_id, mi.removed_at
@@ -228,9 +226,7 @@ impl Database {
         target_item_id: &str,
         target_has_default: bool,
     ) -> Result<(), StorageError> {
-        let placeholders = std::iter::repeat_n("?", source_item_ids.len())
-            .collect::<Vec<_>>()
-            .join(", ");
+        let placeholders = sql_placeholders(source_item_ids.len());
         let mut query = self.query(sqlx::AssertSqlSafe(format!(
             "UPDATE media_sources
              SET item_id = ?, is_default = CASE WHEN ? = 1 THEN 0 ELSE is_default END,
@@ -257,9 +253,7 @@ impl Database {
         item_ids: &[String],
         target_item_id: &str,
     ) -> Result<(), StorageError> {
-        let placeholders = std::iter::repeat_n("?", item_ids.len())
-            .collect::<Vec<_>>()
-            .join(", ");
+        let placeholders = sql_placeholders(item_ids.len());
         let mut query = self.query(sqlx::AssertSqlSafe(format!(
             "UPDATE media_items
              SET merged_into_item_id = ?, updated_at = unixepoch()
@@ -472,9 +466,7 @@ impl Database {
             let values = std::iter::repeat_n("(?, ?)", chunk.len())
                 .collect::<Vec<_>>()
                 .join(", ");
-            let source_placeholders = std::iter::repeat_n("?", chunk.len())
-                .collect::<Vec<_>>()
-                .join(", ");
+            let source_placeholders = sql_placeholders(chunk.len());
             let mut query = self.query(sqlx::AssertSqlSafe(format!(
                 "WITH merge_map(source_id, target_id) AS (VALUES {values})
                  UPDATE media_sources
@@ -506,9 +498,7 @@ impl Database {
         item_ids: &[String],
     ) -> Result<(), StorageError> {
         for chunk in item_ids.chunks(MAX_MERGE_EPISODE_UPDATE_BATCH_SIZE) {
-            let placeholders = std::iter::repeat_n("?", chunk.len())
-                .collect::<Vec<_>>()
-                .join(", ");
+            let placeholders = sql_placeholders(chunk.len());
             let mut query = self.query(sqlx::AssertSqlSafe(format!(
                 "UPDATE media_sources
                  SET is_default = CASE WHEN id = (
@@ -541,9 +531,7 @@ impl Database {
             let values = std::iter::repeat_n("(?, ?)", chunk.len())
                 .collect::<Vec<_>>()
                 .join(", ");
-            let source_placeholders = std::iter::repeat_n("?", chunk.len())
-                .collect::<Vec<_>>()
-                .join(", ");
+            let source_placeholders = sql_placeholders(chunk.len());
             let mut query = self.query(sqlx::AssertSqlSafe(format!(
                 "WITH merge_map(source_id, target_id) AS (VALUES {values})
                  INSERT INTO user_item_state (
@@ -601,9 +589,7 @@ impl Database {
             let values = std::iter::repeat_n("(?, ?)", chunk.len())
                 .collect::<Vec<_>>()
                 .join(", ");
-            let source_placeholders = std::iter::repeat_n("?", chunk.len())
-                .collect::<Vec<_>>()
-                .join(", ");
+            let source_placeholders = sql_placeholders(chunk.len());
             let mut query = self.query(sqlx::AssertSqlSafe(format!(
                 "WITH merge_map(source_id, target_id) AS (VALUES {values})
                  UPDATE media_items
@@ -638,9 +624,7 @@ impl Database {
         series_id: &str,
     ) -> Result<(), StorageError> {
         for chunk in item_ids.chunks(MAX_MERGE_EPISODE_UPDATE_BATCH_SIZE) {
-            let placeholders = std::iter::repeat_n("?", chunk.len())
-                .collect::<Vec<_>>()
-                .join(", ");
+            let placeholders = sql_placeholders(chunk.len());
             let query_text = if parent_id.is_some() {
                 format!(
                     "UPDATE media_items
@@ -763,9 +747,7 @@ impl Database {
         target_item_id: &str,
     ) -> Result<(), StorageError> {
         let max_function = self.scalar_max_function();
-        let placeholders = std::iter::repeat_n("?", source_item_ids.len())
-            .collect::<Vec<_>>()
-            .join(", ");
+        let placeholders = sql_placeholders(source_item_ids.len());
         let query = format!("INSERT INTO user_item_state (
                          user_id, item_id, position_ticks, is_played, is_favorite,
                          play_count, last_played_at, version
@@ -796,9 +778,7 @@ impl Database {
             .execute(&mut **transaction)
             .await
             .map_err(self.sqlx_err())?;
-        let placeholders = std::iter::repeat_n("?", source_item_ids.len())
-            .collect::<Vec<_>>()
-            .join(", ");
+        let placeholders = sql_placeholders(source_item_ids.len());
         let mut query = self.query(sqlx::AssertSqlSafe(format!(
             "DELETE FROM user_item_state WHERE item_id IN ({placeholders})"
         )));

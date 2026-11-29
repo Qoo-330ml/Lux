@@ -449,9 +449,7 @@ impl Database {
                     usize::from(capacity).saturating_sub(paths.len()),
                 ),
                 Err(_) => {
-                    let placeholders = std::iter::repeat_n("?", paths.len())
-                        .collect::<Vec<_>>()
-                        .join(", ");
+                    let placeholders = crate::storage::repository::sql_placeholders(paths.len());
                     let query = format!(
                         "SELECT id, relative_path, entry_kind, size, modified_at, device, inode,
                                 fingerprint, is_missing
@@ -698,9 +696,7 @@ impl Database {
 
 #[cfg(all(test, feature = "performance-benchmarks"))]
 fn legacy_manifest_baselines_query(path_count: usize) -> String {
-    let placeholders = std::iter::repeat_n("?", path_count)
-        .collect::<Vec<_>>()
-        .join(", ");
+    let placeholders = sql_placeholders(path_count);
     format!(
         "SELECT id, relative_path, entry_kind, size, modified_at, device, inode,
                 fingerprint, is_missing

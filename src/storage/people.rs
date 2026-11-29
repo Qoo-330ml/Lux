@@ -720,9 +720,7 @@ impl Database {
         let old_ids = deduplicated.keys().cloned().collect::<Vec<_>>();
         let mut present = std::collections::HashSet::<String>::new();
         for chunk in old_ids.chunks(200) {
-            let placeholders = std::iter::repeat_n("?", chunk.len())
-                .collect::<Vec<_>>()
-                .join(", ");
+            let placeholders = sql_placeholders(chunk.len());
             let mut query = self.query(sqlx::AssertSqlSafe(format!(
                 "SELECT DISTINCT person_id FROM user_person_state WHERE person_id IN ({placeholders})"
             )));
@@ -1688,9 +1686,7 @@ impl Database {
         connection: &mut sqlx::AnyConnection,
         unique_ids: &[String],
     ) -> Result<String, StorageError> {
-        let placeholders = std::iter::repeat_n("?", unique_ids.len())
-            .collect::<Vec<_>>()
-            .join(", ");
+        let placeholders = sql_placeholders(unique_ids.len());
 
         let mut active_by_id = std::collections::HashMap::<String, bool>::new();
         let mut people_query = self.query(sqlx::AssertSqlSafe(format!(
@@ -2200,9 +2196,7 @@ impl Database {
     ) -> Result<HashMap<String, (String, i64)>, StorageError> {
         let mut states = HashMap::new();
         for chunk in person_ids.chunks(PERSON_MANIFEST_STATE_QUERY_BATCH_SIZE) {
-            let placeholders = std::iter::repeat_n("?", chunk.len())
-                .collect::<Vec<_>>()
-                .join(", ");
+            let placeholders = sql_placeholders(chunk.len());
             let mut query = self.query(sqlx::AssertSqlSafe(format!(
                 "SELECT person_id, manifest_checksum, manifest_schema_version
                  FROM person_manifest_index_state
@@ -2555,9 +2549,7 @@ impl Database {
         if library_ids.is_empty() {
             return Ok(Vec::new());
         }
-        let placeholders = std::iter::repeat_n("?", library_ids.len())
-            .collect::<Vec<_>>()
-            .join(", ");
+        let placeholders = sql_placeholders(library_ids.len());
         // Resolve each identity key through its own index instead of one
         // cross-column OR that forces the planner to scan all credits.
         let query = format!(
@@ -2620,9 +2612,7 @@ impl Database {
         if library_ids.is_empty() {
             return Ok((Vec::new(), 0));
         }
-        let placeholders = std::iter::repeat_n("?", library_ids.len())
-            .collect::<Vec<_>>()
-            .join(", ");
+        let placeholders = sql_placeholders(library_ids.len());
         let person_group = "COALESCE(
             NULLIF(pc.lux_person_id, ''),
             NULLIF(pi.person_id, ''),
@@ -2778,9 +2768,7 @@ impl Database {
         if library_ids.is_empty() {
             return Ok((Vec::new(), 0));
         }
-        let placeholders = std::iter::repeat_n("?", library_ids.len())
-            .collect::<Vec<_>>()
-            .join(", ");
+        let placeholders = sql_placeholders(library_ids.len());
         let escaped = query
             .replace('\\', "\\\\")
             .replace('%', "\\%")
@@ -2933,9 +2921,7 @@ impl Database {
         if library_ids.is_empty() {
             return Ok(Vec::new());
         }
-        let placeholders = std::iter::repeat_n("?", library_ids.len())
-            .collect::<Vec<_>>()
-            .join(", ");
+        let placeholders = sql_placeholders(library_ids.len());
         let person_group = "COALESCE(
             NULLIF(pc.lux_person_id, ''),
             NULLIF(pi.person_id, ''),
@@ -3007,9 +2993,7 @@ impl Database {
         if library_ids.is_empty() {
             return Ok(Vec::new());
         }
-        let placeholders = std::iter::repeat_n("?", library_ids.len())
-            .collect::<Vec<_>>()
-            .join(", ");
+        let placeholders = sql_placeholders(library_ids.len());
         let person_group = "COALESCE(
             NULLIF(pc.lux_person_id, ''),
             NULLIF(pi.person_id, ''),

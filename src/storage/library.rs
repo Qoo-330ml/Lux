@@ -570,9 +570,7 @@ impl Database {
         }
         let mut scrapers = HashMap::<String, Vec<StoredLibraryScraper>>::new();
         for library_ids in library_ids.chunks(500) {
-            let placeholders = std::iter::repeat_n("?", library_ids.len())
-                .collect::<Vec<_>>()
-                .join(", ");
+            let placeholders = sql_placeholders(library_ids.len());
             let query = format!(
                 "SELECT library_id, scraper_id, position, role
                  FROM library_scrapers
@@ -705,9 +703,7 @@ impl Database {
         }
         let mut transaction = self.pool.begin().await.map_err(self.sqlx_err())?;
         for chunk in library_ids.chunks(100) {
-            let placeholders = std::iter::repeat_n("?", chunk.len())
-                .collect::<Vec<_>>()
-                .join(", ");
+            let placeholders = sql_placeholders(chunk.len());
             let mut query = self.query(sqlx::AssertSqlSafe(format!(
                 "UPDATE libraries
                  SET chapter_source_id = ?, updated_at = unixepoch()
@@ -1555,9 +1551,7 @@ impl Database {
         if plan_ids.is_empty() {
             return Ok(());
         }
-        let placeholders = std::iter::repeat_n("?", plan_ids.len())
-            .collect::<Vec<_>>()
-            .join(", ");
+        let placeholders = sql_placeholders(plan_ids.len());
         let mut query = self.query_as::<ScheduledTaskPlanLibraryRow>(sqlx::AssertSqlSafe(format!(
             "SELECT pl.plan_id, l.id AS library_id, l.name AS library_name
              FROM scheduled_task_plan_libraries pl
@@ -1626,9 +1620,7 @@ impl Database {
         let mut configs =
             HashMap::<String, (String, Option<String>)>::with_capacity(library_ids.len());
         for batch in library_ids.chunks(MAX_LIBRARY_IDS_PER_QUERY) {
-            let placeholders = std::iter::repeat_n("?", batch.len())
-                .collect::<Vec<_>>()
-                .join(", ");
+            let placeholders = sql_placeholders(batch.len());
             let mut query =
                 self.query_as::<(String, String, Option<String>)>(sqlx::AssertSqlSafe(format!(
                     "SELECT owner_id, source_type, plugin_id
@@ -1850,9 +1842,7 @@ impl Database {
                     .fetch_one(&mut *transaction)
                     .await
                     .map_err(self.sqlx_err())?;
-                let placeholders = std::iter::repeat_n("?", removed_ids.len())
-                    .collect::<Vec<_>>()
-                    .join(", ");
+                let placeholders = sql_placeholders(removed_ids.len());
                 let mut update_query = self.query(sqlx::AssertSqlSafe(format!(
                     "UPDATE scheduled_task_configs
                      SET plan_id = ?, task_name = ?, task_description = ?, source_type = ?,
@@ -1880,9 +1870,7 @@ impl Database {
                     .map_err(self.sqlx_err())?;
                 const MAX_MOVED_LIBRARY_IDS_PER_BATCH: usize = 500;
                 for batch in removed_ids.chunks(MAX_MOVED_LIBRARY_IDS_PER_BATCH) {
-                    let placeholders = std::iter::repeat_n("?", batch.len())
-                        .collect::<Vec<_>>()
-                        .join(", ");
+                    let placeholders = sql_placeholders(batch.len());
                     let mut insert_query = self.query(sqlx::AssertSqlSafe(format!(
                         "INSERT INTO scheduled_task_plan_libraries (plan_id, library_id)
                          SELECT ?, library_id
@@ -2068,9 +2056,7 @@ impl Database {
         resource_limit_json: &str,
         library_ids: &[String],
     ) -> Result<(), StorageError> {
-        let placeholders = std::iter::repeat_n("?", library_ids.len())
-            .collect::<Vec<_>>()
-            .join(", ");
+        let placeholders = sql_placeholders(library_ids.len());
         let mut delete_query = self.query(sqlx::AssertSqlSafe(format!(
             "DELETE FROM scheduled_task_plan_libraries
              WHERE library_id IN ({placeholders})
@@ -2367,9 +2353,7 @@ impl Database {
         if task_types.is_empty() {
             return Ok(());
         }
-        let placeholders = std::iter::repeat_n("?", task_types.len())
-            .collect::<Vec<_>>()
-            .join(", ");
+        let placeholders = sql_placeholders(task_types.len());
         let mut transaction = self.pool.begin().await.map_err(self.sqlx_err())?;
         let mut config_update = self.query(sqlx::AssertSqlSafe(format!(
             "UPDATE scheduled_task_configs
@@ -2634,9 +2618,7 @@ impl Database {
             if chunk.is_empty() {
                 continue;
             }
-            let placeholders = std::iter::repeat_n("?", chunk.len())
-                .collect::<Vec<_>>()
-                .join(", ");
+            let placeholders = sql_placeholders(chunk.len());
             let mut query = self.query(sqlx::AssertSqlSafe(format!(
                 "SELECT s.owner_type, s.owner_id, s.task_type, s.plan_id, s.task_name,
                         s.task_description, s.source_type, s.plugin_id,

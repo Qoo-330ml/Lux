@@ -7,7 +7,7 @@ use std::{
         Arc,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::Duration,
 };
 
 /// A plugin-backed Emby route must answer inside a normal HTTP request budget.
@@ -3897,11 +3897,7 @@ fn is_login_background_plugin(plugin: &DiscoveredPlugin) -> bool {
 }
 
 fn current_epoch_seconds() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .ok()
-        .and_then(|duration| i64::try_from(duration.as_secs()).ok())
-        .unwrap_or(0)
+    crate::clock::unix_timestamp()
 }
 
 fn is_strm_resolver_plugin(plugin: &DiscoveredPlugin) -> bool {

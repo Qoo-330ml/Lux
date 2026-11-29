@@ -8,9 +8,7 @@ impl Database {
         if job_ids.is_empty() {
             return Ok(Vec::new());
         }
-        let placeholders = std::iter::repeat_n("?", job_ids.len())
-            .collect::<Vec<_>>()
-            .join(", ");
+        let placeholders = crate::storage::repository::sql_placeholders(job_ids.len());
         let query = format!(
             "WITH ranked AS (
                  SELECT job_items.job_id, items.item_type, items.season_number,
@@ -62,9 +60,7 @@ impl Database {
         if job_ids.is_empty() {
             return Ok(Vec::new());
         }
-        let placeholders = std::iter::repeat_n("?", job_ids.len())
-            .collect::<Vec<_>>()
-            .join(", ");
+        let placeholders = crate::storage::repository::sql_placeholders(job_ids.len());
         let query = format!(
             "WITH ranked AS (
                  SELECT job_items.job_id, items.item_type, items.season_number,
@@ -116,9 +112,7 @@ impl Database {
         if job_ids.is_empty() {
             return Ok(Vec::new());
         }
-        let placeholders = std::iter::repeat_n("?", job_ids.len())
-            .collect::<Vec<_>>()
-            .join(", ");
+        let placeholders = crate::storage::repository::sql_placeholders(job_ids.len());
         let query = format!(
             "WITH ranked AS (
                  SELECT job_items.job_id, items.item_type, items.season_number,

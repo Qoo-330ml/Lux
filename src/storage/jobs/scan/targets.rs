@@ -192,9 +192,7 @@ impl Database {
     ) -> Result<HashMap<String, StoredScanJobRetryState>, StorageError> {
         let mut states = HashMap::with_capacity(job_ids.len());
         for chunk in job_ids.chunks(SCAN_DML_CHUNK_SIZE) {
-            let placeholders = std::iter::repeat_n("?", chunk.len())
-                .collect::<Vec<_>>()
-                .join(", ");
+            let placeholders = crate::storage::repository::sql_placeholders(chunk.len());
             let sql = format!(
                 "SELECT sj.id,
                 CASE WHEN {} THEN 1 ELSE 0 END AS issues,
@@ -498,9 +496,7 @@ impl Database {
         }
         let mut changed = false;
         for paths in relative_paths.chunks(super::manifest_path_query_chunk_size(self.backend())) {
-            let placeholders = std::iter::repeat_n("?", paths.len())
-                .collect::<Vec<_>>()
-                .join(", ");
+            let placeholders = crate::storage::repository::sql_placeholders(paths.len());
             let source_query = format!(
                 "INSERT INTO scan_job_targets (
                      job_id, target_type, target_id, source_id, item_id, change_kind,
@@ -666,9 +662,7 @@ impl Database {
             return Ok(());
         }
         for paths in relative_paths.chunks(SCAN_DML_CHUNK_SIZE) {
-            let placeholders = std::iter::repeat_n("?", paths.len())
-                .collect::<Vec<_>>()
-                .join(", ");
+            let placeholders = crate::storage::repository::sql_placeholders(paths.len());
             let source_query = format!(
                 "INSERT INTO scan_job_targets (
                      job_id, target_type, target_id, source_id, item_id, change_kind,
@@ -732,9 +726,7 @@ impl Database {
             return Ok(());
         }
         for ids in filesystem_entry_ids.chunks(SCAN_DML_CHUNK_SIZE) {
-            let placeholders = std::iter::repeat_n("?", ids.len())
-                .collect::<Vec<_>>()
-                .join(", ");
+            let placeholders = crate::storage::repository::sql_placeholders(ids.len());
             for (columns, values) in [
                 (
                     "target_id, source_id, item_id, change_kind, probe_state,
@@ -1154,9 +1146,7 @@ impl Database {
             if chunk.is_empty() {
                 continue;
             }
-            let placeholders = std::iter::repeat_n("?", chunk.len())
-                .collect::<Vec<_>>()
-                .join(", ");
+            let placeholders = crate::storage::repository::sql_placeholders(chunk.len());
             let query = format!(
                 "SELECT DISTINCT t.item_id
                  FROM scan_job_targets t
@@ -1205,9 +1195,7 @@ impl Database {
             }
         };
         for chunk in target_ids.chunks(SCAN_DML_CHUNK_SIZE) {
-            let placeholders = std::iter::repeat_n("?", chunk.len())
-                .collect::<Vec<_>>()
-                .join(", ");
+            let placeholders = crate::storage::repository::sql_placeholders(chunk.len());
             let query = format!(
                 "UPDATE scan_job_targets
                  SET {column} = ?, updated_at = unixepoch()

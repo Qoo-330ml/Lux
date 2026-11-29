@@ -41,6 +41,7 @@ pub mod images;
 pub(crate) mod internal_write;
 pub mod ip_location;
 pub mod item_merge;
+pub(crate) mod keyed_lock;
 pub mod libraries;
 pub mod library_covers;
 pub(crate) mod library_deletion;

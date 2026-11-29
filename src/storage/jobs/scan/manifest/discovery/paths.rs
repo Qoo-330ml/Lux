@@ -52,9 +52,8 @@ impl Database {
                              )"
                         )
                     } else {
-                        let placeholders = std::iter::repeat_n("?", paths.len())
-                            .collect::<Vec<_>>()
-                            .join(", ");
+                        let placeholders =
+                            crate::storage::repository::sql_placeholders(paths.len());
                         format!(
                             "SELECT DISTINCT relative_path FROM scan_manifest_entries
                              WHERE manifest_id = ? AND library_root_id = ? AND entry_kind = 'FILE'

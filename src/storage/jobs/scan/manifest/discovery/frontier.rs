@@ -81,9 +81,8 @@ impl Database {
             let mut statement = match template {
                 Ok(sql) => self.query(sqlx::AssertSqlSafe(sql)),
                 Err(_) => {
-                    let placeholders = std::iter::repeat_n("?", directories.len())
-                        .collect::<Vec<_>>()
-                        .join(", ");
+                    let placeholders =
+                        crate::storage::repository::sql_placeholders(directories.len());
                     let query = format!(
                         "UPDATE scan_manifest_directories
                          SET state = 'COMPLETE', error = NULL, updated_at = unixepoch()

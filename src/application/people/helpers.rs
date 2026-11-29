@@ -922,11 +922,7 @@ pub(super) fn is_zero_u64(value: &u64) -> bool {
 }
 
 pub(super) fn current_people_unix_timestamp() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .ok()
-        .and_then(|duration| i64::try_from(duration.as_secs()).ok())
-        .unwrap_or_default()
+    crate::clock::unix_timestamp()
 }
 
 pub(super) fn person_metadata_fields(metadata: &PersonMetadata) -> Vec<&'static str> {
