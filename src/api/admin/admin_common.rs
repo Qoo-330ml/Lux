@@ -40,58 +40,7 @@ pub(crate) async fn require_admin(
         .into_response());
     }
     if require_csrf && !users::has_client_token(headers) {
-        let auth = state.auth();
-        let Some(session_token) = request_cookie(headers, "lux_session") else {
-            return Err(api_error(
-                headers,
-                StatusCode::UNAUTHORIZED,
-                lux::ApiErrorCode::AuthenticationRequired,
-                "需要登录",
-            )
-            .into_response());
-        };
-        let session = match auth.resolve(&session_token).await {
-            Ok(Some(session)) => session,
-            Ok(None) => {
-                return Err(api_error(
-                    headers,
-                    StatusCode::UNAUTHORIZED,
-                    lux::ApiErrorCode::AuthenticationRequired,
-                    "需要登录",
-                )
-                .into_response());
-            }
-            Err(_) => {
-                return Err(api_error(
-                    headers,
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    lux::ApiErrorCode::DatabaseUnavailable,
-                    "认证暂时不可用",
-                )
-                .into_response());
-            }
-        };
-        let Some(csrf_token) = headers
-            .get("x-csrf-token")
-            .and_then(|value| value.to_str().ok())
-        else {
-            return Err(api_error(
-                headers,
-                StatusCode::FORBIDDEN,
-                lux::ApiErrorCode::CsrfFailed,
-                "CSRF 校验失败",
-            )
-            .into_response());
-        };
-        if !auth.verify_csrf(&session, csrf_token) {
-            return Err(api_error(
-                headers,
-                StatusCode::FORBIDDEN,
-                lux::ApiErrorCode::CsrfFailed,
-                "CSRF 校验失败",
-            )
-            .into_response());
-        }
+        users::require_web_csrf(headers, state).await?;
     }
     Ok(())
 }

@@ -47,7 +47,6 @@ const MAX_CREDITS_WINDOW_SECONDS: i64 = 600;
 const MIN_MATCH_DURATION_TICKS: i64 = 10_000_000;
 const MAX_FINGERPRINT_BYTES: usize = 384 * 1024;
 const FFMPEG_TIMEOUT: Duration = Duration::from_secs(90);
-const FFMPEG_BINARY: &str = "ffmpeg";
 const JOB_ERROR: &str = "one or more chapter detection sources failed";
 const NO_FINGERPRINT: &[u8] = &[];
 const LOCAL_MIN_EPISODES_PER_SEASON: usize = 3;
@@ -155,7 +154,7 @@ impl ChapterDetectionService {
         Self {
             database,
             plugins,
-            ffmpeg_binary: PathBuf::from(FFMPEG_BINARY),
+            ffmpeg_binary: crate::config::ffmpeg_executable_path(),
             ffmpeg_timeout: FFMPEG_TIMEOUT,
         }
     }

@@ -57,11 +57,11 @@ async fn json_response_etag(request: Request<Body>, next: Next) -> Response {
     let etag = std::str::from_utf8(&etag_buf).unwrap_or("\"\"");
     let etag_header = axum::http::HeaderValue::from_bytes(&etag_buf)
         .unwrap_or_else(|_| axum::http::HeaderValue::from_static(""));
-    if if_none_match.as_ref().is_some_and(|value| {
-        let mut temp_headers = HeaderMap::with_capacity(1);
-        temp_headers.insert(header::IF_NONE_MATCH, value.clone());
-        if_none_match_matches(&temp_headers, etag)
-    }) {
+    if if_none_match
+        .as_ref()
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| if_none_match_value_matches(value, etag))
+    {
         let mut not_modified = Response::new(Body::empty());
         *not_modified.status_mut() = StatusCode::NOT_MODIFIED;
         let headers = not_modified.headers_mut();

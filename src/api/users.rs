@@ -1005,9 +1005,8 @@ pub(super) async fn auth_login(
         }
     };
     let mut migration_auth_failed = false;
-    if session.is_none()
-        && let Some(migration) = Some(state.emby_migration().clone())
-    {
+    if session.is_none() {
+        let migration = state.emby_migration();
         match migration
             .authenticate_pending_user(&request.username, &request.password)
             .await

@@ -374,7 +374,8 @@ impl ReadyAppState {
         &self.services
     }
 
-    /// Borrows the ready services for the `require_ready!` guard.
+    /// Borrows the ready services for test assertions verifying `Arc` sharing.
+    #[cfg(test)]
     pub(crate) fn ready_services(&self) -> Option<&Arc<ReadyServices>> {
         Some(&self.services)
     }
@@ -2140,13 +2141,12 @@ async fn lux_search_people(
             .into_response();
         }
     };
-    let services = require_ready!(state);
-    let library_ids = match services.access.accessible_library_ids(principal).await {
+    let library_ids = match state.access().accessible_library_ids(principal).await {
         Ok(ids) => ids,
         Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
     };
-    match services
-        .people
+    match state
+        .people()
         .search_actors(&library_ids, raw_query, offset, limit)
         .await
     {
@@ -2195,13 +2195,12 @@ async fn lux_get_person_items(
             .into_response();
         }
     };
-    let services = require_ready!(state);
-    let library_ids = match services.access.accessible_library_ids(principal).await {
+    let library_ids = match state.access().accessible_library_ids(principal).await {
         Ok(ids) => ids,
         Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
     };
-    let person = match services
-        .people
+    let person = match state
+        .people()
         .find_person(&library_ids, "Actor", &person_id)
         .await
     {
@@ -2226,8 +2225,8 @@ async fn lux_get_person_items(
         descending: true,
         ..CatalogFilter::default()
     };
-    match services
-        .catalog
+    match state
+        .catalog()
         .list_all_items_filtered(principal, &filter, offset, limit)
         .await
     {
@@ -2266,14 +2265,13 @@ async fn lux_get_person(
         Ok(principal) => principal,
         Err(status) => return status.into_response(),
     };
-    let services = require_ready!(state);
-    let library_ids = match services.access.accessible_library_ids(principal).await {
+    let library_ids = match state.access().accessible_library_ids(principal).await {
         Ok(ids) => ids,
         Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
     };
     let database = state.database();
-    match services
-        .people
+    match state
+        .people()
         .find_person(&library_ids, "Actor", &person_id)
         .await
     {
@@ -2332,17 +2330,16 @@ async fn lux_set_person_favorite(
     if let Err(response) = require_web_csrf(&headers, &state).await {
         return response;
     }
-    let services = require_ready!(state);
-    let library_ids = match services
-        .access
+    let library_ids = match state
+        .access()
         .accessible_library_ids(AccessPrincipal::new(user.id, user.is_admin))
         .await
     {
         Ok(ids) => ids,
         Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
     };
-    let person = match services
-        .people
+    let person = match state
+        .people()
         .find_person(&library_ids, "Actor", &person_id)
         .await
     {
@@ -2432,8 +2429,7 @@ async fn lux_update_person(
         )
         .into_response();
     }
-    let services = require_ready!(state);
-    let library_ids = match services.access.accessible_library_ids(principal).await {
+    let library_ids = match state.access().accessible_library_ids(principal).await {
         Ok(ids) => ids,
         Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
     };
@@ -2452,8 +2448,8 @@ async fn lux_update_person(
         production_year: request.production_year,
         taglines: clean_person_values(request.taglines),
     };
-    match services
-        .people
+    match state
+        .people()
         .replace_person_metadata(&library_ids, &person_id, update)
         .await
     {
@@ -2487,8 +2483,8 @@ async fn lux_update_person(
         "{}",
     )
     .await;
-    match services
-        .people
+    match state
+        .people()
         .find_person(&library_ids, "Actor", &person_id)
         .await
     {
@@ -3369,38 +3365,6 @@ mod tests {
         let response = require_database_probe(&state).await;
 
         assert_eq!(response.status(), StatusCode::NO_CONTENT);
-        Ok(())
-    }
-
-    /// Minimal handler body that only takes the shared ready-services guard.
-    async fn require_ready_probe(state: &AppState) -> Response {
-        let services = require_ready!(state);
-        // Use the binding so the pass-through case proves the shared handle survived the expansion.
-        let _ = &services.catalog;
-        StatusCode::NO_CONTENT.into_response()
-    }
-
-    #[tokio::test]
-    async fn require_ready_answers_service_unavailable_without_the_services() {
-        let state = AppState::default();
-        let response = require_ready_probe(&state).await;
-
-        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
-        // The guard must keep returning the bare status, without a body.
-        let body = to_bytes(response.into_body(), usize::MAX)
-            .await
-            .expect("service unavailable body");
-        assert!(body.is_empty());
-    }
-
-    #[tokio::test]
-    async fn require_ready_passes_the_ready_services_through()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let (_temp, state) = ready_test_state().await?;
-        let response = require_ready_probe(&state).await;
-
-        assert_eq!(response.status(), StatusCode::NO_CONTENT);
-        state.shutdown_background_workers().await;
         Ok(())
     }
 

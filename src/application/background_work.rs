@@ -109,13 +109,10 @@ fn foreground_media_permits_kept(media_capacity: usize) -> usize {
 
 fn default_foreground_threshold_ms(read_model_mode: Option<&str>) -> u64 {
     // The read model is the default, so an unset switch targets the faster budget too.
-    match read_model_mode
-        .map(str::trim)
-        .map(str::to_ascii_lowercase)
-        .as_deref()
-    {
-        Some("off") | Some("shadow") => FOREGROUND_P95_OFF_MODE_MS,
-        _ => FOREGROUND_P95_ON_MODE_MS,
+    match crate::application::catalog::ReadModelMode::parse(read_model_mode) {
+        crate::application::catalog::ReadModelMode::Off
+        | crate::application::catalog::ReadModelMode::Shadow => FOREGROUND_P95_OFF_MODE_MS,
+        crate::application::catalog::ReadModelMode::On => FOREGROUND_P95_ON_MODE_MS,
     }
 }
 

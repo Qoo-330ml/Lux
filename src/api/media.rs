@@ -4721,6 +4721,10 @@ pub(super) fn if_none_match_matches(headers: &HeaderMap, etag: &str) -> bool {
     else {
         return false;
     };
+    if_none_match_value_matches(value, etag)
+}
+
+pub(super) fn if_none_match_value_matches(value: &str, etag: &str) -> bool {
     let expected = strip_weak_prefix(etag.trim());
     value
         .split(',')

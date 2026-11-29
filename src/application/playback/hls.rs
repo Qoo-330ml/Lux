@@ -2048,7 +2048,9 @@ fn kill_process_group(pid: u32) {
 }
 
 fn ffmpeg_executable() -> String {
-    std::env::var("LUX_FFMPEG_PATH").unwrap_or_else(|_| "ffmpeg".to_owned())
+    crate::config::ffmpeg_executable_path()
+        .to_string_lossy()
+        .into_owned()
 }
 
 fn global_session_budget_from_env() -> Option<u64> {
