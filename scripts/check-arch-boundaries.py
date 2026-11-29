@@ -84,6 +84,10 @@ RUST_LAYER_RULES: list[tuple[str, list[tuple[re.Pattern[str], str]]]] = [
                 re.compile(r"\bcrate::api\b"),
                 "application must not depend upward on api",
             ),
+            (
+                re.compile(r"\bDatabaseBackend::"),
+                "application must not branch on DatabaseBackend:: (expose capabilities on Database in storage)",
+            ),
         ],
     ),
     (

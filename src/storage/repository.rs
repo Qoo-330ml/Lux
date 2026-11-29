@@ -1704,6 +1704,42 @@ impl Database {
         self.backend
     }
 
+    pub(crate) fn health_backend_info(&self) -> (&'static str, &'static str) {
+        match self.backend {
+            DatabaseBackend::Sqlite => ("SQLITE", "wal"),
+            DatabaseBackend::Postgres => ("POSTGRESQL", ""),
+        }
+    }
+
+    pub(crate) fn supports_concurrent_writers(&self) -> bool {
+        matches!(self.backend, DatabaseBackend::Postgres)
+    }
+
+    fn for_update_clause(&self) -> &'static str {
+        if matches!(self.backend, DatabaseBackend::Postgres) {
+            " FOR UPDATE"
+        } else {
+            ""
+        }
+    }
+
+    #[cfg(test)]
+    fn for_update_skip_locked_clause(&self) -> &'static str {
+        if matches!(self.backend, DatabaseBackend::Postgres) {
+            " FOR UPDATE SKIP LOCKED"
+        } else {
+            ""
+        }
+    }
+
+    fn for_update_of_clause(&self, targets: &str) -> std::borrow::Cow<'static, str> {
+        if matches!(self.backend, DatabaseBackend::Postgres) {
+            std::borrow::Cow::Owned(format!(" FOR UPDATE OF {targets}"))
+        } else {
+            std::borrow::Cow::Borrowed("")
+        }
+    }
+
     fn scalar_max_function(&self) -> &'static str {
         match self.backend {
             DatabaseBackend::Sqlite => "MAX",

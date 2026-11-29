@@ -1,28 +1,13 @@
 {
   "files": [
     {
-      "path": "src/application/admin_health.rs",
-      "count": 2,
-      "note": "unregistered backend branch"
-    },
-    {
-      "path": "src/application/reidentify.rs",
-      "count": 6,
-      "note": "unregistered backend branch"
-    },
-    {
-      "path": "src/application/scanner/jobs/manifest_discovery.rs",
-      "count": 1,
-      "note": "unregistered backend branch"
-    },
-    {
       "path": "src/config/database.rs",
       "count": 2,
       "note": "configuration to backend enum mapping"
     },
     {
       "path": "src/storage/catalog.rs",
-      "count": 12,
+      "count": 11,
       "note": "catalog SQL with backend-specific JSON/tsvector handling, plus the tag list's explicit byte-order collation (BINARY vs \"C\") for the shared query shape"
     },
     {
@@ -44,16 +29,6 @@
       "path": "src/storage/filesystem.rs",
       "count": 4,
       "note": "filesystem entry SQL uses backend-specific conflict targets"
-    },
-    {
-      "path": "src/storage/jobs/metadata_reidentify/fill_missing.rs",
-      "count": 1,
-      "note": "unregistered backend branch"
-    },
-    {
-      "path": "src/storage/jobs/metadata_reidentify/fill_missing/requests.rs",
-      "count": 1,
-      "note": "unregistered backend branch"
     },
     {
       "path": "src/storage/jobs/scan/manifest/diff.rs",
@@ -107,18 +82,13 @@
     },
     {
       "path": "src/storage/repository.rs",
-      "count": 50,
+      "count": 56,
       "note": "core connection, migrations, write transactions and query helpers; two domains moved out in W6, count reduced from 64"
     },
     {
       "path": "src/storage/search_reindex.rs",
       "count": 1,
       "note": "PostgreSQL keeps the inline FTS maintenance for now (documented gap)"
-    },
-    {
-      "path": "src/storage/sessions.rs",
-      "count": 1,
-      "note": "unregistered backend branch"
     },
     {
       "path": "src/storage/sql_query_benchmarks.rs",
@@ -131,16 +101,11 @@
       "note": "SQL dialect templates: SQLite and PostgreSQL spell the same query differently"
     },
     {
-      "path": "src/storage/user_mail_flows.rs",
-      "count": 10,
-      "note": "invitation/registration mail flows use backend-specific RETURNING and JSON handling; moved verbatim out of repository.rs in W6"
-    },
-    {
       "path": "src/storage/users.rs",
-      "count": 8,
+      "count": 5,
       "note": "user SQL with backend-specific upsert forms"
     }
   ],
-  "total": 267,
+  "total": 247,
   "rule": "New code must not add DatabaseBackend:: branches. Growing an existing file requires editing this manifest in the same commit, which documents the reason in review."
 }

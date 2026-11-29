@@ -91,11 +91,7 @@ impl Database {
         }
 
         let mut transaction = self.begin_metadata_write_transaction().await?;
-        let lock_clause = if self.backend == DatabaseBackend::Postgres {
-            " FOR UPDATE"
-        } else {
-            ""
-        };
+        let lock_clause = self.for_update_clause();
         let active_user_statement = format!(
             "SELECT id FROM users WHERE id = ? AND is_disabled = 0
              AND deleted_at IS NULL{lock_clause}"
@@ -217,11 +213,7 @@ impl Database {
         }
 
         let mut transaction = self.begin_metadata_write_transaction().await?;
-        let lock_clause = if self.backend == DatabaseBackend::Postgres {
-            " FOR UPDATE"
-        } else {
-            ""
-        };
+        let lock_clause = self.for_update_clause();
         let active_user_statement = format!(
             "SELECT id FROM users WHERE id = ? AND is_disabled = 0
              AND deleted_at IS NULL{lock_clause}"
@@ -462,11 +454,7 @@ impl Database {
         }
 
         let mut transaction = self.begin_metadata_write_transaction().await?;
-        let lock_clause = if self.backend == DatabaseBackend::Postgres {
-            " FOR UPDATE"
-        } else {
-            ""
-        };
+        let lock_clause = self.for_update_clause();
         let invitation_statement = format!(
             "SELECT recipient_email, expires_at FROM user_invitations
              WHERE id = ? AND status = 'PENDING' AND expires_at > ?{lock_clause}"
@@ -687,11 +675,7 @@ impl Database {
         }
 
         let mut transaction = self.begin_metadata_write_transaction().await?;
-        let lock_clause = if self.backend == DatabaseBackend::Postgres {
-            " FOR UPDATE"
-        } else {
-            ""
-        };
+        let lock_clause = self.for_update_clause();
         let invitation_statement = format!(
             "SELECT i.id, i.recipient_email, i.permission_snapshot_json FROM user_invitations i
              JOIN mail_challenges c ON c.reference_id = i.id
@@ -1435,11 +1419,7 @@ impl Database {
         }
 
         let mut transaction = self.begin_metadata_write_transaction().await?;
-        let lock_clause = if self.backend == DatabaseBackend::Postgres {
-            " FOR UPDATE"
-        } else {
-            ""
-        };
+        let lock_clause = self.for_update_clause();
         let request_statement = format!(
             "SELECT id, expires_at FROM user_registration_requests
              WHERE recipient_email = ? AND status = 'PENDING_EMAIL'
@@ -1610,11 +1590,7 @@ impl Database {
         }
 
         let mut transaction = self.begin_metadata_write_transaction().await?;
-        let lock_clause = if self.backend == DatabaseBackend::Postgres {
-            " FOR UPDATE OF r, c"
-        } else {
-            ""
-        };
+        let lock_clause = self.for_update_of_clause("r, c");
         let statement = format!(
             "SELECT r.id FROM user_registration_requests r
              JOIN mail_challenges c ON c.reference_id = r.id
@@ -1703,11 +1679,7 @@ impl Database {
         }
 
         let mut transaction = self.begin_metadata_write_transaction().await?;
-        let lock_clause = if self.backend == DatabaseBackend::Postgres {
-            " FOR UPDATE"
-        } else {
-            ""
-        };
+        let lock_clause = self.for_update_clause();
         let user_statement = format!(
             "SELECT id FROM users WHERE id = ? AND is_disabled = 0
              AND deleted_at IS NULL{lock_clause}"
@@ -1966,11 +1938,7 @@ impl Database {
         }
 
         let mut transaction = self.begin_metadata_write_transaction().await?;
-        let lock_clause = if self.backend == DatabaseBackend::Postgres {
-            " FOR UPDATE"
-        } else {
-            ""
-        };
+        let lock_clause = self.for_update_clause();
         let request_statement = format!(
             "SELECT recipient_email, username_normalized, display_name, password_hash,
                     email_verified_at
@@ -2206,11 +2174,7 @@ impl Database {
         }
 
         let mut transaction = self.begin_metadata_write_transaction().await?;
-        let lock_clause = if self.backend == DatabaseBackend::Postgres {
-            " FOR UPDATE"
-        } else {
-            ""
-        };
+        let lock_clause = self.for_update_clause();
         let statement = format!(
             "SELECT id FROM user_registration_requests
              WHERE id = ? AND status = 'PENDING_APPROVAL' AND email_verified_at IS NOT NULL
@@ -2285,11 +2249,7 @@ impl Database {
         }
         let limit = limit.clamp(1, 100);
         let mut transaction = self.begin_metadata_write_transaction().await?;
-        let lock_clause = if self.backend == DatabaseBackend::Postgres {
-            " FOR UPDATE SKIP LOCKED"
-        } else {
-            ""
-        };
+        let lock_clause = self.for_update_skip_locked_clause();
         let statement = format!(
             "SELECT id FROM user_registration_requests
              WHERE status IN ('PENDING_EMAIL', 'PENDING_APPROVAL') AND expires_at <= ?

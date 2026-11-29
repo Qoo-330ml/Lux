@@ -38,11 +38,7 @@ impl Database {
 
         let mut job_ids = Vec::new();
         let mut remaining = requests.to_vec();
-        let lock_clause = if self.backend == DatabaseBackend::Postgres {
-            " FOR UPDATE"
-        } else {
-            ""
-        };
+        let lock_clause = self.for_update_clause();
         let query = format!(
             "SELECT id, total_count
              FROM metadata_reidentify_jobs

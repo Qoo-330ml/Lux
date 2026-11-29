@@ -65,6 +65,12 @@ class ArchBoundaryChecksTest(unittest.TestCase):
         self.assertEqual(len(violations), 1)
         self.assertIn("sqlx", violations[0])
 
+    def test_rejects_database_backend_branch_in_application(self) -> None:
+        bad = "fn f(b: DatabaseBackend) -> bool { matches!(b, DatabaseBackend::Sqlite) }\n"
+        violations = arch.check_rust_file("src/application/admin_health.rs", bad)
+        self.assertEqual(len(violations), 1)
+        self.assertIn("DatabaseBackend::", violations[0])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -543,11 +543,7 @@ impl Database {
                 .await
                 .map_err(self.sqlx_err())?;
         }
-        let row_lock = if self.backend() == crate::config::DatabaseBackend::Postgres {
-            " FOR UPDATE"
-        } else {
-            ""
-        };
+        let row_lock = self.for_update_clause();
         let user_query = format!(
             "SELECT is_disabled, can_manage_server, deleted_at FROM users WHERE id = ?{row_lock}"
         );
@@ -1057,10 +1053,7 @@ impl Database {
             .await
             .map_err(self.sqlx_err())?;
 
-        let max_function = match self.backend() {
-            crate::config::DatabaseBackend::Sqlite => "MAX",
-            crate::config::DatabaseBackend::Postgres => "GREATEST",
-        };
+        let max_function = self.scalar_max_function();
         let activity_expression = format!(
             "NULLIF({max_function}(
                 COALESCE(users.last_login_at, 0),

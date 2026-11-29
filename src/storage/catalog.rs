@@ -8559,11 +8559,7 @@ impl Database {
         // together. Batching the rows would expose half-synced collections and transient orphan
         // references to readers while the worker is running.
         let mut transaction = self.begin_metadata_write_transaction().await?;
-        let lock_clause = if self.backend == DatabaseBackend::Postgres {
-            " FOR UPDATE"
-        } else {
-            ""
-        };
+        let lock_clause = self.for_update_clause();
         let generation_query = format!(
             "SELECT generation FROM collection_sync_outbox
              WHERE collection_provider = ? AND collection_provider_id = ?{lock_clause}"

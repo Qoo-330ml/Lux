@@ -27,11 +27,7 @@ impl Database {
         let mut deferred_by_snapshot = HashMap::with_capacity(requests.len());
         let mut deferred_snapshots_by_item =
             HashMap::<String, Vec<FillMissingRequestSnapshot>>::new();
-        let lock_clause = if self.backend == DatabaseBackend::Postgres {
-            " FOR UPDATE OF jobs, job_items"
-        } else {
-            ""
-        };
+        let lock_clause = self.for_update_of_clause("jobs, job_items");
         for batch in requests.chunks(100) {
             if batch.is_empty() {
                 continue;

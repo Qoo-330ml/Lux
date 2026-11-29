@@ -102,8 +102,8 @@ Lux is a single-process modular monolith (ADR-001, ADR-003, ADR-030) with strict
 | Batch | Domain | Scope & Target Outcome | Status | Commit |
 |---|---|---|---|---|
 | **B0** | Governance | Architecture map, dependency rules, state ownership map, backlog & pending decisions | Done | — |
-| **B1** | Rust Core/Storage | Break `config→network→application→config` cycle; eliminate 2 `storage→application` leaks; add `scripts/check-arch-boundaries.py` + unit tests + `check-all.sh` gate | In Progress | — |
-| **B2** | Rust App/Storage | Eliminate all 3 `DatabaseBackend::` leaks in `src/application/`; unify `FOR UPDATE` & `MAX/GREATEST` dialect helpers in `src/storage/`; tighten `backend-branches.json` & boundary check | Pending | — |
+| **B1** | Rust Core/Storage | Break `config→network→application→config` cycle; eliminate 2 `storage→application` leaks; add `scripts/check-arch-boundaries.py` + unit tests + `check-all.sh` gate | Done | `84feca8c` |
+| **B2** | Rust App/Storage | Eliminate all 3 `DatabaseBackend::` leaks in `src/application/`; unify `FOR UPDATE` & `MAX/GREATEST` dialect helpers in `src/storage/`; tighten `backend-branches.json` (28→21 files, 267→247 branches) & boundary check | Done | pending |
 | **B3** | Rust Core/Storage | Canonicalize `clock::unix_timestamp` (delete 10 dupes), `KeyedAsyncLock` (delete 5 dupes), `sql_placeholders` (replace 183 inline builders), `CatalogBind::bind_all` (replace 50+ loops) | Pending | — |
 | **B4** | Rust Core | Canonical atomic file writer (`fs_atomic`, consolidate 8–9 writers + fix `people/helpers.rs` dir-sync), canonical `ImageFormat` sniffer (6+ dupes), canonical `PinnedHttpClientPool` in `network.rs` (3 dupes) | Pending | — |
 | **B5** | Rust Config/API | Consolidate `LUX_FFMPEG_PATH` & `LUX_READ_MODEL_MODE` env parsing; unify CSRF in `admin_common.rs`; remove unreachable `require_ready!`, 25 shallow route/auth wrappers, throwaway `emby::api_routes()` calls, and temporary ETag `HeaderMap` alloc | Pending | — |

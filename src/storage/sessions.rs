@@ -329,11 +329,7 @@ impl Database {
         known_policy: Option<&crate::storage::UserPlaybackPolicy>,
     ) -> Result<Option<PlaybackAdmissionResult>, StorageError> {
         let mut transaction = self.begin_playback_admission_transaction().await?;
-        let row_lock = if self.backend() == crate::config::DatabaseBackend::Postgres {
-            " FOR UPDATE"
-        } else {
-            ""
-        };
+        let row_lock = self.for_update_clause();
         let known_policy = known_policy.copied().filter(|_| row_lock.is_empty());
         let policy = match known_policy {
             Some(policy) => (policy.can_play, policy.max_simultaneous_playbacks),
