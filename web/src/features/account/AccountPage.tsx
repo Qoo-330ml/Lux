@@ -1,7 +1,6 @@
 import "./account.css";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
-  Check,
   ChevronDown,
   ChevronUp,
   GripVertical,
@@ -10,66 +9,50 @@ import {
   Moon,
   Palette,
   PlayCircle,
-  ShieldCheck,
   Sun,
   UserRound,
 } from "lucide-react";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useNavigate } from "react-router-dom";
+import { LuxButton, LuxSelect, LuxTextField } from "../../components/ui";
 import { ApiError, api } from "../../lib/api/client";
-import { clearSessionCaches } from "../../lib/api/session";
 import { queryKeys } from "../../lib/api/query-keys";
-import type { AccountPreferences, AccountPreferencesUpdate, AuthSession, Library, LuxUser } from "../../lib/api/types";
-import { LuxSelect } from "../../components/ui";
+import { clearSessionCaches } from "../../lib/api/session";
+import type { AccountPreferences, AuthSession, LuxUser } from "../../lib/api/types";
 import { useAvatar } from "../../lib/auth/avatar-context";
-import { calculateAvatarCrop, cropAvatarImage, DEFAULT_AVATAR_CROP, type AvatarCrop } from "./avatar-image";
-import {
-  applyAccountTheme,
-  applyAccountAccent,
-  moveLibrary,
-  orderLibraries,
-  readAccountSettings,
-  readStoredAccountSettings,
-  saveAccountSettings,
-  type AccountSettings,
-} from "./account-settings";
-import { LuxButton, LuxTextField } from "../../components/ui";
+import { moveLibrary, orderLibraries } from "./account-settings";
+import { AccentOption, libraryKindLabel, SettingsSection, ToggleRow } from "./sections/AccountSectionPrimitives";
+import { AvatarEditorSection } from "./sections/AvatarEditorSection";
+import { PasswordChangeForm } from "./sections/PasswordChangeForm";
+import { useAccountPreferencesSync } from "./sections/useAccountPreferencesSync";
 
 export function AccountPage({ user }: { user: LuxUser }) {
   const navigate = useNavigate();
   const queryClient = useQueryClient();
   const accountProfile = useQuery({ queryKey: queryKeys.accountProfile, queryFn: () => api.accountProfile() });
-  const accountPreferences = useQuery({
-    queryKey: queryKeys.accountPreferences(user.id),
-    queryFn: () => api.accountPreferences(),
-  });
   const libraries = useQuery({ queryKey: queryKeys.libraries, queryFn: () => api.libraries() });
   const playbackSettings = useQuery({ queryKey: queryKeys.userSettings, queryFn: () => api.userSettings() });
   const { avatarUrl, setAvatarUrl } = useAvatar();
-  const [settings, setSettings] = useState<AccountSettings>(() => readAccountSettings(user.id));
-  const settingsRef = useRef(settings);
-  const accountPreferencesVersion = useRef<number | null>(null);
-  const accountPreferencesInitialized = useRef(false);
-  const accountPreferencesWriteBlocked = useRef(false);
-  const accountPreferencesWriteQueue = useRef<Promise<void>>(Promise.resolve());
-  const pendingAccountPreferenceWrites = useRef(0);
-  const [accountPreferencesReady, setAccountPreferencesReady] = useState(false);
-  const [accountPreferencesSaving, setAccountPreferencesSaving] = useState(false);
-  const [accountPreferencesBlocked, setAccountPreferencesBlocked] = useState(false);
-  const [accountPreferencesNotice, setAccountPreferencesNotice] = useState<string | null>(null);
+  const [playedPercent, setPlayedPercent] = useState("95");
+  const {
+    accountPreferences,
+    settings,
+    accountPreferencesReady,
+    accountPreferencesSaving,
+    accountPreferencesBlocked,
+    accountPreferencesDisabled,
+    accountPreferencesNotice,
+    updateSettings,
+    getExpectedVersion,
+    setPreferencesVersion,
+    syncPlayedPercentSetting,
+    markVersionConflict,
+  } = useAccountPreferencesSync(user.id, setPlayedPercent);
   const [pendingLibraryOrder, setPendingLibraryOrder] = useState<string[] | null>(null);
   const [draggedLibraryId, setDraggedLibraryId] = useState<string | null>(null);
   const [avatarImageFailed, setAvatarImageFailed] = useState(false);
   const [pendingAvatarUrl, setPendingAvatarUrl] = useState<string | null>(null);
-  const [pendingAvatarFile, setPendingAvatarFile] = useState<File | null>(null);
-  const [pendingAvatarDimensions, setPendingAvatarDimensions] = useState<{ width: number; height: number } | null>(null);
-  const [avatarCrop, setAvatarCrop] = useState<AvatarCrop>(DEFAULT_AVATAR_CROP);
-  const [avatarReading, setAvatarReading] = useState(false);
-  const [avatarPreparing, setAvatarPreparing] = useState(false);
-  const [avatarNotice, setAvatarNotice] = useState<string | null>(null);
-  const [passwordNotice, setPasswordNotice] = useState<string | null>(null);
   const [libraryOrderNotice, setLibraryOrderNotice] = useState<string | null>(null);
-  const [playedPercent, setPlayedPercent] = useState("95");
   const [playedPercentNotice, setPlayedPercentNotice] = useState<string | null>(null);
   const [profileName, setProfileName] = useState(user.displayName || user.usernameNormalized);
   const [profileEmail, setProfileEmail] = useState("");
@@ -79,96 +62,6 @@ export function AccountPage({ user }: { user: LuxUser }) {
     message: string;
   } | null>(null);
   const emailVerificationHandled = useRef(false);
-  const [currentPassword, setCurrentPassword] = useState("");
-  const [newPassword, setNewPassword] = useState("");
-  const [confirmPassword, setConfirmPassword] = useState("");
-
-  const queueAccountPreferencesSave = (snapshot: AccountSettings): Promise<AccountPreferences | null> => {
-    pendingAccountPreferenceWrites.current += 1;
-    setAccountPreferencesSaving(true);
-    setAccountPreferencesNotice(null);
-    const queuedWrite = accountPreferencesWriteQueue.current
-      .catch(() => undefined)
-      .then(async () => {
-        if (accountPreferencesWriteBlocked.current) return null;
-        const expectedVersion = accountPreferencesVersion.current;
-        if (expectedVersion === null) throw new Error("账户偏好尚未加载");
-        const saved = await api.updateAccountPreferences(accountPreferencesUpdateFor(snapshot, expectedVersion));
-        accountPreferencesVersion.current = saved.version;
-        queryClient.setQueryData(queryKeys.accountPreferences(user.id), saved);
-        const syncedSettings = accountSettingsFromPreferences(saved);
-        settingsRef.current = syncedSettings;
-        setSettings(syncedSettings);
-        setPlayedPercent(String(saved.playedPercent));
-        saveAccountSettings(syncedSettings, user.id);
-        void queryClient.invalidateQueries({ queryKey: queryKeys.home });
-        setAccountPreferencesNotice("账户偏好已同步到此账户");
-        return saved;
-      })
-      .catch((error: unknown) => {
-        if (error instanceof ApiError && error.code === "VERSION_CONFLICT") {
-          accountPreferencesWriteBlocked.current = true;
-          setAccountPreferencesBlocked(true);
-          setAccountPreferencesNotice("偏好已在其他设备更新，请刷新账户设置后再保存");
-          void accountPreferences.refetch();
-        } else {
-          setAccountPreferencesNotice(
-            error instanceof Error ? `账户偏好保存失败：${error.message}` : "账户偏好保存失败，请重试。",
-          );
-        }
-        return null;
-      })
-      .finally(() => {
-        pendingAccountPreferenceWrites.current = Math.max(0, pendingAccountPreferenceWrites.current - 1);
-        setAccountPreferencesSaving(pendingAccountPreferenceWrites.current > 0);
-      });
-    accountPreferencesWriteQueue.current = queuedWrite.then(() => undefined);
-    return queuedWrite;
-  };
-
-  useEffect(() => {
-    if (
-      !accountPreferences.isSuccess
-      || accountPreferences.isFetching
-      || !accountPreferences.data
-      || accountPreferencesInitialized.current
-    ) return;
-    accountPreferencesInitialized.current = true;
-    accountPreferencesVersion.current = accountPreferences.data.version;
-    setPlayedPercent(String(accountPreferences.data.playedPercent));
-    const currentSettings = settingsRef.current;
-    if (accountPreferences.data.version > 0) {
-      const serverSettings = accountSettingsFromPreferences(accountPreferences.data);
-      settingsRef.current = serverSettings;
-      setSettings(serverSettings);
-      saveAccountSettings(serverSettings, user.id);
-      setAccountPreferencesReady(true);
-      return;
-    }
-
-    const legacySettings = readStoredAccountSettings(user.id);
-    if (legacySettings) {
-      const migratedSettings = {
-        ...currentSettings,
-        ...legacySettings,
-        libraryOrder: accountPreferences.data.libraryOrder.length
-          ? accountPreferences.data.libraryOrder
-          : legacySettings.libraryOrder,
-        playedPercent: accountPreferences.data.playedPercent,
-      };
-      settingsRef.current = migratedSettings;
-      setSettings(migratedSettings);
-      void queueAccountPreferencesSave(migratedSettings).finally(() => {
-        setAccountPreferencesReady(true);
-      });
-      return;
-    }
-
-    const serverDefaults = accountSettingsFromPreferences(accountPreferences.data);
-    settingsRef.current = serverDefaults;
-    setSettings(serverDefaults);
-    setAccountPreferencesReady(true);
-  }, [accountPreferences.data, accountPreferences.isFetching, accountPreferences.isSuccess, user.id]);
 
   useEffect(() => {
     if (playbackSettings.data) setPlayedPercent(String(playbackSettings.data.playedPercent));
@@ -183,7 +76,6 @@ export function AccountPage({ user }: { user: LuxUser }) {
   const useAdminLibraryOrder = playbackSettings.data?.useAdminLibraryOrder ?? true;
   const libraryOrderForced = playbackSettings.data?.libraryOrderForced ?? false;
   const libraryOrderLocked = libraryOrderForced || (!user.canManageServer && useAdminLibraryOrder);
-  const accountPreferencesDisabled = !accountPreferencesReady || accountPreferencesBlocked;
   const pendingEmail = accountProfile.data?.user.pendingEmail ?? null;
   const emailStatus = accountProfile.isPending
     ? "正在读取资料…"
@@ -204,12 +96,6 @@ export function AccountPage({ user }: { user: LuxUser }) {
     }
   }, [libraries.data?.libraries, pendingLibraryOrder]);
 
-  useEffect(() => {
-    if (!accountPreferencesReady) return;
-    applyAccountTheme(settings.theme);
-    applyAccountAccent(settings.accentColor);
-  }, [accountPreferencesReady, settings.accentColor, settings.theme]);
-
   const logout = useMutation({
     mutationFn: () => api.logout(),
     onSuccess: () => {
@@ -218,29 +104,11 @@ export function AccountPage({ user }: { user: LuxUser }) {
     },
   });
 
-  const avatarUpload = useMutation({
-    mutationFn: (file: File) => api.uploadAvatar(file),
-    onSuccess: () => {
-      setAvatarUrl(api.avatarUrl(String(Date.now())));
-      setAvatarImageFailed(false);
-      setPendingAvatarUrl(null);
-      setPendingAvatarFile(null);
-      setAvatarNotice("头像已保存");
-    },
-    onError: (error) => {
-      setAvatarNotice(error instanceof Error ? `头像保存失败：${error.message}` : "头像保存失败，请重试。");
-    },
-  });
-
   const savePlaybackSettings = useMutation({
-    mutationFn: () => api.updateUserSettings({ playedPercent: Number(playedPercent), expectedVersion: accountPreferencesVersion.current ?? 0 }),
+    mutationFn: () => api.updateUserSettings({ playedPercent: Number(playedPercent), expectedVersion: getExpectedVersion() }),
     onSuccess: (data) => {
       setPlayedPercent(String(data.playedPercent));
-      if (typeof data.preferencesVersion === "number") accountPreferencesVersion.current = data.preferencesVersion;
-      const nextSettings = { ...settingsRef.current, playedPercent: data.playedPercent };
-      settingsRef.current = nextSettings;
-      setSettings(nextSettings);
-      saveAccountSettings(nextSettings, user.id);
+      syncPlayedPercentSetting(data.playedPercent, data.preferencesVersion);
       queryClient.setQueryData<AccountPreferences>(queryKeys.accountPreferences(user.id), (current) => current
         ? { ...current, playedPercent: data.playedPercent, version: data.preferencesVersion ?? current.version }
         : current);
@@ -249,8 +117,7 @@ export function AccountPage({ user }: { user: LuxUser }) {
     },
     onError: (error) => {
       if (error instanceof ApiError && error.code === "VERSION_CONFLICT") {
-        accountPreferencesWriteBlocked.current = true;
-        setAccountPreferencesBlocked(true);
+        markVersionConflict();
         setPlayedPercentNotice("偏好已在其他设备更新，请刷新账户设置后再保存");
         return;
       }
@@ -259,10 +126,10 @@ export function AccountPage({ user }: { user: LuxUser }) {
   });
 
   const saveLibraryOrder = useMutation({
-    mutationFn: (libraryOrder: string[]) => api.updateLibraryOrder({ libraryOrder, expectedVersion: accountPreferencesVersion.current ?? 0 }),
+    mutationFn: (libraryOrder: string[]) => api.updateLibraryOrder({ libraryOrder, expectedVersion: getExpectedVersion() }),
     onSuccess: (data) => {
       setPendingLibraryOrder(data.libraryOrder);
-      if (typeof data.preferencesVersion === "number") accountPreferencesVersion.current = data.preferencesVersion;
+      setPreferencesVersion(data.preferencesVersion);
       updateSettings({ libraryOrder: data.libraryOrder });
       setLibraryOrderNotice("媒体库顺序已保存");
       queryClient.setQueryData(queryKeys.libraryOrder, data);
@@ -275,8 +142,7 @@ export function AccountPage({ user }: { user: LuxUser }) {
     onError: (error) => {
       setPendingLibraryOrder(null);
       if (error instanceof ApiError && error.code === "VERSION_CONFLICT") {
-        accountPreferencesWriteBlocked.current = true;
-        setAccountPreferencesBlocked(true);
+        markVersionConflict();
         setLibraryOrderNotice("偏好已在其他设备更新，请刷新账户设置后再保存");
         return;
       }
@@ -295,17 +161,6 @@ export function AccountPage({ user }: { user: LuxUser }) {
       void queryClient.invalidateQueries({ queryKey: queryKeys.home });
     },
     onError: (error) => setLibraryOrderNotice(error instanceof Error ? `媒体库顺序设置失败：${error.message}` : "媒体库顺序设置失败，请重试。"),
-  });
-
-  const changePassword = useMutation({
-    mutationFn: () => api.updatePassword({ currentPassword, newPassword }),
-    onSuccess: () => {
-      setCurrentPassword("");
-      setNewPassword("");
-      setConfirmPassword("");
-      setPasswordNotice("密码已修改");
-    },
-    onError: (error) => setPasswordNotice(error instanceof Error ? `密码修改失败：${error.message}` : "密码修改失败，请重试。"),
   });
 
   const saveProfile = useMutation({
@@ -360,19 +215,6 @@ export function AccountPage({ user }: { user: LuxUser }) {
     setProfileEmail(profileUser.pendingEmail ?? profileUser.email ?? "");
   }, [accountProfile.data?.user]);
 
-  const updateSettings = (patch: Partial<AccountSettings>) => {
-    const nextSettings = { ...settingsRef.current, ...patch };
-    settingsRef.current = nextSettings;
-    setSettings(nextSettings);
-    if (Object.keys(patch).every((key) => key === "libraryOrder")) {
-      saveAccountSettings(nextSettings, user.id);
-      return;
-    }
-    if (accountPreferencesReady && !accountPreferencesBlocked) {
-      void queueAccountPreferencesSave(nextSettings);
-    }
-  };
-
   const persistLibraryOrder = (libraryOrder: string[]) => {
     if (libraryOrderLocked || accountPreferencesDisabled || saveLibraryOrder.isPending) return;
     setLibraryOrderNotice(null);
@@ -399,74 +241,9 @@ export function AccountPage({ user }: { user: LuxUser }) {
     setDraggedLibraryId(null);
   };
 
-  const submitPasswordChange = (event: React.FormEvent<HTMLFormElement>) => {
-    event.preventDefault();
-    setPasswordNotice(null);
-    if (!currentPassword || !newPassword || !confirmPassword) {
-      setPasswordNotice("请填写完整的密码");
-      return;
-    }
-    if (newPassword !== confirmPassword) {
-      setPasswordNotice("两次输入的新密码不一致");
-      return;
-    }
-    changePassword.mutate();
-  };
-
-  const selectAvatar = (file: File | undefined) => {
-    if (!file) return;
-    setAvatarNotice(null);
-    setPendingAvatarFile(file);
-    setPendingAvatarDimensions(null);
-    setAvatarCrop(DEFAULT_AVATAR_CROP);
-    setAvatarReading(true);
-    const reader = new FileReader();
-    reader.onload = () => {
-      const result = typeof reader.result === "string" ? reader.result : null;
-      setPendingAvatarUrl(result);
-      setAvatarReading(false);
-      if (!result) {
-        setPendingAvatarFile(null);
-        setAvatarNotice("头像读取失败，请重试。");
-      }
-    };
-    reader.onerror = () => {
-      setPendingAvatarUrl(null);
-      setPendingAvatarFile(null);
-      setAvatarReading(false);
-      setAvatarNotice("头像读取失败，请重试。");
-    };
-    reader.readAsDataURL(file);
-  };
-
-  const saveAvatar = async () => {
-    if (!pendingAvatarFile || !pendingAvatarUrl || avatarReading || avatarPreparing || avatarUpload.isPending) return;
-    setAvatarPreparing(true);
-    try {
-      avatarUpload.mutate(await cropAvatarImage(pendingAvatarFile, avatarCrop));
-    } catch (error) {
-      setAvatarNotice(error instanceof Error ? `头像处理失败：${error.message}` : "头像图片处理失败，请重试。");
-    } finally {
-      setAvatarPreparing(false);
-    }
-  };
-
   const displayName = user.displayName || user.usernameNormalized;
   const initials = displayName.slice(0, 1).toUpperCase();
   const displayedAvatarUrl = pendingAvatarUrl ?? (avatarImageFailed ? null : avatarUrl);
-  const cropPreviewSize = 144;
-  const cropPreviewStyle = pendingAvatarDimensions
-    ? (() => {
-      const crop = calculateAvatarCrop(pendingAvatarDimensions.width, pendingAvatarDimensions.height, avatarCrop);
-      const scale = cropPreviewSize / crop.size;
-      return {
-        width: `${pendingAvatarDimensions.width * scale}px`,
-        height: `${pendingAvatarDimensions.height * scale}px`,
-        left: `${-crop.x * scale}px`,
-        top: `${-crop.y * scale}px`,
-      };
-    })()
-    : undefined;
 
   return (
     <section className="lux-page lux-account-page">
@@ -672,98 +449,18 @@ export function AccountPage({ user }: { user: LuxUser }) {
           </SettingsSection>
 
           <SettingsSection id="account" icon={<UserRound size={18} />} title="账户">
-            <div className="lux-account-profile-editor">
-              <div className="lux-settings-avatar lux-settings-avatar-large">
-                {displayedAvatarUrl ? <img src={displayedAvatarUrl} alt={`${displayName} 的头像`} onError={() => setAvatarImageFailed(true)} /> : <UserRound size={27} />}
-              </div>
-              <div>
-                <strong>头像</strong>
-                <p>使用 JPG、PNG 或 WebP 图片，可调整圆形头像中的取景位置和大小。</p>
-                <div className="lux-account-avatar-actions">
-                  <label className="lux-upload-button">
-                    <span>{displayedAvatarUrl ? "更换头像" : "选择头像"}</span>
-                    <input
-                      type="file"
-                      accept="image/jpeg,image/png,image/webp"
-                      onChange={(event) => {
-                        selectAvatar(event.target.files?.[0]);
-                        event.currentTarget.value = "";
-                      }}
-                    />
-                  </label>
-                  <LuxButton tone="secondary" size="compact"
-                    type="button"
-                    onClick={saveAvatar}
-                    disabled={!pendingAvatarFile || !pendingAvatarUrl || avatarReading || avatarPreparing || avatarUpload.isPending}
-                  >
-                    {avatarUpload.isPending ? "保存中…" : avatarPreparing ? "裁切中…" : avatarReading ? "读取中…" : "保存头像"}
-                  </LuxButton>
-                </div>
-                {pendingAvatarUrl ? (
-                  <div className="lux-account-avatar-cropper">
-                    <div className="lux-avatar-crop-preview" role="img" aria-label="头像裁切预览">
-                      <img
-                        src={pendingAvatarUrl}
-                        alt=""
-                        onLoad={(event) => setPendingAvatarDimensions({
-                          width: event.currentTarget.naturalWidth,
-                          height: event.currentTarget.naturalHeight,
-                        })}
-                        style={cropPreviewStyle}
-                      />
-                    </div>
-                    <div className="lux-avatar-crop-controls">
-                      <label>
-                        <span>缩放 <output>{avatarCrop.zoom.toFixed(2)}×</output></span>
-                        <input
-                          type="range"
-                          aria-label="头像缩放"
-                          min="1"
-                          max="3"
-                          step="0.05"
-                          value={avatarCrop.zoom}
-                          onChange={(event) => setAvatarCrop((current) => ({ ...current, zoom: Number(event.target.value) }))}
-                        />
-                      </label>
-                      <label>
-                        <span>水平位置</span>
-                        <input
-                          type="range"
-                          aria-label="头像水平位置"
-                          min="-1"
-                          max="1"
-                          step="0.01"
-                          value={avatarCrop.horizontal}
-                          onChange={(event) => setAvatarCrop((current) => ({ ...current, horizontal: Number(event.target.value) }))}
-                        />
-                      </label>
-                      <label>
-                        <span>垂直位置</span>
-                        <input
-                          type="range"
-                          aria-label="头像垂直位置"
-                          min="-1"
-                          max="1"
-                          step="0.01"
-                          value={avatarCrop.vertical}
-                          onChange={(event) => setAvatarCrop((current) => ({ ...current, vertical: Number(event.target.value) }))}
-                        />
-                      </label>
-                      <button
-                        className="lux-avatar-crop-reset"
-                        type="button"
-                        aria-label="重置头像裁切"
-                        onClick={() => setAvatarCrop(DEFAULT_AVATAR_CROP)}
-                      >
-                        重置
-                      </button>
-                      <small>保存后会生成透明边缘的圆形头像。</small>
-                    </div>
-                  </div>
-                ) : null}
-                {avatarNotice ? <p className="lux-account-notice" role="status">{avatarNotice}</p> : null}
-              </div>
-            </div>
+            <AvatarEditorSection
+              displayName={displayName}
+              displayedAvatarUrl={displayedAvatarUrl}
+              pendingAvatarUrl={pendingAvatarUrl}
+              onPendingAvatarUrlChange={setPendingAvatarUrl}
+              onAvatarImageFailed={() => setAvatarImageFailed(true)}
+              onAvatarUploaded={(nextUrl) => {
+                setAvatarUrl(nextUrl);
+                setAvatarImageFailed(false);
+                setPendingAvatarUrl(null);
+              }}
+            />
             <div className="lux-setting-divider" />
             <form className="lux-setting-form-grid lux-account-form-grid" onSubmit={(event) => { event.preventDefault(); setProfileNotice(null); saveProfile.mutate(); }}>
               <label className="lux-setting-field"><span>显示名称</span><LuxTextField value={profileName} onChange={(event) => setProfileName(event.target.value)} /></label>
@@ -780,17 +477,7 @@ export function AccountPage({ user }: { user: LuxUser }) {
             {profileNotice ? <p className={saveProfile.error ? "lux-error-copy" : "lux-account-notice"} role={saveProfile.error ? "alert" : "status"}>{profileNotice}</p> : null}
             {emailVerificationNotice ? <p className={emailVerificationNotice.kind === "error" ? "lux-error-copy" : "lux-account-notice"} role={emailVerificationNotice.kind === "error" ? "alert" : "status"}>{emailVerificationNotice.message}</p> : null}
             {resendEmailVerification.isPending ? <p className="lux-account-notice" role="status">正在发送验证邮件…</p> : null}
-            <form className="lux-password-panel" onSubmit={submitPasswordChange}>
-              <LuxTextField className="lux-visually-hidden" type="text" value={user.usernameNormalized} readOnly autoComplete="username" tabIndex={-1} aria-hidden="true" />
-              <div className="lux-setting-block-heading"><div><strong>修改密码</strong><p>使用一个没有在其他服务重复使用的新密码。</p></div><ShieldCheck size={18} aria-hidden="true" /></div>
-              <div className="lux-setting-form-grid lux-password-grid">
-                <label className="lux-setting-field"><span>当前密码</span><LuxTextField type="password" value={currentPassword} onChange={(event) => setCurrentPassword(event.target.value)} autoComplete="current-password" placeholder="输入当前密码" required /></label>
-                <label className="lux-setting-field"><span>新密码</span><LuxTextField type="password" value={newPassword} onChange={(event) => setNewPassword(event.target.value)} autoComplete="new-password" placeholder="输入新密码" required /></label>
-                <label className="lux-setting-field"><span>确认新密码</span><LuxTextField type="password" value={confirmPassword} onChange={(event) => setConfirmPassword(event.target.value)} autoComplete="new-password" placeholder="再次输入新密码" required /></label>
-              </div>
-              <LuxButton tone="secondary" size="compact" type="submit" disabled={changePassword.isPending}>{changePassword.isPending ? "保存中…" : "修改密码"}</LuxButton>
-              {passwordNotice ? <p className="lux-account-notice" role="status">{passwordNotice}</p> : null}
-            </form>
+            <PasswordChangeForm usernameNormalized={user.usernameNormalized} />
           </SettingsSection>
 
           {logout.error ? <p className="lux-error-copy">{logout.error.message}</p> : null}
@@ -798,68 +485,4 @@ export function AccountPage({ user }: { user: LuxUser }) {
       </div>
     </section>
   );
-}
-
-function SettingsSection({ id, icon, title, children }: { id: string; icon: React.ReactNode; title: string; children: React.ReactNode }) {
-  return (
-    <section id={id} className="lux-account-settings-section">
-      <div className="lux-account-settings-section-heading"><span className="lux-account-section-icon">{icon}</span><h2>{title}</h2></div>
-      <div className="lux-account-settings-section-body">{children}</div>
-    </section>
-  );
-}
-
-function ToggleRow({ title, description, checked, disabled = false, onChange }: { title: string; description: string; checked: boolean; disabled?: boolean; onChange: (checked: boolean) => void }) {
-  return (
-    <label className="lux-setting-toggle-row">
-      <span><strong>{title}</strong><small>{description}</small></span>
-      <input type="checkbox" aria-label={title} checked={checked} disabled={disabled} onChange={(event) => onChange(event.target.checked)} />
-      <span className="lux-setting-switch" aria-hidden="true"><span /></span>
-    </label>
-  );
-}
-
-function AccentOption({ color, label, selected, disabled = false, onSelect }: { color: string; label: string; selected: boolean; disabled?: boolean; onSelect: () => void }) {
-  return (
-    <button className={`lux-accent-option is-${color}${selected ? " is-selected" : ""}`} type="button" aria-label={`选择强调色 ${label}`} aria-pressed={selected} disabled={disabled} onClick={onSelect}>
-      <span className="lux-accent-swatch" aria-hidden="true" />
-      <span>{label}</span>
-      {selected ? <Check size={12} aria-hidden="true" /> : null}
-    </button>
-  );
-}
-
-function accountPreferencesUpdateFor(settings: AccountSettings, expectedVersion: number): AccountPreferencesUpdate {
-  return {
-    expectedVersion,
-    theme: settings.theme,
-    accentColor: settings.accentColor,
-    showMediaLibraries: settings.showMediaLibraries,
-    showContinueWatching: settings.showContinueWatching,
-    audioLanguage: settings.audioLanguage,
-    subtitleLanguage: settings.subtitleLanguage,
-    autoPlayNextEpisode: settings.autoPlayNextEpisode,
-    libraryOrder: settings.libraryOrder,
-    playedPercent: settings.playedPercent,
-  };
-}
-
-function accountSettingsFromPreferences(preferences: AccountPreferences): AccountSettings {
-  return {
-    theme: preferences.theme,
-    accentColor: preferences.accentColor,
-    libraryOrder: preferences.libraryOrder,
-    showMediaLibraries: preferences.showMediaLibraries,
-    showContinueWatching: preferences.showContinueWatching,
-    audioLanguage: preferences.audioLanguage,
-    subtitleLanguage: preferences.subtitleLanguage,
-    autoPlayNextEpisode: preferences.autoPlayNextEpisode,
-    playedPercent: preferences.playedPercent,
-  };
-}
-
-function libraryKindLabel(kind: Library["kind"]): string {
-  if (kind === "MOVIE") return "电影库";
-  if (kind === "SERIES") return "剧集库";
-  return "混合媒体库";
 }
