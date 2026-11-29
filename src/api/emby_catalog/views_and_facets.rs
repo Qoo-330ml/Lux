@@ -1,0 +1,844 @@
+use super::*;
+
+pub(in super::super) async fn emby_user_views(
+    headers: HeaderMap,
+    Path(user_id): Path<String>,
+    Query(query): Query<EmbyTokenQuery>,
+    State(state): State<ReadyAppState>,
+) -> Response {
+    let auth_principal =
+        match require_emby_principal(&headers, &state, query.api_key.as_deref()).await {
+            Ok(principal) => principal,
+            Err(status) => return status.into_response(),
+        };
+    let principal =
+        match emby_access_principal_for_target(&state, &auth_principal, Some(&user_id)).await {
+            Ok(principal) => principal,
+            Err(status) => return status.into_response(),
+        };
+    match emby_visible_library_items(&state, principal).await {
+        Ok(items) => {
+            let total = items.len();
+            Json(json!({
+                "Items": items,
+                "TotalRecordCount": total,
+                "StartIndex": 0,
+            }))
+            .into_response()
+        }
+        Err(status) => status.into_response(),
+    }
+}
+
+pub(in super::super) async fn emby_library_virtual_folders(
+    headers: HeaderMap,
+    Query(query): Query<EmbyTokenQuery>,
+    State(state): State<ReadyAppState>,
+) -> Response {
+    let auth_principal =
+        match require_emby_principal(&headers, &state, query.api_key.as_deref()).await {
+            Ok(principal) => principal,
+            Err(status) => return status.into_response(),
+        };
+    if !auth_principal.can_manage_server() {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let libraries = state.libraries();
+    let database = state.database();
+    let access = state.access();
+    let media_strategy = match read_media_strategy_settings(database).await {
+        Ok(settings) => settings,
+        Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+    };
+    let (resume_played_percent, resume_min_ticks) = match database.resume_settings().await {
+        Ok(settings) => settings,
+        Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+    };
+    let principal = match emby_access_principal(&auth_principal, None) {
+        Ok(principal) => principal,
+        Err(status) => return status.into_response(),
+    };
+    let accessible_library_ids = match access.accessible_library_ids(principal).await {
+        Ok(ids) => ids,
+        Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+    };
+    let views =
+        match emby_libraries_for_principal(libraries, &auth_principal, &accessible_library_ids)
+            .await
+        {
+            Ok(views) => views,
+            Err(status) => return status.into_response(),
+        };
+    let library_ids = views
+        .iter()
+        .map(|view| view.library.id.to_string())
+        .collect::<Vec<_>>();
+    let catalog = state.catalog();
+    let root_counts = match catalog.count_library_root_items(&library_ids).await {
+        Ok(counts) => counts,
+        Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+    };
+    {
+        Json(
+            views
+                .iter()
+                .map(|view| {
+                    let library_id = view.library.id.to_string();
+                    let item_count =
+                        library_root_count(root_counts.get(&library_id), view.library.kind);
+                    emby_virtual_folder_json(
+                        view,
+                        &media_strategy,
+                        resume_played_percent,
+                        resume_min_ticks,
+                        item_count,
+                    )
+                })
+                .collect::<Vec<_>>(),
+        )
+        .into_response()
+    }
+}
+
+async fn emby_libraries_for_principal(
+    libraries: &LibraryService,
+    principal: &crate::auth::users::AuthenticationPrincipal,
+    accessible_library_ids: &[String],
+) -> Result<Vec<crate::application::libraries::LibraryView>, StatusCode> {
+    if let Some(user) = principal.user() {
+        return libraries
+            .list_libraries_for_user(&user.id.to_string(), user.is_admin, accessible_library_ids)
+            .await
+            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE);
+    }
+    let mut views = libraries
+        .list_libraries()
+        .await
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    views.retain(|view| {
+        view.library.is_enabled
+            && accessible_library_ids
+                .iter()
+                .any(|library_id| library_id == &view.library.id.to_string())
+    });
+    Ok(views)
+}
+
+pub(in super::super) async fn emby_library_selectable_media_folders(
+    headers: HeaderMap,
+    Query(query): Query<EmbyTokenQuery>,
+    State(state): State<ReadyAppState>,
+) -> Response {
+    let auth_principal =
+        match require_emby_principal(&headers, &state, query.api_key.as_deref()).await {
+            Ok(principal) => principal,
+            Err(status) => return status.into_response(),
+        };
+    if !auth_principal.can_manage_server() {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let libraries = state.libraries();
+    let access = state.access();
+    let principal = match emby_access_principal(&auth_principal, None) {
+        Ok(principal) => principal,
+        Err(status) => return status.into_response(),
+    };
+    let accessible_library_ids = match access.accessible_library_ids(principal).await {
+        Ok(ids) => ids,
+        Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+    };
+    match emby_libraries_for_principal(libraries, &auth_principal, &accessible_library_ids).await {
+        Ok(views) => Json(
+            views
+                .iter()
+                .map(emby_selectable_media_folder_json)
+                .collect::<Vec<_>>(),
+        )
+        .into_response(),
+        Err(_) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+    }
+}
+
+pub(in super::super) async fn emby_library_media_folders(
+    headers: HeaderMap,
+    Query(query): Query<EmbyMediaFoldersQuery>,
+    State(state): State<ReadyAppState>,
+) -> Response {
+    let auth_principal =
+        match require_emby_principal(&headers, &state, query.auth.api_key.as_deref()).await {
+            Ok(principal) => principal,
+            Err(status) => return status.into_response(),
+        };
+    if !auth_principal.can_manage_server() {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let database = state.database();
+    let access = state.access();
+    let principal = match emby_access_principal(&auth_principal, None) {
+        Ok(principal) => principal,
+        Err(status) => return status.into_response(),
+    };
+    let accessible_library_ids = match access.accessible_library_ids(principal).await {
+        Ok(ids) => ids,
+        Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+    };
+    let (offset, limit) = match emby_media_folder_page_params(&query) {
+        Ok(params) => params,
+        Err(status) => return status.into_response(),
+    };
+    let library_ids = match query.library_id.as_deref().or(query.parent_id.as_deref()) {
+        Some(public_id) => {
+            let library_id = emby_internal_id(public_id);
+            if !accessible_library_ids.iter().any(|id| id == &library_id) {
+                return StatusCode::NOT_FOUND.into_response();
+            }
+            vec![library_id]
+        }
+        None => accessible_library_ids,
+    };
+    let root_paths = match emby_library_root_paths(database, &library_ids).await {
+        Ok(root_paths) => root_paths,
+        Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+    };
+    let (folders, total) = match database
+        .list_folder_scan_paths_page(&library_ids, offset, limit)
+        .await
+    {
+        Ok(result) => result,
+        Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+    };
+    let items = folders
+        .into_iter()
+        .filter_map(|folder| {
+            let root_path = root_paths.get(&folder.library_root_id)?;
+            let path = PathBuf::from(root_path).join(&folder.relative_path);
+            Some(json!({
+                "Name": folder.title,
+                "Id": emby_public_id(&folder.id),
+                "ParentId": emby_public_id(folder.parent_id.as_deref().unwrap_or(&folder.library_id)),
+                "Path": path.to_string_lossy(),
+                "Type": "Folder",
+                "IsFolder": true,
+                "MediaType": "Video",
+                "LibraryId": emby_public_id(&folder.library_id),
+            }))
+        })
+        .collect::<Vec<_>>();
+    Json(json!({
+        "Items": items,
+        "TotalRecordCount": total,
+        "StartIndex": offset,
+    }))
+    .into_response()
+}
+
+/// Loads `root_id -> display_path` for every library the caller may see, in one batched query
+/// (the storage call groups library ids in chunks of 500, so very large scopes take one statement
+/// per chunk).
+///
+/// `MediaFolders` resolves each scanned folder through the root that owns it, so the whole
+/// visible set of roots is needed at once. `list_library_roots_by_library_ids` returns them
+/// grouped per library; flattening that grouping reproduces the map the per-library loop built,
+/// because a root belongs to exactly one library and only its display path is kept. Libraries
+/// without roots contribute no row, and asking for no library at all skips the query.
+pub(super) async fn emby_library_root_paths(
+    database: &Database,
+    library_ids: &[String],
+) -> Result<HashMap<String, String>, StorageError> {
+    let roots = database
+        .list_library_roots_by_library_ids(library_ids)
+        .await?;
+    Ok(roots
+        .into_values()
+        .flatten()
+        .map(|root| (root.id, root.display_path))
+        .collect())
+}
+
+#[derive(Deserialize, Default)]
+pub(in super::super) struct EmbyMediaFoldersQuery {
+    #[serde(flatten)]
+    pub(in super::super) auth: EmbyTokenQuery,
+    #[serde(rename = "LibraryId", alias = "libraryId", default)]
+    pub(in super::super) library_id: Option<String>,
+    #[serde(rename = "ParentId", alias = "parentId", default)]
+    pub(in super::super) parent_id: Option<String>,
+    #[serde(
+        rename = "StartIndex",
+        alias = "startIndex",
+        default,
+        deserialize_with = "deserialize_optional_i64"
+    )]
+    pub(in super::super) start_index: Option<i64>,
+    #[serde(
+        rename = "Limit",
+        alias = "limit",
+        default,
+        deserialize_with = "deserialize_optional_i64"
+    )]
+    pub(in super::super) limit: Option<i64>,
+}
+
+fn emby_media_folder_page_params(query: &EmbyMediaFoldersQuery) -> Result<(i64, i64), StatusCode> {
+    let offset = query.start_index.unwrap_or(0);
+    let limit = query.limit.unwrap_or(100);
+    if offset < 0 || !(1..=EMBY_MAX_PAGE_LIMIT).contains(&limit) {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    Ok((offset, limit))
+}
+
+pub(in super::super) async fn emby_persons(
+    headers: HeaderMap,
+    Query(query): Query<EmbyPersonsQuery>,
+    State(state): State<ReadyAppState>,
+) -> Response {
+    let auth_principal =
+        match require_emby_principal_with_query(&headers, &state, &query.auth).await {
+            Ok(principal) => principal,
+            Err(status) => return status.into_response(),
+        };
+    let principal =
+        match emby_access_principal_for_target(&state, &auth_principal, query.user_id.as_deref())
+            .await
+        {
+            Ok(principal) => principal,
+            Err(status) => return status.into_response(),
+        };
+    let access = state.access();
+    let accessible_library_ids = match access.accessible_library_ids(principal).await {
+        Ok(ids) => ids,
+        Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+    };
+    let parent_id = query.parent_id.as_deref().map(emby_internal_id);
+    let library_ids = match parent_id.as_deref() {
+        Some(parent_id) if accessible_library_ids.iter().any(|id| id == parent_id) => {
+            vec![parent_id.to_owned()]
+        }
+        Some(_) => return StatusCode::NOT_FOUND.into_response(),
+        None => accessible_library_ids,
+    };
+    let (offset, limit) = match emby_person_page_params(&query) {
+        Ok(params) => params,
+        Err(status) => return status.into_response(),
+    };
+    // Keep the historical Lux behavior for clients that omit Recursive. An
+    // explicit false still requests only direct children.
+    let recursive = query.recursive.unwrap_or(true);
+    let sort_by = match emby_person_sort(query.sort_by.as_deref()) {
+        Ok(sort_by) => sort_by,
+        Err(status) => return status.into_response(),
+    };
+    let descending = match emby_person_sort_order(query.sort_order.as_deref()) {
+        Ok(descending) => descending,
+        Err(status) => return status.into_response(),
+    };
+    let options = PersonListOptions {
+        recursive,
+        sort_by,
+        descending,
+        offset,
+        limit,
+    };
+    let person_type = match emby_person_type_filter(query.person_types.as_deref()) {
+        Some(person_type) => person_type,
+        None => {
+            return Json(json!({
+                "Items": [],
+                "TotalRecordCount": 0,
+            }))
+            .into_response();
+        }
+    };
+    let people = state.people();
+    let result = match parent_id.as_deref() {
+        Some(parent_id) => {
+            people
+                .list_library_actors(parent_id, person_type, options)
+                .await
+        }
+        None => {
+            people
+                .list_libraries_actors(&library_ids, person_type, options)
+                .await
+        }
+    };
+    let (actors, total) = match result {
+        Ok(result) => result,
+        Err(PeopleError::Storage(_)) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+        Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+    };
+    Json(json!({
+        "Items": actors
+            .into_iter()
+            .map(|actor| {
+                emby_person_json_with_fields(actor, &state.server_id, query.auth.fields.as_deref())
+            })
+            .collect::<Vec<_>>(),
+        "TotalRecordCount": total,
+    }))
+    .into_response()
+}
+
+#[derive(Deserialize, Default)]
+pub(in super::super) struct EmbyFacetsQuery {
+    #[serde(flatten)]
+    pub(in super::super) auth: EmbyTokenQuery,
+    #[serde(rename = "UserId", alias = "userId", alias = "userid", default)]
+    pub(in super::super) user_id: Option<String>,
+    #[serde(rename = "ParentId", alias = "parentId", default)]
+    pub(in super::super) parent_id: Option<String>,
+    #[serde(rename = "IncludeItemTypes", alias = "includeItemTypes", default)]
+    pub(in super::super) include_item_types: Option<String>,
+    #[serde(
+        rename = "StartIndex",
+        alias = "startIndex",
+        default,
+        deserialize_with = "deserialize_optional_i64"
+    )]
+    pub(in super::super) start_index: Option<i64>,
+    #[serde(
+        rename = "Limit",
+        alias = "limit",
+        default,
+        deserialize_with = "deserialize_optional_i64"
+    )]
+    pub(in super::super) limit: Option<i64>,
+}
+
+fn emby_facet_id(kind: Option<MediaFacetKind>, name_key: &str) -> String {
+    let prefix = match kind {
+        Some(MediaFacetKind::Genre) => "genre",
+        Some(MediaFacetKind::Studio) => "studio",
+        // Emby `/Tags` reads the `TAG` projection directly, so no facet route is registered with
+        // this kind; the arm keeps the match exhaustive.
+        Some(MediaFacetKind::Tag) => "tag",
+        None => "year",
+    };
+    let hex = name_key
+        .bytes()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<String>();
+    format!("{prefix}-{hex}")
+}
+
+async fn emby_facets(
+    headers: HeaderMap,
+    query: EmbyFacetsQuery,
+    state: ReadyAppState,
+    kind: Option<MediaFacetKind>,
+) -> Response {
+    let auth_principal =
+        match require_emby_principal_with_query(&headers, &state, &query.auth).await {
+            Ok(principal) => principal,
+            Err(status) => return status.into_response(),
+        };
+    let principal =
+        match emby_access_principal_for_target(&state, &auth_principal, query.user_id.as_deref())
+            .await
+        {
+            Ok(principal) => principal,
+            Err(status) => return status.into_response(),
+        };
+    let offset = query.start_index.unwrap_or(0);
+    let limit = match query.limit {
+        Some(value) if value > 0 => value,
+        _ => 50,
+    };
+    if offset < 0 || !(1..=EMBY_MAX_PAGE_LIMIT).contains(&limit) {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
+    let item_types = query
+        .include_item_types
+        .as_deref()
+        .map(|values| {
+            values
+                .split(',')
+                .filter_map(|value| normalize_emby_item_type(value.trim()))
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    let parent_id = query.parent_id.as_deref().map(emby_internal_id);
+    let result = state
+        .catalog()
+        .list_facets(
+            principal,
+            parent_id.as_deref(),
+            kind,
+            &item_types,
+            offset,
+            limit,
+        )
+        .await;
+    let (facets, total) = match result {
+        Ok(result) => result,
+        Err(CatalogError::LibraryNotFound | CatalogError::AccessDenied) => {
+            return StatusCode::NOT_FOUND.into_response();
+        }
+        Err(CatalogError::Storage(_)) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+    };
+    let type_name = match kind {
+        Some(MediaFacetKind::Genre) => "Genre",
+        Some(MediaFacetKind::Studio) => "Studio",
+        // Emby `/Tags` reads the `TAG` projection directly, so no facet route passes this kind;
+        // the arm keeps the match exhaustive.
+        Some(MediaFacetKind::Tag) => "Tag",
+        None => "Year",
+    };
+    Json(json!({
+        "Items": facets
+            .into_iter()
+            .map(|facet| {
+                json!({
+                    "Name": facet.name,
+                    "Id": emby_facet_id(kind, &facet.name_key),
+                    "ServerId": state.server_id,
+                    "Type": type_name,
+                    "IsFolder": true,
+                    "ChildCount": facet.item_count,
+                    "ImageTags": {},
+                    "BackdropImageTags": [],
+                })
+            })
+            .collect::<Vec<_>>(),
+        "TotalRecordCount": total,
+        "StartIndex": offset,
+    }))
+    .into_response()
+}
+
+pub(in super::super) async fn emby_genres(
+    headers: HeaderMap,
+    Query(query): Query<EmbyFacetsQuery>,
+    State(state): State<ReadyAppState>,
+) -> Response {
+    emby_facets(headers, query, state, Some(MediaFacetKind::Genre)).await
+}
+
+pub(in super::super) async fn emby_studios(
+    headers: HeaderMap,
+    Query(query): Query<EmbyFacetsQuery>,
+    State(state): State<ReadyAppState>,
+) -> Response {
+    emby_facets(headers, query, state, Some(MediaFacetKind::Studio)).await
+}
+
+pub(in super::super) async fn emby_years(
+    headers: HeaderMap,
+    Query(query): Query<EmbyFacetsQuery>,
+    State(state): State<ReadyAppState>,
+) -> Response {
+    emby_facets(headers, query, state, None).await
+}
+
+pub(in super::super) async fn emby_person(
+    headers: HeaderMap,
+    Path(person_id_or_name): Path<String>,
+    Query(query): Query<EmbyPersonQuery>,
+    State(state): State<ReadyAppState>,
+) -> Response {
+    let auth_principal =
+        match require_emby_principal_with_query(&headers, &state, &query.auth).await {
+            Ok(principal) => principal,
+            Err(status) => return status.into_response(),
+        };
+    let principal =
+        match emby_access_principal_for_target(&state, &auth_principal, query.user_id.as_deref())
+            .await
+        {
+            Ok(principal) => principal,
+            Err(status) => return status.into_response(),
+        };
+    let access = state.access();
+    let library_ids = match access.accessible_library_ids(principal).await {
+        Ok(ids) => ids,
+        Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+    };
+    let people = state.people();
+    match people
+        .find_person(&library_ids, "Actor", &person_id_or_name)
+        .await
+    {
+        Ok(Some(person)) => Json(emby_person_json_with_fields(
+            person,
+            &state.server_id,
+            query.auth.fields.as_deref(),
+        ))
+        .into_response(),
+        Ok(None) | Err(PeopleError::InvalidComponent(_)) => StatusCode::NOT_FOUND.into_response(),
+        Err(PeopleError::Storage(_)) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+        Err(_) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+    }
+}
+
+pub(in super::super) async fn emby_user_root(
+    headers: HeaderMap,
+    Path(user_id): Path<String>,
+    Query(query): Query<EmbyTokenQuery>,
+    State(state): State<ReadyAppState>,
+) -> Response {
+    let auth_principal =
+        match require_emby_principal(&headers, &state, query.api_key.as_deref()).await {
+            Ok(principal) => principal,
+            Err(status) => return status.into_response(),
+        };
+    let principal =
+        match emby_access_principal_for_target(&state, &auth_principal, Some(&user_id)).await {
+            Ok(principal) => principal,
+            Err(status) => return status.into_response(),
+        };
+    emby_user_root_response(&state, principal).await
+}
+
+pub(in super::super) async fn emby_items_root(
+    headers: HeaderMap,
+    Query(query): Query<EmbyItemsQuery>,
+    State(state): State<ReadyAppState>,
+) -> Response {
+    let auth_principal =
+        match require_emby_principal(&headers, &state, query.api_key.as_deref()).await {
+            Ok(principal) => principal,
+            Err(status) => return status.into_response(),
+        };
+    let principal =
+        match emby_access_principal_for_target(&state, &auth_principal, query.user_id.as_deref())
+            .await
+        {
+            Ok(principal) => principal,
+            Err(status) => return status.into_response(),
+        };
+    emby_user_root_response(&state, principal).await
+}
+
+pub(in super::super) async fn emby_user_root_response(
+    state: &ReadyAppState,
+    principal: AccessPrincipal,
+) -> Response {
+    let items = match emby_visible_library_items(state, principal).await {
+        Ok(items) => items,
+        Err(status) => return status.into_response(),
+    };
+    Json(json!({
+        "Name": "Media Folders",
+        "SortName": "Media Folders",
+        "Id": principal.user_id_string(),
+        "ServerId": state.server_id,
+        "Type": "Folder",
+        "IsFolder": true,
+        "MediaType": "Video",
+        "ChildCount": items.len(),
+        "RecursiveItemCount": items.len(),
+        "ImageTags": {},
+        "BackdropImageTags": [],
+        "UserData": {
+            "PlaybackPositionTicks": 0,
+            "PlayCount": 0,
+            "IsFavorite": false,
+            "Played": false,
+        },
+    }))
+    .into_response()
+}
+
+pub(in super::super) async fn emby_visible_library_items(
+    state: &ReadyAppState,
+    principal: AccessPrincipal,
+) -> Result<Vec<Value>, StatusCode> {
+    let libraries = state.libraries();
+    let (order_scope, collection_count) = emby_library_order_scope(state, principal).await?;
+    let accessible_library_ids = order_scope
+        .iter()
+        .filter(|library_id| library_id.as_str() != GLOBAL_COLLECTION_LIBRARY_ID)
+        .cloned()
+        .collect::<Vec<_>>();
+    let views = libraries
+        .list_libraries_for_user(
+            &principal.user_id_string(),
+            principal.is_admin,
+            &order_scope,
+        )
+        .await
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    let catalog = state.catalog();
+    let child_counts = catalog
+        .count_library_root_items(&accessible_library_ids)
+        .await
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    let mut items = Vec::new();
+    for view in views {
+        let library_id = view.library.id.to_string();
+        let child_count = if view.library.kind == LibraryKind::HomeVideos {
+            emby_library_root_count(state, principal, &library_id, view.library.kind).await?
+        } else {
+            library_root_count(child_counts.get(&library_id), view.library.kind)
+        };
+        items.push(emby_library_view_json(
+            &view.library,
+            &state.server_id,
+            child_count,
+        ));
+    }
+    if collection_count > 0 {
+        items.push(emby_global_collection_library_json(
+            &state.server_id,
+            collection_count,
+        ));
+    }
+    let order = libraries
+        .saved_library_order_for_user(
+            &principal.user_id_string(),
+            principal.is_admin,
+            &order_scope,
+        )
+        .await
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    let order_index = order
+        .into_iter()
+        .enumerate()
+        .map(|(index, library_id)| (library_id, index))
+        .collect::<HashMap<_, _>>();
+    items.sort_by_key(|item| {
+        item["Id"]
+            .as_str()
+            .map(emby_internal_id)
+            .and_then(|library_id| order_index.get(&library_id))
+            .copied()
+            .unwrap_or(usize::MAX)
+    });
+    Ok(items)
+}
+
+pub(in super::super) async fn emby_library_order_scope(
+    state: &ReadyAppState,
+    principal: AccessPrincipal,
+) -> Result<(Vec<String>, i64), StatusCode> {
+    let access = state.access();
+    let library_ids = access
+        .accessible_library_ids(principal)
+        .await
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    let catalog = state.catalog();
+    let content_restrictions = catalog
+        .content_restrictions_for_principal(principal)
+        .await
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    emby_library_order_scope_with_access(
+        state,
+        principal,
+        library_ids,
+        content_restrictions.as_ref(),
+    )
+    .await
+}
+
+/// Resolves the Emby library scope when the caller already batched the accessible libraries and
+/// the content restrictions of the page.
+pub(in super::super) async fn emby_library_order_scope_with_access(
+    state: &ReadyAppState,
+    principal: AccessPrincipal,
+    accessible_library_ids: Vec<String>,
+    content_restrictions: Option<&crate::storage::UserContentRestrictions>,
+) -> Result<(Vec<String>, i64), StatusCode> {
+    let catalog = state.catalog();
+    // Only the total decides whether the collection library is part of the scope; building a
+    // card for it would assemble catalog rows nobody reads.
+    let collection_count = catalog
+        .count_global_collection_cards_with_restrictions(principal, content_restrictions)
+        .await
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    let mut library_ids = accessible_library_ids;
+    if collection_count > 0 {
+        library_ids.push(GLOBAL_COLLECTION_LIBRARY_ID.to_owned());
+    }
+    Ok((library_ids, collection_count))
+}
+
+pub(in super::super) fn emby_global_collection_library_json(
+    server_id: &str,
+    child_count: i64,
+) -> Value {
+    let id = emby_public_id(GLOBAL_COLLECTION_LIBRARY_ID);
+    json!({
+        "Name": "合集",
+        "SortName": "合集",
+        "Id": id,
+        "ServerId": server_id,
+        "Type": "CollectionFolder",
+        "IsFolder": true,
+        "MediaType": "Video",
+        "CollectionType": "boxsets",
+        "ChildCount": child_count,
+        "RecursiveItemCount": child_count,
+        "ImageTags": {},
+        "BackdropImageTags": [],
+        "UserData": {
+            "PlaybackPositionTicks": 0,
+            "PlayCount": 0,
+            "IsFavorite": false,
+            "Played": false,
+        },
+    })
+}
+
+pub(super) async fn emby_global_collection_library_detail(
+    state: &ReadyAppState,
+    principal: AccessPrincipal,
+) -> Response {
+    let catalog = state.catalog();
+    match catalog.list_global_collection_cards(principal, 0, 1).await {
+        Ok(page) if page.total > 0 => Json(emby_global_collection_library_json(
+            &state.server_id,
+            page.total,
+        ))
+        .into_response(),
+        Ok(_) => StatusCode::NOT_FOUND.into_response(),
+        Err(_) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+    }
+}
+
+pub(in super::super) async fn emby_library_root_count(
+    state: &ReadyAppState,
+    principal: AccessPrincipal,
+    library_id: &str,
+    kind: LibraryKind,
+) -> Result<i64, StatusCode> {
+    let catalog = state.catalog();
+    let item_types = match kind {
+        LibraryKind::Movie => vec!["MOVIE".to_owned()],
+        LibraryKind::Series => vec!["SERIES".to_owned()],
+        LibraryKind::Mixed => vec!["MOVIE".to_owned(), "SERIES".to_owned()],
+        LibraryKind::HomeVideos => vec!["VIDEO".to_owned()],
+    };
+    catalog
+        .list_library_items_filtered_shared(
+            principal,
+            library_id,
+            &CatalogFilter {
+                item_types,
+                ..CatalogFilter::default()
+            },
+            0,
+            1,
+        )
+        .await
+        .map(|page| page.total)
+        .map_err(|error| match error {
+            CatalogError::Storage(_) => StatusCode::SERVICE_UNAVAILABLE,
+            CatalogError::LibraryNotFound | CatalogError::AccessDenied => StatusCode::NOT_FOUND,
+        })
+}
+
+pub(in super::super) fn library_root_count(
+    counts: Option<&CatalogItemCounts>,
+    kind: LibraryKind,
+) -> i64 {
+    let Some(counts) = counts else {
+        return 0;
+    };
+    match kind {
+        LibraryKind::Movie => counts.movie_count,
+        LibraryKind::Series => counts.series_count,
+        LibraryKind::Mixed => counts.movie_count + counts.series_count,
+        LibraryKind::HomeVideos => counts.video_count,
+    }
+}

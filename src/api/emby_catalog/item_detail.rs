@@ -1,0 +1,1108 @@
+use super::*;
+
+pub(in super::super) async fn emby_item(
+    headers: HeaderMap,
+    Path(item_id): Path<String>,
+    Query(query): Query<EmbyTokenQuery>,
+    State(state): State<ReadyAppState>,
+) -> Response {
+    // On the playback allow-list: a 302 proxy resolves the original STRM path through this route.
+    let auth_principal =
+        match require_playback_route_principal(&headers, &state, query.api_key.as_deref()).await {
+            Ok(principal) => principal,
+            Err(status) => return status.into_response(),
+        };
+    let principal = match emby_access_principal(&auth_principal, None) {
+        Ok(principal) => principal,
+        Err(status) => return status.into_response(),
+    };
+    let fields = emby_detail_fields(query.fields.as_deref());
+    emby_item_response(
+        &state,
+        principal,
+        &item_id,
+        auth_principal.can_download(),
+        auth_principal.can_manage_server(),
+        fields.as_deref(),
+    )
+    .await
+}
+
+#[derive(Deserialize, Default)]
+pub(in super::super) struct EmbyDeleteItemQuery {
+    #[serde(flatten)]
+    pub(in super::super) auth: EmbyTokenQuery,
+    #[serde(
+        rename = "MediaSourceId",
+        alias = "mediaSourceId",
+        alias = "SourceId",
+        alias = "sourceId",
+        default
+    )]
+    pub(in super::super) source_id: Option<String>,
+}
+
+pub(in super::super) async fn emby_delete_item(
+    headers: HeaderMap,
+    Path(item_id): Path<String>,
+    Query(query): Query<EmbyDeleteItemQuery>,
+    State(state): State<ReadyAppState>,
+) -> Response {
+    let auth_principal =
+        match require_emby_principal(&headers, &state, query.auth.api_key.as_deref()).await {
+            Ok(principal) => principal,
+            Err(status) => return status.into_response(),
+        };
+    if !auth_principal.can_manage_server() {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    if let Err(status) = emby_access_principal(&auth_principal, None) {
+        return status.into_response();
+    }
+    // Emby clients send the public item id (a decimal u128) and the public source id (32 hex for
+    // STRM sources); the deletion service needs the stored identifiers.
+    let item_id = emby_internal_id(&item_id);
+    let source_id = query.source_id.as_deref().map(emby_internal_source_id);
+    delete_media_item(&headers, &state, &item_id, source_id.as_deref()).await
+}
+
+#[derive(Deserialize)]
+pub(in super::super) struct EmbyPersonUpdateRequest {
+    #[serde(rename = "Name")]
+    pub(in super::super) name: String,
+    #[serde(rename = "Id")]
+    pub(in super::super) id: String,
+    #[serde(rename = "Type")]
+    pub(in super::super) item_type: Option<String>,
+    #[serde(rename = "Overview")]
+    pub(in super::super) overview: Option<String>,
+    #[serde(rename = "BirthDate")]
+    pub(in super::super) birth_date: Option<String>,
+    #[serde(rename = "DeathDate")]
+    pub(in super::super) death_date: Option<String>,
+    #[serde(rename = "KnownForDepartment")]
+    pub(in super::super) known_for_department: Option<String>,
+    #[serde(rename = "PlaceOfBirth")]
+    pub(in super::super) place_of_birth: Option<String>,
+    #[serde(rename = "ProviderIds", default)]
+    pub(in super::super) provider_ids: BTreeMap<String, String>,
+    #[serde(rename = "Genres", default)]
+    pub(in super::super) genres: Vec<String>,
+    #[serde(rename = "Tags", default)]
+    pub(in super::super) tags: Vec<String>,
+    #[serde(rename = "ProductionLocations", default)]
+    pub(in super::super) production_locations: Vec<String>,
+    #[serde(rename = "PremiereDate")]
+    pub(in super::super) premiere_date: Option<String>,
+    #[serde(rename = "ProductionYear")]
+    pub(in super::super) production_year: Option<i32>,
+    #[serde(rename = "Taglines", default)]
+    pub(in super::super) taglines: Vec<String>,
+}
+
+/// `POST /Items/{Id}` serves two different Emby editors.
+///
+/// A `Person` item (or any id Lux only knows as a people-catalogue key rather than a media item
+/// uuid) keeps the existing person metadata update. Everything else is a `BaseItemDto` edit of a
+/// `Movie`/`Series`/`Season`/`Episode`; that body is much wider than the person one (it echoes
+/// `Genres`, `Studios`, `ProviderIds`, `People`, `LockData`, ...), so the body is parsed as raw
+/// JSON and only the editable fields are read.
+pub(in super::super) async fn emby_update_item(
+    headers: HeaderMap,
+    Path(item_id): Path<String>,
+    Query(query): Query<EmbyTokenQuery>,
+    State(state): State<ReadyAppState>,
+    Json(body): Json<Value>,
+) -> Response {
+    let auth_principal =
+        match require_emby_principal(&headers, &state, query.api_key.as_deref()).await {
+            Ok(principal) => principal,
+            Err(status) => return status.into_response(),
+        };
+    let internal_id = emby_internal_id(&item_id);
+    match emby_item_update_target(&state, &item_id, &internal_id, &body).await {
+        Ok(EmbyItemUpdateTarget::Person) => {}
+        Ok(EmbyItemUpdateTarget::Media(current)) => {
+            return emby_update_media_item(
+                &auth_principal,
+                &headers,
+                &state,
+                &internal_id,
+                &body,
+                current.map(|current| *current),
+            )
+            .await;
+        }
+        Err(status) => return status.into_response(),
+    }
+    let principal = match emby_access_principal(&auth_principal, None) {
+        Ok(principal) => principal,
+        Err(status) => return status.into_response(),
+    };
+    // Same rejection the `Json<EmbyPersonUpdateRequest>` extractor produced before the body type
+    // widened, so a malformed person edit keeps answering 422.
+    let request = match serde_json::from_value::<EmbyPersonUpdateRequest>(body) {
+        Ok(request) => request,
+        Err(_) => return StatusCode::UNPROCESSABLE_ENTITY.into_response(),
+    };
+    if request.id != item_id {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
+    if request
+        .item_type
+        .as_deref()
+        .is_some_and(|item_type| !item_type.eq_ignore_ascii_case("Person"))
+    {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
+    let access = state.access();
+    let library_ids = match access.accessible_library_ids(principal).await {
+        Ok(ids) => ids,
+        Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+    };
+    let people = state.people();
+    let update = PersonMetadataUpdate {
+        name: request.name.trim().to_owned(),
+        biography: request.overview,
+        birthday: request.birth_date,
+        deathday: request.death_date,
+        known_for_department: request.known_for_department,
+        place_of_birth: request.place_of_birth,
+        provider_ids: request.provider_ids,
+        genres: request.genres,
+        tags: request.tags,
+        production_locations: request.production_locations,
+        premiere_date: request.premiere_date,
+        production_year: request.production_year,
+        taglines: request.taglines,
+    };
+    match people
+        .update_person_metadata(&library_ids, &item_id, update)
+        .await
+    {
+        Ok(true) => {}
+        Ok(false) => return StatusCode::NOT_FOUND.into_response(),
+        Err(PeopleError::InvalidComponent(_)) => return StatusCode::BAD_REQUEST.into_response(),
+        Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+    }
+    match people.find_person(&library_ids, "Actor", &item_id).await {
+        Ok(Some(person)) => Json(emby_person_json_with_fields(
+            person,
+            &state.server_id,
+            emby_detail_fields(query.fields.as_deref()).as_deref(),
+        ))
+        .into_response(),
+        Ok(None) | Err(PeopleError::InvalidComponent(_)) => StatusCode::NOT_FOUND.into_response(),
+        Err(_) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+    }
+}
+
+/// Whether the request body explicitly edits a `Person` item.
+///
+/// Emby clients echo the whole `BaseItemDto` back, so only an exact `Type: "Person"` (either
+/// spelling) routes to the person editor.
+fn emby_body_declares_person(body: &Value) -> bool {
+    emby_body_field(body, "Type", "type")
+        .and_then(Value::as_str)
+        .is_some_and(|item_type| item_type.trim().eq_ignore_ascii_case("Person"))
+}
+
+/// Whether the request body names a media item type (`Movie`, `Series`, `Season`, `Episode`, ...).
+fn emby_body_declares_media_type(body: &Value) -> bool {
+    emby_body_field(body, "Type", "type")
+        .and_then(Value::as_str)
+        .is_some_and(|item_type| normalize_emby_item_type(item_type).is_some())
+}
+
+/// Whether a path id can only be a media item identifier.
+///
+/// Lux exposes an item uuid as a decimal u128, and `Uuid::v7` values convert to integers far above
+/// `u64::MAX`, so a decimal wider than that is always a 128-bit public media id. A hyphenated uuid
+/// is the internal id. Small decimals are the legacy people-catalogue ids (`104`) that
+/// `emby_internal_id` maps onto uuid-shaped strings, and slugs are local person keys.
+fn emby_id_looks_like_media_item(item_id: &str) -> bool {
+    let item_id = item_id.trim();
+    if Uuid::parse_str(item_id).is_ok() {
+        return true;
+    }
+    match item_id.parse::<u128>() {
+        Ok(value) => value > u128::from(u64::MAX),
+        Err(_) => false,
+    }
+}
+
+/// Which Emby editor a `POST /Items/{Id}` request addresses.
+enum EmbyItemUpdateTarget {
+    Person,
+    /// A media item metadata edit. The payload is `None` when the id does not name a stored media
+    /// item: the media editor still runs its permission and body-`Id` checks before answering 404.
+    /// The row is boxed because it is much larger than the `Person` variant.
+    Media(Option<Box<crate::storage::StoredMediaMetadata>>),
+}
+
+/// Splits the single Emby `POST /Items/{Id}` endpoint between the person editor and the media item
+/// editor.
+///
+/// An explicit `Type` decides on its own. Without one the stored media item wins, and only when
+/// the id is not a media item at all does its shape decide: `emby_internal_id` also turns the
+/// people-catalogue id `104` into a valid uuid, and older clients post person bodies without a
+/// `Type`, so a uuid-shaped internal id alone cannot mean "media item". A hyphenated uuid or a
+/// decimal wider than `u64::MAX` can only be a media item, so those still reach the media editor
+/// (and its 403/404 answers), while a small decimal or a slug stays on the person editor.
+async fn emby_item_update_target(
+    state: &ReadyAppState,
+    item_id: &str,
+    internal_id: &str,
+    body: &Value,
+) -> Result<EmbyItemUpdateTarget, StatusCode> {
+    if emby_body_declares_person(body) {
+        return Ok(EmbyItemUpdateTarget::Person);
+    }
+    // Resolved once for both branches: the media editor reuses it instead of querying again.
+    let current = state
+        .database()
+        .find_media_item_metadata(internal_id)
+        .await
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    if current.is_some()
+        || emby_body_declares_media_type(body)
+        || emby_id_looks_like_media_item(item_id)
+    {
+        return Ok(EmbyItemUpdateTarget::Media(current.map(Box::new)));
+    }
+    Ok(EmbyItemUpdateTarget::Person)
+}
+
+/// Reads a field by its PascalCase name with the camelCase spelling as fallback.
+fn emby_body_field<'a>(body: &'a Value, pascal_case: &str, camel_case: &str) -> Option<&'a Value> {
+    body.get(pascal_case).or_else(|| body.get(camel_case))
+}
+
+/// Reads one editable Emby text field with partial-update semantics.
+///
+/// `Ok(None)` means the key was absent (keep the stored value), `Ok(Some(None))` is an explicit
+/// `null` (clear the field) and `Ok(Some(Some(value)))` carries the new text. A JSON value that is
+/// neither a string nor `null` cannot be a `BaseItemDto` text field, so it is a bad request.
+fn emby_optional_text_field(
+    body: &Value,
+    pascal_case: &str,
+    camel_case: &str,
+) -> Result<Option<Option<String>>, StatusCode> {
+    match emby_body_field(body, pascal_case, camel_case) {
+        None => Ok(None),
+        Some(Value::Null) => Ok(Some(None)),
+        Some(Value::String(value)) => Ok(Some(Some(value.clone()))),
+        Some(_) => Err(StatusCode::BAD_REQUEST),
+    }
+}
+
+/// Reads `ProductionYear` with the same presence rules as [`emby_optional_text_field`].
+fn emby_optional_year_field(
+    body: &Value,
+    pascal_case: &str,
+    camel_case: &str,
+) -> Result<Option<Option<i32>>, StatusCode> {
+    match emby_body_field(body, pascal_case, camel_case) {
+        None => Ok(None),
+        Some(Value::Null) => Ok(Some(None)),
+        Some(value) => match value.as_i64().and_then(|year| i32::try_from(year).ok()) {
+            Some(year) => Ok(Some(Some(year))),
+            None => Err(StatusCode::BAD_REQUEST),
+        },
+    }
+}
+
+/// Resolves the lock request of an Emby `BaseItemDto` on top of the locks already stored on the
+/// item.
+///
+/// Emby's own item DTO always serializes `LockData: false` with `LockedFields: []`, and it never
+/// reports the locks an administrator set in Lux, so an echoed DTO must not be able to unlock
+/// them. Field locks are therefore only ever additive from this endpoint:
+///
+/// - `LockData: true` is Emby's "lock everything" and wins over `LockedFields`, so all four
+///   editable fields are locked whatever field list the client sent.
+/// - Otherwise a `LockedFields` list is unioned with the stored locks: a client that cannot see an
+///   existing `overview` lock must not silently drop it when it saves a `Name`/`ProductionYear`
+///   edit, and the same list never removes a lock either.
+/// - A missing, empty or entirely unmodelled list keeps the stored locks unchanged.
+///
+/// Emby's `MetadataFields` enum is longer than the set Lux tracks (`Genres`, `Tags`, `Studios`,
+/// `Cast`, `OfficialRating`, ...). Those members are accepted and dropped: Lux never overwrites
+/// them automatically, so refusing the whole edit over an unmodelled lock would only break stock
+/// clients.
+fn emby_locked_metadata_fields(
+    body: &Value,
+    stored: &BTreeSet<MetadataField>,
+) -> Result<BTreeSet<MetadataField>, StatusCode> {
+    let lock_data = match emby_body_field(body, "LockData", "lockData") {
+        None | Some(Value::Null) => None,
+        Some(Value::Bool(lock_data)) => Some(*lock_data),
+        Some(_) => return Err(StatusCode::BAD_REQUEST),
+    };
+    let requested = match emby_body_field(body, "LockedFields", "lockedFields") {
+        None => BTreeSet::new(),
+        Some(Value::Array(entries)) => entries
+            .iter()
+            .filter_map(Value::as_str)
+            .filter_map(emby_locked_metadata_field)
+            .collect::<BTreeSet<_>>(),
+        Some(_) => return Err(StatusCode::BAD_REQUEST),
+    };
+    if lock_data == Some(true) {
+        return Ok([
+            MetadataField::Title,
+            MetadataField::OriginalTitle,
+            MetadataField::Overview,
+            MetadataField::ProductionYear,
+        ]
+        .into_iter()
+        .collect());
+    }
+    if requested.is_empty() {
+        return Ok(stored.clone());
+    }
+    Ok(stored.union(&requested).copied().collect())
+}
+
+fn emby_locked_metadata_field(name: &str) -> Option<MetadataField> {
+    let name = name.trim();
+    if name.eq_ignore_ascii_case("Name") || name.eq_ignore_ascii_case("Title") {
+        Some(MetadataField::Title)
+    } else if name.eq_ignore_ascii_case("OriginalTitle") {
+        Some(MetadataField::OriginalTitle)
+    } else if name.eq_ignore_ascii_case("Overview") {
+        Some(MetadataField::Overview)
+    } else if name.eq_ignore_ascii_case("ProductionYear") || name.eq_ignore_ascii_case("Year") {
+        Some(MetadataField::ProductionYear)
+    } else {
+        None
+    }
+}
+
+/// The locks already stored on the item, the base an Emby edit can only extend.
+fn stored_locked_metadata_fields(raw: Option<&str>) -> BTreeSet<MetadataField> {
+    raw.and_then(|raw| serde_json::from_str::<BTreeSet<MetadataField>>(raw).ok())
+        .unwrap_or_default()
+}
+
+/// Maps a metadata write failure to the bare status code Emby clients expect.
+///
+/// Emby answers these edits with a status only, so the Lux JSON error body (and its message) is
+/// not reused here. The mapping matches `/api/v1/items/{id}/metadata`: a missing item is 404,
+/// invalid metadata is 400, a path outside the library root is 403, an oversized NFO is 413 and an
+/// NFO Lux refuses to parse or rewrite is 422. Only storage, I/O and concurrent-modification
+/// failures stay retryable 503s.
+fn emby_metadata_write_status(error: NfoWriteError) -> StatusCode {
+    match error {
+        NfoWriteError::ItemNotFound => StatusCode::NOT_FOUND,
+        NfoWriteError::InvalidMetadata(_) => StatusCode::BAD_REQUEST,
+        NfoWriteError::PathOutsideRoot(_) | NfoWriteError::SymlinkTarget(_) => {
+            StatusCode::FORBIDDEN
+        }
+        NfoWriteError::Nfo(NfoError::TooLarge) | NfoWriteError::TooLarge(_) => {
+            StatusCode::PAYLOAD_TOO_LARGE
+        }
+        NfoWriteError::Nfo(
+            NfoError::TooManyEvents
+            | NfoError::FieldTooLarge
+            | NfoError::DocTypeNotAllowed
+            | NfoError::Unbalanced
+            | NfoError::Xml(_),
+        )
+        | NfoWriteError::InvalidXml(_) => StatusCode::UNPROCESSABLE_ENTITY,
+        NfoWriteError::Nfo(NfoError::Io(_))
+        | NfoWriteError::Io { .. }
+        | NfoWriteError::Storage(_)
+        | NfoWriteError::ConcurrentModification(_) => StatusCode::SERVICE_UNAVAILABLE,
+    }
+}
+
+/// `POST /Items/{Id}` for a media item (`Movie`, `Series`, `Season`, `Episode`, ...).
+///
+/// The Emby `BaseItemDto` body is a partial update: a missing key keeps the stored value, while an
+/// explicit `null` clears the optional fields. Unknown keys are ignored, because clients echo
+/// fields Lux does not model. `current` is the row the caller already resolved for the routing
+/// decision (and is `None` when the id does not name a media item).
+async fn emby_update_media_item(
+    auth_principal: &crate::auth::users::AuthenticationPrincipal,
+    headers: &HeaderMap,
+    state: &ReadyAppState,
+    internal_id: &str,
+    body: &Value,
+    current: Option<crate::storage::StoredMediaMetadata>,
+) -> Response {
+    if !auth_principal.can_manage_server() {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    if !body.is_object() {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
+    // The body echo of `Id` is optional, but when a client sends one it has to name this item.
+    if let Some(requested_id) = emby_body_field(body, "Id", "id").and_then(Value::as_str)
+        && emby_internal_id(requested_id) != internal_id
+    {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
+    let Some(current) = current else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let title = match emby_body_field(body, "Name", "name") {
+        None => current.title.clone(),
+        Some(Value::String(name)) => name.clone(),
+        Some(_) => return StatusCode::BAD_REQUEST.into_response(),
+    };
+    let original_title = match emby_optional_text_field(body, "OriginalTitle", "originalTitle") {
+        Ok(None) => current.original_title.clone(),
+        Ok(Some(value)) => value,
+        Err(status) => return status.into_response(),
+    };
+    let overview = match emby_optional_text_field(body, "Overview", "overview") {
+        Ok(None) => current.overview.clone(),
+        Ok(Some(value)) => value,
+        Err(status) => return status.into_response(),
+    };
+    let production_year = match emby_optional_year_field(body, "ProductionYear", "productionYear") {
+        Ok(None) => current
+            .production_year
+            .and_then(|year| i32::try_from(year).ok()),
+        Ok(Some(value)) => value,
+        Err(status) => return status.into_response(),
+    };
+    let locked_fields = match emby_locked_metadata_fields(
+        body,
+        &stored_locked_metadata_fields(current.locked_fields_json.as_deref()),
+    ) {
+        Ok(fields) => fields,
+        Err(status) => return status.into_response(),
+    };
+    let writes = state.metadata_writes();
+    match writes
+        .write_partial_item_metadata(
+            internal_id,
+            MetadataWriteRequest {
+                title,
+                original_title,
+                overview,
+                production_year,
+                locked_fields,
+            },
+        )
+        .await
+    {
+        Ok(_) => {
+            // Same audit event the Lux metadata endpoint records, tagged with the Emby origin.
+            record_audit_event(
+                state,
+                headers,
+                "METADATA_EDITED",
+                Some("item"),
+                Some(internal_id),
+                r#"{"source":"emby_item_update"}"#,
+            )
+            .await;
+            // Emby answers a successful media item edit with 204 No Content.
+            StatusCode::NO_CONTENT.into_response()
+        }
+        Err(error) => emby_metadata_write_status(error).into_response(),
+    }
+}
+
+pub(in super::super) async fn emby_user_item(
+    headers: HeaderMap,
+    Path((user_id, item_id)): Path<(String, String)>,
+    Query(query): Query<EmbyTokenQuery>,
+    State(state): State<ReadyAppState>,
+) -> Response {
+    // On the playback allow-list, like `/Items/{id}`.
+    let auth_principal =
+        match require_playback_route_principal(&headers, &state, query.api_key.as_deref()).await {
+            Ok(principal) => principal,
+            Err(status) => return status.into_response(),
+        };
+    let principal =
+        match emby_access_principal_for_target(&state, &auth_principal, Some(&user_id)).await {
+            Ok(principal) => principal,
+            Err(status) => return status.into_response(),
+        };
+    let fields = emby_detail_fields(query.fields.as_deref());
+    emby_item_response(
+        &state,
+        principal,
+        &item_id,
+        auth_principal.can_download(),
+        auth_principal.can_manage_server(),
+        fields.as_deref(),
+    )
+    .await
+}
+
+pub(in super::super) async fn emby_item_response(
+    state: &ReadyAppState,
+    principal: AccessPrincipal,
+    item_id: &str,
+    can_download: bool,
+    can_delete: bool,
+    fields: Option<&str>,
+) -> Response {
+    if item_id == principal.user_id_string() {
+        return emby_user_root_response(state, principal).await;
+    }
+    let internal_item_id = emby_internal_id(item_id);
+    if internal_item_id == GLOBAL_COLLECTION_LIBRARY_ID {
+        return emby_global_collection_library_detail(state, principal).await;
+    }
+    let response_fields = emby_item_detail_response_fields(fields);
+    if let Ok(library_id) = internal_item_id.parse::<crate::domain::ids::LibraryId>() {
+        let libraries = state.libraries();
+        match libraries.get_library(library_id).await {
+            Ok(library) => {
+                if !library.is_enabled {
+                    return StatusCode::NOT_FOUND.into_response();
+                }
+                let access = state.access();
+                match access.can_view_library(principal, &internal_item_id).await {
+                    Ok(true) => {}
+                    Ok(false) => return StatusCode::NOT_FOUND.into_response(),
+                    Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+                }
+                let child_count = match emby_library_root_count(
+                    state,
+                    principal,
+                    &internal_item_id,
+                    library.kind,
+                )
+                .await
+                {
+                    Ok(count) => count,
+                    Err(status) => return status.into_response(),
+                };
+                return Json(emby_library_view_json(
+                    &library,
+                    &state.server_id,
+                    child_count,
+                ))
+                .into_response();
+            }
+            Err(LibraryServiceError::LibraryNotFound) => {}
+            Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+        }
+    }
+    let catalog = state.catalog();
+    let (catalog_item, resolved_from_media_source_id) =
+        match catalog.find_item(principal, &internal_item_id).await {
+            Ok(Some(item)) => (Some(item), false),
+            Ok(None) => match catalog
+                .find_item_by_media_source_id(principal, &emby_internal_source_id(item_id))
+                .await
+            {
+                Ok(item) => (item, true),
+                Err(CatalogError::Storage(_)) => {
+                    return StatusCode::SERVICE_UNAVAILABLE.into_response();
+                }
+                Err(CatalogError::LibraryNotFound | CatalogError::AccessDenied) => (None, true),
+            },
+            Err(CatalogError::Storage(_)) => {
+                return StatusCode::SERVICE_UNAVAILABLE.into_response();
+            }
+            Err(CatalogError::LibraryNotFound | CatalogError::AccessDenied) => (None, false),
+        };
+    match catalog_item {
+        Some(item)
+            if item.item_type == "BOX_SET" && item.library_id == GLOBAL_COLLECTION_LIBRARY_ID =>
+        {
+            emby_global_collection_item_detail(
+                state,
+                principal,
+                &item.id,
+                fields,
+                can_download,
+                can_delete,
+            )
+            .await
+        }
+        Some(item) if resolved_from_media_source_id => {
+            let unplayed_item_count = match emby_unplayed_episode_count(
+                catalog,
+                &principal.user_id_string(),
+                &item,
+            )
+            .await
+            {
+                Ok(count) => count,
+                Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+            };
+            let mut item_json = emby_catalog_item_json_with_state_and_aspect_ratio(
+                &item,
+                &state.server_id,
+                None,
+                EmbyItemJsonOptions {
+                    nfo: None,
+                    can_download,
+                    can_delete,
+                    fields: response_fields.as_deref(),
+                    primary_image_aspect_ratio: None,
+                    include_top_level_media_streams: true,
+                    unplayed_item_count,
+                },
+            );
+            if emby_apply_strm_item_paths(
+                catalog,
+                std::slice::from_ref(&item),
+                std::slice::from_mut(&mut item_json),
+            )
+            .await
+            .is_err()
+            {
+                return StatusCode::SERVICE_UNAVAILABLE.into_response();
+            }
+            Json(item_json).into_response()
+        }
+        Some(mut item) => {
+            let database = state.database();
+            let work_plan = emby_item_detail_work_plan(fields);
+            if work_plan.populate_image_tags
+                && catalog
+                    .populate_image_tags(std::slice::from_mut(&mut item))
+                    .await
+                    .is_err()
+            {
+                return StatusCode::SERVICE_UNAVAILABLE.into_response();
+            }
+            let user_id = principal.user_id_string();
+            let (nfo, user_state, aspect_ratio, actors) = tokio::join!(
+                async {
+                    if work_plan.read_nfo {
+                        read_local_nfo_details(state, &item.id).await
+                    } else {
+                        None
+                    }
+                },
+                database.find_user_item_state(&user_id, &item.id),
+                async {
+                    if work_plan.read_primary_image_aspect_ratio {
+                        emby_primary_image_aspect_ratio(state, principal, &item.id).await
+                    } else {
+                        None
+                    }
+                },
+                async {
+                    if !work_plan.read_people {
+                        return Vec::new();
+                    }
+                    {
+                        let people = state.people();
+                        match people.list_item_actors(&item.id).await {
+                            Ok(actors) => actors,
+                            Err(error) => {
+                                tracing::warn!(
+                                    item_id = %item.id,
+                                    %error,
+                                    "derived actor relation is unavailable; returning an empty cast"
+                                );
+                                Vec::new()
+                            }
+                        }
+                    }
+                },
+            );
+            let user_state = match user_state {
+                Ok(state) => state,
+                Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+            };
+            let unplayed_item_count = match emby_unplayed_episode_count(
+                catalog,
+                &principal.user_id_string(),
+                &item,
+            )
+            .await
+            {
+                Ok(count) => count,
+                Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+            };
+            let mut item_json = emby_catalog_item_json_with_state_and_aspect_ratio(
+                &item,
+                &state.server_id,
+                user_state.as_ref(),
+                EmbyItemJsonOptions {
+                    nfo: nfo.as_ref(),
+                    can_download,
+                    can_delete,
+                    fields: response_fields.as_deref(),
+                    primary_image_aspect_ratio: aspect_ratio,
+                    include_top_level_media_streams: true,
+                    unplayed_item_count,
+                },
+            );
+            if emby_apply_strm_item_paths(
+                catalog,
+                std::slice::from_ref(&item),
+                std::slice::from_mut(&mut item_json),
+            )
+            .await
+            .is_err()
+            {
+                return StatusCode::SERVICE_UNAVAILABLE.into_response();
+            }
+            if work_plan.read_people
+                && let Value::Object(object) = &mut item_json
+            {
+                let mut people = actors
+                    .into_iter()
+                    .map(|actor| emby_credit_person_json(actor, &state.server_id))
+                    .collect::<Vec<_>>();
+                if let Some(nfo) = nfo.as_ref() {
+                    people.extend(emby_nfo_crew_json(nfo));
+                }
+                object.insert("People".to_owned(), Value::Array(people));
+            }
+            Json(item_json).into_response()
+        }
+        None => {
+            let access = state.access();
+            let library_ids = match access.accessible_library_ids(principal).await {
+                Ok(library_ids) => library_ids,
+                Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+            };
+            let people = state.people();
+            match people.find_person(&library_ids, "Actor", item_id).await {
+                Ok(Some(person)) => Json(emby_person_json_with_fields(
+                    person,
+                    &state.server_id,
+                    fields,
+                ))
+                .into_response(),
+                Ok(None) | Err(PeopleError::InvalidComponent(_)) => {
+                    StatusCode::NOT_FOUND.into_response()
+                }
+                Err(PeopleError::Storage(_)) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+                Err(_) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+            }
+        }
+    }
+}
+
+async fn emby_global_collection_item_detail(
+    state: &ReadyAppState,
+    principal: AccessPrincipal,
+    collection_item_id: &str,
+    fields: Option<&str>,
+    can_download: bool,
+    can_delete: bool,
+) -> Response {
+    let catalog = state.catalog();
+    let card = match catalog
+        .find_global_collection_card(principal, collection_item_id)
+        .await
+    {
+        Ok(Some(card)) => card,
+        Ok(None) => return StatusCode::NOT_FOUND.into_response(),
+        Err(CatalogError::Storage(_)) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+        Err(CatalogError::AccessDenied | CatalogError::LibraryNotFound) => {
+            return StatusCode::NOT_FOUND.into_response();
+        }
+    };
+    let page = CatalogPage::new(vec![card.item], 1, 0, 1);
+    let mut items = match emby_catalog_items_for_user(
+        state,
+        &principal.user_id_string(),
+        &page,
+        fields,
+        can_download,
+        can_delete,
+    )
+    .await
+    {
+        Ok(items) => items,
+        Err(status) => return status.into_response(),
+    };
+    let Some(item) = items.first_mut() else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    if let Value::Object(object) = item {
+        object.insert("ChildCount".to_owned(), json!(card.member_count));
+        object.insert("RecursiveItemCount".to_owned(), json!(card.member_count));
+        object.insert("IsFolder".to_owned(), Value::Bool(true));
+    }
+    Json(item).into_response()
+}
+
+pub(in super::super) async fn emby_person_image(
+    headers: HeaderMap,
+    method: Method,
+    Path((person_id, image_type)): Path<(String, String)>,
+    Query(query): Query<EmbyTokenQuery>,
+    State(state): State<ReadyAppState>,
+) -> Response {
+    emby_person_image_response(&headers, &method, &person_id, &image_type, &query, &state).await
+}
+
+pub(in super::super) async fn emby_person_image_at_index(
+    headers: HeaderMap,
+    method: Method,
+    Path((person_id, image_type, image_index)): Path<(String, String, String)>,
+    Query(query): Query<EmbyTokenQuery>,
+    State(state): State<ReadyAppState>,
+) -> Response {
+    if image_index.parse::<i64>().ok() != Some(0) {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    emby_person_image_response(&headers, &method, &person_id, &image_type, &query, &state).await
+}
+
+pub(in super::super) async fn emby_person_image_response(
+    headers: &HeaderMap,
+    method: &Method,
+    person_id: &str,
+    image_type: &str,
+    query: &EmbyTokenQuery,
+    state: &ReadyAppState,
+) -> Response {
+    if normalize_image_type(image_type) != Some("POSTER") {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    if let Err(status) = require_emby_principal(headers, state, query.api_key.as_deref()).await {
+        return status.into_response();
+    }
+    let people = state.people();
+    let image = match people.profile_image_for_emby_name_or_id(person_id).await {
+        Ok(Some(image)) => image,
+        Ok(None) => return StatusCode::NOT_FOUND.into_response(),
+        Err(PeopleError::InvalidComponent(_)) => return StatusCode::NOT_FOUND.into_response(),
+        Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+    };
+    let etag = format!("\"{}\"", emby_person_image_tag(person_id));
+    serve_image_file(
+        &image.path,
+        image.content_type,
+        image.content_length,
+        &etag,
+        headers,
+        method,
+    )
+    .await
+}
+
+pub(in super::super) fn emby_person_json(
+    actor: crate::application::people::ActorView,
+    server_id: &str,
+) -> Value {
+    emby_person_json_with_fields(actor, server_id, None)
+}
+
+/// A cast credit inside a media item. Emby's `BaseItemPerson.Type` is the
+/// credit type (`Actor`), not the person item type (`Person`); the standalone
+/// `/Persons` entries keep using [`emby_person_json`].
+pub(in super::super) fn emby_credit_person_json(
+    actor: crate::application::people::ActorView,
+    server_id: &str,
+) -> Value {
+    let mut value = emby_person_json(actor, server_id);
+    if let Value::Object(object) = &mut value {
+        object.insert("Type".to_owned(), json!("Actor"));
+    }
+    value
+}
+
+pub(in super::super) fn emby_person_json_with_fields(
+    actor: crate::application::people::ActorView,
+    server_id: &str,
+    fields: Option<&str>,
+) -> Value {
+    let image_tag = actor
+        .image_url
+        .as_ref()
+        .map(|_| emby_person_image_tag(&actor.id));
+    let field_set = EmbyFieldSet::parse(fields);
+    let image_tags = image_tag
+        .clone()
+        .map(|tag| json!({"Primary": tag}))
+        .unwrap_or_else(|| json!({}));
+    let mut object = serde_json::Map::from_iter([
+        ("Name".to_owned(), json!(actor.name)),
+        ("ServerId".to_owned(), json!(server_id)),
+        ("Id".to_owned(), json!(actor.id)),
+        ("Type".to_owned(), json!("Person")),
+        ("ImageTags".to_owned(), image_tags),
+        ("BackdropImageTags".to_owned(), json!([])),
+    ]);
+    if field_set.includes(EmbyField::Role)
+        && let Some(role) = actor.character
+    {
+        object.insert("Role".to_owned(), json!(role));
+    }
+    if field_set.includes(EmbyField::PrimaryImageTag)
+        && let Some(image_tag) = image_tag
+    {
+        object.insert("PrimaryImageTag".to_owned(), json!(image_tag));
+    }
+    if field_set.includes(EmbyField::Overview)
+        && let Some(overview) = actor.biography
+    {
+        object.insert("Overview".to_owned(), json!(overview));
+    }
+    if field_set.includes(EmbyField::BirthDate)
+        && let Some(birthday) = actor.birthday
+    {
+        object.insert("BirthDate".to_owned(), json!(birthday));
+    }
+    if field_set.includes(EmbyField::DeathDate)
+        && let Some(deathday) = actor.deathday
+    {
+        object.insert("DeathDate".to_owned(), json!(deathday));
+    }
+    if field_set.includes(EmbyField::KnownForDepartment)
+        && let Some(known_for_department) = actor.known_for_department
+    {
+        object.insert("KnownForDepartment".to_owned(), json!(known_for_department));
+    }
+    if field_set.includes(EmbyField::PlaceOfBirth)
+        && let Some(place_of_birth) = actor.place_of_birth
+    {
+        object.insert("PlaceOfBirth".to_owned(), json!(place_of_birth));
+    }
+    if field_set.includes(EmbyField::ProviderIds) {
+        object.insert("ProviderIds".to_owned(), json!(actor.provider_ids));
+    }
+    if field_set.includes(EmbyField::Genres) {
+        object.insert("Genres".to_owned(), json!(actor.genres));
+    }
+    if field_set.includes(EmbyField::Tags) {
+        object.insert("Tags".to_owned(), json!(actor.tags));
+    }
+    if field_set.includes(EmbyField::ProductionLocations) {
+        object.insert(
+            "ProductionLocations".to_owned(),
+            json!(actor.production_locations),
+        );
+    }
+    if field_set.includes(EmbyField::PremiereDate)
+        && let Some(premiere_date) = actor.premiere_date
+    {
+        object.insert("PremiereDate".to_owned(), json!(premiere_date));
+    }
+    if field_set.includes(EmbyField::ProductionYear)
+        && let Some(production_year) = actor.production_year
+    {
+        object.insert("ProductionYear".to_owned(), json!(production_year));
+    }
+    if field_set.includes(EmbyField::Taglines) {
+        object.insert("Taglines".to_owned(), json!(actor.taglines));
+    }
+    if field_set.includes(EmbyField::DateCreated)
+        && let Some(date_created) = actor.date_created.and_then(emby_timestamp)
+    {
+        object.insert("DateCreated".to_owned(), Value::String(date_created));
+    }
+    Value::Object(object)
+}
+
+pub(in super::super) fn emby_stable_named_id(kind: &str, name: &str) -> String {
+    let mut digest = Sha256::new();
+    digest.update(b"lux-emby:");
+    digest.update(kind.as_bytes());
+    digest.update(b":");
+    digest.update(name.as_bytes());
+    let suffix = digest
+        .finalize()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<String>();
+    format!("{kind}-{suffix}")
+}
+
+pub(in super::super) fn emby_nfo_crew_json(nfo: &LocalNfoDetails) -> Vec<Value> {
+    let mut people = Vec::with_capacity(nfo.directors.len() + nfo.writers.len());
+    for (person_type, credits) in [("Director", &nfo.directors), ("Writer", &nfo.writers)] {
+        for credit in credits {
+            let person = json!({
+                "Name": credit.name,
+                "Id": if credit.provider_id.is_empty() {
+                    emby_stable_named_id(person_type, &credit.name)
+                } else {
+                    credit.provider_id.clone()
+                },
+                "Type": person_type,
+            });
+            people.push(person);
+        }
+    }
+    people
+}
+
+pub(in super::super) async fn read_local_nfo_details(
+    state: &ReadyAppState,
+    item_id: &str,
+) -> Option<LocalNfoDetails> {
+    let store = state.local_nfo();
+    match store.read_item(item_id).await {
+        Ok(details) => details,
+        Err(error) => {
+            tracing::warn!(
+                item_id,
+                %error,
+                "derived local NFO cache is unavailable for Emby response"
+            );
+            None
+        }
+    }
+}
+
+#[cfg(test)]
+pub(in super::super) fn emby_nfo_fields_requested(fields: Option<&str>) -> bool {
+    EmbyFieldSet::parse(fields).nfo_fields_requested()
+}
+
+#[derive(Debug, Eq, PartialEq)]
+pub(in super::super) struct EmbyItemDetailWorkPlan {
+    pub(in super::super) populate_image_tags: bool,
+    pub(in super::super) read_nfo: bool,
+    pub(in super::super) read_primary_image_aspect_ratio: bool,
+    pub(in super::super) read_people: bool,
+}
+
+pub(in super::super) fn emby_item_detail_work_plan(fields: Option<&str>) -> EmbyItemDetailWorkPlan {
+    // ShareLevel is a compatibility hint used by Filmly rather than a real
+    // field projection. Keep its existing full-detail behavior here too, so
+    // callers that pass the raw query cannot accidentally get a partial DTO.
+    let normalized_fields = emby_detail_fields(fields);
+    let fields = normalized_fields.as_deref();
+    let lightweight_media_source_lookup =
+        fields.is_some_and(is_lightweight_media_source_lookup_fields);
+    let field_set = EmbyFieldSet::parse(fields);
+    EmbyItemDetailWorkPlan {
+        populate_image_tags: !lightweight_media_source_lookup
+            && (field_set.includes(EmbyField::ImageTags)
+                || field_set.includes(EmbyField::BackdropImageTags)
+                || field_set.includes(EmbyField::PrimaryImageItemId)),
+        read_nfo: !lightweight_media_source_lookup && field_set.nfo_fields_requested(),
+        read_primary_image_aspect_ratio: !lightweight_media_source_lookup
+            && field_set.includes(EmbyField::PrimaryImageAspectRatio),
+        // Existing Emby detail responses include People even when the caller's
+        // field list omits it. Preserve that compatibility behavior except for
+        // the narrowly-scoped Redia media-source lookup.
+        read_people: !lightweight_media_source_lookup,
+    }
+}
+
+pub(in super::super) fn is_lightweight_media_source_lookup_fields(fields: &str) -> bool {
+    let mut has_media_sources = false;
+    for field in fields
+        .split(',')
+        .map(str::trim)
+        .filter(|field| !field.is_empty())
+    {
+        match field.to_ascii_lowercase().as_str() {
+            "mediasources" => has_media_sources = true,
+            "path" => {}
+            _ => return false,
+        }
+    }
+    has_media_sources
+}
+
+pub(in super::super) fn emby_person_image_tag(person_id: &str) -> String {
+    Sha256::digest(person_id.as_bytes())
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
