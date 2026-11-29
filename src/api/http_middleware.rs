@@ -35,11 +35,34 @@ pub(super) fn is_catalog_aggregation_path(path: &str) -> bool {
     )
 }
 
+fn is_lux_binary_media_path(path: &str) -> bool {
+    let Some(rest) = path.strip_prefix("/api/v1/") else {
+        return false;
+    };
+    let segments = rest.split('/').collect::<Vec<_>>();
+    matches!(
+        segments.as_slice(),
+        ["playback", "sessions", _, "direct" | "range"]
+            | ["playback", "sessions", _, "hls", ..]
+            | ["items", _, "stream" | "download"]
+            | ["items", _, "images", _, ..]
+            | ["items", _, "subtitles", ..]
+            | ["items", _, "danmaku", "raw"]
+            | ["libraries", _, "cover"]
+            | ["people", _, "image"]
+            | ["people", _, _, "image"]
+    )
+}
+
 pub(super) async fn normalize_empty_api_service_unavailable(
     request: Request<Body>,
     next: Next,
 ) -> Response {
-    if !request.uri().path().starts_with("/api/v1/") || request.method() == Method::HEAD {
+    let path = request.uri().path();
+    if !path.starts_with("/api/v1/")
+        || request.method() == Method::HEAD
+        || is_lux_binary_media_path(path)
+    {
         return next.run(request).await;
     }
     let request_id = request.headers().get("x-request-id").cloned();
