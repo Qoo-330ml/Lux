@@ -1606,10 +1606,7 @@ pub(super) async fn auth_account_profile(
         Err(response) => return response,
     };
     let database = state.database();
-    let users = match UserStore::new(database.clone()) {
-        Ok(users) => users,
-        Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
-    };
+    let users = state.user_store();
     match users.find_admin_profile_by_id(&user.id.to_string()).await {
         Ok(Some(profile)) => {
             let pending_email = match pending_user_email_change(
@@ -1646,10 +1643,7 @@ pub(super) async fn auth_update_account_profile(
         return response;
     }
     let database = state.database();
-    let users = match UserStore::new(database.clone()) {
-        Ok(users) => users,
-        Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
-    };
+    let users = state.user_store();
     let user_id = user.id.to_string();
     let current_profile = match users.find_admin_profile_by_id(&user_id).await {
         Ok(Some(profile)) => profile,

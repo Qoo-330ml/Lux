@@ -343,13 +343,9 @@ async fn admin_batch_update_user_status(
         )
         .into_response();
     }
-    let database = state.database();
-    let users = match UserStore::new(database.clone()) {
-        Ok(users) => users,
-        Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
-    };
+    let users = state.user_store();
     let result = crate::application::admin_user_lifecycle::update_users_disabled_status(
-        &users,
+        users,
         &request.user_ids,
         request.is_disabled,
     )
@@ -1577,11 +1573,8 @@ async fn admin_list_playback_sessions(
         return response;
     }
     let database = state.database();
-    let users = match UserStore::new(database.clone()) {
-        Ok(users) => match users.list_users().await {
-            Ok(users) => users,
-            Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
-        },
+    let users = match state.user_store().list_users().await {
+        Ok(users) => users,
         Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
     };
     let page = query.page.unwrap_or(1).max(1);
@@ -1630,10 +1623,7 @@ async fn admin_list_user_playback_sessions(
     };
     let user_id = user_id.to_string();
     let database = state.database();
-    let users = match UserStore::new(database.clone()) {
-        Ok(users) => users,
-        Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
-    };
+    let users = state.user_store();
     let user = match users.find_admin_profile_by_id(&user_id).await {
         Ok(Some(profile)) => profile.user,
         Ok(None) => {
@@ -2010,11 +2000,7 @@ pub(crate) async fn admin_list_users(
     if let Err(response) = require_admin(&headers, &state, false).await {
         return response;
     }
-    let database = state.database();
-    let users = match UserStore::new(database.clone()) {
-        Ok(users) => users,
-        Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
-    };
+    let users = state.user_store();
     let status = match query.status.as_deref().unwrap_or("all") {
         "all" => crate::storage::AdminUserStatusFilter::All,
         "active" => crate::storage::AdminUserStatusFilter::Active,
@@ -2149,11 +2135,7 @@ pub(crate) async fn admin_get_user(
         )
         .into_response();
     };
-    let database = state.database();
-    let users = match UserStore::new(database.clone()) {
-        Ok(users) => users,
-        Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
-    };
+    let users = state.user_store();
     match users.find_admin_profile_by_id(&user_id.to_string()).await {
         Ok(Some(profile)) => {
             Json(json!({ "user": admin_user_profile_json(&profile) })).into_response()
@@ -2187,10 +2169,7 @@ pub(crate) async fn admin_get_user_account_preferences(
         .into_response();
     };
     let database = state.database();
-    let users = match UserStore::new(database.clone()) {
-        Ok(users) => users,
-        Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
-    };
+    let users = state.user_store();
     let profile = match users.find_admin_profile_by_id(&user_id.to_string()).await {
         Ok(Some(profile)) => profile,
         Ok(None) => {
@@ -2266,11 +2245,7 @@ pub(crate) async fn admin_update_user_profile(
     if let Err(response) = require_admin(&headers, &state, true).await {
         return response;
     }
-    let database = state.database();
-    let users = match UserStore::new(database.clone()) {
-        Ok(users) => users,
-        Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
-    };
+    let users = state.user_store();
     match users
         .update_profile(
             &user_id,
@@ -2317,11 +2292,7 @@ pub(crate) async fn admin_get_user_playback_policy(
     if let Err(response) = require_admin(&headers, &state, false).await {
         return response;
     }
-    let database = state.database();
-    let users = match UserStore::new(database.clone()) {
-        Ok(users) => users,
-        Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
-    };
+    let users = state.user_store();
     match users.get_playback_policy(&user_id).await {
         Ok(Some(policy)) => {
             Json(json!({ "policy": admin_user_playback_policy_json(policy) })).into_response()
@@ -2346,11 +2317,7 @@ pub(crate) async fn admin_set_user_playback_policy(
     if let Err(response) = require_admin(&headers, &state, true).await {
         return response;
     }
-    let database = state.database();
-    let users = match UserStore::new(database.clone()) {
-        Ok(users) => users,
-        Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
-    };
+    let users = state.user_store();
     let policy = crate::storage::UserPlaybackPolicy {
         can_play: request.can_play,
         max_simultaneous_playbacks: request.max_simultaneous_playbacks,
@@ -2693,10 +2660,7 @@ pub(crate) async fn admin_create_user(
         return response;
     }
     let database = state.database();
-    let users = match UserStore::new(database.clone()) {
-        Ok(users) => users,
-        Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
-    };
+    let users = state.user_store();
     let permissions = match crate::application::settings::read_new_user_permissions(database).await
     {
         Ok(permissions) => permissions,
@@ -2775,11 +2739,7 @@ pub(crate) async fn admin_update_user(
     if let Err(response) = require_admin(&headers, &state, true).await {
         return response;
     }
-    let database = state.database();
-    let users = match UserStore::new(database.clone()) {
-        Ok(users) => users,
-        Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
-    };
+    let users = state.user_store();
     match users
         .update_user_with_hls_session_ids(
             &user_id,
@@ -2837,11 +2797,7 @@ pub(crate) async fn admin_delete_user(
     if let Err(response) = require_admin(&headers, &state, true).await {
         return response;
     }
-    let database = state.database();
-    let users = match UserStore::new(database.clone()) {
-        Ok(users) => users,
-        Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
-    };
+    let users = state.user_store();
     match users.soft_delete_user(&user_id).await {
         Ok(Some(hls_session_ids)) => {
             {
@@ -2885,11 +2841,7 @@ pub(crate) async fn admin_restore_user(
     if let Err(response) = require_admin(&headers, &state, true).await {
         return response;
     }
-    let database = state.database();
-    let users = match UserStore::new(database.clone()) {
-        Ok(users) => users,
-        Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
-    };
+    let users = state.user_store();
     match users.restore_deleted_user(&user_id).await {
         Ok(true) => {
             let profile = match users.find_admin_profile_by_id(&user_id).await {
@@ -2927,11 +2879,7 @@ pub(crate) async fn admin_purge_user(
     if let Err(response) = require_admin(&headers, &state, true).await {
         return response;
     }
-    let database = state.database();
-    let users = match UserStore::new(database.clone()) {
-        Ok(users) => users,
-        Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
-    };
+    let users = state.user_store();
     let profile = match users.find_admin_profile_by_id(&user_id).await {
         Ok(Some(profile)) => profile,
         Ok(None) => return StatusCode::NOT_FOUND.into_response(),

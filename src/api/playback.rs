@@ -35,14 +35,10 @@ use crate::storage::{
 /// the live user policy is the gate. Withdrawing `can_remote_access` in the admin console, or
 /// carrying the URL to another network, blocks the next asset request without a new login.
 async fn playback_resource_principal(
-    database: Option<&crate::storage::Database>,
+    users: &UserStore,
     session: &StoredWebPlaybackSession,
     is_remote: bool,
 ) -> Result<AccessPrincipal, StatusCode> {
-    let Some(database) = database else {
-        return Err(StatusCode::SERVICE_UNAVAILABLE);
-    };
-    let users = UserStore::new(database.clone()).map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
     match users.find_by_id(&session.user_id).await {
         Ok(Some(user)) if !user.is_disabled => {
             if is_remote && !user.can_remote_access {
@@ -4652,11 +4648,11 @@ pub(super) async fn lux_web_playback_direct(
     // A signature proves the URL was issued, not that its user may still reach this server from
     // here: the live user policy is re-read on every asset request.
     let is_remote = state.remote_access.is_remote_address(client_ip);
-    let principal =
-        match playback_resource_principal(Some(state.database()), &session, is_remote).await {
-            Ok(principal) => principal,
-            Err(status) => return status.into_response(),
-        };
+    let principal = match playback_resource_principal(state.user_store(), &session, is_remote).await
+    {
+        Ok(principal) => principal,
+        Err(status) => return status.into_response(),
+    };
     let response = serve_media_file(
         &state,
         principal,
@@ -4717,11 +4713,11 @@ pub(super) async fn lux_web_playback_range(
     // A signature proves the URL was issued, not that its user may still reach this server from
     // here: the live user policy is re-read on every asset request.
     let is_remote = state.remote_access.is_remote_address(client_ip);
-    let principal =
-        match playback_resource_principal(Some(state.database()), &session, is_remote).await {
-            Ok(principal) => principal,
-            Err(status) => return status.into_response(),
-        };
+    let principal = match playback_resource_principal(state.user_store(), &session, is_remote).await
+    {
+        Ok(principal) => principal,
+        Err(status) => return status.into_response(),
+    };
     let access = state.access();
     let source = match access
         .authorized_playback_source(
@@ -4832,8 +4828,7 @@ pub(super) async fn lux_web_playback_hls(
     // same live user policy: a distracted disabled account or a withdrawn remote-access grant
     // stops segment fetches without waiting for the playlist to expire.
     let is_remote = state.remote_access.is_remote_address(client_ip);
-    if let Err(status) =
-        playback_resource_principal(Some(state.database()), &session, is_remote).await
+    if let Err(status) = playback_resource_principal(state.user_store(), &session, is_remote).await
     {
         return status.into_response();
     }
@@ -5524,6 +5519,55 @@ pub(super) async fn emby_unmark_favorite(
     handle_emby_user_flag(headers, user_id, item_id, query, state, false, false).await
 }
 
+#[derive(Copy, Clone)]
+enum UserItemFlag {
+    Played(bool),
+    Favorite(bool),
+}
+
+async fn apply_user_item_flag(
+    state: &ReadyAppState,
+    principal: AccessPrincipal,
+    item_id: &str,
+    flag: UserItemFlag,
+) -> Result<(), StatusCode> {
+    match state.access().can_view_item(principal, item_id).await {
+        Ok(true) => {}
+        Ok(false) => return Err(StatusCode::NOT_FOUND),
+        Err(_) => return Err(StatusCode::SERVICE_UNAVAILABLE),
+    }
+    let user_id = principal.user_id_string();
+    let database = state.database();
+    match flag {
+        UserItemFlag::Played(value) => {
+            database
+                .set_user_item_played(&user_id, item_id, value)
+                .await
+                .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+            database
+                .sync_played_container_states(&user_id, item_id)
+                .await
+                .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+        }
+        UserItemFlag::Favorite(value) => {
+            database
+                .set_user_item_favorite(&user_id, item_id, value)
+                .await
+                .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+        }
+    }
+    // Played and favorite flags change only this user's rails.
+    state.home().invalidate_user(&user_id);
+    state.user_events.publish_for_user(
+        match flag {
+            UserItemFlag::Played(_) => UserEventScope::Item,
+            UserItemFlag::Favorite(_) => UserEventScope::Favorites,
+        },
+        &user_id,
+    );
+    Ok(())
+}
+
 pub(super) async fn handle_emby_user_flag(
     headers: HeaderMap,
     user_id: String,
@@ -5544,54 +5588,24 @@ pub(super) async fn handle_emby_user_flag(
             Err(status) => return status.into_response(),
         };
     let target_user_id = principal.user_id_string();
-    let access = state.access();
     let item_id = emby_internal_id(&item_id);
-    match access.can_view_item(principal, &item_id).await {
-        Ok(true) => {}
-        Ok(false) => return StatusCode::NOT_FOUND.into_response(),
-        Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
-    }
-    let database = state.database();
-    let result = if played {
-        database
-            .set_user_item_played(&target_user_id, &item_id, value)
-            .await
+    let flag = if played {
+        UserItemFlag::Played(value)
     } else {
-        database
-            .set_user_item_favorite(&target_user_id, &item_id, value)
-            .await
+        UserItemFlag::Favorite(value)
     };
-    match result {
-        Ok(()) => {
-            if played
-                && database
-                    .sync_played_container_states(&target_user_id, &item_id)
-                    .await
-                    .is_err()
-            {
-                return StatusCode::SERVICE_UNAVAILABLE.into_response();
-            }
-            let user_state = match database
-                .find_user_item_state(&target_user_id, &item_id)
-                .await
-            {
-                Ok(user_state) => user_state,
-                Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
-            };
-            // Played and favorite flags change only this user's rails.
-            state.home().invalidate_user(&target_user_id);
-            state.user_events.publish_for_user(
-                if played {
-                    UserEventScope::Item
-                } else {
-                    UserEventScope::Favorites
-                },
-                &target_user_id,
-            );
-            Json(emby_user_item_data_json(&item_id, user_state.as_ref())).into_response()
-        }
-        Err(_) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+    if let Err(status) = apply_user_item_flag(&state, principal, &item_id, flag).await {
+        return status.into_response();
     }
+    let user_state = match state
+        .database()
+        .find_user_item_state(&target_user_id, &item_id)
+        .await
+    {
+        Ok(user_state) => user_state,
+        Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+    };
+    Json(emby_user_item_data_json(&item_id, user_state.as_ref())).into_response()
 }
 
 /// Emby's PlayedItems and FavoriteItems mutations return UserItemDataDto, not
@@ -5667,29 +5681,16 @@ pub(super) async fn lux_set_favorite(
     if let Err(response) = require_web_csrf(&headers, &state).await {
         return response;
     }
-    let access = state.access();
-    match access
-        .can_view_item(AccessPrincipal::new(user.id, user.is_admin), &item_id)
-        .await
+    match apply_user_item_flag(
+        &state,
+        AccessPrincipal::new(user.id, user.is_admin),
+        &item_id,
+        UserItemFlag::Favorite(request.favorite),
+    )
+    .await
     {
-        Ok(true) => {}
-        Ok(false) => return StatusCode::NOT_FOUND.into_response(),
-        Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
-    }
-    let database = state.database();
-    match database
-        .set_user_item_favorite(&user.id.to_string(), &item_id, request.favorite)
-        .await
-    {
-        Ok(()) => {
-            // A favorite changes only this user's rails.
-            state.home().invalidate_user(&user.id.to_string());
-            state
-                .user_events
-                .publish_for_user(UserEventScope::Favorites, &user.id.to_string());
-            StatusCode::NO_CONTENT.into_response()
-        }
-        Err(_) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(status) => status.into_response(),
     }
 }
 
@@ -5706,36 +5707,16 @@ pub(super) async fn lux_set_played(
     if let Err(response) = require_web_csrf(&headers, &state).await {
         return response;
     }
-    let access = state.access();
-    match access
-        .can_view_item(AccessPrincipal::new(user.id, user.is_admin), &item_id)
-        .await
+    match apply_user_item_flag(
+        &state,
+        AccessPrincipal::new(user.id, user.is_admin),
+        &item_id,
+        UserItemFlag::Played(request.played),
+    )
+    .await
     {
-        Ok(true) => {}
-        Ok(false) => return StatusCode::NOT_FOUND.into_response(),
-        Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
-    }
-    let database = state.database();
-    match database
-        .set_user_item_played(&user.id.to_string(), &item_id, request.played)
-        .await
-    {
-        Ok(()) => {
-            if database
-                .sync_played_container_states(&user.id.to_string(), &item_id)
-                .await
-                .is_err()
-            {
-                return StatusCode::SERVICE_UNAVAILABLE.into_response();
-            }
-            // A played flip changes only this user's rails.
-            state.home().invalidate_user(&user.id.to_string());
-            state
-                .user_events
-                .publish_for_user(UserEventScope::Item, &user.id.to_string());
-            StatusCode::NO_CONTENT.into_response()
-        }
-        Err(_) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(status) => status.into_response(),
     }
 }
 
@@ -5806,12 +5787,12 @@ mod emby_playback_tests {
             .ok_or("playback session")?;
         assert!(session.is_admin);
 
-        let principal = super::playback_resource_principal(Some(&database), &session, false)
+        let principal = super::playback_resource_principal(&users, &session, false)
             .await
             .expect("active administrator keeps the resource");
         assert!(principal.is_admin);
         assert!(
-            super::playback_resource_principal(Some(&database), &session, true)
+            super::playback_resource_principal(&users, &session, true)
                 .await
                 .is_err(),
             "a remote request needs the user's can_remote_access grant"
@@ -5829,7 +5810,7 @@ mod emby_playback_tests {
                 },
             )
             .await?;
-        let principal = super::playback_resource_principal(Some(&database), &session, false)
+        let principal = super::playback_resource_principal(&users, &session, false)
             .await
             .expect("demoted administrator keeps playback access");
         assert!(
@@ -5847,7 +5828,7 @@ mod emby_playback_tests {
             )
             .await?;
         assert!(
-            super::playback_resource_principal(Some(&database), &session, false)
+            super::playback_resource_principal(&users, &session, false)
                 .await
                 .is_err(),
             "a disabled user loses signed playback resources"

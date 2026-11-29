@@ -189,6 +189,16 @@ pub(crate) async fn admin_list_libraries(
     }
 }
 
+#[derive(Deserialize, Default)]
+pub(crate) struct DirectoryBrowseQuery {
+    #[serde(default)]
+    path: Option<String>,
+    #[serde(default)]
+    page: Option<i64>,
+    #[serde(rename = "pageSize", default)]
+    page_size: Option<i64>,
+}
+
 pub(crate) async fn admin_list_directories(
     headers: HeaderMap,
     Query(query): Query<DirectoryBrowseQuery>,
@@ -846,14 +856,8 @@ pub(crate) async fn admin_delete_library(
             );
         }
     };
-    let database = state.database();
     let libraries = state.libraries();
-    let service = crate::application::library_deletion::LibraryDeletionService::new(
-        database.clone(),
-        Some(state.scan_jobs().clone()),
-        Some(state.plugins().clone()),
-        Some(state.home().clone()),
-    );
+    let service = state.library_deletion();
     let job = match service.request(library_id).await {
         Ok(job) => job,
         Err(crate::application::library_deletion::LibraryDeletionError::LibraryNotFound) => {
@@ -960,13 +964,7 @@ pub(crate) async fn admin_list_library_deletion_jobs(
         )
         .into_response();
     }
-    let database = state.database();
-    let service = crate::application::library_deletion::LibraryDeletionService::new(
-        database.clone(),
-        Some(state.scan_jobs().clone()),
-        Some(state.plugins().clone()),
-        Some(state.home().clone()),
-    );
+    let service = state.library_deletion();
     match service.list(offset, limit, status.as_deref()).await {
         Ok((jobs, total)) => (
             StatusCode::OK,
@@ -1011,13 +1009,7 @@ pub(crate) async fn admin_retry_library_deletion(
             .into_response();
         }
     };
-    let database = state.database();
-    let service = crate::application::library_deletion::LibraryDeletionService::new(
-        database.clone(),
-        Some(state.scan_jobs().clone()),
-        Some(state.plugins().clone()),
-        Some(state.home().clone()),
-    );
+    let service = state.library_deletion();
     let job = match service.retry(&job_id).await {
         Ok(job) => job,
         Err(crate::application::library_deletion::LibraryDeletionError::JobNotFound) => {

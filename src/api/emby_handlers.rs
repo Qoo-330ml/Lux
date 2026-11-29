@@ -1448,10 +1448,7 @@ pub(super) async fn emby_create_user(
         return StatusCode::BAD_REQUEST.into_response();
     };
     let database = state.database();
-    let users = match UserStore::new(database.clone()) {
-        Ok(users) => users,
-        Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
-    };
+    let users = state.user_store();
     let source = if let Some(source_id) = request.copy_from_user_id.as_deref() {
         if source_id.parse::<UserId>().is_err() {
             return StatusCode::BAD_REQUEST.into_response();
@@ -1578,11 +1575,7 @@ pub(super) async fn emby_delete_user(
     if !acting_principal.can_manage_server() {
         return StatusCode::FORBIDDEN.into_response();
     }
-    let database = state.database();
-    let users = match UserStore::new(database.clone()) {
-        Ok(users) => users,
-        Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
-    };
+    let users = state.user_store();
     match users.soft_delete_user(&user_id).await {
         Ok(Some(hls_session_ids)) => {
             {
@@ -1875,10 +1868,7 @@ pub(super) async fn emby_update_user(
         return StatusCode::FORBIDDEN.into_response();
     }
     let database = state.database();
-    let users = match UserStore::new(database.clone()) {
-        Ok(users) => users,
-        Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
-    };
+    let users = state.user_store();
     if request
         .name
         .as_deref()
@@ -1962,11 +1952,7 @@ pub(super) async fn emby_update_user_policy(
     if !acting_principal.can_manage_server() {
         return StatusCode::FORBIDDEN.into_response();
     }
-    let database = state.database();
-    let users = match UserStore::new(database.clone()) {
-        Ok(users) => users,
-        Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
-    };
+    let users = state.user_store();
     match users
         .update_user_with_hls_session_ids(
             &user_id,
@@ -2028,11 +2014,7 @@ pub(super) async fn emby_update_user_password(
     if new_password.is_empty() {
         return StatusCode::BAD_REQUEST.into_response();
     }
-    let database = state.database();
-    let users = match UserStore::new(database.clone()) {
-        Ok(users) => users,
-        Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
-    };
+    let users = state.user_store();
     if let Some(current_password) = request.current_pw.as_deref() {
         let Some(acting_user) = acting_principal.user() else {
             return StatusCode::BAD_REQUEST.into_response();
