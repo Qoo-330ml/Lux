@@ -1,0 +1,157 @@
+import type { MediaStrategySettings } from "./admin-settings";
+import type { Library } from "./catalog";
+
+export type AdminRoot = {
+  id: string;
+  libraryId: string;
+  canonicalPath: string;
+  displayPath: string;
+  isAvailable: boolean;
+  isWritable: boolean;
+  lastCheckedAt?: string | null;
+  unavailableSince?: string | null;
+  scanCursor?: string | null;
+};
+
+export type AdminLibrary = Library & {
+  scraperId?: string | null;
+  scrapers?: AdminLibraryScraper[];
+  chapterSourceId?: string | null;
+  isEnabled: boolean;
+  realtimeWatchEnabled: boolean;
+  realtimeMetadataAutoMatchEnabled: boolean;
+  /** @deprecated Realtime incremental scans are event-driven and have no schedule. */
+  incrementalSchedule?: string | null;
+  reconciliationSchedule?: string | null;
+  metadataSchedule?: string | null;
+  mediaStrategy?: MediaStrategySettings | null;
+  scanConcurrency?: number;
+  probeConcurrency?: number;
+  lastScanAt?: string | null;
+  roots: AdminRoot[];
+};
+
+export type AdminLibraryDeletionJob = {
+  id: string;
+  libraryId: string;
+  libraryName: string;
+  status: "PENDING" | "RUNNING" | "COMPLETED" | "FAILED" | "CANCELLED";
+  stage: string;
+  processedCount: number;
+  errorCode?: string | null;
+  createdAt: number;
+  updatedAt: number;
+  startedAt?: number | null;
+  finishedAt?: number | null;
+};
+
+export type AdminLibraryDeletionJobsPage = {
+  jobs: AdminLibraryDeletionJob[];
+  page: number;
+  pageSize: number;
+  total: number;
+};
+
+export type AdminLibraryScraperRole = "PRIMARY" | "SUPPLEMENT" | "BACKUP" | "BOTH" | string;
+
+export type AdminLibraryScraper = {
+  scraperId: string;
+  position: number;
+  role: AdminLibraryScraperRole;
+};
+
+export type AdminPlugin = {
+  id: string;
+  name: string;
+  description: string;
+  category: string;
+  version?: string | null;
+  runtime?: string | null;
+  capabilities?: string[];
+  status?: string;
+  running?: boolean;
+  lastError?: string | null;
+  installed: boolean;
+  enabled: boolean;
+  configured: boolean;
+  available: boolean;
+  unavailableReason?: string | null;
+  configurable: boolean;
+  configFields: AdminPluginConfigField[];
+  /** Present when a notification provider declares a per-destination credential field. */
+  secretField?: AdminPluginConfigField | null;
+  configValues?: Record<string, unknown>;
+  configSource: "PLUGIN_DEFAULT" | "CUSTOM" | "ENVIRONMENT" | "READ_ACCESS_TOKEN" | "NONE" | string;
+  latestVersion?: string | null;
+  updateAvailable?: boolean;
+};
+
+export type ChapterSource = {
+  id: string;
+  name: string;
+  description: string;
+  version?: string | null;
+  capabilities: string[];
+  lookup: boolean;
+  supportedMediaSourceKinds: string[];
+};
+
+export type AdminPluginStore = {
+  urls: string[];
+  url: string;
+  defaultUrl: string;
+};
+
+export type AdminWebhookDestination = {
+  id: string;
+  name: string;
+  url: string;
+  payloadFormat: "LUX" | "EMBY";
+  providerPluginId: string;
+  providerConfig: Record<string, unknown>;
+  enabled: boolean;
+  allowPrivateNetwork: boolean;
+  eventTypes: string[];
+  secretConfigured: boolean;
+  createdAt: number;
+  updatedAt: number;
+};
+
+export type AdminWebhookDelivery = {
+  id: string;
+  eventId: string;
+  destinationId: string;
+  destinationName: string;
+  eventType: string;
+  title?: string | null;
+  content?: string | null;
+  status: string;
+  attemptCount: number;
+  nextAttemptAt: number;
+  lastHttpStatus?: number | null;
+  lastError?: string | null;
+  deliveredAt?: number | null;
+  createdAt: number;
+  updatedAt: number;
+};
+
+export type AdminPluginConfigField = {
+  key: string;
+  label: string;
+  type: "password" | "text" | "textarea" | "select" | "toggle" | "number" | "image" | string;
+  required: boolean;
+  sensitive: boolean;
+  description?: string | null;
+  multiple?: boolean;
+  optionsSource?: string | null;
+  defaultValue?: unknown;
+  minimum?: number | null;
+  maximum?: number | null;
+  options?: Array<{ value: string; label: string }>;
+};
+
+export type AdminPluginConfigImageUpload = {
+  assetId: string;
+  contentType: string;
+  configured: boolean;
+};
