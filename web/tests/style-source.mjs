@@ -22,8 +22,12 @@ function queryNeedle(query) {
 // Base styles (reset/tokens imported by react.css) come first, followed by
 // react.css and route stylesheets, matching the browser cascade.
 const stylesDir = path.join(sourceRoot, "styles") + path.sep;
+const resetStylesheet = path.join(sourceRoot, "styles", "reset.css");
 const allDiscovered = walk(sourceRoot).sort();
-const leadingStyles = allDiscovered.filter((file) => file.startsWith(stylesDir));
+const leadingStyles = [
+  ...allDiscovered.filter((file) => file === resetStylesheet),
+  ...allDiscovered.filter((file) => file.startsWith(stylesDir) && file !== resetStylesheet),
+];
 const trailingStyles = allDiscovered.filter((file) => file !== baseStylesheet && !file.startsWith(stylesDir));
 const files = [...leadingStyles, baseStylesheet, ...trailingStyles];
 

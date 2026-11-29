@@ -4,7 +4,7 @@ import test from "node:test";
 
 const read = (path) => fs.readFileSync(new URL(path, import.meta.url), "utf8");
 const uiCss = read("../src/components/ui/ui.css");
-const reactCss = read("../src/react.css");
+const reactCss = read("../src/styles/03-layout-and-media.css");
 const component = read("../src/components/ui/LuxProgress.tsx");
 
 /** 取出某个样式表里所有包含 .lux-progress 的选择器。 */
