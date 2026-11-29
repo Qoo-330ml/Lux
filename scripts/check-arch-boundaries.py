@@ -304,8 +304,191 @@ def run_rust_checks(root: pathlib.Path = ROOT) -> list[str]:
     return violations
 
 
+TS_IMPORT_RE = re.compile(
+    r"""(?:import|export)\s+(?:type\s+)?(?:[^"'()]*?\s+from\s+)?["']([^"']+)["']|import\(\s*["']([^"']+)["']\s*\)""",
+    re.MULTILINE,
+)
+
+# (source_prefix, forbidden_target_prefixes, reason)
+WEB_LAYER_RULES: list[tuple[str, tuple[str, ...], str]] = [
+    (
+        "web/src/lib/",
+        ("web/src/features/", "web/src/components/", "web/src/app/"),
+        "web/src/lib must not depend upward on features/components/app",
+    ),
+    (
+        "web/src/components/ui/",
+        ("web/src/features/", "web/src/app/"),
+        "web/src/components/ui must stay feature-agnostic",
+    ),
+    (
+        "web/src/features/media/",
+        ("web/src/features/home/",),
+        "web/src/features/media must not depend on web/src/features/home (use web/src/lib/media)",
+    ),
+    (
+        "web/src/features/detail/",
+        ("web/src/features/activity/",),
+        "web/src/features/detail must not depend on web/src/features/activity (use web/src/lib/realtime)",
+    ),
+    (
+        "web/src/features/home/",
+        ("web/src/features/activity/",),
+        "web/src/features/home must not depend on web/src/features/activity (use web/src/lib/realtime)",
+    ),
+]
+
+
+def strip_ts_comments(source: str) -> str:
+    """Strip // and /* */ comments from TypeScript source so commented imports are ignored."""
+    out: list[str] = []
+    i = 0
+    n = len(source)
+    while i < n:
+        ch = source[i]
+        if ch in ('"', "'", "`"):
+            quote = ch
+            out.append(ch)
+            i += 1
+            while i < n:
+                if source[i] == "\\" and i + 1 < n:
+                    out.append(source[i])
+                    out.append(source[i + 1])
+                    i += 2
+                    continue
+                out.append(source[i])
+                if source[i] == quote:
+                    i += 1
+                    break
+                i += 1
+            continue
+        if ch == "/" and i + 1 < n and source[i + 1] == "/":
+            while i < n and source[i] != "\n":
+                out.append(" ")
+                i += 1
+            continue
+        if ch == "/" and i + 1 < n and source[i + 1] == "*":
+            out.extend((" ", " "))
+            i += 2
+            while i < n:
+                if source[i] == "*" and i + 1 < n and source[i + 1] == "/":
+                    out.extend((" ", " "))
+                    i += 2
+                    break
+                out.append("\n" if source[i] == "\n" else " ")
+                i += 1
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def resolve_ts_import(
+    source_file: pathlib.Path, specifier: str, existing_files: set[pathlib.Path]
+) -> pathlib.Path | None:
+    if not specifier.startswith("."):
+        return None
+    # Strip query suffixes like `?worker` or `?url`
+    clean_specifier = specifier.split("?", 1)[0]
+    base = (source_file.parent / clean_specifier).resolve()
+    suffix = base.suffix.lower()
+    if suffix in {".css", ".scss", ".svg", ".png", ".jpg", ".webp", ".json", ".wasm", ".woff2"}:
+        return None
+    candidates = [base]
+    if suffix == "":
+        candidates.extend(
+            [
+                base.with_suffix(".ts"),
+                base.with_suffix(".tsx"),
+                base / "index.ts",
+                base / "index.tsx",
+            ]
+        )
+    elif suffix in {".js", ".jsx", ".mjs"}:
+        candidates.extend([base.with_suffix(".ts"), base.with_suffix(".tsx")])
+    for candidate in candidates:
+        if candidate in existing_files:
+            return candidate
+    return None
+
+
+def find_web_cycles(graph: dict[str, list[str]]) -> list[list[str]]:
+    """Find directed cycles deterministically using DFS coloring."""
+    WHITE, GRAY, BLACK = 0, 1, 2
+    color: dict[str, int] = {node: WHITE for node in graph}
+    stack: list[str] = []
+    cycles: list[list[str]] = []
+    seen_canonical: set[tuple[str, ...]] = set()
+
+    def dfs(node: str) -> None:
+        color[node] = GRAY
+        stack.append(node)
+        for neighbor in graph.get(node, ()):
+            if neighbor not in color:
+                continue
+            if color[neighbor] == GRAY:
+                idx = stack.index(neighbor)
+                cycle = stack[idx:]
+                min_idx = min(range(len(cycle)), key=lambda i: cycle[i])
+                canonical = tuple(cycle[min_idx:] + cycle[:min_idx])
+                if canonical not in seen_canonical:
+                    seen_canonical.add(canonical)
+                    cycles.append(list(canonical) + [canonical[0]])
+            elif color[neighbor] == WHITE:
+                dfs(neighbor)
+        stack.pop()
+        color[node] = BLACK
+
+    for node in sorted(graph):
+        if color[node] == WHITE:
+            dfs(node)
+    return cycles
+
+
+def run_web_checks(root: pathlib.Path = ROOT) -> tuple[list[str], int]:
+    web_src = root / "web" / "src"
+    if not web_src.exists():
+        return [], 0
+    files = sorted(
+        p.resolve()
+        for p in web_src.rglob("*")
+        if p.is_file() and p.suffix in {".ts", ".tsx"} and not p.name.endswith(".d.ts")
+    )
+    existing = set(files)
+    root_resolved = root.resolve()
+    graph: dict[str, list[str]] = {}
+    violations: list[str] = []
+
+    for path in files:
+        rel_src = path.relative_to(root_resolved).as_posix()
+        text = strip_ts_comments(path.read_text(encoding="utf-8"))
+        edges: list[str] = []
+        for match in TS_IMPORT_RE.finditer(text):
+            specifier = match.group(1) or match.group(2)
+            if not specifier:
+                continue
+            target = resolve_ts_import(path, specifier, existing)
+            if target is None:
+                continue
+            rel_target = target.relative_to(root_resolved).as_posix()
+            edges.append(rel_target)
+            for src_prefix, forbidden_targets, reason in WEB_LAYER_RULES:
+                if rel_src.startswith(src_prefix) and any(
+                    rel_target.startswith(bad) for bad in forbidden_targets
+                ):
+                    violations.append(f"{rel_src} -> {rel_target}: {reason}")
+        graph[rel_src] = sorted(set(edges))
+
+    for cycle in find_web_cycles(graph):
+        violations.append(f"web import cycle: {' -> '.join(cycle)}")
+
+    return violations, len(files)
+
+
 def main() -> int:
-    violations = run_rust_checks(ROOT)
+    rust_violations = run_rust_checks(ROOT)
+    web_violations, web_files = run_web_checks(ROOT)
+    violations = rust_violations + web_violations
     if violations:
         for violation in violations:
             print(f"arch boundary violation: {violation}", file=sys.stderr)
@@ -314,7 +497,9 @@ def main() -> int:
     rust_files = sum(
         1 for path in SRC_DIR.rglob("*.rs") if not is_test_only_rust_file(path)
     )
-    print(f"arch boundaries ok: {rust_files} Rust production files verified")
+    print(
+        f"arch boundaries ok: {rust_files} Rust production files, {web_files} Web TS/TSX files verified"
+    )
     return 0
 
 

@@ -9,14 +9,16 @@ import {
   X,
 } from "lucide-react";
 import { useQueryClient } from "@tanstack/react-query";
-import { createContext, useContext, useEffect, useState } from "react";
+import { useEffect, useState } from "react";
 import { NavLink, Outlet, useLocation, useNavigate } from "react-router-dom";
 import { prefetchAdminPage } from "../../features/admin/admin-navigation";
 import { api } from "../../lib/api/client";
 import type { LuxUser } from "../../lib/api/types";
 import { applyAccountAccent, applyAccountTheme, readAccountSettings } from "../../features/account/account-settings";
 import { ScanActivityPopover } from "../../features/activity/ScanActivityPopover";
-import { RealtimeConnectionContext, useUserEvents } from "../../features/activity/useUserEvents";
+import { useUserEvents } from "../../features/activity/useUserEvents";
+import { AvatarContext } from "../../lib/auth/avatar-context";
+import { RealtimeConnectionContext } from "../../lib/realtime/connection-context";
 import { LuxLogo } from "../LuxLogo";
 import { LuxIconButton } from "../ui";
 
@@ -32,17 +34,6 @@ const shellRouteLoaders: Record<string, () => Promise<unknown>> = {
 };
 
 type LuxShellProps = { user: LuxUser; serverName?: string | null };
-type AvatarContextValue = {
-  avatarUrl: string | null;
-  setAvatarUrl: (url: string) => void;
-};
-
-const AvatarContext = createContext<AvatarContextValue | null>(null);
-const EMPTY_AVATAR_CONTEXT: AvatarContextValue = { avatarUrl: null, setAvatarUrl: () => {} };
-
-export function useAvatar(): AvatarContextValue {
-  return useContext(AvatarContext) ?? EMPTY_AVATAR_CONTEXT;
-}
 
 export function LuxShell({ user, serverName }: LuxShellProps) {
   const realtimeConnectionState = useUserEvents();

@@ -12,7 +12,7 @@ import { useMediaSource } from "./MediaSourcePanel";
 import { MediaEpisodePlayButton } from "./MediaEpisodesSection";
 import { streamsOfType } from "./media-source";
 import { LuxLogo } from "../../components/LuxLogo";
-import { useRealtimeConnectionState } from "../activity/useUserEvents";
+import { useRealtimeConnectionState } from "../../lib/realtime/connection-context";
 import { LuxButton , luxButtonClass } from "../../components/ui";
 
 const LazyMetadataEditor = lazy(() => import("../media/MediaMetadataEditor").then((module) => ({ default: module.MediaMetadataEditor })));

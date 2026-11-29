@@ -1,4 +1,4 @@
-import { episodeTitle, mediaTitle, playbackProgress } from "../home/media-display";
+import { episodeTitle, mediaTitle, playbackProgress } from "../../lib/media/display";
 import type { MediaItem } from "../../lib/api/types";
 
 const dayMilliseconds = 86_400_000;

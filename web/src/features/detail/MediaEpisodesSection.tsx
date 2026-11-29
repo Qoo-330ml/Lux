@@ -2,8 +2,8 @@ import { createContext, memo, useContext, useEffect, useState, type ReactNode } 
 import { Link, useNavigate } from "react-router-dom";
 import { Play } from "lucide-react";
 import type { MediaItem } from "../../lib/api/types";
-import { EpisodeCount, Rating, episodeCardImageUrl, episodeTitle, mediaTitle, posterUrlWithFallback } from "../home/media-display";
-import { useImageVariants } from "../home/image-variants";
+import { EpisodeCount, Rating, episodeCardImageUrl, episodeTitle, mediaTitle, posterUrlWithFallback } from "../../lib/media/display";
+import { useImageVariants } from "../../lib/media/image-variants";
 import { useMediaEpisodes } from "./useMediaEpisodes";
 import { LuxButton , luxButtonClass } from "../../components/ui";
 

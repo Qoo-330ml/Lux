@@ -7,7 +7,7 @@ import { api } from "../../lib/api/client";
 import { queryKeys } from "../../lib/api/query-keys";
 import type { MediaItem } from "../../lib/api/types";
 import { LuxButton } from "../../components/ui";
-import { MediaPlaceholder, imageUrl, playbackProgress } from "../home/media-display";
+import { MediaPlaceholder, imageUrl, playbackProgress } from "../../lib/media/display";
 import {
   watchHistoryProgressLabel,
   watchHistorySubtitle,

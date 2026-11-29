@@ -71,6 +71,25 @@ class ArchBoundaryChecksTest(unittest.TestCase):
         self.assertEqual(len(violations), 1)
         self.assertIn("DatabaseBackend::", violations[0])
 
+    def test_detects_web_import_cycles(self) -> None:
+        graph = {
+            "web/src/a.ts": ["web/src/b.ts"],
+            "web/src/b.ts": ["web/src/a.ts"],
+            "web/src/c.ts": ["web/src/d.ts"],
+            "web/src/d.ts": [],
+        }
+        cycles = arch.find_web_cycles(graph)
+        self.assertEqual(cycles, [["web/src/a.ts", "web/src/b.ts", "web/src/a.ts"]])
+
+    def test_ignores_commented_out_ts_imports(self) -> None:
+        stripped = arch.strip_ts_comments(
+            '// import { x } from "../features/home/media";\n'
+            '/* import { y } from "../features/home/media"; */\n'
+            'import { z } from "./ok";\n'
+        )
+        matches = [m.group(1) or m.group(2) for m in arch.TS_IMPORT_RE.finditer(stripped)]
+        self.assertEqual(matches, ["./ok"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -7,7 +7,7 @@ import { api } from "../../lib/api/client";
 import { queryKeys } from "../../lib/api/query-keys";
 import { GLOBAL_COLLECTION_LIBRARY_ID, type CollectionMember, type CollectionSourceCopy, type CollectionSourceVersion } from "../../lib/api/types";
 import { HorizontalScrollRail } from "../../components/layout/HorizontalScrollRail";
-import { mediaTitle, MediaPlaceholder } from "../home/media-display";
+import { mediaTitle, MediaPlaceholder } from "../../lib/media/display";
 import { MediaCardCopy, MediaCardVisual } from "../home/media-card-visual";
 import { MediaDetailArtwork } from "./MediaDetailHero";
 import { LuxButton } from "../../components/ui";

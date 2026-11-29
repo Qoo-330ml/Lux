@@ -3,7 +3,7 @@ import { Check, Save, Settings2 } from "lucide-react";
 import { useEffect, useState } from "react";
 import { api } from "../../lib/api/client";
 import { queryKeys } from "../../lib/api/query-keys";
-import { AdminApiKeyPanel } from "../account/AdminApiKeyPanel";
+import { AdminApiKeyPanel } from "./AdminApiKeyPanel";
 import type {
   AdminNetworkProxySettings,
   LoginBackgroundSource,

@@ -1,5 +1,5 @@
 import { useQueryClient, type QueryKey } from "@tanstack/react-query";
-import { createContext, useCallback, useContext, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { clearHomeCarouselCache } from "../home/carousel";
 import { queryKeys } from "../../lib/api/query-keys";
 import { realtimeConnectionState, subscribeRealtime } from "../../lib/realtime/client";
@@ -11,12 +11,6 @@ type UserEvent = {
   scope: "home" | "item" | "library" | "favorites" | "progress";
   itemId?: string;
 };
-
-export const RealtimeConnectionContext = createContext<RealtimeConnectionState>("disconnected");
-
-export function useRealtimeConnectionState(): RealtimeConnectionState {
-  return useContext(RealtimeConnectionContext);
-}
 
 export function useUserEvents() {
   const queryClient = useQueryClient();

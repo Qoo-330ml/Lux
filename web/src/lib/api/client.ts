@@ -16,7 +16,6 @@ import type {
   AdminAuditEvent,
   AdminDashboard,
   AdminHealth,
-  AdminImage,
   AdminJob,
   AdminJobEventPage,
   AdminTaskActivity,
@@ -32,7 +31,6 @@ import type {
   AdminLibraryCoverJob,
   AdminLibraryDeletionJob,
   AdminLibraryDeletionJobsPage,
-  AdminLibraryPipelineActivityPage,
   AdminLibrary,
   AdminRoot,
   AdminSettings,
@@ -1820,13 +1818,6 @@ export class LuxApiClient {
     );
   }
 
-  setAdminUserLibraryAccess(userId: string, libraryId: string, canView: boolean) {
-    return this.request<{ canView: boolean }>(
-      `/api/v1/admin/users/${encodeURIComponent(userId)}/libraries/${encodeURIComponent(libraryId)}`,
-      { method: "PATCH", body: JSON.stringify({ canView }) },
-    );
-  }
-
   adminJobs(status?: string, filter?: { hasPostprocessingIssues?: boolean }) {
     const params = new URLSearchParams({ page: "1", pageSize: "50" });
     if (status) params.set("status", status);
@@ -1846,13 +1837,6 @@ export class LuxApiClient {
   adminTaskActivity() {
     return this.request<{ activities?: AdminTaskActivity[] }>(
       "/api/v1/admin/task-activity",
-    );
-  }
-
-  adminLibraryPipelineActivity(page = 1, pageSize = 20) {
-    const params = new URLSearchParams({ page: String(page), pageSize: String(pageSize) });
-    return this.request<AdminLibraryPipelineActivityPage>(
-      `/api/v1/admin/library-pipeline-activity?${params}`,
     );
   }
 
@@ -2275,19 +2259,6 @@ export class LuxApiClient {
     return this.request<{ itemId: string; candidateId: string; status: string }>(
       `/api/v1/admin/items/${encodeURIComponent(itemId)}/identify/candidates/${encodeURIComponent(candidateId)}/select`,
       { method: "POST", body: JSON.stringify({ mode }) },
-    );
-  }
-
-  adminItemImages(itemId: string) {
-    return this.request<{ images?: AdminImage[] }>(
-      `/api/v1/admin/items/${encodeURIComponent(itemId)}/images`,
-    );
-  }
-
-  deleteAdminItemImage(itemId: string, imageId: string) {
-    return this.request<void>(
-      `/api/v1/admin/items/${encodeURIComponent(itemId)}/images/${encodeURIComponent(imageId)}`,
-      { method: "DELETE" },
     );
   }
 }

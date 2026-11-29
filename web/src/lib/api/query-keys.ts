@@ -116,7 +116,6 @@ export const queryKeys = {
   adminEmbyMigrationMatches: (jobId: string, page = 1) => ["admin", "emby-migration", jobId, "matches", page] as const,
   adminEmbyMigrationImports: (jobId: string, page = 1) => ["admin", "emby-migration", jobId, "imports", page] as const,
   adminEmbyMigrationPersonFavorites: (jobId: string, page = 1) => ["admin", "emby-migration", jobId, "person-favorites", page] as const,
-  adminItemImages: (itemId: string) => ["admin", "item-images", itemId] as const,
 };
 
 export const queryRefreshIntervals = {

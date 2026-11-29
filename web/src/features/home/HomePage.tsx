@@ -15,12 +15,12 @@ import {
   readHomeCarouselCache,
   writeHomeCarouselCache,
 } from "./carousel";
-import { useImageVariants } from "./image-variants";
+import { useImageVariants } from "../../lib/media/image-variants";
 import { nextCarouselIndex, useDocumentHidden, useHeroCarouselAutoplay } from "./hero-carousel-autoplay";
 import { useHeroOrientation } from "./hero-orientation";
 import { heroBackdropUrl, useHeroBackdropPreload } from "./hero-preload";
 import { ContinueWatchingRail, imageUrl, LibraryCard, MediaRail, mediaTitle, mediaTypeLabel, playbackPositionTicks, runtimeLabel } from "./media";
-import { useRealtimeConnectionState, type RealtimeConnectionState } from "../activity/useUserEvents";
+import { useRealtimeConnectionState, type RealtimeConnectionState } from "../../lib/realtime/connection-context";
 import { prefetchLibraryPage } from "../library/prefetchLibrary";
 import { LuxButton , luxButtonClass } from "../../components/ui";
 
