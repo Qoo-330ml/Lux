@@ -1,0 +1,1425 @@
+use super::*;
+
+impl Database {
+    pub(crate) async fn ensure_thumbnail_scraper_retry(
+        &self,
+        item_id: &str,
+        first_attempt_at: i64,
+        next_retry_at: i64,
+    ) -> Result<bool, StorageError> {
+        let result = self
+            .query(
+                "INSERT INTO thumbnail_scraper_retries (
+                    item_id, status, attempt_count, first_attempt_at, next_retry_at,
+                    claimed_until, created_at, updated_at
+                 ) VALUES (?, 'PENDING', 1, ?, ?, NULL, ?, ?)
+                 ON CONFLICT(item_id) DO NOTHING",
+            )
+            .bind(item_id)
+            .bind(first_attempt_at)
+            .bind(next_retry_at)
+            .bind(first_attempt_at)
+            .bind(first_attempt_at)
+            .execute(&self.pool)
+            .await
+            .map_err(self.sqlx_err())?;
+        Ok(result.rows_affected() == 1)
+    }
+
+    pub(crate) async fn find_thumbnail_scraper_retry(
+        &self,
+        item_id: &str,
+    ) -> Result<Option<StoredThumbnailScraperRetry>, StorageError> {
+        self.query_as::<ThumbnailScraperRetryRow>(
+            "SELECT item_id, status, attempt_count, first_attempt_at, next_retry_at
+             FROM thumbnail_scraper_retries WHERE item_id = ?",
+        )
+        .bind(item_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map(|row| row.map(StoredThumbnailScraperRetry::from))
+        .map_err(self.sqlx_err())
+    }
+
+    pub(crate) async fn claim_due_thumbnail_scraper_retries(
+        &self,
+        now: i64,
+        claimed_until: i64,
+        limit: i64,
+    ) -> Result<Vec<StoredThumbnailScraperRetry>, StorageError> {
+        let _write_guard = self.acquire_metadata_write_lock().await;
+        let mut transaction = self.begin_metadata_write_transaction().await?;
+        let rows = self
+            .query_as::<ThumbnailScraperRetryRow>(
+                "SELECT item_id, status, attempt_count, first_attempt_at, next_retry_at
+                 FROM thumbnail_scraper_retries
+                 WHERE (status = 'PENDING' AND next_retry_at <= ?)
+                    OR (status = 'RUNNING' AND claimed_until <= ?)
+                 ORDER BY next_retry_at, item_id
+                 LIMIT ?",
+            )
+            .bind(now)
+            .bind(now)
+            .bind(limit.clamp(1, 100))
+            .fetch_all(&mut *transaction)
+            .await
+            .map_err(self.sqlx_err())?;
+        let mut claimed = Vec::with_capacity(rows.len());
+        if !rows.is_empty() {
+            let placeholders = sql_placeholders(rows.len());
+            let mut update = self.query_scalar::<String>(sqlx::AssertSqlSafe(format!(
+                "UPDATE thumbnail_scraper_retries
+                 SET status = 'RUNNING', claimed_until = ?, updated_at = ?
+                 WHERE item_id IN ({placeholders}) AND (
+                     (status = 'PENDING' AND next_retry_at <= ?)
+                     OR (status = 'RUNNING' AND claimed_until <= ?)
+                 )
+                 RETURNING item_id"
+            )));
+            update = update.bind(claimed_until).bind(now);
+            for row in &rows {
+                update = update.bind(&row.item_id);
+            }
+            let claimed_ids = update
+                .bind(now)
+                .bind(now)
+                .fetch_all(&mut *transaction)
+                .await
+                .map_err(self.sqlx_err())?
+                .into_iter()
+                .collect::<std::collections::HashSet<_>>();
+            // RETURNING has no ordering guarantee; retain the original due-time order.
+            for row in rows {
+                if claimed_ids.contains(&row.item_id) {
+                    let mut retry = StoredThumbnailScraperRetry::from(row);
+                    retry.status = "RUNNING".to_owned();
+                    claimed.push(retry);
+                }
+            }
+        }
+        transaction.commit().await.map_err(self.sqlx_err())?;
+        Ok(claimed)
+    }
+
+    pub(crate) async fn finish_thumbnail_scraper_retry(
+        &self,
+        item_id: &str,
+        attempt_count: u32,
+        next_retry_at: Option<i64>,
+        now: i64,
+    ) -> Result<bool, StorageError> {
+        let status = if next_retry_at.is_some() {
+            "PENDING"
+        } else {
+            "COMPLETE"
+        };
+        let result = self
+            .query(
+                "UPDATE thumbnail_scraper_retries
+                 SET status = ?, attempt_count = ?, next_retry_at = ?,
+                     claimed_until = NULL, updated_at = ?
+                 WHERE item_id = ? AND status = 'RUNNING'",
+            )
+            .bind(status)
+            .bind(i64::from(attempt_count.clamp(1, 3)))
+            .bind(next_retry_at)
+            .bind(now)
+            .bind(item_id)
+            .execute(&self.pool)
+            .await
+            .map_err(self.sqlx_err())?;
+        Ok(result.rows_affected() == 1)
+    }
+
+    pub(crate) async fn clear_metadata_image_attempt_history_for_thumbnail_retry(
+        &self,
+        item_id: &str,
+    ) -> Result<(), StorageError> {
+        self.query(
+            "DELETE FROM metadata_image_attempts
+             WHERE item_id = ? AND image_type IN ('POSTER', 'THUMB')
+               AND status <> 'RUNNING'",
+        )
+        .bind(item_id)
+        .execute(&self.pool)
+        .await
+        .map(|_| ())
+        .map_err(self.sqlx_err())
+    }
+
+    pub(crate) async fn find_local_thumbnail_source(
+        &self,
+        item_id: &str,
+    ) -> Result<Option<StoredThumbnailSource>, StorageError> {
+        self.query_as::<ThumbnailSourceRow>(
+            "SELECT ms.item_id, mi.item_type, lr.canonical_path AS root_path, fe.relative_path,
+                    l.media_strategy_json AS library_media_strategy_json, l.scraper_id
+             FROM media_sources ms
+             JOIN media_items mi ON mi.id = ms.item_id
+             JOIN libraries l ON l.id = mi.library_id
+             JOIN filesystem_entries fe ON fe.id = ms.filesystem_entry_id
+             JOIN library_roots lr ON lr.id = fe.library_root_id
+             WHERE ms.item_id = ? AND ms.source_kind = 'LOCAL_FILE'
+               AND fe.is_missing = 0
+             ORDER BY ms.is_default DESC, ms.id
+             LIMIT 1",
+        )
+        .bind(item_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map(|row| row.map(StoredThumbnailSource::from))
+        .map_err(self.sqlx_err())
+    }
+
+    pub(crate) async fn count_catalog_items(
+        &self,
+        library_id: Option<&str>,
+    ) -> Result<i64, StorageError> {
+        let query = match library_id {
+            Some(_) => format!(
+                "SELECT COUNT(*) FROM media_items mi
+                 JOIN libraries l ON l.id = mi.library_id AND l.is_enabled = 1
+                 WHERE mi.library_id = ? AND mi.item_type <> 'FOLDER'
+                   AND mi.removed_at IS NULL{CATALOG_VISIBLE_PREDICATE}"
+            ),
+            None => format!(
+                "SELECT COUNT(*) FROM media_items mi
+                 JOIN libraries l ON l.id = mi.library_id AND l.is_enabled = 1
+                 WHERE mi.item_type <> 'FOLDER'
+                   AND mi.removed_at IS NULL{CATALOG_VISIBLE_PREDICATE}"
+            ),
+        };
+        let mut statement = self.query_scalar::<i64>(sqlx::AssertSqlSafe(query));
+        if let Some(library_id) = library_id {
+            statement = statement.bind(library_id);
+        }
+        statement
+            .fetch_one(&self.pool)
+            .await
+            .map_err(self.sqlx_err())
+    }
+
+    pub(crate) async fn count_catalog_root_items_by_library(
+        &self,
+        library_ids: &[String],
+    ) -> Result<HashMap<String, StoredCatalogItemCounts>, StorageError> {
+        if library_ids.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let placeholders = sql_placeholders(library_ids.len());
+        let query = format!(
+            "SELECT mi.library_id,
+                    COUNT(CASE WHEN mi.item_type = 'MOVIE' THEN 1 END) AS movie_count,
+                    COUNT(CASE WHEN mi.item_type = 'SERIES' THEN 1 END) AS series_count,
+                    COUNT(CASE WHEN mi.item_type = 'VIDEO' THEN 1 END) AS video_count,
+                    COUNT(*) AS item_count
+             FROM media_items mi
+             JOIN libraries l ON l.id = mi.library_id AND l.is_enabled = 1
+             WHERE mi.removed_at IS NULL
+               AND mi.library_id IN ({placeholders})
+               AND mi.item_type IN ('MOVIE', 'SERIES', 'VIDEO')
+               {CATALOG_VISIBLE_PREDICATE}
+             GROUP BY mi.library_id"
+        );
+        let mut statement = self.query_as::<LibraryCatalogCountRow>(sqlx::AssertSqlSafe(query));
+        for library_id in library_ids {
+            statement = statement.bind(library_id);
+        }
+        statement
+            .fetch_all(&self.pool)
+            .await
+            .map(|rows| {
+                rows.into_iter()
+                    .map(|row| {
+                        (
+                            row.library_id,
+                            StoredCatalogItemCounts {
+                                movie_count: row.movie_count,
+                                series_count: row.series_count,
+                                video_count: row.video_count,
+                                item_count: row.item_count,
+                                ..StoredCatalogItemCounts::default()
+                            },
+                        )
+                    })
+                    .collect()
+            })
+            .map_err(self.sqlx_err())
+    }
+
+    pub(crate) async fn count_catalog_item_types(
+        &self,
+        library_ids: &[String],
+        user_id: &str,
+        is_favorite: Option<bool>,
+        content_restrictions: Option<&UserContentRestrictions>,
+    ) -> Result<StoredCatalogItemCounts, StorageError> {
+        if library_ids.is_empty() {
+            return Ok(StoredCatalogItemCounts::default());
+        }
+
+        let library_placeholders = sql_placeholders(library_ids.len());
+        let favorite_filter = is_favorite.map_or(String::new(), |_| {
+            " AND COALESCE(
+                (SELECT state_filter.is_favorite
+                 FROM user_item_state state_filter
+                 WHERE state_filter.user_id = ? AND state_filter.item_id = mi.id),
+                0
+            ) = ?"
+                .to_owned()
+        });
+        let mut content_restriction_predicate = String::new();
+        let mut content_restriction_binds = Vec::new();
+        append_content_restriction_predicate(
+            &mut content_restriction_predicate,
+            &mut content_restriction_binds,
+            content_restrictions,
+        );
+        let mut visible_collection_predicate = String::new();
+        let mut visible_collection_library_ids = Vec::new();
+        let mut visible_collection_content_binds = Vec::new();
+        if !content_restriction_predicate.is_empty() {
+            let collection_library_placeholders = sql_placeholders(library_ids.len());
+            let mut visible_member_content_predicate = String::new();
+            append_content_restriction_predicate_for_item_alias(
+                &mut visible_member_content_predicate,
+                &mut visible_collection_content_binds,
+                content_restrictions,
+                "visible_member",
+            );
+            let visible_member_catalog_predicate =
+                CATALOG_VISIBLE_PREDICATE.replace("mi.", "visible_member.");
+            visible_collection_predicate = format!(
+                " AND (mi.item_type <> 'BOX_SET' OR EXISTS (
+                    SELECT 1
+                    FROM collections visible_collection
+                    JOIN collection_items visible_collection_item
+                      ON visible_collection_item.collection_id = visible_collection.id
+                    JOIN media_items visible_member
+                      ON visible_member.id = visible_collection_item.item_id
+                    JOIN libraries visible_member_library
+                      ON visible_member_library.id = visible_member.library_id
+                     AND visible_member_library.is_enabled = 1
+                    WHERE visible_collection.item_id = mi.id
+                      AND visible_member.library_id IN ({collection_library_placeholders})
+                      {visible_member_catalog_predicate}
+                      {visible_member_content_predicate}
+                ))"
+            );
+            visible_collection_library_ids.extend_from_slice(library_ids);
+        }
+        let query = format!(
+            "SELECT
+                COUNT(CASE WHEN mi.item_type = 'MOVIE' THEN 1 END) AS movie_count,
+                COUNT(CASE WHEN mi.item_type = 'SERIES' THEN 1 END) AS series_count,
+                COUNT(CASE WHEN mi.item_type = 'EPISODE' THEN 1 END) AS episode_count,
+                COUNT(CASE WHEN mi.item_type = 'BOX_SET' THEN 1 END) AS box_set_count,
+                COUNT(*) AS item_count
+             FROM media_items mi
+             JOIN libraries l ON l.id = mi.library_id AND l.is_enabled = 1
+             WHERE mi.removed_at IS NULL
+               AND mi.library_id IN ({library_placeholders})
+               AND mi.item_type <> 'FOLDER'
+               {CATALOG_VISIBLE_PREDICATE}
+               {content_restriction_predicate}
+               {visible_collection_predicate}
+               {favorite_filter}"
+        );
+        let mut statement = self.query_as::<CatalogItemTypeCountRow>(sqlx::AssertSqlSafe(query));
+        for library_id in library_ids {
+            statement = statement.bind(library_id);
+        }
+        statement = bind_catalog_values(statement, content_restriction_binds);
+        for library_id in visible_collection_library_ids {
+            statement = statement.bind(library_id);
+        }
+        statement = bind_catalog_values(statement, visible_collection_content_binds);
+        if let Some(is_favorite) = is_favorite {
+            statement = statement.bind(user_id).bind(database_flag(is_favorite));
+        }
+        statement
+            .fetch_one(&self.pool)
+            .await
+            .map(StoredCatalogItemCounts::from)
+            .map_err(self.sqlx_err())
+    }
+
+    pub(crate) async fn count_visible_global_collections_with_restrictions(
+        &self,
+        user_id: &str,
+        is_admin: bool,
+        is_favorite: Option<bool>,
+        content_restrictions: Option<&UserContentRestrictions>,
+    ) -> Result<i64, StorageError> {
+        let favorite_filter = is_favorite.map_or(String::new(), |_| {
+            " AND COALESCE(
+                (SELECT state_filter.is_favorite
+                 FROM user_item_state state_filter
+                 WHERE state_filter.user_id = ? AND state_filter.item_id = collection_item.id),
+                0
+            ) = ?"
+                .to_owned()
+        });
+        let library_access_filter = user_library_access_filter("source_item.library_id", true);
+        let mut content_restriction_predicate = String::new();
+        let mut content_restriction_binds = Vec::new();
+        append_content_restriction_predicate_for_item_alias(
+            &mut content_restriction_predicate,
+            &mut content_restriction_binds,
+            content_restrictions,
+            "source_item",
+        );
+        let query = format!(
+            "SELECT COUNT(DISTINCT collection.id)
+             FROM collections collection
+             JOIN media_items collection_item ON collection_item.id = collection.item_id
+             JOIN collection_items member ON member.collection_id = collection.id
+             JOIN collection_work_items work ON work.work_item_id = member.item_id
+             JOIN media_items work_item ON work_item.id = member.item_id
+             WHERE collection.library_id = ?
+               AND collection_item.item_type = 'BOX_SET'
+               AND collection_item.removed_at IS NULL
+               AND collection_item.has_available_source = 1
+               AND EXISTS (
+                   SELECT 1 FROM collection_work_sources cws
+                   JOIN media_items source_item ON source_item.id = cws.source_item_id
+                   JOIN libraries source_library
+                     ON source_library.id = source_item.library_id AND source_library.is_enabled = 1
+                   WHERE cws.work_item_id = member.item_id
+                     AND source_item.item_type = 'MOVIE'
+                     AND source_item.removed_at IS NULL
+                     AND source_item.has_available_source = 1
+                     AND {library_access_filter}
+                     {content_restriction_predicate}
+               )
+               {favorite_filter}"
+        );
+        let mut statement = self
+            .query_scalar::<i64>(sqlx::AssertSqlSafe(query))
+            .bind(GLOBAL_COLLECTION_LIBRARY_ID)
+            .bind(database_flag(is_admin))
+            .bind(user_id);
+        statement = bind_catalog_values(statement, content_restriction_binds.iter().copied());
+        if let Some(is_favorite) = is_favorite {
+            statement = statement.bind(user_id).bind(database_flag(is_favorite));
+        }
+        statement
+            .fetch_one(&self.pool)
+            .await
+            .map_err(self.sqlx_err())
+    }
+
+    pub(crate) async fn dashboard_stats(&self) -> Result<DashboardStats, StorageError> {
+        const CACHE_TTL_SECONDS: i64 = 60;
+        let now = current_unix_timestamp();
+        {
+            // The lock only guards the cached value; holding it across the query would serialize
+            // every dashboard request behind one database round trip.
+            let cache = self.dashboard_stats_cache.lock().await;
+            if let Some(cached) = cache.as_ref()
+                && now.saturating_sub(cached.computed_at) < CACHE_TTL_SECONDS
+            {
+                return Ok(cached.stats.clone());
+            }
+        }
+        let stats = self
+            .query_as::<DashboardStatsRow>(
+                "SELECT
+                    COUNT(CASE WHEN mi.item_type = 'MOVIE' THEN 1 END) AS movie_count,
+                    COUNT(CASE WHEN mi.item_type = 'SERIES' THEN 1 END) AS series_count,
+                    (SELECT COUNT(*) FROM users WHERE is_disabled = 0) AS user_count
+                 FROM media_items mi
+                 JOIN libraries l ON l.id = mi.library_id AND l.is_enabled = 1
+                 WHERE mi.removed_at IS NULL",
+            )
+            .fetch_one(&self.pool)
+            .await
+            .map(DashboardStats::from)
+            .map_err(self.sqlx_err())?;
+        *self.dashboard_stats_cache.lock().await = Some(CachedDashboardStats {
+            computed_at: now,
+            stats: stats.clone(),
+        });
+        Ok(stats)
+    }
+
+    pub(crate) async fn search_catalog_item_ids(
+        &self,
+        search: &CatalogSearchQuery<'_>,
+    ) -> Result<(Vec<String>, i64), StorageError> {
+        let query = search.query;
+        let like_query = search.like_query;
+        let item_types = search.item_types;
+        let library_ids = search.library_ids;
+        let offset = search.offset;
+        let limit = search.limit;
+        let include_total = search.include_total;
+        let total_projection = if include_total {
+            ", COUNT(*) OVER() AS total"
+        } else {
+            ""
+        };
+        if item_types.is_empty() {
+            return Ok((Vec::new(), 0));
+        }
+        if self.backend == DatabaseBackend::Postgres {
+            return self.search_catalog_item_ids_postgres(search).await;
+        }
+
+        if let Some(library_ids) = library_ids
+            && library_ids.is_empty()
+        {
+            return Ok((Vec::new(), 0));
+        }
+        let library_filter = library_ids
+            .map(|ids| format!(" AND mi.library_id IN ({})", sql_placeholders(ids.len())));
+        let parent_scope_cte = search.parent_item_id.map_or("", |_| SCOPED_SEARCH_CTE);
+        let parent_scope_filter = search
+            .parent_item_id
+            .map_or("", |_| SCOPED_SEARCH_PREDICATE);
+        let item_type_filter = format!(
+            " AND mi.item_type IN ({})",
+            sql_placeholders(item_types.len())
+        );
+        let mut content_restriction_predicate = String::new();
+        let mut content_restriction_binds = Vec::new();
+        append_content_restriction_predicate(
+            &mut content_restriction_predicate,
+            &mut content_restriction_binds,
+            search.content_restrictions,
+        );
+        let fts_query = format!(
+            "SELECT mi.id, mi.sort_title AS sort_title FROM media_search
+             JOIN media_items mi ON mi.id = media_search.item_id
+             JOIN libraries l ON l.id = mi.library_id
+                               AND l.is_enabled = 1 AND l.system_kind IS NULL
+             WHERE media_search MATCH ? AND mi.removed_at IS NULL
+               {item_type_filter}{CATALOG_VISIBLE_PREDICATE}{}{parent_scope_filter}{content_restriction_predicate}",
+            library_filter.as_deref().unwrap_or_default(),
+        );
+        // Complete-token searches are served by FTS alone. The LIKE branch remains
+        // available for partial searches, but is avoided when FTS already has a page.
+        //
+        // The page orders by the `sort_title` this match query already read instead of joining
+        // `media_items` again: the join only repeated a row lookup per match (tens of thousands
+        // when a common token matches most of the library) to re-read a column that was in hand.
+        let fts_page_query = format!(
+            "{parent_scope_cte}SELECT matches.id{total_projection} FROM ({fts_query}) matches
+             ORDER BY matches.sort_title, matches.id LIMIT ? OFFSET ?"
+        );
+        let fts_page = self
+            .fetch_catalog_search_page(
+                &fts_page_query,
+                CatalogSearchPageBindings {
+                    parent_item_id: search.parent_item_id,
+                    fts_query: Some(query),
+                    like_query: None,
+                    item_types,
+                    library_ids,
+                    content_restriction_binds: &content_restriction_binds,
+                    offset,
+                    limit,
+                    include_total,
+                },
+            )
+            .await?;
+        if !fts_page.0.is_empty() {
+            return Ok(fts_page);
+        }
+
+        let like_query_sql = format!(
+            "SELECT mi.id, mi.sort_title AS sort_title FROM media_items mi
+             JOIN libraries l ON l.id = mi.library_id
+                               AND l.is_enabled = 1 AND l.system_kind IS NULL
+             WHERE (mi.title LIKE ? ESCAPE '!' OR COALESCE(mi.original_title, '') LIKE ? ESCAPE '!'
+                    OR mi.sort_title LIKE ? ESCAPE '!'
+                    OR EXISTS (SELECT 1 FROM item_aliases ia
+                               WHERE ia.item_id = mi.id AND ia.alias LIKE ? ESCAPE '!'))
+             AND mi.removed_at IS NULL
+               {item_type_filter}{CATALOG_VISIBLE_PREDICATE}{}{parent_scope_filter}{content_restriction_predicate}",
+            library_filter.as_deref().unwrap_or_default(),
+        );
+        // `sort_title` is part of both UNION branches so the union still merges rows by item id:
+        // one item id always carries one sort title.
+        let like_page_query = format!(
+            "{parent_scope_cte}SELECT matches.id{total_projection} FROM ({like_query_sql}) matches
+             ORDER BY matches.sort_title, matches.id LIMIT ? OFFSET ?"
+        );
+        if offset == 0 {
+            return self
+                .fetch_catalog_search_page(
+                    &like_page_query,
+                    CatalogSearchPageBindings {
+                        parent_item_id: search.parent_item_id,
+                        fts_query: None,
+                        like_query: Some(like_query),
+                        item_types,
+                        library_ids,
+                        content_restriction_binds: &content_restriction_binds,
+                        offset,
+                        limit,
+                        include_total,
+                    },
+                )
+                .await;
+        }
+
+        let union_query = format!("{fts_query} UNION {like_query_sql}");
+        let union_page_query = format!(
+            "{parent_scope_cte}SELECT matches.id{total_projection} FROM ({union_query}) matches
+             ORDER BY matches.sort_title, matches.id LIMIT ? OFFSET ?"
+        );
+        self.fetch_catalog_search_page(
+            &union_page_query,
+            CatalogSearchPageBindings {
+                parent_item_id: search.parent_item_id,
+                fts_query: Some(query),
+                like_query: Some(like_query),
+                item_types,
+                library_ids,
+                content_restriction_binds: &content_restriction_binds,
+                offset,
+                limit,
+                include_total,
+            },
+        )
+        .await
+    }
+
+    async fn search_catalog_item_ids_postgres(
+        &self,
+        search: &CatalogSearchQuery<'_>,
+    ) -> Result<(Vec<String>, i64), StorageError> {
+        let like_query = search.like_query;
+        let item_types = search.item_types;
+        let library_ids = search.library_ids;
+        let offset = search.offset;
+        let limit = search.limit;
+        let include_total = search.include_total;
+        let total_projection = if include_total {
+            ", COUNT(*) OVER() AS total"
+        } else {
+            ""
+        };
+        if let Some(library_ids) = library_ids
+            && library_ids.is_empty()
+        {
+            return Ok((Vec::new(), 0));
+        }
+        let library_filter = library_ids
+            .map(|ids| format!(" AND mi.library_id IN ({})", sql_placeholders(ids.len())));
+        let parent_scope_cte = search.parent_item_id.map_or("", |_| SCOPED_SEARCH_CTE);
+        let parent_scope_filter = search
+            .parent_item_id
+            .map_or("", |_| SCOPED_SEARCH_PREDICATE);
+        let item_type_filter = format!(
+            " AND mi.item_type IN ({})",
+            sql_placeholders(item_types.len())
+        );
+        let mut content_restriction_predicate = String::new();
+        let mut content_restriction_binds = Vec::new();
+        append_content_restriction_predicate(
+            &mut content_restriction_predicate,
+            &mut content_restriction_binds,
+            search.content_restrictions,
+        );
+        // Same shape as the SQLite branch: order by the `sort_title` the match query already read
+        // instead of joining `media_items` a second time for it.
+        let like_query_sql = format!(
+            "SELECT mi.id, mi.sort_title AS sort_title FROM media_search ms
+             JOIN media_items mi ON mi.id = ms.item_id
+             JOIN libraries l ON l.id = mi.library_id
+                               AND l.is_enabled = 1 AND l.system_kind IS NULL
+             WHERE (ms.title ILIKE ? OR ms.original_title ILIKE ? OR ms.sort_title ILIKE ?
+                    OR ms.aliases ILIKE ?)
+               AND mi.removed_at IS NULL
+               {item_type_filter}{CATALOG_VISIBLE_PREDICATE}{}{parent_scope_filter}{content_restriction_predicate}",
+            library_filter.as_deref().unwrap_or_default(),
+        );
+        let page_query = format!(
+            "{parent_scope_cte}SELECT matches.id{total_projection} FROM ({like_query_sql}) matches
+             ORDER BY matches.sort_title, matches.id LIMIT ? OFFSET ?"
+        );
+        self.fetch_catalog_search_page(
+            &page_query,
+            CatalogSearchPageBindings {
+                parent_item_id: search.parent_item_id,
+                fts_query: None,
+                like_query: Some(like_query),
+                item_types,
+                library_ids,
+                content_restriction_binds: &content_restriction_binds,
+                offset,
+                limit,
+                include_total,
+            },
+        )
+        .await
+    }
+
+    async fn fetch_catalog_search_page(
+        &self,
+        query: &str,
+        bindings: CatalogSearchPageBindings<'_>,
+    ) -> Result<(Vec<String>, i64), StorageError> {
+        let mut statement = self.query(sqlx::AssertSqlSafe(query));
+        if let Some(parent_item_id) = bindings.parent_item_id {
+            for _ in 0..SEARCH_PARENT_SCOPE_BINDS {
+                statement = statement.bind(parent_item_id);
+            }
+        }
+        if let Some(fts_query) = bindings.fts_query {
+            statement = statement.bind(fts_query);
+            for item_type in bindings.item_types {
+                statement = statement.bind(item_type);
+            }
+            if let Some(library_ids) = bindings.library_ids {
+                for library_id in library_ids {
+                    statement = statement.bind(library_id);
+                }
+            }
+            statement = bind_catalog_values(statement, bindings.content_restriction_binds);
+        }
+        if let Some(like_query) = bindings.like_query {
+            // One binding for each LIKE branch in the query: title, original title, canonical sort
+            // title and the alias subquery.
+            for _ in 0..SEARCH_LIKE_BINDS {
+                statement = statement.bind(like_query);
+            }
+            for item_type in bindings.item_types {
+                statement = statement.bind(item_type);
+            }
+            if let Some(library_ids) = bindings.library_ids {
+                for library_id in library_ids {
+                    statement = statement.bind(library_id);
+                }
+            }
+            statement = bind_catalog_values(statement, bindings.content_restriction_binds);
+        }
+        let rows = statement
+            .bind(clamped_search_page_limit(bindings.limit))
+            .bind(bindings.offset)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(self.sqlx_err())?;
+        if !bindings.include_total {
+            return Ok((rows.into_iter().map(|row| row.get("id")).collect(), 0));
+        }
+        if rows.is_empty() && bindings.offset > 0 {
+            // `COUNT(*) OVER()` only appears on returned rows, so a page past the end would
+            // report a total of zero. Ask for the first page to learn the real total.
+            let mut first_page = bindings;
+            first_page.offset = 0;
+            let (_, total) = Box::pin(self.fetch_catalog_search_page(query, first_page)).await?;
+            return Ok((Vec::new(), total));
+        }
+        let total = rows.first().map(|row| row.get("total")).unwrap_or(0);
+        Ok((rows.into_iter().map(|row| row.get("id")).collect(), total))
+    }
+
+    pub(crate) async fn list_recent_catalog_item_ids(
+        &self,
+        library_ids: &[String],
+        offset: i64,
+        limit: i64,
+        media_only: bool,
+        content_restrictions: Option<&UserContentRestrictions>,
+    ) -> Result<(Vec<String>, i64), StorageError> {
+        if library_ids.is_empty() {
+            return Ok((Vec::new(), 0));
+        }
+        let available_item_types = if media_only {
+            "mi.item_type IN ('MOVIE', 'SERIES')"
+        } else {
+            "mi.item_type <> 'FOLDER'"
+        };
+        let unavailable_item_types = if media_only {
+            "mi.item_type = 'SERIES'"
+        } else {
+            "mi.item_type IN ('SERIES', 'SEASON', 'BOX_SET')"
+        };
+        let placeholders = sql_placeholders(library_ids.len());
+        let mut content_restriction_predicate = String::new();
+        let mut content_restriction_binds = Vec::new();
+        append_content_restriction_predicate(
+            &mut content_restriction_predicate,
+            &mut content_restriction_binds,
+            content_restrictions,
+        );
+        let count_query = format!(
+            "SELECT CAST(COALESCE(SUM(item_count), 0) AS BIGINT)
+             FROM (
+                 SELECT COUNT(*) AS item_count
+                 FROM media_items mi
+                 JOIN libraries l ON l.id = mi.library_id AND l.is_enabled = 1
+                 WHERE mi.removed_at IS NULL
+                   AND {available_item_types}
+                   AND mi.has_available_source = 1
+                   AND mi.library_id IN ({placeholders}){content_restriction_predicate}
+                 UNION ALL
+                 SELECT COUNT(*) AS item_count
+                 FROM media_items mi
+                 JOIN libraries l ON l.id = mi.library_id AND l.is_enabled = 1
+                 WHERE mi.removed_at IS NULL
+                   AND {unavailable_item_types}
+                   AND mi.has_available_source = 0
+                   AND mi.library_id IN ({placeholders}){content_restriction_predicate}
+                   AND (
+                       EXISTS (
+                           SELECT 1
+                           FROM media_items visible_child
+                           WHERE visible_child.removed_at IS NULL
+                             AND visible_child.has_available_source = 1
+                             AND (visible_child.parent_id = mi.id OR visible_child.series_id = mi.id)
+                       )
+                       OR EXISTS (
+                           SELECT 1
+                           FROM collection_items visible_collection_item
+                           JOIN collections visible_collection
+                             ON visible_collection.id = visible_collection_item.collection_id
+                           JOIN media_items visible_child
+                             ON visible_child.id = visible_collection_item.item_id
+                           WHERE visible_collection.item_id = mi.id
+                             AND visible_child.removed_at IS NULL
+                             AND visible_child.has_available_source = 1
+                       )
+                   )
+             ) visible_catalog"
+        );
+        let mut count_statement = self.query_scalar::<i64>(sqlx::AssertSqlSafe(count_query));
+        for library_id in library_ids {
+            count_statement = count_statement.bind(library_id);
+        }
+        count_statement =
+            bind_catalog_values(count_statement, content_restriction_binds.iter().copied());
+        for library_id in library_ids {
+            count_statement = count_statement.bind(library_id);
+        }
+        count_statement =
+            bind_catalog_values(count_statement, content_restriction_binds.iter().copied());
+        let list_query = format!(
+            "WITH visible_catalog AS (
+                 SELECT mi.id, mi.library_id, mi.added_at, mi.sort_title
+                 FROM media_items mi
+                 JOIN libraries l ON l.id = mi.library_id AND l.is_enabled = 1
+                 WHERE mi.removed_at IS NULL
+                   AND {available_item_types}
+                   AND mi.has_available_source = 1
+                   AND mi.library_id IN ({placeholders}){content_restriction_predicate}
+                 UNION ALL
+                 SELECT mi.id, mi.library_id, mi.added_at, mi.sort_title
+                 FROM media_items mi
+                 JOIN libraries l ON l.id = mi.library_id AND l.is_enabled = 1
+                 WHERE mi.removed_at IS NULL
+                   AND {unavailable_item_types}
+                   AND mi.has_available_source = 0
+                   AND mi.library_id IN ({placeholders}){content_restriction_predicate}
+                   AND (
+                       EXISTS (
+                           SELECT 1
+                           FROM media_items visible_child
+                           WHERE visible_child.removed_at IS NULL
+                             AND visible_child.has_available_source = 1
+                             AND (visible_child.parent_id = mi.id OR visible_child.series_id = mi.id)
+                       )
+                       OR EXISTS (
+                           SELECT 1
+                           FROM collection_items visible_collection_item
+                           JOIN collections visible_collection
+                             ON visible_collection.id = visible_collection_item.collection_id
+                           JOIN media_items visible_child
+                             ON visible_child.id = visible_collection_item.item_id
+                           WHERE visible_collection.item_id = mi.id
+                             AND visible_child.removed_at IS NULL
+                             AND visible_child.has_available_source = 1
+                       )
+                   )
+             )
+             SELECT id
+             FROM visible_catalog
+             ORDER BY added_at DESC, sort_title, id
+             LIMIT ? OFFSET ?"
+        );
+        let mut list_statement = self.query_scalar::<String>(sqlx::AssertSqlSafe(list_query));
+        for library_id in library_ids {
+            list_statement = list_statement.bind(library_id);
+        }
+        list_statement =
+            bind_catalog_values(list_statement, content_restriction_binds.iter().copied());
+        for library_id in library_ids {
+            list_statement = list_statement.bind(library_id);
+        }
+        list_statement =
+            bind_catalog_values(list_statement, content_restriction_binds.iter().copied());
+        let count_future = async {
+            count_statement
+                .fetch_one(&self.pool)
+                .await
+                .map_err(self.sqlx_err())
+        };
+        let list_future = async {
+            list_statement
+                .bind(limit)
+                .bind(offset)
+                .fetch_all(&self.pool)
+                .await
+                .map_err(self.sqlx_err())
+        };
+        let (total, rows) = tokio::try_join!(count_future, list_future)?;
+        Ok((rows, total))
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn list_recent_catalog_rows_by_library(
+        &self,
+        library_ids: &[String],
+        limit: i64,
+    ) -> Result<Vec<StoredCatalogRow>, StorageError> {
+        self.list_recent_catalog_rows_by_library_with_restrictions(library_ids, limit, None)
+            .await
+    }
+
+    pub(crate) async fn list_recent_catalog_rows_by_library_with_restrictions(
+        &self,
+        library_ids: &[String],
+        limit: i64,
+        content_restrictions: Option<&UserContentRestrictions>,
+    ) -> Result<Vec<StoredCatalogRow>, StorageError> {
+        if library_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut content_restriction_predicate = String::new();
+        let mut content_restriction_binds = Vec::new();
+        append_content_restriction_predicate(
+            &mut content_restriction_predicate,
+            &mut content_restriction_binds,
+            content_restrictions,
+        );
+        let mut rows = Vec::new();
+        for library_ids in library_ids.chunks(500) {
+            let (selection_query, binds) = if self.backend == DatabaseBackend::Postgres {
+                let mut binds =
+                    Vec::with_capacity(library_ids.len() + content_restriction_binds.len() + 1);
+                binds.extend(library_ids.iter().map(|id| CatalogBind::Text(id)));
+                binds.extend(content_restriction_binds.iter().copied());
+                binds.push(CatalogBind::Integer(limit));
+                (
+                    postgres_recent_catalog_rows_by_library_query(
+                        library_ids.len(),
+                        &content_restriction_predicate,
+                    ),
+                    binds,
+                )
+            } else {
+                let query = sqlite_recent_catalog_rows_by_library_query(
+                    library_ids.len(),
+                    &content_restriction_predicate,
+                );
+                let mut binds = Vec::with_capacity(
+                    library_ids.len() * (5 + content_restriction_binds.len() * 2),
+                );
+                for library_id in library_ids {
+                    binds.push(CatalogBind::Text(library_id));
+                    binds.extend(content_restriction_binds.iter().copied());
+                    binds.push(CatalogBind::Integer(limit));
+                    binds.push(CatalogBind::Text(library_id));
+                    binds.extend(content_restriction_binds.iter().copied());
+                    binds.push(CatalogBind::Integer(limit));
+                    binds.push(CatalogBind::Integer(limit));
+                }
+                (query, binds)
+            };
+            let query = format!(
+                "{selection_query}
+             SELECT mi.id AS item_id, mi.library_id, mi.item_type,
+                    mi.parent_id, mi.series_id, mi.season_number, mi.episode_number,
+                    mi.title, mi.sort_title, mi.original_title, mi.overview,
+                    mi.production_year, mi.rating, mi.rating_source, mi.runtime_ticks,
+                    mi.added_at, mi.updated_at,
+                    (SELECT id FROM item_images WHERE item_id = mi.id AND image_type = 'POSTER'
+                     ORDER BY image_index LIMIT 1) AS poster_image_tag,
+                    (SELECT id FROM item_images WHERE item_id = mi.id AND image_type = 'FANART'
+                     ORDER BY image_index LIMIT 1) AS fanart_image_tag,
+                    (SELECT id FROM item_images WHERE item_id = mi.id AND image_type = 'THUMB'
+                     ORDER BY image_index LIMIT 1) AS thumb_image_tag,
+                    (SELECT id FROM item_images WHERE item_id = mi.id AND image_type = 'LOGO'
+                     ORDER BY image_index LIMIT 1) AS logo_image_tag,
+                    (SELECT fe.relative_path FROM filesystem_entries fe
+                     WHERE fe.id = ms.filesystem_entry_id) AS source_relative_path,
+                    ms.id AS source_id, ms.source_kind, ms.container, ms.size, ms.external_url,
+                    ms.edition_name, ms.quality_label,
+                    ms.bitrate, ms.duration_ticks, ms.is_default, ms.probe_status,
+                    mt.id AS stream_id, mt.stream_index, mt.stream_type,
+                    mt.codec, mt.language, mt.title AS stream_title,
+                    mt.details_json AS stream_details_json,
+                    mt.is_external AS stream_is_external,
+                    mt.is_default AS stream_is_default,
+                    mt.is_forced AS stream_is_forced
+             FROM selected
+             JOIN media_items mi ON mi.id = selected.id
+             LEFT JOIN media_sources ms
+               ON ms.item_id = mi.id
+              AND EXISTS (
+                  SELECT 1 FROM filesystem_entries fe
+                  WHERE fe.id = ms.filesystem_entry_id AND fe.is_missing = 0
+             )
+             LEFT JOIN media_streams mt ON mt.media_source_id = ms.id
+             ORDER BY selected.library_id, selected.latest_added_at DESC, mi.sort_title ASC,
+                      mi.id ASC, ms.id, mt.stream_index"
+            );
+            rows.extend(self.fetch_catalog_rows(&query, &binds).await?);
+        }
+        Ok(rows)
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn list_recommended_catalog_rows(
+        &self,
+        user_id: &str,
+        library_ids: &[String],
+        offset: i64,
+        limit: i64,
+    ) -> Result<Vec<StoredCatalogRow>, StorageError> {
+        self.list_recommended_catalog_rows_with_restrictions(
+            user_id,
+            library_ids,
+            offset,
+            limit,
+            None,
+        )
+        .await
+    }
+
+    pub(crate) async fn list_recommended_catalog_rows_with_restrictions(
+        &self,
+        user_id: &str,
+        library_ids: &[String],
+        offset: i64,
+        limit: i64,
+        content_restrictions: Option<&UserContentRestrictions>,
+    ) -> Result<Vec<StoredCatalogRow>, StorageError> {
+        if library_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        const RECOMMENDATION_CURRENT_YEAR_BONUS: i64 = 18;
+        const RECOMMENDATION_PREVIOUS_YEAR_BONUS: i64 = 9;
+
+        let max_function = self.scalar_max_function();
+        let min_function = self.scalar_min_function();
+        let median_rating = self.recommendation_rating_median(library_ids).await?;
+        let current_year = i64::from(time::OffsetDateTime::now_utc().year());
+        let previous_year = current_year - 1;
+        let current_year_prefix = current_year.to_string();
+        let previous_year_prefix = previous_year.to_string();
+        let mut content_restriction_predicate = String::new();
+        let mut content_restriction_binds = Vec::new();
+        append_content_restriction_predicate(
+            &mut content_restriction_predicate,
+            &mut content_restriction_binds,
+            content_restrictions,
+        );
+        let catalog_placeholders = sql_placeholders(library_ids.len());
+        let query = format!(
+            "WITH scored AS (
+                 SELECT mi.id,
+                        COALESCE(rs.recent_playback_score, 0) AS recent_playback_score,
+                        (
+                            CASE WHEN us.item_id IS NULL THEN 35 ELSE 0 END
+                            + CASE WHEN COALESCE(us.is_played, 0) = 1 THEN -35 ELSE 0 END
+                            + COALESCE(rs.favorite_score, 0)
+                            + {min_function}(50.0, {max_function}(0.0,
+                                COALESCE(mi.rating, ?) * 5.0))
+                            + CASE
+                                WHEN COALESCE(mi.production_year, 0) >= ?
+                                  OR (mi.item_type = 'SERIES'
+                                      AND SUBSTR(LTRIM(COALESCE(mi.last_air_date, '')), 1, 4) = ?)
+                                THEN {RECOMMENDATION_CURRENT_YEAR_BONUS}
+                                WHEN mi.production_year = ?
+                                  OR (mi.item_type = 'SERIES'
+                                      AND SUBSTR(LTRIM(COALESCE(mi.last_air_date, '')), 1, 4) = ?)
+                                THEN {RECOMMENDATION_PREVIOUS_YEAR_BONUS}
+                                ELSE 0
+                              END
+                            + COALESCE(rs.recent_playback_score, 0)
+                            + {min_function}(7, {max_function}(0, 7 - CAST((unixepoch() - mi.added_at) / 86400 AS INTEGER)))
+                            + CASE WHEN us.last_played_at IS NULL OR COALESCE(us.is_played, 0) = 1 THEN 0 ELSE
+                                {min_function}(30, {max_function}(0, 30 - CAST((unixepoch() - us.last_played_at) / 86400 AS INTEGER)))
+                              END
+                        ) AS recommendation_score,
+                        mi.added_at,
+                        mi.sort_title
+                 FROM media_items mi
+                 JOIN libraries l ON l.id = mi.library_id AND l.is_enabled = 1
+                 LEFT JOIN recommendation_item_stats rs ON rs.item_id = mi.id
+                 LEFT JOIN user_item_state us
+                   ON us.item_id = mi.id AND us.user_id = ?
+                 WHERE mi.removed_at IS NULL{CATALOG_VISIBLE_PREDICATE}
+                   AND mi.item_type IN ('MOVIE', 'SERIES')
+                   AND mi.library_id IN ({catalog_placeholders}){content_restriction_predicate}
+             ),
+             ranked AS (
+                 SELECT *
+                 FROM scored
+                 ORDER BY recommendation_score DESC, added_at DESC,
+                          sort_title, id
+                 LIMIT ? OFFSET ?
+             )
+             SELECT mi.id AS item_id, mi.library_id, mi.item_type,
+                    mi.parent_id, mi.series_id, mi.season_number, mi.episode_number,
+                    mi.title, mi.sort_title, mi.original_title, mi.overview,
+                    mi.production_year, mi.rating, mi.rating_source, mi.runtime_ticks,
+                    mi.added_at, mi.updated_at,
+                    ranked.recent_playback_score,
+                    (SELECT id FROM item_images WHERE item_id = mi.id AND image_type = 'POSTER'
+                     ORDER BY image_index LIMIT 1) AS poster_image_tag,
+                    (SELECT id FROM item_images WHERE item_id = mi.id AND image_type = 'FANART'
+                     ORDER BY image_index LIMIT 1) AS fanart_image_tag,
+                    (SELECT id FROM item_images WHERE item_id = mi.id AND image_type = 'THUMB'
+                     ORDER BY image_index LIMIT 1) AS thumb_image_tag,
+                    (SELECT id FROM item_images WHERE item_id = mi.id AND image_type = 'LOGO'
+                     ORDER BY image_index LIMIT 1) AS logo_image_tag,
+                    (SELECT fe.relative_path FROM filesystem_entries fe
+                     WHERE fe.id = ms.filesystem_entry_id) AS source_relative_path,
+                    ms.id AS source_id, ms.source_kind, ms.container, ms.size, ms.external_url,
+                    ms.edition_name, ms.quality_label,
+                    ms.bitrate, ms.duration_ticks, ms.is_default, ms.probe_status,
+                    mt.id AS stream_id, mt.stream_index, mt.stream_type,
+                    mt.codec, mt.language, mt.title AS stream_title,
+                    mt.details_json AS stream_details_json,
+                    mt.is_external AS stream_is_external,
+                    mt.is_default AS stream_is_default,
+                    mt.is_forced AS stream_is_forced
+             FROM ranked
+             JOIN media_items mi ON mi.id = ranked.id
+             LEFT JOIN media_sources ms
+               ON ms.item_id = mi.id
+              AND EXISTS (
+                  SELECT 1 FROM filesystem_entries fe
+                  WHERE fe.id = ms.filesystem_entry_id AND fe.is_missing = 0
+              )
+             LEFT JOIN media_streams mt ON mt.media_source_id = ms.id
+             ORDER BY ranked.recommendation_score DESC, mi.added_at DESC,
+                      mi.sort_title, mi.id, ms.id, mt.stream_index"
+        );
+        let mut binds = Vec::with_capacity(library_ids.len() + content_restriction_binds.len() + 8);
+        binds.push(CatalogBind::Real(median_rating));
+        binds.push(CatalogBind::Integer(current_year));
+        binds.push(CatalogBind::Text(&current_year_prefix));
+        binds.push(CatalogBind::Integer(previous_year));
+        binds.push(CatalogBind::Text(&previous_year_prefix));
+        binds.push(CatalogBind::Text(user_id));
+        binds.extend(library_ids.iter().map(|value| CatalogBind::Text(value)));
+        binds.extend(content_restriction_binds);
+        binds.push(CatalogBind::Integer(limit));
+        binds.push(CatalogBind::Integer(offset));
+        self.fetch_catalog_rows(&query, &binds).await
+    }
+
+    pub(crate) async fn count_catalog_children(
+        &self,
+        parent_id: &str,
+        item_types: &str,
+        content_restrictions: Option<&UserContentRestrictions>,
+    ) -> Result<i64, StorageError> {
+        let item_types = item_types
+            .split(',')
+            .map(str::trim)
+            .filter(|item_type| !item_type.is_empty())
+            .collect::<Vec<_>>();
+        if item_types.is_empty() {
+            return Ok(0);
+        }
+        let placeholders = sql_placeholders(item_types.len());
+        let mut content_restriction_predicate = String::new();
+        let mut content_restriction_binds = Vec::new();
+        append_content_restriction_predicate(
+            &mut content_restriction_predicate,
+            &mut content_restriction_binds,
+            content_restrictions,
+        );
+        let query = format!(
+            "SELECT COUNT(*) FROM media_items mi
+             JOIN libraries l ON l.id = mi.library_id AND l.is_enabled = 1
+             WHERE mi.parent_id = ? AND mi.item_type IN ({placeholders}) AND mi.removed_at IS NULL
+               {CATALOG_VISIBLE_PREDICATE}{content_restriction_predicate}"
+        );
+        let mut statement = self
+            .query_scalar::<i64>(sqlx::AssertSqlSafe(query))
+            .bind(parent_id);
+        for item_type in item_types {
+            statement = statement.bind(item_type);
+        }
+        statement = bind_catalog_values(statement, content_restriction_binds);
+        statement
+            .fetch_one(&self.pool)
+            .await
+            .map_err(self.sqlx_err())
+    }
+
+    pub(crate) async fn list_episode_counts(
+        &self,
+        item_ids: &[String],
+        content_restrictions: Option<&UserContentRestrictions>,
+    ) -> Result<HashMap<String, i64>, StorageError> {
+        if item_ids.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let mut content_restriction_predicate = String::new();
+        let mut content_restriction_binds = Vec::new();
+        append_content_restriction_predicate_for_item_alias(
+            &mut content_restriction_predicate,
+            &mut content_restriction_binds,
+            content_restrictions,
+            "child",
+        );
+        let placeholders = sql_placeholders(item_ids.len());
+        let query = format!(
+            "SELECT parent.id,
+                    COUNT(DISTINCT CASE
+                        WHEN parent.item_type = 'SERIES' THEN
+                            COALESCE(CAST(child.season_number AS TEXT), '') || ':' ||
+                            COALESCE(CAST(child.episode_number AS TEXT), child.id)
+                        ELSE COALESCE(CAST(child.episode_number AS TEXT), child.id)
+                    END) AS episode_count
+             FROM media_items parent
+             JOIN libraries l ON l.id = parent.library_id AND l.is_enabled = 1
+             LEFT JOIN media_items child
+               ON child.item_type = 'EPISODE' AND child.removed_at IS NULL
+              AND ((parent.item_type = 'SERIES' AND child.series_id = parent.id)
+                OR (parent.item_type = 'SEASON' AND child.parent_id = parent.id))
+              AND child.has_available_source = 1{content_restriction_predicate}
+             WHERE parent.id IN ({placeholders})
+               AND parent.item_type IN ('SERIES', 'SEASON')
+               AND parent.removed_at IS NULL
+             GROUP BY parent.id"
+        );
+        let mut statement = self.query_as::<(String, i64)>(sqlx::AssertSqlSafe(query));
+        statement = bind_catalog_values(statement, content_restriction_binds);
+        for item_id in item_ids {
+            statement = statement.bind(item_id);
+        }
+        statement
+            .fetch_all(&self.pool)
+            .await
+            .map(|rows| rows.into_iter().collect())
+            .map_err(self.sqlx_err())
+    }
+
+    pub(crate) async fn list_unplayed_episode_counts(
+        &self,
+        user_id: &str,
+        item_ids: &[String],
+    ) -> Result<HashMap<String, i64>, StorageError> {
+        if item_ids.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let placeholders = sql_placeholders(item_ids.len());
+        let query = format!(
+            "SELECT parent.id,
+                    COUNT(DISTINCT CASE
+                        WHEN COALESCE(user_state.is_played, 0) = 0 THEN
+                            CASE
+                                WHEN parent.item_type = 'SERIES' THEN
+                                    COALESCE(CAST(child.season_number AS TEXT), '') || ':' ||
+                                    COALESCE(CAST(child.episode_number AS TEXT), child.id)
+                                ELSE COALESCE(CAST(child.episode_number AS TEXT), child.id)
+                            END
+                    END) AS unplayed_episode_count
+             FROM media_items parent
+             JOIN libraries l ON l.id = parent.library_id AND l.is_enabled = 1
+             LEFT JOIN media_items child
+               ON child.item_type = 'EPISODE' AND child.removed_at IS NULL
+              AND ((parent.item_type = 'SERIES' AND child.series_id = parent.id)
+                OR (parent.item_type = 'SEASON' AND child.parent_id = parent.id))
+              AND EXISTS (
+                  SELECT 1
+                  FROM media_sources child_source
+                  JOIN filesystem_entries child_entry
+                    ON child_entry.id = child_source.filesystem_entry_id
+                  WHERE child_source.item_id = child.id
+                    AND child_entry.is_missing = 0
+              )
+             LEFT JOIN user_item_state user_state
+               ON user_state.item_id = child.id AND user_state.user_id = ?
+             WHERE parent.id IN ({placeholders})
+               AND parent.item_type IN ('SERIES', 'SEASON')
+               AND parent.removed_at IS NULL
+             GROUP BY parent.id"
+        );
+        let mut statement = self
+            .query_as::<(String, i64)>(sqlx::AssertSqlSafe(query))
+            .bind(user_id);
+        for item_id in item_ids {
+            statement = statement.bind(item_id);
+        }
+        statement
+            .fetch_all(&self.pool)
+            .await
+            .map(|rows| rows.into_iter().collect())
+            .map_err(self.sqlx_err())
+    }
+
+    pub(crate) async fn list_catalog_children(
+        &self,
+        parent_id: &str,
+        item_types: &str,
+        sort: Option<(CatalogSort, bool)>,
+        content_restrictions: Option<&UserContentRestrictions>,
+        offset: i64,
+        limit: i64,
+    ) -> Result<Vec<StoredCatalogRow>, StorageError> {
+        let item_types = item_types
+            .split(',')
+            .map(str::trim)
+            .filter(|item_type| !item_type.is_empty())
+            .collect::<Vec<_>>();
+        if item_types.is_empty() {
+            return Ok(Vec::new());
+        }
+        let placeholders = sql_placeholders(item_types.len());
+        let item_order = sort
+            .map(|(sort_by, descending)| catalog_item_order(sort_by, descending))
+            .unwrap_or_else(|| {
+                "mi.season_number, mi.episode_number, mi.sort_title, mi.id".to_owned()
+            });
+        let mut content_restriction_predicate = String::new();
+        let mut content_restriction_binds = Vec::new();
+        append_content_restriction_predicate(
+            &mut content_restriction_predicate,
+            &mut content_restriction_binds,
+            content_restrictions,
+        );
+        let query = format!(
+            "SELECT mi.id AS item_id, mi.library_id, mi.item_type,
+                    mi.parent_id, mi.series_id, mi.season_number, mi.episode_number,
+                    mi.title, mi.sort_title, mi.original_title, mi.overview,
+                    mi.production_year, mi.rating, mi.rating_source, mi.runtime_ticks,
+                    mi.added_at, mi.updated_at,
+                    (SELECT id FROM item_images WHERE item_id = mi.id AND image_type = 'POSTER'
+                     ORDER BY image_index LIMIT 1) AS poster_image_tag,
+                    (SELECT id FROM item_images WHERE item_id = mi.id AND image_type = 'FANART'
+                     ORDER BY image_index LIMIT 1) AS fanart_image_tag,
+                    (SELECT id FROM item_images WHERE item_id = mi.id AND image_type = 'THUMB'
+                     ORDER BY image_index LIMIT 1) AS thumb_image_tag,
+                    (SELECT id FROM item_images WHERE item_id = mi.id AND image_type = 'LOGO'
+                     ORDER BY image_index LIMIT 1) AS logo_image_tag,
+                    (SELECT fe.relative_path FROM filesystem_entries fe
+                     WHERE fe.id = ms.filesystem_entry_id) AS source_relative_path,
+                    ms.id AS source_id, ms.source_kind, ms.container, ms.size, ms.external_url,
+                    ms.edition_name, ms.quality_label,
+                    ms.bitrate, ms.duration_ticks, ms.is_default, ms.probe_status,
+                    mt.id AS stream_id, mt.stream_index, mt.stream_type,
+                    mt.codec, mt.language, mt.title AS stream_title,
+                    mt.details_json AS stream_details_json,
+                    mt.is_external AS stream_is_external,
+                    mt.is_default AS stream_is_default,
+                    mt.is_forced AS stream_is_forced
+             FROM (
+                 -- Page over items first: joining sources and streams before LIMIT would
+                 -- paginate the joined rows, so a multi-source item could push other items
+                 -- off the page and appear again on the next one.
+                 SELECT mi.id AS item_id
+                 FROM media_items mi
+                 JOIN libraries l ON l.id = mi.library_id AND l.is_enabled = 1
+                 WHERE mi.parent_id = ? AND mi.item_type IN ({placeholders})
+                   AND mi.removed_at IS NULL
+                   {CATALOG_VISIBLE_PREDICATE}{content_restriction_predicate}
+                 ORDER BY {item_order}
+                 LIMIT ? OFFSET ?
+             ) page
+             JOIN media_items mi ON mi.id = page.item_id
+             JOIN libraries l ON l.id = mi.library_id AND l.is_enabled = 1
+             LEFT JOIN media_sources ms
+               ON ms.item_id = mi.id
+              AND EXISTS (
+                  SELECT 1 FROM filesystem_entries fe
+                  WHERE fe.id = ms.filesystem_entry_id AND fe.is_missing = 0
+              )
+             LEFT JOIN media_streams mt ON mt.media_source_id = ms.id
+             ORDER BY {item_order}, ms.id, mt.stream_index"
+        );
+        let mut binds = Vec::with_capacity(item_types.len() + content_restriction_binds.len() + 3);
+        binds.push(CatalogBind::Text(parent_id));
+        binds.extend(item_types.into_iter().map(CatalogBind::Text));
+        binds.extend(content_restriction_binds);
+        binds.push(CatalogBind::Integer(limit));
+        binds.push(CatalogBind::Integer(offset));
+        self.fetch_catalog_rows(&query, &binds).await
+    }
+
+    pub(crate) async fn list_series_episode_ids(
+        &self,
+        series_id: &str,
+        season_id: Option<&str>,
+        content_restrictions: Option<&UserContentRestrictions>,
+        offset: i64,
+        limit: i64,
+    ) -> Result<(Vec<String>, i64), StorageError> {
+        let mut content_restriction_predicate = String::new();
+        let mut content_restriction_binds = Vec::new();
+        append_content_restriction_predicate(
+            &mut content_restriction_predicate,
+            &mut content_restriction_binds,
+            content_restrictions,
+        );
+        let season_filter = if season_id.is_some() {
+            " AND mi.parent_id = ?"
+        } else {
+            ""
+        };
+        let count_sql = format!(
+            "SELECT COUNT(*)
+             FROM media_items mi
+             JOIN libraries l ON l.id = mi.library_id AND l.is_enabled = 1
+             WHERE mi.series_id = ? AND mi.item_type = 'EPISODE'
+               AND mi.removed_at IS NULL{season_filter}
+               {CATALOG_VISIBLE_PREDICATE}{content_restriction_predicate}"
+        );
+        let mut count_statement = self
+            .query_scalar::<i64>(sqlx::AssertSqlSafe(count_sql))
+            .bind(series_id);
+        if let Some(season_id) = season_id {
+            count_statement = count_statement.bind(season_id);
+        }
+        count_statement =
+            bind_catalog_values(count_statement, content_restriction_binds.iter().copied());
+        let total = count_statement
+            .fetch_one(&self.pool)
+            .await
+            .map_err(self.sqlx_err())?;
+        let list_sql = format!(
+            "SELECT mi.id
+             FROM media_items mi
+             JOIN libraries l ON l.id = mi.library_id AND l.is_enabled = 1
+             WHERE mi.series_id = ? AND mi.item_type = 'EPISODE'
+               AND mi.removed_at IS NULL{season_filter}
+               {CATALOG_VISIBLE_PREDICATE}{content_restriction_predicate}
+             ORDER BY mi.season_number, mi.episode_number, mi.sort_title, mi.id
+             LIMIT ? OFFSET ?"
+        );
+        let mut list_statement = self
+            .query_scalar::<String>(sqlx::AssertSqlSafe(list_sql))
+            .bind(series_id);
+        if let Some(season_id) = season_id {
+            list_statement = list_statement.bind(season_id);
+        }
+        list_statement =
+            bind_catalog_values(list_statement, content_restriction_binds.iter().copied());
+        let rows = list_statement
+            .bind(limit)
+            .bind(offset)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(self.sqlx_err())?;
+        Ok((rows, total))
+    }
+
+    pub(crate) async fn list_resume_items_with_total(
+        &self,
+        query: &ResumeItemsQuery<'_>,
+        latest_episode_per_series: bool,
+    ) -> Result<(Vec<StoredCatalogRow>, i64), StorageError> {
+        self.list_resume_items_with_next_episode(query, latest_episode_per_series, false)
+            .await
+    }
+}

@@ -37,7 +37,7 @@ mod outbox_signals;
 pub(crate) use outbox_signals::OutboxSignals;
 #[path = "auth_sessions.rs"]
 mod auth_sessions;
-#[path = "catalog.rs"]
+#[path = "catalog/mod.rs"]
 mod catalog;
 #[path = "chapters.rs"]
 mod chapters;
@@ -142,7 +142,7 @@ mod playback_history_archive;
 #[path = "user_series_next.rs"]
 mod user_series_next;
 pub(crate) use user_series_next::ResumePointerQuery;
-#[path = "users.rs"]
+#[path = "users/mod.rs"]
 mod users;
 #[path = "watch_state_archive.rs"]
 mod watch_state_archive;
