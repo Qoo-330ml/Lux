@@ -35,12 +35,30 @@ pub(crate) use auth_cache::{AuthCacheEpochSnapshot, AuthCacheEpochs};
 #[path = "outbox_signals.rs"]
 mod outbox_signals;
 pub(crate) use outbox_signals::OutboxSignals;
+#[path = "auth_sessions.rs"]
+mod auth_sessions;
 #[path = "catalog.rs"]
 mod catalog;
+#[path = "chapters.rs"]
+mod chapters;
+#[path = "danmaku.rs"]
+mod danmaku;
 #[path = "database_cleanup.rs"]
 mod database_cleanup;
 #[path = "database_diagnostics.rs"]
 mod database_diagnostics;
+#[path = "global_collections.rs"]
+mod global_collections;
+#[path = "item_images.rs"]
+mod item_images;
+#[path = "nfo_index.rs"]
+mod nfo_index;
+#[path = "recommendations.rs"]
+mod recommendations;
+#[path = "scheduled_tasks.rs"]
+mod scheduled_tasks;
+#[path = "server_settings.rs"]
+mod server_settings;
 pub use database_diagnostics::DatabaseDiagnosticsSnapshot;
 #[path = "database_maintenance.rs"]
 mod database_maintenance;
@@ -1750,108 +1768,6 @@ impl Database {
             DatabaseBackend::Sqlite => "MIN",
             DatabaseBackend::Postgres => "LEAST",
         }
-    }
-
-    pub(crate) async fn recommendation_rating_median(
-        &self,
-        library_ids: &[String],
-    ) -> Result<f64, StorageError> {
-        let mut cache_key = library_ids.to_vec();
-        cache_key.sort_unstable();
-        cache_key.dedup();
-        let now = current_unix_timestamp();
-        {
-            // Only the map lookup happens under the lock; the queries below run without it so a
-            // slow database does not serialize unrelated cache readers.
-            let cache = self.recommendation_rating_median_cache.lock().await;
-            if let Some(entry) = cache.values.get(&cache_key)
-                && recommendation_rating_cache_is_fresh(now, entry.calculated_at)
-            {
-                return Ok(entry.value);
-            }
-        }
-
-        let persistent_key = cache_key.join("\u{001f}");
-        if let Some(row) = self
-            .query(
-                "SELECT median_rating, calculated_at
-                 FROM recommendation_rating_cache
-                 WHERE cache_key = ?",
-            )
-            .bind(&persistent_key)
-            .fetch_optional(&self.pool)
-            .await
-            .map_err(self.sqlx_err())?
-        {
-            let row = RecommendationRatingMedianRow::from_row(&row).map_err(self.sqlx_err())?;
-            if recommendation_rating_cache_is_fresh(now, row.calculated_at) {
-                let median = row.median_rating;
-                self.recommendation_rating_median_cache
-                    .lock()
-                    .await
-                    .values
-                    .insert(
-                        cache_key,
-                        RecommendationRatingMedianEntry {
-                            value: median,
-                            calculated_at: row.calculated_at,
-                        },
-                    );
-                return Ok(median);
-            }
-        }
-
-        let placeholders = sql_placeholders(cache_key.len());
-        let query = format!(
-            "SELECT COALESCE(AVG(rating), 0.0)
-             FROM (
-                 SELECT mi.rating,
-                        ROW_NUMBER() OVER (ORDER BY mi.rating, mi.id) AS rating_rank,
-                        COUNT(*) OVER () AS rating_count
-                 FROM media_items mi
-                 JOIN libraries l ON l.id = mi.library_id AND l.is_enabled = 1
-                 WHERE mi.removed_at IS NULL{CATALOG_VISIBLE_PREDICATE}
-                   AND mi.item_type IN ('MOVIE', 'SERIES')
-                   AND mi.library_id IN ({placeholders})
-                   AND mi.rating IS NOT NULL
-             ) AS rating_values
-             WHERE rating_rank IN ((rating_count + 1) / 2, (rating_count + 2) / 2)"
-        );
-        let mut statement = self.query_scalar::<f64>(sqlx::AssertSqlSafe(query));
-        for library_id in &cache_key {
-            statement = statement.bind(library_id);
-        }
-        let median = statement
-            .fetch_one(&self.pool)
-            .await
-            .map_err(self.sqlx_err())?;
-        let calculated_at = current_unix_timestamp();
-        self.query(
-            "INSERT INTO recommendation_rating_cache
-                 (cache_key, median_rating, calculated_at)
-             VALUES (?, ?, ?)
-             ON CONFLICT(cache_key) DO UPDATE SET
-                 median_rating = excluded.median_rating,
-                 calculated_at = excluded.calculated_at",
-        )
-        .bind(&persistent_key)
-        .bind(median)
-        .bind(calculated_at)
-        .execute(&self.pool)
-        .await
-        .map_err(self.sqlx_err())?;
-        self.recommendation_rating_median_cache
-            .lock()
-            .await
-            .values
-            .insert(
-                cache_key,
-                RecommendationRatingMedianEntry {
-                    value: median,
-                    calculated_at,
-                },
-            );
-        Ok(median)
     }
 
     pub async fn schema_version(&self) -> Result<i64, StorageError> {
