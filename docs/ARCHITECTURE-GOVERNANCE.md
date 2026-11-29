@@ -113,7 +113,11 @@ Lux is a single-process modular monolith (ADR-001, ADR-003, ADR-030) with strict
 | **Track 2A** | Rust Storage | Decompose `catalog.rs` (15,670→10,560L, -5,110L), `library.rs` (3,883→2,240L, -1,643L), `users.rs` (5,465→5,211L, -254L), and `repository.rs` into 9 cohesive `impl Database` subdomain modules (`auth_sessions`, `chapters`, `danmaku`, `global_collections`, `item_images`, `nfo_index`, `recommendations`, `scheduled_tasks`, `server_settings`); 0 backend-branch growth (247) | Done | `b36b5a64` |
 | **Track 2B** | Web CSS & UI | Deduplicate all 10 cross-file CSS selector collisions (`react.css` / `admin.css` / `plugin-library.css` / `MediaDeleteDialog.css`); move `LuxSelect.tsx` into `components/ui/LuxSelect.tsx` & migrate all 9 callers; unify Emby migration `ReportStatus`/`EmptyState`/`statusLabel` helpers | Done | `c9a9f691` |
 | **Track 2C** | Web Page Splits | Decompose 4 oversized pages into 14 cohesive submodules with 0 circular imports: `AdminOperationsPage.tsx` (1,351→344L), `RegisteredPlansWorkbench.tsx` (1,193→537L), `AdminLibrariesPage.tsx` (888→247L), `AccountPage.tsx` (865→488L) | Done | `5c140d21` |
-| **Stage 3+** | Roadmap | See §5 below for Stage 3 (Track 3A / 3B) and Stage 4 (owner-gated decisions) | Planned | — |
+| **Track 3B.2** | Rust Toolchain | Resolve all 38 pre-existing Rust 1.100 Clippy/deprecation warnings across `lib`, `bins`, and all integration test targets (`Box<Response>` for 27 API guard helpers, `Box<WorkerResult>`, `as_chunks`, single-element loop, test `compare_exchange_weak` & borrow/complexity/naming cleanups) — zero-flag `cargo clippy --all-targets --all-features -- -D warnings` is now 100% green | Done | `8fd07632` |
+| **Track 3A.1** | Rust API (`playback`) | Decompose `src/api/playback.rs` (6,974→116L facade) into 5 cohesive protocol modules (`emby_info`, `emby_sessions`, `emby_transcode`, `lux_web`, `user_item_flags`) + `playback/tests.rs` | Done | `08aa481f` |
+| **Track 3A.2** | Rust API (`emby_catalog`) | Decompose `src/api/emby_catalog.rs` (7,998→46L facade) into 6 cohesive domain modules (`query`, `views_and_facets`, `listing`, `item_detail`, `item_dto`, `streams_and_libraries_dto`) + `emby_catalog/tests.rs` | Done | `b9c59810`, `b76d81d9` |
+| **Track 3A.3** | API→Storage Gate | Add per-file `API_DIRECT_DATABASE_BUDGET` ratchet in `scripts/check-arch-boundaries.py` (144 existing sites across 24 files; strict 0 ceiling for all other `src/api/**` files) + 2 new unit tests (11/11 pass) | Done | `4357bce2` |
+| **Stage 4** | Owner-Gated | See §4 & §5 below for owner-gated items (`repository_tests.rs` split, `ts-rs` expansion, §4 dependency/contract/CSS decisions) | Planned | — |
 
 ### Stage 1 Verification Snapshot (`arm64` / `aarch64-apple-darwin`)
 
@@ -136,6 +140,19 @@ Lux is a single-process modular monolith (ADR-001, ADR-003, ADR-030) with strict
   - `python3 scripts/check-migration-parity.py` (**186 paired, 50 SQLite-only, 19 PG-only**) — **PASS**
 - **Rust (Track 2A)**: `cargo fmt --all -- --check`, `cargo build --locked` (0 prod warnings), `cargo test --locked --lib -- storage::repository::catalog:: storage::repository::users::tests::` (**66/66 passed**), `cargo test --locked --test storage` (**124/124 passed**, 1 ignored) — **PASS**
 - **Web (Tracks 2B & 2C)**: `pnpm --dir web build` (`tsc --noEmit` + Vite + gzip) + `pnpm --dir web test` (**167/167 Node contract tests**, **174/174 Vitest suites / 1,640/1,640 tests**) — **PASS**
+- **Internal disk safety (`docs/BUILD-OUTPUT-LOCATIONS.md` §6)**: `/private/tmp` stayed at `450M` (0 growth); `/` at 28% (34Gi free); all artifacts remained on `/Volumes/Toshiba`.
+
+### Stage 3 Verification Snapshot (`arm64` / `aarch64-apple-darwin`)
+
+- **Rust format & zero-flag Clippy**: `cargo fmt --all -- --check` and `cargo clippy --locked --all-targets --all-features -- -D warnings` (Rust 1.100.0) — **PASS (0 errors, 0 code warnings across lib, bins, and all integration tests)**.
+- **Automated governance & contract gates**:
+  - `python3 scripts/check-arch-boundaries.py` (**309 Rust prod files + 286 Web TS/TSX files**, including per-file `API_DIRECT_DATABASE_BUDGET` ratchet) + **11/11 unit tests** — **PASS**
+  - `python3 scripts/check-backend-branches.py` (**22 files / 247 branches**) — **PASS**
+  - `python3 scripts/check-migration-parity.py` (**186 paired, 50 SQLite-only, 19 PG-only**) — **PASS**
+- **Rust Tests**:
+  - Track 3B.2 targeted suite: **98/98 `--lib`** (`discovery`, `config::database`, `chapter_detector`, `people`), **3/3 `--test emby discovery::`**, **10/10 `--test scanner scheduled_tasks::`** — **PASS**
+  - Track 3A.1 (`playback`): **38/38 `--lib api::legacy::playback::`**, **33/33 `--test playback`** (2 macOS FSEvents ignored) — **PASS**
+  - Track 3A.2 (`emby_catalog`): **49/49 `--lib api::legacy::emby_catalog::`**, **131/131 `--test emby`** — **PASS**
 - **Internal disk safety (`docs/BUILD-OUTPUT-LOCATIONS.md` §6)**: `/private/tmp` stayed at `450M` (0 growth); `/` at 28% (34Gi free); all artifacts remained on `/Volumes/Toshiba`.
 
 ---
@@ -183,21 +200,19 @@ Each follow-up workstream below is designed to be **independently shippable**, *
   3. `AdminLibrariesPage.tsx` (888→247L) → `libraries/ScraperListEditor.tsx` (147L), `libraries/GlobalStrategyPanel.tsx` (187L), `libraries/LibraryAdminCard.tsx` (366L).
   4. `AccountPage.tsx` (865→488L) → `sections/AccountSectionPrimitives.tsx` (72L), `sections/useAccountPreferencesSync.ts` (206L), `sections/AvatarEditorSection.tsx` (188L), `sections/PasswordChangeForm.tsx` (51L).
 
-### Track 3A — Rust API Giant File Splits & API→Storage Boundary Tightening (Medium Risk)
+### Track 3A — Rust API Giant File Splits & API→Storage Ratchet — **Completed (`08aa481f`, `b9c59810`, `4357bce2`, `b76d81d9`)**
 
-- **Problem**: `src/api/emby_catalog.rs` (7,998L), `src/api/playback.rs` (6,960L), `src/api/media.rs` (5,648L), and `src/api/legacy.rs` (3,585L) remain large; several handlers still invoke `state.database().*` directly instead of going through application services.
-- **Approach**:
-  1. Split `src/api/playback.rs` along protocol boundaries: `emby_playback.rs`, `lux_playback.rs`, `playback_stream.rs`, and `user_item_flags.rs` (preserving existing `pub(super)` exports).
-  2. Split `src/api/emby_catalog.rs` into `emby_items.rs`, `emby_resume.rs`, `emby_people.rs`, and `emby_dto.rs`.
-  3. Move remaining business-rule DB sequences in `src/api/admin/*` (e.g., user sessions, device revocation, settings mutations) into `src/application/` services, then add a baseline-ratchet rule in `scripts/check-arch-boundaries.py` capping `state.database()` occurrences in `src/api/`.
-- **Verification**: `cargo fmt --check`, `check-arch-boundaries.py`, full `--test emby`, `--test playback`, `--test admin`, `--test api_web`.
+- **Result**:
+  1. `src/api/playback.rs` (6,974→116L facade) → `playback/emby_info.rs` (1,348L), `playback/emby_sessions.rs` (1,405L), `playback/emby_transcode.rs` (726L), `playback/lux_web.rs` (1,970L), `playback/user_item_flags.rs` (238L), `playback/tests.rs` (1,254L).
+  2. `src/api/emby_catalog.rs` (7,998→46L facade) → `emby_catalog/query.rs` (937L), `emby_catalog/views_and_facets.rs` (844L), `emby_catalog/listing.rs` (1,606L), `emby_catalog/item_detail.rs` (1,108L), `emby_catalog/item_dto.rs` (1,396L), `emby_catalog/streams_and_libraries_dto.rs` (1,006L), `emby_catalog/tests.rs` (1,130L).
+  3. Added per-file `API_DIRECT_DATABASE_BUDGET` ratchet in `scripts/check-arch-boundaries.py` (capping the 144 existing `.database()` calls across 24 files and enforcing 0 for all other `src/api/**` files). Remaining large files (`src/api/media.rs` 5,645L, `src/api/legacy.rs` 3,597L) and incremental migration of budgeted `admin_users.rs` (35) / `users.rs` (21) / `media.rs` (17) / `emby_handlers.rs` (15) DB calls into `src/application/` can now proceed safely one file at a time with automated ratchet enforcement.
 
-### Track 3B — Developer Velocity, Toolchain Hygiene & Contract Sync (Medium Effort)
+### Track 3B — Developer Velocity, Toolchain Hygiene & Contract Sync
 
-- **Items**:
-  1. **Split `src/storage/repository_tests.rs` (38,935L)** into domain files under `tests/storage/` (after owner sign-off on `docs/TEST-TARGETS.md` update) to dramatically cut `cargo test --lib` compile times (~1m → <15s).
-  2. **Rust 1.100 Clippy Cleanup**: Resolve the 32 pre-existing `clippy::result_large_err` (box `Response` in internal `Result<T, Box<Response>>` helpers), `clippy::chunks_exact_to_as_chunks` (3 sites), `clippy::single_element_loop` (1 site), and `tests/scanner/scheduled_tasks.rs:49` `AtomicUsize::fetch_update` deprecation so `cargo clippy --locked --all-targets --all-features -- -D warnings` passes with zero flags on Rust 1.100+.
-  3. **Incremental `ts-rs` expansion**: Generate TypeScript DTOs for `Admin*` and `Media*` families per `docs/API-TYPES-SYNC.md` so `web/src/lib/api/types.ts` stops drifting manually.
+- **Track 3B.2 (Rust 1.100 Clippy Cleanup) — Completed (`8fd07632`, `b76d81d9`)**: Zero-flag `cargo clippy --locked --all-targets --all-features -- -D warnings` is now 100% green across `lib`, `bins`, and every integration test target.
+- **Remaining Items (Owner-Gated / Incremental)**:
+  1. **Track 3B.1 — Split `src/storage/repository_tests.rs` (38,936L)** into domain files under `tests/storage/` (pending owner sign-off on `docs/TEST-TARGETS.md` update) to dramatically cut `cargo test --lib` compile times (~1m → <15s).
+  2. **Track 3B.3 — Incremental `ts-rs` expansion**: Generate TypeScript DTOs for `Admin*` and `Media*` families per `docs/API-TYPES-SYNC.md` so `web/src/lib/api/types.ts` stops drifting manually.
 
 ### Track 4 — Owner-Gated Decisions (Requires Explicit Approval First)
 
@@ -209,5 +224,5 @@ Each follow-up workstream below is designed to be **independently shippable**, *
 |---|---|---|
 | **Wave 1 (Stage 2)** | **Track 2A** (Rust Storage split) ∥ **Track 2B** (Web CSS/UI) | **Done** (`b36b5a64`, `c9a9f691`). |
 | **Wave 2 (Stage 2)** | **Track 2C** (Web page splits) | **Done** (`5c140d21`). |
-| **Wave 3 (Stage 3)** | **Track 3B.2** (Rust 1.100 Clippy cleanup) ∥ **Track 3A** (Rust API splits: `playback.rs`, `emby_catalog.rs`, API→Storage ratchet) | Restores clean zero-flag `clippy --all-targets -D warnings` and decomposes the largest remaining Rust API files. |
-| **Wave 4 (Stage 3–4)** | **Track 3B.1** (`repository_tests.rs` split, pending sign-off) ∥ **Track 3B.3** (`ts-rs` expansion) ∥ **Track 4** (Owner-approved §4 decisions) | Executed only after explicit owner confirmation on test-target changes and §4 items. |
+| **Wave 3 (Stage 3)** | **Track 3B.2** (Rust 1.100 Clippy cleanup) ∥ **Track 3A** (`playback.rs` & `emby_catalog.rs` splits + API→Storage ratchet) | **Done** (`8fd07632`, `08aa481f`, `b9c59810`, `4357bce2`, `b76d81d9`). |
+| **Wave 4 (Stage 4)** | **Track 3B.1** (`repository_tests.rs` split, pending sign-off) ∥ **Track 3B.3** (`ts-rs` expansion) ∥ **Track 4** (Owner-approved §4 decisions) | Executed only after explicit owner confirmation on test-target changes and §4 items. |
