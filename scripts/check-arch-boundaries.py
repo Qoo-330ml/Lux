@@ -134,7 +134,6 @@ API_DIRECT_DATABASE_BUDGET: dict[str, int] = {
     "src/api/emby_catalog/listing.rs": 2,
     "src/api/emby_catalog/views_and_facets.rs": 2,
     "src/api/emby_handlers.rs": 15,
-    "src/api/legacy.rs": 1,
     "src/api/lux_people.rs": 3,
     "src/api/media/images.rs": 1,
     "src/api/media/lux_catalog.rs": 10,
@@ -144,6 +143,7 @@ API_DIRECT_DATABASE_BUDGET: dict[str, int] = {
     "src/api/playback/emby_sessions.rs": 5,
     "src/api/playback/lux_web.rs": 4,
     "src/api/playback/user_item_flags.rs": 2,
+    "src/api/state.rs": 1,
     "src/api/users.rs": 21,
 }
 
