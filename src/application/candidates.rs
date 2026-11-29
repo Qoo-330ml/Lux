@@ -1,7 +1,7 @@
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     fmt,
-    sync::{Arc, OnceLock, Weak},
+    sync::Arc,
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tokio::{
-    sync::{Mutex, OwnedMutexGuard, Semaphore},
+    sync::{OwnedMutexGuard, Semaphore},
     task::JoinSet,
 };
 
@@ -61,26 +61,15 @@ const CAPABILITY_TRAILERS: &str = "TRAILERS";
 const CANDIDATE_METADATA_DETAILS_VERSION: u64 = 2;
 const COMPLETENESS_INPUT_VERSION: u64 = 1;
 
-static METADATA_SELECTION_ITEM_LOCKS: OnceLock<Mutex<HashMap<String, Weak<Mutex<()>>>>> =
-    OnceLock::new();
+static METADATA_SELECTION_ITEM_LOCKS: std::sync::LazyLock<
+    crate::application::keyed_lock::KeyedAsyncLocks<String>,
+> = std::sync::LazyLock::new(crate::application::keyed_lock::KeyedAsyncLocks::new);
 
 /// Serializes the complete read/write/select sequence for one item across every service clone.
 /// The database update remains the final cross-process guard; this lock prevents another Lux
 /// writer in the same process from turning an ordinary concurrent confirmation into an NFO race.
 async fn acquire_metadata_selection_lock(item_id: &str) -> OwnedMutexGuard<()> {
-    let locks = METADATA_SELECTION_ITEM_LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
-    let lock = {
-        let mut locks = locks.lock().await;
-        locks.retain(|_, lock| lock.strong_count() > 0);
-        if let Some(lock) = locks.get(item_id).and_then(Weak::upgrade) {
-            lock
-        } else {
-            let lock = Arc::new(Mutex::new(()));
-            locks.insert(item_id.to_owned(), Arc::downgrade(&lock));
-            lock
-        }
-    };
-    lock.lock_owned().await
+    METADATA_SELECTION_ITEM_LOCKS.acquire(item_id).await
 }
 
 /// Capability and image attempt history for one item.
@@ -2052,11 +2041,7 @@ fn candidate_expiry() -> Option<i64> {
 }
 
 fn current_unix_timestamp() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .ok()
-        .and_then(|duration| i64::try_from(duration.as_secs()).ok())
-        .unwrap_or_default()
+    crate::clock::unix_timestamp()
 }
 
 fn capability_error_is_permanent(error: &ScraperError) -> bool {

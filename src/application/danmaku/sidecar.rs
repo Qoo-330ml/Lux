@@ -10,11 +10,7 @@ use std::{
 };
 
 use sha2::{Digest, Sha256};
-use tokio::{
-    fs::{self, OpenOptions},
-    io::{AsyncReadExt, AsyncWriteExt},
-};
-use uuid::Uuid;
+use tokio::{fs, io::AsyncReadExt};
 
 use super::{
     DanmakuService, DanmakuServiceError,
@@ -35,67 +31,32 @@ pub async fn atomic_write_danmaku_xml(
     overwrite: bool,
 ) -> Result<(), DanmakuWriteError> {
     validate_danmaku_xml(bytes).map_err(DanmakuWriteError::InvalidXml)?;
-    let parent = target.parent().unwrap_or_else(|| Path::new("."));
-    let target_type = fs::symlink_metadata(target).await;
-    match target_type {
-        Ok(metadata) if metadata.file_type().is_symlink() => {
-            return Err(DanmakuWriteError::SymlinkTarget);
+    crate::application::fs_atomic::write_file_atomically(
+        target,
+        bytes,
+        crate::application::fs_atomic::AtomicWriteOptions {
+            temp_suffix: "danmaku.xml.tmp",
+            reject_symlink_target: true,
+            overwrite,
+            private_mode_0600: false,
+            require_parent_and_name: false,
+        },
+    )
+    .await
+    .map_err(|error| match error {
+        crate::application::fs_atomic::AtomicWriteError::SymlinkTarget(_) => {
+            DanmakuWriteError::SymlinkTarget
         }
-        Ok(_) if !overwrite => return Err(DanmakuWriteError::AlreadyExists),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => return Err(DanmakuWriteError::Io(error.to_string())),
-        Ok(_) => {}
-    }
-
-    let temporary = parent.join(format!(".lux-{}.danmaku.xml.tmp", Uuid::now_v7()));
-    let result = async {
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&temporary)
-            .await
-            .map_err(|error| DanmakuWriteError::Io(error.to_string()))?;
-        file.write_all(bytes)
-            .await
-            .map_err(|error| DanmakuWriteError::Io(error.to_string()))?;
-        file.sync_all()
-            .await
-            .map_err(|error| DanmakuWriteError::Io(error.to_string()))?;
-        drop(file);
-
-        if !overwrite {
-            match fs::symlink_metadata(target).await {
-                Ok(metadata) if metadata.file_type().is_symlink() => {
-                    return Err(DanmakuWriteError::SymlinkTarget);
-                }
-                Ok(_) => return Err(DanmakuWriteError::AlreadyExists),
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                Err(error) => return Err(DanmakuWriteError::Io(error.to_string())),
-            }
-        } else if fs::symlink_metadata(target)
-            .await
-            .is_ok_and(|metadata| metadata.file_type().is_symlink())
-        {
-            return Err(DanmakuWriteError::SymlinkTarget);
+        crate::application::fs_atomic::AtomicWriteError::AlreadyExists(_) => {
+            DanmakuWriteError::AlreadyExists
         }
-
-        fs::rename(&temporary, target)
-            .await
-            .map_err(|error| DanmakuWriteError::Io(error.to_string()))?;
-        let directory = fs::File::open(parent)
-            .await
-            .map_err(|error| DanmakuWriteError::Io(error.to_string()))?;
-        directory
-            .sync_all()
-            .await
-            .map_err(|error| DanmakuWriteError::Io(error.to_string()))?;
-        Ok(())
-    }
-    .await;
-    if result.is_err() {
-        let _ = fs::remove_file(&temporary).await;
-    }
-    result
+        crate::application::fs_atomic::AtomicWriteError::InvalidPath(path) => {
+            DanmakuWriteError::Io(format!("invalid path: {}", path.display()))
+        }
+        crate::application::fs_atomic::AtomicWriteError::Io { source, .. } => {
+            DanmakuWriteError::Io(source.to_string())
+        }
+    })
 }
 
 #[derive(Debug, Eq, PartialEq)]

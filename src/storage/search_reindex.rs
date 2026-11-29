@@ -57,9 +57,7 @@ impl Database {
         if self.backend == DatabaseBackend::Postgres {
             return self.reindex_search_items_postgres(item_ids).await;
         }
-        let placeholders = std::iter::repeat_n("?", item_ids.len())
-            .collect::<Vec<_>>()
-            .join(", ");
+        let placeholders = sql_placeholders(item_ids.len());
         let mut transaction = self.pool.begin().await.map_err(self.sqlx_err())?;
         // Claim rowids first: FTS5 cannot delete by item_id, and inserts need the mapped rowid.
         let statements = [
@@ -119,9 +117,7 @@ impl Database {
     /// PostgreSQL variant: `media_search` is a plain table with a unique item_id, so the consumer
     /// upserts from the authoritative tables and drops rows for items that no longer exist.
     async fn reindex_search_items_postgres(&self, item_ids: &[String]) -> Result<(), StorageError> {
-        let placeholders = std::iter::repeat_n("?", item_ids.len())
-            .collect::<Vec<_>>()
-            .join(", ");
+        let placeholders = sql_placeholders(item_ids.len());
         let mut transaction = self.pool.begin().await.map_err(self.sqlx_err())?;
         let upsert = format!(
             "INSERT INTO media_search (item_id, title, sort_title, original_title, aliases)

@@ -49,7 +49,7 @@ pub(crate) async fn admin_test_emby_migration(
     State(state): State<ReadyAppState>,
 ) -> Response {
     if let Err(response) = require_admin(&headers, &state, true).await {
-        return response;
+        return *response;
     }
     let service = state.emby_migration().clone();
     match service.test_connection().await {
@@ -64,7 +64,7 @@ pub(crate) async fn admin_list_emby_migration_source_users(
     State(state): State<ReadyAppState>,
 ) -> Response {
     if let Err(response) = require_admin(&headers, &state, false).await {
-        return response;
+        return *response;
     }
     let (offset, limit) = match page_params(query.page, query.page_size) {
         Ok(params) => params,
@@ -101,10 +101,10 @@ pub(crate) async fn admin_create_emby_migration(
 ) -> Response {
     let actor = match require_web_user(&headers, &state).await {
         Ok(user) => user,
-        Err(response) => return response,
+        Err(response) => return *response,
     };
     if let Err(response) = require_admin(&headers, &state, true).await {
-        return response;
+        return *response;
     }
     let service = state.emby_migration().clone();
     match service.create_job(&actor.id.to_string(), request).await {
@@ -135,7 +135,7 @@ pub(crate) async fn admin_list_emby_migrations(
     State(state): State<ReadyAppState>,
 ) -> Response {
     if let Err(response) = require_admin(&headers, &state, false).await {
-        return response;
+        return *response;
     }
     let (offset, limit) = match page_params(query.page, query.page_size) {
         Ok(params) => params,
@@ -169,7 +169,7 @@ pub(crate) async fn admin_get_emby_migration(
     State(state): State<ReadyAppState>,
 ) -> Response {
     if let Err(response) = require_admin(&headers, &state, false).await {
-        return response;
+        return *response;
     }
     let service = state.emby_migration();
     match service.get_job(&job_id).await {
@@ -184,7 +184,7 @@ pub(crate) async fn admin_cancel_emby_migration(
     State(state): State<ReadyAppState>,
 ) -> Response {
     if let Err(response) = require_admin(&headers, &state, true).await {
-        return response;
+        return *response;
     }
     let service = state.emby_migration();
     match service.cancel_job(&job_id).await {
@@ -206,7 +206,7 @@ pub(crate) async fn admin_retry_emby_migration(
     State(state): State<ReadyAppState>,
 ) -> Response {
     if let Err(response) = require_admin(&headers, &state, true).await {
-        return response;
+        return *response;
     }
     let service = state.emby_migration().clone();
     match service.resume_job(&job_id).await {
@@ -342,7 +342,7 @@ pub(crate) async fn admin_list_emby_migration_report(
     kind: EmbyMigrationReportKind,
 ) -> Response {
     if let Err(response) = require_admin(&headers, &state, false).await {
-        return response;
+        return *response;
     }
     let (offset, limit) = match page_params(query.page, query.page_size) {
         Ok(params) => params,

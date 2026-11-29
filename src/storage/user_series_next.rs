@@ -72,12 +72,6 @@ const POINTER_CHANGED_PREDICATE: &str =
      OR user_series_next.played IS DISTINCT FROM excluded.played
      OR user_series_next.last_played_at IS DISTINCT FROM excluded.last_played_at";
 
-fn placeholders(count: usize) -> String {
-    std::iter::repeat_n("?", count)
-        .collect::<Vec<_>>()
-        .join(", ")
-}
-
 impl Database {
     #[cfg(test)]
     pub(crate) async fn upsert_user_series_next(
@@ -177,11 +171,11 @@ impl Database {
             .filter(|item_type| *item_type != "EPISODE")
             .collect::<Vec<_>>();
         let runtime_ticks = resume_runtime_ticks_sql();
-        let library_placeholders = placeholders(query.library_ids.len());
+        let library_placeholders = sql_placeholders(query.library_ids.len());
         let mut branches = Vec::new();
         let mut binds: Vec<CatalogBind<'a>> = Vec::new();
         if !pointer_types.is_empty() {
-            let item_type_placeholders = placeholders(pointer_types.len());
+            let item_type_placeholders = sql_placeholders(pointer_types.len());
             let mut restriction = String::new();
             let mut restriction_binds = Vec::new();
             append_content_restriction_predicate(
@@ -219,7 +213,7 @@ impl Database {
             binds.extend(restriction_binds.iter().copied());
         }
         if !progress_types.is_empty() {
-            let item_type_placeholders = placeholders(progress_types.len());
+            let item_type_placeholders = sql_placeholders(progress_types.len());
             let mut restriction = String::new();
             let mut restriction_binds = Vec::new();
             append_content_restriction_predicate(
@@ -264,13 +258,7 @@ impl Database {
              LIMIT ? OFFSET ?"
         );
         let mut statement = self.query_as::<(String,)>(sqlx::AssertSqlSafe(list_sql));
-        for bind in &binds {
-            statement = match bind {
-                CatalogBind::Text(value) => statement.bind(*value),
-                CatalogBind::Integer(value) => statement.bind(*value),
-                CatalogBind::Real(value) => statement.bind(*value),
-            };
-        }
+        statement = bind_catalog_values(statement, binds.iter().copied());
         let ids = statement
             .bind(query.limit)
             .bind(query.offset.max(0))
@@ -282,13 +270,7 @@ impl Database {
             .collect::<Vec<_>>();
         let count_sql = format!("WITH resume AS ({union}) SELECT COUNT(*) FROM resume");
         let mut statement = self.query_scalar::<i64>(sqlx::AssertSqlSafe(count_sql));
-        for bind in &binds {
-            statement = match bind {
-                CatalogBind::Text(value) => statement.bind(*value),
-                CatalogBind::Integer(value) => statement.bind(*value),
-                CatalogBind::Real(value) => statement.bind(*value),
-            };
-        }
+        statement = bind_catalog_values(statement, binds.iter().copied());
         let total = statement
             .fetch_one(&self.pool)
             .await

@@ -44,13 +44,23 @@ struct MetadataScraperGate {
 async fn gated_metadata_search(AxumState(gate): AxumState<MetadataScraperGate>) -> Response {
     gate.started.fetch_add(1, Ordering::SeqCst);
     let _permit = gate.release.acquire().await.ok();
-    if gate
-        .failures_remaining
-        .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |remaining| {
-            remaining.checked_sub(1)
-        })
-        .is_ok()
-    {
+    let mut remaining = gate.failures_remaining.load(Ordering::SeqCst);
+    let mut should_fail = false;
+    while let Some(next) = remaining.checked_sub(1) {
+        match gate.failures_remaining.compare_exchange_weak(
+            remaining,
+            next,
+            Ordering::SeqCst,
+            Ordering::SeqCst,
+        ) {
+            Ok(_) => {
+                should_fail = true;
+                break;
+            }
+            Err(current) => remaining = current,
+        }
+    }
+    if should_fail {
         return (
             StatusCode::SERVICE_UNAVAILABLE,
             Json(json!({ "error": "temporary" })),

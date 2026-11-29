@@ -7,12 +7,12 @@ import type { MediaItem } from "../../lib/api/types";
 import { MediaSourcePanel, MediaSourceProvider, useMediaSource } from "./MediaSourcePanel";
 import { MediaCastSection, MediaNfoSection, MediaStillsSection } from "./MediaDetailSections";
 import { MediaMergeSourcesSection } from "./MediaMergeSourcesSection";
-import { mediaTitle } from "../home/media-display";
+import { mediaTitle } from "../../lib/media/display";
 import { MediaDetailActions, MediaDetailActionControls, MediaDetailMobileHeader } from "./MediaDetailActions";
 import { MediaEpisodesProvider, MediaEpisodesSection } from "./MediaEpisodesSection";
 import { MediaSimilarSection } from "./MediaSimilarSection";
 import { MediaDetailArtwork, MediaDetailHero, MediaSeriesProvider } from "./MediaDetailHero";
-import { useRealtimeConnectionState } from "../activity/useUserEvents";
+import { useRealtimeConnectionState } from "../../lib/realtime/connection-context";
 
 export function MediaDetailPage() {
   const { itemId = "" } = useParams();

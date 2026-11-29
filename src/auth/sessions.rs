@@ -188,6 +188,10 @@ impl WebAuthService {
         })
     }
 
+    pub fn user_store(&self) -> &UserStore {
+        &self.users
+    }
+
     pub async fn login(
         &self,
         username: &str,

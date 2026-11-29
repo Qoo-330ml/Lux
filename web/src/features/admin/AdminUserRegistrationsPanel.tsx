@@ -11,7 +11,6 @@ import type {
 import { LuxButton, LuxCheckbox, LuxSelectField, LuxTextField, useLuxConfirm } from "../../components/ui";
 
 const PAGE_SIZE = 20;
-const REGISTRATION_QUERY_PREFIX = ["admin", "user-registrations"] as const;
 
 type ReviewNotice = { kind: "success" | "error"; text: string };
 
@@ -21,7 +20,7 @@ export function AdminUserRegistrationsPanel() {
   const [page, setPage] = useState(1);
   const [notice, setNotice] = useState<ReviewNotice | null>(null);
   const registrations = useQuery({
-    queryKey: [...REGISTRATION_QUERY_PREFIX, page],
+    queryKey: queryKeys.adminUserRegistrations(page),
     queryFn: () => api.adminUserRegistrations({ page, pageSize: PAGE_SIZE }),
     retry: false,
   });
@@ -33,7 +32,7 @@ export function AdminUserRegistrationsPanel() {
 
   const refreshReviewCaches = async () => {
     await Promise.all([
-      queryClient.invalidateQueries({ queryKey: REGISTRATION_QUERY_PREFIX }),
+      queryClient.invalidateQueries({ queryKey: queryKeys.adminUserRegistrationsRoot }),
       queryClient.invalidateQueries({ queryKey: queryKeys.adminUsers }),
     ]);
   };

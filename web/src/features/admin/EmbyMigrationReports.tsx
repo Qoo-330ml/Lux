@@ -82,11 +82,11 @@ function reportKey(tab: ReportTab, jobId: string, page: number) {
 }
 
 function ReportTabButton({ active, children, onClick }: { active: boolean; children: string; onClick: () => void }) { return <button className={active ? "is-active" : ""} type="button" role="tab" aria-selected={active} onClick={onClick}>{children}</button>; }
-function ReportStatus({ status }: { status: string }) { return <span className={`lux-emby-report-status is-${status.toLowerCase()}`}>{statusLabel(status)}</span>; }
+export function ReportStatus({ status }: { status: string }) { return <span className={`lux-emby-report-status is-${status.toLowerCase()}`}>{statusLabel(status)}</span>; }
 function InlineError({ message }: { message: string }) { return <p className="lux-error-copy lux-emby-inline-error" role="alert">{message}</p>; }
 function LoadingState({ label }: { label: string }) { return <div className="lux-emby-state" role="status">{label}</div>; }
-function EmptyState({ label, detail }: { label: string; detail: string }) { return <div className="lux-emby-empty"><strong>{label}</strong><span>{detail}</span></div>; }
-function statusLabel(status: string) { return ({ PENDING: "等待中", RUNNING: "进行中", COMPLETED: "已完成", CANCELLED: "已取消", FAILED: "失败" } as Record<string, string>)[status] ?? status; }
+export function EmptyState({ label, detail }: { label: string; detail: string }) { return <div className="lux-emby-empty"><strong>{label}</strong><span>{detail}</span></div>; }
+export function statusLabel(status: string) { return ({ PENDING: "等待中", RUNNING: "进行中", COMPLETED: "已完成", CANCELLED: "已取消", FAILED: "失败" } as Record<string, string>)[status] ?? status; }
 function safeDetail(detail: Record<string, unknown>) { const copy = Object.fromEntries(Object.entries(detail).filter(([key]) => !key.toLowerCase().includes("url") && !key.toLowerCase().includes("token"))); return JSON.stringify(copy); }
 function luxMediaLabel(detail: Record<string, unknown>, luxItemId: string) {
   const title = detailText(detail.luxTitle);

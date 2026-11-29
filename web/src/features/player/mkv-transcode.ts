@@ -1,4 +1,5 @@
 import { copyBytes, type MatroskaTrack } from "./matroska-demuxer";
+import { startsWithStartCode } from "./mse-utils";
 
 export type MatroskaSampleRoute = "subtitle" | "remux" | "decode";
 
@@ -77,10 +78,6 @@ export function toAnnexB(data: Uint8Array) {
     offset += size;
   }
   return offset === data.byteLength ? Uint8Array.from(output) : data;
-}
-
-function startsWithStartCode(data: Uint8Array) {
-  return data.byteLength >= 4 && data[0] === 0 && data[1] === 0 && (data[2] === 1 || data[2] === 0 && data[3] === 1);
 }
 
 function parseAc3Config(data: Uint8Array) {

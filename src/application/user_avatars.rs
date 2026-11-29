@@ -9,8 +9,7 @@ use std::os::unix::fs::PermissionsExt;
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use image::ImageFormat;
-use tokio::{fs, fs::OpenOptions, io::AsyncWriteExt};
-use uuid::Uuid;
+use tokio::fs;
 
 use crate::domain::ids::UserId;
 
@@ -158,49 +157,30 @@ async fn create_private_dir(path: &Path) -> Result<(), UserAvatarError> {
 }
 
 async fn write_atomically(path: &Path, bytes: &[u8]) -> Result<(), UserAvatarError> {
-    let parent = path
-        .parent()
-        .ok_or_else(|| UserAvatarError::InvalidPath(path.to_owned()))?;
-    let file_name = path
-        .file_name()
-        .and_then(|value| value.to_str())
-        .ok_or_else(|| UserAvatarError::InvalidPath(path.to_owned()))?;
-    let temporary = parent.join(format!(".{file_name}.{}.tmp", Uuid::now_v7()));
-    let result = async {
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&temporary)
-            .await
-            .map_err(|source| UserAvatarError::io(temporary.clone(), source))?;
-        file.write_all(bytes)
-            .await
-            .map_err(|source| UserAvatarError::io(temporary.clone(), source))?;
-        file.sync_all()
-            .await
-            .map_err(|source| UserAvatarError::io(temporary.clone(), source))?;
-        drop(file);
-        #[cfg(unix)]
-        fs::set_permissions(&temporary, std::fs::Permissions::from_mode(0o600))
-            .await
-            .map_err(|source| UserAvatarError::io(temporary.clone(), source))?;
-        fs::rename(&temporary, path)
-            .await
-            .map_err(|source| UserAvatarError::io(path.to_owned(), source))?;
-        let directory = fs::File::open(parent)
-            .await
-            .map_err(|source| UserAvatarError::io(parent.to_owned(), source))?;
-        directory
-            .sync_all()
-            .await
-            .map_err(|source| UserAvatarError::io(parent.to_owned(), source))?;
-        Ok(())
-    }
-    .await;
-    if result.is_err() {
-        let _ = fs::remove_file(&temporary).await;
-    }
-    result
+    crate::application::fs_atomic::write_file_atomically(
+        path,
+        bytes,
+        crate::application::fs_atomic::AtomicWriteOptions {
+            temp_suffix: "avatar.tmp",
+            reject_symlink_target: false,
+            overwrite: true,
+            private_mode_0600: true,
+            require_parent_and_name: true,
+        },
+    )
+    .await
+    .map_err(|error| match error {
+        crate::application::fs_atomic::AtomicWriteError::InvalidPath(path) => {
+            UserAvatarError::InvalidPath(path)
+        }
+        crate::application::fs_atomic::AtomicWriteError::Io { path, source } => {
+            UserAvatarError::io(path, source)
+        }
+        crate::application::fs_atomic::AtomicWriteError::SymlinkTarget(path)
+        | crate::application::fs_atomic::AtomicWriteError::AlreadyExists(path) => {
+            UserAvatarError::InvalidPath(path)
+        }
+    })
 }
 
 #[derive(Debug)]

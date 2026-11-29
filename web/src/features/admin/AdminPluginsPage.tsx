@@ -4,7 +4,7 @@ import { Fragment, useCallback, useEffect, useRef, useState } from "react";
 import { api } from "../../lib/api/client";
 import { queryKeys } from "../../lib/api/query-keys";
 import type { AdminPlugin, AdminPluginConfigField } from "../../lib/api/types";
-import { LuxSelect } from "../../components/LuxSelect";
+import { LuxSelect } from "../../components/ui";
 import { EmbyMigrationPluginConfig } from "./EmbyMigrationPluginConfig";
 import "./plugin-library.css";
 import { LuxButton, LuxIconButton, LuxSwitch, LuxTextField, LuxTextarea } from "../../components/ui";

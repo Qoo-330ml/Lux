@@ -1,5 +1,5 @@
 import { Folder, LoaderCircle } from "lucide-react";
-import type { MediaItem } from "../../lib/api/types";
+import type { MediaItem } from "../api/types";
 import { withImageWidth } from "./image-variants";
 
 export function mediaTitle(item: MediaItem) {

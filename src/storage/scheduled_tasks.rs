@@ -1,0 +1,1650 @@
+use super::*;
+
+const SCHEDULED_TASK_CONFIG_OWNER_BATCH_SIZE: usize = 500;
+
+pub(super) struct LibraryTaskPlanAssignment {
+    pub(super) id: String,
+    pub(super) task_name: String,
+    pub(super) task_description: String,
+    pub(super) source_type: String,
+    pub(super) plugin_id: Option<String>,
+    pub(super) schedule: Option<String>,
+    pub(super) is_enabled: bool,
+    pub(super) resource_limit_json: String,
+    pub(super) is_default: bool,
+}
+
+type LegacyScheduledTaskConfigRow = (
+    String,
+    String,
+    String,
+    Option<String>,
+    Option<String>,
+    String,
+);
+
+/// Row of `load_scheduled_task_plan_libraries`: one library attached to a scheduled task plan.
+#[derive(Debug, sqlx::FromRow)]
+struct ScheduledTaskPlanLibraryRow {
+    plan_id: String,
+    library_id: String,
+    library_name: String,
+}
+
+impl Database {
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    pub(super) async fn ensure_library_task_plan(
+        &self,
+        transaction: &mut sqlx::Transaction<'_, Any>,
+        library_id: Option<&str>,
+        task_type: &str,
+        task_name: &str,
+        task_description: &str,
+        source_type: &str,
+        plugin_id: Option<&str>,
+        schedule: Option<&str>,
+        is_enabled: bool,
+        resource_limit_json: &str,
+    ) -> Result<LibraryTaskPlanAssignment, StorageError> {
+        if let Some(library_id) = library_id {
+            let existing_plan: Option<(
+                String,
+                String,
+                String,
+                String,
+                Option<String>,
+                Option<String>,
+                i64,
+                String,
+                i64,
+            )> = self
+                .query_as(
+                    "SELECT p.id, p.task_name, p.task_description, p.source_type,
+                            p.plugin_id, p.cron_or_interval, p.is_enabled,
+                            p.resource_limit_json, p.is_default
+                     FROM scheduled_task_configs c
+                     JOIN scheduled_task_plans p ON p.id = c.plan_id
+                     WHERE c.owner_type = 'LIBRARY' AND c.owner_id = ?
+                       AND c.task_type = ?",
+                )
+                .bind(library_id)
+                .bind(task_type)
+                .fetch_optional(&mut **transaction)
+                .await
+                .map_err(self.sqlx_err())?;
+            if let Some((
+                id,
+                task_name,
+                task_description,
+                existing_source_type,
+                existing_plugin_id,
+                schedule,
+                enabled,
+                resource_limit_json,
+                is_default,
+            )) = existing_plan
+                && existing_source_type == source_type
+                && existing_plugin_id.as_deref() == plugin_id
+            {
+                self.remove_library_from_other_task_plans(transaction, library_id, task_type, &id)
+                    .await?;
+                return Ok(LibraryTaskPlanAssignment {
+                    id,
+                    task_name,
+                    task_description,
+                    source_type: existing_source_type,
+                    plugin_id: existing_plugin_id,
+                    schedule,
+                    is_enabled: enabled != 0,
+                    resource_limit_json,
+                    is_default: is_default != 0,
+                });
+            }
+        }
+        let default_plan: Option<(
+            String,
+            String,
+            String,
+            String,
+            String,
+            Option<String>,
+            Option<String>,
+            i64,
+            String,
+        )> = self
+            .query_as(
+                "SELECT id, plan_name, task_name, task_description, source_type,
+                        plugin_id, cron_or_interval, is_enabled, resource_limit_json
+                 FROM scheduled_task_plans
+                 WHERE scope_type = 'LIBRARY' AND task_type = ? AND is_default = 1
+                   AND source_type = ?
+                   AND (plugin_id = ? OR (plugin_id IS NULL AND ? IS NULL))
+                 ORDER BY updated_at, id
+                 LIMIT 1",
+            )
+            .bind(task_type)
+            .bind(source_type)
+            .bind(plugin_id)
+            .bind(plugin_id)
+            .fetch_optional(&mut **transaction)
+            .await
+            .map_err(self.sqlx_err())?;
+
+        if let Some((
+            id,
+            _plan_name,
+            task_name,
+            task_description,
+            source_type,
+            plugin_id,
+            schedule,
+            enabled,
+            resource_limit_json,
+        )) = default_plan
+        {
+            return Ok(LibraryTaskPlanAssignment {
+                id,
+                task_name,
+                task_description,
+                source_type,
+                plugin_id,
+                schedule,
+                is_enabled: enabled != 0,
+                resource_limit_json,
+                is_default: true,
+            });
+        }
+
+        let id = Uuid::now_v7().to_string();
+        self.query(
+            "INSERT INTO scheduled_task_plans (
+                id, task_type, plan_name, task_name, task_description,
+                source_type, plugin_id, cron_or_interval, is_enabled,
+                resource_limit_json, scope_type, is_default
+             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'LIBRARY', 1)",
+        )
+        .bind(&id)
+        .bind(task_type)
+        .bind(task_name)
+        .bind(task_name)
+        .bind(task_description)
+        .bind(source_type)
+        .bind(plugin_id)
+        .bind(schedule)
+        .bind(database_flag(is_enabled))
+        .bind(resource_limit_json)
+        .execute(&mut **transaction)
+        .await
+        .map_err(self.sqlx_err())?;
+
+        if let Some(library_id) = library_id {
+            self.remove_library_from_other_task_plans(transaction, library_id, task_type, &id)
+                .await?;
+        }
+
+        Ok(LibraryTaskPlanAssignment {
+            id,
+            task_name: task_name.to_owned(),
+            task_description: task_description.to_owned(),
+            source_type: source_type.to_owned(),
+            plugin_id: plugin_id.map(str::to_owned),
+            schedule: schedule.map(str::to_owned),
+            is_enabled,
+            resource_limit_json: resource_limit_json.to_owned(),
+            is_default: true,
+        })
+    }
+
+    async fn remove_library_from_other_task_plans(
+        &self,
+        transaction: &mut sqlx::Transaction<'_, Any>,
+        library_id: &str,
+        task_type: &str,
+        keep_plan_id: &str,
+    ) -> Result<(), StorageError> {
+        self.query(
+            "DELETE FROM scheduled_task_plan_libraries
+             WHERE library_id = ? AND plan_id <> ?
+               AND plan_id IN (SELECT id FROM scheduled_task_plans WHERE task_type = ?)",
+        )
+        .bind(library_id)
+        .bind(keep_plan_id)
+        .bind(task_type)
+        .execute(&mut **transaction)
+        .await
+        .map_err(self.sqlx_err())?;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn ensure_global_task_plan(
+        &self,
+        transaction: &mut sqlx::Transaction<'_, Any>,
+        task_type: &str,
+        task_name: &str,
+        task_description: &str,
+        plugin_id: &str,
+        schedule: &str,
+        is_enabled: bool,
+        resource_limit_json: &str,
+    ) -> Result<String, StorageError> {
+        let existing: Option<String> = self
+            .query_scalar(
+                "SELECT id FROM scheduled_task_plans
+                 WHERE scope_type = 'GLOBAL' AND task_type = ? AND source_type = 'PLUGIN'
+                   AND plugin_id = ? AND is_default = 1
+                 ORDER BY updated_at, id LIMIT 1",
+            )
+            .bind(task_type)
+            .bind(plugin_id)
+            .fetch_optional(&mut **transaction)
+            .await
+            .map_err(self.sqlx_err())?;
+        let (id, is_new) = match existing {
+            Some(id) => (id, false),
+            None => (Uuid::now_v7().to_string(), true),
+        };
+        if is_new {
+            self.query(
+                "INSERT INTO scheduled_task_plans (
+                    id, task_type, plan_name, task_name, task_description,
+                    source_type, plugin_id, cron_or_interval, is_enabled,
+                    resource_limit_json, scope_type, is_default
+                 ) VALUES (?, ?, ?, ?, ?, 'PLUGIN', ?, ?, ?, ?, 'GLOBAL', 1)",
+            )
+            .bind(&id)
+            .bind(task_type)
+            .bind(task_name)
+            .bind(task_name)
+            .bind(task_description)
+            .bind(plugin_id)
+            .bind(schedule)
+            .bind(database_flag(is_enabled))
+            .bind(resource_limit_json)
+            .execute(&mut **transaction)
+            .await
+            .map_err(self.sqlx_err())?;
+        } else {
+            self.query(
+                "UPDATE scheduled_task_plans
+                 SET task_name = ?, task_description = ?, cron_or_interval = ?,
+                     is_enabled = ?, resource_limit_json = ?, updated_at = unixepoch()
+                 WHERE id = ?",
+            )
+            .bind(task_name)
+            .bind(task_description)
+            .bind(schedule)
+            .bind(database_flag(is_enabled))
+            .bind(resource_limit_json)
+            .bind(&id)
+            .execute(&mut **transaction)
+            .await
+            .map_err(self.sqlx_err())?;
+        }
+        Ok(id)
+    }
+
+    #[allow(clippy::type_complexity)]
+    pub(super) async fn apply_legacy_task_config_in_transaction(
+        &self,
+        transaction: &mut sqlx::Transaction<'_, Any>,
+        library_id: &str,
+        task_type: &str,
+        schedule: Option<&str>,
+        resource_limit_json: &str,
+        plugin_id: Option<&str>,
+    ) -> Result<(), StorageError> {
+        let existing: Option<(String, String, String, String, Option<String>)> = self
+            .query_as(
+                "SELECT task_name, task_description, source_type, resource_limit_json, plan_id
+                 FROM scheduled_task_configs
+                 WHERE owner_type = 'LIBRARY' AND owner_id = ? AND task_type = ?",
+            )
+            .bind(library_id)
+            .bind(task_type)
+            .fetch_optional(&mut **transaction)
+            .await
+            .map_err(self.sqlx_err())?;
+        let Some((task_name, task_description, _old_source_type, _old_resource, old_plan_id)) =
+            existing
+        else {
+            return Ok(());
+        };
+        let source_type = if plugin_id.is_some() {
+            "PLUGIN"
+        } else {
+            "SYSTEM"
+        };
+        let plan_id = if let Some(old_plan_id) = old_plan_id.as_ref() {
+            let plan_state: Option<(
+                i64,
+                i64,
+                Option<String>,
+                i64,
+                String,
+                String,
+                Option<String>,
+            )> = self
+                .query_as(
+                    "SELECT p.is_default,
+                            (SELECT COUNT(*) FROM scheduled_task_plan_libraries l
+                             WHERE l.plan_id = p.id)
+                            , p.cron_or_interval, p.is_enabled,
+                            p.resource_limit_json, p.source_type, p.plugin_id
+                     FROM scheduled_task_plans p WHERE p.id = ?",
+                )
+                .bind(old_plan_id)
+                .fetch_optional(&mut **transaction)
+                .await
+                .map_err(self.sqlx_err())?;
+            match plan_state {
+                Some((
+                    is_default,
+                    member_count,
+                    current_schedule,
+                    current_enabled,
+                    current_resource_limit,
+                    current_source_type,
+                    current_plugin_id,
+                )) => {
+                    let configuration_unchanged = current_schedule.as_deref() == schedule
+                        && current_enabled == database_flag(schedule.is_some())
+                        && current_resource_limit == resource_limit_json
+                        && current_source_type == source_type
+                        && current_plugin_id.as_deref() == plugin_id;
+                    if configuration_unchanged || (is_default == 0 && member_count <= 1) {
+                        old_plan_id.clone()
+                    } else {
+                        Uuid::now_v7().to_string()
+                    }
+                }
+                None => Uuid::now_v7().to_string(),
+            }
+        } else {
+            Uuid::now_v7().to_string()
+        };
+        let is_new_plan = old_plan_id.as_deref() != Some(plan_id.as_str());
+        if is_new_plan {
+            self.query(
+                "INSERT INTO scheduled_task_plans (
+                    id, task_type, plan_name, task_name, task_description,
+                    source_type, plugin_id, cron_or_interval, is_enabled,
+                    resource_limit_json, scope_type, is_default
+                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'LIBRARY', 0)",
+            )
+            .bind(&plan_id)
+            .bind(task_type)
+            .bind(format!("{task_name} · 单库覆盖"))
+            .bind(&task_name)
+            .bind(&task_description)
+            .bind(source_type)
+            .bind(plugin_id)
+            .bind(schedule)
+            .bind(database_flag(schedule.is_some()))
+            .bind(resource_limit_json)
+            .execute(&mut **transaction)
+            .await
+            .map_err(self.sqlx_err())?;
+            self.query(
+                "DELETE FROM scheduled_task_plan_libraries
+                 WHERE library_id = ? AND plan_id IN (
+                    SELECT id FROM scheduled_task_plans WHERE task_type = ?
+                 )",
+            )
+            .bind(library_id)
+            .bind(task_type)
+            .execute(&mut **transaction)
+            .await
+            .map_err(self.sqlx_err())?;
+            self.query(
+                "INSERT INTO scheduled_task_plan_libraries (plan_id, library_id)
+                 VALUES (?, ?)",
+            )
+            .bind(&plan_id)
+            .bind(library_id)
+            .execute(&mut **transaction)
+            .await
+            .map_err(self.sqlx_err())?;
+        } else {
+            self.query(
+                "UPDATE scheduled_task_plans
+                 SET cron_or_interval = ?, is_enabled = ?, plugin_id = ?,
+                     source_type = ?, resource_limit_json = ?, updated_at = unixepoch()
+                 WHERE id = ?",
+            )
+            .bind(schedule)
+            .bind(database_flag(schedule.is_some()))
+            .bind(plugin_id)
+            .bind(source_type)
+            .bind(resource_limit_json)
+            .bind(&plan_id)
+            .execute(&mut **transaction)
+            .await
+            .map_err(self.sqlx_err())?;
+        }
+        self.query(
+            "UPDATE scheduled_task_configs
+             SET plan_id = ?, cron_or_interval = ?, is_enabled = ?,
+                 source_type = ?, plugin_id = ?, resource_limit_json = ?,
+                 updated_at = unixepoch()
+             WHERE owner_type = 'LIBRARY' AND owner_id = ? AND task_type = ?",
+        )
+        .bind(&plan_id)
+        .bind(schedule)
+        .bind(database_flag(schedule.is_some()))
+        .bind(source_type)
+        .bind(plugin_id)
+        .bind(resource_limit_json)
+        .bind(library_id)
+        .bind(task_type)
+        .execute(&mut **transaction)
+        .await
+        .map_err(self.sqlx_err())?;
+        Ok(())
+    }
+
+    pub(crate) async fn list_scheduled_task_configs(
+        &self,
+        offset: i64,
+        limit: i64,
+    ) -> Result<(Vec<StoredScheduledTaskConfig>, i64), StorageError> {
+        let total = self
+            .query_scalar::<i64>("SELECT COUNT(*) FROM scheduled_task_configs")
+            .fetch_one(&self.pool)
+            .await
+            .map_err(self.sqlx_err())?;
+        let rows = self
+            .query(
+                "SELECT s.owner_type, s.owner_id, s.task_type, s.plan_id, s.task_name,
+                    s.task_description, s.source_type, s.plugin_id,
+                    s.cron_or_interval, s.is_enabled, s.resource_limit_json,
+                    s.created_at, s.updated_at,
+                    l.name AS library_name
+             FROM scheduled_task_configs s
+             LEFT JOIN libraries l
+               ON s.owner_type = 'LIBRARY' AND l.id = s.owner_id
+             ORDER BY s.updated_at DESC, s.owner_type, s.owner_id, s.task_type
+             LIMIT ? OFFSET ?",
+            )
+            .bind(limit)
+            .bind(offset)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(self.sqlx_err())?;
+        let configs = rows
+            .into_iter()
+            .map(stored_scheduled_task)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(self.sqlx_err())?;
+        Ok((configs, total))
+    }
+
+    pub(crate) async fn list_scheduled_task_plans(
+        &self,
+        offset: i64,
+        limit: i64,
+        task_type: Option<&str>,
+        search: Option<&str>,
+    ) -> Result<(Vec<StoredScheduledTaskPlan>, i64), StorageError> {
+        let search = search.map(str::trim).filter(|value| !value.is_empty());
+        let search_pattern = search.map(|value| format!("%{}%", value.to_ascii_lowercase()));
+        let filter = "WHERE (? IS NULL OR p.task_type = ?)
+                       AND (? IS NULL OR lower(p.plan_name) LIKE ?
+                            OR lower(p.task_name) LIKE ?
+                            OR lower(p.task_type) LIKE ?
+                            OR EXISTS (
+                                SELECT 1
+                                FROM scheduled_task_plan_libraries pl
+                                JOIN libraries l ON l.id = pl.library_id
+                                WHERE pl.plan_id = p.id
+                                  AND lower(l.name) LIKE ?
+                            ))";
+        let total = self
+            .query_scalar::<i64>(sqlx::AssertSqlSafe(format!(
+                "SELECT COUNT(*) FROM scheduled_task_plans p {filter}"
+            )))
+            .bind(task_type)
+            .bind(task_type)
+            .bind(search_pattern.as_deref())
+            .bind(search_pattern.as_deref())
+            .bind(search_pattern.as_deref())
+            .bind(search_pattern.as_deref())
+            .bind(search_pattern.as_deref())
+            .fetch_one(&self.pool)
+            .await
+            .map_err(self.sqlx_err())?;
+        let rows = self
+            .query(sqlx::AssertSqlSafe(format!(
+                "SELECT p.id, p.task_type, p.plan_name, p.task_name,
+                        p.task_description, p.source_type, p.plugin_id,
+                        p.cron_or_interval, p.is_enabled, p.resource_limit_json,
+                        p.scope_type, p.is_default, p.created_at, p.updated_at
+                 FROM scheduled_task_plans p
+                 {filter}
+                 ORDER BY p.updated_at DESC, p.task_type, p.plan_name, p.id
+                 LIMIT ? OFFSET ?"
+            )))
+            .bind(task_type)
+            .bind(task_type)
+            .bind(search_pattern.as_deref())
+            .bind(search_pattern.as_deref())
+            .bind(search_pattern.as_deref())
+            .bind(search_pattern.as_deref())
+            .bind(search_pattern.as_deref())
+            .bind(limit)
+            .bind(offset)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(self.sqlx_err())?;
+        let mut plans = rows
+            .into_iter()
+            .map(stored_scheduled_task_plan)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(self.sqlx_err())?;
+        let plan_ids = plans.iter().map(|plan| plan.id.clone()).collect::<Vec<_>>();
+        self.load_scheduled_task_plan_libraries(&mut plans, &plan_ids)
+            .await?;
+        Ok((plans, total))
+    }
+
+    async fn load_scheduled_task_plan_libraries(
+        &self,
+        plans: &mut [StoredScheduledTaskPlan],
+        plan_ids: &[String],
+    ) -> Result<(), StorageError> {
+        if plan_ids.is_empty() {
+            return Ok(());
+        }
+        let placeholders = sql_placeholders(plan_ids.len());
+        let mut query = self.query_as::<ScheduledTaskPlanLibraryRow>(sqlx::AssertSqlSafe(format!(
+            "SELECT pl.plan_id, l.id AS library_id, l.name AS library_name
+             FROM scheduled_task_plan_libraries pl
+             JOIN libraries l ON l.id = pl.library_id
+             WHERE pl.plan_id IN ({placeholders})
+             ORDER BY l.name, l.id"
+        )));
+        for plan_id in plan_ids {
+            query = query.bind(plan_id);
+        }
+        let rows = query.fetch_all(&self.pool).await.map_err(self.sqlx_err())?;
+        let mut by_plan = HashMap::<String, Vec<StoredScheduledTaskPlanLibrary>>::new();
+        for row in rows {
+            by_plan
+                .entry(row.plan_id)
+                .or_default()
+                .push(StoredScheduledTaskPlanLibrary {
+                    id: row.library_id,
+                    name: row.library_name,
+                });
+        }
+        for plan in plans {
+            plan.libraries = by_plan.remove(&plan.id).unwrap_or_default();
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn find_scheduled_task_plan(
+        &self,
+        plan_id: &str,
+    ) -> Result<Option<StoredScheduledTaskPlan>, StorageError> {
+        let row = self
+            .query(
+                "SELECT id, task_type, plan_name, task_name, task_description,
+                        source_type, plugin_id, cron_or_interval, is_enabled,
+                        resource_limit_json, scope_type, is_default, created_at, updated_at
+                 FROM scheduled_task_plans WHERE id = ?",
+            )
+            .bind(plan_id)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(self.sqlx_err())?;
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        let mut plans = vec![stored_scheduled_task_plan(row).map_err(self.sqlx_err())?];
+        self.load_scheduled_task_plan_libraries(&mut plans, &[plan_id.to_owned()])
+            .await?;
+        Ok(plans.pop())
+    }
+
+    pub(super) async fn validate_scheduled_task_plan_libraries(
+        &self,
+        transaction: &mut sqlx::Transaction<'_, Any>,
+        task_type: &str,
+        source_type: &str,
+        plugin_id: Option<&str>,
+        library_ids: &[String],
+    ) -> Result<(), StorageError> {
+        if library_ids.is_empty() {
+            return Err(StorageError::Conflict(
+                "执行计划至少需要一个媒体库".to_owned(),
+            ));
+        }
+        const MAX_LIBRARY_IDS_PER_QUERY: usize = 100;
+        let mut configs =
+            HashMap::<String, (String, Option<String>)>::with_capacity(library_ids.len());
+        for batch in library_ids.chunks(MAX_LIBRARY_IDS_PER_QUERY) {
+            let placeholders = sql_placeholders(batch.len());
+            let mut query =
+                self.query_as::<(String, String, Option<String>)>(sqlx::AssertSqlSafe(format!(
+                    "SELECT owner_id, source_type, plugin_id
+                     FROM scheduled_task_configs
+                     WHERE owner_type = 'LIBRARY' AND task_type = ?
+                       AND owner_id IN ({placeholders})"
+                )));
+            query = query.bind(task_type);
+            for library_id in batch {
+                query = query.bind(library_id);
+            }
+            let rows = query
+                .fetch_all(&mut **transaction)
+                .await
+                .map_err(self.sqlx_err())?;
+            configs.extend(rows.into_iter().map(
+                |(library_id, actual_source_type, actual_plugin_id)| {
+                    (library_id, (actual_source_type, actual_plugin_id))
+                },
+            ));
+        }
+
+        let mut seen = HashSet::with_capacity(library_ids.len());
+        for library_id in library_ids {
+            if !seen.insert(library_id) {
+                return Err(StorageError::Conflict(
+                    "同一媒体库不能在计划中重复选择".to_owned(),
+                ));
+            }
+            let Some((actual_source_type, actual_plugin_id)) = configs.get(library_id) else {
+                return Err(StorageError::Conflict(format!(
+                    "媒体库 {library_id} 尚未注册任务 {task_type}"
+                )));
+            };
+            if actual_source_type != source_type || actual_plugin_id.as_deref() != plugin_id {
+                return Err(StorageError::Conflict(
+                    "一个执行计划不能混合不同的插件来源".to_owned(),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn create_scheduled_task_plan(
+        &self,
+        id: &str,
+        task_type: &str,
+        plan_name: &str,
+        task_name: &str,
+        task_description: &str,
+        source_type: &str,
+        plugin_id: Option<&str>,
+        schedule: Option<&str>,
+        is_enabled: bool,
+        resource_limit_json: &str,
+        library_ids: &[String],
+    ) -> Result<Option<StoredScheduledTaskPlan>, StorageError> {
+        let mut transaction = self.pool.begin().await.map_err(self.sqlx_err())?;
+        self.validate_scheduled_task_plan_libraries(
+            &mut transaction,
+            task_type,
+            source_type,
+            plugin_id,
+            library_ids,
+        )
+        .await?;
+        self.query(
+            "INSERT INTO scheduled_task_plans (
+                id, task_type, plan_name, task_name, task_description,
+                source_type, plugin_id, cron_or_interval, is_enabled,
+                resource_limit_json, scope_type, is_default
+             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'LIBRARY', 0)",
+        )
+        .bind(id)
+        .bind(task_type)
+        .bind(plan_name)
+        .bind(task_name)
+        .bind(task_description)
+        .bind(source_type)
+        .bind(plugin_id)
+        .bind(schedule)
+        .bind(database_flag(is_enabled))
+        .bind(resource_limit_json)
+        .execute(&mut *transaction)
+        .await
+        .map_err(self.sqlx_err())?;
+        self.move_libraries_to_scheduled_task_plan(
+            &mut transaction,
+            id,
+            task_type,
+            task_name,
+            task_description,
+            source_type,
+            plugin_id,
+            schedule,
+            is_enabled,
+            resource_limit_json,
+            library_ids,
+        )
+        .await?;
+        transaction.commit().await.map_err(self.sqlx_err())?;
+        self.find_scheduled_task_plan(id).await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn update_scheduled_task_plan(
+        &self,
+        plan_id: &str,
+        plan_name: &str,
+        schedule: Option<&str>,
+        is_enabled: bool,
+        library_ids: &[String],
+        task_name: &str,
+        task_description: &str,
+        source_type: &str,
+        plugin_id: Option<&str>,
+        resource_limit_json: &str,
+    ) -> Result<Option<StoredScheduledTaskPlan>, StorageError> {
+        let mut transaction = self.pool.begin().await.map_err(self.sqlx_err())?;
+        let existing: Option<(String, String, i64)> = self
+            .query_as(
+                "SELECT task_type, scope_type, is_default
+                 FROM scheduled_task_plans WHERE id = ?",
+            )
+            .bind(plan_id)
+            .fetch_optional(&mut *transaction)
+            .await
+            .map_err(self.sqlx_err())?;
+        let Some((task_type, scope_type, is_default)) = existing else {
+            return Ok(None);
+        };
+        if scope_type != "LIBRARY" {
+            return Err(StorageError::Conflict(
+                "全局插件计划不能通过媒体库计划接口修改".to_owned(),
+            ));
+        }
+        self.validate_scheduled_task_plan_libraries(
+            &mut transaction,
+            &task_type,
+            source_type,
+            plugin_id,
+            library_ids,
+        )
+        .await?;
+        let current_ids: Vec<String> = self
+            .query_scalar("SELECT library_id FROM scheduled_task_plan_libraries WHERE plan_id = ?")
+            .bind(plan_id)
+            .fetch_all(&mut *transaction)
+            .await
+            .map_err(self.sqlx_err())?;
+        if is_default != 0 && current_ids.iter().any(|id| !library_ids.contains(id)) {
+            return Err(StorageError::Conflict(
+                "默认计划不能移出媒体库，请创建新的自定义计划".to_owned(),
+            ));
+        }
+        self.query(
+            "UPDATE scheduled_task_plans
+             SET plan_name = ?, cron_or_interval = ?, is_enabled = ?,
+                 task_name = ?, task_description = ?, source_type = ?,
+                 plugin_id = ?, resource_limit_json = ?, updated_at = unixepoch()
+             WHERE id = ?",
+        )
+        .bind(plan_name)
+        .bind(schedule)
+        .bind(database_flag(is_enabled))
+        .bind(task_name)
+        .bind(task_description)
+        .bind(source_type)
+        .bind(plugin_id)
+        .bind(resource_limit_json)
+        .bind(plan_id)
+        .execute(&mut *transaction)
+        .await
+        .map_err(self.sqlx_err())?;
+        if is_default == 0 {
+            let removed_ids = current_ids
+                .into_iter()
+                .filter(|id| !library_ids.contains(id))
+                .collect::<Vec<_>>();
+            if !removed_ids.is_empty() {
+                let default_plan_id: Option<String> = self
+                    .query_scalar(
+                        "SELECT id FROM scheduled_task_plans
+                         WHERE task_type = ? AND scope_type = 'LIBRARY' AND is_default = 1
+                           AND id <> ?
+                           AND source_type = ?
+                           AND (plugin_id = ? OR (plugin_id IS NULL AND ? IS NULL))
+                         ORDER BY id LIMIT 1",
+                    )
+                    .bind(&task_type)
+                    .bind(plan_id)
+                    .bind(source_type)
+                    .bind(plugin_id)
+                    .bind(plugin_id)
+                    .fetch_optional(&mut *transaction)
+                    .await
+                    .map_err(self.sqlx_err())?;
+                let Some(default_plan_id) = default_plan_id else {
+                    return Err(StorageError::Conflict(
+                        "没有可接收移出媒体库的默认计划".to_owned(),
+                    ));
+                };
+                let default_config: (
+                    String,
+                    String,
+                    String,
+                    Option<String>,
+                    Option<String>,
+                    i64,
+                    String,
+                ) = self
+                    .query_as(
+                        "SELECT task_name, task_description, source_type, plugin_id,
+                                cron_or_interval, is_enabled, resource_limit_json
+                         FROM scheduled_task_plans WHERE id = ?",
+                    )
+                    .bind(&default_plan_id)
+                    .fetch_one(&mut *transaction)
+                    .await
+                    .map_err(self.sqlx_err())?;
+                let placeholders = sql_placeholders(removed_ids.len());
+                let mut update_query = self.query(sqlx::AssertSqlSafe(format!(
+                    "UPDATE scheduled_task_configs
+                     SET plan_id = ?, task_name = ?, task_description = ?, source_type = ?,
+                         plugin_id = ?, cron_or_interval = ?, is_enabled = ?,
+                         resource_limit_json = ?, updated_at = unixepoch()
+                     WHERE owner_type = 'LIBRARY' AND task_type = ?
+                       AND owner_id IN ({placeholders})"
+                )));
+                update_query = update_query
+                    .bind(&default_plan_id)
+                    .bind(&default_config.0)
+                    .bind(&default_config.1)
+                    .bind(&default_config.2)
+                    .bind(default_config.3.as_deref())
+                    .bind(default_config.4.as_deref())
+                    .bind(default_config.5)
+                    .bind(&default_config.6)
+                    .bind(&task_type);
+                for library_id in &removed_ids {
+                    update_query = update_query.bind(library_id);
+                }
+                update_query
+                    .execute(&mut *transaction)
+                    .await
+                    .map_err(self.sqlx_err())?;
+                const MAX_MOVED_LIBRARY_IDS_PER_BATCH: usize = 500;
+                for batch in removed_ids.chunks(MAX_MOVED_LIBRARY_IDS_PER_BATCH) {
+                    let placeholders = sql_placeholders(batch.len());
+                    let mut insert_query = self.query(sqlx::AssertSqlSafe(format!(
+                        "INSERT INTO scheduled_task_plan_libraries (plan_id, library_id)
+                         SELECT ?, library_id
+                         FROM scheduled_task_plan_libraries
+                         WHERE plan_id = ? AND library_id IN ({placeholders})
+                         ON CONFLICT DO NOTHING"
+                    )));
+                    insert_query = insert_query.bind(&default_plan_id).bind(plan_id);
+                    for library_id in batch {
+                        insert_query = insert_query.bind(library_id);
+                    }
+                    insert_query
+                        .execute(&mut *transaction)
+                        .await
+                        .map_err(self.sqlx_err())?;
+
+                    let mut delete_query = self.query(sqlx::AssertSqlSafe(format!(
+                        "DELETE FROM scheduled_task_plan_libraries
+                         WHERE plan_id = ? AND library_id IN ({placeholders})"
+                    )));
+                    delete_query = delete_query.bind(plan_id);
+                    for library_id in batch {
+                        delete_query = delete_query.bind(library_id);
+                    }
+                    delete_query
+                        .execute(&mut *transaction)
+                        .await
+                        .map_err(self.sqlx_err())?;
+                }
+            }
+        }
+        self.move_libraries_to_scheduled_task_plan(
+            &mut transaction,
+            plan_id,
+            &task_type,
+            task_name,
+            task_description,
+            source_type,
+            plugin_id,
+            schedule,
+            is_enabled,
+            resource_limit_json,
+            library_ids,
+        )
+        .await?;
+        transaction.commit().await.map_err(self.sqlx_err())?;
+        self.find_scheduled_task_plan(plan_id).await
+    }
+
+    pub(crate) async fn delete_scheduled_task_plan(
+        &self,
+        plan_id: &str,
+    ) -> Result<bool, StorageError> {
+        let mut transaction = self.pool.begin().await.map_err(self.sqlx_err())?;
+        let existing: Option<(String, String, i64, String, Option<String>)> = self
+            .query_as(
+                "SELECT task_type, scope_type, is_default, source_type, plugin_id
+                 FROM scheduled_task_plans WHERE id = ?",
+            )
+            .bind(plan_id)
+            .fetch_optional(&mut *transaction)
+            .await
+            .map_err(self.sqlx_err())?;
+        let Some((task_type, scope_type, is_default, source_type, plugin_id)) = existing else {
+            return Ok(false);
+        };
+        if scope_type != "LIBRARY" {
+            return Err(StorageError::Conflict(
+                "全局插件计划不能通过媒体库计划接口删除".to_owned(),
+            ));
+        }
+        if is_default != 0 {
+            return Err(StorageError::Conflict(
+                "默认计划不能删除，请通过自定义计划调整媒体库范围".to_owned(),
+            ));
+        }
+
+        let library_ids: Vec<String> = self
+            .query_scalar(
+                "SELECT library_id FROM scheduled_task_plan_libraries
+                 WHERE plan_id = ?",
+            )
+            .bind(plan_id)
+            .fetch_all(&mut *transaction)
+            .await
+            .map_err(self.sqlx_err())?;
+        if !library_ids.is_empty() {
+            let default_plan: Option<String> = self
+                .query_scalar(
+                    "SELECT id FROM scheduled_task_plans
+                     WHERE task_type = ? AND scope_type = 'LIBRARY' AND is_default = 1
+                       AND source_type = ?
+                       AND (plugin_id = ? OR (plugin_id IS NULL AND ? IS NULL))
+                     ORDER BY id LIMIT 1",
+                )
+                .bind(&task_type)
+                .bind(&source_type)
+                .bind(plugin_id.as_deref())
+                .bind(plugin_id.as_deref())
+                .fetch_optional(&mut *transaction)
+                .await
+                .map_err(self.sqlx_err())?;
+            let Some(default_plan_id) = default_plan else {
+                return Err(StorageError::Conflict(
+                    "没有可接收计划媒体库的默认计划".to_owned(),
+                ));
+            };
+            let default_config: (
+                String,
+                String,
+                String,
+                Option<String>,
+                Option<String>,
+                i64,
+                String,
+            ) = self
+                .query_as(
+                    "SELECT task_name, task_description, source_type, plugin_id,
+                            cron_or_interval, is_enabled, resource_limit_json
+                     FROM scheduled_task_plans WHERE id = ?",
+                )
+                .bind(&default_plan_id)
+                .fetch_one(&mut *transaction)
+                .await
+                .map_err(self.sqlx_err())?;
+            self.query(
+                "UPDATE scheduled_task_configs
+                 SET plan_id = ?, task_name = ?, task_description = ?, source_type = ?,
+                     plugin_id = ?, cron_or_interval = ?, is_enabled = ?,
+                     resource_limit_json = ?, updated_at = unixepoch()
+                 WHERE owner_type = 'LIBRARY' AND task_type = ? AND plan_id = ?",
+            )
+            .bind(&default_plan_id)
+            .bind(&default_config.0)
+            .bind(&default_config.1)
+            .bind(&default_config.2)
+            .bind(default_config.3.as_deref())
+            .bind(default_config.4.as_deref())
+            .bind(default_config.5)
+            .bind(&default_config.6)
+            .bind(&task_type)
+            .bind(plan_id)
+            .execute(&mut *transaction)
+            .await
+            .map_err(self.sqlx_err())?;
+            self.query(
+                "INSERT INTO scheduled_task_plan_libraries (plan_id, library_id)
+                 SELECT ?, library_id FROM scheduled_task_plan_libraries
+                 WHERE plan_id = ? ON CONFLICT DO NOTHING",
+            )
+            .bind(&default_plan_id)
+            .bind(plan_id)
+            .execute(&mut *transaction)
+            .await
+            .map_err(self.sqlx_err())?;
+        }
+        self.query("DELETE FROM scheduled_task_plan_libraries WHERE plan_id = ?")
+            .bind(plan_id)
+            .execute(&mut *transaction)
+            .await
+            .map_err(self.sqlx_err())?;
+        self.query("DELETE FROM scheduled_task_plans WHERE id = ?")
+            .bind(plan_id)
+            .execute(&mut *transaction)
+            .await
+            .map_err(self.sqlx_err())?;
+        transaction.commit().await.map_err(self.sqlx_err())?;
+        Ok(true)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn move_libraries_to_scheduled_task_plan(
+        &self,
+        transaction: &mut sqlx::Transaction<'_, Any>,
+        plan_id: &str,
+        task_type: &str,
+        task_name: &str,
+        task_description: &str,
+        source_type: &str,
+        plugin_id: Option<&str>,
+        schedule: Option<&str>,
+        is_enabled: bool,
+        resource_limit_json: &str,
+        library_ids: &[String],
+    ) -> Result<(), StorageError> {
+        let placeholders = sql_placeholders(library_ids.len());
+        let mut delete_query = self.query(sqlx::AssertSqlSafe(format!(
+            "DELETE FROM scheduled_task_plan_libraries
+             WHERE library_id IN ({placeholders})
+               AND plan_id IN (SELECT id FROM scheduled_task_plans WHERE task_type = ?)"
+        )));
+        for library_id in library_ids {
+            delete_query = delete_query.bind(library_id);
+        }
+        delete_query
+            .bind(task_type)
+            .execute(&mut **transaction)
+            .await
+            .map_err(self.sqlx_err())?;
+        let mut update_query = self.query(sqlx::AssertSqlSafe(format!(
+            "UPDATE scheduled_task_configs
+             SET plan_id = ?, task_name = ?, task_description = ?, source_type = ?,
+                 plugin_id = ?, cron_or_interval = ?, is_enabled = ?,
+                 resource_limit_json = ?, updated_at = unixepoch()
+             WHERE owner_type = 'LIBRARY' AND task_type = ?
+               AND owner_id IN ({placeholders})"
+        )));
+        update_query = update_query
+            .bind(plan_id)
+            .bind(task_name)
+            .bind(task_description)
+            .bind(source_type)
+            .bind(plugin_id)
+            .bind(schedule)
+            .bind(database_flag(is_enabled))
+            .bind(resource_limit_json)
+            .bind(task_type);
+        for library_id in library_ids {
+            update_query = update_query.bind(library_id);
+        }
+        update_query
+            .execute(&mut **transaction)
+            .await
+            .map_err(self.sqlx_err())?;
+        const MAX_LIBRARY_MEMBERS_PER_INSERT: usize = 100;
+        for batch in library_ids.chunks(MAX_LIBRARY_MEMBERS_PER_INSERT) {
+            let values = std::iter::repeat_n("(?, ?)", batch.len())
+                .collect::<Vec<_>>()
+                .join(", ");
+            let query = format!(
+                "INSERT INTO scheduled_task_plan_libraries (plan_id, library_id)
+                 VALUES {values}"
+            );
+            let mut statement = self.query(sqlx::AssertSqlSafe(query));
+            for library_id in batch {
+                statement = statement.bind(plan_id).bind(library_id);
+            }
+            statement
+                .execute(&mut **transaction)
+                .await
+                .map_err(self.sqlx_err())?;
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn upsert_scheduled_task_config(
+        &self,
+        owner_type: &str,
+        owner_id: &str,
+        task_type: &str,
+        schedule: Option<&str>,
+        is_enabled: bool,
+    ) -> Result<Option<StoredScheduledTaskConfig>, StorageError> {
+        let mut transaction = self.pool.begin().await.map_err(self.sqlx_err())?;
+        let existing: Option<LegacyScheduledTaskConfigRow> = self
+            .query_as(
+                "SELECT task_name, task_description, source_type, plugin_id,
+                        plan_id, resource_limit_json
+                 FROM scheduled_task_configs
+                 WHERE owner_type = ? AND owner_id = ? AND task_type = ?",
+            )
+            .bind(owner_type)
+            .bind(owner_id)
+            .bind(task_type)
+            .fetch_optional(&mut *transaction)
+            .await
+            .map_err(self.sqlx_err())?;
+        let Some((
+            _task_name,
+            _task_description,
+            _source_type,
+            plugin_id,
+            plan_id,
+            resource_limit_json,
+        )) = existing
+        else {
+            return Ok(None);
+        };
+
+        if owner_type == "LIBRARY" {
+            self.apply_legacy_task_config_in_transaction(
+                &mut transaction,
+                owner_id,
+                task_type,
+                schedule,
+                &resource_limit_json,
+                plugin_id.as_deref(),
+            )
+            .await?;
+        } else {
+            self.query(
+                "UPDATE scheduled_task_configs
+                 SET cron_or_interval = ?, is_enabled = ?, updated_at = unixepoch()
+                 WHERE owner_type = ? AND owner_id = ? AND task_type = ?",
+            )
+            .bind(schedule)
+            .bind(database_flag(is_enabled))
+            .bind(owner_type)
+            .bind(owner_id)
+            .bind(task_type)
+            .execute(&mut *transaction)
+            .await
+            .map_err(self.sqlx_err())?;
+            if let Some(plan_id) = plan_id {
+                self.query(
+                    "UPDATE scheduled_task_plans
+                     SET cron_or_interval = ?, is_enabled = ?, updated_at = unixepoch()
+                     WHERE id = ?",
+                )
+                .bind(schedule)
+                .bind(database_flag(is_enabled))
+                .bind(plan_id)
+                .execute(&mut *transaction)
+                .await
+                .map_err(self.sqlx_err())?;
+            }
+        }
+        transaction.commit().await.map_err(self.sqlx_err())?;
+        self.find_scheduled_task_config(owner_type, owner_id, task_type)
+            .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn register_plugin_scheduled_task(
+        &self,
+        owner_type: &str,
+        owner_id: &str,
+        task_type: &str,
+        task_name: &str,
+        task_description: &str,
+        plugin_id: &str,
+        schedule: &str,
+        is_enabled: bool,
+        resource_limit_json: &str,
+    ) -> Result<(), StorageError> {
+        if owner_type == "GLOBAL" {
+            let mut transaction = self.pool.begin().await.map_err(self.sqlx_err())?;
+            let plan_id = self
+                .ensure_global_task_plan(
+                    &mut transaction,
+                    task_type,
+                    task_name,
+                    task_description,
+                    plugin_id,
+                    schedule,
+                    is_enabled,
+                    resource_limit_json,
+                )
+                .await?;
+            self.query(
+                "INSERT INTO scheduled_task_configs (
+                    owner_type, owner_id, task_type, task_name, task_description,
+                    source_type, plugin_id, cron_or_interval, is_enabled,
+                    resource_limit_json, plan_id
+                 ) VALUES (?, ?, ?, ?, ?, 'PLUGIN', ?, ?, ?, ?, ?)
+                 ON CONFLICT(owner_type, owner_id, task_type) DO UPDATE SET
+                    task_name = excluded.task_name,
+                    task_description = excluded.task_description,
+                    source_type = excluded.source_type,
+                    plugin_id = excluded.plugin_id,
+                    cron_or_interval = excluded.cron_or_interval,
+                    is_enabled = excluded.is_enabled,
+                    resource_limit_json = excluded.resource_limit_json,
+                    plan_id = excluded.plan_id,
+                    updated_at = unixepoch()",
+            )
+            .bind(owner_type)
+            .bind(owner_id)
+            .bind(task_type)
+            .bind(task_name)
+            .bind(task_description)
+            .bind(plugin_id)
+            .bind(schedule)
+            .bind(database_flag(is_enabled))
+            .bind(resource_limit_json)
+            .bind(&plan_id)
+            .execute(&mut *transaction)
+            .await
+            .map_err(self.sqlx_err())?;
+            transaction.commit().await.map_err(self.sqlx_err())?;
+            return Ok(());
+        }
+        self.query(
+            "INSERT INTO scheduled_task_configs (
+                owner_type, owner_id, task_type, task_name, task_description,
+                source_type, plugin_id, cron_or_interval, is_enabled, resource_limit_json
+             ) VALUES (?, ?, ?, ?, ?, 'PLUGIN', ?, ?, ?, ?)
+             ON CONFLICT(owner_type, owner_id, task_type) DO UPDATE SET
+                task_name = excluded.task_name,
+                task_description = excluded.task_description,
+                source_type = excluded.source_type,
+                plugin_id = excluded.plugin_id,
+                cron_or_interval = excluded.cron_or_interval,
+                is_enabled = excluded.is_enabled,
+                resource_limit_json = excluded.resource_limit_json,
+                updated_at = unixepoch()",
+        )
+        .bind(owner_type)
+        .bind(owner_id)
+        .bind(task_type)
+        .bind(task_name)
+        .bind(task_description)
+        .bind(plugin_id)
+        .bind(schedule)
+        .bind(database_flag(is_enabled))
+        .bind(resource_limit_json)
+        .execute(&self.pool)
+        .await
+        .map(|_| ())
+        .map_err(self.sqlx_err())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn register_plugin_library_scheduled_tasks(
+        &self,
+        owner_ids: &[String],
+        task_type: &str,
+        task_name: &str,
+        task_description: &str,
+        plugin_id: &str,
+        schedule: &str,
+        is_enabled: bool,
+        resource_limit_json: &str,
+    ) -> Result<(), StorageError> {
+        let mut unique_owner_ids = Vec::with_capacity(owner_ids.len());
+        let mut seen_owner_ids = HashSet::with_capacity(owner_ids.len());
+        for owner_id in owner_ids {
+            if seen_owner_ids.insert(owner_id) {
+                unique_owner_ids.push(owner_id);
+            }
+        }
+        if unique_owner_ids.is_empty() {
+            return Ok(());
+        }
+        let mut transaction = self.pool.begin().await.map_err(self.sqlx_err())?;
+        for chunk in unique_owner_ids.chunks(100) {
+            let rows =
+                std::iter::repeat_n("('LIBRARY', ?, ?, ?, ?, 'PLUGIN', ?, ?, ?, ?)", chunk.len())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+            let mut query = self.query(sqlx::AssertSqlSafe(format!(
+                "INSERT INTO scheduled_task_configs (
+                    owner_type, owner_id, task_type, task_name, task_description,
+                    source_type, plugin_id, cron_or_interval, is_enabled, resource_limit_json
+                 ) VALUES {rows}
+                 ON CONFLICT(owner_type, owner_id, task_type) DO UPDATE SET
+                    task_name = excluded.task_name,
+                    task_description = excluded.task_description,
+                    source_type = excluded.source_type,
+                    plugin_id = excluded.plugin_id,
+                    cron_or_interval = excluded.cron_or_interval,
+                    is_enabled = excluded.is_enabled,
+                    resource_limit_json = excluded.resource_limit_json,
+                    updated_at = unixepoch()"
+            )));
+            for owner_id in chunk {
+                query = query
+                    .bind(*owner_id)
+                    .bind(task_type)
+                    .bind(task_name)
+                    .bind(task_description)
+                    .bind(plugin_id)
+                    .bind(schedule)
+                    .bind(database_flag(is_enabled))
+                    .bind(resource_limit_json);
+            }
+            query
+                .execute(&mut *transaction)
+                .await
+                .map_err(self.sqlx_err())?;
+        }
+        transaction.commit().await.map_err(self.sqlx_err())
+    }
+
+    pub(crate) async fn disable_plugin_scheduled_tasks(
+        &self,
+        plugin_id: &str,
+        task_types: &[String],
+    ) -> Result<(), StorageError> {
+        if task_types.is_empty() {
+            return Ok(());
+        }
+        let placeholders = sql_placeholders(task_types.len());
+        let mut transaction = self.pool.begin().await.map_err(self.sqlx_err())?;
+        let mut config_update = self.query(sqlx::AssertSqlSafe(format!(
+            "UPDATE scheduled_task_configs
+             SET is_enabled = 0, updated_at = unixepoch()
+             WHERE source_type = 'PLUGIN' AND plugin_id = ?
+               AND task_type IN ({placeholders})"
+        )));
+        config_update = config_update.bind(plugin_id);
+        for task_type in task_types {
+            config_update = config_update.bind(task_type);
+        }
+        config_update
+            .execute(&mut *transaction)
+            .await
+            .map_err(self.sqlx_err())?;
+        let mut plan_update = self.query(sqlx::AssertSqlSafe(format!(
+            "UPDATE scheduled_task_plans
+             SET is_enabled = 0, updated_at = unixepoch()
+             WHERE source_type = 'PLUGIN' AND plugin_id = ?
+               AND task_type IN ({placeholders})"
+        )));
+        plan_update = plan_update.bind(plugin_id);
+        for task_type in task_types {
+            plan_update = plan_update.bind(task_type);
+        }
+        plan_update
+            .execute(&mut *transaction)
+            .await
+            .map_err(self.sqlx_err())?;
+        transaction.commit().await.map_err(self.sqlx_err())
+    }
+
+    pub(crate) async fn upsert_strm_media_info_task(
+        &self,
+        schedule: &str,
+        is_enabled: bool,
+    ) -> Result<(), StorageError> {
+        // `ensure_global_task_plan` reads the plan before this transaction updates it, so the
+        // transaction must take the write lock up front; a deferred upgrade fails with
+        // SQLITE_BUSY_SNAPSHOT when the running probe job commits in between.
+        let mut transaction = self.begin_metadata_write_transaction().await?;
+        let plan_id = self
+            .ensure_global_task_plan(
+                &mut transaction,
+                "STRM_MEDIA_INFO",
+                "STRM 媒体信息扫描",
+                "按插件配置周期扫描选定媒体库的 STRM 外部媒体信息并写入 JSON 旁车。",
+                "org.lux.strm-media-info",
+                schedule,
+                is_enabled,
+                "{}",
+            )
+            .await?;
+        self.query(
+            "INSERT INTO scheduled_task_configs (
+                owner_type, owner_id, task_type, task_name, task_description,
+                source_type, plugin_id, cron_or_interval, is_enabled, resource_limit_json, plan_id
+             ) VALUES (
+                'GLOBAL', 'global', 'STRM_MEDIA_INFO', 'STRM 媒体信息扫描',
+                '按插件配置周期扫描选定媒体库的 STRM 外部媒体信息并写入 JSON 旁车。',
+                'PLUGIN', 'org.lux.strm-media-info', ?, ?, '{}', ?
+             )
+             ON CONFLICT(owner_type, owner_id, task_type) DO UPDATE SET
+                task_name = excluded.task_name,
+                task_description = excluded.task_description,
+                source_type = excluded.source_type,
+                plugin_id = excluded.plugin_id,
+                cron_or_interval = excluded.cron_or_interval,
+                is_enabled = excluded.is_enabled,
+                plan_id = excluded.plan_id,
+                updated_at = unixepoch()",
+        )
+        .bind(schedule)
+        .bind(database_flag(is_enabled))
+        .bind(&plan_id)
+        .execute(&mut *transaction)
+        .await
+        .map_err(self.sqlx_err())?;
+        transaction.commit().await.map_err(self.sqlx_err())
+    }
+
+    pub(crate) async fn disable_strm_media_info_task(&self) -> Result<(), StorageError> {
+        let mut transaction = self.pool.begin().await.map_err(self.sqlx_err())?;
+        self.query(
+            "UPDATE scheduled_task_configs
+             SET is_enabled = 0, cron_or_interval = NULL, updated_at = unixepoch()
+             WHERE owner_type = 'GLOBAL' AND owner_id = 'global'
+               AND task_type = 'STRM_MEDIA_INFO'",
+        )
+        .execute(&mut *transaction)
+        .await
+        .map_err(self.sqlx_err())?;
+        self.query(
+            "UPDATE scheduled_task_plans
+             SET is_enabled = 0, cron_or_interval = NULL, updated_at = unixepoch()
+             WHERE scope_type = 'GLOBAL' AND task_type = 'STRM_MEDIA_INFO'
+               AND plugin_id = 'org.lux.strm-media-info'",
+        )
+        .execute(&mut *transaction)
+        .await
+        .map_err(self.sqlx_err())?;
+        transaction.commit().await.map_err(self.sqlx_err())
+    }
+
+    pub(crate) async fn disable_chapter_detection_tasks(&self) -> Result<(), StorageError> {
+        let mut transaction = self.pool.begin().await.map_err(self.sqlx_err())?;
+        self.query(
+            "UPDATE scheduled_task_configs
+             SET is_enabled = 0, updated_at = unixepoch()
+             WHERE task_type = 'CHAPTER_DETECTION'",
+        )
+        .execute(&mut *transaction)
+        .await
+        .map_err(self.sqlx_err())?;
+        self.query(
+            "UPDATE scheduled_task_plans
+             SET is_enabled = 0, updated_at = unixepoch()
+             WHERE task_type = 'CHAPTER_DETECTION'",
+        )
+        .execute(&mut *transaction)
+        .await
+        .map_err(self.sqlx_err())?;
+        transaction.commit().await.map_err(self.sqlx_err())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn upsert_chapter_detection_task(
+        &self,
+        library_id: &str,
+        plugin_id: &str,
+        schedule: &str,
+        is_enabled: bool,
+        concurrency: i64,
+        intro_window_seconds: i64,
+        credits_window_seconds: i64,
+        match_threshold: u32,
+    ) -> Result<(), StorageError> {
+        let resource_limit_json = format!(
+            "{{\"concurrency\":{concurrency},\"introWindowSeconds\":{intro_window_seconds},\"creditsWindowSeconds\":{credits_window_seconds},\"matchThreshold\":{match_threshold}}}"
+        );
+        let mut transaction = self.pool.begin().await.map_err(self.sqlx_err())?;
+        let assignment = self
+            .ensure_library_task_plan(
+                &mut transaction,
+                Some(library_id),
+                "CHAPTER_DETECTION",
+                "片头片尾检测",
+                "按插件配置比较同季度分集并保存片头片尾特殊章节。",
+                "PLUGIN",
+                Some(plugin_id),
+                Some(schedule),
+                is_enabled,
+                &resource_limit_json,
+            )
+            .await?;
+        let effective_schedule = if assignment.is_default {
+            Some(schedule)
+        } else {
+            assignment.schedule.as_deref()
+        };
+        let effective_is_enabled = is_enabled && effective_schedule.is_some();
+        self.query(
+            "UPDATE scheduled_task_plans
+             SET cron_or_interval = ?, is_enabled = ?, resource_limit_json = ?,
+                 task_name = ?, task_description = ?, updated_at = unixepoch()
+             WHERE id = ?",
+        )
+        .bind(effective_schedule)
+        .bind(database_flag(effective_is_enabled))
+        .bind(&resource_limit_json)
+        .bind("片头片尾检测")
+        .bind("按插件配置比较同季度分集并保存片头片尾特殊章节。")
+        .bind(&assignment.id)
+        .execute(&mut *transaction)
+        .await
+        .map_err(self.sqlx_err())?;
+        self.query(
+            "INSERT INTO scheduled_task_plan_libraries (plan_id, library_id)
+             VALUES (?, ?) ON CONFLICT DO NOTHING",
+        )
+        .bind(&assignment.id)
+        .bind(library_id)
+        .execute(&mut *transaction)
+        .await
+        .map_err(self.sqlx_err())?;
+        self.query(
+            "INSERT INTO scheduled_task_configs (
+                owner_type, owner_id, task_type, task_name, task_description,
+                source_type, plugin_id, cron_or_interval, is_enabled, resource_limit_json, plan_id
+             ) VALUES (
+                'LIBRARY', ?, 'CHAPTER_DETECTION', ?, ?,
+                'PLUGIN', ?, ?, ?, ?, ?
+             )
+             ON CONFLICT(owner_type, owner_id, task_type) DO UPDATE SET
+                task_name = excluded.task_name,
+                task_description = excluded.task_description,
+                source_type = excluded.source_type,
+                plugin_id = excluded.plugin_id,
+                cron_or_interval = excluded.cron_or_interval,
+                is_enabled = excluded.is_enabled,
+                resource_limit_json = excluded.resource_limit_json,
+                plan_id = excluded.plan_id,
+                updated_at = unixepoch()",
+        )
+        .bind(library_id)
+        .bind(&assignment.task_name)
+        .bind(&assignment.task_description)
+        .bind(plugin_id)
+        .bind(effective_schedule)
+        .bind(database_flag(effective_is_enabled))
+        .bind(&resource_limit_json)
+        .bind(&assignment.id)
+        .execute(&mut *transaction)
+        .await
+        .map_err(self.sqlx_err())?;
+        transaction.commit().await.map_err(self.sqlx_err())
+    }
+
+    pub(crate) async fn find_scheduled_task_config(
+        &self,
+        owner_type: &str,
+        owner_id: &str,
+        task_type: &str,
+    ) -> Result<Option<StoredScheduledTaskConfig>, StorageError> {
+        self.query(
+            "SELECT s.owner_type, s.owner_id, s.task_type, s.plan_id, s.task_name,
+                    s.task_description, s.source_type, s.plugin_id,
+                    s.cron_or_interval, s.is_enabled, s.resource_limit_json,
+                    s.created_at, s.updated_at,
+                    l.name AS library_name
+             FROM scheduled_task_configs s
+             LEFT JOIN libraries l
+               ON s.owner_type = 'LIBRARY' AND l.id = s.owner_id
+             WHERE s.owner_type = ? AND s.owner_id = ? AND s.task_type = ?",
+        )
+        .bind(owner_type)
+        .bind(owner_id)
+        .bind(task_type)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(self.sqlx_err())?
+        .map(stored_scheduled_task)
+        .transpose()
+        .map_err(self.sqlx_err())
+    }
+
+    pub(crate) async fn list_scheduled_task_configs_by_owner_ids(
+        &self,
+        owner_type: &str,
+        owner_ids: &[String],
+        task_type: &str,
+    ) -> Result<HashMap<String, StoredScheduledTaskConfig>, StorageError> {
+        let mut unique_owner_ids = Vec::with_capacity(owner_ids.len());
+        let mut seen_owner_ids = HashSet::with_capacity(owner_ids.len());
+        for owner_id in owner_ids {
+            if seen_owner_ids.insert(owner_id.clone()) {
+                unique_owner_ids.push(owner_id.clone());
+            }
+        }
+        let mut configs = HashMap::with_capacity(unique_owner_ids.len());
+        for chunk in unique_owner_ids.chunks(SCHEDULED_TASK_CONFIG_OWNER_BATCH_SIZE) {
+            if chunk.is_empty() {
+                continue;
+            }
+            let placeholders = sql_placeholders(chunk.len());
+            let mut query = self.query(sqlx::AssertSqlSafe(format!(
+                "SELECT s.owner_type, s.owner_id, s.task_type, s.plan_id, s.task_name,
+                        s.task_description, s.source_type, s.plugin_id,
+                        s.cron_or_interval, s.is_enabled, s.resource_limit_json,
+                        s.created_at, s.updated_at,
+                        l.name AS library_name
+                 FROM scheduled_task_configs s
+                 LEFT JOIN libraries l
+                   ON s.owner_type = 'LIBRARY' AND l.id = s.owner_id
+                 WHERE s.owner_type = ? AND s.task_type = ?
+                   AND s.owner_id IN ({placeholders})"
+            )));
+            query = query.bind(owner_type).bind(task_type);
+            for owner_id in chunk {
+                query = query.bind(owner_id);
+            }
+            let rows = query.fetch_all(&self.pool).await.map_err(self.sqlx_err())?;
+            for row in rows {
+                let config = stored_scheduled_task(row).map_err(self.sqlx_err())?;
+                configs.insert(config.owner_id.clone(), config);
+            }
+        }
+        Ok(configs)
+    }
+}

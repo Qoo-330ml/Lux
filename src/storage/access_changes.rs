@@ -114,7 +114,7 @@ impl AccessChangeEpochs {
 ///
 /// The cache returns the normalized list, exactly what a database read returns; it does not change
 /// which forwarded values the resolver accepts.
-use crate::application::user_access_rules::IpCidr;
+use crate::network::IpCidr;
 
 #[derive(Clone, Debug, Default)]
 pub(crate) struct TrustedProxyCidrCache {
@@ -165,7 +165,7 @@ mod tests {
     use std::sync::Arc;
 
     use super::{AccessChangeEpochs, TrustedProxyCidrCache};
-    use crate::application::user_access_rules::IpCidr;
+    use crate::network::IpCidr;
 
     #[test]
     fn user_invalidation_only_moves_that_users_epoch() {

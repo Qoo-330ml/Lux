@@ -3,7 +3,7 @@ use std::{
     fmt,
     io::Cursor,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex as StdMutex, OnceLock, Weak},
+    sync::{Arc, Mutex as StdMutex},
     time::UNIX_EPOCH,
 };
 
@@ -36,22 +36,12 @@ use crate::storage::{
     StoredMediaWritebackContext,
 };
 
-static NFO_TARGET_WRITE_LOCKS: OnceLock<Mutex<HashMap<PathBuf, Weak<Mutex<()>>>>> = OnceLock::new();
+static NFO_TARGET_WRITE_LOCKS: std::sync::LazyLock<
+    crate::application::keyed_lock::KeyedAsyncLocks<PathBuf>,
+> = std::sync::LazyLock::new(crate::application::keyed_lock::KeyedAsyncLocks::new);
 
 async fn acquire_nfo_target_write_lock(target: &Path) -> OwnedMutexGuard<()> {
-    let locks = NFO_TARGET_WRITE_LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
-    let lock = {
-        let mut locks = locks.lock().await;
-        locks.retain(|_, lock| lock.strong_count() > 0);
-        if let Some(lock) = locks.get(target).and_then(Weak::upgrade) {
-            lock
-        } else {
-            let lock = Arc::new(Mutex::new(()));
-            locks.insert(target.to_path_buf(), Arc::downgrade(&lock));
-            lock
-        }
-    };
-    lock.lock_owned().await
+    NFO_TARGET_WRITE_LOCKS.acquire(target).await
 }
 
 mod ratings;

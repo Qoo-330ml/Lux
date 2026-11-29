@@ -2,12 +2,18 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import type { FormEvent } from "react";
 import { useState } from "react";
 import { ApiError, api } from "../../lib/api/client";
+import { queryKeys } from "../../lib/api/query-keys";
 import type { AdminUserAccessBlacklistRule, AdminUserAccessBlacklistRuleType } from "../../lib/api/types";
 import { LuxButton, LuxSelectField, LuxSwitch, LuxTextField, useLuxConfirm } from "../../components/ui";
+import {
+  normalizeClientName,
+  ruleEffectConfirmation,
+  ruleTypeLabel,
+  validateRuleValue,
+} from "./access-rules/validation";
 
 const PAGE_SIZE = 20;
-const globalRulesQueryKey = ["admin", "global-access-blacklist"] as const;
-const controlCharacterPattern = /[\u0000-\u001f\u007f-\u009f]/u;
+const globalRulesQueryKey = queryKeys.adminGlobalAccessBlacklistRoot;
 
 type RuleFormNotice = { kind: "success" | "error"; message: string };
 
@@ -21,7 +27,7 @@ export function AdminUserGlobalAccessRulesPanel() {
   const [validationError, setValidationError] = useState("");
   const [notice, setNotice] = useState<RuleFormNotice | null>(null);
   const rules = useQuery({
-    queryKey: [...globalRulesQueryKey, page],
+    queryKey: queryKeys.adminGlobalAccessBlacklist(page),
     queryFn: () => api.adminGlobalAccessBlacklistRules(page, PAGE_SIZE),
     retry: false,
   });
@@ -76,7 +82,7 @@ export function AdminUserGlobalAccessRulesPanel() {
       setNotice(null);
       return;
     }
-    if (createEnabled && !(await confirm(ruleEffectConfirmation(ruleType)))) return;
+    if (createEnabled && !(await confirm(ruleEffectConfirmation(ruleType, "global")))) return;
 
     setValidationError("");
     setNotice(null);
@@ -86,7 +92,7 @@ export function AdminUserGlobalAccessRulesPanel() {
 
   async function toggleRule(rule: AdminUserAccessBlacklistRule) {
     const isEnabled = !rule.isEnabled;
-    if (isEnabled && !(await confirm(ruleEffectConfirmation(rule.ruleType)))) return;
+    if (isEnabled && !(await confirm(ruleEffectConfirmation(rule.ruleType, "global")))) return;
     setNotice(null);
     setRuleEnabled.mutate({ ruleId: rule.id, isEnabled });
   }
@@ -171,79 +177,4 @@ export function AdminUserGlobalAccessRulesPanel() {
       ) : null}
     </section>
   );
-}
-
-function ruleTypeLabel(ruleType: AdminUserAccessBlacklistRuleType) {
-  switch (ruleType) {
-    case "DEVICE": return "设备 ID";
-    case "CLIENT": return "客户端名称";
-    case "IP_CIDR": return "IP/CIDR";
-  }
-}
-
-function ruleEffectConfirmation(ruleType: AdminUserAccessBlacklistRuleType) {
-  const scope = ruleType === "IP_CIDR" ? "IP/CIDR 按连接 peer 或已配置的可信代理链匹配。" : "";
-  return `启用后，命中该规则会阻止登录、撤销或拒绝已有会话，并阻止播放授权。${scope}确定继续吗？`;
-}
-
-function validateRuleValue(ruleType: AdminUserAccessBlacklistRuleType, value: string): string | null {
-  if (new TextEncoder().encode(value).byteLength > 256) return "匹配值不能超过 256 个 UTF-8 字节。";
-  if (controlCharacterPattern.test(value)) return "匹配值不能包含控制字符。";
-  if (!value.trim()) return "请输入匹配值。";
-  if (ruleType === "CLIENT" && new TextEncoder().encode(normalizeClientName(value)).byteLength > 256) {
-    return "规范化后的客户端名称超过 256 个 UTF-8 字节。";
-  }
-  if (ruleType === "IP_CIDR" && !isValidIpCidr(value)) return "IP 地址或前缀长度无效。";
-  return null;
-}
-
-function normalizeClientName(value: string) {
-  return value.split(/\s+/u).filter(Boolean).join(" ").toLowerCase();
-}
-
-function isValidIpCidr(value: string) {
-  const trimmed = value.trim();
-  const parts = trimmed.split("/");
-  if (parts.length > 2 || !parts[0]) return false;
-  const address = parseIpAddress(parts[0]);
-  if (!address) return false;
-  if (parts.length === 1) return true;
-  if (!/^\d+$/u.test(parts[1])) return false;
-  const prefix = Number(parts[1]);
-  return Number.isSafeInteger(prefix) && prefix >= 0 && prefix <= address.bits;
-}
-
-function parseIpAddress(value: string): { bits: 32 | 128 } | null {
-  if (value.includes(":")) return isValidIpv6(value) ? { bits: 128 } : null;
-  const octets = value.split(".");
-  if (octets.length !== 4 || octets.some((octet) => !/^\d+$/u.test(octet))) return null;
-  if (octets.some((octet) => Number(octet) > 255)) return null;
-  return { bits: 32 };
-}
-
-function isValidIpv6(value: string) {
-  if (value.includes("%")) return false;
-  let address = value;
-  if (address.includes(".")) {
-    const lastColon = address.lastIndexOf(":");
-    if (lastColon < 0) return false;
-    const ipv4 = address.slice(lastColon + 1);
-    const octets = ipv4.split(".");
-    if (octets.length !== 4 || octets.some((octet) => !/^\d+$/u.test(octet) || Number(octet) > 255)) return false;
-    const value32 = octets.reduce((value, octet) => (value << 8n) | BigInt(Number(octet)), 0n);
-    const high = Number((value32 >> 16n) & 0xffffn).toString(16);
-    const low = Number(value32 & 0xffffn).toString(16);
-    address = `${address.slice(0, lastColon)}:${high}:${low}`;
-  }
-
-  const compressedAt = address.indexOf("::");
-  if (compressedAt !== address.lastIndexOf("::")) return false;
-  const leftText = compressedAt < 0 ? address : address.slice(0, compressedAt);
-  const rightText = compressedAt < 0 ? "" : address.slice(compressedAt + 2);
-  const left = leftText ? leftText.split(":") : [];
-  const right = rightText ? rightText.split(":") : [];
-  const groups = [...left, ...right];
-  if (groups.some((group) => !/^[\da-f]{1,4}$/iu.test(group))) return false;
-  if (compressedAt < 0) return groups.length === 8;
-  return groups.length < 8;
 }

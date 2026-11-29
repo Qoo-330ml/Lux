@@ -3,8 +3,16 @@ import { AlertTriangle, CheckCircle2, CloudDownload, LoaderCircle, RefreshCw, Sa
 import { useEffect, useRef, useState } from "react";
 import { api } from "../../lib/api/client";
 import { queryKeys } from "../../lib/api/query-keys";
+import { useDebouncedValue } from "../../lib/hooks/useDebouncedValue";
 import type { AdminPlugin, AdminEmbyMigrationJob, AdminEmbyMigrationScope, AdminEmbyMigrationSourceUser } from "../../lib/api/types";
-import { EmbyMigrationReports, type ReportTab, useMigrationReport } from "./EmbyMigrationReports";
+import {
+  EmbyMigrationReports,
+  EmptyState,
+  ReportStatus,
+  type ReportTab,
+  statusLabel,
+  useMigrationReport,
+} from "./EmbyMigrationReports";
 import { LuxButton, LuxCheckbox, LuxRadio, LuxSwitch, LuxTextField } from "../../components/ui";
 
 type MergePolicy = "MERGE" | "OVERWRITE" | "SKIP";
@@ -158,7 +166,7 @@ function MigrationWorkspace({ connection, currentStep, onStepChange, selectedUse
   const queryClient = useQueryClient();
   const [sourceUserPage, setSourceUserPage] = useState(1);
   const [sourceUserSearchInput, setSourceUserSearchInput] = useState("");
-  const [sourceUserSearch, setSourceUserSearch] = useState("");
+  const sourceUserSearch = useDebouncedValue(sourceUserSearchInput.trim(), 250);
   const [selectedJobId, setSelectedJobId] = useState<string | null>(null);
   const [tab, setTab] = useState<ReportTab>("users");
   const [reportPage, setReportPage] = useState<Record<ReportTab, number>>(() => initialReportPages());
@@ -219,18 +227,12 @@ function MigrationWorkspace({ connection, currentStep, onStepChange, selectedUse
   useEffect(() => {
     setSourceUserPage(1);
     setSourceUserSearchInput("");
-    setSourceUserSearch("");
     setSelectedJobId(null);
   }, [connection]);
 
   useEffect(() => {
     setSourceUserPage(1);
   }, [sourceUserSearch]);
-
-  useEffect(() => {
-    const timeout = window.setTimeout(() => setSourceUserSearch(sourceUserSearchInput.trim()), 250);
-    return () => window.clearTimeout(timeout);
-  }, [sourceUserSearchInput]);
 
   const createJob = useMutation({
     mutationFn: (dryRun: boolean) => api.createAdminEmbyMigration({
@@ -475,11 +477,8 @@ function JobSummary({ job, selected, onSelect }: { job: AdminEmbyMigrationJob; s
 }
 
 function Stat({ label, value }: { label: string; value: number }) { return <div><small>{label}</small><strong>{value.toLocaleString()}</strong></div>; }
-function ReportStatus({ status }: { status: string }) { return <span className={`lux-emby-report-status is-${status.toLowerCase()}`}>{statusLabel(status)}</span>; }
 function InlineError({ message }: { message: string }) { return <p className="lux-error-copy lux-emby-inline-error" role="alert"><AlertTriangle size={15} /> {message}</p>; }
 function LoadingState({ label }: { label: string }) { return <div className="lux-emby-state" role="status"><LoaderCircle size={17} className="lux-spin" /> <span>{label}</span></div>; }
-function EmptyState({ label, detail }: { label: string; detail: string }) { return <div className="lux-emby-empty"><strong>{label}</strong><span>{detail}</span></div>; }
 function initialReportPages(): Record<ReportTab, number> { return Object.fromEntries(reportTabs.map((tab) => [tab, 1])) as Record<ReportTab, number>; }
 function isActiveJob(job?: AdminEmbyMigrationJob | null) { return Boolean(job && (job.status === "PENDING" || job.status === "RUNNING")); }
-function statusLabel(status: string) { return ({ PENDING: "等待中", RUNNING: "进行中", COMPLETED: "已完成", CANCELLED: "已取消", FAILED: "失败" } as Record<string, string>)[status] ?? status; }
 function phaseLabel(phase: string) { return ({ TESTING: "连接测试", USERS: "读取用户", ITEMS: "匹配媒体", IMPORTING: "导入状态", FINALIZING: "收尾" } as Record<string, string>)[phase] ?? phase; }

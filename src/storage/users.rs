@@ -14,7 +14,6 @@ const USER_ACTIVITY_RETENTION_MAX_BATCH_SIZE: i64 = 1_000;
 
 const SQLITE_USER_UPDATE_RETRY_DELAY: Duration = Duration::from_millis(50);
 const SQLITE_USER_UPDATE_RETRY_WINDOW: Duration = Duration::from_secs(5);
-const MAX_LOGIN_BACKGROUND_CACHE_BYTES: usize = 256 * 1024;
 const DEFAULT_USER_DELETION_GRACE_DAYS: i64 = 7;
 const MAX_USER_DELETION_GRACE_DAYS: i64 = 3_650;
 const DEFAULT_USER_ACTIVITY_RETENTION_DAYS: i64 = 7;
@@ -543,11 +542,7 @@ impl Database {
                 .await
                 .map_err(self.sqlx_err())?;
         }
-        let row_lock = if self.backend() == crate::config::DatabaseBackend::Postgres {
-            " FOR UPDATE"
-        } else {
-            ""
-        };
+        let row_lock = self.for_update_clause();
         let user_query = format!(
             "SELECT is_disabled, can_manage_server, deleted_at FROM users WHERE id = ?{row_lock}"
         );
@@ -698,9 +693,7 @@ impl Database {
 
         let mut sources = HashMap::with_capacity(user_ids.len());
         for user_ids in user_ids.chunks(500) {
-            let placeholders = std::iter::repeat_n("?", user_ids.len())
-                .collect::<Vec<_>>()
-                .join(", ");
+            let placeholders = sql_placeholders(user_ids.len());
             let query = format!(
                 "SELECT user_id, preset_id, preset_name, preset_version, applied_at
                  FROM user_permission_preset_sources WHERE user_id IN ({placeholders})"
@@ -956,9 +949,7 @@ impl Database {
         }
         let mut users = Vec::new();
         for chunk in usernames.chunks(BATCH_INSERT_CHUNK_SIZE) {
-            let placeholders = std::iter::repeat_n("?", chunk.len())
-                .collect::<Vec<_>>()
-                .join(", ");
+            let placeholders = sql_placeholders(chunk.len());
             let query = format!(
                 "SELECT id, username_normalized, display_name, password_hash,
                         has_password,
@@ -1057,10 +1048,7 @@ impl Database {
             .await
             .map_err(self.sqlx_err())?;
 
-        let max_function = match self.backend() {
-            crate::config::DatabaseBackend::Sqlite => "MAX",
-            crate::config::DatabaseBackend::Postgres => "GREATEST",
-        };
+        let max_function = self.scalar_max_function();
         let activity_expression = format!(
             "NULLIF({max_function}(
                 COALESCE(users.last_login_at, 0),
@@ -1142,9 +1130,7 @@ impl Database {
             .collect::<Vec<_>>();
         let mut display_names = HashMap::with_capacity(unique_user_ids.len());
         for user_ids in unique_user_ids.chunks(500) {
-            let placeholders = std::iter::repeat_n("?", user_ids.len())
-                .collect::<Vec<_>>()
-                .join(", ");
+            let placeholders = sql_placeholders(user_ids.len());
             let query = format!("SELECT id, display_name FROM users WHERE id IN ({placeholders})");
             let mut statement = self.query_as::<UserDisplayNameRow>(sqlx::AssertSqlSafe(query));
             for user_id in user_ids {
@@ -2490,9 +2476,7 @@ impl Database {
             if chunk.is_empty() {
                 continue;
             }
-            let placeholders = std::iter::repeat_n("?", chunk.len())
-                .collect::<Vec<_>>()
-                .join(", ");
+            let placeholders = sql_placeholders(chunk.len());
             let query =
                 format!("SELECT id, username_normalized FROM users WHERE id IN ({placeholders})");
             let mut statement = self.query_as::<UserIdUsernameRow>(sqlx::AssertSqlSafe(query));
@@ -3042,9 +3026,7 @@ impl Database {
             if chunk.is_empty() {
                 continue;
             }
-            let placeholders = std::iter::repeat_n("?", chunk.len())
-                .collect::<Vec<_>>()
-                .join(", ");
+            let placeholders = sql_placeholders(chunk.len());
             let query = format!(
                 "SELECT access_user.id AS user_id, media_library.id AS library_id
                  FROM users access_user
@@ -3152,9 +3134,7 @@ impl Database {
             if chunk.is_empty() {
                 continue;
             }
-            let placeholders = std::iter::repeat_n("?", chunk.len())
-                .collect::<Vec<_>>()
-                .join(", ");
+            let placeholders = sql_placeholders(chunk.len());
             let query = format!(
                 "SELECT plugin_id, is_enabled
                  FROM installed_plugins
@@ -3234,9 +3214,7 @@ impl Database {
             if chunk.is_empty() {
                 continue;
             }
-            let placeholders = std::iter::repeat_n("?", chunk.len())
-                .collect::<Vec<_>>()
-                .join(", ");
+            let placeholders = sql_placeholders(chunk.len());
             let query = format!(
                 "SELECT item_id, position_ticks, is_played, is_favorite, hide_from_resume, play_count,
                         last_played_at, version
@@ -3396,114 +3374,6 @@ impl Database {
         Ok(())
     }
 
-    pub(crate) async fn trusted_proxy_cidrs_json(&self) -> Result<Option<String>, StorageError> {
-        self.query_scalar(
-            "SELECT value FROM server_settings
-             WHERE key = 'trusted_proxy_cidrs'",
-        )
-        .fetch_optional(&self.pool)
-        .await
-        .map_err(self.sqlx_err())
-    }
-
-    /// Stores the raw JSON of the trusted-proxy CIDR setting.
-    ///
-    /// This is the one write path for `server_settings.trusted_proxy_cidrs`: the admin settings
-    /// write uses it, and it is public so an embedding test can change the setting the same way
-    /// instead of writing the row behind the reader cache. Callers pass the normalized JSON that
-    /// `crate::application::settings` validates.
-    ///
-    /// # Caching
-    ///
-    /// The access-IP resolver keeps the parsed list in memory. The epoch bump below runs after the
-    /// commit, so a read that starts once this call returned is guaranteed to refill from the new
-    /// value; keep the order (commit, then bump) if this body is ever refactored.
-    pub async fn set_trusted_proxy_cidrs_json(&self, value: &str) -> Result<(), StorageError> {
-        self.query(
-            "INSERT INTO server_settings (key, value)
-             VALUES ('trusted_proxy_cidrs', ?)
-             ON CONFLICT(key) DO UPDATE SET
-                 value = excluded.value, updated_at = unixepoch()",
-        )
-        .bind(value)
-        .execute(&self.pool)
-        .await
-        .map_err(self.sqlx_err())?;
-        // The access-IP resolver caches the parsed list; bump after the commit so the first read
-        // that starts once this returned refills from the new value.
-        self.access_changes.invalidate_trusted_proxy_cidrs();
-        Ok(())
-    }
-
-    pub(crate) async fn new_user_permissions_json(&self) -> Result<Option<String>, StorageError> {
-        self.query_scalar(
-            "SELECT value FROM server_settings
-             WHERE key = 'new_user_permissions'",
-        )
-        .fetch_optional(&self.pool)
-        .await
-        .map_err(self.sqlx_err())
-    }
-
-    pub(crate) async fn set_new_user_permissions_json(
-        &self,
-        value: &str,
-    ) -> Result<(), StorageError> {
-        self.query(
-            "INSERT INTO server_settings (key, value)
-             VALUES ('new_user_permissions', ?)
-             ON CONFLICT(key) DO UPDATE SET
-                 value = excluded.value, updated_at = unixepoch()",
-        )
-        .bind(value)
-        .execute(&self.pool)
-        .await
-        .map_err(self.sqlx_err())?;
-        Ok(())
-    }
-
-    pub(crate) async fn user_permission_presets_json(
-        &self,
-    ) -> Result<Option<String>, StorageError> {
-        self.query_scalar(
-            "SELECT value FROM server_settings
-             WHERE key = 'user_permission_presets'",
-        )
-        .fetch_optional(&self.pool)
-        .await
-        .map_err(self.sqlx_err())
-    }
-
-    pub(crate) async fn compare_and_set_user_permission_presets_json(
-        &self,
-        expected: Option<&str>,
-        value: &str,
-    ) -> Result<bool, StorageError> {
-        let result = if let Some(expected) = expected {
-            self.query(
-                "UPDATE server_settings
-                 SET value = ?, updated_at = unixepoch()
-                 WHERE key = 'user_permission_presets' AND value = ?",
-            )
-            .bind(value)
-            .bind(expected)
-            .execute(&self.pool)
-            .await
-        } else {
-            self.query(
-                "INSERT INTO server_settings (key, value)
-                 VALUES ('user_permission_presets', ?)
-                 ON CONFLICT(key) DO NOTHING",
-            )
-            .bind(value)
-            .execute(&self.pool)
-            .await
-        }
-        .map_err(self.sqlx_err())?;
-
-        Ok(result.rows_affected() == 1)
-    }
-
     pub(crate) async fn are_enabled_regular_libraries(
         &self,
         library_ids: &[String],
@@ -3636,7 +3506,7 @@ impl Database {
         user_ids: &[String],
         transaction: &mut sqlx::Transaction<'_, Any>,
     ) -> Result<HashMap<String, UserPermissionCopySnapshot>, StorageError> {
-        let placeholders = vec!["?"; user_ids.len()].join(", ");
+        let placeholders = sql_placeholders(user_ids.len());
         let user_sql = format!(
             "SELECT id, library_access_mode, can_download, can_play,
                     max_simultaneous_playbacks, allow_remux,
@@ -3777,7 +3647,7 @@ impl Database {
                     .library_ids
                     .chunks(PERMISSION_COPY_LIBRARY_QUERY_CHUNK_SIZE)
                 {
-                    let placeholders = vec!["?"; library_chunk.len()].join(", ");
+                    let placeholders = sql_placeholders(library_chunk.len());
                     let library_sql = format!(
                         "SELECT COUNT(*) FROM libraries
                          WHERE id IN ({placeholders}) AND is_enabled = 1
@@ -4345,9 +4215,7 @@ impl Database {
             if chunk.is_empty() {
                 continue;
             }
-            let placeholders = std::iter::repeat_n("?", chunk.len())
-                .collect::<Vec<_>>()
-                .join(", ");
+            let placeholders = sql_placeholders(chunk.len());
             let query = format!(
                 "SELECT user_id, library_id FROM user_library_order
                  WHERE user_id IN ({placeholders})
@@ -4381,9 +4249,7 @@ impl Database {
             if chunk.is_empty() {
                 continue;
             }
-            let placeholders = std::iter::repeat_n("?", chunk.len())
-                .collect::<Vec<_>>()
-                .join(", ");
+            let placeholders = sql_placeholders(chunk.len());
             let query = format!(
                 "SELECT user_id, use_admin_library_order FROM user_library_order_preferences
                  WHERE user_id IN ({placeholders})"
@@ -4417,9 +4283,7 @@ impl Database {
             if chunk.is_empty() {
                 continue;
             }
-            let placeholders = std::iter::repeat_n("?", chunk.len())
-                .collect::<Vec<_>>()
-                .join(", ");
+            let placeholders = sql_placeholders(chunk.len());
             let query = format!(
                 "SELECT user_id, configuration_json FROM user_emby_configuration
                  WHERE user_id IN ({placeholders})"
@@ -4488,46 +4352,6 @@ impl Database {
         Ok(())
     }
 
-    pub(crate) async fn set_server_settings(
-        &self,
-        percent: i64,
-        min_ticks: i64,
-        media_strategy: &str,
-        force_admin_library_order: bool,
-        login_background_source: &str,
-    ) -> Result<(), StorageError> {
-        let mut transaction = self.pool.begin().await.map_err(self.sqlx_err())?;
-        let settings = [
-            ("resume_played_percent", percent.to_string()),
-            ("resume_min_ticks", min_ticks.to_string()),
-            ("media_strategy", media_strategy.to_owned()),
-            (
-                "force_admin_library_order",
-                if force_admin_library_order { "1" } else { "0" }.to_owned(),
-            ),
-            (
-                "login_background_source",
-                login_background_source.to_owned(),
-            ),
-        ];
-        let values = std::iter::repeat_n("(?, ?)", settings.len())
-            .collect::<Vec<_>>()
-            .join(", ");
-        let mut statement = self.query(sqlx::AssertSqlSafe(format!(
-            "INSERT INTO server_settings (key, value)
-             VALUES {values}
-             ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = unixepoch()"
-        )));
-        for (key, value) in settings {
-            statement = statement.bind(key).bind(value);
-        }
-        statement
-            .execute(&mut *transaction)
-            .await
-            .map_err(self.sqlx_err())?;
-        transaction.commit().await.map_err(self.sqlx_err())
-    }
-
     pub(crate) async fn uninstall_plugin(&self, plugin_id: &str) -> Result<(), StorageError> {
         let mut transaction = self.pool.begin().await.map_err(self.sqlx_err())?;
         let rows: Vec<(String, String, i64, String)> = self
@@ -4558,9 +4382,7 @@ impl Database {
 
         const LIBRARY_ID_QUERY_CHUNK_SIZE: usize = 500;
         for library_id_chunk in library_ids.chunks(LIBRARY_ID_QUERY_CHUNK_SIZE) {
-            let placeholders = std::iter::repeat_n("?", library_id_chunk.len())
-                .collect::<Vec<_>>()
-                .join(", ");
+            let placeholders = sql_placeholders(library_id_chunk.len());
             let mut query = self.query(sqlx::AssertSqlSafe(format!(
                 "DELETE FROM library_scrapers WHERE library_id IN ({placeholders})"
             )));
@@ -4619,9 +4441,7 @@ impl Database {
             let cases = std::iter::repeat_n("WHEN ? THEN ?", library_chunk.len())
                 .collect::<Vec<_>>()
                 .join(" ");
-            let placeholders = std::iter::repeat_n("?", library_chunk.len())
-                .collect::<Vec<_>>()
-                .join(", ");
+            let placeholders = sql_placeholders(library_chunk.len());
             let mut query = self.query(sqlx::AssertSqlSafe(format!(
                 "UPDATE libraries
                  SET scraper_id = CASE id {cases} END, updated_at = unixepoch()
@@ -4658,114 +4478,6 @@ impl Database {
             .await
             .map_err(self.sqlx_err())?;
         transaction.commit().await.map_err(self.sqlx_err())
-    }
-
-    pub(crate) async fn server_name(&self) -> Result<Option<String>, StorageError> {
-        self.query_scalar(
-            "SELECT value FROM server_settings
-             WHERE key = 'server_name'",
-        )
-        .fetch_optional(&self.pool)
-        .await
-        .map_err(self.sqlx_err())
-    }
-
-    pub(crate) async fn set_server_name(&self, name: &str) -> Result<(), StorageError> {
-        self.query(
-            "INSERT INTO server_settings (key, value)
-             VALUES ('server_name', ?)
-             ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = unixepoch()",
-        )
-        .bind(name)
-        .execute(&self.pool)
-        .await
-        .map(|_| ())
-        .map_err(self.sqlx_err())
-    }
-
-    pub(crate) async fn media_strategy_settings(&self) -> Result<Option<String>, StorageError> {
-        self.query_scalar(
-            "SELECT value FROM server_settings
-             WHERE key = 'media_strategy'",
-        )
-        .fetch_optional(&self.pool)
-        .await
-        .map_err(self.sqlx_err())
-    }
-
-    pub(crate) async fn transcoding_settings(&self) -> Result<Option<String>, StorageError> {
-        self.query_scalar(
-            "SELECT value FROM server_settings
-             WHERE key = 'transcoding'",
-        )
-        .fetch_optional(&self.pool)
-        .await
-        .map_err(self.sqlx_err())
-    }
-
-    pub(crate) async fn set_transcoding_settings(&self, value: &str) -> Result<(), StorageError> {
-        self.query(
-            "INSERT INTO server_settings (key, value)
-             VALUES ('transcoding', ?)
-             ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = unixepoch()",
-        )
-        .bind(value)
-        .execute(&self.pool)
-        .await
-        .map(|_| ())
-        .map_err(self.sqlx_err())
-    }
-
-    pub(crate) async fn login_background_source(&self) -> Result<Option<String>, StorageError> {
-        self.query_scalar(
-            "SELECT value FROM server_settings
-             WHERE key = 'login_background_source'",
-        )
-        .fetch_optional(&self.pool)
-        .await
-        .map_err(self.sqlx_err())
-    }
-
-    pub(crate) async fn upsert_login_background_plugin_cache(
-        &self,
-        plugin_id: &str,
-        payload_json: &str,
-        refreshed_at: i64,
-    ) -> Result<(), StorageError> {
-        if payload_json.len() > MAX_LOGIN_BACKGROUND_CACHE_BYTES || refreshed_at <= 0 {
-            return Err(StorageError::Serialization(
-                "login background cache value is outside the allowed bounds".to_owned(),
-            ));
-        }
-        self.query(
-            "INSERT INTO login_background_plugin_cache (plugin_id, payload_json, refreshed_at)
-             VALUES (?, ?, ?)
-             ON CONFLICT(plugin_id) DO UPDATE SET
-                 payload_json = excluded.payload_json,
-                 refreshed_at = excluded.refreshed_at",
-        )
-        .bind(plugin_id)
-        .bind(payload_json)
-        .bind(refreshed_at)
-        .execute(&self.pool)
-        .await
-        .map(|_| ())
-        .map_err(self.sqlx_err())
-    }
-
-    pub(crate) async fn login_background_plugin_cache(
-        &self,
-        plugin_id: &str,
-    ) -> Result<Option<(String, i64)>, StorageError> {
-        self.query_as::<(String, i64)>(
-            "SELECT payload_json, refreshed_at
-             FROM login_background_plugin_cache
-             WHERE plugin_id = ?",
-        )
-        .bind(plugin_id)
-        .fetch_optional(&self.pool)
-        .await
-        .map_err(self.sqlx_err())
     }
 }
 
@@ -4806,9 +4518,7 @@ impl Database {
     ) -> Result<std::collections::HashMap<String, UserAccessSnapshot>, StorageError> {
         let mut snapshots = std::collections::HashMap::new();
         for chunk in user_ids.chunks(200) {
-            let placeholders = std::iter::repeat_n("?", chunk.len())
-                .collect::<Vec<_>>()
-                .join(", ");
+            let placeholders = sql_placeholders(chunk.len());
             let mode_query =
                 format!("SELECT id, library_access_mode FROM users WHERE id IN ({placeholders})");
             let mut mode_statement =

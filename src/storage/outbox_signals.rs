@@ -288,7 +288,7 @@ mod tests {
             collections.as_mut().enable();
 
             let refreshed = database
-                .refresh_recommendation_stats_if_needed()
+                .refresh_recommendation_stats_if_needed(7)
                 .await
                 .expect("refresh recommendation stats");
             assert_eq!(refreshed, expected_refreshed);

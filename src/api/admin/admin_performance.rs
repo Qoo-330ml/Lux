@@ -16,7 +16,7 @@ pub(crate) async fn admin_performance_metrics(
     State(state): State<ReadyAppState>,
 ) -> Response {
     if let Err(response) = require_admin(&headers, &state, false).await {
-        return response;
+        return *response;
     }
     let mut response = Json(state.request_metrics.snapshot()).into_response();
     response.headers_mut().insert(

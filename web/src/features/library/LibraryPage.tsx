@@ -1,7 +1,7 @@
 import { keepPreviousData, useInfiniteQuery, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link, useParams, useSearchParams } from "react-router-dom";
 import { useCallback, useEffect, useRef, useState } from "react";
-import { LuxSelect } from "../../components/LuxSelect";
+import { LuxSelect } from "../../components/ui";
 import { api, type LibrarySortBy, type LibrarySortOrder } from "../../lib/api/client";
 import { queryKeys } from "../../lib/api/query-keys";
 import { GLOBAL_COLLECTION_LIBRARY_ID } from "../../lib/api/types";
@@ -192,7 +192,7 @@ export function LibraryPage({ serverName }: { serverName?: string | null } = {})
         setSelectedIds(new Set());
         setSelectionMode(false);
       }
-      void queryClient.invalidateQueries({ queryKey: ["library", libraryId] });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.libraryPrefix(libraryId) });
       void queryClient.invalidateQueries({ queryKey: queryKeys.libraries });
     },
   });
@@ -207,7 +207,7 @@ export function LibraryPage({ serverName }: { serverName?: string | null } = {})
       setMergePrimaryId(undefined);
       setSelectedIds(new Set());
       setSelectionMode(false);
-      void queryClient.invalidateQueries({ queryKey: ["library", libraryId] });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.libraryPrefix(libraryId) });
       void queryClient.invalidateQueries({ queryKey: queryKeys.libraries });
     },
   });

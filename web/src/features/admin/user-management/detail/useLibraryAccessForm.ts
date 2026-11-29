@@ -10,7 +10,7 @@ import type { AdminUser, AdminUserLibraryAccessMode } from "../../../../lib/api/
  */
 export function useLibraryAccessForm(user: AdminUser) {
   const queryClient = useQueryClient();
-  const queryKey = ["admin", "user-access", user.id];
+  const queryKey = queryKeys.adminUserAccess(user.id);
   const accessQuery = useQuery({
     queryKey,
     queryFn: () => api.adminUserLibraryAccess(user.id),

@@ -5,6 +5,7 @@ import type { HevcRuntimeAssets } from "./hevc-playback-engine";
 import { MatroskaRangeReader } from "./matroska-range-reader";
 import { hasMatroskaSeekHead } from "./matroska-range-index";
 import { SourceBufferQueue, waitForBufferDrain } from "./mse-buffer-control";
+import { waitForMediaSourceOpen } from "./mse-utils";
 
 type WorkerResponse =
   | { type: "ready" }
@@ -66,7 +67,7 @@ export class ClientMkvEngine implements PlaybackEngine {
     this.element.src = this.objectUrl;
     this.element.load();
 
-    const openPromise = waitForMediaSourceOpen(mediaSource);
+    const openPromise = waitForMediaSourceOpen(mediaSource, "MKV MediaSource 初始化失败");
     const worker = new Worker(new URL("./mkv-transcode-worker.ts", import.meta.url), { type: "module" });
     this.worker = worker;
     let resolveReady: () => void = () => undefined;
@@ -259,18 +260,4 @@ export class ClientMkvEngine implements PlaybackEngine {
     this.captionCueSnapshot.splice(0);
     this.captionListeners.forEach((listener) => listener());
   }
-}
-
-function waitForMediaSourceOpen(mediaSource: MediaSource) {
-  if (mediaSource.readyState === "open") return Promise.resolve();
-  return new Promise<void>((resolve, reject) => {
-    const onOpen = () => { cleanup(); resolve(); };
-    const onError = () => { cleanup(); reject(new Error("MKV MediaSource 初始化失败")); };
-    const cleanup = () => {
-      mediaSource.removeEventListener("sourceopen", onOpen);
-      mediaSource.removeEventListener("error", onError);
-    };
-    mediaSource.addEventListener("sourceopen", onOpen, { once: true });
-    mediaSource.addEventListener("error", onError, { once: true });
-  });
 }

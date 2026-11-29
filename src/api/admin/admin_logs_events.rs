@@ -292,7 +292,7 @@ pub(crate) async fn admin_list_audit(
     State(state): State<ReadyAppState>,
 ) -> Response {
     if let Err(response) = require_admin(&headers, &state, false).await {
-        return response;
+        return *response;
     }
     let (offset, limit) = match metadata_page_params(&query) {
         Ok(params) => params,
@@ -354,7 +354,7 @@ pub(crate) async fn admin_export_logs(
     State(state): State<ReadyAppState>,
 ) -> Response {
     if let Err(response) = require_admin(&headers, &state, false).await {
-        return response;
+        return *response;
     }
     let range = match LogDateRange::from_query(query.from.as_deref(), query.to.as_deref()) {
         Ok(range) => range,

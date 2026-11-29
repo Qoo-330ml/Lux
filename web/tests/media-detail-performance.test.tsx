@@ -12,7 +12,7 @@ import { MediaNfoPanel } from "../src/features/detail/MediaNfoPanel";
 import { api } from "../src/lib/api/client";
 import { queryKeys } from "../src/lib/api/query-keys";
 import type { MediaItem } from "../src/lib/api/types";
-import * as mediaVisuals from "../src/features/home/media-display";
+import * as mediaVisuals from "../src/lib/media/display";
 
 vi.mock("../src/features/detail/MediaCast", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../src/features/detail/MediaCast")>();

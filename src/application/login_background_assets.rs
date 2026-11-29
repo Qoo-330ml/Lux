@@ -5,8 +5,7 @@ use std::os::unix::fs::PermissionsExt;
 
 use image::{ImageFormat, ImageReader};
 use sha2::{Digest, Sha256};
-use tokio::{fs, fs::OpenOptions, io::AsyncWriteExt};
-use uuid::Uuid;
+use tokio::fs;
 
 use crate::application::plugin_protocol::is_valid_login_background_asset_id;
 
@@ -286,44 +285,30 @@ async fn write_atomically(
     path: &std::path::Path,
     bytes: &[u8],
 ) -> Result<(), LoginBackgroundAssetError> {
-    let parent = path
-        .parent()
-        .ok_or(LoginBackgroundAssetError::InvalidPath)?;
-    let temporary = parent.join(format!(".upload-{}.tmp", Uuid::now_v7()));
-    let result = async {
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&temporary)
-            .await
-            .map_err(|error| LoginBackgroundAssetError::Io(error.kind()))?;
-        file.write_all(bytes)
-            .await
-            .map_err(|error| LoginBackgroundAssetError::Io(error.kind()))?;
-        file.sync_all()
-            .await
-            .map_err(|error| LoginBackgroundAssetError::Io(error.kind()))?;
-        drop(file);
-        #[cfg(unix)]
-        fs::set_permissions(&temporary, std::fs::Permissions::from_mode(0o600))
-            .await
-            .map_err(|error| LoginBackgroundAssetError::Io(error.kind()))?;
-        fs::rename(&temporary, path)
-            .await
-            .map_err(|error| LoginBackgroundAssetError::Io(error.kind()))?;
-        let directory = fs::File::open(parent)
-            .await
-            .map_err(|error| LoginBackgroundAssetError::Io(error.kind()))?;
-        directory
-            .sync_all()
-            .await
-            .map_err(|error| LoginBackgroundAssetError::Io(error.kind()))
-    }
-    .await;
-    if result.is_err() {
-        let _ = fs::remove_file(&temporary).await;
-    }
-    result
+    crate::application::fs_atomic::write_file_atomically(
+        path,
+        bytes,
+        crate::application::fs_atomic::AtomicWriteOptions {
+            temp_suffix: "upload.tmp",
+            reject_symlink_target: false,
+            overwrite: true,
+            private_mode_0600: true,
+            require_parent_and_name: true,
+        },
+    )
+    .await
+    .map_err(|error| match error {
+        crate::application::fs_atomic::AtomicWriteError::InvalidPath(_) => {
+            LoginBackgroundAssetError::InvalidPath
+        }
+        crate::application::fs_atomic::AtomicWriteError::Io { source, .. } => {
+            LoginBackgroundAssetError::Io(source.kind())
+        }
+        crate::application::fs_atomic::AtomicWriteError::SymlinkTarget(_)
+        | crate::application::fs_atomic::AtomicWriteError::AlreadyExists(_) => {
+            LoginBackgroundAssetError::InvalidPath
+        }
+    })
 }
 
 impl fmt::Display for LoginBackgroundAssetError {

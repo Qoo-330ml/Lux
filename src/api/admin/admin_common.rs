@@ -4,94 +4,49 @@ pub(crate) async fn require_admin(
     headers: &HeaderMap,
     state: &ReadyAppState,
     require_csrf: bool,
-) -> Result<(), Response> {
+) -> Result<(), Box<Response>> {
     if let Some(principal) = resolve_shared_admin_api_key(headers, state).await? {
         let remote = match crate::api::legacy::request_is_remote(headers, state).await {
             Ok(remote) => remote,
             Err(_) => {
-                return Err(api_error(
-                    headers,
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    lux::ApiErrorCode::DatabaseUnavailable,
-                    "认证暂时不可用",
-                )
-                .into_response());
+                return Err(Box::new(
+                    api_error(
+                        headers,
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        lux::ApiErrorCode::DatabaseUnavailable,
+                        "认证暂时不可用",
+                    )
+                    .into_response(),
+                ));
             }
         };
         if !principal.can_manage_server() || (remote && !principal.can_remote_access()) {
-            return Err(api_error(
-                headers,
-                StatusCode::FORBIDDEN,
-                lux::ApiErrorCode::PermissionDenied,
-                "没有服务器管理权限",
-            )
-            .into_response());
+            return Err(Box::new(
+                api_error(
+                    headers,
+                    StatusCode::FORBIDDEN,
+                    lux::ApiErrorCode::PermissionDenied,
+                    "没有服务器管理权限",
+                )
+                .into_response(),
+            ));
         }
         return Ok(());
     }
     let user = require_web_user(headers, state).await?;
     if !user.can_manage_server {
-        return Err(api_error(
-            headers,
-            StatusCode::FORBIDDEN,
-            lux::ApiErrorCode::PermissionDenied,
-            "没有服务器管理权限",
-        )
-        .into_response());
+        return Err(Box::new(
+            api_error(
+                headers,
+                StatusCode::FORBIDDEN,
+                lux::ApiErrorCode::PermissionDenied,
+                "没有服务器管理权限",
+            )
+            .into_response(),
+        ));
     }
     if require_csrf && !users::has_client_token(headers) {
-        let auth = state.auth();
-        let Some(session_token) = request_cookie(headers, "lux_session") else {
-            return Err(api_error(
-                headers,
-                StatusCode::UNAUTHORIZED,
-                lux::ApiErrorCode::AuthenticationRequired,
-                "需要登录",
-            )
-            .into_response());
-        };
-        let session = match auth.resolve(&session_token).await {
-            Ok(Some(session)) => session,
-            Ok(None) => {
-                return Err(api_error(
-                    headers,
-                    StatusCode::UNAUTHORIZED,
-                    lux::ApiErrorCode::AuthenticationRequired,
-                    "需要登录",
-                )
-                .into_response());
-            }
-            Err(_) => {
-                return Err(api_error(
-                    headers,
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    lux::ApiErrorCode::DatabaseUnavailable,
-                    "认证暂时不可用",
-                )
-                .into_response());
-            }
-        };
-        let Some(csrf_token) = headers
-            .get("x-csrf-token")
-            .and_then(|value| value.to_str().ok())
-        else {
-            return Err(api_error(
-                headers,
-                StatusCode::FORBIDDEN,
-                lux::ApiErrorCode::CsrfFailed,
-                "CSRF 校验失败",
-            )
-            .into_response());
-        };
-        if !auth.verify_csrf(&session, csrf_token) {
-            return Err(api_error(
-                headers,
-                StatusCode::FORBIDDEN,
-                lux::ApiErrorCode::CsrfFailed,
-                "CSRF 校验失败",
-            )
-            .into_response());
-        }
+        users::require_web_csrf(headers, state).await?;
     }
     Ok(())
 }
@@ -100,15 +55,17 @@ pub(crate) async fn require_admin_web_session(
     headers: &HeaderMap,
     state: &ReadyAppState,
     require_csrf: bool,
-) -> Result<(), Response> {
+) -> Result<(), Box<Response>> {
     if users::has_client_token(headers) {
-        return Err(api_error(
-            headers,
-            StatusCode::FORBIDDEN,
-            lux::ApiErrorCode::PermissionDenied,
-            "客户端令牌不能管理 API Key",
-        )
-        .into_response());
+        return Err(Box::new(
+            api_error(
+                headers,
+                StatusCode::FORBIDDEN,
+                lux::ApiErrorCode::PermissionDenied,
+                "客户端令牌不能管理 API Key",
+            )
+            .into_response(),
+        ));
     }
     require_admin(headers, state, require_csrf).await
 }
@@ -116,19 +73,21 @@ pub(crate) async fn require_admin_web_session(
 pub(crate) async fn resolve_shared_admin_api_key(
     headers: &HeaderMap,
     state: &ReadyAppState,
-) -> Result<Option<crate::auth::users::AuthenticationPrincipal>, Response> {
+) -> Result<Option<crate::auth::users::AuthenticationPrincipal>, Box<Response>> {
     let Some(candidate) = lux_api_key_from_headers(headers) else {
         return Ok(None);
     };
     let service = state.admin_api_key();
     service.resolve_principal(&candidate).await.map_err(|_| {
-        api_error(
-            headers,
-            StatusCode::SERVICE_UNAVAILABLE,
-            lux::ApiErrorCode::DatabaseUnavailable,
-            "认证暂时不可用",
+        Box::new(
+            api_error(
+                headers,
+                StatusCode::SERVICE_UNAVAILABLE,
+                lux::ApiErrorCode::DatabaseUnavailable,
+                "认证暂时不可用",
+            )
+            .into_response(),
         )
-        .into_response()
     })
 }
 

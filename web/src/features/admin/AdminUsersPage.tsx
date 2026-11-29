@@ -4,6 +4,7 @@ import { FormEvent, useEffect, useRef, useState } from "react";
 import { Link, useSearchParams } from "react-router-dom";
 import { api } from "../../lib/api/client";
 import { queryKeys } from "../../lib/api/query-keys";
+import { useDebouncedValue } from "../../lib/hooks/useDebouncedValue";
 import type { AdminUser, AdminUserListStatus, AdminUserPermissionPresetBatchErrorCode, AdminUserSortBy, AdminUserSortOrder, AdminUserStatusBatchErrorCode } from "../../lib/api/types";
 import { AdminUserPermissionCopyDialog } from "./AdminUserPermissionCopyDialog";
 import { AdminUserPreferenceCopyDialog } from "./AdminUserPreferenceCopyDialog";
@@ -29,7 +30,7 @@ export function AdminUsersPage() {
   const [page, setPage] = useState(1);
   const [pageSize, setPageSize] = useState(20);
   const [searchInput, setSearchInput] = useState("");
-  const [search, setSearch] = useState("");
+  const search = useDebouncedValue(searchInput.trim(), 250);
   const [status, setStatus] = useState<AdminUserListStatus>("all");
   const [sortBy, setSortBy] = useState<AdminUserSortBy>("lastActivityAt");
   const [sortOrder, setSortOrder] = useState<AdminUserSortOrder>("desc");
@@ -52,11 +53,6 @@ export function AdminUsersPage() {
   const createFirstFieldRef = useRef<HTMLInputElement>(null);
   const batchPanelHeadingRef = useRef<HTMLHeadingElement>(null);
   const listHeadingRef = useRef<HTMLHeadingElement>(null);
-
-  useEffect(() => {
-    const timer = window.setTimeout(() => setSearch(searchInput.trim()), 250);
-    return () => window.clearTimeout(timer);
-  }, [searchInput]);
 
   useEffect(() => setPage(1), [view, pageSize, search, status, sortBy, sortOrder]);
 
@@ -105,7 +101,7 @@ export function AdminUsersPage() {
   });
   const settings = useQuery({ queryKey: queryKeys.adminSettings, queryFn: () => api.adminSettings(), enabled: view === "users" || view === "deleted" });
   const permissionPresets = useQuery({
-    queryKey: ["admin", "user-permission-presets"],
+    queryKey: queryKeys.adminUserPermissionPresets,
     queryFn: () => api.adminUserPermissionPresets(),
     enabled: view === "users" && selectedUserIds.length > 0,
   });

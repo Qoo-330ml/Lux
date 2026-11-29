@@ -25,7 +25,7 @@ export function AdminLibraryDeletionPanel() {
   });
   const retry = useMutation({
     mutationFn: (jobId: string) => api.retryAdminLibraryDeletion(jobId),
-    onSuccess: () => void queryClient.invalidateQueries({ queryKey: ["admin", "library-deletion-jobs"] }),
+    onSuccess: () => void queryClient.invalidateQueries({ queryKey: queryKeys.adminLibraryDeletionJobsRoot }),
   });
   const items = jobs.data?.jobs ?? [];
   if (items.length === 0) return null;

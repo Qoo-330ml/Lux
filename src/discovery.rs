@@ -233,12 +233,13 @@ fn request_encoding(packet: &[u8]) -> Option<DiscoveryEncoding> {
     {
         return Some(DiscoveryEncoding::Utf8);
     }
-    if packet.len() % 2 != 0 {
+    let (chunks, remainder) = packet.as_chunks::<2>();
+    if !remainder.is_empty() {
         return None;
     }
-    let units: Vec<u16> = packet
-        .chunks_exact(2)
-        .map(|chunk| u16::from_le_bytes([chunk[0], chunk[1]]))
+    let units: Vec<u16> = chunks
+        .iter()
+        .map(|&chunk| u16::from_le_bytes(chunk))
         .collect();
     String::from_utf16(&units)
         .ok()

@@ -2,8 +2,8 @@ import { Play } from "lucide-react";
 import { memo, type ReactNode } from "react";
 import { Link } from "react-router-dom";
 import type { MediaItem } from "../../lib/api/types";
-import { EpisodeCount, MediaPlaceholder, Rating, imageUrl, mediaTitle, mediaTypeLabel, playbackProgress } from "./media-display";
-import { useImageVariants } from "./image-variants";
+import { EpisodeCount, MediaPlaceholder, Rating, imageUrl, mediaTitle, mediaTypeLabel, playbackProgress } from "../../lib/media/display";
+import { useImageVariants } from "../../lib/media/image-variants";
 
 type MediaCardLinkProps = { item: MediaItem; href?: string; onActivate?: () => void; children: ReactNode };
 

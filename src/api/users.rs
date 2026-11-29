@@ -309,7 +309,7 @@ impl SetupDatabaseRequest {
 fn setup_endpoint_allows_peer(headers: &HeaderMap) -> bool {
     header_str(headers, "x-lux-peer-ip")
         .and_then(|value| value.parse::<std::net::IpAddr>().ok())
-        .is_some_and(crate::application::user_access_rules::is_private_or_loopback)
+        .is_some_and(crate::network::is_private_or_loopback)
 }
 
 fn setup_remote_peer_rejected(headers: &HeaderMap) -> Response {
@@ -696,7 +696,7 @@ pub(super) async fn setup_complete(
                             // restart even though this request answered 4xx. Without it the process
                             // would stay in setup mode and the owner could not create a library.
                             schedule_setup_restart(&state);
-                            return response;
+                            return *response;
                         }
                     }
                 }
@@ -749,7 +749,7 @@ async fn setup_first_library(
     headers: &HeaderMap,
     first_library: SetupFirstLibraryRequest,
     kind: LibraryKind,
-) -> Result<Option<serde_json::Value>, Response> {
+) -> Result<Option<serde_json::Value>, Box<Response>> {
     let Some(libraries) = state.libraries() else {
         return Ok(None);
     };
@@ -764,7 +764,7 @@ async fn setup_first_library(
         .await
     {
         Ok(library) => library,
-        Err(error) => return Err(library_error(headers, error)),
+        Err(error) => return Err(Box::new(library_error(headers, error))),
     };
     let mut roots = Vec::new();
     let mut warnings = Vec::new();
@@ -778,7 +778,7 @@ async fn setup_first_library(
                     .map(|warning| warning.as_str())
                     .collect::<Vec<_>>();
             }
-            Err(error) => return Err(library_error(headers, error)),
+            Err(error) => return Err(Box::new(library_error(headers, error))),
         }
     }
     let scan_job = match state.as_ready() {
@@ -1005,9 +1005,8 @@ pub(super) async fn auth_login(
         }
     };
     let mut migration_auth_failed = false;
-    if session.is_none()
-        && let Some(migration) = Some(state.emby_migration().clone())
-    {
+    if session.is_none() {
+        let migration = state.emby_migration();
         match migration
             .authenticate_pending_user(&request.username, &request.password)
             .await
@@ -1568,7 +1567,7 @@ pub(super) async fn auth_me(headers: HeaderMap, State(state): State<ReadyAppStat
     }
     let user = match require_web_user(&headers, &state).await {
         Ok(user) => user,
-        Err(response) => return response,
+        Err(response) => return *response,
     };
     let server_name = current_emby_server_name(&state).await;
     let image_variants_available = state.image_variants().enabled();
@@ -1604,13 +1603,10 @@ pub(super) async fn auth_account_profile(
 ) -> Response {
     let user = match require_web_user(&headers, &state).await {
         Ok(user) => user,
-        Err(response) => return response,
+        Err(response) => return *response,
     };
     let database = state.database();
-    let users = match UserStore::new(database.clone()) {
-        Ok(users) => users,
-        Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
-    };
+    let users = state.user_store();
     match users.find_admin_profile_by_id(&user.id.to_string()).await {
         Ok(Some(profile)) => {
             let pending_email = match pending_user_email_change(
@@ -1641,16 +1637,13 @@ pub(super) async fn auth_update_account_profile(
 ) -> Response {
     let user = match require_web_user(&headers, &state).await {
         Ok(user) => user,
-        Err(response) => return response,
+        Err(response) => return *response,
     };
     if let Err(response) = require_web_csrf(&headers, &state).await {
-        return response;
+        return *response;
     }
     let database = state.database();
-    let users = match UserStore::new(database.clone()) {
-        Ok(users) => users,
-        Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
-    };
+    let users = state.user_store();
     let user_id = user.id.to_string();
     let current_profile = match users.find_admin_profile_by_id(&user_id).await {
         Ok(Some(profile)) => profile,
@@ -1740,10 +1733,10 @@ pub(super) async fn auth_resend_account_email_change(
 ) -> Response {
     let user = match require_web_user(&headers, &state).await {
         Ok(user) => user,
-        Err(response) => return response,
+        Err(response) => return *response,
     };
     if let Err(response) = require_web_csrf(&headers, &state).await {
-        return response;
+        return *response;
     }
     let database = state.database();
     let user_id = user.id.to_string();
@@ -1801,10 +1794,10 @@ pub(super) async fn auth_verify_account_email_change(
 ) -> Response {
     let user = match require_web_user(&headers, &state).await {
         Ok(user) => user,
-        Err(response) => return response,
+        Err(response) => return *response,
     };
     if let Err(response) = require_web_csrf(&headers, &state).await {
-        return response;
+        return *response;
     }
     let database = state.database();
     let Some(config_dir) = state.config_dir.as_deref() else {
@@ -1835,7 +1828,7 @@ pub(super) async fn auth_settings(
 ) -> Response {
     let user = match require_web_user(&headers, &state).await {
         Ok(user) => user,
-        Err(response) => return response,
+        Err(response) => return *response,
     };
     let database = state.database();
     let libraries = state.libraries();
@@ -1865,7 +1858,7 @@ pub(super) async fn auth_account_preferences(
 ) -> Response {
     let user = match require_web_user(&headers, &state).await {
         Ok(user) => user,
-        Err(response) => return response,
+        Err(response) => return *response,
     };
     let database = state.database();
     let mut preferences = match get_account_preferences(database, &user.id.to_string()).await {
@@ -1894,10 +1887,10 @@ pub(super) async fn auth_update_account_preferences(
 ) -> Response {
     let user = match require_web_user(&headers, &state).await {
         Ok(user) => user,
-        Err(response) => return response,
+        Err(response) => return *response,
     };
     if let Err(response) = require_web_csrf(&headers, &state).await {
-        return response;
+        return *response;
     }
     let database = state.database();
     let accessible_library_ids = match library_order_access_scope(
@@ -1988,10 +1981,10 @@ pub(super) async fn auth_update_settings(
 ) -> Response {
     let user = match require_web_user(&headers, &state).await {
         Ok(user) => user,
-        Err(response) => return response,
+        Err(response) => return *response,
     };
     if let Err(response) = require_web_csrf(&headers, &state).await {
-        return response;
+        return *response;
     }
     if request
         .played_percent
@@ -2091,10 +2084,10 @@ pub(super) async fn auth_update_password(
 ) -> Response {
     let user = match require_web_user(&headers, &state).await {
         Ok(user) => user,
-        Err(response) => return response,
+        Err(response) => return *response,
     };
     if let Err(response) = require_web_csrf(&headers, &state).await {
-        return response;
+        return *response;
     }
     if request.current_password.is_empty() || request.new_password.is_empty() {
         return api_error(
@@ -2190,7 +2183,7 @@ pub(super) async fn auth_library_order(
 ) -> Response {
     let user = match require_web_user(&headers, &state).await {
         Ok(user) => user,
-        Err(response) => return response,
+        Err(response) => return *response,
     };
     let libraries = state.libraries();
     let database = state.database();
@@ -2230,10 +2223,10 @@ pub(super) async fn auth_update_library_order(
 ) -> Response {
     let user = match require_web_user(&headers, &state).await {
         Ok(user) => user,
-        Err(response) => return response,
+        Err(response) => return *response,
     };
     if let Err(response) = require_web_csrf(&headers, &state).await {
-        return response;
+        return *response;
     }
     if request.library_order.len() > 1024 {
         return api_error(
@@ -2338,7 +2331,7 @@ pub(super) async fn auth_avatar(
 ) -> Response {
     let user = match require_web_user(&headers, &state).await {
         Ok(user) => user,
-        Err(response) => return response,
+        Err(response) => return *response,
     };
     let avatars = state.user_avatars();
     match avatars.load(user.id).await {
@@ -2370,10 +2363,10 @@ pub(super) async fn auth_update_avatar(
 ) -> Response {
     let user = match require_web_user(&headers, &state).await {
         Ok(user) => user,
-        Err(response) => return response,
+        Err(response) => return *response,
     };
     if let Err(response) = require_web_csrf(&headers, &state).await {
-        return response;
+        return *response;
     }
     let avatars = state.user_avatars();
     let content_type = headers
@@ -2395,7 +2388,7 @@ pub(super) async fn auth_sessions(
 ) -> Response {
     let user = match require_web_user(&headers, &state).await {
         Ok(user) => user,
-        Err(response) => return response,
+        Err(response) => return *response,
     };
     let auth = state.auth();
     let emby_auth = state.emby_auth();
@@ -2469,10 +2462,10 @@ pub(super) async fn auth_revoke_session(
 ) -> Response {
     let user = match require_web_user(&headers, &state).await {
         Ok(user) => user,
-        Err(response) => return response,
+        Err(response) => return *response,
     };
     if let Err(response) = require_web_csrf(&headers, &state).await {
-        return response;
+        return *response;
     }
     let auth = state.auth();
     let emby_auth = state.emby_auth();
@@ -2609,7 +2602,7 @@ pub(super) async fn auth_logout(
 pub(super) async fn require_web_user(
     headers: &HeaderMap,
     state: &ReadyAppState,
-) -> Result<UserRecord, Response> {
+) -> Result<UserRecord, Box<Response>> {
     require_web_user_observing_device(headers, state, true).await
 }
 
@@ -2622,7 +2615,7 @@ pub(super) async fn require_web_user(
 pub(super) async fn require_web_user_read_only(
     headers: &HeaderMap,
     state: &ReadyAppState,
-) -> Result<UserRecord, Response> {
+) -> Result<UserRecord, Box<Response>> {
     require_web_user_observing_device(headers, state, false).await
 }
 
@@ -2630,16 +2623,18 @@ async fn require_web_user_observing_device(
     headers: &HeaderMap,
     state: &ReadyAppState,
     record_device: bool,
-) -> Result<UserRecord, Response> {
+) -> Result<UserRecord, Box<Response>> {
     match require_web_principal_observing_device(headers, state, record_device).await? {
         crate::auth::users::AuthenticationPrincipal::User(user) => Ok(user),
-        crate::auth::users::AuthenticationPrincipal::SharedAdminApiKey => Err(api_error(
-            headers,
-            StatusCode::UNAUTHORIZED,
-            lux::ApiErrorCode::AuthenticationRequired,
-            "需要用户身份",
-        )
-        .into_response()),
+        crate::auth::users::AuthenticationPrincipal::SharedAdminApiKey => Err(Box::new(
+            api_error(
+                headers,
+                StatusCode::UNAUTHORIZED,
+                lux::ApiErrorCode::AuthenticationRequired,
+                "需要用户身份",
+            )
+            .into_response(),
+        )),
     }
 }
 
@@ -2675,7 +2670,7 @@ async fn resolve_web_session_with_ip(
 pub(super) async fn require_web_principal(
     headers: &HeaderMap,
     state: &ReadyAppState,
-) -> Result<crate::auth::users::AuthenticationPrincipal, Response> {
+) -> Result<crate::auth::users::AuthenticationPrincipal, Box<Response>> {
     require_web_principal_observing_device(headers, state, true).await
 }
 
@@ -2685,125 +2680,147 @@ async fn require_web_principal_observing_device(
     headers: &HeaderMap,
     state: &ReadyAppState,
     record_device: bool,
-) -> Result<crate::auth::users::AuthenticationPrincipal, Response> {
+) -> Result<crate::auth::users::AuthenticationPrincipal, Box<Response>> {
     if has_client_token(headers) {
         if let Some(principal) = resolve_shared_admin_api_key(headers, state).await? {
             let remote = match super::request_is_remote(headers, state).await {
                 Ok(remote) => remote,
                 Err(_) => {
-                    return Err(api_error(
-                        headers,
-                        StatusCode::SERVICE_UNAVAILABLE,
-                        lux::ApiErrorCode::DatabaseUnavailable,
-                        "认证暂时不可用",
-                    )
-                    .into_response());
+                    return Err(Box::new(
+                        api_error(
+                            headers,
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            lux::ApiErrorCode::DatabaseUnavailable,
+                            "认证暂时不可用",
+                        )
+                        .into_response(),
+                    ));
                 }
             };
             if remote && !principal.can_remote_access() {
-                return Err(api_error(
-                    headers,
-                    StatusCode::FORBIDDEN,
-                    lux::ApiErrorCode::PermissionDenied,
-                    "当前主体不允许远程访问",
-                )
-                .into_response());
+                return Err(Box::new(
+                    api_error(
+                        headers,
+                        StatusCode::FORBIDDEN,
+                        lux::ApiErrorCode::PermissionDenied,
+                        "当前主体不允许远程访问",
+                    )
+                    .into_response(),
+                ));
             }
             return Ok(principal);
         }
         let Some(token) = lux_user_token_from_headers(headers) else {
-            return Err(api_error(
-                headers,
-                StatusCode::UNAUTHORIZED,
-                lux::ApiErrorCode::AuthenticationRequired,
-                "需要有效的客户端令牌",
-            )
-            .into_response());
+            return Err(Box::new(
+                api_error(
+                    headers,
+                    StatusCode::UNAUTHORIZED,
+                    lux::ApiErrorCode::AuthenticationRequired,
+                    "需要有效的客户端令牌",
+                )
+                .into_response(),
+            ));
         };
         let auth = state.emby_auth();
         let client_ip = match super::request_access_ip(headers, state).await {
             Ok(client_ip) => client_ip,
             Err(_) => {
-                return Err(api_error(
-                    headers,
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    lux::ApiErrorCode::DatabaseUnavailable,
-                    "认证暂时不可用",
-                )
-                .into_response());
+                return Err(Box::new(
+                    api_error(
+                        headers,
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        lux::ApiErrorCode::DatabaseUnavailable,
+                        "认证暂时不可用",
+                    )
+                    .into_response(),
+                ));
             }
         };
         return match auth.resolve_token_with_ip(&token, client_ip).await {
             Ok(Some(user)) => {
                 if state.remote_access.is_remote_address(client_ip) && !user.can_remote_access {
-                    Err(api_error(
-                        headers,
-                        StatusCode::FORBIDDEN,
-                        lux::ApiErrorCode::PermissionDenied,
-                        "当前管理员不允许远程访问",
-                    )
-                    .into_response())
+                    Err(Box::new(
+                        api_error(
+                            headers,
+                            StatusCode::FORBIDDEN,
+                            lux::ApiErrorCode::PermissionDenied,
+                            "当前管理员不允许远程访问",
+                        )
+                        .into_response(),
+                    ))
                 } else {
                     Ok(crate::auth::users::AuthenticationPrincipal::User(user))
                 }
             }
-            Ok(None) => Err(api_error(
-                headers,
-                StatusCode::UNAUTHORIZED,
-                lux::ApiErrorCode::AuthenticationRequired,
-                "需要有效的客户端令牌",
-            )
-            .into_response()),
-            Err(crate::auth::emby::EmbyAuthError::AccessRulesUnavailable) => Err(api_error(
-                headers,
-                StatusCode::SERVICE_UNAVAILABLE,
-                lux::ApiErrorCode::DatabaseUnavailable,
-                "认证暂时不可用",
-            )
-            .into_response()),
-            Err(_) => Err(api_error(
-                headers,
-                StatusCode::SERVICE_UNAVAILABLE,
-                lux::ApiErrorCode::DatabaseUnavailable,
-                "认证暂时不可用",
-            )
-            .into_response()),
+            Ok(None) => Err(Box::new(
+                api_error(
+                    headers,
+                    StatusCode::UNAUTHORIZED,
+                    lux::ApiErrorCode::AuthenticationRequired,
+                    "需要有效的客户端令牌",
+                )
+                .into_response(),
+            )),
+            Err(crate::auth::emby::EmbyAuthError::AccessRulesUnavailable) => Err(Box::new(
+                api_error(
+                    headers,
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    lux::ApiErrorCode::DatabaseUnavailable,
+                    "认证暂时不可用",
+                )
+                .into_response(),
+            )),
+            Err(_) => Err(Box::new(
+                api_error(
+                    headers,
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    lux::ApiErrorCode::DatabaseUnavailable,
+                    "认证暂时不可用",
+                )
+                .into_response(),
+            )),
         };
     }
     let auth = state.auth();
     let Some(session_token) = request_cookie(headers, "lux_session") else {
-        return Err(api_error(
-            headers,
-            StatusCode::UNAUTHORIZED,
-            lux::ApiErrorCode::AuthenticationRequired,
-            "需要登录",
-        )
-        .into_response());
+        return Err(Box::new(
+            api_error(
+                headers,
+                StatusCode::UNAUTHORIZED,
+                lux::ApiErrorCode::AuthenticationRequired,
+                "需要登录",
+            )
+            .into_response(),
+        ));
     };
     // One rules query covers the IP, device and client checks the request would otherwise run
     // as two separate statements.
     let client_ip = match super::request_access_ip(headers, state).await {
         Ok(client_ip) => client_ip,
         Err(_) => {
-            return Err(api_error(
-                headers,
-                StatusCode::SERVICE_UNAVAILABLE,
-                lux::ApiErrorCode::DatabaseUnavailable,
-                "访问规则暂时无法读取",
-            )
-            .into_response());
+            return Err(Box::new(
+                api_error(
+                    headers,
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    lux::ApiErrorCode::DatabaseUnavailable,
+                    "访问规则暂时无法读取",
+                )
+                .into_response(),
+            ));
         }
     };
     match auth.resolve_principal(&session_token, client_ip).await {
         Ok(crate::auth::sessions::PrincipalResolution::Session(session)) => {
             if state.remote_access.is_remote_address(client_ip) && !session.user.can_remote_access {
-                return Err(api_error(
-                    headers,
-                    StatusCode::FORBIDDEN,
-                    lux::ApiErrorCode::PermissionDenied,
-                    "当前账户不允许远程访问",
-                )
-                .into_response());
+                return Err(Box::new(
+                    api_error(
+                        headers,
+                        StatusCode::FORBIDDEN,
+                        lux::ApiErrorCode::PermissionDenied,
+                        "当前账户不允许远程访问",
+                    )
+                    .into_response(),
+                ));
             }
             let user_id = session.user.id.to_string();
             if record_device {
@@ -2820,99 +2837,117 @@ async fn require_web_principal_observing_device(
         }
         Ok(crate::auth::sessions::PrincipalResolution::AccessDenied) => {
             if auth.logout(&session_token).await.is_err() {
-                return Err(api_error(
-                    headers,
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    lux::ApiErrorCode::DatabaseUnavailable,
-                    "登录状态暂时无法更新",
-                )
-                .into_response());
+                return Err(Box::new(
+                    api_error(
+                        headers,
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        lux::ApiErrorCode::DatabaseUnavailable,
+                        "登录状态暂时无法更新",
+                    )
+                    .into_response(),
+                ));
             }
-            Err(api_error(
-                headers,
-                StatusCode::FORBIDDEN,
-                lux::ApiErrorCode::PermissionDenied,
-                "当前设备或客户端已被禁止访问",
-            )
-            .into_response())
+            Err(Box::new(
+                api_error(
+                    headers,
+                    StatusCode::FORBIDDEN,
+                    lux::ApiErrorCode::PermissionDenied,
+                    "当前设备或客户端已被禁止访问",
+                )
+                .into_response(),
+            ))
         }
-        Ok(crate::auth::sessions::PrincipalResolution::Unauthenticated) => Err(api_error(
-            headers,
-            StatusCode::UNAUTHORIZED,
-            lux::ApiErrorCode::AuthenticationRequired,
-            "需要登录",
-        )
-        .into_response()),
-        Err(_) => Err(api_error(
-            headers,
-            StatusCode::SERVICE_UNAVAILABLE,
-            lux::ApiErrorCode::DatabaseUnavailable,
-            "认证暂时不可用",
-        )
-        .into_response()),
+        Ok(crate::auth::sessions::PrincipalResolution::Unauthenticated) => Err(Box::new(
+            api_error(
+                headers,
+                StatusCode::UNAUTHORIZED,
+                lux::ApiErrorCode::AuthenticationRequired,
+                "需要登录",
+            )
+            .into_response(),
+        )),
+        Err(_) => Err(Box::new(
+            api_error(
+                headers,
+                StatusCode::SERVICE_UNAVAILABLE,
+                lux::ApiErrorCode::DatabaseUnavailable,
+                "认证暂时不可用",
+            )
+            .into_response(),
+        )),
     }
 }
 
 pub(super) async fn require_web_csrf(
     headers: &HeaderMap,
     state: &ReadyAppState,
-) -> Result<(), Response> {
+) -> Result<(), Box<Response>> {
     if has_client_token(headers) {
         require_web_user(headers, state).await.map(|_| ())?;
         return Ok(());
     }
     let auth = state.auth();
     let Some(session_token) = request_cookie(headers, "lux_session") else {
-        return Err(api_error(
-            headers,
-            StatusCode::UNAUTHORIZED,
-            lux::ApiErrorCode::AuthenticationRequired,
-            "需要登录",
-        )
-        .into_response());
-    };
-    let session = match resolve_web_session_for_request(headers, state, auth, &session_token).await
-    {
-        Ok(Some(session)) => session,
-        Ok(None) => {
-            return Err(api_error(
+        return Err(Box::new(
+            api_error(
                 headers,
                 StatusCode::UNAUTHORIZED,
                 lux::ApiErrorCode::AuthenticationRequired,
                 "需要登录",
             )
-            .into_response());
+            .into_response(),
+        ));
+    };
+    let session = match resolve_web_session_for_request(headers, state, auth, &session_token).await
+    {
+        Ok(Some(session)) => session,
+        Ok(None) => {
+            return Err(Box::new(
+                api_error(
+                    headers,
+                    StatusCode::UNAUTHORIZED,
+                    lux::ApiErrorCode::AuthenticationRequired,
+                    "需要登录",
+                )
+                .into_response(),
+            ));
         }
         Err(_) => {
-            return Err(api_error(
-                headers,
-                StatusCode::SERVICE_UNAVAILABLE,
-                lux::ApiErrorCode::DatabaseUnavailable,
-                "认证暂时不可用",
-            )
-            .into_response());
+            return Err(Box::new(
+                api_error(
+                    headers,
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    lux::ApiErrorCode::DatabaseUnavailable,
+                    "认证暂时不可用",
+                )
+                .into_response(),
+            ));
         }
     };
     let Some(csrf_token) = headers
         .get("x-csrf-token")
         .and_then(|value| value.to_str().ok())
     else {
-        return Err(api_error(
-            headers,
-            StatusCode::FORBIDDEN,
-            lux::ApiErrorCode::CsrfFailed,
-            "CSRF 校验失败",
-        )
-        .into_response());
+        return Err(Box::new(
+            api_error(
+                headers,
+                StatusCode::FORBIDDEN,
+                lux::ApiErrorCode::CsrfFailed,
+                "CSRF 校验失败",
+            )
+            .into_response(),
+        ));
     };
     if !auth.verify_csrf(&session, csrf_token) {
-        return Err(api_error(
-            headers,
-            StatusCode::FORBIDDEN,
-            lux::ApiErrorCode::CsrfFailed,
-            "CSRF 校验失败",
-        )
-        .into_response());
+        return Err(Box::new(
+            api_error(
+                headers,
+                StatusCode::FORBIDDEN,
+                lux::ApiErrorCode::CsrfFailed,
+                "CSRF 校验失败",
+            )
+            .into_response(),
+        ));
     }
     Ok(())
 }

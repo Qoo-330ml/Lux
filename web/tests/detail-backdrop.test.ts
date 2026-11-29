@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { detailBackdropUrl } from "../src/features/home/media-display";
+import { detailBackdropUrl } from "../src/lib/media/display";
 import type { MediaItem } from "../src/lib/api/types";
 
 const item = (id: string, itemType: string, imageTags: MediaItem["imageTags"] = {}, extra: Partial<MediaItem> = {}) =>

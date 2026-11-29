@@ -9,7 +9,7 @@ import { AdminUserManagementState } from "../AdminUserManagementState";
 export function AdminUserPermissionPresetsSettings() {
   const confirm = useLuxConfirm();
   const queryClient = useQueryClient();
-  const queryKey = ["admin", "user-permission-presets"] as const;
+  const queryKey = queryKeys.adminUserPermissionPresets;
   const presetsQuery = useQuery({ queryKey, queryFn: () => api.adminUserPermissionPresets() });
   const librariesQuery = useQuery({ queryKey: queryKeys.adminLibraries, queryFn: () => api.adminLibraries() });
   const [editingPreset, setEditingPreset] = useState<AdminUserPermissionPreset | null>(null);

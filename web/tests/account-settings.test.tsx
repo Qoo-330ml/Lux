@@ -10,7 +10,7 @@ import { LuxShell } from "../src/components/layout/LuxShell";
 import { ApiError, api } from "../src/lib/api/client";
 import { accountSettingsStorageKey, applyAccountTheme, DEFAULT_ACCOUNT_SETTINGS, moveLibrary, readAccountSettings, readStoredAccountSettings } from "../src/features/account/account-settings";
 import { calculateAvatarCrop } from "../src/features/account/avatar-image";
-import { ImageVariantsContext } from "../src/features/home/image-variants";
+import { ImageVariantsContext } from "../src/lib/media/image-variants";
 import type { AccountPreferences, AccountPreferencesUpdate } from "../src/lib/api/types";
 
 (globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;

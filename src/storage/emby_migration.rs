@@ -5,7 +5,7 @@ use std::{
 
 #[cfg(test)]
 use super::StoredUserItemState;
-use super::{Database, StorageError};
+use super::{Database, StorageError, sql_placeholders};
 // Only the `EXPLAIN QUERY PLAN` assertion in the test module still reads a row by index; every
 // production query decodes through a named `FromRow` struct instead.
 #[cfg(test)]
@@ -1833,9 +1833,7 @@ impl Database {
                 if state_fields.last_played_at {
                     columns.push("last_played_at");
                 }
-                let values = std::iter::repeat_n("?", columns.len())
-                    .collect::<Vec<_>>()
-                    .join(", ");
+                let values = sql_placeholders(columns.len());
                 let mut sql = format!(
                     "INSERT INTO user_item_state ({}) VALUES ",
                     columns.join(", ")
@@ -2160,9 +2158,7 @@ impl Database {
         if item_ids.is_empty() {
             return Ok(Vec::new());
         }
-        let placeholders = std::iter::repeat_n("?", item_ids.len())
-            .collect::<Vec<_>>()
-            .join(", ");
+        let placeholders = sql_placeholders(item_ids.len());
         let query = format!(
             "SELECT emby_item_id
              FROM emby_migration_handled_items
@@ -2503,9 +2499,7 @@ fn migration_library_filter_sql(library_ids: Option<&[String]>) -> String {
     let Some(library_ids) = library_ids else {
         return String::new();
     };
-    let placeholders = std::iter::repeat_n("?", library_ids.len())
-        .collect::<Vec<_>>()
-        .join(", ");
+    let placeholders = sql_placeholders(library_ids.len());
     format!(" AND mi.library_id IN ({placeholders})")
 }
 

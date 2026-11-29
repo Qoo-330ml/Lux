@@ -4,8 +4,8 @@ use std::{
     fmt::Write as _,
     io::Cursor,
     path::{Component, Path, PathBuf},
-    sync::{Arc, Weak},
-    time::{Instant, SystemTime, UNIX_EPOCH},
+    sync::Arc,
+    time::Instant,
 };
 
 #[cfg(test)]
@@ -23,7 +23,6 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use tokio::{
     fs,
-    io::AsyncWriteExt,
     sync::{Mutex as AsyncMutex, OnceCell, Semaphore},
     time::{Duration, sleep},
 };
@@ -624,38 +623,9 @@ pub struct PersonImage {
     pub content_length: u64,
 }
 
-const KEYED_LOCK_PRUNE_THRESHOLD: usize = 256;
 const MANIFEST_DIR_INDEX_TTL: Duration = Duration::from_secs(5 * 60);
 
-#[derive(Clone, Default)]
-struct KeyedAsyncLocks {
-    locks: Arc<AsyncMutex<HashMap<String, Weak<AsyncMutex<()>>>>>,
-}
-
-impl KeyedAsyncLocks {
-    async fn lock_for(&self, key: &str) -> Arc<AsyncMutex<()>> {
-        let mut locks = self.locks.lock().await;
-        if let Some(existing) = locks.get(key).and_then(Weak::upgrade) {
-            return existing;
-        }
-        if locks.len() >= KEYED_LOCK_PRUNE_THRESHOLD {
-            locks.retain(|_, lock| lock.strong_count() > 0);
-            if locks.capacity() > KEYED_LOCK_PRUNE_THRESHOLD * 4
-                && locks.len() <= KEYED_LOCK_PRUNE_THRESHOLD
-            {
-                locks.shrink_to(KEYED_LOCK_PRUNE_THRESHOLD);
-            }
-        }
-        let lock = Arc::new(AsyncMutex::new(()));
-        locks.insert(key.to_owned(), Arc::downgrade(&lock));
-        lock
-    }
-
-    #[cfg(test)]
-    async fn len(&self) -> usize {
-        self.locks.lock().await.len()
-    }
-}
+type KeyedAsyncLocks = crate::application::keyed_lock::KeyedAsyncLocks<String>;
 
 pub(super) struct CachedManifestDirIndex {
     pub(super) entries: HashMap<String, PathBuf>,
@@ -770,7 +740,7 @@ impl PeopleService {
 
     pub(super) async fn relation_lock_for(&self, relation_path: &Path) -> Arc<AsyncMutex<()>> {
         let key = relation_path.to_string_lossy();
-        self.relation_locks.lock_for(&key).await
+        self.relation_locks.lock_for(key.as_ref()).await
     }
 
     #[cfg(test)]

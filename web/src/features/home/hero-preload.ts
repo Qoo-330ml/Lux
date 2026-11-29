@@ -1,6 +1,6 @@
 import { useEffect, useMemo } from "react";
 import type { MediaItem } from "../../lib/api/types";
-import { imageUrl } from "./media-display";
+import { imageUrl } from "../../lib/media/display";
 
 /**
  * Backdrop warm-up for the home hero.

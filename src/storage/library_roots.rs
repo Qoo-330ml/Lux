@@ -67,9 +67,7 @@ impl Database {
         }
         let mut roots = HashMap::with_capacity(root_ids.len());
         for root_ids in root_ids.chunks(500) {
-            let placeholders = std::iter::repeat_n("?", root_ids.len())
-                .collect::<Vec<_>>()
-                .join(", ");
+            let placeholders = sql_placeholders(root_ids.len());
             let query = format!(
                 "SELECT id, library_id, canonical_path, display_path,
                         is_available, is_writable, last_checked_at,
@@ -102,9 +100,7 @@ impl Database {
         }
         let mut roots = HashMap::<String, Vec<StoredLibraryRoot>>::new();
         for library_ids in library_ids.chunks(500) {
-            let placeholders = std::iter::repeat_n("?", library_ids.len())
-                .collect::<Vec<_>>()
-                .join(", ");
+            let placeholders = sql_placeholders(library_ids.len());
             let query = format!(
                 "SELECT id, library_id, canonical_path, display_path,
                         is_available, is_writable, last_checked_at,

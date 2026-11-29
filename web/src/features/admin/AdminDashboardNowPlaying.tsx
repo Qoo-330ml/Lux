@@ -2,6 +2,7 @@ import { CircleAlert, MapPin, Monitor, Pause, Play } from "lucide-react";
 import { Link } from "react-router-dom";
 import type { CSSProperties, ReactNode } from "react";
 import type { AdminPlaybackSession } from "../../lib/api/types";
+import { formatBitrate as formatMediaBitrate } from "../../lib/format/media";
 
 export function AdminDashboardNowPlaying({ sessions }: { sessions: AdminPlaybackSession[] }) {
   if (sessions.length === 0) {
@@ -202,8 +203,7 @@ function audioDetail(session: AdminPlaybackSession) {
 }
 
 function formatTrackBitrate(bitsPerSecond: number) {
-  if (bitsPerSecond < 1_000_000) return `${Math.round(bitsPerSecond / 1_000)} kbps`;
-  return formatBitrate(bitsPerSecond);
+  return formatMediaBitrate(bitsPerSecond) ?? formatBitrate(bitsPerSecond);
 }
 
 function formatCodec(codec: string | null | undefined) {

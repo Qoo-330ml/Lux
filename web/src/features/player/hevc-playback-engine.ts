@@ -3,6 +3,7 @@ import { createFile } from "mp4box";
 import { PLAYBACK_PERFORMANCE_EVENT, summarizePlaybackPerformance, type PlaybackEngine, type PlaybackPerformance, type PlaybackSnapshot } from "./playback-engine";
 import { isHevcCodec } from "./media-codec";
 import { SourceBufferQueue, waitForBufferDrain } from "./mse-buffer-control";
+import { waitForMediaSourceOpen } from "./mse-utils";
 
 const MAX_IN_FLIGHT_HEVC_SEGMENTS = 6;
 
@@ -434,25 +435,7 @@ export class ClientHevcEngine implements PlaybackEngine {
   }
 }
 
-function waitForMediaSourceOpen(mediaSource: MediaSource) {
-  if (mediaSource.readyState === "open") return Promise.resolve();
-  return new Promise<void>((resolve, reject) => {
-    const onOpen = () => {
-      cleanup();
-      resolve();
-    };
-    const onError = () => {
-      cleanup();
-      reject(new Error("MediaSource 初始化失败"));
-    };
-    const cleanup = () => {
-      mediaSource.removeEventListener("sourceopen", onOpen);
-      mediaSource.removeEventListener("error", onError);
-    };
-    mediaSource.addEventListener("sourceopen", onOpen, { once: true });
-    mediaSource.addEventListener("error", onError, { once: true });
-  });
-}
+
 
 function setMediaSourceDuration(mediaSource: MediaSource, duration: number | null) {
   if (duration === null || mediaSource.readyState !== "open") return;

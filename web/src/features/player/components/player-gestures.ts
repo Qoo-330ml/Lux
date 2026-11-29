@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef } from "react";
 import type { MouseEvent as ReactMouseEvent, PointerEvent as ReactPointerEvent } from "react";
+import { clamp } from "../../../lib/format/media";
 
 export type PlayerGestureInput = {
   startX: number;
@@ -46,10 +47,6 @@ export function resolvePlayerGesture(input: PlayerGestureInput): PlayerGesture |
     type: "VOLUME",
     volume: clamp(input.volume - deltaY / input.height, 0, 1),
   };
-}
-
-function clamp(value: number, minimum: number, maximum: number) {
-  return Math.min(maximum, Math.max(minimum, value));
 }
 
 function capturePointer(target: HTMLVideoElement, pointerId: number) {

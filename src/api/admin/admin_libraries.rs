@@ -174,7 +174,7 @@ pub(crate) async fn admin_list_libraries(
     State(state): State<ReadyAppState>,
 ) -> Response {
     if let Err(response) = require_admin(&headers, &state, false).await {
-        return response;
+        return *response;
     }
     let libraries = state.libraries();
     match libraries.list_libraries().await {
@@ -189,13 +189,23 @@ pub(crate) async fn admin_list_libraries(
     }
 }
 
+#[derive(Deserialize, Default)]
+pub(crate) struct DirectoryBrowseQuery {
+    #[serde(default)]
+    path: Option<String>,
+    #[serde(default)]
+    page: Option<i64>,
+    #[serde(rename = "pageSize", default)]
+    page_size: Option<i64>,
+}
+
 pub(crate) async fn admin_list_directories(
     headers: HeaderMap,
     Query(query): Query<DirectoryBrowseQuery>,
     State(state): State<ReadyAppState>,
 ) -> Response {
     if let Err(response) = require_admin(&headers, &state, false).await {
-        return response;
+        return *response;
     }
     let (offset, limit) = match page_params(query.page, query.page_size) {
         Ok(params) if params.0 <= 10_000 => params,
@@ -246,12 +256,12 @@ pub(crate) async fn validate_scraper_selection(
     headers: &HeaderMap,
     state: &ReadyAppState,
     scraper_id: Option<&str>,
-) -> Result<(), Response> {
+) -> Result<(), Box<Response>> {
     let plugins = state.plugins();
     plugins
         .validate_selection(scraper_id)
         .await
-        .map_err(|error| plugin_error(headers, error).into_response())
+        .map_err(|error| Box::new(plugin_error(headers, error).into_response()))
 }
 
 pub(crate) fn create_library_scrapers(
@@ -314,7 +324,7 @@ pub(crate) async fn validate_scraper_selections(
     headers: &HeaderMap,
     state: &ReadyAppState,
     scrapers: &[LibraryScraper],
-) -> Result<(), Response> {
+) -> Result<(), Box<Response>> {
     for scraper in scrapers {
         validate_scraper_selection(headers, state, Some(&scraper.scraper_id)).await?;
     }
@@ -326,7 +336,7 @@ pub(crate) async fn validate_chapter_source_selection(
     state: &ReadyAppState,
     kind: LibraryKind,
     chapter_source_id: Option<&str>,
-) -> Result<(), Response> {
+) -> Result<(), Box<Response>> {
     let Some(chapter_source_id) = chapter_source_id
         .map(str::trim)
         .filter(|value| !value.is_empty())
@@ -334,13 +344,15 @@ pub(crate) async fn validate_chapter_source_selection(
         return Ok(());
     };
     if !kind.supports_chapter_source() {
-        return Err(api_error(
-            headers,
-            StatusCode::BAD_REQUEST,
-            lux::ApiErrorCode::InvalidRequest,
-            "片头片尾数据源只能用于剧集或混合媒体库",
-        )
-        .into_response());
+        return Err(Box::new(
+            api_error(
+                headers,
+                StatusCode::BAD_REQUEST,
+                lux::ApiErrorCode::InvalidRequest,
+                "片头片尾数据源只能用于剧集或混合媒体库",
+            )
+            .into_response(),
+        ));
     }
     let plugins = state.plugins();
     match plugins
@@ -348,11 +360,11 @@ pub(crate) async fn validate_chapter_source_selection(
         .await
     {
         Ok(true) => Ok(()),
-        Ok(false) => Err(plugin_error(
+        Ok(false) => Err(Box::new(plugin_error(
             headers,
             PluginServiceError::Unavailable(chapter_source_id.to_owned()),
-        )),
-        Err(error) => Err(plugin_error(headers, error)),
+        ))),
+        Err(error) => Err(Box::new(plugin_error(headers, error))),
     }
 }
 
@@ -362,7 +374,7 @@ pub(crate) async fn admin_create_library(
     Json(request): Json<CreateLibraryRequest>,
 ) -> Response {
     if let Err(response) = require_admin(&headers, &state, true).await {
-        return response;
+        return *response;
     }
     let libraries = state.libraries();
     let scrapers = match create_library_scrapers(&request) {
@@ -378,7 +390,7 @@ pub(crate) async fn admin_create_library(
         }
     };
     if let Err(response) = validate_scraper_selections(&headers, &state, &scrapers).await {
-        return response;
+        return *response;
     }
     let kind = match request.kind.parse::<LibraryKind>() {
         Ok(kind) => kind,
@@ -400,7 +412,7 @@ pub(crate) async fn admin_create_library(
     )
     .await
     {
-        return response;
+        return *response;
     }
     match crate::application::admin_library_settings::create_library(
         libraries,
@@ -455,7 +467,7 @@ pub(crate) async fn admin_update_library(
     Json(request): Json<UpdateLibraryRequest>,
 ) -> Response {
     if let Err(response) = require_admin(&headers, &state, true).await {
-        return response;
+        return *response;
     }
     let library_id = match library_id.parse::<crate::domain::ids::LibraryId>() {
         Ok(id) => id,
@@ -497,7 +509,7 @@ pub(crate) async fn admin_update_library(
     )
     .await
     {
-        return response;
+        return *response;
     }
     let effective_kind = kind.unwrap_or(current_library.kind);
     let chapter_source_id = request.chapter_source_id.clone().or_else(|| {
@@ -521,7 +533,7 @@ pub(crate) async fn admin_update_library(
                 && let Err(response) =
                     validate_scraper_selection(&headers, &state, Some(scraper_id)).await
             {
-                return response;
+                return *response;
             }
             match serde_json::to_string(strategy) {
                 Ok(value) => Some(Some(value)),
@@ -544,7 +556,7 @@ pub(crate) async fn admin_update_library(
     if let Some(scrapers) = scrapers.as_ref().and_then(|value| value.as_ref())
         && let Err(response) = validate_scraper_selections(&headers, &state, scrapers).await
     {
-        return response;
+        return *response;
     }
     let changed_fields = changed_library_fields(&request);
     let settings = LibrarySettingsPatch {
@@ -608,7 +620,7 @@ pub(crate) async fn admin_update_library_cover(
     body: Bytes,
 ) -> Response {
     if let Err(response) = require_admin(&headers, &state, true).await {
-        return response;
+        return *response;
     }
     let library_id = match library_id.parse::<crate::domain::ids::LibraryId>() {
         Ok(id) => id,
@@ -662,7 +674,7 @@ pub(crate) async fn admin_list_library_cover_jobs(
     State(state): State<ReadyAppState>,
 ) -> Response {
     if let Err(response) = require_admin(&headers, &state, false).await {
-        return response;
+        return *response;
     }
     let (offset, limit) = match page_params(query.page, query.page_size) {
         Ok(value) => value,
@@ -709,7 +721,7 @@ pub(crate) async fn admin_get_library_cover_job(
     State(state): State<ReadyAppState>,
 ) -> Response {
     if let Err(response) = require_admin(&headers, &state, false).await {
-        return response;
+        return *response;
     }
     let service = state.library_covers();
     match service.get(&job_id).await {
@@ -724,7 +736,7 @@ pub(crate) async fn admin_run_auto_library_cover(
     State(state): State<ReadyAppState>,
 ) -> Response {
     if let Err(response) = require_admin(&headers, &state, true).await {
-        return response;
+        return *response;
     }
     let library_id = match library_id.parse::<crate::domain::ids::LibraryId>() {
         Ok(id) => id,
@@ -783,7 +795,7 @@ pub(crate) async fn admin_delete_library_root(
     State(state): State<ReadyAppState>,
 ) -> Response {
     if let Err(response) = require_admin(&headers, &state, true).await {
-        return response;
+        return *response;
     }
     let library_id = match library_id.parse::<crate::domain::ids::LibraryId>() {
         Ok(id) => id,
@@ -835,7 +847,7 @@ pub(crate) async fn admin_delete_library(
     State(state): State<ReadyAppState>,
 ) -> Response {
     if let Err(response) = require_admin(&headers, &state, true).await {
-        return response;
+        return *response;
     }
     let library_id = match library_id.parse::<crate::domain::ids::LibraryId>() {
         Ok(id) => id,
@@ -846,14 +858,8 @@ pub(crate) async fn admin_delete_library(
             );
         }
     };
-    let database = state.database();
     let libraries = state.libraries();
-    let service = crate::application::library_deletion::LibraryDeletionService::new(
-        database.clone(),
-        Some(state.scan_jobs().clone()),
-        Some(state.plugins().clone()),
-        Some(state.home().clone()),
-    );
+    let service = state.library_deletion();
     let job = match service.request(library_id).await {
         Ok(job) => job,
         Err(crate::application::library_deletion::LibraryDeletionError::LibraryNotFound) => {
@@ -931,7 +937,7 @@ pub(crate) async fn admin_list_library_deletion_jobs(
     State(state): State<ReadyAppState>,
 ) -> Response {
     if let Err(response) = require_admin(&headers, &state, false).await {
-        return response;
+        return *response;
     }
     let (offset, limit) = match page_params(query.page, query.page_size) {
         Ok(params) => params,
@@ -960,13 +966,7 @@ pub(crate) async fn admin_list_library_deletion_jobs(
         )
         .into_response();
     }
-    let database = state.database();
-    let service = crate::application::library_deletion::LibraryDeletionService::new(
-        database.clone(),
-        Some(state.scan_jobs().clone()),
-        Some(state.plugins().clone()),
-        Some(state.home().clone()),
-    );
+    let service = state.library_deletion();
     match service.list(offset, limit, status.as_deref()).await {
         Ok((jobs, total)) => (
             StatusCode::OK,
@@ -997,7 +997,7 @@ pub(crate) async fn admin_retry_library_deletion(
     State(state): State<ReadyAppState>,
 ) -> Response {
     if let Err(response) = require_admin(&headers, &state, true).await {
-        return response;
+        return *response;
     }
     let job_id = match job_id.parse::<crate::domain::ids::LibraryDeletionJobId>() {
         Ok(job_id) => job_id.to_string(),
@@ -1011,13 +1011,7 @@ pub(crate) async fn admin_retry_library_deletion(
             .into_response();
         }
     };
-    let database = state.database();
-    let service = crate::application::library_deletion::LibraryDeletionService::new(
-        database.clone(),
-        Some(state.scan_jobs().clone()),
-        Some(state.plugins().clone()),
-        Some(state.home().clone()),
-    );
+    let service = state.library_deletion();
     let job = match service.retry(&job_id).await {
         Ok(job) => job,
         Err(crate::application::library_deletion::LibraryDeletionError::JobNotFound) => {
@@ -1088,7 +1082,7 @@ pub(crate) async fn admin_add_library_root(
     Json(request): Json<AddLibraryRootRequest>,
 ) -> Response {
     if let Err(response) = require_admin(&headers, &state, true).await {
-        return response;
+        return *response;
     }
     let library_id = match library_id.parse::<crate::domain::ids::LibraryId>() {
         Ok(id) => id,

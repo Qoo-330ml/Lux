@@ -7,7 +7,7 @@ import type {
   ManualDanmakuEpisode,
   MediaItem,
 } from "../../lib/api/types";
-import { mediaTitle } from "../home/media-display";
+import { mediaTitle } from "../../lib/media/display";
 import { LuxButton, LuxTextField } from "../../components/ui";
 import "./MediaDanmakuDialog.css";
 

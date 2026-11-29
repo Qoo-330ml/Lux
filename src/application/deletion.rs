@@ -1,16 +1,12 @@
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashSet,
     fmt,
     path::{Component, PathBuf},
-    sync::{Arc, OnceLock, Weak},
     time::{SystemTime, UNIX_EPOCH},
 };
 
 use serde_json::json;
-use tokio::{
-    fs,
-    sync::{Mutex, OwnedMutexGuard},
-};
+use tokio::{fs, sync::OwnedMutexGuard};
 
 use crate::{
     application::{
@@ -21,22 +17,12 @@ use crate::{
     storage::{Database, StorageError},
 };
 
-static MEDIA_DELETE_LOCKS: OnceLock<Mutex<HashMap<String, Weak<Mutex<()>>>>> = OnceLock::new();
+static MEDIA_DELETE_LOCKS: std::sync::LazyLock<
+    crate::application::keyed_lock::KeyedAsyncLocks<String>,
+> = std::sync::LazyLock::new(crate::application::keyed_lock::KeyedAsyncLocks::new);
 
 async fn acquire_media_delete_lock(item_id: &str) -> OwnedMutexGuard<()> {
-    let locks = MEDIA_DELETE_LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
-    let lock = {
-        let mut locks = locks.lock().await;
-        locks.retain(|_, lock| lock.strong_count() > 0);
-        if let Some(lock) = locks.get(item_id).and_then(Weak::upgrade) {
-            lock
-        } else {
-            let lock = Arc::new(Mutex::new(()));
-            locks.insert(item_id.to_owned(), Arc::downgrade(&lock));
-            lock
-        }
-    };
-    lock.lock_owned().await
+    MEDIA_DELETE_LOCKS.acquire(item_id).await
 }
 
 #[derive(Clone)]

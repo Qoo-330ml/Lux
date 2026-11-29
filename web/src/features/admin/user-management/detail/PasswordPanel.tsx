@@ -1,6 +1,7 @@
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { useState } from "react";
 import { api } from "../../../../lib/api/client";
+import { queryKeys } from "../../../../lib/api/query-keys";
 import type { AdminUser } from "../../../../lib/api/types";
 import { LuxButton, LuxTextField } from "../../../../components/ui";
 import { DetailDisclosure } from "../../users/DetailDisclosure";
@@ -14,7 +15,7 @@ export function AdminUserPasswordPanel({ user }: { user: AdminUser }) {
     onSuccess: () => {
       setPassword("");
       setNotice("密码已更新。");
-      void queryClient.invalidateQueries({ queryKey: ["admin", "user", user.id] });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.adminUser(user.id) });
     },
     onError: (error) => setNotice(`密码更新失败：${error.message}`),
   });

@@ -28,7 +28,7 @@ pub(crate) async fn admin_transcoding_sessions(
     State(state): State<ReadyAppState>,
 ) -> Response {
     if let Err(response) = require_admin(&headers, &state, false).await {
-        return response;
+        return *response;
     }
     let service = state.web_playback();
     let listing = match service.live_transcoding_sessions(24).await {
@@ -130,7 +130,7 @@ pub(crate) async fn admin_stop_transcoding_session(
     State(state): State<ReadyAppState>,
 ) -> Response {
     if let Err(response) = require_admin(&headers, &state, true).await {
-        return response;
+        return *response;
     }
     let database = state.database();
     let service = state.web_playback();
@@ -177,7 +177,7 @@ pub(crate) async fn admin_transcoding_history(
     State(state): State<ReadyAppState>,
 ) -> Response {
     if let Err(response) = require_admin(&headers, &state, false).await {
-        return response;
+        return *response;
     }
     let database = state.database();
     let page = query.page.unwrap_or(1).clamp(1, 10_000);

@@ -1,10 +1,11 @@
 import { useQuery } from "@tanstack/react-query";
 import { api } from "../../../../lib/api/client";
+import { queryKeys } from "../../../../lib/api/query-keys";
 import { LuxButton, LuxProgress } from "../../../../components/ui";
 
 export function AdminUserContentIndexStatus() {
   const readiness = useQuery({
-    queryKey: ["admin", "content-restriction-index"],
+    queryKey: queryKeys.adminContentRestrictionIndex,
     queryFn: () => api.adminContentRestrictionIndexStatus(),
     refetchInterval: (query) => query.state.data?.pendingItems ? 5_000 : false,
   });

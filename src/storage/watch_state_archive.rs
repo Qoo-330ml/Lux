@@ -263,9 +263,7 @@ impl Database {
         if item_ids.is_empty() {
             return Ok(0);
         }
-        let placeholders = std::iter::repeat_n("?", item_ids.len())
-            .collect::<Vec<_>>()
-            .join(", ");
+        let placeholders = sql_placeholders(item_ids.len());
         let scope = format!("s.item_id IN ({placeholders})");
         let binds = item_ids.iter().map(String::as_str).collect::<Vec<_>>();
         self.archive_watch_state_in_scope(transaction, &scope, &binds)

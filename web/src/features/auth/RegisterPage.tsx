@@ -3,6 +3,7 @@ import { useLayoutEffect, useRef, useState, type FormEvent } from "react";
 import { useLocation, useNavigate } from "react-router-dom";
 import { LuxLogo } from "../../components/LuxLogo";
 import { ApiError, api } from "../../lib/api/client";
+import { queryKeys } from "../../lib/api/query-keys";
 import { LuxButton, LuxLinkButton, LuxTextField } from "../../components/ui";
 
 type RegistrationStatus = "editing" | "submitting" | "submitted";
@@ -60,7 +61,7 @@ export function RegisterPage() {
   const submitInFlight = useRef(false);
 
   const registrationSettings = useQuery({
-    queryKey: ["public-registration-settings", sitePath],
+    queryKey: queryKeys.publicRegistrationSettings(sitePath),
     queryFn: () => api.publicRegistrationSettings(sitePath),
     enabled: !verificationRoute,
     retry: false,

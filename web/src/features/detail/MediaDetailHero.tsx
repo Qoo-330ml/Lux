@@ -5,11 +5,11 @@ import { ArrowLeft, Sparkles, Star, X } from "lucide-react";
 import { api } from "../../lib/api/client";
 import { queryKeys, queryRefreshIntervals } from "../../lib/api/query-keys";
 import type { MediaItem } from "../../lib/api/types";
-import { detailBackdropUrl, episodeTitle, imageUrl, mediaTitle, posterUrlWithFallback, runtimeLabel } from "../home/media-display";
-import { useImageVariants } from "../home/image-variants";
+import { detailBackdropUrl, episodeTitle, imageUrl, mediaTitle, posterUrlWithFallback, runtimeLabel } from "../../lib/media/display";
+import { useImageVariants } from "../../lib/media/image-variants";
 import { useMediaSource } from "./MediaSourcePanel";
 import { sourceBadges } from "./media-source";
-import { useRealtimeConnectionState } from "../activity/useUserEvents";
+import { useRealtimeConnectionState } from "../../lib/realtime/connection-context";
 
 export function detailAddedAt(media: MediaItem) {
   const addedAtCandidate = typeof media.addedAt === "number" && Number.isFinite(media.addedAt)

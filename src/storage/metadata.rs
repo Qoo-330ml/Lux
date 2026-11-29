@@ -626,9 +626,7 @@ impl Database {
             if item_batch.is_empty() {
                 continue;
             }
-            let placeholders = std::iter::repeat_n("?", item_batch.len())
-                .collect::<Vec<_>>()
-                .join(", ");
+            let placeholders = sql_placeholders(item_batch.len());
             let query = format!(
                 "SELECT completeness.item_id, completeness.capability,
                         completeness.input_fingerprint
@@ -1010,9 +1008,7 @@ impl Database {
             if chunk.is_empty() {
                 continue;
             }
-            let placeholders = std::iter::repeat_n("?", chunk.len())
-                .collect::<Vec<_>>()
-                .join(", ");
+            let placeholders = sql_placeholders(chunk.len());
             let query = format!(
                 "SELECT DISTINCT item_id FROM metadata_candidates
                  WHERE status = 'PENDING' AND item_id IN ({placeholders})"
@@ -1198,9 +1194,7 @@ impl Database {
             if chunk.is_empty() {
                 continue;
             }
-            let placeholders = std::iter::repeat_n("?", chunk.len())
-                .collect::<Vec<_>>()
-                .join(", ");
+            let placeholders = sql_placeholders(chunk.len());
             let query = format!(
                 "SELECT item_id, 'CAPABILITY' AS attempt_type, provider, provider_id,
                         capability, status, next_retry_at, NULL AS image_type,
@@ -1437,9 +1431,7 @@ impl Database {
         }
         let mut attempts = HashMap::with_capacity(unique_capabilities.len());
         for chunk in unique_capabilities.chunks(100) {
-            let placeholders = std::iter::repeat_n("?", chunk.len())
-                .collect::<Vec<_>>()
-                .join(", ");
+            let placeholders = sql_placeholders(chunk.len());
             let query = format!(
                 "SELECT capability, attempt_count
                  FROM metadata_capability_attempts

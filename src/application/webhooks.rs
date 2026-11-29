@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeMap, VecDeque},
+    collections::BTreeMap,
     fmt, io,
     net::{IpAddr, SocketAddr},
     path::{Path, PathBuf},
@@ -178,10 +178,18 @@ struct WebhookHttpClients {
     inner: Arc<StdMutex<WebhookHttpClientPool>>,
 }
 
-#[derive(Default)]
 struct WebhookHttpClientPool {
     literal_client: Option<Client>,
-    pinned: VecDeque<((String, Vec<SocketAddr>), Client)>,
+    pinned: crate::network::PinnedClientCache<(String, Vec<SocketAddr>)>,
+}
+
+impl Default for WebhookHttpClientPool {
+    fn default() -> Self {
+        Self {
+            literal_client: None,
+            pinned: crate::network::PinnedClientCache::new(WEBHOOK_PINNED_CLIENT_CACHE_CAPACITY),
+        }
+    }
 }
 
 impl WebhookHttpClients {
@@ -214,22 +222,11 @@ impl WebhookHttpClients {
     }
 
     fn get_pinned(&self, key: &(String, Vec<SocketAddr>)) -> Option<Client> {
-        let mut pool = self.lock();
-        let index = pool.pinned.iter().position(|(cached, _)| cached == key)?;
-        let entry = pool.pinned.remove(index)?;
-        let client = entry.1.clone();
-        pool.pinned.push_back(entry);
-        Some(client)
+        self.lock().pinned.get(key)
     }
 
     fn insert_pinned(&self, key: (String, Vec<SocketAddr>), client: Client) {
-        let mut pool = self.lock();
-        if let Some(index) = pool.pinned.iter().position(|(cached, _)| cached == &key) {
-            pool.pinned.remove(index);
-        } else if pool.pinned.len() >= WEBHOOK_PINNED_CLIENT_CACHE_CAPACITY {
-            pool.pinned.pop_front();
-        }
-        pool.pinned.push_back((key, client));
+        self.lock().pinned.insert(key, client);
     }
 
     fn lock(&self) -> StdMutexGuard<'_, WebhookHttpClientPool> {

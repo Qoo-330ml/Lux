@@ -10,6 +10,8 @@ pub use database::{
 
 const DEFAULT_HTTP_ADDR: &str = "127.0.0.1:8097";
 const DEFAULT_CONFIG_DIR: &str = "./config";
+const DEFAULT_FFMPEG_PATH: &str = "ffmpeg";
+const FFMPEG_PATH_ENV: &str = "LUX_FFMPEG_PATH";
 pub const DEFAULT_SCAN_CONCURRENCY: i64 = 4;
 pub const MAX_SCAN_CONCURRENCY: i64 = 1024;
 const SCAN_CONCURRENCY_ENV: &str = "LUX_SCAN_CONCURRENCY";
@@ -27,14 +29,16 @@ pub struct Config {
 
 impl Config {
     pub fn from_env() -> Result<Self, ConfigError> {
-        let http_addr = env::var("LUX_HTTP_ADDR")
-            .unwrap_or_else(|_| DEFAULT_HTTP_ADDR.to_owned())
+        let raw_http_addr =
+            env::var("LUX_HTTP_ADDR").unwrap_or_else(|_| DEFAULT_HTTP_ADDR.to_owned());
+        let http_addr = raw_http_addr
             .parse()
             .map_err(|source| ConfigError::InvalidHttpAddr {
-                value: env::var("LUX_HTTP_ADDR").unwrap_or_else(|_| DEFAULT_HTTP_ADDR.to_owned()),
+                value: raw_http_addr,
                 source,
             })?;
         let config_dir = env::var_os("LUX_CONFIG_DIR")
+            .filter(|value| !value.is_empty())
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from(DEFAULT_CONFIG_DIR));
         scan_concurrency_from_env()?;
@@ -47,6 +51,19 @@ impl Config {
             config_dir,
         })
     }
+}
+
+/// Canonical FFmpeg executable path from `LUX_FFMPEG_PATH`, defaulting to `"ffmpeg"` when unset
+/// or blank.
+pub fn ffmpeg_executable_path() -> PathBuf {
+    parse_ffmpeg_executable_path(env::var_os(FFMPEG_PATH_ENV))
+}
+
+fn parse_ffmpeg_executable_path(configured: Option<std::ffi::OsString>) -> PathBuf {
+    configured
+        .filter(|value| !value.is_empty() && value.to_str().is_none_or(|s| !s.trim().is_empty()))
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(DEFAULT_FFMPEG_PATH))
 }
 
 pub fn scan_concurrency_from_env() -> Result<i64, ConfigError> {
@@ -257,5 +274,27 @@ mod tests {
             parse_ffmpeg_concurrency(Some("not-a-number")),
             Err(ConfigError::InvalidFfmpegConcurrency { .. })
         ));
+    }
+
+    #[test]
+    fn ffmpeg_executable_path_falls_back_on_unset_or_blank_values() {
+        assert_eq!(
+            super::parse_ffmpeg_executable_path(None),
+            std::path::PathBuf::from("ffmpeg")
+        );
+        assert_eq!(
+            super::parse_ffmpeg_executable_path(Some(std::ffi::OsString::from(""))),
+            std::path::PathBuf::from("ffmpeg")
+        );
+        assert_eq!(
+            super::parse_ffmpeg_executable_path(Some(std::ffi::OsString::from("   "))),
+            std::path::PathBuf::from("ffmpeg")
+        );
+        assert_eq!(
+            super::parse_ffmpeg_executable_path(Some(std::ffi::OsString::from(
+                "/usr/local/bin/ffmpeg"
+            ))),
+            std::path::PathBuf::from("/usr/local/bin/ffmpeg")
+        );
     }
 }

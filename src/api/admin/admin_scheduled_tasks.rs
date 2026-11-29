@@ -105,7 +105,7 @@ pub(crate) async fn admin_run_scheduled_task(
     Json(request): Json<AdminScheduledTaskRunRequest>,
 ) -> Response {
     if let Err(response) = require_admin(&headers, &state, true).await {
-        return response;
+        return *response;
     }
     let scheduled_tasks = state.scheduled_tasks();
     let owner_type = request.owner_type.trim();
@@ -200,7 +200,7 @@ pub(crate) async fn admin_list_task_activity(
     State(state): State<ReadyAppState>,
 ) -> Response {
     if let Err(response) = require_admin(&headers, &state, false).await {
-        return response;
+        return *response;
     }
     let database = state.database();
     let activities =
@@ -220,7 +220,7 @@ pub(crate) async fn admin_list_library_pipeline_activity(
     State(state): State<ReadyAppState>,
 ) -> Response {
     if let Err(response) = require_admin(&headers, &state, false).await {
-        return response;
+        return *response;
     }
     let page = query.page.unwrap_or(1);
     let page_size = query.page_size.unwrap_or(20);
@@ -435,7 +435,7 @@ pub(crate) async fn admin_list_scheduled_tasks(
     State(state): State<ReadyAppState>,
 ) -> Response {
     if let Err(response) = require_admin(&headers, &state, false).await {
-        return response;
+        return *response;
     }
     let (offset, limit) = match page_params(query.page, query.page_size) {
         Ok(params) => params,
@@ -468,7 +468,7 @@ pub(crate) async fn admin_list_scheduled_task_plans(
     State(state): State<ReadyAppState>,
 ) -> Response {
     if let Err(response) = require_admin(&headers, &state, false).await {
-        return response;
+        return *response;
     }
     let (offset, limit) = match page_params(query.page, query.page_size) {
         Ok(params) => params,
@@ -510,7 +510,7 @@ pub(crate) async fn admin_create_scheduled_task_plan(
     Json(request): Json<AdminScheduledTaskPlanCreateRequest>,
 ) -> Response {
     if let Err(response) = require_admin(&headers, &state, true).await {
-        return response;
+        return *response;
     }
     let task_type = request.task_type.trim().to_ascii_uppercase();
     if !SCHEDULE_TASK_TYPES.contains(&task_type.as_str()) {
@@ -608,7 +608,7 @@ pub(crate) async fn admin_update_scheduled_task_plan(
     Json(request): Json<AdminScheduledTaskPlanUpdateRequest>,
 ) -> Response {
     if let Err(response) = require_admin(&headers, &state, true).await {
-        return response;
+        return *response;
     }
     let database = state.database();
     let update = crate::application::admin_scheduled_tasks::ScheduledTaskPlanUpdate {
@@ -666,7 +666,7 @@ pub(crate) async fn admin_delete_scheduled_task_plan(
     State(state): State<ReadyAppState>,
 ) -> Response {
     if let Err(response) = require_admin(&headers, &state, true).await {
-        return response;
+        return *response;
     }
     let database = state.database();
     match database.delete_scheduled_task_plan(&plan_id).await {
@@ -706,7 +706,7 @@ pub(crate) async fn admin_run_scheduled_task_plan(
     State(state): State<ReadyAppState>,
 ) -> Response {
     if let Err(response) = require_admin(&headers, &state, true).await {
-        return response;
+        return *response;
     }
     let database = state.database();
     let result = crate::application::admin_scheduled_tasks::run_scheduled_task_plan(
@@ -768,7 +768,7 @@ pub(crate) async fn admin_upsert_scheduled_task(
     Json(request): Json<AdminScheduledTaskRequest>,
 ) -> Response {
     if let Err(response) = require_admin(&headers, &state, true).await {
-        return response;
+        return *response;
     }
     let owner_type = request.owner_type.trim().to_ascii_uppercase();
     if owner_type != "GLOBAL" && owner_type != "LIBRARY" {

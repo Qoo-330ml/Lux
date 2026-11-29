@@ -1321,7 +1321,7 @@ async fn refresh_recommendation_stats(database: &Database) {
     .expect("invalidate recommendation stats batch");
     assert!(
         database
-            .refresh_recommendation_stats_if_needed()
+            .refresh_recommendation_stats_if_needed(7)
             .await
             .expect("refresh recommendation stats")
     );
@@ -2594,14 +2594,14 @@ async fn postgres_nfo_collection_reconciliation_commits_and_leaves_the_pending_q
 async fn postgres_recommendation_stats_refresh_decodes_the_source_fingerprint()
 -> Result<(), Box<dyn std::error::Error>> {
     with_isolated_postgres_database(|database| async move {
-        database.refresh_recommendation_stats_if_needed().await?;
+        database.refresh_recommendation_stats_if_needed(7).await?;
         // A stale batch key forces the fingerprint query, whose SUM() used to come back as
         // NUMERIC and fail to decode through the Any driver.
         database
             .query("UPDATE recommendation_stats_state SET batch_key = batch_key - 1 WHERE id = 1")
             .execute(database.pool())
             .await?;
-        database.refresh_recommendation_stats_if_needed().await?;
+        database.refresh_recommendation_stats_if_needed(7).await?;
         Ok(())
     })
     .await
@@ -2884,7 +2884,7 @@ async fn recommendation_stats_are_refreshed_once_per_batch_and_deduplicate_users
     assert_eq!(scores[2].get::<i64, _>("recent_playback_score"), 2);
     assert!(
         !database
-            .refresh_recommendation_stats_if_needed()
+            .refresh_recommendation_stats_if_needed(7)
             .await
             .expect("same-batch stats refresh")
     );
@@ -11265,7 +11265,8 @@ async fn recommended_catalog_rows_boost_current_and_previous_year_releases_inclu
 
     let current_air_date = format!("{current_year}-10-12");
     let previous_air_date = format!("{previous_year}-06-01");
-    let fixtures: [(&str, &str, Option<i64>, Option<&str>, f64); 7] = [
+    type RecommendationFixture<'a> = (&'a str, &'a str, Option<i64>, Option<&'a str>, f64);
+    let fixtures: [RecommendationFixture<'_>; 7] = [
         ("movie-current-year", "MOVIE", Some(current_year), None, 7.6),
         (
             "series-ongoing-current-year",

@@ -10,7 +10,6 @@ use tokio::{fs, io::AsyncWriteExt, process::Command, sync::Mutex as AsyncMutex};
 
 use crate::{
     application::libraries::LibraryService,
-    config::DatabaseBackend,
     observability::resources::{ResourceMetrics, ResourceSnapshot},
     storage::{Database, DatabasePoolSnapshot},
 };
@@ -223,10 +222,7 @@ pub async fn admin_health_report(
         .await
         .map_err(|_| AdminHealthError::MetadataJobsUnavailable)?
         .len();
-    let (database_backend, journal_mode) = match database.backend() {
-        DatabaseBackend::Sqlite => ("SQLITE", "wal"),
-        DatabaseBackend::Postgres => ("POSTGRESQL", ""),
-    };
+    let (database_backend, journal_mode) = database.health_backend_info();
     let status = if probes.database_writable
         && probes.config_available
         && probes.config_writable

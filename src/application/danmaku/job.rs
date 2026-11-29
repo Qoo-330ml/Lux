@@ -712,13 +712,13 @@ struct ManualItemTarget {
 async fn prepare_worker_source(
     source: &StoredDanmakuSource,
     item_id: &str,
-) -> Result<PreparedSource, WorkerResult> {
+) -> Result<PreparedSource, Box<WorkerResult>> {
     let invalid_path = || {
-        WorkerResult::failed(
+        Box::new(WorkerResult::failed(
             item_id.to_owned(),
             "INVALID_SOURCE_PATH",
             "media source path is invalid",
-        )
+        ))
     };
     let (media_path, target_path) =
         safe_danmaku_source_paths(&source.root_path, &source.relative_path)
@@ -838,7 +838,7 @@ async fn process_danmaku_source_with_plugin(
     };
     let prepared = match prepare_worker_source(&source, &item_id).await {
         Ok(prepared) => prepared,
-        Err(result) => return result,
+        Err(result) => return *result,
     };
     if let Some(result) =
         existing_sidecar_result(&prepared, &source, &identity, overwrite, &item_id).await
@@ -937,7 +937,7 @@ async fn process_manual_danmaku_source(
     };
     let prepared = match prepare_worker_source(&source, &item_id).await {
         Ok(prepared) => prepared,
-        Err(result) => return result,
+        Err(result) => return *result,
     };
     if let Some(result) =
         existing_sidecar_result(&prepared, &source, &identity, overwrite, &item_id).await

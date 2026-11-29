@@ -1,6 +1,6 @@
 import { createContext, memo, useContext, useEffect, useMemo, useState, type ReactNode } from "react";
 import type { MediaItem, MediaSource, MediaStream } from "../../lib/api/types";
-import { LuxSelect } from "../../components/LuxSelect";
+import { LuxSelect } from "../../components/ui";
 import { defaultStreamIndex, streamsOfType, versionSelectableSources, sourceLabel, streamLabel } from "./media-source";
 
 type SourceSelection = {

@@ -967,10 +967,7 @@ impl ScanJobService {
         context: ManifestRootDiscoveryContext<'_>,
         chunks: Vec<PendingManifestDirectoryChunk>,
     ) -> Result<Option<ManifestDiscoveryCommitResult>, ScannerError> {
-        let batches = if matches!(
-            self.database.backend(),
-            crate::config::DatabaseBackend::Sqlite
-        ) {
+        let batches = if !self.database.supports_concurrent_writers() {
             let budget = ManifestDiscoveryTransactionBudget::sqlite(
                 self.manifest_discovery_transaction_file_limit(),
                 MANIFEST_STREAMED_ENTRY_BATCH_SIZE

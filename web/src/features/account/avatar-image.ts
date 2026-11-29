@@ -1,3 +1,5 @@
+import { clamp } from "../../lib/format/media";
+
 export type AvatarCrop = {
   zoom: number;
   horizontal: number;
@@ -21,10 +23,6 @@ export const AVATAR_CROP_OUTPUT_SIZE = 512;
 const MAX_AVATAR_BYTES = 5 * 1024 * 1024;
 const MAX_AVATAR_ZOOM = 3;
 const SUPPORTED_AVATAR_TYPES = new Set(["image/jpeg", "image/png", "image/webp"]);
-
-function clamp(value: number, min: number, max: number): number {
-  return Math.max(min, Math.min(max, Number.isFinite(value) ? value : min));
-}
 
 export function calculateAvatarCrop(width: number, height: number, crop: AvatarCrop): AvatarCropRect {
   if (!Number.isFinite(width) || !Number.isFinite(height) || width <= 0 || height <= 0) {

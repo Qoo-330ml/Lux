@@ -53,9 +53,7 @@ impl Database {
             if entry_ids.is_empty() {
                 continue;
             }
-            let placeholders = std::iter::repeat_n("?", entry_ids.len())
-                .collect::<Vec<_>>()
-                .join(", ");
+            let placeholders = crate::storage::repository::sql_placeholders(entry_ids.len());
             let entry_filter = if include_missing_directory_anchors {
                 "entry_kind = 'FILE'"
             } else {
@@ -311,9 +309,7 @@ impl Database {
             if chunk.is_empty() {
                 continue;
             }
-            let placeholders = std::iter::repeat_n("?", chunk.len())
-                .collect::<Vec<_>>()
-                .join(", ");
+            let placeholders = crate::storage::repository::sql_placeholders(chunk.len());
             let query = format!(
                 "WITH current_sources AS (
                      SELECT mi.id AS source_item_id, mi.parent_id, mi.series_id,

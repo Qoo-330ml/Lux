@@ -1,26 +1,14 @@
 use super::*;
 
-const NFO_METADATA_BATCH_SIZE: usize = 400;
-#[cfg(test)]
-use crate::domain::content_restrictions::ContentRestrictionIndexProjection;
 use crate::storage::{
-    CONTENT_RESTRICTION_INDEX_BATCH_LIMIT, ContentRestrictionIndexBatchOutcome,
-    ContentRestrictionIndexWrite, MediaContentRestrictionIndexCandidate, MediaFacetKind,
-    StoredMediaCertification, StoredMediaFacet,
-};
-use crate::storage::{
-    CatalogSearchQuery, GlobalCollectionSourcePreference, GlobalMovieCollectionReference,
-    GlobalMovieCollectionReferenceUpdate, StoredMovieNfoCollectionReferenceReconciliation,
-    global_collection_title_fallback, global_collection_title_is_placeholder,
+    CatalogSearchQuery, GlobalMovieCollectionReference, GlobalMovieCollectionReferenceUpdate,
+    MediaFacetKind, StoredMediaCertification, StoredMediaFacet,
+    StoredMovieNfoCollectionReferenceReconciliation,
 };
 use sqlx::FromRow;
 
-const RECOMMENDATION_PLAYBACK_WINDOW_SECONDS: i64 = 180 * 86_400;
-const RECOMMENDATION_STATS_MAX_IDLE_REFRESH_SECONDS: i64 = 7 * 86_400;
-const CHAPTER_DETECTION_JOB_ITEM_INSERT_BATCH_SIZE: usize = 100;
 const MEDIA_METADATA_UPDATE_BATCH_SIZE: usize = 16;
 const MEDIA_STREAM_INSERT_BATCH_SIZE: usize = 75;
-const MEDIA_CHAPTER_INSERT_BATCH_SIZE: usize = 100;
 
 /// The stored collection reference of one movie: the six reference columns plus the item's
 /// provider ids, which the unqualified-NFO-set-id comparison needs.
@@ -495,427 +483,6 @@ struct StrmSourceCountRow {
     total_count: i64,
 }
 
-/// Row of `find_danmaku_source_for_item` and `find_registered_danmaku_source_for_item`: the media
-/// source a danmaku track would be written for, with the owning item and its series titles.
-#[derive(Debug, sqlx::FromRow)]
-struct DanmakuSourceRow {
-    source_id: String,
-    root_path: String,
-    relative_path: String,
-    item_type: Option<String>,
-    season_number: Option<i64>,
-    episode_number: Option<i64>,
-    title: Option<String>,
-    original_title: Option<String>,
-    series_title: Option<String>,
-    series_original_title: Option<String>,
-}
-
-impl From<DanmakuSourceRow> for StoredDanmakuSource {
-    fn from(row: DanmakuSourceRow) -> Self {
-        Self {
-            source_id: row.source_id,
-            root_path: row.root_path,
-            relative_path: row.relative_path,
-            item_type: row.item_type,
-            season_number: row.season_number,
-            episode_number: row.episode_number,
-            title: row.title,
-            original_title: row.original_title,
-            series_title: row.series_title,
-            series_original_title: row.series_original_title,
-        }
-    }
-}
-
-/// Row of `list_pending_danmaku_match_items`: one queued job item plus whatever the source lookup
-/// still knows about it. Every source column is `Option` because the item may already be detached.
-#[derive(Debug, sqlx::FromRow)]
-struct DanmakuMatchItemRow {
-    id: String,
-    media_source_id: String,
-    provider_anime_id: Option<String>,
-    provider_episode_id: Option<String>,
-    provider: Option<String>,
-    root_path: Option<String>,
-    relative_path: Option<String>,
-    item_type: Option<String>,
-    season_number: Option<i64>,
-    episode_number: Option<i64>,
-    title: Option<String>,
-    original_title: Option<String>,
-    series_title: Option<String>,
-    series_original_title: Option<String>,
-}
-
-impl From<DanmakuMatchItemRow> for StoredDanmakuMatchItem {
-    fn from(row: DanmakuMatchItemRow) -> Self {
-        Self {
-            id: row.id,
-            media_source_id: row.media_source_id,
-            provider_anime_id: row.provider_anime_id,
-            provider_episode_id: row.provider_episode_id,
-            provider: row.provider,
-            root_path: row.root_path,
-            relative_path: row.relative_path,
-            item_type: row.item_type,
-            season_number: row.season_number,
-            episode_number: row.episode_number,
-            title: row.title,
-            original_title: row.original_title,
-            series_title: row.series_title,
-            series_original_title: row.series_original_title,
-        }
-    }
-}
-
-/// Row of `find_tracked_danmaku_source_for_item`: a registered track plus the media-root paths the
-/// delete endpoint canonicalises before removing the file.
-#[derive(Debug, sqlx::FromRow)]
-struct TrackedDanmakuSourceRow {
-    source_id: String,
-    root_path: String,
-    relative_path: String,
-    provider: Option<String>,
-}
-
-impl From<TrackedDanmakuSourceRow> for StoredTrackedDanmakuSource {
-    fn from(row: TrackedDanmakuSourceRow) -> Self {
-        Self {
-            source_id: row.source_id,
-            root_path: row.root_path,
-            relative_path: row.relative_path,
-            provider: row.provider,
-        }
-    }
-}
-
-/// Row of `find_web_session`: the session token hashes plus the enabled user's authorization
-/// flags. The five 0/1 flag columns become `bool` in [`StoredWebSession::from`].
-#[derive(Debug, sqlx::FromRow)]
-struct WebSessionRow {
-    csrf_token_hash: Vec<u8>,
-    device_id: Option<String>,
-    user_id: String,
-    username_normalized: String,
-    display_name: String,
-    has_password: i64,
-    is_disabled: i64,
-    is_admin: i64,
-    can_manage_server: i64,
-    can_remote_access: i64,
-    can_download: i64,
-    last_login_at: Option<i64>,
-    last_activity_at: Option<i64>,
-}
-
-impl From<WebSessionRow> for StoredWebSession {
-    fn from(row: WebSessionRow) -> Self {
-        Self {
-            csrf_token_hash: row.csrf_token_hash,
-            device_id: row.device_id,
-            user_id: row.user_id,
-            username_normalized: row.username_normalized,
-            display_name: row.display_name,
-            has_password: row.has_password != 0,
-            is_disabled: row.is_disabled != 0,
-            is_admin: row.is_admin != 0,
-            can_manage_server: row.can_manage_server != 0,
-            can_remote_access: row.can_remote_access != 0,
-            can_download: row.can_download != 0,
-            last_login_at: row.last_login_at,
-            last_activity_at: row.last_activity_at,
-        }
-    }
-}
-
-/// Row of the two web-session summary pages: one active session and whether it is the caller's.
-#[derive(Debug, sqlx::FromRow)]
-struct WebSessionSummaryRow {
-    id: String,
-    created_at: i64,
-    updated_at: i64,
-    expires_at: i64,
-    last_seen_at: Option<i64>,
-    is_current: i64,
-}
-
-impl From<WebSessionSummaryRow> for StoredWebSessionSummary {
-    fn from(row: WebSessionSummaryRow) -> Self {
-        Self {
-            id: row.id,
-            created_at: row.created_at,
-            updated_at: row.updated_at,
-            expires_at: row.expires_at,
-            last_seen_at: row.last_seen_at,
-            is_current: row.is_current != 0,
-        }
-    }
-}
-
-/// Row of `list_item_image_candidates`: one stored image plus the library root it resolves under.
-#[derive(Debug, sqlx::FromRow)]
-struct ItemImageCandidateRow {
-    id: String,
-    image_type: String,
-    local_path: String,
-    root_path: String,
-    content_tag: Option<String>,
-    width: Option<i64>,
-    height: Option<i64>,
-}
-
-impl From<ItemImageCandidateRow> for StoredItemImageCandidate {
-    fn from(row: ItemImageCandidateRow) -> Self {
-        Self {
-            id: row.id,
-            image_type: row.image_type,
-            local_path: row.local_path,
-            root_path: row.root_path,
-            content_tag: row.content_tag,
-            width: row.width,
-            height: row.height,
-        }
-    }
-}
-
-/// Row of `list_item_image_path_conflicts`: one image whose local path is shared with an image of
-/// the other FANART/THUMB type on the same item.
-#[derive(Debug, sqlx::FromRow)]
-struct ItemImagePathConflictRow {
-    id: String,
-    item_id: String,
-    image_type: String,
-    local_path: String,
-}
-
-impl From<ItemImagePathConflictRow> for StoredItemImagePathConflict {
-    fn from(row: ItemImagePathConflictRow) -> Self {
-        Self {
-            id: row.id,
-            item_id: row.item_id,
-            image_type: row.image_type,
-            local_path: row.local_path,
-        }
-    }
-}
-
-/// Row of `list_catalog_image_tags_by_ids`: one image tag of a catalog item.
-#[derive(Debug, sqlx::FromRow)]
-struct CatalogImageTagRow {
-    item_id: String,
-    id: String,
-    image_type: String,
-    image_index: i64,
-}
-
-impl From<CatalogImageTagRow> for StoredCatalogImageTag {
-    fn from(row: CatalogImageTagRow) -> Self {
-        Self {
-            id: row.id,
-            image_type: row.image_type,
-            image_index: row.image_index,
-        }
-    }
-}
-
-/// Row of `list_random_library_poster_paths`: one random poster of a library.
-#[derive(Debug, sqlx::FromRow)]
-struct LibraryPosterRow {
-    item_id: String,
-    local_path: String,
-    root_path: String,
-}
-
-impl From<LibraryPosterRow> for StoredLibraryPoster {
-    fn from(row: LibraryPosterRow) -> Self {
-        Self {
-            item_id: row.item_id,
-            local_path: row.local_path,
-            root_path: row.root_path,
-        }
-    }
-}
-
-/// Row of `media_content_restriction_classifications_for_item`: one related item of the target,
-/// its optional stored classification and one of its tags.
-#[derive(Debug, sqlx::FromRow)]
-struct ContentRestrictionClassificationRow {
-    related_item_id: String,
-    indexed_item_id: Option<String>,
-    certification_code: Option<String>,
-    tag: Option<String>,
-}
-
-/// Row of `list_global_collection_cards_page_ordered`: one global collection card plus the two
-/// poster lookups the ordering query resolves in the same statement.
-#[derive(Debug, sqlx::FromRow)]
-struct GlobalCollectionCardRow {
-    item_id: String,
-    title: String,
-    member_count: i64,
-    collection_poster_tag: Option<String>,
-    fallback_poster_item_id: Option<String>,
-    fallback_poster_image_tag: Option<String>,
-}
-
-impl From<GlobalCollectionCardRow> for StoredGlobalCollection {
-    fn from(row: GlobalCollectionCardRow) -> Self {
-        let poster_item_id = row
-            .collection_poster_tag
-            .as_ref()
-            .map(|_| row.item_id.clone())
-            .or(row.fallback_poster_item_id);
-        Self {
-            item_id: row.item_id,
-            title: row.title,
-            member_count: row.member_count,
-            poster_item_id,
-            poster_image_tag: row.collection_poster_tag.or(row.fallback_poster_image_tag),
-        }
-    }
-}
-
-/// Row of `list_global_collection_sources_for_works_with_restrictions`: one playable source of a
-/// collection work, with the user's preferred source and the poster lookup.
-#[derive(Debug, sqlx::FromRow)]
-struct GlobalCollectionSourceRow {
-    work_item_id: String,
-    source_item_id: String,
-    library_id: String,
-    library_name: String,
-    title: String,
-    media_source_id: Option<String>,
-    edition_name: Option<String>,
-    quality_label: Option<String>,
-    container: Option<String>,
-    preferred_source_item_id: Option<String>,
-    preferred_media_source_id: Option<String>,
-    poster_image_tag: Option<String>,
-}
-
-impl From<GlobalCollectionSourceRow> for StoredGlobalCollectionSource {
-    fn from(row: GlobalCollectionSourceRow) -> Self {
-        Self {
-            work_item_id: row.work_item_id,
-            source_item_id: row.source_item_id,
-            library_id: row.library_id,
-            library_name: row.library_name,
-            title: row.title,
-            media_source_id: row.media_source_id,
-            edition_name: row.edition_name,
-            quality_label: row.quality_label,
-            container: row.container,
-            preferred_source_item_id: row.preferred_source_item_id,
-            preferred_media_source_id: row.preferred_media_source_id,
-            poster_image_tag: row.poster_image_tag,
-        }
-    }
-}
-
-/// Row of `list_chapter_detection_sources_page`: one eligible episode source plus whatever the
-/// per-plugin detection state already records. Every `state_*` column comes from a `LEFT JOIN`, so
-/// a source without a state row decodes with `state_status = None` and the other state columns
-/// unconsumed.
-#[derive(Debug, sqlx::FromRow)]
-struct ChapterDetectionSourceRow {
-    source_id: String,
-    item_id: String,
-    season_id: String,
-    fingerprint: Option<Vec<u8>>,
-    relative_path: String,
-    size: i64,
-    modified_at: i64,
-    device: Option<i64>,
-    inode: Option<i64>,
-    duration_ticks: Option<i64>,
-    provider_ids_json: Option<String>,
-    series_provider_ids_json: Option<String>,
-    season_number: Option<i64>,
-    episode_number: Option<i64>,
-    state_status: Option<String>,
-    state_input_fingerprint: Option<Vec<u8>>,
-    state_last_checked_at: Option<i64>,
-    state_next_retry_at: Option<i64>,
-    state_intro_fingerprint: Option<Vec<u8>>,
-    state_credits_fingerprint: Option<Vec<u8>>,
-}
-
-impl From<ChapterDetectionSourceRow> for StoredChapterDetectionSource {
-    fn from(row: ChapterDetectionSourceRow) -> Self {
-        // The state table declares input_fingerprint/status/last_checked_at NOT NULL; the
-        // defaults only cover a row whose pointer columns are inconsistent with that schema.
-        let state = row
-            .state_status
-            .map(|status| StoredChapterDetectionSourceState {
-                input_fingerprint: row.state_input_fingerprint.unwrap_or_default(),
-                status,
-                last_checked_at: row.state_last_checked_at.unwrap_or_default(),
-                next_retry_at: row.state_next_retry_at,
-                intro_fingerprint: row.state_intro_fingerprint,
-                credits_fingerprint: row.state_credits_fingerprint,
-            });
-        Self {
-            source_id: row.source_id,
-            item_id: row.item_id,
-            season_id: row.season_id,
-            fingerprint: row.fingerprint,
-            relative_path: row.relative_path,
-            size: row.size,
-            modified_at: row.modified_at,
-            device: row.device,
-            inode: row.inode,
-            duration_ticks: row.duration_ticks,
-            provider_ids_json: row.provider_ids_json,
-            series_provider_ids_json: row.series_provider_ids_json,
-            season_number: row.season_number,
-            episode_number: row.episode_number,
-            state,
-        }
-    }
-}
-
-/// Row of `list_pending_chapter_detection_items`: one queued detection item plus the source, item
-/// and file facts the worker re-checks before running.
-#[derive(Debug, sqlx::FromRow)]
-struct ChapterDetectionItemRow {
-    source_id: String,
-    season_id: String,
-    source_fingerprint: Option<Vec<u8>>,
-    input_fingerprint: Vec<u8>,
-    is_context: i64,
-    intro_fingerprint: Option<Vec<u8>>,
-    credits_fingerprint: Option<Vec<u8>>,
-    duration_ticks: Option<i64>,
-    root_path: String,
-    relative_path: String,
-    provider_ids_json: Option<String>,
-    series_provider_ids_json: Option<String>,
-    season_number: Option<i64>,
-    episode_number: Option<i64>,
-}
-
-impl From<ChapterDetectionItemRow> for StoredChapterDetectionItem {
-    fn from(row: ChapterDetectionItemRow) -> Self {
-        Self {
-            source_id: row.source_id,
-            season_id: row.season_id,
-            source_fingerprint: row.source_fingerprint,
-            input_fingerprint: row.input_fingerprint,
-            is_context: row.is_context != 0,
-            intro_fingerprint: row.intro_fingerprint,
-            credits_fingerprint: row.credits_fingerprint,
-            duration_ticks: row.duration_ticks,
-            root_path: row.root_path,
-            relative_path: row.relative_path,
-            provider_ids_json: row.provider_ids_json,
-            series_provider_ids_json: row.series_provider_ids_json,
-            season_number: row.season_number,
-            episode_number: row.episode_number,
-        }
-    }
-}
-
 /// Row of `list_series_metadata_sources_page` and its incremental-scan twin: one episode source
 /// with the series/season identity and the file path the metadata worker needs.
 #[derive(Debug, sqlx::FromRow)]
@@ -1057,7 +624,10 @@ impl MovieNfoWritebackRow {
     }
 }
 
-fn user_library_access_filter(library_id_expression: &str, include_admin: bool) -> String {
+pub(super) fn user_library_access_filter(
+    library_id_expression: &str,
+    include_admin: bool,
+) -> String {
     let active_library = format!(
         "EXISTS (
             SELECT 1 FROM libraries active_library
@@ -1086,50 +656,6 @@ fn user_library_access_filter(library_id_expression: &str, include_admin: bool) 
         format!("({active_library} AND {selected_access})")
     }
 }
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) struct PendingGlobalCollectionSync {
-    pub(crate) collection_provider: String,
-    pub(crate) collection_provider_id: String,
-    pub(crate) generation: i64,
-}
-
-struct GlobalCollectionSyncMember {
-    movie_provider: String,
-    movie_provider_id: String,
-    title: String,
-    production_year: Option<i64>,
-    sort_order: Option<i64>,
-    collection_title: String,
-}
-
-struct GlobalGeneratedMediaItem<'a> {
-    item_type: &'a str,
-    identity_key: &'a str,
-    title: &'a str,
-    sort_title: &'a str,
-    overview: Option<&'a str>,
-    has_available_source: bool,
-}
-
-/// `SUM` over a BIGINT is NUMERIC on PostgreSQL, which the `Any` driver cannot decode, so every
-/// aggregate is cast back to BIGINT; the refresh otherwise failed on every scheduler tick.
-const RECOMMENDATION_STATS_FINGERPRINT_QUERY: &str = "SELECT
-        (SELECT COUNT(*) FROM playback_sessions WHERE last_event_at > ?),
-        (SELECT COALESCE(MAX(last_event_at), 0) FROM playback_sessions WHERE last_event_at > ?),
-        (SELECT COUNT(*) FROM user_item_state WHERE is_favorite = 1),
-        (SELECT CAST(COALESCE(SUM(version), 0) AS BIGINT) FROM user_item_state),
-        (SELECT COUNT(*) FROM media_items WHERE removed_at IS NULL),
-        (SELECT COALESCE(MAX(updated_at), 0) FROM media_items)";
-
-const RECOMMENDATION_STATS_CLEANUP_QUERY: &str = "DELETE FROM recommendation_item_stats
-             WHERE NOT EXISTS (
-                 SELECT 1
-                 FROM media_items
-                 WHERE media_items.id = recommendation_item_stats.item_id
-                   AND media_items.removed_at IS NULL
-                   AND media_items.item_type IN ('MOVIE', 'SERIES')
-             )";
 
 #[derive(Clone, Copy)]
 struct CatalogSearchPageBindings<'a> {
@@ -1414,15 +940,6 @@ fn catalog_item_order(sort_by: CatalogSort, descending: bool) -> String {
     }
 }
 
-/// The `item_images` row identity an upsert writes.
-struct ItemImageRowWrite<'a> {
-    id: &'a str,
-    item_id: &'a str,
-    image_type: &'a str,
-    image_index: i64,
-    local_path: &'a std::path::Path,
-}
-
 impl Database {
     pub(crate) async fn ensure_thumbnail_scraper_retry(
         &self,
@@ -1489,9 +1006,7 @@ impl Database {
             .map_err(self.sqlx_err())?;
         let mut claimed = Vec::with_capacity(rows.len());
         if !rows.is_empty() {
-            let placeholders = std::iter::repeat_n("?", rows.len())
-                .collect::<Vec<_>>()
-                .join(", ");
+            let placeholders = sql_placeholders(rows.len());
             let mut update = self.query_scalar::<String>(sqlx::AssertSqlSafe(format!(
                 "UPDATE thumbnail_scraper_retries
                  SET status = 'RUNNING', claimed_until = ?, updated_at = ?
@@ -1596,264 +1111,6 @@ impl Database {
         .map_err(self.sqlx_err())
     }
 
-    pub(crate) async fn refresh_recommendation_stats_if_needed(
-        &self,
-    ) -> Result<bool, StorageError> {
-        let now = current_unix_timestamp();
-        let batch_key = recommendation_batch_key_at(now);
-        let stored_batch_key = self
-            .query_scalar::<i64>(
-                "SELECT batch_key
-                 FROM recommendation_stats_state
-                 WHERE id = 1",
-            )
-            .fetch_optional(&self.pool)
-            .await
-            .map_err(self.sqlx_err())?;
-        if stored_batch_key == Some(batch_key) {
-            return Ok(false);
-        }
-        let _refresh_guard = acquire_write_lock_without_outbox_signal(
-            &self.recommendation_stats_refresh_lock,
-            "recommendation_stats",
-        )
-        .await;
-        let now = current_unix_timestamp();
-        let batch_key = recommendation_batch_key_at(now);
-        let state = self
-            .query_as::<(i64, Option<String>, i64)>(
-                "SELECT batch_key, source_fingerprint, refreshed_at
-                 FROM recommendation_stats_state
-                 WHERE id = 1",
-            )
-            .fetch_optional(&self.pool)
-            .await
-            .map_err(self.sqlx_err())?;
-        let Some((stored_batch_key, stored_fingerprint, refreshed_at)) = state else {
-            // A missing state row is handled by the full refresh below.
-            return self
-                .refresh_recommendation_stats(now, batch_key, None)
-                .await;
-        };
-        if stored_batch_key == batch_key {
-            return Ok(false);
-        }
-        let fingerprint = self.recommendation_stats_source_fingerprint(now).await?;
-        if stored_fingerprint.as_deref() == Some(fingerprint.as_str())
-            && now.saturating_sub(refreshed_at) < RECOMMENDATION_STATS_MAX_IDLE_REFRESH_SECONDS
-        {
-            // The daily batch key changed but nothing that affects scores did.
-            // Advance the batch key so the 15-second scheduler check stays cheap;
-            // refreshed_at remains the last real recomputation time.
-            self.query("UPDATE recommendation_stats_state SET batch_key = ? WHERE id = 1")
-                .bind(batch_key)
-                .execute(&self.pool)
-                .await
-                .map_err(self.sqlx_err())?;
-            return Ok(false);
-        }
-        self.refresh_recommendation_stats(now, batch_key, Some(&fingerprint))
-            .await
-    }
-
-    async fn recommendation_stats_source_fingerprint(
-        &self,
-        now: i64,
-    ) -> Result<String, StorageError> {
-        let window_start = now - RECOMMENDATION_PLAYBACK_WINDOW_SECONDS;
-        let (
-            playback_count,
-            playback_last_event_at,
-            favorite_count,
-            version_sum,
-            visible_item_count,
-            item_updated_at,
-        ): (i64, i64, i64, i64, i64, i64) = self
-            .query_as(RECOMMENDATION_STATS_FINGERPRINT_QUERY)
-            .bind(window_start)
-            .bind(window_start)
-            .fetch_one(&self.pool)
-            .await
-            .map_err(self.sqlx_err())?;
-        Ok(format!(
-            "{playback_count}:{playback_last_event_at}:{favorite_count}:{version_sum}:{visible_item_count}:{item_updated_at}"
-        ))
-    }
-
-    async fn refresh_recommendation_stats(
-        &self,
-        now: i64,
-        batch_key: i64,
-        source_fingerprint: Option<&str>,
-    ) -> Result<bool, StorageError> {
-        let min_function = self.scalar_min_function();
-        let mut transaction = self.pool.begin().await.map_err(self.sqlx_err())?;
-        let refresh_query = format!(
-            "WITH recent_playback_users AS (
-                 SELECT ps.item_id, ps.user_id
-                 FROM playback_sessions ps
-                 WHERE ps.last_event_at > ?
-                 UNION
-                 SELECT us.item_id, us.user_id
-                 FROM user_item_state us
-                 WHERE us.last_played_at > ?
-             ),
-             playback_counts AS (
-                 SELECT item_id, COUNT(*) AS recent_playback_user_count
-                 FROM recent_playback_users
-                 GROUP BY item_id
-             ),
-             favorite_counts AS (
-                 SELECT item_id, COUNT(*) AS favorite_user_count
-                 FROM user_item_state
-                 WHERE is_favorite = 1
-                 GROUP BY item_id
-             )
-             INSERT INTO recommendation_item_stats (
-                 item_id, recent_playback_score, favorite_score, refreshed_batch_key
-             )
-             SELECT mi.id,
-                    {min_function}(50, COALESCE(pc.recent_playback_user_count, 0)),
-                    {min_function}(50, 5 * COALESCE(fc.favorite_user_count, 0)),
-                    ?
-             FROM media_items mi
-             LEFT JOIN playback_counts pc ON pc.item_id = mi.id
-             LEFT JOIN favorite_counts fc ON fc.item_id = mi.id
-             WHERE mi.removed_at IS NULL
-               AND mi.item_type IN ('MOVIE', 'SERIES')
-             ON CONFLICT(item_id) DO UPDATE SET
-                 recent_playback_score = excluded.recent_playback_score,
-                 favorite_score = excluded.favorite_score,
-                 refreshed_batch_key = excluded.refreshed_batch_key",
-        );
-        self.query(sqlx::AssertSqlSafe(refresh_query))
-            .bind(now - RECOMMENDATION_PLAYBACK_WINDOW_SECONDS)
-            .bind(now - RECOMMENDATION_PLAYBACK_WINDOW_SECONDS)
-            .bind(batch_key)
-            .execute(&mut *transaction)
-            .await
-            .map_err(self.sqlx_err())?;
-        self.query(RECOMMENDATION_STATS_CLEANUP_QUERY)
-            .execute(&mut *transaction)
-            .await
-            .map_err(self.sqlx_err())?;
-        self.query(
-            "INSERT INTO recommendation_stats_state (
-                 id, batch_key, refreshed_at, source_fingerprint
-             )
-             VALUES (1, ?, ?, ?)
-             ON CONFLICT(id) DO UPDATE SET
-                 batch_key = excluded.batch_key,
-                 refreshed_at = excluded.refreshed_at,
-                 source_fingerprint = excluded.source_fingerprint",
-        )
-        .bind(batch_key)
-        .bind(now)
-        .bind(source_fingerprint)
-        .execute(&mut *transaction)
-        .await
-        .map_err(self.sqlx_err())?;
-        self.query(
-            "DELETE FROM recommendation_daily_batches
-             WHERE batch_key < ?",
-        )
-        .bind(
-            batch_key.saturating_sub(
-                crate::application::recommendations::RECOMMENDATION_COOLDOWN_BATCHES,
-            ),
-        )
-        .execute(&mut *transaction)
-        .await
-        .map_err(self.sqlx_err())?;
-        transaction.commit().await.map_err(self.sqlx_err())?;
-        Ok(true)
-    }
-
-    pub(crate) async fn find_recommendation_daily_batch(
-        &self,
-        user_id: &str,
-        library_scope_key: &str,
-        batch_key: i64,
-    ) -> Result<Option<Vec<String>>, StorageError> {
-        let Some(item_ids_json) = self
-            .query_scalar::<String>(
-                "SELECT item_ids_json
-                 FROM recommendation_daily_batches
-                 WHERE user_id = ? AND library_scope_key = ? AND batch_key = ?",
-            )
-            .bind(user_id)
-            .bind(library_scope_key)
-            .bind(batch_key)
-            .fetch_optional(&self.pool)
-            .await
-            .map_err(self.sqlx_err())?
-        else {
-            return Ok(None);
-        };
-        serde_json::from_str(&item_ids_json)
-            .map(Some)
-            .map_err(|error| StorageError::Serialization(error.to_string()))
-    }
-
-    pub(crate) async fn list_recent_recommendation_daily_batches(
-        &self,
-        user_id: &str,
-        library_scope_key: &str,
-        min_batch_key: i64,
-        before_batch_key: i64,
-    ) -> Result<Vec<(i64, Vec<String>)>, StorageError> {
-        if min_batch_key >= before_batch_key {
-            return Ok(Vec::new());
-        }
-        let rows = self
-            .query_as::<(i64, String)>(
-                "SELECT batch_key, item_ids_json
-                 FROM recommendation_daily_batches
-                 WHERE user_id = ? AND library_scope_key = ?
-                   AND batch_key >= ? AND batch_key < ?
-                 ORDER BY batch_key DESC",
-            )
-            .bind(user_id)
-            .bind(library_scope_key)
-            .bind(min_batch_key)
-            .bind(before_batch_key)
-            .fetch_all(&self.pool)
-            .await
-            .map_err(self.sqlx_err())?;
-        let mut batches = Vec::with_capacity(rows.len());
-        for (batch_key, item_ids_json) in rows {
-            let item_ids = serde_json::from_str(&item_ids_json)
-                .map_err(|error| StorageError::Serialization(error.to_string()))?;
-            batches.push((batch_key, item_ids));
-        }
-        Ok(batches)
-    }
-
-    pub(crate) async fn save_recommendation_daily_batch(
-        &self,
-        user_id: &str,
-        library_scope_key: &str,
-        batch_key: i64,
-        item_ids: &[String],
-    ) -> Result<bool, StorageError> {
-        let item_ids_json = serde_json::to_string(item_ids)
-            .map_err(|error| StorageError::Serialization(error.to_string()))?;
-        self.query(
-            "INSERT INTO recommendation_daily_batches (
-                 user_id, library_scope_key, batch_key, item_ids_json
-             ) VALUES (?, ?, ?, ?)
-             ON CONFLICT(user_id, library_scope_key, batch_key) DO NOTHING",
-        )
-        .bind(user_id)
-        .bind(library_scope_key)
-        .bind(batch_key)
-        .bind(item_ids_json)
-        .execute(&self.pool)
-        .await
-        .map(|result| result.rows_affected() == 1)
-        .map_err(self.sqlx_err())
-    }
-
     pub(crate) async fn count_catalog_items(
         &self,
         library_id: Option<&str>,
@@ -1889,9 +1146,7 @@ impl Database {
         if library_ids.is_empty() {
             return Ok(HashMap::new());
         }
-        let placeholders = std::iter::repeat_n("?", library_ids.len())
-            .collect::<Vec<_>>()
-            .join(", ");
+        let placeholders = sql_placeholders(library_ids.len());
         let query = format!(
             "SELECT mi.library_id,
                     COUNT(CASE WHEN mi.item_type = 'MOVIE' THEN 1 END) AS movie_count,
@@ -1943,9 +1198,7 @@ impl Database {
             return Ok(StoredCatalogItemCounts::default());
         }
 
-        let library_placeholders = std::iter::repeat_n("?", library_ids.len())
-            .collect::<Vec<_>>()
-            .join(", ");
+        let library_placeholders = sql_placeholders(library_ids.len());
         let favorite_filter = is_favorite.map_or(String::new(), |_| {
             " AND COALESCE(
                 (SELECT state_filter.is_favorite
@@ -1966,9 +1219,7 @@ impl Database {
         let mut visible_collection_library_ids = Vec::new();
         let mut visible_collection_content_binds = Vec::new();
         if !content_restriction_predicate.is_empty() {
-            let collection_library_placeholders = std::iter::repeat_n("?", library_ids.len())
-                .collect::<Vec<_>>()
-                .join(", ");
+            let collection_library_placeholders = sql_placeholders(library_ids.len());
             let mut visible_member_content_predicate = String::new();
             append_content_restriction_predicate_for_item_alias(
                 &mut visible_member_content_predicate,
@@ -2018,23 +1269,11 @@ impl Database {
         for library_id in library_ids {
             statement = statement.bind(library_id);
         }
-        for bind in content_restriction_binds {
-            statement = match bind {
-                CatalogBind::Text(value) => statement.bind(value),
-                CatalogBind::Integer(value) => statement.bind(value),
-                CatalogBind::Real(value) => statement.bind(value),
-            };
-        }
+        statement = bind_catalog_values(statement, content_restriction_binds);
         for library_id in visible_collection_library_ids {
             statement = statement.bind(library_id);
         }
-        for bind in visible_collection_content_binds {
-            statement = match bind {
-                CatalogBind::Text(value) => statement.bind(value),
-                CatalogBind::Integer(value) => statement.bind(value),
-                CatalogBind::Real(value) => statement.bind(value),
-            };
-        }
+        statement = bind_catalog_values(statement, visible_collection_content_binds);
         if let Some(is_favorite) = is_favorite {
             statement = statement.bind(user_id).bind(database_flag(is_favorite));
         }
@@ -2100,13 +1339,7 @@ impl Database {
             .bind(GLOBAL_COLLECTION_LIBRARY_ID)
             .bind(database_flag(is_admin))
             .bind(user_id);
-        for bind in &content_restriction_binds {
-            statement = match bind {
-                CatalogBind::Text(value) => statement.bind(*value),
-                CatalogBind::Integer(value) => statement.bind(*value),
-                CatalogBind::Real(value) => statement.bind(*value),
-            };
-        }
+        statement = bind_catalog_values(statement, content_restriction_binds.iter().copied());
         if let Some(is_favorite) = is_favorite {
             statement = statement.bind(user_id).bind(database_flag(is_favorite));
         }
@@ -2178,23 +1411,15 @@ impl Database {
         {
             return Ok((Vec::new(), 0));
         }
-        let library_filter = library_ids.map(|ids| {
-            format!(
-                " AND mi.library_id IN ({})",
-                std::iter::repeat_n("?", ids.len())
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            )
-        });
+        let library_filter = library_ids
+            .map(|ids| format!(" AND mi.library_id IN ({})", sql_placeholders(ids.len())));
         let parent_scope_cte = search.parent_item_id.map_or("", |_| SCOPED_SEARCH_CTE);
         let parent_scope_filter = search
             .parent_item_id
             .map_or("", |_| SCOPED_SEARCH_PREDICATE);
         let item_type_filter = format!(
             " AND mi.item_type IN ({})",
-            std::iter::repeat_n("?", item_types.len())
-                .collect::<Vec<_>>()
-                .join(", ")
+            sql_placeholders(item_types.len())
         );
         let mut content_restriction_predicate = String::new();
         let mut content_restriction_binds = Vec::new();
@@ -2321,23 +1546,15 @@ impl Database {
         {
             return Ok((Vec::new(), 0));
         }
-        let library_filter = library_ids.map(|ids| {
-            format!(
-                " AND mi.library_id IN ({})",
-                std::iter::repeat_n("?", ids.len())
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            )
-        });
+        let library_filter = library_ids
+            .map(|ids| format!(" AND mi.library_id IN ({})", sql_placeholders(ids.len())));
         let parent_scope_cte = search.parent_item_id.map_or("", |_| SCOPED_SEARCH_CTE);
         let parent_scope_filter = search
             .parent_item_id
             .map_or("", |_| SCOPED_SEARCH_PREDICATE);
         let item_type_filter = format!(
             " AND mi.item_type IN ({})",
-            std::iter::repeat_n("?", item_types.len())
-                .collect::<Vec<_>>()
-                .join(", ")
+            sql_placeholders(item_types.len())
         );
         let mut content_restriction_predicate = String::new();
         let mut content_restriction_binds = Vec::new();
@@ -2401,13 +1618,7 @@ impl Database {
                     statement = statement.bind(library_id);
                 }
             }
-            for bind in bindings.content_restriction_binds {
-                statement = match bind {
-                    CatalogBind::Text(value) => statement.bind(*value),
-                    CatalogBind::Integer(value) => statement.bind(*value),
-                    CatalogBind::Real(value) => statement.bind(*value),
-                };
-            }
+            statement = bind_catalog_values(statement, bindings.content_restriction_binds);
         }
         if let Some(like_query) = bindings.like_query {
             // One binding for each LIKE branch in the query: title, original title, canonical sort
@@ -2423,13 +1634,7 @@ impl Database {
                     statement = statement.bind(library_id);
                 }
             }
-            for bind in bindings.content_restriction_binds {
-                statement = match bind {
-                    CatalogBind::Text(value) => statement.bind(*value),
-                    CatalogBind::Integer(value) => statement.bind(*value),
-                    CatalogBind::Real(value) => statement.bind(*value),
-                };
-            }
+            statement = bind_catalog_values(statement, bindings.content_restriction_binds);
         }
         let rows = statement
             .bind(clamped_search_page_limit(bindings.limit))
@@ -2473,9 +1678,7 @@ impl Database {
         } else {
             "mi.item_type IN ('SERIES', 'SEASON', 'BOX_SET')"
         };
-        let placeholders = std::iter::repeat_n("?", library_ids.len())
-            .collect::<Vec<_>>()
-            .join(", ");
+        let placeholders = sql_placeholders(library_ids.len());
         let mut content_restriction_predicate = String::new();
         let mut content_restriction_binds = Vec::new();
         append_content_restriction_predicate(
@@ -2527,23 +1730,13 @@ impl Database {
         for library_id in library_ids {
             count_statement = count_statement.bind(library_id);
         }
-        for bind in &content_restriction_binds {
-            count_statement = match bind {
-                CatalogBind::Text(value) => count_statement.bind(*value),
-                CatalogBind::Integer(value) => count_statement.bind(*value),
-                CatalogBind::Real(value) => count_statement.bind(*value),
-            };
-        }
+        count_statement =
+            bind_catalog_values(count_statement, content_restriction_binds.iter().copied());
         for library_id in library_ids {
             count_statement = count_statement.bind(library_id);
         }
-        for bind in &content_restriction_binds {
-            count_statement = match bind {
-                CatalogBind::Text(value) => count_statement.bind(*value),
-                CatalogBind::Integer(value) => count_statement.bind(*value),
-                CatalogBind::Real(value) => count_statement.bind(*value),
-            };
-        }
+        count_statement =
+            bind_catalog_values(count_statement, content_restriction_binds.iter().copied());
         let list_query = format!(
             "WITH visible_catalog AS (
                  SELECT mi.id, mi.library_id, mi.added_at, mi.sort_title
@@ -2591,23 +1784,13 @@ impl Database {
         for library_id in library_ids {
             list_statement = list_statement.bind(library_id);
         }
-        for bind in &content_restriction_binds {
-            list_statement = match bind {
-                CatalogBind::Text(value) => list_statement.bind(*value),
-                CatalogBind::Integer(value) => list_statement.bind(*value),
-                CatalogBind::Real(value) => list_statement.bind(*value),
-            };
-        }
+        list_statement =
+            bind_catalog_values(list_statement, content_restriction_binds.iter().copied());
         for library_id in library_ids {
             list_statement = list_statement.bind(library_id);
         }
-        for bind in &content_restriction_binds {
-            list_statement = match bind {
-                CatalogBind::Text(value) => list_statement.bind(*value),
-                CatalogBind::Integer(value) => list_statement.bind(*value),
-                CatalogBind::Real(value) => list_statement.bind(*value),
-            };
-        }
+        list_statement =
+            bind_catalog_values(list_statement, content_restriction_binds.iter().copied());
         let count_future = async {
             count_statement
                 .fetch_one(&self.pool)
@@ -2775,9 +1958,7 @@ impl Database {
             &mut content_restriction_binds,
             content_restrictions,
         );
-        let catalog_placeholders = std::iter::repeat_n("?", library_ids.len())
-            .collect::<Vec<_>>()
-            .join(", ");
+        let catalog_placeholders = sql_placeholders(library_ids.len());
         let query = format!(
             "WITH scored AS (
                  SELECT mi.id,
@@ -2888,9 +2069,7 @@ impl Database {
         if item_types.is_empty() {
             return Ok(0);
         }
-        let placeholders = std::iter::repeat_n("?", item_types.len())
-            .collect::<Vec<_>>()
-            .join(", ");
+        let placeholders = sql_placeholders(item_types.len());
         let mut content_restriction_predicate = String::new();
         let mut content_restriction_binds = Vec::new();
         append_content_restriction_predicate(
@@ -2910,13 +2089,7 @@ impl Database {
         for item_type in item_types {
             statement = statement.bind(item_type);
         }
-        for bind in content_restriction_binds {
-            statement = match bind {
-                CatalogBind::Text(value) => statement.bind(value),
-                CatalogBind::Integer(value) => statement.bind(value),
-                CatalogBind::Real(value) => statement.bind(value),
-            };
-        }
+        statement = bind_catalog_values(statement, content_restriction_binds);
         statement
             .fetch_one(&self.pool)
             .await
@@ -2939,9 +2112,7 @@ impl Database {
             content_restrictions,
             "child",
         );
-        let placeholders = std::iter::repeat_n("?", item_ids.len())
-            .collect::<Vec<_>>()
-            .join(", ");
+        let placeholders = sql_placeholders(item_ids.len());
         let query = format!(
             "SELECT parent.id,
                     COUNT(DISTINCT CASE
@@ -2963,13 +2134,7 @@ impl Database {
              GROUP BY parent.id"
         );
         let mut statement = self.query_as::<(String, i64)>(sqlx::AssertSqlSafe(query));
-        for bind in content_restriction_binds {
-            statement = match bind {
-                CatalogBind::Text(value) => statement.bind(value),
-                CatalogBind::Integer(value) => statement.bind(value),
-                CatalogBind::Real(value) => statement.bind(value),
-            };
-        }
+        statement = bind_catalog_values(statement, content_restriction_binds);
         for item_id in item_ids {
             statement = statement.bind(item_id);
         }
@@ -2988,9 +2153,7 @@ impl Database {
         if item_ids.is_empty() {
             return Ok(HashMap::new());
         }
-        let placeholders = std::iter::repeat_n("?", item_ids.len())
-            .collect::<Vec<_>>()
-            .join(", ");
+        let placeholders = sql_placeholders(item_ids.len());
         let query = format!(
             "SELECT parent.id,
                     COUNT(DISTINCT CASE
@@ -3053,9 +2216,7 @@ impl Database {
         if item_types.is_empty() {
             return Ok(Vec::new());
         }
-        let placeholders = std::iter::repeat_n("?", item_types.len())
-            .collect::<Vec<_>>()
-            .join(", ");
+        let placeholders = sql_placeholders(item_types.len());
         let item_order = sort
             .map(|(sort_by, descending)| catalog_item_order(sort_by, descending))
             .unwrap_or_else(|| {
@@ -3160,13 +2321,8 @@ impl Database {
         if let Some(season_id) = season_id {
             count_statement = count_statement.bind(season_id);
         }
-        for bind in &content_restriction_binds {
-            count_statement = match bind {
-                CatalogBind::Text(value) => count_statement.bind(*value),
-                CatalogBind::Integer(value) => count_statement.bind(*value),
-                CatalogBind::Real(value) => count_statement.bind(*value),
-            };
-        }
+        count_statement =
+            bind_catalog_values(count_statement, content_restriction_binds.iter().copied());
         let total = count_statement
             .fetch_one(&self.pool)
             .await
@@ -3187,13 +2343,8 @@ impl Database {
         if let Some(season_id) = season_id {
             list_statement = list_statement.bind(season_id);
         }
-        for bind in &content_restriction_binds {
-            list_statement = match bind {
-                CatalogBind::Text(value) => list_statement.bind(*value),
-                CatalogBind::Integer(value) => list_statement.bind(*value),
-                CatalogBind::Real(value) => list_statement.bind(*value),
-            };
-        }
+        list_statement =
+            bind_catalog_values(list_statement, content_restriction_binds.iter().copied());
         let rows = list_statement
             .bind(limit)
             .bind(offset)
@@ -3230,12 +2381,8 @@ impl Database {
         if query.library_ids.is_empty() || query.item_types.is_empty() {
             return Ok((Vec::new(), 0));
         }
-        let item_type_placeholders = std::iter::repeat_n("?", query.item_types.len())
-            .collect::<Vec<_>>()
-            .join(", ");
-        let library_placeholders = std::iter::repeat_n("?", query.library_ids.len())
-            .collect::<Vec<_>>()
-            .join(", ");
+        let item_type_placeholders = sql_placeholders(query.item_types.len());
+        let library_placeholders = sql_placeholders(query.library_ids.len());
         let mut content_restriction_predicate = String::new();
         let mut content_restriction_binds = Vec::new();
         append_content_restriction_predicate(
@@ -3380,12 +2527,8 @@ impl Database {
         if query.library_ids.is_empty() || query.item_types.is_empty() {
             return Ok(0);
         }
-        let item_type_placeholders = std::iter::repeat_n("?", query.item_types.len())
-            .collect::<Vec<_>>()
-            .join(", ");
-        let library_placeholders = std::iter::repeat_n("?", query.library_ids.len())
-            .collect::<Vec<_>>()
-            .join(", ");
+        let item_type_placeholders = sql_placeholders(query.item_types.len());
+        let library_placeholders = sql_placeholders(query.library_ids.len());
         let mut content_restriction_predicate = String::new();
         let mut content_restriction_binds = Vec::new();
         append_content_restriction_predicate(
@@ -3434,13 +2577,7 @@ impl Database {
         for library_id in query.library_ids {
             statement = statement.bind(library_id);
         }
-        for bind in &content_restriction_binds {
-            statement = match bind {
-                CatalogBind::Text(value) => statement.bind(*value),
-                CatalogBind::Integer(value) => statement.bind(*value),
-                CatalogBind::Real(value) => statement.bind(*value),
-            };
-        }
+        statement = bind_catalog_values(statement, content_restriction_binds.iter().copied());
         statement = statement.bind(query.played_percent);
         if include_next_unplayed_episode {
             statement = statement.bind(query.user_id);
@@ -3451,13 +2588,7 @@ impl Database {
             for library_id in query.library_ids {
                 statement = statement.bind(library_id);
             }
-            for bind in &content_restriction_binds {
-                statement = match bind {
-                    CatalogBind::Text(value) => statement.bind(*value),
-                    CatalogBind::Integer(value) => statement.bind(*value),
-                    CatalogBind::Real(value) => statement.bind(*value),
-                };
-            }
+            statement = bind_catalog_values(statement, content_restriction_binds.iter().copied());
         }
         statement
             .fetch_one(&self.pool)
@@ -3591,12 +2722,8 @@ impl Database {
         if library_ids.is_empty() || item_types.is_empty() {
             return Ok(0);
         }
-        let item_type_placeholders = std::iter::repeat_n("?", item_types.len())
-            .collect::<Vec<_>>()
-            .join(", ");
-        let library_placeholders = std::iter::repeat_n("?", library_ids.len())
-            .collect::<Vec<_>>()
-            .join(", ");
+        let item_type_placeholders = sql_placeholders(item_types.len());
+        let library_placeholders = sql_placeholders(library_ids.len());
         let series_predicate = series_id.map(|_| " AND mi.series_id = ?").unwrap_or("");
         let query = format!(
             "SELECT COUNT(*) FROM media_items mi
@@ -3646,13 +2773,7 @@ impl Database {
              {candidate_where}"
         );
         let mut count_statement = self.query_scalar::<i64>(sqlx::AssertSqlSafe(count_sql));
-        for bind in &candidate_binds {
-            count_statement = match bind {
-                CatalogBind::Text(value) => count_statement.bind(*value),
-                CatalogBind::Integer(value) => count_statement.bind(*value),
-                CatalogBind::Real(value) => count_statement.bind(*value),
-            };
-        }
+        count_statement = bind_catalog_values(count_statement, candidate_binds.iter().copied());
         let total = count_statement
             .fetch_one(&self.pool)
             .await
@@ -3731,12 +2852,8 @@ impl Database {
         if library_ids.is_empty() || item_types.is_empty() {
             return Ok(Vec::new());
         }
-        let item_type_placeholders = std::iter::repeat_n("?", item_types.len())
-            .collect::<Vec<_>>()
-            .join(", ");
-        let library_placeholders = std::iter::repeat_n("?", library_ids.len())
-            .collect::<Vec<_>>()
-            .join(", ");
+        let item_type_placeholders = sql_placeholders(item_types.len());
+        let library_placeholders = sql_placeholders(library_ids.len());
         let series_predicate = series_id.map(|_| " AND mi.series_id = ?").unwrap_or("");
         let query = format!(
             "SELECT mi.id AS item_id, mi.library_id, mi.item_type,
@@ -3835,13 +2952,7 @@ impl Database {
              {where_clause}"
         );
         let mut count_statement = self.query_scalar::<i64>(sqlx::AssertSqlSafe(count_query));
-        for bind in &filter_binds {
-            count_statement = match bind {
-                CatalogBind::Text(value) => count_statement.bind(*value),
-                CatalogBind::Integer(value) => count_statement.bind(*value),
-                CatalogBind::Real(value) => count_statement.bind(*value),
-            };
-        }
+        count_statement = bind_catalog_values(count_statement, filter_binds.iter().copied());
         let total_future = async {
             count_statement
                 .fetch_one(&self.pool)
@@ -3883,13 +2994,7 @@ impl Database {
              LIMIT ? OFFSET ?"
         );
         let mut list = self.query_as::<(String, String, i64)>(sqlx::AssertSqlSafe(list_query));
-        for bind in &filter_binds {
-            list = match bind {
-                CatalogBind::Text(value) => list.bind(*value),
-                CatalogBind::Integer(value) => list.bind(*value),
-                CatalogBind::Real(value) => list.bind(*value),
-            };
-        }
+        list = bind_catalog_values(list, filter_binds.iter().copied());
         let rows = list
             .bind(limit)
             .bind(offset)
@@ -3898,13 +3003,7 @@ impl Database {
             .map_err(self.sqlx_err())?;
         let count_query = format!("SELECT COUNT(DISTINCT facet.name_key) {from}");
         let mut count = self.query_scalar::<i64>(sqlx::AssertSqlSafe(count_query));
-        for bind in &filter_binds {
-            count = match bind {
-                CatalogBind::Text(value) => count.bind(*value),
-                CatalogBind::Integer(value) => count.bind(*value),
-                CatalogBind::Real(value) => count.bind(*value),
-            };
-        }
+        count = bind_catalog_values(count, filter_binds.iter().copied());
         let total = count.fetch_one(&self.pool).await.map_err(self.sqlx_err())?;
         Ok((
             rows.into_iter()
@@ -3967,13 +3066,7 @@ impl Database {
              LIMIT ? OFFSET ?"
         );
         let mut list = self.query_as::<(String, String, i64)>(sqlx::AssertSqlSafe(list_query));
-        for bind in &filter_binds {
-            list = match bind {
-                CatalogBind::Text(value) => list.bind(*value),
-                CatalogBind::Integer(value) => list.bind(*value),
-                CatalogBind::Real(value) => list.bind(*value),
-            };
-        }
+        list = bind_catalog_values(list, filter_binds.iter().copied());
         let rows = list
             .bind(limit)
             .bind(offset)
@@ -3982,13 +3075,7 @@ impl Database {
             .map_err(self.sqlx_err())?;
         let count_query = format!("SELECT COUNT(DISTINCT facet.name_key) {from}");
         let mut count = self.query_scalar::<i64>(sqlx::AssertSqlSafe(count_query));
-        for bind in &filter_binds {
-            count = match bind {
-                CatalogBind::Text(value) => count.bind(*value),
-                CatalogBind::Integer(value) => count.bind(*value),
-                CatalogBind::Real(value) => count.bind(*value),
-            };
-        }
+        count = bind_catalog_values(count, filter_binds.iter().copied());
         let total = count.fetch_one(&self.pool).await.map_err(self.sqlx_err())?;
         Ok((
             rows.into_iter()
@@ -4027,13 +3114,7 @@ impl Database {
              LIMIT ? OFFSET ?"
         );
         let mut list = self.query_as::<(i64, i64)>(sqlx::AssertSqlSafe(list_query));
-        for bind in &filter_binds {
-            list = match bind {
-                CatalogBind::Text(value) => list.bind(*value),
-                CatalogBind::Integer(value) => list.bind(*value),
-                CatalogBind::Real(value) => list.bind(*value),
-            };
-        }
+        list = bind_catalog_values(list, filter_binds.iter().copied());
         let rows = list
             .bind(limit)
             .bind(offset)
@@ -4042,13 +3123,7 @@ impl Database {
             .map_err(self.sqlx_err())?;
         let count_query = format!("SELECT COUNT(DISTINCT mi.production_year) {from}");
         let mut count = self.query_scalar::<i64>(sqlx::AssertSqlSafe(count_query));
-        for bind in &filter_binds {
-            count = match bind {
-                CatalogBind::Text(value) => count.bind(*value),
-                CatalogBind::Integer(value) => count.bind(*value),
-                CatalogBind::Real(value) => count.bind(*value),
-            };
-        }
+        count = bind_catalog_values(count, filter_binds.iter().copied());
         let total = count.fetch_one(&self.pool).await.map_err(self.sqlx_err())?;
         Ok((
             rows.into_iter()
@@ -4094,13 +3169,7 @@ impl Database {
              LIMIT ? OFFSET ?"
         );
         let mut list = self.query_as::<(String, i64)>(sqlx::AssertSqlSafe(list_query));
-        for bind in &filter_binds {
-            list = match bind {
-                CatalogBind::Text(value) => list.bind(*value),
-                CatalogBind::Integer(value) => list.bind(*value),
-                CatalogBind::Real(value) => list.bind(*value),
-            };
-        }
+        list = bind_catalog_values(list, filter_binds.iter().copied());
         let rows = list
             .bind(limit)
             .bind(offset)
@@ -4109,13 +3178,7 @@ impl Database {
             .map_err(self.sqlx_err())?;
         let count_query = format!("SELECT COUNT(DISTINCT rating.certification_code) {from}");
         let mut count = self.query_scalar::<i64>(sqlx::AssertSqlSafe(count_query));
-        for bind in &filter_binds {
-            count = match bind {
-                CatalogBind::Text(value) => count.bind(*value),
-                CatalogBind::Integer(value) => count.bind(*value),
-                CatalogBind::Real(value) => count.bind(*value),
-            };
-        }
+        count = bind_catalog_values(count, filter_binds.iter().copied());
         let total = count.fetch_one(&self.pool).await.map_err(self.sqlx_err())?;
         Ok((
             rows.into_iter()
@@ -4165,13 +3228,7 @@ impl Database {
         let rows_future = self.fetch_catalog_rows(&list_sql, &list_binds);
         let total_future = async {
             let mut statement = self.query_scalar::<i64>(sqlx::AssertSqlSafe(count_sql));
-            for bind in &count_binds {
-                statement = match bind {
-                    CatalogBind::Text(value) => statement.bind(*value),
-                    CatalogBind::Integer(value) => statement.bind(*value),
-                    CatalogBind::Real(value) => statement.bind(*value),
-                };
-            }
+            statement = bind_catalog_values(statement, count_binds.iter().copied());
             statement
                 .fetch_one(&self.pool)
                 .await
@@ -4190,13 +3247,7 @@ impl Database {
     ) -> Result<Vec<String>, StorageError> {
         let (query, binds) = similar_catalog_source_genres_query(source_item_id);
         let mut statement = self.query_scalar::<String>(sqlx::AssertSqlSafe(query));
-        for bind in &binds {
-            statement = match bind {
-                CatalogBind::Text(value) => statement.bind(*value),
-                CatalogBind::Integer(value) => statement.bind(*value),
-                CatalogBind::Real(value) => statement.bind(*value),
-            };
-        }
+        statement = bind_catalog_values(statement, binds.iter().copied());
         statement
             .fetch_all(&self.pool)
             .await
@@ -4256,13 +3307,7 @@ impl Database {
     ) -> Result<Vec<String>, StorageError> {
         let explain = format!("EXPLAIN QUERY PLAN {query}");
         let mut statement = self.query(sqlx::AssertSqlSafe(explain));
-        for bind in binds {
-            statement = match bind {
-                CatalogBind::Text(value) => statement.bind(*value),
-                CatalogBind::Integer(value) => statement.bind(*value),
-                CatalogBind::Real(value) => statement.bind(*value),
-            };
-        }
+        statement = bind_catalog_values(statement, binds);
         let rows = statement
             .fetch_all(&self.pool)
             .await
@@ -4290,13 +3335,7 @@ impl Database {
         let (query, binds) = filtered_catalog_list_query(filter, projection);
         let explain = format!("EXPLAIN QUERY PLAN {query}");
         let mut statement = self.query(sqlx::AssertSqlSafe(explain));
-        for bind in &binds {
-            statement = match bind {
-                CatalogBind::Text(value) => statement.bind(*value),
-                CatalogBind::Integer(value) => statement.bind(*value),
-                CatalogBind::Real(value) => statement.bind(*value),
-            };
-        }
+        statement = bind_catalog_values(statement, binds.iter().copied());
         let rows = statement
             .fetch_all(&self.pool)
             .await
@@ -4511,9 +3550,7 @@ impl Database {
             if item_ids.is_empty() {
                 continue;
             }
-            let placeholders = std::iter::repeat_n("?", item_ids.len())
-                .collect::<Vec<_>>()
-                .join(", ");
+            let placeholders = sql_placeholders(item_ids.len());
             let query = format!(
                 "SELECT mi.id AS item_id, mi.library_id, mi.item_type,
                         mi.parent_id, mi.series_id, mi.season_number, mi.episode_number,
@@ -4612,9 +3649,7 @@ impl Database {
             if item_ids.is_empty() {
                 continue;
             }
-            let placeholders = std::iter::repeat_n("?", item_ids.len())
-                .collect::<Vec<_>>()
-                .join(", ");
+            let placeholders = sql_placeholders(item_ids.len());
             let query = format!(
                 "SELECT mi.id AS item_id, mi.library_id, mi.item_type,
                         mi.parent_id, mi.series_id, mi.season_number, mi.episode_number,
@@ -4717,9 +3752,7 @@ impl Database {
             if item_ids.is_empty() {
                 continue;
             }
-            let placeholders = std::iter::repeat_n("?", item_ids.len())
-                .collect::<Vec<_>>()
-                .join(", ");
+            let placeholders = sql_placeholders(item_ids.len());
             let query = format!(
                 "SELECT mi.id AS item_id, mi.premiere_date, mi.last_air_date,
                         mi.status, mi.original_language, mi.provider_ids_json,
@@ -4774,9 +3807,7 @@ impl Database {
             if source_ids.is_empty() {
                 continue;
             }
-            let placeholders = std::iter::repeat_n("?", source_ids.len())
-                .collect::<Vec<_>>()
-                .join(", ");
+            let placeholders = sql_placeholders(source_ids.len());
             let query = format!(
                 "SELECT mc.media_source_id, mc.start_position_ticks, mc.name, mc.marker_type, mc.chapter_index
                  FROM media_chapters mc
@@ -4814,9 +3845,7 @@ impl Database {
             if source_ids.is_empty() {
                 continue;
             }
-            let placeholders = std::iter::repeat_n("?", source_ids.len())
-                .collect::<Vec<_>>()
-                .join(", ");
+            let placeholders = sql_placeholders(source_ids.len());
             let query = format!(
                 "SELECT media_source_id, start_position_ticks, name, chapter_index
                  FROM media_info_chapters WHERE media_source_id IN ({placeholders})
@@ -4871,13 +3900,7 @@ impl Database {
         read_resume_total: bool,
     ) -> Result<(Vec<StoredCatalogRow>, i64), StorageError> {
         let mut statement = self.query(sqlx::AssertSqlSafe(query));
-        for bind in binds {
-            statement = match bind {
-                CatalogBind::Text(value) => statement.bind(*value),
-                CatalogBind::Integer(value) => statement.bind(*value),
-                CatalogBind::Real(value) => statement.bind(*value),
-            };
-        }
+        statement = bind_catalog_values(statement, binds);
         let raw_rows = statement
             .fetch_all(&self.pool)
             .await
@@ -5227,755 +4250,6 @@ impl Database {
         .map_err(self.sqlx_err())
     }
 
-    pub(crate) async fn find_danmaku_source_for_item(
-        &self,
-        item_id: &str,
-        source_id: Option<&str>,
-    ) -> Result<Option<StoredDanmakuSource>, StorageError> {
-        let row = match source_id {
-            Some(source_id) => {
-                self.query_as::<DanmakuSourceRow>(
-                    "SELECT ms.id AS source_id, ms.item_id,
-                            mi.item_type, mi.season_number, mi.episode_number,
-                            mi.title, mi.original_title,
-                            series.title AS series_title,
-                            series.original_title AS series_original_title,
-                            lr.canonical_path AS root_path, fe.relative_path
-                     FROM media_sources ms
-                     JOIN media_items mi ON mi.id = ms.item_id
-                     LEFT JOIN media_items series ON series.id = mi.series_id
-                     JOIN filesystem_entries fe ON fe.id = ms.filesystem_entry_id
-                     JOIN library_roots lr ON lr.id = fe.library_root_id
-                     WHERE mi.id = ? AND ms.id = ?
-                       AND ms.source_kind IN ('LOCAL_FILE', 'STRM_URL')
-                       AND fe.is_missing = 0
-                     LIMIT 1",
-                )
-                .bind(item_id)
-                .bind(source_id)
-                .fetch_optional(&self.pool)
-                .await
-            }
-            None => {
-                self.query_as::<DanmakuSourceRow>(
-                    "SELECT ms.id AS source_id, ms.item_id,
-                            mi.item_type, mi.season_number, mi.episode_number,
-                            mi.title, mi.original_title,
-                            series.title AS series_title,
-                            series.original_title AS series_original_title,
-                            lr.canonical_path AS root_path, fe.relative_path
-                     FROM media_sources ms
-                     JOIN media_items mi ON mi.id = ms.item_id
-                     LEFT JOIN media_items series ON series.id = mi.series_id
-                     JOIN filesystem_entries fe ON fe.id = ms.filesystem_entry_id
-                     JOIN library_roots lr ON lr.id = fe.library_root_id
-                     WHERE mi.id = ? AND ms.source_kind IN ('LOCAL_FILE', 'STRM_URL')
-                       AND fe.is_missing = 0
-                     ORDER BY ms.is_default DESC, fe.relative_path
-                     LIMIT 1",
-                )
-                .bind(item_id)
-                .fetch_optional(&self.pool)
-                .await
-            }
-        }
-        .map_err(self.sqlx_err())?;
-        Ok(row.map(StoredDanmakuSource::from))
-    }
-
-    pub(crate) async fn find_registered_danmaku_source_for_item(
-        &self,
-        item_id: &str,
-        source_id: Option<&str>,
-    ) -> Result<Option<StoredDanmakuSource>, StorageError> {
-        let row = match source_id {
-            Some(source_id) => {
-                self.query_as::<DanmakuSourceRow>(
-                    "SELECT ms.id AS source_id, ms.item_id,
-                            mi.item_type, mi.season_number, mi.episode_number,
-                            mi.title, mi.original_title,
-                            series.title AS series_title,
-                            series.original_title AS series_original_title,
-                            lr.canonical_path AS root_path, fe.relative_path
-                     FROM media_sources ms
-                     JOIN danmaku_tracks dt ON dt.media_source_id = ms.id
-                     JOIN media_items mi ON mi.id = ms.item_id
-                     LEFT JOIN media_items series ON series.id = mi.series_id
-                     JOIN filesystem_entries fe ON fe.id = ms.filesystem_entry_id
-                     JOIN library_roots lr ON lr.id = fe.library_root_id
-                     WHERE mi.id = ? AND ms.id = ?
-                       AND ms.source_kind IN ('LOCAL_FILE', 'STRM_URL')
-                       AND fe.is_missing = 0 AND dt.status = 'READY'
-                     LIMIT 1",
-                )
-                .bind(item_id)
-                .bind(source_id)
-                .fetch_optional(&self.pool)
-                .await
-            }
-            None => {
-                self.query_as::<DanmakuSourceRow>(
-                    "SELECT ms.id AS source_id, ms.item_id,
-                            mi.item_type, mi.season_number, mi.episode_number,
-                            mi.title, mi.original_title,
-                            series.title AS series_title,
-                            series.original_title AS series_original_title,
-                            lr.canonical_path AS root_path, fe.relative_path
-                     FROM media_sources ms
-                     JOIN danmaku_tracks dt ON dt.media_source_id = ms.id
-                     JOIN media_items mi ON mi.id = ms.item_id
-                     LEFT JOIN media_items series ON series.id = mi.series_id
-                     JOIN filesystem_entries fe ON fe.id = ms.filesystem_entry_id
-                     JOIN library_roots lr ON lr.id = fe.library_root_id
-                     WHERE mi.id = ? AND ms.source_kind IN ('LOCAL_FILE', 'STRM_URL')
-                       AND fe.is_missing = 0 AND dt.status = 'READY'
-                     ORDER BY ms.is_default DESC, fe.relative_path
-                     LIMIT 1",
-                )
-                .bind(item_id)
-                .fetch_optional(&self.pool)
-                .await
-            }
-        }
-        .map_err(self.sqlx_err())?;
-        Ok(row.map(StoredDanmakuSource::from))
-    }
-
-    pub(crate) async fn upsert_danmaku_track(
-        &self,
-        track: NewDanmakuTrack<'_>,
-    ) -> Result<(), StorageError> {
-        self.query(
-            "INSERT INTO danmaku_tracks (
-                id, media_source_id, relative_path, format, provider,
-                provider_anime_id, provider_episode_id, fingerprint,
-                status, error_code, last_checked_at
-             ) VALUES (?, ?, ?, 'XML', ?, ?, ?, ?, ?, ?, unixepoch())
-             ON CONFLICT(media_source_id) DO UPDATE SET
-                relative_path = excluded.relative_path,
-                provider = excluded.provider,
-                provider_anime_id = excluded.provider_anime_id,
-                provider_episode_id = excluded.provider_episode_id,
-                fingerprint = excluded.fingerprint,
-                status = excluded.status,
-                error_code = excluded.error_code,
-                last_checked_at = unixepoch(),
-                updated_at = unixepoch()",
-        )
-        .bind(track.id)
-        .bind(track.media_source_id)
-        .bind(track.relative_path)
-        .bind(track.provider)
-        .bind(track.provider_anime_id)
-        .bind(track.provider_episode_id)
-        .bind(track.fingerprint)
-        .bind(track.status)
-        .bind(track.error_code)
-        .execute(&self.pool)
-        .await
-        .map(|_| ())
-        .map_err(self.sqlx_err())
-    }
-
-    pub(crate) async fn apply_scan_danmaku_file_change(
-        &self,
-        job_id: &str,
-        change: &StoredScanJobPath,
-        tracks: &[NewDanmakuTrack<'_>],
-        missing_source_ids: &[String],
-    ) -> Result<bool, StorageError> {
-        let Some(revision) = change.file_change_revision else {
-            return Err(StorageError::Conflict(
-                "scan file change is missing its revision".to_owned(),
-            ));
-        };
-        if !matches!(change.change_kind.as_str(), "ADD" | "CHANGE" | "REMOVE")
-            || tracks
-                .iter()
-                .any(|track| track.relative_path != change.relative_path || track.status != "READY")
-            || (change.change_kind == "REMOVE" && !tracks.is_empty())
-            || (change.change_kind != "REMOVE" && !missing_source_ids.is_empty())
-        {
-            return Err(StorageError::Conflict(
-                "invalid danmaku file update".to_owned(),
-            ));
-        }
-
-        let mut transaction = self.begin_scan_write_transaction().await?;
-        let current = self
-            .query_scalar::<i64>(
-                "SELECT 1 FROM scan_job_file_changes
-                 WHERE job_id = ? AND library_root_id = ? AND relative_path = ?
-                   AND revision = ? AND processing_state = 'RUNNING'
-                 LIMIT 1",
-            )
-            .bind(job_id)
-            .bind(&change.library_root_id)
-            .bind(&change.relative_path)
-            .bind(revision)
-            .fetch_optional(&mut *transaction)
-            .await
-            .map_err(self.sqlx_err())?
-            .is_some();
-        if !current {
-            return Ok(false);
-        }
-
-        if change.change_kind == "REMOVE" {
-            for source_id in missing_source_ids {
-                self.query(
-                    "UPDATE danmaku_tracks
-                     SET status = 'MISSING', fingerprint = NULL, error_code = NULL,
-                         last_checked_at = unixepoch(), updated_at = unixepoch()
-                     WHERE media_source_id = ? AND relative_path = ?",
-                )
-                .bind(source_id)
-                .bind(&change.relative_path)
-                .execute(&mut *transaction)
-                .await
-                .map_err(self.sqlx_err())?;
-            }
-        } else {
-            for track in tracks {
-                self.query(
-                    "INSERT INTO danmaku_tracks (
-                        id, media_source_id, relative_path, format, provider,
-                        provider_anime_id, provider_episode_id, fingerprint,
-                        status, error_code, last_checked_at
-                     ) VALUES (?, ?, ?, 'XML', ?, ?, ?, ?, ?, ?, unixepoch())
-                     ON CONFLICT(media_source_id) DO UPDATE SET
-                        relative_path = excluded.relative_path,
-                        provider = excluded.provider,
-                        provider_anime_id = excluded.provider_anime_id,
-                        provider_episode_id = excluded.provider_episode_id,
-                        fingerprint = excluded.fingerprint,
-                        status = excluded.status,
-                        error_code = excluded.error_code,
-                        last_checked_at = unixepoch(),
-                        updated_at = unixepoch()",
-                )
-                .bind(track.id)
-                .bind(track.media_source_id)
-                .bind(track.relative_path)
-                .bind(track.provider)
-                .bind(track.provider_anime_id)
-                .bind(track.provider_episode_id)
-                .bind(track.fingerprint)
-                .bind(track.status)
-                .bind(track.error_code)
-                .execute(&mut *transaction)
-                .await
-                .map_err(self.sqlx_err())?;
-            }
-        }
-
-        let completed = self
-            .query(
-                "UPDATE scan_job_file_changes
-                 SET processing_state = 'DONE', error = NULL, updated_at = unixepoch()
-                 WHERE job_id = ? AND library_root_id = ? AND relative_path = ?
-                   AND revision = ? AND processing_state = 'RUNNING'",
-            )
-            .bind(job_id)
-            .bind(&change.library_root_id)
-            .bind(&change.relative_path)
-            .bind(revision)
-            .execute(&mut *transaction)
-            .await
-            .map_err(self.sqlx_err())?
-            .rows_affected()
-            == 1;
-        if !completed {
-            return Ok(false);
-        }
-        transaction.commit().await.map_err(self.sqlx_err())?;
-        Ok(true)
-    }
-
-    pub(crate) async fn create_danmaku_match_job(
-        &self,
-        job: NewDanmakuMatchJob<'_>,
-    ) -> Result<(), StorageError> {
-        let mut transaction = self.pool.begin().await.map_err(self.sqlx_err())?;
-        self.query(
-            "INSERT INTO danmaku_match_jobs (
-                id, library_id, status, overwrite, concurrency, total_count
-             ) VALUES (?, ?, 'PENDING', ?, ?, ?)",
-        )
-        .bind(job.id)
-        .bind(job.library_id)
-        .bind(database_flag(job.overwrite))
-        .bind(job.concurrency)
-        .bind(0_i64)
-        .execute(&mut *transaction)
-        .await
-        .map_err(self.sqlx_err())?;
-        let inserted = self
-            .query(
-                "INSERT INTO danmaku_match_job_items (
-                    id, job_id, media_source_id, status
-                 )
-                 SELECT ? || ':' || ms.id, ?, ms.id, 'PENDING'
-                 FROM media_sources ms
-                 JOIN media_items mi ON mi.id = ms.item_id
-                 JOIN filesystem_entries fe ON fe.id = ms.filesystem_entry_id
-                 WHERE mi.library_id = ?
-                   AND ms.source_kind IN ('LOCAL_FILE', 'STRM_URL')
-                   AND fe.is_missing = 0",
-            )
-            .bind(job.id)
-            .bind(job.id)
-            .bind(job.library_id)
-            .execute(&mut *transaction)
-            .await
-            .map_err(self.sqlx_err())?;
-        let total_count = i64::try_from(inserted.rows_affected()).unwrap_or(i64::MAX);
-        self.query(
-            "UPDATE danmaku_match_jobs
-             SET total_count = ?, updated_at = unixepoch()
-             WHERE id = ?",
-        )
-        .bind(total_count)
-        .bind(job.id)
-        .execute(&mut *transaction)
-        .await
-        .map_err(self.sqlx_err())?;
-        transaction.commit().await.map_err(self.sqlx_err())
-    }
-
-    /// Creates a one-target danmaku job: the job row and its single item.
-    ///
-    /// `kind` records whether the job is an administrator's manual match (`MANUAL`) or a library
-    /// sweep retried one item at a time (`SWEEP`), and the item's `provider` records the source the
-    /// administrator chose. Nothing in `danmaku_tracks` is touched: a track row (and therefore its
-    /// provenance) is only written once a worker has really written or validated the file, otherwise
-    /// a user-provided sidecar could be relabelled as Lux-written and deleted without the
-    /// `confirmUserSidecar` confirmation (ADR-052 P5).
-    pub(crate) async fn create_danmaku_single_item_job(
-        &self,
-        job: NewDanmakuMatchJob<'_>,
-        item: NewDanmakuSingleItemJob<'_>,
-    ) -> Result<(), StorageError> {
-        let mut transaction = self.pool.begin().await.map_err(self.sqlx_err())?;
-        self.query(
-            "INSERT INTO danmaku_match_jobs (
-                id, library_id, status, kind, overwrite, concurrency, total_count
-             ) VALUES (?, ?, 'PENDING', ?, ?, ?, 1)",
-        )
-        .bind(job.id)
-        .bind(job.library_id)
-        .bind(if item.manual { "MANUAL" } else { "SWEEP" })
-        .bind(database_flag(job.overwrite))
-        .bind(job.concurrency)
-        .execute(&mut *transaction)
-        .await
-        .map_err(self.sqlx_err())?;
-        self.query(
-            "INSERT INTO danmaku_match_job_items (
-                id, job_id, media_source_id, status,
-                provider_anime_id, provider_episode_id, provider
-             ) VALUES (?, ?, ?, 'PENDING', ?, ?, ?)",
-        )
-        .bind(item.id)
-        .bind(job.id)
-        .bind(item.media_source_id)
-        .bind(item.provider_anime_id)
-        .bind(item.provider_episode_id)
-        .bind(item.provider)
-        .execute(&mut *transaction)
-        .await
-        .map_err(self.sqlx_err())?;
-        transaction.commit().await.map_err(self.sqlx_err())
-    }
-
-    /// Deletes the `danmaku_tracks` row of one media source; answers whether a row was removed.
-    pub(crate) async fn delete_danmaku_track(
-        &self,
-        media_source_id: &str,
-    ) -> Result<bool, StorageError> {
-        self.query("DELETE FROM danmaku_tracks WHERE media_source_id = ?")
-            .bind(media_source_id)
-            .execute(&self.pool)
-            .await
-            .map(|result| result.rows_affected() > 0)
-            .map_err(self.sqlx_err())
-    }
-
-    /// Finds the registered track of an item's media source with the paths a delete needs.
-    pub(crate) async fn find_tracked_danmaku_source_for_item(
-        &self,
-        item_id: &str,
-        source_id: Option<&str>,
-    ) -> Result<Option<StoredTrackedDanmakuSource>, StorageError> {
-        let row = match source_id {
-            Some(source_id) => {
-                self.query_as::<TrackedDanmakuSourceRow>(
-                    "SELECT ms.id AS source_id, lr.canonical_path AS root_path,
-                            fe.relative_path, dt.provider
-                     FROM media_sources ms
-                     JOIN media_items mi ON mi.id = ms.item_id
-                     JOIN filesystem_entries fe ON fe.id = ms.filesystem_entry_id
-                     JOIN library_roots lr ON lr.id = fe.library_root_id
-                     JOIN danmaku_tracks dt ON dt.media_source_id = ms.id
-                     WHERE mi.id = ? AND ms.id = ?
-                       AND ms.source_kind IN ('LOCAL_FILE', 'STRM_URL')
-                     LIMIT 1",
-                )
-                .bind(item_id)
-                .bind(source_id)
-                .fetch_optional(&self.pool)
-                .await
-            }
-            None => {
-                self.query_as::<TrackedDanmakuSourceRow>(
-                    "SELECT ms.id AS source_id, lr.canonical_path AS root_path,
-                            fe.relative_path, dt.provider
-                     FROM media_sources ms
-                     JOIN media_items mi ON mi.id = ms.item_id
-                     JOIN filesystem_entries fe ON fe.id = ms.filesystem_entry_id
-                     JOIN library_roots lr ON lr.id = fe.library_root_id
-                     JOIN danmaku_tracks dt ON dt.media_source_id = ms.id
-                     WHERE mi.id = ? AND ms.source_kind IN ('LOCAL_FILE', 'STRM_URL')
-                     ORDER BY ms.is_default DESC, fe.relative_path
-                     LIMIT 1",
-                )
-                .bind(item_id)
-                .fetch_optional(&self.pool)
-                .await
-            }
-        }
-        .map_err(self.sqlx_err())?;
-        Ok(row.map(StoredTrackedDanmakuSource::from))
-    }
-
-    /// Lists every item of a danmaku job, whatever its status, for the retry projection.
-    pub(crate) async fn list_danmaku_match_items(
-        &self,
-        job_id: &str,
-    ) -> Result<Vec<StoredDanmakuMatchItem>, StorageError> {
-        self.query_as::<DanmakuMatchItemRow>(
-            "SELECT ji.id, ji.media_source_id,
-                    ji.provider_anime_id, ji.provider_episode_id, ji.provider,
-                    mi.item_type, mi.season_number, mi.episode_number,
-                    mi.title, mi.original_title,
-                    series.title AS series_title,
-                    series.original_title AS series_original_title,
-                    lr.canonical_path AS root_path, fe.relative_path
-             FROM danmaku_match_job_items ji
-             LEFT JOIN media_sources ms
-               ON ms.id = ji.media_source_id
-              AND ms.source_kind IN ('LOCAL_FILE', 'STRM_URL')
-             LEFT JOIN media_items mi ON mi.id = ms.item_id
-             LEFT JOIN media_items series ON series.id = mi.series_id
-             LEFT JOIN filesystem_entries fe
-               ON fe.id = ms.filesystem_entry_id AND fe.is_missing = 0
-             LEFT JOIN library_roots lr ON lr.id = fe.library_root_id
-             WHERE ji.job_id = ?
-             ORDER BY ji.id
-             LIMIT ?",
-        )
-        .bind(job_id)
-        .bind(MAX_BACKGROUND_PAGE_SIZE)
-        .fetch_all(&self.pool)
-        .await
-        .map(|rows| rows.into_iter().map(StoredDanmakuMatchItem::from).collect())
-        .map_err(self.sqlx_err())
-    }
-
-    pub(crate) async fn has_active_danmaku_match_jobs(
-        &self,
-        library_id: &str,
-    ) -> Result<bool, StorageError> {
-        self.query_scalar(
-            "SELECT CASE WHEN EXISTS(
-                SELECT 1 FROM danmaku_match_jobs
-                WHERE library_id = ? AND status IN ('PENDING', 'RUNNING')
-            ) THEN 1 ELSE 0 END",
-        )
-        .bind(library_id)
-        .fetch_one(&self.pool)
-        .await
-        .map(|value: i64| value != 0)
-        .map_err(self.sqlx_err())
-    }
-
-    pub(crate) async fn find_danmaku_match_job(
-        &self,
-        id: &str,
-    ) -> Result<Option<StoredDanmakuMatchJob>, StorageError> {
-        self.query(
-            "SELECT id, library_id, status, kind, overwrite, concurrency,
-                    total_count, processed_count, success_count,
-                    skipped_count, failed_count, cancel_requested, error,
-                    created_at, started_at, finished_at
-             FROM danmaku_match_jobs WHERE id = ?",
-        )
-        .bind(id)
-        .fetch_optional(&self.pool)
-        .await
-        .map_err(self.sqlx_err())?
-        .map(stored_danmaku_match_job)
-        .transpose()
-        .map_err(self.sqlx_err())
-    }
-
-    pub(crate) async fn list_danmaku_match_jobs(
-        &self,
-        status: Option<&str>,
-        offset: i64,
-        limit: i64,
-    ) -> Result<Vec<StoredDanmakuMatchJob>, StorageError> {
-        let rows = if let Some(status) = status {
-            self.query(
-                "SELECT id, library_id, status, kind, overwrite, concurrency,
-                        total_count, processed_count, success_count,
-                        skipped_count, failed_count, cancel_requested, error,
-                        created_at, started_at, finished_at
-                 FROM danmaku_match_jobs
-                 WHERE status = ?
-                 ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?",
-            )
-            .bind(status)
-            .bind(limit)
-            .bind(offset)
-            .fetch_all(&self.pool)
-            .await
-        } else {
-            self.query(
-                "SELECT id, library_id, status, kind, overwrite, concurrency,
-                        total_count, processed_count, success_count,
-                        skipped_count, failed_count, cancel_requested, error,
-                        created_at, started_at, finished_at
-                 FROM danmaku_match_jobs
-                 ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?",
-            )
-            .bind(limit)
-            .bind(offset)
-            .fetch_all(&self.pool)
-            .await
-        };
-        rows.map_err(self.sqlx_err())?
-            .into_iter()
-            .map(stored_danmaku_match_job)
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(self.sqlx_err())
-    }
-
-    pub(crate) async fn list_active_danmaku_match_job_ids(
-        &self,
-    ) -> Result<Vec<String>, StorageError> {
-        self.query_scalar(
-            "SELECT id FROM danmaku_match_jobs
-             WHERE status IN ('PENDING', 'RUNNING')
-             ORDER BY created_at, id",
-        )
-        .fetch_all(&self.pool)
-        .await
-        .map_err(self.sqlx_err())
-    }
-
-    pub(crate) async fn claim_danmaku_match_job(&self, id: &str) -> Result<bool, StorageError> {
-        self.query(
-            "UPDATE danmaku_match_jobs
-             SET status = 'RUNNING',
-                 started_at = COALESCE(started_at, unixepoch()),
-                 updated_at = unixepoch()
-             WHERE id = ? AND status = 'PENDING'",
-        )
-        .bind(id)
-        .execute(&self.pool)
-        .await
-        .map(|result| result.rows_affected() == 1)
-        .map_err(self.sqlx_err())
-    }
-
-    pub(crate) async fn reset_running_danmaku_match_items(
-        &self,
-        job_id: &str,
-    ) -> Result<(), StorageError> {
-        self.query(
-            "UPDATE danmaku_match_job_items
-             SET status = 'PENDING', updated_at = unixepoch()
-             WHERE job_id = ? AND status = 'RUNNING'",
-        )
-        .bind(job_id)
-        .execute(&self.pool)
-        .await
-        .map(|_| ())
-        .map_err(self.sqlx_err())
-    }
-
-    pub(crate) async fn cancel_pending_danmaku_match_items(
-        &self,
-        job_id: &str,
-    ) -> Result<(), StorageError> {
-        self.query(
-            "UPDATE danmaku_match_job_items
-             SET status = 'CANCELLED', updated_at = unixepoch()
-             WHERE job_id = ? AND status = 'PENDING'",
-        )
-        .bind(job_id)
-        .execute(&self.pool)
-        .await
-        .map(|_| ())
-        .map_err(self.sqlx_err())
-    }
-
-    pub(crate) async fn list_pending_danmaku_match_items(
-        &self,
-        job_id: &str,
-        limit: i64,
-    ) -> Result<Vec<StoredDanmakuMatchItem>, StorageError> {
-        self.query_as::<DanmakuMatchItemRow>(
-            "SELECT ji.id, ji.media_source_id,
-                    ji.provider_anime_id, ji.provider_episode_id, ji.provider,
-                    mi.item_type, mi.season_number, mi.episode_number,
-                    mi.title, mi.original_title,
-                    series.title AS series_title,
-                    series.original_title AS series_original_title,
-                    lr.canonical_path AS root_path, fe.relative_path
-             FROM danmaku_match_job_items ji
-             LEFT JOIN media_sources ms
-               ON ms.id = ji.media_source_id
-              AND ms.source_kind IN ('LOCAL_FILE', 'STRM_URL')
-             LEFT JOIN media_items mi ON mi.id = ms.item_id
-             LEFT JOIN media_items series ON series.id = mi.series_id
-             LEFT JOIN filesystem_entries fe
-               ON fe.id = ms.filesystem_entry_id AND fe.is_missing = 0
-             LEFT JOIN library_roots lr ON lr.id = fe.library_root_id
-             WHERE ji.job_id = ? AND ji.status = 'PENDING'
-             ORDER BY ji.id
-             LIMIT ?",
-        )
-        .bind(job_id)
-        .bind(limit.clamp(1, MAX_BACKGROUND_PAGE_SIZE))
-        .fetch_all(&self.pool)
-        .await
-        .map(|rows| rows.into_iter().map(StoredDanmakuMatchItem::from).collect())
-        .map_err(self.sqlx_err())
-    }
-
-    pub(crate) async fn claim_danmaku_match_item(&self, id: &str) -> Result<bool, StorageError> {
-        self.query(
-            "UPDATE danmaku_match_job_items
-             SET status = 'RUNNING', attempts = attempts + 1, updated_at = unixepoch()
-             WHERE id = ? AND status = 'PENDING'",
-        )
-        .bind(id)
-        .execute(&self.pool)
-        .await
-        .map(|result| result.rows_affected() == 1)
-        .map_err(self.sqlx_err())
-    }
-
-    pub(crate) async fn finish_danmaku_match_item(
-        &self,
-        id: &str,
-        status: &str,
-        provider_anime_id: Option<&str>,
-        provider_episode_id: Option<&str>,
-        error_code: Option<&str>,
-        error_message: Option<&str>,
-    ) -> Result<(), StorageError> {
-        // `COALESCE` keeps the provider identifiers a manual match (or an earlier successful
-        // match) already recorded: a failed or skipped attempt is not evidence that the target is
-        // unknown, and a retry has to keep fetching the same episode (ADR-052 P5).
-        self.query(
-            "UPDATE danmaku_match_job_items
-             SET status = ?,
-                 provider_anime_id = COALESCE(?, provider_anime_id),
-                 provider_episode_id = COALESCE(?, provider_episode_id),
-                 error_code = ?, error_message = ?, updated_at = unixepoch()
-             WHERE id = ?",
-        )
-        .bind(status)
-        .bind(provider_anime_id)
-        .bind(provider_episode_id)
-        .bind(error_code)
-        .bind(error_message)
-        .bind(id)
-        .execute(&self.pool)
-        .await
-        .map(|_| ())
-        .map_err(self.sqlx_err())
-    }
-
-    pub(crate) async fn increment_danmaku_match_progress(
-        &self,
-        job_id: &str,
-        success: bool,
-        skipped: bool,
-        failed: bool,
-    ) -> Result<(), StorageError> {
-        self.query(
-            "UPDATE danmaku_match_jobs
-             SET processed_count = processed_count + 1,
-                 success_count = success_count + ?,
-                 skipped_count = skipped_count + ?,
-                 failed_count = failed_count + ?,
-                 updated_at = unixepoch()
-             WHERE id = ?",
-        )
-        .bind(i64::from(success))
-        .bind(i64::from(skipped))
-        .bind(i64::from(failed))
-        .bind(job_id)
-        .execute(&self.pool)
-        .await
-        .map(|_| ())
-        .map_err(self.sqlx_err())
-    }
-
-    pub(crate) async fn danmaku_match_job_cancel_requested(
-        &self,
-        id: &str,
-    ) -> Result<bool, StorageError> {
-        self.query_scalar("SELECT cancel_requested FROM danmaku_match_jobs WHERE id = ?")
-            .bind(id)
-            .fetch_one(&self.pool)
-            .await
-            .map(|value: i64| value != 0)
-            .map_err(self.sqlx_err())
-    }
-
-    pub(crate) async fn request_danmaku_match_job_cancel(
-        &self,
-        id: &str,
-    ) -> Result<(), StorageError> {
-        self.query(
-            "UPDATE danmaku_match_jobs
-             SET cancel_requested = 1, updated_at = unixepoch()
-             WHERE id = ? AND status IN ('PENDING', 'RUNNING')",
-        )
-        .bind(id)
-        .execute(&self.pool)
-        .await
-        .map(|_| ())
-        .map_err(self.sqlx_err())
-    }
-
-    pub(crate) async fn finish_danmaku_match_job(
-        &self,
-        id: &str,
-        status: &str,
-        error: Option<&str>,
-    ) -> Result<(), StorageError> {
-        self.query(
-            "UPDATE danmaku_match_jobs
-             SET status = CASE WHEN cancel_requested = 1 THEN 'CANCELLED' ELSE ? END,
-                 error = CASE WHEN cancel_requested = 1 THEN NULL ELSE ? END,
-                 finished_at = unixepoch(), updated_at = unixepoch()
-             WHERE id = ? AND status IN ('PENDING', 'RUNNING')",
-        )
-        .bind(status)
-        .bind(error)
-        .bind(id)
-        .execute(&self.pool)
-        .await
-        .map(|_| ())
-        .map_err(self.sqlx_err())
-    }
-
     pub(crate) async fn list_local_thumbnail_sources_for_library_page(
         &self,
         library_id: &str,
@@ -6229,9 +4503,7 @@ impl Database {
         }
         let mut counts = HashMap::with_capacity(library_ids.len());
         for chunk in library_ids.chunks(100) {
-            let placeholders = std::iter::repeat_n("?", chunk.len())
-                .collect::<Vec<_>>()
-                .join(", ");
+            let placeholders = sql_placeholders(chunk.len());
             let mut query = self.query_as::<StrmSourceCountRow>(sqlx::AssertSqlSafe(format!(
                 "SELECT l.id, COUNT(fe.id) AS total_count
                  FROM libraries l
@@ -6464,9 +4736,7 @@ impl Database {
             if chunk.is_empty() {
                 continue;
             }
-            let placeholders = std::iter::repeat_n("?", chunk.len())
-                .collect::<Vec<_>>()
-                .join(", ");
+            let placeholders = sql_placeholders(chunk.len());
             let query = format!(
                 "SELECT mi.id AS item_id, mi.item_type,
                         ms.id AS source_id, ms.item_id AS source_item_id,
@@ -6623,9 +4893,7 @@ impl Database {
     ) -> Result<Vec<StoredMediaSourcePath>, StorageError> {
         let mut paths = Vec::new();
         for source_ids in source_ids.chunks(500) {
-            let placeholders = std::iter::repeat_n("?", source_ids.len())
-                .collect::<Vec<_>>()
-                .join(", ");
+            let placeholders = sql_placeholders(source_ids.len());
             let query = format!(
                 "SELECT ms.id AS source_id, ms.item_id, ms.probe_status,
                         lr.canonical_path AS root_path, fe.relative_path
@@ -7137,693 +5405,6 @@ impl Database {
         .map_err(self.sqlx_err())
     }
 
-    pub(crate) async fn list_chapter_detection_sources_page(
-        &self,
-        library_id: &str,
-        plugin_id: &str,
-        after_source_id: Option<&str>,
-        limit: i64,
-        require_fingerprint: bool,
-        supported_media_source_kinds: &[String],
-    ) -> Result<Vec<StoredChapterDetectionSource>, StorageError> {
-        let source_kind_placeholders = if supported_media_source_kinds.is_empty() {
-            "NULL".to_owned()
-        } else {
-            std::iter::repeat_n("?", supported_media_source_kinds.len())
-                .collect::<Vec<_>>()
-                .join(", ")
-        };
-        let query_with_fingerprint = format!(
-            "SELECT ms.id AS source_id, episode.id AS item_id, season.id AS season_id,
-                    fe.fingerprint, fe.relative_path, fe.size, fe.modified_at,
-                    fe.device, fe.inode, ms.duration_ticks,
-                    episode.provider_ids_json,
-                    series.provider_ids_json AS series_provider_ids_json,
-                    episode.season_number, episode.episode_number,
-                    states.input_fingerprint AS state_input_fingerprint,
-                    states.status AS state_status,
-                    states.last_checked_at AS state_last_checked_at,
-                    states.next_retry_at AS state_next_retry_at,
-                    states.intro_fingerprint AS state_intro_fingerprint,
-                    states.credits_fingerprint AS state_credits_fingerprint
-             FROM media_sources ms
-             JOIN media_items episode ON episode.id = ms.item_id
-             JOIN media_items season ON season.id = episode.parent_id
-             JOIN media_items series ON series.id = episode.series_id
-             JOIN filesystem_entries fe ON fe.id = ms.filesystem_entry_id
-             JOIN library_roots lr ON lr.id = fe.library_root_id
-             LEFT JOIN chapter_detection_source_states states
-               ON states.source_id = ms.id AND states.plugin_id = ?
-             WHERE episode.library_id = ?
-               AND episode.item_type = 'EPISODE'
-               AND season.item_type = 'SEASON'
-               AND series.item_type = 'SERIES'
-               AND ms.source_kind IN ({source_kind_placeholders})
-               AND episode.removed_at IS NULL
-               AND fe.is_missing = 0
-               AND fe.fingerprint IS NOT NULL
-               AND (ms.is_default = 1 OR NOT EXISTS (
-                   SELECT 1 FROM media_sources preferred
-                   WHERE preferred.item_id = episode.id AND preferred.is_default = 1
-               ))
-               AND (? IS NULL OR ms.id > ?)
-               ORDER BY ms.id
-             LIMIT ?"
-        );
-        let query_without_fingerprint = format!(
-            "SELECT ms.id AS source_id, episode.id AS item_id, season.id AS season_id,
-                    fe.fingerprint, fe.relative_path, fe.size, fe.modified_at,
-                    fe.device, fe.inode, ms.duration_ticks,
-                    episode.provider_ids_json,
-                    series.provider_ids_json AS series_provider_ids_json,
-                    episode.season_number, episode.episode_number,
-                    states.input_fingerprint AS state_input_fingerprint,
-                    states.status AS state_status,
-                    states.last_checked_at AS state_last_checked_at,
-                    states.next_retry_at AS state_next_retry_at,
-                    states.intro_fingerprint AS state_intro_fingerprint,
-                    states.credits_fingerprint AS state_credits_fingerprint
-             FROM media_sources ms
-             JOIN media_items episode ON episode.id = ms.item_id
-             JOIN media_items season ON season.id = episode.parent_id
-             JOIN media_items series ON series.id = episode.series_id
-             JOIN filesystem_entries fe ON fe.id = ms.filesystem_entry_id
-             JOIN library_roots lr ON lr.id = fe.library_root_id
-             LEFT JOIN chapter_detection_source_states states
-               ON states.source_id = ms.id AND states.plugin_id = ?
-             WHERE episode.library_id = ?
-               AND episode.item_type = 'EPISODE'
-               AND season.item_type = 'SEASON'
-               AND series.item_type = 'SERIES'
-               AND ms.source_kind IN ({source_kind_placeholders})
-               AND episode.removed_at IS NULL
-               AND fe.is_missing = 0
-               AND (ms.is_default = 1 OR NOT EXISTS (
-                   SELECT 1 FROM media_sources preferred
-                   WHERE preferred.item_id = episode.id AND preferred.is_default = 1
-               ))
-               AND (? IS NULL OR ms.id > ?)
-               ORDER BY ms.id
-             LIMIT ?"
-        );
-        let limit = limit.clamp(1, MAX_BACKGROUND_PAGE_SIZE);
-        let rows = if require_fingerprint {
-            let mut query = self
-                .query_as::<ChapterDetectionSourceRow>(sqlx::AssertSqlSafe(query_with_fingerprint))
-                .bind(plugin_id)
-                .bind(library_id);
-            for source_kind in supported_media_source_kinds {
-                query = query.bind(source_kind);
-            }
-            query
-                .bind(after_source_id)
-                .bind(after_source_id)
-                .bind(limit)
-                .fetch_all(&self.pool)
-                .await
-        } else {
-            let mut query = self
-                .query_as::<ChapterDetectionSourceRow>(sqlx::AssertSqlSafe(
-                    query_without_fingerprint,
-                ))
-                .bind(plugin_id)
-                .bind(library_id);
-            for source_kind in supported_media_source_kinds {
-                query = query.bind(source_kind);
-            }
-            query
-                .bind(after_source_id)
-                .bind(after_source_id)
-                .bind(limit)
-                .fetch_all(&self.pool)
-                .await
-        };
-        rows.map_err(self.sqlx_err()).map(|rows| {
-            rows.into_iter()
-                .map(StoredChapterDetectionSource::from)
-                .collect()
-        })
-    }
-
-    /// Counts the eligible chapter-detection sources of every season in one aggregate query.
-    ///
-    /// The caller streams sources with [`Self::list_chapter_detection_sources_page`] and needs
-    /// the per-season source total only to reject seasons that are too small. Accumulating every
-    /// source row just to compute those totals made chapter detection memory proportional to the
-    /// whole library; this query keeps it proportional to the season count instead.
-    pub(crate) async fn chapter_detection_source_season_counts(
-        &self,
-        library_id: &str,
-        require_fingerprint: bool,
-        supported_media_source_kinds: &[String],
-    ) -> Result<HashMap<String, i64>, StorageError> {
-        let source_kind_placeholders = if supported_media_source_kinds.is_empty() {
-            "NULL".to_owned()
-        } else {
-            std::iter::repeat_n("?", supported_media_source_kinds.len())
-                .collect::<Vec<_>>()
-                .join(", ")
-        };
-        let fingerprint_predicate = if require_fingerprint {
-            "AND fe.fingerprint IS NOT NULL"
-        } else {
-            ""
-        };
-        let query = format!(
-            "SELECT season.id AS season_id, COUNT(*) AS source_count
-             FROM media_sources ms
-             JOIN media_items episode ON episode.id = ms.item_id
-             JOIN media_items season ON season.id = episode.parent_id
-             JOIN media_items series ON series.id = episode.series_id
-             JOIN filesystem_entries fe ON fe.id = ms.filesystem_entry_id
-             WHERE episode.library_id = ?
-               AND episode.item_type = 'EPISODE'
-               AND season.item_type = 'SEASON'
-               AND series.item_type = 'SERIES'
-               AND ms.source_kind IN ({source_kind_placeholders})
-               AND episode.removed_at IS NULL
-               AND fe.is_missing = 0
-               {fingerprint_predicate}
-               AND (ms.is_default = 1 OR NOT EXISTS (
-                   SELECT 1 FROM media_sources preferred
-                   WHERE preferred.item_id = episode.id AND preferred.is_default = 1
-               ))
-             GROUP BY season.id"
-        );
-        let mut statement = self
-            .query_as::<(String, i64)>(sqlx::AssertSqlSafe(query))
-            .bind(library_id);
-        for source_kind in supported_media_source_kinds {
-            statement = statement.bind(source_kind);
-        }
-        statement
-            .fetch_all(&self.pool)
-            .await
-            .map(|rows| rows.into_iter().collect())
-            .map_err(self.sqlx_err())
-    }
-
-    pub(crate) async fn create_chapter_detection_job(
-        &self,
-        job: NewChapterDetectionJob<'_>,
-    ) -> Result<bool, StorageError> {
-        let mut transaction = self.pool.begin().await.map_err(self.sqlx_err())?;
-        if !self
-            .lock_scan_fingerprint_migration_state(&mut transaction, job.library_id)
-            .await?
-        {
-            transaction.rollback().await.map_err(self.sqlx_err())?;
-            return Ok(false);
-        }
-        let result = self
-            .query(
-                "INSERT INTO chapter_detection_jobs (
-                    id, library_id, plugin_id, status, concurrency,
-                    intro_window_seconds, credits_window_seconds, match_threshold, total_count
-                 ) VALUES (?, ?, ?, 'PENDING', ?, ?, ?, ?, ?)
-                 ON CONFLICT DO NOTHING",
-            )
-            .bind(job.id)
-            .bind(job.library_id)
-            .bind(job.plugin_id)
-            .bind(job.concurrency)
-            .bind(job.intro_window_seconds)
-            .bind(job.credits_window_seconds)
-            .bind(job.match_threshold)
-            .bind(job.total_count)
-            .execute(&mut *transaction)
-            .await
-            .map_err(self.sqlx_err())?;
-        transaction.commit().await.map_err(self.sqlx_err())?;
-        Ok(result.rows_affected() == 1)
-    }
-
-    pub(crate) async fn insert_chapter_detection_job_items(
-        &self,
-        items: &[NewChapterDetectionJobItem<'_>],
-    ) -> Result<(), StorageError> {
-        if items.is_empty() {
-            return Ok(());
-        }
-        let mut transaction = self.pool.begin().await.map_err(self.sqlx_err())?;
-        for batch in items.chunks(CHAPTER_DETECTION_JOB_ITEM_INSERT_BATCH_SIZE) {
-            let values = std::iter::repeat_n("(?, ?, ?, ?, ?, ?, ?, 'PENDING')", batch.len())
-                .collect::<Vec<_>>()
-                .join(", ");
-            let query = format!(
-                "INSERT INTO chapter_detection_job_items (
-                    job_id, source_id, item_id, season_id, source_fingerprint,
-                    input_fingerprint, is_context, status
-                 ) VALUES {values}"
-            );
-            let mut statement = self.query(sqlx::AssertSqlSafe(query));
-            for item in batch {
-                statement = statement
-                    .bind(item.job_id)
-                    .bind(item.source_id)
-                    .bind(item.item_id)
-                    .bind(item.season_id)
-                    .bind(item.source_fingerprint)
-                    .bind(item.input_fingerprint)
-                    .bind(database_flag(item.is_context));
-            }
-            statement
-                .execute(&mut *transaction)
-                .await
-                .map_err(self.sqlx_err())?;
-        }
-        transaction.commit().await.map_err(self.sqlx_err())
-    }
-
-    pub(crate) async fn delete_chapter_detection_job(&self, id: &str) -> Result<(), StorageError> {
-        self.query("DELETE FROM chapter_detection_jobs WHERE id = ?")
-            .bind(id)
-            .execute(&self.pool)
-            .await
-            .map(|_| ())
-            .map_err(self.sqlx_err())
-    }
-
-    pub(crate) async fn apply_chapter_detection_outcomes(
-        &self,
-        job_id: &str,
-        plugin_id: &str,
-        updates: &[ChapterDetectionOutcomeUpdate],
-        cursor: Option<&str>,
-        processed_count: i64,
-    ) -> Result<(), StorageError> {
-        if updates.is_empty() {
-            return Ok(());
-        }
-        let mut transaction = self.pool.begin().await.map_err(self.sqlx_err())?;
-
-        let status_cases = std::iter::repeat_n("WHEN ? THEN ?", updates.len())
-            .collect::<Vec<_>>()
-            .join(" ");
-        let error_cases = std::iter::repeat_n("WHEN ? THEN ?", updates.len())
-            .collect::<Vec<_>>()
-            .join(" ");
-        let source_placeholders = std::iter::repeat_n("?", updates.len())
-            .collect::<Vec<_>>()
-            .join(", ");
-        let status_query = format!(
-            "UPDATE chapter_detection_job_items
-             SET status = CASE source_id {status_cases} ELSE status END,
-                 error = CASE source_id {error_cases} ELSE error END,
-                 updated_at = unixepoch()
-             WHERE job_id = ? AND source_id IN ({source_placeholders})"
-        );
-        let mut status_statement = self.query(sqlx::AssertSqlSafe(status_query));
-        for update in updates {
-            status_statement = status_statement
-                .bind(&update.source_id)
-                .bind(&update.status);
-        }
-        for update in updates {
-            status_statement = status_statement.bind(&update.source_id).bind(&update.error);
-        }
-        status_statement = status_statement.bind(job_id);
-        for update in updates {
-            status_statement = status_statement.bind(&update.source_id);
-        }
-        status_statement
-            .execute(&mut *transaction)
-            .await
-            .map_err(self.sqlx_err())?;
-
-        let source_updates = updates
-            .iter()
-            .filter(|update| update.source_state.is_some())
-            .collect::<Vec<_>>();
-        if !source_updates.is_empty() {
-            let values = std::iter::repeat_n(
-                "(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, unixepoch())",
-                source_updates.len(),
-            )
-            .collect::<Vec<_>>()
-            .join(", ");
-            let source_query = format!(
-                "INSERT INTO chapter_detection_source_states (
-                    source_id, plugin_id, input_fingerprint, status, last_checked_at,
-                    last_success_at, next_retry_at, error, intro_fingerprint,
-                    credits_fingerprint, updated_at
-                 ) VALUES {values}
-                 ON CONFLICT(source_id, plugin_id) DO UPDATE SET
-                    input_fingerprint = excluded.input_fingerprint,
-                    status = excluded.status,
-                    last_checked_at = excluded.last_checked_at,
-                    last_success_at = excluded.last_success_at,
-                    next_retry_at = excluded.next_retry_at,
-                    error = excluded.error,
-                    intro_fingerprint = excluded.intro_fingerprint,
-                    credits_fingerprint = excluded.credits_fingerprint,
-                    updated_at = unixepoch()"
-            );
-            let mut source_statement = self.query(sqlx::AssertSqlSafe(source_query));
-            for update in source_updates {
-                let Some(source_state) = update.source_state.as_ref() else {
-                    continue;
-                };
-                source_statement = source_statement
-                    .bind(&update.source_id)
-                    .bind(plugin_id)
-                    .bind(source_state.input_fingerprint.as_slice())
-                    .bind(&source_state.status)
-                    .bind(source_state.last_checked_at)
-                    .bind(source_state.last_success_at)
-                    .bind(source_state.next_retry_at)
-                    .bind(&source_state.error)
-                    .bind(source_state.intro_fingerprint.as_deref())
-                    .bind(source_state.credits_fingerprint.as_deref());
-            }
-            source_statement
-                .execute(&mut *transaction)
-                .await
-                .map_err(self.sqlx_err())?;
-        }
-
-        if cursor.is_some() {
-            self.query(
-                "UPDATE chapter_detection_jobs
-                 SET cursor = ?, processed_count = ?, updated_at = unixepoch()
-                 WHERE id = ? AND status = 'RUNNING'",
-            )
-            .bind(cursor)
-            .bind(processed_count)
-            .bind(job_id)
-            .execute(&mut *transaction)
-            .await
-            .map_err(self.sqlx_err())?;
-        }
-        transaction.commit().await.map_err(self.sqlx_err())
-    }
-
-    pub(crate) async fn find_chapter_detection_job(
-        &self,
-        id: &str,
-    ) -> Result<Option<StoredChapterDetectionJob>, StorageError> {
-        self.query(
-            "SELECT id, library_id, plugin_id, status, concurrency,
-                    intro_window_seconds, credits_window_seconds, match_threshold,
-                    cursor, processed_count, total_count, cancel_requested, error,
-                    created_at, started_at, finished_at
-             FROM chapter_detection_jobs WHERE id = ?",
-        )
-        .bind(id)
-        .fetch_optional(&self.pool)
-        .await
-        .map_err(self.sqlx_err())?
-        .map(stored_chapter_detection_job)
-        .transpose()
-        .map_err(self.sqlx_err())
-    }
-
-    pub(crate) async fn has_active_chapter_detection_job_for_library(
-        &self,
-        library_id: &str,
-    ) -> Result<bool, StorageError> {
-        self.query_scalar(
-            "SELECT CASE WHEN EXISTS(
-                SELECT 1 FROM chapter_detection_jobs
-                WHERE library_id = ? AND status IN ('PENDING', 'RUNNING')
-             ) THEN 1 ELSE 0 END",
-        )
-        .bind(library_id)
-        .fetch_one(&self.pool)
-        .await
-        .map(|value: i64| value != 0)
-        .map_err(self.sqlx_err())
-    }
-
-    pub(crate) async fn list_chapter_detection_jobs(
-        &self,
-        status: Option<&str>,
-        offset: i64,
-        limit: i64,
-    ) -> Result<Vec<StoredChapterDetectionJob>, StorageError> {
-        let query = if status.is_some() {
-            "SELECT id, library_id, plugin_id, status, concurrency,
-                    intro_window_seconds, credits_window_seconds, match_threshold,
-                    cursor, processed_count, total_count, cancel_requested, error,
-                    created_at, started_at, finished_at
-             FROM chapter_detection_jobs WHERE status = ?
-             ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?"
-        } else {
-            "SELECT id, library_id, plugin_id, status, concurrency,
-                    intro_window_seconds, credits_window_seconds, match_threshold,
-                    cursor, processed_count, total_count, cancel_requested, error,
-                    created_at, started_at, finished_at
-             FROM chapter_detection_jobs
-             ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?"
-        };
-        let rows = if let Some(status) = status {
-            self.query(query)
-                .bind(status)
-                .bind(limit.clamp(1, MAX_BACKGROUND_PAGE_SIZE))
-                .bind(offset.max(0))
-                .fetch_all(&self.pool)
-                .await
-        } else {
-            self.query(query)
-                .bind(limit.clamp(1, MAX_BACKGROUND_PAGE_SIZE))
-                .bind(offset.max(0))
-                .fetch_all(&self.pool)
-                .await
-        };
-        rows.map_err(self.sqlx_err())?
-            .into_iter()
-            .map(stored_chapter_detection_job)
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(self.sqlx_err())
-    }
-
-    pub(crate) async fn list_active_chapter_detection_job_ids(
-        &self,
-    ) -> Result<Vec<String>, StorageError> {
-        self.query_scalar(
-            "SELECT id FROM chapter_detection_jobs
-             WHERE status IN ('PENDING', 'RUNNING') ORDER BY created_at, id LIMIT 10000",
-        )
-        .fetch_all(&self.pool)
-        .await
-        .map_err(self.sqlx_err())
-    }
-
-    pub(crate) async fn claim_chapter_detection_job(&self, id: &str) -> Result<bool, StorageError> {
-        let mut transaction = self.pool.begin().await.map_err(self.sqlx_err())?;
-        let result = self
-            .query(
-                "UPDATE chapter_detection_jobs
-                 SET status = 'RUNNING', started_at = COALESCE(started_at, unixepoch()),
-                     updated_at = unixepoch()
-                 WHERE id = ? AND status = 'PENDING'",
-            )
-            .bind(id)
-            .execute(&mut *transaction)
-            .await
-            .map_err(self.sqlx_err())?;
-        if result.rows_affected() == 1 {
-            self.query(
-                "UPDATE chapter_detection_job_items SET status = 'PENDING', updated_at = unixepoch()
-                 WHERE job_id = ? AND status = 'RUNNING'",
-            )
-            .bind(id)
-            .execute(&mut *transaction)
-            .await
-            .map_err(self.sqlx_err())?;
-        }
-        transaction.commit().await.map_err(self.sqlx_err())?;
-        Ok(result.rows_affected() == 1)
-    }
-
-    pub(crate) async fn requeue_running_chapter_detection_items(
-        &self,
-        job_id: &str,
-    ) -> Result<(), StorageError> {
-        self.query(
-            "UPDATE chapter_detection_job_items
-             SET status = 'PENDING', updated_at = unixepoch()
-             WHERE job_id = ? AND status = 'RUNNING'",
-        )
-        .bind(job_id)
-        .execute(&self.pool)
-        .await
-        .map(|_| ())
-        .map_err(self.sqlx_err())
-    }
-
-    pub(crate) async fn list_pending_chapter_detection_items(
-        &self,
-        job_id: &str,
-        limit: i64,
-        supported_media_source_kinds: &[String],
-    ) -> Result<Vec<StoredChapterDetectionItem>, StorageError> {
-        let source_kind_placeholders = if supported_media_source_kinds.is_empty() {
-            "NULL".to_owned()
-        } else {
-            std::iter::repeat_n("?", supported_media_source_kinds.len())
-                .collect::<Vec<_>>()
-                .join(", ")
-        };
-        let query = format!(
-            "SELECT cdi.source_id, cdi.season_id,
-                    cdi.source_fingerprint,
-                    cdi.input_fingerprint, cdi.is_context,
-                    states.intro_fingerprint, states.credits_fingerprint,
-                    ms.duration_ticks,
-                    lr.canonical_path AS root_path, fe.relative_path,
-                    item.provider_ids_json,
-                    series.provider_ids_json AS series_provider_ids_json,
-                    item.season_number, item.episode_number
-             FROM chapter_detection_job_items cdi
-             JOIN chapter_detection_jobs job ON job.id = cdi.job_id
-             JOIN media_sources ms ON ms.id = cdi.source_id
-             JOIN media_items item ON item.id = cdi.item_id
-             LEFT JOIN media_items series ON series.id = item.series_id
-             JOIN filesystem_entries fe ON fe.id = ms.filesystem_entry_id
-             JOIN library_roots lr ON lr.id = fe.library_root_id
-             LEFT JOIN chapter_detection_source_states states
-               ON states.source_id = cdi.source_id AND states.plugin_id = job.plugin_id
-             WHERE cdi.job_id = ? AND cdi.status = 'PENDING'
-               AND ms.source_kind IN ({source_kind_placeholders})
-             ORDER BY cdi.season_id, cdi.source_id
-             LIMIT ?"
-        );
-        let mut query = self
-            .query_as::<ChapterDetectionItemRow>(sqlx::AssertSqlSafe(query))
-            .bind(job_id);
-        for source_kind in supported_media_source_kinds {
-            query = query.bind(source_kind);
-        }
-        query
-            .bind(limit.clamp(1, MAX_BACKGROUND_PAGE_SIZE))
-            .fetch_all(&self.pool)
-            .await
-            .map(|rows| {
-                rows.into_iter()
-                    .map(StoredChapterDetectionItem::from)
-                    .collect()
-            })
-            .map_err(self.sqlx_err())
-    }
-
-    pub(crate) async fn chapter_detection_job_cancel_requested(
-        &self,
-        id: &str,
-    ) -> Result<bool, StorageError> {
-        self.query_scalar("SELECT cancel_requested FROM chapter_detection_jobs WHERE id = ?")
-            .bind(id)
-            .fetch_one(&self.pool)
-            .await
-            .map(|value: i64| value != 0)
-            .map_err(self.sqlx_err())
-    }
-
-    pub(crate) async fn request_chapter_detection_job_cancel(
-        &self,
-        id: &str,
-    ) -> Result<(), StorageError> {
-        self.query(
-            "UPDATE chapter_detection_jobs SET cancel_requested = 1, updated_at = unixepoch()
-             WHERE id = ? AND status IN ('PENDING', 'RUNNING')",
-        )
-        .bind(id)
-        .execute(&self.pool)
-        .await
-        .map(|_| ())
-        .map_err(self.sqlx_err())
-    }
-
-    pub(crate) async fn finish_chapter_detection_job(
-        &self,
-        id: &str,
-        status: &str,
-        error: Option<&str>,
-    ) -> Result<(), StorageError> {
-        self.query(
-            "UPDATE chapter_detection_jobs
-             SET status = CASE WHEN cancel_requested = 1 THEN 'CANCELLED' ELSE ? END,
-                 error = CASE WHEN cancel_requested = 1 THEN NULL ELSE ? END,
-                 finished_at = unixepoch(), updated_at = unixepoch()
-             WHERE id = ? AND status IN ('PENDING', 'RUNNING')",
-        )
-        .bind(status)
-        .bind(error)
-        .bind(id)
-        .execute(&self.pool)
-        .await
-        .map(|_| ())
-        .map_err(self.sqlx_err())
-    }
-
-    pub(crate) async fn replace_detected_media_chapters(
-        &self,
-        source_id: &str,
-        provider_id: &str,
-        source_fingerprint: &[u8],
-        markers: &[NewMediaChapterMarker],
-    ) -> Result<bool, StorageError> {
-        let mut transaction = self.pool.begin().await.map_err(self.sqlx_err())?;
-        let current = if source_fingerprint.is_empty() {
-            None
-        } else {
-            self.query_scalar::<Vec<u8>>(
-                "SELECT fe.fingerprint
-                 FROM media_sources ms
-                 JOIN filesystem_entries fe ON fe.id = ms.filesystem_entry_id
-                 WHERE ms.id = ?
-                   AND ms.source_kind IN ('LOCAL_FILE', 'STRM_URL')
-                   AND fe.is_missing = 0",
-            )
-            .bind(source_id)
-            .fetch_optional(&mut *transaction)
-            .await
-            .map_err(self.sqlx_err())?
-        };
-        if !source_fingerprint.is_empty() && current.as_deref() != Some(source_fingerprint) {
-            transaction.rollback().await.map_err(self.sqlx_err())?;
-            return Ok(false);
-        }
-        self.query("DELETE FROM media_chapters WHERE media_source_id = ? AND provider_id = ?")
-            .bind(source_id)
-            .bind(provider_id)
-            .execute(&mut *transaction)
-            .await
-            .map_err(self.sqlx_err())?;
-        for chunk in markers.chunks(MEDIA_CHAPTER_INSERT_BATCH_SIZE) {
-            if chunk.is_empty() {
-                continue;
-            }
-            let values = std::iter::repeat_n("(?, ?, ?, ?, ?, ?, ?, ?)", chunk.len())
-                .collect::<Vec<_>>()
-                .join(", ");
-            let query = format!(
-                "INSERT INTO media_chapters (
-                    id, media_source_id, start_position_ticks, name, marker_type,
-                    chapter_index, provider_id, confidence
-                 ) VALUES {values}"
-            );
-            let mut statement = self.query(sqlx::AssertSqlSafe(query));
-            for marker in chunk {
-                statement = statement
-                    .bind(Uuid::now_v7().to_string())
-                    .bind(source_id)
-                    .bind(marker.start_position_ticks)
-                    .bind(marker.name.clone())
-                    .bind(marker.marker_type.clone())
-                    .bind(marker.chapter_index)
-                    .bind(provider_id)
-                    .bind(marker.confidence);
-            }
-            statement
-                .execute(&mut *transaction)
-                .await
-                .map_err(self.sqlx_err())?;
-        }
-        transaction.commit().await.map_err(self.sqlx_err())?;
-        Ok(true)
-    }
-
     pub(crate) async fn insert_hierarchy_item(
         &self,
         item: NewHierarchyItem<'_>,
@@ -7991,1042 +5572,6 @@ impl Database {
             .await
         };
         result.map(|_| ()).map_err(self.sqlx_err())
-    }
-
-    pub(crate) async fn list_pending_global_collection_syncs(
-        &self,
-        limit: usize,
-    ) -> Result<Vec<PendingGlobalCollectionSync>, StorageError> {
-        let limit = limit.clamp(1, 1_000) as i64;
-        self.query_as::<(String, String, i64)>(
-            "SELECT collection_provider, collection_provider_id, generation
-             FROM collection_sync_outbox
-             ORDER BY updated_at, collection_provider, collection_provider_id
-             LIMIT ?",
-        )
-        .bind(limit)
-        .fetch_all(&self.pool)
-        .await
-        .map(|rows| {
-            rows.into_iter()
-                .map(
-                    |(collection_provider, collection_provider_id, generation)| {
-                        PendingGlobalCollectionSync {
-                            collection_provider,
-                            collection_provider_id,
-                            generation,
-                        }
-                    },
-                )
-                .collect()
-        })
-        .map_err(self.sqlx_err())
-    }
-
-    #[cfg(test)]
-    pub(crate) async fn list_global_collection_cards_page(
-        &self,
-        user_id: &str,
-        is_admin: bool,
-        offset: i64,
-        limit: i64,
-    ) -> Result<(Vec<StoredGlobalCollection>, i64), StorageError> {
-        self.list_global_collection_cards_page_with_restrictions(
-            user_id, is_admin, offset, limit, None,
-        )
-        .await
-    }
-
-    pub(crate) async fn list_global_collection_cards_page_with_restrictions(
-        &self,
-        user_id: &str,
-        is_admin: bool,
-        offset: i64,
-        limit: i64,
-        content_restrictions: Option<&UserContentRestrictions>,
-    ) -> Result<(Vec<StoredGlobalCollection>, i64), StorageError> {
-        self.list_global_collection_cards_page_ordered(
-            user_id,
-            is_admin,
-            offset,
-            limit,
-            false,
-            content_restrictions,
-        )
-        .await
-    }
-
-    #[cfg(test)]
-    pub(crate) async fn list_recent_global_collection_cards_page(
-        &self,
-        user_id: &str,
-        is_admin: bool,
-        offset: i64,
-        limit: i64,
-    ) -> Result<(Vec<StoredGlobalCollection>, i64), StorageError> {
-        self.list_recent_global_collection_cards_page_with_restrictions(
-            user_id, is_admin, offset, limit, None,
-        )
-        .await
-    }
-
-    pub(crate) async fn list_recent_global_collection_cards_page_with_restrictions(
-        &self,
-        user_id: &str,
-        is_admin: bool,
-        offset: i64,
-        limit: i64,
-        content_restrictions: Option<&UserContentRestrictions>,
-    ) -> Result<(Vec<StoredGlobalCollection>, i64), StorageError> {
-        self.list_global_collection_cards_page_ordered(
-            user_id,
-            is_admin,
-            offset,
-            limit,
-            true,
-            content_restrictions,
-        )
-        .await
-    }
-
-    async fn list_global_collection_cards_page_ordered(
-        &self,
-        user_id: &str,
-        is_admin: bool,
-        offset: i64,
-        limit: i64,
-        recently_updated_first: bool,
-        content_restrictions: Option<&UserContentRestrictions>,
-    ) -> Result<(Vec<StoredGlobalCollection>, i64), StorageError> {
-        let library_access_filter = user_library_access_filter("source_item.library_id", true);
-        let mut content_restriction_predicate = String::new();
-        let mut content_restriction_binds = Vec::new();
-        append_content_restriction_predicate_for_item_alias(
-            &mut content_restriction_predicate,
-            &mut content_restriction_binds,
-            content_restrictions,
-            "source_item",
-        );
-        let visible_source = |work_item_id: &str| {
-            format!(
-                "EXISTS (
-                    SELECT 1 FROM collection_work_sources cws
-                    JOIN media_items source_item ON source_item.id = cws.source_item_id
-                    JOIN libraries source_library
-                      ON source_library.id = source_item.library_id AND source_library.is_enabled = 1
-                    WHERE cws.work_item_id = {work_item_id}
-                      AND source_item.item_type = 'MOVIE'
-                      AND source_item.removed_at IS NULL
-                      AND source_item.has_available_source = 1
-                      AND {library_access_filter}
-                      {content_restriction_predicate}
-                )"
-            )
-        };
-        let visible_collection_filter = visible_source("visible_member.item_id");
-        let total = self
-            .count_visible_global_collections_with_restrictions(
-                user_id,
-                is_admin,
-                None,
-                content_restrictions,
-            )
-            .await?;
-        let visible_member_count = visible_source("member.item_id");
-        let visible_fallback_poster = |poster_column: &str| {
-            format!(
-                "(
-                    SELECT {poster_column}
-                    FROM collection_items fallback_member
-                    JOIN collection_work_sources fallback_source
-                      ON fallback_source.work_item_id = fallback_member.item_id
-                    JOIN media_items source_item ON source_item.id = fallback_source.source_item_id
-                    JOIN libraries source_library
-                      ON source_library.id = source_item.library_id AND source_library.is_enabled = 1
-                    JOIN item_images poster
-                      ON poster.item_id = source_item.id AND poster.image_type = 'POSTER'
-                    JOIN media_items work_item ON work_item.id = fallback_member.item_id
-                    WHERE fallback_member.collection_id = collection.id
-                      AND source_item.item_type = 'MOVIE'
-                      AND source_item.removed_at IS NULL
-                      AND source_item.has_available_source = 1
-                      AND {library_access_filter}
-                      {content_restriction_predicate}
-                    ORDER BY fallback_member.sort_order, work_item.sort_title,
-                             work_item.id, source_library.name, source_item.id,
-                             poster.image_index, poster.id
-                    LIMIT 1
-                )"
-            )
-        };
-        let ordering = if recently_updated_first {
-            "collection.updated_at DESC, collection_item.sort_title, collection.item_id"
-        } else {
-            "collection_item.sort_title, collection.item_id"
-        };
-        let query = format!(
-            "SELECT collection.item_id, collection_item.title,
-                    (SELECT COUNT(DISTINCT member.item_id)
-                     FROM collection_items member
-                     WHERE member.collection_id = collection.id
-                       AND {visible_member_count}) AS member_count,
-                    (SELECT id FROM item_images
-                     WHERE item_id = collection.item_id AND image_type = 'POSTER'
-                     ORDER BY image_index, id LIMIT 1) AS collection_poster_tag,
-                    {} AS fallback_poster_item_id,
-                    {} AS fallback_poster_image_tag
-             FROM collections collection
-             JOIN media_items collection_item ON collection_item.id = collection.item_id
-             WHERE collection.library_id = ?
-               AND collection_item.item_type = 'BOX_SET'
-               AND collection_item.removed_at IS NULL
-               AND collection_item.has_available_source = 1
-               AND EXISTS (
-                   SELECT 1 FROM collection_items visible_member
-                   WHERE visible_member.collection_id = collection.id
-                     AND {}
-               )
-             ORDER BY {ordering}
-             LIMIT ? OFFSET ?",
-            visible_fallback_poster("source_item.id"),
-            visible_fallback_poster("poster.id"),
-            visible_collection_filter,
-        );
-        let mut rows = self
-            .query_as::<GlobalCollectionCardRow>(sqlx::AssertSqlSafe(query))
-            .bind(database_flag(is_admin))
-            .bind(user_id);
-        for bind in &content_restriction_binds {
-            rows = match bind {
-                CatalogBind::Text(value) => rows.bind(*value),
-                CatalogBind::Integer(value) => rows.bind(*value),
-                CatalogBind::Real(value) => rows.bind(*value),
-            };
-        }
-        for _ in 0..2 {
-            rows = rows.bind(database_flag(is_admin)).bind(user_id);
-            for bind in &content_restriction_binds {
-                rows = match bind {
-                    CatalogBind::Text(value) => rows.bind(*value),
-                    CatalogBind::Integer(value) => rows.bind(*value),
-                    CatalogBind::Real(value) => rows.bind(*value),
-                };
-            }
-        }
-        rows = rows.bind(GLOBAL_COLLECTION_LIBRARY_ID);
-        rows = rows.bind(database_flag(is_admin)).bind(user_id);
-        for bind in &content_restriction_binds {
-            rows = match bind {
-                CatalogBind::Text(value) => rows.bind(*value),
-                CatalogBind::Integer(value) => rows.bind(*value),
-                CatalogBind::Real(value) => rows.bind(*value),
-            };
-        }
-        rows = rows.bind(limit).bind(offset);
-        let rows = rows.fetch_all(&self.pool).await.map_err(self.sqlx_err())?;
-        let cards = rows.into_iter().map(StoredGlobalCollection::from).collect();
-        Ok((cards, total))
-    }
-
-    #[cfg(test)]
-    pub(crate) async fn list_global_collection_member_ids_page(
-        &self,
-        collection_item_id: &str,
-        user_id: &str,
-        is_admin: bool,
-        offset: i64,
-        limit: i64,
-    ) -> Result<(Vec<String>, i64), StorageError> {
-        self.list_global_collection_member_ids_page_with_restrictions(
-            collection_item_id,
-            user_id,
-            is_admin,
-            offset,
-            limit,
-            None,
-        )
-        .await
-    }
-
-    pub(crate) async fn list_global_collection_member_ids_page_with_restrictions(
-        &self,
-        collection_item_id: &str,
-        user_id: &str,
-        is_admin: bool,
-        offset: i64,
-        limit: i64,
-        content_restrictions: Option<&UserContentRestrictions>,
-    ) -> Result<(Vec<String>, i64), StorageError> {
-        let library_access_filter = user_library_access_filter("source_item.library_id", true);
-        let mut content_restriction_predicate = String::new();
-        let mut content_restriction_binds = Vec::new();
-        append_content_restriction_predicate_for_item_alias(
-            &mut content_restriction_predicate,
-            &mut content_restriction_binds,
-            content_restrictions,
-            "source_item",
-        );
-        let visible_source = format!(
-            "EXISTS (
-                SELECT 1 FROM collection_work_sources cws
-                JOIN media_items source_item ON source_item.id = cws.source_item_id
-                JOIN libraries source_library
-                  ON source_library.id = source_item.library_id AND source_library.is_enabled = 1
-                WHERE cws.work_item_id = member.item_id
-                  AND source_item.item_type = 'MOVIE'
-                  AND source_item.removed_at IS NULL
-                  AND source_item.has_available_source = 1
-                  AND {library_access_filter}
-                  {content_restriction_predicate}
-            )"
-        );
-        let base_query = format!(
-            "FROM collection_items member
-             JOIN collections collection ON collection.id = member.collection_id
-             JOIN media_items collection_item ON collection_item.id = collection.item_id
-             JOIN collection_work_items work ON work.work_item_id = member.item_id
-             JOIN media_items work_item ON work_item.id = member.item_id
-             WHERE collection.item_id = ?
-               AND collection.library_id = ?
-               AND collection_item.item_type = 'BOX_SET'
-               AND collection_item.removed_at IS NULL
-               AND collection_item.has_available_source = 1
-               AND {visible_source}"
-        );
-        let count = self
-            .query_scalar::<i64>(sqlx::AssertSqlSafe(format!(
-                "SELECT COUNT(DISTINCT member.item_id) {base_query}"
-            )))
-            .bind(collection_item_id)
-            .bind(GLOBAL_COLLECTION_LIBRARY_ID)
-            .bind(database_flag(is_admin))
-            .bind(user_id);
-        let mut count = count;
-        for bind in &content_restriction_binds {
-            count = match bind {
-                CatalogBind::Text(value) => count.bind(*value),
-                CatalogBind::Integer(value) => count.bind(*value),
-                CatalogBind::Real(value) => count.bind(*value),
-            };
-        }
-        let total = count.fetch_one(&self.pool).await.map_err(self.sqlx_err())?;
-
-        let rows = self
-            .query_scalar::<String>(sqlx::AssertSqlSafe(format!(
-                "SELECT member.item_id {base_query}
-                 ORDER BY member.sort_order, work_item.sort_title, member.item_id
-                 LIMIT ? OFFSET ?"
-            )))
-            .bind(collection_item_id)
-            .bind(GLOBAL_COLLECTION_LIBRARY_ID)
-            .bind(database_flag(is_admin))
-            .bind(user_id);
-        let mut rows = rows;
-        for bind in &content_restriction_binds {
-            rows = match bind {
-                CatalogBind::Text(value) => rows.bind(*value),
-                CatalogBind::Integer(value) => rows.bind(*value),
-                CatalogBind::Real(value) => rows.bind(*value),
-            };
-        }
-        let rows = rows
-            .bind(limit)
-            .bind(offset)
-            .fetch_all(&self.pool)
-            .await
-            .map_err(self.sqlx_err())?;
-        Ok((rows, total))
-    }
-
-    #[cfg(test)]
-    pub(crate) async fn list_global_collection_sources_for_works(
-        &self,
-        work_item_ids: &[String],
-        user_id: &str,
-        is_admin: bool,
-    ) -> Result<Vec<StoredGlobalCollectionSource>, StorageError> {
-        self.list_global_collection_sources_for_works_with_restrictions(
-            work_item_ids,
-            user_id,
-            is_admin,
-            None,
-        )
-        .await
-    }
-
-    pub(crate) async fn list_global_collection_sources_for_works_with_restrictions(
-        &self,
-        work_item_ids: &[String],
-        user_id: &str,
-        is_admin: bool,
-        content_restrictions: Option<&UserContentRestrictions>,
-    ) -> Result<Vec<StoredGlobalCollectionSource>, StorageError> {
-        if work_item_ids.is_empty() {
-            return Ok(Vec::new());
-        }
-        let work_placeholders = std::iter::repeat_n("?", work_item_ids.len())
-            .collect::<Vec<_>>()
-            .join(", ");
-        let library_access_filter = user_library_access_filter("source_item.library_id", true);
-        let mut content_restriction_predicate = String::new();
-        let mut content_restriction_binds = Vec::new();
-        append_content_restriction_predicate_for_item_alias(
-            &mut content_restriction_predicate,
-            &mut content_restriction_binds,
-            content_restrictions,
-            "source_item",
-        );
-        let query = format!(
-            "SELECT source_work.work_item_id, source_item.id AS source_item_id,
-                    source_item.library_id, source_library.name AS library_name,
-                    source_item.title, media_source.id AS media_source_id,
-                    media_source.edition_name, media_source.quality_label, media_source.container,
-                    source_preference.source_item_id AS preferred_source_item_id,
-                    source_preference.media_source_id AS preferred_media_source_id,
-                    (SELECT id FROM item_images
-                     WHERE item_id = source_item.id AND image_type = 'POSTER'
-                     ORDER BY image_index, id LIMIT 1) AS poster_image_tag
-             FROM collection_work_sources source_work
-             JOIN media_items source_item ON source_item.id = source_work.source_item_id
-             JOIN libraries source_library
-               ON source_library.id = source_item.library_id AND source_library.is_enabled = 1
-             LEFT JOIN media_sources media_source
-               ON media_source.item_id = source_item.id
-              AND (
-                  media_source.filesystem_entry_id IS NULL
-                  OR EXISTS (
-                      SELECT 1 FROM filesystem_entries source_file
-                      WHERE source_file.id = media_source.filesystem_entry_id
-                        AND source_file.is_missing = 0
-                  )
-              )
-             LEFT JOIN user_collection_source_preferences source_preference
-               ON source_preference.user_id = ?
-              AND source_preference.work_item_id = source_work.work_item_id
-              AND source_preference.source_item_id = source_item.id
-              AND (
-                  source_preference.media_source_id IS NULL
-                  OR source_preference.media_source_id = media_source.id
-              )
-             WHERE source_work.work_item_id IN ({work_placeholders})
-               AND source_item.item_type = 'MOVIE'
-               AND source_item.removed_at IS NULL
-               AND source_item.has_available_source = 1
-               AND {library_access_filter}
-               {content_restriction_predicate}
-             ORDER BY source_work.work_item_id,
-                      source_library.name, source_item.id,
-                      media_source.is_default DESC, media_source.id"
-        );
-        let mut rows = self
-            .query_as::<GlobalCollectionSourceRow>(sqlx::AssertSqlSafe(query))
-            .bind(user_id);
-        for work_item_id in work_item_ids {
-            rows = rows.bind(work_item_id);
-        }
-        rows = rows.bind(database_flag(is_admin)).bind(user_id);
-        for bind in &content_restriction_binds {
-            rows = match bind {
-                CatalogBind::Text(value) => rows.bind(*value),
-                CatalogBind::Integer(value) => rows.bind(*value),
-                CatalogBind::Real(value) => rows.bind(*value),
-            };
-        }
-        let rows = rows.fetch_all(&self.pool).await.map_err(self.sqlx_err())?;
-        Ok(rows
-            .into_iter()
-            .map(StoredGlobalCollectionSource::from)
-            .collect())
-    }
-
-    #[cfg(test)]
-    pub(crate) async fn set_global_collection_source_preference(
-        &self,
-        user_id: &str,
-        is_admin: bool,
-        collection_item_id: &str,
-        work_item_id: &str,
-        source_item_id: &str,
-        media_source_id: Option<&str>,
-    ) -> Result<bool, StorageError> {
-        self.set_global_collection_source_preference_with_restrictions(
-            GlobalCollectionSourcePreference {
-                user_id,
-                is_admin,
-                collection_item_id,
-                work_item_id,
-                source_item_id,
-                media_source_id,
-            },
-            None,
-        )
-        .await
-    }
-
-    pub(crate) async fn set_global_collection_source_preference_with_restrictions(
-        &self,
-        preference: GlobalCollectionSourcePreference<'_>,
-        content_restrictions: Option<&UserContentRestrictions>,
-    ) -> Result<bool, StorageError> {
-        let library_access_filter = user_library_access_filter("source_item.library_id", true);
-        let mut content_restriction_predicate = String::new();
-        let mut content_restriction_binds = Vec::new();
-        append_content_restriction_predicate_for_item_alias(
-            &mut content_restriction_predicate,
-            &mut content_restriction_binds,
-            content_restrictions,
-            "source_item",
-        );
-        let mut statement = self
-            .query(sqlx::AssertSqlSafe(format!(
-                "INSERT INTO user_collection_source_preferences (
-                     user_id, work_item_id, source_item_id, media_source_id, updated_at
-                 )
-                 SELECT ?, ?, ?, ?, unixepoch()
-                 WHERE EXISTS (
-                     SELECT 1
-                     FROM collections collection
-                     JOIN collection_items member ON member.collection_id = collection.id
-                     JOIN collection_work_sources source_work
-                       ON source_work.work_item_id = member.item_id
-                     JOIN media_items source_item ON source_item.id = source_work.source_item_id
-                     JOIN libraries source_library
-                       ON source_library.id = source_item.library_id AND source_library.is_enabled = 1
-                     WHERE collection.item_id = ?
-                       AND collection.library_id = ?
-                       AND member.item_id = ?
-                       AND source_work.source_item_id = ?
-                       AND source_item.item_type = 'MOVIE'
-                       AND source_item.removed_at IS NULL
-                       AND source_item.has_available_source = 1
-                       AND {library_access_filter}
-                       {content_restriction_predicate}
-                       AND (
-                           ? IS NULL OR EXISTS (
-                               SELECT 1 FROM media_sources selected_source
-                               WHERE selected_source.id = ?
-                                 AND selected_source.item_id = source_item.id
-                                 AND (
-                                     selected_source.filesystem_entry_id IS NULL
-                                     OR EXISTS (
-                                         SELECT 1 FROM filesystem_entries selected_file
-                                         WHERE selected_file.id = selected_source.filesystem_entry_id
-                                           AND selected_file.is_missing = 0
-                                     )
-                                 )
-                           )
-                       )
-                 )
-                 ON CONFLICT (user_id, work_item_id) DO UPDATE SET
-                     source_item_id = excluded.source_item_id,
-                     media_source_id = excluded.media_source_id,
-                     updated_at = excluded.updated_at"
-            )))
-            .bind(preference.user_id)
-            .bind(preference.work_item_id)
-            .bind(preference.source_item_id)
-            .bind(preference.media_source_id)
-            .bind(preference.collection_item_id)
-            .bind(GLOBAL_COLLECTION_LIBRARY_ID)
-            .bind(preference.work_item_id)
-            .bind(preference.source_item_id)
-            .bind(database_flag(preference.is_admin))
-            .bind(preference.user_id);
-        for bind in &content_restriction_binds {
-            statement = match bind {
-                CatalogBind::Text(value) => statement.bind(*value),
-                CatalogBind::Integer(value) => statement.bind(*value),
-                CatalogBind::Real(value) => statement.bind(*value),
-            };
-        }
-        let result = statement
-            .bind(preference.media_source_id)
-            .bind(preference.media_source_id)
-            .execute(&self.pool)
-            .await
-            .map_err(self.sqlx_err())?;
-        Ok(result.rows_affected() > 0)
-    }
-
-    /// Rebuild one global collection and its logical movie works in one transaction.
-    /// The outbox generation lock prevents a concurrent reference change from being lost.
-    pub(crate) async fn sync_global_collection(
-        &self,
-        collection_provider: &str,
-        collection_provider_id: &str,
-        expected_generation: i64,
-    ) -> Result<bool, StorageError> {
-        let _write_guard = self.acquire_metadata_write_lock().await;
-        // One transaction on purpose: a collection's membership and references become visible
-        // together. Batching the rows would expose half-synced collections and transient orphan
-        // references to readers while the worker is running.
-        let mut transaction = self.begin_metadata_write_transaction().await?;
-        let lock_clause = if self.backend == DatabaseBackend::Postgres {
-            " FOR UPDATE"
-        } else {
-            ""
-        };
-        let generation_query = format!(
-            "SELECT generation FROM collection_sync_outbox
-             WHERE collection_provider = ? AND collection_provider_id = ?{lock_clause}"
-        );
-        let generation = self
-            .query_scalar::<i64>(sqlx::AssertSqlSafe(generation_query))
-            .bind(collection_provider)
-            .bind(collection_provider_id)
-            .fetch_optional(&mut *transaction)
-            .await
-            .map_err(self.sqlx_err())?;
-        if generation != Some(expected_generation) {
-            transaction.rollback().await.map_err(self.sqlx_err())?;
-            return Ok(false);
-        }
-
-        let old_work_keys = self
-            .query_as::<(String, String)>(
-                "SELECT movie_provider, movie_provider_id
-                 FROM global_collection_work_references
-                 WHERE collection_provider = ? AND collection_provider_id = ?",
-            )
-            .bind(collection_provider)
-            .bind(collection_provider_id)
-            .fetch_all(&mut *transaction)
-            .await
-            .map_err(self.sqlx_err())?;
-        let reference_rows = self
-            .query_as::<(
-                String,
-                String,
-                String,
-                String,
-                Option<i64>,
-                Option<i64>,
-                String,
-            )>(
-                "SELECT reference.movie_provider, reference.movie_provider_id,
-                        item.id, item.title, item.production_year, reference.sort_order,
-                        reference.collection_title
-                 FROM collection_item_references reference
-                 JOIN media_items item ON item.id = reference.item_id
-                 JOIN libraries library ON library.id = item.library_id
-                 WHERE reference.collection_provider = ?
-                   AND reference.collection_provider_id = ?
-                   AND item.item_type = 'MOVIE'
-                   AND item.removed_at IS NULL
-                   AND item.has_available_source = 1
-                   AND library.is_enabled = 1
-                 ORDER BY reference.movie_provider, reference.movie_provider_id, item.id",
-            )
-            .bind(collection_provider)
-            .bind(collection_provider_id)
-            .fetch_all(&mut *transaction)
-            .await
-            .map_err(self.sqlx_err())?;
-        let mut members = BTreeMap::new();
-        for (
-            movie_provider,
-            movie_provider_id,
-            _source_item_id,
-            title,
-            production_year,
-            sort_order,
-            collection_title,
-        ) in reference_rows
-        {
-            members
-                .entry((movie_provider.clone(), movie_provider_id.clone()))
-                .or_insert(GlobalCollectionSyncMember {
-                    movie_provider,
-                    movie_provider_id,
-                    title,
-                    production_year,
-                    sort_order,
-                    collection_title,
-                });
-        }
-
-        self.query(
-            "DELETE FROM global_collection_work_references
-             WHERE collection_provider = ? AND collection_provider_id = ?",
-        )
-        .bind(collection_provider)
-        .bind(collection_provider_id)
-        .execute(&mut *transaction)
-        .await
-        .map_err(self.sqlx_err())?;
-        for member in members.values() {
-            self.query(
-                "INSERT INTO global_collection_work_references (
-                     collection_provider, collection_provider_id,
-                     movie_provider, movie_provider_id, sort_order
-                 ) VALUES (?, ?, ?, ?, ?)",
-            )
-            .bind(collection_provider)
-            .bind(collection_provider_id)
-            .bind(&member.movie_provider)
-            .bind(&member.movie_provider_id)
-            .bind(
-                member
-                    .sort_order
-                    .unwrap_or(member.production_year.unwrap_or(0)),
-            )
-            .execute(&mut *transaction)
-            .await
-            .map_err(self.sqlx_err())?;
-        }
-
-        let mut affected_work_keys = old_work_keys;
-        affected_work_keys.extend(members.keys().cloned());
-        affected_work_keys.sort();
-        affected_work_keys.dedup();
-        let mut existing_work_ids = BTreeMap::new();
-        for (movie_provider, movie_provider_id) in &affected_work_keys {
-            let identity_key =
-                global_generated_identity_key("work", movie_provider, movie_provider_id);
-            let work_item_id = self
-                .query_scalar::<String>(
-                    "SELECT id FROM media_items WHERE identity_key = ? AND item_type = 'MOVIE'",
-                )
-                .bind(&identity_key)
-                .fetch_optional(&mut *transaction)
-                .await
-                .map_err(self.sqlx_err())?;
-            if let Some(work_item_id) = work_item_id {
-                self.query("DELETE FROM collection_work_sources WHERE work_item_id = ?")
-                    .bind(&work_item_id)
-                    .execute(&mut *transaction)
-                    .await
-                    .map_err(self.sqlx_err())?;
-                existing_work_ids.insert(
-                    (movie_provider.clone(), movie_provider_id.clone()),
-                    work_item_id,
-                );
-            }
-        }
-
-        let mut work_item_ids = BTreeMap::new();
-        for (movie_provider, movie_provider_id) in &affected_work_keys {
-            let source_rows = self
-                .query_as::<(String, i64, String, String, Option<String>)>(
-                    "SELECT item.id, MIN(COALESCE(reference.sort_order, item.production_year, 0)),
-                            item.title, item.sort_title, item.overview
-                     FROM collection_item_references reference
-                     JOIN media_items item ON item.id = reference.item_id
-                     JOIN libraries library ON library.id = item.library_id
-                     WHERE reference.movie_provider = ?
-                       AND reference.movie_provider_id = ?
-                       AND item.item_type = 'MOVIE'
-                       AND item.removed_at IS NULL
-                       AND item.has_available_source = 1
-                       AND library.is_enabled = 1
-                     GROUP BY item.id, item.title, item.sort_title, item.overview,
-                              item.production_year
-                     ORDER BY item.id",
-                )
-                .bind(movie_provider)
-                .bind(movie_provider_id)
-                .fetch_all(&mut *transaction)
-                .await
-                .map_err(self.sqlx_err())?;
-            let key = (movie_provider.clone(), movie_provider_id.clone());
-            let Some((_, _, title, sort_title, overview)) = source_rows.first() else {
-                if let Some(work_item_id) = existing_work_ids.get(&key) {
-                    self.query(
-                        // A resync of the same collection re-derives the same state for every
-                        // member; only the members whose availability actually changed are written.
-                        "UPDATE media_items
-                         SET has_available_source = 0,
-                             removed_at = COALESCE(removed_at, unixepoch()),
-                             updated_at = unixepoch()
-                         WHERE id = ?
-                           AND (has_available_source IS DISTINCT FROM 0 OR removed_at IS NULL)",
-                    )
-                    .bind(work_item_id)
-                    .execute(&mut *transaction)
-                    .await
-                    .map_err(self.sqlx_err())?;
-                }
-                continue;
-            };
-            let identity_key =
-                global_generated_identity_key("work", movie_provider, movie_provider_id);
-            let work_item_id = self
-                .ensure_global_generated_media_item(
-                    &mut transaction,
-                    GlobalGeneratedMediaItem {
-                        item_type: "MOVIE",
-                        identity_key: &identity_key,
-                        title,
-                        sort_title,
-                        overview: overview.as_deref(),
-                        has_available_source: true,
-                    },
-                )
-                .await?;
-            self.query(
-                "INSERT INTO collection_work_items (
-                     work_item_id, movie_provider, movie_provider_id
-                 ) VALUES (?, ?, ?)
-                 ON CONFLICT (work_item_id) DO UPDATE SET
-                     movie_provider = excluded.movie_provider,
-                     movie_provider_id = excluded.movie_provider_id",
-            )
-            .bind(&work_item_id)
-            .bind(movie_provider)
-            .bind(movie_provider_id)
-            .execute(&mut *transaction)
-            .await
-            .map_err(self.sqlx_err())?;
-            for (source_item_id, sort_order, ..) in &source_rows {
-                self.query(
-                    "INSERT INTO collection_work_sources (
-                         work_item_id, source_item_id, sort_order
-                     ) VALUES (?, ?, ?)
-                     ON CONFLICT (source_item_id) DO UPDATE SET
-                         work_item_id = excluded.work_item_id,
-                         sort_order = excluded.sort_order",
-                )
-                .bind(&work_item_id)
-                .bind(source_item_id)
-                .bind(sort_order)
-                .execute(&mut *transaction)
-                .await
-                .map_err(self.sqlx_err())?;
-            }
-            self.query(
-                "UPDATE media_items
-                 SET has_available_source = 1, removed_at = NULL, updated_at = unixepoch()
-                 WHERE id = ?
-                   AND (has_available_source IS DISTINCT FROM 1 OR removed_at IS NOT NULL)",
-            )
-            .bind(&work_item_id)
-            .execute(&mut *transaction)
-            .await
-            .map_err(self.sqlx_err())?;
-            work_item_ids.insert(key, work_item_id);
-        }
-
-        let stored_collection_title = self
-            .query_scalar::<String>(
-                "SELECT collection_title FROM collection_item_references
-                 WHERE collection_provider = ? AND collection_provider_id = ?
-                 ORDER BY item_id LIMIT 1",
-            )
-            .bind(collection_provider)
-            .bind(collection_provider_id)
-            .fetch_optional(&mut *transaction)
-            .await
-            .map_err(self.sqlx_err())?;
-        let existing_collection = self
-            .query_as::<(String, String, String)>(
-                "SELECT id, item_id, title FROM collections
-                 WHERE library_id = ? AND provider = ? AND provider_id = ?",
-            )
-            .bind(GLOBAL_COLLECTION_LIBRARY_ID)
-            .bind(collection_provider)
-            .bind(collection_provider_id)
-            .fetch_optional(&mut *transaction)
-            .await
-            .map_err(self.sqlx_err())?;
-        let active_collection_title = members
-            .values()
-            .map(|member| member.collection_title.as_str())
-            .find(|title| !global_collection_title_is_placeholder(title))
-            .map(str::to_owned);
-        let stored_title_is_placeholder = stored_collection_title
-            .as_deref()
-            .is_some_and(global_collection_title_is_placeholder);
-        let stored_collection_title =
-            stored_collection_title.filter(|title| !global_collection_title_is_placeholder(title));
-        let existing_collection_title = existing_collection
-            .as_ref()
-            .map(|(_, _, title)| title)
-            .filter(|title| !global_collection_title_is_placeholder(title))
-            .cloned();
-        let collection_title = active_collection_title
-            .or(stored_collection_title)
-            .or(existing_collection_title)
-            .or_else(|| {
-                (!members.is_empty() || stored_title_is_placeholder).then(|| {
-                    global_collection_title_fallback(collection_provider, collection_provider_id)
-                })
-            });
-        if let Some(collection_title) = collection_title {
-            let is_visible = members.len() >= 2;
-            let identity_key = global_generated_identity_key(
-                "collection",
-                collection_provider,
-                collection_provider_id,
-            );
-            let collection_item_id = self
-                .ensure_global_generated_media_item(
-                    &mut transaction,
-                    GlobalGeneratedMediaItem {
-                        item_type: "BOX_SET",
-                        identity_key: &identity_key,
-                        title: &collection_title,
-                        sort_title: &collection_title.to_lowercase(),
-                        overview: None,
-                        has_available_source: is_visible,
-                    },
-                )
-                .await?;
-            self.query(
-                "INSERT INTO collections (
-                     id, item_id, library_id, provider, provider_id, title
-                 ) VALUES (?, ?, ?, ?, ?, ?)
-                 ON CONFLICT (library_id, provider, provider_id) DO UPDATE SET
-                     item_id = excluded.item_id,
-                     title = excluded.title,
-                     updated_at = unixepoch()",
-            )
-            .bind(Uuid::now_v7().to_string())
-            .bind(&collection_item_id)
-            .bind(GLOBAL_COLLECTION_LIBRARY_ID)
-            .bind(collection_provider)
-            .bind(collection_provider_id)
-            .bind(&collection_title)
-            .execute(&mut *transaction)
-            .await
-            .map_err(self.sqlx_err())?;
-            let collection_id = self
-                .query_scalar::<String>(
-                    "SELECT id FROM collections
-                     WHERE library_id = ? AND provider = ? AND provider_id = ?",
-                )
-                .bind(GLOBAL_COLLECTION_LIBRARY_ID)
-                .bind(collection_provider)
-                .bind(collection_provider_id)
-                .fetch_one(&mut *transaction)
-                .await
-                .map_err(self.sqlx_err())?;
-            self.query("DELETE FROM collection_items WHERE collection_id = ?")
-                .bind(&collection_id)
-                .execute(&mut *transaction)
-                .await
-                .map_err(self.sqlx_err())?;
-            if is_visible {
-                let mut ordered_members = members.values().collect::<Vec<_>>();
-                ordered_members.sort_by(|left, right| {
-                    left.sort_order
-                        .unwrap_or(left.production_year.unwrap_or(0))
-                        .cmp(
-                            &right
-                                .sort_order
-                                .unwrap_or(right.production_year.unwrap_or(0)),
-                        )
-                        .then_with(|| left.title.to_lowercase().cmp(&right.title.to_lowercase()))
-                        .then_with(|| left.movie_provider.cmp(&right.movie_provider))
-                        .then_with(|| left.movie_provider_id.cmp(&right.movie_provider_id))
-                });
-                for member in ordered_members {
-                    if let Some(work_item_id) = work_item_ids.get(&(
-                        member.movie_provider.clone(),
-                        member.movie_provider_id.clone(),
-                    )) {
-                        self.query(
-                            "INSERT INTO collection_items (collection_id, item_id, sort_order)
-                             VALUES (?, ?, ?)",
-                        )
-                        .bind(&collection_id)
-                        .bind(work_item_id)
-                        .bind(
-                            member
-                                .sort_order
-                                .unwrap_or(member.production_year.unwrap_or(0)),
-                        )
-                        .execute(&mut *transaction)
-                        .await
-                        .map_err(self.sqlx_err())?;
-                    }
-                }
-            }
-        }
-
-        self.query(
-            "DELETE FROM collection_sync_outbox
-             WHERE collection_provider = ? AND collection_provider_id = ? AND generation = ?",
-        )
-        .bind(collection_provider)
-        .bind(collection_provider_id)
-        .bind(expected_generation)
-        .execute(&mut *transaction)
-        .await
-        .map_err(self.sqlx_err())?;
-        transaction.commit().await.map_err(self.sqlx_err())?;
-        Ok(true)
-    }
-
-    async fn ensure_global_generated_media_item(
-        &self,
-        transaction: &mut sqlx::Transaction<'_, Any>,
-        item: GlobalGeneratedMediaItem<'_>,
-    ) -> Result<String, StorageError> {
-        let existing_id = self
-            .query_scalar::<String>("SELECT id FROM media_items WHERE identity_key = ?")
-            .bind(item.identity_key)
-            .fetch_optional(&mut **transaction)
-            .await
-            .map_err(self.sqlx_err())?;
-        let (id, already_exists) = match existing_id {
-            Some(id) => (id, true),
-            None => (Uuid::now_v7().to_string(), false),
-        };
-        if already_exists {
-            // The work item of an unchanged collection member is re-derived on every resync of
-            // that collection; the condition covers every column the statement assigns.
-            self.query(
-                "UPDATE media_items
-                 SET library_id = ?, item_type = ?, title = ?, sort_title = ?, overview = ?,
-                     production_year = NULL, identification_status = 'LOCAL_CONFIRMED',
-                     has_available_source = ?, removed_at = NULL, updated_at = unixepoch()
-                 WHERE id = ?
-                   AND (library_id IS DISTINCT FROM ?
-                        OR item_type IS DISTINCT FROM ?
-                        OR title IS DISTINCT FROM ?
-                        OR sort_title IS DISTINCT FROM ?
-                        OR overview IS DISTINCT FROM ?
-                        OR production_year IS NOT NULL
-                        OR identification_status IS DISTINCT FROM 'LOCAL_CONFIRMED'
-                        OR has_available_source IS DISTINCT FROM ?
-                        OR removed_at IS NOT NULL)",
-            )
-            .bind(GLOBAL_COLLECTION_LIBRARY_ID)
-            .bind(item.item_type)
-            .bind(item.title)
-            .bind(item.sort_title)
-            .bind(item.overview)
-            .bind(database_flag(item.has_available_source))
-            .bind(&id)
-            .bind(GLOBAL_COLLECTION_LIBRARY_ID)
-            .bind(item.item_type)
-            .bind(item.title)
-            .bind(item.sort_title)
-            .bind(item.overview)
-            .bind(database_flag(item.has_available_source))
-            .execute(&mut **transaction)
-            .await
-            .map_err(self.sqlx_err())?;
-        } else {
-            self.query(
-                "INSERT INTO media_items (
-                     id, library_id, item_type, title, sort_title, overview,
-                     identification_status, identity_key, has_available_source
-                 ) VALUES (?, ?, ?, ?, ?, ?, 'LOCAL_CONFIRMED', ?, ?)",
-            )
-            .bind(&id)
-            .bind(GLOBAL_COLLECTION_LIBRARY_ID)
-            .bind(item.item_type)
-            .bind(item.title)
-            .bind(item.sort_title)
-            .bind(item.overview)
-            .bind(item.identity_key)
-            .bind(database_flag(item.has_available_source))
-            .execute(&mut **transaction)
-            .await
-            .map_err(self.sqlx_err())?;
-        }
-        Ok(id)
     }
 
     pub(crate) async fn update_media_item_metadata(
@@ -9489,1996 +6034,6 @@ impl Database {
         .map_err(self.sqlx_err())?;
         Ok(())
     }
-
-    /// Cheap validity stamp of the cached NFO snapshot: fingerprint, byte length and update time.
-    ///
-    /// None of these require reading the (potentially large) JSON body, and all three change when
-    /// the row is rewritten or repaired, so a decoded-details cache can tell whether it is stale.
-    pub(crate) async fn media_item_nfo_validity(
-        &self,
-        item_id: &str,
-    ) -> Result<Option<(Vec<u8>, i64, i64)>, StorageError> {
-        self.query_as::<(Vec<u8>, i64, i64)>(
-            "SELECT fingerprint, bytes, updated_at
-             FROM media_item_nfo_cache
-             WHERE item_id = ? AND fingerprint IS NOT NULL",
-        )
-        .bind(item_id)
-        .fetch_optional(&self.pool)
-        .await
-        .map_err(self.sqlx_err())
-    }
-
-    /// Batch validity lookup for list pages: one cheap query instead of a JSON body per item.
-    pub(crate) async fn media_item_nfo_validities_batch(
-        &self,
-        item_ids: &[String],
-    ) -> Result<std::collections::HashMap<String, (Vec<u8>, i64, i64)>, StorageError> {
-        let mut validities = std::collections::HashMap::new();
-        for chunk in item_ids.chunks(NFO_METADATA_BATCH_SIZE) {
-            if chunk.is_empty() {
-                continue;
-            }
-            let placeholders = std::iter::repeat_n("?", chunk.len())
-                .collect::<Vec<_>>()
-                .join(", ");
-            let query = format!(
-                "SELECT item_id, fingerprint, bytes, updated_at
-                 FROM media_item_nfo_cache
-                 WHERE item_id IN ({placeholders}) AND fingerprint IS NOT NULL"
-            );
-            let mut statement =
-                self.query_as::<(String, Vec<u8>, i64, i64)>(sqlx::AssertSqlSafe(query));
-            for item_id in chunk {
-                statement = statement.bind(item_id);
-            }
-            let rows = statement
-                .fetch_all(&self.pool)
-                .await
-                .map_err(self.sqlx_err())?;
-            for (item_id, fingerprint, bytes, updated_at) in rows {
-                validities.insert(item_id, (fingerprint, bytes, updated_at));
-            }
-        }
-        Ok(validities)
-    }
-
-    /// JSON body plus its validity stamp in one query, so a cache miss does not pay a second trip.
-    pub(crate) async fn media_item_nfo_snapshot(
-        &self,
-        item_id: &str,
-    ) -> Result<Option<(String, Option<Vec<u8>>, i64, i64)>, StorageError> {
-        self.query_as::<(String, Option<Vec<u8>>, i64, i64)>(
-            "SELECT json, fingerprint, bytes, updated_at
-                 FROM media_item_nfo_cache
-                 WHERE item_id = ?",
-        )
-        .bind(item_id)
-        .fetch_optional(&self.pool)
-        .await
-        .map_err(self.sqlx_err())
-    }
-
-    /// Batch snapshot lookup for list endpoints.
-    pub(crate) async fn media_item_nfo_snapshot_batch(
-        &self,
-        item_ids: &[String],
-    ) -> Result<std::collections::HashMap<String, (String, Option<Vec<u8>>, i64, i64)>, StorageError>
-    {
-        let mut snapshots = std::collections::HashMap::new();
-        for chunk in item_ids.chunks(NFO_METADATA_BATCH_SIZE) {
-            if chunk.is_empty() {
-                continue;
-            }
-            let placeholders = std::iter::repeat_n("?", chunk.len())
-                .collect::<Vec<_>>()
-                .join(", ");
-            let query = format!(
-                "SELECT item_id, json, fingerprint, bytes, updated_at
-                 FROM media_item_nfo_cache
-                 WHERE item_id IN ({placeholders})"
-            );
-            let mut statement = self.query_as::<(String, String, Option<Vec<u8>>, i64, i64)>(
-                sqlx::AssertSqlSafe(query),
-            );
-            for item_id in chunk {
-                statement = statement.bind(item_id);
-            }
-            let rows = statement
-                .fetch_all(&self.pool)
-                .await
-                .map_err(self.sqlx_err())?;
-            for (item_id, json, fingerprint, bytes, updated_at) in rows {
-                snapshots.insert(item_id, (json, fingerprint, bytes, updated_at));
-            }
-        }
-        Ok(snapshots)
-    }
-
-    // LUX-684 consumes these bounded candidates in the background index worker.
-    #[cfg(test)]
-    pub(crate) async fn media_content_restriction_index_candidates(
-        &self,
-        after_item_id: Option<&str>,
-        limit: usize,
-    ) -> Result<Vec<MediaContentRestrictionIndexCandidate>, StorageError> {
-        if limit == 0 {
-            return Ok(Vec::new());
-        }
-        let bounded_limit = limit.min(CONTENT_RESTRICTION_INDEX_BATCH_LIMIT) as i64;
-        let query = if after_item_id.is_some() {
-            self.query_as(
-                "SELECT item.id, cache.json
-                 FROM media_items item
-                 LEFT JOIN media_item_nfo_cache cache ON cache.item_id = item.id
-                 LEFT JOIN media_content_restriction_index restriction_index
-                   ON restriction_index.item_id = item.id
-                 WHERE item.removed_at IS NULL
-                   AND restriction_index.item_id IS NULL
-                   AND item.id > ?
-                 ORDER BY item.id
-                 LIMIT ?",
-            )
-            .bind(after_item_id)
-        } else {
-            self.query_as(
-                "SELECT item.id, cache.json
-                 FROM media_items item
-                 LEFT JOIN media_item_nfo_cache cache ON cache.item_id = item.id
-                 LEFT JOIN media_content_restriction_index restriction_index
-                   ON restriction_index.item_id = item.id
-                 WHERE item.removed_at IS NULL
-                   AND restriction_index.item_id IS NULL
-                 ORDER BY item.id
-                 LIMIT ?",
-            )
-        };
-        let rows: Vec<(String, Option<String>)> = query
-            .bind(bounded_limit)
-            .fetch_all(&self.pool)
-            .await
-            .map_err(|source| StorageError::Sqlx {
-                path: self.path.clone(),
-                source,
-            })?;
-        Ok(rows
-            .into_iter()
-            .map(
-                |(item_id, nfo_metadata_json)| MediaContentRestrictionIndexCandidate {
-                    item_id,
-                    nfo_metadata_json,
-                },
-            )
-            .collect())
-    }
-
-    /// Reads the durable queue filled by the media-item triggers. Empty queues
-    /// cost one indexed lookup instead of a scan over every visible item.
-    pub(crate) async fn media_content_restriction_index_queued_candidates(
-        &self,
-        limit: usize,
-    ) -> Result<Vec<MediaContentRestrictionIndexCandidate>, StorageError> {
-        if limit == 0 {
-            return Ok(Vec::new());
-        }
-        let bounded_limit = limit.min(CONTENT_RESTRICTION_INDEX_BATCH_LIMIT) as i64;
-        let rows: Vec<(String, Option<String>)> = self
-            .query_as(
-                "SELECT item.id, cache.json
-                 FROM media_content_restriction_index_queue queue
-                 JOIN media_items item ON item.id = queue.item_id
-                 LEFT JOIN media_item_nfo_cache cache ON cache.item_id = item.id
-                 WHERE item.removed_at IS NULL
-                 ORDER BY queue.queued_at, queue.item_id
-                 LIMIT ?",
-            )
-            .bind(bounded_limit)
-            .fetch_all(&self.pool)
-            .await
-            .map_err(self.sqlx_err())?;
-        Ok(rows
-            .into_iter()
-            .map(
-                |(item_id, nfo_metadata_json)| MediaContentRestrictionIndexCandidate {
-                    item_id,
-                    nfo_metadata_json,
-                },
-            )
-            .collect())
-    }
-
-    pub(crate) async fn media_content_restriction_index_status(
-        &self,
-    ) -> Result<(i64, i64), StorageError> {
-        self.query_as(
-            "SELECT COUNT(*), COUNT(restriction_index.item_id)
-             FROM media_items item
-             LEFT JOIN media_content_restriction_index restriction_index
-               ON restriction_index.item_id = item.id
-             WHERE item.removed_at IS NULL",
-        )
-        .fetch_one(&self.pool)
-        .await
-        .map_err(self.sqlx_err())
-    }
-
-    pub(crate) async fn media_content_restriction_classifications_for_item(
-        &self,
-        item_id: &str,
-    ) -> Result<Vec<(Option<String>, Vec<String>, bool)>, StorageError> {
-        let rows = self
-            .query_as::<ContentRestrictionClassificationRow>(
-                "SELECT related.id AS related_item_id,
-                        restriction_index.item_id AS indexed_item_id,
-                        restriction_index.certification_code,
-                        restriction_tag.tag
-                 FROM media_items target
-                 JOIN media_items related
-                   ON related.id IN (target.id, target.parent_id, target.series_id)
-                 LEFT JOIN media_content_restriction_index restriction_index
-                   ON restriction_index.item_id = related.id
-                 LEFT JOIN media_content_restriction_tags restriction_tag
-                   ON restriction_tag.item_id = related.id
-                 WHERE target.id = ? AND target.removed_at IS NULL
-                   AND related.item_type IN ('MOVIE', 'SERIES', 'SEASON', 'EPISODE', 'VIDEO')
-                 ORDER BY related.id, restriction_tag.tag",
-            )
-            .bind(item_id)
-            .fetch_all(&self.pool)
-            .await
-            .map_err(self.sqlx_err())?;
-        let mut classifications = BTreeMap::new();
-        for row in rows {
-            let classification = classifications
-                .entry(row.related_item_id)
-                .or_insert_with(|| {
-                    (
-                        row.certification_code,
-                        Vec::<String>::new(),
-                        row.indexed_item_id.is_some(),
-                    )
-                });
-            if let Some(tag) = row.tag
-                && !classification.1.contains(&tag)
-            {
-                classification.1.push(tag);
-            }
-        }
-        Ok(classifications.into_values().collect())
-    }
-
-    #[cfg(test)]
-    pub(crate) async fn replace_media_content_restriction_index_if_nfo_json_matches(
-        &self,
-        item_id: &str,
-        expected_nfo_json: Option<&str>,
-        projection: &ContentRestrictionIndexProjection,
-    ) -> Result<bool, StorageError> {
-        let _write_guard = self.acquire_metadata_write_lock().await;
-        let mut transaction = self.begin_metadata_write_transaction().await?;
-        let snapshot_query = match self.backend() {
-            DatabaseBackend::Sqlite => {
-                "SELECT cache.json FROM media_items item
-                 LEFT JOIN media_item_nfo_cache cache ON cache.item_id = item.id
-                 WHERE item.id = ? AND item.removed_at IS NULL"
-            }
-            DatabaseBackend::Postgres => {
-                "SELECT cache.json FROM media_items item
-                 LEFT JOIN media_item_nfo_cache cache ON cache.item_id = item.id
-                 WHERE item.id = ? AND item.removed_at IS NULL FOR UPDATE OF item"
-            }
-        };
-        let current: Option<(Option<String>,)> = self
-            .query_as(snapshot_query)
-            .bind(item_id)
-            .fetch_optional(&mut *transaction)
-            .await
-            .map_err(self.sqlx_err())?;
-        let snapshot_matches = current
-            .as_ref()
-            .is_some_and(|(current_nfo_json,)| current_nfo_json.as_deref() == expected_nfo_json);
-        if !snapshot_matches {
-            transaction.commit().await.map_err(self.sqlx_err())?;
-            return Ok(false);
-        }
-
-        self.query("DELETE FROM media_content_restriction_tags WHERE item_id = ?")
-            .bind(item_id)
-            .execute(&mut *transaction)
-            .await
-            .map_err(self.sqlx_err())?;
-        self.query(
-            "INSERT INTO media_content_restriction_index (item_id, certification_code)
-             VALUES (?, ?)
-             ON CONFLICT (item_id) DO UPDATE SET
-                 certification_code = excluded.certification_code,
-                 indexed_at = unixepoch()",
-        )
-        .bind(item_id)
-        .bind(projection.certification_code.as_deref())
-        .execute(&mut *transaction)
-        .await
-        .map_err(self.sqlx_err())?;
-        for tag in &projection.tags {
-            self.query(
-                "INSERT INTO media_content_restriction_tags (item_id, tag)
-                 VALUES (?, ?)",
-            )
-            .bind(item_id)
-            .bind(tag)
-            .execute(&mut *transaction)
-            .await
-            .map_err(self.sqlx_err())?;
-        }
-        self.query("DELETE FROM media_content_restriction_index_queue WHERE item_id = ?")
-            .bind(item_id)
-            .execute(&mut *transaction)
-            .await
-            .map_err(self.sqlx_err())?;
-        transaction.commit().await.map_err(self.sqlx_err())?;
-        Ok(true)
-    }
-
-    /// Applies one batch of prepared projections in a single transaction. The
-    /// worker computes the projections from the NFO snapshots outside the write
-    /// transaction; this method re-checks each snapshot and only then writes the
-    /// index, tags and queue consumption together.
-    pub(crate) async fn apply_content_restriction_index_batch(
-        &self,
-        writes: &[ContentRestrictionIndexWrite],
-        invalid_item_ids: &[String],
-    ) -> Result<ContentRestrictionIndexBatchOutcome, StorageError> {
-        let mut outcome = ContentRestrictionIndexBatchOutcome::default();
-        if writes.is_empty() && invalid_item_ids.is_empty() {
-            return Ok(outcome);
-        }
-        let _write_guard = self.acquire_metadata_write_lock().await;
-        let mut transaction = self.begin_metadata_write_transaction().await?;
-        for item_id in invalid_item_ids {
-            self.query("DELETE FROM media_item_facets WHERE item_id = ?")
-                .bind(item_id)
-                .execute(&mut *transaction)
-                .await
-                .map_err(self.sqlx_err())?;
-            self.query("DELETE FROM media_content_restriction_index_queue WHERE item_id = ?")
-                .bind(item_id)
-                .execute(&mut *transaction)
-                .await
-                .map_err(self.sqlx_err())?;
-        }
-        let snapshot_query = match self.backend() {
-            DatabaseBackend::Sqlite => {
-                "SELECT cache.json, item.removed_at FROM media_items item
-                 LEFT JOIN media_item_nfo_cache cache ON cache.item_id = item.id
-                 WHERE item.id = ?"
-            }
-            DatabaseBackend::Postgres => {
-                "SELECT cache.json, item.removed_at FROM media_items item
-                 LEFT JOIN media_item_nfo_cache cache ON cache.item_id = item.id
-                 WHERE item.id = ? FOR UPDATE OF item"
-            }
-        };
-        for write in writes {
-            let current: Option<(Option<String>, Option<i64>)> = self
-                .query_as(snapshot_query)
-                .bind(&write.item_id)
-                .fetch_optional(&mut *transaction)
-                .await
-                .map_err(self.sqlx_err())?;
-            let (current_nfo_json, removed_at) = match current {
-                Some(row) => row,
-                None => {
-                    self.query(
-                        "DELETE FROM media_content_restriction_index_queue WHERE item_id = ?",
-                    )
-                    .bind(&write.item_id)
-                    .execute(&mut *transaction)
-                    .await
-                    .map_err(self.sqlx_err())?;
-                    outcome.removed += 1;
-                    continue;
-                }
-            };
-            if removed_at.is_some() {
-                self.query("DELETE FROM media_content_restriction_index_queue WHERE item_id = ?")
-                    .bind(&write.item_id)
-                    .execute(&mut *transaction)
-                    .await
-                    .map_err(self.sqlx_err())?;
-                outcome.removed += 1;
-                continue;
-            }
-            if current_nfo_json != write.expected_nfo_json {
-                // The NFO changed after the worker read it; move the queued item
-                // to the back so the next batch retries with a fresh snapshot.
-                self.query(
-                    "UPDATE media_content_restriction_index_queue
-                     SET queued_at = unixepoch() WHERE item_id = ?",
-                )
-                .bind(&write.item_id)
-                .execute(&mut *transaction)
-                .await
-                .map_err(self.sqlx_err())?;
-                outcome.stale += 1;
-                continue;
-            }
-            self.query("DELETE FROM media_content_restriction_tags WHERE item_id = ?")
-                .bind(&write.item_id)
-                .execute(&mut *transaction)
-                .await
-                .map_err(self.sqlx_err())?;
-            self.query(
-                "INSERT INTO media_content_restriction_index (item_id, certification_code)
-                 VALUES (?, ?)
-                 ON CONFLICT (item_id) DO UPDATE SET
-                     certification_code = excluded.certification_code,
-                     indexed_at = unixepoch()",
-            )
-            .bind(&write.item_id)
-            .bind(write.certification_code.as_deref())
-            .execute(&mut *transaction)
-            .await
-            .map_err(self.sqlx_err())?;
-            for tag in &write.tags {
-                self.query(
-                    "INSERT INTO media_content_restriction_tags (item_id, tag)
-                     VALUES (?, ?)",
-                )
-                .bind(&write.item_id)
-                .bind(tag)
-                .execute(&mut *transaction)
-                .await
-                .map_err(self.sqlx_err())?;
-            }
-            self.query("DELETE FROM media_item_facets WHERE item_id = ?")
-                .bind(&write.item_id)
-                .execute(&mut *transaction)
-                .await
-                .map_err(self.sqlx_err())?;
-            for facet in &write.facets {
-                self.query(
-                    "INSERT INTO media_item_facets (item_id, kind, name_key, name)
-                     VALUES (?, ?, ?, ?)
-                     ON CONFLICT (item_id, kind, name_key) DO NOTHING",
-                )
-                .bind(&write.item_id)
-                .bind(facet.kind.as_str())
-                .bind(&facet.name_key)
-                .bind(&facet.name)
-                .execute(&mut *transaction)
-                .await
-                .map_err(self.sqlx_err())?;
-            }
-            self.query("DELETE FROM media_content_restriction_index_queue WHERE item_id = ?")
-                .bind(&write.item_id)
-                .execute(&mut *transaction)
-                .await
-                .map_err(self.sqlx_err())?;
-            outcome.indexed += 1;
-        }
-        transaction.commit().await.map_err(self.sqlx_err())?;
-        Ok(outcome)
-    }
-
-    pub(crate) async fn media_item_nfo_metadata_snapshot(
-        &self,
-        item_id: &str,
-    ) -> Result<Option<(String, Option<Vec<u8>>)>, StorageError> {
-        self.query_as(
-            "SELECT cache.json, item.nfo_metadata_fingerprint
-             FROM media_items item
-             JOIN media_item_nfo_cache cache ON cache.item_id = item.id
-             WHERE item.id = ?",
-        )
-        .bind(item_id)
-        .fetch_optional(&self.pool)
-        .await
-        .map_err(self.sqlx_err())
-    }
-
-    pub(crate) async fn media_item_nfo_metadata_state(
-        &self,
-        item_id: &str,
-    ) -> Result<(bool, Option<Vec<u8>>), StorageError> {
-        self.query_as(
-            "SELECT CASE WHEN cache.item_id IS NULL THEN 0 ELSE 1 END,
-                    item.nfo_metadata_fingerprint
-             FROM media_items item
-             LEFT JOIN media_item_nfo_cache cache ON cache.item_id = item.id
-             WHERE item.id = ?",
-        )
-        .bind(item_id)
-        .fetch_optional(&self.pool)
-        .await
-        .map(|row: Option<(i64, Option<Vec<u8>>)>| {
-            row.map_or((false, None), |(has_snapshot, fingerprint)| {
-                (has_snapshot != 0, fingerprint)
-            })
-        })
-        .map_err(self.sqlx_err())
-    }
-
-    /// Drops the derived content-rating index and queues it for rebuild after the NFO snapshot
-    /// changes. The database trigger that used to do this only watched the inline column, which
-    /// this refactor stops writing.
-    pub(crate) async fn invalidate_content_restriction_index_in_transaction(
-        &self,
-        transaction: &mut sqlx::Transaction<'_, sqlx::Any>,
-        item_id: &str,
-    ) -> Result<(), StorageError> {
-        self.query("DELETE FROM media_content_restriction_index WHERE item_id = ?")
-            .bind(item_id)
-            .execute(&mut **transaction)
-            .await
-            .map_err(self.sqlx_err())?;
-        self.query(
-            "INSERT INTO media_content_restriction_index_queue (item_id)
-             VALUES (?)
-             ON CONFLICT(item_id) DO UPDATE SET queued_at = unixepoch()",
-        )
-        .bind(item_id)
-        .execute(&mut **transaction)
-        .await
-        .map(|_| ())
-        .map_err(self.sqlx_err())
-    }
-
-    /// Writes the parsed NFO projection into the side cache, leaving the legacy inline column
-    /// empty. Returns whether the snapshot content changed.
-    pub(crate) async fn upsert_media_item_nfo_cache_in_transaction(
-        &self,
-        transaction: &mut sqlx::Transaction<'_, sqlx::Any>,
-        item_id: &str,
-        json: &str,
-        fingerprint: Option<&[u8]>,
-    ) -> Result<bool, StorageError> {
-        let previous: Option<(String, Option<Vec<u8>>)> = self
-            .query_as("SELECT json, fingerprint FROM media_item_nfo_cache WHERE item_id = ?")
-            .bind(item_id)
-            .fetch_optional(&mut **transaction)
-            .await
-            .map_err(self.sqlx_err())?;
-        let json_changed = previous.as_ref().map(|(prev_json, _)| prev_json.as_str()) != Some(json);
-        let fingerprint_changed =
-            previous.as_ref().map(|(_, prev_fp)| prev_fp.as_deref()) != Some(fingerprint);
-        if !json_changed && !fingerprint_changed {
-            return Ok(false);
-        }
-        let (byte_length, now) = match self.backend() {
-            DatabaseBackend::Sqlite => ("length(CAST(? AS BLOB))", "unixepoch()"),
-            DatabaseBackend::Postgres => ("octet_length(?)", "EXTRACT(EPOCH FROM now())::BIGINT"),
-        };
-        let query = format!(
-            "INSERT INTO media_item_nfo_cache (item_id, fingerprint, json, bytes, updated_at)
-             VALUES (?, ?, ?, {byte_length}, {now})
-             ON CONFLICT(item_id) DO UPDATE SET
-                 fingerprint = excluded.fingerprint,
-                 json = excluded.json,
-                 bytes = excluded.bytes,
-                 updated_at = {now}"
-        );
-        self.query(sqlx::AssertSqlSafe(query))
-            .bind(item_id)
-            .bind(fingerprint)
-            .bind(json)
-            .bind(json)
-            .execute(&mut **transaction)
-            .await
-            .map_err(self.sqlx_err())?;
-        Ok(json_changed)
-    }
-
-    async fn update_media_item_nfo_metadata_in_transaction(
-        &self,
-        transaction: &mut sqlx::Transaction<'_, sqlx::Any>,
-        item_id: &str,
-        nfo_metadata_json: Option<&str>,
-        source_fingerprint: Option<&[u8]>,
-    ) -> Result<(), StorageError> {
-        let Some(json) = nfo_metadata_json else {
-            self.query("DELETE FROM media_item_nfo_cache WHERE item_id = ?")
-                .bind(item_id)
-                .execute(&mut **transaction)
-                .await
-                .map_err(self.sqlx_err())?;
-            self.query(
-                "UPDATE media_items
-                 SET nfo_metadata_json = NULL, nfo_metadata_fingerprint = NULL,
-                     updated_at = unixepoch()
-                 WHERE id = ?
-                   AND (nfo_metadata_json IS NOT NULL OR nfo_metadata_fingerprint IS NOT NULL)",
-            )
-            .bind(item_id)
-            .execute(&mut **transaction)
-            .await
-            .map_err(self.sqlx_err())?;
-            return Ok(());
-        };
-
-        let changed = self
-            .upsert_media_item_nfo_cache_in_transaction(
-                &mut *transaction,
-                item_id,
-                json,
-                source_fingerprint,
-            )
-            .await?;
-        let current_fingerprint: Option<Vec<u8>> = self
-            .query_as::<(Option<Vec<u8>>,)>(
-                "SELECT nfo_metadata_fingerprint FROM media_items WHERE id = ?",
-            )
-            .bind(item_id)
-            .fetch_optional(&mut **transaction)
-            .await
-            .map_err(self.sqlx_err())?
-            .and_then(|(fingerprint,)| fingerprint);
-        let fingerprint_changed = current_fingerprint.as_deref() != source_fingerprint;
-        if changed {
-            // A new snapshot invalidates the derived collection reference and content-rating
-            // index; also clear the legacy inline column so upgraded databases shrink over time.
-            self.invalidate_content_restriction_index_in_transaction(&mut *transaction, item_id)
-                .await?;
-            self.query(
-                "UPDATE media_items
-                 SET nfo_metadata_json = NULL, nfo_collection_reference_key = NULL,
-                     nfo_metadata_fingerprint = ?, updated_at = unixepoch()
-                 WHERE id = ?",
-            )
-            .bind(source_fingerprint)
-            .bind(item_id)
-            .execute(&mut **transaction)
-            .await
-            .map_err(self.sqlx_err())?;
-        } else if fingerprint_changed {
-            self.query(
-                "UPDATE media_items
-                 SET nfo_metadata_json = NULL,
-                     nfo_metadata_fingerprint = ?, updated_at = unixepoch()
-                 WHERE id = ?",
-            )
-            .bind(source_fingerprint)
-            .bind(item_id)
-            .execute(&mut **transaction)
-            .await
-            .map_err(self.sqlx_err())?;
-        } else {
-            self.query(
-                "UPDATE media_items
-                 SET nfo_metadata_json = NULL
-                 WHERE id = ? AND nfo_metadata_json IS NOT NULL",
-            )
-            .bind(item_id)
-            .execute(&mut **transaction)
-            .await
-            .map_err(self.sqlx_err())?;
-        }
-        Ok(())
-    }
-
-    /// Applies several local-NFO snapshots in one write transaction, so a scan page pays one
-    /// commit instead of one per item.
-    pub(crate) async fn update_media_item_nfo_metadata_batch(
-        &self,
-        updates: &[crate::storage::MediaItemNfoMetadataUpdate<'_>],
-    ) -> Result<(), StorageError> {
-        if updates.is_empty() {
-            return Ok(());
-        }
-        let _write_guard = self.acquire_metadata_write_lock().await;
-        let mut transaction = self.begin_metadata_write_transaction().await?;
-        for update in updates {
-            self.update_media_item_nfo_metadata_in_transaction(
-                &mut transaction,
-                update.item_id,
-                update.json,
-                update.source_fingerprint,
-            )
-            .await?;
-        }
-        transaction.commit().await.map_err(self.sqlx_err())
-    }
-
-    pub(crate) async fn update_media_item_nfo_metadata(
-        &self,
-        item_id: &str,
-        nfo_metadata_json: Option<&str>,
-        source_fingerprint: Option<&[u8]>,
-    ) -> Result<(), StorageError> {
-        let _write_guard = self.acquire_metadata_write_lock().await;
-        let mut transaction = self.begin_metadata_write_transaction().await?;
-        self.update_media_item_nfo_metadata_in_transaction(
-            &mut transaction,
-            item_id,
-            nfo_metadata_json,
-            source_fingerprint,
-        )
-        .await?;
-        transaction.commit().await.map_err(self.sqlx_err())
-    }
-
-    pub(crate) async fn clear_media_item_nfo_metadata_if_json(
-        &self,
-        item_id: &str,
-        expected_json: &str,
-    ) -> Result<(), StorageError> {
-        let _write_guard = self.acquire_metadata_write_lock().await;
-        let mut transaction = self.begin_metadata_write_transaction().await?;
-        let removed = self
-            .query("DELETE FROM media_item_nfo_cache WHERE item_id = ? AND json = ?")
-            .bind(item_id)
-            .bind(expected_json)
-            .execute(&mut *transaction)
-            .await
-            .map_err(self.sqlx_err())?;
-        if removed.rows_affected() == 1 {
-            self.invalidate_content_restriction_index_in_transaction(&mut transaction, item_id)
-                .await?;
-            self.query(
-                "UPDATE media_items
-                 SET nfo_metadata_json = NULL, nfo_metadata_fingerprint = NULL,
-                     updated_at = unixepoch()
-                 WHERE id = ?",
-            )
-            .bind(item_id)
-            .execute(&mut *transaction)
-            .await
-            .map_err(self.sqlx_err())?;
-        }
-        transaction.commit().await.map_err(self.sqlx_err())
-    }
-
-    pub(crate) async fn mark_media_item_metadata_checked(
-        &self,
-        item_id: &str,
-        metadata_fingerprint: &[u8],
-        nfo_collection_reference_key: Option<&str>,
-    ) -> Result<(), StorageError> {
-        let _write_guard = self.acquire_metadata_write_lock().await;
-        let mut transaction = self.begin_metadata_write_transaction().await?;
-        // The "NFO is still current" shortcut runs for every NFO file of every scan; when the
-        // fingerprint and collection reference are already stored, the row write (and its catalog
-        // outbox row) is pure noise.
-        self.query(
-            "UPDATE media_items
-             SET metadata_fingerprint = ?,
-                 nfo_collection_reference_key = COALESCE(?, nfo_collection_reference_key),
-                 updated_at = unixepoch()
-             WHERE id = ?
-               AND (metadata_fingerprint IS DISTINCT FROM ?
-                    OR (? IS NOT NULL AND nfo_collection_reference_key IS DISTINCT FROM ?))",
-        )
-        .bind(metadata_fingerprint)
-        .bind(nfo_collection_reference_key)
-        .bind(item_id)
-        .bind(metadata_fingerprint)
-        .bind(nfo_collection_reference_key)
-        .bind(nfo_collection_reference_key)
-        .execute(&mut *transaction)
-        .await
-        .map(|_| ())
-        .map_err(self.sqlx_err())?;
-        transaction.commit().await.map_err(self.sqlx_err())
-    }
-
-    pub(crate) async fn sync_media_item_nfo_state(
-        &self,
-        item_id: &str,
-        source_fingerprint: &[u8],
-        metadata_fingerprint: &[u8],
-    ) -> Result<(), StorageError> {
-        let _write_guard = self.acquire_metadata_write_lock().await;
-        let mut transaction = self.begin_metadata_write_transaction().await?;
-        let dropped = self
-            .query(
-                "DELETE FROM media_item_nfo_cache
-                 WHERE item_id = ? AND (fingerprint IS NULL OR fingerprint <> ?)",
-            )
-            .bind(item_id)
-            .bind(source_fingerprint)
-            .execute(&mut *transaction)
-            .await
-            .map_err(self.sqlx_err())?;
-        if dropped.rows_affected() > 0 {
-            self.invalidate_content_restriction_index_in_transaction(&mut transaction, item_id)
-                .await?;
-        }
-        // A scan re-runs this for every already current NFO file. The statement already keeps
-        // `updated_at` when nothing else changes, so it can skip the row write entirely: the write
-        // condition covers every column it assigns.
-        self.query(
-            "UPDATE media_items
-             SET nfo_metadata_json = NULL,
-                 nfo_metadata_fingerprint = CASE
-                     WHEN nfo_metadata_fingerprint IS NULL
-                       OR nfo_metadata_fingerprint <> ? THEN NULL
-                     ELSE nfo_metadata_fingerprint
-                 END,
-                 metadata_fingerprint = ?,
-                 updated_at = CASE
-                     WHEN nfo_metadata_fingerprint IS NULL
-                       OR nfo_metadata_fingerprint <> ?
-                       OR metadata_fingerprint IS NULL
-                       OR metadata_fingerprint <> ? THEN unixepoch()
-                     ELSE updated_at
-                 END
-             WHERE id = ?
-               AND (nfo_metadata_json IS NOT NULL
-                    OR (nfo_metadata_fingerprint IS NOT NULL
-                        AND nfo_metadata_fingerprint IS DISTINCT FROM ?)
-                    OR metadata_fingerprint IS DISTINCT FROM ?)",
-        )
-        .bind(source_fingerprint)
-        .bind(metadata_fingerprint)
-        .bind(source_fingerprint)
-        .bind(metadata_fingerprint)
-        .bind(item_id)
-        .bind(source_fingerprint)
-        .bind(metadata_fingerprint)
-        .execute(&mut *transaction)
-        .await
-        .map_err(self.sqlx_err())?;
-        transaction.commit().await.map_err(self.sqlx_err())
-    }
-
-    pub(crate) async fn claim_metadata_image_attempt(
-        &self,
-        item_id: &str,
-        image_type: &str,
-        candidate_key: &str,
-        now: i64,
-        claimed_until: i64,
-        force: bool,
-    ) -> Result<bool, StorageError> {
-        let _write_guard = self.acquire_metadata_write_lock().await;
-        let mut transaction = self.begin_metadata_write_transaction().await?;
-        let result = self
-            .query(
-                "INSERT INTO metadata_image_attempts (
-                item_id, image_type, candidate_key, status, attempt_count,
-                last_attempt_at, next_retry_at, claimed_until, error_code, updated_at
-            ) VALUES (?, ?, ?, 'RUNNING', 1, ?, NULL, ?, NULL, ?)
-            ON CONFLICT(item_id, image_type, candidate_key) DO UPDATE SET
-                status = 'RUNNING',
-                attempt_count = metadata_image_attempts.attempt_count + 1,
-                last_attempt_at = excluded.last_attempt_at,
-                next_retry_at = NULL,
-                claimed_until = excluded.claimed_until,
-                error_code = NULL,
-                updated_at = excluded.updated_at
-             WHERE (
-                    metadata_image_attempts.status <> 'RUNNING'
-                    OR metadata_image_attempts.claimed_until IS NULL
-                    OR metadata_image_attempts.claimed_until <= ?
-               )
-               AND (
-                    ? = 1
-                    OR (
-                        metadata_image_attempts.status <> 'UNAVAILABLE'
-                        AND (
-                            metadata_image_attempts.status <> 'FAILED'
-                            OR metadata_image_attempts.next_retry_at <= ?
-                        )
-                    )
-               )",
-            )
-            .bind(item_id)
-            .bind(image_type)
-            .bind(candidate_key)
-            .bind(now)
-            .bind(claimed_until)
-            .bind(now)
-            .bind(now)
-            .bind(database_flag(force))
-            .bind(now)
-            .execute(&mut *transaction)
-            .await
-            .map_err(self.sqlx_err())?;
-        transaction.commit().await.map_err(self.sqlx_err())?;
-        Ok(result.rows_affected() == 1)
-    }
-
-    pub(crate) async fn metadata_image_attempt_count(
-        &self,
-        item_id: &str,
-        image_type: &str,
-        candidate_key: &str,
-    ) -> Result<u32, StorageError> {
-        let count = self
-            .query_scalar::<i64>(
-                "SELECT attempt_count
-                 FROM metadata_image_attempts
-                 WHERE item_id = ? AND image_type = ? AND candidate_key = ?",
-            )
-            .bind(item_id)
-            .bind(image_type)
-            .bind(candidate_key)
-            .fetch_optional(&self.pool)
-            .await
-            .map_err(self.sqlx_err())?
-            .unwrap_or(1);
-        Ok(u32::try_from(count.max(1)).unwrap_or(u32::MAX))
-    }
-
-    pub(crate) async fn mark_metadata_images_unavailable(
-        &self,
-        item_id: &str,
-        unavailable: &[MetadataImageUnavailable<'_>],
-        now: i64,
-    ) -> Result<(), StorageError> {
-        if unavailable.is_empty() {
-            return Ok(());
-        }
-        let mut unique = Vec::with_capacity(unavailable.len());
-        let mut seen = std::collections::HashSet::with_capacity(unavailable.len());
-        for image in unavailable {
-            if seen.insert((image.image_type, image.candidate_key)) {
-                unique.push(image);
-            }
-        }
-
-        let _write_guard = self.acquire_metadata_write_lock().await;
-        let mut transaction = self.begin_metadata_write_transaction().await?;
-        for chunk in unique.chunks(100) {
-            let values = std::iter::repeat_n(
-                "(?, ?, ?, 'UNAVAILABLE', 1, ?, NULL, NULL, 'NO_IMAGE', ?)",
-                chunk.len(),
-            )
-            .collect::<Vec<_>>()
-            .join(", ");
-            let query = format!(
-                "INSERT INTO metadata_image_attempts (
-                    item_id, image_type, candidate_key, status, attempt_count,
-                    last_attempt_at, next_retry_at, claimed_until, error_code, updated_at
-                ) VALUES {values}
-                ON CONFLICT(item_id, image_type, candidate_key) DO UPDATE SET
-                    status = 'UNAVAILABLE',
-                    attempt_count = CASE
-                        WHEN metadata_image_attempts.attempt_count < 1 THEN 1
-                        ELSE metadata_image_attempts.attempt_count
-                    END,
-                    last_attempt_at = excluded.last_attempt_at,
-                    next_retry_at = NULL,
-                    claimed_until = NULL,
-                    error_code = 'NO_IMAGE',
-                    updated_at = excluded.updated_at"
-            );
-            let mut statement = self.query(sqlx::AssertSqlSafe(query));
-            for image in chunk {
-                statement = statement
-                    .bind(item_id)
-                    .bind(image.image_type)
-                    .bind(image.candidate_key)
-                    .bind(now)
-                    .bind(now);
-            }
-            statement
-                .execute(&mut *transaction)
-                .await
-                .map_err(self.sqlx_err())?;
-        }
-        transaction.commit().await.map_err(self.sqlx_err())
-    }
-
-    pub(crate) async fn finish_metadata_image_attempt(
-        &self,
-        update: MetadataImageAttemptUpdate<'_>,
-    ) -> Result<bool, StorageError> {
-        let _write_guard = self.acquire_metadata_write_lock().await;
-        let mut transaction = self.begin_metadata_write_transaction().await?;
-        let finished = self
-            .finish_metadata_image_attempt_in_transaction(&mut transaction, update)
-            .await?;
-        transaction.commit().await.map_err(self.sqlx_err())?;
-        Ok(finished)
-    }
-
-    async fn finish_metadata_image_attempt_in_transaction(
-        &self,
-        transaction: &mut sqlx::Transaction<'_, Any>,
-        update: MetadataImageAttemptUpdate<'_>,
-    ) -> Result<bool, StorageError> {
-        let result = self
-            .query(
-                "UPDATE metadata_image_attempts
-             SET status = ?, next_retry_at = ?, claimed_until = NULL,
-                 error_code = ?, updated_at = ?
-             WHERE item_id = ? AND image_type = ? AND candidate_key = ?
-               AND status = 'RUNNING'",
-            )
-            .bind(update.status)
-            .bind(update.next_retry_at)
-            .bind(update.error_code)
-            .bind(update.now)
-            .bind(update.item_id)
-            .bind(update.image_type)
-            .bind(update.candidate_key)
-            .execute(&mut **transaction)
-            .await
-            .map_err(self.sqlx_err())?;
-        Ok(result.rows_affected() == 1)
-    }
-
-    pub(crate) async fn insert_item_images_batch_at_indices(
-        &self,
-        items: &[ItemImageBatchInsert],
-    ) -> Result<usize, StorageError> {
-        const MAX_ITEMS_PER_BATCH: usize = 16;
-        const MAX_IMAGE_ROWS_PER_STATEMENT: usize = 64;
-
-        if items.is_empty() {
-            return Ok(0);
-        }
-        if items.len() > MAX_ITEMS_PER_BATCH {
-            return Err(StorageError::Conflict(
-                "local image item batch exceeds the storage limit".to_owned(),
-            ));
-        }
-        let mut item_ids = std::collections::HashSet::with_capacity(items.len());
-        let mut image_keys = std::collections::HashSet::new();
-        let mut image_count = 0_usize;
-        for item in items {
-            if item.item_id.trim().is_empty() || !item_ids.insert(item.item_id.as_str()) {
-                return Err(StorageError::Conflict(
-                    "local image item batch contains an invalid or duplicate item id".to_owned(),
-                ));
-            }
-            for image in &item.images {
-                if image.image_type.trim().is_empty()
-                    || image.image_index < 0
-                    || !image_keys.insert((
-                        item.item_id.as_str(),
-                        image.image_type.as_str(),
-                        image.image_index,
-                    ))
-                {
-                    return Err(StorageError::Conflict(
-                        "local image batch contains an invalid or duplicate image key".to_owned(),
-                    ));
-                }
-                image_count = image_count.saturating_add(1);
-            }
-        }
-        if image_count == 0 && !items.iter().any(|item| item.clear_poster_fallback) {
-            return Ok(0);
-        }
-
-        let mut image_rows = Vec::with_capacity(image_count);
-        let mut registered_paths = std::collections::HashSet::with_capacity(image_count);
-        for item in items {
-            for image in &item.images {
-                // Two indexes of one image type never share a registration path. The scanner
-                // allocates a free index per file, so a page that repeats a path is stale (a moved
-                // file whose previous row was not pruned); keep the first registration instead of
-                // writing the same file twice under two indexes. Sharing one path across types
-                // stays legal: the STRM thumbnail registers POSTER and THUMB on one file.
-                if !registered_paths.insert((
-                    item.item_id.as_str(),
-                    image.image_type.as_str(),
-                    image.local_path.as_str(),
-                )) {
-                    continue;
-                }
-                image_rows.push((&item.item_id, image));
-            }
-        }
-        let _write_guard = self.acquire_metadata_write_lock().await;
-        let mut transaction = self.begin_metadata_write_transaction().await?;
-        let mut inserted_count = 0_usize;
-        for batch in image_rows.chunks(MAX_IMAGE_ROWS_PER_STATEMENT) {
-            let values = std::iter::repeat_n("(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", batch.len())
-                .collect::<Vec<_>>()
-                .join(", ");
-            let query = format!(
-                "WITH page(
-                    id, item_id, image_type, image_index, local_path, width, height,
-                    file_size, content_tag, source, source_url
-                ) AS (VALUES {values})
-                INSERT INTO item_images (
-                    id, item_id, image_type, image_index, local_path, width, height,
-                    file_size, content_tag, source, source_url
-                )
-                SELECT id, item_id, image_type, image_index, local_path, width, height,
-                       file_size, content_tag, source, source_url
-                FROM page
-                WHERE NOT EXISTS (
-                    SELECT 1 FROM item_images existing
-                    WHERE existing.item_id = page.item_id
-                      AND existing.image_type = page.image_type
-                      AND existing.local_path = page.local_path
-                      AND existing.image_index <> page.image_index
-                )
-                ON CONFLICT(item_id, image_type, image_index) DO UPDATE SET
-                    id = excluded.id,
-                    local_path = excluded.local_path,
-                    width = excluded.width,
-                    height = excluded.height,
-                    file_size = excluded.file_size,
-                    content_tag = excluded.content_tag,
-                    source = excluded.source,
-                    source_url = excluded.source_url,
-                    updated_at = unixepoch()
-                WHERE item_images.local_path <> excluded.local_path
-                   OR COALESCE(item_images.content_tag, '') <> COALESCE(excluded.content_tag, '')
-                   OR COALESCE(item_images.width, -1) <> COALESCE(excluded.width, -1)
-                   OR COALESCE(item_images.height, -1) <> COALESCE(excluded.height, -1)
-                   OR item_images.source <> excluded.source
-                   OR COALESCE(item_images.source_url, '') <> COALESCE(excluded.source_url, '')"
-            );
-            let mut statement = self.query(sqlx::AssertSqlSafe(query));
-            for (item_id, image) in batch {
-                statement = statement
-                    .bind(Uuid::now_v7().to_string())
-                    .bind(item_id.as_str())
-                    .bind(&image.image_type)
-                    .bind(image.image_index)
-                    .bind(&image.local_path)
-                    .bind(image.width)
-                    .bind(image.height)
-                    .bind(image.file_size)
-                    .bind(&image.content_tag)
-                    .bind(&image.source)
-                    .bind(image.source_url.as_deref());
-            }
-            let result = statement
-                .execute(&mut *transaction)
-                .await
-                .map_err(self.sqlx_err())?;
-            inserted_count = inserted_count.saturating_add(result.rows_affected() as usize);
-        }
-
-        let fallback_item_ids = items
-            .iter()
-            .filter(|item| item.clear_poster_fallback)
-            .map(|item| item.item_id.as_str())
-            .collect::<Vec<_>>();
-        if !fallback_item_ids.is_empty() {
-            let placeholders = std::iter::repeat_n("?", fallback_item_ids.len())
-                .collect::<Vec<_>>()
-                .join(", ");
-            let query = format!(
-                "UPDATE media_items SET poster_fallback_required = 0
-                 WHERE id IN ({placeholders}) AND poster_fallback_required <> 0"
-            );
-            let mut statement = self.query(sqlx::AssertSqlSafe(query));
-            for item_id in fallback_item_ids {
-                statement = statement.bind(item_id);
-            }
-            if let Err(source) = statement.execute(&mut *transaction).await {
-                Self::rollback_write_transaction(transaction, "write failed").await;
-                return Err(StorageError::Sqlx {
-                    path: self.path.clone(),
-                    source,
-                });
-            }
-        }
-
-        transaction.commit().await.map_err(self.sqlx_err())?;
-        Ok(inserted_count)
-    }
-
-    #[cfg(test)]
-    pub(crate) async fn set_poster_fallback_required(
-        &self,
-        item_id: &str,
-        required: bool,
-    ) -> Result<(), StorageError> {
-        let _write_guard = self.acquire_metadata_write_lock().await;
-        let mut transaction = self.begin_metadata_write_transaction().await?;
-        self.query(
-            "UPDATE media_items
-             SET poster_fallback_required = ?
-             WHERE id = ?",
-        )
-        .bind(database_flag(required))
-        .bind(item_id)
-        .execute(&mut *transaction)
-        .await
-        .map(|_| ())
-        .map_err(self.sqlx_err())?;
-        transaction.commit().await.map_err(self.sqlx_err())
-    }
-
-    /// Upserts the image row and completes the download attempt that produced it together.
-    ///
-    /// `docs/PERFORMANCE-DB-AUDIT-HLS-SCRAPE-METADATA.md` M5 方案 1: the row and the attempt
-    /// finish used to be two commits on the metadata write lock, and a failure in between left
-    /// the image indexed while its attempt stayed `RUNNING` until the lease expired.
-    pub(crate) async fn upsert_item_image_at_index_and_finish_attempt(
-        &self,
-        item_id: &str,
-        image_type: &str,
-        image_index: i64,
-        local_path: &std::path::Path,
-        commit: ItemImageAttemptCommit<'_>,
-    ) -> Result<String, StorageError> {
-        let id = Uuid::now_v7().to_string();
-        let _write_guard = self.acquire_metadata_write_lock().await;
-        let mut transaction = self.begin_metadata_write_transaction().await?;
-        self.write_item_image_at_index_in_transaction(
-            &mut transaction,
-            ItemImageRowWrite {
-                id: &id,
-                item_id,
-                image_type,
-                image_index,
-                local_path,
-            },
-            commit.metadata,
-        )
-        .await?;
-        self.finish_metadata_image_attempt_in_transaction(&mut transaction, commit.update)
-            .await?;
-        transaction.commit().await.map_err(self.sqlx_err())?;
-        Ok(id)
-    }
-
-    pub(crate) async fn upsert_item_image_at_index(
-        &self,
-        item_id: &str,
-        image_type: &str,
-        image_index: i64,
-        local_path: &std::path::Path,
-        metadata: ItemImageMetadata<'_>,
-    ) -> Result<String, StorageError> {
-        let id = Uuid::now_v7().to_string();
-        let _write_guard = self.acquire_metadata_write_lock().await;
-        let mut transaction = self.begin_metadata_write_transaction().await?;
-        self.write_item_image_at_index_in_transaction(
-            &mut transaction,
-            ItemImageRowWrite {
-                id: &id,
-                item_id,
-                image_type,
-                image_index,
-                local_path,
-            },
-            metadata,
-        )
-        .await?;
-        transaction.commit().await.map_err(self.sqlx_err())?;
-        Ok(id)
-    }
-
-    async fn write_item_image_at_index_in_transaction(
-        &self,
-        transaction: &mut sqlx::Transaction<'_, Any>,
-        row: ItemImageRowWrite<'_>,
-        metadata: ItemImageMetadata<'_>,
-    ) -> Result<(), StorageError> {
-        // The writer picked its target from a snapshot taken before this transaction. A scan can
-        // register the same file for another index of the same type in between (the two paths use
-        // different locks), so the upsert re-checks inside the transaction and refuses to make a
-        // second row share the path. Sharing across image types stays legal (STRM thumbnails).
-        let local_path = row.local_path.to_string_lossy();
-        let result = self
-            .query(
-                "WITH candidate(
-                    id, item_id, image_type, image_index, local_path, width, height,
-                    file_size, content_tag, source, source_url
-                ) AS (VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?))
-                INSERT INTO item_images (
-                    id, item_id, image_type, image_index, local_path, width, height,
-                    file_size, content_tag, source, source_url
-                )
-                SELECT id, item_id, image_type, image_index, local_path, width, height,
-                       file_size, content_tag, source, source_url
-                FROM candidate
-                WHERE NOT EXISTS (
-                    SELECT 1 FROM item_images existing
-                    WHERE existing.item_id = candidate.item_id
-                      AND existing.image_type = candidate.image_type
-                      AND existing.local_path = candidate.local_path
-                      AND existing.image_index <> candidate.image_index
-                )
-                ON CONFLICT(item_id, image_type, image_index) DO UPDATE SET
-                    id = excluded.id,
-                    local_path = excluded.local_path,
-                    width = excluded.width,
-                    height = excluded.height,
-                    file_size = excluded.file_size,
-                    content_tag = excluded.content_tag,
-                    source = excluded.source,
-                    source_url = excluded.source_url,
-                    updated_at = unixepoch()",
-            )
-            .bind(row.id)
-            .bind(row.item_id)
-            .bind(row.image_type)
-            .bind(row.image_index)
-            .bind(local_path.as_ref())
-            .bind(metadata.width)
-            .bind(metadata.height)
-            .bind(metadata.file_size)
-            .bind(metadata.content_tag)
-            .bind(metadata.source)
-            .bind(metadata.source_url)
-            .bind(row.item_id)
-            .bind(row.image_type)
-            .bind(local_path.as_ref())
-            .bind(row.image_index)
-            .execute(&mut **transaction)
-            .await
-            .map_err(self.sqlx_err())?;
-        if result.rows_affected() == 0 {
-            return Err(StorageError::Conflict(
-                "image path is already registered by another index of the same image type"
-                    .to_owned(),
-            ));
-        }
-        Ok(())
-    }
-
-    pub(crate) async fn list_item_image_candidates(
-        &self,
-        item_id: &str,
-        image_type: &str,
-        image_index: i64,
-    ) -> Result<Vec<StoredItemImageCandidate>, StorageError> {
-        self.query_as::<ItemImageCandidateRow>(
-            "SELECT ii.id, ii.image_type, ii.local_path, lr.canonical_path AS root_path,
-                    ii.content_tag, ii.width, ii.height
-             FROM item_images ii
-             JOIN media_items mi ON mi.id = ii.item_id
-             JOIN libraries l ON l.id = mi.library_id AND l.is_enabled = 1
-             JOIN library_roots lr ON lr.library_id = mi.library_id
-             WHERE ii.item_id = ? AND ii.image_type = ? AND ii.image_index = ?
-             ORDER BY lr.canonical_path",
-        )
-        .bind(item_id)
-        .bind(image_type)
-        .bind(image_index)
-        .fetch_all(&self.pool)
-        .await
-        .map(|rows| {
-            rows.into_iter()
-                .map(StoredItemImageCandidate::from)
-                .collect()
-        })
-        .map_err(self.sqlx_err())
-    }
-
-    pub(crate) async fn list_existing_item_image_source_urls(
-        &self,
-        item_id: &str,
-        image_type: &str,
-        source_urls: &[String],
-    ) -> Result<std::collections::HashSet<String>, StorageError> {
-        const MAX_SOURCE_URLS_PER_QUERY: usize = 100;
-
-        let mut existing = std::collections::HashSet::new();
-        for chunk in source_urls.chunks(MAX_SOURCE_URLS_PER_QUERY) {
-            let unique_urls = chunk
-                .iter()
-                .map(String::as_str)
-                .collect::<std::collections::HashSet<_>>();
-            if unique_urls.is_empty() {
-                continue;
-            }
-            let placeholders = std::iter::repeat_n("?", unique_urls.len())
-                .collect::<Vec<_>>()
-                .join(", ");
-            let query = format!(
-                "SELECT source_url FROM item_images
-                 WHERE item_id = ? AND image_type = ?
-                   AND source_url IN ({placeholders})"
-            );
-            let mut statement = self.query_scalar::<String>(sqlx::AssertSqlSafe(query));
-            statement = statement.bind(item_id).bind(image_type);
-            for source_url in unique_urls {
-                statement = statement.bind(source_url);
-            }
-            existing.extend(
-                statement
-                    .fetch_all(&self.pool)
-                    .await
-                    .map_err(self.sqlx_err())?,
-            );
-        }
-        Ok(existing)
-    }
-
-    pub(crate) async fn list_item_images(
-        &self,
-        item_id: &str,
-    ) -> Result<Vec<StoredItemImage>, StorageError> {
-        self.query(
-            "SELECT ii.id, ii.item_id, ii.image_type, ii.image_index,
-                    ii.local_path, ii.file_size, ii.content_tag, ii.source,
-                    MIN(lr.canonical_path) AS root_path
-             FROM item_images ii
-             JOIN media_items mi ON mi.id = ii.item_id
-             LEFT JOIN library_roots lr ON lr.library_id = mi.library_id
-             WHERE ii.item_id = ?
-             GROUP BY ii.id
-             ORDER BY ii.image_type, ii.image_index, ii.id",
-        )
-        .bind(item_id)
-        .fetch_all(&self.pool)
-        .await
-        .map_err(self.sqlx_err())?
-        .into_iter()
-        .map(stored_item_image)
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(self.sqlx_err())
-    }
-
-    pub(crate) async fn list_item_images_by_ids(
-        &self,
-        item_ids: &[String],
-    ) -> Result<HashMap<String, Vec<StoredItemImage>>, StorageError> {
-        let mut images_by_item = HashMap::<String, Vec<StoredItemImage>>::new();
-        for chunk in item_ids.chunks(500) {
-            if chunk.is_empty() {
-                continue;
-            }
-            let placeholders = std::iter::repeat_n("?", chunk.len())
-                .collect::<Vec<_>>()
-                .join(", ");
-            let query = format!(
-                "SELECT ii.id, ii.item_id, ii.image_type, ii.image_index,
-                        ii.local_path, ii.file_size, ii.content_tag, ii.source,
-                        MIN(lr.canonical_path) AS root_path
-                 FROM item_images ii
-                 JOIN media_items mi ON mi.id = ii.item_id
-                 LEFT JOIN library_roots lr ON lr.library_id = mi.library_id
-                 WHERE ii.item_id IN ({placeholders})
-                 GROUP BY ii.id
-                 ORDER BY ii.item_id, ii.image_type, ii.image_index, ii.id"
-            );
-            let mut statement = self.query(sqlx::AssertSqlSafe(query));
-            for item_id in chunk {
-                statement = statement.bind(item_id);
-            }
-            let rows = statement
-                .fetch_all(&self.pool)
-                .await
-                .map_err(self.sqlx_err())?;
-            for row in rows {
-                let image = stored_item_image(row).map_err(self.sqlx_err())?;
-                images_by_item
-                    .entry(image.item_id.clone())
-                    .or_default()
-                    .push(image);
-            }
-        }
-        Ok(images_by_item)
-    }
-
-    pub(crate) async fn list_item_image_path_conflicts(
-        &self,
-    ) -> Result<Vec<StoredItemImagePathConflict>, StorageError> {
-        self.query_as::<ItemImagePathConflictRow>(
-            "SELECT ii.id, ii.item_id, ii.image_type, ii.local_path
-             FROM item_images ii
-             JOIN media_items mi ON mi.id = ii.item_id
-             WHERE mi.item_type = 'EPISODE'
-               AND ii.image_type IN ('FANART', 'THUMB')
-               AND EXISTS (
-                   SELECT 1
-                   FROM item_images other
-                   WHERE other.item_id = ii.item_id
-                     AND other.local_path = ii.local_path
-                     AND other.image_type IN ('FANART', 'THUMB')
-                     AND other.image_type <> ii.image_type
-               )
-             ORDER BY ii.item_id, ii.local_path, ii.image_type, ii.image_index, ii.id",
-        )
-        .fetch_all(&self.pool)
-        .await
-        .map(|rows| {
-            rows.into_iter()
-                .map(StoredItemImagePathConflict::from)
-                .collect()
-        })
-        .map_err(self.sqlx_err())
-    }
-
-    pub(crate) async fn item_image_path_is_in_use(
-        &self,
-        item_id: &str,
-        local_path: &std::path::Path,
-        excluded_image_id: &str,
-    ) -> Result<bool, StorageError> {
-        self.query_scalar::<i64>(
-            "SELECT CASE WHEN EXISTS (
-                 SELECT 1
-                 FROM item_images
-                 WHERE item_id = ? AND local_path = ? AND id <> ?
-             ) THEN 1 ELSE 0 END",
-        )
-        .bind(item_id)
-        .bind(local_path.to_string_lossy().as_ref())
-        .bind(excluded_image_id)
-        .fetch_one(&self.pool)
-        .await
-        .map(|value| value != 0)
-        .map_err(self.sqlx_err())
-    }
-
-    pub(crate) async fn update_item_image_local_path(
-        &self,
-        image_id: &str,
-        local_path: &std::path::Path,
-    ) -> Result<bool, StorageError> {
-        let _write_guard = self.acquire_metadata_write_lock().await;
-        let mut transaction = self.begin_metadata_write_transaction().await?;
-        let result = self
-            .query(
-                "UPDATE item_images
-                 SET local_path = ?, updated_at = unixepoch()
-                 WHERE id = ?",
-            )
-            .bind(local_path.to_string_lossy().as_ref())
-            .bind(image_id)
-            .execute(&mut *transaction)
-            .await
-            .map_err(self.sqlx_err())?;
-        transaction.commit().await.map_err(self.sqlx_err())?;
-        Ok(result.rows_affected() == 1)
-    }
-
-    pub(crate) async fn find_primary_image_dimensions(
-        &self,
-        item_id: &str,
-    ) -> Result<Option<(i32, i32)>, StorageError> {
-        self.query_as::<(i32, i32)>(
-            "SELECT width, height
-             FROM item_images
-             WHERE item_id = ? AND image_type = 'POSTER' AND image_index = 0
-               AND width IS NOT NULL AND height IS NOT NULL",
-        )
-        .bind(item_id)
-        .fetch_optional(&self.pool)
-        .await
-        .map_err(self.sqlx_err())
-    }
-
-    pub(crate) async fn set_item_image_dimensions(
-        &self,
-        item_id: &str,
-        image_type: &str,
-        image_index: i64,
-        width: i32,
-        height: i32,
-    ) -> Result<(), StorageError> {
-        let _write_guard = self.acquire_metadata_write_lock().await;
-        let mut transaction = self.begin_metadata_write_transaction().await?;
-        self.query(
-            "UPDATE item_images
-             SET width = ?, height = ?, updated_at = unixepoch()
-             WHERE item_id = ? AND image_type = ? AND image_index = ?",
-        )
-        .bind(width)
-        .bind(height)
-        .bind(item_id)
-        .bind(image_type)
-        .bind(image_index)
-        .execute(&mut *transaction)
-        .await
-        .map(|_| ())
-        .map_err(self.sqlx_err())?;
-        transaction.commit().await.map_err(self.sqlx_err())
-    }
-
-    pub(crate) async fn list_catalog_image_tags_by_ids(
-        &self,
-        item_ids: &[String],
-    ) -> Result<HashMap<String, Vec<StoredCatalogImageTag>>, StorageError> {
-        let mut tags = HashMap::with_capacity(item_ids.len());
-        for item_ids in item_ids.chunks(500) {
-            if item_ids.is_empty() {
-                continue;
-            }
-            let placeholders = std::iter::repeat_n("?", item_ids.len())
-                .collect::<Vec<_>>()
-                .join(", ");
-            let query = format!(
-                "SELECT item_id, id, image_type, image_index
-                 FROM item_images
-                 WHERE item_id IN ({placeholders})
-                 ORDER BY item_id, image_type, image_index, id"
-            );
-            let mut statement = self.query_as::<CatalogImageTagRow>(sqlx::AssertSqlSafe(query));
-            for item_id in item_ids {
-                statement = statement.bind(item_id);
-            }
-            let rows = statement
-                .fetch_all(&self.pool)
-                .await
-                .map_err(self.sqlx_err())?;
-            for row in rows {
-                tags.entry(row.item_id.clone())
-                    .or_insert_with(Vec::new)
-                    .push(StoredCatalogImageTag::from(row));
-            }
-        }
-        Ok(tags)
-    }
-
-    pub(crate) async fn item_image_path_is_shared(
-        &self,
-        local_path: &str,
-        image_id: &str,
-    ) -> Result<bool, StorageError> {
-        self.query_scalar(
-            "SELECT CASE WHEN EXISTS (
-                 SELECT 1 FROM item_images
-                 WHERE local_path = ? AND id <> ?
-             ) THEN 1 ELSE 0 END",
-        )
-        .bind(local_path)
-        .bind(image_id)
-        .fetch_one(&self.pool)
-        .await
-        .map(|value: i64| value != 0)
-        .map_err(self.sqlx_err())
-    }
-
-    pub(crate) async fn list_random_library_poster_paths(
-        &self,
-        library_id: &str,
-        limit: i64,
-    ) -> Result<Vec<StoredLibraryPoster>, StorageError> {
-        self.query_as::<LibraryPosterRow>(
-            "SELECT ii.item_id, ii.local_path, lr.canonical_path AS root_path
-             FROM item_images ii
-             JOIN media_items mi ON mi.id = ii.item_id
-             JOIN library_roots lr ON lr.library_id = mi.library_id
-             WHERE mi.library_id = ?
-               AND mi.removed_at IS NULL
-               AND ii.image_type = 'POSTER'
-               AND ii.image_index = 0
-             GROUP BY ii.item_id, ii.local_path, lr.canonical_path
-             ORDER BY random()
-             LIMIT ?",
-        )
-        .bind(library_id)
-        .bind(limit)
-        .fetch_all(&self.pool)
-        .await
-        .map(|rows| rows.into_iter().map(StoredLibraryPoster::from).collect())
-        .map_err(self.sqlx_err())
-    }
-
-    pub(crate) async fn find_item_image(
-        &self,
-        item_id: &str,
-        image_id: &str,
-    ) -> Result<Option<StoredItemImage>, StorageError> {
-        self.query(
-            "SELECT ii.id, ii.item_id, ii.image_type, ii.image_index,
-                    ii.local_path, ii.file_size, ii.content_tag, ii.source,
-                    MIN(lr.canonical_path) AS root_path
-             FROM item_images ii
-             JOIN media_items mi ON mi.id = ii.item_id
-             LEFT JOIN library_roots lr ON lr.library_id = mi.library_id
-             WHERE ii.item_id = ? AND ii.id = ?
-             GROUP BY ii.id",
-        )
-        .bind(item_id)
-        .bind(image_id)
-        .fetch_optional(&self.pool)
-        .await
-        .map_err(self.sqlx_err())?
-        .map(stored_item_image)
-        .transpose()
-        .map_err(self.sqlx_err())
-    }
-
-    pub(crate) async fn delete_item_image(
-        &self,
-        item_id: &str,
-        image_id: &str,
-    ) -> Result<bool, StorageError> {
-        let _write_guard = self.acquire_metadata_write_lock().await;
-        let mut transaction = self.begin_metadata_write_transaction().await?;
-        let result = self
-            .query("DELETE FROM item_images WHERE item_id = ? AND id = ?")
-            .bind(item_id)
-            .bind(image_id)
-            .execute(&mut *transaction)
-            .await
-            .map_err(self.sqlx_err())?;
-        transaction.commit().await.map_err(self.sqlx_err())?;
-        Ok(result.rows_affected() == 1)
-    }
-
-    pub(crate) async fn create_access_token(
-        &self,
-        token: NewAccessToken<'_>,
-    ) -> Result<(), StorageError> {
-        let expires_at = current_unix_timestamp().saturating_add(EMBY_ACCESS_TOKEN_TTL_SECONDS);
-        self.query(
-            "INSERT INTO access_tokens (
-                id, token_hash, user_id, device_id, client_name,
-                device_name, client_version, device_type, expires_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-        )
-        .bind(token.id)
-        .bind(token.token_hash)
-        .bind(token.user_id)
-        .bind(token.device_id)
-        .bind(token.client_name)
-        .bind(token.device_name)
-        .bind(token.client_version)
-        .bind(token.device_type)
-        .bind(expires_at)
-        .execute(&self.pool)
-        .await
-        .map(|_| ())
-        .map_err(self.sqlx_err())
-    }
-
-    pub(crate) async fn revoke_access_token(&self, token_hash: &[u8]) -> Result<(), StorageError> {
-        self.query(
-            "UPDATE access_tokens
-             SET revoked_at = unixepoch(), updated_at = unixepoch()
-             WHERE token_hash = ? AND revoked_at IS NULL",
-        )
-        .bind(token_hash)
-        .execute(&self.pool)
-        .await
-        .map_err(self.sqlx_err())?;
-        // A revocation must reach the next request instead of waiting for the principal cache TTL.
-        self.auth_cache().invalidate_credentials();
-        Ok(())
-    }
-
-    pub(crate) async fn has_valid_access_token(
-        &self,
-        token_hash: &[u8],
-    ) -> Result<bool, StorageError> {
-        self.query_scalar(
-            "SELECT CASE WHEN EXISTS(
-                SELECT 1 FROM access_tokens
-                WHERE token_hash = ? AND revoked_at IS NULL AND scope = 'FULL'
-                  AND (expires_at IS NULL OR expires_at > unixepoch())
-            ) THEN 1 ELSE 0 END",
-        )
-        .bind(token_hash)
-        .fetch_one(&self.pool)
-        .await
-        .map(|value: i64| value != 0)
-        .map_err(self.sqlx_err())
-    }
-
-    pub(crate) async fn create_web_session(
-        &self,
-        id: &str,
-        user_id: &str,
-        session_token_hash: &[u8],
-        csrf_token_hash: &[u8],
-        lifetime_seconds: i64,
-    ) -> Result<(), StorageError> {
-        self.create_web_session_with_device(
-            id,
-            user_id,
-            session_token_hash,
-            csrf_token_hash,
-            None,
-            lifetime_seconds,
-        )
-        .await
-    }
-
-    pub(crate) async fn create_web_session_with_device(
-        &self,
-        id: &str,
-        user_id: &str,
-        session_token_hash: &[u8],
-        csrf_token_hash: &[u8],
-        device_id: Option<&str>,
-        lifetime_seconds: i64,
-    ) -> Result<(), StorageError> {
-        self.query(
-            "INSERT INTO web_sessions (
-                id, user_id, session_token_hash, csrf_token_hash, expires_at, device_id
-            ) VALUES (?, ?, ?, ?, unixepoch() + ?, ?)",
-        )
-        .bind(id)
-        .bind(user_id)
-        .bind(session_token_hash)
-        .bind(csrf_token_hash)
-        .bind(lifetime_seconds)
-        .bind(device_id)
-        .execute(&self.pool)
-        .await
-        .map(|_| ())
-        .map_err(self.sqlx_err())
-    }
-
-    pub(crate) async fn find_web_session(
-        &self,
-        session_token_hash: &[u8],
-    ) -> Result<Option<StoredWebSession>, StorageError> {
-        self.query_as::<WebSessionRow>(
-            "SELECT ws.csrf_token_hash, ws.device_id, u.id AS user_id,
-                    u.username_normalized, u.display_name, u.has_password,
-                    u.is_disabled, u.is_admin, u.can_manage_server,
-                    u.can_remote_access, u.can_download, u.last_login_at,
-                    COALESCE(
-                        (SELECT MAX(COALESCE(at.last_seen_at, at.created_at))
-                         FROM access_tokens at WHERE at.user_id = u.id),
-                        u.last_login_at
-                    ) AS last_activity_at
-             FROM web_sessions ws
-             JOIN users u ON u.id = ws.user_id
-             WHERE ws.session_token_hash = ?
-               AND ws.revoked_at IS NULL
-               AND ws.expires_at > unixepoch()",
-        )
-        .bind(session_token_hash)
-        .fetch_optional(&self.pool)
-        .await
-        .map(|row| row.map(StoredWebSession::from))
-        .map_err(self.sqlx_err())
-    }
-
-    pub(crate) async fn revoke_web_session(
-        &self,
-        session_token_hash: &[u8],
-    ) -> Result<(), StorageError> {
-        self.query(
-            "UPDATE web_sessions
-             SET revoked_at = unixepoch(), updated_at = unixepoch()
-             WHERE session_token_hash = ? AND revoked_at IS NULL",
-        )
-        .bind(session_token_hash)
-        .execute(&self.pool)
-        .await
-        .map_err(self.sqlx_err())?;
-        self.auth_cache().invalidate_credentials();
-        Ok(())
-    }
-
-    /// Revokes every active web session of a user, optionally keeping the caller's own session.
-    pub(crate) async fn revoke_all_web_sessions_for_user(
-        &self,
-        user_id: &str,
-        keep_session_token_hash: Option<&[u8]>,
-    ) -> Result<u64, StorageError> {
-        let statement = match keep_session_token_hash {
-            Some(keep) => self
-                .query(
-                    "UPDATE web_sessions
-                     SET revoked_at = unixepoch(), updated_at = unixepoch()
-                     WHERE user_id = ? AND revoked_at IS NULL AND session_token_hash <> ?",
-                )
-                .bind(user_id)
-                .bind(keep),
-            None => self
-                .query(
-                    "UPDATE web_sessions
-                     SET revoked_at = unixepoch(), updated_at = unixepoch()
-                     WHERE user_id = ? AND revoked_at IS NULL",
-                )
-                .bind(user_id),
-        };
-        let revoked = statement
-            .execute(&self.pool)
-            .await
-            .map_err(self.sqlx_err())?
-            .rows_affected();
-        if revoked > 0 {
-            self.auth_cache().invalidate_credentials();
-            self.auth_cache().invalidate_users();
-        }
-        Ok(revoked)
-    }
-
-    pub(crate) async fn list_web_session_summaries(
-        &self,
-        user_id: &str,
-        current_session_token_hash: &[u8],
-    ) -> Result<Vec<StoredWebSessionSummary>, StorageError> {
-        self.query_as::<WebSessionSummaryRow>(
-            "SELECT id, created_at, updated_at, expires_at, last_seen_at,
-                    session_token_hash = ? AS is_current
-             FROM web_sessions
-             WHERE user_id = ? AND revoked_at IS NULL AND expires_at > unixepoch()
-             ORDER BY updated_at DESC, id DESC",
-        )
-        .bind(current_session_token_hash)
-        .bind(user_id)
-        .fetch_all(&self.pool)
-        .await
-        .map(|rows| {
-            rows.into_iter()
-                .map(StoredWebSessionSummary::from)
-                .collect()
-        })
-        .map_err(self.sqlx_err())
-    }
-
-    pub(crate) async fn list_web_session_summaries_page(
-        &self,
-        user_id: &str,
-        current_session_token_hash: &[u8],
-        page_size: i64,
-        offset: i64,
-    ) -> Result<(Vec<StoredWebSessionSummary>, i64), StorageError> {
-        let page_size = page_size.clamp(1, 100);
-        let offset = offset.max(0);
-        let total_count = self
-            .query_scalar(
-                "SELECT COUNT(*) FROM web_sessions
-                 WHERE user_id = ? AND revoked_at IS NULL AND expires_at > unixepoch()",
-            )
-            .bind(user_id)
-            .fetch_one(&self.pool)
-            .await
-            .map_err(self.sqlx_err())?;
-        let sessions = self
-            .query_as::<WebSessionSummaryRow>(
-                "SELECT id, created_at, updated_at, expires_at, last_seen_at,
-                        session_token_hash = ? AS is_current
-                 FROM web_sessions
-                 WHERE user_id = ? AND revoked_at IS NULL AND expires_at > unixepoch()
-                 ORDER BY updated_at DESC, id DESC
-                 LIMIT ? OFFSET ?",
-            )
-            .bind(current_session_token_hash)
-            .bind(user_id)
-            .bind(page_size)
-            .bind(offset)
-            .fetch_all(&self.pool)
-            .await
-            .map(|rows| {
-                rows.into_iter()
-                    .map(StoredWebSessionSummary::from)
-                    .collect()
-            })
-            .map_err(self.sqlx_err())?;
-        Ok((sessions, total_count))
-    }
-
-    pub(crate) async fn revoke_web_session_by_id(
-        &self,
-        user_id: &str,
-        session_id: &str,
-    ) -> Result<bool, StorageError> {
-        let revoked = self
-            .query(
-                "UPDATE web_sessions
-                 SET revoked_at = unixepoch(), updated_at = unixepoch()
-                 WHERE id = ? AND user_id = ? AND revoked_at IS NULL
-                   AND expires_at > unixepoch()",
-            )
-            .bind(session_id)
-            .bind(user_id)
-            .execute(&self.pool)
-            .await
-            .map_err(self.sqlx_err())?
-            .rows_affected()
-            == 1;
-        if revoked {
-            self.auth_cache().invalidate_credentials();
-            self.auth_cache().invalidate_users();
-        }
-        Ok(revoked)
-    }
-
-    pub(crate) async fn is_active_web_session_token(
-        &self,
-        user_id: &str,
-        session_id: &str,
-        session_token_hash: &[u8],
-    ) -> Result<bool, StorageError> {
-        self.query_scalar(
-            "SELECT CASE WHEN EXISTS(
-                SELECT 1 FROM web_sessions
-                WHERE user_id = ? AND id = ? AND session_token_hash = ?
-                  AND revoked_at IS NULL AND expires_at > unixepoch()
-            ) THEN 1 ELSE 0 END",
-        )
-        .bind(user_id)
-        .bind(session_id)
-        .bind(session_token_hash)
-        .fetch_one(&self.pool)
-        .await
-        .map(|value: i64| value != 0)
-        .map_err(self.sqlx_err())
-    }
 }
 
 /// Which columns a catalog list statement hydrates for every row.
@@ -11854,12 +6409,8 @@ fn catalog_list_union_selected_sql<'a>(
 fn watch_history_candidate_clause<'a>(
     query: &WatchHistoryQuery<'a>,
 ) -> (String, Vec<CatalogBind<'a>>) {
-    let item_type_placeholders = std::iter::repeat_n("?", query.item_types.len())
-        .collect::<Vec<_>>()
-        .join(", ");
-    let library_placeholders = std::iter::repeat_n("?", query.library_ids.len())
-        .collect::<Vec<_>>()
-        .join(", ");
+    let item_type_placeholders = sql_placeholders(query.item_types.len());
+    let library_placeholders = sql_placeholders(query.library_ids.len());
     let mut binds = Vec::with_capacity(query.item_types.len() + query.library_ids.len() + 4);
     binds.push(CatalogBind::Text(query.user_id));
     binds.extend(
@@ -11881,14 +6432,6 @@ fn watch_history_candidate_clause<'a>(
     );
     append_content_restriction_predicate(&mut clause, &mut binds, query.content_restrictions);
     (clause, binds)
-}
-
-fn global_generated_identity_key(kind: &str, provider: &str, provider_id: &str) -> String {
-    format!(
-        "lux-global-{kind}:{}:{provider}:{}:{provider_id}",
-        provider.len(),
-        provider_id.len()
-    )
 }
 
 /// Restricts a query over `filesystem_entries fe` to the entries touched by the paths of one
@@ -11981,11 +6524,13 @@ mod tests {
         assert_eq!(super::nfo_reconciliation_lock_clause(false), "");
     }
 
-    use super::{
-        CatalogRowProjection, Database, GLOBAL_COLLECTION_LIBRARY_ID,
+    use super::super::recommendations::{
         RECOMMENDATION_STATS_CLEANUP_QUERY, RECOMMENDATION_STATS_FINGERPRINT_QUERY,
-        StoredCatalogRow, filtered_catalog_list_query,
-        postgres_recent_catalog_rows_by_library_query, sqlite_recent_catalog_rows_by_library_query,
+    };
+    use super::{
+        CatalogRowProjection, Database, GLOBAL_COLLECTION_LIBRARY_ID, StoredCatalogRow,
+        filtered_catalog_list_query, postgres_recent_catalog_rows_by_library_query,
+        sqlite_recent_catalog_rows_by_library_query,
     };
     use crate::storage::repository::{CatalogFilterQuery, CatalogSort};
 
@@ -12720,7 +7265,7 @@ mod tests {
             )
             .execute(database.pool())
             .await?;
-        assert!(database.refresh_recommendation_stats_if_needed().await?);
+        assert!(database.refresh_recommendation_stats_if_needed(7).await?);
         let fingerprint: Option<String> = sqlx::query_scalar(
             "SELECT source_fingerprint FROM recommendation_stats_state WHERE id = 1",
         )
@@ -12732,7 +7277,7 @@ mod tests {
         sqlx::query("UPDATE recommendation_stats_state SET batch_key = batch_key - 1")
             .execute(database.pool())
             .await?;
-        assert!(!database.refresh_recommendation_stats_if_needed().await?);
+        assert!(!database.refresh_recommendation_stats_if_needed(7).await?);
 
         // A new item changes the fingerprint and forces a refresh.
         database
@@ -12749,7 +7294,7 @@ mod tests {
         sqlx::query("UPDATE recommendation_stats_state SET batch_key = batch_key - 1")
             .execute(database.pool())
             .await?;
-        assert!(database.refresh_recommendation_stats_if_needed().await?);
+        assert!(database.refresh_recommendation_stats_if_needed(7).await?);
         Ok(())
     }
 
@@ -15176,6 +9721,7 @@ mod series_metadata_source_row_decoding_tests {
 /// Decoding tests for the chapter-detection source and pending-item projections.
 #[cfg(test)]
 mod chapter_detection_row_decoding_tests {
+    use super::super::chapters::{ChapterDetectionItemRow, ChapterDetectionSourceRow};
     use super::*;
 
     async fn insert_detection_fixture(
@@ -15322,6 +9868,7 @@ mod chapter_detection_row_decoding_tests {
 /// Decoding tests for the global collection card, source and member projections.
 #[cfg(test)]
 mod global_collection_row_decoding_tests {
+    use super::super::global_collections::{GlobalCollectionCardRow, GlobalCollectionSourceRow};
     use super::*;
 
     async fn insert_global_collection_fixture(
@@ -15506,7 +10053,7 @@ mod nfo_cache_row_decoding_tests {
 /// Decoding test for the content-restriction classification projection.
 #[cfg(test)]
 mod content_restriction_classification_row_decoding_tests {
-    use super::*;
+    use super::super::nfo_index::ContentRestrictionClassificationRow;
 
     #[tokio::test]
     async fn classification_rows_decode_related_certifications_and_tags()
@@ -15583,6 +10130,9 @@ mod content_restriction_classification_row_decoding_tests {
 /// lookup.
 #[cfg(test)]
 mod item_image_row_decoding_tests {
+    use super::super::item_images::{
+        CatalogImageTagRow, ItemImageCandidateRow, ItemImagePathConflictRow, LibraryPosterRow,
+    };
     use super::*;
 
     async fn insert_image_fixture(database: &Database) -> Result<(), Box<dyn std::error::Error>> {
@@ -15718,7 +10268,7 @@ mod item_image_row_decoding_tests {
 /// Decoding tests for the web session projection and the two session summary pages.
 #[cfg(test)]
 mod web_session_row_decoding_tests {
-    use super::*;
+    use super::super::auth_sessions::{WebSessionRow, WebSessionSummaryRow};
 
     #[tokio::test]
     async fn web_session_rows_decode_authorization_flags_and_summaries()

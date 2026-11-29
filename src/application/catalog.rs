@@ -119,8 +119,8 @@ pub enum ReadModelMode {
 }
 
 impl ReadModelMode {
-    pub fn from_env() -> Self {
-        match std::env::var("LUX_READ_MODEL_MODE")
+    pub fn parse(configured: Option<&str>) -> Self {
+        match configured
             .unwrap_or_default()
             .trim()
             .to_ascii_lowercase()
@@ -130,6 +130,10 @@ impl ReadModelMode {
             "shadow" => Self::Shadow,
             _ => Self::On,
         }
+    }
+
+    pub fn from_env() -> Self {
+        Self::parse(std::env::var("LUX_READ_MODEL_MODE").ok().as_deref())
     }
 
     /// Compact form for the shared atomic the library page cache keeps next to its owner.

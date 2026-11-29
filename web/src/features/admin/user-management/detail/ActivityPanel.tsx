@@ -1,6 +1,7 @@
 import { useQuery } from "@tanstack/react-query";
 import { FormEvent, useState } from "react";
 import { api } from "../../../../lib/api/client";
+import { queryKeys } from "../../../../lib/api/query-keys";
 import type { AdminUser, AdminUserActivityEvent } from "../../../../lib/api/types";
 import { LuxButton, LuxSelectField, LuxTextField } from "../../../../components/ui";
 import { WebSessionDate } from "./sessions/WebSessionDate";
@@ -33,7 +34,7 @@ export function AdminUserActivityPanel({ user }: { user: AdminUser }) {
   const [filters, setFilters] = useState<{ eventType?: string; from?: number; to?: number }>({});
   const [filterError, setFilterError] = useState("");
   const activityQuery = useQuery({
-    queryKey: ["admin", "user", user.id, "activity", page, filters],
+    queryKey: queryKeys.adminUserActivity(user.id, page, filters),
     queryFn: () => api.adminUserActivity(user.id, { page, pageSize: 20, ...filters }),
   });
   const activityPage = activityQuery.data;

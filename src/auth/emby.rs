@@ -574,11 +574,7 @@ impl EmbyAuthService {
         {
             return Ok(None);
         }
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |elapsed| {
-                i64::try_from(elapsed.as_secs()).unwrap_or(i64::MAX)
-            });
+        let now = crate::clock::unix_timestamp();
         let expires_at = expires_at.min(now.saturating_add(PLAYBACK_TOKEN_MAX_TTL_SECONDS));
         let token = format!(
             "{PLAYBACK_TOKEN_PREFIX}{item_public_id}_{}",

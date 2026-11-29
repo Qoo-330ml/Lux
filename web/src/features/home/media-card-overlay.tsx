@@ -2,7 +2,7 @@ import { memo, type ReactNode } from "react";
 import type { MediaItem, MetadataRefreshMode } from "../../lib/api/types";
 import { MediaActionMenu } from "../media/MediaActionMenu";
 import type { MediaCardEditor } from "./media-card-editors";
-import { mediaTitle } from "./media-display";
+import { mediaTitle } from "../../lib/media/display";
 
 type MediaCardOverlayProps = {
   item: MediaItem;

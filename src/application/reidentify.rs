@@ -34,7 +34,6 @@ use crate::{
         thumbnail_policy::thumbnail_scraper_retry_at,
         webhooks::{WebhookEventType, WebhookService},
     },
-    config::DatabaseBackend,
     observability::resources::ResourceMetrics,
     storage::{Database, StorageError, StoredMetadataReidentifyItem, StoredMetadataReidentifyJob},
 };
@@ -1014,10 +1013,14 @@ impl MetadataReidentifyService {
 
     fn worker_concurrency_limit(
         &self,
-        backend: DatabaseBackend,
+        supports_concurrent_writers: bool,
         mode: MetadataRefreshMode,
     ) -> usize {
-        metadata_worker_configured_concurrency(backend, mode, self.fill_missing_worker_limit)
+        metadata_worker_configured_concurrency(
+            supports_concurrent_writers,
+            mode,
+            self.fill_missing_worker_limit,
+        )
     }
 
     pub fn with_webhooks(mut self, webhooks: WebhookService) -> Self {
@@ -1597,7 +1600,7 @@ impl MetadataReidentifyService {
         let mut claim_failed = false;
         loop {
             let configured_concurrency =
-                self.worker_concurrency_limit(self.database.backend(), mode);
+                self.worker_concurrency_limit(self.database.supports_concurrent_writers(), mode);
             let concurrency = metadata_worker_concurrency(
                 self.resources
                     .metadata_concurrency(configured_concurrency)
@@ -3400,22 +3403,23 @@ fn try_acquire_metadata_worker_permit(
     })
 }
 
-fn metadata_worker_default_concurrency(backend: DatabaseBackend) -> usize {
-    match backend {
-        DatabaseBackend::Sqlite => SQLITE_METADATA_DEFAULT_CONCURRENCY,
-        DatabaseBackend::Postgres => POSTGRES_METADATA_DEFAULT_CONCURRENCY,
+fn metadata_worker_default_concurrency(supports_concurrent_writers: bool) -> usize {
+    if supports_concurrent_writers {
+        POSTGRES_METADATA_DEFAULT_CONCURRENCY
+    } else {
+        SQLITE_METADATA_DEFAULT_CONCURRENCY
     }
 }
 
 fn metadata_worker_configured_concurrency(
-    backend: DatabaseBackend,
+    supports_concurrent_writers: bool,
     mode: MetadataRefreshMode,
     fill_missing_limit: usize,
 ) -> usize {
     if matches!(mode, MetadataRefreshMode::FillMissing) {
         fill_missing_limit
     } else {
-        metadata_worker_default_concurrency(backend)
+        metadata_worker_default_concurrency(supports_concurrent_writers)
     }
 }
 
@@ -3514,7 +3518,7 @@ mod tests {
                 ScraperTrailersResponse,
             },
         },
-        config::{Config, DatabaseBackend},
+        config::Config,
         library::{LibraryKind, LibraryScraperRole},
         storage::Database,
     };
@@ -5551,20 +5555,14 @@ mod tests {
 
     #[test]
     fn metadata_worker_defaults_are_four_for_both_backends() {
-        assert_eq!(
-            metadata_worker_default_concurrency(DatabaseBackend::Sqlite),
-            4
-        );
-        assert_eq!(
-            metadata_worker_default_concurrency(DatabaseBackend::Postgres),
-            4
-        );
+        assert_eq!(metadata_worker_default_concurrency(false), 4);
+        assert_eq!(metadata_worker_default_concurrency(true), 4);
     }
 
     #[test]
     fn metadata_worker_mode_limits_preserve_other_backend_defaults() {
         let fill_missing_limit = metadata_fill_missing_configured_worker_limit();
-        for backend in [DatabaseBackend::Sqlite, DatabaseBackend::Postgres] {
+        for supports_concurrent_writers in [false, true] {
             for mode in [
                 MetadataRefreshMode::Reidentify,
                 MetadataRefreshMode::FillMissing,
@@ -5573,12 +5571,16 @@ mod tests {
                 let expected = if matches!(mode, MetadataRefreshMode::FillMissing) {
                     fill_missing_limit
                 } else {
-                    metadata_worker_default_concurrency(backend)
+                    metadata_worker_default_concurrency(supports_concurrent_writers)
                 };
                 assert_eq!(
-                    metadata_worker_configured_concurrency(backend, mode, fill_missing_limit),
+                    metadata_worker_configured_concurrency(
+                        supports_concurrent_writers,
+                        mode,
+                        fill_missing_limit
+                    ),
                     expected,
-                    "unexpected default for {backend:?} in {mode:?} mode"
+                    "unexpected default for concurrent_writers={supports_concurrent_writers} in {mode:?} mode"
                 );
             }
         }

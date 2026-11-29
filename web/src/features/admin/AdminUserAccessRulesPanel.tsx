@@ -2,12 +2,18 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import type { FormEvent } from "react";
 import { useEffect, useState } from "react";
 import { ApiError, api } from "../../lib/api/client";
+import { queryKeys } from "../../lib/api/query-keys";
 import type { AdminUserAccessBlacklistRule, AdminUserAccessBlacklistRuleType, AdminUserDevice } from "../../lib/api/types";
 import { LuxButton, LuxSelectField, LuxSwitch, LuxTextField, useLuxConfirm } from "../../components/ui";
+import {
+  normalizeClientName,
+  ruleEffectConfirmation,
+  ruleTypeLabel,
+  validateRuleValue,
+} from "./access-rules/validation";
 
 const RULE_PAGE_SIZE = 20;
 const DEVICE_PAGE_SIZE = 100;
-const controlCharacterPattern = /[\u0000-\u001f\u007f-\u009f]/u;
 
 type Notice = { kind: "success" | "error"; message: string };
 type CreateInput = { ruleType: AdminUserAccessBlacklistRuleType; matchValue: string; isEnabled: boolean };
@@ -28,14 +34,14 @@ export function AdminUserAccessRulesPanel({ userId }: { userId: string }) {
   const [validationError, setValidationError] = useState("");
   const [notice, setNotice] = useState<Notice | null>(null);
   const [retryAction, setRetryAction] = useState<RetryAction | null>(null);
-  const ruleQueryKey = ["admin", "user", userId, "access-blacklist"] as const;
+  const ruleQueryKey = queryKeys.adminUserAccessBlacklistRoot(userId);
   const rules = useQuery({
-    queryKey: [...ruleQueryKey, page],
+    queryKey: queryKeys.adminUserAccessBlacklist(userId, page),
     queryFn: () => api.adminUserAccessBlacklistRules(userId, page, RULE_PAGE_SIZE),
     retry: false,
   });
   const devices = useQuery({
-    queryKey: ["admin", "user", userId, "access-blacklist-device-options", devicePage],
+    queryKey: queryKeys.adminUserAccessBlacklistDeviceOptions(userId, devicePage),
     queryFn: () => api.adminUserDevices(userId, devicePage, DEVICE_PAGE_SIZE),
     retry: false,
   });
@@ -103,13 +109,15 @@ export function AdminUserAccessRulesPanel({ userId }: { userId: string }) {
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     const value = ruleType === "DEVICE" ? selectedDeviceId : matchValue;
-    const validation = validateRuleValue(ruleType, value);
+    const validation = validateRuleValue(ruleType, value, {
+      emptyDeviceMessage: "请选择此账号已记录的设备。",
+    });
     if (validation) {
       setValidationError(validation);
       setNotice(null);
       return;
     }
-    if (createEnabled && !(await confirm(ruleEffectConfirmation(ruleType)))) return;
+    if (createEnabled && !(await confirm(ruleEffectConfirmation(ruleType, "user")))) return;
 
     setValidationError("");
     setNotice(null);
@@ -120,7 +128,7 @@ export function AdminUserAccessRulesPanel({ userId }: { userId: string }) {
 
   async function toggleRule(rule: AdminUserAccessBlacklistRule) {
     const isEnabled = !rule.isEnabled;
-    if (isEnabled && !(await confirm(ruleEffectConfirmation(rule.ruleType)))) return;
+    if (isEnabled && !(await confirm(ruleEffectConfirmation(rule.ruleType, "user")))) return;
     setNotice(null);
     setRetryAction(null);
     setRuleEnabled.mutate({ ruleId: rule.id, isEnabled });
@@ -249,75 +257,4 @@ export function AdminUserAccessRulesPanel({ userId }: { userId: string }) {
 
 function deviceOptionLabel(device: AdminUserDevice) {
   return `${device.clientName} · ${device.deviceName || "未命名设备"} · ${device.deviceId}`;
-}
-
-function ruleTypeLabel(ruleType: AdminUserAccessBlacklistRuleType) {
-  switch (ruleType) {
-    case "DEVICE": return "设备 ID";
-    case "CLIENT": return "客户端名称";
-    case "IP_CIDR": return "IP/CIDR";
-  }
-}
-
-function ruleEffectConfirmation(ruleType: AdminUserAccessBlacklistRuleType) {
-  const scope = ruleType === "IP_CIDR" ? "IP/CIDR 按连接 peer 或已配置的可信代理链匹配。" : "";
-  return `启用后，命中该规则会拒绝此账号登录、撤销或拒绝其已有会话，并阻止其播放授权。其他用户不受影响。${scope}确定继续吗？`;
-}
-
-function validateRuleValue(ruleType: AdminUserAccessBlacklistRuleType, value: string): string | null {
-  if (new TextEncoder().encode(value).byteLength > 256) return "匹配值不能超过 256 个 UTF-8 字节。";
-  if (controlCharacterPattern.test(value)) return "匹配值不能包含控制字符。";
-  if (!value.trim()) return ruleType === "DEVICE" ? "请选择此账号已记录的设备。" : "请输入匹配值。";
-  if (ruleType === "CLIENT" && new TextEncoder().encode(normalizeClientName(value)).byteLength > 256) {
-    return "规范化后的客户端名称超过 256 个 UTF-8 字节。";
-  }
-  if (ruleType === "IP_CIDR" && !isValidIpCidr(value)) return "IP 地址或前缀长度无效。";
-  return null;
-}
-
-function normalizeClientName(value: string) {
-  return value.split(/\s+/u).filter(Boolean).join(" ").toLowerCase();
-}
-
-function isValidIpCidr(value: string) {
-  const trimmed = value.trim();
-  const parts = trimmed.split("/");
-  if (parts.length > 2 || !parts[0]) return false;
-  const address = parseIpAddress(parts[0]);
-  if (!address) return false;
-  if (parts.length === 1) return true;
-  if (!/^\d+$/u.test(parts[1])) return false;
-  const prefix = Number(parts[1]);
-  return Number.isSafeInteger(prefix) && prefix >= 0 && prefix <= address.bits;
-}
-
-function parseIpAddress(value: string): { bits: 32 | 128 } | null {
-  if (value.includes(":")) return isValidIpv6(value) ? { bits: 128 } : null;
-  const octets = value.split(".");
-  if (octets.length !== 4 || octets.some((octet) => !/^\d+$/u.test(octet))) return null;
-  if (octets.some((octet) => Number(octet) > 255)) return null;
-  return { bits: 32 };
-}
-
-function isValidIpv6(value: string) {
-  if (value.includes("%")) return false;
-  let address = value;
-  if (address.includes(".")) {
-    const lastColon = address.lastIndexOf(":");
-    if (lastColon < 0) return false;
-    const octets = address.slice(lastColon + 1).split(".");
-    if (octets.length !== 4 || octets.some((octet) => !/^\d+$/u.test(octet) || Number(octet) > 255)) return false;
-    const ipv4Value = octets.reduce((value, octet) => (value << 8n) | BigInt(Number(octet)), 0n);
-    const high = Number((ipv4Value >> 16n) & 0xffffn).toString(16);
-    const low = Number(ipv4Value & 0xffffn).toString(16);
-    address = `${address.slice(0, lastColon)}:${high}:${low}`;
-  }
-
-  const compressedAt = address.indexOf("::");
-  if (compressedAt !== address.lastIndexOf("::")) return false;
-  const leftText = compressedAt < 0 ? address : address.slice(0, compressedAt);
-  const rightText = compressedAt < 0 ? "" : address.slice(compressedAt + 2);
-  const groups = [...(leftText ? leftText.split(":") : []), ...(rightText ? rightText.split(":") : [])];
-  if (groups.some((group) => !/^[\da-f]{1,4}$/iu.test(group))) return false;
-  return compressedAt < 0 ? groups.length === 8 : groups.length < 8;
 }

@@ -4,8 +4,7 @@ use std::{
 };
 
 use serde::Serialize;
-use tokio::{fs, fs::OpenOptions, io::AsyncWriteExt};
-use uuid::Uuid;
+use tokio::fs;
 
 use crate::application::metadata_paths::{
     MetadataObjectKind, MetadataPathError, metadata_object_directory, metadata_root,
@@ -223,44 +222,36 @@ async fn reject_symlink_ancestors(path: &Path) -> Result<(), MetadataObjectError
 }
 
 async fn write_atomically(target: &Path, bytes: &[u8]) -> Result<(), MetadataObjectError> {
-    let parent = target.parent().unwrap_or_else(|| Path::new("."));
-    if let Ok(metadata) = fs::symlink_metadata(target).await
-        && metadata.file_type().is_symlink()
-    {
-        return Err(MetadataObjectError::SymlinkTarget(target.to_owned()));
-    }
-    let temporary = parent.join(format!(".lux-{}.metadata.tmp", Uuid::now_v7()));
-    let result = async {
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&temporary)
-            .await
-            .map_err(|source| io_error(&temporary, source))?;
-        file.write_all(bytes)
-            .await
-            .map_err(|source| io_error(&temporary, source))?;
-        file.sync_all()
-            .await
-            .map_err(|source| io_error(&temporary, source))?;
-        drop(file);
-        fs::rename(&temporary, target)
-            .await
-            .map_err(|source| io_error(target, source))?;
-        let directory = fs::File::open(parent)
-            .await
-            .map_err(|source| io_error(parent, source))?;
-        directory
-            .sync_all()
-            .await
-            .map_err(|source| io_error(parent, source))?;
-        Ok(())
-    }
-    .await;
-    if result.is_err() {
-        let _ = fs::remove_file(&temporary).await;
-    }
-    result
+    crate::application::fs_atomic::write_file_atomically(
+        target,
+        bytes,
+        crate::application::fs_atomic::AtomicWriteOptions {
+            temp_suffix: "metadata.tmp",
+            reject_symlink_target: true,
+            overwrite: true,
+            private_mode_0600: false,
+            require_parent_and_name: false,
+        },
+    )
+    .await
+    .map_err(|error| match error {
+        crate::application::fs_atomic::AtomicWriteError::SymlinkTarget(path) => {
+            MetadataObjectError::SymlinkTarget(path)
+        }
+        crate::application::fs_atomic::AtomicWriteError::Io { path, source } => {
+            MetadataObjectError::Io { path, source }
+        }
+        crate::application::fs_atomic::AtomicWriteError::InvalidPath(path)
+        | crate::application::fs_atomic::AtomicWriteError::AlreadyExists(path) => {
+            MetadataObjectError::Io {
+                path,
+                source: std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "invalid atomic metadata write target",
+                ),
+            }
+        }
+    })
 }
 
 fn io_error(path: &Path, source: std::io::Error) -> MetadataObjectError {

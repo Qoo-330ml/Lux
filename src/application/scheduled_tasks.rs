@@ -297,7 +297,13 @@ impl ScheduledTaskService {
     }
 
     pub async fn run_once(&self) {
-        if let Err(error) = self.database.refresh_recommendation_stats_if_needed().await {
+        if let Err(error) = self
+            .database
+            .refresh_recommendation_stats_if_needed(
+                crate::application::recommendations::RECOMMENDATION_COOLDOWN_BATCHES,
+            )
+            .await
+        {
             tracing::warn!(%error, "failed to refresh recommendation statistics");
         }
         let now = OffsetDateTime::now_utc();

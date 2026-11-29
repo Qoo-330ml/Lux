@@ -1,5 +1,6 @@
 import { useQueryClient, type QueryClient, type QueryKey } from "@tanstack/react-query";
 import { useEffect, useSyncExternalStore } from "react";
+import { queryKeys } from "../../lib/api/query-keys";
 import {
   observeRealtime,
   realtimeConnectionState,
@@ -17,50 +18,48 @@ type AdminEventScope =
   | "metadata"
   | "settings";
 
-const adminQueryRoot = ["admin"] as const;
-
 const queryKeysByScope: Record<Exclude<AdminEventScope, "all">, QueryKey[]> = {
   dashboard: [
-    ["admin", "dashboard"],
-    ["admin", "logs"],
+    queryKeys.adminDashboard,
+    queryKeys.adminLogs,
   ],
   jobs: [
-    ["admin", "jobs"],
-    ["admin", "metadata-jobs"],
-    ["admin", "strm-probe-jobs"],
-    ["admin", "chapter-detection-jobs"],
-    ["admin", "danmaku-match-jobs"],
-    ["admin", "library-cover-jobs"],
-    ["admin", "task-activity"],
-    ["admin", "scheduled-tasks"],
-    ["admin", "dashboard"],
-    ["admin", "logs"],
+    queryKeys.adminJobsRoot,
+    queryKeys.adminMetadataJobsRoot,
+    queryKeys.adminStrmProbeJobsRoot,
+    queryKeys.adminChapterDetectionJobsRoot,
+    queryKeys.adminDanmakuMatchJobsRoot,
+    queryKeys.adminLibraryCoverJobsRoot,
+    queryKeys.adminTaskActivity,
+    queryKeys.adminScheduledTasksRoot,
+    queryKeys.adminDashboard,
+    queryKeys.adminLogs,
   ],
   libraries: [
-    ["admin", "libraries"],
-    ["admin", "scheduled-tasks"],
-    ["admin", "dashboard"],
-    ["admin", "logs"],
+    queryKeys.adminLibraries,
+    queryKeys.adminScheduledTasksRoot,
+    queryKeys.adminDashboard,
+    queryKeys.adminLogs,
   ],
   plugins: [
-    ["admin", "plugins"],
-    ["admin", "libraries"],
-    ["admin", "logs"],
+    queryKeys.adminPlugins,
+    queryKeys.adminLibraries,
+    queryKeys.adminLogs,
   ],
   users: [
-    ["admin", "users"],
-    ["admin", "user-access"],
-    ["admin", "libraries"],
-    ["admin", "dashboard"],
-    ["admin", "logs"],
+    queryKeys.adminUsers,
+    queryKeys.adminUserAccessRoot,
+    queryKeys.adminLibraries,
+    queryKeys.adminDashboard,
+    queryKeys.adminLogs,
   ],
   metadata: [
-    ["admin", "logs"],
+    queryKeys.adminLogs,
   ],
   settings: [
-    ["admin", "settings"],
-    ["admin", "dashboard"],
-    ["admin", "logs"],
+    queryKeys.adminSettings,
+    queryKeys.adminDashboard,
+    queryKeys.adminLogs,
   ],
 };
 
@@ -145,7 +144,7 @@ function flushInvalidations() {
 }
 
 function invalidateScope(scope: AdminEventScope) {
-  const keys = scope === "all" ? [adminQueryRoot] : queryKeysByScope[scope];
+  const keys = scope === "all" ? [queryKeys.adminRoot] : queryKeysByScope[scope];
   for (const queryKey of keys) {
     pendingKeys.set(JSON.stringify(queryKey), queryKey);
   }

@@ -1202,16 +1202,6 @@ button:disabled { cursor: not-allowed; opacity: 0.55; }
 
 @keyframes lux-job-progress-indeterminate { from { transform: translateX(-100%); } to { transform: translateX(300%); } }
 
-.lux-operations-heading { align-items: flex-end; justify-content: space-between; }
-
-.lux-operations-heading > div { position: static; width: auto; height: auto; overflow: visible; clip: auto; clip-path: none; white-space: normal; }
-
-.lux-operations-heading:not(:has(> .lux-button)) { height: auto; margin-bottom: 28px; }
-
-.lux-operations-heading h1 { margin: 9px 0 7px; }
-
-.lux-operations-heading p { margin: 0; color: var(--lux-muted); font-size: .8rem; }
-
 .lux-registered-task-editor { display: grid; grid-template-columns: minmax(180px, 1fr) auto auto; align-items: end; gap: 7px 13px; margin-top: 14px; padding-top: 14px; border-top: 1px solid var(--lux-line-soft); }
 
 .lux-registered-task-editor input:not([type="checkbox"]) { min-height: 40px; padding: 0 var(--lux-control-padding-x); border: 1px solid var(--lux-line-soft); border-radius: 8px; outline: 0; color: var(--lux-text); background: rgba(255,255,255,.05); }
@@ -1229,30 +1219,6 @@ button:disabled { cursor: not-allowed; opacity: 0.55; }
 .lux-registered-plan-library-select .lux-select-trigger[aria-expanded="true"], .lux-registered-plan-library-select .lux-select-trigger:focus-visible { border-color: transparent; box-shadow: 0 0 0 3px color-mix(in srgb, var(--lux-accent) 14%, transparent); }
 
 .lux-registered-plan-library-select .lux-select-trigger:disabled { color: var(--lux-subtle); opacity: 1; }
-
-.lux-log-export-panel { display: grid; gap: 13px; margin-bottom: 18px; padding: 14px; border: 1px solid var(--lux-line-soft); border-radius: 10px; background: rgba(255,255,255,.025); }
-
-.lux-log-export-controls { display: flex; align-items: flex-end; gap: 9px; flex-wrap: wrap; }
-
-.lux-log-export-controls label { display: grid; gap: 5px; color: var(--lux-subtle); font-size: .65rem; }
-
-.lux-log-export-controls input { min-height: 37px; padding: 0 9px; border: 1px solid var(--lux-line-soft); border-radius: 8px; color: var(--lux-text); background: rgba(255,255,255,.04); font: inherit; }
-
-.lux-log-export-controls input:focus { border-color: rgba(255,255,255,.46); outline: 0; box-shadow: 0 0 0 3px rgba(255,255,255,.06); }
-
-.lux-log-export-panel .lux-error-copy, .lux-log-export-success { margin: 0; font-size: .68rem; }
-
-.lux-log-export-success { color: #9bdcb3; }
-
-.lux-operations-log-row { display: grid; grid-template-columns: 45px minmax(0, 1fr) auto auto; align-items: start; gap: 11px; padding: 13px 12px; border-bottom: 1px solid var(--lux-line-soft); }
-
-.lux-operations-log-row:first-child { border-top: 1px solid var(--lux-line-soft); }
-
-.lux-operations-log-row.is-warn .lux-operations-log-level { color: #f3c788; }
-
-.lux-operations-log-row.is-error .lux-operations-log-level { color: #f3aab8; }
-
-.lux-operations-log-row time { padding-top: 2px; color: var(--lux-subtle); font-size: .65rem; white-space: nowrap; }
 
 @media (max-width: 900px) {
   .lux-header { padding-top: max(18px, env(safe-area-inset-top)); padding-right: max(20px, env(safe-area-inset-right)); padding-bottom: 18px; padding-left: max(20px, env(safe-area-inset-left)); }
@@ -1400,20 +1366,6 @@ button:disabled { cursor: not-allowed; opacity: 0.55; }
   
   
   .lux-registered-task-editor { grid-template-columns: 1fr; align-items: stretch; }
-  
-  
-  
-  
-  
-  
-  .lux-operations-log-row { grid-template-columns: 45px minmax(0, 1fr) auto; }
-  .lux-operations-log-row time { grid-column: 2; grid-row: 2; padding-top: 0; }
-  .lux-operations-log-row > .lux-icon-button { grid-column: 3; grid-row: 1 / span 2; }
-  .lux-log-export-controls { display: grid; grid-template-columns: 1fr 1fr; align-items: end; }
-  .lux-log-export-controls .lux-button { grid-column: 1 / -1; }
-  
-  
-  
 }
 
 .lux-library-action-menu { position: absolute; z-index: 15; top: 51px; right: 0; width: min(220px, calc(100vw - 32px)); overflow: hidden; border: 1px solid rgba(255,255,255,.16); border-radius: 12px; color: var(--lux-text); background: linear-gradient(155deg, rgba(38,38,44,.98), rgba(20,20,24,.98)); box-shadow: 0 15px 38px rgba(0,0,0,.42); backdrop-filter: blur(18px); }
@@ -1613,9 +1565,13 @@ button:disabled { cursor: not-allowed; opacity: 0.55; }
 
 .lux-setting-field input:not([type="checkbox"]):not([type="radio"])[readonly] { color: var(--lux-subtle); cursor: not-allowed; }
 
-.lux-button-danger { border-color: rgba(219,100,100,.42); color: #f1a5a5; background: rgba(180,62,62,.1); }
+.lux-button-danger { border-color: rgba(243,170,184,.34); color: #fff; background: rgba(170,53,77,.78); }
 
-.lux-button-danger:hover:not(:disabled), .lux-button-danger:focus-visible { border-color: rgba(219,100,100,.7); background: rgba(180,62,62,.2); }
+.lux-button-danger:hover:not(:disabled), .lux-button-danger:focus-visible { border-color: rgba(255,208,218,.58); background: rgba(185,62,87,.95); }
+
+html[data-lux-theme="light"] .lux-button-danger { border-color: rgba(161,61,83,.42); color: #fff; background: #a13d53; }
+
+html[data-lux-theme="light"] .lux-button-danger:hover:not(:disabled), html[data-lux-theme="light"] .lux-button-danger:focus-visible { border-color: rgba(161,61,83,.62); background: #8d3448; }
 
 .lux-settings-avatar-large { width: 68px; height: 68px; font-size: 1.4rem; }
 
