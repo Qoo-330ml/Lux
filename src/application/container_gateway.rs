@@ -21,7 +21,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::Path;
 use std::sync::OnceLock;
 
-use super::user_access_rules::IpCidr;
+use crate::network::IpCidr;
 
 const PROC_NET_ROUTE: &str = "/proc/net/route";
 const PROC_NET_IPV6_ROUTE: &str = "/proc/net/ipv6_route";

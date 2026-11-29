@@ -1,4 +1,6 @@
-use std::{fmt, net::IpAddr, str::FromStr};
+use std::{fmt, net::IpAddr};
+
+use crate::network::{IpCidr, IpCidrParseError, normalize_mapped_ipv4};
 
 const MAX_USER_ACCESS_RULE_VALUE_BYTES: usize = 256;
 const MAX_FORWARDED_FOR_BYTES: usize = 8 * 1024;
@@ -62,6 +64,19 @@ impl fmt::Display for UserAccessBlacklistRuleValidationError {
 
 impl std::error::Error for UserAccessBlacklistRuleValidationError {}
 
+impl From<IpCidrParseError> for UserAccessBlacklistRuleValidationError {
+    fn from(error: IpCidrParseError) -> Self {
+        match error {
+            IpCidrParseError::Empty => Self::Empty,
+            IpCidrParseError::TooLong => Self::TooLong,
+            IpCidrParseError::ControlCharacter => Self::ControlCharacter,
+            IpCidrParseError::InvalidIpAddress => Self::InvalidIpAddress,
+            IpCidrParseError::InvalidPrefix => Self::InvalidPrefix,
+            IpCidrParseError::PrefixOutOfRange => Self::PrefixOutOfRange,
+        }
+    }
+}
+
 pub(crate) fn normalize_user_access_blacklist_value(
     rule_type: UserAccessBlacklistRuleType,
     value: &str,
@@ -121,60 +136,6 @@ pub(crate) fn user_access_blacklist_rule_matches_context(
                 .map_err(|_| UserAccessBlacklistContextError::InvalidRule)?;
             Ok(cidr.contains(client_ip))
         }
-    }
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct IpCidr {
-    network: IpAddr,
-    prefix: u8,
-}
-
-impl IpCidr {
-    pub(crate) fn parse(value: &str) -> Result<Self, UserAccessBlacklistRuleValidationError> {
-        validate_rule_text(value)?;
-        let value = value.trim();
-        let (address_text, prefix_text) = match value.split_once('/') {
-            Some((address_text, prefix_text)) if !prefix_text.contains('/') => {
-                (address_text, Some(prefix_text))
-            }
-            Some(_) => return Err(UserAccessBlacklistRuleValidationError::InvalidPrefix),
-            None => (value, None),
-        };
-        let address = IpAddr::from_str(address_text)
-            .map_err(|_| UserAccessBlacklistRuleValidationError::InvalidIpAddress)?;
-        let default_prefix = match address {
-            IpAddr::V4(_) => 32,
-            IpAddr::V6(_) => 128,
-        };
-        let prefix = match prefix_text {
-            Some(prefix_text)
-                if !prefix_text.is_empty()
-                    && prefix_text.bytes().all(|byte| byte.is_ascii_digit()) =>
-            {
-                prefix_text
-                    .parse::<u8>()
-                    .map_err(|_| UserAccessBlacklistRuleValidationError::PrefixOutOfRange)?
-            }
-            Some(_) => return Err(UserAccessBlacklistRuleValidationError::InvalidPrefix),
-            None => default_prefix,
-        };
-        let max_prefix = match address {
-            IpAddr::V4(_) => 32,
-            IpAddr::V6(_) => 128,
-        };
-        if prefix > max_prefix {
-            return Err(UserAccessBlacklistRuleValidationError::PrefixOutOfRange);
-        }
-
-        Ok(Self {
-            network: network_address(address, prefix),
-            prefix,
-        })
-    }
-
-    pub(crate) fn contains(self, address: IpAddr) -> bool {
-        network_address(address, self.prefix) == self.network
     }
 }
 
@@ -264,41 +225,10 @@ where
     Ok(matched)
 }
 
-/// Loopback or private-LAN address, used to keep pre-setup management endpoints local.
-pub(crate) fn is_private_or_loopback(address: IpAddr) -> bool {
-    match address {
-        IpAddr::V4(address) => {
-            address.is_private() || address.is_loopback() || address.is_link_local()
-        }
-        IpAddr::V6(address) => {
-            if let Some(mapped) = address.to_ipv4_mapped() {
-                return is_private_or_loopback(IpAddr::V4(mapped));
-            }
-            address.is_loopback() || address.is_unique_local() || address.is_unicast_link_local()
-        }
-    }
-}
-
-fn normalize_mapped_ipv4(address: IpAddr) -> IpAddr {
-    match address {
-        IpAddr::V6(address) => address
-            .to_ipv4_mapped()
-            .map(IpAddr::V4)
-            .unwrap_or(IpAddr::V6(address)),
-        address => address,
-    }
-}
-
 fn is_trusted_proxy(address: IpAddr, trusted_proxies: &[IpCidr]) -> bool {
     trusted_proxies
         .iter()
         .any(|network| network.contains(address))
-}
-
-impl fmt::Display for IpCidr {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(formatter, "{}/{}", self.network, self.prefix)
-    }
 }
 
 fn validate_rule_text(value: &str) -> Result<(), UserAccessBlacklistRuleValidationError> {
@@ -312,29 +242,6 @@ fn validate_rule_text(value: &str) -> Result<(), UserAccessBlacklistRuleValidati
         return Err(UserAccessBlacklistRuleValidationError::Empty);
     }
     Ok(())
-}
-
-fn network_address(address: IpAddr, prefix: u8) -> IpAddr {
-    match address {
-        IpAddr::V4(address) => {
-            let address = u32::from(address);
-            let mask = if prefix == 0 {
-                0
-            } else {
-                u32::MAX << (32 - u32::from(prefix))
-            };
-            IpAddr::V4((address & mask).into())
-        }
-        IpAddr::V6(address) => {
-            let address = u128::from(address);
-            let mask = if prefix == 0 {
-                0
-            } else {
-                u128::MAX << (128 - u32::from(prefix))
-            };
-            IpAddr::V6((address & mask).into())
-        }
-    }
 }
 
 #[cfg(test)]

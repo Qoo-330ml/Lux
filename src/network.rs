@@ -2,11 +2,152 @@ use std::{
     borrow::Cow,
     env, fmt,
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
+    str::FromStr,
 };
 
 use reqwest::{Client, ClientBuilder, Proxy, Url};
 
 pub const PROXY_URL_ENV: &str = "LUX_PROXY_URL";
+const MAX_IP_CIDR_TEXT_BYTES: usize = 256;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum IpCidrParseError {
+    Empty,
+    TooLong,
+    ControlCharacter,
+    InvalidIpAddress,
+    InvalidPrefix,
+    PrefixOutOfRange,
+}
+
+impl fmt::Display for IpCidrParseError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let message = match self {
+            Self::Empty => "IP/CIDR value must not be empty",
+            Self::TooLong => "IP/CIDR value exceeds 256 bytes",
+            Self::ControlCharacter => "IP/CIDR value contains a control character",
+            Self::InvalidIpAddress => "value must be an IPv4 or IPv6 address",
+            Self::InvalidPrefix => "value contains an invalid network prefix",
+            Self::PrefixOutOfRange => "network prefix is outside the address family range",
+        };
+        formatter.write_str(message)
+    }
+}
+
+impl std::error::Error for IpCidrParseError {}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct IpCidr {
+    network: IpAddr,
+    prefix: u8,
+}
+
+impl IpCidr {
+    pub(crate) fn parse(value: &str) -> Result<Self, IpCidrParseError> {
+        if value.len() > MAX_IP_CIDR_TEXT_BYTES {
+            return Err(IpCidrParseError::TooLong);
+        }
+        if value.chars().any(char::is_control) {
+            return Err(IpCidrParseError::ControlCharacter);
+        }
+        let value = value.trim();
+        if value.is_empty() {
+            return Err(IpCidrParseError::Empty);
+        }
+        let (address_text, prefix_text) = match value.split_once('/') {
+            Some((address_text, prefix_text)) if !prefix_text.contains('/') => {
+                (address_text, Some(prefix_text))
+            }
+            Some(_) => return Err(IpCidrParseError::InvalidPrefix),
+            None => (value, None),
+        };
+        let address =
+            IpAddr::from_str(address_text).map_err(|_| IpCidrParseError::InvalidIpAddress)?;
+        let max_prefix = match address {
+            IpAddr::V4(_) => 32,
+            IpAddr::V6(_) => 128,
+        };
+        let prefix = match prefix_text {
+            Some(prefix_text)
+                if !prefix_text.is_empty()
+                    && prefix_text.bytes().all(|byte| byte.is_ascii_digit()) =>
+            {
+                prefix_text
+                    .parse::<u8>()
+                    .map_err(|_| IpCidrParseError::PrefixOutOfRange)?
+            }
+            Some(_) => return Err(IpCidrParseError::InvalidPrefix),
+            None => max_prefix,
+        };
+        if prefix > max_prefix {
+            return Err(IpCidrParseError::PrefixOutOfRange);
+        }
+
+        Ok(Self {
+            network: network_address(address, prefix),
+            prefix,
+        })
+    }
+
+    pub(crate) fn contains(self, address: IpAddr) -> bool {
+        network_address(address, self.prefix) == self.network
+    }
+}
+
+impl fmt::Display for IpCidr {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "{}/{}", self.network, self.prefix)
+    }
+}
+
+/// Loopback or private-LAN address, used to keep pre-setup management endpoints local
+/// and to classify local vs remote requests.
+pub(crate) fn is_private_or_loopback(address: IpAddr) -> bool {
+    match address {
+        IpAddr::V4(address) => {
+            address.is_private() || address.is_loopback() || address.is_link_local()
+        }
+        IpAddr::V6(address) => {
+            if let Some(mapped) = address.to_ipv4_mapped() {
+                return is_private_or_loopback(IpAddr::V4(mapped));
+            }
+            address.is_loopback() || address.is_unique_local() || address.is_unicast_link_local()
+        }
+    }
+}
+
+pub(crate) fn normalize_mapped_ipv4(address: IpAddr) -> IpAddr {
+    match address {
+        IpAddr::V6(address) => address
+            .to_ipv4_mapped()
+            .map(IpAddr::V4)
+            .unwrap_or(IpAddr::V6(address)),
+        address => address,
+    }
+}
+
+fn network_address(address: IpAddr, prefix: u8) -> IpAddr {
+    match address {
+        IpAddr::V4(address) => {
+            let address = u32::from(address);
+            let mask = if prefix == 0 {
+                0
+            } else {
+                u32::MAX << (32 - u32::from(prefix))
+            };
+            IpAddr::V4((address & mask).into())
+        }
+        IpAddr::V6(address) => {
+            let address = u128::from(address);
+            let mask = if prefix == 0 {
+                0
+            } else {
+                u128::MAX << (128 - u32::from(prefix))
+            };
+            IpAddr::V6((address & mask).into())
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum NetworkProxyError {
@@ -111,12 +252,12 @@ impl RemoteAccessPolicy {
 
     /// Whether one resolved client address lies outside the local network.
     ///
-    /// The local set matches [`crate::application::user_access_rules::is_private_or_loopback`]:
+    /// The local set matches [`is_private_or_loopback`]:
     /// loopback, RFC 1918, IPv4 link-local, IPv6 unique-local and link-local, and the IPv4-mapped
     /// forms of those. Everything else - including public addresses and the Tailscale/CGNAT
     /// `100.64.0.0/10` range - is remote.
     pub fn is_remote_ip(&self, client_ip: IpAddr) -> bool {
-        !crate::application::user_access_rules::is_private_or_loopback(client_ip)
+        !is_private_or_loopback(client_ip)
     }
 
     pub fn reported_client_ip(
@@ -335,5 +476,45 @@ mod tests {
         assert!(!super::is_public_address(
             "255.255.255.255".parse().expect("broadcast IP")
         ));
+    }
+
+    #[test]
+    fn ip_cidr_parses_normalizes_and_matches_ipv4_and_ipv6() {
+        let ipv4 = super::IpCidr::parse("192.168.1.42/24").expect("valid ipv4 cidr");
+        assert_eq!(ipv4.to_string(), "192.168.1.0/24");
+        assert!(ipv4.contains("192.168.1.255".parse().expect("ip")));
+        assert!(!ipv4.contains("192.168.2.1".parse().expect("ip")));
+
+        let host = super::IpCidr::parse("10.0.0.5").expect("host cidr");
+        assert_eq!(host.to_string(), "10.0.0.5/32");
+
+        let ipv6 = super::IpCidr::parse("2001:db8::abcd/64").expect("valid ipv6 cidr");
+        assert_eq!(ipv6.to_string(), "2001:db8::/64");
+        assert!(ipv6.contains("2001:db8::1".parse().expect("ip")));
+        assert!(!ipv6.contains("2001:db9::1".parse().expect("ip")));
+
+        assert_eq!(
+            super::IpCidr::parse("10.0.0.1/33"),
+            Err(super::IpCidrParseError::PrefixOutOfRange)
+        );
+        assert_eq!(
+            super::IpCidr::parse("   "),
+            Err(super::IpCidrParseError::Empty)
+        );
+    }
+
+    #[test]
+    fn private_or_loopback_handles_mapped_ipv4_and_cgnat() {
+        assert!(super::is_private_or_loopback("127.0.0.1".parse().unwrap()));
+        assert!(super::is_private_or_loopback(
+            "192.168.1.10".parse().unwrap()
+        ));
+        assert!(super::is_private_or_loopback(
+            "::ffff:10.0.0.5".parse().unwrap()
+        ));
+        assert!(!super::is_private_or_loopback(
+            "100.64.0.1".parse().unwrap()
+        ));
+        assert!(!super::is_private_or_loopback("1.1.1.1".parse().unwrap()));
     }
 }

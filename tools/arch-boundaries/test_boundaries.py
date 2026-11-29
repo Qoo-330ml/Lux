@@ -1,0 +1,70 @@
+import importlib.util
+import pathlib
+import unittest
+
+ROOT = pathlib.Path(__file__).resolve().parents[2]
+SCRIPT_PATH = ROOT / "scripts" / "check-arch-boundaries.py"
+
+spec = importlib.util.spec_from_file_location("check_arch_boundaries", SCRIPT_PATH)
+assert spec is not None and spec.loader is not None
+arch = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(arch)
+
+
+class ArchBoundaryChecksTest(unittest.TestCase):
+    def test_rejects_storage_importing_application_in_production(self) -> None:
+        source = "use crate::application::user_access_rules::IpCidr;\npub fn f() {}\n"
+        violations = arch.check_rust_file("src/storage/access_changes.rs", source)
+        self.assertEqual(len(violations), 1)
+        self.assertIn("storage must not depend upward", violations[0])
+
+    def test_allows_storage_importing_application_inside_cfg_test(self) -> None:
+        source = (
+            "pub fn prod() -> i32 { 1 }\n"
+            "#[cfg(test)]\n"
+            "mod tests {\n"
+            "    use crate::application::libraries::LibraryService;\n"
+            "    #[test]\n"
+            "    fn t() { let _ = Some(1).unwrap(); }\n"
+            "}\n"
+        )
+        violations = arch.check_rust_file("src/storage/sample.rs", source)
+        self.assertEqual(violations, [])
+
+    def test_rejects_network_importing_application(self) -> None:
+        source = "pub fn is_remote() -> bool { !crate::application::user_access_rules::is_private_or_loopback(ip) }\n"
+        violations = arch.check_rust_file("src/network.rs", source)
+        self.assertEqual(len(violations), 1)
+        self.assertIn("network must not depend upward", violations[0])
+
+    def test_rejects_domain_importing_other_crate_modules(self) -> None:
+        self.assertEqual(
+            arch.check_rust_file("src/domain/ids.rs", "use crate::domain::time::now;\n"),
+            [],
+        )
+        violations = arch.check_rust_file("src/domain/ids.rs", "use crate::config::Config;\n")
+        self.assertEqual(len(violations), 1)
+
+    def test_rejects_unwrap_in_production_but_ignores_comments_and_strings(self) -> None:
+        clean = (
+            "// Do not call foo.unwrap() here\n"
+            'let msg = "panic!(should not trigger)";\n'
+            'let raw = r#"x.expect("ignored")"#;\n'
+            "/* .unwrap() inside /* nested */ block comment */\n"
+        )
+        self.assertEqual(arch.check_rust_file("src/application/foo.rs", clean), [])
+
+        bad = "pub fn boom(v: Option<i32>) -> i32 { v.unwrap() }\n"
+        violations = arch.check_rust_file("src/application/foo.rs", bad)
+        self.assertEqual(len(violations), 1)
+        self.assertIn(".unwrap()", violations[0])
+
+    def test_rejects_sqlx_in_api(self) -> None:
+        bad = "use sqlx::Row;\n"
+        violations = arch.check_rust_file("src/api/media.rs", bad)
+        self.assertEqual(len(violations), 1)
+        self.assertIn("sqlx", violations[0])
+
+
+if __name__ == "__main__":
+    unittest.main()

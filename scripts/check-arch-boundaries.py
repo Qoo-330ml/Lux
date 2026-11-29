@@ -1,0 +1,318 @@
+#!/usr/bin/env python3
+"""Enforce Lux architectural boundaries and production-code safety invariants.
+
+Checks Rust layer dependency direction and panic-safety rules across `src/**`
+(excluding `#[cfg(test)]` code and test-only files). Designed to run in CI via
+`scripts/check-all.sh` so architectural entropy cannot silently regress.
+
+Usage:
+    python3 scripts/check-arch-boundaries.py
+"""
+
+from __future__ import annotations
+
+import pathlib
+import re
+import sys
+
+ROOT = pathlib.Path(__file__).resolve().parents[1]
+SRC_DIR = ROOT / "src"
+
+TEST_ONLY_FILE_SUFFIXES = ("_tests.rs", "_benchmarks.rs")
+TEST_ONLY_FILENAMES = {"tests.rs"}
+
+# (layer_prefix, forbidden_patterns_with_descriptions)
+RUST_LAYER_RULES: list[tuple[str, list[tuple[re.Pattern[str], str]]]] = [
+    (
+        "src/domain/",
+        [
+            (
+                re.compile(r"\bcrate::(?!domain\b)[a-z_][a-z0-9_]*"),
+                "domain is a pure leaf layer and must not import other crate modules",
+            ),
+        ],
+    ),
+    (
+        "src/clock.rs",
+        [
+            (
+                re.compile(r"\bcrate::[a-z_][a-z0-9_]*"),
+                "clock.rs is a pure leaf module and must not import other crate modules",
+            ),
+        ],
+    ),
+    (
+        "src/security.rs",
+        [
+            (
+                re.compile(r"\bcrate::[a-z_][a-z0-9_]*"),
+                "security.rs is a pure leaf module and must not import other crate modules",
+            ),
+        ],
+    ),
+    (
+        "src/config/",
+        [
+            (
+                re.compile(r"\bcrate::(api|application|auth|storage)\b"),
+                "config must not depend upward on api/application/auth/storage",
+            ),
+        ],
+    ),
+    (
+        "src/network.rs",
+        [
+            (
+                re.compile(r"\bcrate::(api|application|auth|storage)\b"),
+                "network must not depend upward on api/application/auth/storage",
+            ),
+        ],
+    ),
+    (
+        "src/storage/",
+        [
+            (
+                re.compile(r"\bcrate::(api|application|auth)\b"),
+                "storage must not depend upward on api/application/auth",
+            ),
+        ],
+    ),
+    (
+        "src/application/",
+        [
+            (
+                re.compile(r"\bcrate::api\b"),
+                "application must not depend upward on api",
+            ),
+        ],
+    ),
+    (
+        "src/api/",
+        [
+            (
+                re.compile(r"\bsqlx::|\buse\s+sqlx\b"),
+                "api handlers must not import sqlx directly (SQL stays in storage)",
+            ),
+        ],
+    ),
+]
+
+PANIC_PATTERNS: list[tuple[re.Pattern[str], str]] = [
+    (re.compile(r"\.unwrap\s*\("), ".unwrap() is forbidden in production code"),
+    (re.compile(r"\.expect\s*\("), ".expect() is forbidden in production code"),
+    (re.compile(r"\.unwrap_err\s*\("), ".unwrap_err() is forbidden in production code"),
+    (re.compile(r"\.expect_err\s*\("), ".expect_err() is forbidden in production code"),
+    (re.compile(r"\.unwrap_unchecked\s*\("), ".unwrap_unchecked() is forbidden in production code"),
+    (re.compile(r"\bpanic!\s*\("), "panic!() is forbidden in production code"),
+    (re.compile(r"\btodo!\s*\("), "todo!() is forbidden in production code"),
+    (re.compile(r"\bunimplemented!\s*\("), "unimplemented!() is forbidden in production code"),
+]
+
+CFG_TEST_RE = re.compile(r"#\s*\[\s*cfg\s*\([^]]*\btest\b[^]]*\)\s*\]")
+
+
+def strip_comments_and_strings(source: str) -> str:
+    """Replace Rust comments and string/char literals with spaces while preserving line numbers."""
+    out: list[str] = []
+    i = 0
+    n = len(source)
+    while i < n:
+        ch = source[i]
+        # Line comment
+        if ch == "/" and i + 1 < n and source[i + 1] == "/":
+            while i < n and source[i] != "\n":
+                out.append(" ")
+                i += 1
+            continue
+        # Block comment (supports nesting)
+        if ch == "/" and i + 1 < n and source[i + 1] == "*":
+            depth = 1
+            out.extend((" ", " "))
+            i += 2
+            while i < n and depth > 0:
+                if source[i] == "/" and i + 1 < n and source[i + 1] == "*":
+                    depth += 1
+                    out.extend((" ", " "))
+                    i += 2
+                elif source[i] == "*" and i + 1 < n and source[i + 1] == "/":
+                    depth -= 1
+                    out.extend((" ", " "))
+                    i += 2
+                else:
+                    out.append("\n" if source[i] == "\n" else " ")
+                    i += 1
+            continue
+        # Raw string literal r#"..."# or br#"..."#
+        if (ch == "r" or (ch == "b" and i + 1 < n and source[i + 1] == "r")) and i + 1 < n:
+            j = i + (2 if ch == "b" else 1)
+            hashes = 0
+            while j < n and source[j] == "#":
+                hashes += 1
+                j += 1
+            if j < n and source[j] == '"':
+                out.extend(" " * (j - i + 1))
+                i = j + 1
+                closing = '"' + ("#" * hashes)
+                while i < n:
+                    if source.startswith(closing, i):
+                        out.extend(" " * len(closing))
+                        i += len(closing)
+                        break
+                    out.append("\n" if source[i] == "\n" else " ")
+                    i += 1
+                continue
+        # Normal string literal "..." or b"..."
+        if ch == '"' or (ch == "b" and i + 1 < n and source[i + 1] == '"'):
+            if ch == "b":
+                out.append(" ")
+                i += 1
+            out.append(" ")
+            i += 1
+            while i < n:
+                if source[i] == "\\" and i + 1 < n:
+                    out.append("\n" if source[i] == "\n" else " ")
+                    out.append("\n" if source[i + 1] == "\n" else " ")
+                    i += 2
+                    continue
+                if source[i] == '"':
+                    out.append(" ")
+                    i += 1
+                    break
+                out.append("\n" if source[i] == "\n" else " ")
+                i += 1
+            continue
+        # Char literal ('a', '\n', '\x7f') vs lifetime ('a, 'static)
+        if ch == "'":
+            if i + 2 < n and source[i + 1] == "\\":
+                k = i + 2
+                while k < n and k <= i + 10 and source[k] not in ("'", "\n"):
+                    k += 1
+                if k < n and source[k] == "'":
+                    out.extend(" " * (k - i + 1))
+                    i = k + 1
+                    continue
+            elif i + 2 < n and source[i + 1] != "\n" and source[i + 2] == "'":
+                out.extend((" ", " ", " "))
+                i += 3
+                continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def strip_cfg_test_items(sanitized: str) -> str:
+    """Blank out items annotated with `#[cfg(test)]` (or `#[cfg(all(test, ...))]`), preserving lines."""
+    chars = list(sanitized)
+    n = len(chars)
+    pos = 0
+    while True:
+        match = CFG_TEST_RE.search(sanitized, pos)
+        if not match:
+            break
+        start = match.start()
+        i = match.end()
+        # Skip whitespace and any chained attributes #[...]
+        while i < n:
+            if chars[i].isspace():
+                i += 1
+            elif chars[i] == "#":
+                bracket_depth = 0
+                i += 1
+                while i < n and chars[i].isspace():
+                    i += 1
+                if i < n and chars[i] == "[":
+                    bracket_depth = 1
+                    i += 1
+                    while i < n and bracket_depth > 0:
+                        if chars[i] == "[":
+                            bracket_depth += 1
+                        elif chars[i] == "]":
+                            bracket_depth -= 1
+                        i += 1
+                else:
+                    break
+            else:
+                break
+        # Scan until either `;` (for `mod foo;` / `use ...;` / `const ...;`) or matching `{ ... }`
+        brace_depth = 0
+        saw_brace = False
+        while i < n:
+            c = chars[i]
+            if c == "{":
+                brace_depth += 1
+                saw_brace = True
+            elif c == "}":
+                brace_depth -= 1
+                if saw_brace and brace_depth == 0:
+                    i += 1
+                    break
+            elif c == ";" and not saw_brace:
+                i += 1
+                break
+            i += 1
+        for k in range(start, i):
+            if chars[k] != "\n":
+                chars[k] = " "
+        pos = i
+    return "".join(chars)
+
+
+def extract_production_code(source: str) -> str:
+    sanitized = strip_comments_and_strings(source)
+    return strip_cfg_test_items(sanitized)
+
+
+def is_test_only_rust_file(path: pathlib.Path) -> bool:
+    name = path.name
+    return name in TEST_ONLY_FILENAMES or any(name.endswith(sfx) for sfx in TEST_ONLY_FILE_SUFFIXES)
+
+
+def check_rust_file(rel_path: str, source: str) -> list[str]:
+    violations: list[str] = []
+    prod = extract_production_code(source)
+    lines = prod.splitlines()
+
+    matching_rules: list[tuple[re.Pattern[str], str]] = []
+    for prefix, rules in RUST_LAYER_RULES:
+        if rel_path == prefix or rel_path.startswith(prefix):
+            matching_rules.extend(rules)
+
+    for lineno, line in enumerate(lines, 1):
+        for pattern, message in matching_rules:
+            if pattern.search(line):
+                violations.append(f"{rel_path}:{lineno}: {message}")
+        for pattern, message in PANIC_PATTERNS:
+            if pattern.search(line):
+                violations.append(f"{rel_path}:{lineno}: {message}")
+
+    return violations
+
+
+def run_rust_checks(root: pathlib.Path = ROOT) -> list[str]:
+    violations: list[str] = []
+    src_dir = root / "src"
+    for path in sorted(src_dir.rglob("*.rs")):
+        if is_test_only_rust_file(path):
+            continue
+        rel_path = path.relative_to(root).as_posix()
+        text = path.read_text(encoding="utf-8")
+        violations.extend(check_rust_file(rel_path, text))
+    return violations
+
+
+def main() -> int:
+    violations = run_rust_checks(ROOT)
+    if violations:
+        for violation in violations:
+            print(f"arch boundary violation: {violation}", file=sys.stderr)
+        print(f"arch boundaries failed: {len(violations)} violation(s)", file=sys.stderr)
+        return 1
+    rust_files = sum(
+        1 for path in SRC_DIR.rglob("*.rs") if not is_test_only_rust_file(path)
+    )
+    print(f"arch boundaries ok: {rust_files} Rust production files verified")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

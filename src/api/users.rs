@@ -309,7 +309,7 @@ impl SetupDatabaseRequest {
 fn setup_endpoint_allows_peer(headers: &HeaderMap) -> bool {
     header_str(headers, "x-lux-peer-ip")
         .and_then(|value| value.parse::<std::net::IpAddr>().ok())
-        .is_some_and(crate::application::user_access_rules::is_private_or_loopback)
+        .is_some_and(crate::network::is_private_or_loopback)
 }
 
 fn setup_remote_peer_rejected(headers: &HeaderMap) -> Response {

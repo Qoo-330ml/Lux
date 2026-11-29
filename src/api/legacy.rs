@@ -1963,16 +1963,16 @@ async fn request_access_ip(
 async fn cached_trusted_proxy_cidrs(
     state: &CoreState,
     database: &Database,
-) -> Result<Arc<[crate::application::user_access_rules::IpCidr]>, ()> {
+) -> Result<Arc<[crate::network::IpCidr]>, ()> {
     let epochs = database.access_changes();
     let epoch = epochs.trusted_proxy_cidrs_epoch();
     if let Some(values) = state.trusted_proxy_cidrs.get(database.server_id(), epoch) {
         return Ok(values);
     }
     let values = crate::application::settings::read_trusted_proxy_cidrs(database).await?;
-    let parsed: Arc<[crate::application::user_access_rules::IpCidr]> = values
+    let parsed: Arc<[crate::network::IpCidr]> = values
         .iter()
-        .map(|value| crate::application::user_access_rules::IpCidr::parse(value).map_err(|_| ()))
+        .map(|value| crate::network::IpCidr::parse(value).map_err(|_| ()))
         .collect::<Result<Vec<_>, ()>>()?
         .into();
     if epochs.trusted_proxy_cidrs_epoch() == epoch {
@@ -1991,9 +1991,9 @@ pub(super) enum AccessIpResolutionError {
 }
 
 fn merge_trusted_proxy_networks(
-    configured: &[crate::application::user_access_rules::IpCidr],
-    implicit_gateway: Option<crate::application::user_access_rules::IpCidr>,
-) -> std::borrow::Cow<'_, [crate::application::user_access_rules::IpCidr]> {
+    configured: &[crate::network::IpCidr],
+    implicit_gateway: Option<crate::network::IpCidr>,
+) -> std::borrow::Cow<'_, [crate::network::IpCidr]> {
     match implicit_gateway {
         Some(gateway) if !configured.contains(&gateway) => {
             let mut merged = Vec::with_capacity(configured.len() + 1);
@@ -2009,12 +2009,12 @@ fn merge_trusted_proxy_networks(
 #[cfg_attr(not(test), allow(dead_code))]
 fn trusted_proxy_networks(
     configured: &[String],
-    implicit_gateway: Option<crate::application::user_access_rules::IpCidr>,
-) -> Result<Vec<crate::application::user_access_rules::IpCidr>, AccessIpResolutionError> {
+    implicit_gateway: Option<crate::network::IpCidr>,
+) -> Result<Vec<crate::network::IpCidr>, AccessIpResolutionError> {
     let parsed = configured
         .iter()
         .map(|value| {
-            crate::application::user_access_rules::IpCidr::parse(value)
+            crate::network::IpCidr::parse(value)
                 .map_err(|_| AccessIpResolutionError::TrustedProxySettingsUnavailable)
         })
         .collect::<Result<Vec<_>, _>>()?;
@@ -3493,17 +3493,15 @@ mod tests {
         assert_eq!(
             networks,
             vec![
-                crate::application::user_access_rules::IpCidr::parse("10.0.0.0/8").expect("cidr"),
-                crate::application::user_access_rules::IpCidr::parse("2001:db8::/32")
-                    .expect("cidr"),
+                crate::network::IpCidr::parse("10.0.0.0/8").expect("cidr"),
+                crate::network::IpCidr::parse("2001:db8::/32").expect("cidr"),
             ]
         );
     }
 
     #[test]
     fn trusted_proxy_networks_add_the_container_gateway_without_a_configured_value() {
-        let gateway =
-            crate::application::user_access_rules::IpCidr::parse("172.31.0.1/32").expect("cidr");
+        let gateway = crate::network::IpCidr::parse("172.31.0.1/32").expect("cidr");
 
         let networks = trusted_proxy_networks(&[], Some(gateway)).expect("implicit gateway");
 
@@ -3520,8 +3518,7 @@ mod tests {
 
     #[test]
     fn trusted_proxy_networks_do_not_duplicate_an_equivalent_configured_network() {
-        let gateway =
-            crate::application::user_access_rules::IpCidr::parse("172.31.0.1/32").expect("cidr");
+        let gateway = crate::network::IpCidr::parse("172.31.0.1/32").expect("cidr");
 
         let networks =
             trusted_proxy_networks(&["172.31.0.1/32".to_owned()], Some(gateway)).expect("networks");
@@ -3531,8 +3528,7 @@ mod tests {
 
     #[test]
     fn trusted_proxy_networks_still_reject_malformed_configuration() {
-        let gateway =
-            crate::application::user_access_rules::IpCidr::parse("172.31.0.1/32").expect("cidr");
+        let gateway = crate::network::IpCidr::parse("172.31.0.1/32").expect("cidr");
 
         assert_eq!(
             trusted_proxy_networks(&["not-a-cidr".to_owned()], Some(gateway)),

@@ -1598,6 +1598,7 @@ impl Database {
 
     pub(crate) async fn refresh_recommendation_stats_if_needed(
         &self,
+        cooldown_batches: i64,
     ) -> Result<bool, StorageError> {
         let now = current_unix_timestamp();
         let batch_key = recommendation_batch_key_at(now);
@@ -1632,7 +1633,7 @@ impl Database {
         let Some((stored_batch_key, stored_fingerprint, refreshed_at)) = state else {
             // A missing state row is handled by the full refresh below.
             return self
-                .refresh_recommendation_stats(now, batch_key, None)
+                .refresh_recommendation_stats(now, batch_key, cooldown_batches, None)
                 .await;
         };
         if stored_batch_key == batch_key {
@@ -1652,7 +1653,7 @@ impl Database {
                 .map_err(self.sqlx_err())?;
             return Ok(false);
         }
-        self.refresh_recommendation_stats(now, batch_key, Some(&fingerprint))
+        self.refresh_recommendation_stats(now, batch_key, cooldown_batches, Some(&fingerprint))
             .await
     }
 
@@ -1684,6 +1685,7 @@ impl Database {
         &self,
         now: i64,
         batch_key: i64,
+        cooldown_batches: i64,
         source_fingerprint: Option<&str>,
     ) -> Result<bool, StorageError> {
         let min_function = self.scalar_min_function();
@@ -1757,11 +1759,7 @@ impl Database {
             "DELETE FROM recommendation_daily_batches
              WHERE batch_key < ?",
         )
-        .bind(
-            batch_key.saturating_sub(
-                crate::application::recommendations::RECOMMENDATION_COOLDOWN_BATCHES,
-            ),
-        )
+        .bind(batch_key.saturating_sub(cooldown_batches.max(0)))
         .execute(&mut *transaction)
         .await
         .map_err(self.sqlx_err())?;
@@ -12720,7 +12718,7 @@ mod tests {
             )
             .execute(database.pool())
             .await?;
-        assert!(database.refresh_recommendation_stats_if_needed().await?);
+        assert!(database.refresh_recommendation_stats_if_needed(7).await?);
         let fingerprint: Option<String> = sqlx::query_scalar(
             "SELECT source_fingerprint FROM recommendation_stats_state WHERE id = 1",
         )
@@ -12732,7 +12730,7 @@ mod tests {
         sqlx::query("UPDATE recommendation_stats_state SET batch_key = batch_key - 1")
             .execute(database.pool())
             .await?;
-        assert!(!database.refresh_recommendation_stats_if_needed().await?);
+        assert!(!database.refresh_recommendation_stats_if_needed(7).await?);
 
         // A new item changes the fingerprint and forces a refresh.
         database
@@ -12749,7 +12747,7 @@ mod tests {
         sqlx::query("UPDATE recommendation_stats_state SET batch_key = batch_key - 1")
             .execute(database.pool())
             .await?;
-        assert!(database.refresh_recommendation_stats_if_needed().await?);
+        assert!(database.refresh_recommendation_stats_if_needed(7).await?);
         Ok(())
     }
 
