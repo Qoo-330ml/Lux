@@ -90,6 +90,38 @@ class ArchBoundaryChecksTest(unittest.TestCase):
         matches = [m.group(1) or m.group(2) for m in arch.TS_IMPORT_RE.finditer(stripped)]
         self.assertEqual(matches, ["./ok"])
 
+    def test_rejects_new_direct_database_calls_in_api_files(self) -> None:
+        source = "async fn h(state: &ReadyAppState) { let _ = state.database(); }\n"
+        violations = arch.check_rust_file(
+            "src/api/admin/admin_libraries.rs", source, api_db_budget={}
+        )
+        self.assertEqual(len(violations), 1)
+        self.assertIn("exceed ratchet ceiling (0)", violations[0])
+
+    def test_enforces_per_file_api_database_ratchet_ceiling(self) -> None:
+        budget = {"src/api/sample.rs": 1}
+        ok_source = (
+            "async fn h(state: &ReadyAppState) { let _ = state.database(); }\n"
+            "// state.database() in comment does not count\n"
+            "#[cfg(test)]\n"
+            "mod tests { fn t(state: &ReadyAppState) { let _ = state.database(); } }\n"
+        )
+        self.assertEqual(
+            arch.check_rust_file("src/api/sample.rs", ok_source, api_db_budget=budget),
+            [],
+        )
+        over_source = (
+            "async fn h(state: &ReadyAppState) {\n"
+            "    let _ = state.database();\n"
+            "    let _ = state.database();\n"
+            "}\n"
+        )
+        violations = arch.check_rust_file(
+            "src/api/sample.rs", over_source, api_db_budget=budget
+        )
+        self.assertEqual(len(violations), 1)
+        self.assertIn("(2) exceed ratchet ceiling (1)", violations[0])
+
 
 if __name__ == "__main__":
     unittest.main()

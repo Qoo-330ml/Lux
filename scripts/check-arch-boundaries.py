@@ -112,6 +112,38 @@ PANIC_PATTERNS: list[tuple[re.Pattern[str], str]] = [
     (re.compile(r"\bunimplemented!\s*\("), "unimplemented!() is forbidden in production code"),
 ]
 
+API_DIRECT_DATABASE_RE = re.compile(r"\.database\s*\(\s*\)")
+
+# Per-file ceiling for direct `.database()` calls in `src/api/**` production code.
+# Any `src/api/**` file not listed here has a strict ceiling of 0. Ceilings may only
+# decrease as handlers are migrated to `src/application/` services (never increase).
+API_DIRECT_DATABASE_BUDGET: dict[str, int] = {
+    "src/api/admin/admin_dashboard.rs": 1,
+    "src/api/admin/admin_health.rs": 1,
+    "src/api/admin/admin_items.rs": 1,
+    "src/api/admin/admin_jobs.rs": 5,
+    "src/api/admin/admin_metadata.rs": 2,
+    "src/api/admin/admin_scheduled_tasks.rs": 9,
+    "src/api/admin/admin_settings.rs": 4,
+    "src/api/admin/admin_transcoding.rs": 2,
+    "src/api/admin/admin_user_invitations.rs": 4,
+    "src/api/admin/admin_user_registrations.rs": 3,
+    "src/api/admin/admin_users.rs": 35,
+    "src/api/emby_catalog/item_detail.rs": 2,
+    "src/api/emby_catalog/item_dto.rs": 2,
+    "src/api/emby_catalog/listing.rs": 2,
+    "src/api/emby_catalog/views_and_facets.rs": 2,
+    "src/api/emby_handlers.rs": 15,
+    "src/api/legacy.rs": 1,
+    "src/api/lux_people.rs": 3,
+    "src/api/media.rs": 17,
+    "src/api/playback/emby_info.rs": 1,
+    "src/api/playback/emby_sessions.rs": 5,
+    "src/api/playback/lux_web.rs": 4,
+    "src/api/playback/user_item_flags.rs": 2,
+    "src/api/users.rs": 21,
+}
+
 CFG_TEST_RE = re.compile(r"#\s*\[\s*cfg\s*\([^]]*\btest\b[^]]*\)\s*\]")
 
 
@@ -271,7 +303,27 @@ def is_test_only_rust_file(path: pathlib.Path) -> bool:
     return name in TEST_ONLY_FILENAMES or any(name.endswith(sfx) for sfx in TEST_ONLY_FILE_SUFFIXES)
 
 
-def check_rust_file(rel_path: str, source: str) -> list[str]:
+def check_api_database_ratchet(
+    rel_path: str,
+    prod_code: str,
+    budget: dict[str, int] = API_DIRECT_DATABASE_BUDGET,
+) -> list[str]:
+    if not rel_path.startswith("src/api/"):
+        return []
+    actual = len(API_DIRECT_DATABASE_RE.findall(prod_code))
+    allowed = budget.get(rel_path, 0)
+    if actual > allowed:
+        return [
+            f"{rel_path}: direct `.database()` calls ({actual}) exceed ratchet ceiling ({allowed}); route new persistence access through src/application/ services"
+        ]
+    return []
+
+
+def check_rust_file(
+    rel_path: str,
+    source: str,
+    api_db_budget: dict[str, int] = API_DIRECT_DATABASE_BUDGET,
+) -> list[str]:
     violations: list[str] = []
     prod = extract_production_code(source)
     lines = prod.splitlines()
@@ -289,18 +341,26 @@ def check_rust_file(rel_path: str, source: str) -> list[str]:
             if pattern.search(line):
                 violations.append(f"{rel_path}:{lineno}: {message}")
 
+    violations.extend(check_api_database_ratchet(rel_path, prod, api_db_budget))
     return violations
 
 
 def run_rust_checks(root: pathlib.Path = ROOT) -> list[str]:
     violations: list[str] = []
     src_dir = root / "src"
+    seen_files: set[str] = set()
     for path in sorted(src_dir.rglob("*.rs")):
         if is_test_only_rust_file(path):
             continue
         rel_path = path.relative_to(root).as_posix()
+        seen_files.add(rel_path)
         text = path.read_text(encoding="utf-8")
         violations.extend(check_rust_file(rel_path, text))
+    for budgeted_path in sorted(API_DIRECT_DATABASE_BUDGET):
+        if budgeted_path not in seen_files:
+            violations.append(
+                f"{budgeted_path}: stale entry in API_DIRECT_DATABASE_BUDGET (file no longer exists)"
+            )
     return violations
 
 
