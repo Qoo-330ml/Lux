@@ -7,7 +7,7 @@ pub(super) use admin_common::{
     require_admin, require_admin_web_session, resolve_shared_admin_api_key,
     secure_cookie_for_request, user_avatar_error,
 };
-#[path = "admin/admin_users.rs"]
+#[path = "admin/admin_users/mod.rs"]
 mod admin_users;
 pub(super) use admin_users::user_json;
 #[path = "admin/admin_settings.rs"]
