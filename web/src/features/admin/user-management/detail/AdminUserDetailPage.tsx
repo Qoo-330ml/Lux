@@ -2,6 +2,7 @@ import { ArrowLeft } from "lucide-react";
 import { useQuery } from "@tanstack/react-query";
 import { Link, useParams, useSearchParams } from "react-router-dom";
 import { api } from "../../../../lib/api/client";
+import { queryKeys } from "../../../../lib/api/query-keys";
 import { formatRelativeTime, formatTimestamp } from "../../users/format";
 import { AdminUserManagementState } from "../AdminUserManagementState";
 import { AdminUserActivityPanel } from "./ActivityPanel";
@@ -42,7 +43,7 @@ export function AdminUserDetailPage() {
   const requestedSection = searchParams.get("section") ?? "overview";
   const sectionId: DetailSectionId = detailSectionAliases[requestedSection] ?? "overview";
   const userQuery = useQuery({
-    queryKey: ["admin", "user", userId],
+    queryKey: queryKeys.adminUser(userId),
     queryFn: () => api.adminUser(userId),
     enabled: Boolean(userId),
   });

@@ -3,6 +3,7 @@ import { AlertTriangle, CheckCircle2, CloudDownload, LoaderCircle, RefreshCw, Sa
 import { useEffect, useRef, useState } from "react";
 import { api } from "../../lib/api/client";
 import { queryKeys } from "../../lib/api/query-keys";
+import { useDebouncedValue } from "../../lib/hooks/useDebouncedValue";
 import type { AdminPlugin, AdminEmbyMigrationJob, AdminEmbyMigrationScope, AdminEmbyMigrationSourceUser } from "../../lib/api/types";
 import { EmbyMigrationReports, type ReportTab, useMigrationReport } from "./EmbyMigrationReports";
 import { LuxButton, LuxCheckbox, LuxRadio, LuxSwitch, LuxTextField } from "../../components/ui";
@@ -158,7 +159,7 @@ function MigrationWorkspace({ connection, currentStep, onStepChange, selectedUse
   const queryClient = useQueryClient();
   const [sourceUserPage, setSourceUserPage] = useState(1);
   const [sourceUserSearchInput, setSourceUserSearchInput] = useState("");
-  const [sourceUserSearch, setSourceUserSearch] = useState("");
+  const sourceUserSearch = useDebouncedValue(sourceUserSearchInput.trim(), 250);
   const [selectedJobId, setSelectedJobId] = useState<string | null>(null);
   const [tab, setTab] = useState<ReportTab>("users");
   const [reportPage, setReportPage] = useState<Record<ReportTab, number>>(() => initialReportPages());
@@ -219,18 +220,12 @@ function MigrationWorkspace({ connection, currentStep, onStepChange, selectedUse
   useEffect(() => {
     setSourceUserPage(1);
     setSourceUserSearchInput("");
-    setSourceUserSearch("");
     setSelectedJobId(null);
   }, [connection]);
 
   useEffect(() => {
     setSourceUserPage(1);
   }, [sourceUserSearch]);
-
-  useEffect(() => {
-    const timeout = window.setTimeout(() => setSourceUserSearch(sourceUserSearchInput.trim()), 250);
-    return () => window.clearTimeout(timeout);
-  }, [sourceUserSearchInput]);
 
   const createJob = useMutation({
     mutationFn: (dryRun: boolean) => api.createAdminEmbyMigration({

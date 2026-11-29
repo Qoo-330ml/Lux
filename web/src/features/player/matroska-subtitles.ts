@@ -1,4 +1,5 @@
 import type { LuxCaptionCue } from "./caption-parser";
+import { clamp } from "../../lib/format/media";
 
 export type MatroskaSubtitleTrack = {
   codecId: string;
@@ -158,4 +159,3 @@ function applyAlpha(color: string | undefined, value: string) { return color ? c
 function assBoolean(value?: string) { return value === "1" ? true : value === "0" ? false : undefined; }
 function positiveNumber(value: string) { const number = Number(value); return Number.isFinite(number) && number > 0 ? number : null; }
 function boundedInteger(value: string | undefined, min: number, max: number) { const number = Number(value); return Number.isInteger(number) && number >= min && number <= max ? number : undefined; }
-function clamp(value: number, min: number, max: number) { return Math.max(min, Math.min(max, value)); }

@@ -146,6 +146,16 @@ import type {
   MetadataRefreshMode,
   UserPlaybackSettings,
   UserPlaybackSettingsUpdate,
+  LibraryItemsOptions,
+  AdminDirectoryPage,
+} from "./types";
+
+export type {
+  LibrarySortBy,
+  LibrarySortOrder,
+  LibraryItemsOptions,
+  AdminDirectoryEntry,
+  AdminDirectoryPage,
 } from "./types";
 
 const csrfCookie = "lux_csrf";
@@ -203,24 +213,6 @@ function readClientDeviceId(): string {
   return generated;
 }
 
-export type LibrarySortBy = "Name" | "DateCreated" | "PremiereDate" | "CommunityRating";
-export type LibrarySortOrder = "Ascending" | "Descending";
-export type LibraryItemsOptions = {
-  sortBy?: LibrarySortBy;
-  sortOrder?: LibrarySortOrder;
-  metadataStatus?: "PENDING";
-  /** 按发行年份筛选；参数名与 `LuxPageQuery::year` 一致。 */
-  year?: number;
-  /** 按已看/未看筛选；以 `is_played` 下发。 */
-  isPlayed?: boolean;
-  /** 只看收藏；以 `is_favorite` 下发。 */
-  isFavorite?: boolean;
-  pageSize?: number;
-  parentId?: string;
-  fields?: "card";
-  count?: boolean;
-};
-
 function withHomeRequestTimeout<T>(
   request: (signal: AbortSignal) => Promise<T>,
   signal?: AbortSignal,
@@ -248,20 +240,6 @@ function withHomeRequestTimeout<T>(
       signal?.removeEventListener("abort", abortFromCaller);
     });
 }
-
-export type AdminDirectoryEntry = {
-  name: string;
-  path: string;
-};
-
-export type AdminDirectoryPage = {
-  path: string;
-  parentPath: string | null;
-  directories: AdminDirectoryEntry[];
-  page: number;
-  pageSize: number;
-  hasMore: boolean;
-};
 
 export class ApiError extends Error {
   readonly code: string;
@@ -382,19 +360,47 @@ export class LuxApiClient {
     return this.decodeResponse<T>(response);
   }
 
+  private async requestPublicAuth<T>(
+    sitePath: string,
+    endpoint: string,
+    options: RequestInit = {},
+  ): Promise<T> {
+    const path = publicAuthEndpointPath(sitePath, endpoint);
+    return this.requestPublic<T>(path, options);
+  }
+
+  private async requestBlob(path: string, accept: string): Promise<Blob> {
+    const headers = new Headers({ Accept: accept });
+    const deviceId = readClientDeviceId();
+    if (deviceId) headers.set("X-Lux-Device-Id", deviceId);
+    const response = await fetch(path, {
+      credentials: "same-origin",
+      headers,
+    });
+    if (!response.ok) {
+      await this.throwApiError(response);
+    }
+    return response.blob();
+  }
+
+  private async throwApiError(response: Response, preReadBody?: ApiErrorBody): Promise<never> {
+    const body = preReadBody ?? (await readJson<ApiErrorBody>(response));
+    throw new ApiError(
+      body && "error" in body
+        ? body.error?.message ?? "请求失败"
+        : "请求失败",
+      {
+        code: body && "error" in body ? body.error?.code : undefined,
+        requestId: body && "error" in body ? body.error?.requestId : undefined,
+        status: response.status,
+      },
+    );
+  }
+
   private async decodeResponse<T>(response: Response): Promise<T> {
     const body = await readJson<T & ApiErrorBody>(response);
     if (!response.ok) {
-      throw new ApiError(
-        body && "error" in body
-          ? body.error?.message ?? "请求失败"
-          : "请求失败",
-        {
-          code: body && "error" in body ? body.error?.code : undefined,
-          requestId: body && "error" in body ? body.error?.requestId : undefined,
-          status: response.status,
-        },
-      );
+      await this.throwApiError(response, body);
     }
     return body as T;
   }
@@ -466,33 +472,26 @@ export class LuxApiClient {
     return this.request<LoginBackgroundResponse>("/api/v1/auth/login-background");
   }
 
-  acceptUserInvitation(input: UserInvitationAcceptanceInput, sitePath = "") {
-    const prefix = sitePath.replace(/\/+$/, "");
-    if (!/^(?:\/[^/?#\\\s]+)*$/.test(prefix)) {
-      return Promise.reject(new ApiError("站点路径无效", { code: "INVALID_REQUEST", status: 400 }));
-    }
-    return this.request<UserInvitationAcceptanceResponse>(prefix + "/api/v1/auth/invitations/accept", {
+  async acceptUserInvitation(input: UserInvitationAcceptanceInput, sitePath = "") {
+    const path = publicAuthEndpointPath(sitePath, "/api/v1/auth/invitations/accept");
+    return this.request<UserInvitationAcceptanceResponse>(path, {
       method: "POST",
       body: JSON.stringify(input),
     });
   }
 
   submitPublicUserRegistration(input: PublicUserRegistrationInput, sitePath = "") {
-    return this.requestPublic<PublicUserRegistrationResponse>(
-      publicAuthEndpointPath(sitePath, "/api/v1/auth/registrations"),
+    return this.requestPublicAuth<PublicUserRegistrationResponse>(
+      sitePath,
+      "/api/v1/auth/registrations",
       { method: "POST", body: JSON.stringify(input) },
     );
   }
 
   publicRegistrationSettings(sitePath = "") {
-    let path: string;
-    try {
-      path = publicAuthEndpointPath(sitePath, "/api/v1/auth/registrations/settings");
-    } catch (error) {
-      return Promise.reject(error);
-    }
-    return this.requestPublic<{ registrationMode: RegistrationMode }>(
-      path,
+    return this.requestPublicAuth<{ registrationMode: RegistrationMode }>(
+      sitePath,
+      "/api/v1/auth/registrations/settings",
     );
   }
 
@@ -500,8 +499,9 @@ export class LuxApiClient {
     input: PublicUserRegistrationEmailVerificationInput,
     sitePath = "",
   ) {
-    return this.requestPublic<PublicUserRegistrationEmailVerificationResponse>(
-      publicAuthEndpointPath(sitePath, "/api/v1/auth/registrations/verify-email"),
+    return this.requestPublicAuth<PublicUserRegistrationEmailVerificationResponse>(
+      sitePath,
+      "/api/v1/auth/registrations/verify-email",
       { method: "POST", body: JSON.stringify(input) },
     );
   }
@@ -511,8 +511,9 @@ export class LuxApiClient {
     idempotencyKey: string,
     sitePath = "",
   ) {
-    return this.requestPublic<PublicUserRegistrationResponse>(
-      publicAuthEndpointPath(sitePath, "/api/v1/auth/registrations/resend"),
+    return this.requestPublicAuth<PublicUserRegistrationResponse>(
+      sitePath,
+      "/api/v1/auth/registrations/resend",
       {
         method: "POST",
         headers: { "Idempotency-Key": idempotencyKey },
@@ -616,7 +617,7 @@ export class LuxApiClient {
   uploadAvatar(file: File) {
     return this.request<{ avatarUrl: string }>("/api/v1/auth/avatar", {
       method: "PUT",
-      headers: { "Content-Type": file.type },
+      headers: { "Content-Type": file.type || "application/octet-stream" },
       body: file,
     });
   }
@@ -1744,7 +1745,7 @@ export class LuxApiClient {
   uploadAdminUserAvatar(userId: string, file: File) {
     return this.request<{ avatarUrl: string }>(
       `/api/v1/admin/users/${encodeURIComponent(userId)}/avatar`,
-      { method: "PUT", headers: { "Content-Type": file.type }, body: file },
+      { method: "PUT", headers: { "Content-Type": file.type || "application/octet-stream" }, body: file },
     );
   }
 
@@ -2129,27 +2130,12 @@ export class LuxApiClient {
     );
   }
 
-  async exportAdminLogs(from: string, to: string) {
+  exportAdminLogs(from: string, to: string) {
     const params = new URLSearchParams({ from, to });
-    const headers = new Headers({
-      Accept: from === to ? "application/x-ndjson" : "application/zip",
-    });
-    const response = await fetch(`/api/v1/admin/logs/export?${params}`, {
-      credentials: "same-origin",
-      headers,
-    });
-    if (!response.ok) {
-      const body = await readJson<ApiErrorBody>(response);
-      throw new ApiError(
-        body && "error" in body ? body.error?.message ?? "请求失败" : "请求失败",
-        {
-          code: body && "error" in body ? body.error?.code : undefined,
-          requestId: body && "error" in body ? body.error?.requestId : undefined,
-          status: response.status,
-        },
-      );
-    }
-    return response.blob();
+    return this.requestBlob(
+      `/api/v1/admin/logs/export?${params}`,
+      from === to ? "application/x-ndjson" : "application/zip",
+    );
   }
 
   adminSettings() {

@@ -1,6 +1,7 @@
 import { useQuery } from "@tanstack/react-query";
 import { useState } from "react";
 import { api } from "../../../../../lib/api/client";
+import { queryKeys } from "../../../../../lib/api/query-keys";
 import type { AdminUser } from "../../../../../lib/api/types";
 import { LuxButton } from "../../../../../components/ui";
 import { AdminUserManagementState } from "../../AdminUserManagementState";
@@ -9,7 +10,7 @@ import { WebSessionDate } from "./WebSessionDate";
 export function AdminUserDevicePanel({ user }: { user: AdminUser }) {
   const [page, setPage] = useState(1);
   const devicesQuery = useQuery({
-    queryKey: ["admin", "user", user.id, "devices", page],
+    queryKey: queryKeys.adminUserDevices(user.id, page),
     queryFn: () => api.adminUserDevices(user.id, page, 20),
   });
   const devicePage = devicesQuery.data;

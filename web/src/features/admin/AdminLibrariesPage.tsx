@@ -82,7 +82,7 @@ export function AdminLibrariesPage() {
     },
     onSuccess: () => {
       void queryClient.invalidateQueries({ queryKey: queryKeys.adminHealth });
-      void queryClient.invalidateQueries({ queryKey: queryKeys.adminJobs() });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.adminJobsRoot });
     },
   });
   const refreshAll = useMutation({
@@ -90,7 +90,7 @@ export function AdminLibrariesPage() {
       for (const library of itemsForScan) await api.startLibraryMetadataRefresh(library.id, mode);
     },
     onSuccess: () => {
-      void queryClient.invalidateQueries({ queryKey: queryKeys.adminJobs() });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.adminJobsRoot });
     },
   });
   function addCreateRootPath(path: string) {
@@ -469,11 +469,11 @@ function LibraryAdminCard({ library, plugins, chapterSources, globalStrategy, on
   const uploadCover = useMutation({ mutationFn: (file: File) => api.updateAdminLibraryCover(library.id, file), onSuccess: () => { setCoverError(""); void queryClient.invalidateQueries({ queryKey: queryKeys.adminLibraries }); }, onError: (error) => setCoverError(error.message) });
   const addRoot = useMutation({ mutationFn: (path: string) => api.addAdminLibraryRoot(library.id, path.trim()), onSuccess: () => { setRootPath(""); setRootError(""); setDirectoryPickerOpen(false); void queryClient.invalidateQueries({ queryKey: queryKeys.adminLibraries }); }, onError: (error) => setRootError(error.message) });
   const removeRoot = useMutation({ mutationFn: (rootId: string) => api.deleteAdminLibraryRoot(library.id, rootId), onSuccess: () => void queryClient.invalidateQueries({ queryKey: queryKeys.adminLibraries }) });
-  const scan = useMutation({ mutationFn: () => api.startAdminScan(library.id), onSuccess: () => { void queryClient.invalidateQueries({ queryKey: queryKeys.adminHealth }); void queryClient.invalidateQueries({ queryKey: queryKeys.adminJobs() }); } });
+  const scan = useMutation({ mutationFn: () => api.startAdminScan(library.id), onSuccess: () => { void queryClient.invalidateQueries({ queryKey: queryKeys.adminHealth }); void queryClient.invalidateQueries({ queryKey: queryKeys.adminJobsRoot }); } });
   const refreshMode: MetadataRefreshMode = library.mediaStrategy?.metadataRefreshMode ?? globalStrategy?.metadataRefreshMode ?? "FILL_MISSING";
   const refresh = useMutation({
     mutationFn: () => api.startLibraryMetadataRefresh(library.id, refreshMode),
-    onSuccess: () => { void queryClient.invalidateQueries({ queryKey: queryKeys.adminJobs() }); },
+    onSuccess: () => { void queryClient.invalidateQueries({ queryKey: queryKeys.adminJobsRoot }); },
   });
   const remove = useMutation({
     mutationFn: () => api.deleteAdminLibrary(library.id),
@@ -494,7 +494,7 @@ function LibraryAdminCard({ library, plugins, chapterSources, globalStrategy, on
         ? { ...data, libraries: (data.libraries ?? []).filter((item) => item.id !== library.id) }
         : data);
       void queryClient.invalidateQueries({ queryKey: queryKeys.adminLibraries });
-      void queryClient.invalidateQueries({ queryKey: ["admin", "library-deletion-jobs"] });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.adminLibraryDeletionJobsRoot });
     },
     onError: (error) => setRemoveError(error.message || "删除媒体库失败，请重试"),
   });

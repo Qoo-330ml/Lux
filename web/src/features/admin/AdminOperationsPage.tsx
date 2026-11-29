@@ -292,49 +292,49 @@ export function AdminOperationsPage() {
   const logs = useQuery({ queryKey: queryKeys.adminLogs, queryFn: () => api.adminLogs() });
   const cancel = useMutation({
     mutationFn: (jobId: string) => api.cancelAdminJob(jobId),
-    onSuccess: () => void queryClient.invalidateQueries({ queryKey: ["admin", "jobs"] }),
+    onSuccess: () => void queryClient.invalidateQueries({ queryKey: queryKeys.adminJobsRoot }),
   });
   const cancelMetadata = useMutation({
     mutationFn: (jobId: string) => api.cancelMetadataReidentify(jobId),
-    onSuccess: () => void queryClient.invalidateQueries({ queryKey: ["admin", "metadata-jobs"] }),
+    onSuccess: () => void queryClient.invalidateQueries({ queryKey: queryKeys.adminMetadataJobsRoot }),
   });
   const cancelStrm = useMutation({
     mutationFn: (jobId: string) => api.cancelStrmProbeJob(jobId),
-    onSuccess: () => void queryClient.invalidateQueries({ queryKey: ["admin", "strm-probe-jobs"] }),
+    onSuccess: () => void queryClient.invalidateQueries({ queryKey: queryKeys.adminStrmProbeJobsRoot }),
   });
   const retry = useMutation({
     mutationFn: (jobId: string) => api.retryAdminJob(jobId),
     onSuccess: async (_result, jobId) => {
       await Promise.all([
-        queryClient.invalidateQueries({ queryKey: ["admin", "jobs"] }),
-        queryClient.invalidateQueries({ queryKey: ["admin", "job-events", jobId] }),
+        queryClient.invalidateQueries({ queryKey: queryKeys.adminJobsRoot }),
+        queryClient.invalidateQueries({ queryKey: queryKeys.adminJobEventsRoot(jobId) }),
       ]);
-      queryClient.removeQueries({ queryKey: ["admin", "job-events", jobId] });
+      queryClient.removeQueries({ queryKey: queryKeys.adminJobEventsRoot(jobId) });
     },
   });
   const retryMetadata = useMutation({
     mutationFn: (jobId: string) => api.retryMetadataReidentify(jobId),
-    onSuccess: () => void queryClient.invalidateQueries({ queryKey: ["admin", "metadata-jobs"] }),
+    onSuccess: () => void queryClient.invalidateQueries({ queryKey: queryKeys.adminMetadataJobsRoot }),
   });
   const retryStrm = useMutation({
     mutationFn: (jobId: string) => api.retryStrmProbeJob(jobId),
-    onSuccess: () => void queryClient.invalidateQueries({ queryKey: ["admin", "strm-probe-jobs"] }),
+    onSuccess: () => void queryClient.invalidateQueries({ queryKey: queryKeys.adminStrmProbeJobsRoot }),
   });
   const cancelChapter = useMutation({
     mutationFn: (jobId: string) => api.cancelChapterDetection(jobId),
-    onSuccess: () => void queryClient.invalidateQueries({ queryKey: ["admin", "chapter-detection-jobs"] }),
+    onSuccess: () => void queryClient.invalidateQueries({ queryKey: queryKeys.adminChapterDetectionJobsRoot }),
   });
   const retryChapter = useMutation({
     mutationFn: (jobId: string) => api.retryChapterDetection(jobId),
-    onSuccess: () => void queryClient.invalidateQueries({ queryKey: ["admin", "chapter-detection-jobs"] }),
+    onSuccess: () => void queryClient.invalidateQueries({ queryKey: queryKeys.adminChapterDetectionJobsRoot }),
   });
   const cancelDanmaku = useMutation({
     mutationFn: (jobId: string) => api.cancelDanmakuMatch(jobId),
-    onSuccess: () => void queryClient.invalidateQueries({ queryKey: ["admin", "danmaku-match-jobs"] }),
+    onSuccess: () => void queryClient.invalidateQueries({ queryKey: queryKeys.adminDanmakuMatchJobsRoot }),
   });
   const retryDanmaku = useMutation({
     mutationFn: (jobId: string) => api.retryDanmakuMatch(jobId),
-    onSuccess: () => void queryClient.invalidateQueries({ queryKey: ["admin", "danmaku-match-jobs"] }),
+    onSuccess: () => void queryClient.invalidateQueries({ queryKey: queryKeys.adminDanmakuMatchJobsRoot }),
   });
 
   const jobItems: OperationsJob[] = [
@@ -556,19 +556,19 @@ function RegisteredTaskRow({ task, onSaved }: { task: AdminScheduledTask; onSave
     }),
     onSuccess: () => {
       setEditing(false);
-      void queryClient.invalidateQueries({ queryKey: ["admin", "scheduled-tasks"] });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.adminScheduledTasksRoot });
       onSaved();
     },
   });
   const runNow = useMutation({
     mutationFn: () => runRegisteredTask(task),
     onSuccess: () => {
-      void queryClient.invalidateQueries({ queryKey: queryKeys.adminJobs() });
-      void queryClient.invalidateQueries({ queryKey: ["admin", "metadata-jobs"] });
-      void queryClient.invalidateQueries({ queryKey: queryKeys.adminStrmProbeJobs() });
-      void queryClient.invalidateQueries({ queryKey: queryKeys.adminChapterDetectionJobs() });
-      void queryClient.invalidateQueries({ queryKey: queryKeys.adminDanmakuMatchJobs() });
-      void queryClient.invalidateQueries({ queryKey: queryKeys.adminLibraryCoverJobs() });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.adminJobsRoot });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.adminMetadataJobsRoot });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.adminStrmProbeJobsRoot });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.adminChapterDetectionJobsRoot });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.adminDanmakuMatchJobsRoot });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.adminLibraryCoverJobsRoot });
       void queryClient.invalidateQueries({ queryKey: queryKeys.adminTaskActivity });
       void queryClient.invalidateQueries({ queryKey: queryKeys.adminLogs });
       void queryClient.invalidateQueries({ queryKey: queryKeys.home });
@@ -874,7 +874,7 @@ function JobRow({ job, libraryNames, libraryKinds, onCancel, onRetry, busy }: { 
     : job.kind !== "cover" && (job.status === "FAILED" || job.status === "CANCELLED" || job.status === "COMPLETED_WITH_ISSUES" || job.status === "DEFERRED");
   const needsScanErrorCode = job.kind === "scan" && job.status === "FAILED";
   const scanErrorEvents = useQuery({
-    queryKey: ["admin", "job-events", job.id, "ERROR"],
+    queryKey: queryKeys.adminJobEvents(job.id, "ERROR"),
     queryFn: () => api.adminJobEvents(job.id),
     enabled: needsScanErrorCode && !isErrorCode(job.error),
     retry: false,
@@ -884,7 +884,7 @@ function JobRow({ job, libraryNames, libraryKinds, onCancel, onRetry, busy }: { 
     ? scanErrorEvents.data?.events?.[0]?.eventCode || (isErrorCode(job.error) ? job.error : null)
     : null;
   const scanIssueEvents = useQuery({
-    queryKey: ["admin", "job-events", job.id, "postprocessing"],
+    queryKey: queryKeys.adminJobEvents(job.id, "postprocessing"),
     queryFn: async () => {
       const results = await Promise.allSettled([
         api.adminJobEvents(job.id, "ERROR", { pageSize: 20 }),
@@ -924,7 +924,7 @@ function JobRow({ job, libraryNames, libraryKinds, onCancel, onRetry, busy }: { 
   const pendingHref = job.libraryId ? `/libraries/${encodeURIComponent(job.libraryId)}?metadataStatus=pending` : undefined;
   const currentItem = job.kind === "scan" ? job.currentItem : null;
   const details = useQuery({
-    queryKey: ["admin", "metadata-job", job.id, "details"],
+    queryKey: queryKeys.adminMetadataJobDetails(job.id),
     queryFn: () => api.adminMetadataReidentifyJob(job.id),
     enabled: detailsOpen && job.kind === "metadata",
   });

@@ -1,10 +1,11 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { FormEvent, useEffect, useState } from "react";
 import { api } from "../../../../lib/api/client";
+import { queryKeys } from "../../../../lib/api/query-keys";
 import type { AdminMailSettingsResponse, MailSettings, SmtpTlsMode } from "../../../../lib/api/types";
 import { LuxButton, LuxSelectField, LuxTextField, useLuxConfirm } from "../../../../components/ui";
 
-const adminMailSettingsQueryKey = ["admin", "settings", "mail"] as const;
+const adminMailSettingsQueryKey = queryKeys.adminMailSettings;
 
 type MailSettingsDraft = Omit<MailSettings, "port"> & { port: string };
 

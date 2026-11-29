@@ -335,7 +335,7 @@ export function RegisteredPlansWorkbench({
     onSuccess: (emptied) => {
       setAssignError("");
       setEmptiedPlanNotice(emptied);
-      void queryClient.invalidateQueries({ queryKey: ["admin", "scheduled-task-plans"] });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.adminScheduledTaskPlansRoot });
       onRefresh();
     },
     onError: (error: Error) => {
@@ -347,7 +347,7 @@ export function RegisteredPlansWorkbench({
     mutationFn: (planId: string) => api.deleteAdminScheduledTaskPlan(planId),
     onSuccess: () => {
       setEmptiedPlanNotice(null);
-      void queryClient.invalidateQueries({ queryKey: ["admin", "scheduled-task-plans"] });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.adminScheduledTaskPlansRoot });
       onRefresh();
     },
     onError: (error: Error) => {
@@ -742,7 +742,7 @@ function ScheduledTaskPlanRow({
   const toggleEnabled = useMutation({
     mutationFn: (nextEnabled: boolean) => api.updateAdminScheduledTaskPlan(plan.id, { isEnabled: nextEnabled }),
     onSuccess: () => {
-      void queryClient.invalidateQueries({ queryKey: ["admin", "scheduled-task-plans"] });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.adminScheduledTaskPlansRoot });
       onSaved();
     },
   });
@@ -758,12 +758,12 @@ function ScheduledTaskPlanRow({
           result: await api.runAdminScheduledTaskPlan(plan.id),
         },
     onSuccess: (payload) => {
-      void queryClient.invalidateQueries({ queryKey: queryKeys.adminJobs() });
-      void queryClient.invalidateQueries({ queryKey: ["admin", "metadata-jobs"] });
-      void queryClient.invalidateQueries({ queryKey: queryKeys.adminStrmProbeJobs() });
-      void queryClient.invalidateQueries({ queryKey: queryKeys.adminChapterDetectionJobs() });
-      void queryClient.invalidateQueries({ queryKey: queryKeys.adminDanmakuMatchJobs() });
-      void queryClient.invalidateQueries({ queryKey: queryKeys.adminLibraryCoverJobs() });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.adminJobsRoot });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.adminMetadataJobsRoot });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.adminStrmProbeJobsRoot });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.adminChapterDetectionJobsRoot });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.adminDanmakuMatchJobsRoot });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.adminLibraryCoverJobsRoot });
       void queryClient.invalidateQueries({ queryKey: queryKeys.adminTaskActivity });
       if (payload.kind === "plan") {
         const libNameById = new Map([

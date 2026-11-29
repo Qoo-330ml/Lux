@@ -1,6 +1,7 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useState } from "react";
 import { api } from "../../../../../lib/api/client";
+import { queryKeys } from "../../../../../lib/api/query-keys";
 import type { AdminUser, AdminUserEmbySession } from "../../../../../lib/api/types";
 import { LuxButton, useLuxConfirm } from "../../../../../components/ui";
 import { AdminUserManagementState } from "../../AdminUserManagementState";
@@ -12,7 +13,7 @@ export function AdminUserEmbySessionsPanel({ user }: { user: AdminUser }) {
   const [page, setPage] = useState(1);
   const [notice, setNotice] = useState("");
   const [actionError, setActionError] = useState("");
-  const sessionsQueryKey = ["admin", "user", user.id, "emby-sessions", page];
+  const sessionsQueryKey = queryKeys.adminUserEmbySessions(user.id, page);
   const sessionsQuery = useQuery({
     queryKey: sessionsQueryKey,
     queryFn: () => api.adminUserEmbySessions(user.id, page, 20),
@@ -26,7 +27,7 @@ export function AdminUserEmbySessionsPanel({ user }: { user: AdminUser }) {
         setPage((currentPage) => Math.max(1, currentPage - 1));
       }
       await queryClient.invalidateQueries({
-        queryKey: ["admin", "user", user.id, "emby-sessions"],
+        queryKey: queryKeys.adminUserEmbySessionsRoot(user.id),
       });
     },
     onError: (cause) => {
@@ -41,7 +42,7 @@ export function AdminUserEmbySessionsPanel({ user }: { user: AdminUser }) {
       setNotice("已撤销 " + revokedCount + " 个 Emby 登录凭证。");
       setPage(1);
       await queryClient.invalidateQueries({
-        queryKey: ["admin", "user", user.id, "emby-sessions"],
+        queryKey: queryKeys.adminUserEmbySessionsRoot(user.id),
       });
     },
     onError: (cause) => {

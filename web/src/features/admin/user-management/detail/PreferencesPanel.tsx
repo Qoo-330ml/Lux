@@ -1,16 +1,17 @@
 import { useQuery } from "@tanstack/react-query";
 import { api } from "../../../../lib/api/client";
+import { queryKeys } from "../../../../lib/api/query-keys";
 import type { AccountPreferences, AdminUser } from "../../../../lib/api/types";
 import { LuxButton } from "../../../../components/ui";
 
 export function AdminUserPreferencesSection({ user }: { user: AdminUser }) {
   const preferencesQuery = useQuery({
-    queryKey: ["admin", "user", user.id, "account-preferences"],
+    queryKey: queryKeys.adminUserAccountPreferences(user.id),
     queryFn: () => api.adminUserAccountPreferences(user.id),
   });
   const preferences = preferencesQuery.data;
   const librariesQuery = useQuery({
-    queryKey: ["admin", "libraries"],
+    queryKey: queryKeys.adminLibraries,
     queryFn: () => api.adminLibraries(),
     enabled: Boolean(preferences?.libraryOrder.length),
   });

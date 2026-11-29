@@ -3,6 +3,7 @@ import { Search, UserRound } from "lucide-react";
 import { FormEvent, useEffect, useState } from "react";
 import { Link, useSearchParams } from "react-router-dom";
 import { api } from "../../lib/api/client";
+import { queryKeys } from "../../lib/api/query-keys";
 import type { MediaActor } from "../../lib/api/types";
 import { MediaCard } from "../home/media";
 import { LibraryGrid } from "../library/LibraryGrid";
@@ -14,7 +15,7 @@ export function SearchPage() {
   const [query, setQuery] = useState(initial);
   useEffect(() => setQuery(initial), [initial]);
   const result = useInfiniteQuery({
-    queryKey: ["search", initial],
+    queryKey: queryKeys.search(initial),
     queryFn: ({ pageParam }) => api.search(initial, pageParam),
     initialPageParam: 1,
     maxPages: 5,
@@ -28,7 +29,7 @@ export function SearchPage() {
   });
   const mediaItems = result.data?.pages.flatMap((page) => page.items ?? []) ?? [];
   const people = useQuery({
-    queryKey: ["people-search", initial],
+    queryKey: queryKeys.peopleSearch(initial),
     queryFn: () => api.searchPeople(initial),
     enabled: initial.trim().length > 0,
   });

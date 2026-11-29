@@ -192,7 +192,7 @@ export function LibraryPage({ serverName }: { serverName?: string | null } = {})
         setSelectedIds(new Set());
         setSelectionMode(false);
       }
-      void queryClient.invalidateQueries({ queryKey: ["library", libraryId] });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.libraryPrefix(libraryId) });
       void queryClient.invalidateQueries({ queryKey: queryKeys.libraries });
     },
   });
@@ -207,7 +207,7 @@ export function LibraryPage({ serverName }: { serverName?: string | null } = {})
       setMergePrimaryId(undefined);
       setSelectedIds(new Set());
       setSelectionMode(false);
-      void queryClient.invalidateQueries({ queryKey: ["library", libraryId] });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.libraryPrefix(libraryId) });
       void queryClient.invalidateQueries({ queryKey: queryKeys.libraries });
     },
   });

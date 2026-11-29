@@ -1,6 +1,7 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { FormEvent, useState } from "react";
 import { api } from "../../../../lib/api/client";
+import { queryKeys } from "../../../../lib/api/query-keys";
 import type { AdminUser, AdminUserPlaybackPolicy } from "../../../../lib/api/types";
 
 /**
@@ -9,7 +10,7 @@ import type { AdminUser, AdminUserPlaybackPolicy } from "../../../../lib/api/typ
  */
 export function usePlaybackPolicyForm(user: AdminUser) {
   const queryClient = useQueryClient();
-  const queryKey = ["admin", "user", user.id, "playback-policy"];
+  const queryKey = queryKeys.adminUserPlaybackPolicy(user.id);
   const policyQuery = useQuery({
     queryKey,
     queryFn: () => api.adminUserPlaybackPolicy(user.id),

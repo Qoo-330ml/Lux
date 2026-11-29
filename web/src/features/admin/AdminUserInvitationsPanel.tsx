@@ -10,8 +10,7 @@ import type {
 import { LuxButton, LuxSelectField, LuxTextField, LuxTextarea, useLuxConfirm } from "../../components/ui";
 
 const PAGE_SIZE = 20;
-const INVITATION_QUERY_PREFIX = ["admin", "user-invitations"] as const;
-const MAIL_SETTINGS_QUERY_KEY = ["admin", "settings", "mail"] as const;
+const INVITATION_QUERY_PREFIX = queryKeys.adminUserInvitationsRoot;
 
 const statusOptions: Array<{ value: AdminUserInvitationStatusFilter; label: string }> = [
   { value: "all", label: "全部状态" },
@@ -52,7 +51,7 @@ export function AdminUserInvitationsPanel() {
     queryFn: () => api.adminUserInvitations({ page, pageSize: PAGE_SIZE, status }),
   });
   const presets = useQuery({
-    queryKey: ["admin", "user-permission-presets"],
+    queryKey: queryKeys.adminUserPermissionPresets,
     queryFn: () => api.adminUserPermissionPresets(),
   });
   const libraries = useQuery({
@@ -60,7 +59,7 @@ export function AdminUserInvitationsPanel() {
     queryFn: () => api.adminLibraries(),
   });
   const mailSettings = useQuery({
-    queryKey: MAIL_SETTINGS_QUERY_KEY,
+    queryKey: queryKeys.adminMailSettings,
     queryFn: () => api.adminMailSettings(),
   });
   const pageCount = Math.max(1, Math.ceil((invitations.data?.totalCount ?? 0) / PAGE_SIZE));
