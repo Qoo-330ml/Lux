@@ -3241,15 +3241,8 @@ fn decode_emby_item_image_body(body: &Bytes) -> Result<(&'static str, Vec<u8>), 
 }
 
 fn emby_image_content_type(bytes: &[u8]) -> Option<&'static str> {
-    if bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a]) {
-        Some("image/png")
-    } else if bytes.starts_with(&[0xff, 0xd8, 0xff]) {
-        Some("image/jpeg")
-    } else if bytes.len() >= 12 && bytes.starts_with(b"RIFF") && &bytes[8..12] == b"WEBP" {
-        Some("image/webp")
-    } else {
-        None
-    }
+    crate::domain::image::SupportedImageFormat::sniff_magic(bytes)
+        .map(crate::domain::image::SupportedImageFormat::content_type)
 }
 
 /// Emby status codes for a failed item image write: the same mapping the remote image download

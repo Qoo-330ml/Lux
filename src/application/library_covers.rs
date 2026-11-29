@@ -806,45 +806,7 @@ impl From<StorageError> for LibraryCoverError {
     }
 }
 
-#[derive(Clone, Copy)]
-enum ImageFormat {
-    Jpeg,
-    Png,
-    Webp,
-}
-
-impl ImageFormat {
-    fn from_content_type(value: &str) -> Option<Self> {
-        match value
-            .split(';')
-            .next()?
-            .trim()
-            .to_ascii_lowercase()
-            .as_str()
-        {
-            "image/jpeg" | "image/jpg" => Some(Self::Jpeg),
-            "image/png" => Some(Self::Png),
-            "image/webp" => Some(Self::Webp),
-            _ => None,
-        }
-    }
-
-    const fn content_type(self) -> &'static str {
-        match self {
-            Self::Jpeg => "image/jpeg",
-            Self::Png => "image/png",
-            Self::Webp => "image/webp",
-        }
-    }
-
-    const fn extension(self) -> &'static str {
-        match self {
-            Self::Jpeg => "jpg",
-            Self::Png => "png",
-            Self::Webp => "webp",
-        }
-    }
-}
+type ImageFormat = crate::domain::image::SupportedImageFormat;
 
 fn configured_cover_font() -> Option<PathBuf> {
     std::env::var_os("LUX_COVER_FONT_PATH").map(PathBuf::from)
@@ -1297,22 +1259,7 @@ fn shuffle<T>(items: &mut [T]) {
 }
 
 fn validate_payload(format: ImageFormat, bytes: &[u8]) -> Result<(), LibraryCoverError> {
-    let valid = match format {
-        ImageFormat::Jpeg => {
-            bytes.len() >= 4
-                && bytes.starts_with(&[0xff, 0xd8, 0xff])
-                && bytes.ends_with(&[0xff, 0xd9])
-        }
-        ImageFormat::Png => {
-            bytes.len() >= 24
-                && bytes.starts_with(&[0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])
-                && bytes.windows(4).any(|chunk| chunk == b"IEND")
-        }
-        ImageFormat::Webp => {
-            bytes.len() >= 12 && bytes.starts_with(b"RIFF") && &bytes[8..12] == b"WEBP"
-        }
-    };
-    if valid {
+    if format.is_valid_payload(bytes) {
         Ok(())
     } else {
         Err(LibraryCoverError::InvalidContent {

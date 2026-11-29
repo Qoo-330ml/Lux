@@ -1,5 +1,6 @@
 use std::{
     borrow::Cow,
+    collections::VecDeque,
     env, fmt,
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
     str::FromStr,
@@ -9,6 +10,47 @@ use reqwest::{Client, ClientBuilder, Proxy, Url};
 
 pub const PROXY_URL_ENV: &str = "LUX_PROXY_URL";
 const MAX_IP_CIDR_TEXT_BYTES: usize = 256;
+
+/// Bounded LRU cache of DNS-pinned `reqwest::Client` instances keyed by checked connection target.
+///
+/// Reuses TLS/TCP pools for repeated requests to the same validated address set while bounding
+/// memory and preventing stale clients from matching a rebound DNS answer.
+pub(crate) struct PinnedClientCache<K> {
+    capacity: usize,
+    entries: VecDeque<(K, Client)>,
+}
+
+impl<K: Eq> PinnedClientCache<K> {
+    pub(crate) fn new(capacity: usize) -> Self {
+        Self {
+            capacity: capacity.max(1),
+            entries: VecDeque::new(),
+        }
+    }
+
+    pub(crate) fn get(&mut self, key: &K) -> Option<Client> {
+        let index = self.entries.iter().position(|(cached, _)| cached == key)?;
+        let entry = self.entries.remove(index)?;
+        let client = entry.1.clone();
+        self.entries.push_front(entry);
+        Some(client)
+    }
+
+    pub(crate) fn insert(&mut self, key: K, client: Client) {
+        if let Some(index) = self.entries.iter().position(|(cached, _)| *cached == key) {
+            self.entries.remove(index);
+        }
+        while self.entries.len() >= self.capacity {
+            self.entries.pop_back();
+        }
+        self.entries.push_front((key, client));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.entries.len()
+    }
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum IpCidrParseError {
@@ -516,5 +558,23 @@ mod tests {
             "100.64.0.1".parse().unwrap()
         ));
         assert!(!super::is_private_or_loopback("1.1.1.1".parse().unwrap()));
+    }
+
+    #[test]
+    fn pinned_client_cache_evicts_least_recently_used_entry() {
+        let mut cache = super::PinnedClientCache::new(2);
+        let client = Client::builder().build().expect("client");
+
+        cache.insert("a", client.clone());
+        cache.insert("b", client.clone());
+        assert_eq!(cache.len(), 2);
+        // Touch "a" so "b" becomes least recently used.
+        assert!(cache.get(&"a").is_some());
+        cache.insert("c", client);
+
+        assert_eq!(cache.len(), 2);
+        assert!(cache.get(&"a").is_some());
+        assert!(cache.get(&"c").is_some());
+        assert!(cache.get(&"b").is_none());
     }
 }

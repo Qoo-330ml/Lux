@@ -326,7 +326,9 @@ impl ImageHttpClient {
             timeout,
             direct_connection_only,
             routing,
-            pinned_clients: Arc::new(StdMutex::new(PinnedClientCache::default())),
+            pinned_clients: Arc::new(StdMutex::new(PinnedClientCache::new(
+                PINNED_CLIENT_CACHE_LIMIT,
+            ))),
         })
     }
 
@@ -422,38 +424,9 @@ impl ImageHttpClient {
 }
 
 /// A bounded LRU of pinned clients keyed by the host and the exact checked address set.
-#[derive(Default)]
-struct PinnedClientCache {
-    entries: VecDeque<(PinnedClientKey, Client)>,
-}
-
 /// A pinned client only matches a request whose host, checked address set and proxy bypass agree.
 type PinnedClientKey = (String, Vec<SocketAddr>, bool);
-
-impl PinnedClientCache {
-    fn get(&mut self, key: &PinnedClientKey) -> Option<Client> {
-        let index = self.entries.iter().position(|(cached, _)| cached == key)?;
-        let entry = self.entries.remove(index)?;
-        let client = entry.1.clone();
-        self.entries.push_front(entry);
-        Some(client)
-    }
-
-    fn insert(&mut self, key: PinnedClientKey, client: Client) {
-        if let Some(index) = self.entries.iter().position(|(cached, _)| *cached == key) {
-            self.entries.remove(index);
-        }
-        while self.entries.len() >= PINNED_CLIENT_CACHE_LIMIT {
-            self.entries.pop_back();
-        }
-        self.entries.push_front((key, client));
-    }
-
-    #[cfg(test)]
-    fn len(&self) -> usize {
-        self.entries.len()
-    }
-}
+type PinnedClientCache = crate::network::PinnedClientCache<PinnedClientKey>;
 
 /// How a proxy handles the target name.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -2652,67 +2625,10 @@ pub struct ImageWriteReport {
     pub content_tag: String,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum ImageFormat {
-    Jpeg,
-    Png,
-    Webp,
-}
-
-impl ImageFormat {
-    fn from_content_type(value: &str) -> Option<Self> {
-        match value.to_ascii_lowercase().as_str() {
-            "image/jpeg" | "image/jpg" => Some(Self::Jpeg),
-            "image/png" => Some(Self::Png),
-            "image/webp" => Some(Self::Webp),
-            _ => None,
-        }
-    }
-
-    const fn content_type(self) -> &'static str {
-        match self {
-            Self::Jpeg => "image/jpeg",
-            Self::Png => "image/png",
-            Self::Webp => "image/webp",
-        }
-    }
-
-    const fn extension(self) -> &'static str {
-        match self {
-            Self::Jpeg => "jpg",
-            Self::Png => "png",
-            Self::Webp => "webp",
-        }
-    }
-
-    fn matches_path(self, path: &Path) -> bool {
-        path.extension()
-            .and_then(|extension| extension.to_str())
-            .is_some_and(|extension| match self {
-                Self::Jpeg => matches!(extension.to_ascii_lowercase().as_str(), "jpg" | "jpeg"),
-                Self::Png => extension.eq_ignore_ascii_case("png"),
-                Self::Webp => extension.eq_ignore_ascii_case("webp"),
-            })
-    }
-}
+type ImageFormat = crate::domain::image::SupportedImageFormat;
 
 fn validate_image_payload(format: ImageFormat, body: &[u8]) -> Result<(), ImageWriteError> {
-    let valid = match format {
-        ImageFormat::Jpeg => {
-            body.len() >= 4
-                && body.starts_with(&[0xff, 0xd8, 0xff])
-                && body.ends_with(&[0xff, 0xd9])
-        }
-        ImageFormat::Png => {
-            body.len() >= 24
-                && body.starts_with(&[0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])
-                && body.windows(4).any(|chunk| chunk == b"IEND")
-        }
-        ImageFormat::Webp => {
-            body.len() >= 12 && body.starts_with(b"RIFF") && &body[8..12] == b"WEBP"
-        }
-    };
-    if valid {
+    if format.is_valid_payload(body) {
         Ok(())
     } else {
         Err(ImageWriteError::InvalidContent {
@@ -4764,9 +4680,9 @@ mod tests {
             timeout: std::time::Duration::from_secs(5),
             direct_connection_only,
             routing,
-            pinned_clients: std::sync::Arc::new(
-                std::sync::Mutex::new(PinnedClientCache::default()),
-            ),
+            pinned_clients: std::sync::Arc::new(std::sync::Mutex::new(PinnedClientCache::new(
+                PINNED_CLIENT_CACHE_LIMIT,
+            ))),
         }
     }
 
@@ -4785,9 +4701,9 @@ mod tests {
             timeout: std::time::Duration::from_secs(5),
             direct_connection_only: false,
             routing,
-            pinned_clients: std::sync::Arc::new(
-                std::sync::Mutex::new(PinnedClientCache::default()),
-            ),
+            pinned_clients: std::sync::Arc::new(std::sync::Mutex::new(PinnedClientCache::new(
+                PINNED_CLIENT_CACHE_LIMIT,
+            ))),
         }
     }
 

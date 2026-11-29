@@ -32,6 +32,7 @@ pub mod downloads;
 pub mod embedded_subtitle;
 pub mod emby_migration;
 pub mod emby_migration_service;
+pub(crate) mod fs_atomic;
 pub mod home;
 pub mod identification;
 pub(crate) mod identity_merge;

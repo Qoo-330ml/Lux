@@ -1192,49 +1192,36 @@ pub(super) async fn create_private_dir(path: &Path) -> Result<(), PeopleError> {
 }
 
 pub(super) async fn write_atomically(path: &Path, bytes: &[u8]) -> Result<(), PeopleError> {
-    let parent = path.parent().ok_or_else(|| PeopleError::Io {
-        path: path.to_owned(),
-        source: std::io::Error::new(std::io::ErrorKind::InvalidInput, "missing parent"),
+    crate::application::fs_atomic::write_file_atomically(
+        path,
+        bytes,
+        crate::application::fs_atomic::AtomicWriteOptions {
+            temp_suffix: "people.tmp",
+            reject_symlink_target: false,
+            overwrite: true,
+            private_mode_0600: false,
+            require_parent_and_name: true,
+        },
+    )
+    .await
+    .map_err(|error| match error {
+        crate::application::fs_atomic::AtomicWriteError::InvalidPath(path) => PeopleError::Io {
+            path,
+            source: std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid people path"),
+        },
+        crate::application::fs_atomic::AtomicWriteError::Io { path, source } => {
+            PeopleError::Io { path, source }
+        }
+        crate::application::fs_atomic::AtomicWriteError::SymlinkTarget(path)
+        | crate::application::fs_atomic::AtomicWriteError::AlreadyExists(path) => PeopleError::Io {
+            path,
+            source: std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "invalid atomic people write target",
+            ),
+        },
     })?;
-    let file_name = path
-        .file_name()
-        .and_then(|value| value.to_str())
-        .ok_or_else(|| PeopleError::Io {
-            path: path.to_owned(),
-            source: std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid file name"),
-        })?;
-    let temporary = parent.join(format!(".{file_name}.{}.tmp", Uuid::now_v7()));
-    let result = async {
-        let mut file = fs::File::create(&temporary)
-            .await
-            .map_err(|source| PeopleError::Io {
-                path: temporary.clone(),
-                source,
-            })?;
-        file.write_all(bytes)
-            .await
-            .map_err(|source| PeopleError::Io {
-                path: temporary.clone(),
-                source,
-            })?;
-        file.sync_all().await.map_err(|source| PeopleError::Io {
-            path: temporary.clone(),
-            source,
-        })?;
-        drop(file);
-        fs::rename(&temporary, path)
-            .await
-            .map_err(|source| PeopleError::Io {
-                path: path.to_owned(),
-                source,
-            })?;
-        restrict_permissions(path, false).await
-    }
-    .await;
-    if result.is_err() {
-        let _ = fs::remove_file(&temporary).await;
-    }
-    result
+    restrict_permissions(path, false).await
 }
 
 pub(super) async fn write_atomically_if_changed(

@@ -1,5 +1,4 @@
 use std::{
-    collections::VecDeque,
     fmt,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     sync::{Arc, Mutex, MutexGuard},
@@ -113,14 +112,19 @@ enum StrmEgress {
 
 /// Bounded LRU cache of pinned clients, keyed by the normalized checked address set they may
 /// connect to.
-#[derive(Clone, Default)]
+#[derive(Clone)]
 struct PinnedClients {
-    inner: Arc<Mutex<PinnedClientCache>>,
+    inner: Arc<Mutex<crate::network::PinnedClientCache<PinnedClientKey>>>,
 }
 
-#[derive(Default)]
-struct PinnedClientCache {
-    entries: VecDeque<(PinnedClientKey, Client)>,
+impl Default for PinnedClients {
+    fn default() -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(crate::network::PinnedClientCache::new(
+                CLIENT_CACHE_CAPACITY,
+            ))),
+        }
+    }
 }
 
 /// The resolution result a client was pinned to. A changed address set is a different key, so a
@@ -135,30 +139,19 @@ struct PinnedClientKey {
 
 impl PinnedClients {
     fn get(&self, key: &PinnedClientKey) -> Option<Client> {
-        let mut cache = self.lock();
-        let index = cache.entries.iter().position(|(cached, _)| cached == key)?;
-        let entry = cache.entries.remove(index)?;
-        let client = entry.1.clone();
-        cache.entries.push_back(entry);
-        Some(client)
+        self.lock().get(key)
     }
 
     fn insert(&self, key: PinnedClientKey, client: Client) {
-        let mut cache = self.lock();
-        if let Some(index) = cache.entries.iter().position(|(cached, _)| cached == &key) {
-            cache.entries.remove(index);
-        } else if cache.entries.len() >= CLIENT_CACHE_CAPACITY {
-            cache.entries.pop_front();
-        }
-        cache.entries.push_back((key, client));
+        self.lock().insert(key, client);
     }
 
     #[cfg(test)]
     fn len(&self) -> usize {
-        self.lock().entries.len()
+        self.lock().len()
     }
 
-    fn lock(&self) -> MutexGuard<'_, PinnedClientCache> {
+    fn lock(&self) -> MutexGuard<'_, crate::network::PinnedClientCache<PinnedClientKey>> {
         // A poisoned lock only means an earlier holder panicked; the queue itself stays usable.
         self.inner
             .lock()
