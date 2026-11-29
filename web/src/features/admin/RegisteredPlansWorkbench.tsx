@@ -1,7 +1,7 @@
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { ArrowRight, CheckCircle2, ClipboardList, Pencil, Play, Plus, Save, Trash2, X } from "lucide-react";
 import { useEffect, useMemo, useState, type FormEvent } from "react";
-import { LuxSelect } from "../../components/LuxSelect";
+import { LuxSelect } from "../../components/ui";
 import { LuxButton, LuxCheckbox, LuxDialog, LuxIconButton, LuxSwitch, LuxTextField, useLuxConfirm } from "../../components/ui";
 import { api } from "../../lib/api/client";
 import { queryKeys } from "../../lib/api/query-keys";

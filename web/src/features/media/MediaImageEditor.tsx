@@ -1,6 +1,6 @@
 import { Image as ImageIcon, LoaderCircle, Search, X } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
-import { LuxSelect } from "../../components/LuxSelect";
+import { LuxSelect } from "../../components/ui";
 import { api } from "../../lib/api/client";
 import type { ImageSearchResult, ItemImage, MediaItem } from "../../lib/api/types";
 import { mediaTitle } from "../../lib/media/display";

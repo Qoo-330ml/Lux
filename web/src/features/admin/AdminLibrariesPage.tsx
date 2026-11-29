@@ -21,7 +21,7 @@ import {
 } from "lucide-react";
 import type { LucideIcon } from "lucide-react";
 import { ChangeEvent, DragEvent, FormEvent, useEffect, useRef, useState } from "react";
-import { LuxSelect } from "../../components/LuxSelect";
+import { LuxSelect } from "../../components/ui";
 import { ImageLevelPolicyEditor } from "./ImageLevelPolicyEditor";
 import { flatCountOptions } from "./image-policy-presets";
 import { api } from "../../lib/api/client";

@@ -138,6 +138,7 @@
 }
 
 .lux-admin-plugin-grid {
+  display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
   column-gap: 0;
   row-gap: 0;
@@ -172,7 +173,15 @@
 }
 
 .lux-admin-plugin-icon {
+  display: grid;
+  place-items: center;
   align-self: center;
+  width: 48px;
+  height: 48px;
+  border: 1px solid var(--lux-line-soft);
+  border-radius: 12px;
+  color: #fff;
+  background: rgba(255,255,255,.07);
 }
 
 .lux-admin-plugin-content {
@@ -216,9 +225,9 @@
   flex: 0 0 auto;
   align-items: center;
   gap: 8px;
-  margin: 0 !important;
+  margin: 0;
   color: var(--lux-subtle);
-  font-size: .72rem !important;
+  font-size: .72rem;
   white-space: nowrap;
 }
 

@@ -20,7 +20,7 @@ import { ApiError, api } from "../../lib/api/client";
 import { clearSessionCaches } from "../../lib/api/session";
 import { queryKeys } from "../../lib/api/query-keys";
 import type { AccountPreferences, AccountPreferencesUpdate, AuthSession, Library, LuxUser } from "../../lib/api/types";
-import { LuxSelect } from "../../components/LuxSelect";
+import { LuxSelect } from "../../components/ui";
 import { useAvatar } from "../../lib/auth/avatar-context";
 import { calculateAvatarCrop, cropAvatarImage, DEFAULT_AVATAR_CROP, type AvatarCrop } from "./avatar-image";
 import {
