@@ -2,6 +2,18 @@ import type { ChangelogRelease } from "../types";
 
 export const changelogReleases07: ChangelogRelease[] = [
   {
+    version: "0.7.33",
+    date: "2026-11-29",
+    sections: [
+      { kind: "added", items: [
+        "✨ feat(recommendations): 推荐给新片加权 — 发行年份是当年的条目加 18 分、上一年度加 9 分，用来把新片抬到候选池前面；连载剧按 production_year 与 last_air_date 里较新的年份比较，不在 SQL 里做不安全整数转换。",
+      ] },
+      { kind: "changed", items: [
+        "♻️ refactor(arch): 前后端按子域重新拆模块 — 后端把 legacy / media / emby_catalog / playback 与 storage 的几个大文件拆成子域模块，Web 把 api/client.ts 拆成传输层加 6 个域客户端；分层边界改成脚本门禁（0 循环依赖、0 越层，另加 API 直连数据库的只减不增棘轮），Rust 1.100 的 clippy 在全部目标上清零。外部 API、Emby 兼容与数据库结构都没有变化。",
+      ] },
+    ],
+  },
+  {
     version: "0.7.32",
     date: "2026-11-27",
     sections: [

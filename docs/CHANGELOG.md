@@ -8,6 +8,48 @@ Lux 的版本变更记录，从 `0.1.0` 开始按版本倒序排列。
 >
 > 发版时两处都要改：本文档，以及应用内「设置 → 更新日志」页面使用的内置列表：新版本条目追加到 `web/src/features/admin/changelog/releases/` 下对应大版本的文件（如 `v0-7.ts`）；新大版本需新增文件，并在 `releases/index.ts` 中按倒序插入（该页面不读取本文件）。
 
+## [0.7.33] - 2026-11-29
+
+这版主体是一次分阶段的架构治理（23 个提交、276 个文件）：Rust 与 Web 两侧按分层规则重新切模块，把历史上最大的几个文件拆开，并用脚本
+把边界规则变成可执行的门禁。功能上只加了推荐评分里的「当年度 / 上一年度」加权。
+
+### ✨ feat
+
+* **recommendations:** 推荐评分给当年度与上一年度加权
+
+  按当前 UTC 年份，发行年份等于当年的条目在推荐评分上加 18 分、上一年度加 9 分，用来把新片抬到候选池前列。连载剧按
+  `production_year` 与 `last_air_date` 前四位年份中较新的那个参与比较，且不在 SQL 里做不安全的整数转换。
+
+### ♻️ refactor
+
+* **arch:** 分层边界变成可执行门禁
+
+  `src/domain`、`clock.rs`、`security.rs` 不得引用其它内部模块；`config` / `network` 不得依赖 application、api、storage、auth；
+  storage 生产代码不得上漏到 application/api/auth；application 不得引用 api，也不得按 `DatabaseBackend::` 分支；api 生产代码
+  不得直接用 `sqlx`。`scripts/check-arch-boundaries.py` 现在覆盖 316 个 Rust 生产文件与 293 个 Web TS/TSX 文件，报 0 个循环依赖、
+  0 个越层，并新增「每个 API 文件直连 `.database()` 的次数」棘轮，只减不增。后端分支数从 28 个文件 / 267 个分支降到
+  22 个文件 / 247 个分支。
+
+* **arch:** 后端按子域拆分
+
+  `api/legacy.rs` 拆出 `state.rs`、`http_middleware.rs`、`legacy_tests.rs`；`media.rs` 拆成 catalog / item / image / streaming / DTO
+  五个模块；`emby_catalog.rs` 拆成 query / views / listing / detail / DTO；`playback.rs` 拆成 Emby、Lux Web 与用户标记三块；
+  `storage` 的 catalog、users、library 拆成 9 个子域模块。同时统一了 `SupportedImageFormat`、原子文件写入、`PinnedClientCache`
+  的 LRU、时钟、`KeyedAsyncLocks`、SQL 占位符与 `CatalogBind` 绑定，并把应用层残留的 `DatabaseBackend` 分支全部消掉。
+
+* **arch:** Web 按域拆分
+
+  `lib/api/client.ts` 拆成一个传输层加 6 个域客户端；注册计划工作台、媒体库、任务与账户页拆开；跨文件重复的 CSS 选择器去重，
+  `LuxSelect` 收进 `ui/`；统一 query key 与请求传输，打断 features 之间的 import 环，把媒体、实时、鉴权等共享 context 上提。
+
+* **quality:** Rust 1.100 的 clippy 全量清零
+
+  `cargo clippy --locked --all-targets --all-features -- -D warnings` 在 lib、bin 与全部集成测试上 0 警告，顺带修掉一个触发
+  `module_inception` 的嵌套测试模块命名。
+
+外部契约没有变化：本轮没有数据库迁移，Lux API 与 Emby 兼容层的路由、DTO 与状态码保持原样。逐阶段的验证快照记录在
+`docs/ARCHITECTURE-GOVERNANCE.md`。
+
 ## [0.7.32] - 2026-11-27
 
 这版换了首屏推荐轮播的选片方式：不再留两个固定置顶位，7 个位置都参与轮换，并且对最近 7 天已经上过轮播的条目做冷却避让；
