@@ -117,7 +117,10 @@ Lux is a single-process modular monolith (ADR-001, ADR-003, ADR-030) with strict
 | **Track 3A.1** | Rust API (`playback`) | Decompose `src/api/playback.rs` (6,974→116L facade) into 5 cohesive protocol modules (`emby_info`, `emby_sessions`, `emby_transcode`, `lux_web`, `user_item_flags`) + `playback/tests.rs` | Done | `08aa481f` |
 | **Track 3A.2** | Rust API (`emby_catalog`) | Decompose `src/api/emby_catalog.rs` (7,998→46L facade) into 6 cohesive domain modules (`query`, `views_and_facets`, `listing`, `item_detail`, `item_dto`, `streams_and_libraries_dto`) + `emby_catalog/tests.rs` | Done | `b9c59810`, `b76d81d9` |
 | **Track 3A.3** | API→Storage Gate | Add per-file `API_DIRECT_DATABASE_BUDGET` ratchet in `scripts/check-arch-boundaries.py` (144 existing sites across 24 files; strict 0 ceiling for all other `src/api/**` files) + 2 new unit tests (11/11 pass) | Done | `4357bce2` |
-| **Stage 4** | Owner-Gated | See §4 & §5 below for owner-gated items (`repository_tests.rs` split, `ts-rs` expansion, §4 dependency/contract/CSS decisions) | Planned | — |
+| **Track 4A** | Rust API (`media`) | Decompose `src/api/media.rs` (5,649→38L facade) into 5 cohesive domain modules (`lux_catalog`, `lux_item`, `images`, `streaming`, `lux_dto`) + `media/tests.rs`; subdivide ratchet budget (`lux_dto.rs` locked at 0) | Done | `76e12e1a` |
+| **Track 4B** | Rust API (`legacy`) | Decompose `src/api/legacy.rs` (3,597→266L root orchestrator) into `state.rs` (1,226L), `http_middleware.rs` (642L, 0 `.database()` calls), and `legacy_tests.rs` (1,498L) | Done | `ff2fb9ac` |
+| **Track 4C** | Web API Client | Decompose `web/src/lib/api/client.ts` (2,252→13L facade) into `transport.ts` (251L) + 6 domain client modules under `web/src/lib/api/domains/` (`auth`, `catalog`, `playback`, `admin-libraries`, `admin-users`, `admin-operations`, all ≤ 460L), preserving `LuxApiClient` prototype chain & `api` 100% | Done | `508e39f2` |
+| **Stage 5** | Owner-Gated | See §4 & §5 below for owner-gated items (`repository_tests.rs` split, `ts-rs` expansion, §4 dependency/contract/CSS decisions) and incremental API `.database()` ratchet draw-down | Planned | — |
 
 ### Stage 1 Verification Snapshot (`arm64` / `aarch64-apple-darwin`)
 
@@ -153,6 +156,19 @@ Lux is a single-process modular monolith (ADR-001, ADR-003, ADR-030) with strict
   - Track 3B.2 targeted suite: **98/98 `--lib`** (`discovery`, `config::database`, `chapter_detector`, `people`), **3/3 `--test emby discovery::`**, **10/10 `--test scanner scheduled_tasks::`** — **PASS**
   - Track 3A.1 (`playback`): **38/38 `--lib api::legacy::playback::`**, **33/33 `--test playback`** (2 macOS FSEvents ignored) — **PASS**
   - Track 3A.2 (`emby_catalog`): **49/49 `--lib api::legacy::emby_catalog::`**, **131/131 `--test emby`** — **PASS**
+- **Internal disk safety (`docs/BUILD-OUTPUT-LOCATIONS.md` §6)**: `/private/tmp` stayed at `450M` (0 growth); `/` at 28% (34Gi free); all artifacts remained on `/Volumes/Toshiba`.
+
+### Stage 4 Verification Snapshot (`arm64` / `aarch64-apple-darwin`)
+
+- **Rust format & zero-flag Clippy**: `cargo fmt --all -- --check` and `cargo clippy --locked --all-targets --all-features -- -D warnings` (Rust 1.100.0) — **PASS (0 errors, 0 code warnings)**.
+- **Automated governance & contract gates**:
+  - `python3 scripts/check-arch-boundaries.py` (**316 Rust prod files + 293 Web TS/TSX files**, 0 cycles, 0 layer/ratchet violations) + **11/11 unit tests** — **PASS**
+  - `python3 scripts/check-backend-branches.py` (**22 files / 247 branches**) — **PASS**
+  - `python3 scripts/check-migration-parity.py` (**186 paired, 50 SQLite-only, 19 PG-only**) — **PASS**
+- **Tests**:
+  - Track 4A (`media`): **11/11 `--lib api::legacy::media::`**, **63/63 `--test api_web`** — **PASS**
+  - Track 4B (`legacy`): **57/57 `--lib api::legacy::tests::`** — **PASS**
+  - Track 4C (Web `api/client.ts`): `pnpm --dir web build` (`tsc --noEmit` + Vite + gzip) + `pnpm --dir web test` (**167/167 Node tests**, **174/174 Vitest suites / 1,640/1,640 tests**) — **PASS**
 - **Internal disk safety (`docs/BUILD-OUTPUT-LOCATIONS.md` §6)**: `/private/tmp` stayed at `450M` (0 growth); `/` at 28% (34Gi free); all artifacts remained on `/Volumes/Toshiba`.
 
 ---
@@ -214,9 +230,16 @@ Each follow-up workstream below is designed to be **independently shippable**, *
   1. **Track 3B.1 — Split `src/storage/repository_tests.rs` (38,936L)** into domain files under `tests/storage/` (pending owner sign-off on `docs/TEST-TARGETS.md` update) to dramatically cut `cargo test --lib` compile times (~1m → <15s).
   2. **Track 3B.3 — Incremental `ts-rs` expansion**: Generate TypeScript DTOs for `Admin*` and `Media*` families per `docs/API-TYPES-SYNC.md` so `web/src/lib/api/types.ts` stops drifting manually.
 
-### Track 4 — Owner-Gated Decisions (Requires Explicit Approval First)
+### Track 4A–4C — Remaining Giant Monolith Splits (`media.rs`, `legacy.rs`, Web `api/client.ts`) — **Completed (`76e12e1a`, `ff2fb9ac`, `508e39f2`)**
 
-- Execute any approved items from §4 (`ed25519-dalek` removal, Tailwind v4 vs custom CSS unification, `/api/v1/*` error envelope & response contract fixes, Setup-mode worker gating, light-theme CSS token migration).
+- **Result**:
+  1. `src/api/media.rs` (5,649→38L facade) → `media/lux_catalog.rs` (1,122L), `media/lux_item.rs` (1,018L), `media/images.rs` (1,283L), `media/streaming.rs` (1,391L), `media/lux_dto.rs` (441L, locked at 0 `.database()` calls), `media/tests.rs` (401L).
+  2. `src/api/legacy.rs` (3,597→266L root) → `state.rs` (1,226L), `http_middleware.rs` (642L, 0 `.database()` calls), `legacy_tests.rs` (1,498L).
+  3. `web/src/lib/api/client.ts` (2,252→13L facade) → `transport.ts` (251L) + `domains/{auth,catalog,playback,admin-libraries,admin-users,admin-operations}.ts` (164–460L each, linear prototype chain, 0 cycles).
+
+### Track 5 — Owner-Gated Decisions (Requires Explicit Approval First)
+
+- Execute any approved items from §4 (`ed25519-dalek` removal, Tailwind v4 vs custom CSS unification, `/api/v1/*` error envelope & response contract fixes, Setup-mode worker gating, light-theme CSS token migration, `repository_tests.rs` relocation).
 
 ### Recommended Execution Order & Parallelism (Remaining Waves)
 
@@ -225,4 +248,5 @@ Each follow-up workstream below is designed to be **independently shippable**, *
 | **Wave 1 (Stage 2)** | **Track 2A** (Rust Storage split) ∥ **Track 2B** (Web CSS/UI) | **Done** (`b36b5a64`, `c9a9f691`). |
 | **Wave 2 (Stage 2)** | **Track 2C** (Web page splits) | **Done** (`5c140d21`). |
 | **Wave 3 (Stage 3)** | **Track 3B.2** (Rust 1.100 Clippy cleanup) ∥ **Track 3A** (`playback.rs` & `emby_catalog.rs` splits + API→Storage ratchet) | **Done** (`8fd07632`, `08aa481f`, `b9c59810`, `4357bce2`, `b76d81d9`). |
-| **Wave 4 (Stage 4)** | **Track 3B.1** (`repository_tests.rs` split, pending sign-off) ∥ **Track 3B.3** (`ts-rs` expansion) ∥ **Track 4** (Owner-approved §4 decisions) | Executed only after explicit owner confirmation on test-target changes and §4 items. |
+| **Wave 4 (Stage 4)** | **Track 4A** (`media.rs` split) ∥ **Track 4B** (`legacy.rs` split) ∥ **Track 4C** (Web `api/client.ts` split) | **Done** (`76e12e1a`, `ff2fb9ac`, `508e39f2`). |
+| **Wave 5 (Stage 5)** | **Track 3B.1** (`repository_tests.rs` split, pending sign-off) ∥ **Track 3B.3** (`ts-rs` expansion) ∥ **API `.database()` ratchet draw-down** ∥ **Track 5** (Owner-approved §4 decisions) | Executed only after explicit owner confirmation on test-target changes and §4 items. |
