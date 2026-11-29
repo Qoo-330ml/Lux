@@ -7201,6 +7201,96 @@ mod tests {
     }
 
     #[test]
+    fn fill_missing_movie_nfo_fills_actor_profile_urls_and_identities_without_appending_new_actors()
+    {
+        let mut candidate = crate::application::nfo::MovieNfoMetadata {
+            actors: vec![
+                super::ActorCredit {
+                    id: "6384".to_owned(),
+                    provider: Some("tmdb".to_owned()),
+                    identities: Vec::new(),
+                    name: "Keanu Reeves".to_owned(),
+                    character: Some("Neo".to_owned()),
+                    order: Some(0),
+                    profile_url: Some("https://image.tmdb.org/t/p/w500/keanu.jpg".to_owned()),
+                    person: None,
+                },
+                super::ActorCredit {
+                    id: "2975".to_owned(),
+                    provider: Some("tmdb".to_owned()),
+                    identities: Vec::new(),
+                    name: "Laurence Fishburne".to_owned(),
+                    character: Some("Morpheus".to_owned()),
+                    order: Some(1),
+                    profile_url: Some("https://image.tmdb.org/t/p/w500/laurence.jpg".to_owned()),
+                    person: None,
+                },
+                super::ActorCredit {
+                    id: "530".to_owned(),
+                    provider: Some("tmdb".to_owned()),
+                    identities: Vec::new(),
+                    name: "Carrie-Anne Moss".to_owned(),
+                    character: Some("Trinity".to_owned()),
+                    order: Some(2),
+                    profile_url: Some("https://image.tmdb.org/t/p/w500/carrie.jpg".to_owned()),
+                    person: None,
+                },
+            ],
+            ..Default::default()
+        };
+        let existing = crate::application::nfo::LocalNfoProjection {
+            actors: vec![
+                super::ActorCredit {
+                    id: "6384".to_owned(),
+                    provider: Some("tmdb".to_owned()),
+                    identities: vec![crate::application::people::PersonIdentity {
+                        provider: "tmdb".to_owned(),
+                        id: "6384".to_owned(),
+                    }],
+                    name: "基努·里维斯".to_owned(),
+                    character: Some("尼奥".to_owned()),
+                    order: Some(0),
+                    profile_url: None,
+                    person: None,
+                },
+                super::ActorCredit {
+                    id: String::new(),
+                    provider: None,
+                    identities: Vec::new(),
+                    name: "Laurence Fishburne".to_owned(),
+                    character: Some("墨菲斯".to_owned()),
+                    order: Some(1),
+                    profile_url: None,
+                    person: None,
+                },
+            ],
+            ..Default::default()
+        };
+
+        merge_supplemental_movie_nfo(&mut candidate, Some(&existing), false);
+
+        assert_eq!(
+            candidate.actors.len(),
+            2,
+            "fill-missing must keep the existing NFO actor list without appending extra online actors"
+        );
+        assert_eq!(candidate.actors[0].name, "基努·里维斯");
+        assert_eq!(candidate.actors[0].character.as_deref(), Some("尼奥"));
+        assert_eq!(
+            candidate.actors[0].profile_url.as_deref(),
+            Some("https://image.tmdb.org/t/p/w500/keanu.jpg")
+        );
+        assert_eq!(candidate.actors[1].name, "Laurence Fishburne");
+        assert_eq!(candidate.actors[1].character.as_deref(), Some("墨菲斯"));
+        assert_eq!(candidate.actors[1].id, "2975");
+        assert_eq!(candidate.actors[1].provider.as_deref(), Some("tmdb"));
+        assert_eq!(
+            candidate.actors[1].profile_url.as_deref(),
+            Some("https://image.tmdb.org/t/p/w500/laurence.jpg")
+        );
+    }
+
+    #[test]
     fn level_policies_match_the_flat_switches_when_no_levels_are_stored() {
         let strategies = [
             default_image_selection_policy(),
