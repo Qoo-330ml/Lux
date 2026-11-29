@@ -303,7 +303,11 @@ def extract_production_code(source: str) -> str:
 
 def is_test_only_rust_file(path: pathlib.Path) -> bool:
     name = path.name
-    return name in TEST_ONLY_FILENAMES or any(name.endswith(sfx) for sfx in TEST_ONLY_FILE_SUFFIXES)
+    return (
+        name in TEST_ONLY_FILENAMES
+        or any(name.endswith(sfx) for sfx in TEST_ONLY_FILE_SUFFIXES)
+        or any(part.endswith("_tests") for part in path.parts)
+    )
 
 
 def check_api_database_ratchet(

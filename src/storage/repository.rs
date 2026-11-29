@@ -8181,7 +8181,7 @@ mod stored_row_decoding_tests {
 }
 
 #[cfg(test)]
-#[path = "repository_tests.rs"]
+#[path = "repository_tests/mod.rs"]
 mod repository_tests;
 
 #[cfg(all(test, feature = "performance-benchmarks"))]

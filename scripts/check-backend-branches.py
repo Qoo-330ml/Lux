@@ -52,7 +52,7 @@ NOTES = {
 def scan() -> dict[str, int]:
     counts: dict[str, int] = {}
     for path in sorted(SOURCE_DIR.rglob("*.rs")):
-        if path.name.endswith("_tests.rs"):
+        if path.name.endswith("_tests.rs") or any(part.endswith("_tests") for part in path.parts):
             continue
         text = path.read_text(encoding="utf-8")
         count = text.count(PATTERN)
