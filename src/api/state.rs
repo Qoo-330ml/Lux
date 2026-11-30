@@ -748,8 +748,11 @@ impl AppState {
         let library_covers =
             LibraryCoverService::new(database.clone(), config.config_dir.join("library-covers"))
                 .with_metadata_directory(config.config_dir.join("metadata"));
+        let people = PeopleService::new_with_proxy(config_dir.clone(), network_proxy_url.clone())
+            .with_database(database.clone());
         let metadata_selection = image_writes.clone().map(|images| {
             MetadataSelectionService::with_config_dir(database.clone(), images, config_dir.clone())
+                .with_people(people.clone())
                 .with_home(home.clone())
         });
         let plugins = PluginService::new_with_proxy(
@@ -799,8 +802,6 @@ impl AppState {
             Some(webhooks) => metadata_reidentify.with_webhooks(webhooks),
             None => metadata_reidentify,
         };
-        let people = PeopleService::new_with_proxy(config_dir.clone(), network_proxy_url.clone())
-            .with_database(database.clone());
         let local_nfo = LocalNfoMetadataStore::new(database.clone());
         let probe = MediaProbeService::new(database.clone(), FfprobeRunner::default())
             .with_resource_metrics(resources.clone())

@@ -23,17 +23,8 @@ pub(super) fn parse_relation(bytes: &[u8]) -> Result<StoredPeopleRelation, Peopl
         return Ok(StoredPeopleRelation {
             schema_version: 0,
             generation: 0,
-            source_fingerprint: None,
-            item_id: None,
-            source_key: None,
-            source_root: None,
-            source_relative_path: None,
-            media_fingerprint: None,
-            media_size: None,
-            media_modified_at: None,
-            media_title: None,
-            media_production_year: None,
             actors,
+            ..StoredPeopleRelation::default()
         });
     }
     let relation = serde_json::from_value::<StoredPeopleRelation>(value)

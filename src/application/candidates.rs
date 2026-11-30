@@ -129,6 +129,7 @@ pub(crate) struct MetadataRequestPlan {
     pub(crate) needs_metadata: bool,
     pub(crate) needs_images: bool,
     pub(crate) needs_credits: bool,
+    pub(crate) needs_actor_profiles: bool,
     pub(crate) needs_external_ids: bool,
     pub(crate) needs_trailers: bool,
     pub(crate) image_policy: Option<ImageSelectionPolicy>,
@@ -148,6 +149,7 @@ impl MetadataRequestPlan {
             needs_metadata: true,
             needs_images: true,
             needs_credits: true,
+            needs_actor_profiles: true,
             needs_external_ids: true,
             needs_trailers: true,
             image_policy: None,
@@ -159,7 +161,7 @@ impl MetadataRequestPlan {
         [
             self.needs_metadata,
             self.needs_images,
-            self.needs_credits,
+            self.needs_credits || self.needs_actor_profiles,
             self.needs_external_ids,
             self.needs_trailers,
         ]
@@ -196,6 +198,7 @@ fn metadata_request_plan(
             || !fill_missing_scalar_values_complete(current),
         needs_images: images_missing,
         needs_credits: credits_missing,
+        needs_actor_profiles: false,
         needs_external_ids: current.item_type == "MOVIE" && !has_complete_external_ids(current),
         needs_trailers: matches!(current.item_type.as_str(), "MOVIE" | "SERIES")
             && details.is_none_or(|details| details.trailers.is_empty()),
@@ -223,6 +226,7 @@ fn completeness_capabilities(
     }
     if matches!(current.item_type.as_str(), "MOVIE" | "SERIES") {
         capabilities.push(("CREDITS".to_owned(), plan.needs_credits));
+        capabilities.push(("ACTOR_PROFILES".to_owned(), plan.needs_actor_profiles));
         capabilities.push(("TRAILERS".to_owned(), plan.needs_trailers));
     }
     if current.item_type == "MOVIE" {
@@ -272,6 +276,7 @@ fn request_plan_json(plan: MetadataRequestPlan) -> Value {
         "needsMetadata": plan.needs_metadata,
         "needsImages": plan.needs_images,
         "needsCredits": plan.needs_credits,
+        "needsActorProfiles": plan.needs_actor_profiles,
         "needsExternalIds": plan.needs_external_ids,
         "needsTrailers": plan.needs_trailers,
         "imagePolicy": plan.image_policy.map(|policy| json!({
@@ -292,6 +297,7 @@ fn metadata_request_plan_has_work(plan: MetadataRequestPlan) -> bool {
     plan.needs_metadata
         || plan.needs_images
         || plan.needs_credits
+        || plan.needs_actor_profiles
         || plan.needs_external_ids
         || plan.needs_trailers
 }
@@ -299,7 +305,7 @@ fn metadata_request_plan_has_work(plan: MetadataRequestPlan) -> bool {
 fn automatic_fill_missing_plan_has_work(plan: MetadataRequestPlan) -> bool {
     // Optional provider extras are collected when real fill work runs, but do not
     // start an automatic scan job by themselves.
-    plan.needs_metadata || plan.needs_images || plan.needs_credits
+    plan.needs_metadata || plan.needs_images || plan.needs_credits || plan.needs_actor_profiles
 }
 
 fn missing_image_mask(image_types: &[&str], local_image_types: &BTreeSet<String>) -> u16 {
@@ -319,6 +325,7 @@ fn requestable_metadata_plan(
     image_types: &[&str],
     capability_identity: Option<&(String, String)>,
     attempts: Option<&MetadataAttemptHistory>,
+    actor_profile_retry_after: Option<i64>,
 ) -> MetadataRequestPlan {
     let (capability_states, image_attempts) =
         attempts.map_or((&[][..], &[][..]), |(capability_states, image_attempts)| {
@@ -364,6 +371,9 @@ fn requestable_metadata_plan(
     requestable_plan.missing_image_mask = requestable_missing_image_mask;
     requestable_plan.needs_credits = requestable_plan.needs_credits
         && capability_needs_request(capability_states, capability_identity, CAPABILITY_CREDITS);
+    requestable_plan.needs_actor_profiles = requestable_plan.needs_actor_profiles
+        && actor_profile_retry_after.is_none_or(|retry_at| retry_at <= current_unix_timestamp())
+        && credits_capability_allows_actor_profiles(capability_states, capability_identity);
     requestable_plan.needs_external_ids = requestable_plan.needs_external_ids
         && capability_needs_request(
             capability_states,
@@ -1082,7 +1092,7 @@ impl MetadataCandidateService {
                         }
                     },
                     async {
-                        if plan.needs_credits
+                        if (plan.needs_credits || plan.needs_actor_profiles)
                             && matches!(
                                 item_type,
                                 crate::application::scraper::ScraperItemType::Movie
@@ -2151,6 +2161,29 @@ fn capability_needs_request(
     }
 }
 
+fn credits_capability_allows_actor_profiles(
+    states: &[StoredMetadataCapabilityAttempt],
+    identity: Option<&(String, String)>,
+) -> bool {
+    let Some((provider, provider_id)) = identity else {
+        return true;
+    };
+    let Some(state) = states.iter().find(|state| {
+        state.capability.eq_ignore_ascii_case(CAPABILITY_CREDITS)
+            && state.provider_id == *provider_id
+            && provider_key_from_plugin_id(&state.provider) == provider_key_from_plugin_id(provider)
+    }) else {
+        return true;
+    };
+    match state.status.as_str() {
+        "UNAVAILABLE" => false,
+        "FAILED" => state
+            .next_retry_at
+            .is_none_or(|retry_at| retry_at <= current_unix_timestamp()),
+        _ => true,
+    }
+}
+
 fn selected_scraper_provider_id(
     current: &StoredMediaMetadata,
     scraper: &ScraperProvider,
@@ -2660,6 +2693,11 @@ impl MetadataSelectionService {
         }
     }
 
+    pub fn with_people(mut self, people: crate::application::people::PeopleService) -> Self {
+        self.people = people;
+        self
+    }
+
     pub(crate) fn with_home(mut self, home: HomeService) -> Self {
         self.home = Some(home);
         self
@@ -2785,7 +2823,7 @@ impl MetadataSelectionService {
                             .await?;
                         let actual_missing_image_mask =
                             missing_image_mask(&image_types, &local_image_types);
-                        let (actual_plan, capability_identity) = service
+                        let (actual_plan, capability_identity, actor_profile_retry_after) = service
                             .actual_request_plan_for_current(
                                 &item_id,
                                 &current,
@@ -2802,6 +2840,7 @@ impl MetadataSelectionService {
                             image_types,
                             actual_plan,
                             capability_identity,
+                            actor_profile_retry_after,
                             should_read_attempt_state,
                         ))
                     });
@@ -2822,8 +2861,10 @@ impl MetadataSelectionService {
         attempt_item_ids.extend(
             actual_plans
                 .iter()
-                .filter(|(_, (_, _, _, _, should_read_attempt_state))| *should_read_attempt_state)
-                .map(|(_, (item_id, _, _, _, _))| item_id.clone()),
+                .filter(|(_, (_, _, _, _, _, should_read_attempt_state))| {
+                    *should_read_attempt_state
+                })
+                .map(|(_, (item_id, _, _, _, _, _))| item_id.clone()),
         );
 
         let attempts = self
@@ -2833,7 +2874,14 @@ impl MetadataSelectionService {
         let mut plans = HashMap::with_capacity(items.len());
         for (
             index,
-            (item_id, image_types, actual_plan, capability_identity, should_read_attempt_state),
+            (
+                item_id,
+                image_types,
+                actual_plan,
+                capability_identity,
+                actor_profile_retry_after,
+                should_read_attempt_state,
+            ),
         ) in actual_plans
         {
             let (_, current) = **supported_items
@@ -2847,6 +2895,7 @@ impl MetadataSelectionService {
                 &image_types,
                 capability_identity.as_ref(),
                 attempt_state,
+                actor_profile_retry_after,
             );
             plans.insert(
                 item_id.clone(),
@@ -2867,7 +2916,8 @@ impl MetadataSelectionService {
         actual_missing_image_mask: u16,
         writeback_context: Option<&crate::storage::StoredMediaWritebackContext>,
         page_caches: Option<LocalCompletenessPlanningCaches>,
-    ) -> Result<(MetadataRequestPlan, Option<(String, String)>), MetadataSelectionError> {
+    ) -> Result<(MetadataRequestPlan, Option<(String, String)>, Option<i64>), MetadataSelectionError>
+    {
         let details = current
             .nfo_metadata_json
             .as_deref()
@@ -2896,39 +2946,47 @@ impl MetadataSelectionService {
                 .await?
                 .map(|projection| projection.details)
         };
-        let credits_missing = match current.item_type.as_str() {
-            "MOVIE" | "SERIES" => {
-                if credits_need_actor_relation_check(details.as_ref()) {
-                    let exists = if let Some(page_caches) = page_caches.as_ref() {
+        let (credits_missing, actor_profiles_missing, actor_profile_retry_after) =
+            match current.item_type.as_str() {
+                "MOVIE" | "SERIES" => {
+                    let relation_state = if let Some(page_caches) = page_caches.as_ref() {
                         self.people
-                            .item_actor_relation_exists_with_page_cache(
+                            .item_actor_relation_state_with_page_cache(
                                 item_id,
                                 &page_caches.actor_relation,
                             )
                             .await?
                             .0
                     } else {
-                        self.people.item_actor_relation_exists(item_id).await?
+                        self.people.item_actor_relation_state(item_id).await?
                     };
-                    !exists
-                } else {
-                    true
+                    let credits_missing = !credits_need_actor_relation_check(details.as_ref())
+                        || !relation_state.exists;
+                    (
+                        credits_missing,
+                        relation_state.missing_profile_images,
+                        relation_state.profile_sync_retry_after,
+                    )
                 }
-            }
-            _ => false,
-        };
+                _ => (false, false, None),
+            };
         let mut actual_plan = metadata_request_plan(
             current,
             actual_missing_image_mask != 0,
             credits_missing,
             details.as_ref(),
         );
+        actual_plan.needs_actor_profiles = actor_profiles_missing;
         actual_plan.image_policy = Some(image_policy);
         actual_plan.missing_image_mask = actual_missing_image_mask;
         if !has_selected_provider_id(current) {
             actual_plan.needs_metadata = true;
         }
-        Ok((actual_plan, selected_capability_identity(current)))
+        Ok((
+            actual_plan,
+            selected_capability_identity(current),
+            actor_profile_retry_after,
+        ))
     }
 
     pub(crate) async fn supplemental_request_plan(
@@ -2989,7 +3047,7 @@ impl MetadataSelectionService {
             self.images.local_image_types(item_id, &image_types).await?
         };
         let actual_missing_image_mask = missing_image_mask(&image_types, &local_image_types);
-        let (actual_plan, selected_identity) = self
+        let (actual_plan, selected_identity, actor_profile_retry_after) = self
             .actual_request_plan_for_current(
                 item_id,
                 current,
@@ -3002,6 +3060,10 @@ impl MetadataSelectionService {
         let capability_identity = matches!(attempt_mode, MetadataAttemptMode::RespectRetryState)
             .then_some(selected_identity)
             .flatten();
+        let actor_profile_retry_after =
+            matches!(attempt_mode, MetadataAttemptMode::RespectRetryState)
+                .then_some(actor_profile_retry_after)
+                .flatten();
         // Retry history only affects work that is actually missing and has a
         // confirmed provider identity. Backups use actual missing data only.
         let should_read_attempt_state =
@@ -3023,6 +3085,7 @@ impl MetadataSelectionService {
             &image_types,
             capability_identity.as_ref(),
             attempts,
+            actor_profile_retry_after,
         );
         Ok((actual_plan, requestable_plan, actual_missing_image_mask))
     }
@@ -3278,6 +3341,7 @@ impl MetadataSelectionService {
                 actor.provider = Some(candidate_provider.clone());
             }
         }
+        let candidate_supplied_actors = !payload.actors.is_empty();
         payload.movie_nfo.actors = payload.actors.clone();
         if matches!(mode, MetadataSelectionMode::FillMissing) || options.supplemental {
             let projection = self.nfo.read_item_projection(item_id).await?;
@@ -3355,7 +3419,12 @@ impl MetadataSelectionService {
             0
         } else {
             self.people
-                .persist_item_actors(item_id, &candidate.provider, &payload.actors)
+                .persist_item_actors_with_profile_sync(
+                    item_id,
+                    &candidate.provider,
+                    &payload.actors,
+                    candidate_supplied_actors,
+                )
                 .await?
         };
         let nfo_started = std::time::Instant::now();
@@ -3945,7 +4014,7 @@ fn merge_supplemental_movie_nfo(
             candidate.trailers = details.trailers.clone();
         }
         if !existing.actors.is_empty() {
-            candidate.actors = existing.actors.clone();
+            candidate.actors = fill_missing_actor_values(&existing.actors, &candidate.actors);
         }
     }
     for (provider, id) in &details.provider_ids {
@@ -4087,6 +4156,24 @@ fn merge_credit_values(
     merged
 }
 
+fn fill_missing_actor_values(
+    existing: &[ActorCredit],
+    incoming: &[ActorCredit],
+) -> Vec<ActorCredit> {
+    let mut merged = Vec::with_capacity(existing.len());
+    for actor in existing {
+        if actor.name.trim().is_empty() {
+            continue;
+        }
+        let mut stored = actor.clone();
+        if let Some(index) = find_matching_actor_index(incoming, &stored) {
+            merge_missing_actor_fields(&mut stored, &incoming[index]);
+        }
+        merged.push(stored);
+    }
+    merged
+}
+
 fn merge_actor_values(existing: &[ActorCredit], incoming: &[ActorCredit]) -> Vec<ActorCredit> {
     let mut merged = Vec::with_capacity(existing.len() + incoming.len());
     for actor in existing {
@@ -4099,8 +4186,8 @@ fn merge_actor_values(existing: &[ActorCredit], incoming: &[ActorCredit]) -> Vec
         if actor.name.trim().is_empty() {
             continue;
         }
-        if let Some(stored) = merged.iter_mut().find(|stored| same_actor(stored, actor)) {
-            merge_missing_actor_fields(stored, actor);
+        if let Some(index) = find_matching_actor_index(&merged, actor) {
+            merge_missing_actor_fields(&mut merged[index], actor);
         } else {
             merged.push(actor.clone());
         }
@@ -4108,25 +4195,109 @@ fn merge_actor_values(existing: &[ActorCredit], incoming: &[ActorCredit]) -> Vec
     merged
 }
 
-fn same_actor(left: &ActorCredit, right: &ActorCredit) -> bool {
-    if !left.id.trim().is_empty() && !right.id.trim().is_empty() {
-        left.provider
-            .as_deref()
-            .unwrap_or_default()
-            .eq_ignore_ascii_case(right.provider.as_deref().unwrap_or_default())
-            && left.id.eq_ignore_ascii_case(&right.id)
-    } else {
-        left.name.trim().eq_ignore_ascii_case(right.name.trim())
-            && left
-                .character
-                .as_deref()
-                .unwrap_or_default()
-                .eq_ignore_ascii_case(right.character.as_deref().unwrap_or_default())
+fn actor_identity_pairs(actor: &ActorCredit) -> Vec<(&str, &str)> {
+    let mut pairs = Vec::with_capacity(actor.identities.len() + 1);
+    for identity in &actor.identities {
+        let provider = identity.provider.trim();
+        let id = identity.id.trim();
+        if !provider.is_empty() && !id.is_empty() {
+            pairs.push((provider, id));
+        }
     }
+    if let Some(provider) = actor
+        .provider
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        let id = actor.id.trim();
+        if !id.is_empty()
+            && !pairs
+                .iter()
+                .any(|(p, i)| p.eq_ignore_ascii_case(provider) && i.eq_ignore_ascii_case(id))
+        {
+            pairs.push((provider, id));
+        }
+    }
+    pairs
+}
+
+fn actors_share_identity(left: &ActorCredit, right: &ActorCredit) -> bool {
+    let left_pairs = actor_identity_pairs(left);
+    if left_pairs.is_empty() {
+        return false;
+    }
+    let right_pairs = actor_identity_pairs(right);
+    left_pairs.iter().any(|(lp, li)| {
+        right_pairs
+            .iter()
+            .any(|(rp, ri)| lp.eq_ignore_ascii_case(rp) && li.eq_ignore_ascii_case(ri))
+    })
+}
+
+fn actors_have_conflicting_provider_identity(left: &ActorCredit, right: &ActorCredit) -> bool {
+    let left_pairs = actor_identity_pairs(left);
+    if left_pairs.is_empty() {
+        return false;
+    }
+    let right_pairs = actor_identity_pairs(right);
+    left_pairs.iter().any(|(lp, li)| {
+        right_pairs
+            .iter()
+            .any(|(rp, ri)| lp.eq_ignore_ascii_case(rp) && !li.eq_ignore_ascii_case(ri))
+    })
+}
+
+fn find_matching_actor_index(candidates: &[ActorCredit], needle: &ActorCredit) -> Option<usize> {
+    if let Some(index) = candidates
+        .iter()
+        .position(|candidate| actors_share_identity(candidate, needle))
+    {
+        return Some(index);
+    }
+
+    let needle_name = needle.name.trim();
+    if needle_name.is_empty() {
+        return None;
+    }
+    let needle_character = needle
+        .character
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    if let Some(needle_character) = needle_character
+        && let Some(index) = candidates.iter().position(|candidate| {
+            !actors_have_conflicting_provider_identity(candidate, needle)
+                && candidate.name.trim().eq_ignore_ascii_case(needle_name)
+                && candidate
+                    .character
+                    .as_deref()
+                    .map(str::trim)
+                    .is_some_and(|character| character.eq_ignore_ascii_case(needle_character))
+        })
+    {
+        return Some(index);
+    }
+
+    let mut name_matches = candidates
+        .iter()
+        .enumerate()
+        .filter(|(_, candidate)| {
+            !actors_have_conflicting_provider_identity(candidate, needle)
+                && candidate.name.trim().eq_ignore_ascii_case(needle_name)
+        })
+        .map(|(index, _)| index);
+    let first = name_matches.next()?;
+    name_matches.next().is_none().then_some(first)
 }
 
 fn merge_missing_actor_fields(target: &mut ActorCredit, incoming: &ActorCredit) {
-    if target.provider.is_none() {
+    if target.id.trim().is_empty() && !incoming.id.trim().is_empty() {
+        target.id = incoming.id.clone();
+        if target.provider.is_none() {
+            target.provider = incoming.provider.clone();
+        }
+    } else if target.provider.is_none() {
         target.provider = incoming.provider.clone();
     }
     fill_missing_string(&mut target.character, &incoming.character);
@@ -4134,12 +4305,22 @@ fn merge_missing_actor_fields(target: &mut ActorCredit, incoming: &ActorCredit) 
         target.order = incoming.order;
     }
     fill_missing_string(&mut target.profile_url, &incoming.profile_url);
-    for identity in &incoming.identities {
-        if !target.identities.iter().any(|stored| {
-            stored.provider.eq_ignore_ascii_case(&identity.provider)
-                && stored.id.eq_ignore_ascii_case(&identity.id)
-        }) {
-            target.identities.push(identity.clone());
+    for (provider, id) in actor_identity_pairs(incoming) {
+        let matches_primary = target
+            .provider
+            .as_deref()
+            .is_some_and(|target_provider| target_provider.eq_ignore_ascii_case(provider))
+            && target.id.trim().eq_ignore_ascii_case(id);
+        let already_in_identities = target.identities.iter().any(|stored| {
+            stored.provider.eq_ignore_ascii_case(provider) && stored.id.eq_ignore_ascii_case(id)
+        });
+        if !already_in_identities && (!matches_primary || !target.identities.is_empty()) {
+            target
+                .identities
+                .push(crate::application::people::PersonIdentity {
+                    provider: provider.to_ascii_lowercase(),
+                    id: id.to_owned(),
+                });
         }
     }
     match (&mut target.person, &incoming.person) {
@@ -5680,7 +5861,7 @@ mod tests {
             .as_mut()
             .ok_or("movie source path missing")?
             .root_path = root.join("missing-root").to_string_lossy().into_owned();
-        let (database_projection_plan, _) = service
+        let (database_projection_plan, _, _) = service
             .actual_request_plan_for_current(
                 first_item_id,
                 &current_with_projection,
@@ -7284,9 +7465,85 @@ mod tests {
         assert_eq!(candidate.actors[1].character.as_deref(), Some("墨菲斯"));
         assert_eq!(candidate.actors[1].id, "2975");
         assert_eq!(candidate.actors[1].provider.as_deref(), Some("tmdb"));
-        assert_eq!(
-            candidate.actors[1].profile_url.as_deref(),
-            Some("https://image.tmdb.org/t/p/w500/laurence.jpg")
+        assert!(
+            candidate.actors[1].profile_url.as_deref()
+                == Some("https://image.tmdb.org/t/p/w500/laurence.jpg")
+        );
+    }
+
+    #[test]
+    fn requestable_metadata_plan_controls_actor_profile_retries_by_credits_and_backoff() {
+        let identity = ("tmdb".to_owned(), "603".to_owned());
+        let actual_plan = MetadataRequestPlan {
+            needs_actor_profiles: true,
+            ..MetadataRequestPlan::default()
+        };
+        let available_credits = (
+            vec![crate::storage::StoredMetadataCapabilityAttempt {
+                provider: "tmdb".to_owned(),
+                provider_id: "603".to_owned(),
+                capability: "CREDITS".to_owned(),
+                status: "AVAILABLE".to_owned(),
+                next_retry_at: None,
+            }],
+            Vec::new(),
+        );
+        let plan_with_available = super::requestable_metadata_plan(
+            actual_plan,
+            &[],
+            Some(&identity),
+            Some(&available_credits),
+            None,
+        );
+        assert!(
+            plan_with_available.needs_actor_profiles,
+            "an existing AVAILABLE credits attempt must still allow syncing missing actor profiles"
+        );
+
+        let unavailable_credits = (
+            vec![crate::storage::StoredMetadataCapabilityAttempt {
+                provider: "tmdb".to_owned(),
+                provider_id: "603".to_owned(),
+                capability: "CREDITS".to_owned(),
+                status: "UNAVAILABLE".to_owned(),
+                next_retry_at: None,
+            }],
+            Vec::new(),
+        );
+        let plan_with_unavailable = super::requestable_metadata_plan(
+            actual_plan,
+            &[],
+            Some(&identity),
+            Some(&unavailable_credits),
+            None,
+        );
+        assert!(
+            !plan_with_unavailable.needs_actor_profiles,
+            "an explicit UNAVAILABLE credits attempt must suppress actor profile fetches"
+        );
+
+        let plan_in_backoff = super::requestable_metadata_plan(
+            actual_plan,
+            &[],
+            Some(&identity),
+            Some(&available_credits),
+            Some(i64::MAX),
+        );
+        assert!(
+            !plan_in_backoff.needs_actor_profiles,
+            "an unexpired profile sync backoff must suppress actor profile retries"
+        );
+
+        let plan_after_backoff = super::requestable_metadata_plan(
+            actual_plan,
+            &[],
+            Some(&identity),
+            Some(&available_credits),
+            Some(0),
+        );
+        assert!(
+            plan_after_backoff.needs_actor_profiles,
+            "an expired profile sync backoff must allow retrying actor profile downloads"
         );
     }
 

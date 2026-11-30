@@ -3427,6 +3427,7 @@ fn metadata_request_plan_is_complete(plan: MetadataRequestPlan) -> bool {
     !plan.needs_metadata
         && !plan.needs_images
         && !plan.needs_credits
+        && !plan.needs_actor_profiles
         && !plan.needs_external_ids
         && !plan.needs_trailers
 }
