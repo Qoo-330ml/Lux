@@ -11266,21 +11266,38 @@ async fn recommended_catalog_rows_boost_current_and_previous_year_releases_inclu
     let current_air_date = format!("{current_year}-10-12");
     let previous_air_date = format!("{previous_year}-06-01");
     type RecommendationFixture<'a> = (&'a str, &'a str, Option<i64>, Option<&'a str>, f64);
-    let fixtures: [RecommendationFixture<'_>; 7] = [
+    // Expected scores under compressed >8.5 rating (0..8.5 * 5, 8.5..10 * 1) and premiere vs
+    // ongoing-series year bonuses (+18/+9 premiere, +6/+3 ongoing):
+    // - movie-current-year:          35 + 38.0 + 18 = 91.0
+    // - movie-previous-year:         35 + 37.0 +  9 = 81.0
+    // - inflated-ten-older:          35 + 44.0 +  0 = 79.0 (compressed from 85.0, stays below prev-year 7.4)
+    // - series-ongoing-current-year: 35 + 37.5 +  6 = 78.5 (beats 9.0 classic, stays below prev-year premiere)
+    // - classic-high-rating:         35 + 43.0 +  0 = 78.0
+    // - series-ended-previous-year:  35 + 35.5 +  3 = 73.5
+    // - older-same-rating:           35 + 35.5 +  0 = 70.5
+    // - played-current-year:        -35 + 42.0 + 18 = 25.0
+    let fixtures: [RecommendationFixture<'_>; 8] = [
         ("movie-current-year", "MOVIE", Some(current_year), None, 7.6),
-        (
-            "series-ongoing-current-year",
-            "SERIES",
-            Some(current_year - 4),
-            Some(current_air_date.as_str()),
-            7.4,
-        ),
         (
             "movie-previous-year",
             "MOVIE",
             Some(previous_year),
             None,
             7.4,
+        ),
+        (
+            "inflated-ten-older",
+            "MOVIE",
+            Some(current_year - 8),
+            None,
+            10.0,
+        ),
+        (
+            "series-ongoing-current-year",
+            "SERIES",
+            Some(current_year - 4),
+            Some(current_air_date.as_str()),
+            7.5,
         ),
         (
             "classic-high-rating",
@@ -11346,7 +11363,7 @@ async fn recommended_catalog_rows_boost_current_and_previous_year_releases_inclu
     refresh_recommendation_stats(&database).await;
 
     let rows = database
-        .list_recommended_catalog_rows(&user_id, &[library_id], 0, 7)
+        .list_recommended_catalog_rows(&user_id, &[library_id], 0, 8)
         .await
         .expect("recommended catalog rows");
 
@@ -11356,13 +11373,211 @@ async fn recommended_catalog_rows_boost_current_and_previous_year_releases_inclu
             .collect::<Vec<_>>(),
         [
             "movie-current-year",
-            "series-ongoing-current-year",
             "movie-previous-year",
+            "inflated-ten-older",
+            "series-ongoing-current-year",
             "classic-high-rating",
             "series-ended-previous-year",
             "older-same-rating",
             "played-current-year",
         ]
+    );
+}
+
+#[tokio::test]
+async fn recommended_catalog_rows_use_catalog_recent_added_at_for_updated_series() {
+    let temp_dir = tempfile::tempdir().expect("temporary directory");
+    let config = Config {
+        http_addr: "127.0.0.1:8097".parse().expect("test address"),
+        config_dir: temp_dir.path().join("config"),
+    };
+    let database = Database::connect(&config).await.expect("database");
+    let user = SetupService::new(database.clone())
+        .expect("setup service")
+        .complete("Admin", "Admin", "correct password")
+        .await
+        .expect("setup");
+    let library = LibraryService::new(database.clone())
+        .create_library("Series", LibraryKind::Series, false)
+        .await
+        .expect("library");
+    let now: i64 = sqlx::query_scalar("SELECT unixepoch()")
+        .fetch_one(database.pool())
+        .await
+        .expect("current timestamp");
+    let library_id = library.id.to_string();
+    let user_id = user.id.to_string();
+
+    for (item_id, rating, recent_added_at) in [
+        ("series-stale-higher", 8.0_f64, now - 40 * 86_400),
+        ("series-updated-episode", 7.2_f64, now),
+    ] {
+        sqlx::query(
+            "INSERT INTO media_items (
+                    id, library_id, item_type, title, sort_title,
+                    identification_status, added_at, has_available_source, rating
+                 ) VALUES (?, ?, 'SERIES', ?, ?, 'LOCAL_CONFIRMED', ?, 1, ?)",
+        )
+        .bind(item_id)
+        .bind(&library_id)
+        .bind(item_id)
+        .bind(item_id)
+        .bind(now - 40 * 86_400)
+        .bind(rating)
+        .execute(database.pool())
+        .await
+        .expect("series item");
+        sqlx::query(
+            "INSERT INTO catalog_items (
+                    item_id, library_id, item_type, title, sort_title,
+                    added_at, effective_added_at, recent_added_at,
+                    has_available_source, rating
+                 ) VALUES (?, ?, 'SERIES', ?, ?, ?, ?, ?, 1, ?)",
+        )
+        .bind(item_id)
+        .bind(&library_id)
+        .bind(item_id)
+        .bind(item_id)
+        .bind(now - 40 * 86_400)
+        .bind(now - 40 * 86_400)
+        .bind(recent_added_at)
+        .bind(rating)
+        .execute(database.pool())
+        .await
+        .expect("catalog item");
+    }
+    refresh_recommendation_stats(&database).await;
+
+    // series-updated-episode: 35 + 36.0 + 7 = 78.0 > series-stale-higher: 35 + 40.0 + 0 = 75.0
+    let rows = database
+        .list_recommended_catalog_rows(&user_id, &[library_id], 0, 2)
+        .await
+        .expect("recommended catalog rows");
+    assert_eq!(
+        rows.iter()
+            .map(|row| row.item_id.as_str())
+            .collect::<Vec<_>>(),
+        ["series-updated-episode", "series-stale-higher"]
+    );
+}
+
+#[tokio::test]
+async fn recommendation_candidate_pool_balances_movies_series_and_marks_recent_arrivals() {
+    let temp_dir = tempfile::tempdir().expect("temporary directory");
+    let config = Config {
+        http_addr: "127.0.0.1:8097".parse().expect("test address"),
+        config_dir: temp_dir.path().join("config"),
+    };
+    let database = Database::connect(&config).await.expect("database");
+    let user = SetupService::new(database.clone())
+        .expect("setup service")
+        .complete("Admin", "Admin", "correct password")
+        .await
+        .expect("setup");
+    let library = LibraryService::new(database.clone())
+        .create_library("Mixed", LibraryKind::Mixed, false)
+        .await
+        .expect("library");
+    let now: i64 = sqlx::query_scalar("SELECT unixepoch()")
+        .fetch_one(database.pool())
+        .await
+        .expect("current timestamp");
+    let library_id = library.id.to_string();
+    let user_id = user.id.to_string();
+
+    for index in 0..8 {
+        let item_id = format!("top-series-{index:02}");
+        sqlx::query(
+            "INSERT INTO media_items (
+                    id, library_id, item_type, title, sort_title,
+                    identification_status, added_at, has_available_source, rating
+                 ) VALUES (?, ?, 'SERIES', ?, ?, 'LOCAL_CONFIRMED', ?, 1, 9.5)",
+        )
+        .bind(&item_id)
+        .bind(&library_id)
+        .bind(&item_id)
+        .bind(&item_id)
+        .bind(now - 60 * 86_400)
+        .execute(database.pool())
+        .await
+        .expect("series item");
+    }
+    for index in 0..4 {
+        let item_id = format!("mid-movie-{index:02}");
+        sqlx::query(
+            "INSERT INTO media_items (
+                    id, library_id, item_type, title, sort_title,
+                    identification_status, added_at, has_available_source, rating
+                 ) VALUES (?, ?, 'MOVIE', ?, ?, 'LOCAL_CONFIRMED', ?, 1, 7.5)",
+        )
+        .bind(&item_id)
+        .bind(&library_id)
+        .bind(&item_id)
+        .bind(&item_id)
+        .bind(now - 60 * 86_400)
+        .execute(database.pool())
+        .await
+        .expect("movie item");
+    }
+    for (item_id, rating, added_at) in [
+        ("recent-unplayed-low", 5.5_f64, now - 2 * 86_400),
+        ("recent-played-high", 9.0_f64, now - 86_400),
+    ] {
+        sqlx::query(
+            "INSERT INTO media_items (
+                    id, library_id, item_type, title, sort_title,
+                    identification_status, added_at, has_available_source, rating
+                 ) VALUES (?, ?, 'MOVIE', ?, ?, 'LOCAL_CONFIRMED', ?, 1, ?)",
+        )
+        .bind(item_id)
+        .bind(&library_id)
+        .bind(item_id)
+        .bind(item_id)
+        .bind(added_at)
+        .bind(rating)
+        .execute(database.pool())
+        .await
+        .expect("recent item");
+    }
+    sqlx::query(
+        "INSERT INTO user_item_state (user_id, item_id, is_played, last_played_at)
+         VALUES (?, 'recent-played-high', 1, ?)",
+    )
+    .bind(&user_id)
+    .bind(now)
+    .execute(database.pool())
+    .await
+    .expect("played recent item");
+    refresh_recommendation_stats(&database).await;
+
+    let rows = database
+        .list_recommendation_candidate_pool_with_restrictions(
+            &user_id,
+            &[library_id],
+            3,
+            2,
+            30 * 86_400,
+            None,
+        )
+        .await
+        .expect("balanced candidate pool");
+
+    let movie_count = rows.iter().filter(|row| row.item_type == "MOVIE").count();
+    let series_count = rows.iter().filter(|row| row.item_type == "SERIES").count();
+    assert_eq!(series_count, 3, "series pool capped at per_type_limit=3");
+    assert!(
+        movie_count >= 3,
+        "movies must get their own per_type_limit=3 quota despite higher-scoring series"
+    );
+    let recent_unplayed = rows
+        .iter()
+        .find(|row| row.item_id == "recent-unplayed-low")
+        .expect("recent unplayed arrival must enter pool even with lower rating");
+    assert_eq!(recent_unplayed.recent_arrival_rank, Some(1));
+    assert!(
+        rows.iter()
+            .all(|row| row.item_id != "recent-played-high" || row.recent_arrival_rank.is_none()),
+        "already-played recent items must not be tagged as recent arrivals"
     );
 }
 

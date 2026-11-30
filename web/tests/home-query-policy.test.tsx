@@ -93,3 +93,20 @@ it("refreshes home sections after the 30 second freshness window expires", async
   expect(api.homeContinueWatching).toHaveBeenCalledTimes(2);
   expect(api.homeLibrariesLatest).toHaveBeenCalledTimes(2);
 });
+
+it("refreshes the carousel automatically when an open tab crosses the UTC 02:00 batch boundary", async () => {
+  vi.useFakeTimers({ shouldAdvanceTime: true });
+  try {
+    vi.setSystemTime(new Date("2026-11-29T01:59:55Z"));
+    await renderHome();
+    await act(async () => { await vi.waitFor(() => expect(api.homeCarousel).toHaveBeenCalledTimes(1)); });
+
+    vi.setSystemTime(new Date("2026-11-29T02:00:05Z"));
+    await act(async () => {
+      window.dispatchEvent(new Event("focus"));
+      await vi.waitFor(() => expect(api.homeCarousel).toHaveBeenCalledTimes(2));
+    });
+  } finally {
+    vi.useRealTimers();
+  }
+});

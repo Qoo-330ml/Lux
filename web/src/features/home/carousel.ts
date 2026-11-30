@@ -11,6 +11,10 @@ export function recommendationBatchKeyAt(timestampMs: number): number {
   return Math.floor((Math.floor(timestampMs / 1_000) - 2 * 3_600) / 86_400);
 }
 
+export function nextRecommendationBatchBoundaryMs(timestampMs: number): number {
+  return ((recommendationBatchKeyAt(timestampMs) + 1) * 86_400 + 2 * 3_600) * 1_000;
+}
+
 export function readHomeCarouselCache(
   userId: string,
 ): { data: HomeCarouselResponse; savedAt: number } | undefined {

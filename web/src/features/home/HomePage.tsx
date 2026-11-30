@@ -9,10 +9,13 @@ import { GLOBAL_COLLECTION_LIBRARY_ID } from "../../lib/api/types";
 import type { Library, LuxUser, MediaItem } from "../../lib/api/types";
 import { readAccountSettings } from "../account/account-settings";
 import {
+  clearHomeCarouselCache,
   HERO_CAROUSEL_INTERVAL_MS,
   heroSlides,
   heroTitleScale,
+  nextRecommendationBatchBoundaryMs,
   readHomeCarouselCache,
+  recommendationBatchKeyAt,
   writeHomeCarouselCache,
 } from "./carousel";
 import { useImageVariants } from "../../lib/media/image-variants";
@@ -80,6 +83,40 @@ export function HomePage({ user }: { user: LuxUser }) {
   useEffect(() => {
     if (carousel.data) writeHomeCarouselCache(user.id, carousel.data);
   }, [carousel.data, user.id]);
+
+  // Open tabs and PWAs disable focus refetching and stop polling while WebSocket is connected.
+  // Detect UTC 02:00 batch rollovers both when returning to the tab and right at the boundary so
+  // yesterday's carousel does not linger on a long-lived page.
+  useEffect(() => {
+    if (!carousel.dataUpdatedAt) return;
+    const loadedBatchKey = recommendationBatchKeyAt(carousel.dataUpdatedAt);
+    let invalidated = false;
+    const refreshIfBatchRolledOver = () => {
+      if (invalidated) return;
+      if (recommendationBatchKeyAt(Date.now()) === loadedBatchKey) return;
+      invalidated = true;
+      clearHomeCarouselCache();
+      void queryClient.invalidateQueries({ queryKey: queryKeys.homeCarousel });
+    };
+    refreshIfBatchRolledOver();
+    if (invalidated) return;
+
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === "visible") refreshIfBatchRolledOver();
+    };
+    window.addEventListener("focus", refreshIfBatchRolledOver);
+    document.addEventListener("visibilitychange", handleVisibilityChange);
+    const delayMs = Math.min(
+      24 * 3_600_000 + 1_000,
+      Math.max(1_000, nextRecommendationBatchBoundaryMs(Date.now()) - Date.now() + 250),
+    );
+    const timer = window.setTimeout(refreshIfBatchRolledOver, delayMs);
+    return () => {
+      window.removeEventListener("focus", refreshIfBatchRolledOver);
+      document.removeEventListener("visibilitychange", handleVisibilityChange);
+      window.clearTimeout(timer);
+    };
+  }, [carousel.dataUpdatedAt, queryClient]);
 
   const continueWatching = continueWatchingQuery.data?.items ?? EMPTY_MEDIA_ITEMS;
   const slides = useMemo(() => heroSlides({

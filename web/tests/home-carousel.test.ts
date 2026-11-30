@@ -4,6 +4,7 @@ import {
   clearHomeCarouselCache,
   heroSlides,
   heroTitleScale,
+  nextRecommendationBatchBoundaryMs,
   readHomeCarouselCache,
   writeHomeCarouselCache,
 } from "../src/features/home/carousel";
@@ -91,5 +92,12 @@ describe("homeCarouselCache", () => {
 
     vi.setSystemTime(new Date("2026-11-27T02:00:05Z"));
     expect(readHomeCarouselCache("user-1")).toBeUndefined();
+  });
+
+  it("computes the next UTC 02:00 recommendation batch boundary", () => {
+    expect(nextRecommendationBatchBoundaryMs(Date.parse("2026-11-27T01:59:50Z")))
+      .toBe(Date.parse("2026-11-27T02:00:00Z"));
+    expect(nextRecommendationBatchBoundaryMs(Date.parse("2026-11-27T02:00:00Z")))
+      .toBe(Date.parse("2026-11-28T02:00:00Z"));
   });
 });

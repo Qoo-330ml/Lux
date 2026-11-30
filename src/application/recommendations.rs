@@ -9,31 +9,45 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-/// Candidate rows fetched from the scoring query for one daily batch.
-///
-/// A pool of 100 keeps seven days of non-repeating seven-slot carousels well supplied while still
-/// letting the ranking tail surface (`0`-based rank 99 draws at ~2.5% of rank 0's weight).
-pub(crate) const RECOMMENDATION_CANDIDATE_POOL: i64 = 100;
+/// Candidate rows fetched per `item_type` (`MOVIE` and `SERIES` independently) from the scoring
+/// query so a large rating distribution difference between series and movies cannot starve either
+/// kind out of the carousel pool.
+pub(crate) const RECOMMENDATION_CANDIDATE_POOL_PER_TYPE: i64 = 100;
 
-/// Leading home-carousel slots selected by [`daily_recommendation_items`].
+/// Additional unplayed recent-arrival candidates (newly added or updated with a new episode within
+/// [`RECOMMENDATION_RECENT_ARRIVAL_WINDOW_SECONDS`]) included in the daily batch pool.
+pub(crate) const RECOMMENDATION_RECENT_ARRIVAL_POOL: i64 = 40;
+
+/// Lookback window (30 days) for classifying unplayed newly added or updated items as recent
+/// arrivals.
+pub(crate) const RECOMMENDATION_RECENT_ARRIVAL_WINDOW_SECONDS: i64 = 30 * 86_400;
+
+/// Maximum candidate rows persisted for one daily batch (`2 * per_type + recent_arrivals`).
+pub(crate) const RECOMMENDATION_CANDIDATE_POOL: i64 =
+    RECOMMENDATION_CANDIDATE_POOL_PER_TYPE * 2 + RECOMMENDATION_RECENT_ARRIVAL_POOL;
+
+/// Leading home-carousel slots selected by [`daily_recommendation_items_with_cooldown`].
 ///
 /// Home requests today ask for seven recommendations; the stored batch always starts with this
 /// curated prefix so any consumer with a limit up to seven receives the diversified picks.
 pub(crate) const RECOMMENDATION_FEATURED_LIMIT: usize = 7;
 
+/// Featured carousel slots reserved for fresh (non-cooldown) unplayed recent arrivals so newly
+/// scanned movies and newly updated series regularly surface alongside high-scoring picks.
+pub(crate) const RECOMMENDATION_RECENT_ARRIVAL_SLOTS: usize = 2;
+
 /// Number of preceding daily batches retained and consulted to avoid repeating recently featured
 /// carousel items before fresher candidates have had a turn.
-pub(crate) const RECOMMENDATION_COOLDOWN_BATCHES: i64 = 7;
+pub(crate) const RECOMMENDATION_COOLDOWN_BATCHES: i64 = 21;
 
-/// Exponent of the rank-derived sampling weight.
+/// Exponent of the per-kind rank-derived sampling weight.
 ///
 /// The SQL query ranks by a weighted score that Rust cannot see, so the selection works from the
-/// rank position instead: `weight = 1 / (rank + 1)^0.8`, where `rank` is the 0-based position in
-/// the score-ordered pool. `0.8` is a sublinear Zipf-like profile: it decays fast enough that the
-/// head dominates (0-based rank 2 keeps ~42% of the top weight, rank 6 ~24%) but slowly enough
-/// that the tail stays reachable, which is what makes the carousel rotate instead of freezing on
-/// the top few rows.
-const RANK_WEIGHT_EXPONENT: f64 = 0.8;
+/// per-kind rank position instead: `weight = 1 / (rank + 1)^0.45`, where `rank` is the 0-based
+/// position within the candidate's `item_type` (or within the recent-arrival bucket). `0.45` keeps
+/// the head favored (rank 0 is ~3x rank 10 and ~8x rank 99) while letting the entire 100-per-type
+/// pool surface across the 21-day cooldown window instead of bouncing back to the same top handful.
+const RANK_WEIGHT_EXPONENT: f64 = 0.45;
 
 /// Lower bound for a rank weight so the logarithmic sampling key stays finite.
 const MIN_RANK_WEIGHT: f64 = 1e-6;
@@ -62,6 +76,12 @@ pub(crate) trait RecommendationCandidate {
     /// True when the item has recent 180-day playback activity (`recent_playback_score > 0`).
     fn has_recent_playback(&self) -> bool {
         false
+    }
+
+    /// 1-based recency rank when the item belongs to the unplayed recent-arrival bucket (newly
+    /// added or updated with a new episode within 30 days). `None` outside that bucket.
+    fn recent_arrival_rank(&self) -> Option<usize> {
+        None
     }
 }
 
@@ -154,7 +174,9 @@ pub(crate) fn daily_recommendation_items_with_cooldown<T: RecommendationCandidat
     result
 }
 
-/// Picks the curated prefix via weighted sampling without replacement and recent-batch cooldown.
+/// Picks the curated prefix via per-kind rank-weighted sampling without replacement, reserving up
+/// to [`RECOMMENDATION_RECENT_ARRIVAL_SLOTS`] slots for fresh recent arrivals and applying
+/// recent-batch cooldown across [`RECOMMENDATION_COOLDOWN_BATCHES`] batches.
 ///
 /// Candidates not featured in the preceding [`RECOMMENDATION_COOLDOWN_BATCHES`] batches are
 /// considered first; when a smaller library runs out of fresh items, older cooldown batches are
@@ -188,12 +210,73 @@ fn curated_prefix_indices<T: RecommendationCandidate>(
         }
     }
 
+    let mut selected = Vec::with_capacity(featured_limit);
+    let mut chosen = vec![false; items.len()];
+    let mut type_counts: HashMap<&str, usize> = HashMap::new();
+    let mut recent_playback_count = 0_usize;
+
+    // Stage 1: reserve up to `RECOMMENDATION_RECENT_ARRIVAL_SLOTS` for fresh (non-cooldown)
+    // recent arrivals so newly scanned movies and newly updated series regularly surface even when
+    // older high-score items dominate the main pool.
+    let recent_target = RECOMMENDATION_RECENT_ARRIVAL_SLOTS.min(featured_limit);
+    if recent_target > 0 {
+        let mut drawn_recent = items
+            .iter()
+            .enumerate()
+            .filter_map(|(index, item)| {
+                let arrival_rank = item.recent_arrival_rank()?;
+                if recent_age.contains_key(item.candidate_key()) {
+                    return None;
+                }
+                let weight = rank_weight(arrival_rank.saturating_sub(1));
+                let unit = deterministic_unit_interval(user_id, batch_key, item.candidate_key());
+                Some((weighted_sampling_key(weight, unit), index))
+            })
+            .collect::<Vec<_>>();
+        drawn_recent.sort_by(|left, right| right.0.total_cmp(&left.0).then(left.1.cmp(&right.1)));
+        for (_, index) in drawn_recent {
+            if selected.len() >= recent_target {
+                break;
+            }
+            if chosen.get(index).copied().unwrap_or_default() {
+                continue;
+            }
+            let Some(item) = items.get(index) else {
+                continue;
+            };
+            let type_count = type_counts
+                .get(item.candidate_kind())
+                .copied()
+                .unwrap_or_default();
+            if type_count >= MAX_FEATURED_PER_ITEM_TYPE {
+                continue;
+            }
+            if item.has_recent_playback() && recent_playback_count >= MAX_FEATURED_RECENT_PLAYBACK {
+                continue;
+            }
+            if let Some(slot) = chosen.get_mut(index) {
+                *slot = true;
+            }
+            *type_counts.entry(item.candidate_kind()).or_default() += 1;
+            if item.has_recent_playback() {
+                recent_playback_count += 1;
+            }
+            selected.push(index);
+        }
+    }
+
+    // Stage 2: fill remaining slots from the balanced main pool using per-kind ranks so a score
+    // scale offset between `SERIES` and `MOVIE` never flattens the lower-scoring kind's weights.
+    let mut kind_rank_counts: HashMap<&str, usize> = HashMap::new();
     let mut drawn = (0..items.len())
-        .filter_map(|rank| {
-            let item = items.get(rank)?;
+        .filter_map(|index| {
+            let item = items.get(index)?;
+            let kind_rank = kind_rank_counts.entry(item.candidate_kind()).or_insert(0);
+            let rank = *kind_rank;
+            *kind_rank += 1;
             let weight = rank_weight(rank);
             let unit = deterministic_unit_interval(user_id, batch_key, item.candidate_key());
-            Some((weighted_sampling_key(weight, unit), rank))
+            Some((weighted_sampling_key(weight, unit), index))
         })
         .collect::<Vec<_>>();
     // Efraimidis–Spirakis keeps the largest `ln(u) / weight` keys; the index tie-break makes the
@@ -203,14 +286,14 @@ fn curated_prefix_indices<T: RecommendationCandidate>(
     let mut fresh = Vec::with_capacity(drawn.len());
     let mut older_cooldown = Vec::new();
     let mut yesterday_cooldown = Vec::new();
-    for (sampling_key, rank) in drawn {
-        let Some(item) = items.get(rank) else {
+    for (sampling_key, index) in drawn {
+        let Some(item) = items.get(index) else {
             continue;
         };
         match recent_age.get(item.candidate_key()).copied() {
-            None => fresh.push(rank),
-            Some(1) => yesterday_cooldown.push(rank),
-            Some(age) => older_cooldown.push((age, sampling_key, rank)),
+            None => fresh.push(index),
+            Some(1) => yesterday_cooldown.push(index),
+            Some(age) => older_cooldown.push((age, sampling_key, index)),
         }
     }
     older_cooldown.sort_by(|left, right| {
@@ -222,13 +305,8 @@ fn curated_prefix_indices<T: RecommendationCandidate>(
     });
     let older_cooldown_ranks = older_cooldown
         .into_iter()
-        .map(|(_, _, rank)| rank)
+        .map(|(_, _, index)| index)
         .collect::<Vec<_>>();
-
-    let mut selected = Vec::with_capacity(featured_limit);
-    let mut chosen = vec![false; items.len()];
-    let mut type_counts: HashMap<&str, usize> = HashMap::new();
-    let mut recent_playback_count = 0_usize;
 
     for tier in [&fresh, &older_cooldown_ranks, &yesterday_cooldown] {
         if selected.len() >= featured_limit {
@@ -357,8 +435,10 @@ mod tests {
     use std::collections::HashSet;
 
     use super::{
-        RECOMMENDATION_CANDIDATE_POOL, RECOMMENDATION_COOLDOWN_BATCHES,
-        RECOMMENDATION_FEATURED_LIMIT, RecommendationCandidate, daily_recommendation_items,
+        RECOMMENDATION_CANDIDATE_POOL, RECOMMENDATION_CANDIDATE_POOL_PER_TYPE,
+        RECOMMENDATION_COOLDOWN_BATCHES, RECOMMENDATION_FEATURED_LIMIT,
+        RECOMMENDATION_RECENT_ARRIVAL_POOL, RECOMMENDATION_RECENT_ARRIVAL_SLOTS,
+        RecommendationCandidate, daily_recommendation_items,
         daily_recommendation_items_with_cooldown, deterministic_unit_interval, rank_weight,
         recommendation_library_scope_key, weighted_sampling_key,
     };
@@ -388,6 +468,7 @@ mod tests {
         id: String,
         kind: &'static str,
         recent_playback: bool,
+        recent_arrival_rank: Option<usize>,
     }
 
     impl RecommendationCandidate for TestItem {
@@ -402,6 +483,10 @@ mod tests {
         fn has_recent_playback(&self) -> bool {
             self.recent_playback
         }
+
+        fn recent_arrival_rank(&self) -> Option<usize> {
+            self.recent_arrival_rank
+        }
     }
 
     fn movie(index: usize) -> TestItem {
@@ -409,6 +494,7 @@ mod tests {
             id: format!("item-{index:03}"),
             kind: "MOVIE",
             recent_playback: false,
+            recent_arrival_rank: None,
         }
     }
 
@@ -417,6 +503,7 @@ mod tests {
             id: format!("item-{index:03}"),
             kind: "SERIES",
             recent_playback: false,
+            recent_arrival_rank: None,
         }
     }
 
@@ -425,6 +512,16 @@ mod tests {
             id: format!("item-{index:03}"),
             kind: "MOVIE",
             recent_playback: true,
+            recent_arrival_rank: None,
+        }
+    }
+
+    fn recent_arrival_item(index: usize, kind: &'static str, rank: usize) -> TestItem {
+        TestItem {
+            id: format!("recent-{index:03}"),
+            kind,
+            recent_playback: false,
+            recent_arrival_rank: Some(rank),
         }
     }
 
@@ -482,9 +579,12 @@ mod tests {
     }
 
     #[test]
-    fn candidate_pool_depth_is_one_hundred() {
-        assert_eq!(RECOMMENDATION_CANDIDATE_POOL, 100);
-        assert_eq!(RECOMMENDATION_COOLDOWN_BATCHES, 7);
+    fn candidate_pool_and_cooldown_match_balanced_defaults() {
+        assert_eq!(RECOMMENDATION_CANDIDATE_POOL_PER_TYPE, 100);
+        assert_eq!(RECOMMENDATION_RECENT_ARRIVAL_POOL, 40);
+        assert_eq!(RECOMMENDATION_CANDIDATE_POOL, 240);
+        assert_eq!(RECOMMENDATION_RECENT_ARRIVAL_SLOTS, 2);
+        assert_eq!(RECOMMENDATION_COOLDOWN_BATCHES, 21);
     }
 
     #[test]
@@ -557,28 +657,106 @@ mod tests {
     }
 
     #[test]
-    fn daily_recommendations_avoid_repeating_items_featured_within_seven_batches() {
+    fn daily_recommendations_avoid_repeating_items_featured_within_twenty_one_batches() {
         let mut history: Vec<(i64, Vec<String>)> = Vec::new();
         let mut seen_featured = HashSet::new();
-        for batch_key in 100..107 {
+        for batch_key in 100..121 {
             let ordered = daily_recommendation_items_with_cooldown(
-                mixed_items(100),
+                mixed_items(200),
                 "user-1",
                 batch_key,
                 RECOMMENDATION_FEATURED_LIMIT,
-                100,
+                200,
                 &history,
             );
             let batch_ids = ids(&ordered);
             for featured_id in batch_ids.iter().take(RECOMMENDATION_FEATURED_LIMIT) {
                 assert!(
                     seen_featured.insert(featured_id.clone()),
-                    "item {featured_id} repeated within 7 daily batches on batch {batch_key}"
+                    "item {featured_id} repeated within 21 daily batches on batch {batch_key}"
                 );
             }
             history.push((batch_key, batch_ids));
         }
-        assert_eq!(seen_featured.len(), 7 * RECOMMENDATION_FEATURED_LIMIT);
+        assert_eq!(seen_featured.len(), 21 * RECOMMENDATION_FEATURED_LIMIT);
+    }
+
+    #[test]
+    fn daily_recommendations_reserve_up_to_two_slots_for_fresh_recent_arrivals() {
+        let mut pool = mixed_items(100);
+        for index in 0..20 {
+            let kind = if index % 2 == 0 { "MOVIE" } else { "SERIES" };
+            pool.push(recent_arrival_item(index, kind, index + 1));
+        }
+        let mut history: Vec<(i64, Vec<String>)> = Vec::new();
+        let mut seen_recent = HashSet::new();
+        for batch_key in 300..305 {
+            let remaining_fresh_recent = 20_usize.saturating_sub(seen_recent.len());
+            let ordered = daily_recommendation_items_with_cooldown(
+                pool.clone(),
+                "user-1",
+                batch_key,
+                RECOMMENDATION_FEATURED_LIMIT,
+                pool.len(),
+                &history,
+            );
+            let batch_ids = ids(&ordered);
+            let featured_recent = batch_ids
+                .iter()
+                .take(RECOMMENDATION_FEATURED_LIMIT)
+                .filter(|id| id.starts_with("recent-"))
+                .cloned()
+                .collect::<Vec<_>>();
+            let expected_min = RECOMMENDATION_RECENT_ARRIVAL_SLOTS.min(remaining_fresh_recent);
+            assert!(
+                featured_recent.len() >= expected_min,
+                "batch {batch_key} should reserve at least {expected_min} slots for fresh recent arrivals: {featured_recent:?}"
+            );
+            for recent_id in featured_recent {
+                assert!(
+                    seen_recent.insert(recent_id.clone()),
+                    "recent arrival {recent_id} repeated within cooldown on batch {batch_key}"
+                );
+            }
+            history.push((batch_key, batch_ids));
+        }
+        assert!(
+            seen_recent.len() >= 10,
+            "five days must surface at least 10 distinct recent arrivals: {}",
+            seen_recent.len()
+        );
+    }
+
+    #[test]
+    fn daily_recommendations_rank_movies_and_series_independently() {
+        // Reproduce a library where every SERIES scores higher than every MOVIE: 80 SERIES first,
+        // then 80 MOVIE. Top movies must still significantly outdraw tail movies.
+        let mut pool = (0..80).map(series_item).collect::<Vec<_>>();
+        pool.extend((80..160).map(movie));
+
+        const BATCHES: i64 = 240;
+        let mut top_movie = 0_u32;
+        let mut tail_movie = 0_u32;
+        for batch_key in 0..BATCHES {
+            let ordered = daily_recommendation_items(
+                pool.clone(),
+                "user-1",
+                batch_key,
+                RECOMMENDATION_FEATURED_LIMIT,
+                pool.len(),
+            );
+            let featured = &ordered[..RECOMMENDATION_FEATURED_LIMIT];
+            if featured.iter().any(|item| item.id == "item-080") {
+                top_movie += 1;
+            }
+            if featured.iter().any(|item| item.id == "item-150") {
+                tail_movie += 1;
+            }
+        }
+        assert!(
+            top_movie > tail_movie * 2,
+            "top movie must retain head weight despite sitting after 80 series: top={top_movie} tail={tail_movie}"
+        );
     }
 
     #[test]

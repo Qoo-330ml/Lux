@@ -4462,6 +4462,7 @@ pub(crate) struct StoredCatalogRow {
     pub(crate) stream_is_default: Option<bool>,
     pub(crate) stream_is_forced: Option<bool>,
     pub(crate) has_recent_playback: bool,
+    pub(crate) recent_arrival_rank: Option<i64>,
 }
 
 #[derive(Debug)]

@@ -10,6 +10,45 @@ use sqlx::FromRow;
 const MEDIA_METADATA_UPDATE_BATCH_SIZE: usize = 16;
 const MEDIA_STREAM_INSERT_BATCH_SIZE: usize = 75;
 
+const RECOMMENDATION_SELECTED_PROJECTION_SQL: &str = "
+             SELECT mi.id AS item_id, mi.library_id, mi.item_type,
+                    mi.parent_id, mi.series_id, mi.season_number, mi.episode_number,
+                    mi.title, mi.sort_title, mi.original_title, mi.overview,
+                    mi.production_year, mi.rating, mi.rating_source, mi.runtime_ticks,
+                    mi.added_at, mi.updated_at,
+                    ranked.recent_playback_score,
+                    ranked.recent_arrival_rank,
+                    (SELECT id FROM item_images WHERE item_id = mi.id AND image_type = 'POSTER'
+                     ORDER BY image_index LIMIT 1) AS poster_image_tag,
+                    (SELECT id FROM item_images WHERE item_id = mi.id AND image_type = 'FANART'
+                     ORDER BY image_index LIMIT 1) AS fanart_image_tag,
+                    (SELECT id FROM item_images WHERE item_id = mi.id AND image_type = 'THUMB'
+                     ORDER BY image_index LIMIT 1) AS thumb_image_tag,
+                    (SELECT id FROM item_images WHERE item_id = mi.id AND image_type = 'LOGO'
+                     ORDER BY image_index LIMIT 1) AS logo_image_tag,
+                    (SELECT fe.relative_path FROM filesystem_entries fe
+                     WHERE fe.id = ms.filesystem_entry_id) AS source_relative_path,
+                    ms.id AS source_id, ms.source_kind, ms.container, ms.size, ms.external_url,
+                    ms.edition_name, ms.quality_label,
+                    ms.bitrate, ms.duration_ticks, ms.is_default, ms.probe_status,
+                    mt.id AS stream_id, mt.stream_index, mt.stream_type,
+                    mt.codec, mt.language, mt.title AS stream_title,
+                    mt.details_json AS stream_details_json,
+                    mt.is_external AS stream_is_external,
+                    mt.is_default AS stream_is_default,
+                    mt.is_forced AS stream_is_forced
+             FROM ranked
+             JOIN media_items mi ON mi.id = ranked.id
+             LEFT JOIN media_sources ms
+               ON ms.item_id = mi.id
+              AND EXISTS (
+                  SELECT 1 FROM filesystem_entries fe
+                  WHERE fe.id = ms.filesystem_entry_id AND fe.is_missing = 0
+              )
+             LEFT JOIN media_streams mt ON mt.media_source_id = ms.id
+             ORDER BY ranked.recommendation_score DESC, ranked.effective_added_at DESC,
+                      mi.sort_title, mi.id, ms.id, mt.stream_index";
+
 /// The stored collection reference of one movie: the six reference columns plus the item's
 /// provider ids, which the unqualified-NFO-set-id comparison needs.
 ///
@@ -164,6 +203,8 @@ struct CatalogListRow {
     resume_total: Option<i64>,
     #[sqlx(default)]
     recent_playback_score: Option<i64>,
+    #[sqlx(default)]
+    recent_arrival_rank: Option<i64>,
 }
 
 impl From<CatalogListRow> for StoredCatalogRow {
@@ -214,6 +255,7 @@ impl From<CatalogListRow> for StoredCatalogRow {
             stream_is_default: row.stream_is_default.map(|value| value != 0),
             stream_is_forced: row.stream_is_forced.map(|value| value != 0),
             has_recent_playback: row.recent_playback_score.unwrap_or(0) > 0,
+            recent_arrival_rank: row.recent_arrival_rank,
         }
     }
 }
@@ -1930,6 +1972,7 @@ impl Database {
         .await
     }
 
+    #[cfg(test)]
     pub(crate) async fn list_recommended_catalog_rows_with_restrictions(
         &self,
         user_id: &str,
@@ -1941,11 +1984,6 @@ impl Database {
         if library_ids.is_empty() {
             return Ok(Vec::new());
         }
-        const RECOMMENDATION_CURRENT_YEAR_BONUS: i64 = 18;
-        const RECOMMENDATION_PREVIOUS_YEAR_BONUS: i64 = 9;
-
-        let max_function = self.scalar_max_function();
-        let min_function = self.scalar_min_function();
         let median_rating = self.recommendation_rating_median(library_ids).await?;
         let current_year = i64::from(time::OffsetDateTime::now_utc().year());
         let previous_year = current_year - 1;
@@ -1958,101 +1996,221 @@ impl Database {
             &mut content_restriction_binds,
             content_restrictions,
         );
-        let catalog_placeholders = sql_placeholders(library_ids.len());
+        let scored_cte =
+            self.recommendation_scored_cte_sql(library_ids.len(), &content_restriction_predicate);
         let query = format!(
-            "WITH scored AS (
+            "WITH {scored_cte},
+             ranked AS (
+                 SELECT id,
+                        recent_playback_score,
+                        recommendation_score,
+                        effective_added_at,
+                        CAST(NULL AS BIGINT) AS recent_arrival_rank
+                 FROM scored
+                 ORDER BY recommendation_score DESC, effective_added_at DESC,
+                          sort_title, id
+                 LIMIT ? OFFSET ?
+             )
+             {RECOMMENDATION_SELECTED_PROJECTION_SQL}"
+        );
+        let mut binds = Vec::with_capacity(library_ids.len() + content_restriction_binds.len() + 9);
+        Self::push_recommendation_scored_binds(
+            &mut binds,
+            median_rating,
+            current_year,
+            previous_year,
+            &current_year_prefix,
+            &previous_year_prefix,
+            user_id,
+            library_ids,
+            content_restriction_binds,
+        );
+        binds.push(CatalogBind::Integer(limit));
+        binds.push(CatalogBind::Integer(offset));
+        self.fetch_catalog_rows(&query, &binds).await
+    }
+
+    /// Fetches a balanced daily recommendation candidate pool: up to `per_type_limit` highest-scored
+    /// rows per `item_type` (`MOVIE` and `SERIES` independently, preventing one type's rating
+    /// distribution from starving the other) plus up to `recent_arrival_limit` unplayed items newly
+    /// added or updated with a new episode within `recent_arrival_window_seconds`.
+    pub(crate) async fn list_recommendation_candidate_pool_with_restrictions(
+        &self,
+        user_id: &str,
+        library_ids: &[String],
+        per_type_limit: i64,
+        recent_arrival_limit: i64,
+        recent_arrival_window_seconds: i64,
+        content_restrictions: Option<&UserContentRestrictions>,
+    ) -> Result<Vec<StoredCatalogRow>, StorageError> {
+        if library_ids.is_empty() || (per_type_limit <= 0 && recent_arrival_limit <= 0) {
+            return Ok(Vec::new());
+        }
+        let median_rating = self.recommendation_rating_median(library_ids).await?;
+        let current_year = i64::from(time::OffsetDateTime::now_utc().year());
+        let previous_year = current_year - 1;
+        let current_year_prefix = current_year.to_string();
+        let previous_year_prefix = previous_year.to_string();
+        let mut content_restriction_predicate = String::new();
+        let mut content_restriction_binds = Vec::new();
+        append_content_restriction_predicate(
+            &mut content_restriction_predicate,
+            &mut content_restriction_binds,
+            content_restrictions,
+        );
+        let scored_cte =
+            self.recommendation_scored_cte_sql(library_ids.len(), &content_restriction_predicate);
+        let query = format!(
+            "WITH {scored_cte},
+             windowed AS (
+                 SELECT scored.*,
+                        CASE
+                            WHEN scored.is_played = 0
+                             AND scored.effective_added_at >= unixepoch() - ?
+                            THEN 1
+                            ELSE 0
+                        END AS is_recent_candidate,
+                        ROW_NUMBER() OVER (
+                            PARTITION BY scored.item_type
+                            ORDER BY scored.recommendation_score DESC,
+                                     scored.effective_added_at DESC,
+                                     scored.sort_title,
+                                     scored.id
+                        ) AS type_rank,
+                        ROW_NUMBER() OVER (
+                            PARTITION BY CASE
+                                WHEN scored.is_played = 0
+                                 AND scored.effective_added_at >= unixepoch() - ?
+                                THEN 1
+                                ELSE 0
+                            END
+                            ORDER BY scored.effective_added_at DESC,
+                                     scored.recommendation_score DESC,
+                                     scored.sort_title,
+                                     scored.id
+                        ) AS recent_rank
+                 FROM scored
+             ),
+             ranked AS (
+                 SELECT id,
+                        recent_playback_score,
+                        recommendation_score,
+                        effective_added_at,
+                        CASE
+                            WHEN is_recent_candidate = 1 AND recent_rank <= ?
+                            THEN recent_rank
+                            ELSE CAST(NULL AS BIGINT)
+                        END AS recent_arrival_rank
+                 FROM windowed
+                 WHERE type_rank <= ?
+                    OR (is_recent_candidate = 1 AND recent_rank <= ?)
+             )
+             {RECOMMENDATION_SELECTED_PROJECTION_SQL}"
+        );
+        let mut binds =
+            Vec::with_capacity(library_ids.len() + content_restriction_binds.len() + 12);
+        Self::push_recommendation_scored_binds(
+            &mut binds,
+            median_rating,
+            current_year,
+            previous_year,
+            &current_year_prefix,
+            &previous_year_prefix,
+            user_id,
+            library_ids,
+            content_restriction_binds,
+        );
+        let window_seconds = recent_arrival_window_seconds.max(0);
+        let per_type_limit = per_type_limit.max(0);
+        let recent_arrival_limit = recent_arrival_limit.max(0);
+        binds.push(CatalogBind::Integer(window_seconds));
+        binds.push(CatalogBind::Integer(window_seconds));
+        binds.push(CatalogBind::Integer(recent_arrival_limit));
+        binds.push(CatalogBind::Integer(per_type_limit));
+        binds.push(CatalogBind::Integer(recent_arrival_limit));
+        self.fetch_catalog_rows(&query, &binds).await
+    }
+
+    fn recommendation_scored_cte_sql(
+        &self,
+        library_count: usize,
+        content_restriction_predicate: &str,
+    ) -> String {
+        const RECOMMENDATION_CURRENT_YEAR_PREMIERE_BONUS: i64 = 18;
+        const RECOMMENDATION_PREVIOUS_YEAR_PREMIERE_BONUS: i64 = 9;
+        const RECOMMENDATION_CURRENT_YEAR_ONGOING_SERIES_BONUS: i64 = 6;
+        const RECOMMENDATION_PREVIOUS_YEAR_ONGOING_SERIES_BONUS: i64 = 3;
+
+        let max_function = self.scalar_max_function();
+        let min_function = self.scalar_min_function();
+        let catalog_placeholders = sql_placeholders(library_count);
+        format!(
+            "scored AS (
                  SELECT mi.id,
+                        mi.item_type,
                         COALESCE(rs.recent_playback_score, 0) AS recent_playback_score,
+                        COALESCE(us.is_played, 0) AS is_played,
+                        COALESCE(ci.recent_added_at, mi.added_at) AS effective_added_at,
                         (
                             CASE WHEN us.item_id IS NULL THEN 35 ELSE 0 END
                             + CASE WHEN COALESCE(us.is_played, 0) = 1 THEN -35 ELSE 0 END
                             + COALESCE(rs.favorite_score, 0)
-                            + {min_function}(50.0, {max_function}(0.0,
-                                COALESCE(mi.rating, ?) * 5.0))
+                            + ({min_function}(8.5, {max_function}(0.0, COALESCE(mi.rating, ?))) * 5.0
+                               + {min_function}(1.5, {max_function}(0.0, COALESCE(mi.rating, ?) - 8.5)))
                             + CASE
                                 WHEN COALESCE(mi.production_year, 0) >= ?
-                                  OR (mi.item_type = 'SERIES'
-                                      AND SUBSTR(LTRIM(COALESCE(mi.last_air_date, '')), 1, 4) = ?)
-                                THEN {RECOMMENDATION_CURRENT_YEAR_BONUS}
+                                THEN {RECOMMENDATION_CURRENT_YEAR_PREMIERE_BONUS}
                                 WHEN mi.production_year = ?
-                                  OR (mi.item_type = 'SERIES'
-                                      AND SUBSTR(LTRIM(COALESCE(mi.last_air_date, '')), 1, 4) = ?)
-                                THEN {RECOMMENDATION_PREVIOUS_YEAR_BONUS}
+                                THEN {RECOMMENDATION_PREVIOUS_YEAR_PREMIERE_BONUS}
+                                WHEN mi.item_type = 'SERIES'
+                                 AND SUBSTR(LTRIM(COALESCE(mi.last_air_date, '')), 1, 4) = ?
+                                THEN {RECOMMENDATION_CURRENT_YEAR_ONGOING_SERIES_BONUS}
+                                WHEN mi.item_type = 'SERIES'
+                                 AND SUBSTR(LTRIM(COALESCE(mi.last_air_date, '')), 1, 4) = ?
+                                THEN {RECOMMENDATION_PREVIOUS_YEAR_ONGOING_SERIES_BONUS}
                                 ELSE 0
                               END
                             + COALESCE(rs.recent_playback_score, 0)
-                            + {min_function}(7, {max_function}(0, 7 - CAST((unixepoch() - mi.added_at) / 86400 AS INTEGER)))
+                            + {min_function}(7, {max_function}(0, 7 - CAST((unixepoch() - COALESCE(ci.recent_added_at, mi.added_at)) / 86400 AS INTEGER)))
                             + CASE WHEN us.last_played_at IS NULL OR COALESCE(us.is_played, 0) = 1 THEN 0 ELSE
                                 {min_function}(30, {max_function}(0, 30 - CAST((unixepoch() - us.last_played_at) / 86400 AS INTEGER)))
                               END
                         ) AS recommendation_score,
-                        mi.added_at,
                         mi.sort_title
                  FROM media_items mi
                  JOIN libraries l ON l.id = mi.library_id AND l.is_enabled = 1
+                 LEFT JOIN catalog_items ci ON ci.item_id = mi.id
                  LEFT JOIN recommendation_item_stats rs ON rs.item_id = mi.id
                  LEFT JOIN user_item_state us
                    ON us.item_id = mi.id AND us.user_id = ?
                  WHERE mi.removed_at IS NULL{CATALOG_VISIBLE_PREDICATE}
                    AND mi.item_type IN ('MOVIE', 'SERIES')
                    AND mi.library_id IN ({catalog_placeholders}){content_restriction_predicate}
-             ),
-             ranked AS (
-                 SELECT *
-                 FROM scored
-                 ORDER BY recommendation_score DESC, added_at DESC,
-                          sort_title, id
-                 LIMIT ? OFFSET ?
-             )
-             SELECT mi.id AS item_id, mi.library_id, mi.item_type,
-                    mi.parent_id, mi.series_id, mi.season_number, mi.episode_number,
-                    mi.title, mi.sort_title, mi.original_title, mi.overview,
-                    mi.production_year, mi.rating, mi.rating_source, mi.runtime_ticks,
-                    mi.added_at, mi.updated_at,
-                    ranked.recent_playback_score,
-                    (SELECT id FROM item_images WHERE item_id = mi.id AND image_type = 'POSTER'
-                     ORDER BY image_index LIMIT 1) AS poster_image_tag,
-                    (SELECT id FROM item_images WHERE item_id = mi.id AND image_type = 'FANART'
-                     ORDER BY image_index LIMIT 1) AS fanart_image_tag,
-                    (SELECT id FROM item_images WHERE item_id = mi.id AND image_type = 'THUMB'
-                     ORDER BY image_index LIMIT 1) AS thumb_image_tag,
-                    (SELECT id FROM item_images WHERE item_id = mi.id AND image_type = 'LOGO'
-                     ORDER BY image_index LIMIT 1) AS logo_image_tag,
-                    (SELECT fe.relative_path FROM filesystem_entries fe
-                     WHERE fe.id = ms.filesystem_entry_id) AS source_relative_path,
-                    ms.id AS source_id, ms.source_kind, ms.container, ms.size, ms.external_url,
-                    ms.edition_name, ms.quality_label,
-                    ms.bitrate, ms.duration_ticks, ms.is_default, ms.probe_status,
-                    mt.id AS stream_id, mt.stream_index, mt.stream_type,
-                    mt.codec, mt.language, mt.title AS stream_title,
-                    mt.details_json AS stream_details_json,
-                    mt.is_external AS stream_is_external,
-                    mt.is_default AS stream_is_default,
-                    mt.is_forced AS stream_is_forced
-             FROM ranked
-             JOIN media_items mi ON mi.id = ranked.id
-             LEFT JOIN media_sources ms
-               ON ms.item_id = mi.id
-              AND EXISTS (
-                  SELECT 1 FROM filesystem_entries fe
-                  WHERE fe.id = ms.filesystem_entry_id AND fe.is_missing = 0
-              )
-             LEFT JOIN media_streams mt ON mt.media_source_id = ms.id
-             ORDER BY ranked.recommendation_score DESC, mi.added_at DESC,
-                      mi.sort_title, mi.id, ms.id, mt.stream_index"
-        );
-        let mut binds = Vec::with_capacity(library_ids.len() + content_restriction_binds.len() + 8);
+             )"
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn push_recommendation_scored_binds<'a>(
+        binds: &mut Vec<CatalogBind<'a>>,
+        median_rating: f64,
+        current_year: i64,
+        previous_year: i64,
+        current_year_prefix: &'a str,
+        previous_year_prefix: &'a str,
+        user_id: &'a str,
+        library_ids: &'a [String],
+        content_restriction_binds: Vec<CatalogBind<'a>>,
+    ) {
+        binds.push(CatalogBind::Real(median_rating));
         binds.push(CatalogBind::Real(median_rating));
         binds.push(CatalogBind::Integer(current_year));
-        binds.push(CatalogBind::Text(&current_year_prefix));
         binds.push(CatalogBind::Integer(previous_year));
-        binds.push(CatalogBind::Text(&previous_year_prefix));
+        binds.push(CatalogBind::Text(current_year_prefix));
+        binds.push(CatalogBind::Text(previous_year_prefix));
         binds.push(CatalogBind::Text(user_id));
         binds.extend(library_ids.iter().map(|value| CatalogBind::Text(value)));
         binds.extend(content_restriction_binds);
-        binds.push(CatalogBind::Integer(limit));
-        binds.push(CatalogBind::Integer(offset));
-        self.fetch_catalog_rows(&query, &binds).await
     }
 
     pub(crate) async fn count_catalog_children(

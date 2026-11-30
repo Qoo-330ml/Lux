@@ -15,8 +15,10 @@ use crate::{
     application::access::{AccessError, AccessPrincipal, MediaAccessService},
     application::catalog_read_model::{catalog_items_consumer, user_series_next_consumer},
     application::recommendations::{
-        RECOMMENDATION_CANDIDATE_POOL, RECOMMENDATION_COOLDOWN_BATCHES,
-        RECOMMENDATION_FEATURED_LIMIT, RecommendationCandidate, current_recommendation_batch_key,
+        RECOMMENDATION_CANDIDATE_POOL, RECOMMENDATION_CANDIDATE_POOL_PER_TYPE,
+        RECOMMENDATION_COOLDOWN_BATCHES, RECOMMENDATION_FEATURED_LIMIT,
+        RECOMMENDATION_RECENT_ARRIVAL_POOL, RECOMMENDATION_RECENT_ARRIVAL_WINDOW_SECONDS,
+        RecommendationCandidate, current_recommendation_batch_key,
         daily_recommendation_items_with_cooldown, recommendation_library_scope_key,
     },
     storage::{
@@ -2991,11 +2993,12 @@ impl CatalogService {
                 .await?;
             let rows = service
                 .database
-                .list_recommended_catalog_rows_with_restrictions(
+                .list_recommendation_candidate_pool_with_restrictions(
                     &user_id,
                     &library_ids,
-                    0,
-                    RECOMMENDATION_CANDIDATE_POOL,
+                    RECOMMENDATION_CANDIDATE_POOL_PER_TYPE,
+                    RECOMMENDATION_RECENT_ARRIVAL_POOL,
+                    RECOMMENDATION_RECENT_ARRIVAL_WINDOW_SECONDS,
                     content_restrictions.as_ref(),
                 )
                 .await?;
@@ -3933,6 +3936,7 @@ pub struct CatalogItem {
     pub wallpaper_image_tag: Option<String>,
     pub media_sources: Vec<CatalogSource>,
     pub(crate) has_recent_playback: bool,
+    pub(crate) recent_arrival_rank: Option<usize>,
 }
 
 impl RecommendationCandidate for CatalogItem {
@@ -3946,6 +3950,10 @@ impl RecommendationCandidate for CatalogItem {
 
     fn has_recent_playback(&self) -> bool {
         self.has_recent_playback
+    }
+
+    fn recent_arrival_rank(&self) -> Option<usize> {
+        self.recent_arrival_rank
     }
 }
 
@@ -4155,6 +4163,9 @@ fn assemble_items(rows: Vec<StoredCatalogRow>) -> Vec<CatalogItem> {
                     wallpaper_image_tag: None,
                     media_sources: Vec::new(),
                     has_recent_playback: row.has_recent_playback,
+                    recent_arrival_rank: row
+                        .recent_arrival_rank
+                        .and_then(|rank| usize::try_from(rank).ok()),
                 });
                 items.len() - 1
             }
@@ -4582,6 +4593,7 @@ mod tests {
             wallpaper_image_tag: None,
             media_sources: Vec::new(),
             has_recent_playback: false,
+            recent_arrival_rank: None,
         }
     }
 
