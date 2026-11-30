@@ -162,6 +162,47 @@ pub(in super::super) struct ItemImageSelectResponse {
     pub(in super::super) image: ItemImage,
 }
 
+/// One candidate image returned by `POST /api/v1/items/{item_id}/images/search`.
+// Fields stay alphabetical so serialized bytes match the previous `json!` macro output.
+#[derive(Serialize)]
+#[cfg_attr(feature = "ts-bindings", derive(ts_rs::TS))]
+#[cfg_attr(
+    feature = "ts-bindings",
+    ts(export, export_to = "web/src/lib/api/generated/")
+)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ImageSearchResult {
+    #[cfg_attr(feature = "ts-bindings", ts(optional = nullable))]
+    pub(crate) height: Option<i32>,
+    pub(crate) id: String,
+    pub(crate) image_index: i64,
+    pub(crate) image_type: String,
+    #[cfg_attr(feature = "ts-bindings", ts(optional = nullable))]
+    pub(crate) language: Option<String>,
+    pub(crate) source: String,
+    pub(crate) url: String,
+    #[cfg_attr(feature = "ts-bindings", ts(optional = nullable))]
+    pub(crate) width: Option<i32>,
+}
+
+/// Body of `POST /api/v1/items/{item_id}/images/search`.
+// Fields stay alphabetical so serialized bytes match the previous `json!` macro output.
+#[derive(Serialize)]
+#[cfg_attr(feature = "ts-bindings", derive(ts_rs::TS))]
+#[cfg_attr(
+    feature = "ts-bindings",
+    ts(export, export_to = "web/src/lib/api/generated/")
+)]
+#[serde(rename_all = "camelCase")]
+pub(in super::super) struct ImageSearchResponse {
+    pub(in super::super) available_image_types: Vec<String>,
+    pub(in super::super) available_languages: Vec<String>,
+    pub(in super::super) filtered_by_language: usize,
+    pub(in super::super) images: Vec<ImageSearchResult>,
+    #[cfg_attr(feature = "ts-bindings", ts(optional = nullable))]
+    pub(in super::super) source: Option<String>,
+}
+
 pub(in super::super) async fn lux_list_item_images(
     headers: HeaderMap,
     Path(item_id): Path<String>,
@@ -248,16 +289,13 @@ pub(in super::super) async fn lux_search_item_images(
         )
         .await
     {
-        Ok(outcome) => Json(json!({
-            "images": outcome.images.iter().map(image_candidate_json).collect::<Vec<_>>(),
-            // An empty list is ambiguous without these: the scraper may have returned logos in
-            // other languages that the language filter removed, or the source may not provide
-            // this image type at all.
-            "availableLanguages": outcome.available_languages,
-            "filteredByLanguage": outcome.filtered_by_language,
-            "availableImageTypes": outcome.available_image_types,
-            "source": outcome.source,
-        }))
+        Ok(outcome) => Json(ImageSearchResponse {
+            available_image_types: outcome.available_image_types,
+            available_languages: outcome.available_languages,
+            filtered_by_language: outcome.filtered_by_language,
+            images: outcome.images.iter().map(image_candidate_json).collect(),
+            source: outcome.source,
+        })
         .into_response(),
         Err(error) => image_candidate_error(&headers, error),
     }
@@ -690,7 +728,7 @@ async fn update_emby_person_or_library_image(
     let internal_item_id = emby_internal_id(&item_id);
     if let Ok(library_id) = internal_item_id.parse::<crate::domain::ids::LibraryId>()
         && state
-            .database()
+            .catalog()
             .find_library(&library_id.to_string())
             .await
             .ok()

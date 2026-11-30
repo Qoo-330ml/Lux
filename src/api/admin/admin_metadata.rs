@@ -427,10 +427,10 @@ pub(crate) async fn admin_list_metadata_reidentify(
         )
         .into_response();
     }
-    let database = state.database();
     let include_pending = query_flag(query.include_pending.as_deref());
-    match database
-        .list_metadata_reidentify_jobs(status.as_deref(), offset, limit, include_pending)
+    match state
+        .metadata_reidentify()
+        .list_jobs(status.as_deref(), offset, limit, include_pending)
         .await
     {
         Ok(jobs) => Json(json!({
@@ -853,12 +853,10 @@ pub(crate) async fn admin_list_item_images(
         )
         .into_response();
     }
-    match crate::application::admin_media_mutations::list_admin_item_images(
-        Some(state.database()),
-        state.image_writes(),
-        &item_id,
-    )
-    .await
+    match state
+        .catalog()
+        .list_admin_item_images(state.image_writes(), &item_id)
+        .await
     {
         Ok(images) => Json(json!({
             "images": images.iter().map(|image| json!({
@@ -1300,17 +1298,19 @@ pub(crate) fn item_image_json(
     }
 }
 
-pub(crate) fn image_candidate_json(image: &crate::application::images::ImageCandidate) -> Value {
-    json!({
-        "id": image.id,
-        "imageType": image.image_type,
-        "imageIndex": image.image_index,
-        "language": image.language,
-        "width": image.width,
-        "height": image.height,
-        "source": image.source,
-        "url": image.url,
-    })
+pub(crate) fn image_candidate_json(
+    image: &crate::application::images::ImageCandidate,
+) -> super::super::media::ImageSearchResult {
+    super::super::media::ImageSearchResult {
+        height: image.height,
+        id: image.id.clone(),
+        image_index: image.image_index,
+        image_type: image.image_type.clone(),
+        language: image.language.clone(),
+        source: image.source.clone(),
+        url: image.url.clone(),
+        width: image.width,
+    }
 }
 
 pub(crate) fn encode_path_segment(value: &str) -> String {

@@ -155,7 +155,6 @@ pub(crate) async fn admin_update_item_subtitle(
         )
         .into_response();
     }
-    let database = state.database();
     let title = request
         .title
         .as_deref()
@@ -166,7 +165,8 @@ pub(crate) async fn admin_update_item_subtitle(
         .as_deref()
         .map(str::trim)
         .filter(|value| !value.is_empty());
-    let updated = match database
+    let updated = match state
+        .catalog()
         .update_external_subtitle(ExternalSubtitleUpdate {
             item_id: &item_id,
             media_source_id: request.source_id.trim(),

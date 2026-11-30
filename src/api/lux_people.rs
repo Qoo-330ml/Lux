@@ -1,5 +1,20 @@
 use super::*;
 
+#[derive(Serialize)]
+#[cfg_attr(feature = "ts-bindings", derive(ts_rs::TS))]
+#[cfg_attr(
+    feature = "ts-bindings",
+    ts(export, export_to = "web/src/lib/api/generated/")
+)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct LuxPeopleSearchResponse {
+    has_next: bool,
+    items: Vec<crate::application::people::ActorView>,
+    page: i64,
+    page_size: i64,
+    total: i64,
+}
+
 #[derive(Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct LuxPeopleSearchQuery {
@@ -56,13 +71,17 @@ pub(super) async fn lux_search_people(
         .search_actors(&library_ids, raw_query, offset, limit)
         .await
     {
-        Ok((actors, total)) => Json(json!({
-            "items": actors,
-            "total": total,
-            "page": offset / limit + 1,
-            "pageSize": limit,
-        }))
-        .into_response(),
+        Ok((actors, total)) => {
+            let has_next = offset + (actors.len() as i64) < total;
+            Json(LuxPeopleSearchResponse {
+                has_next,
+                items: actors,
+                page: offset / limit + 1,
+                page_size: limit,
+                total,
+            })
+            .into_response()
+        }
         Err(PeopleError::InvalidComponent(_)) => api_error(
             &headers,
             StatusCode::BAD_REQUEST,
@@ -123,7 +142,6 @@ pub(super) async fn lux_get_person_items(
         Err(PeopleError::Storage(_)) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
         Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
     };
-    let database = state.database();
     let filter = CatalogFilter {
         item_types: vec!["MOVIE".to_owned(), "SERIES".to_owned()],
         person_id: Some(person.lookup_id),
@@ -131,13 +149,13 @@ pub(super) async fn lux_get_person_items(
         descending: true,
         ..CatalogFilter::default()
     };
-    match state
-        .catalog()
+    let catalog = state.catalog();
+    match catalog
         .list_all_items_filtered(principal, &filter, offset, limit)
         .await
     {
         Ok(page) => {
-            match lux_catalog_page_json_for_user(database, &principal.user_id_string(), &page).await
+            match lux_catalog_page_json_for_user(catalog, &principal.user_id_string(), &page).await
             {
                 Ok(body) => Json(body).into_response(),
                 Err(_) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
@@ -175,22 +193,18 @@ pub(super) async fn lux_get_person(
         Ok(ids) => ids,
         Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
     };
-    let database = state.database();
-    match state
-        .people()
-        .find_person(&library_ids, "Actor", &person_id)
-        .await
-    {
+    let people = state.people();
+    match people.find_person(&library_ids, "Actor", &person_id).await {
         Ok(Some(mut person)) => {
             person.is_favorite = match auth_principal.user_id() {
                 Some(user_id) => {
                     let user_id_str = user_id.to_string();
-                    match database
+                    match people
                         .find_user_person_favorite(&user_id_str, &person.lookup_id)
                         .await
                     {
                         Ok(true) => true,
-                        Ok(false) if person.lookup_id != person.id => match database
+                        Ok(false) if person.lookup_id != person.id => match people
                             .find_user_person_favorite(&user_id_str, &person.id)
                             .await
                         {
@@ -255,14 +269,14 @@ pub(super) async fn lux_set_person_favorite(
         }
         Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
     };
-    let database = state.database();
+    let people = state.people();
     let user_id = user.id.to_string();
-    let favorite_result = match database
+    let favorite_result = match people
         .set_user_person_favorite(&user_id, &person.lookup_id, request.favorite)
         .await
     {
         Ok(()) if !request.favorite && person.lookup_id != person.id => {
-            database
+            people
                 .set_user_person_favorite(&user_id, &person.id, false)
                 .await
         }

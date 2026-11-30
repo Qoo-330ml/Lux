@@ -202,6 +202,13 @@ async fn request_bursts_from_one_peer_are_rate_limited() -> Result<(), Box<dyn s
             .and_then(|v| v.to_str().ok()),
         Some("60")
     );
+    let limited_body: Value = limited.json().await?;
+    assert_eq!(limited_body["error"]["code"], "RATE_LIMITED");
+    assert!(
+        limited_body["error"]["requestId"]
+            .as_str()
+            .is_some_and(|value| !value.is_empty())
+    );
 
     server.abort();
     Ok(())

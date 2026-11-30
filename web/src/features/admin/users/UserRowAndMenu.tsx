@@ -1,0 +1,138 @@
+import { Ban, KeyRound, ShieldCheck, Trash2, UserCheck } from "lucide-react";
+import { Link } from "react-router-dom";
+import type { AdminUser } from "../../../lib/api/types";
+import { LuxIconButton, luxButtonClass } from "../../../components/ui";
+import { formatRelativeTime } from "./format";
+
+export function ActiveUserRow({ user, graceDays, selected, disabled, menuOpen, onSelect, onToggleMenu, onDisable, onEnable, onDelete, onCopyPermission, onCopyPreference }: {
+  user: AdminUser;
+  graceDays?: number;
+  selected: boolean;
+  disabled: boolean;
+  menuOpen: boolean;
+  onSelect: (selected: boolean) => void;
+  onToggleMenu: () => void;
+  onDisable: () => void;
+  onEnable: () => void;
+  onDelete: () => void;
+  onCopyPermission: () => void;
+  onCopyPreference: () => void;
+}) {
+  const displayName = user.displayName || user.usernameNormalized;
+  const detailHref = `/admin/users/${encodeURIComponent(user.id)}`;
+  return (
+    <tr className={`lux-users-row${selected ? " is-selected" : ""}${user.isDisabled ? " is-disabled" : ""}`}>
+      <td className="lux-users-col-check">
+        <label className="lux-admin-user-select">
+          <input type="checkbox" aria-label={`选择${displayName}`} checked={selected} disabled={disabled} onChange={(event) => onSelect(event.target.checked)} />
+          <span className="lux-visually-hidden">选择账户参与当前页批量操作</span>
+        </label>
+      </td>
+      <td>
+        <div className="lux-users-account">
+          <Link className="lux-users-avatar" to={detailHref} tabIndex={-1} aria-hidden="true">{avatarInitial(user)}</Link>
+          <div className="lux-users-account-copy">
+            <Link className="lux-users-account-name" to={detailHref}>{displayName}</Link>
+            <span className="lux-users-account-meta"><Link className="lux-users-account-username" to={detailHref} tabIndex={-1} aria-hidden="true">@{user.usernameNormalized}</Link>{user.email ? ` · ${user.email}` : ""}</span>
+          </div>
+        </div>
+      </td>
+      <td className="lux-users-col-access">
+        <div className="lux-users-tags">{accessTags(user)}</div>
+      </td>
+      <td><RelativeTime value={user.lastActivityAt} /></td>
+      <td><UserStatusBadge user={user} /></td>
+      <td className="lux-users-col-actions">
+        <Link className={luxButtonClass({ tone: "secondary", size: "compact" })} to={`/admin/users/${encodeURIComponent(user.id)}`}>管理</Link>
+        <UserMenu
+          user={user}
+          graceDays={graceDays}
+          open={menuOpen}
+          disabled={disabled}
+          onToggle={onToggleMenu}
+          onDisable={onDisable}
+          onEnable={onEnable}
+          onDelete={onDelete}
+          onCopyPermission={onCopyPermission}
+          onCopyPreference={onCopyPreference}
+        />
+      </td>
+    </tr>
+  );
+}
+
+export function UserMenu({ user, graceDays, open, disabled, onToggle, onDisable, onEnable, onDelete, onCopyPermission, onCopyPreference }: {
+  user: AdminUser;
+  graceDays?: number;
+  open: boolean;
+  disabled: boolean;
+  onToggle: () => void;
+  onDisable: () => void;
+  onEnable: () => void;
+  onDelete: () => void;
+  onCopyPermission: () => void;
+  onCopyPreference: () => void;
+}) {
+  const displayName = user.displayName || user.usernameNormalized;
+  return (
+    <div className="lux-users-menu-wrap" data-user-menu>
+      <LuxIconButton className="lux-icon-button-small" type="button" aria-label={`更多操作：${displayName}`} aria-expanded={open} aria-haspopup="menu" onClick={onToggle} disabled={disabled}>
+        <MenuDots />
+      </LuxIconButton>
+      {open ? (
+        <div className="lux-users-menu" role="menu">
+          <Link role="menuitem" to={`/admin/users/${encodeURIComponent(user.id)}`}>查看详情</Link>
+          <button role="menuitem" type="button" onClick={onCopyPermission}><ShieldCheck size={14} aria-hidden="true" />复制权限…</button>
+          <button role="menuitem" type="button" onClick={onCopyPreference}><KeyRound size={14} aria-hidden="true" />复制偏好…</button>
+          <div className="lux-users-menu-divider" role="separator" />
+          {user.isDisabled ? (
+            <button role="menuitem" type="button" aria-label={`启用${displayName}账户`} onClick={onEnable}><UserCheck size={14} aria-hidden="true" />启用用户</button>
+          ) : (
+            <button role="menuitem" type="button" aria-label={`禁用${displayName}账户`} onClick={onDisable}><Ban size={14} aria-hidden="true" />禁用用户</button>
+          )}
+          <button role="menuitem" className="is-danger" type="button" aria-label={`删除${displayName}账户`} title={graceDays === undefined ? "按当前服务端设置移入回收站" : `移入回收站，保留 ${graceDays} 天`} onClick={onDelete}><Trash2 size={14} aria-hidden="true" />移入回收站</button>
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
+export function UserStatusBadge({ user }: { user: AdminUser }) {
+  return (
+    <span className="lux-users-status">
+      {user.isDisabled
+        ? <span className="lux-user-badge is-warn">已禁用</span>
+        : <span className="lux-user-badge is-ok">正常</span>}
+      {(user.currentPlaybackCount ?? 0) > 0 ? <span className="lux-user-badge">播放中 {user.currentPlaybackCount}</span> : null}
+    </span>
+  );
+}
+
+export function accessTags(user: AdminUser) {
+  return (
+    <>
+      {user.canManageServer ? <span className="lux-users-tag is-strong">管理员</span> : null}
+      <span className="lux-users-tag">{user.canRemoteAccess ? "远程访问" : "仅本地"}</span>
+      {user.canDownload ? <span className="lux-users-tag">允许下载</span> : null}
+    </>
+  );
+}
+
+export function RelativeTime({ value }: { value?: number | null }) {
+  if (!value) return <span style={{ color: "var(--lux-subtle)" }}>暂无</span>;
+  const date = new Date(value * 1000);
+  return <time dateTime={date.toISOString()} title={date.toLocaleString()}>{formatRelativeTime(value)}</time>;
+}
+
+export function avatarInitial(user: AdminUser): string {
+  const name = user.displayName || user.usernameNormalized || "?";
+  return name.trim().slice(0, 1).toUpperCase();
+}
+
+function MenuDots() {
+  return (
+    <svg width="17" height="17" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+      <circle cx="6" cy="12" r="1.6" /><circle cx="12" cy="12" r="1.6" /><circle cx="18" cy="12" r="1.6" />
+    </svg>
+  );
+}

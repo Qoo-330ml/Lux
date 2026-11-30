@@ -37,9 +37,14 @@ NOTES = {
     "src/storage/repository.rs": "storage entry points that dispatch whole query families per backend",
     "src/storage/sql_query_benchmarks.rs": "benchmark harness comparing both dialects",
     "src/storage/library_deletion.rs": "cascade/cleanup SQL differs per backend (no shared UNIQUE/cte semantics)",
-    "src/storage/catalog.rs": "catalog SQL with backend-specific JSON/tsvector handling",
+    "src/storage/catalog/mod.rs": "catalog SQL query builders with backend-specific JSON/tsvector handling",
+    "src/storage/catalog/queries.rs": "catalog search/listing SQL with backend-specific tsvector/JSON handling",
+    "src/storage/catalog/resume_and_facets.rs": "catalog resume/facet SQL with backend-specific JSON/array handling",
+    "src/storage/catalog/media_sources.rs": "catalog media source/probe SQL with backend-specific upsert forms",
     "src/storage/database_maintenance.rs": "vacuum/analyze/pragma maintenance is engine specific",
-    "src/storage/users.rs": "user SQL with backend-specific upsert forms",
+    "src/storage/users/mod.rs": "user CRUD SQL with backend-specific upsert forms",
+    "src/storage/users/access_and_sessions.rs": "user device/blacklist/session SQL with backend-specific upsert forms",
+    "src/storage/users/preferences_and_restrictions.rs": "user preference/restriction SQL with backend-specific upsert forms",
     "src/storage/jobs/scan/manifest/discovery/checkpoint.rs": "manifest checkpoint SQL differs per backend",
     "src/storage/jobs/scan/manifest/diff.rs": "manifest diff SQL differs per backend",
     "src/storage/filesystem.rs": "filesystem entry SQL uses backend-specific conflict targets",
@@ -52,7 +57,7 @@ NOTES = {
 def scan() -> dict[str, int]:
     counts: dict[str, int] = {}
     for path in sorted(SOURCE_DIR.rglob("*.rs")):
-        if path.name.endswith("_tests.rs"):
+        if path.name.endswith("_tests.rs") or any(part.endswith("_tests") for part in path.parts):
             continue
         text = path.read_text(encoding="utf-8")
         count = text.count(PATTERN)

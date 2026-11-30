@@ -643,27 +643,43 @@ struct PersonManifestRestoreReport {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "ts-bindings", derive(ts_rs::TS))]
+#[cfg_attr(
+    feature = "ts-bindings",
+    ts(export, export_to = "web/src/lib/api/generated/")
+)]
 #[serde(rename_all = "camelCase")]
 pub struct ActorView {
     pub id: String,
     #[serde(skip)]
     pub(crate) lookup_id: String,
+    #[cfg_attr(feature = "ts-bindings", ts(optional = nullable))]
     pub provider: Option<String>,
     pub name: String,
+    #[cfg_attr(feature = "ts-bindings", ts(optional = nullable))]
     pub character: Option<String>,
     pub is_favorite: bool,
+    #[cfg_attr(feature = "ts-bindings", ts(optional = nullable))]
     pub date_created: Option<i64>,
+    #[cfg_attr(feature = "ts-bindings", ts(optional = nullable))]
     pub image_url: Option<String>,
+    #[cfg_attr(feature = "ts-bindings", ts(optional = nullable))]
     pub biography: Option<String>,
+    #[cfg_attr(feature = "ts-bindings", ts(optional = nullable))]
     pub birthday: Option<String>,
+    #[cfg_attr(feature = "ts-bindings", ts(optional = nullable))]
     pub deathday: Option<String>,
+    #[cfg_attr(feature = "ts-bindings", ts(optional = nullable))]
     pub known_for_department: Option<String>,
+    #[cfg_attr(feature = "ts-bindings", ts(optional = nullable))]
     pub place_of_birth: Option<String>,
     pub provider_ids: BTreeMap<String, String>,
     pub genres: Vec<String>,
     pub tags: Vec<String>,
     pub production_locations: Vec<String>,
+    #[cfg_attr(feature = "ts-bindings", ts(optional = nullable))]
     pub premiere_date: Option<String>,
+    #[cfg_attr(feature = "ts-bindings", ts(optional = nullable))]
     pub production_year: Option<i64>,
     pub taglines: Vec<String>,
 }
@@ -767,6 +783,33 @@ impl PeopleService {
     pub fn with_database(mut self, database: Database) -> Self {
         self.database = Some(database);
         self
+    }
+
+    pub(crate) async fn find_user_person_favorite(
+        &self,
+        user_id: &str,
+        person_id: &str,
+    ) -> Result<bool, crate::storage::StorageError> {
+        let Some(database) = self.database.as_ref() else {
+            return Ok(false);
+        };
+        database.find_user_person_favorite(user_id, person_id).await
+    }
+
+    pub(crate) async fn set_user_person_favorite(
+        &self,
+        user_id: &str,
+        person_id: &str,
+        favorite: bool,
+    ) -> Result<(), crate::storage::StorageError> {
+        let Some(database) = self.database.as_ref() else {
+            return Err(crate::storage::StorageError::Conflict(
+                "people database is unavailable".to_owned(),
+            ));
+        };
+        database
+            .set_user_person_favorite(user_id, person_id, favorite)
+            .await
     }
 
     async fn mark_person_manifest_restore_pending(&self) -> Result<(), PeopleError> {

@@ -81,6 +81,11 @@ pub enum AdminHealthError {
 }
 
 #[derive(Debug, Serialize)]
+#[cfg_attr(feature = "ts-bindings", derive(ts_rs::TS))]
+#[cfg_attr(
+    feature = "ts-bindings",
+    ts(export, export_to = "web/src/lib/api/generated/")
+)]
 #[serde(rename_all = "camelCase")]
 pub struct AdminHealthReport {
     status: &'static str,
@@ -101,11 +106,21 @@ impl AdminHealthReport {
 }
 
 #[derive(Debug, Serialize)]
+#[cfg_attr(feature = "ts-bindings", derive(ts_rs::TS))]
+#[cfg_attr(
+    feature = "ts-bindings",
+    ts(export, export_to = "web/src/lib/api/generated/")
+)]
 struct AdminHealthRuntime {
     seconds: u64,
 }
 
 #[derive(Debug, Serialize)]
+#[cfg_attr(feature = "ts-bindings", derive(ts_rs::TS))]
+#[cfg_attr(
+    feature = "ts-bindings",
+    ts(export, export_to = "web/src/lib/api/generated/")
+)]
 #[serde(rename_all = "camelCase")]
 struct AdminHealthDatabase {
     status: &'static str,
@@ -116,6 +131,11 @@ struct AdminHealthDatabase {
 }
 
 #[derive(Debug, Serialize)]
+#[cfg_attr(feature = "ts-bindings", derive(ts_rs::TS))]
+#[cfg_attr(
+    feature = "ts-bindings",
+    ts(export, export_to = "web/src/lib/api/generated/")
+)]
 #[serde(rename_all = "camelCase")]
 struct AdminHealthDatabasePool {
     max_connections: u32,
@@ -126,17 +146,32 @@ struct AdminHealthDatabasePool {
 }
 
 #[derive(Debug, Serialize)]
+#[cfg_attr(feature = "ts-bindings", derive(ts_rs::TS))]
+#[cfg_attr(
+    feature = "ts-bindings",
+    ts(export, export_to = "web/src/lib/api/generated/")
+)]
 struct AdminHealthConfig {
     available: bool,
     writable: bool,
 }
 
 #[derive(Debug, Serialize)]
+#[cfg_attr(feature = "ts-bindings", derive(ts_rs::TS))]
+#[cfg_attr(
+    feature = "ts-bindings",
+    ts(export, export_to = "web/src/lib/api/generated/")
+)]
 struct AdminHealthAvailability {
     available: bool,
 }
 
 #[derive(Debug, Serialize)]
+#[cfg_attr(feature = "ts-bindings", derive(ts_rs::TS))]
+#[cfg_attr(
+    feature = "ts-bindings",
+    ts(export, export_to = "web/src/lib/api/generated/")
+)]
 #[serde(rename_all = "camelCase")]
 struct AdminHealthJobs {
     scan_running: i64,
@@ -145,6 +180,11 @@ struct AdminHealthJobs {
 }
 
 #[derive(Debug, Serialize)]
+#[cfg_attr(feature = "ts-bindings", derive(ts_rs::TS))]
+#[cfg_attr(
+    feature = "ts-bindings",
+    ts(export, export_to = "web/src/lib/api/generated/")
+)]
 #[serde(rename_all = "camelCase")]
 struct AdminHealthLibrary {
     id: String,

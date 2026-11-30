@@ -6,9 +6,24 @@
       "note": "configuration to backend enum mapping"
     },
     {
-      "path": "src/storage/catalog.rs",
-      "count": 5,
-      "note": "catalog SQL with backend-specific JSON/tsvector handling, plus the tag list's explicit byte-order collation (BINARY vs \"C\") for the shared query shape"
+      "path": "src/storage/catalog/media_sources.rs",
+      "count": 1,
+      "note": "catalog media source/probe SQL with backend-specific upsert forms"
+    },
+    {
+      "path": "src/storage/catalog/mod.rs",
+      "count": 1,
+      "note": "catalog SQL query builders with backend-specific JSON/tsvector handling"
+    },
+    {
+      "path": "src/storage/catalog/queries.rs",
+      "count": 2,
+      "note": "catalog search/listing SQL with backend-specific tsvector/JSON handling"
+    },
+    {
+      "path": "src/storage/catalog/resume_and_facets.rs",
+      "count": 1,
+      "note": "catalog resume/facet SQL with backend-specific JSON/array handling"
     },
     {
       "path": "src/storage/database_cleanup.rs",
@@ -106,9 +121,14 @@
       "note": "SQL dialect templates: SQLite and PostgreSQL spell the same query differently"
     },
     {
-      "path": "src/storage/users.rs",
-      "count": 5,
-      "note": "user SQL with backend-specific upsert forms"
+      "path": "src/storage/users/mod.rs",
+      "count": 2,
+      "note": "user CRUD SQL with backend-specific upsert forms"
+    },
+    {
+      "path": "src/storage/users/preferences_and_restrictions.rs",
+      "count": 3,
+      "note": "user preference/restriction SQL with backend-specific upsert forms"
     }
   ],
   "total": 247,

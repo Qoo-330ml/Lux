@@ -54,20 +54,16 @@ async fn apply_user_item_flag(
         Err(_) => return Err(StatusCode::SERVICE_UNAVAILABLE),
     }
     let user_id = principal.user_id_string();
-    let database = state.database();
+    let catalog = state.catalog();
     match flag {
         UserItemFlag::Played(value) => {
-            database
-                .set_user_item_played(&user_id, item_id, value)
-                .await
-                .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-            database
-                .sync_played_container_states(&user_id, item_id)
+            catalog
+                .set_user_item_played_and_sync(&user_id, item_id, value)
                 .await
                 .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
         }
         UserItemFlag::Favorite(value) => {
-            database
+            catalog
                 .set_user_item_favorite(&user_id, item_id, value)
                 .await
                 .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
@@ -115,7 +111,7 @@ pub(in super::super) async fn handle_emby_user_flag(
         return status.into_response();
     }
     let user_state = match state
-        .database()
+        .catalog()
         .find_user_item_state(&target_user_id, &item_id)
         .await
     {

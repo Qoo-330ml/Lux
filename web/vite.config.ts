@@ -2,7 +2,6 @@ import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import type { Plugin } from "vite";
 import react from "@vitejs/plugin-react";
-import tailwindcss from "@tailwindcss/vite";
 import { defineConfig } from "vite";
 
 function hevcRuntimeAssets(): Plugin {
@@ -45,7 +44,7 @@ function hevcRuntimeAssets(): Plugin {
 }
 
 export default defineConfig({
-  plugins: [react(), tailwindcss(), hevcRuntimeAssets()],
+  plugins: [react(), hevcRuntimeAssets()],
   resolve: {
     alias: {
       stream: resolve(process.cwd(), "node_modules/stream-browserify/index.js"),

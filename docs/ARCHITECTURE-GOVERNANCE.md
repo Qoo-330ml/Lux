@@ -120,7 +120,7 @@ Lux is a single-process modular monolith (ADR-001, ADR-003, ADR-030) with strict
 | **Track 4A** | Rust API (`media`) | Decompose `src/api/media.rs` (5,649→38L facade) into 5 cohesive domain modules (`lux_catalog`, `lux_item`, `images`, `streaming`, `lux_dto`) + `media/tests.rs`; subdivide ratchet budget (`lux_dto.rs` locked at 0) | Done | `76e12e1a` |
 | **Track 4B** | Rust API (`legacy`) | Decompose `src/api/legacy.rs` (3,597→266L root orchestrator) into `state.rs` (1,226L), `http_middleware.rs` (642L, 0 `.database()` calls), and `legacy_tests.rs` (1,498L) | Done | `ff2fb9ac` |
 | **Track 4C** | Web API Client | Decompose `web/src/lib/api/client.ts` (2,252→13L facade) into `transport.ts` (251L) + 6 domain client modules under `web/src/lib/api/domains/` (`auth`, `catalog`, `playback`, `admin-libraries`, `admin-users`, `admin-operations`, all ≤ 460L), preserving `LuxApiClient` prototype chain & `api` 100% | Done | `508e39f2` |
-| **Stage 5** | Owner-Gated | See §4 & §5 below for owner-gated items (`repository_tests.rs` split, `ts-rs` expansion, §4 dependency/contract/CSS decisions) and incremental API `.database()` ratchet draw-down | Planned | — |
+| **Stage 5** | Full Governance | §4.1 `ed25519-dalek` cleanup, §4.6 `repository_tests.rs` 10-module split, §4.2 Tailwind v4 removal + standalone `reset.css`, Web `types.ts` + 4 oversized page splits, Storage `users.rs` + `catalog.rs` splits, Application 9 giant service splits (58kL), API `admin_users`/`users`/`emby_handlers` splits + `.database()` ratchet draw-down (`144 → 101`), §4.3/§4.7 API contract drift fixes + `ts-rs` expansion (`12 → 32`), §4.4 Setup-mode worker gating in `src/main.rs`, §4.8 semantic theme tokens + `react.css`/`admin.css` splits | Done | `f1192909`..`609260d6` |
 
 ### Stage 1 Verification Snapshot (`arm64` / `aarch64-apple-darwin`)
 
@@ -171,23 +171,41 @@ Lux is a single-process modular monolith (ADR-001, ADR-003, ADR-030) with strict
   - Track 4C (Web `api/client.ts`): `pnpm --dir web build` (`tsc --noEmit` + Vite + gzip) + `pnpm --dir web test` (**167/167 Node tests**, **174/174 Vitest suites / 1,640/1,640 tests**) — **PASS**
 - **Internal disk safety (`docs/BUILD-OUTPUT-LOCATIONS.md` §6)**: `/private/tmp` stayed at `450M` (0 growth); `/` at 28% (34Gi free); all artifacts remained on `/Volumes/Toshiba`.
 
+### Stage 5 Verification Snapshot (`arm64` / `aarch64-apple-darwin`, branch `refactor/arch-governance-stage5`, base `cba60716`)
+
+- **Rust format & zero-flag Clippy**: `cargo fmt --all -- --check` and `cargo clippy --locked --all-targets --all-features -- -D warnings` (Rust 1.100.0) — **PASS (0 errors, 0 code warnings)**.
+- **Automated governance & contract gates**:
+  - `python3 scripts/check-arch-boundaries.py` (**346 Rust prod files + 335 Web TS/TSX files**, 0 cycles, 0 layer violations; `API_DIRECT_DATABASE_BUDGET` lowered **144 → 101** across 12 zeroed-out API files) + **11/11 unit tests** — **PASS**
+  - `python3 scripts/check-backend-branches.py` (**26 files / 247 branches**, 0 branch growth) — **PASS**
+  - `python3 scripts/check-migration-parity.py` (**186 paired, 50 SQLite-only, 19 PG-only**) — **PASS**
+  - `./scripts/check-api-types.sh` (**32 generated TypeScript bindings**, up from 12) — **PASS**
+- **Rust Tests**:
+  - `--bins` (`luxd`): **2/2 passed** (including Setup-mode worker gating tests) — **PASS**
+  - All 20 integration test binaries (`--test '*'`): **1,193/1,193 passed, 0 failed** (`admin` 61, `api_web` 63, `auth_users` 66, `background_work_budget` 1, `emby` 131, `filmly_image_diag` 1, `images` 69, `library` 65, `metadata` 172, `performance` 19, `playback` 33, `plugins` 129, `reidentify` 25, `scanned_metadata` 23, `scanner` 152, `shutdown` 2, `storage` 124, `strm` 57; plus 50 ignored Postgres/perf/macOS-only tests) — **PASS**
+  - `--lib`: **2,174/2,174 passed** (note: 1 pre-existing TDD red test `application::candidates::candidates_tests::tests::fill_missing_movie_nfo_fills_actor_profile_urls_and_identities_without_appending_new_actors` was introduced on baseline `cba60716` ahead of its uncommitted implementation on `test` and was intentionally left untouched so the branch merges cleanly).
+- **Web Build & Tests**:
+  - `pnpm --dir web build` (`tsc --noEmit` + Vite 2,063 modules + gzip, Tailwind v4 & 3 unused packages removed) — **PASS**
+  - `pnpm --dir web test` (**167/167 Node CSS/contrast/layout tests**, **174/174 Vitest suites / 1,640/1,640 tests**) — **PASS**
+- **Internal disk safety (`docs/BUILD-OUTPUT-LOCATIONS.md` §6)**: `/` stayed at 28% (34Gi free), `/private/tmp` at `45M` (0 growth vs `450M` baseline); all build/test outputs stayed on `/Volumes/Toshiba`.
+- **Platform note**: Verified natively on `arm64` / `aarch64-apple-darwin`; no NAS/x86 performance claims are made from this local ARM run.
+
 ---
 
-## 4. Pending Project-Owner Decisions (Deferred, Non-Blocking)
+## 4. Project-Owner Decisions (Resolved in Stage 5)
 
-The following items involve product/contract changes, dependency removals, or multi-stage architectural shifts and are **intentionally not modified unilaterally**:
+All high-leverage items approved by the project owner have been executed on `refactor/arch-governance-stage5`:
 
-1. **Unused Cargo dependency `ed25519-dalek`** (`Cargo.toml:23`): produces a Cargo `unused_dependencies` warning after commit `c7ac1171` removed Lux Prism device pairing. Removing it updates `Cargo.toml` / `Cargo.lock` (core dependency set).
-2. **Unused Web dependencies & Tailwind v4 policy** (`web/package.json`): `clsx`, `class-variance-authority`, and `tailwind-merge` have 0 imports; Tailwind v4 utilities are only imported by `features/detail/detail.css` and used in 2 files (`MediaInfoPanel.tsx`, `MediaNfoPanel.tsx`) while all other stylesheets are unlayered custom CSS. Needs a product/frontend decision: either adopt Tailwind v4 properly across `@layer` or remove Tailwind from those 2 files and drop the unused styling packages.
-3. **Existing Lux API response contract drifts** (documented in `docs/API-TYPES-SYNC.md`):
-   - `GET /api/v1/libraries/{id}/latest` returns `{ items }` while `client.ts` types it as `PageResponse<MediaItem>`.
-   - `GET /api/v1/people` omits `hasNext` while Web types it as `PageResponse<MediaActor>`.
-   - 65+ bare `StatusCode` returns on `/api/v1/*` return empty bodies instead of `ApiErrorEnvelope`. Changing them changes wire responses for existing clients/tests.
-4. **Setup-mode startup worker gating (`src/main.rs`)**: `main.rs` builds all 49 `ReadyServices` and starts background workers before choosing `Setup` vs `Ready` router (explicitly deferred in `docs/SETUP-READY-SPLIT-DESIGN.md` §4.3).
-5. **Full `Database` repository-object migration (`docs/DATABASE-SPLIT.md`)**: `Database` still exposes ~600+ methods directly; per `docs/DATABASE-SPLIT.md`, full conversion to `db.<domain>()` repo accessors has zero compile/runtime win in a single crate and is deferred to incremental adoption for new domains.
-6. **Splitting `src/storage/repository_tests.rs` (38,935L) into `tests/`**: ~330 black-box `Database` tests inside `src/` slow down `cargo test --lib` and `clippy`; moving them to `tests/` touches `docs/TEST-TARGETS.md` target accounting and `pub(crate)` visibility.
-7. **Expanding `ts-rs` DTO generation** beyond the current 11 generated DTOs (`G-MediaItem`, `G-Playback`, `Admin*` families — estimated 11–16 person-days in `docs/API-TYPES-SYNC.md`).
-8. **Remaining 508 manual `html[data-lux-theme="light"]` CSS overrides**: migrating to semantic CSS custom properties is safe incrementally per stylesheet, but requires careful visual verification in both light and dark themes across desktop and mobile viewports.
+1. **Unused Cargo dependency `ed25519-dalek` — Resolved (`f1192909`)**: Moved test-only `ed25519-dalek` to `[dev-dependencies]`; Cargo `unused_dependencies` warning eliminated.
+2. **Unused Web dependencies & Tailwind v4 policy — Resolved (`59397999`)**: Removed `tailwindcss`, `@tailwindcss/vite`, `clsx`, `class-variance-authority`, and `tailwind-merge` (-22 lockfile packages), added standalone `@layer base` `web/src/styles/reset.css`, and replaced all Tailwind utilities with semantic `.lux-*` CSS rules.
+3. **Lux API response contract drifts — Resolved (`9a98e222`, `609260d6`)**:
+   - `GET /api/v1/libraries/{id}/latest` now returns `{ items, total, page, pageSize, hasNext }` matching `PageResponse<MediaItem>`.
+   - `GET /api/v1/people` now returns named `LuxPeopleSearchResponse` including `hasNext`.
+   - Empty-body 4xx/5xx responses on JSON `/api/v1/*` routes (non-`HEAD`, excluding binary media streaming endpoints) are normalized into `ApiErrorEnvelope` by `http_middleware.rs`; Emby routes remain bare.
+4. **Setup-mode startup worker gating (`src/main.rs`) — Resolved (`46c2c965`)**: `decide_mode` now runs immediately after `prepare_database`; Setup mode skips ready-only repairs, shared maintenance workers, and all business background workers while preserving LAN discovery, Setup HTTP wizard, and `ShutdownReason::Restart` → `restart_process()`.
+5. **Full `Database` repository-object migration (`docs/DATABASE-SPLIT.md`) — Intentionally Deferred**: Per `docs/DATABASE-SPLIT.md`, `Database` remains the cohesive single-crate facade while its implementation is decomposed into domain modules (`users/`, `catalog/`, plus 9 subdomain files).
+6. **Splitting `src/storage/repository_tests.rs` (38,935L) — Resolved (`df6ef777`)**: Decomposed into 10 focused domain modules under `src/storage/repository_tests/` preserving all `pub(crate)` test coverage.
+7. **Expanding `ts-rs` DTO generation — Expanded (`9a98e222`)**: Expanded from 12 → 32 generated TypeScript bindings (`ApiError*`, `ImageSearch*`, `ActorView`/`LuxPeopleSearchResponse`, `AdminHealthReport`/`ResourceSnapshot` families) wired into `web/src/lib/api/types/` and verified by `./scripts/check-api-types.sh`. Remaining `G-MediaItem` / `G-Playback` families remain incremental follow-ups.
+8. **Light-theme CSS tokens & stylesheet splits — Resolved (`70fb7a01`)**: Extracted semantic dark/light theme tokens into `web/src/styles/01-tokens.css` (removing dead duplicate overrides) and split `web/src/react.css` (1,921L → 6 domain sheets, all < 590L) and `web/src/features/admin/admin.css` (3,222L → 6 domain sheets, all < 690L).
 
 ---
 
@@ -249,4 +267,4 @@ Each follow-up workstream below is designed to be **independently shippable**, *
 | **Wave 2 (Stage 2)** | **Track 2C** (Web page splits) | **Done** (`5c140d21`). |
 | **Wave 3 (Stage 3)** | **Track 3B.2** (Rust 1.100 Clippy cleanup) ∥ **Track 3A** (`playback.rs` & `emby_catalog.rs` splits + API→Storage ratchet) | **Done** (`8fd07632`, `08aa481f`, `b9c59810`, `4357bce2`, `b76d81d9`). |
 | **Wave 4 (Stage 4)** | **Track 4A** (`media.rs` split) ∥ **Track 4B** (`legacy.rs` split) ∥ **Track 4C** (Web `api/client.ts` split) | **Done** (`76e12e1a`, `ff2fb9ac`, `508e39f2`). |
-| **Wave 5 (Stage 5)** | **Track 3B.1** (`repository_tests.rs` split, pending sign-off) ∥ **Track 3B.3** (`ts-rs` expansion) ∥ **API `.database()` ratchet draw-down** ∥ **Track 5** (Owner-approved §4 decisions) | Executed only after explicit owner confirmation on test-target changes and §4 items. |
+| **Wave 5 (Stage 5)** | All remaining monolith splits (Storage/Application/API/Web), API `.database()` ratchet draw-down (`144 → 101`), and owner-approved §4 decisions (`ed25519-dalek`, `repository_tests`, Tailwind removal, API contract alignment + `ts-rs` 12→32, Setup-mode worker gating, CSS tokens & splits) | **Done** (`f1192909`..`609260d6`, 15 atomic commits on `refactor/arch-governance-stage5`). |

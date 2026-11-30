@@ -1,6 +1,3 @@
-@import "tailwindcss/theme.css" layer(theme) theme(reference);
-@import "tailwindcss/utilities.css" layer(utilities) source("../../");
-
 /* Route-scoped styles moved from react.css (LUX-835). */
 
 /* Route-only rules moved out of react.css so the shared sheet stays small (LUX-835). */
@@ -344,7 +341,7 @@ html[data-lux-theme="light"] .lux-person-editor-field textarea { background: rgb
 
 .lux-badge-accent { border-color: rgba(203,213,225,.35) !important; color: #fff !important; background: rgba(203,213,225,.1) !important; font-weight: 550 !important; }
 
-.lux-media-nfo-tagline { margin: 0; color: var(--lux-muted); font-size: 1rem; font-style: italic; line-height: 1.4; }
+.lux-media-nfo-tagline { margin: 0; color: var(--lux-muted); font-family: var(--lux-editorial-font-family); font-size: 1rem; font-style: italic; line-height: 1.4; }
 
 .lux-media-nfo-collection-card { display: flex; align-items: center; gap: 14px; padding: 12px 16px; border: 1px solid var(--lux-line-soft); border-radius: 12px; background: rgba(0,0,0,.32); transition: border-color .2s ease, box-shadow .2s ease; }
 
@@ -934,3 +931,98 @@ html[data-lux-theme="light"] .lux-detail-watched-status.is-played { border-color
 .lux-detail-merge-meta { color: var(--lux-muted); font-size: .78rem; }
 
 .lux-detail-merge-confirm { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+
+/* Semantic rules replacing former Tailwind utility classes in MediaInfoPanel and MediaNfoPanel. */
+.lux-media-info,
+.lux-media-info-body,
+.lux-media-nfo,
+.lux-media-nfo-media { display: flex; flex-direction: column; gap: 1rem; }
+
+.lux-media-nfo-content { display: flex; flex-direction: column; gap: 0.75rem; }
+
+.lux-media-nfo-heading { padding-bottom: 0.75rem; }
+.lux-media-nfo-heading h2,
+.lux-media-nfo-media-heading h3 { font-size: 1.25rem; font-weight: 700; letter-spacing: -0.025em; }
+.lux-media-nfo-source,
+.lux-media-info-stream-count { font-size: 0.75rem; color: var(--lux-subtle); }
+
+.lux-media-nfo-taxonomy { flex-direction: column; justify-content: space-between; }
+.lux-media-nfo-taxonomy-lead { display: flex; flex-wrap: wrap; align-items: center; gap: 0.5rem; }
+.lux-media-nfo-genre-tags { display: flex; flex-wrap: wrap; gap: 0.375rem; }
+.lux-media-nfo-countries { margin-left: 0.5rem; font-size: 0.75rem; color: var(--lux-subtle); }
+.lux-media-nfo-countries-value { color: var(--lux-muted); }
+
+.lux-media-nfo-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.lux-media-nfo-grid .lux-media-nfo-rating { grid-column: span 2 / span 2; padding: 0.875rem; border-radius: 0.5rem; background: rgba(0, 0, 0, 0.3); }
+.lux-media-nfo-grid .lux-media-nfo-rating-val { margin-top: 0.125rem; }
+.lux-media-nfo-grid .lux-media-nfo-rating-val strong { font-size: 1.875rem; font-weight: 700; letter-spacing: -0.025em; color: #fff; }
+.lux-media-nfo-grid .lux-media-nfo-rating-val strong small { font-size: 0.75rem; font-weight: 400; color: var(--lux-subtle); }
+.lux-media-nfo-grid .lux-media-nfo-rating-val .lux-media-nfo-votes { margin-left: 0.5rem; font-size: 0.75rem; color: var(--lux-subtle); }
+
+.lux-media-nfo-grid .lux-media-nfo-row,
+.lux-media-nfo-grid .lux-media-nfo-identity-item { display: flex; flex-direction: column; justify-content: center; min-width: 0; padding: 0.75rem; border: 1px solid var(--lux-line-soft); border-radius: 0.5rem; background: rgba(0, 0, 0, 0.2); }
+.lux-media-nfo-grid .lux-media-nfo-row > span,
+.lux-media-nfo-grid .lux-media-nfo-identity-item > span { font-size: 0.75rem; color: var(--lux-subtle); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.lux-media-nfo-grid .lux-media-nfo-row > strong,
+.lux-media-nfo-grid .lux-media-nfo-identity-item > strong { margin-top: 0.125rem; font-size: 0.875rem; font-weight: 600; color: #fff; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+.lux-media-nfo-secondary { display: grid; grid-template-columns: minmax(0, 1fr); gap: 1rem; font-size: 0.75rem; }
+.lux-media-nfo-credits,
+.lux-media-nfo-studios-group { display: flex; flex-direction: column; gap: 0.375rem; }
+.lux-media-nfo-credit-row { display: flex; align-items: baseline; gap: 0.75rem; }
+.lux-media-nfo-credit-label { width: 2.5rem; flex-shrink: 0; color: var(--lux-subtle); }
+.lux-media-nfo-credit-value { color: var(--lux-text); font-weight: 500; }
+.lux-media-nfo-studios-label { display: block; color: var(--lux-subtle); }
+.lux-media-nfo-studios { display: flex; flex-wrap: wrap; align-items: center; gap: 0.375rem; color: var(--lux-muted); }
+.lux-media-nfo-studios-more { color: var(--lux-silver-accent); cursor: pointer; }
+
+.lux-media-nfo-collection-card { justify-content: space-between; cursor: pointer; }
+.lux-media-nfo-collection-lead { display: flex; align-items: center; gap: 0.875rem; }
+.lux-media-nfo-collection-cta { display: flex; align-items: center; gap: 0.375rem; font-size: 0.75rem; font-weight: 500; color: var(--lux-muted); transition: color 150ms ease; }
+.lux-media-nfo-collection-cta:hover { color: #fff; }
+
+.lux-media-nfo-external-row { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 0.75rem; padding-top: 0.875rem; }
+.lux-media-nfo-providers { display: flex; flex-wrap: wrap; align-items: center; gap: 0.5rem; font-size: 0.75rem; }
+.lux-media-nfo-providers-label { margin-right: 0.25rem; color: var(--lux-subtle); }
+.lux-media-nfo-provider-badge strong { color: #fff; font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; }
+.lux-media-nfo-provider-badge span { color: var(--lux-subtle); }
+.lux-media-nfo-link-arrow { color: var(--lux-subtle); }
+
+.lux-media-info-header { display: flex; flex-direction: column; justify-content: space-between; gap: 0.5rem; padding-bottom: 0.75rem; }
+.lux-media-info-header-lead { display: flex; align-items: baseline; flex-wrap: wrap; gap: 0.75rem; }
+.lux-media-file-summary.is-compact { font-size: 0.75rem; color: var(--lux-subtle); }
+
+.lux-media-file-facts { padding: 0.875rem; font-size: 0.75rem; }
+.lux-media-file-facts-list { display: flex; flex-wrap: wrap; align-items: center; gap: 0.625rem; }
+.lux-media-file-fact-container { padding: 0.125rem 0.5rem; border-radius: 0.25rem; background: rgba(255, 255, 255, 0.06); color: #fff; font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; font-weight: 500; }
+.lux-media-file-fact-value { color: var(--lux-muted); }
+.lux-media-file-fact-sep { color: var(--lux-subtle); }
+.lux-media-details-chevron { color: var(--lux-subtle); transition: transform 150ms ease; }
+
+.lux-media-stream-rail-wrap { position: relative; }
+.lux-media-stream-rail { overflow-x: auto; padding-top: 0.25rem; padding-bottom: 0.75rem; }
+.lux-media-stream-grid { align-items: stretch; }
+.lux-media-stream-badge { font-size: 11px; padding: 0 0.375rem; }
+
+@media (min-width: 640px) {
+  .lux-media-info-header { flex-direction: row; align-items: baseline; }
+  .lux-media-nfo-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  .lux-media-nfo-grid .lux-media-nfo-rating { grid-column: span 1 / span 1; }
+}
+
+@media (min-width: 768px) {
+  .lux-media-nfo-heading h2,
+  .lux-media-nfo-media-heading h3 { font-size: 1.5rem; }
+  .lux-media-nfo-taxonomy { flex-direction: row; align-items: center; }
+  .lux-media-nfo-grid { grid-template-columns: repeat(6, minmax(0, 1fr)); }
+  .lux-media-nfo-grid .lux-media-nfo-rating { grid-column: span 2 / span 2; }
+  .lux-media-nfo-secondary { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+
+html[data-lux-theme="light"] .lux-media-nfo-grid .lux-media-nfo-rating { background: rgba(28,28,34,.035); }
+html[data-lux-theme="light"] .lux-media-nfo-grid .lux-media-nfo-rating-val strong,
+html[data-lux-theme="light"] .lux-media-nfo-grid .lux-media-nfo-row > strong,
+html[data-lux-theme="light"] .lux-media-nfo-grid .lux-media-nfo-identity-item > strong,
+html[data-lux-theme="light"] .lux-media-nfo-collection-cta:hover { color: var(--lux-text); }
+html[data-lux-theme="light"] .lux-media-nfo-grid .lux-media-nfo-row,
+html[data-lux-theme="light"] .lux-media-nfo-grid .lux-media-nfo-identity-item { background: rgba(28,28,34,.035); }

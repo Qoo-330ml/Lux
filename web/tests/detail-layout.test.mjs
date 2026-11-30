@@ -193,7 +193,9 @@ test("media metadata uses an unframed surface with compact spacing", () => {
   const taglineRule = stylesheet.match(/\.lux-media-nfo-tagline\s*\{([^}]*)\}/)?.[1] ?? "";
   const lightOverlayRule = stylesheet.match(/html\[data-lux-theme="light"\]\s+\.lux-detail-overlay\s*\{([^}]*)\}/)?.[1] ?? "";
 
-  assert.match(component, /lux-media-nfo-content space-y-3/);
+  const contentRule = stylesheet.match(/\.lux-media-nfo-content\s*\{([^}]*)\}/)?.[1] ?? "";
+  assert.match(component, /className="lux-media-nfo-content"/);
+  assert.match(contentRule, /gap:\s*0\.75rem/);
   assert.doesNotMatch(component, /lux-surface-panel|lux-media-nfo-card/);
   assert.doesNotMatch(stylesheet, /\.lux-media-nfo-card/);
   assert.doesNotMatch(component, /lux-media-nfo-taxonomy[^\"]*border-b/);
@@ -205,7 +207,7 @@ test("media metadata uses an unframed surface with compact spacing", () => {
   assert.doesNotMatch(linksRule, /border-top/);
   assert.match(linksRule, /padding:\s*0/);
   assert.match(taglineRule, /font-size:\s*1rem/);
-  assert.match(component, /lux-media-nfo-tagline[^\"]*font-serif/);
+  assert.match(taglineRule, /font-family:\s*var\(--lux-editorial-font-family\)/);
   assert.doesNotMatch(component, /lux-media-nfo-tagline[^\"]*text-xs/);
   assert.match(lightOverlayRule, /rgba\(244,\s*243,\s*241,\s*\.55\)/);
   assert.match(lightOverlayRule, /#f4f3f1\s+0%/);

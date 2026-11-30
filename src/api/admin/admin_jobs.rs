@@ -107,9 +107,8 @@ pub(crate) struct QueuedLibraryScan {
 pub(crate) async fn queue_all_library_scans(
     state: &ReadyAppState,
 ) -> Result<Vec<QueuedLibraryScan>, StatusCode> {
-    let database = state.database();
     let scan_jobs = state.scan_jobs();
-    let library_ids = database
+    let library_ids = scan_jobs
         .list_enabled_library_ids()
         .await
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
@@ -133,7 +132,7 @@ pub(crate) async fn queue_all_library_scans(
                 newly_created: true,
             }),
             Err(ScanJobError::AlreadyActive(job_id)) => {
-                match database.find_scan_job(&job_id).await {
+                match scan_jobs.find_scan_job(&job_id).await {
                     Ok(Some(job)) => queued.push(QueuedLibraryScan {
                         job_json: scan_job_json_from_storage(&job),
                         library_id: job.library_id.clone(),
@@ -356,11 +355,7 @@ pub(crate) async fn admin_cancel_scan(
         return *response;
     }
     let scan_jobs = state.scan_jobs();
-    let database = state.database();
-    let previous = crate::application::admin_scan_jobs::find_admin_scan_job(database, &job_id)
-        .await
-        .ok()
-        .flatten();
+    let previous = scan_jobs.find_admin_scan_job(&job_id).await.ok().flatten();
     let cancel_metadata = json!({
         "libraryId": previous.as_ref().map(|found| found.job.library_id.clone()),
         "previousStatus": previous.as_ref().map(|found| found.job.status.clone()),
@@ -1010,15 +1005,15 @@ pub(crate) async fn admin_list_jobs(
         )
         .into_response();
     }
-    let database = state.database();
-    match crate::application::admin_scan_jobs::list_admin_scan_jobs(
-        database,
-        status.as_deref(),
-        query.has_postprocessing_issues,
-        offset,
-        limit,
-    )
-    .await
+    match state
+        .scan_jobs()
+        .list_admin_scan_jobs(
+            status.as_deref(),
+            query.has_postprocessing_issues,
+            offset,
+            limit,
+        )
+        .await
     {
         Ok(jobs) => Json(json!({
             "jobs": jobs.iter().map(admin_scan_job_json).collect::<Vec<_>>(),
@@ -1038,8 +1033,7 @@ pub(crate) async fn admin_get_job(
     if let Err(response) = require_admin(&headers, &state, false).await {
         return *response;
     }
-    let database = state.database();
-    match crate::application::admin_scan_jobs::find_admin_scan_job(database, &job_id).await {
+    match state.scan_jobs().find_admin_scan_job(&job_id).await {
         Ok(Some(job)) => Json(json!({ "job": admin_scan_job_json(&job) })).into_response(),
         Ok(None) => api_error(
             &headers,
@@ -1106,16 +1100,17 @@ pub(crate) async fn admin_list_job_events(
         )
         .into_response();
     }
-    let file_events = match crate::application::admin_scan_jobs::list_admin_scan_job_events(
-        Some(state.database()),
-        state.config_dir.as_deref(),
-        &job_id,
-        level.as_deref(),
-        event_code.as_deref(),
-        offset,
-        limit,
-    )
-    .await
+    let file_events = match state
+        .scan_jobs()
+        .list_admin_scan_job_events(
+            state.config_dir.as_deref(),
+            &job_id,
+            level.as_deref(),
+            event_code.as_deref(),
+            offset,
+            limit,
+        )
+        .await
     {
         Ok(events) => events,
         Err(crate::application::admin_scan_jobs::AdminScanJobEventsError::NotFound) => {

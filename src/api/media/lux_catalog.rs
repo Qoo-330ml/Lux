@@ -77,7 +77,6 @@ pub(in super::super) async fn lux_search(
         Err(_) => return StatusCode::BAD_REQUEST.into_response(),
     };
     let catalog = state.catalog();
-    let database = state.database();
     match catalog
         .search_items_with_types_and_total(
             AccessPrincipal::new(user.id, user.is_admin),
@@ -94,7 +93,7 @@ pub(in super::super) async fn lux_search(
         .await
     {
         Ok(page) => {
-            match lux_catalog_page_json_for_user(database, &user.id.to_string(), &page).await {
+            match lux_catalog_page_json_for_user(catalog, &user.id.to_string(), &page).await {
                 Ok(body) => Json(body).into_response(),
                 Err(_) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
             }
@@ -115,7 +114,7 @@ pub(in super::super) async fn lux_home(
         Err(response) => return *response,
     };
     let home = state.home();
-    let database = state.database();
+    let catalog = state.catalog();
     let access = state.access();
     let principal = AccessPrincipal::new(user.id, user.is_admin);
     let user_id = user.id.to_string();
@@ -152,7 +151,7 @@ pub(in super::super) async fn lux_home(
         .chain(latest_items.iter())
         .cloned()
         .collect::<Vec<_>>();
-    let user_values = match lux_catalog_item_values_by_id(database, &user_id, &all_items).await {
+    let user_values = match lux_catalog_item_values_by_id(catalog, &user_id, &all_items).await {
         Ok(values) => values,
         Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
     };
@@ -206,7 +205,7 @@ pub(in super::super) async fn lux_home_carousel(
         Err(response) => return *response,
     };
     let home = state.home();
-    let database = state.database();
+    let catalog = state.catalog();
     let access = state.access();
     let principal = AccessPrincipal::new(user.id, user.is_admin);
     let user_id = user.id.to_string();
@@ -225,7 +224,7 @@ pub(in super::super) async fn lux_home_carousel(
         .map(|item| item.id.clone())
         .collect::<Vec<_>>();
     let (items_result, nfo_result) = tokio::join!(
-        lux_catalog_items_json_for_user(database, &user_id, &recommended),
+        lux_catalog_items_json_for_user(catalog, &user_id, &recommended),
         state.local_nfo().read_items(&item_ids),
     );
     let mut items = match items_result {
@@ -314,7 +313,6 @@ pub(in super::super) async fn lux_list_home_library_latest(
 
     let access = state.access();
     let catalog = state.catalog();
-    let database = state.database();
     let principal = AccessPrincipal::new(user.id, user.is_admin);
     let accessible_library_ids = match access.accessible_library_ids(principal).await {
         Ok(ids) => ids.into_iter().collect::<HashSet<_>>(),
@@ -397,12 +395,16 @@ pub(in super::super) async fn lux_list_home_library_latest(
         .iter()
         .map(|(_, item)| item.clone())
         .collect::<Vec<_>>();
-    let item_values =
-        match lux_catalog_items_json_for_user(database, &user.id.to_string(), &catalog_items).await
-        {
-            Ok(values) => values,
-            Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
-        };
+    let item_values = match lux_catalog_items_json_for_user(
+        catalog,
+        &user.id.to_string(),
+        &catalog_items,
+    )
+    .await
+    {
+        Ok(values) => values,
+        Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+    };
     let mut values_by_library = HashMap::<String, Vec<Value>>::new();
     for ((library_id, item), mut value) in latest_items.into_iter().zip(item_values) {
         if library_id == crate::storage::GLOBAL_COLLECTION_LIBRARY_ID {
@@ -453,7 +455,6 @@ pub(in super::super) async fn lux_list_continue_watching(
         }
     };
     let catalog = state.catalog();
-    let database = state.database();
     match catalog
         .list_home_continue_watching(
             AccessPrincipal::new(user.id, user.is_admin),
@@ -464,7 +465,7 @@ pub(in super::super) async fn lux_list_continue_watching(
         .await
     {
         Ok(page) => {
-            match lux_catalog_page_json_for_user(database, &user.id.to_string(), &page).await {
+            match lux_catalog_page_json_for_user(catalog, &user.id.to_string(), &page).await {
                 Ok(body) => Json(body).into_response(),
                 Err(_) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
             }
@@ -501,7 +502,6 @@ pub(in super::super) async fn lux_list_watch_history(
         }
     };
     let catalog = state.catalog();
-    let database = state.database();
     match catalog
         .list_watch_history(
             AccessPrincipal::new(user.id, user.is_admin),
@@ -512,7 +512,7 @@ pub(in super::super) async fn lux_list_watch_history(
         .await
     {
         Ok(page) => {
-            match lux_catalog_page_json_for_user(database, &user.id.to_string(), &page).await {
+            match lux_catalog_page_json_for_user(catalog, &user.id.to_string(), &page).await {
                 Ok(body) => Json(body).into_response(),
                 Err(_) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
             }
@@ -547,7 +547,6 @@ pub(in super::super) async fn lux_list_library_latest(
     };
     let access = state.access();
     let catalog = state.catalog();
-    let database = state.database();
     let principal = AccessPrincipal::new(user.id, user.is_admin);
     let accessible_library_ids = match access.accessible_library_ids(principal).await {
         Ok(ids) => ids,
@@ -573,8 +572,18 @@ pub(in super::super) async fn lux_list_library_latest(
                 .into_iter()
                 .flat_map(|(_, items)| items)
                 .collect::<Vec<_>>();
-            match lux_catalog_items_json_for_user(database, &user.id.to_string(), &items).await {
-                Ok(items) => Json(json!({ "items": items })).into_response(),
+            match lux_catalog_items_json_for_user(catalog, &user.id.to_string(), &items).await {
+                Ok(items) => {
+                    let total = items.len() as i64;
+                    Json(json!({
+                        "items": items,
+                        "total": total,
+                        "page": 1,
+                        "pageSize": HOME_LATEST_ITEMS_PER_LIBRARY,
+                        "hasNext": false,
+                    }))
+                    .into_response()
+                }
                 Err(_) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
             }
         }
@@ -703,8 +712,8 @@ pub(in super::super) async fn lux_list_libraries(
     };
     let libraries = state.libraries();
     let access = state.access();
-    let database = state.database();
-    let show_metadata_pending = match read_media_strategy_settings(database).await {
+    let catalog = state.catalog();
+    let show_metadata_pending = match catalog.read_media_strategy_settings().await {
         Ok(settings) => settings.show_metadata_pending,
         Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
     };
@@ -727,7 +736,6 @@ pub(in super::super) async fn lux_list_libraries(
                     "coverImageUrl": library_cover_url(&view.library),
                 }));
             }
-            let catalog = state.catalog();
             let collections = match catalog.list_global_collection_cards(principal, 0, 1).await {
                 Ok(collections) => collections,
                 Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
@@ -872,7 +880,6 @@ pub(in super::super) async fn lux_list_favorites(
         }
     };
     let catalog = state.catalog();
-    let database = state.database();
     let filter = CatalogFilter {
         is_favorite: Some(true),
         sort_by: CatalogSort::DateCreated,
@@ -889,7 +896,7 @@ pub(in super::super) async fn lux_list_favorites(
         .await
     {
         Ok(page) => {
-            match lux_catalog_page_json_for_user(database, &user.id.to_string(), &page).await {
+            match lux_catalog_page_json_for_user(catalog, &user.id.to_string(), &page).await {
                 Ok(body) => Json(body).into_response(),
                 Err(_) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
             }
@@ -952,7 +959,6 @@ pub(in super::super) async fn lux_list_library_items(
         }
     };
     let catalog = state.catalog();
-    let database = state.database();
     let metadata_pending = match query.metadata_status.as_deref() {
         None => false,
         Some(value) if value.eq_ignore_ascii_case("PENDING") => true,
@@ -992,7 +998,7 @@ pub(in super::super) async fn lux_list_library_items(
                     .map(|card| card.item.clone())
                     .collect::<Vec<_>>();
                 let mut values = match lux_catalog_items_json_for_user_with_projection(
-                    database,
+                    catalog,
                     &user.id.to_string(),
                     &items,
                     projection,
@@ -1086,7 +1092,7 @@ pub(in super::super) async fn lux_list_library_items(
     {
         Ok(page) => {
             match lux_catalog_page_json_for_user_with_projection(
-                database,
+                catalog,
                 &user.id.to_string(),
                 &page,
                 projection,

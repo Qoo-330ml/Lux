@@ -1,0 +1,106 @@
+import { useQueryClient } from "@tanstack/react-query";
+import { Link2, Mail, MessageSquare, Send, Smartphone } from "lucide-react";
+import { queryKeys } from "../../../lib/api/query-keys";
+import type { AdminPlugin, AdminPluginConfigField, AdminWebhookDestination } from "../../../lib/api/types";
+
+export const EVENT_OPTIONS = [
+  ["MEDIA_ADDED", "媒体新增"], ["MEDIA_REMOVED", "媒体移除"], ["SCAN_COMPLETED", "扫描完成"],
+  ["SCAN_FAILED", "扫描失败"], ["METADATA_UPDATED", "元数据更新"], ["JOB_FAILED", "后台任务失败"],
+  ["PLAYBACK_STARTED", "开始播放"], ["PLAYBACK_PAUSED", "暂停播放"], ["PLAYBACK_PROGRESS", "播放进度"],
+  ["PLAYBACK_STOPPED", "停止播放"],
+] as const;
+
+export const DELIVERY_PAGE_SIZE = 20;
+export const DELIVERY_STATUS_FILTERS = [["", "全部"], ["FAILED", "失败"], ["PENDING", "等待"], ["DELIVERED", "已送达"]] as const;
+export const MAX_VISIBLE_EVENT_CHIPS = 3;
+
+export type DestinationStatusFilter = "all" | "enabled" | "disabled";
+
+export type NotificationForm = {
+  name: string;
+  url: string;
+  enabled: boolean;
+  allowPrivateNetwork: boolean;
+  eventTypes: string[];
+  providerPluginId: string;
+  providerConfig: Record<string, unknown>;
+  secret: string;
+};
+
+export const EMPTY_FORM: NotificationForm = {
+  name: "",
+  url: "",
+  enabled: true,
+  allowPrivateNetwork: false,
+  eventTypes: [],
+  providerPluginId: "",
+  providerConfig: {},
+  secret: "",
+};
+
+export function renderProviderIcon(pluginId: string, name?: string) {
+  const key = `${pluginId} ${name ?? ""}`.toLowerCase();
+  if (key.includes("bark") || key.includes("apns") || key.includes("ios") || key.includes("gotify") || key.includes("push")) {
+    return <Smartphone size={17} />;
+  }
+  if (key.includes("telegram")) return <Send size={17} />;
+  if (key.includes("mail") || key.includes("smtp")) return <Mail size={17} />;
+  if (key.includes("discord") || key.includes("slack") || key.includes("wecom") || key.includes("dingtalk") || key.includes("feishu")) {
+    return <MessageSquare size={17} />;
+  }
+  return <Link2 size={17} />;
+}
+
+export function destinationDisplayUrl(destination: AdminWebhookDestination): string {
+  if (destination.url) return destination.url;
+  return typeof destination.providerConfig.url === "string" ? destination.providerConfig.url : "";
+}
+
+export function providerOwnsTarget(plugin: AdminPlugin) {
+  return plugin.configFields.some((field) => field.key === "url");
+}
+
+export function providerSecretField(plugin: AdminPlugin) {
+  return plugin.secretField ?? null;
+}
+
+export function defaultProviderConfig(plugin: AdminPlugin) {
+  return Object.fromEntries(plugin.configFields.filter((field) => field.defaultValue !== undefined).map((field) => [field.key, field.defaultValue]));
+}
+
+export function initialProviderConfig(destination: AdminWebhookDestination, providers: AdminPlugin[]) {
+  const provider = providers.find((item) => item.id === destination.providerPluginId);
+  const config = { ...destination.providerConfig };
+  if (provider && providerOwnsTarget(provider) && config.url === undefined && destination.url) config.url = destination.url;
+  return config;
+}
+
+export function fieldValue(field: AdminPluginConfigField, values: Record<string, unknown>) {
+  if (values[field.key] !== undefined) return values[field.key];
+  if (field.defaultValue !== undefined) return field.defaultValue;
+  return field.multiple ? [] : field.type === "toggle" ? false : "";
+}
+
+export function toggleEvent(values: string[], value: string) {
+  return values.includes(value) ? values.filter((item) => item !== value) : [...values, value];
+}
+
+export function eventLabel(value: string) {
+  return EVENT_OPTIONS.find(([eventType]) => eventType === value)?.[1] ?? value;
+}
+
+export function formatDeliveryTime(seconds: number) {
+  return new Date(seconds * 1000).toLocaleString("zh-CN", { month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit", hour12: false });
+}
+
+export function deliveryStatusLabel(value: string) {
+  return value === "DELIVERED" ? "已送达" : value === "FAILED" ? "发送失败" : value === "PENDING" ? "等待重试" : value;
+}
+
+export async function invalidateNotificationQueries(queryClient: ReturnType<typeof useQueryClient>) {
+  await Promise.all([
+    queryClient.invalidateQueries({ queryKey: queryKeys.adminNotificationProviders }),
+    queryClient.invalidateQueries({ queryKey: queryKeys.adminWebhookDestinations }),
+    queryClient.invalidateQueries({ queryKey: queryKeys.adminWebhookDeliveries }),
+  ]);
+}

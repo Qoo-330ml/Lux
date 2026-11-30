@@ -12,9 +12,13 @@ test("defines shared Lux styles for form inputs and checkboxes", () => {
 });
 
 test("plugin configuration uses LuxSelect for all select fields", async () => {
-  const source = await readFile(new URL("../src/features/admin/AdminPluginsPage.tsx", import.meta.url), "utf8");
-  assert.doesNotMatch(source, /<select\b/);
-  assert.match(source, /<LuxSelect[\s\S]*multiple/);
+  const sources = await Promise.all([
+    readFile(new URL("../src/features/admin/AdminPluginsPage.tsx", import.meta.url), "utf8"),
+    readFile(new URL("../src/features/admin/plugins/PluginConfigForm.tsx", import.meta.url), "utf8"),
+  ]);
+  const combined = sources.join("\n");
+  assert.doesNotMatch(combined, /<select\b/);
+  assert.match(combined, /<LuxSelect[\s\S]*multiple/);
 });
 
 test("text field rules do not reshape checkbox controls", async () => {

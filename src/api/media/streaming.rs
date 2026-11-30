@@ -1254,14 +1254,15 @@ pub(in super::super) async fn serve_subtitle(
         Ok(false) => return StatusCode::NOT_FOUND.into_response(),
         Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
     }
-    let database = state.database();
-    let subtitle = match database
+    let subtitle = match state
+        .catalog()
         .find_external_subtitle(item_id, media_source_id, stream_index)
         .await
     {
         Ok(Some(subtitle)) => subtitle,
         Ok(None) => {
-            let streams = match database
+            let streams = match state
+                .catalog()
                 .list_subtitle_streams(item_id, media_source_id, 0, 500)
                 .await
             {

@@ -133,7 +133,7 @@ mod admin;
 use admin::*;
 #[path = "emby.rs"]
 mod emby;
-#[path = "emby_handlers.rs"]
+#[path = "emby_handlers/mod.rs"]
 mod emby_handlers;
 use emby_handlers::*;
 #[path = "emby_admin_media.rs"]
@@ -175,7 +175,7 @@ mod lux_people;
 use lux_people::*;
 #[path = "routes.rs"]
 mod routes;
-#[path = "users.rs"]
+#[path = "users/mod.rs"]
 mod users;
 
 #[path = "state.rs"]

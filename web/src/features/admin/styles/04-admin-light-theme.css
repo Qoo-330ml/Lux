@@ -1,0 +1,264 @@
+/* The admin console is a normal light surface, rather than a dark island inside it. */
+html[data-lux-theme="light"] .lux-admin-layout { color: var(--lux-text); background: var(--lux-bg); }
+
+html[data-lux-theme="light"] .lux-admin-sidebar { border-color: transparent; background: transparent; }
+
+html[data-lux-theme="light"] .lux-admin-sidebar-heading strong { color: var(--lux-text); }
+
+html[data-lux-theme="light"] .lux-admin-sidebar-heading small { color: var(--lux-subtle); }
+
+html[data-lux-theme="light"] .lux-admin-badge { border-color: var(--lux-line); color: var(--lux-text); background: rgba(28,28,34,.06); }
+
+html[data-lux-theme="light"] .lux-admin-nav-link:hover { color: var(--lux-text); background: rgba(28,28,34,.06); }
+
+html[data-lux-theme="light"] .lux-admin-nav-link.is-active { border-color: var(--lux-line); color: var(--lux-text); background: rgba(28,28,34,.09); }
+
+html[data-lux-theme="light"] .lux-admin-back:hover { color: var(--lux-text); }
+
+html[data-lux-theme="light"] .lux-admin-page-heading h1 { color: var(--lux-text); }
+
+html[data-lux-theme="light"] .lux-admin-panel { border-color: var(--lux-line-soft); background: transparent; box-shadow: none; }
+
+html[data-lux-theme="light"] .lux-admin-panel-heading h2 { color: var(--lux-text); }
+
+html[data-lux-theme="light"] .lux-admin-panel-icon { color: var(--lux-subtle); }
+
+html[data-lux-theme="light"] .lux-admin-overview-card {
+  --lux-overview-muted: rgba(28, 28, 34, .62);
+  --lux-overview-icon: rgba(28, 28, 34, .72);
+  --lux-overview-value: var(--lux-text);
+  --lux-overview-status-bg: rgba(36, 123, 75, .1);
+}
+
+html[data-lux-theme="light"] .lux-admin-page-state h1 { color: var(--lux-text); }
+
+html[data-lux-theme="light"] .lux-admin-overview-card {
+  --lux-overview-line: #e1e7f0;
+  --lux-overview-text: #172337;
+  --lux-overview-muted: #60738c;
+  --lux-overview-icon: #30445a;
+  --lux-overview-accent: #18a832;
+  --lux-overview-status-bg: #edf9ef;
+}
+
+html[data-lux-theme="light"] .lux-admin-server-identity { border-color: var(--lux-line-soft); background: rgba(255,255,255,.78); box-shadow: 0 12px 30px rgba(30,30,38,.06); }
+
+html[data-lux-theme="light"] .lux-admin-server-mark { border-color: color-mix(in srgb, var(--lux-accent) 24%, transparent); color: color-mix(in srgb, var(--lux-accent) 70%, #000); background: color-mix(in srgb, var(--lux-accent) 8%, transparent); box-shadow: none; }
+
+html[data-lux-theme="light"] .lux-admin-server-copy h2 { color: var(--lux-text); }
+
+html[data-lux-theme="light"] .lux-admin-server-status { color: #247b4b; }
+
+html[data-lux-theme="light"] .lux-admin-server-form label { color: var(--lux-muted); }
+
+html[data-lux-theme="light"] .lux-admin-server-form input { border-color: var(--lux-line); color: var(--lux-text); background: rgba(28,28,34,.035); }
+
+html[data-lux-theme="light"] .lux-admin-monitor-heading h2 { color: var(--lux-text); }
+
+html[data-lux-theme="light"] .lux-admin-dashboard-empty { border-color: var(--lux-line); }
+
+html[data-lux-theme="light"] .lux-admin-dashboard-empty strong { color: var(--lux-text); }
+
+html[data-lux-theme="light"] .lux-admin-activity-row { border-color: var(--lux-line-soft); }
+
+html[data-lux-theme="light"] .lux-admin-activity-copy p strong { color: var(--lux-text); }
+
+html[data-lux-theme="light"] .lux-admin-activity-copy p { color: var(--lux-muted); }
+
+html[data-lux-theme="light"] .lux-admin-activity-copy p em { color: var(--lux-muted); }
+
+html[data-lux-theme="light"] .lux-admin-empty h2 { color: var(--lux-text); }
+
+html[data-lux-theme="light"] .lux-admin-cover-editor strong { color: var(--lux-text); }
+
+html[data-lux-theme="light"] .lux-admin-plugin-content h2 { color: var(--lux-text); }
+
+html[data-lux-theme="light"] .lux-admin-plugin-icon { border-color: var(--lux-line); color: var(--lux-text); background: rgba(28,28,34,.06); }
+
+html[data-lux-theme="light"] .lux-admin-plugin-status.is-ok { color: #247b4b; }
+
+html[data-lux-theme="light"] .lux-admin-plugin-status.is-warn { color: #9a5f13; }
+
+html[data-lux-theme="light"] .lux-admin-plugin-tabs { background: rgba(28,28,34,.035); }
+
+html[data-lux-theme="light"] .lux-admin-plugin-tabs button:hover,
+html[data-lux-theme="light"] .lux-admin-plugin-tabs button.is-active { color: var(--lux-text); background: rgba(28,28,34,.08); }
+
+html[data-lux-theme="light"] .lux-admin-plugin-tabs button span { color: var(--lux-subtle); background: rgba(28,28,34,.08); }
+
+html[data-lux-theme="light"] .lux-admin-plugin-category { border-color: color-mix(in srgb, var(--lux-accent) 24%, transparent); color: color-mix(in srgb, var(--lux-accent) 70%, #000); background: color-mix(in srgb, var(--lux-accent) 10%, transparent); }
+
+html[data-lux-theme="light"] .lux-admin-plugin-install-status.is-installed { color: var(--lux-text); background: rgba(28,28,34,.1); box-shadow: 0 8px 20px rgba(30,30,38,.08); }
+
+html[data-lux-theme="light"] .lux-admin-plugin-install-status.is-install { border-color: var(--lux-line); color: var(--lux-text); background: rgba(28,28,34,.04); }
+
+html[data-lux-theme="light"] .lux-admin-plugin-install-status.is-install:hover { border-color: var(--lux-line); background: rgba(28,28,34,.08); }
+
+html[data-lux-theme="light"] .lux-admin-plugin-config-button:hover { border-color: var(--lux-line-soft); color: var(--lux-text); background: rgba(28,28,34,.06); }
+
+html[data-lux-theme="light"] .lux-admin-plugin-dialog { border-color: var(--lux-line); color: var(--lux-text); background: rgba(255,255,255,.98); box-shadow: 0 28px 80px rgba(30,30,38,.2); }
+
+html[data-lux-theme="light"] .lux-admin-plugin-dialog-heading h2 { color: var(--lux-text); }
+
+html[data-lux-theme="light"] .lux-admin-plugin-dialog-form input { border-color: var(--lux-line-soft); color: var(--lux-text); background: rgba(28,28,34,.035); }
+
+html[data-lux-theme="light"] .lux-admin-plugin-dialog-form input:focus { border-color: rgba(28,28,34,.38); box-shadow: 0 0 0 3px rgba(28,28,34,.06); }
+
+/* Apply the same semantic palette to the remaining admin views and their controls. */
+html[data-lux-theme="light"] .lux-admin-library-card,
+html[data-lux-theme="light"] .lux-admin-subpanel,
+html[data-lux-theme="light"] .lux-admin-user-row,
+html[data-lux-theme="light"] .lux-admin-log-row { background: rgba(255,255,255,.88); }
+
+html[data-lux-theme="light"] .lux-admin-library-heading h2,
+html[data-lux-theme="light"] .lux-admin-subpanel-heading,
+html[data-lux-theme="light"] .lux-admin-user-summary strong,
+html[data-lux-theme="light"] .lux-admin-job-heading strong,
+html[data-lux-theme="light"] .lux-admin-log-row strong,
+html[data-lux-theme="light"] .lux-admin-settings-form label { color: var(--lux-text); }
+
+html[data-lux-theme="light"] .lux-admin-library-edit,
+html[data-lux-theme="light"] .lux-admin-plugin-config,
+html[data-lux-theme="light"] .lux-admin-subpanel,
+html[data-lux-theme="light"] .lux-admin-access-block { background: rgba(28,28,34,.035); }
+
+html[data-lux-theme="light"] .lux-admin-form input,
+html[data-lux-theme="light"] .lux-admin-form select,
+html[data-lux-theme="light"] .lux-admin-schedule-field input,
+html[data-lux-theme="light"] .lux-admin-root-form input,
+html[data-lux-theme="light"] .lux-admin-password-row input,
+html[data-lux-theme="light"] .lux-admin-filter-select,
+html[data-lux-theme="light"] .lux-admin-input-with-suffix,
+html[data-lux-theme="light"] .lux-admin-settings-form > label > input[type="url"],
+html[data-lux-theme="light"] .lux-admin-settings-form select { color: var(--lux-text); background: rgba(28,28,34,.035); }
+
+html[data-lux-theme="light"] .lux-admin-form input:focus,
+html[data-lux-theme="light"] .lux-admin-form select:focus,
+html[data-lux-theme="light"] .lux-admin-schedule-field input:focus,
+html[data-lux-theme="light"] .lux-admin-root-form input:focus { border-color: rgba(28,28,34,.38); box-shadow: 0 0 0 3px rgba(28,28,34,.06); }
+
+html[data-lux-theme="light"] .lux-admin-form select,
+html[data-lux-theme="light"] .lux-admin-scraper-field select { color: var(--lux-text); background: rgba(28,28,34,.035); }
+
+html[data-lux-theme="light"] .lux-admin-library-page { --lux-library-page-bg: var(--lux-bg); --lux-library-card-bg: rgba(255,255,255,.88); --lux-library-text: var(--lux-text); --lux-library-muted: var(--lux-muted); color-scheme: light; }
+
+html[data-lux-theme="light"] .lux-admin-library-page .lux-library-dialog input,
+html[data-lux-theme="light"] .lux-admin-library-page .lux-library-dialog select { color: var(--lux-text); background: rgba(28,28,34,.035); }
+
+@media (max-width: 1024px) {
+  .lux-bento-card-hero { grid-column: span 6; }
+  .lux-bento-card-media-count,
+  .lux-bento-card-users { grid-column: span 2; }
+}
+
+@media (max-width: 640px) {
+  .lux-bento-grid { grid-template-columns: repeat(6, minmax(0, 1fr)); gap: 8px; }
+  .lux-bento-card-hero,
+  .lux-bento-card-resources { grid-column: span 6; }
+  .lux-bento-card-media-count,
+  .lux-bento-card-users { grid-column: span 2; min-height: 0; padding: 12px; }
+  .lux-bento-card-hero { min-height: 0; padding: 12px 14px; }
+  .lux-bento-card-resources { padding: 14px; }
+  .lux-bento-resource-list { grid-template-columns: 1fr; gap: 16px; }
+  .lux-bento-meter + .lux-bento-meter { padding-left: 0; border-left: 0; }
+  .lux-bento-card-media-count .lux-bento-card-header,
+  .lux-bento-card-users .lux-bento-card-header { margin-bottom: 0; }
+  .lux-bento-card-media-count .lux-bento-metric-body,
+  .lux-bento-card-users .lux-bento-metric-body { margin: 2px 0 0; }
+  .lux-bento-big-num { font-size: 1.3rem !important; }
+  .lux-bento-card:hover { transform: none; }
+}
+
+@media (max-width: 900px) {
+  .lux-registered-task-row { position: relative; grid-template-columns: 38px minmax(0, 1fr); }
+  .lux-registered-task-row:not(.is-editing) .lux-registered-task-heading { padding-right: 148px; }
+  .lux-registered-task-actions { position: absolute; top: 17px; right: 15px; }
+  .lux-emby-connection-fields { grid-template-columns: 1fr; }
+}
+
+@media (max-width: 560px) {
+  .lux-registered-task-edit { min-width: var(--lux-button-height-compact); width: var(--lux-button-height-compact); min-height: var(--lux-button-height-compact); height: var(--lux-button-height-compact); }
+  .lux-changelog-header { grid-template-columns: auto minmax(0, 1fr); align-items: start; gap: 12px; padding-bottom: 20px; }
+  .lux-changelog-header-mark { width: 42px; height: 42px; border-radius: 12px; }
+  .lux-changelog-header h1 { font-size: 1.75rem; }
+  .lux-changelog-header p { font-size: .72rem; line-height: 1.5; }
+  .lux-changelog-current { grid-column: 2; justify-items: start; padding: 12px 0 0; border-top: 1px solid var(--lux-line-soft); border-left: 0; }
+  .lux-changelog-intro { align-items: flex-start; flex-wrap: wrap; padding: 13px 0; }
+  .lux-changelog-intro p { flex-basis: calc(100% - 30px); }
+  .lux-changelog-intro > span { margin-left: 26px; }
+  .lux-changelog-release { grid-template-columns: 27px minmax(0, 1fr); }
+  .lux-changelog-release-rail::before { top: 28px; }
+  .lux-changelog-release-rail span { margin-top: 25px; }
+  .lux-changelog-release-body { padding: 23px 0 28px 15px; }
+  .lux-changelog-release-header { align-items: flex-start; flex-direction: column; gap: 5px; margin-bottom: 14px; }
+  .lux-changelog-release-header h2 { font-size: 1.22rem; }
+  .lux-changelog-section { padding: 13px 12px; }
+  .lux-changelog-section li { font-size: .72rem; }
+  .lux-changelog-note { margin-left: 42px; }
+  .lux-now-playing-body { gap: 9px; padding: 10px 10px 0; }
+  .lux-now-playing-poster { flex: 0 0 60px; width: 60px; height: 84px; }
+  .lux-now-playing-title { font-size: .82rem; }
+  .lux-now-playing-account { margin-top: 5px; font-size: .68rem; }
+  .lux-now-playing-info-line, .lux-now-playing-account-entry { font-size: .6rem; }
+  .lux-now-playing-info-label, .lux-now-playing-account-entry small { font-size: .56rem; }
+  .lux-now-playing-progress-block { margin-top: 7px; padding-top: 7px; }
+  .lux-now-playing-progress-label { font-size: .66rem; }
+  .lux-now-playing-details, .lux-now-playing-facts { padding: 6px 10px 8px; margin-top: 6px; gap: 4px; }
+  .lux-now-playing-fact small, .lux-now-playing-network-field small { font-size: .64rem; }
+  .lux-now-playing-kv-row { font-size: .6rem; }
+  .lux-now-playing-kv-label { font-size: .56rem; }
+  .lux-now-playing-kv-value.is-av { font-size: .56rem; }
+  .lux-directory-tree-toggle { width: var(--lux-button-height-touch); height: var(--lux-button-height-touch); }
+  .lux-directory-tree-name { min-height: var(--lux-button-height-touch); }
+  .lux-operations-summary { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .lux-operations-stat:nth-child(odd) { border-left: 0; }
+  .lux-operations-stat:nth-child(n + 3) { border-top: 1px solid var(--lux-line-soft); }
+  .lux-operations-section-heading { align-items: flex-start; flex-direction: column; gap: 9px; }
+  .lux-operations-source-note { padding-top: 0; }
+  .lux-registered-task-editor-actions { height: var(--lux-button-height); }
+  .lux-registered-task-actions { flex-wrap: wrap; justify-content: flex-end; }
+  .lux-registered-plans-tools { width: 100%; align-items: stretch; }
+  .lux-registered-plans-search { flex: 1; }
+  .lux-registered-plans-search input { width: 100%; min-width: 0; }
+  .lux-registered-plan-create-grid { grid-template-columns: 1fr 1fr; }
+  .lux-operations-tabs { gap: 16px; overflow-x: auto; scrollbar-width: none; }
+  .lux-operations-tabs::-webkit-scrollbar { display: none; }
+  .lux-operations-tab { flex: 0 0 auto; min-height: var(--lux-button-height-touch); white-space: nowrap; }
+  .lux-emby-stepper-copy { margin-right: 5px; margin-left: 6px; }
+  .lux-emby-stepper-copy strong { overflow: visible; font-size: .66rem; line-height: 1.25; text-overflow: clip; white-space: normal; }
+  .lux-emby-user-selection-toolbar { align-items: flex-start; flex-direction: column; }
+  .lux-emby-wizard-step-note { order: 3; }
+  .lux-emby-job-summary { align-items: flex-start; }
+  .lux-emby-report-row { grid-template-columns: minmax(0, 1fr) auto; gap: 5px 10px; padding: 10px 0; }
+  .lux-emby-report-row > span:last-child { grid-column: 1 / -1; }
+  .lux-emby-connection-result { grid-template-columns: auto minmax(0, 1fr); }
+  .lux-emby-connection-result small { grid-column: 2; text-align: left; }
+  .lux-emby-confirm-summary, .lux-emby-merge-options, .lux-emby-scope-options { grid-template-columns: 1fr; }
+}
+
+@media (max-width: 720px) {
+  .lux-library-management-toolbar { align-items: stretch; flex-direction: column; text-align: center; }
+  .lux-library-management-toolbar > div { justify-content: center; flex-wrap: wrap; }
+  .lux-library-dialog-form { padding-right: 16px; padding-left: 16px; }
+  .lux-library-strategy-heading { align-items: flex-start; flex-direction: column; }
+  .lux-library-strategy-form-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .lux-library-strategy-toggle-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .lux-library-strategy-card-wide { grid-column: auto; }
+  .lux-library-override-modes, .lux-library-override-toggles, .lux-library-override-fields { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+
+@media (max-width: 460px) {
+  .lux-library-toolbar-button { padding: 0 var(--lux-button-padding-x); }
+  .lux-directory-picker-actions { align-items: stretch; flex-direction: column; }
+  .lux-library-strategy-grid { grid-template-columns: 1fr; }
+  .lux-library-strategy-card-wide { grid-column: auto; }
+  .lux-library-strategy-form-grid, .lux-library-strategy-image-limits, .lux-library-strategy-toggle-grid { grid-template-columns: 1fr; }
+  .lux-level-policy-table, .lux-level-policy-table thead, .lux-level-policy-table tbody, .lux-level-policy-table tr, .lux-level-policy-table th, .lux-level-policy-table td { display: block; width: 100%; }
+  .lux-level-policy-table td { padding-left: 0; }
+  .lux-level-policy-table td:nth-child(5) { max-width: none; }
+  .lux-library-strategy-footer { align-items: stretch; flex-direction: column; }
+  .lux-library-strategy-footer-actions { justify-content: stretch; }
+  .lux-library-strategy-footer-actions .lux-library-toolbar-button { flex: 1; }
+  .lux-library-override-modes, .lux-library-override-toggles, .lux-library-override-fields { grid-template-columns: 1fr; }
+}
+

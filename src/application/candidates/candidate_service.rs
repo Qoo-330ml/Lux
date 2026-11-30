@@ -1,0 +1,2201 @@
+use super::*;
+
+#[derive(Clone)]
+pub struct MetadataCandidateService {
+    pub(super) database: Database,
+}
+
+impl MetadataCandidateService {
+    pub fn new(database: Database) -> Self {
+        Self { database }
+    }
+
+    pub async fn list_pending(
+        &self,
+        offset: i64,
+        limit: i64,
+    ) -> Result<MetadataCandidatePage, MetadataCandidateError> {
+        let total = self.database.count_pending_metadata_candidates().await?;
+        let rows = self
+            .database
+            .list_pending_metadata_candidates(offset, limit)
+            .await?;
+        let item_ids = rows
+            .iter()
+            .map(|row| row.item_id.clone())
+            .collect::<HashSet<_>>()
+            .into_iter()
+            .collect::<Vec<_>>();
+        let current_by_item = self
+            .database
+            .list_media_item_metadata_by_ids(&item_ids)
+            .await?;
+        let mut items = Vec::with_capacity(rows.len());
+        for row in rows {
+            let current = current_by_item.get(&row.item_id);
+            items.push(candidate_view(row, current)?);
+        }
+        Ok(MetadataCandidatePage {
+            items,
+            total,
+            offset,
+            limit,
+        })
+    }
+
+    pub async fn list_for_item(
+        &self,
+        item_id: &str,
+        search: Option<&str>,
+        offset: i64,
+        limit: i64,
+    ) -> Result<MetadataCandidatePage, MetadataCandidateError> {
+        let current = self
+            .database
+            .find_media_item_metadata(item_id)
+            .await?
+            .ok_or(MetadataCandidateError::ItemNotFound)?;
+        let search = search.map(str::trim).filter(|value| !value.is_empty());
+        if search.is_some_and(|value| value.chars().count() > 128) {
+            return Err(MetadataCandidateError::InvalidSearch);
+        }
+        let total = self
+            .database
+            .count_pending_metadata_candidates_for_item(item_id, search)
+            .await?;
+        let rows = self
+            .database
+            .list_pending_metadata_candidates_for_item(item_id, search, offset, limit)
+            .await?;
+        let mut items = Vec::with_capacity(rows.len());
+        for row in rows {
+            items.push(candidate_view(row, Some(&current))?);
+        }
+        Ok(MetadataCandidatePage {
+            items,
+            total,
+            offset,
+            limit,
+        })
+    }
+
+    pub(super) async fn list_pending_for_current(
+        &self,
+        item_id: &str,
+        current: &StoredMediaMetadata,
+    ) -> Result<MetadataCandidatePage, MetadataCandidateError> {
+        let limit = 50;
+        let (rows, total) = self
+            .database
+            .list_pending_metadata_candidates_for_item_with_count(item_id, 0, limit)
+            .await?;
+        let items = rows
+            .into_iter()
+            .map(|row| candidate_view(row, Some(current)))
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(MetadataCandidatePage {
+            items,
+            total,
+            offset: 0,
+            limit,
+        })
+    }
+
+    pub(super) async fn list_pending_after_search(
+        &self,
+        item_id: &str,
+        current: &StoredMediaMetadata,
+        reuse_current_snapshot: bool,
+        automatic_match: bool,
+    ) -> Result<MetadataCandidatePage, MetadataCandidateError> {
+        let refreshed_current;
+        let current = if reuse_current_snapshot {
+            current
+        } else {
+            refreshed_current = self
+                .database
+                .find_media_item_metadata(item_id)
+                .await?
+                .ok_or(MetadataCandidateError::ItemNotFound)?;
+            &refreshed_current
+        };
+        if automatic_match {
+            let limit = 50;
+            let (rows, total) = self
+                .database
+                .list_best_pending_metadata_candidates_for_item(item_id, limit, 2)
+                .await?;
+            let items = rows
+                .into_iter()
+                .map(|row| candidate_view(row, Some(current)))
+                .collect::<Result<Vec<_>, _>>()?;
+            return Ok(MetadataCandidatePage {
+                items,
+                total,
+                offset: 0,
+                limit,
+            });
+        }
+        self.list_pending_for_current(item_id, current).await
+    }
+
+    /// Manual candidate searches reject items that are soft-deleted or whose library is
+    /// disabled. This used to fall out of the media-strategy lookup that also supplied the
+    /// (now removed) image-width policy; only its availability result remains. Automatic
+    /// plans already carry a resolved policy and deliberately skip this read.
+    pub(super) async fn ensure_candidate_item_available(
+        &self,
+        item_id: &str,
+        plan: MetadataRequestPlan,
+    ) -> Result<(), MetadataCandidateError> {
+        if plan.image_policy.is_some() {
+            return Ok(());
+        }
+        self.database
+            .find_item_media_strategy_settings(item_id)
+            .await?
+            .ok_or(MetadataCandidateError::ItemNotFound)?;
+        Ok(())
+    }
+
+    pub async fn search_and_store(
+        &self,
+        item_id: &str,
+        query: &str,
+        year: Option<i32>,
+        scraper: &ScraperProvider,
+    ) -> Result<MetadataCandidatePage, MetadataCandidateError> {
+        self.search_and_store_with_mode(
+            item_id,
+            query,
+            year,
+            scraper,
+            CandidateSearchOptions {
+                mode: CandidateSearchMode::Manual,
+                plan: MetadataRequestPlan::full(),
+                current: None,
+                explicit_provider_ids: None,
+            },
+        )
+        .await
+    }
+
+    pub async fn search_and_store_for_automatic_match(
+        &self,
+        item_id: &str,
+        query: &str,
+        year: Option<i32>,
+        scraper: &ScraperProvider,
+    ) -> Result<MetadataCandidatePage, MetadataCandidateError> {
+        self.search_and_store_for_automatic_match_with_plan(
+            item_id,
+            query,
+            year,
+            scraper,
+            MetadataRequestPlan::full(),
+        )
+        .await
+    }
+
+    /// Manual candidate search on the caller's snapshot of the item.
+    ///
+    /// `docs/PERFORMANCE-DB-AUDIT-HLS-SCRAPE-METADATA.md` S3: the manual entry point already read
+    /// the item (to reject `VIDEO` items), so the search must not read it a second time.
+    #[cfg(test)]
+    pub(crate) async fn search_and_store_for_current(
+        &self,
+        item_id: &str,
+        query: &str,
+        year: Option<i32>,
+        scraper: &ScraperProvider,
+        current: &StoredMediaMetadata,
+    ) -> Result<MetadataCandidatePage, MetadataCandidateError> {
+        self.search_and_store_for_current_with_provider_ids(
+            item_id,
+            Some(query),
+            year,
+            None,
+            scraper,
+            current,
+        )
+        .await
+    }
+
+    pub(crate) async fn search_and_store_for_current_with_provider_ids(
+        &self,
+        item_id: &str,
+        query: Option<&str>,
+        year: Option<i32>,
+        explicit_provider_ids: Option<&BTreeMap<String, String>>,
+        scraper: &ScraperProvider,
+        current: &StoredMediaMetadata,
+    ) -> Result<MetadataCandidatePage, MetadataCandidateError> {
+        self.search_and_store_with_mode(
+            item_id,
+            query.unwrap_or_default(),
+            year,
+            scraper,
+            CandidateSearchOptions {
+                mode: CandidateSearchMode::Manual,
+                plan: MetadataRequestPlan::full(),
+                current: Some(current),
+                explicit_provider_ids,
+            },
+        )
+        .await
+    }
+
+    pub(crate) async fn search_and_store_for_automatic_match_with_plan(
+        &self,
+        item_id: &str,
+        query: &str,
+        year: Option<i32>,
+        scraper: &ScraperProvider,
+        plan: MetadataRequestPlan,
+    ) -> Result<MetadataCandidatePage, MetadataCandidateError> {
+        self.search_and_store_with_mode(
+            item_id,
+            query,
+            year,
+            scraper,
+            CandidateSearchOptions {
+                mode: CandidateSearchMode::AutomaticReuse,
+                plan,
+                current: None,
+                explicit_provider_ids: None,
+            },
+        )
+        .await
+    }
+
+    pub(crate) async fn search_and_store_for_automatic_match_with_plan_for_current(
+        &self,
+        item_id: &str,
+        query: &str,
+        year: Option<i32>,
+        scraper: &ScraperProvider,
+        plan: MetadataRequestPlan,
+        current: &StoredMediaMetadata,
+    ) -> Result<MetadataCandidatePage, MetadataCandidateError> {
+        self.search_and_store_with_mode(
+            item_id,
+            query,
+            year,
+            scraper,
+            CandidateSearchOptions {
+                mode: CandidateSearchMode::AutomaticReuse,
+                plan,
+                current: Some(current),
+                explicit_provider_ids: None,
+            },
+        )
+        .await
+    }
+
+    pub(crate) async fn search_and_store_for_automatic_match_fresh_for_current(
+        &self,
+        item_id: &str,
+        query: &str,
+        year: Option<i32>,
+        scraper: &ScraperProvider,
+        current: &StoredMediaMetadata,
+    ) -> Result<MetadataCandidatePage, MetadataCandidateError> {
+        self.search_and_store_with_mode(
+            item_id,
+            query,
+            year,
+            scraper,
+            CandidateSearchOptions {
+                mode: CandidateSearchMode::AutomaticFresh,
+                plan: MetadataRequestPlan::full(),
+                current: Some(current),
+                explicit_provider_ids: None,
+            },
+        )
+        .await
+    }
+
+    pub(super) async fn search_and_store_with_mode(
+        &self,
+        item_id: &str,
+        query: &str,
+        year: Option<i32>,
+        scraper: &ScraperProvider,
+        options: CandidateSearchOptions<'_>,
+    ) -> Result<MetadataCandidatePage, MetadataCandidateError> {
+        let CandidateSearchOptions {
+            mode,
+            plan,
+            current,
+            explicit_provider_ids,
+        } = options;
+        let automatic_match = matches!(
+            mode,
+            CandidateSearchMode::AutomaticReuse | CandidateSearchMode::AutomaticFresh
+        );
+        let reuse_current_snapshot = current.is_some();
+        let fetched_current = if current.is_none() {
+            Some(
+                self.database
+                    .find_media_item_metadata(item_id)
+                    .await?
+                    .ok_or(MetadataCandidateError::ItemNotFound)?,
+            )
+        } else {
+            None
+        };
+        let current = current
+            .or(fetched_current.as_ref())
+            .ok_or(MetadataCandidateError::ItemNotFound)?;
+        if matches!(mode, CandidateSearchMode::AutomaticReuse)
+            && let Some(page) = self
+                .reuse_unexpired_automatic_candidates(item_id, current, scraper, plan)
+                .await?
+        {
+            return Ok(page);
+        }
+        let kind = match current.item_type.as_str() {
+            "MOVIE" => MediaKind::Movie,
+            "SERIES" => MediaKind::Series,
+            "SEASON" | "EPISODE" => {
+                return self
+                    .search_child_and_store(
+                        item_id,
+                        query,
+                        year,
+                        scraper,
+                        CandidateSearchContext {
+                            current,
+                            plan,
+                            reuse_current_snapshot,
+                            automatic_match,
+                        },
+                    )
+                    .await;
+            }
+            _ => return Err(MetadataCandidateError::InvalidSearch),
+        };
+        let explicit_direct_id = explicit_provider_ids
+            .and_then(|ids| provider_id_for_key(ids, scraper.provider_key()))
+            .map(str::trim)
+            .filter(|value| {
+                !value.is_empty()
+                    && value.chars().count() <= 128
+                    && !value.chars().any(char::is_control)
+            })
+            .map(str::to_owned);
+        let parsed = parse_media_name(query, kind);
+        let query = parsed
+            .as_ref()
+            .map(|value| value.title.as_str())
+            .unwrap_or_else(|| query.trim());
+        let year = year.or_else(|| parsed.as_ref().and_then(|value| value.production_year));
+        if explicit_direct_id.is_none() && (query.is_empty() || query.chars().count() > 128) {
+            return Err(MetadataCandidateError::InvalidSearch);
+        }
+        if year.is_some_and(|value| !(1800..=2200).contains(&value)) {
+            return Err(MetadataCandidateError::InvalidSearch);
+        }
+
+        let item_type = match kind {
+            MediaKind::Movie => crate::application::scraper::ScraperItemType::Movie,
+            MediaKind::Series => crate::application::scraper::ScraperItemType::Series,
+            MediaKind::Episode => return Err(MetadataCandidateError::InvalidSearch),
+        };
+        self.ensure_candidate_item_available(item_id, plan).await?;
+        let direct_provider_id = explicit_direct_id.or_else(|| {
+            selected_scraper_provider_id(current, scraper).filter(|_| {
+                if plan != MetadataRequestPlan::full() {
+                    return true;
+                }
+                let same_title = crate::application::media_matching::normalize_title(query)
+                    == crate::application::media_matching::normalize_title(&current.title);
+                let same_year =
+                    year.is_none_or(|year| current.production_year == Some(i64::from(year)));
+                same_title && same_year
+            })
+        });
+        let (response, direct_details) = if let Some(provider_id) = direct_provider_id.as_deref() {
+            let details = if plan.needs_metadata || plan == MetadataRequestPlan::full() {
+                Some(
+                    scraper
+                        .get_generic(ScraperGetRequest::new(item_type, provider_id, "zh-CN"))
+                        .await
+                        .map_err(MetadataCandidateError::Scraper)?,
+                )
+            } else {
+                None
+            };
+            let mut provider_ids = current_provider_ids(current);
+            if let Some(details) = details.as_ref() {
+                provider_ids.extend(details.provider_ids.clone());
+            }
+            provider_ids
+                .entry(scraper.provider_key().to_owned())
+                .or_insert_with(|| provider_id.to_owned());
+            (
+                ScraperSearchResponse {
+                    items: vec![ScraperSearchResult {
+                        item_type: Some(item_type.as_str().to_owned()),
+                        title: details
+                            .as_ref()
+                            .and_then(|value| value.title.clone())
+                            .or_else(|| Some(current.title.clone())),
+                        original_title: details
+                            .as_ref()
+                            .and_then(|value| value.original_title.clone())
+                            .or_else(|| current.original_title.clone()),
+                        overview: details
+                            .as_ref()
+                            .and_then(|value| value.overview.clone())
+                            .or_else(|| current.overview.clone()),
+                        production_year: details
+                            .as_ref()
+                            .and_then(|value| value.production_year)
+                            .or_else(|| {
+                                current
+                                    .production_year
+                                    .and_then(|value| i32::try_from(value).ok())
+                            }),
+                        premiere_date: details
+                            .as_ref()
+                            .and_then(|value| value.premiere_date.clone())
+                            .or_else(|| current.premiere_date.clone()),
+                        original_language: details
+                            .as_ref()
+                            .and_then(|value| value.original_language.clone())
+                            .or_else(|| current.original_language.clone()),
+                        provider_ids,
+                        ..ScraperSearchResult::default()
+                    }],
+                },
+                details,
+            )
+        } else {
+            (
+                search_generic(scraper, item_type, query, year, automatic_match)
+                    .await
+                    .map_err(MetadataCandidateError::Scraper)?,
+                None,
+            )
+        };
+        if automatic_match && response.items.is_empty() {
+            return Ok(empty_candidate_page());
+        }
+        let expires_at = candidate_expiry();
+        let automatic_search = matches!(
+            mode,
+            CandidateSearchMode::AutomaticReuse | CandidateSearchMode::AutomaticFresh
+        );
+        let mut results = response
+            .items
+            .into_iter()
+            .take(20)
+            .map(|result| {
+                let score = automatic_search.then(|| search_result_score(current, &result));
+                (result, score)
+            })
+            .collect::<Vec<_>>();
+        if automatic_search {
+            results.sort_by(|(_, left_score), (_, right_score)| {
+                right_score
+                    .unwrap_or_default()
+                    .total_cmp(&left_score.unwrap_or_default())
+            });
+            results.truncate(2);
+        }
+        let mut pending_candidates = Vec::with_capacity(results.len());
+        // One transaction for the whole loop (`docs/PERFORMANCE-DB-AUDIT-HLS-SCRAPE-METADATA.md`
+        // S1): each candidate used to commit its own capability rows. A failure while resolving a
+        // later candidate still commits what the earlier ones produced, so the flush runs before
+        // the error leaves this function.
+        let mut capability_writes = Vec::with_capacity(results.len());
+        for (result_index, (result, precomputed_score)) in results.into_iter().enumerate() {
+            let Some((provider, provider_id)) = scraper.selected_provider_entry(&result) else {
+                continue;
+            };
+            let provider = provider.to_owned();
+            let provider_id = provider_id.to_owned();
+            if matches!(
+                mode,
+                CandidateSearchMode::AutomaticReuse | CandidateSearchMode::AutomaticFresh
+            ) && result_index > 0
+                && !plan.needs_metadata
+                && plan != MetadataRequestPlan::full()
+            {
+                let score =
+                    precomputed_score.unwrap_or_else(|| search_result_score(current, &result));
+                let mut provider_ids = result.provider_ids.clone();
+                provider_ids
+                    .entry(scraper.provider_key().to_owned())
+                    .or_insert_with(|| provider_id.clone());
+                pending_candidates.push((
+                    CandidateMetadata {
+                        title: result
+                            .title
+                            .clone()
+                            .or_else(|| result.original_title.clone())
+                            .unwrap_or_else(|| query.to_owned()),
+                        original_title: result.original_title,
+                        overview: result.overview,
+                        tagline: None,
+                        website: None,
+                        release_date: result.premiere_date,
+                        end_date: None,
+                        status: None,
+                        set_name: None,
+                        set_id: None,
+                        collection_name: None,
+                        collection_provider_id: None,
+                        poster_url: result.image_url,
+                        backdrop_url: result.backdrop_image_url,
+                        production_year: result.production_year,
+                        rating: result.rating,
+                        original_language: result.original_language,
+                        runtime: None,
+                        votes: None,
+                        certification: None,
+                        countries: Vec::new(),
+                        genres: Vec::new(),
+                        studios: Vec::new(),
+                        provider_ids,
+                        directors: Vec::new(),
+                        writers: Vec::new(),
+                        trailers: Vec::new(),
+                        provider,
+                        provider_id,
+                        images: BTreeMap::new(),
+                        actors: Vec::new(),
+                        metadata_fetched: false,
+                        score: Some(score),
+                    },
+                    expires_at,
+                ));
+                continue;
+            }
+            let bundle = if direct_details.is_none()
+                && plan.capability_count() > 1
+                && matches!(
+                    item_type,
+                    crate::application::scraper::ScraperItemType::Movie
+                        | crate::application::scraper::ScraperItemType::Series
+                ) {
+                scraper
+                    .bundle_generic(ScraperGetRequest::new(
+                        item_type,
+                        provider_id.clone(),
+                        "zh-CN",
+                    ))
+                    .await
+                    .ok()
+            } else {
+                None
+            };
+            let details = if direct_details.is_some() {
+                direct_details.clone()
+            } else if let Some(bundle) = bundle.as_ref() {
+                Some(bundle.metadata.clone())
+            } else if plan.needs_metadata {
+                match scraper
+                    .get_generic(crate::application::scraper::ScraperGetRequest::new(
+                        item_type,
+                        provider_id.clone(),
+                        "zh-CN",
+                    ))
+                    .await
+                {
+                    Ok(details) => Some(details),
+                    Err(error) => {
+                        self.record_capability_writes(item_id, &capability_writes)
+                            .await?;
+                        return Err(MetadataCandidateError::Scraper(error));
+                    }
+                }
+            } else {
+                None
+            };
+            let title = result
+                .title
+                .clone()
+                .or_else(|| details.as_ref().and_then(|value| value.title.clone()))
+                .or_else(|| result.original_title.clone())
+                .unwrap_or_else(|| query.to_owned());
+            let mut capability_results = Vec::new();
+            let mut capability_failures = Vec::new();
+            let image_original_language = details
+                .as_ref()
+                .and_then(|value| value.original_language.clone())
+                .or_else(|| result.original_language.clone());
+            let (images_response, credits, external_ids, trailers) = if let Some(bundle) = bundle {
+                let bundle_images = bundle.images;
+                capability_results.extend([
+                    MetadataCapabilityResult {
+                        capability: CAPABILITY_CREDITS,
+                        has_data: !bundle.credits.cast.is_empty()
+                            || !bundle.credits.crew.is_empty(),
+                    },
+                    MetadataCapabilityResult {
+                        capability: CAPABILITY_EXTERNAL_IDS,
+                        has_data: !bundle.external_ids.provider_ids.is_empty(),
+                    },
+                    MetadataCapabilityResult {
+                        capability: CAPABILITY_TRAILERS,
+                        has_data: bundle.trailers.trailers.iter().any(|trailer| {
+                            trailer.url.as_deref().is_some_and(|url| !url.is_empty())
+                        }),
+                    },
+                ]);
+                (
+                    Some(bundle_images),
+                    bundle.credits,
+                    Some(bundle.external_ids),
+                    bundle
+                        .trailers
+                        .trailers
+                        .into_iter()
+                        .filter_map(|trailer| trailer.url)
+                        .collect(),
+                )
+            } else {
+                let (images_response, credits_result, external_ids_result, trailers_result) = tokio::join!(
+                    async {
+                        if plan.needs_images {
+                            let mut image_request =
+                                crate::application::scraper::ScraperImageRequest::new(
+                                    item_type,
+                                    provider_id.clone(),
+                                    "zh-CN",
+                                );
+                            image_request.original_language = image_original_language.clone();
+                            scraper.images_generic(image_request).await.ok()
+                        } else {
+                            None
+                        }
+                    },
+                    async {
+                        if (plan.needs_credits || plan.needs_actor_profiles)
+                            && matches!(
+                                item_type,
+                                crate::application::scraper::ScraperItemType::Movie
+                                    | crate::application::scraper::ScraperItemType::Series
+                            )
+                        {
+                            Some(
+                                scraper
+                                    .credits_generic(
+                                        crate::application::scraper::ScraperGetRequest::new(
+                                            item_type,
+                                            provider_id.clone(),
+                                            "zh-CN",
+                                        ),
+                                    )
+                                    .await,
+                            )
+                        } else {
+                            None
+                        }
+                    },
+                    async {
+                        if plan.needs_external_ids && item_type == ScraperItemType::Movie {
+                            Some(
+                                scraper
+                                    .external_ids_generic(ScraperGetRequest::new(
+                                        item_type,
+                                        provider_id.clone(),
+                                        "zh-CN",
+                                    ))
+                                    .await,
+                            )
+                        } else {
+                            None
+                        }
+                    },
+                    async {
+                        if plan.needs_trailers
+                            && matches!(item_type, ScraperItemType::Movie | ScraperItemType::Series)
+                        {
+                            Some(
+                                scraper
+                                    .trailers_generic(ScraperGetRequest::new(
+                                        item_type,
+                                        provider_id.clone(),
+                                        "zh-CN",
+                                    ))
+                                    .await,
+                            )
+                        } else {
+                            None
+                        }
+                    }
+                );
+                let credits = match credits_result {
+                    Some(Ok(value)) => {
+                        capability_results.push(MetadataCapabilityResult {
+                            capability: CAPABILITY_CREDITS,
+                            has_data: !value.cast.is_empty() || !value.crew.is_empty(),
+                        });
+                        value
+                    }
+                    Some(Err(error)) => {
+                        capability_failures.push((CAPABILITY_CREDITS, error));
+                        crate::application::scraper::ScraperCreditsResponse::default()
+                    }
+                    None => crate::application::scraper::ScraperCreditsResponse::default(),
+                };
+                let external_ids = match external_ids_result {
+                    Some(Ok(value)) => {
+                        capability_results.push(MetadataCapabilityResult {
+                            capability: CAPABILITY_EXTERNAL_IDS,
+                            has_data: !value.provider_ids.is_empty(),
+                        });
+                        Some(value)
+                    }
+                    Some(Err(error)) => {
+                        capability_failures.push((CAPABILITY_EXTERNAL_IDS, error));
+                        None
+                    }
+                    None => None,
+                };
+                let trailers = match trailers_result {
+                    Some(Ok(response)) => {
+                        let trailers = response
+                            .trailers
+                            .into_iter()
+                            .filter_map(|trailer| trailer.url)
+                            .collect::<Vec<_>>();
+                        capability_results.push(MetadataCapabilityResult {
+                            capability: CAPABILITY_TRAILERS,
+                            has_data: !trailers.is_empty(),
+                        });
+                        trailers
+                    }
+                    Some(Err(error)) => {
+                        capability_failures.push((CAPABILITY_TRAILERS, error));
+                        Vec::new()
+                    }
+                    None => Vec::new(),
+                };
+                (images_response, credits, external_ids, trailers)
+            };
+            let now = current_unix_timestamp();
+            let mut transient_capability_failures = Vec::new();
+            for (capability, error) in capability_failures {
+                if capability_error_is_permanent(&error) {
+                    capability_results.push(MetadataCapabilityResult {
+                        capability,
+                        has_data: false,
+                    });
+                } else {
+                    transient_capability_failures.push(capability);
+                }
+            }
+            if !capability_results.is_empty() || !transient_capability_failures.is_empty() {
+                capability_writes.push(MetadataCapabilityWrite {
+                    provider: scraper.provider_key().to_owned(),
+                    provider_id: provider_id.clone(),
+                    results: capability_results,
+                    transient_failures: transient_capability_failures,
+                    now,
+                });
+            }
+            if plan.needs_images
+                && images_response
+                    .as_ref()
+                    .is_some_and(|response| response.images.is_empty())
+                && let Err(error) = self
+                    .record_explicitly_unavailable_images(
+                        item_id,
+                        scraper,
+                        &provider_id,
+                        details
+                            .as_ref()
+                            .and_then(|value| value.poster_url.as_deref()),
+                        details
+                            .as_ref()
+                            .and_then(|value| value.backdrop_url.as_deref()),
+                    )
+                    .await
+            {
+                self.record_capability_writes(item_id, &capability_writes)
+                    .await?;
+                return Err(error);
+            }
+            let actors = generic_candidate_actors(&credits.cast);
+            let mut provider_ids = details
+                .as_ref()
+                .map(|value| value.provider_ids.clone())
+                .unwrap_or_default();
+            provider_ids
+                .entry(scraper.provider_key().to_owned())
+                .or_insert_with(|| provider_id.clone());
+            if let Some(external_ids) = external_ids {
+                provider_ids.extend(external_ids.provider_ids);
+            }
+            pending_candidates.push((
+                CandidateMetadata {
+                    title,
+                    original_title: details
+                        .as_ref()
+                        .and_then(|value| value.original_title.clone())
+                        .or(result.original_title),
+                    overview: details
+                        .as_ref()
+                        .and_then(|value| value.overview.clone())
+                        .or(result.overview),
+                    tagline: details.as_ref().and_then(|value| value.tagline.clone()),
+                    website: details.as_ref().and_then(|value| value.website.clone()),
+                    release_date: details
+                        .as_ref()
+                        .and_then(|value| value.premiere_date.clone())
+                        .or(result.premiere_date),
+                    end_date: details.as_ref().and_then(|value| value.end_date.clone()),
+                    status: details.as_ref().and_then(|value| value.status.clone()),
+                    set_name: details.as_ref().and_then(|value| value.set_name.clone()),
+                    set_id: details.as_ref().and_then(|value| value.set_id.clone()),
+                    collection_name: details
+                        .as_ref()
+                        .and_then(|value| value.collection.as_ref()?.name.clone()),
+                    collection_provider_id: details
+                        .as_ref()
+                        .and_then(|value| value.collection.as_ref()?.provider_id.clone()),
+                    poster_url: details.as_ref().and_then(|value| value.poster_url.clone()),
+                    backdrop_url: details
+                        .as_ref()
+                        .and_then(|value| value.backdrop_url.clone()),
+                    production_year: details
+                        .as_ref()
+                        .and_then(|value| value.production_year)
+                        .or(result.production_year),
+                    rating: details
+                        .as_ref()
+                        .and_then(|value| value.rating)
+                        .or(result.rating),
+                    original_language: details
+                        .as_ref()
+                        .and_then(|value| value.original_language.clone())
+                        .or(result.original_language),
+                    runtime: details.as_ref().and_then(|value| value.runtime),
+                    votes: details.as_ref().and_then(|value| value.votes),
+                    certification: details
+                        .as_ref()
+                        .and_then(|value| value.certification.clone()),
+                    countries: details
+                        .as_ref()
+                        .map(|value| value.countries.clone())
+                        .unwrap_or_default(),
+                    genres: details
+                        .as_ref()
+                        .map(|value| value.genres.clone())
+                        .unwrap_or_default(),
+                    studios: details
+                        .as_ref()
+                        .map(|value| value.studios.clone())
+                        .unwrap_or_default(),
+                    provider_ids,
+                    directors: generic_candidate_crew(&credits.crew, CrewRole::Director),
+                    writers: generic_candidate_crew(&credits.crew, CrewRole::Writer),
+                    trailers,
+                    provider,
+                    provider_id,
+                    images: images_response
+                        .as_ref()
+                        .map(|response| candidate_images_by_type(&response.images, item_type))
+                        .unwrap_or_default(),
+                    actors,
+                    metadata_fetched: details.is_some(),
+                    score: direct_provider_id.as_ref().map(|_| 100.0),
+                },
+                expires_at,
+            ));
+        }
+        self.record_capability_writes(item_id, &capability_writes)
+            .await?;
+        self.store_candidates(item_id, current, pending_candidates)
+            .await?;
+        self.list_pending_after_search(item_id, current, reuse_current_snapshot, automatic_match)
+            .await
+    }
+
+    /// Commits every candidate's capability rows in one transaction.
+    ///
+    /// The candidate loop collects `(provider, provider_id)` writes and calls this once, so a
+    /// manual search of 20 results costs one metadata write transaction instead of one per
+    /// result (`docs/PERFORMANCE-DB-AUDIT-HLS-SCRAPE-METADATA.md` S1).
+    pub(super) async fn record_capability_writes(
+        &self,
+        item_id: &str,
+        writes: &[MetadataCapabilityWrite<'_>],
+    ) -> Result<(), MetadataCandidateError> {
+        self.database
+            .record_metadata_capability_writes(item_id, writes)
+            .await
+            .map_err(MetadataCandidateError::Storage)
+    }
+
+    pub(super) async fn reuse_unexpired_automatic_candidates(
+        &self,
+        item_id: &str,
+        current: &StoredMediaMetadata,
+        scraper: &ScraperProvider,
+        plan: MetadataRequestPlan,
+    ) -> Result<Option<MetadataCandidatePage>, MetadataCandidateError> {
+        let provider_key = provider_key_from_plugin_id(scraper.provider_key());
+        let mut rows = self
+            .database
+            .list_unexpired_pending_metadata_candidates_for_item(item_id, &provider_key, 50)
+            .await?;
+        rows.retain(|row| provider_key_from_plugin_id(&row.provider) == provider_key);
+        rows.truncate(2);
+        if rows.is_empty() {
+            return Ok(None);
+        }
+        let mut candidate_values = Vec::with_capacity(rows.len());
+        if plan.needs_metadata {
+            let item_type = match current.item_type.as_str() {
+                "MOVIE" => ScraperItemType::Movie,
+                "SERIES" => ScraperItemType::Series,
+                _ => return Ok(None),
+            };
+            for row in &mut rows {
+                let mut value =
+                    serde_json::from_str::<Value>(&row.candidate_json).map_err(|error| {
+                        MetadataCandidateError::InvalidCandidateJson(error.to_string())
+                    })?;
+                if !Self::candidate_metadata_was_fetched(&value) {
+                    let details = scraper
+                        .get_generic(ScraperGetRequest::new(
+                            item_type,
+                            row.provider_id.clone(),
+                            "zh-CN",
+                        ))
+                        .await
+                        .map_err(MetadataCandidateError::Scraper)?;
+                    value = Self::merge_scraper_metadata_into_candidate(value, &details)?;
+                    let candidate_json = serde_json::to_string(&value).map_err(|error| {
+                        MetadataCandidateError::InvalidCandidateJson(error.to_string())
+                    })?;
+                    if !self
+                        .database
+                        .update_pending_metadata_candidate_json(item_id, &row.id, &candidate_json)
+                        .await?
+                    {
+                        return Ok(None);
+                    }
+                    row.candidate_json = candidate_json;
+                }
+                candidate_values.push(Some(value));
+            }
+        }
+        let items = rows
+            .into_iter()
+            .enumerate()
+            .map(|(index, row)| {
+                let candidate = candidate_values.get_mut(index).and_then(Option::take);
+                match candidate {
+                    Some(candidate) => Ok(candidate_view_with_value(row, Some(current), candidate)),
+                    None => candidate_view(row, Some(current)),
+                }
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let total = i64::try_from(items.len()).unwrap_or(i64::MAX);
+        Ok(Some(MetadataCandidatePage {
+            items,
+            total,
+            offset: 0,
+            limit: 50,
+        }))
+    }
+
+    pub(super) fn candidate_metadata_was_fetched(candidate: &Value) -> bool {
+        candidate
+            .get("metadataFetched")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+            && candidate
+                .get("metadataDetailsVersion")
+                .and_then(Value::as_u64)
+                .is_some_and(|version| version >= CANDIDATE_METADATA_DETAILS_VERSION)
+    }
+
+    pub(super) fn merge_scraper_metadata_into_candidate(
+        mut value: Value,
+        details: &ScraperMetadata,
+    ) -> Result<Value, MetadataCandidateError> {
+        let mut provider_ids = candidate_provider_ids(&value)
+            .map_err(|error| MetadataCandidateError::InvalidCandidateJson(error.to_string()))?;
+        provider_ids.extend(details.provider_ids.clone());
+        let object = value.as_object_mut().ok_or_else(|| {
+            MetadataCandidateError::InvalidCandidateJson("candidate must be an object".to_owned())
+        })?;
+
+        macro_rules! set_optional {
+            ($field:ident, $key:literal) => {
+                if let Some(value) = details.$field.as_ref() {
+                    object.insert($key.to_owned(), json!(value));
+                }
+            };
+        }
+        set_optional!(title, "title");
+        set_optional!(original_title, "originalTitle");
+        set_optional!(overview, "overview");
+        set_optional!(tagline, "tagline");
+        set_optional!(website, "website");
+        set_optional!(production_year, "productionYear");
+        set_optional!(rating, "rating");
+        set_optional!(votes, "votes");
+        set_optional!(runtime, "runtime");
+        set_optional!(premiere_date, "premiereDate");
+        set_optional!(original_language, "originalLanguage");
+        set_optional!(end_date, "endDate");
+        set_optional!(status, "status");
+        set_optional!(set_name, "setName");
+        set_optional!(set_id, "setId");
+        set_optional!(poster_url, "posterUrl");
+        set_optional!(backdrop_url, "backdropUrl");
+        set_optional!(certification, "certification");
+        if !details.genres.is_empty() {
+            object.insert("genres".to_owned(), json!(details.genres));
+        }
+        if !details.countries.is_empty() {
+            object.insert("countries".to_owned(), json!(details.countries));
+        }
+        if !details.studios.is_empty() {
+            object.insert("studios".to_owned(), json!(details.studios));
+        }
+        object.insert("providerIds".to_owned(), json!(provider_ids));
+        object.insert("metadataFetched".to_owned(), Value::Bool(true));
+        object.insert(
+            "metadataDetailsVersion".to_owned(),
+            Value::from(CANDIDATE_METADATA_DETAILS_VERSION),
+        );
+        Ok(value)
+    }
+
+    pub(super) async fn search_child_and_store(
+        &self,
+        item_id: &str,
+        query: &str,
+        year: Option<i32>,
+        scraper: &ScraperProvider,
+        context: CandidateSearchContext<'_>,
+    ) -> Result<MetadataCandidatePage, MetadataCandidateError> {
+        let CandidateSearchContext {
+            current,
+            plan,
+            reuse_current_snapshot,
+            automatic_match,
+        } = context;
+        let item_type = match current.item_type.as_str() {
+            "SEASON" => ScraperItemType::Season,
+            "EPISODE" => ScraperItemType::Episode,
+            _ => return Err(MetadataCandidateError::InvalidSearch),
+        };
+        self.ensure_candidate_item_available(item_id, plan).await?;
+        let season_number = current
+            .season_number
+            .and_then(|value| i32::try_from(value).ok())
+            .filter(|value| (-1..=1000).contains(value))
+            .ok_or(MetadataCandidateError::InvalidSearch)?;
+        let episode_number = match item_type {
+            ScraperItemType::Episode => Some(
+                current
+                    .episode_number
+                    .and_then(|value| i32::try_from(value).ok())
+                    .filter(|value| (0..=10000).contains(value))
+                    .ok_or(MetadataCandidateError::InvalidSearch)?,
+            ),
+            ScraperItemType::Season => None,
+            _ => None,
+        };
+        let raw_series_query = current
+            .series_title
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .unwrap_or(query.trim());
+        let parsed = parse_media_name(raw_series_query, MediaKind::Series);
+        let series_query = parsed
+            .as_ref()
+            .map(|value| value.title.as_str())
+            .unwrap_or_else(|| raw_series_query.trim());
+        let series_year = year.or_else(|| {
+            current
+                .series_production_year
+                .and_then(|value| i32::try_from(value).ok())
+        });
+        if series_query.is_empty() || series_query.chars().count() > 128 {
+            return Err(MetadataCandidateError::InvalidSearch);
+        }
+        if series_year.is_some_and(|value| !(1800..=2200).contains(&value)) {
+            return Err(MetadataCandidateError::InvalidSearch);
+        }
+
+        let parents = self
+            .parent_providers(current, scraper, series_query, series_year, automatic_match)
+            .await?;
+        if parents.is_empty() {
+            if automatic_match {
+                return Ok(empty_candidate_page());
+            }
+            return Err(MetadataCandidateError::Scraper(ScraperError::Provider(
+                "series scraper returned no candidates".to_owned(),
+            )));
+        }
+        let expires_at = candidate_expiry();
+        let mut stored_candidates = Vec::with_capacity(parents.len());
+        let mut last_error = None;
+        for parent in parents {
+            let request = match item_type {
+                ScraperItemType::Season => {
+                    ScraperGetRequest::for_season(&parent.provider_id, season_number, "zh-CN")
+                }
+                ScraperItemType::Episode => ScraperGetRequest::for_episode(
+                    &parent.provider_id,
+                    season_number,
+                    episode_number.unwrap_or_default(),
+                    "zh-CN",
+                ),
+                _ => continue,
+            };
+            let selected_child_provider_id = selected_scraper_provider_id(current, scraper);
+            let metadata = if plan.needs_metadata || selected_child_provider_id.is_none() {
+                match scraper.get_generic(request).await {
+                    Ok(metadata) => metadata,
+                    Err(error) => {
+                        last_error = Some(error.to_string());
+                        continue;
+                    }
+                }
+            } else {
+                ScraperMetadata {
+                    item_type: Some(item_type.as_str().to_owned()),
+                    title: Some(current.title.clone()),
+                    original_title: current.original_title.clone(),
+                    overview: current.overview.clone(),
+                    production_year: current
+                        .production_year
+                        .and_then(|value| i32::try_from(value).ok()),
+                    premiere_date: current.premiere_date.clone(),
+                    original_language: current.original_language.clone(),
+                    provider_ids: current_provider_ids(current),
+                    ..ScraperMetadata::default()
+                }
+            };
+            let metadata_fetched = plan.needs_metadata || selected_child_provider_id.is_none();
+            let Some(provider_id) = selected_child_provider_id
+                .or_else(|| selected_metadata_provider_id(&metadata, &parent.provider))
+            else {
+                continue;
+            };
+            let images_response = if plan.needs_images {
+                let mut image_request =
+                    ScraperImageRequest::new(item_type, &parent.provider_id, "zh-CN");
+                image_request.original_language = current
+                    .original_language
+                    .clone()
+                    .or_else(|| metadata.original_language.clone());
+                image_request.season_number = Some(season_number);
+                image_request.episode_number = episode_number;
+                scraper.images_generic(image_request).await.ok()
+            } else {
+                None
+            };
+            if images_response
+                .as_ref()
+                .is_some_and(|response| response.images.is_empty())
+            {
+                self.record_explicitly_unavailable_images(
+                    item_id,
+                    scraper,
+                    &parent.provider_id,
+                    metadata.poster_url.as_deref(),
+                    metadata.backdrop_url.as_deref(),
+                )
+                .await?;
+            }
+            let images = images_response.unwrap_or_default();
+            let title = metadata
+                .title
+                .clone()
+                .or_else(|| metadata.original_title.clone())
+                .unwrap_or_else(|| current.title.clone());
+            let mut provider_ids = metadata.provider_ids;
+            provider_ids
+                .entry(parent.provider.clone())
+                .or_insert_with(|| parent.provider_id.clone());
+            stored_candidates.push((
+                CandidateMetadata {
+                    title,
+                    original_title: metadata.original_title,
+                    overview: metadata.overview,
+                    release_date: metadata.premiere_date,
+                    end_date: metadata.end_date,
+                    status: metadata.status,
+                    production_year: metadata.production_year,
+                    rating: metadata.rating,
+                    original_language: metadata.original_language,
+                    tagline: metadata.tagline,
+                    website: metadata.website,
+                    set_name: metadata.set_name,
+                    set_id: metadata.set_id,
+                    collection_name: metadata
+                        .collection
+                        .as_ref()
+                        .and_then(|collection| collection.name.clone()),
+                    collection_provider_id: metadata
+                        .collection
+                        .as_ref()
+                        .and_then(|collection| collection.provider_id.clone()),
+                    poster_url: metadata.poster_url,
+                    backdrop_url: metadata.backdrop_url,
+                    runtime: metadata.runtime,
+                    votes: metadata.votes,
+                    certification: metadata.certification,
+                    countries: metadata.countries,
+                    genres: metadata.genres,
+                    studios: metadata.studios,
+                    provider_ids,
+                    directors: Vec::new(),
+                    writers: Vec::new(),
+                    trailers: Vec::new(),
+                    provider: parent.provider,
+                    provider_id,
+                    images: candidate_images_by_type(&images.images, item_type),
+                    actors: Vec::new(),
+                    metadata_fetched,
+                    score: Some(parent.score),
+                },
+                expires_at,
+            ));
+        }
+        if stored_candidates.is_empty() {
+            return Err(MetadataCandidateError::Scraper(ScraperError::Provider(
+                last_error.unwrap_or_else(|| "scraper returned no child metadata".to_owned()),
+            )));
+        }
+        self.store_candidates(item_id, current, stored_candidates)
+            .await?;
+        self.list_pending_after_search(item_id, current, reuse_current_snapshot, automatic_match)
+            .await
+    }
+
+    pub(super) async fn parent_providers(
+        &self,
+        current: &StoredMediaMetadata,
+        scraper: &ScraperProvider,
+        series_query: &str,
+        series_year: Option<i32>,
+        allow_empty_result: bool,
+    ) -> Result<Vec<ParentProvider>, MetadataCandidateError> {
+        if let (Some(provider), Some(provider_id)) = (
+            current.series_provider_name.as_deref(),
+            current.series_provider_id.as_deref(),
+        ) {
+            return Ok(vec![ParentProvider {
+                provider: provider.to_owned(),
+                provider_id: provider_id.to_owned(),
+                score: 100.0,
+            }]);
+        }
+        if let Some(series_item_id) = current.series_item_id.as_deref() {
+            let candidates = self
+                .database
+                .list_pending_metadata_candidates_for_item(series_item_id, None, 0, 20)
+                .await?;
+            // Keep each child bounded to one parent identity; alternatives remain on the series.
+            if let Some(candidate) = candidates
+                .into_iter()
+                .max_by(|left, right| left.score.total_cmp(&right.score))
+            {
+                return Ok(vec![ParentProvider {
+                    provider: candidate.provider,
+                    provider_id: candidate.provider_id,
+                    score: candidate.score,
+                }]);
+            }
+        }
+        let response = search_generic(
+            scraper,
+            ScraperItemType::Series,
+            series_query,
+            series_year,
+            allow_empty_result,
+        )
+        .await
+        .map_err(MetadataCandidateError::Scraper)?;
+        let best = response
+            .items
+            .into_iter()
+            .filter_map(|result| {
+                let (provider, provider_id) = scraper.selected_provider_entry(&result)?;
+                Some(ParentProvider {
+                    provider: provider.to_owned(),
+                    provider_id: provider_id.to_owned(),
+                    score: metadata_match_score(
+                        current.series_title.as_deref().unwrap_or(series_query),
+                        current.series_production_year,
+                        result.title.as_deref(),
+                        result.original_title.as_deref(),
+                        result.production_year,
+                    ),
+                })
+            })
+            .max_by(|left, right| left.score.total_cmp(&right.score));
+        Ok(best.into_iter().collect())
+    }
+
+    pub(super) async fn store_candidates(
+        &self,
+        item_id: &str,
+        current: &StoredMediaMetadata,
+        candidates: Vec<(CandidateMetadata, Option<i64>)>,
+    ) -> Result<(), MetadataCandidateError> {
+        let prepared = candidates
+            .into_iter()
+            .map(|(candidate, expires_at)| {
+                let score = candidate.score.unwrap_or_else(|| {
+                    metadata_match_score(
+                        &current.title,
+                        current.production_year,
+                        Some(&candidate.title),
+                        candidate.original_title.as_deref(),
+                        candidate.production_year,
+                    )
+                });
+                let provider = candidate.provider.clone();
+                let provider_id = candidate.provider_id.clone();
+                let candidate_json = json!({
+                    "title": candidate.title,
+                    "originalTitle": candidate.original_title,
+                    "overview": candidate.overview,
+                    "tagline": candidate.tagline,
+                    "website": candidate.website,
+                    "releaseDate": candidate.release_date,
+                    "premiereDate": candidate.release_date,
+                    "endDate": candidate.end_date,
+                    "status": candidate.status,
+                    "setName": candidate.set_name,
+                    "setId": candidate.set_id,
+                    "collectionName": candidate.collection_name,
+                    "collectionProviderId": candidate.collection_provider_id,
+                    "posterUrl": candidate.poster_url,
+                    "backdropUrl": candidate.backdrop_url,
+                    "productionYear": candidate.production_year,
+                    "rating": candidate.rating,
+                    "votes": candidate.votes,
+                    "runtime": candidate.runtime,
+                    "certification": candidate.certification,
+                    "countries": candidate.countries,
+                    "genres": candidate.genres,
+                    "studios": candidate.studios,
+                    "providerIds": candidate.provider_ids,
+                    "directors": candidate.directors,
+                    "writers": candidate.writers,
+                    "trailers": candidate.trailers,
+                    "originalLanguage": candidate.original_language,
+                    "images": candidate.images,
+                    "actors": candidate.actors,
+                    "metadataFetched": candidate.metadata_fetched,
+                    "metadataDetailsVersion": candidate
+                        .metadata_fetched
+                        .then_some(CANDIDATE_METADATA_DETAILS_VERSION),
+                })
+                .to_string();
+                PreparedMetadataCandidate {
+                    id: uuid::Uuid::now_v7().to_string(),
+                    provider,
+                    provider_id,
+                    candidate_json,
+                    score,
+                    expires_at,
+                }
+            })
+            .collect::<Vec<_>>();
+        let inputs = prepared
+            .iter()
+            .map(|candidate| NewMetadataCandidate {
+                id: &candidate.id,
+                item_id,
+                provider: &candidate.provider,
+                provider_id: &candidate.provider_id,
+                candidate_json: &candidate.candidate_json,
+                score: candidate.score,
+                expires_at: candidate.expires_at,
+            })
+            .collect::<Vec<_>>();
+        self.database
+            .insert_metadata_candidates(&inputs)
+            .await
+            .map_err(MetadataCandidateError::Storage)
+    }
+
+    pub(super) async fn record_explicitly_unavailable_images(
+        &self,
+        item_id: &str,
+        scraper: &ScraperProvider,
+        provider_id: &str,
+        poster_url: Option<&str>,
+        backdrop_url: Option<&str>,
+    ) -> Result<(), MetadataCandidateError> {
+        let image_types = explicitly_unavailable_image_types(poster_url, backdrop_url);
+        if image_types.is_empty() {
+            return Ok(());
+        }
+        let sources = [
+            scraper.plugin_id().unwrap_or(scraper.provider_key()),
+            scraper.provider_key(),
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect::<BTreeSet<_>>();
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .ok()
+            .and_then(|duration| i64::try_from(duration.as_secs()).ok())
+            .unwrap_or_default();
+        let mut candidate_keys = Vec::with_capacity(sources.len() * image_types.len());
+        for source in &sources {
+            for image_type in &image_types {
+                candidate_keys.push((
+                    *image_type,
+                    image_no_candidate_key(source, image_type, provider_id),
+                ));
+            }
+        }
+        let unavailable = candidate_keys
+            .iter()
+            .map(|(image_type, candidate_key)| MetadataImageUnavailable {
+                image_type,
+                candidate_key,
+            })
+            .collect::<Vec<_>>();
+        self.database
+            .mark_metadata_images_unavailable(item_id, &unavailable, now)
+            .await
+            .map_err(MetadataCandidateError::Storage)
+    }
+}
+
+/// Image types an empty typed-image response may mark as unavailable for good.
+///
+/// An empty `metadata.images` result only means the provider has no *typed* image entries. When
+/// the same response's metadata payload still carries a poster or backdrop URL, that artwork is
+/// not missing: the candidate keeps the URL and Lux downloads it as a fallback. Recording
+/// `NO_IMAGE` for those types would drop the artwork and make every later fill-missing run skip
+/// the item, because the missing image is treated as settled.
+pub(super) fn explicitly_unavailable_image_types(
+    poster_url: Option<&str>,
+    backdrop_url: Option<&str>,
+) -> Vec<&'static str> {
+    let has_poster = poster_url.is_some_and(|url| !url.trim().is_empty());
+    let has_backdrop = backdrop_url.is_some_and(|url| !url.trim().is_empty());
+    SCRAPER_IMAGE_TYPES
+        .into_iter()
+        .filter(|image_type| match *image_type {
+            // `Primary` typed images feed both POSTER and DISC (DISC only as a fallback for an
+            // item that has no disc artwork), so a poster URL covers both.
+            "POSTER" | "DISC" => !has_poster,
+            // `Backdrop` typed images feed FANART/THUMB/BANNER/ART/WALLPAPER.
+            "FANART" | "THUMB" | "BANNER" | "ART" | "WALLPAPER" => !has_backdrop,
+            _ => true,
+        })
+        .collect()
+}
+
+pub(super) struct CandidateMetadata {
+    pub(super) title: String,
+    pub(super) original_title: Option<String>,
+    pub(super) overview: Option<String>,
+    pub(super) tagline: Option<String>,
+    pub(super) website: Option<String>,
+    pub(super) release_date: Option<String>,
+    pub(super) end_date: Option<String>,
+    pub(super) status: Option<String>,
+    pub(super) set_name: Option<String>,
+    pub(super) set_id: Option<String>,
+    pub(super) collection_name: Option<String>,
+    pub(super) collection_provider_id: Option<String>,
+    pub(super) poster_url: Option<String>,
+    pub(super) backdrop_url: Option<String>,
+    pub(super) production_year: Option<i32>,
+    pub(super) rating: Option<f64>,
+    pub(super) original_language: Option<String>,
+    pub(super) runtime: Option<i32>,
+    pub(super) votes: Option<i64>,
+    pub(super) certification: Option<String>,
+    pub(super) countries: Vec<String>,
+    pub(super) genres: Vec<String>,
+    pub(super) studios: Vec<String>,
+    pub(super) provider_ids: BTreeMap<String, String>,
+    pub(super) directors: Vec<MovieNfoCredit>,
+    pub(super) writers: Vec<MovieNfoCredit>,
+    pub(super) trailers: Vec<String>,
+    pub(super) provider: String,
+    pub(super) provider_id: String,
+    pub(super) images: BTreeMap<String, Vec<String>>,
+    pub(super) actors: Vec<ActorCredit>,
+    pub(super) metadata_fetched: bool,
+    pub(super) score: Option<f64>,
+}
+
+pub(super) struct PreparedMetadataCandidate {
+    pub(super) id: String,
+    pub(super) provider: String,
+    pub(super) provider_id: String,
+    pub(super) candidate_json: String,
+    pub(super) score: f64,
+    pub(super) expires_at: Option<i64>,
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum CandidateSearchMode {
+    Manual,
+    AutomaticReuse,
+    AutomaticFresh,
+}
+
+pub(super) struct CandidateSearchOptions<'a> {
+    pub(super) mode: CandidateSearchMode,
+    pub(super) plan: MetadataRequestPlan,
+    pub(super) current: Option<&'a StoredMediaMetadata>,
+    pub(super) explicit_provider_ids: Option<&'a BTreeMap<String, String>>,
+}
+
+pub(super) struct CandidateSearchContext<'a> {
+    pub(super) current: &'a StoredMediaMetadata,
+    pub(super) plan: MetadataRequestPlan,
+    pub(super) reuse_current_snapshot: bool,
+    pub(super) automatic_match: bool,
+}
+
+pub(super) struct ParentProvider {
+    pub(super) provider: String,
+    pub(super) provider_id: String,
+    pub(super) score: f64,
+}
+
+pub(super) async fn search_generic(
+    scraper: &ScraperProvider,
+    item_type: crate::application::scraper::ScraperItemType,
+    query: &str,
+    year: Option<i32>,
+    allow_empty_result: bool,
+) -> Result<
+    crate::application::scraper::ScraperSearchResponse,
+    crate::application::scraper::ScraperError,
+> {
+    let terms = title_candidates(query);
+    let years = match year {
+        Some(year) => vec![Some(year), None],
+        None => vec![None],
+    };
+    let mut last_empty_response = None;
+    for search_year in years {
+        for term in &terms {
+            let response = scraper
+                .search_generic(crate::application::scraper::ScraperSearchRequest::new(
+                    item_type,
+                    term,
+                    search_year,
+                    "zh-CN",
+                ))
+                .await?;
+            if !response.items.is_empty() {
+                return Ok(response);
+            }
+            last_empty_response = Some(response);
+        }
+    }
+    if allow_empty_result {
+        return Ok(last_empty_response.unwrap_or_default());
+    }
+    Err(crate::application::scraper::ScraperError::Provider(
+        "scraper returned no candidates".to_owned(),
+    ))
+}
+
+pub(super) fn empty_candidate_page() -> MetadataCandidatePage {
+    MetadataCandidatePage {
+        items: Vec::new(),
+        total: 0,
+        offset: 0,
+        limit: 50,
+    }
+}
+
+pub(super) fn candidate_expiry() -> Option<i64> {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .and_then(|duration| i64::try_from(duration.as_secs()).ok())
+        .and_then(|now| now.checked_add(24 * 60 * 60))
+}
+
+pub(super) fn current_unix_timestamp() -> i64 {
+    crate::clock::unix_timestamp()
+}
+
+pub(super) fn capability_error_is_permanent(error: &ScraperError) -> bool {
+    match error {
+        ScraperError::UnsupportedCapability(_) => true,
+        ScraperError::Provider(message) => {
+            let message = message.to_ascii_lowercase();
+            message.contains("not found") || message.contains("404")
+        }
+        _ => false,
+    }
+}
+
+pub(super) fn selected_metadata_provider_id(
+    metadata: &ScraperMetadata,
+    provider: &str,
+) -> Option<String> {
+    let short_provider = provider.rsplit(['.', ':', '/']).next().unwrap_or(provider);
+    metadata
+        .provider_id(provider)
+        .or_else(|| {
+            (short_provider != provider)
+                .then(|| metadata.provider_id(short_provider))
+                .flatten()
+        })
+        .map(str::to_owned)
+}
+
+pub(super) fn current_provider_ids(current: &StoredMediaMetadata) -> BTreeMap<String, String> {
+    current
+        .provider_ids_json
+        .as_deref()
+        .and_then(|value| serde_json::from_str(value).ok())
+        .unwrap_or_default()
+}
+
+pub(super) fn insert_provider_id_if_missing(
+    provider_ids: &mut BTreeMap<String, String>,
+    provider: &str,
+    provider_id: &str,
+) {
+    if provider_ids
+        .keys()
+        .any(|key| key.eq_ignore_ascii_case(provider))
+    {
+        return;
+    }
+    provider_ids.insert(provider.to_ascii_lowercase(), provider_id.to_owned());
+}
+
+/// Candidate payloads carry the identity Lux resolved itself, so they win over any provider id
+/// read from a sidecar NFO. Removing the old key before inserting also covers case variants such
+/// as `Imdb` versus `imdb`.
+pub(super) fn replace_provider_id_with_candidate(
+    provider_ids: &mut BTreeMap<String, String>,
+    provider: &str,
+    provider_id: &str,
+) {
+    let provider = provider.trim();
+    let provider_id = provider_id.trim();
+    if provider.is_empty() || provider_id.is_empty() {
+        return;
+    }
+    provider_ids.retain(|key, _| !key.eq_ignore_ascii_case(provider));
+    provider_ids.insert(provider.to_owned(), provider_id.to_owned());
+}
+
+pub(super) fn image_attempt_identities(
+    capability_identity: Option<&(String, String)>,
+) -> Vec<(String, String)> {
+    capability_identity
+        .map(|(source, provider_id)| {
+            vec![(provider_key_from_plugin_id(source), provider_id.clone())]
+        })
+        .unwrap_or_default()
+}
+
+pub(super) fn selected_capability_identity(
+    current: &StoredMediaMetadata,
+) -> Option<(String, String)> {
+    let provider = current
+        .metadata_scraper_id
+        .as_deref()
+        .or(current.scraper_id.as_deref())?
+        .trim();
+    let provider_ids = current_provider_ids(current);
+    let provider_id = provider_id_for_key(&provider_ids, provider)?.trim();
+    (!provider_id.is_empty()).then(|| (provider.to_owned(), provider_id.to_owned()))
+}
+
+pub(super) fn capability_needs_request(
+    states: &[StoredMetadataCapabilityAttempt],
+    identity: Option<&(String, String)>,
+    capability: &str,
+) -> bool {
+    let Some((provider, provider_id)) = identity else {
+        return true;
+    };
+    let Some(state) = states.iter().find(|state| {
+        state.capability.eq_ignore_ascii_case(capability)
+            && state.provider_id == *provider_id
+            && provider_key_from_plugin_id(&state.provider) == provider_key_from_plugin_id(provider)
+    }) else {
+        return true;
+    };
+    match state.status.as_str() {
+        "AVAILABLE" | "UNAVAILABLE" => false,
+        "FAILED" => state
+            .next_retry_at
+            .is_none_or(|retry_at| retry_at <= current_unix_timestamp()),
+        _ => true,
+    }
+}
+
+pub(super) fn credits_capability_allows_actor_profiles(
+    states: &[StoredMetadataCapabilityAttempt],
+    identity: Option<&(String, String)>,
+) -> bool {
+    let Some((provider, provider_id)) = identity else {
+        return true;
+    };
+    let Some(state) = states.iter().find(|state| {
+        state.capability.eq_ignore_ascii_case(CAPABILITY_CREDITS)
+            && state.provider_id == *provider_id
+            && provider_key_from_plugin_id(&state.provider) == provider_key_from_plugin_id(provider)
+    }) else {
+        return true;
+    };
+    match state.status.as_str() {
+        "UNAVAILABLE" => false,
+        "FAILED" => state
+            .next_retry_at
+            .is_none_or(|retry_at| retry_at <= current_unix_timestamp()),
+        _ => true,
+    }
+}
+
+pub(super) fn selected_scraper_provider_id(
+    current: &StoredMediaMetadata,
+    scraper: &ScraperProvider,
+) -> Option<String> {
+    let selected_scraper = current
+        .metadata_scraper_id
+        .as_deref()
+        .or(current.scraper_id.as_deref())
+        .map(str::trim);
+    if selected_scraper
+        .is_some_and(|selected| !selected.is_empty() && !scraper.matches_scraper_id(selected))
+    {
+        return None;
+    }
+    let raw = current.provider_ids_json.as_deref()?;
+    let provider_ids = serde_json::from_str::<BTreeMap<String, String>>(raw).ok()?;
+    provider_id_for_key(&provider_ids, scraper.provider_key())
+        .map(str::trim)
+        .filter(|value| {
+            !value.is_empty()
+                && value.chars().count() <= 128
+                && !value.chars().any(char::is_control)
+        })
+        .map(str::to_owned)
+}
+
+pub(super) fn metadata_match_score(
+    current_title: &str,
+    current_year: Option<i64>,
+    candidate_title: Option<&str>,
+    candidate_original_title: Option<&str>,
+    candidate_year: Option<i32>,
+) -> f64 {
+    let current_normalized = crate::application::media_matching::normalize_title(current_title);
+    let title_score = [candidate_title, candidate_original_title]
+        .into_iter()
+        .flatten()
+        .map(crate::application::media_matching::normalize_title)
+        .filter(|title| !title.is_empty())
+        .map(|candidate_normalized| {
+            title_similarity_score(&current_normalized, &candidate_normalized)
+        })
+        .max_by(f64::total_cmp)
+        .unwrap_or(0.0);
+    if title_score == 0.0 {
+        return 0.0;
+    }
+
+    let year_score = match (
+        current_year.and_then(|value| i32::try_from(value).ok()),
+        candidate_year,
+    ) {
+        (Some(current), Some(candidate)) => match current.abs_diff(candidate) {
+            0 => 30.0,
+            1 => 20.0,
+            2..=3 => 5.0,
+            _ => -20.0,
+        },
+        _ => 0.0,
+    };
+    (title_score + year_score).max(0.0)
+}
+
+pub(super) fn search_result_score(
+    current: &StoredMediaMetadata,
+    result: &ScraperSearchResult,
+) -> f64 {
+    metadata_match_score(
+        &current.title,
+        current.production_year,
+        result.title.as_deref(),
+        result.original_title.as_deref(),
+        result.production_year,
+    )
+}
+
+pub(super) fn title_similarity_score(current: &str, candidate: &str) -> f64 {
+    if current == candidate {
+        return 65.0;
+    }
+    if candidate.contains(current) || current.contains(candidate) {
+        return 45.0;
+    }
+    match similarity_percent(current, candidate) {
+        90..=100 => 50.0,
+        80..=89 => 35.0,
+        _ => 0.0,
+    }
+}
+
+pub(super) fn similarity_percent(left: &str, right: &str) -> u8 {
+    let left = left.chars().collect::<Vec<_>>();
+    let right = right.chars().collect::<Vec<_>>();
+    let max_length = left.len().max(right.len());
+    if max_length == 0 {
+        return 100;
+    }
+    let distance = levenshtein(&left, &right);
+    let similarity = 100_usize.saturating_sub(distance.saturating_mul(100) / max_length);
+    u8::try_from(similarity).unwrap_or(0)
+}
+
+pub(super) fn levenshtein(left: &[char], right: &[char]) -> usize {
+    let mut previous = (0..=right.len()).collect::<Vec<_>>();
+    for (left_index, left_character) in left.iter().enumerate() {
+        let mut current = vec![left_index + 1; right.len() + 1];
+        for (right_index, right_character) in right.iter().enumerate() {
+            current[right_index + 1] = if left_character == right_character {
+                previous[right_index]
+            } else {
+                1 + previous[right_index]
+                    .min(previous[right_index + 1])
+                    .min(current[right_index])
+            };
+        }
+        previous = current;
+    }
+    previous[right.len()]
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct MetadataCandidatePage {
+    pub items: Vec<MetadataCandidateView>,
+    pub total: i64,
+    pub offset: i64,
+    pub limit: i64,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct MetadataCandidateView {
+    pub id: String,
+    pub item_id: String,
+    pub item_title: String,
+    pub provider: String,
+    pub provider_id: String,
+    pub candidate: Value,
+    pub score: f64,
+    pub status: String,
+    pub expires_at: Option<i64>,
+    pub field_diffs: Vec<MetadataFieldDiff>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct MetadataFieldDiff {
+    pub field: String,
+    pub current: Value,
+    pub candidate: Value,
+    pub provenance: Option<String>,
+}
+
+/// One configured scraper that could not answer a candidate search.
+#[derive(Debug)]
+pub struct ScraperAttemptFailure {
+    /// The configured scraper id (the plugin id when the plugin store resolved it).
+    pub scraper_id: String,
+    /// The plugin's display name when the host knows it, so the administrator can act on the right
+    /// plugin instead of reading a raw id.
+    pub label: Option<String>,
+    pub cause: ScraperFailureCause,
+}
+
+#[derive(Debug)]
+pub enum MetadataCandidateError {
+    ItemNotFound,
+    InvalidSearch,
+    InvalidCandidateJson(String),
+    /// A single scraper call failed before the caller aggregated per-source failures.
+    Scraper(crate::application::scraper::ScraperError),
+    /// Every configured scraper failed; each entry names the source and the stable cause.
+    ScraperFailed(Vec<ScraperAttemptFailure>),
+    /// The item has no usable online scraper: none is configured for the library, or the library
+    /// fell back to the host's unconfigured placeholder.
+    ScraperNotConfigured,
+    /// Home video items never have an online metadata source.
+    VideoItemUnsupported,
+    Storage(StorageError),
+}
+
+impl fmt::Display for MetadataCandidateError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::ItemNotFound => formatter.write_str("media item not found"),
+            Self::InvalidSearch => formatter.write_str("candidate search is too long"),
+            Self::InvalidCandidateJson(error) => {
+                write!(formatter, "candidate JSON is invalid: {error}")
+            }
+            Self::Scraper(error) => error.fmt(formatter),
+            Self::ScraperFailed(failures) => {
+                formatter.write_str("every configured scraper failed")?;
+                for failure in failures {
+                    let source = failure
+                        .label
+                        .as_deref()
+                        .filter(|label| !label.trim().is_empty())
+                        .unwrap_or(&failure.scraper_id);
+                    write!(formatter, " [{source}: {}]", failure.cause)?;
+                }
+                Ok(())
+            }
+            Self::ScraperNotConfigured => {
+                formatter.write_str("no usable metadata scraper is configured for the item")
+            }
+            Self::VideoItemUnsupported => {
+                formatter.write_str("home video items have no online metadata source")
+            }
+            Self::Storage(error) => error.fmt(formatter),
+        }
+    }
+}
+
+impl std::error::Error for MetadataCandidateError {}
+
+impl From<StorageError> for MetadataCandidateError {
+    fn from(error: StorageError) -> Self {
+        Self::Storage(error)
+    }
+}
+
+pub(super) fn candidate_image_targets(
+    image_type: &str,
+    item_type: ScraperItemType,
+) -> &'static [&'static str] {
+    match image_type {
+        "Primary" | "Poster" | "POSTER" => &["POSTER", "DISC"],
+        "Logo" | "LOGO" => &["LOGO"],
+        "Backdrop" | "Fanart" | "FANART" if item_type == ScraperItemType::Episode => &["FANART"],
+        "Backdrop" | "Fanart" | "FANART" => &["FANART", "THUMB", "BANNER", "ART", "WALLPAPER"],
+        "Thumb" | "THUMB" if item_type == ScraperItemType::Episode => &["FANART"],
+        "Thumb" | "THUMB" => &["THUMB"],
+        "Banner" | "BANNER" => &["BANNER"],
+        "Disc" | "DISC" => &["DISC"],
+        "Art" | "ART" => &["ART"],
+        "Wallpaper" | "WALLPAPER" => &["WALLPAPER"],
+        _ => &[],
+    }
+}
+
+pub(super) fn candidate_image_entries(
+    images: &[crate::application::scraper::ScraperImage],
+    item_type: ScraperItemType,
+) -> Vec<(&'static str, &str)> {
+    let mut entries = Vec::new();
+    for image in images {
+        for image_type in candidate_image_targets(&image.image_type, item_type) {
+            entries.push((*image_type, image.url.as_str()));
+        }
+    }
+    entries
+}
+
+/// Candidate images grouped by the local image type they can fill. Every URL the
+/// scraper returned is kept: the minimum width moved to the scraper plugin, so the width
+/// the upstream reports no longer affects what is stored.
+pub(super) fn candidate_images_by_type(
+    images: &[crate::application::scraper::ScraperImage],
+    scraper_item_type: ScraperItemType,
+) -> BTreeMap<String, Vec<String>> {
+    let mut result = BTreeMap::<String, Vec<String>>::new();
+    for (image_type, url) in candidate_image_entries(images, scraper_item_type) {
+        result
+            .entry(image_type.to_owned())
+            .or_default()
+            .push(url.to_owned());
+    }
+    result
+}
+
+/// `DISC` candidate URLs separated by where the candidate got them from.
+#[derive(Default)]
+pub(super) struct CandidateDiscUrls {
+    /// URLs an upstream `Disc` typed image supplied; they are tried first and keep the normal
+    /// overwrite rules.
+    pub(super) explicit: Vec<String>,
+    /// URLs that only reached `DISC` because a `Primary`/`Poster` typed image fills both types.
+    /// They are the fallback for an item without disc artwork, used only when no explicit disc
+    /// candidate produced an image.
+    pub(super) poster_fallback: Vec<String>,
+}
+
+/// Splits the stored `DISC` bucket into explicit disc artwork and poster-derived fallbacks.
+///
+/// `Primary`/`Poster` typed images are stored under both `POSTER` and `DISC`, so the candidate
+/// map cannot tell the two apart by key alone: a poster URL appears in both buckets. The poster
+/// bucket is the marker. Both lists are kept because the fallback is still needed when every
+/// explicit disc URL fails.
+pub(super) fn candidate_disc_urls(images: &BTreeMap<String, Vec<String>>) -> CandidateDiscUrls {
+    let poster_urls = images.get("POSTER").map(Vec::as_slice).unwrap_or_default();
+    let mut urls = CandidateDiscUrls::default();
+    for url in images.get("DISC").into_iter().flatten() {
+        if poster_urls.iter().any(|poster| poster == url) {
+            urls.poster_fallback.push(url.clone());
+        } else {
+            urls.explicit.push(url.clone());
+        }
+    }
+    urls
+}
+
+pub(super) fn generic_candidate_actors(
+    cast: &[crate::application::scraper::ScraperActorCredit],
+) -> Vec<ActorCredit> {
+    cast.iter()
+        .take(MAX_MOVIE_NFO_ACTORS)
+        .filter_map(|member| {
+            let id = member.provider_id.trim();
+            if !id.is_empty() && !valid_person_id(id) {
+                return None;
+            }
+            let name = member.name.as_deref()?.trim();
+            (!name.is_empty()).then(|| ActorCredit {
+                id: id.to_owned(),
+                provider: None,
+                identities: Vec::new(),
+                name: name.to_owned(),
+                character: member
+                    .character
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+                    .map(str::to_owned),
+                order: member.order,
+                profile_url: member.profile_url.clone(),
+                person: None,
+            })
+        })
+        .collect()
+}
+
+pub(super) async fn enrich_actor_metadata(scraper: &ScraperProvider, actors: &mut [ActorCredit]) {
+    let requests = actors
+        .iter()
+        .take(MAX_ACTOR_DETAIL_FETCHES)
+        .enumerate()
+        .filter_map(|(index, actor)| {
+            let provider_id = actor.id.trim();
+            (!provider_id.is_empty()).then(|| (index, provider_id.to_owned()))
+        })
+        .collect::<Vec<_>>();
+    let mut next_request = 0;
+    let mut pending = JoinSet::new();
+    while next_request < requests.len() || !pending.is_empty() {
+        while next_request < requests.len() && pending.len() < ACTOR_METADATA_FETCH_CONCURRENCY {
+            let (index, provider_id) = &requests[next_request];
+            let index = *index;
+            let scraper = scraper.clone();
+            let provider_id = provider_id.clone();
+            pending.spawn(async move {
+                let request = ScraperGetRequest::new(ScraperItemType::Person, provider_id, "zh-CN");
+                (index, scraper.get_generic(request).await.ok())
+            });
+            next_request += 1;
+        }
+        let Some(result) = pending.join_next().await else {
+            break;
+        };
+        let Ok((index, Some(metadata))) = result else {
+            continue;
+        };
+        let person = crate::application::people::PersonMetadata {
+            biography: metadata.overview,
+            birthday: metadata.birthday,
+            deathday: metadata.deathday,
+            known_for_department: metadata.known_for_department,
+            place_of_birth: metadata.place_of_birth,
+            provider_ids: std::collections::BTreeMap::new(),
+            genres: Vec::new(),
+            tags: Vec::new(),
+            production_locations: Vec::new(),
+            premiere_date: None,
+            production_year: None,
+            taglines: Vec::new(),
+        };
+        if person.biography.is_some()
+            || person.birthday.is_some()
+            || person.deathday.is_some()
+            || person.known_for_department.is_some()
+            || person.place_of_birth.is_some()
+        {
+            actors[index].person = Some(person);
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum CrewRole {
+    Director,
+    Writer,
+}
+
+pub(super) fn generic_candidate_crew(
+    crew: &[crate::application::scraper::ScraperCrewCredit],
+    role: CrewRole,
+) -> Vec<MovieNfoCredit> {
+    crew.iter()
+        .filter(|credit| {
+            let department = credit.department.as_deref().unwrap_or_default();
+            let job = credit.job.as_deref().unwrap_or_default();
+            match role {
+                CrewRole::Director => {
+                    department.eq_ignore_ascii_case("Directing")
+                        && job.eq_ignore_ascii_case("Director")
+                }
+                CrewRole::Writer => {
+                    department.eq_ignore_ascii_case("Writing")
+                        && matches!(
+                            job.to_ascii_lowercase().as_str(),
+                            "writer" | "screenplay" | "story" | "author"
+                        )
+                }
+            }
+        })
+        .filter_map(|credit| {
+            let id = credit.provider_id.trim();
+            let name = credit.name.as_deref()?.trim();
+            (valid_person_id(id) && !name.is_empty()).then(|| MovieNfoCredit {
+                provider_id: id.to_owned(),
+                name: name.to_owned(),
+            })
+        })
+        .collect()
+}
+
+pub(super) fn valid_person_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 128
+        && id
+            .chars()
+            .all(|character| character.is_ascii_alphanumeric() || matches!(character, '-' | '_'))
+}

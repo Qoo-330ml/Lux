@@ -1004,9 +1004,12 @@ impl ScanJobService {
         };
         let mut retry_attempt = 0;
         loop {
-            match self
-                .run_batch_unlocked(job_id, batch_size, stream_files_during_discovery)
-                .await
+            match Box::pin(self.run_batch_unlocked(
+                job_id,
+                batch_size,
+                stream_files_during_discovery,
+            ))
+            .await
             {
                 Ok(report) => return Ok(report),
                 Err(error)
@@ -1069,9 +1072,7 @@ impl ScanJobService {
             });
         }
         if job.job_type == "INCREMENTAL_SCAN" {
-            return self
-                .run_incremental_batch(job_id, batch_size, &cancellation)
-                .await;
+            return Box::pin(self.run_incremental_batch(job_id, batch_size, &cancellation)).await;
         }
         if matches!(job.status.as_str(), "COMPLETED" | "CANCELLED" | "FAILED") {
             self.clear_cancellation_flag(job_id);

@@ -1566,6 +1566,13 @@ async fn lux_and_emby_catalogs_list_page_and_show_movie_details()
         latest_batch_body["libraries"][1]["items"],
         movie_latest_body["items"]
     );
+    assert_eq!(
+        movie_latest_body["total"],
+        movie_latest_body["items"].as_array().unwrap().len()
+    );
+    assert_eq!(movie_latest_body["page"], 1);
+    assert_eq!(movie_latest_body["pageSize"], 12);
+    assert_eq!(movie_latest_body["hasNext"], false);
 
     let empty_latest = client
         .get(format!(
@@ -1581,6 +1588,10 @@ async fn lux_and_emby_catalogs_list_page_and_show_movie_details()
         latest_batch_body["libraries"][0]["items"],
         empty_latest_body["items"]
     );
+    assert_eq!(empty_latest_body["total"], 0);
+    assert_eq!(empty_latest_body["page"], 1);
+    assert_eq!(empty_latest_body["pageSize"], 12);
+    assert_eq!(empty_latest_body["hasNext"], false);
 
     let duplicate_latest_batch = client
         .get(format!("{base_url}/api/v1/home/libraries/latest"))

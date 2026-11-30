@@ -1,0 +1,1354 @@
+use super::*;
+
+pub(in super::super) async fn emby_ping(
+    _headers: HeaderMap,
+    Query(_query): Query<EmbyTokenQuery>,
+    State(_state): State<AppState>,
+) -> Response {
+    StatusCode::OK.into_response()
+}
+
+pub(in super::super) async fn emby_public_users(State(state): State<AppState>) -> Json<Value> {
+    let server_id = state.server_id.clone();
+    let Some(state) = state.as_ready() else {
+        return Json(json!([]));
+    };
+    let server_name = current_emby_server_name(&state).await;
+    let users = state.emby_auth().public_users().await.unwrap_or_default();
+    let snapshots = emby_user_access_snapshots(&state, &users).await;
+    Json(Value::Array(
+        users
+            .iter()
+            .map(|user| {
+                emby_user_json(
+                    user,
+                    &server_id,
+                    &server_name,
+                    emby_user_configuration_json(&[]),
+                    snapshots.get(&user.id.to_string()),
+                )
+            })
+            .collect(),
+    ))
+}
+
+pub(in super::super) async fn emby_users(
+    headers: HeaderMap,
+    Query(query): Query<EmbyTokenQuery>,
+    State(state): State<ReadyAppState>,
+) -> Response {
+    let auth_principal =
+        match require_emby_principal(&headers, &state, query.api_key.as_deref()).await {
+            Ok(principal) => principal,
+            Err(status) => return status.into_response(),
+        };
+    if !auth_principal.can_manage_server() {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let auth = state.emby_auth();
+    let users = match auth.public_users().await {
+        Ok(users) => users,
+        Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    };
+    let server_name = current_emby_server_name(&state).await;
+    let snapshots = emby_user_access_snapshots(&state, &users).await;
+    Json(Value::Array(
+        users
+            .iter()
+            .map(|user| {
+                emby_user_json(
+                    user,
+                    &state.server_id,
+                    &server_name,
+                    emby_user_configuration_json(&[]),
+                    snapshots.get(&user.id.to_string()),
+                )
+            })
+            .collect(),
+    ))
+    .into_response()
+}
+
+#[derive(Deserialize, Default)]
+pub(in super::super) struct EmbyUsersQuery {
+    #[serde(flatten)]
+    pub(super) auth: EmbyTokenQuery,
+    #[serde(
+        rename = "IsHidden",
+        alias = "isHidden",
+        default,
+        deserialize_with = "deserialize_optional_bool"
+    )]
+    pub(super) is_hidden: Option<bool>,
+    #[serde(
+        rename = "IsDisabled",
+        alias = "isDisabled",
+        default,
+        deserialize_with = "deserialize_optional_bool"
+    )]
+    pub(super) is_disabled: Option<bool>,
+    #[serde(
+        rename = "StartIndex",
+        alias = "startIndex",
+        default,
+        deserialize_with = "deserialize_optional_i64"
+    )]
+    pub(super) start_index: Option<i64>,
+    #[serde(
+        rename = "Limit",
+        alias = "limit",
+        default,
+        deserialize_with = "deserialize_optional_i64"
+    )]
+    pub(super) limit: Option<i64>,
+    #[serde(
+        rename = "NameStartsWithOrGreater",
+        alias = "nameStartsWithOrGreater",
+        default
+    )]
+    pub(super) name_starts_with_or_greater: Option<String>,
+    #[serde(rename = "SortOrder", alias = "sortOrder", default)]
+    pub(super) sort_order: Option<String>,
+}
+
+pub(in super::super) async fn emby_query_users(
+    headers: HeaderMap,
+    Query(query): Query<EmbyUsersQuery>,
+    State(state): State<ReadyAppState>,
+) -> Response {
+    let acting_principal =
+        match require_emby_principal_with_query(&headers, &state, &query.auth).await {
+            Ok(principal) => principal,
+            Err(status) => return status.into_response(),
+        };
+    if !acting_principal.can_manage_server() {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let (offset, limit) = match emby_users_page_params(&query) {
+        Ok(params) => params,
+        Err(status) => return status.into_response(),
+    };
+    let descending = match query
+        .sort_order
+        .as_deref()
+        .unwrap_or("Ascending")
+        .trim()
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "ascending" => false,
+        "descending" => true,
+        _ => return StatusCode::BAD_REQUEST.into_response(),
+    };
+    let name_starts_with_or_greater = query
+        .name_starts_with_or_greater
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_lowercase);
+    if query.is_hidden == Some(true) {
+        return Json(json!({
+            "Items": [],
+            "TotalRecordCount": 0
+        }))
+        .into_response();
+    }
+    let auth = state.emby_auth();
+    let (users, total_count) = match auth
+        .query_users(
+            query.is_disabled,
+            name_starts_with_or_greater.as_deref(),
+            descending,
+            offset,
+            limit,
+        )
+        .await
+    {
+        Ok(result) => result,
+        Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+    };
+    let server_name = current_emby_server_name(&state).await;
+    let snapshots = emby_user_access_snapshots(&state, &users).await;
+    let user_ids = users
+        .iter()
+        .map(|user| user.id.to_string())
+        .collect::<Vec<_>>();
+    // Reading the order and the Emby configuration per user made this listing cost a handful of
+    // queries per page entry. Resolve both for the whole page instead.
+    let access_requests = users
+        .iter()
+        .map(|user| (user.id.to_string(), user.is_admin))
+        .collect::<Vec<_>>();
+    let accessible_libraries = {
+        let access = state.access();
+        access
+            .accessible_library_ids_for_users(&access_requests)
+            .await
+            .unwrap_or_default()
+    };
+    let mut order_requests = Vec::with_capacity(users.len());
+    for user in &users {
+        let user_id = user.id.to_string();
+        let principal = AccessPrincipal::new(user.id, user.is_admin);
+        let snapshot = snapshots.get(&user_id);
+        let accessible = accessible_libraries
+            .get(&user_id)
+            .cloned()
+            .unwrap_or_default();
+        let Ok((order_scope, _)) = super::emby_catalog::emby_library_order_scope_with_access(
+            &state,
+            principal,
+            accessible,
+            snapshot.and_then(|snapshot| snapshot.restrictions.as_ref()),
+        )
+        .await
+        else {
+            continue;
+        };
+        order_requests.push((user_id, user.is_admin, order_scope));
+    }
+    let ordered_views = {
+        let libraries = state.libraries();
+        libraries
+            .saved_library_orders_for_users(&order_requests)
+            .await
+            .unwrap_or_default()
+    };
+    let stored_configurations = state
+        .database()
+        .list_user_emby_configurations(&user_ids)
+        .await
+        .unwrap_or_default();
+    let force_admin_library_order = state
+        .database()
+        .force_admin_library_order()
+        .await
+        .unwrap_or(false);
+    let mut items = Vec::with_capacity(users.len());
+    for user in users {
+        let user_id = user.id.to_string();
+        let views = ordered_views
+            .get(&user_id)
+            .cloned()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|library_id| emby_public_id(&library_id))
+            .collect::<Vec<_>>();
+        let configuration = emby_user_configuration_from_stored(
+            stored_configurations.get(&user_id).map(String::as_str),
+            &user,
+            &views,
+            force_admin_library_order,
+        );
+        items.push(emby_user_json(
+            &user,
+            &state.server_id,
+            &server_name,
+            configuration,
+            snapshots.get(&user_id),
+        ));
+    }
+    Json(json!({
+        "Items": items,
+        "TotalRecordCount": total_count,
+    }))
+    .into_response()
+}
+
+pub(super) fn emby_users_page_params(query: &EmbyUsersQuery) -> Result<(i64, i64), StatusCode> {
+    let offset = query.start_index.unwrap_or(0);
+    let limit = match query.limit {
+        Some(value) if value > 0 => value,
+        _ => 50,
+    };
+    if offset < 0 || !(1..=100).contains(&limit) {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    Ok((offset, limit))
+}
+
+pub(in super::super) async fn emby_user(
+    headers: HeaderMap,
+    Path(user_id): Path<String>,
+    Query(query): Query<EmbyTokenQuery>,
+    State(state): State<ReadyAppState>,
+) -> Response {
+    let principal = match require_emby_principal(&headers, &state, query.api_key.as_deref()).await {
+        Ok(principal) => principal,
+        Err(status) => return status.into_response(),
+    };
+    let _access_principal =
+        match emby_access_principal_for_target(&state, &principal, Some(&user_id)).await {
+            Ok(principal) => principal,
+            Err(status) => return status.into_response(),
+        };
+    let auth = state.emby_auth();
+    let user = match auth.user_by_id(&user_id).await {
+        Ok(Some(user)) if !user.is_disabled => user,
+        Ok(Some(_) | None) => return StatusCode::NOT_FOUND.into_response(),
+        Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+    };
+    Json(emby_user_response_json(&state, &user).await).into_response()
+}
+
+/// GET /Users/Me: the authenticated user, in exactly the shape `GET /Users/{Id}` returns.
+///
+/// Emby clients (and Yamby) resolve the signed-in account through this alias instead of caching
+/// the user id from the login response. Disabled accounts are rejected during token resolution
+/// (401), so the disabled check below is only a defensive fallback.
+pub(in super::super) async fn emby_current_user(
+    headers: HeaderMap,
+    Query(query): Query<EmbyTokenQuery>,
+    State(state): State<ReadyAppState>,
+) -> Response {
+    let user = match require_emby_user(&headers, &state, query.api_key.as_deref()).await {
+        Ok(user) => user,
+        Err(status) => return status.into_response(),
+    };
+    if user.is_disabled {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    Json(emby_user_response_json(&state, &user).await).into_response()
+}
+
+/// Builds the Emby user DTO shared by `/Users/{Id}` and `/Users/Me`.
+pub(super) async fn emby_user_response_json(state: &ReadyAppState, user: &UserRecord) -> Value {
+    let server_name = current_emby_server_name(state).await;
+    let ordered_views = emby_ordered_views(state, user).await;
+    let configuration = emby_user_configuration(state, user, &ordered_views).await;
+    let snapshots = emby_user_access_snapshots(state, std::slice::from_ref(user)).await;
+    emby_user_json(
+        user,
+        &state.server_id,
+        &server_name,
+        configuration,
+        snapshots.get(&user.id.to_string()),
+    )
+}
+
+#[derive(Deserialize, Default)]
+pub(in super::super) struct EmbyCollectionMutationQuery {
+    #[serde(flatten)]
+    pub(in super::super) auth: EmbyTokenQuery,
+    #[serde(rename = "Name", alias = "name", default)]
+    pub(in super::super) name: Option<String>,
+    #[serde(rename = "Ids", alias = "ids", default)]
+    pub(in super::super) ids: Option<String>,
+}
+
+pub(super) fn parse_emby_collection_item_ids(ids: Option<&str>) -> Result<Vec<String>, StatusCode> {
+    let ids = ids
+        .unwrap_or_default()
+        .split(',')
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .map(emby_internal_id)
+        .collect::<Vec<_>>();
+    if ids.len() > 1_000 {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    Ok(ids)
+}
+
+pub(in super::super) async fn emby_create_collection(
+    headers: HeaderMap,
+    Query(query): Query<EmbyCollectionMutationQuery>,
+    State(state): State<ReadyAppState>,
+) -> Response {
+    let principal =
+        match require_emby_principal(&headers, &state, query.auth.api_key.as_deref()).await {
+            Ok(principal) => principal,
+            Err(status) => return status.into_response(),
+        };
+    if !principal.can_manage_server() {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let Some(name) = query
+        .name
+        .as_deref()
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+    else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    if name.chars().count() > 256 {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
+    let ids = match parse_emby_collection_item_ids(query.ids.as_deref()) {
+        Ok(ids) => ids,
+        Err(status) => return status.into_response(),
+    };
+    let collections = state.collections();
+    match collections.create_emby_collection(name, &ids).await {
+        Ok(Some(collection)) => Json(json!({
+            "Id": emby_public_id(&collection.collection_item_id),
+            "Name": collection.title,
+            "Type": "BoxSet",
+            "IsFolder": true,
+            "CollectionType": "movies"
+        }))
+        .into_response(),
+        Ok(None) => StatusCode::BAD_REQUEST.into_response(),
+        Err(_) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+    }
+}
+
+pub(in super::super) async fn emby_add_collection_items(
+    headers: HeaderMap,
+    Path(collection_id): Path<String>,
+    Query(query): Query<EmbyCollectionMutationQuery>,
+    State(state): State<ReadyAppState>,
+) -> Response {
+    emby_mutate_collection_items(&headers, &collection_id, query, &state, true).await
+}
+
+pub(in super::super) async fn emby_remove_collection_items(
+    headers: HeaderMap,
+    Path(collection_id): Path<String>,
+    Query(query): Query<EmbyCollectionMutationQuery>,
+    State(state): State<ReadyAppState>,
+) -> Response {
+    emby_mutate_collection_items(&headers, &collection_id, query, &state, false).await
+}
+
+pub(super) async fn emby_mutate_collection_items(
+    headers: &HeaderMap,
+    collection_id: &str,
+    query: EmbyCollectionMutationQuery,
+    state: &ReadyAppState,
+    add: bool,
+) -> Response {
+    let principal =
+        match require_emby_principal(headers, state, query.auth.api_key.as_deref()).await {
+            Ok(principal) => principal,
+            Err(status) => return status.into_response(),
+        };
+    if !principal.can_manage_server() {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let ids = match parse_emby_collection_item_ids(query.ids.as_deref()) {
+        Ok(ids) => ids,
+        Err(status) => return status.into_response(),
+    };
+    let collections = state.collections();
+    let collection_id = emby_internal_id(collection_id);
+    let result = if add {
+        collections
+            .add_emby_collection_items(&collection_id, &ids)
+            .await
+    } else {
+        collections
+            .remove_emby_collection_items(&collection_id, &ids)
+            .await
+    };
+    match result {
+        Ok(Some(_)) => StatusCode::NO_CONTENT.into_response(),
+        Ok(None) => StatusCode::NOT_FOUND.into_response(),
+        Err(_) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+    }
+}
+
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "PascalCase")]
+pub(in super::super) struct EmbyCreateUserRequest {
+    pub(super) name: Option<String>,
+    pub(super) copy_from_user_id: Option<String>,
+    pub(super) user_copy_options: Option<Vec<String>>,
+}
+
+#[derive(Deserialize, Default)]
+pub(in super::super) struct EmbyCreateUserQuery {
+    #[serde(flatten)]
+    pub(super) auth: EmbyTokenQuery,
+    #[serde(rename = "Name", alias = "name", default)]
+    pub(super) name: Option<String>,
+}
+
+pub(in super::super) async fn emby_create_user(
+    headers: HeaderMap,
+    Query(query): Query<EmbyCreateUserQuery>,
+    State(state): State<ReadyAppState>,
+    body: Bytes,
+) -> Response {
+    let request = match parse_emby_create_user_request(&headers, &body, query.name.as_deref()) {
+        Ok(request) => request,
+        Err(status) => return status.into_response(),
+    };
+    let acting_principal =
+        match require_emby_principal(&headers, &state, query.auth.api_key.as_deref()).await {
+            Ok(principal) => principal,
+            Err(status) => return status.into_response(),
+        };
+    if !acting_principal.can_manage_server() {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let Some(name) = request
+        .name
+        .as_deref()
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+    else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    let database = state.database();
+    let users = state.user_store();
+    let source = if let Some(source_id) = request.copy_from_user_id.as_deref() {
+        if source_id.parse::<UserId>().is_err() {
+            return StatusCode::BAD_REQUEST.into_response();
+        }
+        let auth = state.emby_auth();
+        match auth.user_by_id(source_id).await {
+            Ok(Some(source)) => Some(source),
+            Ok(None) => return StatusCode::NOT_FOUND.into_response(),
+            Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+        }
+    } else {
+        None
+    };
+    let copy_policy = source.is_some()
+        && request
+            .user_copy_options
+            .as_deref()
+            .is_some_and(|options| has_emby_copy_option(options, "UserPolicy"));
+    let copy_configuration = source.is_some()
+        && request
+            .user_copy_options
+            .as_deref()
+            .is_some_and(|options| has_emby_copy_option(options, "UserConfiguration"));
+    let default_permissions =
+        match crate::application::settings::read_new_user_permissions(database).await {
+            Ok(permissions) => permissions,
+            Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+        };
+    let mut created = match users
+        .create_user_without_password_with_permission_snapshot(
+            name,
+            name,
+            copy_policy && source.as_ref().is_some_and(|user| user.is_admin),
+            default_permissions.stored_snapshot(),
+        )
+        .await
+    {
+        Ok(user) => user,
+        Err(UserStoreError::InvalidUsername) => return StatusCode::BAD_REQUEST.into_response(),
+        Err(UserStoreError::Storage(error)) if error.is_unique_violation() => {
+            return StatusCode::CONFLICT.into_response();
+        }
+        Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+    };
+    if copy_policy {
+        let Some(source) = source.as_ref() else {
+            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        };
+        created = match users
+            .update_user(
+                &created.id.to_string(),
+                UserUpdate {
+                    is_admin: Some(source.is_admin),
+                    can_manage_server: Some(source.can_manage_server),
+                    is_disabled: Some(source.is_disabled),
+                    can_remote_access: Some(source.can_remote_access),
+                    can_download: Some(source.can_download),
+                    ..UserUpdate::default()
+                },
+            )
+            .await
+        {
+            Ok(Some(user)) => user,
+            Ok(None) => return StatusCode::NOT_FOUND.into_response(),
+            Err(UserStoreError::LastManager) => return StatusCode::CONFLICT.into_response(),
+            Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+        };
+    }
+    if copy_configuration {
+        let Some(source) = source.as_ref() else {
+            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        };
+        let source_id = source.id.to_string();
+        let target_id = created.id.to_string();
+        if let Err(error) = database
+            .copy_user_library_settings(&source_id, &target_id)
+            .await
+        {
+            tracing::error!(error = %error, "failed to copy emby user library settings");
+            return StatusCode::SERVICE_UNAVAILABLE.into_response();
+        }
+        if let Ok(Some(configuration)) = database.find_user_emby_configuration(&source_id).await
+            && let Err(error) = database
+                .set_user_emby_configuration(&target_id, &configuration)
+                .await
+        {
+            tracing::error!(error = %error, "failed to copy emby user configuration");
+            return StatusCode::SERVICE_UNAVAILABLE.into_response();
+        }
+        created = match users.find_by_id(&target_id).await {
+            Ok(Some(user)) => user,
+            Ok(None) => return StatusCode::NOT_FOUND.into_response(),
+            Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+        };
+    }
+    let server_name = current_emby_server_name(&state).await;
+    let ordered_views = emby_ordered_views(&state, &created).await;
+    let configuration = emby_user_configuration(&state, &created, &ordered_views).await;
+    let snapshots = emby_user_access_snapshots(&state, std::slice::from_ref(&created)).await;
+    Json(emby_user_json(
+        &created,
+        &state.server_id,
+        &server_name,
+        configuration,
+        snapshots.get(&created.id.to_string()),
+    ))
+    .into_response()
+}
+
+pub(in super::super) async fn emby_delete_user(
+    headers: HeaderMap,
+    Path(user_id): Path<String>,
+    Query(query): Query<EmbyTokenQuery>,
+    State(state): State<ReadyAppState>,
+) -> Response {
+    if user_id.parse::<UserId>().is_err() {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
+    let acting_principal =
+        match require_emby_principal(&headers, &state, query.api_key.as_deref()).await {
+            Ok(principal) => principal,
+            Err(status) => return status.into_response(),
+        };
+    if !acting_principal.can_manage_server() {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let users = state.user_store();
+    match users.soft_delete_user(&user_id).await {
+        Ok(Some(hls_session_ids)) => {
+            {
+                let web_playback = state.web_playback();
+                web_playback
+                    .stop_server_hls_sessions(&hls_session_ids)
+                    .await;
+            }
+            StatusCode::OK.into_response()
+        }
+        Ok(None) => StatusCode::NOT_FOUND.into_response(),
+        Err(UserStoreError::LastManager) => StatusCode::CONFLICT.into_response(),
+        Err(_) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+    }
+}
+
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "PascalCase")]
+pub(in super::super) struct EmbyUserUpdateRequest {
+    pub(super) id: Option<String>,
+    pub(super) name: Option<String>,
+    pub(super) configuration: Option<Value>,
+    pub(super) policy: Option<EmbyUserPolicyRequest>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "PascalCase")]
+pub(in super::super) struct EmbyUserPolicyRequest {
+    pub(super) is_administrator: Option<bool>,
+    pub(super) is_disabled: Option<bool>,
+    pub(super) enable_remote_access: Option<bool>,
+    pub(super) enable_content_downloading: Option<bool>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "PascalCase")]
+pub(in super::super) struct EmbyUpdateUserPasswordRequest {
+    pub(super) id: Option<String>,
+    pub(super) current_pw: Option<String>,
+    pub(super) new_pw: Option<String>,
+    pub(super) reset_password: Option<bool>,
+}
+
+#[derive(Deserialize, Default)]
+pub(in super::super) struct EmbyUserImageQuery {
+    #[serde(flatten)]
+    pub(super) auth: EmbyTokenQuery,
+    #[serde(
+        rename = "Index",
+        alias = "index",
+        default,
+        deserialize_with = "deserialize_optional_i32"
+    )]
+    pub(super) index: Option<i32>,
+}
+
+pub(super) fn emby_request_content_type(headers: &HeaderMap) -> &str {
+    headers
+        .get(CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.split(';').next())
+        .map(str::trim)
+        .unwrap_or_default()
+}
+
+pub(super) fn parse_emby_xml_fields(body: &[u8]) -> Result<HashMap<String, String>, StatusCode> {
+    let mut reader = Reader::from_reader(body);
+    reader.config_mut().trim_text(true);
+    let mut buffer = Vec::new();
+    let mut stack = Vec::new();
+    let mut fields = HashMap::new();
+
+    loop {
+        match reader.read_event_into(&mut buffer) {
+            Ok(Event::Start(element)) => {
+                stack.push(xml_element_name(element.name().as_ref())?);
+            }
+            Ok(Event::Empty(element)) => {
+                fields.insert(xml_element_name(element.name().as_ref())?, String::new());
+            }
+            Ok(Event::Text(text)) => {
+                if let Some(field) = stack.last() {
+                    let decoded = text.decode().map_err(|_| StatusCode::BAD_REQUEST)?;
+                    let value = unescape(decoded.as_ref())
+                        .map_err(|_| StatusCode::BAD_REQUEST)?
+                        .into_owned();
+                    fields.insert(field.clone(), value);
+                }
+            }
+            Ok(Event::CData(text)) => {
+                if let Some(field) = stack.last() {
+                    let value = text
+                        .decode()
+                        .map_err(|_| StatusCode::BAD_REQUEST)?
+                        .into_owned();
+                    fields.insert(field.clone(), value);
+                }
+            }
+            Ok(Event::End(_)) => {
+                if stack.pop().is_none() {
+                    return Err(StatusCode::BAD_REQUEST);
+                }
+            }
+            Ok(Event::Eof) => break,
+            Ok(
+                Event::Decl(_)
+                | Event::Comment(_)
+                | Event::PI(_)
+                | Event::DocType(_)
+                | Event::GeneralRef(_),
+            ) => {}
+            Err(_) => return Err(StatusCode::BAD_REQUEST),
+        }
+        buffer.clear();
+    }
+
+    if stack.is_empty() {
+        Ok(fields)
+    } else {
+        Err(StatusCode::BAD_REQUEST)
+    }
+}
+
+pub(super) fn xml_element_name(name: &[u8]) -> Result<String, StatusCode> {
+    let name = std::str::from_utf8(name).map_err(|_| StatusCode::BAD_REQUEST)?;
+    Ok(name.rsplit(':').next().unwrap_or(name).to_owned())
+}
+
+pub(super) fn xml_optional_bool(
+    fields: &HashMap<String, String>,
+    name: &str,
+) -> Result<Option<bool>, StatusCode> {
+    let Some(value) = fields.get(name) else {
+        return Ok(None);
+    };
+    match value.trim().to_ascii_lowercase().as_str() {
+        "true" | "1" => Ok(Some(true)),
+        "false" | "0" => Ok(Some(false)),
+        _ => Err(StatusCode::BAD_REQUEST),
+    }
+}
+
+pub(super) fn parse_emby_user_update_request(
+    headers: &HeaderMap,
+    body: &[u8],
+) -> Result<EmbyUserUpdateRequest, StatusCode> {
+    match emby_request_content_type(headers) {
+        "application/json" => serde_json::from_slice(body).map_err(|_| StatusCode::BAD_REQUEST),
+        "application/xml" | "text/xml" => {
+            let fields = parse_emby_xml_fields(body)?;
+            Ok(EmbyUserUpdateRequest {
+                id: fields.get("Id").cloned(),
+                name: fields.get("Name").cloned(),
+                configuration: None,
+                policy: None,
+            })
+        }
+        _ => Err(StatusCode::UNSUPPORTED_MEDIA_TYPE),
+    }
+}
+
+pub(super) fn parse_emby_create_user_request(
+    headers: &HeaderMap,
+    body: &[u8],
+    query_name: Option<&str>,
+) -> Result<EmbyCreateUserRequest, StatusCode> {
+    if body.iter().all(|byte| byte.is_ascii_whitespace()) {
+        return Ok(EmbyCreateUserRequest {
+            name: query_name.map(str::to_owned),
+            ..EmbyCreateUserRequest::default()
+        });
+    }
+    match emby_request_content_type(headers) {
+        "application/json" => serde_json::from_slice(body).map_err(|_| StatusCode::BAD_REQUEST),
+        "application/xml" | "text/xml" => {
+            let fields = parse_emby_xml_fields(body)?;
+            let user_copy_options = fields.get("UserCopyOptions").map(|value| {
+                value
+                    .split([',', ';'])
+                    .map(str::trim)
+                    .filter(|option| !option.is_empty())
+                    .map(str::to_owned)
+                    .collect::<Vec<_>>()
+            });
+            Ok(EmbyCreateUserRequest {
+                name: fields.get("Name").cloned(),
+                copy_from_user_id: fields.get("CopyFromUserId").cloned(),
+                user_copy_options,
+            })
+        }
+        _ => Err(StatusCode::UNSUPPORTED_MEDIA_TYPE),
+    }
+}
+
+pub(super) fn has_emby_copy_option(options: &[String], requested: &str) -> bool {
+    options
+        .iter()
+        .any(|option| option.trim().eq_ignore_ascii_case(requested))
+}
+
+pub(super) fn parse_emby_user_policy_request(
+    headers: &HeaderMap,
+    body: &[u8],
+) -> Result<EmbyUserPolicyRequest, StatusCode> {
+    match emby_request_content_type(headers) {
+        "application/json" => serde_json::from_slice(body).map_err(|_| StatusCode::BAD_REQUEST),
+        "application/xml" | "text/xml" => {
+            let fields = parse_emby_xml_fields(body)?;
+            Ok(EmbyUserPolicyRequest {
+                is_administrator: xml_optional_bool(&fields, "IsAdministrator")?,
+                is_disabled: xml_optional_bool(&fields, "IsDisabled")?,
+                enable_remote_access: xml_optional_bool(&fields, "EnableRemoteAccess")?,
+                enable_content_downloading: xml_optional_bool(&fields, "EnableContentDownloading")?,
+            })
+        }
+        _ => Err(StatusCode::UNSUPPORTED_MEDIA_TYPE),
+    }
+}
+
+pub(super) fn parse_emby_password_request(
+    headers: &HeaderMap,
+    body: &[u8],
+) -> Result<EmbyUpdateUserPasswordRequest, StatusCode> {
+    match emby_request_content_type(headers) {
+        "application/json" => serde_json::from_slice(body).map_err(|_| StatusCode::BAD_REQUEST),
+        "application/xml" | "text/xml" => {
+            let fields = parse_emby_xml_fields(body)?;
+            Ok(EmbyUpdateUserPasswordRequest {
+                id: fields.get("Id").cloned(),
+                current_pw: fields.get("CurrentPw").cloned(),
+                new_pw: fields.get("NewPw").cloned(),
+                reset_password: xml_optional_bool(&fields, "ResetPassword")?,
+            })
+        }
+        _ => Err(StatusCode::UNSUPPORTED_MEDIA_TYPE),
+    }
+}
+
+pub(super) fn check_emby_target_id(body_id: Option<&str>, path_id: &str) -> Result<(), StatusCode> {
+    if body_id.is_some_and(|body_id| body_id != path_id) || path_id.parse::<UserId>().is_err() {
+        Err(StatusCode::BAD_REQUEST)
+    } else {
+        Ok(())
+    }
+}
+
+pub(super) fn check_emby_image_index(index: Option<i32>) -> Result<(), StatusCode> {
+    match index {
+        None | Some(0) => Ok(()),
+        Some(index) if index < 0 => Err(StatusCode::BAD_REQUEST),
+        Some(_) => Err(StatusCode::NOT_FOUND),
+    }
+}
+
+pub(super) fn check_primary_user_image(image_type: &str) -> Result<(), StatusCode> {
+    if image_type.eq_ignore_ascii_case("Primary") {
+        Ok(())
+    } else {
+        Err(StatusCode::NOT_FOUND)
+    }
+}
+
+pub(in super::super) async fn emby_update_user(
+    headers: HeaderMap,
+    Path(user_id): Path<String>,
+    Query(query): Query<EmbyTokenQuery>,
+    State(state): State<ReadyAppState>,
+    body: Bytes,
+) -> Response {
+    let request = match parse_emby_user_update_request(&headers, &body) {
+        Ok(request) => request,
+        Err(status) => return status.into_response(),
+    };
+    if let Err(status) = check_emby_target_id(request.id.as_deref(), &user_id) {
+        return status.into_response();
+    }
+    let acting_principal =
+        match require_emby_principal(&headers, &state, query.api_key.as_deref()).await {
+            Ok(principal) => principal,
+            Err(status) => return status.into_response(),
+        };
+    if !acting_principal.can_manage_server()
+        && acting_principal
+            .user_id()
+            .is_none_or(|id| id.to_string() != user_id)
+    {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    if request.policy.is_some() && !acting_principal.can_manage_server() {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let database = state.database();
+    let users = state.user_store();
+    if request
+        .name
+        .as_deref()
+        .is_some_and(|name| name.trim().is_empty())
+    {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
+    if request
+        .configuration
+        .as_ref()
+        .is_some_and(|configuration| !configuration.is_object())
+    {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
+    let policy = request.policy.as_ref();
+    match users
+        .update_user_with_hls_session_ids(
+            &user_id,
+            UserUpdate {
+                display_name: request.name.as_deref(),
+                is_admin: policy.and_then(|policy| policy.is_administrator),
+                can_manage_server: policy.and_then(|policy| policy.is_administrator),
+                is_disabled: policy.and_then(|policy| policy.is_disabled),
+                can_remote_access: policy.and_then(|policy| policy.enable_remote_access),
+                can_download: policy.and_then(|policy| policy.enable_content_downloading),
+                ..UserUpdate::default()
+            },
+        )
+        .await
+    {
+        Ok(Some((user, hls_session_ids))) => {
+            {
+                let web_playback = state.web_playback();
+                web_playback
+                    .stop_server_hls_sessions(&hls_session_ids)
+                    .await;
+            }
+            if let Some(incoming) = request.configuration {
+                let ordered_views = emby_ordered_views(&state, &user).await;
+                let mut configuration =
+                    emby_user_configuration(&state, &user, &ordered_views).await;
+                merge_emby_json_object(&mut configuration, incoming);
+                let Ok(serialized) = serde_json::to_string(&configuration) else {
+                    return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+                };
+                if let Err(error) = database
+                    .set_user_emby_configuration(&user_id, &serialized)
+                    .await
+                {
+                    tracing::error!(error = %error, "failed to persist emby user configuration");
+                    return StatusCode::SERVICE_UNAVAILABLE.into_response();
+                }
+            }
+            StatusCode::OK.into_response()
+        }
+        Ok(None) => StatusCode::NOT_FOUND.into_response(),
+        Err(UserStoreError::LastManager) => StatusCode::CONFLICT.into_response(),
+        Err(_) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+    }
+}
+
+pub(in super::super) async fn emby_update_user_policy(
+    headers: HeaderMap,
+    Path(user_id): Path<String>,
+    Query(query): Query<EmbyTokenQuery>,
+    State(state): State<ReadyAppState>,
+    body: Bytes,
+) -> Response {
+    let request = match parse_emby_user_policy_request(&headers, &body) {
+        Ok(request) => request,
+        Err(status) => return status.into_response(),
+    };
+    if let Err(status) = check_emby_target_id(None, &user_id) {
+        return status.into_response();
+    }
+    let acting_principal =
+        match require_emby_principal(&headers, &state, query.api_key.as_deref()).await {
+            Ok(principal) => principal,
+            Err(status) => return status.into_response(),
+        };
+    if !acting_principal.can_manage_server() {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let users = state.user_store();
+    match users
+        .update_user_with_hls_session_ids(
+            &user_id,
+            UserUpdate {
+                is_admin: request.is_administrator,
+                can_manage_server: request.is_administrator,
+                is_disabled: request.is_disabled,
+                can_remote_access: request.enable_remote_access,
+                can_download: request.enable_content_downloading,
+                ..UserUpdate::default()
+            },
+        )
+        .await
+    {
+        Ok(Some((_, hls_session_ids))) => {
+            {
+                let web_playback = state.web_playback();
+                web_playback
+                    .stop_server_hls_sessions(&hls_session_ids)
+                    .await;
+            }
+            StatusCode::OK.into_response()
+        }
+        Ok(None) => StatusCode::NOT_FOUND.into_response(),
+        Err(UserStoreError::LastManager) => StatusCode::CONFLICT.into_response(),
+        Err(_) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+    }
+}
+
+pub(in super::super) async fn emby_update_user_password(
+    headers: HeaderMap,
+    Path(user_id): Path<String>,
+    Query(query): Query<EmbyTokenQuery>,
+    State(state): State<ReadyAppState>,
+    body: Bytes,
+) -> Response {
+    let request = match parse_emby_password_request(&headers, &body) {
+        Ok(request) => request,
+        Err(status) => return status.into_response(),
+    };
+    if let Err(status) = check_emby_target_id(request.id.as_deref(), &user_id) {
+        return status.into_response();
+    }
+    let acting_principal =
+        match require_emby_principal(&headers, &state, query.api_key.as_deref()).await {
+            Ok(principal) => principal,
+            Err(status) => return status.into_response(),
+        };
+    if !acting_principal.can_manage_server()
+        && acting_principal
+            .user_id()
+            .is_none_or(|id| id.to_string() != user_id)
+    {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let Some(new_password) = request.new_pw.as_deref() else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    if new_password.is_empty() {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
+    let users = state.user_store();
+    if let Some(current_password) = request.current_pw.as_deref() {
+        let Some(acting_user) = acting_principal.user() else {
+            return StatusCode::BAD_REQUEST.into_response();
+        };
+        match users
+            .authenticate(&acting_user.username_normalized, current_password)
+            .await
+        {
+            Ok(Some(_)) => {}
+            Ok(None) => return StatusCode::FORBIDDEN.into_response(),
+            Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+        }
+    }
+    let _ = request.reset_password;
+    match users
+        .update_user(
+            &user_id,
+            UserUpdate {
+                password: Some(new_password),
+                ..UserUpdate::default()
+            },
+        )
+        .await
+    {
+        Ok(Some(_)) => StatusCode::OK.into_response(),
+        Ok(None) => StatusCode::NOT_FOUND.into_response(),
+        Err(UserStoreError::LastManager) => StatusCode::CONFLICT.into_response(),
+        Err(_) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+    }
+}
+
+pub(super) async fn emby_user_avatar_response(
+    image_type: &str,
+    user_id: &str,
+    index: Option<i32>,
+    state: &ReadyAppState,
+    head_only: bool,
+) -> Response {
+    if let Err(status) = check_primary_user_image(image_type)
+        .and_then(|_| check_emby_target_id(None, user_id))
+        .and_then(|_| check_emby_image_index(index))
+    {
+        return status.into_response();
+    }
+    let avatars = state.user_avatars();
+    let Some(target_user_id) = user_id.parse::<UserId>().ok() else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    match avatars.load(target_user_id).await {
+        Ok(Some(avatar)) => {
+            let builder = Response::builder()
+                .status(StatusCode::OK)
+                .header(CONTENT_TYPE, avatar.content_type)
+                .header(CACHE_CONTROL, "private, no-cache")
+                .header("Content-Length", avatar.bytes.len().to_string());
+            let body = if head_only {
+                Body::empty()
+            } else {
+                Body::from(avatar.bytes)
+            };
+            builder
+                .body(body)
+                .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+        }
+        Ok(None) => StatusCode::NOT_FOUND.into_response(),
+        Err(_) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+    }
+}
+
+pub(in super::super) async fn emby_user_avatar(
+    headers: HeaderMap,
+    Path((user_id, image_type)): Path<(String, String)>,
+    Query(query): Query<EmbyUserImageQuery>,
+    State(state): State<ReadyAppState>,
+) -> Response {
+    // Avatars are user data: require a valid Emby credential before serving them.
+    if let Err(status) =
+        require_emby_principal(&headers, &state, query.auth.api_key.as_deref()).await
+    {
+        return status.into_response();
+    }
+    emby_user_avatar_response(&image_type, &user_id, query.index, &state, false).await
+}
+
+pub(in super::super) async fn emby_user_avatar_head(
+    headers: HeaderMap,
+    Path((user_id, image_type)): Path<(String, String)>,
+    Query(query): Query<EmbyUserImageQuery>,
+    State(state): State<ReadyAppState>,
+) -> Response {
+    if let Err(status) =
+        require_emby_principal(&headers, &state, query.auth.api_key.as_deref()).await
+    {
+        return status.into_response();
+    }
+    emby_user_avatar_response(&image_type, &user_id, query.index, &state, true).await
+}
+
+pub(super) async fn update_emby_user_avatar(
+    headers: HeaderMap,
+    user_id: String,
+    image_type: String,
+    query: EmbyUserImageQuery,
+    state: ReadyAppState,
+    body: Bytes,
+    index: Option<i32>,
+) -> Response {
+    if let Err(status) = check_primary_user_image(&image_type)
+        .and_then(|_| check_emby_target_id(None, &user_id))
+        .and_then(|_| check_emby_image_index(index))
+    {
+        return status.into_response();
+    }
+    let principal =
+        match require_emby_principal(&headers, &state, query.auth.api_key.as_deref()).await {
+            Ok(principal) => principal,
+            Err(status) => return status.into_response(),
+        };
+    if !principal.can_manage_server()
+        && principal
+            .user_id()
+            .is_none_or(|id| id.to_string() != user_id)
+    {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let avatars = state.user_avatars();
+    let content_type = headers
+        .get(CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default();
+    match avatars
+        .store(
+            match user_id.parse::<UserId>() {
+                Ok(user_id) => user_id,
+                Err(_) => return StatusCode::BAD_REQUEST.into_response(),
+            },
+            content_type,
+            &body,
+        )
+        .await
+    {
+        Ok(()) => StatusCode::OK.into_response(),
+        Err(UserAvatarError::UnsupportedContentType | UserAvatarError::InvalidContent) => {
+            StatusCode::BAD_REQUEST.into_response()
+        }
+        Err(UserAvatarError::TooLarge { .. }) => StatusCode::PAYLOAD_TOO_LARGE.into_response(),
+        Err(UserAvatarError::InvalidPath(_) | UserAvatarError::Io { .. }) => {
+            StatusCode::SERVICE_UNAVAILABLE.into_response()
+        }
+    }
+}
+
+pub(in super::super) async fn emby_update_user_avatar(
+    headers: HeaderMap,
+    Path((user_id, image_type)): Path<(String, String)>,
+    Query(query): Query<EmbyUserImageQuery>,
+    State(state): State<ReadyAppState>,
+    body: Bytes,
+) -> Response {
+    let index = query.index;
+    update_emby_user_avatar(headers, user_id, image_type, query, state, body, index).await
+}
+
+pub(in super::super) async fn emby_user_avatar_at_index(
+    Path((user_id, image_type, image_index)): Path<(String, String, i32)>,
+    Query(_query): Query<EmbyUserImageQuery>,
+    State(state): State<ReadyAppState>,
+) -> Response {
+    emby_user_avatar_response(&image_type, &user_id, Some(image_index), &state, false).await
+}
+
+pub(in super::super) async fn emby_user_avatar_at_index_head(
+    Path((user_id, image_type, image_index)): Path<(String, String, i32)>,
+    Query(_query): Query<EmbyUserImageQuery>,
+    State(state): State<ReadyAppState>,
+) -> Response {
+    emby_user_avatar_response(&image_type, &user_id, Some(image_index), &state, true).await
+}
+
+pub(in super::super) async fn emby_update_user_avatar_at_index(
+    headers: HeaderMap,
+    Path((user_id, image_type, image_index)): Path<(String, String, i32)>,
+    Query(query): Query<EmbyUserImageQuery>,
+    State(state): State<ReadyAppState>,
+    body: Bytes,
+) -> Response {
+    update_emby_user_avatar(
+        headers,
+        user_id,
+        image_type,
+        query,
+        state,
+        body,
+        Some(image_index),
+    )
+    .await
+}
+
+pub(in super::super) async fn emby_delete_user_avatar_at_index(
+    headers: HeaderMap,
+    Path((user_id, image_type, image_index)): Path<(String, String, i32)>,
+    Query(query): Query<EmbyUserImageQuery>,
+    State(state): State<ReadyAppState>,
+) -> Response {
+    delete_emby_user_avatar(
+        headers,
+        user_id,
+        image_type,
+        query,
+        state,
+        Some(image_index),
+    )
+    .await
+}
+
+pub(super) async fn delete_emby_user_avatar(
+    headers: HeaderMap,
+    user_id: String,
+    image_type: String,
+    query: EmbyUserImageQuery,
+    state: ReadyAppState,
+    index: Option<i32>,
+) -> Response {
+    if let Err(status) = check_primary_user_image(&image_type)
+        .and_then(|_| check_emby_target_id(None, &user_id))
+        .and_then(|_| check_emby_image_index(index))
+    {
+        return status.into_response();
+    }
+    let principal =
+        match require_emby_principal(&headers, &state, query.auth.api_key.as_deref()).await {
+            Ok(principal) => principal,
+            Err(status) => return status.into_response(),
+        };
+    if !principal.can_manage_server()
+        && principal
+            .user_id()
+            .is_none_or(|id| id.to_string() != user_id)
+    {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let avatars = state.user_avatars();
+    let Some(target_user_id) = user_id.parse::<UserId>().ok() else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    match avatars.remove(target_user_id).await {
+        Ok(()) => StatusCode::OK.into_response(),
+        Err(_) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+    }
+}
+
+pub(in super::super) async fn emby_delete_user_avatar(
+    headers: HeaderMap,
+    Path((user_id, image_type)): Path<(String, String)>,
+    Query(query): Query<EmbyUserImageQuery>,
+    State(state): State<ReadyAppState>,
+) -> Response {
+    let index = query.index;
+    delete_emby_user_avatar(headers, user_id, image_type, query, state, index).await
+}
+
+pub(in super::super) async fn emby_ordered_views(
+    state: &ReadyAppState,
+    user: &UserRecord,
+) -> Vec<String> {
+    let libraries = state.libraries();
+    let principal = AccessPrincipal::new(user.id, user.is_admin);
+    let Ok((order_scope, _)) =
+        super::emby_catalog::emby_library_order_scope(state, principal).await
+    else {
+        return Vec::new();
+    };
+    libraries
+        .saved_library_order_for_user(&user.id.to_string(), user.is_admin, &order_scope)
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .map(|library_id| emby_public_id(&library_id))
+        .collect()
+}
+
+#[derive(Deserialize)]
+pub(in super::super) struct EmbyAuthenticateRequest {
+    #[serde(rename = "Username")]
+    pub(super) username: String,
+    #[serde(rename = "Pw")]
+    pub(super) password: String,
+}
+
+#[derive(Deserialize)]
+pub(in super::super) struct EmbyAuthenticateUserRequest {
+    #[serde(rename = "Pw")]
+    pub(super) password: String,
+}

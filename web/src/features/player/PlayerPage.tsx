@@ -7,7 +7,6 @@ import {
   useState,
 } from "react";
 import { useLocation, useNavigate, useParams, useSearchParams } from "react-router-dom";
-import { ApiError } from "../../lib/api/client";
 import { imageUrl, mediaTitle } from "../home/media";
 import { usePlayerPlaybackControls } from "./usePlayerPlaybackControls";
 import { usePlayerTitleLogo } from "./usePlayerTitleLogo";
@@ -21,19 +20,15 @@ import { usePlayerVideoElement } from "./usePlayerVideoElement";
 import { usePlayerNavigation } from "./usePlayerNavigation";
 import { usePlaybackSessionGate } from "./usePlaybackSessionGate";
 import { usePlayerControlsVisibility } from "./usePlayerControlsVisibility";
+import { usePlayerPresentationState } from "./usePlayerPresentationState";
+import { usePlayerFallbackState } from "./usePlayerFallbackState";
+import { legacySessionErrorPresentation, resolveSurfaceStatus } from "./player-session-status";
 import type { PlaybackEngine } from "./playback-engine";
-import {
-  clearRememberedCandidate,
-  directCandidates,
-  orderCandidates,
-  rememberedCandidate,
-} from "./direct-candidates";
 import { canUseRemoteMkvCaptionSidecar, isRemoteHttpStrmSource } from "./playback-selection";
 import { LuxPlayerRuntime } from "./core/player-runtime";
 import { PlayerControls } from "./components/player-controls";
-import { PlayerSettingsPanel, type PlayerSettingsTab } from "./components/player-settings-panel";
+import { PlayerSettingsPanel } from "./components/player-settings-panel";
 import { PlayerSubtitleMenu } from "./components/player-subtitle-menu";
-import type { TrackMenu } from "./components/player-controls";
 import { PlayerAudioTrackSelector } from "./components/player-audio-track-selector";
 import { shouldShowAudioTrackSelector } from "./audio-track-selection";
 import { PlayerShortcutHelp } from "./components/player-shortcut-help";
@@ -42,10 +37,6 @@ import { PlayerErrorState, PlayerLoadingState } from "./components/player-state"
 import { LuxPlayer } from "./components/lux-player";
 import { PlayerTopBar } from "./components/player-top-bar";
 import { PlayerVideoSurface } from "./components/player-video-surface";
-import type {
-  PlayerAspectRatio,
-  PlayerFlip,
-} from "./components/player-presentation";
 import { PlayerCaptionOverlay } from "./components/player-caption-overlay";
 import { PlayerDanmakuOverlay } from "./components/player-danmaku-overlay";
 import { useDanmakuSettings } from "./danmaku/useDanmakuSettings";
@@ -55,13 +46,6 @@ import { PlayerAutoNextCard } from "./components/player-auto-next-card";
 import { normalizePlayerChapters } from "./player-chapters";
 import { creditsSkipAction, creditsStartSeconds } from "./player-autoplay";
 import { requestsAutoStartPlayback } from "./player-autostart";
-import {
-  classifyPlayerEngineFailure,
-  playerFailure,
-  type PlayerFailure,
-} from "./components/player-diagnostics";
-import { playbackNoticeFor, playbackNoticeSummary } from "./playback-notices";
-import type { ClientDecodeFallbackReason, PlaybackFallbackOptions } from "./client-decode-fallback";
 import { usePlayerPlatform } from "./components/player-platform";
 import { usePlaybackReporting } from "./usePlaybackReporting";
 import { useCaptionSelection } from "./useCaptionSelection";
@@ -84,55 +68,35 @@ export function PlayerPage() {
   const location = useLocation();
 
   const [playing, setPlaying] = useState(false);
-  const [playbackAttempt, setPlaybackAttempt] = useState(0);
-  const [candidateOffset, setCandidateOffset] = useState(0);
-  const [failedStreamUrl, setFailedStreamUrl] = useState<string | null>(null);
-  const [playbackFailure, setPlaybackFailure] = useState<PlayerFailure | null>(null);
-  const [fallbackLoading, setFallbackLoading] = useState(false);
-  const [fallbackSpeedX, setFallbackSpeedX] = useState<number | null>(null);
-  const [clientEngineActive, setClientEngineActive] = useState(false);
-  const [clientDecodeFallback, setClientDecodeFallback] = useState<ClientDecodeFallbackReason | null>(null);
-  // Set when the native element decoded no audio frame: the fallback session must re-encode audio.
-  const [forceAudioTranscode, setForceAudioTranscode] = useState(false);
-
-  // Playback control states
   const [currentTime, setCurrentTime] = useState(0);
   const [duration, setDuration] = useState(0);
   const [bufferedEnd, setBufferedEnd] = useState(0);
-  const [loopPlayback, setLoopPlayback] = useState(false);
-  const [aspectRatio, setAspectRatio] = useState<PlayerAspectRatio>("default");
-  const [flip, setFlip] = useState<PlayerFlip>("normal");
-  const [showSettings, setShowSettings] = useState(false);
-  const [settingsTab, setSettingsTab] = useState<PlayerSettingsTab>("quality");
-  // Playback information is the settings drawer's 播放信息 tab, so "info is open" is derived from it.
-  const showInfo = showSettings && settingsTab === "info";
-  const setShowInfo = useCallback((value: boolean | ((visible: boolean) => boolean)) => {
-    const next = typeof value === "function" ? value(showInfo) : value;
-    if (next) {
-      setSettingsTab("info");
-      setShowSettings(true);
-    } else if (showInfo) {
-      setShowSettings(false);
-    }
-  }, [showInfo]);
-  const [trackMenu, setTrackMenu] = useState<TrackMenu | null>(null);
-  // A pointer press outside the settings panel closes it. The settings button toggles it itself, and
-  // LuxSelect renders its option list into document.body, so both count as inside.
-  useEffect(() => {
-    if (!showSettings) return undefined;
-    const closeOnOutside = (event: PointerEvent) => {
-      const target = event.target;
-      if (!(target instanceof Element)) return;
-      if (target.closest('.lux-player-settings-drawer, .lux-select-menu, button[aria-label="播放器设置"]')) return;
-      setShowSettings(false);
-    };
-    document.addEventListener("pointerdown", closeOnOutside);
-    return () => document.removeEventListener("pointerdown", closeOnOutside);
-  }, [showSettings]);
-  const [showShortcutHelp, setShowShortcutHelp] = useState(false);
-  const [isRemainingTime, setIsRemainingTime] = useState(false);
-  const [isPointerInteracting, setIsPointerInteracting] = useState(false);
-  const [danmuVisible, setDanmuVisible] = useState(true);
+
+  const {
+    loopPlayback,
+    setLoopPlayback,
+    aspectRatio,
+    setAspectRatio,
+    flip,
+    setFlip,
+    showSettings,
+    setShowSettings,
+    settingsTab,
+    setSettingsTab,
+    showInfo,
+    setShowInfo,
+    trackMenu,
+    setTrackMenu,
+    showShortcutHelp,
+    setShowShortcutHelp,
+    isRemainingTime,
+    setIsRemainingTime,
+    isPointerInteracting,
+    setIsPointerInteracting,
+    danmuVisible,
+    setDanmuVisible,
+  } = usePlayerPresentationState();
+
   // Browser-local danmaku preferences (opacity, scale, area, blocks, keywords, offset). The overlay
   // applies them live and the settings panel edits the same store; nothing is uploaded.
   const {
@@ -148,6 +112,12 @@ export function PlayerPage() {
   const durationRef = useRef(0);
   const bufferedEndRef = useRef(0);
   const engineRef = useRef<PlaybackEngine | null>(null);
+  const playerContainerRef = useRef<HTMLDivElement>(null);
+  const videoRef = useRef<HTMLVideoElement>(null);
+  const lastVideoRef = useRef<HTMLVideoElement | null>(null);
+  const runtimeRef = useRef<LuxPlayerRuntime | null>(null);
+  const hasRestoredPositionRef = useRef(false);
+  const progressBarRef = useRef<HTMLDivElement>(null);
 
   // The automatic episode jumps carry a one-shot marker. It is stripped right
   // after mount so a refresh or a later source switch cannot replay it.
@@ -161,6 +131,11 @@ export function PlayerPage() {
   const requestedAudioStreamIndex = searchParams.get("audioStreamIndex");
   const requestedSubtitleStreamIndex = searchParams.get("subtitleStreamIndex");
   const requestedMaxHeight = searchParams.get("maxHeight");
+
+  const [playbackAttempt, setPlaybackAttempt] = useState(0);
+  // Set when the native element decoded no audio frame: the fallback session must re-encode audio.
+  const [forceAudioTranscode, setForceAudioTranscode] = useState(false);
+
   const {
     playbackBootstrap,
     item,
@@ -186,6 +161,61 @@ export function PlayerPage() {
     requestedMaxHeight,
     playbackAttempt,
     forceAudioTranscode,
+  });
+
+  const {
+    reportPlayback,
+    stopActiveSession,
+    markStarted,
+    resetReportingClock,
+    resetSequence,
+  } = usePlaybackReporting({
+    sessionIdRef: playbackSessionIdRef,
+    videoRef,
+    lastVideoRef,
+    sessionId: playbackSession?.sessionId ?? null,
+  });
+
+  const remoteHttpSource = Boolean(source && isRemoteHttpStrmSource(source));
+  const {
+    candidates,
+    candidate,
+    hasNextCandidate,
+    streamUrl,
+    failedStreamUrl,
+    setFailedStreamUrl,
+    playbackFailure,
+    setPlaybackFailure,
+    fallbackLoading,
+    setFallbackLoading,
+    fallbackSpeedX,
+    setFallbackSpeedX,
+    clientEngineActive,
+    setClientEngineActive,
+    clientDecodeFallback,
+    requestServerFallback,
+  } = usePlayerFallbackState({
+    itemId,
+    requestedSourceId,
+    requestedAudioStreamIndex,
+    requestedMaxHeight,
+    playbackAttempt,
+    setPlaybackAttempt,
+    setForceAudioTranscode,
+    playbackPlan,
+    source,
+    remoteHttpSource,
+    playbackSessionIdRef,
+    hasRestoredPositionRef,
+    currentTimeRef,
+    durationRef,
+    bufferedEndRef,
+    resetReportingClock,
+    resetSequence,
+    stopActiveSession,
+    setCurrentTime,
+    setDuration,
+    setBufferedEnd,
   });
 
   const sessionFailed = Boolean(playbackBootstrap.error || webPlaybackSession.error);
@@ -221,26 +251,10 @@ export function PlayerPage() {
     resetControlsTimeout,
     engineRef,
   });
-  const remoteHttpSource = Boolean(source && isRemoteHttpStrmSource(source));
+
   const remoteDirectUrl = remoteHttpSource ? source?.externalUrl ?? null : null;
-  // The remembered kind is read once per plan so recording a success below cannot reorder a ladder
-  // that is already being walked.
-  const candidates = useMemo(
-    () => orderCandidates(directCandidates(playbackPlan, source), rememberedCandidate()),
-    [playbackPlan, source],
-  );
-  const candidate = candidates[Math.min(candidateOffset, candidates.length - 1)];
-  const hasNextCandidate = candidateOffset + 1 < candidates.length;
-  const streamUrl = playbackPlan?.type === "DIRECT"
-    ? candidate?.url ?? playbackPlan.url
-    : playbackPlan?.type === "SERVER_HLS"
-      ? playbackPlan.manifestUrl
-      : "";
   const remoteCaptionRequested = remoteHttpSource
-    && Boolean(
-      selectedCaptionOption
-      && selectedCaptionOption.renderMode === "runtime-overlay",
-  );
+    && Boolean(selectedCaptionOption && selectedCaptionOption.renderMode === "runtime-overlay");
   const clientMkvSourceUrl = playbackPlan?.type === "DIRECT"
     ? remoteDirectUrl ?? playbackPlan.rangeUrl ?? null
     : null;
@@ -261,28 +275,7 @@ export function PlayerPage() {
     () => creditsStartSeconds(chapterTimeline.segments),
     [chapterTimeline.segments],
   );
-
-  const playerContainerRef = useRef<HTMLDivElement>(null);
-  const videoRef = useRef<HTMLVideoElement>(null);
-  const lastVideoRef = useRef<HTMLVideoElement | null>(null);
-  const runtimeRef = useRef<LuxPlayerRuntime | null>(null);
-  const hasRestoredPositionRef = useRef(false);
-  const progressBarRef = useRef<HTMLDivElement>(null);
-  const fallbackRequestedRef = useRef(false);
-  const fallbackGenerationRef = useRef(0);
   const airPlay = usePlayerAirPlay(airPlayVideo, playbackKey);
-  const {
-    reportPlayback,
-    stopActiveSession,
-    markStarted,
-    resetReportingClock,
-    resetSequence,
-  } = usePlaybackReporting({
-    sessionIdRef: playbackSessionIdRef,
-    videoRef,
-    lastVideoRef,
-    sessionId: playbackSession?.sessionId ?? null,
-  });
 
   const {
     volume,
@@ -452,79 +445,6 @@ export function PlayerPage() {
     setNativeCaptionTracks,
   });
 
-  /**
-   * Reacts to a failed Direct Play attempt. Returns true only when this same
-   * episode is reloaded (next candidate, or the server fallback session); every
-   * terminal path shows the failure instead and returns false, so callers can drop
-   * state that must not leak into a later session.
-   */
-  const requestServerFallback = useCallback(async (
-    reason?: unknown,
-    clientDecodeFallbackReason?: ClientDecodeFallbackReason,
-    options?: PlaybackFallbackOptions,
-  ): Promise<boolean> => {
-    if (clientDecodeFallbackReason) setClientDecodeFallback(clientDecodeFallbackReason);
-    // A silent native audio track is not a container/codec guess any more: the retry must re-encode
-    // the audio track even when the browser claims to decode it.
-    if (options?.forceAudioTranscode) setForceAudioTranscode(true);
-    if (playbackPlan?.type === "DIRECT" && hasNextCandidate) {
-      if (candidate && candidate.kind === rememberedCandidate()) clearRememberedCandidate();
-      setCandidateOffset((offset) => offset + 1);
-      setFailedStreamUrl(null);
-      setPlaybackFailure(null);
-      return true;
-    }
-    if (remoteHttpSource) {
-      setFailedStreamUrl(streamUrl || null);
-      setPlaybackFailure(classifyPlayerEngineFailure(reason));
-      return false;
-    }
-    if (
-      playbackAttempt !== 0 ||
-      playbackPlan?.type !== "DIRECT" ||
-      fallbackRequestedRef.current
-    ) {
-      setFailedStreamUrl(streamUrl || null);
-      setPlaybackFailure(classifyPlayerEngineFailure(reason));
-      return false;
-    }
-    fallbackRequestedRef.current = true;
-    const sessionId = playbackSessionIdRef.current;
-    const fallbackGeneration = fallbackGenerationRef.current;
-    if (sessionId) await stopActiveSession(sessionId);
-    if (fallbackGeneration !== fallbackGenerationRef.current) return false;
-    if (playbackSessionIdRef.current === sessionId) {
-      playbackSessionIdRef.current = null;
-      resetSequence();
-    }
-    setPlaybackFailure(null);
-    setFailedStreamUrl(null);
-    setPlaybackAttempt(1);
-    return true;
-  }, [candidate, hasNextCandidate, playbackAttempt, playbackPlan?.type, remoteHttpSource, resetSequence, stopActiveSession, streamUrl]);
-
-  useEffect(() => {
-    fallbackGenerationRef.current += 1;
-    resetReportingClock();
-    hasRestoredPositionRef.current = false;
-    fallbackRequestedRef.current = false;
-    setPlaybackAttempt(0);
-    setCandidateOffset(0);
-    setFailedStreamUrl(null);
-    setPlaybackFailure(null);
-    setFallbackLoading(false);
-    setClientEngineActive(false);
-    setFallbackSpeedX(null);
-    setClientDecodeFallback(null);
-    setForceAudioTranscode(false);
-    currentTimeRef.current = 0;
-    durationRef.current = 0;
-    bufferedEndRef.current = 0;
-    setCurrentTime(0);
-    setDuration(0);
-    setBufferedEnd(0);
-  }, [itemId, requestedAudioStreamIndex, requestedMaxHeight, requestedSourceId]);
-
   usePlaybackSessionGate({
     playbackKey,
     sessionGateKey,
@@ -619,7 +539,6 @@ export function PlayerPage() {
     clearCues: clearRuntimeCaptionCues,
   });
 
-
   if (playbackBootstrap.isPending || (useLegacyPlaybackQueries && item.isPending)) {
     return <PlayerLoadingState message="正在准备播放器…" />;
   }
@@ -645,19 +564,11 @@ export function PlayerPage() {
   }
 
   if (useLegacyPlaybackQueries && webPlaybackSession.error) {
-    // A rejected session is a blocking notice too: the same reason copy explains a 403 policy
-    // denial or a 502 transcode-slot exhaustion here and inside the player surface.
-    const sessionError = webPlaybackSession.error;
-    const sessionNotice = sessionError instanceof ApiError
-      ? playbackNoticeFor({ status: sessionError.status, errorCode: sessionError.code })
-      : null;
-    // Every status this page can name (401/403/404/410/502/503/400) already produces a notice, so
-    // an unknown rejection is the only case that still needs the generic plan-failure copy.
-    const sessionFailure = sessionNotice ? null : playerFailure("SERVER_PLAN_FAILED");
+    const presentation = legacySessionErrorPresentation(webPlaybackSession.error);
     return (
       <PlayerErrorState
-        title={sessionNotice?.title ?? sessionFailure?.title ?? ""}
-        message={sessionNotice ? playbackNoticeSummary(sessionNotice) : sessionFailure?.message ?? ""}
+        title={presentation.title}
+        message={presentation.message}
         onBack={handleBack}
         onRetry={() => window.location.reload()}
       />
@@ -665,28 +576,18 @@ export function PlayerPage() {
   }
 
   const subtitleInfo = getSubtitleInfo(media);
-  // A failed bootstrap or session only describes the current playback when no plan won; otherwise
-  // a recovered second request would show a stale failure over a playable stream.
-  const sessionError = playbackPlan ? null : playbackBootstrap.error ?? webPlaybackSession.error;
-  // One mapping for the plan, its UNSUPPORTED reason, the transcode tier and a rejected session;
-  // a track/quality switch clears the plan on purpose, so it must not flash a notice.
-  const playbackNotice = switchingSession
-    ? null
-    : playbackNoticeFor({
-      planType: playbackPlan?.type ?? null,
-      reason: playbackPlan?.type === "UNSUPPORTED" ? playbackPlan.reason : null,
-      tier: playbackSession?.tier ?? null,
-      status: sessionError instanceof ApiError ? sessionError.status : null,
-      errorCode: sessionError instanceof ApiError ? sessionError.code : null,
-      degraded: playbackAttempt !== 0,
-      clientDecodeFallback,
-    });
-  // A track switch intentionally clears the session plan while the replacement
-  // session starts; keep the existing surface mounted without a failure layer.
-  const surfaceFailure = switchingSession
-    ? null
-    : playbackFailure
-      ?? (!streamUrl && !playbackNotice?.blocking ? playerFailure("SERVER_PLAN_FAILED") : null);
+  const { playbackNotice, surfaceFailure } = resolveSurfaceStatus({
+    switchingSession,
+    playbackPlan,
+    playbackSession,
+    bootstrapError: playbackBootstrap.error,
+    sessionQueryError: webPlaybackSession.error,
+    playbackAttempt,
+    clientDecodeFallback,
+    playbackFailure,
+    streamUrl,
+  });
+
   return (
     <LuxPlayer
       containerRef={playerContainerRef}
@@ -910,7 +811,6 @@ export function PlayerPage() {
         onSkipCredits={handleSkipCredits}
         onToggleSettings={() => setShowSettings((visible) => !visible)}
         onToggleFullscreen={toggleFullscreen}
-
       />
     </LuxPlayer>
   );

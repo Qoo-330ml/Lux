@@ -35,16 +35,40 @@ pub(super) fn is_catalog_aggregation_path(path: &str) -> bool {
     )
 }
 
+fn is_lux_binary_media_path(path: &str) -> bool {
+    let Some(rest) = path.strip_prefix("/api/v1/") else {
+        return false;
+    };
+    let segments = rest.split('/').collect::<Vec<_>>();
+    matches!(
+        segments.as_slice(),
+        ["playback", "sessions", _, "direct" | "range"]
+            | ["playback", "sessions", _, "hls", ..]
+            | ["items", _, "stream" | "download"]
+            | ["items", _, "images", _, ..]
+            | ["items", _, "subtitles", ..]
+            | ["items", _, "danmaku", "raw"]
+            | ["libraries", _, "cover"]
+            | ["people", _, "image"]
+            | ["people", _, _, "image"]
+    )
+}
+
 pub(super) async fn normalize_empty_api_service_unavailable(
     request: Request<Body>,
     next: Next,
 ) -> Response {
-    if !request.uri().path().starts_with("/api/v1/") {
+    let path = request.uri().path();
+    if !path.starts_with("/api/v1/")
+        || request.method() == Method::HEAD
+        || is_lux_binary_media_path(path)
+    {
         return next.run(request).await;
     }
     let request_id = request.headers().get("x-request-id").cloned();
     let response = next.run(request).await;
-    if response.status() != StatusCode::SERVICE_UNAVAILABLE {
+    let status = response.status();
+    if !(status.is_client_error() || status.is_server_error()) {
         return response;
     }
 
@@ -55,22 +79,42 @@ pub(super) async fn normalize_empty_api_service_unavailable(
         }
         Ok(_) => {}
         Err(error) => {
-            tracing::warn!(%error, "failed to inspect service unavailable response body");
+            tracing::warn!(%error, %status, "failed to inspect error response body");
         }
     }
+
+    let (code, message) = match status {
+        StatusCode::BAD_REQUEST => (lux::ApiErrorCode::InvalidRequest, "请求参数无效"),
+        StatusCode::UNAUTHORIZED => (
+            lux::ApiErrorCode::AuthenticationRequired,
+            "未登录或会话已失效",
+        ),
+        StatusCode::FORBIDDEN => (lux::ApiErrorCode::PermissionDenied, "没有权限执行该操作"),
+        StatusCode::NOT_FOUND => (lux::ApiErrorCode::NotFound, "资源不存在"),
+        StatusCode::CONFLICT => (lux::ApiErrorCode::VersionConflict, "资源状态冲突"),
+        StatusCode::TOO_MANY_REQUESTS => {
+            (lux::ApiErrorCode::RateLimited, "请求过于频繁，请稍后重试")
+        }
+        StatusCode::SERVICE_UNAVAILABLE => {
+            (lux::ApiErrorCode::DatabaseUnavailable, "数据库暂时不可用")
+        }
+        _ => (lux::ApiErrorCode::Internal, "服务内部错误"),
+    };
 
     let mut error_headers = HeaderMap::new();
     if let Some(id) = parts.headers.get("x-request-id").cloned().or(request_id) {
         error_headers.insert("x-request-id", id);
     }
-    let mut normalized = api_error(
-        &error_headers,
-        StatusCode::SERVICE_UNAVAILABLE,
-        lux::ApiErrorCode::DatabaseUnavailable,
-        "数据库暂时不可用",
-    )
-    .into_response();
-    normalized.headers_mut().extend(parts.headers);
+    let mut normalized = api_error(&error_headers, status, code, message).into_response();
+    for (name, value) in parts.headers {
+        let Some(name) = name else {
+            continue;
+        };
+        if name == axum::http::header::CONTENT_TYPE || name == axum::http::header::CONTENT_LENGTH {
+            continue;
+        }
+        normalized.headers_mut().append(name, value);
+    }
     normalized
 }
 
