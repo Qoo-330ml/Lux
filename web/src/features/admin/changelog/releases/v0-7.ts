@@ -2,6 +2,21 @@ import type { ChangelogRelease } from "../types";
 
 export const changelogReleases07: ChangelogRelease[] = [
   {
+    version: "0.7.34",
+    date: "2026-11-30",
+    sections: [
+      { kind: "added", items: [
+        "✨ feat(recommendations): 轮播按类型均衡选片，并给新片留位置 — 候选池现在分别取前 100 部高分电影和前 100 部高分剧集，再补上最近 30 天新入库或新更的 40 条；7 个位置里优先留最多 2 个给新资源，其余从均衡池抽。冷却从 7 个批次扩到 21 个，评分对 8.5 分以上做衰减抑制虚高冷门片，连载老剧只按最近播出年份拿温和加分。",
+        "✨ feat(people): fill-missing 刷新会给已有 NFO 演员补头像 — 以前只补元数据、图片和演职员，NFO 里已有但没存头像的演员一直空着。现在请求计划带上头像检查，只给已有演员补缺、不追加在线演员；失败会退避重试，同步成功后不再重复请求。",
+      ] },
+      { kind: "changed", items: [
+        "♻️ refactor(arch): Stage 5 架构治理收尾 — storage 的 users/catalog、38.9k 行的 repository_tests、application 9 个巨型服务、API 的几个大模块和 Web 的 types.ts 与四个超大页面全部按域拆开；分层门禁覆盖 346 个 Rust 生产文件与 335 个 Web 文件，API 直连数据库预算从 144 降到 101。",
+        "♻️ refactor(web): 去掉 Tailwind v4 和三个没用的样式依赖 — 新增独立的 reset.css，react.css / admin.css 按语义主题令牌拆成域样式表，ts-rs 生成的 TypeScript 绑定从 12 个扩到 32 个，分页与错误契约和实际响应对齐。",
+        "♻️ refactor(startup): Setup 模式不再启动 ready-only 后台任务，选完 Setup/Ready 之前空转的 worker 都关掉了。",
+      ] },
+    ],
+  },
+  {
     version: "0.7.33",
     date: "2026-11-29",
     sections: [

@@ -8,6 +8,56 @@ Lux 的版本变更记录，从 `0.1.0` 开始按版本倒序排列。
 >
 > 发版时两处都要改：本文档，以及应用内「设置 → 更新日志」页面使用的内置列表：新版本条目追加到 `web/src/features/admin/changelog/releases/` 下对应大版本的文件（如 `v0-7.ts`）；新大版本需新增文件，并在 `releases/index.ts` 中按倒序插入（该页面不读取本文件）。
 
+## [0.7.34] - 2026-11-30
+
+这版一半是推荐算法的第二轮调优，一半是架构治理收尾：轮播改成按媒体类型均衡取候选、给新入库和新更剧集预留席位、冷却窗口拉到 21 个
+批次；Stage 5 把 storage / application / API / Web 剩下的大文件全部拆开，去掉 Tailwind v4，ts-rs 绑定扩到 32 个，`.database()`
+直连预算从 144 降到 101。另外 fill-missing 刷新现在会给已有 NFO 演员补头像。
+
+### ✨ feat
+
+* **recommendations:** 按类型均衡候选、预留新片席位、冷却窗口 21 批次
+
+  候选池在 SQL 层按媒体类型分别取前 100 个高分电影与前 100 个高分剧集（避免单一类型因评分分布差异把另一类型挤出去），再补充最近
+  30 天内新入库或有新单集入库的未看资源前 40 条；最终仍用确定性排名加权无放回抽样（衰减指数 `0.45`，无首屏固定锚点）生成最多 7 个
+  推荐，其中优先预留最多 2 个席位给近 30 天的新资源，其余从均衡池抽取。冷却从 7 个批次扩到 21 个批次，候选不足时按最久未展示回退。
+
+  评分映射改成分段线性：`0–8.5` 分每分 `+5`（最多 `+42.5`），`8.5–10` 分每分 `+1`（最多 `+1.5`），抑制 9.0 以上虚高冷门片垄断；
+  发行年份的调整按首播与连载区分（当年首播 `+18`、上一年首播 `+9`，往年首播但持续更新的连载剧按 `last_air_date` 给 `+6`/`+3`）；
+  入库新鲜度改用 `COALESCE(catalog_items.recent_added_at, media_items.added_at)`，跟得上新分集。抽样阶段另加「单一媒体类型最多占
+  4 个」的限制（候选不足时放宽），批次历史保留 21 天。前端轮播缓存绑定批次键，长驻标签页回到前台或跨过换批点时立即拉新批次。
+
+* **people:** fill-missing 刷新补齐已有 NFO 演员的头像
+
+  以前 fill-missing 只看元数据、图片、演职员、外部 ID 和预告，NFO 里已存在但没存头像的演员会一直空着。现在请求计划里多了
+  `needs_actor_profiles`，并按条目关系记录在线头像同步状态（是否已同步、尝试次数、下次重试时间）：只给已有演员补缺失头像、不追加
+  在线演员列表；下载失败会退避并在到期后重试，同步成功后不再重复请求。同时允许显式开启回环 HTTP 的头像地址。
+
+### ♻️ refactor
+
+* **arch:** Stage 5 把剩余大文件全部拆开
+
+  `storage/users.rs` 与 `storage/catalog.rs` 拆成子域模块，`repository_tests.rs`（38.9k 行）拆成 10 个域模块，`application` 里 9 个巨型
+  服务（合计 58k 行）按职责拆分，API 的 `admin_users`、`users`、`emby_handlers` 也拆开。分层门禁覆盖 346 个 Rust 生产文件与 335 个
+  Web 文件，0 循环、0 越层；`.database()` 直连预算从 144 降到 101。
+
+* **api:** 对齐分页与错误契约，ts-rs 绑定扩到 32 个
+
+  `GET /api/v1/libraries/{id}/latest`、`GET /api/v1/people` 等接口的 Web 类型与实际响应对齐（`items` 信封与 `hasNext`），生成的
+  TypeScript 绑定从 12 个增加到 32 个，`check-api-types.sh` 一起更新。
+
+* **web:** 去掉 Tailwind v4，样式按语义令牌拆分
+
+  删除 Tailwind v4 与三个未使用的样式依赖（`clsx`、`class-variance-authority`、`tailwind-merge`），新增独立的 `reset.css`；`types.ts`
+  拆成 8 个无环域模块，四个超大页面按区块拆分，`react.css` / `admin.css` 按语义主题令牌拆成域样式表。
+
+* **startup:** Setup 模式不再启动 ready-only 的后台任务
+
+  选择 Setup 与 Ready 路由之前会先构建全部服务并启动后台 worker 的历史行为，现在只在 Ready 模式启动这些任务，Setup 模式不再空转。
+
+本轮没有数据库迁移；合并 stage5 时，5 个被拆分路径与新功能冲突，均按语义移植到新模块（演员身份匹配与头像重试、`needs_actor_profiles`、
+均衡候选池的查询与 `recent_arrival_rank`、以及对应测试），`cargo check --all-targets --all-features` 通过。
+
 ## [0.7.33] - 2026-11-29
 
 这版主体是一次分阶段的架构治理（23 个提交、276 个文件）：Rust 与 Web 两侧按分层规则重新切模块，把历史上最大的几个文件拆开，并用脚本
