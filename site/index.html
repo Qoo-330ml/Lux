@@ -3,12 +3,12 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Lux — 面向 NAS 的个人媒体服务端</title>
-  <meta name="description" content="Lux 用 Rust 重写媒体服务端：低内存、大库不卡顿，兼容 Emby 第三方客户端（VidHub、SenPlayer、Infuse 等）。">
+  <title>Lux — 面向 NAS 的个人媒体服务端与客户端</title>
+  <meta name="description" content="Lux 用 Rust 编写媒体服务端：低内存、大库不卡顿，浏览器即开即播，提供 iPhone / iPad / Android 原生客户端，并兼容 Emby 第三方客户端（VidHub、SenPlayer、Infuse 等）。">
   <meta name="theme-color" content="#0a0a0b">
   <link rel="icon" type="image/svg+xml" href="assets/favicon.svg">
-  <meta property="og:title" content="Lux — 面向 NAS 的个人媒体服务端">
-  <meta property="og:description" content="Rust 编写，大库不卡顿，兼容 Emby 第三方客户端。">
+  <meta property="og:title" content="Lux — 面向 NAS 的个人媒体服务端与客户端">
+  <meta property="og:description" content="Rust 编写，大库不卡顿；Web 直接播放，iOS / Android 原生客户端，兼容 Emby 第三方客户端。">
   <meta property="og:type" content="website">
   <link rel="stylesheet" href="style.css">
 </head>
@@ -18,6 +18,7 @@
     <nav>
       <a href="#why">为什么</a>
       <a href="#features">特性</a>
+      <a href="#client">客户端</a>
       <a href="#screens">截图</a>
       <a href="#start">快速开始</a>
       <a href="docs.html">配置教程</a>
@@ -31,13 +32,13 @@
       <div class="wall" aria-hidden="true"><img src="assets/posters/p01.jpg" alt="" loading="lazy" width="360" height="540"><img src="assets/posters/p02.jpg" alt="" loading="lazy" width="360" height="540"><img src="assets/posters/p03.jpg" alt="" loading="lazy" width="360" height="540"><img src="assets/posters/p04.jpg" alt="" loading="lazy" width="360" height="540"><img src="assets/posters/p05.jpg" alt="" loading="lazy" width="360" height="540"><img src="assets/posters/p06.jpg" alt="" loading="lazy" width="360" height="540"><img src="assets/posters/p07.jpg" alt="" loading="lazy" width="360" height="540"><img src="assets/posters/p08.jpg" alt="" loading="lazy" width="360" height="540"><img src="assets/posters/p09.jpg" alt="" loading="lazy" width="360" height="540"><img src="assets/posters/p10.jpg" alt="" loading="lazy" width="360" height="540"><img src="assets/posters/p11.jpg" alt="" loading="lazy" width="360" height="540"><img src="assets/posters/p12.jpg" alt="" loading="lazy" width="360" height="540"><img src="assets/posters/p13.jpg" alt="" loading="lazy" width="360" height="540"><img src="assets/posters/p14.jpg" alt="" loading="lazy" width="360" height="540"><img src="assets/posters/p15.jpg" alt="" loading="lazy" width="360" height="540"><img src="assets/posters/p16.jpg" alt="" loading="lazy" width="360" height="540"><img src="assets/posters/p17.jpg" alt="" loading="lazy" width="360" height="540"><img src="assets/posters/p18.jpg" alt="" loading="lazy" width="360" height="540"><img src="assets/posters/p19.jpg" alt="" loading="lazy" width="360" height="540"><img src="assets/posters/p20.jpg" alt="" loading="lazy" width="360" height="540"><img src="assets/posters/p21.jpg" alt="" loading="lazy" width="360" height="540"><img src="assets/posters/p22.jpg" alt="" loading="lazy" width="360" height="540"><img src="assets/posters/p23.jpg" alt="" loading="lazy" width="360" height="540"><img src="assets/posters/p24.jpg" alt="" loading="lazy" width="360" height="540"></div>
       <img class="hero-logo" src="assets/logo-white.svg" alt="Lux" width="120" height="120">
       <h1>大库也不卡的<br><span class="grad">个人媒体服务端</span></h1>
-      <p class="lead">Lux 用 Rust 编写，专为 NAS 设计。内存占用低、加载快、可诊断，并兼容 Emby 第三方客户端——换掉服务端，不用换播放器。</p>
+      <p class="lead">Lux 用 Rust 编写，专为 NAS 设计。内存占用低、加载快、可诊断；浏览器打开就能看，手机平板有原生客户端，常用的 Emby 第三方播放器也能直接连。</p>
       <div class="cta">
         <a class="btn primary" href="#start">快速开始</a>
-        <a class="btn" href="docs.html">配置教程</a>
+        <a class="btn" href="#client">下载客户端</a>
         <a class="btn" href="https://github.com/Qoo-330ml/Lux" rel="noopener">GitHub</a>
       </div>
-      <p class="hint">Docker 一行部署 · 默认 SQLite · 可选 PostgreSQL</p>
+      <p class="hint">Docker 一行部署 · 默认 SQLite · 可选 PostgreSQL · iOS / Android 客户端</p>
       <figure class="hero-shot">
         <img src="assets/shot-library.jpg" alt="Lux 媒体库" width="1600" height="1000" fetchpriority="high">
       </figure>
@@ -45,32 +46,93 @@
 
     <section id="why" class="section">
       <h2>为什么做 Lux</h2>
-      <p class="sub">Emby 的第三方客户端生态很好，但媒体库一大，服务端就成了负担。Lux 只解决这一件事。</p>
+      <p class="sub">Emby 的第三方客户端生态很好，但媒体库一大，服务端和网页管理就成了负担。Lux 把服务端重新做轻，再把看片的入口补齐。</p>
       <div class="cols">
-        <div class="card"><h3>低占用</h3><p>单个 Rust 进程 + SQLite，后台任务并发有界，不会因为一次扫库吃光 NAS 的内存。</p></div>
-        <div class="card"><h3>加载快</h3><p>用户请求不做全库扫描、不调 TMDb、不跑 ffprobe；这些都在后台任务里完成。</p></div>
-        <div class="card"><h3>不换播放器</h3><p>兼容大部分 Emby 接口，VidHub、SenPlayer、Infuse 等客户端直接连接。</p></div>
-        <div class="card"><h3>纯粹本地</h3><p>不做订阅、不做下载，只做本地媒体管理——本地 NFO 与图片优先。</p></div>
+        <div class="card"><h3>低占用</h3><p>单个 Rust 进程 + SQLite，后台任务并发有界，按 CPU、内存和前台延迟自动降级，扫库不会吃光 NAS。</p></div>
+        <div class="card"><h3>加载快</h3><p>用户请求不做全库扫描、不调 TMDb、不跑 ffprobe；这些都在可暂停、可重试的后台任务里完成。</p></div>
+        <div class="card"><h3>怎么看都行</h3><p>Lux Web 浏览器直接播放，iPhone / iPad / Android 有原生客户端，VidHub、SenPlayer、Infuse 等也能直连。</p></div>
+        <div class="card"><h3>纯粹本地</h3><p>不做订阅、不做下载，只做本地媒体管理——本地 NFO 与图片优先，写回原子化。</p></div>
       </div>
     </section>
 
     <section id="features" class="section alt">
       <h2>特性</h2>
+      <p class="sub">从入库、刮削到播放、运维，一个服务端全部覆盖。</p>
+
+      <h3 class="group">媒体库与元数据</h3>
       <div class="grid">
-        <div class="feat"><h3>多库多根路径</h3><p>电影、电视剧、混合库；一个媒体库可配置多个根路径。</p></div>
-        <div class="feat"><h3>增量扫描</h3><p>基于文件事件；任务可暂停、恢复、取消与重试。</p></div>
-        <div class="feat"><h3>元数据管理</h3><p>NFO 与图片优先，候选匹配、字段锁定、图片管理、原子写回。</p></div>
-        <div class="feat"><h3>直放与外挂字幕</h3><p>本地直放、Range 请求、外挂字幕、多版本/多媒体源选择。</p></div>
-        <div class="feat"><h3>.strm 支持</h3><p>支持外部播放地址，播放路径不会主动探测或代理远程媒体。</p></div>
-        <div class="feat"><h3>Lux Web 与管理台</h3><p>首页、浏览、搜索、继续观看、收藏，以及完整的管理控制台。</p></div>
-        <div class="feat"><h3>用户与权限</h3><p>用户、会话、媒体库 ACL、下载权限、审计事件与结构化日志。</p></div>
-        <div class="feat"><h3>SQLite / PostgreSQL</h3><p>默认 <code>/config/lux.db</code>，也可接入外部 PostgreSQL。</p></div>
-        <div class="feat"><h3>插件运行时</h3><p>独立进程插件：TMDb、媒体探测、IP 归属地等能力。</p></div>
+        <div class="feat"><h4>四类媒体库</h4><p>电影、电视剧、混合、家庭视频；单库多根路径，本地文件与 <code>.strm</code> 可混放，1080p / 4K / Remux 多版本自动聚合、可拆分。</p></div>
+        <div class="feat"><h4>实时增量扫描</h4><p>文件系统实时监听，只扫受影响目录；全量校验、元数据匹配可暂停、恢复、重试与定时。</p></div>
+        <div class="feat"><h4>NFO 与图片优先</h4><p>先读本地 NFO、海报与演职员；字段锁定、重新识别、原子写回，低置信度条目集中确认。</p></div>
+        <div class="feat"><h4>合集、人物与推荐</h4><p>电影合集、人物档案页与头像补齐、媒体库封面自动拼贴；首页轮播按类型均衡、给新片留位，每天换一批。</p></div>
       </div>
-      <p class="note">Lux 暂不支持 Web 播放（浏览器解码能力有限），请配合第三方 Emby 客户端播放。</p>
+
+      <h3 class="group">播放</h3>
+      <div class="grid">
+        <div class="feat"><h4>浏览器直接播放</h4><p>自研 LuxPlayer：多版本与音轨切换、内嵌 / 外挂字幕与时间偏移、片头片尾跳过、自动连播下一集。</p></div>
+        <div class="feat"><h4>直放优先的 0–4 档</h4><p>能直放就直放；不行再按 Remux → 音频转码 → GPU 硬件转码（VAAPI / QSV / NVENC）→ 软件转码逐档升级，并发与临时空间受管控。</p></div>
+        <div class="feat"><h4><code>.strm</code> 只直连</h4><p>支持 HTTP(S)、本地路径与 SMB / FTP（插件解析）；播放永远只直连或重定向，不转码、不代理。</p></div>
+        <div class="feat"><h4>弹幕</h4><p>插件自动或手动匹配并写回同目录 <code>.xml</code>；Web 端本地渲染，也为第三方客户端提供弹幕接口。</p></div>
+      </div>
+
+      <h3 class="group">插件与客户端兼容</h3>
+      <div class="grid">
+        <div class="feat"><h4>插件商店</h4><p>独立进程、权限隔离的插件运行时，9 类能力：刮削、评分同步、弹幕、片头检测、STRM 探测、Emby 迁移、通知等。</p></div>
+        <div class="feat"><h4>Emby 兼容层</h4><p>根路径与 <code>/emby</code> 双挂载，覆盖浏览、播放、进度、收藏、字幕及管理员维护等 70+ 接口。</p></div>
+        <div class="feat"><h4>局域网自动发现</h4><p>UDP <code>7359</code> 广播发现与 <code>/embywebsocket</code> 实时推送，客户端在局域网里自己找到服务器。</p></div>
+      </div>
+
+      <h3 class="group">多用户、安全与运维</h3>
+      <div class="grid">
+        <div class="feat"><h4>用户与权限</h4><p>媒体库 ACL、下载权限、邀请码与注册审批、家长控制与内容分级（MPA / TVPG / BBFC）。</p></div>
+        <div class="feat"><h4>访问安全</h4><p>可信代理链解析的远程访问控制、IP / CIDR 黑名单、跨入口统一登录限流、日志敏感信息脱敏。</p></div>
+        <div class="feat"><h4>看得见的运维</h4><p>实时正在播放与活动流、转码会话、计划任务工作台、通知投递、审计事件与数据库诊断。</p></div>
+        <div class="feat"><h4>SQLite / PostgreSQL</h4><p>默认 <code>/config/lux.db</code>，首次初始化时也可接入外部 PostgreSQL。</p></div>
+      </div>
     </section>
 
-    <section id="screens" class="section">
+    <section id="client" class="section client">
+      <div class="client-head">
+        <img class="client-icon" src="assets/client-icon.png" alt="Lux 客户端图标" width="96" height="96">
+        <div>
+          <h2>Lux 客户端</h2>
+          <p class="sub">iPhone、iPad 与 Android 原生客户端，两端功能对齐。为大库和长尾格式而做：双播放引擎、离线下载、追剧日历，还能随手管理服务器。</p>
+        </div>
+      </div>
+
+      <div class="dl">
+        <div class="dl-card">
+          <div class="dl-top">
+            <svg class="os" viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" d="M16.37 12.6c-.02-2.2 1.8-3.26 1.88-3.31-1.03-1.5-2.62-1.7-3.18-1.73-1.35-.14-2.64.8-3.33.8-.69 0-1.74-.78-2.87-.76-1.47.02-2.83.86-3.59 2.18-1.53 2.66-.39 6.6 1.1 8.75.73 1.05 1.6 2.24 2.73 2.2 1.1-.05 1.51-.71 2.84-.71 1.32 0 1.7.71 2.86.69 1.18-.02 1.93-1.07 2.65-2.13.84-1.22 1.18-2.4 1.2-2.46-.03-.01-2.3-.88-2.3-3.52ZM14.2 6.13c.6-.73 1.01-1.75.9-2.76-.87.04-1.92.58-2.54 1.31-.56.65-1.05 1.68-.92 2.67.97.08 1.96-.49 2.56-1.22Z"/></svg>
+            <div><h3>iPhone / iPad</h3><p>iOS / iPadOS 17 及以上</p></div>
+          </div>
+          <p class="dl-note">目前通过 TestFlight 测试分发，测试资格请到 Telegram 群获取。</p>
+          <a class="btn primary" href="https://t.me/lux_prism" rel="noopener">进群获取 TestFlight</a>
+        </div>
+        <div class="dl-card">
+          <div class="dl-top">
+            <svg class="os" viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" d="M17.6 9.48 19.44 6.3a.38.38 0 0 0-.66-.38l-1.87 3.23a11.43 11.43 0 0 0-9.82 0L5.22 5.92a.38.38 0 0 0-.66.38L6.4 9.48A10.78 10.78 0 0 0 1 18h22a10.78 10.78 0 0 0-5.4-8.52ZM7 15.25a1.25 1.25 0 1 1 0-2.5 1.25 1.25 0 0 1 0 2.5Zm10 0a1.25 1.25 0 1 1 0-2.5 1.25 1.25 0 0 1 0 2.5Z"/></svg>
+            <div><h3>Android 手机 / 平板</h3><p>Android 8.0 及以上 · arm64 / armv7</p></div>
+          </div>
+          <p class="dl-note">APK 在 GitHub Release 持续更新，安装后可在「设置 → 关于」里应用内升级，内置国内加速镜像。</p>
+          <a class="btn primary" href="https://github.com/Qoo-330ml/Lux/releases/tag/android-mobile" rel="noopener">下载 APK</a>
+        </div>
+      </div>
+
+      <div class="grid client-grid">
+        <div class="feat"><h4>双播放引擎</h4><p>iOS 用 AVPlayer + MPV，Android 用 ExoPlayer + MPV，自动选择；4K HEVC、HDR10 / 杜比视界、DTS / EAC3 都能放。</p></div>
+        <div class="feat"><h4>字幕、音轨与弹幕</h4><p>ASS / SSA 特效字幕、PGS 等图形字幕原位渲染，字幕延迟与样式可调，按剧集记住音轨和字幕语言。</p></div>
+        <div class="feat"><h4>智能跳过</h4><p>片头片尾一键跳过；端侧 OCR 识别片源里的内嵌广告并提示或自动跳过，画面不离开设备。</p></div>
+        <div class="feat"><h4>顺手的播放手势</h4><p>长按倍速、横滑调到最高 5×，亮度音量手势，画中画、AirPlay、睡眠定时与硬件键盘快捷键。</p></div>
+        <div class="feat"><h4>离线下载</h4><p>批量选集、后台下载、仅 Wi‑Fi 保护；离线看完的进度联网后自动回传。</p></div>
+        <div class="feat"><h4>发现与追剧</h4><p>全网热播与口碑榜单、多源评分，一眼看出库里有没有；追剧日历提醒下一集。</p></div>
+        <div class="feat"><h4>多服务器、多线路</h4><p>保存多台服务器，内外网多条线路按延迟自动优选；也能连接其他常见的家庭媒体服务器。</p></div>
+        <div class="feat"><h4>口袋里的管理台</h4><p>管理员在手机上就能看媒体库、任务、正在播放、用户和插件，平板有双栏大屏布局。</p></div>
+      </div>
+      <p class="note">客户端不含统计、广告或推送 SDK，凭据只保存在本机；常规请求只发往你自己的服务器。客户端为闭源软件，与 Lux 服务端独立发布，不适用服务端的源码授权。</p>
+    </section>
+
+    <section id="screens" class="section alt">
       <h2>实机截图</h2>
       <div class="shots">
         <figure><img src="assets/shot-home.jpg" alt="Lux 首页" loading="lazy" width="1600" height="1000"><figcaption>首页</figcaption></figure>
@@ -78,42 +140,57 @@
         <figure><img src="assets/shot-admin.jpg" alt="Lux 管理控制台" loading="lazy" width="1600" height="1000"><figcaption>管理控制台</figcaption></figure>
         <figure><img src="assets/shot-login.jpg" alt="Lux 登录页" loading="lazy" width="1600" height="1000"><figcaption>登录页</figcaption></figure>
       </div>
-      <p class="note">截图来自 Lux v0.5.25 实际运行界面，使用演示数据。</p>
+      <p class="note">截图来自 Lux v0.5.25 Web 端实际运行界面，使用演示数据。</p>
     </section>
 
-    <section id="start" class="section alt">
+    <section id="start" class="section">
       <h2>快速开始</h2>
-      <p class="sub">需要 Docker Engine 与 Docker Compose v2。</p>
+      <p class="sub">需要 Docker Engine 与 Docker Compose v2。下面是精简版，完整配置见仓库里的 <a href="https://github.com/Qoo-330ml/Lux/blob/main/compose.yaml" rel="noopener">compose.yaml</a>。</p>
       <div class="code">
         <button class="copy" type="button" data-copy="compose">复制</button>
 <pre id="compose"><code>services:
   lux:
     image: pdzhou/lux:latest
     container_name: lux
+    mem_limit: 2g
     ports:
-      - "8097:8097"
+      - "8097:8097"           # Web、Lux API、Emby 兼容接口
+      - "7359:7359/udp"       # 局域网自动发现（可选）
     volumes:
       - ./config:/config:rw   # 数据库、插件、配置、日志（必须持久化）
-      - ./media:/media:rw     # 媒体库（NFO/图片写回需要读写）
+      - ./media:/media:rw     # 媒体库（NFO / 图片 / 弹幕写回需要读写）
+    # 需要 GPU 硬件转码时按平台取消注释：
+    # devices:
+    #   - /dev/dri:/dev/dri   # Intel / AMD（VAAPI、QSV）
+    # gpus: all               # NVIDIA（NVENC，需 nvidia-container-toolkit）
     restart: unless-stopped</code></pre>
       </div>
       <div class="code small">
         <button class="copy" type="button" data-copy="up">复制</button>
 <pre id="up"><code>docker compose up -d</code></pre>
       </div>
-      <p class="sub">打开 <code>http://localhost:8097/</code>，按引导选择数据库并创建第一个管理员。首次初始化建议只在局域网完成，之后再通过 HTTPS 反向代理或 Tailscale 对外访问。</p>
-      <p class="links"><a href="docs.html">图文配置教程（建库、刮削、连接客户端、反代）</a> · <a href="https://github.com/Qoo-330ml/Lux#readme" rel="noopener">完整文档</a> · <a href="https://github.com/Qoo-330ml/Lux/blob/main/docs/DEPLOYMENT.md" rel="noopener">部署指南</a> · <a href="https://github.com/Qoo-330ml/Lux/blob/main/docs/COMPATIBILITY.md" rel="noopener">兼容性</a> · <a href="https://hub.docker.com/r/pdzhou/lux" rel="noopener">Docker Hub</a></p>
+      <ol class="flow">
+        <li><strong>初始化</strong>打开 <code>http://NAS地址:8097/</code>，选择数据库并创建第一个管理员。</li>
+        <li><strong>建库</strong>在「管理控制台 → 媒体库」添加容器内路径（如 <code>/media/Movies</code>），扫描在后台进行。</li>
+        <li><strong>装插件</strong>到「插件商店」按需安装 TMDb 刮削、弹幕、STRM 探测或 Emby 迁移。</li>
+        <li><strong>开看</strong>浏览器直接播放，或用 Lux 客户端、任意 Emby 客户端填入服务器地址登录。</li>
+      </ol>
+      <p class="sub">首次初始化建议只在局域网完成，之后再通过 HTTPS 反向代理或 Tailscale 对外访问。</p>
+      <p class="links"><a href="docs.html">图文配置教程（建库、刮削、连接客户端、反代）</a> · <a href="https://github.com/Qoo-330ml/Lux#readme" rel="noopener">完整文档</a> · <a href="https://github.com/Qoo-330ml/Lux/blob/main/docs/DEPLOYMENT.md" rel="noopener">部署指南</a> · <a href="https://github.com/Qoo-330ml/Lux/blob/main/docs/COMPATIBILITY.md" rel="noopener">兼容性</a> · <a href="https://github.com/Qoo-330ml/Lux/blob/main/docs/CHANGELOG.md" rel="noopener">更新日志</a> · <a href="https://hub.docker.com/r/pdzhou/lux" rel="noopener">Docker Hub</a></p>
     </section>
 
-    <section class="section license">
+    <section class="section alt license">
       <h2>授权说明</h2>
-      <p>Lux 为<strong>源码可见、非商业授权</strong>，不是 OSI 认可的开源项目。允许用于源码审查、安全审计、教育、测试和其他非商业用途；商业使用需版权所有者另行书面许可。完整条款见 <a href="https://github.com/Qoo-330ml/Lux/blob/main/LICENSE" rel="noopener">LICENSE</a>。</p>
+      <p>Lux 服务端为<strong>源码可见、非商业授权</strong>（<code>LUX-NCSAL 1.0</code>），不是 OSI 认可的开源项目。允许用于源码审查、安全审计、教育、测试和其他非商业用途；商业使用需版权所有者另行书面许可。完整条款见 <a href="https://github.com/Qoo-330ml/Lux/blob/main/LICENSE" rel="noopener">LICENSE</a>。</p>
+      <p>Lux 不是自动订阅或追新下载工具，只做本地个人媒体管理与播放。</p>
     </section>
   </main>
 
   <footer class="foot">
     <span>© Lux</span>
     <a href="https://github.com/Qoo-330ml/Lux" rel="noopener">GitHub</a>
+    <a href="https://github.com/Qoo-330ml/Lux/releases/tag/android-mobile" rel="noopener">Android 客户端</a>
+    <a href="https://t.me/lux_prism" rel="noopener">Telegram 群</a>
     <a href="https://github.com/Qoo-330ml/Lux/blob/main/docs/CHANGELOG.md" rel="noopener">更新日志</a>
   </footer>
 
