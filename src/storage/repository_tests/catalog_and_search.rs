@@ -3110,6 +3110,250 @@ async fn catalog_read_model_recent_sort_uses_the_newest_available_episode_of_a_s
 }
 
 #[tokio::test]
+async fn catalog_read_model_library_page_preserves_page_order_and_matches_authoritative_sort()
+-> Result<(), Box<dyn std::error::Error>> {
+    use crate::storage::{
+        CatalogFilterQuery, CatalogRowProjection, CatalogSort, ReadModelPageQuery, ReadModelSort,
+        test_database,
+    };
+
+    let (_temp, database) = test_database().await?;
+    sqlx::query("INSERT INTO libraries (id, name, kind) VALUES ('rm-sort-lib', 'Movies', 'MOVIE')")
+        .execute(database.pool())
+        .await?;
+
+    struct Fixture {
+        id: &'static str,
+        title: &'static str,
+        added_at: i64,
+        rating: Option<f64>,
+        year: Option<i64>,
+    }
+
+    // Assign item_ids whose primary-key order intentionally disagrees with every requested sort so
+    // an un-reordered `WHERE item_id IN (...)` query fails immediately.
+    let fixtures = [
+        Fixture {
+            id: "01-oldest-low",
+            title: "delta",
+            added_at: 100,
+            rating: Some(6.0),
+            year: Some(2005),
+        },
+        Fixture {
+            id: "02-newest-high",
+            title: "alpha",
+            added_at: 500,
+            rating: Some(9.2),
+            year: Some(2024),
+        },
+        Fixture {
+            id: "03-tied-b",
+            title: "charlie",
+            added_at: 300,
+            rating: None,
+            year: None,
+        },
+        Fixture {
+            id: "04-tied-a",
+            title: "bravo",
+            added_at: 300,
+            rating: Some(9.2),
+            year: Some(2024),
+        },
+        Fixture {
+            id: "05-middle-mid",
+            title: "echo",
+            added_at: 200,
+            rating: Some(7.5),
+            year: Some(2015),
+        },
+    ];
+    for fixture in fixtures {
+        sqlx::query(
+            "INSERT INTO media_items (
+                 id, library_id, item_type, title, sort_title, identification_status,
+                 has_available_source, added_at, rating, production_year
+             ) VALUES (?, 'rm-sort-lib', 'MOVIE', ?, ?, 'LOCAL_CONFIRMED', 1, ?, ?, ?)",
+        )
+        .bind(fixture.id)
+        .bind(fixture.title)
+        .bind(fixture.title)
+        .bind(fixture.added_at)
+        .bind(fixture.rating)
+        .bind(fixture.year)
+        .execute(database.pool())
+        .await?;
+    }
+    database.rebuild_catalog_items_batch(None, 100).await?;
+
+    let libraries = vec!["rm-sort-lib".to_owned()];
+    let empty_types: Vec<String> = Vec::new();
+    let empty_years: Vec<i64> = Vec::new();
+
+    for (catalog_sort, read_model_sort, descending, expected) in [
+        (
+            CatalogSort::DateCreated,
+            ReadModelSort::EffectiveAddedAt,
+            true,
+            vec![
+                "02-newest-high",
+                "04-tied-a",
+                "03-tied-b",
+                "05-middle-mid",
+                "01-oldest-low",
+            ],
+        ),
+        (
+            CatalogSort::DateCreated,
+            ReadModelSort::EffectiveAddedAt,
+            false,
+            vec![
+                "01-oldest-low",
+                "05-middle-mid",
+                "04-tied-a",
+                "03-tied-b",
+                "02-newest-high",
+            ],
+        ),
+        (
+            CatalogSort::SortName,
+            ReadModelSort::SortTitle,
+            false,
+            vec![
+                "02-newest-high",
+                "04-tied-a",
+                "03-tied-b",
+                "01-oldest-low",
+                "05-middle-mid",
+            ],
+        ),
+        (
+            CatalogSort::SortName,
+            ReadModelSort::SortTitle,
+            true,
+            vec![
+                "05-middle-mid",
+                "01-oldest-low",
+                "03-tied-b",
+                "04-tied-a",
+                "02-newest-high",
+            ],
+        ),
+        (
+            CatalogSort::Rating,
+            ReadModelSort::Rating,
+            true,
+            vec![
+                "02-newest-high",
+                "04-tied-a",
+                "05-middle-mid",
+                "01-oldest-low",
+                "03-tied-b",
+            ],
+        ),
+        (
+            CatalogSort::Rating,
+            ReadModelSort::Rating,
+            false,
+            vec![
+                "01-oldest-low",
+                "05-middle-mid",
+                "02-newest-high",
+                "04-tied-a",
+                "03-tied-b",
+            ],
+        ),
+        (
+            CatalogSort::ProductionYear,
+            ReadModelSort::ProductionYear,
+            true,
+            vec![
+                "02-newest-high",
+                "04-tied-a",
+                "05-middle-mid",
+                "01-oldest-low",
+                "03-tied-b",
+            ],
+        ),
+        (
+            CatalogSort::ProductionYear,
+            ReadModelSort::ProductionYear,
+            false,
+            vec![
+                "01-oldest-low",
+                "05-middle-mid",
+                "02-newest-high",
+                "04-tied-a",
+                "03-tied-b",
+            ],
+        ),
+    ] {
+        let legacy_query = CatalogFilterQuery {
+            library_ids: &libraries,
+            user_id: "rm-sort-user",
+            item_types: &empty_types,
+            excluded_item_types: &empty_types,
+            item_ids: None,
+            person_id: None,
+            media_source_ids: None,
+            provider_id_equals: None,
+            years: &empty_years,
+            genre_keys: &[],
+            studio_keys: &[],
+            is_played: None,
+            is_favorite: None,
+            is_resumable: None,
+            min_date_last_saved: None,
+            metadata_pending: false,
+            parent_id_scope: None,
+            content_restrictions: None,
+            sort_by: catalog_sort,
+            descending,
+            offset: 0,
+            limit: 24,
+            include_total: true,
+        };
+        let (legacy_rows, legacy_total) =
+            database.list_filtered_catalog_rows(&legacy_query).await?;
+        let legacy_ids = legacy_rows
+            .iter()
+            .map(|row| row.item_id.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            legacy_ids, expected,
+            "authoritative sort mismatch for {catalog_sort:?} desc={descending}"
+        );
+
+        let page_query = ReadModelPageQuery {
+            library_id: "rm-sort-lib",
+            item_types: &empty_types,
+            excluded_item_types: &empty_types,
+            sort: read_model_sort,
+            descending,
+            offset: 0,
+            limit: 24,
+            include_total: true,
+        };
+        for projection in [CatalogRowProjection::Summary, CatalogRowProjection::Full] {
+            let (rows, total) = database
+                .list_catalog_rows_from_read_model(&page_query, projection)
+                .await?;
+            let actual_ids = rows
+                .iter()
+                .map(|row| row.item_id.as_str())
+                .collect::<Vec<_>>();
+            assert_eq!(total, legacy_total);
+            assert_eq!(
+                actual_ids, expected,
+                "read-model page order mismatch for {read_model_sort:?} desc={descending} projection={projection:?}"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn catalog_read_model_library_page_keeps_series_without_their_own_source()
 -> Result<(), Box<dyn std::error::Error>> {
     use crate::storage::test_database;

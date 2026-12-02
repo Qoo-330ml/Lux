@@ -229,7 +229,10 @@ function HomeLatestRail({
       </section>
     );
   }
-  return <MediaRail title={title} items={items ?? []} linkTo={`/libraries/${library.id}`} />;
+  const linkTo = library.id === GLOBAL_COLLECTION_LIBRARY_ID
+    ? `/libraries/${library.id}`
+    : `/libraries/${library.id}?sortBy=DateCreated&sortOrder=Descending`;
+  return <MediaRail title={title} items={items ?? []} linkTo={linkTo} />;
 }
 
 const HeroCarousel = memo(function HeroCarousel({ items, continueWatching, isLoading, showEmptyState }: {

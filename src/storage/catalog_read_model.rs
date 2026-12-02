@@ -586,6 +586,34 @@ pub(crate) struct ReadModelPageQuery<'a> {
     pub(crate) include_total: bool,
 }
 
+/// Ordering clause for a read-model library page, aligned with `catalog_item_order` so every sort
+/// keeps NULLs last, breaks ties deterministically by `sort_title`, and stays compatible with
+/// `idx_catalog_items_sort` and `idx_catalog_items_recent_sort_added`.
+fn read_model_order_clause(sort: ReadModelSort, descending: bool) -> &'static str {
+    match (sort, descending) {
+        (ReadModelSort::SortTitle, false) => "ci.sort_title ASC, ci.item_id ASC",
+        (ReadModelSort::SortTitle, true) => "ci.sort_title DESC, ci.item_id DESC",
+        (ReadModelSort::EffectiveAddedAt, true) => {
+            "ci.recent_added_at DESC, ci.sort_title ASC, ci.item_id ASC"
+        }
+        (ReadModelSort::EffectiveAddedAt, false) => {
+            "ci.recent_added_at ASC, ci.sort_title ASC, ci.item_id ASC"
+        }
+        (ReadModelSort::Rating, true) => {
+            "CASE WHEN ci.rating IS NULL THEN 1 ELSE 0 END ASC, ci.rating DESC, ci.sort_title ASC, ci.item_id ASC"
+        }
+        (ReadModelSort::Rating, false) => {
+            "CASE WHEN ci.rating IS NULL THEN 1 ELSE 0 END ASC, ci.rating ASC, ci.sort_title ASC, ci.item_id ASC"
+        }
+        (ReadModelSort::ProductionYear, true) => {
+            "CASE WHEN ci.production_year IS NULL THEN 1 ELSE 0 END ASC, ci.production_year DESC, ci.sort_title ASC, ci.item_id ASC"
+        }
+        (ReadModelSort::ProductionYear, false) => {
+            "CASE WHEN ci.production_year IS NULL THEN 1 ELSE 0 END ASC, ci.production_year ASC, ci.sort_title ASC, ci.item_id ASC"
+        }
+    }
+}
+
 impl Database {
     /// Shadow query for the default library list: ids and total only, so it can be compared with
     /// the authoritative path without changing the response.
@@ -603,13 +631,7 @@ impl Database {
             limit,
             include_total,
         } = *page;
-        let order = match sort {
-            ReadModelSort::SortTitle => "sort_title",
-            ReadModelSort::EffectiveAddedAt => "recent_added_at",
-            ReadModelSort::Rating => "rating",
-            ReadModelSort::ProductionYear => "production_year",
-        };
-        let direction = if descending { "DESC" } else { "ASC" };
+        let order_clause = read_model_order_clause(sort, descending);
         // Mirrors `CATALOG_VISIBLE_PREDICATE`: an item with a source is visible, and so is a
         // series, season, box set or folder without one when a visible child (or collection
         // member) exists. Requiring `has_available_source = 1` alone hid every series.
@@ -653,7 +675,7 @@ impl Database {
         let list_query = format!(
             "SELECT ci.item_id FROM catalog_items ci
              WHERE {where_clause}
-             ORDER BY ci.{order} {direction}, ci.item_id
+             ORDER BY {order_clause}
              LIMIT ? OFFSET ?"
         );
         let mut statement = self
@@ -1018,27 +1040,14 @@ impl Database {
             .await
     }
 
-    /// Same as [`Self::read_model_rows_for_ids`] but keeps the requested id order, which derived
-    /// lists (continue watching) need to preserve their authoritative ordering.
+    /// Same as [`Self::read_model_rows_for_ids`] with the full projection for callers (such as
+    /// continue watching) that hydrate an already-ordered list of item ids.
     pub(crate) async fn read_model_rows_in_id_order(
         &self,
         ids: &[String],
     ) -> Result<Vec<StoredCatalogRow>, StorageError> {
-        let mut rows = self
-            .read_model_rows_for_ids(ids, CatalogRowProjection::Full)
-            .await?;
-        let position = ids
-            .iter()
-            .enumerate()
-            .map(|(index, id)| (id.as_str(), index))
-            .collect::<std::collections::HashMap<_, _>>();
-        rows.sort_by_key(|row| {
-            position
-                .get(row.item_id.as_str())
-                .copied()
-                .unwrap_or(usize::MAX)
-        });
-        Ok(rows)
+        self.read_model_rows_for_ids(ids, CatalogRowProjection::Full)
+            .await
     }
 
     async fn read_model_rows_for_ids(
@@ -1109,8 +1118,18 @@ impl Database {
                 .or_default()
                 .push(source);
         }
+        // `WHERE ci.item_id IN (...)` has no ordering guarantee (typically returning rows by
+        // primary key); rebuild the rows in the caller's exact `ids` order so sorted pages keep
+        // their page order.
+        let mut cores_by_id: std::collections::HashMap<String, ReadModelCoreRow> = cores
+            .into_iter()
+            .map(|core| (core.item_id.clone(), core))
+            .collect();
         let mut rows = Vec::new();
-        for core in cores {
+        for id in ids {
+            let Some(core) = cores_by_id.remove(id) else {
+                continue;
+            };
             let item_sources = by_item.remove(&core.item_id).unwrap_or_default();
             if item_sources.is_empty() {
                 rows.push(core_row_without_source(&core));

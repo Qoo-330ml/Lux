@@ -231,6 +231,238 @@ async fn recently_added_library_sort_moves_a_series_up_when_a_new_episode_arrive
     server.abort();
     Ok(())
 }
+
+/// With the read model active (default `LUX_READ_MODEL_MODE=on`), a multi-item library page must
+/// preserve its exact sort order and match the homepage "latest" rail instead of scrambling items
+/// into `item_id` primary-key order.
+#[tokio::test]
+async fn library_recent_page_matches_home_latest_order_with_read_model_active()
+-> Result<(), Box<dyn std::error::Error>> {
+    let temp_dir = tempfile::tempdir()?;
+    let config = Config {
+        http_addr: "127.0.0.1:8097".parse()?,
+        config_dir: temp_dir.path().join("config"),
+    };
+    let database = Database::connect(&config).await?;
+    let setup = SetupService::new(database.clone())?;
+    let admin = setup.complete("Admin", "Admin", "correct password").await?;
+    let library = LibraryService::new(database.clone())
+        .create_library("Movies", LibraryKind::Movie, false)
+        .await?;
+    let library_id = library.id.to_string();
+
+    // Insert movies whose `id` order disagrees with both `DateCreated DESC` and `Name ASC`.
+    for (id, title, added_at, rating) in [
+        ("0001-oldest", "Delta", 100_i64, Some(6.0_f64)),
+        ("0002-newest", "Alpha", 500, Some(9.5)),
+        ("0003-tied-b", "Charlie", 300, None),
+        ("0004-tied-a", "Bravo", 300, Some(8.0)),
+        ("0005-middle", "Echo", 200, Some(7.0)),
+    ] {
+        sqlx::query(
+            "INSERT INTO media_items (
+                 id, library_id, item_type, title, sort_title, identification_status,
+                 has_available_source, added_at, rating
+             ) VALUES (?, ?, 'MOVIE', ?, ?, 'LOCAL_CONFIRMED', 1, ?, ?)",
+        )
+        .bind(id)
+        .bind(&library_id)
+        .bind(title)
+        .bind(title.to_lowercase())
+        .bind(added_at)
+        .bind(rating)
+        .execute(database.pool())
+        .await?;
+    }
+
+    let web_auth = WebAuthService::new(database.clone())?;
+    let emby_auth = EmbyAuthService::new(database.clone())?;
+    let state = AppState::ready(config, database.clone(), setup, web_auth, emby_auth);
+    state.start_scheduled_tasks().await;
+    let app = app_with_state(state);
+
+    // Wait for the startup read-model rebuild watermark so requests actually exercise the
+    // `catalog_items` read-model path.
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        let ready: Option<i64> = sqlx::query_scalar(
+            "SELECT applied_seq FROM catalog_consumers WHERE name LIKE 'catalog_items_rebuild@%'",
+        )
+        .fetch_optional(database.pool())
+        .await?;
+        if ready.is_some() {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for catalog read model rebuild"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let address = listener.local_addr()?;
+    let server = tokio::spawn(async move { axum::serve(listener, app).await });
+    let base_url = format!("http://{address}");
+    let client = reqwest::Client::builder().no_proxy().build()?;
+    let login = client
+        .post(format!("{base_url}/api/v1/auth/login"))
+        .json(&json!({ "username": "admin", "password": "correct password" }))
+        .send()
+        .await?;
+    assert_eq!(login.status(), reqwest::StatusCode::OK);
+    let cookie = |name: &str| {
+        login
+            .headers()
+            .get_all(SET_COOKIE)
+            .iter()
+            .filter_map(|value| value.to_str().ok())
+            .find_map(|value| {
+                let (pair, _) = value.split_once(';')?;
+                let (cookie_name, cookie_value) = pair.split_once('=')?;
+                (cookie_name == name).then(|| cookie_value.to_owned())
+            })
+            .expect("expected cookie")
+    };
+    let cookies = format!(
+        "lux_session={}; lux_csrf={}",
+        cookie("lux_session"),
+        cookie("lux_csrf")
+    );
+    let emby_login = client
+        .post(format!("{base_url}/Users/AuthenticateByName"))
+        .header(
+            AUTHORIZATION,
+            r#"Emby Client="LuxTest", Device="Mac", DeviceId="sort-device", Version="1""#,
+        )
+        .json(&json!({ "Username": "admin", "Pw": "correct password" }))
+        .send()
+        .await?;
+    assert_eq!(emby_login.status(), reqwest::StatusCode::OK);
+    let admin_token = emby_login.json::<Value>().await?["AccessToken"]
+        .as_str()
+        .ok_or("missing admin token")?
+        .to_owned();
+    let emby_library_id = emby_public_id(&library_id);
+
+    let home_latest: Value = client
+        .get(format!(
+            "{base_url}/api/v1/home/libraries/latest?libraryId={library_id}"
+        ))
+        .header(COOKIE, &cookies)
+        .send()
+        .await?
+        .json()
+        .await?;
+    let home_ids = home_latest["libraries"][0]["items"]
+        .as_array()
+        .ok_or("missing home latest items")?
+        .iter()
+        .filter_map(|item| item["id"].as_str())
+        .collect::<Vec<_>>();
+
+    let library_recent: Value = client
+        .get(format!(
+            "{base_url}/api/v1/libraries/{library_id}/items?page=1&pageSize=24&itemType=MOVIE,SERIES&sortBy=DateCreated&sortOrder=Descending&fields=card&count=false"
+        ))
+        .header(COOKIE, &cookies)
+        .send()
+        .await?
+        .json()
+        .await?;
+    let library_recent_ids = library_recent["items"]
+        .as_array()
+        .ok_or("missing library items")?
+        .iter()
+        .filter_map(|item| item["id"].as_str())
+        .collect::<Vec<_>>();
+
+    let emby_recent: Value = client
+        .get(format!(
+            "{base_url}/Users/{}/Items?ParentId={emby_library_id}&IncludeItemTypes=Movie,Series&Recursive=true&Limit=24&SortBy=DateCreated&SortOrder=Descending",
+            admin.id
+        ))
+        .header("X-Emby-Token", &admin_token)
+        .send()
+        .await?
+        .json()
+        .await?;
+    let emby_recent_names = emby_recent["Items"]
+        .as_array()
+        .ok_or("missing emby items")?
+        .iter()
+        .filter_map(|item| item["Name"].as_str())
+        .collect::<Vec<_>>();
+
+    let expected_recent = vec![
+        "0002-newest",
+        "0004-tied-a",
+        "0003-tied-b",
+        "0005-middle",
+        "0001-oldest",
+    ];
+    assert_eq!(home_ids, expected_recent);
+    assert_eq!(library_recent_ids, home_ids);
+    assert_eq!(
+        emby_recent_names,
+        vec!["Alpha", "Bravo", "Charlie", "Echo", "Delta"]
+    );
+
+    let library_by_name: Value = client
+        .get(format!(
+            "{base_url}/api/v1/libraries/{library_id}/items?page=1&pageSize=24&itemType=MOVIE,SERIES&sortBy=Name&sortOrder=Ascending&fields=card&count=false"
+        ))
+        .header(COOKIE, &cookies)
+        .send()
+        .await?
+        .json()
+        .await?;
+    let library_name_ids = library_by_name["items"]
+        .as_array()
+        .ok_or("missing library items by name")?
+        .iter()
+        .filter_map(|item| item["id"].as_str())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        library_name_ids,
+        vec![
+            "0002-newest",
+            "0004-tied-a",
+            "0003-tied-b",
+            "0001-oldest",
+            "0005-middle",
+        ]
+    );
+
+    let library_by_rating_asc: Value = client
+        .get(format!(
+            "{base_url}/api/v1/libraries/{library_id}/items?page=1&pageSize=24&itemType=MOVIE,SERIES&sortBy=CommunityRating&sortOrder=Ascending&fields=card&count=false"
+        ))
+        .header(COOKIE, &cookies)
+        .send()
+        .await?
+        .json()
+        .await?;
+    let library_rating_asc_ids = library_by_rating_asc["items"]
+        .as_array()
+        .ok_or("missing library items by rating")?
+        .iter()
+        .filter_map(|item| item["id"].as_str())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        library_rating_asc_ids,
+        vec![
+            "0001-oldest",
+            "0005-middle",
+            "0004-tied-a",
+            "0002-newest",
+            "0003-tied-b",
+        ]
+    );
+
+    server.abort();
+    Ok(())
+}
 #[tokio::test]
 async fn lux_and_emby_catalogs_list_page_and_show_movie_details()
 -> Result<(), Box<dyn std::error::Error>> {
