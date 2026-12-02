@@ -8,6 +8,39 @@ Lux 的版本变更记录，从 `0.1.0` 开始按版本倒序排列。
 >
 > 发版时两处都要改：本文档，以及应用内「设置 → 更新日志」页面使用的内置列表：新版本条目追加到 `web/src/features/admin/changelog/releases/` 下对应大版本的文件（如 `v0-7.ts`）；新大版本需新增文件，并在 `releases/index.ts` 中按倒序插入（该页面不读取本文件）。
 
+## [0.7.35] - 2026-12-02
+
+这版修的是两处「顺序」问题：开启读模型后媒体库分页会按主键顺序返回，排序看起来失效；首页「最新 XX」栏目点进去也不是按入库时间排的。
+另外把 README 和官网重写了一遍。
+
+### 🐛 fix
+
+* **catalog:** 读模型分页保持排序
+
+  `read_model_rows_for_ids` 之前按 `IN (...)` 的主键顺序返回结果，多条目分页时页内顺序被打乱；现在按
+  `shadow_catalog_library_page` 返回的已排序 id 重新排列。同时把 `shadow_catalog_library_page` 的 `ORDER BY` 与
+  `catalog_item_order` 对齐：补上 `sort_title` 决胜键，`SortTitle` 降序的决胜方向一致，评分与年份为 `NULL` 的行在
+  SQLite 与 PostgreSQL 上都稳定排在最后。
+
+* **web:** 首页「最新 XX」按入库时间打开，媒体库页支持 URL 排序参数
+
+  首页最新栏目的链接现在带 `?sortBy=DateCreated&sortOrder=Descending` 进入媒体库页（虚拟全局合集库除外），点进去看到的
+  就是按入库时间倒序的结果；`LibraryPage` 会读取 URL 里的 `sortBy`/`sortOrder`，之后在工具栏改排序仍是即时切换，不会
+  被 URL 拉回去。
+
+### 📝 docs
+
+* **readme:** 重写定位、授权说明与已知限制
+
+  README 改成以当前能力为基线：一句话定位（Rust 核心 + 同源 Web + Emby 兼容层）、授权说明前置、特性总览（媒体库与元数据
+  治理、分级播放、插件、Emby 客户端），并单列「已知限制」（受控转码边界、`.strm` 地址可见性、容器以 root 运行、明确不做的
+  范围）。
+
+* **site:** 官网首页与配置指南刷新
+
+  GitHub Pages 首页的特性网格围绕 Web 分级播放、插件商店、Emby 兼容层与运维重写，新增 Lux 客户端区（iOS TestFlight 与
+  Android APK 入口），配置指南同步了 GPU 转码、客户端连接、调优默认值与常见问题。
+
 ## [0.7.34] - 2026-11-30
 
 这版一半是推荐算法的第二轮调优，一半是架构治理收尾：轮播改成按媒体类型均衡取候选、给新入库和新更剧集预留席位、冷却窗口拉到 21 个

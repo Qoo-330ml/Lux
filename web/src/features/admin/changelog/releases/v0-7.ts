@@ -2,6 +2,20 @@ import type { ChangelogRelease } from "../types";
 
 export const changelogReleases07: ChangelogRelease[] = [
   {
+    version: "0.7.35",
+    date: "2026-12-02",
+    sections: [
+      { kind: "fixed", items: [
+        "🐛 fix(catalog): 开启读模型后媒体库分页顺序恢复正常 — 之前分页结果按主键顺序返回，排序看起来失效；现在按已排好的分页 id 重排，并把阴影查询的 ORDER BY 与列表排序对齐（补标题决胜键、评分为空的行稳定排最后）。",
+        "🐛 fix(web): 首页「最新 XX」点进去就是按入库时间排的 — 链接现在带上 sortBy=DateCreated&sortOrder=Descending（虚拟合集库除外），媒体库页会读取 URL 里的排序参数，之后在工具栏改排序仍然即时生效。",
+      ] },
+      { kind: "changed", items: [
+        "📝 docs(readme): README 重写 — 明确当前定位（Rust 核心 + 同源 Web + Emby 兼容层）、授权说明前置、按媒体库/元数据/播放/插件/客户端分组的特性总览，并单列已知限制（受控转码边界、.strm 地址可见性、容器以 root 运行、明确不做的范围）。",
+        "📝 docs(site): 官网刷新 — 首页特性网格围绕 Web 分级播放、插件商店、Emby 兼容层与运维重写，新增 Lux 客户端区（iOS TestFlight、Android APK 入口），配置指南同步 GPU 转码、客户端连接、调优默认值与常见问题。",
+      ] },
+    ],
+  },
+  {
     version: "0.7.34",
     date: "2026-11-30",
     sections: [
