@@ -1985,28 +1985,59 @@ impl Database {
             return Ok(());
         };
 
-        let mut merged = current_provider_ids
+        let raw_current = current_provider_ids
             .as_deref()
             .and_then(|value| serde_json::from_str::<BTreeMap<String, String>>(value).ok())
             .unwrap_or_default();
-        let mut provider_ids_json = None;
+        let mut merged = BTreeMap::new();
+        for (provider, provider_id) in &raw_current {
+            let key = provider.trim();
+            let value = provider_id.trim();
+            if key.is_empty() || value.is_empty() {
+                continue;
+            }
+            let lower = key.to_ascii_lowercase();
+            if key == lower {
+                merged.insert(lower, value.to_owned());
+            }
+        }
+        for (provider, provider_id) in &raw_current {
+            let key = provider.trim();
+            let value = provider_id.trim();
+            if key.is_empty() || value.is_empty() {
+                continue;
+            }
+            merged
+                .entry(key.to_ascii_lowercase())
+                .or_insert_with(|| value.to_owned());
+        }
+        let mut provider_ids_changed = merged.len() != raw_current.len()
+            || raw_current
+                .iter()
+                .any(|(key, value)| key.trim().is_empty() || value.trim().is_empty());
         for (provider, provider_id) in repair.provider_ids {
             let provider = provider.trim();
             let provider_id = provider_id.trim();
             if provider.is_empty()
                 || provider_id.is_empty()
-                || merged
-                    .keys()
-                    .any(|existing| existing.eq_ignore_ascii_case(provider))
+                || merged.iter().any(|(existing, value)| {
+                    existing.eq_ignore_ascii_case(provider) && !value.trim().is_empty()
+                })
             {
                 continue;
             }
+            merged.retain(|existing, _| !existing.eq_ignore_ascii_case(provider));
             merged.insert(provider.to_ascii_lowercase(), provider_id.to_owned());
-            provider_ids_json = Some(
+            provider_ids_changed = true;
+        }
+        let provider_ids_json = if provider_ids_changed {
+            Some(
                 serde_json::to_string(&merged)
                     .map_err(|error| StorageError::Serialization(error.to_string()))?,
-            );
-        }
+            )
+        } else {
+            None
+        };
         let premiere_date = repair
             .premiere_date
             .filter(|value| !value.trim().is_empty())

@@ -2065,6 +2065,62 @@ mod tests {
         assert!(merged_provider_ids_json(current, &incoming).is_none());
     }
 
+    #[test]
+    fn merged_provider_ids_json_normalizes_and_self_heals_duplicate_case_keys() {
+        let mixed = Some(r#"{"Tmdb":"603"}"#);
+        let incoming = BTreeMap::from([("Imdb".to_owned(), "tt0133093".to_owned())]);
+        assert_eq!(
+            merged_provider_ids_json(mixed, &incoming).as_deref(),
+            Some(r#"{"imdb":"tt0133093","tmdb":"603"}"#)
+        );
+
+        let dirty_duplicates = Some(r#"{"Tmdb":"32798","tmdb":"91097"}"#);
+        let same_incoming = BTreeMap::from([("tmdb".to_owned(), "91097".to_owned())]);
+        assert_eq!(
+            merged_provider_ids_json(dirty_duplicates, &same_incoming).as_deref(),
+            Some(r#"{"tmdb":"91097"}"#)
+        );
+    }
+
+    #[test]
+    fn provider_ids_conflict_checks_tmdb_first_and_imdb_fallback() {
+        let tmdb_91097 = BTreeMap::from([("Tmdb".to_owned(), " 91097 ".to_owned())]);
+        let tmdb_32798 = BTreeMap::from([("tmdb".to_owned(), "32798".to_owned())]);
+        assert!(provider_ids_conflict(&tmdb_91097, &tmdb_32798));
+
+        let matching_tmdb_different_imdb = BTreeMap::from([
+            ("tmdb".to_owned(), "91097".to_owned()),
+            ("imdb".to_owned(), "tt1".to_owned()),
+        ]);
+        let same_tmdb_other_imdb = BTreeMap::from([
+            ("TMDB".to_owned(), "91097".to_owned()),
+            ("imdb".to_owned(), "tt2".to_owned()),
+        ]);
+        assert!(!provider_ids_conflict(
+            &matching_tmdb_different_imdb,
+            &same_tmdb_other_imdb
+        ));
+
+        let imdb_only_left = BTreeMap::from([("Imdb".to_owned(), "TT0133093".to_owned())]);
+        let imdb_only_right_diff = BTreeMap::from([
+            ("tmdb".to_owned(), "32798".to_owned()),
+            ("imdb".to_owned(), "tt0118480".to_owned()),
+        ]);
+        let imdb_only_right_same = BTreeMap::from([("imdb".to_owned(), "tt0133093".to_owned())]);
+        assert!(provider_ids_conflict(
+            &imdb_only_left,
+            &imdb_only_right_diff
+        ));
+        assert!(!provider_ids_conflict(
+            &imdb_only_left,
+            &imdb_only_right_same
+        ));
+
+        let missing_overlap = BTreeMap::from([("tmdb".to_owned(), "91097".to_owned())]);
+        let only_imdb = BTreeMap::from([("imdb".to_owned(), "tt0118480".to_owned())]);
+        assert!(!provider_ids_conflict(&missing_overlap, &only_imdb));
+    }
+
     #[tokio::test]
     async fn directory_path_cache_reuses_a_directory_snapshot()
     -> Result<(), Box<dyn std::error::Error>> {

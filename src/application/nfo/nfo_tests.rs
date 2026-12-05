@@ -1152,4 +1152,39 @@ mod tests {
         ));
         Ok(())
     }
+
+    #[test]
+    fn rewrite_nfo_with_root_normalizes_self_closing_root_tag()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let patch = super::NfoMetadata {
+            title: Some("第二季".to_owned()),
+            ..super::NfoMetadata::default()
+        };
+        let season = super::rewrite_nfo_with_root(b"<movie />", &patch, "season", true)?;
+        let season_text = String::from_utf8(season)?;
+        assert!(season_text.starts_with("<season"), "{season_text}");
+        assert!(season_text.ends_with("</season>"), "{season_text}");
+        assert!(!season_text.contains("<movie"), "{season_text}");
+        assert!(
+            season_text.contains("<title>第二季</title>"),
+            "{season_text}"
+        );
+
+        let episode = super::rewrite_nfo_with_root(b"<movie/>", &patch, "episodedetails", true)?;
+        let episode_text = String::from_utf8(episode)?;
+        assert!(
+            episode_text.starts_with("<episodedetails>"),
+            "{episode_text}"
+        );
+        assert!(
+            episode_text.ends_with("</episodedetails>"),
+            "{episode_text}"
+        );
+
+        let movie = super::rewrite_nfo_with_root(b"<custom />", &patch, "movie", false)?;
+        let movie_text = String::from_utf8(movie)?;
+        assert!(movie_text.starts_with("<custom"), "{movie_text}");
+        assert!(movie_text.ends_with("</custom>"), "{movie_text}");
+        Ok(())
+    }
 }
