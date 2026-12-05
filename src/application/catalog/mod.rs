@@ -1397,6 +1397,54 @@ fn joined_local_path(root_path: &str, relative_path: &str) -> Option<String> {
     full_path.to_str().map(str::to_owned)
 }
 
+/// Derives the root-relative directory of a `SERIES` or `SEASON` container from a representative
+/// episode `relative_path`, mirroring `episode_hierarchy` while never escaping or naming the
+/// library root itself.
+fn episode_container_relative_directory(item_type: &str, relative_path: &str) -> Option<String> {
+    let relative = Path::new(relative_path);
+    if relative.as_os_str().is_empty() {
+        return None;
+    }
+    let mut components = Vec::new();
+    for component in relative.components() {
+        match component {
+            std::path::Component::Normal(value) => components.push(value.to_str()?),
+            _ => return None,
+        }
+    }
+    let (_, directories) = components.split_last()?;
+    if directories.is_empty() {
+        return None;
+    }
+    let season_index = directories.iter().rposition(|component| {
+        crate::application::scanner::parse_season_directory(component).is_some()
+    });
+    let target_components = match item_type {
+        "SERIES" => season_index
+            .map(|index| &directories[..index])
+            .unwrap_or(directories),
+        "SEASON" => season_index
+            .map(|index| &directories[..=index])
+            .unwrap_or(directories),
+        _ => return None,
+    };
+    if target_components.is_empty() {
+        return None;
+    }
+    Some(target_components.join("/"))
+}
+
+/// Resolves the absolute directory path of a `SERIES` or `SEASON` container from one of its
+/// indexed `STRM_URL` episode locations.
+fn strm_container_filesystem_path(
+    item_type: &str,
+    root_path: &str,
+    relative_path: &str,
+) -> Option<String> {
+    let relative_dir = episode_container_relative_directory(item_type, relative_path)?;
+    joined_local_path(root_path, &relative_dir)
+}
+
 #[cfg(test)]
 mod catalog_tests;
 mod collections_and_home;
