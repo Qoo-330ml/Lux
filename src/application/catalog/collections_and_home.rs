@@ -1207,15 +1207,40 @@ impl CatalogService {
                 (source.source_kind == "STRM_URL").then(|| (source.id.clone(), item.id.clone()))
             })
             .collect::<HashMap<_, _>>();
-        if source_to_item.is_empty() {
+        let mut series_ids = Vec::new();
+        let mut season_ids = Vec::new();
+        for item in items {
+            match item.item_type.as_str() {
+                "SERIES" => series_ids.push(item.id.clone()),
+                "SEASON" => season_ids.push(item.id.clone()),
+                _ => {}
+            }
+        }
+        if source_to_item.is_empty() && series_ids.is_empty() && season_ids.is_empty() {
             return Ok(HashMap::new());
         }
 
         let source_ids = source_to_item.keys().cloned().collect::<Vec<_>>();
-        let stored_paths = self
-            .database
-            .list_local_source_paths_by_ids(&source_ids)
-            .await?;
+        let (stored_paths, container_paths) = tokio::try_join!(
+            async {
+                if source_ids.is_empty() {
+                    Ok(Vec::new())
+                } else {
+                    self.database
+                        .list_local_source_paths_by_ids(&source_ids)
+                        .await
+                }
+            },
+            async {
+                if series_ids.is_empty() && season_ids.is_empty() {
+                    Ok(HashMap::new())
+                } else {
+                    self.database
+                        .list_container_strm_episode_source_paths(&series_ids, &season_ids)
+                        .await
+                }
+            },
+        )?;
         let mut item_paths = HashMap::new();
         for stored_path in stored_paths {
             let Some(item_id) = source_to_item.get(&stored_path.source_id) else {
@@ -1225,6 +1250,21 @@ impl CatalogService {
                 joined_local_path(&stored_path.root_path, &stored_path.relative_path)
             {
                 item_paths.insert(item_id.clone(), full_path);
+            }
+        }
+        for item in items {
+            if !matches!(item.item_type.as_str(), "SERIES" | "SEASON") {
+                continue;
+            }
+            let Some(stored_path) = container_paths.get(&item.id) else {
+                continue;
+            };
+            if let Some(container_path) = strm_container_filesystem_path(
+                &item.item_type,
+                &stored_path.root_path,
+                &stored_path.relative_path,
+            ) {
+                item_paths.insert(item.id.clone(), container_path);
             }
         }
         Ok(item_paths)

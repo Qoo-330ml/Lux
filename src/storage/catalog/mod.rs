@@ -243,6 +243,21 @@ impl From<MediaSourcePathRow> for StoredMediaSourcePath {
     }
 }
 
+/// Row of `list_container_strm_episode_source_paths`: one `SERIES` or `SEASON` container id paired
+/// with its representative `STRM_URL` episode source path.
+#[derive(Debug, sqlx::FromRow)]
+struct ContainerMediaSourcePathRow {
+    container_id: String,
+    #[sqlx(flatten)]
+    source: MediaSourcePathRow,
+}
+
+impl ContainerMediaSourcePathRow {
+    fn into_keyed_path(self) -> (String, StoredMediaSourcePath) {
+        (self.container_id, StoredMediaSourcePath::from(self.source))
+    }
+}
+
 /// The `media_sources`/`library_roots`/`filesystem_entries` columns of the writeback selects.
 ///
 /// Both writeback queries `LEFT JOIN` the same preferred-source lookup, so an item without a
