@@ -539,14 +539,21 @@ pub(super) fn rewrite_nfo_with_root(
             Ok(Event::Empty(event)) => {
                 if depth == 0 {
                     saw_root = true;
+                    let mut start_event = event.to_owned();
+                    if normalize_existing_root {
+                        start_event.set_name(root_tag.as_bytes());
+                    }
+                    let end_tag = if normalize_existing_root {
+                        BytesEnd::new(root_tag)
+                    } else {
+                        BytesEnd::new(String::from_utf8_lossy(event.name().as_ref()).into_owned())
+                    };
                     writer
-                        .write_event(Event::Start(event.to_owned()))
+                        .write_event(Event::Start(start_event))
                         .map_err(|error| NfoWriteError::InvalidXml(error.to_string()))?;
                     append_missing_fields(&mut writer, patch, &mut updated)?;
                     writer
-                        .write_event(Event::End(BytesEnd::new(
-                            String::from_utf8_lossy(event.name().as_ref()).as_ref(),
-                        )))
+                        .write_event(Event::End(end_tag))
                         .map_err(|error| NfoWriteError::InvalidXml(error.to_string()))?;
                 } else if depth == 1 {
                     let field = field_for_tag(event.name().as_ref());
@@ -1078,16 +1085,17 @@ pub(super) fn replace_rich_root_tag(event: &BytesStart<'_>, patch: &MovieNfoMeta
             .attributes()
             .flatten()
             .find(|attribute| attribute.key.as_ref() == b"type")
-            .map(|attribute| attribute.value.into_owned());
+            .and_then(|attribute| attribute.unescape_value().ok())
+            .map(|value| value.trim().to_ascii_lowercase());
         return match identity_type.as_deref() {
-            Some(b"official website") => patch
+            Some("official website") => patch
                 .website
                 .as_deref()
                 .is_some_and(|value| !value.trim().is_empty()),
-            Some(b"tmdb") => provider_id_is_present(b"tmdbid", patch),
-            Some(b"imdb") => provider_id_is_present(b"imdbid", patch),
-            Some(b"tvdb") => provider_id_is_present(b"tvdbid", patch),
-            Some(b"wikidata") => provider_id_is_present(b"wikidataid", patch),
+            Some("tmdb") => provider_id_is_present(b"tmdbid", patch),
+            Some("imdb") => provider_id_is_present(b"imdbid", patch),
+            Some("tvdb") => provider_id_is_present(b"tvdbid", patch),
+            Some("wikidata") => provider_id_is_present(b"wikidataid", patch),
             _ => false,
         };
     }
@@ -1828,11 +1836,8 @@ pub(super) fn append_provider_ids(
     writer: &mut Writer<Vec<u8>>,
     provider_ids: &BTreeMap<String, String>,
 ) -> Result<(), NfoWriteError> {
-    for (provider, id) in provider_ids {
-        let Some(id) = non_empty(Some(id.as_str())) else {
-            continue;
-        };
-        let provider = provider.to_ascii_lowercase();
+    let normalized = crate::application::metadata::normalize_provider_ids(provider_ids);
+    for (provider, id) in &normalized {
         let Some(tag) = (match provider.as_str() {
             "tmdb" => Some("tmdbid"),
             "imdb" => Some("imdbid"),
@@ -1842,7 +1847,7 @@ pub(super) fn append_provider_ids(
         }) else {
             continue;
         };
-        write_uniqueid(writer, &provider, id, provider == "tmdb")?;
+        write_uniqueid(writer, provider, id, provider == "tmdb")?;
         write_simple_element(writer, tag, id)?;
         if provider == "imdb" {
             write_simple_element(writer, "id", id)?;

@@ -730,7 +730,7 @@ pub(super) fn candidate_provider_ids(
     let object = raw.as_object().ok_or_else(|| {
         MetadataSelectionError::InvalidCandidate("providerIds must be an object".to_owned())
     })?;
-    Ok(object
+    let parsed = object
         .iter()
         .filter_map(|(provider, value)| {
             value
@@ -739,7 +739,10 @@ pub(super) fn candidate_provider_ids(
                 .filter(|value| !value.is_empty())
                 .map(|value| (provider.to_owned(), value.to_owned()))
         })
-        .collect())
+        .collect::<BTreeMap<String, String>>();
+    Ok(crate::application::metadata::normalize_provider_ids(
+        &parsed,
+    ))
 }
 
 pub(super) fn candidate_credits(

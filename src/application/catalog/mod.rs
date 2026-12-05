@@ -1315,22 +1315,24 @@ fn apply_catalog_detail(item: &mut CatalogItem, detail: &StoredCatalogDetail) {
 }
 
 fn provider_ids_from_json(raw: Option<&str>) -> BTreeMap<String, String> {
-    raw.and_then(|value| {
-        serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(value).ok()
-    })
-    .map(|object| {
-        object
-            .into_iter()
-            .filter_map(|(name, value)| {
-                let id = value
-                    .as_str()
-                    .map(str::to_owned)
-                    .or_else(|| value.as_i64().map(|value| value.to_string()))?;
-                (!name.trim().is_empty() && !id.trim().is_empty()).then_some((name, id))
-            })
-            .collect()
-    })
-    .unwrap_or_default()
+    let parsed = raw
+        .and_then(|value| {
+            serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(value).ok()
+        })
+        .map(|object| {
+            object
+                .into_iter()
+                .filter_map(|(name, value)| {
+                    let id = value
+                        .as_str()
+                        .map(str::to_owned)
+                        .or_else(|| value.as_i64().map(|value| value.to_string()))?;
+                    (!name.trim().is_empty() && !id.trim().is_empty()).then_some((name, id))
+                })
+                .collect::<BTreeMap<String, String>>()
+        })
+        .unwrap_or_default();
+    crate::application::metadata::normalize_provider_ids(&parsed)
 }
 
 #[derive(Debug)]

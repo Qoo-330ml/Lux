@@ -224,53 +224,225 @@ where
     results.into_iter().flatten().collect()
 }
 
+/// Normalizes `provider_ids` keys to trimmed lowercase while deduplicating case variants.
+///
+/// Exact-lowercase keys with non-empty values take precedence over mixed-case duplicates so
+/// canonical lowercase entries win deterministically over legacy capitalized keys.
+pub(crate) fn normalize_provider_ids(
+    provider_ids: &BTreeMap<String, String>,
+) -> BTreeMap<String, String> {
+    let mut normalized = BTreeMap::new();
+    for (provider, provider_id) in provider_ids {
+        let trimmed_key = provider.trim();
+        let trimmed_value = provider_id.trim();
+        if trimmed_key.is_empty() || trimmed_value.is_empty() {
+            continue;
+        }
+        let lower_key = trimmed_key.to_ascii_lowercase();
+        if trimmed_key == lower_key {
+            normalized.insert(lower_key, trimmed_value.to_owned());
+        }
+    }
+    for (provider, provider_id) in provider_ids {
+        let trimmed_key = provider.trim();
+        let trimmed_value = provider_id.trim();
+        if trimmed_key.is_empty() || trimmed_value.is_empty() {
+            continue;
+        }
+        normalized
+            .entry(trimmed_key.to_ascii_lowercase())
+            .or_insert_with(|| trimmed_value.to_owned());
+    }
+    normalized
+}
+
+pub(crate) fn parse_normalized_provider_ids_json(raw: Option<&str>) -> BTreeMap<String, String> {
+    let parsed = raw
+        .and_then(|value| serde_json::from_str::<BTreeMap<String, String>>(value).ok())
+        .unwrap_or_default();
+    normalize_provider_ids(&parsed)
+}
+
+pub(crate) fn insert_normalized_provider_id_if_missing(
+    provider_ids: &mut BTreeMap<String, String>,
+    provider: &str,
+    provider_id: &str,
+) -> bool {
+    let provider = provider.trim();
+    let provider_id = provider_id.trim();
+    if provider.is_empty()
+        || provider_id.is_empty()
+        || provider_ids.iter().any(|(existing, value)| {
+            existing.trim().eq_ignore_ascii_case(provider) && !value.trim().is_empty()
+        })
+    {
+        return false;
+    }
+    provider_ids.retain(|existing, _| !existing.trim().eq_ignore_ascii_case(provider));
+    provider_ids.insert(provider.to_ascii_lowercase(), provider_id.to_owned());
+    true
+}
+
 fn merged_provider_ids_json(
     current_json: Option<&str>,
     incoming: &BTreeMap<String, String>,
 ) -> Option<String> {
-    if incoming.is_empty() {
-        return None;
-    }
-    let mut merged = current_json
+    let raw_current = current_json
         .and_then(|value| serde_json::from_str::<BTreeMap<String, String>>(value).ok())
         .unwrap_or_default();
-    let mut changed = false;
+    let mut merged = normalize_provider_ids(&raw_current);
+    // Only treat the existing JSON as needing self-healing when deduplication collapsed case
+    // variants or dropped blank entries; a single clean capitalized key like `{"Tmdb":"603"}`
+    // is normalized when new IDs are written without triggering spurious repairs on clean items.
+    let mut changed = merged.len() != raw_current.len()
+        || raw_current
+            .iter()
+            .any(|(key, value)| key.trim().is_empty() || value.trim().is_empty());
     for (provider, provider_id) in incoming {
-        let provider = provider.trim();
-        let provider_id = provider_id.trim();
-        if provider.is_empty()
-            || provider_id.is_empty()
-            || merged
-                .keys()
-                .any(|existing| existing.eq_ignore_ascii_case(provider))
-        {
-            continue;
+        if insert_normalized_provider_id_if_missing(&mut merged, provider, provider_id) {
+            changed = true;
         }
-        merged.insert(provider.to_ascii_lowercase(), provider_id.to_owned());
-        changed = true;
     }
-    changed.then(|| serde_json::to_string(&merged).unwrap_or_default())
+    changed
+        .then(|| serde_json::to_string(&merged).ok())
+        .flatten()
+}
+
+fn lookup_provider_id<'a>(
+    provider_ids: &'a BTreeMap<String, String>,
+    target: &str,
+) -> Option<&'a str> {
+    if let Some(exact) = provider_ids
+        .get(target)
+        .map(String::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        return Some(exact);
+    }
+    provider_ids
+        .iter()
+        .find(|(key, value)| key.trim().eq_ignore_ascii_case(target) && !value.trim().is_empty())
+        .map(|(_, value)| value.trim())
+}
+
+/// Conservatively determines whether two provider ID maps identify different works.
+///
+/// Compares `tmdb` when present on both sides; only when at least one side lacks `tmdb` does it
+/// compare `imdb` (case-insensitively). Missing IDs on either side never trigger a conflict.
+pub(crate) fn provider_ids_conflict(
+    expected: &BTreeMap<String, String>,
+    local_nfo: &BTreeMap<String, String>,
+) -> bool {
+    match (
+        lookup_provider_id(expected, "tmdb"),
+        lookup_provider_id(local_nfo, "tmdb"),
+    ) {
+        (Some(expected_tmdb), Some(local_tmdb)) => expected_tmdb != local_tmdb,
+        _ => match (
+            lookup_provider_id(expected, "imdb"),
+            lookup_provider_id(local_nfo, "imdb"),
+        ) {
+            (Some(expected_imdb), Some(local_imdb)) => {
+                !expected_imdb.eq_ignore_ascii_case(local_imdb)
+            }
+            _ => false,
+        },
+    }
+}
+
+fn path_authoritative_provider_ids(
+    item_type: &str,
+    nfo_path: &Path,
+    media_path: Option<&Path>,
+) -> BTreeMap<String, String> {
+    let mut ids = BTreeMap::new();
+    match item_type {
+        "SERIES" => {
+            if let Some(folder_name) = nfo_path
+                .parent()
+                .and_then(|parent| parent.file_name())
+                .and_then(|name| name.to_str())
+                && let Some(parsed) = crate::application::media_matching::parse_media_name(
+                    folder_name,
+                    crate::application::media_matching::MediaKind::Series,
+                )
+            {
+                for (provider, id) in normalize_provider_ids(&parsed.provider_ids) {
+                    insert_normalized_provider_id_if_missing(&mut ids, &provider, &id);
+                }
+            }
+        }
+        "MOVIE" => {
+            let nfo_file_name = nfo_path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .filter(|name| !name.eq_ignore_ascii_case("movie.nfo"));
+            if let Some(file_name) = nfo_file_name
+                && let Some(parsed) = crate::application::media_matching::parse_media_name(
+                    file_name,
+                    crate::application::media_matching::MediaKind::Movie,
+                )
+            {
+                for (provider, id) in normalize_provider_ids(&parsed.provider_ids) {
+                    insert_normalized_provider_id_if_missing(&mut ids, &provider, &id);
+                }
+            }
+            if let Some(file_name) = media_path
+                .and_then(|path| path.file_name())
+                .and_then(|name| name.to_str())
+                && let Some(parsed) = crate::application::media_matching::parse_media_name(
+                    file_name,
+                    crate::application::media_matching::MediaKind::Movie,
+                )
+            {
+                for (provider, id) in normalize_provider_ids(&parsed.provider_ids) {
+                    insert_normalized_provider_id_if_missing(&mut ids, &provider, &id);
+                }
+            }
+            if let Some(folder_name) = nfo_path
+                .parent()
+                .and_then(|parent| parent.file_name())
+                .and_then(|name| name.to_str())
+                && let Some(parsed) = crate::application::media_matching::parse_media_name(
+                    folder_name,
+                    crate::application::media_matching::MediaKind::Movie,
+                )
+            {
+                for (provider, id) in normalize_provider_ids(&parsed.provider_ids) {
+                    insert_normalized_provider_id_if_missing(&mut ids, &provider, &id);
+                }
+            }
+        }
+        _ => {}
+    }
+    ids
+}
+
+fn authoritative_provider_ids_for_nfo(
+    current: &StoredMediaMetadata,
+    nfo_path: &Path,
+    media_path: Option<&Path>,
+) -> Option<BTreeMap<String, String>> {
+    let mut authoritative = if current.identification_status == "ONLINE_CONFIRMED" {
+        parse_normalized_provider_ids_json(current.provider_ids_json.as_deref())
+    } else {
+        BTreeMap::new()
+    };
+    for (provider, id) in path_authoritative_provider_ids(&current.item_type, nfo_path, media_path)
+    {
+        insert_normalized_provider_id_if_missing(&mut authoritative, &provider, &id);
+    }
+    (!authoritative.is_empty()).then_some(authoritative)
 }
 
 fn provider_ids_for_nfo_collection_reference(
     current_json: Option<&str>,
     incoming: &BTreeMap<String, String>,
 ) -> BTreeMap<String, String> {
-    let mut provider_ids = current_json
-        .and_then(|value| serde_json::from_str::<BTreeMap<String, String>>(value).ok())
-        .unwrap_or_default();
+    let mut provider_ids = parse_normalized_provider_ids_json(current_json);
     for (provider, provider_id) in incoming {
-        let provider = provider.trim();
-        let provider_id = provider_id.trim();
-        if provider.is_empty()
-            || provider_id.is_empty()
-            || provider_ids
-                .keys()
-                .any(|existing| existing.eq_ignore_ascii_case(provider))
-        {
-            continue;
-        }
-        provider_ids.insert(provider.to_ascii_lowercase(), provider_id.to_owned());
+        insert_normalized_provider_id_if_missing(&mut provider_ids, provider, provider_id);
     }
     provider_ids
 }
@@ -1335,6 +1507,7 @@ struct SeriesNfoRequest {
 struct ScanLocalMovieNfoRequest {
     item_id: String,
     nfo_path: PathBuf,
+    media_path: PathBuf,
     metadata: Option<StoredMediaMetadata>,
     deferred_metadata_updates: DeferredLocalNfoMetadataUpdates,
 }

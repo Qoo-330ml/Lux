@@ -1424,3 +1424,179 @@ fn complementary_movie_nfo_merge_supplements_actor_ids_only_for_same_film()
     assert!(!untouched.details.provider_ids.contains_key("imdb"));
     Ok(())
 }
+
+#[test]
+fn movie_nfo_rewrite_deduplicates_mixed_case_provider_ids_and_replaces_case_variant_uniqueids()
+-> Result<(), Box<dyn std::error::Error>> {
+    let original = r#"<tvshow>
+  <title>旧标题</title>
+  <uniqueid type="Tmdb" default="true">32798</uniqueid>
+  <uniqueid type="IMDB">tt0118480</uniqueid>
+  <tmdbid>32798</tmdbid>
+  <imdbid>tt0118480</imdbid>
+  <id>tt0118480</id>
+</tvshow>"#;
+    let rewritten = rewrite_series_nfo(
+        original.as_bytes(),
+        &MovieNfoMetadata {
+            base: NfoMetadata {
+                title: Some("灵笼".to_owned()),
+                ..NfoMetadata::default()
+            },
+            provider_ids: BTreeMap::from([
+                ("Tmdb".to_owned(), "91097".to_owned()),
+                ("tmdb".to_owned(), "91097".to_owned()),
+                ("Imdb".to_owned(), "tt1".to_owned()),
+                ("imdb".to_owned(), "tt2".to_owned()),
+                ("Tvdb".to_owned(), "362356".to_owned()),
+                ("TVDB".to_owned(), "999999".to_owned()),
+            ]),
+            ..MovieNfoMetadata::default()
+        },
+    )?;
+    let text = String::from_utf8(rewritten)?;
+    assert_eq!(text.matches("<tmdbid>").count(), 1, "{text}");
+    assert_eq!(text.matches("<imdbid>").count(), 1, "{text}");
+    assert_eq!(text.matches("<tvdbid>").count(), 1, "{text}");
+    assert_eq!(text.matches("<id>").count(), 1, "{text}");
+    assert_eq!(text.matches("<uniqueid ").count(), 3, "{text}");
+    assert!(
+        text.contains("<uniqueid type=\"tmdb\" default=\"true\">91097</uniqueid>"),
+        "{text}"
+    );
+    assert!(text.contains("<tmdbid>91097</tmdbid>"), "{text}");
+    assert!(
+        text.contains("<uniqueid type=\"imdb\">tt2</uniqueid>"),
+        "{text}"
+    );
+    assert!(text.contains("<imdbid>tt2</imdbid>"), "{text}");
+    assert!(text.contains("<id>tt2</id>"), "{text}");
+    assert!(!text.contains("32798"), "{text}");
+    assert!(!text.contains("tt0118480"), "{text}");
+    assert!(!text.contains("tt1"), "{text}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn write_item_nfo_writes_standard_root_tags_for_series_season_episode_and_video()
+-> Result<(), Box<dyn std::error::Error>> {
+    let temp_dir = tempfile::tempdir()?;
+    let config = Config {
+        http_addr: "127.0.0.1:8097".parse()?,
+        config_dir: temp_dir.path().join("config"),
+    };
+    let shows_root = temp_dir.path().join("Shows");
+    let season_dir = shows_root.join("Example Show (2024)").join("Season 02");
+    tokio::fs::create_dir_all(&season_dir).await?;
+    tokio::fs::write(season_dir.join("Example.Show.S02E06.mkv"), b"episode").await?;
+    tokio::fs::write(
+        season_dir.join("season02.nfo"),
+        "<movie><title>旧季标签</title></movie>",
+    )
+    .await?;
+    tokio::fs::write(
+        season_dir.join("Example.Show.S02E06.nfo"),
+        "<movie><title>旧集标签</title></movie>",
+    )
+    .await?;
+
+    let videos_root = temp_dir.path().join("Videos");
+    tokio::fs::create_dir_all(&videos_root).await?;
+    tokio::fs::write(videos_root.join("Clip.mkv"), b"video").await?;
+
+    let database = Database::connect(&config).await?;
+    let libraries = LibraryService::new(database.clone());
+    let shows = libraries
+        .create_library("Shows", LibraryKind::Series, false)
+        .await?;
+    libraries
+        .add_root(shows.id, shows_root.to_str().ok_or("non-utf8 path")?)
+        .await?;
+    LibraryScanner::new(database.clone())
+        .scan_series_library(shows.id)
+        .await?;
+
+    let videos = libraries
+        .create_library("Videos", LibraryKind::HomeVideos, false)
+        .await?;
+    libraries
+        .add_root(videos.id, videos_root.to_str().ok_or("non-utf8 path")?)
+        .await?;
+    let jobs = ScanJobService::new(database.clone());
+    let job = jobs.create_movie_scan_job(videos.id).await?;
+    jobs.run_to_completion(&job.id, 100, None).await?;
+
+    let series_id: String =
+        sqlx::query_scalar("SELECT id FROM media_items WHERE item_type = 'SERIES' LIMIT 1")
+            .fetch_one(database.pool())
+            .await?;
+    let season_id: String =
+        sqlx::query_scalar("SELECT id FROM media_items WHERE item_type = 'SEASON' LIMIT 1")
+            .fetch_one(database.pool())
+            .await?;
+    let episode_id: String =
+        sqlx::query_scalar("SELECT id FROM media_items WHERE item_type = 'EPISODE' LIMIT 1")
+            .fetch_one(database.pool())
+            .await?;
+    let video_id: String =
+        sqlx::query_scalar("SELECT id FROM media_items WHERE item_type = 'VIDEO' LIMIT 1")
+            .fetch_one(database.pool())
+            .await?;
+
+    let writer = NfoWriteService::new(database.clone());
+    let series_report = writer
+        .write_item_nfo(
+            &series_id,
+            &NfoMetadata {
+                title: Some("剧集标题".to_owned()),
+                ..NfoMetadata::default()
+            },
+        )
+        .await?;
+    let season_report = writer
+        .write_item_nfo(
+            &season_id,
+            &NfoMetadata {
+                title: Some("第 2 季".to_owned()),
+                ..NfoMetadata::default()
+            },
+        )
+        .await?;
+    let episode_report = writer
+        .write_item_nfo(
+            &episode_id,
+            &NfoMetadata {
+                title: Some("第 6 集".to_owned()),
+                ..NfoMetadata::default()
+            },
+        )
+        .await?;
+    let video_report = writer
+        .write_item_nfo(
+            &video_id,
+            &NfoMetadata {
+                title: Some("家庭视频".to_owned()),
+                ..NfoMetadata::default()
+            },
+        )
+        .await?;
+
+    let series_xml = tokio::fs::read_to_string(&series_report.path).await?;
+    assert!(series_xml.starts_with("<tvshow>"), "{series_xml}");
+    assert!(series_xml.ends_with("</tvshow>"), "{series_xml}");
+
+    let season_xml = tokio::fs::read_to_string(&season_report.path).await?;
+    assert!(season_xml.starts_with("<season>"), "{season_xml}");
+    assert!(season_xml.ends_with("</season>"), "{season_xml}");
+    assert!(!season_xml.contains("<movie>"), "{season_xml}");
+
+    let episode_xml = tokio::fs::read_to_string(&episode_report.path).await?;
+    assert!(episode_xml.starts_with("<episodedetails>"), "{episode_xml}");
+    assert!(episode_xml.ends_with("</episodedetails>"), "{episode_xml}");
+    assert!(!episode_xml.contains("<movie>"), "{episode_xml}");
+
+    let video_xml = tokio::fs::read_to_string(&video_report.path).await?;
+    assert!(video_xml.starts_with("<movie>"), "{video_xml}");
+    assert!(video_xml.ends_with("</movie>"), "{video_xml}");
+    Ok(())
+}

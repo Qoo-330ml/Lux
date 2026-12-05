@@ -145,8 +145,19 @@ impl NfoWriteService {
         item_id: &str,
         patch: &NfoMetadata,
     ) -> Result<NfoWriteReport, NfoWriteError> {
-        let target = self.item_nfo_target(item_id).await?;
-        let write = write_nfo_atomically_with_hook(&target, patch, None).await?;
+        let kind = self
+            .database
+            .find_media_item_kind(item_id)
+            .await?
+            .ok_or(NfoWriteError::ItemNotFound)?;
+        let target = self.item_nfo_target_for_kind(item_id, &kind).await?;
+        let (root_tag, normalize_existing_root) = nfo_root_tag_for_item_type(&kind.item_type);
+        let write = write_nfo_atomically_with_rewriter(
+            &target,
+            |original| rewrite_nfo_with_root(original, patch, root_tag, normalize_existing_root),
+            None,
+        )
+        .await?;
         self.finish_item_write(item_id, target, write).await
     }
 
@@ -154,6 +165,26 @@ impl NfoWriteService {
         &self,
         item_id: &str,
         patch: &MovieNfoMetadata,
+    ) -> Result<NfoWriteReport, NfoWriteError> {
+        self.write_item_movie_nfo_internal(item_id, patch, None)
+            .await
+    }
+
+    pub(crate) async fn write_item_movie_nfo_for_identity(
+        &self,
+        item_id: &str,
+        patch: &MovieNfoMetadata,
+        expected_identity: &BTreeMap<String, String>,
+    ) -> Result<NfoWriteReport, NfoWriteError> {
+        self.write_item_movie_nfo_internal(item_id, patch, Some(expected_identity))
+            .await
+    }
+
+    async fn write_item_movie_nfo_internal(
+        &self,
+        item_id: &str,
+        patch: &MovieNfoMetadata,
+        expected_identity: Option<&BTreeMap<String, String>>,
     ) -> Result<NfoWriteReport, NfoWriteError> {
         let Some((item_type, season_number, sort_title, added_at, source)) = self
             .database
@@ -171,7 +202,8 @@ impl NfoWriteService {
         let write = write_nfo_atomically_with_rewriter(
             &target,
             |original| {
-                let rich = rewrite_movie_nfo(original, patch)?;
+                let base = nfo_rewrite_base(original, expected_identity);
+                let rich = rewrite_movie_nfo(base, patch)?;
                 rewrite_movie_nfo_auxiliary_fields(
                     &rich,
                     sort_title.as_deref(),
@@ -237,10 +269,30 @@ impl NfoWriteService {
         item_id: &str,
         patch: &MovieNfoMetadata,
     ) -> Result<NfoWriteReport, NfoWriteError> {
+        self.write_item_series_nfo_internal(item_id, patch, None)
+            .await
+    }
+
+    pub(crate) async fn write_item_series_nfo_for_identity(
+        &self,
+        item_id: &str,
+        patch: &MovieNfoMetadata,
+        expected_identity: &BTreeMap<String, String>,
+    ) -> Result<NfoWriteReport, NfoWriteError> {
+        self.write_item_series_nfo_internal(item_id, patch, Some(expected_identity))
+            .await
+    }
+
+    async fn write_item_series_nfo_internal(
+        &self,
+        item_id: &str,
+        patch: &MovieNfoMetadata,
+        expected_identity: Option<&BTreeMap<String, String>>,
+    ) -> Result<NfoWriteReport, NfoWriteError> {
         let target = self.item_nfo_target(item_id).await?;
         let write = write_nfo_atomically_with_rewriter(
             &target,
-            |original| rewrite_series_nfo(original, patch),
+            |original| rewrite_series_nfo(nfo_rewrite_base(original, expected_identity), patch),
             None,
         )
         .await?;
@@ -589,6 +641,35 @@ impl MetadataWriteService {
             production_year: state.metadata.production_year,
             locked_fields: state.locked_fields,
         })
+    }
+}
+
+pub(super) fn nfo_rewrite_base<'a>(
+    original: &'a [u8],
+    expected_identity: Option<&BTreeMap<String, String>>,
+) -> &'a [u8] {
+    let Some(expected) = expected_identity else {
+        return original;
+    };
+    if original.is_empty() {
+        return original;
+    }
+    let Ok(details) = parse_local_nfo_details(original) else {
+        return original;
+    };
+    if crate::application::metadata::provider_ids_conflict(expected, &details.provider_ids) {
+        &[]
+    } else {
+        original
+    }
+}
+
+pub(super) fn nfo_root_tag_for_item_type(item_type: &str) -> (&'static str, bool) {
+    match item_type {
+        "SERIES" => ("tvshow", true),
+        "SEASON" => ("season", true),
+        "EPISODE" => ("episodedetails", true),
+        _ => ("movie", false),
     }
 }
 

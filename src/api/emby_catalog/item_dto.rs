@@ -1019,16 +1019,16 @@ pub(in super::super) fn emby_datetime(value: Option<&str>) -> Option<Value> {
 pub(in super::super) fn emby_provider_ids(
     provider_ids: &BTreeMap<String, String>,
 ) -> BTreeMap<String, String> {
-    provider_ids
-        .iter()
+    crate::application::metadata::normalize_provider_ids(provider_ids)
+        .into_iter()
         .map(|(name, value)| {
-            let name = match name.to_ascii_lowercase().as_str() {
+            let mapped = match name.as_str() {
                 "tmdb" => "Tmdb",
                 "tvdb" => "Tvdb",
                 "imdb" => "Imdb",
-                _ => name,
+                _ => name.as_str(),
             };
-            (name.to_owned(), value.clone())
+            (mapped.to_owned(), value)
         })
         .collect()
 }
@@ -1392,5 +1392,30 @@ pub(super) fn emby_media_type(item_type: &str) -> Option<&'static str> {
     match item_type {
         "MOVIE" | "EPISODE" | "UNRESOLVED" | "VIDEO" => Some("Video"),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::emby_provider_ids;
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn emby_provider_ids_prefers_canonical_lowercase_key_over_mixed_case_duplicates() {
+        let input = BTreeMap::from([
+            ("Tmdb".to_owned(), "32798".to_owned()),
+            ("tmdb".to_owned(), "91097".to_owned()),
+            ("IMDB".to_owned(), "tt2".to_owned()),
+            ("imdb".to_owned(), "tt1".to_owned()),
+            ("Tvdb".to_owned(), "362356".to_owned()),
+        ]);
+        assert_eq!(
+            emby_provider_ids(&input),
+            BTreeMap::from([
+                ("Imdb".to_owned(), "tt1".to_owned()),
+                ("Tmdb".to_owned(), "91097".to_owned()),
+                ("Tvdb".to_owned(), "362356".to_owned()),
+            ])
+        );
     }
 }

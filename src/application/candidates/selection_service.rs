@@ -313,27 +313,37 @@ impl MetadataSelectionService {
             .and_then(local_nfo_details_from_cache_json);
         let details = if details.is_some() {
             details
-        } else if let (Some(page_caches), Some(context)) = (page_caches.as_ref(), writeback_context)
-        {
-            self.nfo
-                .read_item_projection_with_writeback_context_cached(
-                    current.season_number,
-                    context,
-                    &page_caches.nfo_projection,
-                )
-                .await?
-                .0
-                .map(|projection| projection.details)
-        } else if let Some(context) = writeback_context {
-            self.nfo
-                .read_item_projection_with_writeback_context(current.season_number, context)
-                .await?
-                .map(|projection| projection.details)
         } else {
-            self.nfo
-                .read_item_projection(item_id)
-                .await?
-                .map(|projection| projection.details)
+            let disk_details = if let (Some(page_caches), Some(context)) =
+                (page_caches.as_ref(), writeback_context)
+            {
+                self.nfo
+                    .read_item_projection_with_writeback_context_cached(
+                        current.season_number,
+                        context,
+                        &page_caches.nfo_projection,
+                    )
+                    .await?
+                    .0
+                    .map(|projection| projection.details)
+            } else if let Some(context) = writeback_context {
+                self.nfo
+                    .read_item_projection_with_writeback_context(current.season_number, context)
+                    .await?
+                    .map(|projection| projection.details)
+            } else {
+                self.nfo
+                    .read_item_projection(item_id)
+                    .await?
+                    .map(|projection| projection.details)
+            };
+            let current_ids = current_provider_ids(current);
+            disk_details.filter(|details| {
+                !crate::application::metadata::provider_ids_conflict(
+                    &current_ids,
+                    &details.provider_ids,
+                )
+            })
         };
         let (credits_missing, actor_profiles_missing, actor_profile_retry_after) =
             match current.item_type.as_str() {
@@ -732,25 +742,54 @@ impl MetadataSelectionService {
         }
         let candidate_supplied_actors = !payload.actors.is_empty();
         payload.movie_nfo.actors = payload.actors.clone();
+        payload.movie_nfo.provider_ids =
+            crate::application::metadata::normalize_provider_ids(&payload.movie_nfo.provider_ids);
+        let mut candidate_identity = payload.movie_nfo.provider_ids.clone();
+        insert_provider_id_if_missing(
+            &mut candidate_identity,
+            &candidate_provider,
+            &candidate.provider_id,
+        );
+        let mut conflicted_nfo_provider_ids = None;
         if matches!(mode, MetadataSelectionMode::FillMissing) || options.supplemental {
             let projection = self.nfo.read_item_projection(item_id).await?;
-            merge_supplemental_movie_nfo(
+            let nfo_conflicted = merge_supplemental_movie_nfo(
                 &mut payload.movie_nfo,
+                &candidate_provider,
+                &candidate.provider_id,
                 projection.as_ref(),
                 options.supplemental,
             );
+            if nfo_conflicted && let Some(projection) = projection.as_ref() {
+                conflicted_nfo_provider_ids =
+                    Some(crate::application::metadata::normalize_provider_ids(
+                        &projection.details.provider_ids,
+                    ));
+            }
             payload.actors = payload.movie_nfo.actors.clone();
             payload.end_date = payload.movie_nfo.last_air_date.clone();
             if options.supplemental {
                 preserve_supplemental_scalar_values(&mut payload, current);
             }
         }
+        let current_ids = current_provider_ids(current);
+        let item_conflicts_with_candidate =
+            crate::application::metadata::provider_ids_conflict(&candidate_identity, &current_ids);
+        let current_conflicts =
+            !options.supplemental && !options.preserve_identity && item_conflicts_with_candidate;
+        let conflicting_local_nfo = !options.supplemental
+            && !options.preserve_identity
+            && conflicted_nfo_provider_ids.is_some();
+        let replace_conflicting_identity = conflicting_local_nfo || current_conflicts;
         let image_source = options.scraper_id.unwrap_or(candidate.provider.as_str());
         let image_policy = match options.image_policy {
             Some(image_policy) => image_policy,
             None => self.image_selection_policy(item_id).await?,
         };
         let mut state = metadata_state(current);
+        if replace_conflicting_identity {
+            clear_unlocked_local_nfo_fields(&mut state);
+        }
         let metadata_candidate = MetadataCandidate {
             source: MetadataSource::ScraperLocalized,
             metadata: payload.metadata.clone(),
@@ -768,6 +807,8 @@ impl MetadataSelectionService {
         }
         let mut movie_nfo = payload.movie_nfo.clone();
         movie_nfo.base = state.metadata.clone();
+        movie_nfo.provider_ids =
+            crate::application::metadata::normalize_provider_ids(&movie_nfo.provider_ids);
         let image_types = self
             .write_selected_images(
                 item_id,
@@ -804,6 +845,7 @@ impl MetadataSelectionService {
         // credits result.
         let actor_count = if payload.actors.is_empty()
             && matches!(application_mode, MetadataSelectionMode::FillMissing)
+            && !replace_conflicting_identity
         {
             0
         } else {
@@ -817,8 +859,20 @@ impl MetadataSelectionService {
                 .await?
         };
         let nfo_started = std::time::Instant::now();
+        let replace_conflicting_disk_nfo =
+            (!options.supplemental && !options.preserve_identity) || !item_conflicts_with_candidate;
         let nfo_report = match match current.item_type.as_str() {
+            "MOVIE" if replace_conflicting_disk_nfo => {
+                self.nfo
+                    .write_item_movie_nfo_for_identity(item_id, &movie_nfo, &candidate_identity)
+                    .await
+            }
             "MOVIE" => self.nfo.write_item_movie_nfo(item_id, &movie_nfo).await,
+            "SERIES" if replace_conflicting_disk_nfo => {
+                self.nfo
+                    .write_item_series_nfo_for_identity(item_id, &movie_nfo, &candidate_identity)
+                    .await
+            }
             "SERIES" => self.nfo.write_item_series_nfo(item_id, &movie_nfo).await,
             _ => self.nfo.write_item_nfo(item_id, &state.metadata).await,
         } {
@@ -830,7 +884,31 @@ impl MetadataSelectionService {
         };
         self.resources
             .record_metadata_stage("nfo_write", nfo_started.elapsed());
-        let mut provider_ids = current_provider_ids(current);
+        let mut provider_ids = if current_conflicts {
+            BTreeMap::new()
+        } else {
+            current_ids
+        };
+        if let Some(conflicted_ids) = conflicted_nfo_provider_ids.as_ref()
+            && !options.supplemental
+            && !options.preserve_identity
+        {
+            provider_ids.retain(|provider, value| {
+                let is_candidate_id =
+                    candidate_identity
+                        .iter()
+                        .any(|(expected_provider, expected_value)| {
+                            expected_provider.eq_ignore_ascii_case(provider)
+                                && expected_value.trim() == value.trim()
+                        });
+                let came_from_conflicting_nfo =
+                    conflicted_ids.iter().any(|(nfo_provider, nfo_value)| {
+                        nfo_provider.eq_ignore_ascii_case(provider)
+                            && nfo_value.trim().eq_ignore_ascii_case(value.trim())
+                    });
+                is_candidate_id || !came_from_conflicting_nfo
+            });
+        }
         if options.supplemental || options.preserve_identity {
             for (provider, provider_id) in &movie_nfo.provider_ids {
                 insert_provider_id_if_missing(&mut provider_ids, provider, provider_id);
@@ -886,7 +964,7 @@ impl MetadataSelectionService {
             keep_pending: options.keep_pending,
         };
         let nfo_details_json = matches!(current.item_type.as_str(), "MOVIE" | "SERIES")
-            .then(|| selected_nfo_details(current, &movie_nfo))
+            .then(|| selected_nfo_details(current, &movie_nfo, replace_conflicting_identity))
             .map(|details| {
                 serde_json::to_string(&details)
                     .map_err(|error| MetadataSelectionError::InvalidCandidate(error.to_string()))
@@ -1311,15 +1389,57 @@ impl MetadataSelectionService {
     }
 }
 
+pub(super) fn clear_unlocked_local_nfo_fields(state: &mut MetadataState) {
+    for field in [
+        MetadataField::Title,
+        MetadataField::OriginalTitle,
+        MetadataField::Overview,
+        MetadataField::ProductionYear,
+    ] {
+        if state.locked_fields.contains(&field)
+            || state.provenance.get(&field) != Some(&MetadataSource::LocalNfo)
+        {
+            continue;
+        }
+        state.provenance.remove(&field);
+        match field {
+            MetadataField::Title => state.metadata.title = None,
+            MetadataField::OriginalTitle => state.metadata.original_title = None,
+            MetadataField::Overview => state.metadata.overview = None,
+            MetadataField::ProductionYear => state.metadata.production_year = None,
+        }
+    }
+}
+
+/// Merges non-conflicting local NFO metadata into the selected candidate payload.
+///
+/// Returns `true` when the local NFO was skipped because its provider IDs conflict with the
+/// selected candidate's effective identity.
 pub(super) fn merge_supplemental_movie_nfo(
     candidate: &mut MovieNfoMetadata,
+    candidate_provider: &str,
+    candidate_provider_id: &str,
     existing: Option<&crate::application::nfo::LocalNfoProjection>,
     append_lists: bool,
-) {
+) -> bool {
+    candidate.provider_ids =
+        crate::application::metadata::normalize_provider_ids(&candidate.provider_ids);
+    let mut candidate_identity = candidate.provider_ids.clone();
+    insert_provider_id_if_missing(
+        &mut candidate_identity,
+        candidate_provider,
+        candidate_provider_id,
+    );
     let Some(existing) = existing else {
-        return;
+        return false;
     };
     let details = &existing.details;
+    if crate::application::metadata::provider_ids_conflict(
+        &candidate_identity,
+        &details.provider_ids,
+    ) {
+        return true;
+    }
     macro_rules! preserve {
         ($field:ident) => {
             if candidate.$field.is_none() {
@@ -1407,22 +1527,25 @@ pub(super) fn merge_supplemental_movie_nfo(
         }
     }
     for (provider, id) in &details.provider_ids {
-        candidate
-            .provider_ids
-            .entry(provider.clone())
-            .or_insert_with(|| id.clone());
+        insert_provider_id_if_missing(&mut candidate.provider_ids, provider, id);
     }
+    false
 }
 
 pub(super) fn selected_nfo_details(
     current: &StoredMediaMetadata,
     selected: &MovieNfoMetadata,
+    discard_existing_cache: bool,
 ) -> LocalNfoDetails {
-    let mut details = current
-        .nfo_metadata_json
-        .as_deref()
-        .and_then(local_nfo_details_from_cache_json)
-        .unwrap_or_default();
+    let mut details = if discard_existing_cache {
+        LocalNfoDetails::default()
+    } else {
+        current
+            .nfo_metadata_json
+            .as_deref()
+            .and_then(local_nfo_details_from_cache_json)
+            .unwrap_or_default()
+    };
     merge_nfo_detail_text(&mut details.tagline, selected.tagline.as_deref());
     merge_nfo_detail_text(&mut details.premiered, selected.premiered.as_deref());
     merge_nfo_detail_text(&mut details.release_date, selected.releasedate.as_deref());

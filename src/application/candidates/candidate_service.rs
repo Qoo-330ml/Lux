@@ -428,11 +428,13 @@ impl MetadataCandidateService {
             };
             let mut provider_ids = current_provider_ids(current);
             if let Some(details) = details.as_ref() {
-                provider_ids.extend(details.provider_ids.clone());
+                for (key, value) in
+                    crate::application::metadata::normalize_provider_ids(&details.provider_ids)
+                {
+                    replace_provider_id_with_candidate(&mut provider_ids, &key, &value);
+                }
             }
-            provider_ids
-                .entry(scraper.provider_key().to_owned())
-                .or_insert_with(|| provider_id.to_owned());
+            insert_provider_id_if_missing(&mut provider_ids, scraper.provider_key(), provider_id);
             (
                 ScraperSearchResponse {
                     items: vec![ScraperSearchResult {
@@ -525,10 +527,13 @@ impl MetadataCandidateService {
             {
                 let score =
                     precomputed_score.unwrap_or_else(|| search_result_score(current, &result));
-                let mut provider_ids = result.provider_ids.clone();
-                provider_ids
-                    .entry(scraper.provider_key().to_owned())
-                    .or_insert_with(|| provider_id.clone());
+                let mut provider_ids =
+                    crate::application::metadata::normalize_provider_ids(&result.provider_ids);
+                insert_provider_id_if_missing(
+                    &mut provider_ids,
+                    scraper.provider_key(),
+                    &provider_id,
+                );
                 pending_candidates.push((
                     CandidateMetadata {
                         title: result
@@ -823,13 +828,17 @@ impl MetadataCandidateService {
             let actors = generic_candidate_actors(&credits.cast);
             let mut provider_ids = details
                 .as_ref()
-                .map(|value| value.provider_ids.clone())
+                .map(|value| {
+                    crate::application::metadata::normalize_provider_ids(&value.provider_ids)
+                })
                 .unwrap_or_default();
-            provider_ids
-                .entry(scraper.provider_key().to_owned())
-                .or_insert_with(|| provider_id.clone());
+            insert_provider_id_if_missing(&mut provider_ids, scraper.provider_key(), &provider_id);
             if let Some(external_ids) = external_ids {
-                provider_ids.extend(external_ids.provider_ids);
+                for (key, value) in
+                    crate::application::metadata::normalize_provider_ids(&external_ids.provider_ids)
+                {
+                    replace_provider_id_with_candidate(&mut provider_ids, &key, &value);
+                }
             }
             pending_candidates.push((
                 CandidateMetadata {
@@ -1023,7 +1032,11 @@ impl MetadataCandidateService {
     ) -> Result<Value, MetadataCandidateError> {
         let mut provider_ids = candidate_provider_ids(&value)
             .map_err(|error| MetadataCandidateError::InvalidCandidateJson(error.to_string()))?;
-        provider_ids.extend(details.provider_ids.clone());
+        for (key, val) in
+            crate::application::metadata::normalize_provider_ids(&details.provider_ids)
+        {
+            replace_provider_id_with_candidate(&mut provider_ids, &key, &val);
+        }
         let object = value.as_object_mut().ok_or_else(|| {
             MetadataCandidateError::InvalidCandidateJson("candidate must be an object".to_owned())
         })?;
@@ -1219,10 +1232,9 @@ impl MetadataCandidateService {
                 .clone()
                 .or_else(|| metadata.original_title.clone())
                 .unwrap_or_else(|| current.title.clone());
-            let mut provider_ids = metadata.provider_ids;
-            provider_ids
-                .entry(parent.provider.clone())
-                .or_insert_with(|| parent.provider_id.clone());
+            let mut provider_ids =
+                crate::application::metadata::normalize_provider_ids(&metadata.provider_ids);
+            insert_provider_id_if_missing(&mut provider_ids, &parent.provider, &parent.provider_id);
             stored_candidates.push((
                 CandidateMetadata {
                     title,
@@ -1662,11 +1674,9 @@ pub(super) fn selected_metadata_provider_id(
 }
 
 pub(super) fn current_provider_ids(current: &StoredMediaMetadata) -> BTreeMap<String, String> {
-    current
-        .provider_ids_json
-        .as_deref()
-        .and_then(|value| serde_json::from_str(value).ok())
-        .unwrap_or_default()
+    crate::application::metadata::parse_normalized_provider_ids_json(
+        current.provider_ids_json.as_deref(),
+    )
 }
 
 pub(super) fn insert_provider_id_if_missing(
@@ -1674,30 +1684,28 @@ pub(super) fn insert_provider_id_if_missing(
     provider: &str,
     provider_id: &str,
 ) {
-    if provider_ids
-        .keys()
-        .any(|key| key.eq_ignore_ascii_case(provider))
-    {
-        return;
-    }
-    provider_ids.insert(provider.to_ascii_lowercase(), provider_id.to_owned());
+    crate::application::metadata::insert_normalized_provider_id_if_missing(
+        provider_ids,
+        provider,
+        provider_id,
+    );
 }
 
 /// Candidate payloads carry the identity Lux resolved itself, so they win over any provider id
 /// read from a sidecar NFO. Removing the old key before inserting also covers case variants such
-/// as `Imdb` versus `imdb`.
+/// as `Imdb` versus `imdb`, and normalizes the stored key to lowercase.
 pub(super) fn replace_provider_id_with_candidate(
     provider_ids: &mut BTreeMap<String, String>,
     provider: &str,
     provider_id: &str,
 ) {
-    let provider = provider.trim();
+    let provider = provider.trim().to_ascii_lowercase();
     let provider_id = provider_id.trim();
     if provider.is_empty() || provider_id.is_empty() {
         return;
     }
-    provider_ids.retain(|key, _| !key.eq_ignore_ascii_case(provider));
-    provider_ids.insert(provider.to_owned(), provider_id.to_owned());
+    provider_ids.retain(|key, _| !key.trim().eq_ignore_ascii_case(&provider));
+    provider_ids.insert(provider, provider_id.to_owned());
 }
 
 pub(super) fn image_attempt_identities(
