@@ -1,5 +1,9 @@
+import { useMutation, useQueryClient } from "@tanstack/react-query";
+import { useEffect, useState } from "react";
+import { api } from "../../../../lib/api/client";
+import { queryKeys } from "../../../../lib/api/query-keys";
 import type { AdminUser } from "../../../../lib/api/types";
-import { LuxButton, LuxCheckbox, LuxRadio } from "../../../../components/ui";
+import { LuxButton, LuxCheckbox, LuxRadio, LuxSwitch } from "../../../../components/ui";
 import { AdminUserManagementState } from "../AdminUserManagementState";
 import { useLibraryAccessForm } from "./useLibraryAccessForm";
 
@@ -37,6 +41,7 @@ export function AdminUserLibraryAccessEditor({ user }: { user: AdminUser }) {
   return (
     <section className="lux-admin-panel lux-admin-user-permissions" aria-labelledby="lux-admin-user-permissions-title">
       <div className="lux-admin-panel-heading"><div><h2 id="lux-admin-user-permissions-title">权限</h2></div></div>
+      <RemoteAccessToggle user={user} />
       <form
         className="lux-admin-form lux-admin-user-access-form"
         onSubmit={(event) => {
@@ -84,5 +89,52 @@ export function AdminUserLibraryAccessEditor({ user }: { user: AdminUser }) {
         </div>
       </form>
     </section>
+  );
+}
+
+/** 立即切换账号是否允许从本地内网和回环地址以外访问。 */
+function RemoteAccessToggle({ user }: { user: AdminUser }) {
+  const queryClient = useQueryClient();
+  const [notice, setNotice] = useState("");
+  const [error, setError] = useState("");
+
+  useEffect(() => {
+    setNotice("");
+    setError("");
+  }, [user.id]);
+
+  const updateRemoteAccess = useMutation({
+    mutationFn: (canRemoteAccess: boolean) => api.updateAdminUser(user.id, { canRemoteAccess }),
+    onSuccess: ({ user: updated }) => {
+      queryClient.setQueryData<{ user: AdminUser }>(queryKeys.adminUser(user.id), (current) => ({
+        user: current?.user ? { ...current.user, ...updated } : updated,
+      }));
+      void queryClient.invalidateQueries({ queryKey: queryKeys.adminUsers });
+      setError("");
+      setNotice(updated.canRemoteAccess ? "已开启远程访问。" : "已关闭远程访问，仅允许本地访问。");
+    },
+    onError: (cause) => {
+      setNotice("");
+      setError(cause.message || "远程访问权限更新失败，请重试。");
+    },
+  });
+
+  return (
+    <div className="lux-admin-user-remote-access">
+      <LuxSwitch
+        aria-label="允许远程访问"
+        checked={Boolean(user.canRemoteAccess)}
+        disabled={updateRemoteAccess.isPending}
+        onChange={(event) => {
+          setNotice("");
+          setError("");
+          updateRemoteAccess.mutate(event.currentTarget.checked);
+        }}
+        label="允许远程访问"
+        description="允许从本地内网和回环地址以外（如公网、Tailscale/CGNAT）访问与播放；关闭后仅限本地网络使用。"
+      />
+      {error ? <p className="lux-admin-user-remote-access-feedback" role="alert">保存失败：{error}</p> : null}
+      {notice ? <p className="lux-admin-user-remote-access-feedback" role="status">{notice}</p> : null}
+    </div>
   );
 }
