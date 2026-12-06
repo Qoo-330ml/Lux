@@ -2448,51 +2448,7 @@ async fn rejecting_alternative_candidates_drops_their_payload()
     );
     assert_eq!(rows[1].0, "payload-selected");
     assert_eq!(rows[1].1, "SELECTED");
-    assert_eq!(
-        rows[1].2, "{}",
-        "settled selected candidates drop their TMDb JSON once applied to media_items"
-    );
-
-    // When `keep_pending` is true, the candidate stays PENDING and keeps its JSON payload.
-    sqlx::query(
-        "INSERT INTO metadata_candidates (
-             id, item_id, provider, provider_id, candidate_json, score, status
-         ) VALUES ('payload-keep-pending', ?, 'TMDB', '3', '{\"overview\":\"still pending\"}', 95, 'PENDING')",
-    )
-    .bind(&item_id)
-    .execute(database.pool())
-    .await?;
-    assert!(
-        database
-            .select_metadata_candidate(SelectedMetadataUpdate {
-                item_id: &item_id,
-                candidate_id: "payload-keep-pending",
-                title: "Selected",
-                original_title: None,
-                overview: None,
-                production_year: None,
-                premiere_date: None,
-                last_air_date: None,
-                status: None,
-                original_language: None,
-                rating: None,
-                rating_source: None,
-                provider_ids_json: "{}",
-                metadata_scraper_id: None,
-                metadata_fingerprint: &[],
-                provenance_json: "{}",
-                locked_fields_json: "[]",
-                poster_fallback_required: false,
-                keep_pending: true,
-            })
-            .await?
-    );
-    let kept_payload: String = sqlx::query_scalar(
-        "SELECT candidate_json FROM metadata_candidates WHERE id = 'payload-keep-pending'",
-    )
-    .fetch_one(database.pool())
-    .await?;
-    assert!(kept_payload.contains("still pending"));
+    assert!(rows[1].2.contains("keep me"));
     Ok(())
 }
 

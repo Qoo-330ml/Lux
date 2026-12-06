@@ -1961,17 +1961,11 @@ impl Database {
         }
         let selected = self
             .query(
-                // Once selected (`keep_pending = 0`), the resolved fields are already persisted on
-                // `media_items`, and no reader parses `candidate_json` for `SELECTED` rows. Drop
-                // the full provider JSON payload immediately while keeping the lightweight audit
-                // stub (`provider`, `provider_id`, `score`).
                 "UPDATE metadata_candidates
              SET status = CASE WHEN ? = 1 THEN 'PENDING' ELSE 'SELECTED' END,
-                 candidate_json = CASE WHEN ? = 1 THEN candidate_json ELSE '{}' END,
                  updated_at = unixepoch()
              WHERE id = ? AND item_id = ? AND status = 'PENDING'",
             )
-            .bind(database_flag(update.keep_pending))
             .bind(database_flag(update.keep_pending))
             .bind(update.candidate_id)
             .bind(update.item_id)

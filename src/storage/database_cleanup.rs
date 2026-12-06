@@ -1051,8 +1051,9 @@ mod prune_sql {
              ORDER BY candidate.created_at, candidate.id
              LIMIT ?
          )";
-    /// Compact historical `SELECTED` rows written before selection started clearing
-    /// `candidate_json` inline; keeps the audit stub without retaining full TMDb JSON payloads.
+    /// Compact settled `SELECTED` rows once any asynchronous post-selection actor enrichment has
+    /// finished (`updated_at < cutoff`); keeps the audit stub without retaining full TMDb JSON
+    /// payloads indefinitely.
     pub(super) const METADATA_CANDIDATE_COMPACT_SELECTED_PAYLOAD: &str =
         "UPDATE metadata_candidates
          SET candidate_json = '{}', updated_at = unixepoch()
@@ -1060,6 +1061,7 @@ mod prune_sql {
              SELECT id FROM metadata_candidates
              WHERE status = 'SELECTED'
                AND candidate_json <> '{}'
+               AND updated_at < ?
              ORDER BY created_at, id
              LIMIT ?
          )";
@@ -2104,23 +2106,24 @@ impl Database {
                 deadline,
             )
             .await;
+        let settled_grace_cutoff =
+            current_unix_timestamp().saturating_sub(retention_seconds.clamp(0, SECONDS_PER_DAY));
         let metadata_candidate_payloads_compacted = self
-            .prune_orphan_table(
+            .prune_table(
                 &mut failed,
                 "metadata_candidate_selected_payloads",
                 prune_sql::METADATA_CANDIDATE_COMPACT_SELECTED_PAYLOAD,
+                settled_grace_cutoff,
                 METADATA_CANDIDATE_PRUNE_BATCH.max(batch),
                 deadline,
             )
             .await;
-        let image_attempt_cutoff =
-            current_unix_timestamp().saturating_sub(retention_seconds.clamp(0, SECONDS_PER_DAY));
         let metadata_image_attempts = self
             .prune_table(
                 &mut failed,
                 "metadata_image_attempts_available",
                 prune_sql::METADATA_IMAGE_ATTEMPTS_AVAILABLE,
-                image_attempt_cutoff,
+                settled_grace_cutoff,
                 terminal_item_batch,
                 deadline,
             )
@@ -2837,7 +2840,8 @@ mod task_history_retention_tests {
         database
             .query(
                 "INSERT INTO media_items (id, library_id, item_type, title, sort_title, identification_status)
-                 VALUES ('item-1', 'retention-library', 'MOVIE', 'Movie 1', 'movie 1', 'LOCAL_CONFIRMED')",
+                 VALUES ('item-1', 'retention-library', 'MOVIE', 'Movie 1', 'movie 1', 'LOCAL_CONFIRMED'),
+                        ('item-2', 'retention-library', 'MOVIE', 'Movie 2', 'movie 2', 'LOCAL_CONFIRMED')",
             )
             .execute(&database.pool)
             .await?;
@@ -2845,11 +2849,14 @@ mod task_history_retention_tests {
         database
             .query(
                 "INSERT INTO metadata_candidates (
-                     id, item_id, provider, provider_id, candidate_json, score, status, created_at
+                     id, item_id, provider, provider_id, candidate_json, score, status, created_at, updated_at
                  ) VALUES
-                     ('selected-fat', 'item-1', 'TMDB', '10', '{\"title\":\"Big Payload\"}', 95, 'SELECTED', ?),
-                     ('pending-fat', 'item-1', 'TMDB', '11', '{\"title\":\"Pending Payload\"}', 80, 'PENDING', ?)",
+                     ('selected-fat', 'item-1', 'TMDB', '10', '{\"title\":\"Big Payload\"}', 95, 'SELECTED', 1, 1),
+                     ('selected-fresh', 'item-2', 'TMDB', '12', '{\"title\":\"Fresh Enrichment Payload\"}', 96, 'SELECTED', ?, ?),
+                     ('pending-fat', 'item-1', 'TMDB', '11', '{\"title\":\"Pending Payload\"}', 80, 'PENDING', ?, ?)",
             )
+            .bind(now)
+            .bind(now)
             .bind(now)
             .bind(now)
             .execute(&database.pool)
@@ -2889,11 +2896,21 @@ mod task_history_retention_tests {
             )
             .fetch_one(&database.pool)
             .await?;
+        let fresh_selected_json: String = database
+            .query_scalar(
+                "SELECT candidate_json FROM metadata_candidates WHERE id = 'selected-fresh'",
+            )
+            .fetch_one(&database.pool)
+            .await?;
         let pending_json: String = database
             .query_scalar("SELECT candidate_json FROM metadata_candidates WHERE id = 'pending-fat'")
             .fetch_one(&database.pool)
             .await?;
         assert_eq!(selected_json, "{}");
+        assert_eq!(
+            fresh_selected_json,
+            "{\"title\":\"Fresh Enrichment Payload\"}"
+        );
         assert_eq!(pending_json, "{\"title\":\"Pending Payload\"}");
 
         let remaining_attempts: Vec<String> = database
