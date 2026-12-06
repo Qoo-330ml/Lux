@@ -1037,6 +1037,42 @@ mod prune_sql {
              ORDER BY candidate.created_at, candidate.id
              LIMIT ?
          )";
+    /// Compact historical `SELECTED` rows written before selection started clearing
+    /// `candidate_json` inline; keeps the audit stub without retaining full TMDb JSON payloads.
+    pub(super) const METADATA_CANDIDATE_COMPACT_SELECTED_PAYLOAD: &str =
+        "UPDATE metadata_candidates
+         SET candidate_json = '{}', updated_at = unixepoch()
+         WHERE id IN (
+             SELECT id FROM metadata_candidates
+             WHERE status = 'SELECTED'
+               AND candidate_json <> '{}'
+             ORDER BY created_at, id
+             LIMIT ?
+         )";
+    /// Successful image downloads are already recorded in `item_images`; once settled, `AVAILABLE`
+    /// attempt rows behave identically to absent rows in `claim_metadata_image_attempt` and are
+    /// ignored by `metadata_request_plan`.
+    pub(super) const METADATA_IMAGE_ATTEMPTS_AVAILABLE: &str = "DELETE FROM metadata_image_attempts
+         WHERE (item_id, image_type, candidate_key) IN (
+             SELECT item_id, image_type, candidate_key
+             FROM metadata_image_attempts
+             WHERE status = 'AVAILABLE'
+               AND updated_at < ?
+             LIMIT ?
+         )";
+    /// Failed image attempts whose retry cooldown expired well before the retention cutoff no
+    /// longer gate future downloads. `UNAVAILABLE` rows are preserved to avoid repeating 404s.
+    pub(super) const METADATA_IMAGE_ATTEMPTS_EXPIRED_FAILED: &str =
+        "DELETE FROM metadata_image_attempts
+         WHERE (item_id, image_type, candidate_key) IN (
+             SELECT item_id, image_type, candidate_key
+             FROM metadata_image_attempts
+             WHERE status = 'FAILED'
+               AND next_retry_at IS NOT NULL
+               AND next_retry_at < ?
+             ORDER BY next_retry_at
+             LIMIT ?
+         )";
 }
 
 /// Terminal account records (invitations, mail, merge history) are kept this long for audits.
@@ -1054,6 +1090,11 @@ pub(crate) struct AccountRecordPurge {
     pub user_registration_requests: u64,
     pub emby_migration_jobs: u64,
     pub metadata_candidates: u64,
+    /// Historical `SELECTED` candidates whose oversized JSON payload was compacted to `{}`.
+    pub metadata_candidate_payloads_compacted: u64,
+    /// Settled `AVAILABLE` and cooldown-expired `FAILED` rows removed from
+    /// `metadata_image_attempts`.
+    pub metadata_image_attempts: u64,
 }
 
 impl Database {
@@ -1316,6 +1357,11 @@ pub struct TaskHistoryRetentionReport {
     pub danmaku_match_jobs: u64,
     pub strm_probe_jobs: u64,
     pub metadata_candidates: u64,
+    /// Historical `SELECTED` candidates whose oversized JSON payload was compacted to `{}`.
+    pub metadata_candidate_payloads_compacted: u64,
+    /// Settled `AVAILABLE` and cooldown-expired `FAILED` rows removed from
+    /// `metadata_image_attempts`.
+    pub metadata_image_attempts: u64,
     /// Targets left behind by jobs that no longer exist. `scan_job_targets` has no foreign key to
     /// `scan_jobs`, so these rows are never removed by a cascade.
     pub scan_job_targets: u64,
@@ -1898,6 +1944,38 @@ impl Database {
                 deadline,
             )
             .await;
+        let metadata_candidate_payloads_compacted = self
+            .prune_orphan_table(
+                &mut failed,
+                "metadata_candidate_selected_payloads",
+                prune_sql::METADATA_CANDIDATE_COMPACT_SELECTED_PAYLOAD,
+                METADATA_CANDIDATE_PRUNE_BATCH.max(batch),
+                deadline,
+            )
+            .await;
+        let image_attempt_cutoff =
+            current_unix_timestamp().saturating_sub(retention_seconds.clamp(0, SECONDS_PER_DAY));
+        let metadata_image_attempts = self
+            .prune_table(
+                &mut failed,
+                "metadata_image_attempts_available",
+                prune_sql::METADATA_IMAGE_ATTEMPTS_AVAILABLE,
+                image_attempt_cutoff,
+                terminal_item_batch,
+                deadline,
+            )
+            .await
+            .saturating_add(
+                self.prune_table(
+                    &mut failed,
+                    "metadata_image_attempts_expired_failed",
+                    prune_sql::METADATA_IMAGE_ATTEMPTS_EXPIRED_FAILED,
+                    cutoff,
+                    terminal_item_batch,
+                    deadline,
+                )
+                .await,
+            );
         let hit_budget = std::time::Instant::now() >= deadline
             || terminal_job_items
                 >= u64::try_from(terminal_item_batch)
@@ -1905,6 +1983,14 @@ impl Database {
                     .saturating_mul(u64::from(TASK_HISTORY_PRUNE_MAX_BATCHES))
             || metadata_reidentify_jobs
                 >= u64::try_from(batch)
+                    .unwrap_or(u64::MAX)
+                    .saturating_mul(u64::from(TASK_HISTORY_PRUNE_MAX_BATCHES))
+            || metadata_candidate_payloads_compacted
+                >= u64::try_from(METADATA_CANDIDATE_PRUNE_BATCH.max(batch))
+                    .unwrap_or(u64::MAX)
+                    .saturating_mul(u64::from(TASK_HISTORY_PRUNE_MAX_BATCHES))
+            || metadata_image_attempts
+                >= u64::try_from(terminal_item_batch)
                     .unwrap_or(u64::MAX)
                     .saturating_mul(u64::from(TASK_HISTORY_PRUNE_MAX_BATCHES));
         Ok(TaskHistoryRetentionReport {
@@ -1918,6 +2004,8 @@ impl Database {
             metadata_candidates: rejected
                 .saturating_add(superseded)
                 .saturating_add(expired_pending),
+            metadata_candidate_payloads_compacted,
+            metadata_image_attempts,
             hit_budget,
             failed,
         })
@@ -1959,6 +2047,8 @@ impl Database {
                             || report.danmaku_match_jobs > 0
                             || report.strm_probe_jobs > 0
                             || report.metadata_candidates > 0
+                            || report.metadata_candidate_payloads_compacted > 0
+                            || report.metadata_image_attempts > 0
                             || report.scan_job_targets > 0
                             || report.terminal_job_items > 0
                         {
@@ -1969,6 +2059,9 @@ impl Database {
                                 danmaku_match_jobs = report.danmaku_match_jobs,
                                 strm_probe_jobs = report.strm_probe_jobs,
                                 metadata_candidates = report.metadata_candidates,
+                                metadata_candidate_payloads_compacted =
+                                    report.metadata_candidate_payloads_compacted,
+                                metadata_image_attempts = report.metadata_image_attempts,
                                 scan_job_targets = report.scan_job_targets,
                                 terminal_job_items = report.terminal_job_items,
                                 hit_budget = report.hit_budget,
@@ -2555,6 +2648,101 @@ mod task_history_retention_tests {
             .fetch_one(&database.pool)
             .await?;
         assert_eq!(dm_jobs, 4);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn retention_compacts_selected_candidate_payloads_and_prunes_settled_image_attempts()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let directory = tempfile::tempdir()?;
+        let database = Database::connect(&Config {
+            http_addr: "127.0.0.1:8097".parse()?,
+            config_dir: directory.path().join("config"),
+        })
+        .await?;
+        database
+            .query(
+                "INSERT INTO libraries (id, name, kind) VALUES ('retention-library', 'Retention', 'MOVIE')",
+            )
+            .execute(&database.pool)
+            .await?;
+        database
+            .query(
+                "INSERT INTO media_items (id, library_id, item_type, title, sort_title, identification_status)
+                 VALUES ('item-1', 'retention-library', 'MOVIE', 'Movie 1', 'movie 1', 'LOCAL_CONFIRMED')",
+            )
+            .execute(&database.pool)
+            .await?;
+        let now = current_unix_timestamp();
+        database
+            .query(
+                "INSERT INTO metadata_candidates (
+                     id, item_id, provider, provider_id, candidate_json, score, status, created_at
+                 ) VALUES
+                     ('selected-fat', 'item-1', 'TMDB', '10', '{\"title\":\"Big Payload\"}', 95, 'SELECTED', ?),
+                     ('pending-fat', 'item-1', 'TMDB', '11', '{\"title\":\"Pending Payload\"}', 80, 'PENDING', ?)",
+            )
+            .bind(now)
+            .bind(now)
+            .execute(&database.pool)
+            .await?;
+        database
+            .query(
+                "INSERT INTO metadata_image_attempts (
+                     item_id, image_type, candidate_key, status, attempt_count,
+                     last_attempt_at, next_retry_at, claimed_until, updated_at
+                 ) VALUES
+                     ('item-1', 'POSTER', 'old-avail', 'AVAILABLE', 1, 1, NULL, NULL, 1),
+                     ('item-1', 'POSTER', 'fresh-avail', 'AVAILABLE', 1, ?, NULL, NULL, ?),
+                     ('item-1', 'POSTER', 'old-failed', 'FAILED', 2, 1, 10, NULL, 1),
+                     ('item-1', 'POSTER', 'cooling-failed', 'FAILED', 2, ?, ?, NULL, ?),
+                     ('item-1', 'FANART', 'unavail', 'UNAVAILABLE', 1, 1, NULL, NULL, 1),
+                     ('item-1', 'LOGO', 'running', 'RUNNING', 1, ?, NULL, ?, ?)",
+            )
+            .bind(now)
+            .bind(now)
+            .bind(now)
+            .bind(now + 3_600)
+            .bind(now)
+            .bind(now)
+            .bind(now + 300)
+            .bind(now)
+            .execute(&database.pool)
+            .await?;
+
+        let report = database.prune_task_history(100, 10).await?;
+        assert!(report.failed.is_empty());
+        assert_eq!(report.metadata_candidate_payloads_compacted, 1);
+        assert_eq!(report.metadata_image_attempts, 2);
+
+        let selected_json: String = database
+            .query_scalar(
+                "SELECT candidate_json FROM metadata_candidates WHERE id = 'selected-fat'",
+            )
+            .fetch_one(&database.pool)
+            .await?;
+        let pending_json: String = database
+            .query_scalar("SELECT candidate_json FROM metadata_candidates WHERE id = 'pending-fat'")
+            .fetch_one(&database.pool)
+            .await?;
+        assert_eq!(selected_json, "{}");
+        assert_eq!(pending_json, "{\"title\":\"Pending Payload\"}");
+
+        let remaining_attempts: Vec<String> = database
+            .query_scalar(
+                "SELECT candidate_key FROM metadata_image_attempts ORDER BY candidate_key",
+            )
+            .fetch_all(&database.pool)
+            .await?;
+        assert_eq!(
+            remaining_attempts,
+            vec![
+                "cooling-failed".to_owned(),
+                "fresh-avail".to_owned(),
+                "running".to_owned(),
+                "unavail".to_owned(),
+            ]
+        );
         Ok(())
     }
 }
