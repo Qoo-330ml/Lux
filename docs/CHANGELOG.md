@@ -8,6 +8,45 @@ Lux 的版本变更记录，从 `0.1.0` 开始按版本倒序排列。
 >
 > 发版时两处都要改：本文档，以及应用内「设置 → 更新日志」页面使用的内置列表：新版本条目追加到 `web/src/features/admin/changelog/releases/` 下对应大版本的文件（如 `v0-7.ts`）；新大版本需新增文件，并在 `releases/index.ts` 中按倒序插入（该页面不读取本文件）。
 
+## [0.7.36] - 2026-12-06
+
+这版给了管理端一个远程访问开关，让原生 Lux 客户端在播放会话和登录设备里显示真实的设备与平台，并修了 NFO 根标签与
+provider ID 大小写造成的重复/串片问题，以及 Emby 端 SERIES / SEASON 条目缺 STRM 目录路径的问题。
+
+### ✨ feat
+
+* **web:** 用户权限页新增「允许远程访问」开关
+
+  管理员在用户详情的「权限」区块里可以直接切换该账号能否从内网与回环地址以外访问，改动立即提交（`canRemoteAccess`），成功后
+  同步更新详情与列表缓存并给出「已开启远程访问」/「已关闭远程访问，仅允许本地访问」提示；失败在原位提示重试。之前这个策略只能
+  通过接口调整，界面上看不到也改不了。
+
+### 🐛 fix
+
+* **playback:** 原生 Lux 客户端的播放会话与设备身份不再被写成「Lux / Web」
+
+  携带客户端令牌（`X-Lux-Token` / `X-Emby-Token` / `Bearer`）时，`/api/v1/playback/sessions/{id}/events` 与
+  `/api/v1/items/{id}/progress` 以前固定记录 `"Lux"` / `"Web"`，管理台的正在播放和设备列表因此分不清是手机、平板还是电视。
+  现在结合 `access_tokens` 的设备信息与 `User-Agent`（`LuxPlayer/<版本> (<platform>)`，`AndroidTV` 归一为 `Android TV`）记录真实
+  设备与细分平台名（`Lux iOS` / `Lux iPadOS` / `Lux Android` / `Lux Android TV`）；登录与设备清单也按同一规则识别 `deviceType`，
+  非 Lux 客户端仍回退 `EMBY`。浏览器 `lux_session` Cookie 请求保持原来的 `"Lux"` / `"Web"` 标识不变。
+
+  真机联调还需要客户端侧同步上报同一格式的 `User-Agent`，完成后复测；本轮已加自动化回归（`tests/api_web/web_playback.rs`、
+  `src/auth/emby.rs`）。
+
+* **metadata:** NFO 根标签、provider ID 大小写与本地 NFO 冲突（PR #63）
+
+  写回 NFO 时按条目类型选择根标签（`<movie>` / `<tvshow>` / `<season>` / `<episodedetails>`），自闭合的根标签也会被归一；
+  provider ID 的键从存储、enricher、NFO 写回、候选替换一直到 Emby/Lux DTO 统一小写，消除 `Tmdb` 与 `tmdb` 并存导致的重复
+  `uniqueid` / `*id` 节点。`ONLINE_CONFIRMED` 与带路径标记（`{tmdb-...}`）的条目不再被标题冲突的本地 NFO 串片污染，候选选择
+  覆盖磁盘 NFO 时会重建一份干净的 NFO。
+
+* **emby:** SERIES 与 SEASON 条目返回 STRM 目录路径（PR #64）
+
+  剧集与季度容器现在会批量查询代表性的活跃 `STRM_URL` 分集源路径（每批 500、确定性排序、SQLite 与 PostgreSQL 通用），再用
+  `scanner::parse_season_directory` 推导出相对媒体库根的剧集/季度目录：年份嵌套、标准 `Season`/`Specials` 和没有季目录的平铺剧集
+  都能给出正确路径，并且永远不会把媒体库根自身暴露出去。非 STRM 的本地媒体和空容器继续回退到 `emby_safe_path` 占位。
+
 ## [0.7.35] - 2026-12-02
 
 这版修的是两处「顺序」问题：开启读模型后媒体库分页会按主键顺序返回，排序看起来失效；首页「最新 XX」栏目点进去也不是按入库时间排的。

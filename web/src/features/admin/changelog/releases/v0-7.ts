@@ -2,6 +2,20 @@ import type { ChangelogRelease } from "../types";
 
 export const changelogReleases07: ChangelogRelease[] = [
   {
+    version: "0.7.36",
+    date: "2026-12-06",
+    sections: [
+      { kind: "added", items: [
+        "✨ feat(web): 用户权限页多了「允许远程访问」开关 — 管理员在用户详情里直接切换该账号能否从内网/回环以外访问，改完立即生效并更新缓存；开启或关闭都会给出提示，失败在原位提示重试。以前这个策略只能在接口里调，界面上看不到。",
+      ] },
+      { kind: "fixed", items: [
+        "🐛 fix(metadata): NFO 根标签与 provider ID 大小写修正（PR #63） — 写回 NFO 时按条目类型选择 <movie>/<tvshow>/<season>/<episodedetails> 根标签，provider ID 全链路统一小写，不再出现 Tmdb 与 tmdb 并存的重复节点；已在线确认或带路径标记的条目不会再被标题冲突的本地 NFO 串片，候选覆盖磁盘 NFO 时会重建干净的一份。",
+        "🐛 fix(emby): 剧集与季度条目能给出 STRM 目录路径了（PR #64） — 批量查代表性的活跃 STRM 分集源路径，推导相对媒体库根的剧集/季度目录，年份嵌套、Season/Specials 和没有季目录的平铺剧集都支持，且永远不会暴露媒体库根；本地媒体与空容器仍走占位回退。",
+        "🐛 fix(playback): 原生 Lux 客户端的播放会话不再记成「Lux / Web」 — 用客户端令牌播放时，正在播放和设备列表现在按访问令牌的设备信息与 User-Agent（LuxPlayer/<版本> (<platform>)，AndroidTV 归一为 Android TV）显示真实设备和平台（Lux iOS / iPadOS / Android / Android TV）；登录与设备清单也按同一规则识别设备类型，非 Lux 客户端仍记作 Emby。浏览器网页会话保持原样。真机联调还需客户端同步上报同样的 User-Agent。",
+      ] },
+    ],
+  },
+  {
     version: "0.7.35",
     date: "2026-12-02",
     sections: [
