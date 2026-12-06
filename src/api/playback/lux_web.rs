@@ -1,3 +1,4 @@
+use super::super::users::lux_user_token_from_headers;
 use super::*;
 
 pub(in super::super) async fn lux_get_playback(
@@ -214,62 +215,168 @@ fn web_playback_device_id(headers: &HeaderMap) -> Option<String> {
     (device_id.get_version_num() == 4).then(|| device_id.to_string())
 }
 
+struct WebPlaybackClientIdentity {
+    device_id: String,
+    client: String,
+    device_name: Option<String>,
+    client_version: Option<String>,
+    device_type: Option<String>,
+}
+
+impl WebPlaybackClientIdentity {
+    fn web_default() -> Self {
+        Self {
+            device_id: "lux-web".to_owned(),
+            client: "Lux".to_owned(),
+            device_name: Some("Web".to_owned()),
+            client_version: None,
+            device_type: Some("Web".to_owned()),
+        }
+    }
+
+    fn from_token_device(device: crate::auth::emby::EmbyDeviceInfo, headers: &HeaderMap) -> Self {
+        let ua = headers
+            .get(axum::http::header::USER_AGENT)
+            .and_then(|value| value.to_str().ok())
+            .and_then(crate::auth::emby::parse_lux_player_user_agent);
+        let raw_client = device.client.trim();
+        let platform = ua
+            .as_ref()
+            .map(|parsed| parsed.platform.clone())
+            .or_else(|| crate::auth::emby::lux_platform_from_client_name(raw_client));
+        let client = if raw_client.is_empty() || raw_client.eq_ignore_ascii_case("Lux") {
+            platform
+                .as_deref()
+                .map(crate::auth::emby::lux_client_name_for_platform)
+                .unwrap_or_else(|| "Lux".to_owned())
+        } else if let Some(canonical_platform) =
+            crate::auth::emby::lux_platform_from_client_name(raw_client)
+        {
+            crate::auth::emby::lux_client_name_for_platform(&canonical_platform)
+        } else {
+            raw_client.to_owned()
+        };
+        let raw_device_id = device.device_id.trim();
+        let device_id = if raw_device_id.is_empty() {
+            "unknown".to_owned()
+        } else {
+            raw_device_id.to_owned()
+        };
+        let raw_device_name = device.device.trim();
+        let device_name = (!raw_device_name.is_empty())
+            .then(|| raw_device_name.to_owned())
+            .or_else(|| platform.clone());
+        let raw_version = device.version.trim();
+        let client_version = (!raw_version.is_empty())
+            .then(|| raw_version.to_owned())
+            .or_else(|| ua.and_then(|parsed| parsed.version));
+        Self {
+            device_id,
+            client,
+            device_name,
+            client_version,
+            device_type: platform,
+        }
+    }
+}
+
+async fn resolve_web_playback_client_identity(
+    headers: &HeaderMap,
+    state: &ReadyAppState,
+) -> Result<WebPlaybackClientIdentity, StatusCode> {
+    let Some(token) = lux_user_token_from_headers(headers) else {
+        return Ok(WebPlaybackClientIdentity::web_default());
+    };
+    let device = state
+        .emby_auth()
+        .device_info(&token)
+        .await
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    Ok(match device {
+        Some(device) => WebPlaybackClientIdentity::from_token_device(device, headers),
+        None => {
+            let ua = headers
+                .get(axum::http::header::USER_AGENT)
+                .and_then(|value| value.to_str().ok())
+                .and_then(crate::auth::emby::parse_lux_player_user_agent);
+            match ua {
+                Some(parsed) => WebPlaybackClientIdentity {
+                    device_id: "unknown".to_owned(),
+                    client: crate::auth::emby::lux_client_name_for_platform(&parsed.platform),
+                    device_name: Some(parsed.platform.clone()),
+                    client_version: parsed.version,
+                    device_type: Some(parsed.platform),
+                },
+                None => WebPlaybackClientIdentity::web_default(),
+            }
+        }
+    })
+}
+
+fn playback_activity_metadata(
+    identity: &WebPlaybackClientIdentity,
+    state_name: &str,
+    remote_ip: Option<&str>,
+) -> Value {
+    json!({
+        "client": identity.client,
+        "clientVersion": identity.client_version,
+        "deviceType": identity.device_type,
+        "deviceName": identity.device_name,
+        "state": state_name,
+        "remoteIp": remote_ip,
+    })
+}
+
 async fn web_playback_authorization_context(
     headers: &HeaderMap,
     state: &ReadyAppState,
     expected_user_id: &str,
 ) -> Result<(Option<String>, Option<String>), WebPlaybackSessionError> {
-    if let Some(session_token) = super::request_cookie(headers, "lux_session") {
-        let auth = state.auth();
+    if let Some(token) =
+        lux_user_token_from_headers(headers).or_else(|| emby_token_from_headers(headers))
+    {
+        let auth = state.emby_auth();
         let client_ip = super::request_access_ip(headers, state)
             .await
             .map_err(|_| WebPlaybackSessionError::AccessRulesUnavailable)?;
-        let session = auth
-            .resolve_with_ip(&session_token, client_ip)
+        let user = auth
+            .resolve_token_with_ip(&token, client_ip)
             .await
             .map_err(|_| WebPlaybackSessionError::AccessRulesUnavailable)?
             .ok_or(WebPlaybackSessionError::NotFound)?;
-        if session.user.id.to_string() != expected_user_id {
+        if user.id.to_string() != expected_user_id {
             return Err(WebPlaybackSessionError::NotFound);
         }
-        let device_id = session
-            .device_id
-            .or_else(|| web_playback_device_id(headers));
-        return Ok((device_id, Some("Lux Web".to_owned())));
+        let device = auth
+            .device_info(&token)
+            .await
+            .map_err(|_| WebPlaybackSessionError::AccessRulesUnavailable)?
+            .ok_or(WebPlaybackSessionError::NotFound)?;
+        let device_id = (!device.device_id.trim().is_empty()).then_some(device.device_id);
+        let client_name = (!device.client.trim().is_empty()).then_some(device.client);
+        return Ok((device_id, client_name));
     }
 
-    let token = emby_token_from_headers(headers).or_else(|| {
-        headers
-            .get("X-Lux-Token")
-            .and_then(|value| value.to_str().ok())
-            .map(str::trim)
-            .map(|value| value.strip_prefix("Bearer ").unwrap_or(value).trim())
-            .filter(|value| !value.is_empty())
-            .map(str::to_owned)
-    });
-    let Some(token) = token else {
+    let Some(session_token) = super::request_cookie(headers, "lux_session") else {
         return Err(WebPlaybackSessionError::NotFound);
     };
-    let auth = state.emby_auth();
+    let auth = state.auth();
     let client_ip = super::request_access_ip(headers, state)
         .await
         .map_err(|_| WebPlaybackSessionError::AccessRulesUnavailable)?;
-    let user = auth
-        .resolve_token_with_ip(&token, client_ip)
+    let session = auth
+        .resolve_with_ip(&session_token, client_ip)
         .await
         .map_err(|_| WebPlaybackSessionError::AccessRulesUnavailable)?
         .ok_or(WebPlaybackSessionError::NotFound)?;
-    if user.id.to_string() != expected_user_id {
+    if session.user.id.to_string() != expected_user_id {
         return Err(WebPlaybackSessionError::NotFound);
     }
-    let device = auth
-        .device_info(&token)
-        .await
-        .map_err(|_| WebPlaybackSessionError::AccessRulesUnavailable)?
-        .ok_or(WebPlaybackSessionError::NotFound)?;
-    let device_id = (!device.device_id.trim().is_empty()).then_some(device.device_id);
-    let client_name = (!device.client.trim().is_empty()).then_some(device.client);
-    Ok((device_id, client_name))
+    let device_id = session
+        .device_id
+        .or_else(|| web_playback_device_id(headers));
+    Ok((device_id, Some("Lux Web".to_owned())))
 }
 
 /// Expiry stamped into signed asset URLs.
@@ -787,12 +894,25 @@ async fn web_proxy_candidate_url(
 ) -> Option<String> {
     let auth = state.emby_auth();
     let client_ip = super::request_access_ip(headers, state).await.ok()?;
-    let device = crate::auth::emby::EmbyDeviceInfo {
-        client: "Lux Web".to_owned(),
-        device: "Browser".to_owned(),
-        device_id: device_id.map_or_else(|| created.id.clone(), str::to_owned),
-        version: "1".to_owned(),
-        user_id: None,
+    let device = if lux_user_token_from_headers(headers).is_some() {
+        let identity = resolve_web_playback_client_identity(headers, state)
+            .await
+            .ok()?;
+        crate::auth::emby::EmbyDeviceInfo {
+            client: identity.client,
+            device: identity.device_name.unwrap_or_else(|| "App".to_owned()),
+            device_id: identity.device_id,
+            version: identity.client_version.unwrap_or_else(|| "1".to_owned()),
+            user_id: None,
+        }
+    } else {
+        crate::auth::emby::EmbyDeviceInfo {
+            client: "Lux Web".to_owned(),
+            device: "Browser".to_owned(),
+            device_id: device_id.map_or_else(|| created.id.clone(), str::to_owned),
+            version: "1".to_owned(),
+            user_id: None,
+        }
     };
     let public_item_id = super::emby_catalog::emby_public_id(item_id);
     let token = auth
@@ -1530,6 +1650,10 @@ pub(in super::super) async fn lux_web_playback_event(
                 .as_ref()
                 .and_then(|session| session.remote_ip.as_deref())
         });
+        let identity = match resolve_web_playback_client_identity(&headers, &state).await {
+            Ok(identity) => identity,
+            Err(status) => return status.into_response(),
+        };
         let played_percent = match database.user_played_percent(&user_id).await {
             Ok(value) => value,
             Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
@@ -1541,11 +1665,11 @@ pub(in super::super) async fn lux_web_playback_event(
                 item_id: &session.item_id,
                 media_source_id: session.media_source_id.as_deref(),
                 play_session_id: &session.play_session_id,
-                device_id: "lux-web",
-                client: Some("Lux"),
-                device_name: Some("Web"),
-                client_version: None,
-                device_type: Some("Web"),
+                device_id: &identity.device_id,
+                client: Some(&identity.client),
+                device_name: identity.device_name.as_deref(),
+                client_version: identity.client_version.as_deref(),
+                device_type: identity.device_type.as_deref(),
                 remote_ip: remote_ip.as_deref(),
                 state: request.state.as_str(),
                 position_ticks: request.position_ticks,
@@ -1611,13 +1735,7 @@ pub(in super::super) async fn lux_web_playback_event(
                 &user_id,
                 event_type,
                 Some(&session.item_id),
-                json!({
-                    "client": "Lux",
-                    "deviceType": "Web",
-                    "deviceName": "Web",
-                    "state": request.state.as_str(),
-                    "remoteIp": activity_remote_ip,
-                }),
+                playback_activity_metadata(&identity, request.state.as_str(), activity_remote_ip),
             )
             .await;
         }
@@ -1633,10 +1751,10 @@ pub(in super::super) async fn lux_web_playback_event(
                 request.position_ticks,
                 request.duration_ticks,
                 matches!(request.state, LuxPlaybackState::Paused),
-                Some("Lux"),
-                Some("Web"),
-                Some("Web"),
-                None,
+                Some(&identity.client),
+                identity.device_name.as_deref(),
+                identity.device_type.as_deref(),
+                identity.client_version.as_deref(),
                 &user.display_name,
                 AccessPrincipal::new(user.id, user.is_admin),
                 web_playback_notification_method(&session),
@@ -1879,6 +1997,10 @@ pub(in super::super) async fn lux_post_progress(
             .as_ref()
             .and_then(|session| session.remote_ip.as_deref())
     });
+    let identity = match resolve_web_playback_client_identity(&headers, &state).await {
+        Ok(identity) => identity,
+        Err(status) => return status.into_response(),
+    };
     match state
         .playback_progress()
         .record(NewPlaybackEvent {
@@ -1886,11 +2008,11 @@ pub(in super::super) async fn lux_post_progress(
             item_id: &item_id,
             media_source_id: None,
             play_session_id: &play_session_id,
-            device_id: "lux-web",
-            client: Some("Lux"),
-            device_name: Some("Web"),
-            client_version: None,
-            device_type: Some("Web"),
+            device_id: &identity.device_id,
+            client: Some(&identity.client),
+            device_name: identity.device_name.as_deref(),
+            client_version: identity.client_version.as_deref(),
+            device_type: identity.device_type.as_deref(),
             remote_ip: remote_ip.as_deref(),
             state: playback_state.as_str(),
             position_ticks: request.position_ticks,
@@ -1929,13 +2051,11 @@ pub(in super::super) async fn lux_post_progress(
                     &user_id,
                     event_type,
                     Some(&item_id),
-                    json!({
-                        "client": "Lux",
-                        "deviceType": "Web",
-                        "deviceName": "Web",
-                        "state": playback_state.as_str(),
-                        "remoteIp": activity_remote_ip,
-                    }),
+                    playback_activity_metadata(
+                        &identity,
+                        playback_state.as_str(),
+                        activity_remote_ip,
+                    ),
                 )
                 .await;
             }
@@ -1951,10 +2071,10 @@ pub(in super::super) async fn lux_post_progress(
                     request.position_ticks,
                     request.duration_ticks,
                     matches!(playback_state, LuxPlaybackState::Paused),
-                    Some("Lux"),
-                    Some("Web"),
-                    Some("Web"),
-                    None,
+                    Some(&identity.client),
+                    identity.device_name.as_deref(),
+                    identity.device_type.as_deref(),
+                    identity.client_version.as_deref(),
                     &user.display_name,
                     AccessPrincipal::new(user.id, user.is_admin),
                     request.play_method.as_deref(),

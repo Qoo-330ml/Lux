@@ -1550,6 +1550,7 @@ Lux 原生 `schemaVersion: 1` 合同不变，原生白名单仍生效。
 - LUX-166 元数据对象路径回归：Rust 路径契约测试已验证 `collections`、`genres`、`studios`、`tags` 的展示名桶、provider/object ID 身份和越界拒绝；本任务不改变客户端 API 行为。
 - LUX-167 元数据对象快照回归：合集刷新协议测试已验证数据库关系更新后生成 `collection.json`，快照写入失败映射为可重试的服务错误；genres、studios、tags 尚无在线对象数据源，因此仅验证共用存储能力。
 - 2026-08-28 VidHub 长时间播放恢复兼容：Emby 直放入口的短期 HMAC 票据有效期延长至 12 小时，覆盖 VidHub 暂停、切后台或网络恢复后复用播放地址的场景；该期限只保护重新进入 Lux 播放入口的请求，不限制已建立的上游直连播放时长。`src/application/playback/session.rs` 增加了有效期回归测试，远端实例需重新部署后复测。
+- 2026-12-06 Lux 客户端平台身份识别修复：`/api/v1/playback/sessions/{id}/events` 与 `/api/v1/items/{id}/progress` 在携带客户端令牌（`X-Lux-Token` / `X-Emby-Token` / `Bearer`）时不再硬编码 `"Lux"` / `"Web"`，而是结合 `access_tokens` 设备信息与 `User-Agent`（`LuxPlayer/<ver> (<platform>)`，含 `AndroidTV` → `Android TV`）记录真实设备与细分平台客户端名（`Lux iOS` / `Lux iPadOS` / `Lux Android` / `Lux Android TV`）；登录与设备清单同步按上述规则识别 `deviceType`（非 Lux 客户端仍回退 `EMBY`），浏览器 `lux_session` Cookie 请求保持原有 `"Lux"` / `"Web"` 标识。`tests/api_web/web_playback.rs` 与 `src/auth/emby.rs` 已加入自动化回归覆盖，真机联调待客户端同步改造后复测。
 
 ## LUX-025 本机探针进度（2026-08-02）
 

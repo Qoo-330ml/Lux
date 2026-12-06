@@ -35,8 +35,15 @@ pub(in super::super) async fn emby_authenticate(
         }
     };
     let device = emby_device_info_from_headers(&headers);
+    let device_type = lux_platform_from_request(&headers, Some(&device.client));
     match auth
-        .authenticate_with_ip(&request.username, &request.password, &device, client_ip)
+        .authenticate_with_ip_and_device_type(
+            &request.username,
+            &request.password,
+            &device,
+            client_ip,
+            device_type.as_deref(),
+        )
         .await
     {
         Ok(Some(result)) => {
@@ -119,8 +126,15 @@ pub(in super::super) async fn emby_authenticate_user_id(
         }
     };
     let device = emby_device_info_from_headers(&headers);
+    let device_type = lux_platform_from_request(&headers, Some(&device.client));
     match auth
-        .authenticate_user_id_with_ip(&user_id, &request.password, &device, client_ip)
+        .authenticate_user_id_with_ip_and_device_type(
+            &user_id,
+            &request.password,
+            &device,
+            client_ip,
+            device_type.as_deref(),
+        )
         .await
     {
         Ok(Some(result)) => {
@@ -183,6 +197,7 @@ pub(super) async fn emby_authentication_success_response(
         let _ = auth.logout(&result.token).await;
         return StatusCode::FORBIDDEN.into_response();
     }
+    let detected_platform = lux_platform_from_request(headers, Some(&result.device.client));
     let user_id = result.user.id.to_string();
     if let Some(device_id) = bounded_emby_device_field(&result.device.device_id) {
         {
@@ -197,7 +212,7 @@ pub(super) async fn emby_authentication_success_response(
                     user_id: &user_id,
                     device_id: &device_id,
                     device_name: device_name.as_deref(),
-                    device_type: Some("EMBY"),
+                    device_type: detected_platform.as_deref().or(Some("EMBY")),
                     client_name: client_name.as_deref().unwrap_or("Unknown"),
                     client_version: client_version.as_deref(),
                     last_remote_ip: remote_ip.as_deref(),
@@ -219,7 +234,7 @@ pub(super) async fn emby_authentication_success_response(
             "client": result.device.client,
             "clientVersion": result.device.version,
             "deviceName": result.device.device,
-            "deviceType": result.device.device,
+            "deviceType": detected_platform.as_deref().unwrap_or(&result.device.device),
             "remoteIp": request_client_ip(headers, state).await,
         }),
     )
@@ -241,6 +256,18 @@ pub(super) async fn emby_authentication_success_response(
         "ServerId": state.server_id
     }))
     .into_response()
+}
+
+pub(super) fn lux_platform_from_request(
+    headers: &HeaderMap,
+    client_name: Option<&str>,
+) -> Option<String> {
+    headers
+        .get(axum::http::header::USER_AGENT)
+        .and_then(|value| value.to_str().ok())
+        .and_then(crate::auth::emby::parse_lux_player_user_agent)
+        .map(|ua| ua.platform)
+        .or_else(|| client_name.and_then(crate::auth::emby::lux_platform_from_client_name))
 }
 
 pub(super) fn bounded_emby_device_field(value: &str) -> Option<String> {
@@ -843,13 +870,14 @@ pub(super) async fn record_emby_device_access(
     let device_name = bounded_emby_device_field(&device.device);
     let client_name = bounded_emby_device_field(&device.client);
     let client_version = bounded_emby_device_field(&device.version);
+    let detected_platform = lux_platform_from_request(headers, client_name.as_deref());
     let last_remote_ip = request_client_ip(headers, state).await;
     match database
         .upsert_user_device(NewUserDeviceObservation {
             user_id,
             device_id: &device_id,
             device_name: device_name.as_deref(),
-            device_type: Some("EMBY"),
+            device_type: detected_platform.as_deref().or(Some("EMBY")),
             client_name: client_name.as_deref().unwrap_or("Unknown"),
             client_version: client_version.as_deref(),
             last_remote_ip: last_remote_ip.as_deref(),
