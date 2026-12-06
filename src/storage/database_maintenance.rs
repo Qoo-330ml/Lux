@@ -25,10 +25,15 @@ const PG_REINDEX_BYTES_PER_LIVE_TUPLE: i64 = 512;
 /// Minimum heap size (32 MiB) to compact a near-empty table (`<= 5,000` live tuples).
 const PG_COMPACT_EMPTY_TABLE_MIN_BYTES: i64 = 32 * 1024 * 1024;
 const PG_COMPACT_EMPTY_TABLE_MAX_LIVE_TUPLES: i64 = 5_000;
-/// Minimum heap size (128 MiB) and bytes-per-live-tuple floor (4 KiB) to compact a populated
-/// table that still holds gigabytes of dead-page holes after bulk pruning/compaction.
+/// Minimum heap size (128 MiB) and bloat ratio (2.5x live payload with >= 100 MiB wasted) to
+/// compact a populated table that accumulated dead-page holes (for example after bulk pruning or
+/// heavy historical non-HOT updates).
 const PG_COMPACT_BLOATED_TABLE_MIN_BYTES: i64 = 128 * 1024 * 1024;
+const PG_COMPACT_MIN_WASTED_BYTES: i64 = 100 * 1024 * 1024;
+/// Fallback per-row bloat ceiling (4 KiB) used when `pg_stats` width is unavailable.
 const PG_COMPACT_BYTES_PER_LIVE_TUPLE: i64 = 4_096;
+/// Approximate per-tuple overhead in PostgreSQL heap pages (24B HeapTupleHeader + 4B line pointer).
+const PG_TUPLE_HEADER_BYTES: i64 = 28;
 /// Short lock timeout for `VACUUM (FULL, ANALYZE)` so compaction immediately yields to any
 /// concurrent reader/writer instead of queuing requests.
 const PG_COMPACT_LOCK_TIMEOUT: &str = "SET lock_timeout = '2s'";
@@ -139,12 +144,14 @@ pub struct TableCompactionCandidate {
     pub table: String,
     pub table_bytes: i64,
     pub live_tuples: i64,
+    /// Estimated average payload width of one live row from `pg_stats` (0 when unavailable).
+    pub estimated_row_bytes: i64,
     pub statistics_trusted: bool,
 }
 
 impl TableCompactionCandidate {
-    /// True when the heap is almost empty relative to its allocated pages, or holds extreme
-    /// per-row bloat after a massive purge/compaction.
+    /// True when the heap is almost empty relative to its allocated pages, or holds >= 2.5x
+    /// its live payload size with at least 100 MiB of reclaimable dead-page holes.
     pub fn should_compact(&self) -> bool {
         if !self.statistics_trusted {
             return false;
@@ -154,9 +161,19 @@ impl TableCompactionCandidate {
         {
             return true;
         }
-        self.table_bytes >= PG_COMPACT_BLOATED_TABLE_MIN_BYTES
-            && self.live_tuples > 0
-            && self.table_bytes / self.live_tuples >= PG_COMPACT_BYTES_PER_LIVE_TUPLE
+        if self.table_bytes < PG_COMPACT_BLOATED_TABLE_MIN_BYTES || self.live_tuples <= 0 {
+            return false;
+        }
+        if self.estimated_row_bytes > 0 {
+            let expected_bytes = self.live_tuples.saturating_mul(
+                self.estimated_row_bytes
+                    .saturating_add(PG_TUPLE_HEADER_BYTES),
+            );
+            let wasted_bytes = self.table_bytes.saturating_sub(expected_bytes);
+            return wasted_bytes >= PG_COMPACT_MIN_WASTED_BYTES
+                && self.table_bytes.saturating_mul(2) >= expected_bytes.saturating_mul(5);
+        }
+        self.table_bytes / self.live_tuples >= PG_COMPACT_BYTES_PER_LIVE_TUPLE
     }
 }
 
@@ -561,14 +578,21 @@ impl Database {
     ) -> Result<Vec<TableCompactionCandidate>, StorageError> {
         let rows = self
             .query(
-                "SELECT relname::TEXT AS table_name,
-                        pg_table_size(relid)::BIGINT AS table_bytes,
-                        n_live_tup::BIGINT AS live_tuples,
-                        (autoanalyze_count + analyze_count)::BIGINT AS analyze_count,
-                        (autovacuum_count + vacuum_count)::BIGINT AS vacuum_count
-                 FROM pg_stat_user_tables
-                 WHERE pg_table_size(relid) >= ?
-                 ORDER BY pg_table_size(relid) DESC
+                "SELECT t.relname::TEXT AS table_name,
+                        pg_table_size(t.relid)::BIGINT AS table_bytes,
+                        t.n_live_tup::BIGINT AS live_tuples,
+                        COALESCE(w.avg_row_bytes, 0)::BIGINT AS estimated_row_bytes,
+                        (t.autoanalyze_count + t.analyze_count)::BIGINT AS analyze_count,
+                        (t.autovacuum_count + t.vacuum_count)::BIGINT AS vacuum_count
+                 FROM pg_stat_user_tables t
+                 LEFT JOIN (
+                     SELECT schemaname, tablename,
+                            SUM(GREATEST(avg_width, 0))::BIGINT AS avg_row_bytes
+                     FROM pg_stats
+                     GROUP BY schemaname, tablename
+                 ) w ON w.schemaname = t.schemaname AND w.tablename = t.relname
+                 WHERE pg_table_size(t.relid) >= ?
+                 ORDER BY pg_table_size(t.relid) DESC
                  LIMIT 64",
             )
             .bind(PG_COMPACT_EMPTY_TABLE_MIN_BYTES)
@@ -583,6 +607,7 @@ impl Database {
                 table: row.try_get("table_name").unwrap_or_default(),
                 table_bytes: row.try_get("table_bytes").unwrap_or_default(),
                 live_tuples: row.try_get("live_tuples").unwrap_or_default(),
+                estimated_row_bytes: row.try_get("estimated_row_bytes").unwrap_or_default(),
                 statistics_trusted: analyze_count > 0 || vacuum_count > 0,
             });
         }
@@ -1375,24 +1400,37 @@ mod tests {
             table: "danmaku_match_job_items".into(),
             table_bytes: 280 * mib,
             live_tuples: 100,
+            estimated_row_bytes: 180,
             statistics_trusted: true,
         };
         assert!(drained.should_compact());
 
-        // Compacted metadata_candidates holding 1,596 MB for 95k rows (~17 KB/row).
+        // Compacted metadata_candidates holding 1,596 MB for 95k rows (~150B live payload/row).
         let severely_bloated = TableCompactionCandidate {
             table: "metadata_candidates".into(),
             table_bytes: 1596 * mib,
             live_tuples: 95_000,
+            estimated_row_bytes: 150,
             statistics_trusted: true,
         };
         assert!(severely_bloated.should_compact());
 
-        // Healthy core catalog table (~2.7 KB/row for media_items) is not rewritten by VACUUM FULL.
+        // Bloated filesystem_entries (737 MB heap vs ~162 MB live payload across 539k rows: 4.5x).
+        let bloated_filesystem = TableCompactionCandidate {
+            table: "filesystem_entries".into(),
+            table_bytes: 737 * mib,
+            live_tuples: 539_000,
+            estimated_row_bytes: 280,
+            statistics_trusted: true,
+        };
+        assert!(bloated_filesystem.should_compact());
+
+        // Healthy core catalog table with fillfactor=80 (~1.4x live payload) must not compact.
         let healthy_core = TableCompactionCandidate {
             table: "media_items".into(),
-            table_bytes: 261 * mib,
+            table_bytes: 140 * mib,
             live_tuples: 97_000,
+            estimated_row_bytes: 1_000,
             statistics_trusted: true,
         };
         assert!(!healthy_core.should_compact());
@@ -1402,6 +1440,7 @@ mod tests {
             table: "some_table".into(),
             table_bytes: 200 * mib,
             live_tuples: 0,
+            estimated_row_bytes: 100,
             statistics_trusted: false,
         };
         assert!(!untrusted.should_compact());

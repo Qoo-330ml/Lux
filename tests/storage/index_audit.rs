@@ -297,6 +297,7 @@ async fn redundant_fingerprint_stat_and_person_lookup_indexes_stay_consolidated(
     for dropped in [
         "idx_filesystem_entries_scan_fingerprint_stat_lookup",
         "idx_person_credits_person_lookup",
+        "idx_item_metadata_completeness_missing",
     ] {
         let count: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = ?",

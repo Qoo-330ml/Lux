@@ -1017,6 +1017,18 @@ mod prune_sql {
              WHERE job.status = 'COMPLETED'
              LIMIT ?
          )";
+    /// Per-item match diagnostics of finished Emby migration jobs are pruned on the task-history
+    /// window while the parent `emby_migration_jobs` audit summary stays for 90 days.
+    pub(super) const EXPIRED_EMBY_MIGRATION_ITEM_MATCHES: &str =
+        "DELETE FROM emby_migration_item_matches
+         WHERE (job_id, emby_item_id) IN (
+             SELECT item.job_id, item.emby_item_id
+             FROM emby_migration_item_matches item
+             JOIN emby_migration_jobs job ON job.id = item.job_id
+             WHERE job.status IN ('COMPLETED', 'CANCELLED', 'FAILED')
+               AND COALESCE(job.finished_at, job.updated_at, job.created_at) < ?
+             LIMIT ?
+         )";
     /// Superseded selections are gated by one status plus the `item_id` lookup, which keeps the
     /// driving scan on the status range and lets the correlated lookup stay index-only.
     pub(super) const METADATA_CANDIDATE_SUPERSEDED: &str = "DELETE FROM metadata_candidates
@@ -2050,6 +2062,17 @@ impl Database {
                     deadline,
                 )
                 .await,
+            )
+            .saturating_add(
+                self.prune_table(
+                    &mut failed,
+                    "emby_migration_item_matches",
+                    prune_sql::EXPIRED_EMBY_MIGRATION_ITEM_MATCHES,
+                    cutoff,
+                    terminal_item_batch,
+                    deadline,
+                )
+                .await,
             );
         let rejected = self
             .prune_table(
@@ -2949,6 +2972,71 @@ mod task_history_retention_tests {
         let second = database.prune_task_history(100, 10).await?;
         assert!(second.failed.is_empty());
         assert_eq!(second.media_stream_details_compacted, 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn retention_prunes_expired_emby_migration_item_matches_while_keeping_parent_job()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let directory = tempfile::tempdir()?;
+        let database = Database::connect(&Config {
+            http_addr: "127.0.0.1:8097".parse()?,
+            config_dir: directory.path().join("config"),
+        })
+        .await?;
+        let now = current_unix_timestamp();
+        database
+            .query(
+                "INSERT INTO users (id, username_normalized, display_name, password_hash, is_admin)
+                 VALUES ('admin-1', 'admin', 'Admin', 'hash', 1)",
+            )
+            .execute(&database.pool)
+            .await?;
+        database
+            .query(
+                "INSERT INTO emby_migration_jobs (
+                     id, plugin_id, created_by_user_id, source_label, source_base_url,
+                     secret_ref, status, phase, dry_run, merge_policy, created_at, updated_at, finished_at
+                 ) VALUES
+                     ('mig-old', 'plugin', 'admin-1', 'old', 'https://example.invalid', 'secret', 'COMPLETED', 'FINALIZING', 0, 'MERGE', 1, 1, 1),
+                     ('mig-recent', 'plugin', 'admin-1', 'recent', 'https://example.invalid', 'secret', 'COMPLETED', 'FINALIZING', 0, 'MERGE', ?, ?, ?),
+                     ('mig-running', 'plugin', 'admin-1', 'run', 'https://example.invalid', 'secret', 'RUNNING', 'MATCHING', 0, 'MERGE', 1, 1, NULL)",
+            )
+            .bind(now)
+            .bind(now)
+            .bind(now)
+            .execute(&database.pool)
+            .await?;
+        database
+            .query(
+                "INSERT INTO emby_migration_item_matches (
+                     job_id, emby_item_id, emby_item_type, match_method, status, detail_json
+                 ) VALUES
+                     ('mig-old', 'e1', 'Movie', 'TMDB_ID', 'MATCHED', '{\"big\":true}'),
+                     ('mig-recent', 'e2', 'Movie', 'TMDB_ID', 'MATCHED', '{\"big\":true}'),
+                     ('mig-running', 'e3', 'Movie', 'TMDB_ID', 'MATCHED', '{\"big\":true}')",
+            )
+            .execute(&database.pool)
+            .await?;
+
+        let report = database.prune_task_history(100, 10).await?;
+        assert!(report.failed.is_empty());
+        assert_eq!(report.terminal_job_items, 1);
+
+        let remaining_matches: Vec<String> = database
+            .query_scalar("SELECT job_id FROM emby_migration_item_matches ORDER BY job_id")
+            .fetch_all(&database.pool)
+            .await?;
+        assert_eq!(
+            remaining_matches,
+            vec!["mig-recent".to_owned(), "mig-running".to_owned()]
+        );
+        // Parent migration audit record stays intact until the 90-day account-record purge.
+        let job_count: i64 = database
+            .query_scalar("SELECT COUNT(*) FROM emby_migration_jobs")
+            .fetch_one(&database.pool)
+            .await?;
+        assert_eq!(job_count, 3);
         Ok(())
     }
 }
