@@ -1002,6 +1002,95 @@ impl Database {
         Ok(paths)
     }
 
+    /// Reads one representative indexed `STRM_URL` episode source path for each requested
+    /// `SERIES` and `SEASON` container id.
+    ///
+    /// Only active, non-merged `EPISODE` children with `source_kind = 'STRM_URL'` and a present
+    /// filesystem entry (`is_missing = 0`) are considered, so local non-STRM media paths are never
+    /// exposed on container DTOs.
+    pub(crate) async fn list_container_strm_episode_source_paths(
+        &self,
+        series_ids: &[String],
+        season_ids: &[String],
+    ) -> Result<HashMap<String, StoredMediaSourcePath>, StorageError> {
+        let mut paths = HashMap::with_capacity(series_ids.len() + season_ids.len());
+        self.collect_container_strm_episode_source_paths(
+            "SERIES",
+            "(episode.series_id = mi.id OR episode.parent_id = mi.id)",
+            series_ids,
+            &mut paths,
+        )
+        .await?;
+        self.collect_container_strm_episode_source_paths(
+            "SEASON",
+            "episode.parent_id = mi.id",
+            season_ids,
+            &mut paths,
+        )
+        .await?;
+        Ok(paths)
+    }
+
+    async fn collect_container_strm_episode_source_paths(
+        &self,
+        item_type: &str,
+        episode_link_predicate: &str,
+        item_ids: &[String],
+        paths: &mut HashMap<String, StoredMediaSourcePath>,
+    ) -> Result<(), StorageError> {
+        if item_ids.is_empty() {
+            return Ok(());
+        }
+        let mut unique_ids = item_ids.to_vec();
+        unique_ids.sort();
+        unique_ids.dedup();
+        for chunk in unique_ids.chunks(500) {
+            let placeholders = sql_placeholders(chunk.len());
+            let query = format!(
+                "SELECT mi.id AS container_id,
+                        ms.id AS source_id, ms.item_id, ms.probe_status,
+                        lr.canonical_path AS root_path, fe.relative_path
+                 FROM media_items mi
+                 JOIN media_sources ms ON ms.id = (
+                     SELECT episode_source.id
+                     FROM media_items episode
+                     JOIN media_sources episode_source
+                       ON episode_source.item_id = episode.id
+                     JOIN filesystem_entries episode_fe
+                       ON episode_fe.id = episode_source.filesystem_entry_id
+                     WHERE episode.item_type = 'EPISODE'
+                       AND episode.removed_at IS NULL
+                       AND episode.merged_into_item_id IS NULL
+                       AND {episode_link_predicate}
+                       AND episode_source.source_kind = 'STRM_URL'
+                       AND episode_fe.is_missing = 0
+                     ORDER BY episode_source.is_default DESC, episode_fe.relative_path ASC, episode_source.id ASC
+                     LIMIT 1
+                 )
+                 JOIN filesystem_entries fe ON fe.id = ms.filesystem_entry_id
+                 JOIN library_roots lr ON lr.id = fe.library_root_id
+                 WHERE mi.item_type = ?
+                   AND mi.removed_at IS NULL
+                   AND mi.id IN ({placeholders})"
+            );
+            let mut statement =
+                self.query_as::<ContainerMediaSourcePathRow>(sqlx::AssertSqlSafe(query));
+            statement = statement.bind(item_type);
+            for item_id in chunk {
+                statement = statement.bind(item_id);
+            }
+            for row in statement
+                .fetch_all(&self.pool)
+                .await
+                .map_err(self.sqlx_err())?
+            {
+                let (container_id, path) = row.into_keyed_path();
+                paths.insert(container_id, path);
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) async fn find_authorized_playback_source(
         &self,
         item_id: &str,
@@ -1985,28 +2074,59 @@ impl Database {
             return Ok(());
         };
 
-        let mut merged = current_provider_ids
+        let raw_current = current_provider_ids
             .as_deref()
             .and_then(|value| serde_json::from_str::<BTreeMap<String, String>>(value).ok())
             .unwrap_or_default();
-        let mut provider_ids_json = None;
+        let mut merged = BTreeMap::new();
+        for (provider, provider_id) in &raw_current {
+            let key = provider.trim();
+            let value = provider_id.trim();
+            if key.is_empty() || value.is_empty() {
+                continue;
+            }
+            let lower = key.to_ascii_lowercase();
+            if key == lower {
+                merged.insert(lower, value.to_owned());
+            }
+        }
+        for (provider, provider_id) in &raw_current {
+            let key = provider.trim();
+            let value = provider_id.trim();
+            if key.is_empty() || value.is_empty() {
+                continue;
+            }
+            merged
+                .entry(key.to_ascii_lowercase())
+                .or_insert_with(|| value.to_owned());
+        }
+        let mut provider_ids_changed = merged.len() != raw_current.len()
+            || raw_current
+                .iter()
+                .any(|(key, value)| key.trim().is_empty() || value.trim().is_empty());
         for (provider, provider_id) in repair.provider_ids {
             let provider = provider.trim();
             let provider_id = provider_id.trim();
             if provider.is_empty()
                 || provider_id.is_empty()
-                || merged
-                    .keys()
-                    .any(|existing| existing.eq_ignore_ascii_case(provider))
+                || merged.iter().any(|(existing, value)| {
+                    existing.eq_ignore_ascii_case(provider) && !value.trim().is_empty()
+                })
             {
                 continue;
             }
+            merged.retain(|existing, _| !existing.eq_ignore_ascii_case(provider));
             merged.insert(provider.to_ascii_lowercase(), provider_id.to_owned());
-            provider_ids_json = Some(
+            provider_ids_changed = true;
+        }
+        let provider_ids_json = if provider_ids_changed {
+            Some(
                 serde_json::to_string(&merged)
                     .map_err(|error| StorageError::Serialization(error.to_string()))?,
-            );
-        }
+            )
+        } else {
+            None
+        };
         let premiere_date = repair
             .premiere_date
             .filter(|value| !value.trim().is_empty())

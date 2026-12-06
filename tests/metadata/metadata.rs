@@ -1418,3 +1418,101 @@ async fn movie_enrichment_complementarily_merges_same_film_movie_nfo_and_per_fil
     assert_eq!(mapped_douban, lux_person_id);
     Ok(())
 }
+
+#[tokio::test]
+async fn enricher_skips_conflicting_nfo_for_online_confirmed_item_but_allows_untagged_local_edits()
+-> Result<(), Box<dyn std::error::Error>> {
+    let temp_dir = tempfile::tempdir()?;
+    let config = Config {
+        http_addr: "127.0.0.1:8097".parse()?,
+        config_dir: temp_dir.path().join("config"),
+    };
+    let root = temp_dir.path().join("Movies");
+    let confirmed_dir = root.join("Confirmed Movie (2020)");
+    let editable_dir = root.join("Editable Movie (2020)");
+    tokio::fs::create_dir_all(&confirmed_dir).await?;
+    tokio::fs::create_dir_all(&editable_dir).await?;
+    tokio::fs::write(confirmed_dir.join("Confirmed.Movie.2020.mkv"), b"movie1").await?;
+    tokio::fs::write(editable_dir.join("Editable.Movie.2020.mkv"), b"movie2").await?;
+    tokio::fs::write(
+        confirmed_dir.join("movie.nfo"),
+        "<movie><title>错误片名</title><year>1999</year><tmdbid>32798</tmdbid><imdbid>tt0118480</imdbid><actor><name>错误演员</name></actor></movie>",
+    )
+    .await?;
+    tokio::fs::write(
+        editable_dir.join("movie.nfo"),
+        "<movie><title>旧本地片名</title><tmdbid>100</tmdbid></movie>",
+    )
+    .await?;
+
+    let database = Database::connect(&config).await?;
+    let libraries = LibraryService::new(database.clone());
+    let library = libraries
+        .create_library("Movies", LibraryKind::Movie, false)
+        .await?;
+    libraries
+        .add_root(library.id, root.to_str().ok_or("non-utf8 root")?)
+        .await?;
+    LibraryScanner::new(database.clone())
+        .scan_movie_library(library.id)
+        .await?;
+
+    let confirmed_id: String =
+        sqlx::query_scalar("SELECT id FROM media_items WHERE title = 'Confirmed Movie'")
+            .fetch_one(database.pool())
+            .await?;
+    let editable_id: String =
+        sqlx::query_scalar("SELECT id FROM media_items WHERE title = 'Editable Movie'")
+            .fetch_one(database.pool())
+            .await?;
+
+    sqlx::query(
+        "UPDATE media_items
+         SET title = '线上确认片名',
+             identification_status = 'ONLINE_CONFIRMED',
+             provider_ids_json = '{\"tmdb\":\"91097\"}'
+         WHERE id = ?",
+    )
+    .bind(&confirmed_id)
+    .execute(database.pool())
+    .await?;
+
+    let people = PeopleService::new(config.config_dir.clone()).with_database(database.clone());
+    let enricher = MetadataEnricher::new(database.clone())
+        .with_people(people.clone())
+        .with_nfo_store(LocalNfoMetadataStore::new(database.clone()));
+    let report = enricher.enrich_movie_library(library.id).await?;
+    assert_eq!(report.nfo_loaded, 1);
+    assert_eq!(report.nfo_skipped, 1);
+
+    let (confirmed_title, confirmed_ids): (String, Option<String>) =
+        sqlx::query_as("SELECT title, provider_ids_json FROM media_items WHERE id = ?")
+            .bind(&confirmed_id)
+            .fetch_one(database.pool())
+            .await?;
+    assert_eq!(confirmed_title, "线上确认片名");
+    assert_eq!(confirmed_ids.as_deref(), Some(r#"{"tmdb":"91097"}"#));
+    assert!(people.list_item_actors(&confirmed_id).await?.is_empty());
+
+    let editable_title: String = sqlx::query_scalar("SELECT title FROM media_items WHERE id = ?")
+        .bind(&editable_id)
+        .fetch_one(database.pool())
+        .await?;
+    assert_eq!(editable_title, "旧本地片名");
+
+    // A non-ONLINE_CONFIRMED item without a path {tmdb-...} tag can still be corrected via local NFO edits.
+    tokio::fs::write(
+        editable_dir.join("movie.nfo"),
+        "<movie><title>手动修正后的本地片名</title><tmdbid>200</tmdbid></movie>",
+    )
+    .await?;
+    let second = enricher.enrich_movie_library(library.id).await?;
+    assert_eq!(second.nfo_loaded, 1);
+    let updated_editable_title: String =
+        sqlx::query_scalar("SELECT title FROM media_items WHERE id = ?")
+            .bind(&editable_id)
+            .fetch_one(database.pool())
+            .await?;
+    assert_eq!(updated_editable_title, "手动修正后的本地片名");
+    Ok(())
+}

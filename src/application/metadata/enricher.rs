@@ -660,6 +660,7 @@ impl MetadataEnricher {
                 movie_nfo_requests.push(ScanLocalMovieNfoRequest {
                     item_id: source.item_id.clone(),
                     nfo_path,
+                    media_path: PathBuf::from(&source.root_path).join(&source.relative_path),
                     metadata: nfo_snapshot.metadata_by_item.remove(&source.item_id),
                     deferred_metadata_updates: nfo_snapshot.deferred_metadata_updates.clone(),
                 });
@@ -685,10 +686,11 @@ impl MetadataEnricher {
                             };
                         let mut item_report = MetadataReport::default();
                         enricher
-                            .enrich_nfo_item_best_effort_with_metadata(
+                            .enrich_nfo_item_best_effort_with_metadata_and_media_path(
                                 &mut item_report,
                                 &request.item_id,
                                 &request.nfo_path,
+                                Some(&request.media_path),
                                 NfoMetadataLookup::OwnedSnapshot {
                                     metadata: request.metadata.map(Box::new),
                                     deferred_metadata_updates: request.deferred_metadata_updates,
@@ -1321,10 +1323,11 @@ impl MetadataEnricher {
             let nfo_path = media_path.with_extension("nfo");
             match fs::try_exists(&nfo_path).await {
                 Ok(true) => {
-                    self.enrich_nfo_item_best_effort_with_metadata(
+                    self.enrich_nfo_item_best_effort_with_metadata_and_media_path(
                         report,
                         &source.item_id,
                         &nfo_path,
+                        Some(&media_path),
                         NfoMetadataLookup::OnDemand,
                         None,
                         background_cpu_budgeted,
@@ -1404,8 +1407,17 @@ impl MetadataEnricher {
         let Some(nfo_path) = find_nfo_path(media_path).await else {
             return Ok(MetadataReport::default());
         };
-        self.enrich_nfo_item_with_background_context(item_id, &nfo_path, background_cpu_budgeted)
-            .await
+        let metadata = self.database.find_media_item_metadata(item_id).await?;
+        self.enrich_nfo_item_with_metadata_and_media_path(
+            item_id,
+            &nfo_path,
+            Some(media_path),
+            metadata,
+            None,
+            None,
+            background_cpu_budgeted,
+        )
+        .await
     }
 
     pub async fn enrich_series_library(
@@ -1731,12 +1743,52 @@ impl MetadataEnricher {
         deferred_actor_credits: Option<DeferredNfoActorCredits>,
         background_cpu_budgeted: bool,
     ) {
+        self.enrich_nfo_item_best_effort_with_metadata_and_media_path(
+            report,
+            item_id,
+            nfo_path,
+            None,
+            metadata,
+            deferred_actor_credits,
+            background_cpu_budgeted,
+        )
+        .await;
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn enrich_nfo_item_best_effort_with_metadata_and_media_path(
+        &self,
+        report: &mut MetadataReport,
+        item_id: &str,
+        nfo_path: &Path,
+        media_path: Option<&Path>,
+        metadata: NfoMetadataLookup<'_>,
+        deferred_actor_credits: Option<DeferredNfoActorCredits>,
+        background_cpu_budgeted: bool,
+    ) {
         let enriched = match metadata {
             NfoMetadataLookup::OnDemand => {
-                self.enrich_nfo_item_with_actor_credit_batch(
+                let metadata = match self.database.find_media_item_metadata(item_id).await {
+                    Ok(metadata) => metadata,
+                    Err(error) => {
+                        let error = MetadataError::Storage(error);
+                        tracing::warn!(
+                            item_id,
+                            %error,
+                            "local NFO metadata lookup failed; continuing with remaining metadata"
+                        );
+                        report.nfo_failed += 1;
+                        report.mark_item_error(item_id, &error);
+                        return;
+                    }
+                };
+                self.enrich_nfo_item_with_metadata_and_media_path(
                     item_id,
                     nfo_path,
+                    media_path,
+                    metadata,
                     deferred_actor_credits,
+                    None,
                     background_cpu_budgeted,
                 )
                 .await
@@ -1745,9 +1797,10 @@ impl MetadataEnricher {
                 metadata_by_item,
                 deferred_metadata_updates,
             } => {
-                self.enrich_nfo_item_with_metadata(
+                self.enrich_nfo_item_with_metadata_and_media_path(
                     item_id,
                     nfo_path,
+                    media_path,
                     metadata_by_item.remove(item_id),
                     deferred_actor_credits,
                     deferred_metadata_updates,
@@ -1759,9 +1812,10 @@ impl MetadataEnricher {
                 metadata,
                 deferred_metadata_updates,
             } => {
-                self.enrich_nfo_item_with_metadata(
+                self.enrich_nfo_item_with_metadata_and_media_path(
                     item_id,
                     nfo_path,
+                    media_path,
                     metadata.map(|metadata| *metadata),
                     deferred_actor_credits,
                     Some(deferred_metadata_updates),
@@ -1809,23 +1863,8 @@ impl MetadataEnricher {
         item_id: &str,
         nfo_path: &Path,
     ) -> Result<MetadataReport, MetadataError> {
-        self.enrich_nfo_item_with_background_context(item_id, nfo_path, false)
+        self.enrich_nfo_item_with_actor_credit_batch(item_id, nfo_path, None, false)
             .await
-    }
-
-    pub(super) async fn enrich_nfo_item_with_background_context(
-        &self,
-        item_id: &str,
-        nfo_path: &Path,
-        background_cpu_budgeted: bool,
-    ) -> Result<MetadataReport, MetadataError> {
-        self.enrich_nfo_item_with_actor_credit_batch(
-            item_id,
-            nfo_path,
-            None,
-            background_cpu_budgeted,
-        )
-        .await
     }
 
     pub(super) async fn enrich_nfo_item_with_actor_credit_batch(
@@ -1904,10 +1943,67 @@ impl MetadataEnricher {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
+    async fn skip_conflicting_local_nfo_if_needed(
+        &self,
+        item_id: &str,
+        current: &StoredMediaMetadata,
+        nfo_path: &Path,
+        media_path: Option<&Path>,
+        local_nfo_provider_ids: &BTreeMap<String, String>,
+        fingerprint: Option<&[u8]>,
+    ) -> Result<bool, MetadataError> {
+        let Some(authoritative_ids) =
+            authoritative_provider_ids_for_nfo(current, nfo_path, media_path)
+        else {
+            return Ok(false);
+        };
+        if !provider_ids_conflict(&authoritative_ids, local_nfo_provider_ids) {
+            return Ok(false);
+        }
+        tracing::warn!(
+            item_id,
+            nfo_path = %nfo_path.display(),
+            expected_provider_ids = ?authoritative_ids,
+            local_nfo_provider_ids = ?local_nfo_provider_ids,
+            "skipping local NFO whose provider IDs conflict with authoritative item identity"
+        );
+        if let Some(fingerprint) = fingerprint {
+            let indexed_reference_key = (current.item_type == "MOVIE").then_some("");
+            self.database
+                .mark_media_item_metadata_checked(item_id, fingerprint, indexed_reference_key)
+                .await?;
+        }
+        Ok(true)
+    }
+
     pub(super) async fn enrich_nfo_item_with_metadata(
         &self,
         item_id: &str,
         nfo_path: &Path,
+        metadata: Option<StoredMediaMetadata>,
+        deferred_actor_credits: Option<DeferredNfoActorCredits>,
+        deferred_metadata_updates: Option<DeferredLocalNfoMetadataUpdates>,
+        background_cpu_budgeted: bool,
+    ) -> Result<MetadataReport, MetadataError> {
+        self.enrich_nfo_item_with_metadata_and_media_path(
+            item_id,
+            nfo_path,
+            None,
+            metadata,
+            deferred_actor_credits,
+            deferred_metadata_updates,
+            background_cpu_budgeted,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn enrich_nfo_item_with_metadata_and_media_path(
+        &self,
+        item_id: &str,
+        nfo_path: &Path,
+        media_path: Option<&Path>,
         metadata: Option<StoredMediaMetadata>,
         deferred_actor_credits: Option<DeferredNfoActorCredits>,
         deferred_metadata_updates: Option<DeferredLocalNfoMetadataUpdates>,
@@ -1975,6 +2071,20 @@ impl MetadataEnricher {
             if let (Some(metadata), Some((details, _, _, _))) =
                 (metadata.as_ref(), cached_nfo.as_ref())
             {
+                if self
+                    .skip_conflicting_local_nfo_if_needed(
+                        item_id,
+                        metadata,
+                        nfo_path,
+                        media_path,
+                        &details.provider_ids,
+                        None,
+                    )
+                    .await?
+                {
+                    report.nfo_skipped = 1;
+                    return Ok(report);
+                }
                 self.refresh_cached_movie_collection_reference(item_id, metadata, details)
                     .await?;
                 if local_nfo_defaults_missing(metadata, details) {
@@ -2037,6 +2147,20 @@ impl MetadataEnricher {
                 .is_some_and(|(_, _, semantic_fingerprint, _)| semantic_fingerprint.is_some())
             && !local_nfo_defaults_missing(metadata, details)
         {
+            if self
+                .skip_conflicting_local_nfo_if_needed(
+                    item_id,
+                    metadata,
+                    nfo_path,
+                    media_path,
+                    &details.provider_ids,
+                    fingerprint.as_deref(),
+                )
+                .await?
+            {
+                report.nfo_skipped = 1;
+                return Ok(report);
+            }
             let collection_reference_key = (metadata.item_type == "MOVIE").then(|| {
                 let reference = cached_nfo.as_ref().and_then(|(details, _, _, _)| {
                     nfo_movie_collection_reference(metadata, details, None)
@@ -2108,6 +2232,21 @@ impl MetadataEnricher {
                 return Ok(report);
             }
         };
+        if let Some(current) = metadata.as_ref()
+            && self
+                .skip_conflicting_local_nfo_if_needed(
+                    item_id,
+                    current,
+                    nfo_path,
+                    media_path,
+                    &projection.details.provider_ids,
+                    fingerprint.as_deref(),
+                )
+                .await?
+        {
+            report.nfo_skipped = 1;
+            return Ok(report);
+        }
         let semantically_unchanged = cached_nfo.as_ref().is_some_and(
             |(_, cached_fingerprint, cached_semantic_fingerprint, _)| {
                 cached_semantic_fingerprint.as_deref() == Some(semantic_fingerprint.as_slice())

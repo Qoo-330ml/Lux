@@ -4020,4 +4020,114 @@ mod catalog_id_projection_decoding_tests {
         assert_eq!(folder_ids, vec!["hv-video-1".to_owned()]);
         Ok(())
     }
+
+    #[tokio::test]
+    async fn container_strm_episode_source_paths_filter_kinds_order_deterministically_and_chunk()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use crate::storage::test_database;
+
+        let (_temp, database) = test_database().await?;
+        sqlx::query(
+            "INSERT INTO libraries (id, name, kind) VALUES ('cstrm-lib', 'Shows', 'SERIES')",
+        )
+        .execute(database.pool())
+        .await?;
+        sqlx::query(
+            "INSERT INTO library_roots (
+                 id, library_id, canonical_path, display_path, is_available, is_writable
+             ) VALUES ('cstrm-root', 'cstrm-lib', '/strm-mediary', '/strm-mediary', 1, 1)",
+        )
+        .execute(database.pool())
+        .await?;
+        sqlx::query(
+            "INSERT INTO media_items (
+                 id, library_id, item_type, parent_id, series_id, season_number, episode_number,
+                 title, sort_title, identification_status, has_available_source, removed_at,
+                 merged_into_item_id
+             ) VALUES
+                 ('series-strm', 'cstrm-lib', 'SERIES', NULL, NULL, NULL, NULL, 'Strm Show', 'strm show', 'LOCAL_CONFIRMED', 1, NULL, NULL),
+                 ('season-strm-s1', 'cstrm-lib', 'SEASON', 'series-strm', 'series-strm', 1, NULL, 'Season 01', 'season 01', 'LOCAL_CONFIRMED', 1, NULL, NULL),
+                 ('season-strm-s2', 'cstrm-lib', 'SEASON', 'series-strm', 'series-strm', 2, NULL, 'Season 02', 'season 02', 'LOCAL_CONFIRMED', 1, NULL, NULL),
+                 ('ep-strm-s1e2', 'cstrm-lib', 'EPISODE', 'season-strm-s1', 'series-strm', 1, 2, 'Ep 1x02', 'ep 1x02', 'LOCAL_CONFIRMED', 1, NULL, NULL),
+                 ('ep-strm-s1e1', 'cstrm-lib', 'EPISODE', 'season-strm-s1', 'series-strm', 1, 1, 'Ep 1x01', 'ep 1x01', 'LOCAL_CONFIRMED', 1, NULL, NULL),
+                 ('ep-strm-s2-missing', 'cstrm-lib', 'EPISODE', 'season-strm-s2', 'series-strm', 2, 1, 'Ep 2x01', 'ep 2x01', 'LOCAL_CONFIRMED', 0, NULL, NULL),
+                 ('ep-strm-s2-removed', 'cstrm-lib', 'EPISODE', 'season-strm-s2', 'series-strm', 2, 2, 'Ep 2x02', 'ep 2x02', 'LOCAL_CONFIRMED', 1, 100, NULL),
+                 ('ep-strm-s2-merged', 'cstrm-lib', 'EPISODE', 'season-strm-s2', 'series-strm', 2, 3, 'Ep 2x03', 'ep 2x03', 'LOCAL_CONFIRMED', 1, NULL, 'ep-strm-s1e1'),
+                 ('series-local', 'cstrm-lib', 'SERIES', NULL, NULL, NULL, NULL, 'Local Show', 'local show', 'LOCAL_CONFIRMED', 1, NULL, NULL),
+                 ('season-local-s1', 'cstrm-lib', 'SEASON', 'series-local', 'series-local', 1, NULL, 'Local S01', 'local s01', 'LOCAL_CONFIRMED', 1, NULL, NULL),
+                 ('ep-local-s1e1', 'cstrm-lib', 'EPISODE', 'season-local-s1', 'series-local', 1, 1, 'Local 1x01', 'local 1x01', 'LOCAL_CONFIRMED', 1, NULL, NULL),
+                 ('series-empty', 'cstrm-lib', 'SERIES', NULL, NULL, NULL, NULL, 'Empty Show', 'empty show', 'LOCAL_CONFIRMED', 0, NULL, NULL)",
+        )
+        .execute(database.pool())
+        .await?;
+        sqlx::query(
+            "INSERT INTO filesystem_entries (
+                 id, library_root_id, relative_path, entry_kind, size, modified_at,
+                 last_seen_generation, is_missing
+             ) VALUES
+                 ('fe-s1e2-nondef', 'cstrm-root', '2019/Strm Show/Season 01/S01E02.strm', 'FILE', 1, 1, 'g1', 0),
+                 ('fe-s1e1-nondef', 'cstrm-root', '2019/Strm Show/Season 01/S01E01-alt.strm', 'FILE', 1, 1, 'g1', 0),
+                 ('fe-s1e1-def', 'cstrm-root', '2019/Strm Show/Season 01/S01E01.strm', 'FILE', 1, 1, 'g1', 0),
+                 ('fe-s2-missing', 'cstrm-root', '2019/Strm Show/Season 02/S02E01.strm', 'FILE', 1, 1, 'g1', 1),
+                 ('fe-s2-removed', 'cstrm-root', '2019/Strm Show/Season 02/S02E02.strm', 'FILE', 1, 1, 'g1', 0),
+                 ('fe-s2-merged', 'cstrm-root', '2019/Strm Show/Season 02/S02E03.strm', 'FILE', 1, 1, 'g1', 0),
+                 ('fe-local', 'cstrm-root', 'Local Show/Season 01/Local.S01E01.mkv', 'FILE', 1, 1, 'g1', 0)",
+        )
+        .execute(database.pool())
+        .await?;
+        sqlx::query(
+            "INSERT INTO media_sources (
+                 id, item_id, source_kind, filesystem_entry_id, external_url, is_default, probe_status
+             ) VALUES
+                 ('ms-s1e2-nondef', 'ep-strm-s1e2', 'STRM_URL', 'fe-s1e2-nondef', 'https://example.invalid/2', 0, 'READY'),
+                 ('ms-s1e1-nondef', 'ep-strm-s1e1', 'STRM_URL', 'fe-s1e1-nondef', 'https://example.invalid/1a', 0, 'READY'),
+                 ('ms-s1e1-def', 'ep-strm-s1e1', 'STRM_URL', 'fe-s1e1-def', 'https://example.invalid/1', 1, 'READY'),
+                 ('ms-s2-missing', 'ep-strm-s2-missing', 'STRM_URL', 'fe-s2-missing', 'https://example.invalid/m', 1, 'READY'),
+                 ('ms-s2-removed', 'ep-strm-s2-removed', 'STRM_URL', 'fe-s2-removed', 'https://example.invalid/r', 1, 'READY'),
+                 ('ms-s2-merged', 'ep-strm-s2-merged', 'STRM_URL', 'fe-s2-merged', 'https://example.invalid/g', 1, 'READY'),
+                 ('ms-local', 'ep-local-s1e1', 'LOCAL_FILE', 'fe-local', NULL, 1, 'READY')",
+        )
+        .execute(database.pool())
+        .await?;
+
+        // Build > 500 ids to exercise the 500-item chunk boundary on both series and seasons.
+        let mut series_ids: Vec<String> = (0..505).map(|i| format!("missing-series-{i}")).collect();
+        series_ids.push("series-strm".to_owned());
+        series_ids.push("series-strm".to_owned());
+        series_ids.push("series-local".to_owned());
+        series_ids.push("series-empty".to_owned());
+
+        let mut season_ids: Vec<String> = (0..505).map(|i| format!("missing-season-{i}")).collect();
+        season_ids.push("season-strm-s1".to_owned());
+        season_ids.push("season-strm-s2".to_owned());
+        season_ids.push("season-local-s1".to_owned());
+
+        let resolved = database
+            .list_container_strm_episode_source_paths(&series_ids, &season_ids)
+            .await?;
+
+        assert_eq!(resolved.len(), 2);
+        let series_path = resolved.get("series-strm").expect("series STRM path");
+        assert_eq!(series_path.source_id, "ms-s1e1-def");
+        assert_eq!(
+            series_path.relative_path,
+            "2019/Strm Show/Season 01/S01E01.strm"
+        );
+        let season_path = resolved.get("season-strm-s1").expect("season STRM path");
+        assert_eq!(season_path.source_id, "ms-s1e1-def");
+        assert_eq!(
+            season_path.relative_path,
+            "2019/Strm Show/Season 01/S01E01.strm"
+        );
+        assert!(
+            !resolved.contains_key("season-strm-s2"),
+            "missing, removed, and merged-away episodes must not resolve"
+        );
+        assert!(
+            !resolved.contains_key("series-local") && !resolved.contains_key("season-local-s1"),
+            "LOCAL_FILE episodes must never resolve container paths"
+        );
+        assert!(!resolved.contains_key("series-empty"));
+        Ok(())
+    }
 }

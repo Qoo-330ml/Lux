@@ -3576,4 +3576,222 @@ mod tests {
         );
         Ok(())
     }
+
+    #[test]
+    fn strm_container_filesystem_path_handles_nested_standard_flat_and_root_layouts() {
+        let root = "/strm-mediary/shows";
+        assert_eq!(
+            super::strm_container_filesystem_path(
+                "SERIES",
+                root,
+                "2019/灵笼 (2019) {tmdb-91097}/Season 02/灵笼 S02E01.strm"
+            ),
+            Some("/strm-mediary/shows/2019/灵笼 (2019) {tmdb-91097}".to_owned())
+        );
+        assert_eq!(
+            super::strm_container_filesystem_path(
+                "SEASON",
+                root,
+                "2019/灵笼 (2019) {tmdb-91097}/Season 02/灵笼 S02E01.strm"
+            ),
+            Some("/strm-mediary/shows/2019/灵笼 (2019) {tmdb-91097}/Season 02".to_owned())
+        );
+        assert_eq!(
+            super::strm_container_filesystem_path(
+                "SERIES",
+                root,
+                "Show (2019)/Season 01/S01E01.strm"
+            ),
+            Some("/strm-mediary/shows/Show (2019)".to_owned())
+        );
+        assert_eq!(
+            super::strm_container_filesystem_path(
+                "SEASON",
+                root,
+                "Show (2019)/Season 01/S01E01.strm"
+            ),
+            Some("/strm-mediary/shows/Show (2019)/Season 01".to_owned())
+        );
+        assert_eq!(
+            super::strm_container_filesystem_path(
+                "SERIES",
+                root,
+                "Show (2019)/Specials/S00E01.strm"
+            ),
+            Some("/strm-mediary/shows/Show (2019)".to_owned())
+        );
+        assert_eq!(
+            super::strm_container_filesystem_path(
+                "SEASON",
+                root,
+                "Show (2019)/Specials/S00E01.strm"
+            ),
+            Some("/strm-mediary/shows/Show (2019)/Specials".to_owned())
+        );
+        assert_eq!(
+            super::strm_container_filesystem_path("SERIES", root, "Show (2019)/S01E01.strm"),
+            Some("/strm-mediary/shows/Show (2019)".to_owned())
+        );
+        assert_eq!(
+            super::strm_container_filesystem_path("SEASON", root, "Show (2019)/S01E01.strm"),
+            Some("/strm-mediary/shows/Show (2019)".to_owned())
+        );
+        // Never expose the library root itself or escaped/relative paths.
+        assert_eq!(
+            super::strm_container_filesystem_path("SERIES", root, "S01E01.strm"),
+            None
+        );
+        assert_eq!(
+            super::strm_container_filesystem_path("SEASON", root, "S01E01.strm"),
+            None
+        );
+        assert_eq!(
+            super::strm_container_filesystem_path("SERIES", root, "Season 01/S01E01.strm"),
+            None
+        );
+        assert_eq!(
+            super::strm_container_filesystem_path("SEASON", root, "Season 01/S01E01.strm"),
+            Some("/strm-mediary/shows/Season 01".to_owned())
+        );
+        assert_eq!(
+            super::strm_container_filesystem_path("SERIES", root, "../escape/Season 01/ep.strm"),
+            None
+        );
+        assert_eq!(
+            super::strm_container_filesystem_path("SERIES", "relative/root", "Show/S01E01.strm"),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn strm_item_filesystem_paths_resolves_movies_episodes_and_strm_containers()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use crate::{
+            application::access::MediaAccessService, application::libraries::LibraryService,
+            config::Config, library::LibraryKind,
+        };
+
+        let directory = tempfile::tempdir()?;
+        let database = Database::connect(&Config {
+            http_addr: "127.0.0.1:8097".parse()?,
+            config_dir: directory.path().join("config"),
+        })
+        .await?;
+        let library = LibraryService::new(database.clone())
+            .create_library("Mixed Shows", LibraryKind::Series, false)
+            .await?;
+        let library_id = library.id.to_string();
+        sqlx::query(
+            "INSERT INTO library_roots (
+                 id, library_id, canonical_path, display_path, is_available, is_writable
+             ) VALUES ('app-root', ?, '/strm-mediary/tv', '/strm-mediary/tv', 1, 1)",
+        )
+        .bind(&library_id)
+        .execute(database.pool())
+        .await?;
+        sqlx::query(
+            "INSERT INTO media_items (
+                 id, library_id, item_type, parent_id, series_id, season_number, episode_number,
+                 title, sort_title, identification_status, has_available_source
+             ) VALUES
+                 ('app-movie-strm', ?, 'MOVIE', NULL, NULL, NULL, NULL, 'Strm Movie', 'strm movie', 'LOCAL_CONFIRMED', 1),
+                 ('app-series-strm', ?, 'SERIES', NULL, NULL, NULL, NULL, 'Nested Show', 'nested show', 'LOCAL_CONFIRMED', 1),
+                 ('app-season-strm', ?, 'SEASON', 'app-series-strm', 'app-series-strm', 2, NULL, 'Season 02', 'season 02', 'LOCAL_CONFIRMED', 1),
+                 ('app-ep-strm', ?, 'EPISODE', 'app-season-strm', 'app-series-strm', 2, 1, 'S02E01', 's02e01', 'LOCAL_CONFIRMED', 1),
+                 ('app-series-local', ?, 'SERIES', NULL, NULL, NULL, NULL, 'Local Show', 'local show', 'LOCAL_CONFIRMED', 1),
+                 ('app-season-local', ?, 'SEASON', 'app-series-local', 'app-series-local', 1, NULL, 'Local S01', 'local s01', 'LOCAL_CONFIRMED', 1),
+                 ('app-ep-local', ?, 'EPISODE', 'app-season-local', 'app-series-local', 1, 1, 'Local E01', 'local e01', 'LOCAL_CONFIRMED', 1),
+                 ('app-series-empty', ?, 'SERIES', NULL, NULL, NULL, NULL, 'Empty Show', 'empty show', 'LOCAL_CONFIRMED', 0)",
+        )
+        .bind(&library_id)
+        .bind(&library_id)
+        .bind(&library_id)
+        .bind(&library_id)
+        .bind(&library_id)
+        .bind(&library_id)
+        .bind(&library_id)
+        .bind(&library_id)
+        .execute(database.pool())
+        .await?;
+        sqlx::query(
+            "INSERT INTO filesystem_entries (
+                 id, library_root_id, relative_path, entry_kind, size, modified_at,
+                 last_seen_generation, is_missing
+             ) VALUES
+                 ('app-fe-movie', 'app-root', 'Movies/Film.strm', 'FILE', 1, 1, 'g1', 0),
+                 ('app-fe-ep-strm', 'app-root', '2019/Nested Show (2019) {tmdb-91097}/Season 02/Nested Show.S02E01.strm', 'FILE', 1, 1, 'g1', 0),
+                 ('app-fe-ep-local', 'app-root', 'Local Show/Season 01/Local.S01E01.mkv', 'FILE', 1, 1, 'g1', 0)",
+        )
+        .execute(database.pool())
+        .await?;
+        sqlx::query(
+            "INSERT INTO media_sources (
+                 id, item_id, source_kind, filesystem_entry_id, external_url, is_default, probe_status
+             ) VALUES
+                 ('app-src-movie', 'app-movie-strm', 'STRM_URL', 'app-fe-movie', 'https://example.invalid/film', 1, 'READY'),
+                 ('app-src-ep-strm', 'app-ep-strm', 'STRM_URL', 'app-fe-ep-strm', 'https://example.invalid/s02e01', 1, 'READY'),
+                 ('app-src-ep-local', 'app-ep-local', 'LOCAL_FILE', 'app-fe-ep-local', NULL, 1, 'READY')",
+        )
+        .execute(database.pool())
+        .await?;
+
+        let catalog =
+            super::CatalogService::new(database.clone(), MediaAccessService::new(database));
+        let mut movie_strm = catalog_item("app-movie-strm");
+        movie_strm.media_sources.push(CatalogSource {
+            source_kind: "STRM_URL".to_owned(),
+            ..catalog_source("app-src-movie", None, true)
+        });
+        let mut ep_strm = catalog_item("app-ep-strm");
+        ep_strm.item_type = "EPISODE".to_owned();
+        ep_strm.media_sources.push(CatalogSource {
+            source_kind: "STRM_URL".to_owned(),
+            ..catalog_source("app-src-ep-strm", None, true)
+        });
+        let mut series_strm = catalog_item("app-series-strm");
+        series_strm.item_type = "SERIES".to_owned();
+        let mut season_strm = catalog_item("app-season-strm");
+        season_strm.item_type = "SEASON".to_owned();
+        let mut series_local = catalog_item("app-series-local");
+        series_local.item_type = "SERIES".to_owned();
+        let mut season_local = catalog_item("app-season-local");
+        season_local.item_type = "SEASON".to_owned();
+        let mut series_empty = catalog_item("app-series-empty");
+        series_empty.item_type = "SERIES".to_owned();
+
+        let paths = catalog
+            .strm_item_filesystem_paths(&[
+                movie_strm,
+                ep_strm,
+                series_strm,
+                season_strm,
+                series_local,
+                season_local,
+                series_empty,
+            ])
+            .await?;
+
+        assert_eq!(
+            paths.get("app-movie-strm").map(String::as_str),
+            Some("/strm-mediary/tv/Movies/Film.strm")
+        );
+        assert_eq!(
+            paths.get("app-ep-strm").map(String::as_str),
+            Some(
+                "/strm-mediary/tv/2019/Nested Show (2019) {tmdb-91097}/Season 02/Nested Show.S02E01.strm"
+            )
+        );
+        assert_eq!(
+            paths.get("app-series-strm").map(String::as_str),
+            Some("/strm-mediary/tv/2019/Nested Show (2019) {tmdb-91097}")
+        );
+        assert_eq!(
+            paths.get("app-season-strm").map(String::as_str),
+            Some("/strm-mediary/tv/2019/Nested Show (2019) {tmdb-91097}/Season 02")
+        );
+        assert!(!paths.contains_key("app-series-local"));
+        assert!(!paths.contains_key("app-season-local"));
+        assert!(!paths.contains_key("app-series-empty"));
+        Ok(())
+    }
 }

@@ -41,21 +41,66 @@ mod tests {
             ("imdb".to_owned(), "tt0093773".to_owned()),
             ("tmdb".to_owned(), "48193".to_owned()),
             ("douban".to_owned(), "1291543".to_owned()),
+            ("Tmdb".to_owned(), "99999".to_owned()),
         ]);
 
         replace_provider_id_with_candidate(&mut provider_ids, "Imdb", "tt3829266");
         replace_provider_id_with_candidate(&mut provider_ids, "Tmdb", "346910");
 
         assert_eq!(
-            provider_ids.get("Imdb").map(String::as_str),
+            provider_ids.get("imdb").map(String::as_str),
             Some("tt3829266")
         );
-        assert_eq!(provider_ids.get("Tmdb").map(String::as_str), Some("346910"));
-        assert!(!provider_ids.contains_key("imdb"));
-        assert!(!provider_ids.contains_key("tmdb"));
+        assert_eq!(provider_ids.get("tmdb").map(String::as_str), Some("346910"));
+        assert!(!provider_ids.contains_key("Imdb"));
+        assert!(!provider_ids.contains_key("Tmdb"));
         assert_eq!(
             provider_ids.get("douban").map(String::as_str),
             Some("1291543")
+        );
+    }
+
+    #[test]
+    fn current_provider_ids_normalizes_and_deduplicates_mixed_case_json() {
+        let current = StoredMediaMetadata {
+            library_id: "lib".to_owned(),
+            item_type: "SERIES".to_owned(),
+            title: "灵笼".to_owned(),
+            original_title: None,
+            overview: None,
+            production_year: Some(2019),
+            premiere_date: None,
+            last_air_date: None,
+            status: None,
+            original_language: None,
+            rating: None,
+            provider_ids_json: Some(
+                r#"{"Tmdb":"32798","tmdb":"91097","Imdb":"tt1","imdb":"tt2"}"#.to_owned(),
+            ),
+            metadata_scraper_id: None,
+            identification_status: "PENDING".to_owned(),
+            scraper_id: None,
+            provenance_json: None,
+            locked_fields_json: None,
+            nfo_metadata_json: None,
+            metadata_fingerprint: None,
+            nfo_collection_reference_key: None,
+            collection_reference_identity_key: None,
+            series_item_id: None,
+            series_title: None,
+            series_production_year: None,
+            series_provider_name: None,
+            series_provider_id: None,
+            season_number: None,
+            episode_number: None,
+        };
+        let ids = super::current_provider_ids(&current);
+        assert_eq!(
+            ids,
+            BTreeMap::from([
+                ("imdb".to_owned(), "tt2".to_owned()),
+                ("tmdb".to_owned(), "91097".to_owned()),
+            ])
         );
     }
 
@@ -1632,9 +1677,12 @@ mod tests {
                     provider_id: "director-1".to_owned(),
                     name: "主导演".to_owned(),
                 }],
-                provider_ids: [("tmdb".to_owned(), "local-1".to_owned())]
-                    .into_iter()
-                    .collect(),
+                provider_ids: [
+                    ("tmdb".to_owned(), "main-1".to_owned()),
+                    ("tvdb".to_owned(), "local-tvdb".to_owned()),
+                ]
+                .into_iter()
+                .collect(),
                 trailers: vec!["https://video.example/main".to_owned()],
                 ..Default::default()
             },
@@ -1651,7 +1699,9 @@ mod tests {
             ..Default::default()
         };
 
-        merge_supplemental_movie_nfo(&mut candidate, Some(&existing), true);
+        let skipped =
+            merge_supplemental_movie_nfo(&mut candidate, "tmdb", "main-1", Some(&existing), true);
+        assert!(!skipped);
 
         assert_eq!(candidate.genres, ["动作", "本地类型", "科幻"]);
         assert_eq!(candidate.studios, ["主制作公司", "本地制作公司"]);
@@ -1666,6 +1716,73 @@ mod tests {
         assert_eq!(candidate.actors.len(), 2);
         assert_eq!(candidate.provider_ids["tmdb"], "main-1");
         assert_eq!(candidate.provider_ids["imdb"], "tt-supplement");
+        assert_eq!(candidate.provider_ids["tvdb"], "local-tvdb");
+    }
+
+    #[test]
+    fn merge_supplemental_movie_nfo_skips_conflicting_local_nfo_in_fill_missing_and_supplemental() {
+        for append_lists in [false, true] {
+            let mut candidate = crate::application::nfo::MovieNfoMetadata {
+                rating: Some(8.6),
+                genres: vec!["科幻".to_owned()],
+                provider_ids: BTreeMap::from([("Tmdb".to_owned(), "91097".to_owned())]),
+                actors: vec![super::ActorCredit {
+                    id: "2001".to_owned(),
+                    provider: Some("tmdb".to_owned()),
+                    identities: Vec::new(),
+                    name: "黄莺".to_owned(),
+                    character: Some("冉冰".to_owned()),
+                    order: Some(0),
+                    profile_url: None,
+                    person: None,
+                }],
+                ..Default::default()
+            };
+            let conflicting_existing = crate::application::nfo::LocalNfoProjection {
+                details: crate::application::nfo::LocalNfoDetails {
+                    rating: Some(7.9),
+                    genres: vec!["犯罪".to_owned()],
+                    directors: vec![crate::application::nfo::LocalNfoCredit {
+                        provider_id: "99".to_owned(),
+                        name: "错配导演".to_owned(),
+                    }],
+                    provider_ids: BTreeMap::from([
+                        ("tmdb".to_owned(), "32798".to_owned()),
+                        ("imdb".to_owned(), "tt0118480".to_owned()),
+                        ("tvdb".to_owned(), "73068".to_owned()),
+                    ]),
+                    ..Default::default()
+                },
+                actors: vec![super::ActorCredit {
+                    id: "999001".to_owned(),
+                    provider: Some("tmdb".to_owned()),
+                    identities: Vec::new(),
+                    name: "矢岛晶子".to_owned(),
+                    character: Some("错配角色".to_owned()),
+                    order: Some(0),
+                    profile_url: None,
+                    person: None,
+                }],
+                ..Default::default()
+            };
+
+            let skipped = merge_supplemental_movie_nfo(
+                &mut candidate,
+                "TMDB",
+                "91097",
+                Some(&conflicting_existing),
+                append_lists,
+            );
+            assert!(skipped, "append_lists={append_lists}");
+            assert_eq!(candidate.actors.len(), 1);
+            assert_eq!(candidate.actors[0].name, "黄莺");
+            assert!(candidate.directors.is_empty());
+            assert_eq!(candidate.genres, vec!["科幻".to_owned()]);
+            assert_eq!(
+                candidate.provider_ids,
+                BTreeMap::from([("tmdb".to_owned(), "91097".to_owned())])
+            );
+        }
     }
 
     #[test]
@@ -1780,7 +1897,9 @@ mod tests {
             ..Default::default()
         };
 
-        merge_supplemental_movie_nfo(&mut candidate, Some(&existing), false);
+        let skipped =
+            merge_supplemental_movie_nfo(&mut candidate, "tmdb", "603", Some(&existing), false);
+        assert!(!skipped);
 
         assert_eq!(
             candidate.actors.len(),

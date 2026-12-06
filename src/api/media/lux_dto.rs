@@ -347,8 +347,11 @@ pub(in super::super) fn apply_local_nfo_details(
             .and_then(Value::as_object)
             .cloned()
             .unwrap_or_default();
-        for (provider, id) in &nfo.provider_ids {
-            provider_ids.insert(provider.clone(), json!(id));
+        for (provider, id) in
+            crate::application::metadata::normalize_provider_ids(&nfo.provider_ids)
+        {
+            provider_ids.retain(|existing, _| !existing.eq_ignore_ascii_case(&provider));
+            provider_ids.insert(provider, json!(id));
         }
         object.insert("providerIds".to_owned(), Value::Object(provider_ids));
     }

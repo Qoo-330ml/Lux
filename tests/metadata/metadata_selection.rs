@@ -4934,3 +4934,288 @@ fn local_image_config() -> luxd::application::images::ImageDownloadConfig {
         ..Default::default()
     }
 }
+
+#[tokio::test]
+async fn season_and_episode_selection_writes_standard_root_tags()
+-> Result<(), Box<dyn std::error::Error>> {
+    let fixture = prepare_series_fixture().await?;
+    let episode_id: String =
+        sqlx::query_scalar("SELECT id FROM media_items WHERE item_type = 'EPISODE' LIMIT 1")
+            .fetch_one(fixture.database.pool())
+            .await?;
+    tokio::fs::write(
+        fixture.season_dir.join("Example.Show.S01E01.nfo"),
+        "<movie><title>旧单集错误标签</title></movie>",
+    )
+    .await?;
+
+    let season_candidate_id = insert_candidate(
+        &fixture.database,
+        &fixture.season_id,
+        json!({
+            "title": "第 1 季",
+            "overview": "第一季简介"
+        }),
+    )
+    .await?;
+    let episode_candidate_id = insert_candidate(
+        &fixture.database,
+        &episode_id,
+        json!({
+            "title": "第 1 集",
+            "overview": "第一集简介"
+        }),
+    )
+    .await?;
+    let selection = MetadataSelectionService::new(
+        fixture.database.clone(),
+        ImageWriteService::with_config(fixture.database.clone(), local_image_config())?,
+    );
+
+    selection
+        .select(
+            &fixture.season_id,
+            &season_candidate_id,
+            MetadataSelectionMode::FillMissing,
+        )
+        .await?;
+    selection
+        .select(
+            &episode_id,
+            &episode_candidate_id,
+            MetadataSelectionMode::FillMissing,
+        )
+        .await?;
+
+    let season_nfo = tokio::fs::read_to_string(fixture.season_dir.join("season01.nfo")).await?;
+    assert!(season_nfo.starts_with("<season>"), "{season_nfo}");
+    assert!(season_nfo.ends_with("</season>"), "{season_nfo}");
+
+    let episode_nfo =
+        tokio::fs::read_to_string(fixture.season_dir.join("Example.Show.S01E01.nfo")).await?;
+    assert!(episode_nfo.starts_with("<episodedetails>"), "{episode_nfo}");
+    assert!(episode_nfo.ends_with("</episodedetails>"), "{episode_nfo}");
+    assert!(!episode_nfo.contains("<movie>"), "{episode_nfo}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn series_selection_with_conflicting_local_tvshow_nfo_skips_polluted_actors_and_ids()
+-> Result<(), Box<dyn std::error::Error>> {
+    for supplemental in [false, true] {
+        let temp_dir = tempfile::tempdir()?;
+        let root = temp_dir.path().join("Shows");
+        let series_dir = root.join("中国动漫/2019/灵笼 (2019) {tmdb-91097}");
+        let season_dir = series_dir.join("Season 2");
+        tokio::fs::create_dir_all(&season_dir).await?;
+        tokio::fs::write(season_dir.join("灵笼-S02E06.mkv"), b"episode").await?;
+        tokio::fs::write(
+            series_dir.join("tvshow.nfo"),
+            r#"<tvshow>
+  <title>夏威夷特勤组</title>
+  <year>2010</year>
+  <plot>错配旧简介</plot>
+  <rating>7.9</rating>
+  <uniqueid type="Tmdb" default="true">32798</uniqueid>
+  <uniqueid type="IMDB">tt0118480</uniqueid>
+  <tmdbid>32798</tmdbid>
+  <imdbid>tt0118480</imdbid>
+  <tvdbid>73068</tvdbid>
+  <actor><name>矢岛晶子</name><role>错配角色</role><tmdbid>999001</tmdbid></actor>
+</tvshow>"#,
+        )
+        .await?;
+
+        let config = Config {
+            http_addr: "127.0.0.1:8097".parse()?,
+            config_dir: temp_dir.path().join("config"),
+        };
+        let database = Database::connect(&config).await?;
+        let setup = SetupService::new(database.clone())?;
+        setup.complete("Admin", "Admin", "correct password").await?;
+        let libraries = LibraryService::new(database.clone());
+        let library = libraries
+            .create_library("Shows", LibraryKind::Series, false)
+            .await?;
+        libraries
+            .add_root(library.id, root.to_str().ok_or("non-utf8 root")?)
+            .await?;
+        LibraryScanner::new(database.clone())
+            .scan_series_library(library.id)
+            .await?;
+        let series_id: String =
+            sqlx::query_scalar("SELECT id FROM media_items WHERE item_type = 'SERIES' LIMIT 1")
+                .fetch_one(database.pool())
+                .await?;
+
+        let candidate_id = Uuid::now_v7().to_string();
+        sqlx::query(
+            "INSERT INTO metadata_candidates
+             (id, item_id, provider, provider_id, candidate_json, score, status)
+             VALUES (?, ?, 'TMDB', '91097', ?, 100, 'PENDING')",
+        )
+        .bind(&candidate_id)
+        .bind(&series_id)
+        .bind(
+            json!({
+                "title": "灵笼",
+                "overview": "末日废土科幻动画",
+                "productionYear": 2019,
+                "providerIds": { "Tmdb": "91097", "Tvdb": "362356" },
+                "actors": [{
+                    "id": "2001",
+                    "name": "黄莺",
+                    "character": "冉冰",
+                    "order": 0
+                }]
+            })
+            .to_string(),
+        )
+        .execute(database.pool())
+        .await?;
+
+        let people = PeopleService::new(config.config_dir.clone()).with_database(database.clone());
+        let selection = MetadataSelectionService::with_config_dir(
+            database.clone(),
+            ImageWriteService::with_config_and_config_dir(
+                database.clone(),
+                local_image_config(),
+                config.config_dir.clone(),
+            )?,
+            config.config_dir.clone(),
+        )
+        .with_people(people.clone());
+
+        selection
+            .select_with_scraper(
+                &series_id,
+                &candidate_id,
+                MetadataSelectionMode::FillMissing,
+                Some("tmdb"),
+                supplemental,
+            )
+            .await?;
+
+        let stored_provider_ids_json: String =
+            sqlx::query_scalar("SELECT provider_ids_json FROM media_items WHERE id = ?")
+                .bind(&series_id)
+                .fetch_one(database.pool())
+                .await?;
+        let stored_provider_ids: std::collections::BTreeMap<String, String> =
+            serde_json::from_str(&stored_provider_ids_json)?;
+        assert_eq!(
+            stored_provider_ids.get("tmdb").map(String::as_str),
+            Some("91097")
+        );
+        assert!(
+            !stored_provider_ids.contains_key("Tmdb"),
+            "{stored_provider_ids:?}"
+        );
+        assert!(
+            !stored_provider_ids
+                .keys()
+                .any(|k| k.eq_ignore_ascii_case("imdb")),
+            "conflicting imdb id must not leak into DB: {stored_provider_ids:?}"
+        );
+
+        let indexed_rows: Vec<(String, String)> = sqlx::query_as(
+            "SELECT provider, provider_id FROM media_item_provider_ids WHERE media_item_id = ? ORDER BY provider, provider_id",
+        )
+        .bind(&series_id)
+        .fetch_all(database.pool())
+        .await?;
+        assert!(
+            indexed_rows
+                .iter()
+                .all(|(p, id)| !(p == "tmdb" && id == "32798") && id != "tt0118480"),
+            "{indexed_rows:?}"
+        );
+
+        let actors = people.list_item_actors(&series_id).await?;
+        assert_eq!(actors.len(), 1, "supplemental={supplemental}: {actors:?}");
+        assert_eq!(actors[0].name, "黄莺");
+
+        let written_nfo = tokio::fs::read_to_string(series_dir.join("tvshow.nfo")).await?;
+        assert!(!written_nfo.contains("矢岛晶子"), "{written_nfo}");
+        assert!(!written_nfo.contains("32798"), "{written_nfo}");
+        assert!(!written_nfo.contains("tt0118480"), "{written_nfo}");
+        if !supplemental {
+            assert!(!written_nfo.contains("73068"), "{written_nfo}");
+            assert_eq!(
+                written_nfo.matches("<uniqueid type=\"tmdb\"").count(),
+                1,
+                "{written_nfo}"
+            );
+            assert_eq!(
+                written_nfo.matches("<tmdbid>91097</tmdbid>").count(),
+                1,
+                "{written_nfo}"
+            );
+            assert!(
+                written_nfo.contains("<tmdbid>91097</tmdbid>"),
+                "{written_nfo}"
+            );
+            assert!(
+                written_nfo.contains("<tvdbid>362356</tvdbid>"),
+                "{written_nfo}"
+            );
+
+            let fixture = Fixture {
+                _temp_dir: temp_dir,
+                config,
+                database: database.clone(),
+                setup,
+                item_id: series_id.clone(),
+                movie_dir: series_dir.clone(),
+            };
+            let (base_url, lux_server) = start_lux(&fixture).await?;
+            let client = reqwest::Client::builder().no_proxy().build()?;
+            let emby_login = client
+                .post(format!("{base_url}/Users/AuthenticateByName"))
+                .header(
+                    reqwest::header::AUTHORIZATION,
+                    r#"Emby Client="MetadataSelectionTest", Device="Mac", DeviceId="test-device", Version="1""#,
+                )
+                .json(&json!({ "Username": "Admin", "Pw": "correct password" }))
+                .send()
+                .await?;
+            assert_eq!(emby_login.status(), StatusCode::OK);
+            let emby_login_body: Value = emby_login.json().await?;
+            let user_id = emby_login_body["User"]["Id"]
+                .as_str()
+                .ok_or("missing emby user id")?
+                .to_owned();
+            let emby_token = emby_login_body["AccessToken"]
+                .as_str()
+                .ok_or("missing emby access token")?
+                .to_owned();
+
+            let by_provider = client
+                .get(format!(
+                    "{base_url}/emby/Users/{user_id}/Items?AnyProviderIdEquals=tmdb.91097&Recursive=true"
+                ))
+                .header("X-Emby-Token", &emby_token)
+                .send()
+                .await?;
+            assert_eq!(by_provider.status(), StatusCode::OK);
+            let by_provider_body: Value = by_provider.json().await?;
+            assert_eq!(
+                by_provider_body["TotalRecordCount"], 1,
+                "{by_provider_body}"
+            );
+            assert_eq!(by_provider_body["Items"][0]["ProviderIds"]["Tmdb"], "91097");
+            assert_eq!(
+                by_provider_body["Items"][0]["ProviderIds"]["Tvdb"],
+                "362356"
+            );
+            assert!(
+                by_provider_body["Items"][0]["ProviderIds"]
+                    .get("Imdb")
+                    .is_none(),
+                "{by_provider_body}"
+            );
+            lux_server.abort();
+        }
+    }
+    Ok(())
+}
