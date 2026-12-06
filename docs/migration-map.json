@@ -1278,6 +1278,11 @@
       "name": "home_unavailable_series_index",
       "postgres": 224,
       "reason": "PostgreSQL-only: extension, statement-level trigger function or index"
+    },
+    {
+      "name": "postgres_hot_fillfactor_and_autovacuum",
+      "postgres": 256,
+      "reason": "PostgreSQL-only: extension, statement-level trigger function or index"
     }
   ],
   "ordering": {

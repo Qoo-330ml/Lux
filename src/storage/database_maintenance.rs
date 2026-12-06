@@ -4,9 +4,35 @@ use std::time::{Duration, Instant};
 /// Maximum number of tables one maintenance round may touch. Keeps the daily
 /// pass bounded even on libraries with many large tables.
 const MAX_MAINTENANCE_TABLES: usize = 12;
+/// Maximum number of bloated PostgreSQL indexes reindexed online per maintenance round.
+const MAX_REINDEX_INDEXES: usize = 6;
+/// Maximum number of severely bloated PostgreSQL tables compacted per maintenance round.
+const MAX_COMPACT_TABLES: usize = 4;
 /// Per-table upper bound. PostgreSQL `VACUUM` has no statement timeout of its
 /// own, so the round abandons a table that overruns this budget.
 const PER_TABLE_TIMEOUT: Duration = Duration::from_secs(120);
+/// Per-index budget for online `REINDEX INDEX CONCURRENTLY`.
+const PER_INDEX_REINDEX_TIMEOUT: Duration = Duration::from_secs(180);
+/// Minimum index size (32 MiB) before considering online bloat reindexing.
+const PG_REINDEX_MIN_INDEX_BYTES: i64 = 32 * 1024 * 1024;
+/// Heap size ceiling (1 MiB) below which a >=32 MiB index is physically guaranteed to be bloated
+/// even if `pg_stat` has never analyzed the table (e.g. drained scratch tables).
+const PG_REINDEX_TINY_TABLE_BYTES: i64 = 1024 * 1024;
+/// Live tuple ceiling for small/queue tables whose index grew past 2x the heap.
+const PG_REINDEX_SMALL_TABLE_LIVE_TUPLES: i64 = 50_000;
+/// Average bytes per live tuple above which a >=32 MiB B-tree index is severely bloated.
+const PG_REINDEX_BYTES_PER_LIVE_TUPLE: i64 = 512;
+/// Minimum heap size (32 MiB) to compact a near-empty table (`<= 5,000` live tuples).
+const PG_COMPACT_EMPTY_TABLE_MIN_BYTES: i64 = 32 * 1024 * 1024;
+const PG_COMPACT_EMPTY_TABLE_MAX_LIVE_TUPLES: i64 = 5_000;
+/// Minimum heap size (128 MiB) and bytes-per-live-tuple floor (4 KiB) to compact a populated
+/// table that still holds gigabytes of dead-page holes after bulk pruning/compaction.
+const PG_COMPACT_BLOATED_TABLE_MIN_BYTES: i64 = 128 * 1024 * 1024;
+const PG_COMPACT_BYTES_PER_LIVE_TUPLE: i64 = 4_096;
+/// Short lock timeout for `VACUUM (FULL, ANALYZE)` so compaction immediately yields to any
+/// concurrent reader/writer instead of queuing requests.
+const PG_COMPACT_LOCK_TIMEOUT: &str = "SET lock_timeout = '2s'";
+const PG_RESET_LOCK_TIMEOUT: &str = "RESET lock_timeout";
 /// Default daily period, in seconds.
 pub const DEFAULT_MAINTENANCE_INTERVAL_SECONDS: u64 = 86_400;
 /// Default delay before the first round, so startup work owns the first minutes.
@@ -64,10 +90,74 @@ pub struct MaintenanceCandidate {
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct MaintenanceReport {
     pub vacuumed: Vec<String>,
+    pub reindexed: Vec<String>,
+    pub compacted: Vec<String>,
     pub parameters_applied: Vec<String>,
     pub skipped_untrusted: Vec<String>,
     pub skipped_below_threshold: Vec<String>,
     pub failed: Vec<String>,
+}
+
+/// One PostgreSQL index evaluated for online `REINDEX INDEX CONCURRENTLY`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct IndexBloatCandidate {
+    pub table: String,
+    pub index: String,
+    pub index_bytes: i64,
+    pub table_bytes: i64,
+    pub live_tuples: i64,
+    pub statistics_trusted: bool,
+}
+
+impl IndexBloatCandidate {
+    /// True when the index is large enough to matter and physically far larger than the live rows
+    /// it indexes (for example a drained outbox/queue table carrying hundreds of MiB of empty
+    /// B-tree pages that ordinary `VACUUM` never returns to the OS).
+    pub fn should_reindex(&self) -> bool {
+        if self.index_bytes < PG_REINDEX_MIN_INDEX_BYTES {
+            return false;
+        }
+        if self.table_bytes <= PG_REINDEX_TINY_TABLE_BYTES {
+            return true;
+        }
+        if !self.statistics_trusted {
+            return false;
+        }
+        if self.live_tuples <= PG_REINDEX_SMALL_TABLE_LIVE_TUPLES
+            && self.index_bytes >= self.table_bytes.saturating_mul(2)
+        {
+            return true;
+        }
+        self.live_tuples > 0
+            && self.index_bytes / self.live_tuples >= PG_REINDEX_BYTES_PER_LIVE_TUPLE
+    }
+}
+
+/// One PostgreSQL table evaluated for lock-bounded `VACUUM (FULL, ANALYZE)`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TableCompactionCandidate {
+    pub table: String,
+    pub table_bytes: i64,
+    pub live_tuples: i64,
+    pub statistics_trusted: bool,
+}
+
+impl TableCompactionCandidate {
+    /// True when the heap is almost empty relative to its allocated pages, or holds extreme
+    /// per-row bloat after a massive purge/compaction.
+    pub fn should_compact(&self) -> bool {
+        if !self.statistics_trusted {
+            return false;
+        }
+        if self.live_tuples <= PG_COMPACT_EMPTY_TABLE_MAX_LIVE_TUPLES
+            && self.table_bytes >= PG_COMPACT_EMPTY_TABLE_MIN_BYTES
+        {
+            return true;
+        }
+        self.table_bytes >= PG_COMPACT_BLOATED_TABLE_MIN_BYTES
+            && self.live_tuples > 0
+            && self.table_bytes / self.live_tuples >= PG_COMPACT_BYTES_PER_LIVE_TUPLE
+    }
 }
 
 impl MaintenanceCandidate {
@@ -425,6 +515,211 @@ impl Database {
             .map(|_| ())
             .map_err(self.sqlx_err())
     }
+
+    async fn postgres_index_bloat_candidates(
+        &self,
+    ) -> Result<Vec<IndexBloatCandidate>, StorageError> {
+        let rows = self
+            .query(
+                "SELECT s.relname::TEXT AS table_name,
+                        s.indexrelname::TEXT AS index_name,
+                        pg_relation_size(s.indexrelid)::BIGINT AS index_bytes,
+                        pg_table_size(s.relid)::BIGINT AS table_bytes,
+                        t.n_live_tup::BIGINT AS live_tuples,
+                        (t.autoanalyze_count + t.analyze_count)::BIGINT AS analyze_count,
+                        (t.autovacuum_count + t.vacuum_count)::BIGINT AS vacuum_count
+                 FROM pg_stat_user_indexes s
+                 JOIN pg_stat_user_tables t ON t.relid = s.relid
+                 JOIN pg_index i ON i.indexrelid = s.indexrelid
+                 WHERE i.indisvalid
+                   AND pg_relation_size(s.indexrelid) >= ?
+                 ORDER BY pg_relation_size(s.indexrelid) DESC
+                 LIMIT 64",
+            )
+            .bind(PG_REINDEX_MIN_INDEX_BYTES)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(self.sqlx_err())?;
+        let mut candidates = Vec::with_capacity(rows.len());
+        for row in rows {
+            let analyze_count: i64 = row.try_get("analyze_count").unwrap_or_default();
+            let vacuum_count: i64 = row.try_get("vacuum_count").unwrap_or_default();
+            candidates.push(IndexBloatCandidate {
+                table: row.try_get("table_name").unwrap_or_default(),
+                index: row.try_get("index_name").unwrap_or_default(),
+                index_bytes: row.try_get("index_bytes").unwrap_or_default(),
+                table_bytes: row.try_get("table_bytes").unwrap_or_default(),
+                live_tuples: row.try_get("live_tuples").unwrap_or_default(),
+                statistics_trusted: analyze_count > 0 || vacuum_count > 0,
+            });
+        }
+        Ok(candidates)
+    }
+
+    async fn postgres_table_compaction_candidates(
+        &self,
+    ) -> Result<Vec<TableCompactionCandidate>, StorageError> {
+        let rows = self
+            .query(
+                "SELECT relname::TEXT AS table_name,
+                        pg_table_size(relid)::BIGINT AS table_bytes,
+                        n_live_tup::BIGINT AS live_tuples,
+                        (autoanalyze_count + analyze_count)::BIGINT AS analyze_count,
+                        (autovacuum_count + vacuum_count)::BIGINT AS vacuum_count
+                 FROM pg_stat_user_tables
+                 WHERE pg_table_size(relid) >= ?
+                 ORDER BY pg_table_size(relid) DESC
+                 LIMIT 64",
+            )
+            .bind(PG_COMPACT_EMPTY_TABLE_MIN_BYTES)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(self.sqlx_err())?;
+        let mut candidates = Vec::with_capacity(rows.len());
+        for row in rows {
+            let analyze_count: i64 = row.try_get("analyze_count").unwrap_or_default();
+            let vacuum_count: i64 = row.try_get("vacuum_count").unwrap_or_default();
+            candidates.push(TableCompactionCandidate {
+                table: row.try_get("table_name").unwrap_or_default(),
+                table_bytes: row.try_get("table_bytes").unwrap_or_default(),
+                live_tuples: row.try_get("live_tuples").unwrap_or_default(),
+                statistics_trusted: analyze_count > 0 || vacuum_count > 0,
+            });
+        }
+        Ok(candidates)
+    }
+
+    async fn reclaim_postgres_bloat(&self, report: &mut MaintenanceReport) {
+        let compacted_tables = match self.postgres_table_compaction_candidates().await {
+            Ok(candidates) => {
+                let mut compacted = std::collections::HashSet::new();
+                for candidate in candidates
+                    .into_iter()
+                    .filter(TableCompactionCandidate::should_compact)
+                    .take(MAX_COMPACT_TABLES)
+                {
+                    if self
+                        .run_postgres_table_compaction(&candidate.table, report)
+                        .await
+                    {
+                        compacted.insert(candidate.table);
+                    }
+                }
+                compacted
+            }
+            Err(error) => {
+                tracing::warn!(%error, "postgres table compaction candidate query failed");
+                std::collections::HashSet::new()
+            }
+        };
+
+        let index_candidates = match self.postgres_index_bloat_candidates().await {
+            Ok(candidates) => candidates,
+            Err(error) => {
+                tracing::warn!(%error, "postgres index bloat candidate query failed");
+                return;
+            }
+        };
+        for candidate in index_candidates
+            .into_iter()
+            .filter(|candidate| {
+                !compacted_tables.contains(&candidate.table) && candidate.should_reindex()
+            })
+            .take(MAX_REINDEX_INDEXES)
+        {
+            let statement = format!(
+                "REINDEX INDEX CONCURRENTLY {}",
+                quote_identifier(&candidate.index)
+            );
+            match tokio::time::timeout(
+                PER_INDEX_REINDEX_TIMEOUT,
+                self.query(sqlx::AssertSqlSafe(statement))
+                    .execute(&self.pool),
+            )
+            .await
+            {
+                Ok(Ok(_)) => {
+                    tracing::info!(
+                        table = %candidate.table,
+                        index = %candidate.index,
+                        index_bytes = candidate.index_bytes,
+                        live_tuples = candidate.live_tuples,
+                        "reindexed bloated postgres index concurrently"
+                    );
+                    report.reindexed.push(candidate.index);
+                }
+                Ok(Err(error)) => {
+                    tracing::warn!(
+                        %error,
+                        table = %candidate.table,
+                        index = %candidate.index,
+                        "postgres concurrent reindex failed"
+                    );
+                    report.failed.push(candidate.index);
+                }
+                Err(_) => {
+                    tracing::warn!(
+                        table = %candidate.table,
+                        index = %candidate.index,
+                        "postgres concurrent reindex timed out"
+                    );
+                    report.failed.push(candidate.index);
+                }
+            }
+        }
+    }
+
+    async fn run_postgres_table_compaction(
+        &self,
+        table: &str,
+        report: &mut MaintenanceReport,
+    ) -> bool {
+        let mut connection = match self.pool.acquire().await {
+            Ok(connection) => connection,
+            Err(error) => {
+                tracing::warn!(%error, table, "postgres table compaction could not acquire connection");
+                report.failed.push(table.to_owned());
+                return false;
+            }
+        };
+        if let Err(error) = self
+            .query(PG_COMPACT_LOCK_TIMEOUT)
+            .execute(&mut *connection)
+            .await
+        {
+            tracing::warn!(%error, table, "postgres table compaction could not set lock_timeout");
+            report.failed.push(table.to_owned());
+            return false;
+        }
+        let statement = format!("VACUUM (FULL, ANALYZE) {}", quote_identifier(table));
+        let outcome = tokio::time::timeout(
+            PER_TABLE_TIMEOUT,
+            self.query(sqlx::AssertSqlSafe(statement))
+                .execute(&mut *connection),
+        )
+        .await;
+        let _ = self
+            .query(PG_RESET_LOCK_TIMEOUT)
+            .execute(&mut *connection)
+            .await;
+        match outcome {
+            Ok(Ok(_)) => {
+                tracing::info!(table, "compacted severely bloated postgres table");
+                report.compacted.push(table.to_owned());
+                true
+            }
+            Ok(Err(error)) => {
+                tracing::warn!(%error, table, "postgres table compaction skipped or failed");
+                report.failed.push(table.to_owned());
+                false
+            }
+            Err(_) => {
+                tracing::warn!(table, "postgres table compaction timed out");
+                report.failed.push(table.to_owned());
+                false
+            }
+        }
+    }
 }
 
 /// Statistics refresh outcomes. Every skip is a deliberate decision, not a failure.
@@ -778,6 +1073,8 @@ impl Database {
                 ticker.tick().await;
                 let report = database.run_database_maintenance_round().await;
                 if report.vacuumed.is_empty()
+                    && report.reindexed.is_empty()
+                    && report.compacted.is_empty()
                     && report.parameters_applied.is_empty()
                     && report.failed.is_empty()
                 {
@@ -785,6 +1082,8 @@ impl Database {
                 }
                 tracing::info!(
                     vacuumed = report.vacuumed.len(),
+                    reindexed = report.reindexed.len(),
+                    compacted = report.compacted.len(),
                     parameters_applied = report.parameters_applied.len(),
                     skipped_untrusted = report.skipped_untrusted.len(),
                     skipped_below_threshold = report.skipped_below_threshold.len(),
@@ -852,6 +1151,7 @@ impl Database {
                 }
                 Err(_) => tracing::warn!("media_search analyze timed out"),
             }
+            self.reclaim_postgres_bloat(&mut report).await;
         }
         let candidates = match self.maintenance_candidates().await {
             Ok(candidates) => candidates,
@@ -1005,5 +1305,105 @@ mod tests {
         for off in ["0", "false", "OFF", " no "] {
             assert!(!resolve(Some(off)), "{off:?} must disable the extension");
         }
+    }
+
+    #[test]
+    fn index_bloat_detection_flags_drained_queues_and_overblown_btrees() {
+        let mib = 1024 * 1024;
+        // Drained table whose pg_stat was never analyzed (e.g. reconciliation_scan_entries: 24 KB
+        // heap with 171 MB index) is still physically guaranteed to be bloated.
+        let drained_untrusted = IndexBloatCandidate {
+            table: "reconciliation_scan_entries".into(),
+            index: "reconciliation_scan_entries_pkey".into(),
+            index_bytes: 171 * mib,
+            table_bytes: 24 * 1024,
+            live_tuples: 0,
+            statistics_trusted: false,
+        };
+        assert!(drained_untrusted.should_reindex());
+
+        // Small queue/target table (scan_job_targets: 6 MB heap, 11k rows, 175 MB index).
+        let bloated_queue = IndexBloatCandidate {
+            table: "scan_job_targets".into(),
+            index: "scan_job_targets_pkey".into(),
+            index_bytes: 175 * mib,
+            table_bytes: 6 * mib,
+            live_tuples: 11_000,
+            statistics_trusted: true,
+        };
+        assert!(bloated_queue.should_reindex());
+
+        // Large populated table with severe per-row bloat (metadata_candidates: 258 MB for 95k rows).
+        let bloated_large = IndexBloatCandidate {
+            table: "metadata_candidates".into(),
+            index: "idx_metadata_candidates_item".into(),
+            index_bytes: 258 * mib,
+            table_bytes: 1596 * mib,
+            live_tuples: 95_000,
+            statistics_trusted: true,
+        };
+        assert!(bloated_large.should_reindex());
+
+        // Healthy large index (~150 bytes/row on 1.24M rows) must not churn needlessly.
+        let healthy_large = IndexBloatCandidate {
+            table: "person_credits".into(),
+            index: "person_credits_pkey".into(),
+            index_bytes: 185 * mib,
+            table_bytes: 223 * mib,
+            live_tuples: 1_240_000,
+            statistics_trusted: true,
+        };
+        assert!(!healthy_large.should_reindex());
+
+        // Small index below 32 MiB floor is skipped.
+        let small = IndexBloatCandidate {
+            table: "catalog_outbox".into(),
+            index: "catalog_outbox_pkey".into(),
+            index_bytes: 4 * mib,
+            table_bytes: 32 * 1024,
+            live_tuples: 6,
+            statistics_trusted: true,
+        };
+        assert!(!small.should_reindex());
+    }
+
+    #[test]
+    fn table_compaction_targets_drained_and_severely_bloated_heaps_only() {
+        let mib = 1024 * 1024;
+        // Drained job item table still holding 280 MB of empty pages.
+        let drained = TableCompactionCandidate {
+            table: "danmaku_match_job_items".into(),
+            table_bytes: 280 * mib,
+            live_tuples: 100,
+            statistics_trusted: true,
+        };
+        assert!(drained.should_compact());
+
+        // Compacted metadata_candidates holding 1,596 MB for 95k rows (~17 KB/row).
+        let severely_bloated = TableCompactionCandidate {
+            table: "metadata_candidates".into(),
+            table_bytes: 1596 * mib,
+            live_tuples: 95_000,
+            statistics_trusted: true,
+        };
+        assert!(severely_bloated.should_compact());
+
+        // Healthy core catalog table (~2.7 KB/row for media_items) is not rewritten by VACUUM FULL.
+        let healthy_core = TableCompactionCandidate {
+            table: "media_items".into(),
+            table_bytes: 261 * mib,
+            live_tuples: 97_000,
+            statistics_trusted: true,
+        };
+        assert!(!healthy_core.should_compact());
+
+        // Untrusted statistics must never trigger VACUUM FULL.
+        let untrusted = TableCompactionCandidate {
+            table: "some_table".into(),
+            table_bytes: 200 * mib,
+            live_tuples: 0,
+            statistics_trusted: false,
+        };
+        assert!(!untrusted.should_compact());
     }
 }
