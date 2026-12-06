@@ -286,3 +286,62 @@ async fn the_surviving_availability_indexes_answer_the_dropped_indexes_predicate
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn redundant_fingerprint_stat_and_person_lookup_indexes_stay_consolidated()
+-> Result<(), Box<dyn std::error::Error>> {
+    let _serial = INDEX_SERIAL.lock().await;
+    let temp_dir = tempfile::tempdir()?;
+    let database = test_database(&temp_dir).await?;
+
+    for dropped in [
+        "idx_filesystem_entries_scan_fingerprint_stat_lookup",
+        "idx_person_credits_person_lookup",
+    ] {
+        let count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = ?",
+        )
+        .bind(dropped)
+        .fetch_one(database.pool())
+        .await?;
+        assert_eq!(count, 0, "{dropped} should stay dropped");
+    }
+
+    let columns: Vec<String> = sqlx::query_scalar(
+        "SELECT name FROM pragma_index_info('idx_person_credits_person_item') ORDER BY seqno",
+    )
+    .fetch_all(database.pool())
+    .await?;
+    assert_eq!(
+        columns,
+        vec![
+            "person_type".to_owned(),
+            "person_id".to_owned(),
+            "provider".to_owned(),
+            "item_id".to_owned()
+        ]
+    );
+
+    for (label, sql) in [
+        (
+            "person_type + person_id lookup",
+            "EXPLAIN QUERY PLAN
+             SELECT item_id FROM person_credits INDEXED BY idx_person_credits_person_item
+             WHERE person_type = 'Actor' AND person_id = '12345'",
+        ),
+        (
+            "person_type + provider + person_id lookup",
+            "EXPLAIN QUERY PLAN
+             SELECT item_id FROM person_credits INDEXED BY idx_person_credits_person_item
+             WHERE person_type = 'Actor' AND provider = 'TMDB' AND person_id = '12345'",
+        ),
+    ] {
+        let plan = explain(&database, sql).await?;
+        assert!(
+            plan.iter()
+                .any(|detail| { detail.contains("COVERING INDEX idx_person_credits_person_item") }),
+            "{label} must run as a covering scan on idx_person_credits_person_item: {plan:?}"
+        );
+    }
+    Ok(())
+}
