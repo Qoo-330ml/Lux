@@ -1459,8 +1459,16 @@ impl Database {
                     is_external, is_default, is_forced
                  ) VALUES {values}"
             );
+            let compacted_details: Vec<Option<String>> = batch
+                .iter()
+                .map(|stream| {
+                    stream
+                        .details_json
+                        .and_then(crate::application::probe::compact_stream_details_json)
+                })
+                .collect();
             let mut statement = self.query(sqlx::AssertSqlSafe(query));
-            for stream in batch {
+            for (stream, details_json) in batch.iter().zip(compacted_details.iter()) {
                 statement = statement
                     .bind(Uuid::now_v7().to_string())
                     .bind(update.source_id)
@@ -1469,7 +1477,7 @@ impl Database {
                     .bind(stream.codec)
                     .bind(stream.language)
                     .bind(stream.title)
-                    .bind(stream.details_json)
+                    .bind(details_json.as_deref())
                     .bind(stream.external_path)
                     .bind(database_flag(stream.is_external))
                     .bind(database_flag(stream.is_default))
