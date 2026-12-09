@@ -493,6 +493,38 @@ mod dto_tests {
     }
 
     #[test]
+    fn local_media_source_emits_non_null_synthetic_path_and_preserves_strm_target() {
+        let local = catalog_source(None, Vec::new());
+        let local_json = emby_media_source_json_with_resolver("item-1", &local, false, false);
+        assert_eq!(local_json["Path"], "/media/item-1/Show.S01E02.mkv");
+
+        let mut nested_name = catalog_source(None, Vec::new());
+        nested_name.file_name = Some("/secret/host/dir/Episode 01.mp4".to_owned());
+        let nested_json =
+            emby_media_source_json_with_resolver("item-1", &nested_name, false, false);
+        assert_eq!(nested_json["Path"], "/media/item-1/Episode 01.mp4");
+
+        let mut without_file_name = catalog_source(Some("1080p"), Vec::new());
+        without_file_name.file_name = None;
+        let fallback_json =
+            emby_media_source_json_with_resolver("item-1", &without_file_name, false, false);
+        assert_eq!(fallback_json["Path"], "/media/item-1/1080p.mkv");
+
+        let mut strm = catalog_source(None, Vec::new());
+        strm.source_kind = "STRM_URL".to_owned();
+        strm.external_url = Some("https://cdn.example.invalid/video.mkv".to_owned());
+        let strm_json = emby_media_source_json_with_resolver("item-1", &strm, false, false);
+        assert_eq!(strm_json["Path"], "https://cdn.example.invalid/video.mkv");
+
+        let mut empty_strm = catalog_source(None, Vec::new());
+        empty_strm.source_kind = "STRM_URL".to_owned();
+        empty_strm.external_url = None;
+        let empty_strm_json =
+            emby_media_source_json_with_resolver("item-1", &empty_strm, false, false);
+        assert!(empty_strm_json["Path"].is_null());
+    }
+
+    #[test]
     fn internal_source_id_accepts_public_hex_uuid_and_foreign_identifiers() {
         let uuid = "0195f0a2-7c3b-7d21-9e44-0a1b2c3d4e5f";
         let public = super::emby_public_source_id(uuid, "STRM_URL");
