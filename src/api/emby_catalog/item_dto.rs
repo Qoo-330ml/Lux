@@ -661,6 +661,11 @@ pub(in super::super) fn emby_catalog_item_json_with_state_and_aspect_ratio(
                                     .map(Value::from)
                                     .unwrap_or(Value::Null),
                             );
+                            if source.source_kind == "LOCAL_FILE"
+                                && let Some(path) = emby_safe_media_source_path(item, source)
+                            {
+                                object.insert("Path".to_owned(), json!(path));
+                            }
                         }
                         value
                     })
@@ -947,6 +952,71 @@ pub(in super::super) fn emby_safe_path(
     format!("/media/{}/{title}.{container}", item.library_id)
 }
 
+fn emby_safe_media_source_file_name(raw: &str) -> Option<&str> {
+    raw.trim()
+        .rsplit(['/', '\\'])
+        .next()
+        .map(str::trim)
+        .filter(|value| !value.is_empty() && !matches!(*value, "." | ".."))
+}
+
+fn emby_fallback_media_source_path(
+    scope_id: &str,
+    source: &CatalogSource,
+    media_source_name: &str,
+) -> String {
+    if let Some(file_name) = source
+        .file_name
+        .as_deref()
+        .and_then(emby_safe_media_source_file_name)
+    {
+        return format!("/media/{scope_id}/{file_name}");
+    }
+    let label = emby_safe_media_source_file_name(media_source_name).unwrap_or("Default");
+    let container = source
+        .container
+        .as_deref()
+        .map(emby_container_name)
+        .filter(|value| {
+            !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_alphanumeric())
+        });
+    if let Some(container) = container {
+        let suffix = format!(".{container}");
+        let already_suffixed = label
+            .get(label.len().saturating_sub(suffix.len())..)
+            .is_some_and(|tail| tail.eq_ignore_ascii_case(&suffix));
+        if !already_suffixed {
+            return format!("/media/{scope_id}/{label}.{container}");
+        }
+    }
+    format!("/media/{scope_id}/{label}")
+}
+
+/// Builds the Emby `MediaSourceInfo.Path` value for an item's media source.
+///
+/// STRM sources preserve their raw external target so downstream Emby 302
+/// proxies continue to inspect the playback target directly. Local files have
+/// no `external_url`, and emitting `null` causes strict Emby clients (such as
+/// Filmly) to fail while deserializing episode and playback payloads. Reuse the
+/// synthetic `/media/{library_id}/...` shape from `emby_safe_path` so host
+/// filesystem paths stay hidden.
+pub(in super::super) fn emby_safe_media_source_path(
+    item: &CatalogItem,
+    source: &CatalogSource,
+) -> Option<String> {
+    if source.source_kind != "LOCAL_FILE" {
+        return source.external_url.clone();
+    }
+    if let Some(file_name) = source
+        .file_name
+        .as_deref()
+        .and_then(emby_safe_media_source_file_name)
+    {
+        return Some(format!("/media/{}/{file_name}", item.library_id));
+    }
+    Some(emby_safe_path(item, Some(source)))
+}
+
 /// Reads a video stream dimension (Width or Height) from the default source's
 /// probe details, matching Emby's per-item Width/Height fields.
 pub(in super::super) fn emby_video_stream_dimension(
@@ -1146,6 +1216,15 @@ pub(in super::super) fn emby_media_source_json_with_resolver_and_chapters(
                 .filter(|value| !value.trim().is_empty())
         })
         .unwrap_or("Default");
+    let media_source_path = if source.source_kind == "LOCAL_FILE" {
+        Some(emby_fallback_media_source_path(
+            &public_item_id,
+            source,
+            media_source_name,
+        ))
+    } else {
+        source.external_url.clone()
+    };
     let mut value = json!({
         "Id": emby_public_source_id(&source.id, &source.source_kind),
         "ItemId": public_item_id,
@@ -1160,7 +1239,7 @@ pub(in super::super) fn emby_media_source_json_with_resolver_and_chapters(
         "Size": source.size,
         "Bitrate": source.bitrate,
         "RunTimeTicks": source.duration_ticks,
-        "Path": source.external_url,
+        "Path": media_source_path,
         "IsDefault": source.is_default,
         "Protocol": if is_remote_playback { "Http" } else { "File" },
         "Type": "Default",

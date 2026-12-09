@@ -632,5 +632,71 @@ async fn emby_mixed_mkv_and_strm_seasons_only_expose_strm_season_paths()
     )
     .await?;
     assert!(without_path["Items"][0].get("Path").is_none());
+
+    // Local episodes must expose a non-null synthetic MediaSources[].Path
+    // without leaking the host filesystem root, while STRM episodes keep
+    // their raw external target URL.
+    let episodes = get_json(
+        &client,
+        &token,
+        &format!("{base_url}/Shows/{series_id}/Episodes"),
+        &[
+            ("UserId", user_id.as_str()),
+            ("Fields", "Path,MediaSources"),
+        ],
+    )
+    .await?;
+    let episodes_by_season: HashMap<i64, Value> = episodes["Items"]
+        .as_array()
+        .ok_or("episodes array")?
+        .iter()
+        .filter_map(|item| Some((item["ParentIndexNumber"].as_i64()?, item.clone())))
+        .collect();
+    let local_episode = &episodes_by_season[&1];
+    let strm_episode = &episodes_by_season[&2];
+    let expected_local_source_path = format!("/media/{library_id}/Mixed Show.S01E01.mkv");
+    let canonical_root_str = canonical_root.to_string_lossy();
+    assert_eq!(
+        local_episode["MediaSources"][0]["Path"],
+        expected_local_source_path
+    );
+    assert!(
+        !local_episode["MediaSources"][0]["Path"]
+            .as_str()
+            .unwrap_or("")
+            .contains(canonical_root_str.as_ref())
+    );
+    assert_eq!(
+        strm_episode["MediaSources"][0]["Path"],
+        "https://cdn.example.invalid/mixed/s02e01.mkv"
+    );
+
+    let local_episode_id = local_episode["Id"].as_str().ok_or("local episode id")?;
+    let local_episode_detail = get_json(
+        &client,
+        &token,
+        &format!("{base_url}/Users/{user_id}/Items/{local_episode_id}"),
+        &[],
+    )
+    .await?;
+    assert_eq!(
+        local_episode_detail["MediaSources"][0]["Path"],
+        expected_local_source_path
+    );
+
+    let playback_response = client
+        .post(format!(
+            "{base_url}/Items/{local_episode_id}/PlaybackInfo?UserId={user_id}"
+        ))
+        .header("X-Emby-Token", &token)
+        .json(&serde_json::json!({}))
+        .send()
+        .await?;
+    assert_eq!(playback_response.status(), reqwest::StatusCode::OK);
+    let playback_body: Value = playback_response.json().await?;
+    assert_eq!(
+        playback_body["MediaSources"][0]["Path"],
+        expected_local_source_path
+    );
     Ok(())
 }

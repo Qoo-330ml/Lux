@@ -272,6 +272,12 @@ pub(in super::super) async fn emby_playback_info(
                         .map(Value::from)
                         .unwrap_or(Value::Null),
                 );
+                if source.source_kind == "LOCAL_FILE"
+                    && let Some(path) =
+                        super::emby_catalog::emby_safe_media_source_path(source_item, source)
+                {
+                    object.insert("Path".to_owned(), json!(path));
+                }
                 if source_can_transcode {
                     // Emby advertises the device's available transcoding
                     // profiles even when direct play wins this request.
