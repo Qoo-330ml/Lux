@@ -244,11 +244,12 @@ pub(in super::super) async fn emby_playback_info(
     let media_sources = sources
         .into_iter()
         .map(|(source_item, source)| {
-            let mut value = emby_media_source_json_with_resolver(
-                &source_item.id,
+            let mut value = super::emby_catalog::emby_media_source_json_for_item(
+                source_item,
                 source,
                 true,
                 strm_resolver_available,
+                true,
             );
             let source_transcode_session = transcode_session
                 .as_ref()
@@ -272,12 +273,6 @@ pub(in super::super) async fn emby_playback_info(
                         .map(Value::from)
                         .unwrap_or(Value::Null),
                 );
-                if source.source_kind == "LOCAL_FILE"
-                    && let Some(path) =
-                        super::emby_catalog::emby_safe_media_source_path(source_item, source)
-                {
-                    object.insert("Path".to_owned(), json!(path));
-                }
                 if source_can_transcode {
                     // Emby advertises the device's available transcoding
                     // profiles even when direct play wins this request.

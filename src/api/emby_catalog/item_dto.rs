@@ -647,8 +647,8 @@ pub(in super::super) fn emby_catalog_item_json_with_state_and_aspect_ratio(
                 item.media_sources
                     .iter()
                     .map(|source| {
-                        let mut value = emby_media_source_json_with_resolver_and_chapters(
-                            &item.id,
+                        let mut value = emby_media_source_json_for_item(
+                            item,
                             source,
                             include_media_streams,
                             false,
@@ -661,11 +661,6 @@ pub(in super::super) fn emby_catalog_item_json_with_state_and_aspect_ratio(
                                     .map(Value::from)
                                     .unwrap_or(Value::Null),
                             );
-                            if source.source_kind == "LOCAL_FILE"
-                                && let Some(path) = emby_safe_media_source_path(item, source)
-                            {
-                                object.insert("Path".to_owned(), json!(path));
-                            }
                         }
                         value
                     })
@@ -928,8 +923,8 @@ pub(in super::super) fn emby_playback_container_name(container: &str) -> &str {
 }
 
 /// Fallback path for Emby item DTOs. Authorized STRM DTOs replace this label
-/// with the indexed `.strm` filesystem path; media-source paths remain the
-/// external playback target.
+/// with the indexed `.strm` filesystem path; STRM media-source paths keep the
+/// raw external playback target while local media sources use synthetic paths.
 pub(in super::super) fn emby_safe_path(
     item: &CatalogItem,
     default_source: Option<&CatalogSource>,
@@ -952,6 +947,29 @@ pub(in super::super) fn emby_safe_path(
     format!("/media/{}/{title}.{container}", item.library_id)
 }
 
+fn emby_media_source_display_name(source: &CatalogSource) -> &str {
+    // Emby clients display the media filename as the source label. Keep the
+    // quality and edition labels available in their dedicated DTO fields and
+    // use them only when no filename is available.
+    source
+        .file_name
+        .as_deref()
+        .filter(|value| !value.trim().is_empty())
+        .or_else(|| {
+            source
+                .edition_name
+                .as_deref()
+                .filter(|value| !value.trim().is_empty())
+        })
+        .or_else(|| {
+            source
+                .quality_label
+                .as_deref()
+                .filter(|value| !value.trim().is_empty())
+        })
+        .unwrap_or("Default")
+}
+
 fn emby_safe_media_source_file_name(raw: &str) -> Option<&str> {
     raw.trim()
         .rsplit(['/', '\\'])
@@ -960,49 +978,10 @@ fn emby_safe_media_source_file_name(raw: &str) -> Option<&str> {
         .filter(|value| !value.is_empty() && !matches!(*value, "." | ".."))
 }
 
-fn emby_fallback_media_source_path(
+fn emby_synthetic_media_source_path(
     scope_id: &str,
     source: &CatalogSource,
-    media_source_name: &str,
-) -> String {
-    if let Some(file_name) = source
-        .file_name
-        .as_deref()
-        .and_then(emby_safe_media_source_file_name)
-    {
-        return format!("/media/{scope_id}/{file_name}");
-    }
-    let label = emby_safe_media_source_file_name(media_source_name).unwrap_or("Default");
-    let container = source
-        .container
-        .as_deref()
-        .map(emby_container_name)
-        .filter(|value| {
-            !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_alphanumeric())
-        });
-    if let Some(container) = container {
-        let suffix = format!(".{container}");
-        let already_suffixed = label
-            .get(label.len().saturating_sub(suffix.len())..)
-            .is_some_and(|tail| tail.eq_ignore_ascii_case(&suffix));
-        if !already_suffixed {
-            return format!("/media/{scope_id}/{label}.{container}");
-        }
-    }
-    format!("/media/{scope_id}/{label}")
-}
-
-/// Builds the Emby `MediaSourceInfo.Path` value for an item's media source.
-///
-/// STRM sources preserve their raw external target so downstream Emby 302
-/// proxies continue to inspect the playback target directly. Local files have
-/// no `external_url`, and emitting `null` causes strict Emby clients (such as
-/// Filmly) to fail while deserializing episode and playback payloads. Reuse the
-/// synthetic `/media/{library_id}/...` shape from `emby_safe_path` so host
-/// filesystem paths stay hidden.
-pub(in super::super) fn emby_safe_media_source_path(
-    item: &CatalogItem,
-    source: &CatalogSource,
+    preferred_fallback_label: Option<&str>,
 ) -> Option<String> {
     if source.source_kind != "LOCAL_FILE" {
         return source.external_url.clone();
@@ -1012,9 +991,44 @@ pub(in super::super) fn emby_safe_media_source_path(
         .as_deref()
         .and_then(emby_safe_media_source_file_name)
     {
-        return Some(format!("/media/{}/{file_name}", item.library_id));
+        return Some(format!("/media/{scope_id}/{file_name}"));
     }
-    Some(emby_safe_path(item, Some(source)))
+    let label = preferred_fallback_label
+        .and_then(emby_safe_media_source_file_name)
+        .or_else(|| emby_safe_media_source_file_name(emby_media_source_display_name(source)))
+        .unwrap_or("Default");
+    let container = source
+        .container
+        .as_deref()
+        .map(emby_playback_container_name)
+        .filter(|value| {
+            !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_alphanumeric())
+        });
+    if let Some(container) = container {
+        let suffix = format!(".{container}");
+        let already_suffixed = label
+            .get(label.len().saturating_sub(suffix.len())..)
+            .is_some_and(|tail| tail.eq_ignore_ascii_case(&suffix));
+        if !already_suffixed {
+            return Some(format!("/media/{scope_id}/{label}.{container}"));
+        }
+    }
+    Some(format!("/media/{scope_id}/{label}"))
+}
+
+/// Builds the Emby `MediaSourceInfo.Path` value for an item's media source.
+///
+/// STRM sources preserve their raw external target so downstream Emby 302
+/// proxies continue to inspect the playback target directly. Local files have
+/// no `external_url`, and emitting `null` causes strict Emby clients (such as
+/// Filmly) to fail while deserializing episode and playback payloads. Reuse the
+/// synthetic `/media/{library_id}/...` shape so host filesystem paths stay
+/// hidden and unprobed local files never receive a misleading `.strm` suffix.
+pub(in super::super) fn emby_safe_media_source_path(
+    item: &CatalogItem,
+    source: &CatalogSource,
+) -> Option<String> {
+    emby_synthetic_media_source_path(&item.library_id, source, Some(item.title.as_str()))
 }
 
 /// Reads a video stream dimension (Width or Height) from the default source's
@@ -1103,6 +1117,7 @@ pub(in super::super) fn emby_provider_ids(
         .collect()
 }
 
+#[cfg(test)]
 pub(in super::super) fn emby_media_source_json_with_resolver(
     item_id: &str,
     source: &crate::application::catalog::CatalogSource,
@@ -1148,9 +1163,48 @@ pub(in super::super) fn emby_source_runtime_ticks(
         .or_else(|| emby_item_runtime_ticks(item))
 }
 
+pub(in super::super) fn emby_media_source_json_for_item(
+    item: &CatalogItem,
+    source: &crate::application::catalog::CatalogSource,
+    include_media_streams: bool,
+    strm_resolver_available: bool,
+    include_chapters: bool,
+) -> Value {
+    let media_source_path = emby_safe_media_source_path(item, source);
+    emby_media_source_json_with_path(
+        &item.id,
+        source,
+        media_source_path,
+        include_media_streams,
+        strm_resolver_available,
+        include_chapters,
+    )
+}
+
+#[cfg(test)]
 pub(in super::super) fn emby_media_source_json_with_resolver_and_chapters(
     item_id: &str,
     source: &crate::application::catalog::CatalogSource,
+    include_media_streams: bool,
+    strm_resolver_available: bool,
+    include_chapters: bool,
+) -> Value {
+    let public_item_id = emby_public_id(item_id);
+    let media_source_path = emby_synthetic_media_source_path(&public_item_id, source, None);
+    emby_media_source_json_with_path(
+        item_id,
+        source,
+        media_source_path,
+        include_media_streams,
+        strm_resolver_available,
+        include_chapters,
+    )
+}
+
+fn emby_media_source_json_with_path(
+    item_id: &str,
+    source: &crate::application::catalog::CatalogSource,
+    media_source_path: Option<String>,
     include_media_streams: bool,
     strm_resolver_available: bool,
     include_chapters: bool,
@@ -1196,35 +1250,7 @@ pub(in super::super) fn emby_media_source_json_with_resolver_and_chapters(
         })
         .map(|stream| stream.index)
         .unwrap_or(-1);
-    // Emby clients display the media filename as the source label. Keep the
-    // quality and edition labels available in their dedicated DTO fields and
-    // use them only when no filename is available.
-    let media_source_name = source
-        .file_name
-        .as_deref()
-        .filter(|value| !value.trim().is_empty())
-        .or_else(|| {
-            source
-                .edition_name
-                .as_deref()
-                .filter(|value| !value.trim().is_empty())
-        })
-        .or_else(|| {
-            source
-                .quality_label
-                .as_deref()
-                .filter(|value| !value.trim().is_empty())
-        })
-        .unwrap_or("Default");
-    let media_source_path = if source.source_kind == "LOCAL_FILE" {
-        Some(emby_fallback_media_source_path(
-            &public_item_id,
-            source,
-            media_source_name,
-        ))
-    } else {
-        source.external_url.clone()
-    };
+    let media_source_name = emby_media_source_display_name(source);
     let mut value = json!({
         "Id": emby_public_source_id(&source.id, &source.source_kind),
         "ItemId": public_item_id,

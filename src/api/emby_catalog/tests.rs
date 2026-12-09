@@ -87,10 +87,10 @@ mod dto_tests {
     use super::{
         EmbyItemsQuery, catalog_filter_from_emby, catalog_filter_from_values,
         emby_media_source_json_with_resolver, emby_media_stream_json, emby_media_type,
-        emby_page_params, emby_playback_container_name,
+        emby_page_params, emby_playback_container_name, emby_safe_media_source_path,
     };
 
-    use crate::application::catalog::{CatalogSort, CatalogSource, CatalogStream};
+    use crate::application::catalog::{CatalogItem, CatalogSort, CatalogSource, CatalogStream};
 
     /// Yamby's home screen asks for a library's newest items as
     /// `Items/Latest?EnableImageTypes=…&Fields=…&GroupItems=true&MediaTypes=Video&Limit=16&ParentId=…`
@@ -506,6 +506,7 @@ mod dto_tests {
 
         let mut without_file_name = catalog_source(Some("1080p"), Vec::new());
         without_file_name.file_name = None;
+        without_file_name.container = Some("matroska".to_owned());
         let fallback_json =
             emby_media_source_json_with_resolver("item-1", &without_file_name, false, false);
         assert_eq!(fallback_json["Path"], "/media/item-1/1080p.mkv");
@@ -522,6 +523,111 @@ mod dto_tests {
         let empty_strm_json =
             emby_media_source_json_with_resolver("item-1", &empty_strm, false, false);
         assert!(empty_strm_json["Path"].is_null());
+    }
+
+    fn catalog_item(title: &str, media_sources: Vec<CatalogSource>) -> CatalogItem {
+        CatalogItem {
+            id: "item-1".to_owned(),
+            library_id: "lib-1".to_owned(),
+            item_type: "EPISODE".to_owned(),
+            parent_id: None,
+            series_id: None,
+            series_name: None,
+            season_number: Some(1),
+            episode_number: Some(1),
+            title: title.to_owned(),
+            sort_title: title.to_owned(),
+            original_title: None,
+            overview: None,
+            premiere_date: None,
+            last_air_date: None,
+            status: None,
+            original_language: None,
+            provider_ids: BTreeMap::new(),
+            season_count: None,
+            episode_count: None,
+            production_year: None,
+            rating: None,
+            rating_source: None,
+            runtime_ticks: None,
+            added_at: 0,
+            updated_at: 0,
+            poster_image_tag: None,
+            series_primary_image_tag: None,
+            series_fanart_image_tags: Vec::new(),
+            series_logo_image_tag: None,
+            series_thumb_image_tag: None,
+            fanart_image_tag: None,
+            fanart_image_tags: Vec::new(),
+            thumb_image_tag: None,
+            logo_image_tag: None,
+            banner_image_tag: None,
+            disc_image_tag: None,
+            art_image_tag: None,
+            wallpaper_image_tag: None,
+            media_sources,
+            has_recent_playback: false,
+            recent_arrival_rank: None,
+        }
+    }
+
+    #[test]
+    fn safe_media_source_path_normalizes_fallback_containers_and_avoids_strm_extension() {
+        let item = catalog_item("Pilot", Vec::new());
+
+        let local = catalog_source(None, Vec::new());
+        assert_eq!(
+            emby_safe_media_source_path(&item, &local).as_deref(),
+            Some("/media/lib-1/Show.S01E02.mkv")
+        );
+
+        let mut windows_host = catalog_source(None, Vec::new());
+        windows_host.file_name = Some(r"C:\secret\host\Episode 02.mkv".to_owned());
+        assert_eq!(
+            emby_safe_media_source_path(&item, &windows_host).as_deref(),
+            Some("/media/lib-1/Episode 02.mkv")
+        );
+
+        let mut unprobed = catalog_source(None, Vec::new());
+        unprobed.file_name = None;
+        unprobed.container = None;
+        assert_eq!(
+            emby_safe_media_source_path(&item, &unprobed).as_deref(),
+            Some("/media/lib-1/Pilot")
+        );
+
+        let mut composite_container = catalog_source(None, Vec::new());
+        composite_container.file_name = Some("..".to_owned());
+        composite_container.container = Some("matroska,webm".to_owned());
+        assert_eq!(
+            emby_safe_media_source_path(&item, &composite_container).as_deref(),
+            Some("/media/lib-1/Pilot.mkv")
+        );
+
+        let mut matroska_container = catalog_source(None, Vec::new());
+        matroska_container.file_name = None;
+        matroska_container.container = Some("matroska".to_owned());
+        assert_eq!(
+            emby_safe_media_source_path(&item, &matroska_container).as_deref(),
+            Some("/media/lib-1/Pilot.mkv")
+        );
+
+        let traversal_title = catalog_item("..", Vec::new());
+        let mut with_edition = catalog_source(None, Vec::new());
+        with_edition.file_name = None;
+        with_edition.edition_name = Some("Director Cut".to_owned());
+        assert_eq!(
+            emby_safe_media_source_path(&traversal_title, &with_edition).as_deref(),
+            Some("/media/lib-1/Director Cut.mkv")
+        );
+
+        let mut strm = catalog_source(None, Vec::new());
+        strm.source_kind = "STRM_URL".to_owned();
+        strm.external_url = Some("https://cdn.example.invalid/video.mkv".to_owned());
+        assert_eq!(
+            emby_safe_media_source_path(&item, &strm).as_deref(),
+            Some("https://cdn.example.invalid/video.mkv")
+        );
     }
 
     #[test]
