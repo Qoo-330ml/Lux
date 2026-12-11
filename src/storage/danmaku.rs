@@ -229,7 +229,14 @@ impl Database {
                 status = excluded.status,
                 error_code = excluded.error_code,
                 last_checked_at = unixepoch(),
-                updated_at = unixepoch()",
+                updated_at = unixepoch()
+             WHERE danmaku_tracks.relative_path IS DISTINCT FROM excluded.relative_path
+                OR danmaku_tracks.provider IS DISTINCT FROM excluded.provider
+                OR danmaku_tracks.provider_anime_id IS DISTINCT FROM excluded.provider_anime_id
+                OR danmaku_tracks.provider_episode_id IS DISTINCT FROM excluded.provider_episode_id
+                OR danmaku_tracks.fingerprint IS DISTINCT FROM excluded.fingerprint
+                OR danmaku_tracks.status IS DISTINCT FROM excluded.status
+                OR danmaku_tracks.error_code IS DISTINCT FROM excluded.error_code",
         )
         .bind(track.id)
         .bind(track.media_source_id)
@@ -769,25 +776,32 @@ impl Database {
         .map_err(self.sqlx_err())
     }
 
-    pub(crate) async fn increment_danmaku_match_progress(
+    pub(crate) async fn increment_danmaku_match_progress_batch(
         &self,
         job_id: &str,
-        success: bool,
-        skipped: bool,
-        failed: bool,
+        success_delta: i64,
+        skipped_delta: i64,
+        failed_delta: i64,
     ) -> Result<(), StorageError> {
+        let processed_delta = success_delta
+            .saturating_add(skipped_delta)
+            .saturating_add(failed_delta);
+        if processed_delta <= 0 {
+            return Ok(());
+        }
         self.query(
             "UPDATE danmaku_match_jobs
-             SET processed_count = processed_count + 1,
+             SET processed_count = processed_count + ?,
                  success_count = success_count + ?,
                  skipped_count = skipped_count + ?,
                  failed_count = failed_count + ?,
                  updated_at = unixepoch()
              WHERE id = ?",
         )
-        .bind(i64::from(success))
-        .bind(i64::from(skipped))
-        .bind(i64::from(failed))
+        .bind(processed_delta)
+        .bind(success_delta)
+        .bind(skipped_delta)
+        .bind(failed_delta)
         .bind(job_id)
         .execute(&self.pool)
         .await

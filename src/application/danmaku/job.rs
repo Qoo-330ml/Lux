@@ -330,6 +330,7 @@ impl DanmakuService {
         let mut workers: JoinSet<Result<Option<WorkerResult>, StorageError>> = JoinSet::new();
         let mut cancelled = false;
         let mut items_since_cancel_check = DANMAKU_CANCEL_CHECK_INTERVAL;
+        let mut progress = DanmakuProgressBatch::default();
 
         loop {
             let items = self
@@ -352,7 +353,7 @@ impl DanmakuService {
                     items_since_cancel_check = 0;
                 }
                 while workers.len() >= concurrency {
-                    self.finish_worker(&job.id, workers.join_next().await)
+                    self.finish_worker(&job.id, workers.join_next().await, &mut progress)
                         .await?;
                 }
                 let source = match (item.root_path, item.relative_path) {
@@ -411,13 +412,15 @@ impl DanmakuService {
                 items_since_cancel_check = items_since_cancel_check.saturating_add(1);
             }
             while !workers.is_empty() {
-                self.finish_worker(&job.id, workers.join_next().await)
+                self.finish_worker(&job.id, workers.join_next().await, &mut progress)
                     .await?;
             }
+            self.flush_danmaku_progress(&job.id, &mut progress).await?;
             if cancelled {
                 break;
             }
         }
+        self.flush_danmaku_progress(&job.id, &mut progress).await?;
         if cancelled
             || self
                 .database
@@ -453,6 +456,7 @@ impl DanmakuService {
         &self,
         job_id: &str,
         result: Option<Result<Result<Option<WorkerResult>, StorageError>, tokio::task::JoinError>>,
+        progress: &mut DanmakuProgressBatch,
     ) -> Result<(), DanmakuServiceError> {
         let Some(result) = result else {
             return Ok(());
@@ -491,15 +495,58 @@ impl DanmakuService {
                 result.error_message,
             )
             .await?;
+        progress.record(
+            result.success,
+            result.skipped,
+            !result.success && !result.skipped,
+        );
+        if progress.total() >= DANMAKU_PROGRESS_FLUSH_BATCH {
+            self.flush_danmaku_progress(job_id, progress).await?;
+        }
+        Ok(())
+    }
+
+    async fn flush_danmaku_progress(
+        &self,
+        job_id: &str,
+        progress: &mut DanmakuProgressBatch,
+    ) -> Result<(), DanmakuServiceError> {
+        if progress.total() == 0 {
+            return Ok(());
+        }
+        let batch = std::mem::take(progress);
         self.database
-            .increment_danmaku_match_progress(
+            .increment_danmaku_match_progress_batch(
                 job_id,
-                result.success,
-                result.skipped,
-                !result.success && !result.skipped,
+                batch.success,
+                batch.skipped,
+                batch.failed,
             )
             .await?;
         Ok(())
+    }
+}
+
+const DANMAKU_PROGRESS_FLUSH_BATCH: i64 = 16;
+
+#[derive(Default)]
+struct DanmakuProgressBatch {
+    success: i64,
+    skipped: i64,
+    failed: i64,
+}
+
+impl DanmakuProgressBatch {
+    fn record(&mut self, success: bool, skipped: bool, failed: bool) {
+        self.success = self.success.saturating_add(i64::from(success));
+        self.skipped = self.skipped.saturating_add(i64::from(skipped));
+        self.failed = self.failed.saturating_add(i64::from(failed));
+    }
+
+    fn total(&self) -> i64 {
+        self.success
+            .saturating_add(self.skipped)
+            .saturating_add(self.failed)
     }
 }
 

@@ -437,7 +437,27 @@ impl Database {
                     status = excluded.status,
                     last_checked_at = excluded.last_checked_at,
                     last_success_at = excluded.last_success_at,
-                    next_retry_at = excluded.next_retry_at,
+                    next_retry_at = CASE
+                        WHEN excluded.status = 'FAILED'
+                         AND chapter_detection_source_states.status = 'FAILED'
+                         AND chapter_detection_source_states.last_checked_at IS NOT NULL
+                         AND chapter_detection_source_states.next_retry_at IS NOT NULL
+                         AND chapter_detection_source_states.next_retry_at
+                             > chapter_detection_source_states.last_checked_at
+                        THEN excluded.last_checked_at + CASE
+                            WHEN (chapter_detection_source_states.next_retry_at
+                                  - chapter_detection_source_states.last_checked_at) * 2
+                                 > 1209600
+                            THEN 1209600
+                            WHEN (chapter_detection_source_states.next_retry_at
+                                  - chapter_detection_source_states.last_checked_at) * 2
+                                 < 86400
+                            THEN 86400
+                            ELSE (chapter_detection_source_states.next_retry_at
+                                  - chapter_detection_source_states.last_checked_at) * 2
+                        END
+                        ELSE excluded.next_retry_at
+                    END,
                     error = excluded.error,
                     intro_fingerprint = excluded.intro_fingerprint,
                     credits_fingerprint = excluded.credits_fingerprint,

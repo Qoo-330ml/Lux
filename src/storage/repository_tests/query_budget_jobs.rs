@@ -3227,6 +3227,202 @@ async fn chapter_detection_outcomes_commit_status_state_and_progress_as_one_batc
 }
 
 #[tokio::test]
+async fn chapter_detection_consecutive_failures_back_off_exponentially_up_to_14_days() {
+    let temp_dir = tempfile::tempdir().expect("temporary directory");
+    let config = Config {
+        http_addr: "127.0.0.1:0".parse().expect("test address"),
+        config_dir: temp_dir.path().join("config"),
+    };
+    let database = Database::connect(&config).await.expect("database");
+    sqlx::query("INSERT INTO libraries (id, name, kind) VALUES ('lib-ch', 'Shows', 'SERIES')")
+        .execute(database.pool())
+        .await
+        .expect("library");
+    sqlx::query("INSERT INTO library_roots (id, library_id, canonical_path, display_path, is_available, is_writable) VALUES ('root-ch', 'lib-ch', '/m', '/m', 1, 1)")
+        .execute(database.pool())
+        .await
+        .expect("root");
+    sqlx::query(
+        "INSERT INTO media_items (id, library_id, item_type, title, sort_title, identification_status)
+         VALUES ('ep-ch', 'lib-ch', 'EPISODE', 'Ep 1', 'ep 1', 'ONLINE_CONFIRMED')",
+    )
+    .execute(database.pool())
+    .await
+    .expect("item");
+    sqlx::query(
+        "INSERT INTO filesystem_entries (id, library_root_id, relative_path, entry_kind, size, modified_at, last_seen_generation)
+         VALUES ('fe-ch', 'root-ch', 'ep1.strm', 'FILE', 1, 1, 'gen')",
+    )
+    .execute(database.pool())
+    .await
+    .expect("fe");
+    sqlx::query(
+        "INSERT INTO media_sources (id, item_id, source_kind, filesystem_entry_id)
+         VALUES ('src-ch', 'ep-ch', 'STRM_URL', 'fe-ch')",
+    )
+    .execute(database.pool())
+    .await
+    .expect("source");
+    database
+        .create_chapter_detection_job(NewChapterDetectionJob {
+            id: "job-ch",
+            library_id: "lib-ch",
+            plugin_id: "builtin",
+            concurrency: 1,
+            intro_window_seconds: 15,
+            credits_window_seconds: 15,
+            match_threshold: 0.8,
+            total_count: 1,
+        })
+        .await
+        .expect("job");
+
+    let mut now = 1_000_000_i64;
+    let mut observed_intervals = Vec::new();
+    for _ in 0..6 {
+        database
+            .apply_chapter_detection_outcomes(
+                "job-ch",
+                "builtin",
+                &[ChapterDetectionOutcomeUpdate {
+                    source_id: "src-ch".to_owned(),
+                    status: "FAILED".to_owned(),
+                    error: Some("upstream timeout".to_owned()),
+                    source_state: Some(ChapterDetectionSourceStateUpdate {
+                        input_fingerprint: vec![7],
+                        status: "FAILED".to_owned(),
+                        last_checked_at: now,
+                        last_success_at: None,
+                        next_retry_at: Some(now + 86_400),
+                        error: Some("upstream timeout".to_owned()),
+                        intro_fingerprint: None,
+                        credits_fingerprint: None,
+                    }),
+                }],
+                None,
+                1,
+            )
+            .await
+            .expect("apply failure");
+        let next_retry_at: i64 = sqlx::query_scalar(
+            "SELECT next_retry_at FROM chapter_detection_source_states
+             WHERE source_id = 'src-ch' AND plugin_id = 'builtin'",
+        )
+        .fetch_one(database.pool())
+        .await
+        .expect("next_retry_at");
+        observed_intervals.push(next_retry_at - now);
+        now = next_retry_at;
+    }
+    assert_eq!(
+        observed_intervals,
+        vec![86_400, 172_800, 345_600, 691_200, 1_209_600, 1_209_600]
+    );
+}
+
+#[tokio::test]
+async fn danmaku_track_upsert_skips_redundant_writes_and_batches_progress() {
+    let temp_dir = tempfile::tempdir().expect("temporary directory");
+    let config = Config {
+        http_addr: "127.0.0.1:0".parse().expect("test address"),
+        config_dir: temp_dir.path().join("config"),
+    };
+    let database = Database::connect(&config).await.expect("database");
+    sqlx::query("INSERT INTO libraries (id, name, kind) VALUES ('lib-dm', 'Shows', 'SERIES')")
+        .execute(database.pool())
+        .await
+        .expect("library");
+    sqlx::query("INSERT INTO library_roots (id, library_id, canonical_path, display_path, is_available, is_writable) VALUES ('root-dm', 'lib-dm', '/m', '/m', 1, 1)")
+        .execute(database.pool())
+        .await
+        .expect("root");
+    sqlx::query(
+        "INSERT INTO media_items (id, library_id, item_type, title, sort_title, identification_status)
+         VALUES ('ep-dm', 'lib-dm', 'EPISODE', 'Ep 1', 'ep 1', 'ONLINE_CONFIRMED')",
+    )
+    .execute(database.pool())
+    .await
+    .expect("item");
+    sqlx::query(
+        "INSERT INTO filesystem_entries (id, library_root_id, relative_path, entry_kind, size, modified_at, last_seen_generation)
+         VALUES ('fe-dm', 'root-dm', 'ep1.strm', 'FILE', 1, 1, 'gen')",
+    )
+    .execute(database.pool())
+    .await
+    .expect("fe");
+    sqlx::query(
+        "INSERT INTO media_sources (id, item_id, source_kind, filesystem_entry_id)
+         VALUES ('src-dm', 'ep-dm', 'STRM_URL', 'fe-dm')",
+    )
+    .execute(database.pool())
+    .await
+    .expect("source");
+
+    database
+        .upsert_danmaku_track(crate::storage::NewDanmakuTrack {
+            id: "track-1",
+            media_source_id: "src-dm",
+            relative_path: "ep1.xml",
+            provider: Some("dandanplay"),
+            provider_anime_id: Some("100"),
+            provider_episode_id: Some("1001"),
+            fingerprint: Some(b"fp-1"),
+            status: "READY",
+            error_code: None,
+        })
+        .await
+        .expect("initial upsert");
+    sqlx::query("UPDATE danmaku_tracks SET updated_at = 123 WHERE media_source_id = 'src-dm'")
+        .execute(database.pool())
+        .await
+        .expect("pin updated_at");
+    database
+        .upsert_danmaku_track(crate::storage::NewDanmakuTrack {
+            id: "track-2",
+            media_source_id: "src-dm",
+            relative_path: "ep1.xml",
+            provider: Some("dandanplay"),
+            provider_anime_id: Some("100"),
+            provider_episode_id: Some("1001"),
+            fingerprint: Some(b"fp-1"),
+            status: "READY",
+            error_code: None,
+        })
+        .await
+        .expect("redundant upsert");
+    let updated_at: i64 = sqlx::query_scalar(
+        "SELECT updated_at FROM danmaku_tracks WHERE media_source_id = 'src-dm'",
+    )
+    .fetch_one(database.pool())
+    .await
+    .expect("updated_at");
+    assert_eq!(updated_at, 123, "unchanged danmaku track must not rewrite row");
+
+    database
+        .create_danmaku_match_job(crate::storage::NewDanmakuMatchJob {
+            id: "dm-job",
+            library_id: "lib-dm",
+            overwrite: false,
+            concurrency: 2,
+        })
+        .await
+        .expect("create job");
+    database
+        .increment_danmaku_match_progress_batch("dm-job", 5, 3, 2)
+        .await
+        .expect("batch progress");
+    let job = database
+        .find_danmaku_match_job("dm-job")
+        .await
+        .expect("find job")
+        .expect("job exists");
+    assert_eq!(job.processed_count, 10);
+    assert_eq!(job.success_count, 5);
+    assert_eq!(job.skipped_count, 3);
+    assert_eq!(job.failed_count, 2);
+}
+
+#[tokio::test]
 async fn detected_media_chapters_are_inserted_in_one_bounded_batch()
 -> Result<(), Box<dyn std::error::Error>> {
     let temp_dir = tempfile::tempdir()?;
