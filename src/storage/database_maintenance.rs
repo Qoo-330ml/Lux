@@ -25,11 +25,11 @@ const PG_REINDEX_BYTES_PER_LIVE_TUPLE: i64 = 512;
 /// Minimum heap size (32 MiB) to compact a near-empty table (`<= 5,000` live tuples).
 const PG_COMPACT_EMPTY_TABLE_MIN_BYTES: i64 = 32 * 1024 * 1024;
 const PG_COMPACT_EMPTY_TABLE_MAX_LIVE_TUPLES: i64 = 5_000;
-/// Minimum heap size (128 MiB) and bloat ratio (2.5x live payload with >= 100 MiB wasted) to
-/// compact a populated table that accumulated dead-page holes (for example after bulk pruning or
-/// heavy historical non-HOT updates).
-const PG_COMPACT_BLOATED_TABLE_MIN_BYTES: i64 = 128 * 1024 * 1024;
-const PG_COMPACT_MIN_WASTED_BYTES: i64 = 100 * 1024 * 1024;
+/// Minimum heap size (64 MiB) and bloat ratio (2.5x live payload with >= 48 MiB wasted) to
+/// compact a populated table that accumulated dead-page holes (for example after bulk pruning,
+/// payload compaction, or heavy historical non-HOT updates).
+const PG_COMPACT_BLOATED_TABLE_MIN_BYTES: i64 = 64 * 1024 * 1024;
+const PG_COMPACT_MIN_WASTED_BYTES: i64 = 48 * 1024 * 1024;
 /// Fallback per-row bloat ceiling (4 KiB) used when `pg_stats` width is unavailable.
 const PG_COMPACT_BYTES_PER_LIVE_TUPLE: i64 = 4_096;
 /// Approximate per-tuple overhead in PostgreSQL heap pages (24B HeapTupleHeader + 4B line pointer).
@@ -40,6 +40,9 @@ const PG_COMPACT_LOCK_TIMEOUT: &str = "SET lock_timeout = '2s'";
 const PG_RESET_LOCK_TIMEOUT: &str = "RESET lock_timeout";
 /// Default daily period, in seconds.
 pub const DEFAULT_MAINTENANCE_INTERVAL_SECONDS: u64 = 86_400;
+/// Catch-up period when a maintenance round hits its per-round compaction or reindex budget,
+/// so a backlog of drained tables/indexes is reclaimed promptly instead of waiting 24 hours.
+pub const DEFAULT_MAINTENANCE_CATCHUP_INTERVAL_SECONDS: u64 = 600;
 /// Default delay before the first round, so startup work owns the first minutes.
 pub const DEFAULT_MAINTENANCE_INITIAL_DELAY_SECONDS: u64 = 600;
 
@@ -101,6 +104,23 @@ pub struct MaintenanceReport {
     pub skipped_untrusted: Vec<String>,
     pub skipped_below_threshold: Vec<String>,
     pub failed: Vec<String>,
+}
+
+impl MaintenanceReport {
+    /// True when the round filled its compaction or reindex budget, indicating more bloated
+    /// relations may still be waiting for reclamation.
+    pub fn hit_budget(&self) -> bool {
+        self.compacted.len() >= MAX_COMPACT_TABLES || self.reindexed.len() >= MAX_REINDEX_INDEXES
+    }
+}
+
+pub(crate) fn next_maintenance_delay(interval_seconds: u64, report: &MaintenanceReport) -> Duration {
+    let seconds = if report.hit_budget() {
+        interval_seconds.min(DEFAULT_MAINTENANCE_CATCHUP_INTERVAL_SECONDS)
+    } else {
+        interval_seconds
+    };
+    Duration::from_secs(seconds)
 }
 
 /// One PostgreSQL index evaluated for online `REINDEX INDEX CONCURRENTLY`.
@@ -1092,19 +1112,45 @@ impl Database {
         tokio::spawn(async move {
             let initial_delay = Duration::from_secs(maintenance_initial_delay_seconds());
             tokio::time::sleep(initial_delay).await;
-            let mut ticker = tokio::time::interval(Duration::from_secs(interval_seconds));
-            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             loop {
-                ticker.tick().await;
                 let report = database.run_database_maintenance_round().await;
-                if report.vacuumed.is_empty()
-                    && report.reindexed.is_empty()
-                    && report.compacted.is_empty()
-                    && report.parameters_applied.is_empty()
-                    && report.failed.is_empty()
+                let hit_budget = report.hit_budget();
+                if !report.vacuumed.is_empty()
+                    || !report.reindexed.is_empty()
+                    || !report.compacted.is_empty()
+                    || !report.parameters_applied.is_empty()
+                    || !report.failed.is_empty()
                 {
-                    continue;
+                    tracing::info!(
+                        vacuumed = report.vacuumed.len(),
+                        reindexed = report.reindexed.len(),
+                        compacted = report.compacted.len(),
+                        parameters_applied = report.parameters_applied.len(),
+                        skipped_untrusted = report.skipped_untrusted.len(),
+                        skipped_below_threshold = report.skipped_below_threshold.len(),
+                        hit_budget,
+                        failed = report.failed.len(),
+                        "database maintenance round finished"
+                    );
                 }
+                tokio::time::sleep(next_maintenance_delay(interval_seconds, &report)).await;
+            }
+        });
+    }
+
+    /// Runs up to `max_rounds` bounded maintenance rounds immediately after a bulk retention
+    /// drain finishes, stopping as soon as a round no longer hits its budget or makes no progress.
+    pub(crate) async fn run_post_retention_maintenance(&self, max_rounds: usize) {
+        if !maintenance_enabled() || maintenance_interval_seconds() == 0 {
+            return;
+        }
+        for _ in 0..max_rounds {
+            let report = self.run_database_maintenance_round().await;
+            let hit_budget = report.hit_budget();
+            let progressed = !report.vacuumed.is_empty()
+                || !report.reindexed.is_empty()
+                || !report.compacted.is_empty();
+            if progressed || !report.failed.is_empty() {
                 tracing::info!(
                     vacuumed = report.vacuumed.len(),
                     reindexed = report.reindexed.len(),
@@ -1112,11 +1158,15 @@ impl Database {
                     parameters_applied = report.parameters_applied.len(),
                     skipped_untrusted = report.skipped_untrusted.len(),
                     skipped_below_threshold = report.skipped_below_threshold.len(),
+                    hit_budget,
                     failed = report.failed.len(),
-                    "database maintenance round finished"
+                    "post-retention database maintenance round finished"
                 );
             }
-        });
+            if !hit_budget || !progressed {
+                break;
+            }
+        }
     }
 
     /// Runs one bounded maintenance round. Refuses to start when another round
@@ -1435,6 +1485,27 @@ mod tests {
         };
         assert!(!healthy_core.should_compact());
 
+        // Compacted metadata_candidates (125 MiB heap vs ~12 MiB live payload after payload
+        // compaction) and compacted media_item_nfo_cache (81 MiB heap vs ~17 MiB live payload)
+        // must both qualify once the medium-table floor is lowered to 64 MiB.
+        let compacted_candidates = TableCompactionCandidate {
+            table: "metadata_candidates".into(),
+            table_bytes: 125 * mib,
+            live_tuples: 79_204,
+            estimated_row_bytes: 130,
+            statistics_trusted: true,
+        };
+        assert!(compacted_candidates.should_compact());
+
+        let compacted_nfo_cache = TableCompactionCandidate {
+            table: "media_item_nfo_cache".into(),
+            table_bytes: 81 * mib,
+            live_tuples: 76_023,
+            estimated_row_bytes: 200,
+            statistics_trusted: true,
+        };
+        assert!(compacted_nfo_cache.should_compact());
+
         // Untrusted statistics must never trigger VACUUM FULL.
         let untrusted = TableCompactionCandidate {
             table: "some_table".into(),
@@ -1444,5 +1515,40 @@ mod tests {
             statistics_trusted: false,
         };
         assert!(!untrusted.should_compact());
+    }
+
+    #[test]
+    fn maintenance_schedules_catchup_when_round_hits_budget() {
+        let idle = MaintenanceReport::default();
+        assert!(!idle.hit_budget());
+        assert_eq!(
+            next_maintenance_delay(DEFAULT_MAINTENANCE_INTERVAL_SECONDS, &idle),
+            Duration::from_secs(DEFAULT_MAINTENANCE_INTERVAL_SECONDS)
+        );
+
+        let full_reindexed = MaintenanceReport {
+            reindexed: (0..MAX_REINDEX_INDEXES)
+                .map(|idx| format!("idx_{idx}"))
+                .collect(),
+            ..Default::default()
+        };
+        assert!(full_reindexed.hit_budget());
+        assert_eq!(
+            next_maintenance_delay(DEFAULT_MAINTENANCE_INTERVAL_SECONDS, &full_reindexed),
+            Duration::from_secs(DEFAULT_MAINTENANCE_CATCHUP_INTERVAL_SECONDS)
+        );
+        // Never lengthen a shorter operator-configured interval.
+        assert_eq!(
+            next_maintenance_delay(300, &full_reindexed),
+            Duration::from_secs(300)
+        );
+
+        let full_compacted = MaintenanceReport {
+            compacted: (0..MAX_COMPACT_TABLES)
+                .map(|idx| format!("tbl_{idx}"))
+                .collect(),
+            ..Default::default()
+        };
+        assert!(full_compacted.hit_budget());
     }
 }

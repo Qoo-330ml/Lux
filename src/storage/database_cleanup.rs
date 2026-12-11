@@ -2189,7 +2189,10 @@ impl Database {
         }
         let database = self.clone();
         tokio::spawn(async move {
+            const POST_RETENTION_MAINTENANCE_ROW_THRESHOLD: u64 = 50_000;
+            const POST_RETENTION_MAINTENANCE_MAX_ROUNDS: usize = 6;
             tokio::time::sleep(TASK_HISTORY_RETENTION_INITIAL_DELAY).await;
+            let mut mutated_since_maintenance: u64 = 0;
             loop {
                 let mut next_delay = TASK_HISTORY_RETENTION_INTERVAL;
                 match database
@@ -2209,18 +2212,21 @@ impl Database {
                         if report.hit_budget {
                             next_delay = TASK_HISTORY_RETENTION_CATCHUP_INTERVAL;
                         }
-                        if report.scan_jobs > 0
-                            || report.metadata_reidentify_jobs > 0
-                            || report.chapter_detection_jobs > 0
-                            || report.danmaku_match_jobs > 0
-                            || report.strm_probe_jobs > 0
-                            || report.metadata_candidates > 0
-                            || report.metadata_candidate_payloads_compacted > 0
-                            || report.metadata_image_attempts > 0
-                            || report.media_stream_details_compacted > 0
-                            || report.scan_job_targets > 0
-                            || report.terminal_job_items > 0
-                        {
+                        let round_mutations = report
+                            .scan_jobs
+                            .saturating_add(report.metadata_reidentify_jobs)
+                            .saturating_add(report.chapter_detection_jobs)
+                            .saturating_add(report.danmaku_match_jobs)
+                            .saturating_add(report.strm_probe_jobs)
+                            .saturating_add(report.metadata_candidates)
+                            .saturating_add(report.metadata_candidate_payloads_compacted)
+                            .saturating_add(report.metadata_image_attempts)
+                            .saturating_add(report.media_stream_details_compacted)
+                            .saturating_add(report.scan_job_targets)
+                            .saturating_add(report.terminal_job_items);
+                        mutated_since_maintenance =
+                            mutated_since_maintenance.saturating_add(round_mutations);
+                        if round_mutations > 0 {
                             tracing::info!(
                                 scan_jobs = report.scan_jobs,
                                 metadata_reidentify_jobs = report.metadata_reidentify_jobs,
@@ -2239,6 +2245,16 @@ impl Database {
                                 failed = report.failed.len(),
                                 "pruned expired task history"
                             );
+                        }
+                        if !report.hit_budget
+                            && mutated_since_maintenance >= POST_RETENTION_MAINTENANCE_ROW_THRESHOLD
+                        {
+                            mutated_since_maintenance = 0;
+                            database
+                                .run_post_retention_maintenance(
+                                    POST_RETENTION_MAINTENANCE_MAX_ROUNDS,
+                                )
+                                .await;
                         }
                     }
                     Err(error) => tracing::warn!(%error, "task history retention failed"),
