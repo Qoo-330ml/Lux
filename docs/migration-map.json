@@ -1308,6 +1308,11 @@
       "name": "postgres_hot_fillfactor_and_autovacuum",
       "postgres": 256,
       "reason": "PostgreSQL-only: extension, statement-level trigger function or index"
+    },
+    {
+      "name": "media_streams_and_item_images_fillfactor",
+      "postgres": 262,
+      "reason": "PostgreSQL-only: table storage parameters (fillfactor and autovacuum)"
     }
   ],
   "ordering": {

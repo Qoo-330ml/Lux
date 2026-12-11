@@ -25,11 +25,13 @@ const PG_REINDEX_BYTES_PER_LIVE_TUPLE: i64 = 512;
 /// Minimum heap size (32 MiB) to compact a near-empty table (`<= 5,000` live tuples).
 const PG_COMPACT_EMPTY_TABLE_MIN_BYTES: i64 = 32 * 1024 * 1024;
 const PG_COMPACT_EMPTY_TABLE_MAX_LIVE_TUPLES: i64 = 5_000;
-/// Minimum heap size (64 MiB) and bloat ratio (2.5x live payload with >= 48 MiB wasted) to
+/// Minimum heap size (64 MiB) and bloat ratio (1.7x live payload with >= 48 MiB wasted) to
 /// compact a populated table that accumulated dead-page holes (for example after bulk pruning,
 /// payload compaction, or heavy historical non-HOT updates).
 const PG_COMPACT_BLOATED_TABLE_MIN_BYTES: i64 = 64 * 1024 * 1024;
 const PG_COMPACT_MIN_WASTED_BYTES: i64 = 48 * 1024 * 1024;
+const PG_COMPACT_BLOAT_RATIO_NUMERATOR: i64 = 17;
+const PG_COMPACT_BLOAT_RATIO_DENOMINATOR: i64 = 10;
 /// Fallback per-row bloat ceiling (4 KiB) used when `pg_stats` width is unavailable.
 const PG_COMPACT_BYTES_PER_LIVE_TUPLE: i64 = 4_096;
 /// Approximate per-tuple overhead in PostgreSQL heap pages (24B HeapTupleHeader + 4B line pointer).
@@ -173,8 +175,8 @@ pub struct TableCompactionCandidate {
 }
 
 impl TableCompactionCandidate {
-    /// True when the heap is almost empty relative to its allocated pages, or holds >= 2.5x
-    /// its live payload size with at least 100 MiB of reclaimable dead-page holes.
+    /// True when the heap is almost empty relative to its allocated pages, or holds >= 1.7x
+    /// its live payload size with at least 48 MiB of reclaimable dead-page holes.
     pub fn should_compact(&self) -> bool {
         if !self.statistics_trusted {
             return false;
@@ -194,7 +196,10 @@ impl TableCompactionCandidate {
             );
             let wasted_bytes = self.table_bytes.saturating_sub(expected_bytes);
             return wasted_bytes >= PG_COMPACT_MIN_WASTED_BYTES
-                && self.table_bytes.saturating_mul(2) >= expected_bytes.saturating_mul(5);
+                && self
+                    .table_bytes
+                    .saturating_mul(PG_COMPACT_BLOAT_RATIO_DENOMINATOR)
+                    >= expected_bytes.saturating_mul(PG_COMPACT_BLOAT_RATIO_NUMERATOR);
         }
         self.table_bytes / self.live_tuples >= PG_COMPACT_BYTES_PER_LIVE_TUPLE
     }
@@ -610,7 +615,10 @@ impl Database {
                  FROM pg_stat_user_tables t
                  LEFT JOIN (
                      SELECT schemaname, tablename,
-                            SUM(GREATEST(avg_width, 0))::BIGINT AS avg_row_bytes
+                            SUM(
+                                GREATEST(avg_width, 0)::DOUBLE PRECISION
+                                * (1.0 - LEAST(GREATEST(COALESCE(null_frac, 0.0)::DOUBLE PRECISION, 0.0), 1.0))
+                            )::BIGINT AS avg_row_bytes
                      FROM pg_stats
                      GROUP BY schemaname, tablename
                  ) w ON w.schemaname = t.schemaname AND w.tablename = t.relname
@@ -1508,6 +1516,38 @@ mod tests {
             statistics_trusted: true,
         };
         assert!(compacted_nfo_cache.should_compact());
+
+        // Populated tables that accumulated ~1.8x-2.3x dead-page holes (catalog_items: 100 MiB
+        // heap vs ~40 MiB live payload; media_streams: 150 MiB heap vs ~83 MiB live payload after
+        // details_json compaction) must qualify once the bloat ratio is 1.7x.
+        let bloated_catalog_items = TableCompactionCandidate {
+            table: "catalog_items".into(),
+            table_bytes: 100 * mib,
+            live_tuples: 99_883,
+            estimated_row_bytes: 390,
+            statistics_trusted: true,
+        };
+        assert!(bloated_catalog_items.should_compact());
+
+        let bloated_media_streams = TableCompactionCandidate {
+            table: "media_streams".into(),
+            table_bytes: 150 * mib,
+            live_tuples: 292_995,
+            estimated_row_bytes: 270,
+            statistics_trusted: true,
+        };
+        assert!(bloated_media_streams.should_compact());
+
+        // Healthy fillfactor=80 table (~1.32x live payload, even with >48 MiB headroom) must not
+        // compact needlessly.
+        let healthy_filesystem = TableCompactionCandidate {
+            table: "filesystem_entries".into(),
+            table_bytes: 215 * mib,
+            live_tuples: 536_843,
+            estimated_row_bytes: 290,
+            statistics_trusted: true,
+        };
+        assert!(!healthy_filesystem.should_compact());
 
         // Untrusted statistics must never trigger VACUUM FULL.
         let untrusted = TableCompactionCandidate {
