@@ -12,6 +12,8 @@ const MEDIA_STREAM_DETAILS_COMPACTION_CURSOR: &str = "media_stream_details_compa
 const MEDIA_STREAM_DETAILS_COMPACTION_DONE: &str = "COMPLETED";
 const NFO_CACHE_JSON_COMPACTION_CURSOR: &str = "nfo_cache_json_compaction_v1_cursor";
 const NFO_CACHE_JSON_COMPACTION_DONE: &str = "COMPLETED";
+const IMAGE_ATTEMPTS_NO_IMAGE_DEDUP_CURSOR: &str = "metadata_image_attempts_no_image_dedup_v1_cursor";
+const IMAGE_ATTEMPTS_NO_IMAGE_DEDUP_DONE: &str = "COMPLETED";
 const CLEANUP_BATCH_SIZE: i64 = 1_000;
 /// Grace period so a batch is never removed while its worker is still finishing it.
 const LOCAL_METADATA_BATCH_RETENTION_SECONDS: i64 = 3_600;
@@ -2051,6 +2053,276 @@ impl Database {
         Ok((compacted_total, more_remaining))
     }
 
+    /// Incrementally removes legacy duplicate `NO_IMAGE` rows in `metadata_image_attempts` that
+    /// were previously written under both a full plugin ID (for example `org.lux.tmdb`) and its
+    /// canonical provider key (`tmdb`). Readers only ever consult the canonical provider key, so
+    /// plugin-ID rows whose canonical sibling already exists are purely redundant.
+    async fn dedup_legacy_plugin_no_image_attempts(
+        &self,
+        failed: &mut Vec<&'static str>,
+        batch: i64,
+        deadline: std::time::Instant,
+    ) -> (u64, bool) {
+        match self
+            .dedup_legacy_plugin_no_image_attempts_inner(batch, deadline)
+            .await
+        {
+            Ok(outcome) => outcome,
+            Err(error) => {
+                tracing::warn!(
+                    %error,
+                    table = "metadata_image_attempts_no_image_dedup",
+                    "task history retention could not deduplicate legacy plugin NO_IMAGE attempts; continuing"
+                );
+                failed.push("metadata_image_attempts_no_image_dedup");
+                (0, false)
+            }
+        }
+    }
+
+    async fn dedup_legacy_plugin_no_image_attempts_inner(
+        &self,
+        batch: i64,
+        deadline: std::time::Instant,
+    ) -> Result<(u64, bool), StorageError> {
+        let mut cursor = self
+            .query_scalar::<Option<String>>("SELECT value FROM lux_meta WHERE key = ?")
+            .bind(IMAGE_ATTEMPTS_NO_IMAGE_DEDUP_CURSOR)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(self.sqlx_err())?
+            .flatten()
+            .unwrap_or_default();
+        if cursor == IMAGE_ATTEMPTS_NO_IMAGE_DEDUP_DONE {
+            return Ok((0, false));
+        }
+
+        let plugin_ids: Vec<String> = self
+            .query_scalar(
+                "SELECT scraper_id FROM (
+                     SELECT scraper_id FROM libraries
+                     WHERE scraper_id IS NOT NULL AND trim(scraper_id) <> ''
+                     UNION
+                     SELECT metadata_scraper_id AS scraper_id FROM media_items
+                     WHERE metadata_scraper_id IS NOT NULL AND trim(metadata_scraper_id) <> ''
+                 ) distinct_scrapers",
+            )
+            .fetch_all(&self.pool)
+            .await
+            .map_err(self.sqlx_err())?;
+        let plugin_pairs: Vec<(String, String)> = plugin_ids
+            .into_iter()
+            .filter_map(|plugin_id| {
+                let trimmed = plugin_id.trim();
+                let canonical = crate::application::scraper::provider_key_from_plugin_id(trimmed);
+                (!canonical.is_empty() && trimmed != canonical)
+                    .then(|| (trimmed.to_owned(), canonical))
+            })
+            .collect();
+        if plugin_pairs.is_empty() {
+            self.upsert_lux_meta_value(
+                IMAGE_ATTEMPTS_NO_IMAGE_DEDUP_CURSOR,
+                IMAGE_ATTEMPTS_NO_IMAGE_DEDUP_DONE,
+            )
+            .await?;
+            return Ok((0, false));
+        }
+
+        let mut deleted_total = 0_u64;
+        let mut more_remaining = false;
+        let page_limit = batch.clamp(1, 200);
+        for _ in 0..TASK_HISTORY_PRUNE_MAX_BATCHES {
+            if std::time::Instant::now() >= deadline {
+                more_remaining = true;
+                break;
+            }
+            let item_ids: Vec<String> = self
+                .query_scalar(
+                    "SELECT DISTINCT item_id
+                     FROM metadata_image_attempts
+                     WHERE status = 'UNAVAILABLE'
+                       AND error_code = 'NO_IMAGE'
+                       AND item_id > ?
+                     ORDER BY item_id
+                     LIMIT ?",
+                )
+                .bind(&cursor)
+                .bind(page_limit)
+                .fetch_all(&self.pool)
+                .await
+                .map_err(self.sqlx_err())?;
+            if item_ids.is_empty() {
+                self.upsert_lux_meta_value(
+                    IMAGE_ATTEMPTS_NO_IMAGE_DEDUP_CURSOR,
+                    IMAGE_ATTEMPTS_NO_IMAGE_DEDUP_DONE,
+                )
+                .await?;
+                return Ok((deleted_total, false));
+            }
+            let placeholders = sql_placeholders(item_ids.len());
+            let item_query = format!(
+                "SELECT mi.id, mi.provider_ids_json, series.provider_ids_json AS series_provider_ids_json
+                 FROM media_items mi
+                 LEFT JOIN media_items series ON series.id = mi.series_id
+                 WHERE mi.id IN ({placeholders})"
+            );
+            let mut item_stmt = self.query(sqlx::AssertSqlSafe(item_query));
+            for item_id in &item_ids {
+                item_stmt = item_stmt.bind(item_id);
+            }
+            let item_rows = item_stmt
+                .fetch_all(&self.pool)
+                .await
+                .map_err(self.sqlx_err())?;
+            let mut item_provider_ids: std::collections::HashMap<
+                String,
+                Vec<(String, String)>,
+            > = std::collections::HashMap::with_capacity(item_rows.len());
+            for row in item_rows {
+                let id: String = row.get("id");
+                let mut pairs = Vec::new();
+                for column in ["provider_ids_json", "series_provider_ids_json"] {
+                    if let Some(raw) = row.get::<Option<String>, _>(column)
+                        && let Ok(map) =
+                            serde_json::from_str::<std::collections::BTreeMap<String, String>>(&raw)
+                    {
+                        for (provider, provider_id) in map {
+                            let provider_id = provider_id.trim();
+                            if !provider_id.is_empty() {
+                                pairs.push((provider.to_ascii_lowercase(), provider_id.to_owned()));
+                            }
+                        }
+                    }
+                }
+                item_provider_ids.insert(id, pairs);
+            }
+
+            let attempts_query = format!(
+                "SELECT item_id, image_type, candidate_key
+                 FROM metadata_image_attempts
+                 WHERE status = 'UNAVAILABLE'
+                   AND error_code = 'NO_IMAGE'
+                   AND item_id IN ({placeholders})"
+            );
+            let mut attempts_stmt = self.query(sqlx::AssertSqlSafe(attempts_query));
+            for item_id in &item_ids {
+                attempts_stmt = attempts_stmt.bind(item_id);
+            }
+            let attempt_rows = attempts_stmt
+                .fetch_all(&self.pool)
+                .await
+                .map_err(self.sqlx_err())?;
+            let mut attempts_by_item: std::collections::HashMap<
+                String,
+                std::collections::HashSet<(String, String)>,
+            > = std::collections::HashMap::new();
+            let mut image_types_by_item: std::collections::HashMap<
+                String,
+                std::collections::HashSet<String>,
+            > = std::collections::HashMap::new();
+            for row in attempt_rows {
+                let item_id: String = row.get("item_id");
+                let image_type: String = row.get("image_type");
+                let candidate_key: String = row.get("candidate_key");
+                image_types_by_item
+                    .entry(item_id.clone())
+                    .or_default()
+                    .insert(image_type.clone());
+                attempts_by_item
+                    .entry(item_id)
+                    .or_default()
+                    .insert((image_type, candidate_key));
+            }
+
+            let mut to_delete: Vec<(String, String, String)> = Vec::new();
+            for item_id in &item_ids {
+                let Some(existing_attempts) = attempts_by_item.get(item_id) else {
+                    continue;
+                };
+                let Some(image_types) = image_types_by_item.get(item_id) else {
+                    continue;
+                };
+                let Some(provider_ids) = item_provider_ids.get(item_id) else {
+                    continue;
+                };
+                for (plugin_id, canonical_provider) in &plugin_pairs {
+                    for (provider, provider_id) in provider_ids {
+                        if provider != canonical_provider
+                            && !provider.eq_ignore_ascii_case(plugin_id)
+                        {
+                            continue;
+                        }
+                        for image_type in image_types {
+                            let canonical_key = crate::application::images::image_no_candidate_key(
+                                canonical_provider,
+                                image_type,
+                                provider_id,
+                            );
+                            if !existing_attempts.contains(&(image_type.clone(), canonical_key)) {
+                                continue;
+                            }
+                            let plugin_key = crate::application::images::image_no_candidate_key(
+                                plugin_id,
+                                image_type,
+                                provider_id,
+                            );
+                            if existing_attempts.contains(&(image_type.clone(), plugin_key.clone()))
+                            {
+                                to_delete.push((item_id.clone(), image_type.clone(), plugin_key));
+                            }
+                        }
+                    }
+                }
+            }
+            to_delete.sort_unstable();
+            to_delete.dedup();
+            if !to_delete.is_empty() {
+                let mut transaction = self.pool.begin().await.map_err(self.sqlx_err())?;
+                for chunk in to_delete.chunks(200) {
+                    let predicates = std::iter::repeat_n(
+                        "(item_id = ? AND image_type = ? AND candidate_key = ?)",
+                        chunk.len(),
+                    )
+                    .collect::<Vec<_>>()
+                    .join(" OR ");
+                    let delete_sql = format!(
+                        "DELETE FROM metadata_image_attempts
+                         WHERE status = 'UNAVAILABLE'
+                           AND error_code = 'NO_IMAGE'
+                           AND ({predicates})"
+                    );
+                    let mut stmt = self.query(sqlx::AssertSqlSafe(delete_sql));
+                    for (item_id, image_type, candidate_key) in chunk {
+                        stmt = stmt.bind(item_id).bind(image_type).bind(candidate_key);
+                    }
+                    let removed = stmt
+                        .execute(&mut *transaction)
+                        .await
+                        .map_err(self.sqlx_err())?
+                        .rows_affected();
+                    deleted_total = deleted_total.saturating_add(removed);
+                }
+                transaction.commit().await.map_err(self.sqlx_err())?;
+            }
+
+            if let Some(last_id) = item_ids.last() {
+                cursor = last_id.clone();
+            }
+            if item_ids.len() < usize::try_from(page_limit).unwrap_or(usize::MAX) {
+                self.upsert_lux_meta_value(
+                    IMAGE_ATTEMPTS_NO_IMAGE_DEDUP_CURSOR,
+                    IMAGE_ATTEMPTS_NO_IMAGE_DEDUP_DONE,
+                )
+                .await?;
+                return Ok((deleted_total, false));
+            }
+            self.upsert_lux_meta_value(IMAGE_ATTEMPTS_NO_IMAGE_DEDUP_CURSOR, &cursor)
+                .await?;
+            more_remaining = true;
+        }
+        Ok((deleted_total, more_remaining))
+    }
+
     async fn upsert_lux_meta_value(&self, key: &str, value: &str) -> Result<(), StorageError> {
         self.query(
             "INSERT INTO lux_meta (key, value) VALUES (?, ?)
@@ -2270,6 +2542,10 @@ impl Database {
                 )
                 .await,
             );
+        let (deduped_no_image_attempts, no_image_dedup_pending) = self
+            .dedup_legacy_plugin_no_image_attempts(&mut failed, batch, deadline)
+            .await;
+        let metadata_image_attempts = metadata_image_attempts.saturating_add(deduped_no_image_attempts);
         let (media_stream_details_compacted, stream_compaction_pending) = self
             .compact_legacy_media_stream_details(&mut failed, batch, deadline)
             .await;
@@ -2279,6 +2555,7 @@ impl Database {
         let hit_budget = std::time::Instant::now() >= deadline
             || stream_compaction_pending
             || nfo_compaction_pending
+            || no_image_dedup_pending
             || terminal_job_items
                 >= u64::try_from(terminal_item_batch)
                     .unwrap_or(u64::MAX)
@@ -3312,6 +3589,87 @@ mod task_history_retention_tests {
 
         let second = database.prune_task_history(100, 10).await?;
         assert_eq!(second.nfo_cache_json_compacted, 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn retention_deduplicates_legacy_plugin_no_image_attempts_and_keeps_canonical_rows()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let directory = tempfile::tempdir()?;
+        let config = Config {
+            http_addr: "127.0.0.1:0".parse()?,
+            config_dir: directory.path().join("config"),
+        };
+        let database = Database::connect(&config).await?;
+        database
+            .query(
+                "INSERT INTO libraries (id, name, kind, scraper_id)
+                 VALUES ('lib-1', 'Shows', 'SERIES', 'org.lux.tmdb')",
+            )
+            .execute(&database.pool)
+            .await?;
+        database
+            .query(
+                "INSERT INTO media_items (
+                     id, library_id, item_type, title, sort_title, identification_status,
+                     series_id, provider_ids_json, metadata_scraper_id
+                 ) VALUES
+                     ('series-1', 'lib-1', 'SERIES', 'Show', 'show', 'ONLINE_CONFIRMED', NULL, '{\"tmdb\":\"42\"}', 'org.lux.tmdb'),
+                     ('ep-1', 'lib-1', 'EPISODE', 'Ep 1', 'ep 1', 'ONLINE_CONFIRMED', 'series-1', '{}', 'org.lux.tmdb')",
+            )
+            .execute(&database.pool)
+            .await?;
+        let canonical_key =
+            crate::application::images::image_no_candidate_key("tmdb", "POSTER", "42");
+        let duplicate_plugin_key =
+            crate::application::images::image_no_candidate_key("org.lux.tmdb", "POSTER", "42");
+        // A plugin key with NO canonical sibling must be preserved so negative-cache coverage is
+        // never lost.
+        let orphan_plugin_key =
+            crate::application::images::image_no_candidate_key("org.lux.tmdb", "BANNER", "42");
+        database
+            .query(
+                "INSERT INTO metadata_image_attempts (
+                     item_id, image_type, candidate_key, status, attempt_count, error_code, updated_at
+                 ) VALUES
+                     ('ep-1', 'POSTER', ?, 'UNAVAILABLE', 1, 'NO_IMAGE', 100),
+                     ('ep-1', 'POSTER', ?, 'UNAVAILABLE', 1, 'NO_IMAGE', 100),
+                     ('ep-1', 'BANNER', ?, 'UNAVAILABLE', 1, 'NO_IMAGE', 100)",
+            )
+            .bind(&canonical_key)
+            .bind(&duplicate_plugin_key)
+            .bind(&orphan_plugin_key)
+            .execute(&database.pool)
+            .await?;
+
+        let first = database.prune_task_history(100, 10).await?;
+        assert!(first.failed.is_empty());
+        assert_eq!(first.metadata_image_attempts, 1);
+
+        let remaining: Vec<(String, String)> = database
+            .query_as(
+                "SELECT image_type, candidate_key
+                 FROM metadata_image_attempts
+                 ORDER BY image_type, candidate_key",
+            )
+            .fetch_all(&database.pool)
+            .await?;
+        assert_eq!(
+            remaining,
+            vec![
+                ("BANNER".to_owned(), orphan_plugin_key),
+                ("POSTER".to_owned(), canonical_key),
+            ]
+        );
+        let cursor: Option<String> = database
+            .query_scalar("SELECT value FROM lux_meta WHERE key = ?")
+            .bind(IMAGE_ATTEMPTS_NO_IMAGE_DEDUP_CURSOR)
+            .fetch_one(&database.pool)
+            .await?;
+        assert_eq!(cursor.as_deref(), Some(IMAGE_ATTEMPTS_NO_IMAGE_DEDUP_DONE));
+
+        let second = database.prune_task_history(100, 10).await?;
+        assert_eq!(second.metadata_image_attempts, 0);
         Ok(())
     }
 }

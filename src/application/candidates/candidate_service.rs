@@ -1453,26 +1453,23 @@ impl MetadataCandidateService {
         if image_types.is_empty() {
             return Ok(());
         }
-        let sources = [
-            scraper.plugin_id().unwrap_or(scraper.provider_key()),
-            scraper.provider_key(),
-        ]
-        .into_iter()
-        .map(str::to_owned)
-        .collect::<BTreeSet<_>>();
+        let canonical_source = provider_key_from_plugin_id(scraper.provider_key());
+        let source = if canonical_source.is_empty() {
+            scraper.provider_key()
+        } else {
+            canonical_source.as_str()
+        };
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .ok()
             .and_then(|duration| i64::try_from(duration.as_secs()).ok())
             .unwrap_or_default();
-        let mut candidate_keys = Vec::with_capacity(sources.len() * image_types.len());
-        for source in &sources {
-            for image_type in &image_types {
-                candidate_keys.push((
-                    *image_type,
-                    image_no_candidate_key(source, image_type, provider_id),
-                ));
-            }
+        let mut candidate_keys = Vec::with_capacity(image_types.len());
+        for image_type in &image_types {
+            candidate_keys.push((
+                *image_type,
+                image_no_candidate_key(source, image_type, provider_id),
+            ));
         }
         let unavailable = candidate_keys
             .iter()
