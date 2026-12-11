@@ -10,6 +10,8 @@ const SCAN_JOB_EVENTS_LOG_MIGRATION_MARKER: &str = "scan_job_events_config_log_m
 const AUDIT_EVENTS_LOG_MIGRATION_MARKER: &str = "audit_events_config_log_migration_v1";
 const MEDIA_STREAM_DETAILS_COMPACTION_CURSOR: &str = "media_stream_details_compaction_v1_cursor";
 const MEDIA_STREAM_DETAILS_COMPACTION_DONE: &str = "COMPLETED";
+const NFO_CACHE_JSON_COMPACTION_CURSOR: &str = "nfo_cache_json_compaction_v1_cursor";
+const NFO_CACHE_JSON_COMPACTION_DONE: &str = "COMPLETED";
 const CLEANUP_BATCH_SIZE: i64 = 1_000;
 /// Grace period so a batch is never removed while its worker is still finishing it.
 const LOCAL_METADATA_BATCH_RETENTION_SECONDS: i64 = 3_600;
@@ -1113,6 +1115,9 @@ pub(crate) struct AccountRecordPurge {
     pub metadata_image_attempts: u64,
     /// Legacy `media_streams` rows whose `details_json` had placeholder defaults stripped.
     pub media_stream_details_compacted: u64,
+    /// Legacy `media_item_nfo_cache` rows re-encoded into compact JSON (hex fingerprints and
+    /// omitted null/empty fields).
+    pub nfo_cache_json_compacted: u64,
 }
 
 impl Database {
@@ -1382,6 +1387,9 @@ pub struct TaskHistoryRetentionReport {
     pub metadata_image_attempts: u64,
     /// Legacy `media_streams` rows whose `details_json` had placeholder defaults stripped.
     pub media_stream_details_compacted: u64,
+    /// Legacy `media_item_nfo_cache` rows re-encoded into compact JSON (hex fingerprints and
+    /// omitted null/empty fields).
+    pub nfo_cache_json_compacted: u64,
     /// Targets left behind by jobs that no longer exist. `scan_job_targets` has no foreign key to
     /// `scan_jobs`, so these rows are never removed by a cascade.
     pub scan_job_targets: u64,
@@ -1920,6 +1928,129 @@ impl Database {
         Ok((compacted_total, more_remaining))
     }
 
+    /// Incrementally re-encodes legacy verbose `media_item_nfo_cache.json` payloads (byte-array
+    /// fingerprints and explicit `null`/`[]`/`{}` fields) into the compact JSON format using a
+    /// resumable primary-key cursor stored in `lux_meta`.
+    async fn compact_legacy_nfo_cache_json(
+        &self,
+        failed: &mut Vec<&'static str>,
+        batch: i64,
+        deadline: std::time::Instant,
+    ) -> (u64, bool) {
+        match self
+            .compact_legacy_nfo_cache_json_inner(batch, deadline)
+            .await
+        {
+            Ok(outcome) => outcome,
+            Err(error) => {
+                tracing::warn!(
+                    %error,
+                    table = "nfo_cache_json_compaction",
+                    "task history retention could not compact legacy media_item_nfo_cache json; continuing"
+                );
+                failed.push("nfo_cache_json_compaction");
+                (0, false)
+            }
+        }
+    }
+
+    async fn compact_legacy_nfo_cache_json_inner(
+        &self,
+        batch: i64,
+        deadline: std::time::Instant,
+    ) -> Result<(u64, bool), StorageError> {
+        let mut cursor = self
+            .query_scalar::<Option<String>>("SELECT value FROM lux_meta WHERE key = ?")
+            .bind(NFO_CACHE_JSON_COMPACTION_CURSOR)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(self.sqlx_err())?
+            .flatten()
+            .unwrap_or_default();
+        if cursor == NFO_CACHE_JSON_COMPACTION_DONE {
+            return Ok((0, false));
+        }
+
+        let mut compacted_total = 0_u64;
+        let mut more_remaining = false;
+        let page_limit = batch.clamp(1, 1_000);
+        for _ in 0..TASK_HISTORY_PRUNE_MAX_BATCHES {
+            if std::time::Instant::now() >= deadline {
+                more_remaining = true;
+                break;
+            }
+            let rows = self
+                .query(
+                    "SELECT item_id, json
+                     FROM media_item_nfo_cache
+                     WHERE item_id > ?
+                     ORDER BY item_id
+                     LIMIT ?",
+                )
+                .bind(&cursor)
+                .bind(page_limit)
+                .fetch_all(&self.pool)
+                .await
+                .map_err(self.sqlx_err())?;
+            if rows.is_empty() {
+                self.upsert_lux_meta_value(
+                    NFO_CACHE_JSON_COMPACTION_CURSOR,
+                    NFO_CACHE_JSON_COMPACTION_DONE,
+                )
+                .await?;
+                return Ok((compacted_total, false));
+            }
+            let mut last_id = cursor.clone();
+            let mut updates: Vec<(String, String, String, i64)> = Vec::new();
+            for row in &rows {
+                let item_id: String = row.get("item_id");
+                last_id = item_id.clone();
+                let raw: String = row.get("json");
+                if let Some(compacted) = crate::application::nfo::compact_local_nfo_cache_json(&raw)
+                {
+                    let bytes = i64::try_from(compacted.len()).unwrap_or(i64::MAX);
+                    updates.push((item_id, raw, compacted, bytes));
+                }
+            }
+            if !updates.is_empty() {
+                let mut transaction = self.pool.begin().await.map_err(self.sqlx_err())?;
+                for (item_id, raw, compacted, bytes) in &updates {
+                    // Compare against the exact original JSON so a concurrent NFO write cannot be
+                    // overwritten by a stale compaction snapshot.
+                    let updated = self
+                        .query(
+                            "UPDATE media_item_nfo_cache
+                             SET json = ?, bytes = ?, updated_at = unixepoch()
+                             WHERE item_id = ? AND json = ?",
+                        )
+                        .bind(compacted)
+                        .bind(bytes)
+                        .bind(item_id)
+                        .bind(raw)
+                        .execute(&mut *transaction)
+                        .await
+                        .map_err(self.sqlx_err())?
+                        .rows_affected();
+                    compacted_total = compacted_total.saturating_add(updated);
+                }
+                transaction.commit().await.map_err(self.sqlx_err())?;
+            }
+            cursor = last_id;
+            if rows.len() < usize::try_from(page_limit).unwrap_or(usize::MAX) {
+                self.upsert_lux_meta_value(
+                    NFO_CACHE_JSON_COMPACTION_CURSOR,
+                    NFO_CACHE_JSON_COMPACTION_DONE,
+                )
+                .await?;
+                return Ok((compacted_total, false));
+            }
+            self.upsert_lux_meta_value(NFO_CACHE_JSON_COMPACTION_CURSOR, &cursor)
+                .await?;
+            more_remaining = true;
+        }
+        Ok((compacted_total, more_remaining))
+    }
+
     async fn upsert_lux_meta_value(&self, key: &str, value: &str) -> Result<(), StorageError> {
         self.query(
             "INSERT INTO lux_meta (key, value) VALUES (?, ?)
@@ -2142,8 +2273,12 @@ impl Database {
         let (media_stream_details_compacted, stream_compaction_pending) = self
             .compact_legacy_media_stream_details(&mut failed, batch, deadline)
             .await;
+        let (nfo_cache_json_compacted, nfo_compaction_pending) = self
+            .compact_legacy_nfo_cache_json(&mut failed, batch, deadline)
+            .await;
         let hit_budget = std::time::Instant::now() >= deadline
             || stream_compaction_pending
+            || nfo_compaction_pending
             || terminal_job_items
                 >= u64::try_from(terminal_item_batch)
                     .unwrap_or(u64::MAX)
@@ -2174,6 +2309,7 @@ impl Database {
             metadata_candidate_payloads_compacted,
             metadata_image_attempts,
             media_stream_details_compacted,
+            nfo_cache_json_compacted,
             hit_budget,
             failed,
         })
@@ -2222,6 +2358,7 @@ impl Database {
                             .saturating_add(report.metadata_candidate_payloads_compacted)
                             .saturating_add(report.metadata_image_attempts)
                             .saturating_add(report.media_stream_details_compacted)
+                            .saturating_add(report.nfo_cache_json_compacted)
                             .saturating_add(report.scan_job_targets)
                             .saturating_add(report.terminal_job_items);
                         mutated_since_maintenance =
@@ -2239,6 +2376,7 @@ impl Database {
                                 metadata_image_attempts = report.metadata_image_attempts,
                                 media_stream_details_compacted =
                                     report.media_stream_details_compacted,
+                                nfo_cache_json_compacted = report.nfo_cache_json_compacted,
                                 scan_job_targets = report.scan_job_targets,
                                 terminal_job_items = report.terminal_job_items,
                                 hit_budget = report.hit_budget,
@@ -3070,6 +3208,110 @@ mod task_history_retention_tests {
             .fetch_one(&database.pool)
             .await?;
         assert_eq!(job_count, 3);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn retention_compacts_legacy_nfo_cache_json_once_and_marks_cursor_done()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let directory = tempfile::tempdir()?;
+        let config = Config {
+            http_addr: "127.0.0.1:0".parse()?,
+            config_dir: directory.path().join("config"),
+        };
+        let database = Database::connect(&config).await?;
+        database
+            .query("INSERT INTO libraries (id, name, kind) VALUES ('lib-1', 'Movies', 'MOVIE')")
+            .execute(&database.pool)
+            .await?;
+        database
+            .query(
+                "INSERT INTO media_items (id, library_id, item_type, title, sort_title, identification_status)
+                 VALUES
+                     ('item-a', 'lib-1', 'MOVIE', 'A', 'a', 'ONLINE_CONFIRMED'),
+                     ('item-b', 'lib-1', 'MOVIE', 'B', 'b', 'ONLINE_CONFIRMED')",
+            )
+            .execute(&database.pool)
+            .await?;
+        let fingerprint = [9_u8; 32];
+        let legacy_json = serde_json::json!({
+            "schemaVersion": 2,
+            "semanticFingerprint": fingerprint.to_vec(),
+            "relationFingerprint": fingerprint.to_vec(),
+            "details": {
+                "rating": 7.5,
+                "votes": null,
+                "tagline": null,
+                "premiered": null,
+                "releaseDate": null,
+                "runtime": null,
+                "status": null,
+                "originalLanguage": null,
+                "aired": null,
+                "lastAirDate": null,
+                "website": null,
+                "setName": null,
+                "setId": null,
+                "certification": null,
+                "countries": [],
+                "genres": ["Sci-Fi"],
+                "studios": [],
+                "tags": [],
+                "providerIds": {},
+                "directors": [],
+                "writers": [],
+                "seasonNumber": null,
+                "episodeNumber": null,
+                "trailers": []
+            }
+        })
+        .to_string();
+        let compact_json = crate::application::nfo::encode_local_nfo_cache(
+            &crate::application::nfo::LocalNfoDetails {
+                rating: Some(8.0),
+                ..Default::default()
+            },
+            Some(&fingerprint),
+            Some(&fingerprint),
+        )?;
+        database
+            .query(
+                "INSERT INTO media_item_nfo_cache (item_id, fingerprint, json, bytes)
+                 VALUES ('item-a', ?, ?, ?), ('item-b', ?, ?, ?)",
+            )
+            .bind(fingerprint.to_vec())
+            .bind(&legacy_json)
+            .bind(legacy_json.len() as i64)
+            .bind(fingerprint.to_vec())
+            .bind(&compact_json)
+            .bind(compact_json.len() as i64)
+            .execute(&database.pool)
+            .await?;
+
+        let first = database.prune_task_history(100, 10).await?;
+        assert!(first.failed.is_empty());
+        assert_eq!(first.nfo_cache_json_compacted, 1);
+
+        let (stored_json, stored_bytes): (String, i64) = database
+            .query_as("SELECT json, bytes FROM media_item_nfo_cache WHERE item_id = 'item-a'")
+            .fetch_one(&database.pool)
+            .await?;
+        assert!(stored_json.len() * 2 < legacy_json.len());
+        assert_eq!(stored_bytes, stored_json.len() as i64);
+        let decoded = crate::application::nfo::local_nfo_details_from_cache_json(&stored_json)
+            .expect("compacted nfo cache must decode cleanly");
+        assert_eq!(decoded.rating, Some(7.5));
+        assert_eq!(decoded.genres, vec!["Sci-Fi".to_owned()]);
+
+        let cursor: Option<String> = database
+            .query_scalar("SELECT value FROM lux_meta WHERE key = ?")
+            .bind(NFO_CACHE_JSON_COMPACTION_CURSOR)
+            .fetch_one(&database.pool)
+            .await?;
+        assert_eq!(cursor.as_deref(), Some(NFO_CACHE_JSON_COMPACTION_DONE));
+
+        let second = database.prune_task_history(100, 10).await?;
+        assert_eq!(second.nfo_cache_json_compacted, 0);
         Ok(())
     }
 }

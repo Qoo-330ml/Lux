@@ -140,32 +140,55 @@ pub struct LocalNfoCredit {
 #[serde(rename_all = "camelCase")]
 #[serde(default)]
 pub struct LocalNfoDetails {
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub rating: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub votes: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub tagline: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub premiered: Option<String>,
-    #[serde(rename = "releaseDate")]
+    #[serde(rename = "releaseDate", skip_serializing_if = "Option::is_none")]
     pub release_date: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub runtime: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub status: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub original_language: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub aired: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub last_air_date: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub website: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub set_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub set_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub certification: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub countries: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub genres: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub studios: Vec<String>,
     /// Item-level `<tag>` values, kept separate from `genres` so the parental-control projection
     /// (`media_content_restriction_tags`) keeps matching on genres only.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub tags: Vec<String>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub provider_ids: BTreeMap<String, String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub directors: Vec<LocalNfoCredit>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub writers: Vec<LocalNfoCredit>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub season_number: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub episode_number: Option<i32>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub trailers: Vec<String>,
 }
 

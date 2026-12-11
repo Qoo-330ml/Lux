@@ -124,6 +124,16 @@ mod tests {
         let fingerprint = [7_u8; 32];
         let versioned = encode_local_nfo_cache(&details, Some(&fingerprint), Some(&fingerprint))
             .expect("versioned cache json");
+        // Compact format omits empty/null defaults and hex-encodes both 32-byte fingerprints.
+        assert!(
+            versioned.len() < 240,
+            "expected compact versioned cache json (<240 bytes), got {} bytes: {versioned}",
+            versioned.len()
+        );
+        assert!(
+            !versioned.contains("null"),
+            "empty optional fields must be omitted: {versioned}"
+        );
         let versioned_cache = decode_local_nfo_cache(&versioned).expect("versioned cache");
         assert_eq!(versioned_cache.details, details);
         assert_eq!(
@@ -133,6 +143,62 @@ mod tests {
         assert_eq!(
             versioned_cache.relation_fingerprint.as_deref(),
             Some(fingerprint.as_slice())
+        );
+
+        // Legacy byte-array fingerprints and verbose null fields must still decode and compact.
+        let legacy_verbose = serde_json::json!({
+            "schemaVersion": 2,
+            "semanticFingerprint": fingerprint.to_vec(),
+            "relationFingerprint": fingerprint.to_vec(),
+            "details": {
+                "rating": 8.2,
+                "votes": null,
+                "tagline": null,
+                "premiered": null,
+                "releaseDate": null,
+                "runtime": null,
+                "status": null,
+                "originalLanguage": null,
+                "aired": null,
+                "lastAirDate": null,
+                "website": null,
+                "setName": null,
+                "setId": null,
+                "certification": null,
+                "countries": [],
+                "genres": ["Drama"],
+                "studios": [],
+                "tags": [],
+                "providerIds": {},
+                "directors": [],
+                "writers": [],
+                "seasonNumber": null,
+                "episodeNumber": null,
+                "trailers": []
+            }
+        })
+        .to_string();
+        let decoded_legacy =
+            decode_local_nfo_cache(&legacy_verbose).expect("legacy array fingerprint cache");
+        assert_eq!(decoded_legacy.details.rating, Some(8.2));
+        assert_eq!(decoded_legacy.details.genres, vec!["Drama".to_owned()]);
+        assert_eq!(
+            decoded_legacy.semantic_fingerprint.as_deref(),
+            Some(fingerprint.as_slice())
+        );
+        let compacted = compact_local_nfo_cache_json(&legacy_verbose)
+            .expect("legacy verbose cache should compact");
+        assert!(compacted.len() * 2 < legacy_verbose.len());
+        assert_eq!(compact_local_nfo_cache_json(&compacted), None);
+        let decoded_compacted = decode_local_nfo_cache(&compacted).expect("compacted cache");
+        assert_eq!(decoded_compacted.details, decoded_legacy.details);
+        assert_eq!(
+            decoded_compacted.semantic_fingerprint,
+            decoded_legacy.semantic_fingerprint
+        );
+        assert_eq!(
+            decoded_compacted.relation_fingerprint,
+            decoded_legacy.relation_fingerprint
         );
     }
 

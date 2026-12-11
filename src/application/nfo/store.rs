@@ -6,11 +6,105 @@ pub struct LocalNfoMetadataStore {
     pub(super) decoded: Arc<StdMutex<LocalNfoDecodeCache>>,
 }
 
+mod compact_fingerprint_serde {
+    use serde::{Deserializer, Serializer, de};
+
+    pub(super) fn serialize<S>(
+        value: &Option<Vec<u8>>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        match value {
+            Some(bytes) => {
+                let mut hex = String::with_capacity(bytes.len() * 2);
+                for byte in bytes {
+                    use std::fmt::Write as _;
+                    let _ = write!(&mut hex, "{byte:02x}");
+                }
+                serializer.serialize_str(&hex)
+            }
+            None => serializer.serialize_none(),
+        }
+    }
+
+    pub(super) fn deserialize<'de, D>(deserializer: D) -> Result<Option<Vec<u8>>, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct FingerprintVisitor;
+
+        impl<'de> de::Visitor<'de> for FingerprintVisitor {
+            type Value = Option<Vec<u8>>;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a hex string, a byte array, or null")
+            }
+
+            fn visit_none<E>(self) -> Result<Self::Value, E>
+            where
+                E: de::Error,
+            {
+                Ok(None)
+            }
+
+            fn visit_unit<E>(self) -> Result<Self::Value, E>
+            where
+                E: de::Error,
+            {
+                Ok(None)
+            }
+
+            fn visit_str<E>(self, value: &str) -> Result<Self::Value, E>
+            where
+                E: de::Error,
+            {
+                if value.len() % 2 != 0 {
+                    return Err(E::custom("fingerprint hex string has odd length"));
+                }
+                let mut bytes = Vec::with_capacity(value.len() / 2);
+                for pair in value.as_bytes().chunks_exact(2) {
+                    let pair_str = std::str::from_utf8(pair)
+                        .map_err(|_| E::custom("fingerprint hex contains invalid utf-8"))?;
+                    let byte = u8::from_str_radix(pair_str, 16)
+                        .map_err(|_| E::custom("fingerprint hex contains non-hex characters"))?;
+                    bytes.push(byte);
+                }
+                Ok(Some(bytes))
+            }
+
+            fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+            where
+                A: de::SeqAccess<'de>,
+            {
+                let mut bytes = Vec::with_capacity(seq.size_hint().unwrap_or(32).min(128));
+                while let Some(byte) = seq.next_element::<u8>()? {
+                    bytes.push(byte);
+                }
+                Ok(Some(bytes))
+            }
+        }
+
+        deserializer.deserialize_any(FingerprintVisitor)
+    }
+}
+
 #[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct LocalNfoCacheEnvelope {
     pub(super) schema_version: u8,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "compact_fingerprint_serde"
+    )]
     pub(super) semantic_fingerprint: Option<Vec<u8>>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "compact_fingerprint_serde"
+    )]
     pub(super) relation_fingerprint: Option<Vec<u8>>,
     pub(super) details: LocalNfoDetails,
 }
@@ -77,6 +171,26 @@ pub(crate) fn encode_local_nfo_cache(
         details: details.clone(),
     })
     .map_err(|error| LocalNfoMetadataStoreError::Serialization(error.to_string()))
+}
+
+/// Re-encodes an existing `media_item_nfo_cache.json` payload into the compact representation
+/// (hex fingerprints + omitted empty/null fields). Returns `Some(compacted)` only when valid and
+/// strictly smaller than `json`, preserving legacy bare-details rows and versioned envelopes alike.
+pub(crate) fn compact_local_nfo_cache_json(json: &str) -> Option<String> {
+    let value = serde_json::from_str::<serde_json::Value>(json).ok()?;
+    let compacted = if value.get("schemaVersion").is_some() {
+        let decoded = decode_local_nfo_cache(json).ok()?;
+        encode_local_nfo_cache(
+            &decoded.details,
+            decoded.semantic_fingerprint.as_deref(),
+            decoded.relation_fingerprint.as_deref(),
+        )
+        .ok()?
+    } else {
+        let details = serde_json::from_value::<LocalNfoDetails>(value).ok()?;
+        serde_json::to_string(&details).ok()?
+    };
+    (compacted.len() < json.len()).then_some(compacted)
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
