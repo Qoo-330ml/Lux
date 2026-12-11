@@ -296,6 +296,7 @@ async fn redundant_fingerprint_stat_and_person_lookup_indexes_stay_consolidated(
 
     for dropped in [
         "idx_filesystem_entries_scan_fingerprint_stat_lookup",
+        "idx_filesystem_entries_local_metadata_backfill",
         "idx_person_credits_person_lookup",
         "idx_item_metadata_completeness_missing",
         "idx_metadata_image_attempts_item",

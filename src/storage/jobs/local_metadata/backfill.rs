@@ -145,20 +145,22 @@ impl Database {
                 &non_retryable_item_ids_json,
                 MAX_SCAN_LOCAL_METADATA_BACKFILL_PAGE_SIZE,
             )?;
+            // Drive from the unique `media_sources(filesystem_entry_id)` index (~6x fewer rows
+            // than `filesystem_entries`) and join `filesystem_entries` + `media_items` by PK so
+            // backfill pages stay ordered by `entry.id` without a dedicated 54 MB partial index.
             let mut entry_ids = self
                 .query_scalar::<String>(
-                    "SELECT DISTINCT entry.id
-                     FROM filesystem_entries entry
-                     WHERE entry.library_root_id = ? AND entry.entry_kind = 'FILE'
+                    "SELECT source.filesystem_entry_id
+                     FROM media_sources source
+                     JOIN filesystem_entries entry ON entry.id = source.filesystem_entry_id
+                     JOIN media_items item ON item.id = source.item_id
+                     WHERE entry.library_root_id = ?
+                       AND entry.entry_kind = 'FILE'
                        AND entry.is_missing = 0
-                       AND entry.id > COALESCE(?, '')
-                       AND EXISTS (
-                           SELECT 1 FROM media_sources source
-                           JOIN media_items item ON item.id = source.item_id
-                           WHERE source.filesystem_entry_id = entry.id
-                             AND item.removed_at IS NULL
-                       )
-                     ORDER BY entry.id LIMIT ?",
+                       AND source.filesystem_entry_id > COALESCE(?, '')
+                       AND item.removed_at IS NULL
+                     ORDER BY source.filesystem_entry_id
+                     LIMIT ?",
                 )
                 .bind(&library_root_id)
                 .bind(cursor_entry_id.as_deref())
