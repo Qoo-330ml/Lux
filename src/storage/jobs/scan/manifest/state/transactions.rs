@@ -101,9 +101,7 @@ impl Database {
                 .await
                 .map_err(self.sqlx_err())?;
             if usize::try_from(inserted.rows_affected()).unwrap_or(usize::MAX) != chunk.len() {
-                let placeholders = std::iter::repeat_n("?", chunk.len())
-                    .collect::<Vec<_>>()
-                    .join(", ");
+                let placeholders = crate::storage::repository::sql_placeholders(chunk.len());
                 let mut valid_query = self.query(sqlx::AssertSqlSafe(format!(
                     "SELECT id FROM library_roots
                      WHERE library_id = ? AND id IN ({placeholders})"

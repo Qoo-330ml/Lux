@@ -107,9 +107,8 @@ pub(crate) struct QueuedLibraryScan {
 pub(crate) async fn queue_all_library_scans(
     state: &ReadyAppState,
 ) -> Result<Vec<QueuedLibraryScan>, StatusCode> {
-    let database = state.database();
     let scan_jobs = state.scan_jobs();
-    let library_ids = database
+    let library_ids = scan_jobs
         .list_enabled_library_ids()
         .await
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
@@ -133,7 +132,7 @@ pub(crate) async fn queue_all_library_scans(
                 newly_created: true,
             }),
             Err(ScanJobError::AlreadyActive(job_id)) => {
-                match database.find_scan_job(&job_id).await {
+                match scan_jobs.find_scan_job(&job_id).await {
                     Ok(Some(job)) => queued.push(QueuedLibraryScan {
                         job_json: scan_job_json_from_storage(&job),
                         library_id: job.library_id.clone(),
@@ -157,7 +156,7 @@ pub(crate) async fn admin_start_all_scans(
     State(state): State<ReadyAppState>,
 ) -> Response {
     if let Err(response) = require_admin(&headers, &state, true).await {
-        return response;
+        return *response;
     }
     let queued = match queue_all_library_scans(&state).await {
         Ok(queued) => queued,
@@ -194,7 +193,7 @@ pub(crate) async fn admin_start_scan(
     State(state): State<ReadyAppState>,
 ) -> Response {
     if let Err(response) = require_admin(&headers, &state, true).await {
-        return response;
+        return *response;
     }
     let Ok(library_id) = library_id.parse::<crate::domain::ids::LibraryId>() else {
         return api_error(
@@ -258,7 +257,7 @@ pub(crate) async fn admin_start_library_path_scan(
     Json(request): Json<ScanPathRequest>,
 ) -> Response {
     if let Err(response) = require_admin(&headers, &state, true).await {
-        return response;
+        return *response;
     }
     if !request.recursive {
         return api_error(
@@ -353,14 +352,10 @@ pub(crate) async fn admin_cancel_scan(
     State(state): State<ReadyAppState>,
 ) -> Response {
     if let Err(response) = require_admin(&headers, &state, true).await {
-        return response;
+        return *response;
     }
     let scan_jobs = state.scan_jobs();
-    let database = state.database();
-    let previous = crate::application::admin_scan_jobs::find_admin_scan_job(database, &job_id)
-        .await
-        .ok()
-        .flatten();
+    let previous = scan_jobs.find_admin_scan_job(&job_id).await.ok().flatten();
     let cancel_metadata = json!({
         "libraryId": previous.as_ref().map(|found| found.job.library_id.clone()),
         "previousStatus": previous.as_ref().map(|found| found.job.status.clone()),
@@ -389,7 +384,7 @@ pub(crate) async fn admin_start_strm_probe(
     State(state): State<ReadyAppState>,
 ) -> Response {
     if let Err(response) = require_admin(&headers, &state, true).await {
-        return response;
+        return *response;
     }
     let service = state.strm_probe();
     let jobs =
@@ -426,7 +421,7 @@ pub(crate) async fn admin_list_strm_probe_jobs(
     State(state): State<ReadyAppState>,
 ) -> Response {
     if let Err(response) = require_admin(&headers, &state, false).await {
-        return response;
+        return *response;
     }
     let (offset, limit) = match page_params(query.page, query.page_size) {
         Ok(params) => params,
@@ -473,7 +468,7 @@ pub(crate) async fn admin_get_strm_probe_job(
     State(state): State<ReadyAppState>,
 ) -> Response {
     if let Err(response) = require_admin(&headers, &state, false).await {
-        return response;
+        return *response;
     }
     let service = state.strm_probe();
     match service.get(&job_id).await {
@@ -488,7 +483,7 @@ pub(crate) async fn admin_cancel_strm_probe(
     State(state): State<ReadyAppState>,
 ) -> Response {
     if let Err(response) = require_admin(&headers, &state, true).await {
-        return response;
+        return *response;
     }
     let service = state.strm_probe();
     let previous = service.get(&job_id).await.ok();
@@ -520,7 +515,7 @@ pub(crate) async fn admin_retry_strm_probe(
     State(state): State<ReadyAppState>,
 ) -> Response {
     if let Err(response) = require_admin(&headers, &state, true).await {
-        return response;
+        return *response;
     }
     let service = state.strm_probe();
     let job =
@@ -564,7 +559,7 @@ pub(crate) async fn admin_start_chapter_detection(
     Json(request): Json<ChapterDetectionRequest>,
 ) -> Response {
     if let Err(response) = require_admin(&headers, &state, true).await {
-        return response;
+        return *response;
     }
     let Ok(library_id) = library_id.parse::<crate::domain::ids::LibraryId>() else {
         return chapter_detection_error(&headers, ChapterDetectionError::LibraryNotFound);
@@ -618,7 +613,7 @@ pub(crate) async fn admin_list_chapter_detection_jobs(
     State(state): State<ReadyAppState>,
 ) -> Response {
     if let Err(response) = require_admin(&headers, &state, false).await {
-        return response;
+        return *response;
     }
     let (offset, limit) = match page_params(query.page, query.page_size) {
         Ok(params) => params,
@@ -665,7 +660,7 @@ pub(crate) async fn admin_get_chapter_detection_job(
     State(state): State<ReadyAppState>,
 ) -> Response {
     if let Err(response) = require_admin(&headers, &state, false).await {
-        return response;
+        return *response;
     }
     let service = state.chapter_detection();
     match service.get(&job_id).await {
@@ -680,7 +675,7 @@ pub(crate) async fn admin_cancel_chapter_detection(
     State(state): State<ReadyAppState>,
 ) -> Response {
     if let Err(response) = require_admin(&headers, &state, true).await {
-        return response;
+        return *response;
     }
     let service = state.chapter_detection();
     let previous = service.get(&job_id).await.ok();
@@ -712,7 +707,7 @@ pub(crate) async fn admin_retry_chapter_detection(
     State(state): State<ReadyAppState>,
 ) -> Response {
     if let Err(response) = require_admin(&headers, &state, true).await {
-        return response;
+        return *response;
     }
     let service = state.chapter_detection();
     let job =
@@ -803,7 +798,7 @@ pub(crate) async fn admin_start_danmaku_match(
     Json(request): Json<DanmakuMatchRequest>,
 ) -> Response {
     if let Err(response) = require_admin(&headers, &state, true).await {
-        return response;
+        return *response;
     }
     let library_id = match library_id.parse::<crate::domain::ids::LibraryId>() {
         Ok(value) => value,
@@ -847,7 +842,7 @@ pub(crate) async fn admin_list_danmaku_match_jobs(
     State(state): State<ReadyAppState>,
 ) -> Response {
     if let Err(response) = require_admin(&headers, &state, false).await {
-        return response;
+        return *response;
     }
     let (offset, limit) = match page_params(query.page, query.page_size) {
         Ok(value) => value,
@@ -894,7 +889,7 @@ pub(crate) async fn admin_get_danmaku_match_job(
     State(state): State<ReadyAppState>,
 ) -> Response {
     if let Err(response) = require_admin(&headers, &state, false).await {
-        return response;
+        return *response;
     }
     let service = state.danmaku();
     match service.get(&job_id).await {
@@ -909,7 +904,7 @@ pub(crate) async fn admin_cancel_danmaku_match(
     State(state): State<ReadyAppState>,
 ) -> Response {
     if let Err(response) = require_admin(&headers, &state, true).await {
-        return response;
+        return *response;
     }
     let service = state.danmaku();
     match service.cancel(&job_id).await {
@@ -935,7 +930,7 @@ pub(crate) async fn admin_retry_danmaku_match(
     State(state): State<ReadyAppState>,
 ) -> Response {
     if let Err(response) = require_admin(&headers, &state, true).await {
-        return response;
+        return *response;
     }
     let service = state.danmaku();
     let job = match crate::application::admin_job_workers::retry_danmaku_match_job(service, &job_id)
@@ -981,7 +976,7 @@ pub(crate) async fn admin_list_jobs(
     State(state): State<ReadyAppState>,
 ) -> Response {
     if let Err(response) = require_admin(&headers, &state, false).await {
-        return response;
+        return *response;
     }
     let (offset, limit) = match page_params(query.page, query.page_size) {
         Ok(params) => params,
@@ -1010,15 +1005,15 @@ pub(crate) async fn admin_list_jobs(
         )
         .into_response();
     }
-    let database = state.database();
-    match crate::application::admin_scan_jobs::list_admin_scan_jobs(
-        database,
-        status.as_deref(),
-        query.has_postprocessing_issues,
-        offset,
-        limit,
-    )
-    .await
+    match state
+        .scan_jobs()
+        .list_admin_scan_jobs(
+            status.as_deref(),
+            query.has_postprocessing_issues,
+            offset,
+            limit,
+        )
+        .await
     {
         Ok(jobs) => Json(json!({
             "jobs": jobs.iter().map(admin_scan_job_json).collect::<Vec<_>>(),
@@ -1036,10 +1031,9 @@ pub(crate) async fn admin_get_job(
     State(state): State<ReadyAppState>,
 ) -> Response {
     if let Err(response) = require_admin(&headers, &state, false).await {
-        return response;
+        return *response;
     }
-    let database = state.database();
-    match crate::application::admin_scan_jobs::find_admin_scan_job(database, &job_id).await {
+    match state.scan_jobs().find_admin_scan_job(&job_id).await {
         Ok(Some(job)) => Json(json!({ "job": admin_scan_job_json(&job) })).into_response(),
         Ok(None) => api_error(
             &headers,
@@ -1059,7 +1053,7 @@ pub(crate) async fn admin_list_job_events(
     State(state): State<ReadyAppState>,
 ) -> Response {
     if let Err(response) = require_admin(&headers, &state, false).await {
-        return response;
+        return *response;
     }
     let (offset, limit) = match page_params(query.page, query.page_size) {
         Ok(params) => params,
@@ -1106,16 +1100,17 @@ pub(crate) async fn admin_list_job_events(
         )
         .into_response();
     }
-    let file_events = match crate::application::admin_scan_jobs::list_admin_scan_job_events(
-        Some(state.database()),
-        state.config_dir.as_deref(),
-        &job_id,
-        level.as_deref(),
-        event_code.as_deref(),
-        offset,
-        limit,
-    )
-    .await
+    let file_events = match state
+        .scan_jobs()
+        .list_admin_scan_job_events(
+            state.config_dir.as_deref(),
+            &job_id,
+            level.as_deref(),
+            event_code.as_deref(),
+            offset,
+            limit,
+        )
+        .await
     {
         Ok(events) => events,
         Err(crate::application::admin_scan_jobs::AdminScanJobEventsError::NotFound) => {
@@ -1146,7 +1141,7 @@ pub(crate) async fn admin_retry_scan(
     State(state): State<ReadyAppState>,
 ) -> Response {
     if let Err(response) = require_admin(&headers, &state, true).await {
-        return response;
+        return *response;
     }
     let scan_jobs = state.scan_jobs();
     let job = match crate::application::admin_scan_jobs::retry_scan_job(

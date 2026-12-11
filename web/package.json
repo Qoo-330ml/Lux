@@ -1,7 +1,7 @@
 {
   "name": "@lux/web",
   "private": true,
-  "version": "0.7.30",
+  "version": "0.7.37",
   "type": "module",
   "scripts": {
     "dev": "vite",
@@ -13,8 +13,6 @@
     "@tanstack/react-query": "^5.90.0",
     "@tanstack/react-virtual": "^3.14.19",
     "buffer": "6.0.3",
-    "class-variance-authority": "^0.7.1",
-    "clsx": "^2.1.1",
     "ebml": "2.2.4",
     "events": "3.3.0",
     "hls.js": "1.7.1",
@@ -25,17 +23,14 @@
     "react-dom": "^19.0.0",
     "react-router-dom": "^7.0.0",
     "stream-browserify": "3.0.0",
-    "tailwind-merge": "^3.0.0",
     "util": "0.12.5"
   },
   "devDependencies": {
-    "@tailwindcss/vite": "^4.0.0",
     "@types/node": "^22.0.0",
     "@types/react": "^19.0.0",
     "@types/react-dom": "^19.0.0",
     "@vitejs/plugin-react": "^4.3.0",
     "jsdom": "^25.0.0",
-    "tailwindcss": "^4.0.0",
     "typescript": "^5.7.0",
     "vite": "^6.0.0",
     "vitest": "^2.1.0"

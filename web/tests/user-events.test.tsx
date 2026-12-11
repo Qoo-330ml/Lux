@@ -6,7 +6,7 @@ import { createRoot, type Root } from "react-dom/client";
 import { MemoryRouter, Route, Routes } from "react-router-dom";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { LuxShell } from "../src/components/layout/LuxShell";
-import { useRealtimeConnectionState } from "../src/features/activity/useUserEvents";
+import { useRealtimeConnectionState } from "../src/lib/realtime/connection-context";
 import { useAdminEvents } from "../src/features/admin/useAdminEvents";
 import { api, ApiError } from "../src/lib/api/client";
 import { queryKeys } from "../src/lib/api/query-keys";

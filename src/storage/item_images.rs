@@ -1,0 +1,952 @@
+use super::*;
+
+/// Row of `list_item_image_candidates`: one stored image plus the library root it resolves under.
+#[derive(Debug, sqlx::FromRow)]
+pub(super) struct ItemImageCandidateRow {
+    id: String,
+    image_type: String,
+    local_path: String,
+    root_path: String,
+    content_tag: Option<String>,
+    width: Option<i64>,
+    height: Option<i64>,
+}
+
+impl From<ItemImageCandidateRow> for StoredItemImageCandidate {
+    fn from(row: ItemImageCandidateRow) -> Self {
+        Self {
+            id: row.id,
+            image_type: row.image_type,
+            local_path: row.local_path,
+            root_path: row.root_path,
+            content_tag: row.content_tag,
+            width: row.width,
+            height: row.height,
+        }
+    }
+}
+
+/// Row of `list_item_image_path_conflicts`: one image whose local path is shared with an image of
+/// the other FANART/THUMB type on the same item.
+#[derive(Debug, sqlx::FromRow)]
+pub(super) struct ItemImagePathConflictRow {
+    id: String,
+    item_id: String,
+    image_type: String,
+    local_path: String,
+}
+
+impl From<ItemImagePathConflictRow> for StoredItemImagePathConflict {
+    fn from(row: ItemImagePathConflictRow) -> Self {
+        Self {
+            id: row.id,
+            item_id: row.item_id,
+            image_type: row.image_type,
+            local_path: row.local_path,
+        }
+    }
+}
+
+/// Row of `list_catalog_image_tags_by_ids`: one image tag of a catalog item.
+#[derive(Debug, sqlx::FromRow)]
+pub(super) struct CatalogImageTagRow {
+    item_id: String,
+    id: String,
+    image_type: String,
+    image_index: i64,
+}
+
+impl From<CatalogImageTagRow> for StoredCatalogImageTag {
+    fn from(row: CatalogImageTagRow) -> Self {
+        Self {
+            id: row.id,
+            image_type: row.image_type,
+            image_index: row.image_index,
+        }
+    }
+}
+
+/// Row of `list_random_library_poster_paths`: one random poster of a library.
+#[derive(Debug, sqlx::FromRow)]
+pub(super) struct LibraryPosterRow {
+    item_id: String,
+    local_path: String,
+    root_path: String,
+}
+
+impl From<LibraryPosterRow> for StoredLibraryPoster {
+    fn from(row: LibraryPosterRow) -> Self {
+        Self {
+            item_id: row.item_id,
+            local_path: row.local_path,
+            root_path: row.root_path,
+        }
+    }
+}
+
+/// The `item_images` row identity an upsert writes.
+struct ItemImageRowWrite<'a> {
+    id: &'a str,
+    item_id: &'a str,
+    image_type: &'a str,
+    image_index: i64,
+    local_path: &'a std::path::Path,
+}
+
+impl Database {
+    pub(crate) async fn claim_metadata_image_attempt(
+        &self,
+        item_id: &str,
+        image_type: &str,
+        candidate_key: &str,
+        now: i64,
+        claimed_until: i64,
+        force: bool,
+    ) -> Result<bool, StorageError> {
+        let _write_guard = self.acquire_metadata_write_lock().await;
+        let mut transaction = self.begin_metadata_write_transaction().await?;
+        let result = self
+            .query(
+                "INSERT INTO metadata_image_attempts (
+                item_id, image_type, candidate_key, status, attempt_count,
+                last_attempt_at, next_retry_at, claimed_until, error_code, updated_at
+            ) VALUES (?, ?, ?, 'RUNNING', 1, ?, NULL, ?, NULL, ?)
+            ON CONFLICT(item_id, image_type, candidate_key) DO UPDATE SET
+                status = 'RUNNING',
+                attempt_count = metadata_image_attempts.attempt_count + 1,
+                last_attempt_at = excluded.last_attempt_at,
+                next_retry_at = NULL,
+                claimed_until = excluded.claimed_until,
+                error_code = NULL,
+                updated_at = excluded.updated_at
+             WHERE (
+                    metadata_image_attempts.status <> 'RUNNING'
+                    OR metadata_image_attempts.claimed_until IS NULL
+                    OR metadata_image_attempts.claimed_until <= ?
+               )
+               AND (
+                    ? = 1
+                    OR (
+                        metadata_image_attempts.status <> 'UNAVAILABLE'
+                        AND (
+                            metadata_image_attempts.status <> 'FAILED'
+                            OR metadata_image_attempts.next_retry_at <= ?
+                        )
+                    )
+               )",
+            )
+            .bind(item_id)
+            .bind(image_type)
+            .bind(candidate_key)
+            .bind(now)
+            .bind(claimed_until)
+            .bind(now)
+            .bind(now)
+            .bind(database_flag(force))
+            .bind(now)
+            .execute(&mut *transaction)
+            .await
+            .map_err(self.sqlx_err())?;
+        transaction.commit().await.map_err(self.sqlx_err())?;
+        Ok(result.rows_affected() == 1)
+    }
+
+    pub(crate) async fn metadata_image_attempt_count(
+        &self,
+        item_id: &str,
+        image_type: &str,
+        candidate_key: &str,
+    ) -> Result<u32, StorageError> {
+        let count = self
+            .query_scalar::<i64>(
+                "SELECT attempt_count
+                 FROM metadata_image_attempts
+                 WHERE item_id = ? AND image_type = ? AND candidate_key = ?",
+            )
+            .bind(item_id)
+            .bind(image_type)
+            .bind(candidate_key)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(self.sqlx_err())?
+            .unwrap_or(1);
+        Ok(u32::try_from(count.max(1)).unwrap_or(u32::MAX))
+    }
+
+    pub(crate) async fn mark_metadata_images_unavailable(
+        &self,
+        item_id: &str,
+        unavailable: &[MetadataImageUnavailable<'_>],
+        now: i64,
+    ) -> Result<(), StorageError> {
+        if unavailable.is_empty() {
+            return Ok(());
+        }
+        let mut unique = Vec::with_capacity(unavailable.len());
+        let mut seen = std::collections::HashSet::with_capacity(unavailable.len());
+        for image in unavailable {
+            if seen.insert((image.image_type, image.candidate_key)) {
+                unique.push(image);
+            }
+        }
+
+        let _write_guard = self.acquire_metadata_write_lock().await;
+        let mut transaction = self.begin_metadata_write_transaction().await?;
+        for chunk in unique.chunks(100) {
+            let values = std::iter::repeat_n(
+                "(?, ?, ?, 'UNAVAILABLE', 1, ?, NULL, NULL, 'NO_IMAGE', ?)",
+                chunk.len(),
+            )
+            .collect::<Vec<_>>()
+            .join(", ");
+            let query = format!(
+                "INSERT INTO metadata_image_attempts (
+                    item_id, image_type, candidate_key, status, attempt_count,
+                    last_attempt_at, next_retry_at, claimed_until, error_code, updated_at
+                ) VALUES {values}
+                ON CONFLICT(item_id, image_type, candidate_key) DO UPDATE SET
+                    status = 'UNAVAILABLE',
+                    attempt_count = CASE
+                        WHEN metadata_image_attempts.attempt_count < 1 THEN 1
+                        ELSE metadata_image_attempts.attempt_count
+                    END,
+                    last_attempt_at = excluded.last_attempt_at,
+                    next_retry_at = NULL,
+                    claimed_until = NULL,
+                    error_code = 'NO_IMAGE',
+                    updated_at = excluded.updated_at"
+            );
+            let mut statement = self.query(sqlx::AssertSqlSafe(query));
+            for image in chunk {
+                statement = statement
+                    .bind(item_id)
+                    .bind(image.image_type)
+                    .bind(image.candidate_key)
+                    .bind(now)
+                    .bind(now);
+            }
+            statement
+                .execute(&mut *transaction)
+                .await
+                .map_err(self.sqlx_err())?;
+        }
+        transaction.commit().await.map_err(self.sqlx_err())
+    }
+
+    pub(crate) async fn finish_metadata_image_attempt(
+        &self,
+        update: MetadataImageAttemptUpdate<'_>,
+    ) -> Result<bool, StorageError> {
+        let _write_guard = self.acquire_metadata_write_lock().await;
+        let mut transaction = self.begin_metadata_write_transaction().await?;
+        let finished = self
+            .finish_metadata_image_attempt_in_transaction(&mut transaction, update)
+            .await?;
+        transaction.commit().await.map_err(self.sqlx_err())?;
+        Ok(finished)
+    }
+
+    async fn finish_metadata_image_attempt_in_transaction(
+        &self,
+        transaction: &mut sqlx::Transaction<'_, Any>,
+        update: MetadataImageAttemptUpdate<'_>,
+    ) -> Result<bool, StorageError> {
+        let result = self
+            .query(
+                "UPDATE metadata_image_attempts
+             SET status = ?, next_retry_at = ?, claimed_until = NULL,
+                 error_code = ?, updated_at = ?
+             WHERE item_id = ? AND image_type = ? AND candidate_key = ?
+               AND status = 'RUNNING'",
+            )
+            .bind(update.status)
+            .bind(update.next_retry_at)
+            .bind(update.error_code)
+            .bind(update.now)
+            .bind(update.item_id)
+            .bind(update.image_type)
+            .bind(update.candidate_key)
+            .execute(&mut **transaction)
+            .await
+            .map_err(self.sqlx_err())?;
+        Ok(result.rows_affected() == 1)
+    }
+
+    pub(crate) async fn insert_item_images_batch_at_indices(
+        &self,
+        items: &[ItemImageBatchInsert],
+    ) -> Result<usize, StorageError> {
+        const MAX_ITEMS_PER_BATCH: usize = 16;
+        const MAX_IMAGE_ROWS_PER_STATEMENT: usize = 64;
+
+        if items.is_empty() {
+            return Ok(0);
+        }
+        if items.len() > MAX_ITEMS_PER_BATCH {
+            return Err(StorageError::Conflict(
+                "local image item batch exceeds the storage limit".to_owned(),
+            ));
+        }
+        let mut item_ids = std::collections::HashSet::with_capacity(items.len());
+        let mut image_keys = std::collections::HashSet::new();
+        let mut image_count = 0_usize;
+        for item in items {
+            if item.item_id.trim().is_empty() || !item_ids.insert(item.item_id.as_str()) {
+                return Err(StorageError::Conflict(
+                    "local image item batch contains an invalid or duplicate item id".to_owned(),
+                ));
+            }
+            for image in &item.images {
+                if image.image_type.trim().is_empty()
+                    || image.image_index < 0
+                    || !image_keys.insert((
+                        item.item_id.as_str(),
+                        image.image_type.as_str(),
+                        image.image_index,
+                    ))
+                {
+                    return Err(StorageError::Conflict(
+                        "local image batch contains an invalid or duplicate image key".to_owned(),
+                    ));
+                }
+                image_count = image_count.saturating_add(1);
+            }
+        }
+        if image_count == 0 && !items.iter().any(|item| item.clear_poster_fallback) {
+            return Ok(0);
+        }
+
+        let mut image_rows = Vec::with_capacity(image_count);
+        let mut registered_paths = std::collections::HashSet::with_capacity(image_count);
+        for item in items {
+            for image in &item.images {
+                // Two indexes of one image type never share a registration path. The scanner
+                // allocates a free index per file, so a page that repeats a path is stale (a moved
+                // file whose previous row was not pruned); keep the first registration instead of
+                // writing the same file twice under two indexes. Sharing one path across types
+                // stays legal: the STRM thumbnail registers POSTER and THUMB on one file.
+                if !registered_paths.insert((
+                    item.item_id.as_str(),
+                    image.image_type.as_str(),
+                    image.local_path.as_str(),
+                )) {
+                    continue;
+                }
+                image_rows.push((&item.item_id, image));
+            }
+        }
+        let _write_guard = self.acquire_metadata_write_lock().await;
+        let mut transaction = self.begin_metadata_write_transaction().await?;
+        let mut inserted_count = 0_usize;
+        for batch in image_rows.chunks(MAX_IMAGE_ROWS_PER_STATEMENT) {
+            let values = std::iter::repeat_n("(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", batch.len())
+                .collect::<Vec<_>>()
+                .join(", ");
+            let query = format!(
+                "WITH page(
+                    id, item_id, image_type, image_index, local_path, width, height,
+                    file_size, content_tag, source, source_url
+                ) AS (VALUES {values})
+                INSERT INTO item_images (
+                    id, item_id, image_type, image_index, local_path, width, height,
+                    file_size, content_tag, source, source_url
+                )
+                SELECT id, item_id, image_type, image_index, local_path, width, height,
+                       file_size, content_tag, source, source_url
+                FROM page
+                WHERE NOT EXISTS (
+                    SELECT 1 FROM item_images existing
+                    WHERE existing.item_id = page.item_id
+                      AND existing.image_type = page.image_type
+                      AND existing.local_path = page.local_path
+                      AND existing.image_index <> page.image_index
+                )
+                ON CONFLICT(item_id, image_type, image_index) DO UPDATE SET
+                    id = excluded.id,
+                    local_path = excluded.local_path,
+                    width = excluded.width,
+                    height = excluded.height,
+                    file_size = excluded.file_size,
+                    content_tag = excluded.content_tag,
+                    source = excluded.source,
+                    source_url = excluded.source_url,
+                    updated_at = unixepoch()
+                WHERE item_images.local_path <> excluded.local_path
+                   OR COALESCE(item_images.content_tag, '') <> COALESCE(excluded.content_tag, '')
+                   OR COALESCE(item_images.width, -1) <> COALESCE(excluded.width, -1)
+                   OR COALESCE(item_images.height, -1) <> COALESCE(excluded.height, -1)
+                   OR item_images.source <> excluded.source
+                   OR COALESCE(item_images.source_url, '') <> COALESCE(excluded.source_url, '')"
+            );
+            let mut statement = self.query(sqlx::AssertSqlSafe(query));
+            for (item_id, image) in batch {
+                statement = statement
+                    .bind(Uuid::now_v7().to_string())
+                    .bind(item_id.as_str())
+                    .bind(&image.image_type)
+                    .bind(image.image_index)
+                    .bind(&image.local_path)
+                    .bind(image.width)
+                    .bind(image.height)
+                    .bind(image.file_size)
+                    .bind(&image.content_tag)
+                    .bind(&image.source)
+                    .bind(image.source_url.as_deref());
+            }
+            let result = statement
+                .execute(&mut *transaction)
+                .await
+                .map_err(self.sqlx_err())?;
+            inserted_count = inserted_count.saturating_add(result.rows_affected() as usize);
+        }
+
+        let fallback_item_ids = items
+            .iter()
+            .filter(|item| item.clear_poster_fallback)
+            .map(|item| item.item_id.as_str())
+            .collect::<Vec<_>>();
+        if !fallback_item_ids.is_empty() {
+            let placeholders = sql_placeholders(fallback_item_ids.len());
+            let query = format!(
+                "UPDATE media_items SET poster_fallback_required = 0
+                 WHERE id IN ({placeholders}) AND poster_fallback_required <> 0"
+            );
+            let mut statement = self.query(sqlx::AssertSqlSafe(query));
+            for item_id in fallback_item_ids {
+                statement = statement.bind(item_id);
+            }
+            if let Err(source) = statement.execute(&mut *transaction).await {
+                Self::rollback_write_transaction(transaction, "write failed").await;
+                return Err(StorageError::Sqlx {
+                    path: self.path.clone(),
+                    source,
+                });
+            }
+        }
+
+        transaction.commit().await.map_err(self.sqlx_err())?;
+        Ok(inserted_count)
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn set_poster_fallback_required(
+        &self,
+        item_id: &str,
+        required: bool,
+    ) -> Result<(), StorageError> {
+        let _write_guard = self.acquire_metadata_write_lock().await;
+        let mut transaction = self.begin_metadata_write_transaction().await?;
+        self.query(
+            "UPDATE media_items
+             SET poster_fallback_required = ?
+             WHERE id = ?",
+        )
+        .bind(database_flag(required))
+        .bind(item_id)
+        .execute(&mut *transaction)
+        .await
+        .map(|_| ())
+        .map_err(self.sqlx_err())?;
+        transaction.commit().await.map_err(self.sqlx_err())
+    }
+
+    /// Upserts the image row and completes the download attempt that produced it together.
+    ///
+    /// `docs/PERFORMANCE-DB-AUDIT-HLS-SCRAPE-METADATA.md` M5 方案 1: the row and the attempt
+    /// finish used to be two commits on the metadata write lock, and a failure in between left
+    /// the image indexed while its attempt stayed `RUNNING` until the lease expired.
+    pub(crate) async fn upsert_item_image_at_index_and_finish_attempt(
+        &self,
+        item_id: &str,
+        image_type: &str,
+        image_index: i64,
+        local_path: &std::path::Path,
+        commit: ItemImageAttemptCommit<'_>,
+    ) -> Result<String, StorageError> {
+        let id = Uuid::now_v7().to_string();
+        let _write_guard = self.acquire_metadata_write_lock().await;
+        let mut transaction = self.begin_metadata_write_transaction().await?;
+        self.write_item_image_at_index_in_transaction(
+            &mut transaction,
+            ItemImageRowWrite {
+                id: &id,
+                item_id,
+                image_type,
+                image_index,
+                local_path,
+            },
+            commit.metadata,
+        )
+        .await?;
+        self.finish_metadata_image_attempt_in_transaction(&mut transaction, commit.update)
+            .await?;
+        transaction.commit().await.map_err(self.sqlx_err())?;
+        Ok(id)
+    }
+
+    pub(crate) async fn upsert_item_image_at_index(
+        &self,
+        item_id: &str,
+        image_type: &str,
+        image_index: i64,
+        local_path: &std::path::Path,
+        metadata: ItemImageMetadata<'_>,
+    ) -> Result<String, StorageError> {
+        let id = Uuid::now_v7().to_string();
+        let _write_guard = self.acquire_metadata_write_lock().await;
+        let mut transaction = self.begin_metadata_write_transaction().await?;
+        self.write_item_image_at_index_in_transaction(
+            &mut transaction,
+            ItemImageRowWrite {
+                id: &id,
+                item_id,
+                image_type,
+                image_index,
+                local_path,
+            },
+            metadata,
+        )
+        .await?;
+        transaction.commit().await.map_err(self.sqlx_err())?;
+        Ok(id)
+    }
+
+    async fn write_item_image_at_index_in_transaction(
+        &self,
+        transaction: &mut sqlx::Transaction<'_, Any>,
+        row: ItemImageRowWrite<'_>,
+        metadata: ItemImageMetadata<'_>,
+    ) -> Result<(), StorageError> {
+        // The writer picked its target from a snapshot taken before this transaction. A scan can
+        // register the same file for another index of the same type in between (the two paths use
+        // different locks), so the upsert re-checks inside the transaction and refuses to make a
+        // second row share the path. Sharing across image types stays legal (STRM thumbnails).
+        let local_path = row.local_path.to_string_lossy();
+        let result = self
+            .query(
+                "WITH candidate(
+                    id, item_id, image_type, image_index, local_path, width, height,
+                    file_size, content_tag, source, source_url
+                ) AS (VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?))
+                INSERT INTO item_images (
+                    id, item_id, image_type, image_index, local_path, width, height,
+                    file_size, content_tag, source, source_url
+                )
+                SELECT id, item_id, image_type, image_index, local_path, width, height,
+                       file_size, content_tag, source, source_url
+                FROM candidate
+                WHERE NOT EXISTS (
+                    SELECT 1 FROM item_images existing
+                    WHERE existing.item_id = candidate.item_id
+                      AND existing.image_type = candidate.image_type
+                      AND existing.local_path = candidate.local_path
+                      AND existing.image_index <> candidate.image_index
+                )
+                ON CONFLICT(item_id, image_type, image_index) DO UPDATE SET
+                    id = excluded.id,
+                    local_path = excluded.local_path,
+                    width = excluded.width,
+                    height = excluded.height,
+                    file_size = excluded.file_size,
+                    content_tag = excluded.content_tag,
+                    source = excluded.source,
+                    source_url = excluded.source_url,
+                    updated_at = unixepoch()",
+            )
+            .bind(row.id)
+            .bind(row.item_id)
+            .bind(row.image_type)
+            .bind(row.image_index)
+            .bind(local_path.as_ref())
+            .bind(metadata.width)
+            .bind(metadata.height)
+            .bind(metadata.file_size)
+            .bind(metadata.content_tag)
+            .bind(metadata.source)
+            .bind(metadata.source_url)
+            .bind(row.item_id)
+            .bind(row.image_type)
+            .bind(local_path.as_ref())
+            .bind(row.image_index)
+            .execute(&mut **transaction)
+            .await
+            .map_err(self.sqlx_err())?;
+        if result.rows_affected() == 0 {
+            return Err(StorageError::Conflict(
+                "image path is already registered by another index of the same image type"
+                    .to_owned(),
+            ));
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn list_item_image_candidates(
+        &self,
+        item_id: &str,
+        image_type: &str,
+        image_index: i64,
+    ) -> Result<Vec<StoredItemImageCandidate>, StorageError> {
+        self.query_as::<ItemImageCandidateRow>(
+            "SELECT ii.id, ii.image_type, ii.local_path, lr.canonical_path AS root_path,
+                    ii.content_tag, ii.width, ii.height
+             FROM item_images ii
+             JOIN media_items mi ON mi.id = ii.item_id
+             JOIN libraries l ON l.id = mi.library_id AND l.is_enabled = 1
+             JOIN library_roots lr ON lr.library_id = mi.library_id
+             WHERE ii.item_id = ? AND ii.image_type = ? AND ii.image_index = ?
+             ORDER BY lr.canonical_path",
+        )
+        .bind(item_id)
+        .bind(image_type)
+        .bind(image_index)
+        .fetch_all(&self.pool)
+        .await
+        .map(|rows| {
+            rows.into_iter()
+                .map(StoredItemImageCandidate::from)
+                .collect()
+        })
+        .map_err(self.sqlx_err())
+    }
+
+    pub(crate) async fn list_existing_item_image_source_urls(
+        &self,
+        item_id: &str,
+        image_type: &str,
+        source_urls: &[String],
+    ) -> Result<std::collections::HashSet<String>, StorageError> {
+        const MAX_SOURCE_URLS_PER_QUERY: usize = 100;
+
+        let mut existing = std::collections::HashSet::new();
+        for chunk in source_urls.chunks(MAX_SOURCE_URLS_PER_QUERY) {
+            let unique_urls = chunk
+                .iter()
+                .map(String::as_str)
+                .collect::<std::collections::HashSet<_>>();
+            if unique_urls.is_empty() {
+                continue;
+            }
+            let placeholders = sql_placeholders(unique_urls.len());
+            let query = format!(
+                "SELECT source_url FROM item_images
+                 WHERE item_id = ? AND image_type = ?
+                   AND source_url IS NOT NULL
+                   AND source_url IN ({placeholders})"
+            );
+            let mut statement = self.query_scalar::<String>(sqlx::AssertSqlSafe(query));
+            statement = statement.bind(item_id).bind(image_type);
+            for source_url in unique_urls {
+                statement = statement.bind(source_url);
+            }
+            existing.extend(
+                statement
+                    .fetch_all(&self.pool)
+                    .await
+                    .map_err(self.sqlx_err())?,
+            );
+        }
+        Ok(existing)
+    }
+
+    pub(crate) async fn list_item_images(
+        &self,
+        item_id: &str,
+    ) -> Result<Vec<StoredItemImage>, StorageError> {
+        self.query(
+            "SELECT ii.id, ii.item_id, ii.image_type, ii.image_index,
+                    ii.local_path, ii.file_size, ii.content_tag, ii.source,
+                    MIN(lr.canonical_path) AS root_path
+             FROM item_images ii
+             JOIN media_items mi ON mi.id = ii.item_id
+             LEFT JOIN library_roots lr ON lr.library_id = mi.library_id
+             WHERE ii.item_id = ?
+             GROUP BY ii.id
+             ORDER BY ii.image_type, ii.image_index, ii.id",
+        )
+        .bind(item_id)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(self.sqlx_err())?
+        .into_iter()
+        .map(stored_item_image)
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(self.sqlx_err())
+    }
+
+    pub(crate) async fn list_item_images_by_ids(
+        &self,
+        item_ids: &[String],
+    ) -> Result<HashMap<String, Vec<StoredItemImage>>, StorageError> {
+        let mut images_by_item = HashMap::<String, Vec<StoredItemImage>>::new();
+        for chunk in item_ids.chunks(500) {
+            if chunk.is_empty() {
+                continue;
+            }
+            let placeholders = sql_placeholders(chunk.len());
+            let query = format!(
+                "SELECT ii.id, ii.item_id, ii.image_type, ii.image_index,
+                        ii.local_path, ii.file_size, ii.content_tag, ii.source,
+                        MIN(lr.canonical_path) AS root_path
+                 FROM item_images ii
+                 JOIN media_items mi ON mi.id = ii.item_id
+                 LEFT JOIN library_roots lr ON lr.library_id = mi.library_id
+                 WHERE ii.item_id IN ({placeholders})
+                 GROUP BY ii.id
+                 ORDER BY ii.item_id, ii.image_type, ii.image_index, ii.id"
+            );
+            let mut statement = self.query(sqlx::AssertSqlSafe(query));
+            for item_id in chunk {
+                statement = statement.bind(item_id);
+            }
+            let rows = statement
+                .fetch_all(&self.pool)
+                .await
+                .map_err(self.sqlx_err())?;
+            for row in rows {
+                let image = stored_item_image(row).map_err(self.sqlx_err())?;
+                images_by_item
+                    .entry(image.item_id.clone())
+                    .or_default()
+                    .push(image);
+            }
+        }
+        Ok(images_by_item)
+    }
+
+    pub(crate) async fn list_item_image_path_conflicts(
+        &self,
+    ) -> Result<Vec<StoredItemImagePathConflict>, StorageError> {
+        self.query_as::<ItemImagePathConflictRow>(
+            "SELECT ii.id, ii.item_id, ii.image_type, ii.local_path
+             FROM item_images ii
+             JOIN media_items mi ON mi.id = ii.item_id
+             WHERE mi.item_type = 'EPISODE'
+               AND ii.image_type IN ('FANART', 'THUMB')
+               AND EXISTS (
+                   SELECT 1
+                   FROM item_images other
+                   WHERE other.item_id = ii.item_id
+                     AND other.local_path = ii.local_path
+                     AND other.image_type IN ('FANART', 'THUMB')
+                     AND other.image_type <> ii.image_type
+               )
+             ORDER BY ii.item_id, ii.local_path, ii.image_type, ii.image_index, ii.id",
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map(|rows| {
+            rows.into_iter()
+                .map(StoredItemImagePathConflict::from)
+                .collect()
+        })
+        .map_err(self.sqlx_err())
+    }
+
+    pub(crate) async fn item_image_path_is_in_use(
+        &self,
+        item_id: &str,
+        local_path: &std::path::Path,
+        excluded_image_id: &str,
+    ) -> Result<bool, StorageError> {
+        self.query_scalar::<i64>(
+            "SELECT CASE WHEN EXISTS (
+                 SELECT 1
+                 FROM item_images
+                 WHERE item_id = ? AND local_path = ? AND id <> ?
+             ) THEN 1 ELSE 0 END",
+        )
+        .bind(item_id)
+        .bind(local_path.to_string_lossy().as_ref())
+        .bind(excluded_image_id)
+        .fetch_one(&self.pool)
+        .await
+        .map(|value| value != 0)
+        .map_err(self.sqlx_err())
+    }
+
+    pub(crate) async fn update_item_image_local_path(
+        &self,
+        image_id: &str,
+        local_path: &std::path::Path,
+    ) -> Result<bool, StorageError> {
+        let _write_guard = self.acquire_metadata_write_lock().await;
+        let mut transaction = self.begin_metadata_write_transaction().await?;
+        let result = self
+            .query(
+                "UPDATE item_images
+                 SET local_path = ?, updated_at = unixepoch()
+                 WHERE id = ?",
+            )
+            .bind(local_path.to_string_lossy().as_ref())
+            .bind(image_id)
+            .execute(&mut *transaction)
+            .await
+            .map_err(self.sqlx_err())?;
+        transaction.commit().await.map_err(self.sqlx_err())?;
+        Ok(result.rows_affected() == 1)
+    }
+
+    pub(crate) async fn find_primary_image_dimensions(
+        &self,
+        item_id: &str,
+    ) -> Result<Option<(i32, i32)>, StorageError> {
+        self.query_as::<(i32, i32)>(
+            "SELECT width, height
+             FROM item_images
+             WHERE item_id = ? AND image_type = 'POSTER' AND image_index = 0
+               AND width IS NOT NULL AND height IS NOT NULL",
+        )
+        .bind(item_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(self.sqlx_err())
+    }
+
+    pub(crate) async fn set_item_image_dimensions(
+        &self,
+        item_id: &str,
+        image_type: &str,
+        image_index: i64,
+        width: i32,
+        height: i32,
+    ) -> Result<(), StorageError> {
+        let _write_guard = self.acquire_metadata_write_lock().await;
+        let mut transaction = self.begin_metadata_write_transaction().await?;
+        self.query(
+            "UPDATE item_images
+             SET width = ?, height = ?, updated_at = unixepoch()
+             WHERE item_id = ? AND image_type = ? AND image_index = ?",
+        )
+        .bind(width)
+        .bind(height)
+        .bind(item_id)
+        .bind(image_type)
+        .bind(image_index)
+        .execute(&mut *transaction)
+        .await
+        .map(|_| ())
+        .map_err(self.sqlx_err())?;
+        transaction.commit().await.map_err(self.sqlx_err())
+    }
+
+    pub(crate) async fn list_catalog_image_tags_by_ids(
+        &self,
+        item_ids: &[String],
+    ) -> Result<HashMap<String, Vec<StoredCatalogImageTag>>, StorageError> {
+        let mut tags = HashMap::with_capacity(item_ids.len());
+        for item_ids in item_ids.chunks(500) {
+            if item_ids.is_empty() {
+                continue;
+            }
+            let placeholders = sql_placeholders(item_ids.len());
+            let query = format!(
+                "SELECT item_id, id, image_type, image_index
+                 FROM item_images
+                 WHERE item_id IN ({placeholders})
+                 ORDER BY item_id, image_type, image_index, id"
+            );
+            let mut statement = self.query_as::<CatalogImageTagRow>(sqlx::AssertSqlSafe(query));
+            for item_id in item_ids {
+                statement = statement.bind(item_id);
+            }
+            let rows = statement
+                .fetch_all(&self.pool)
+                .await
+                .map_err(self.sqlx_err())?;
+            for row in rows {
+                tags.entry(row.item_id.clone())
+                    .or_insert_with(Vec::new)
+                    .push(StoredCatalogImageTag::from(row));
+            }
+        }
+        Ok(tags)
+    }
+
+    pub(crate) async fn item_image_path_is_shared(
+        &self,
+        local_path: &str,
+        image_id: &str,
+    ) -> Result<bool, StorageError> {
+        self.query_scalar(
+            "SELECT CASE WHEN EXISTS (
+                 SELECT 1 FROM item_images
+                 WHERE local_path = ? AND id <> ?
+             ) THEN 1 ELSE 0 END",
+        )
+        .bind(local_path)
+        .bind(image_id)
+        .fetch_one(&self.pool)
+        .await
+        .map(|value: i64| value != 0)
+        .map_err(self.sqlx_err())
+    }
+
+    pub(crate) async fn list_random_library_poster_paths(
+        &self,
+        library_id: &str,
+        limit: i64,
+    ) -> Result<Vec<StoredLibraryPoster>, StorageError> {
+        self.query_as::<LibraryPosterRow>(
+            "SELECT ii.item_id, ii.local_path, lr.canonical_path AS root_path
+             FROM item_images ii
+             JOIN media_items mi ON mi.id = ii.item_id
+             JOIN library_roots lr ON lr.library_id = mi.library_id
+             WHERE mi.library_id = ?
+               AND mi.removed_at IS NULL
+               AND ii.image_type = 'POSTER'
+               AND ii.image_index = 0
+             GROUP BY ii.item_id, ii.local_path, lr.canonical_path
+             ORDER BY random()
+             LIMIT ?",
+        )
+        .bind(library_id)
+        .bind(limit)
+        .fetch_all(&self.pool)
+        .await
+        .map(|rows| rows.into_iter().map(StoredLibraryPoster::from).collect())
+        .map_err(self.sqlx_err())
+    }
+
+    pub(crate) async fn find_item_image(
+        &self,
+        item_id: &str,
+        image_id: &str,
+    ) -> Result<Option<StoredItemImage>, StorageError> {
+        self.query(
+            "SELECT ii.id, ii.item_id, ii.image_type, ii.image_index,
+                    ii.local_path, ii.file_size, ii.content_tag, ii.source,
+                    MIN(lr.canonical_path) AS root_path
+             FROM item_images ii
+             JOIN media_items mi ON mi.id = ii.item_id
+             LEFT JOIN library_roots lr ON lr.library_id = mi.library_id
+             WHERE ii.item_id = ? AND ii.id = ?
+             GROUP BY ii.id",
+        )
+        .bind(item_id)
+        .bind(image_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(self.sqlx_err())?
+        .map(stored_item_image)
+        .transpose()
+        .map_err(self.sqlx_err())
+    }
+
+    pub(crate) async fn delete_item_image(
+        &self,
+        item_id: &str,
+        image_id: &str,
+    ) -> Result<bool, StorageError> {
+        let _write_guard = self.acquire_metadata_write_lock().await;
+        let mut transaction = self.begin_metadata_write_transaction().await?;
+        let result = self
+            .query("DELETE FROM item_images WHERE item_id = ? AND id = ?")
+            .bind(item_id)
+            .bind(image_id)
+            .execute(&mut *transaction)
+            .await
+            .map_err(self.sqlx_err())?;
+        transaction.commit().await.map_err(self.sqlx_err())?;
+        Ok(result.rows_affected() == 1)
+    }
+}

@@ -55,7 +55,7 @@ async fn admin_get_registration_settings(
     State(state): State<ReadyAppState>,
 ) -> Response {
     if let Err(response) = require_admin(&headers, &state, false).await {
-        return response;
+        return *response;
     }
     let database = state.database();
     match crate::application::settings::read_registration_mode(database).await {
@@ -70,7 +70,7 @@ async fn admin_update_registration_settings(
     payload: Result<Json<Value>, axum::extract::rejection::JsonRejection>,
 ) -> Response {
     if let Err(response) = require_admin(&headers, &state, true).await {
-        return response;
+        return *response;
     }
     let invalid = || {
         api_error(
@@ -142,7 +142,7 @@ pub(crate) async fn admin_get_mail_settings(
     State(state): State<ReadyAppState>,
 ) -> Response {
     if let Err(response) = require_admin(&headers, &state, false).await {
-        return response;
+        return *response;
     }
     let Some(config_dir) = state.config_dir.as_deref() else {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
@@ -170,7 +170,7 @@ pub(crate) async fn admin_update_mail_settings(
     Json(settings): Json<crate::application::mail::MailSettings>,
 ) -> Response {
     if let Err(response) = require_admin(&headers, &state, true).await {
-        return response;
+        return *response;
     }
     if settings.validate().is_err() {
         return api_error(
@@ -203,7 +203,7 @@ pub(crate) async fn admin_update_mail_credentials(
     Json(credentials): Json<crate::application::mail::SmtpCredentials>,
 ) -> Response {
     if let Err(response) = require_admin(&headers, &state, true).await {
-        return response;
+        return *response;
     }
     if credentials.validate().is_err() {
         return api_error(
@@ -235,7 +235,7 @@ pub(crate) async fn admin_delete_mail_credentials(
     State(state): State<ReadyAppState>,
 ) -> Response {
     if let Err(response) = require_admin(&headers, &state, true).await {
-        return response;
+        return *response;
     }
     let Some(config_dir) = state.config_dir.as_deref() else {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
@@ -251,7 +251,7 @@ pub(crate) async fn admin_test_mail_connection(
     State(state): State<ReadyAppState>,
 ) -> Response {
     if let Err(response) = require_admin(&headers, &state, true).await {
-        return response;
+        return *response;
     }
     let Some(config_dir) = state.config_dir.as_deref() else {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
@@ -300,7 +300,7 @@ pub(crate) async fn admin_probe_transcoding(
     State(state): State<ReadyAppState>,
 ) -> Response {
     if let Err(response) = require_admin(&headers, &state, true).await {
-        return response;
+        return *response;
     }
     let service = state.web_playback();
     let status = service.refresh_hardware_status().await;
@@ -320,7 +320,7 @@ pub(crate) async fn admin_settings(
     State(state): State<ReadyAppState>,
 ) -> Response {
     if let Err(response) = require_admin(&headers, &state, false).await {
-        return response;
+        return *response;
     }
     let database = state.database();
     let settings = match crate::application::settings::read_admin_settings(
@@ -403,7 +403,7 @@ pub(crate) async fn admin_test_network_proxy(
     Json(request): Json<NetworkProxyTestRequest>,
 ) -> Response {
     if let Err(response) = require_admin(&headers, &state, true).await {
-        return response;
+        return *response;
     }
     let (proxy_source, diagnostics) = match crate::application::settings::test_admin_network_proxy(
         state.config_dir.as_deref(),
@@ -481,7 +481,7 @@ pub(crate) async fn admin_get_api_key(
     State(state): State<ReadyAppState>,
 ) -> Response {
     if let Err(response) = require_admin_web_session(&headers, &state, false).await {
-        return response;
+        return *response;
     }
     let service = state.admin_api_key();
     match service.current().await {
@@ -499,7 +499,7 @@ pub(crate) async fn admin_rotate_api_key(
     State(state): State<ReadyAppState>,
 ) -> Response {
     if let Err(response) = require_admin_web_session(&headers, &state, true).await {
-        return response;
+        return *response;
     }
     let service = state.admin_api_key();
     match service.rotate().await {
@@ -528,7 +528,7 @@ pub(crate) async fn admin_revoke_api_key(
     State(state): State<ReadyAppState>,
 ) -> Response {
     if let Err(response) = require_admin_web_session(&headers, &state, true).await {
-        return response;
+        return *response;
     }
     let service = state.admin_api_key();
     match service.revoke().await {
@@ -554,7 +554,7 @@ pub(crate) async fn admin_update_settings(
     Json(request): Json<UpdatePlaybackSettingsRequest>,
 ) -> Response {
     if let Err(response) = require_admin(&headers, &state, true).await {
-        return response;
+        return *response;
     }
     let database = state.database();
     let network_proxy = match request.extra.get("networkProxyUrl") {

@@ -1,5 +1,5 @@
 import { useQueryClient, type QueryKey } from "@tanstack/react-query";
-import { createContext, useCallback, useContext, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { clearHomeCarouselCache } from "../home/carousel";
 import { queryKeys } from "../../lib/api/query-keys";
 import { realtimeConnectionState, subscribeRealtime } from "../../lib/realtime/client";
@@ -11,12 +11,6 @@ type UserEvent = {
   scope: "home" | "item" | "library" | "favorites" | "progress";
   itemId?: string;
 };
-
-export const RealtimeConnectionContext = createContext<RealtimeConnectionState>("disconnected");
-
-export function useRealtimeConnectionState(): RealtimeConnectionState {
-  return useContext(RealtimeConnectionContext);
-}
 
 export function useUserEvents() {
   const queryClient = useQueryClient();
@@ -64,7 +58,7 @@ export function useUserEvents() {
       // 10s report is what the server-side per-user filtering exists to avoid.
       if (event.scope === "progress") {
         refreshQueries(queryKeys.homeContinueWatching);
-        refreshQueries(event.itemId ? queryKeys.playback(event.itemId) : ["playback"]);
+        refreshQueries(event.itemId ? queryKeys.playback(event.itemId) : queryKeys.playbackRoot);
         return;
       }
       clearHomeCarouselCache();
@@ -75,15 +69,15 @@ export function useUserEvents() {
       // the whole `["library"]` prefix. The old per-library narrowing branch was unreachable
       // and is deleted rather than migrated.
       void queryClient.invalidateQueries({
-        queryKey: ["library"],
+        queryKey: queryKeys.libraryRoot,
         refetchType: "active",
       });
       const keys: QueryKey[] = [
         queryKeys.home, queryKeys.libraries,
-        itemId ? queryKeys.item(itemId) : ["item"],
-        itemId ? queryKeys.itemImages(itemId) : ["item-images"],
-        itemId ? queryKeys.playback(itemId) : ["playback"],
-        ["children"], queryKeys.favorites, ["collection"], ["person"],
+        itemId ? queryKeys.item(itemId) : queryKeys.itemRoot,
+        itemId ? queryKeys.itemImages(itemId) : queryKeys.itemImagesRoot,
+        itemId ? queryKeys.playback(itemId) : queryKeys.playbackRoot,
+        queryKeys.childrenRoot, queryKeys.favorites, queryKeys.collectionRoot, queryKeys.personRoot,
       ];
       for (const key of keys) refreshQueries(key);
     };

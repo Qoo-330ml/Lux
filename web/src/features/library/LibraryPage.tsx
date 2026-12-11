@@ -1,7 +1,7 @@
 import { keepPreviousData, useInfiniteQuery, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link, useParams, useSearchParams } from "react-router-dom";
 import { useCallback, useEffect, useRef, useState } from "react";
-import { LuxSelect } from "../../components/LuxSelect";
+import { LuxSelect } from "../../components/ui";
 import { api, type LibrarySortBy, type LibrarySortOrder } from "../../lib/api/client";
 import { queryKeys } from "../../lib/api/query-keys";
 import { GLOBAL_COLLECTION_LIBRARY_ID } from "../../lib/api/types";
@@ -102,6 +102,24 @@ function isLibrarySortOrder(value: unknown): value is LibrarySortOrder {
   return value === "Ascending" || value === "Descending";
 }
 
+function defaultSortOrderFor(sortBy: LibrarySortBy): LibrarySortOrder {
+  return sortBy === "Name" ? "Ascending" : "Descending";
+}
+
+function readLibrarySortFromSearchParams(params: URLSearchParams): Partial<LibrarySortPreference> {
+  const rawSortBy = params.get("sortBy");
+  const rawSortOrder = params.get("sortOrder");
+  const sortBy = isLibrarySortBy(rawSortBy) ? rawSortBy : undefined;
+  const sortOrder = isLibrarySortOrder(rawSortOrder) ? rawSortOrder : undefined;
+  if (sortBy) {
+    return {
+      sortBy,
+      sortOrder: sortOrder ?? defaultSortOrderFor(sortBy),
+    };
+  }
+  return sortOrder ? { sortOrder } : {};
+}
+
 function getStorage(): Storage | null {
   if (typeof window === "undefined") return null;
   try {
@@ -156,7 +174,12 @@ export function LibraryPage({ serverName }: { serverName?: string | null } = {})
   const [mergeOpen, setMergeOpen] = useState(false);
   const [mergePrimaryId, setMergePrimaryId] = useState<string>();
   const mergeCloseButtonRef = useRef<HTMLButtonElement | null>(null);
-  const sortPreference = sortState.libraryId === libraryId ? sortState.preference : readLibrarySortPreference(libraryId);
+  const savedSortPreference = sortState.libraryId === libraryId ? sortState.preference : readLibrarySortPreference(libraryId);
+  const urlSortPreference = isGlobalCollectionLibrary ? {} : readLibrarySortFromSearchParams(searchParams);
+  const sortPreference: LibrarySortPreference = {
+    sortBy: urlSortPreference.sortBy ?? savedSortPreference.sortBy,
+    sortOrder: urlSortPreference.sortOrder ?? savedSortPreference.sortOrder,
+  };
   const { sortBy, sortOrder } = sortPreference;
   const libraries = useQuery({ queryKey: queryKeys.libraries, queryFn: () => api.libraries() });
   const library = libraries.data?.libraries?.find((entry) => entry.id === libraryId);
@@ -192,7 +215,7 @@ export function LibraryPage({ serverName }: { serverName?: string | null } = {})
         setSelectedIds(new Set());
         setSelectionMode(false);
       }
-      void queryClient.invalidateQueries({ queryKey: ["library", libraryId] });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.libraryPrefix(libraryId) });
       void queryClient.invalidateQueries({ queryKey: queryKeys.libraries });
     },
   });
@@ -207,7 +230,7 @@ export function LibraryPage({ serverName }: { serverName?: string | null } = {})
       setMergePrimaryId(undefined);
       setSelectedIds(new Set());
       setSelectionMode(false);
-      void queryClient.invalidateQueries({ queryKey: ["library", libraryId] });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.libraryPrefix(libraryId) });
       void queryClient.invalidateQueries({ queryKey: queryKeys.libraries });
     },
   });
@@ -324,19 +347,25 @@ export function LibraryPage({ serverName }: { serverName?: string | null } = {})
     && selectedItems.length === selectedIds.size
     && selectedItems.every((item) => item.metadataPending === true);
 
-  function changeSortBy(value: string) {
-    const nextSortBy = value as LibrarySortBy;
-    const nextSortOrder: LibrarySortOrder = nextSortBy === "Name" ? "Ascending" : "Descending";
-    const preference = { sortBy: nextSortBy, sortOrder: nextSortOrder };
+  function updateSortPreference(preference: LibrarySortPreference) {
     setSortState({ libraryId, preference });
     saveLibrarySortPreference(libraryId, preference);
+    if (searchParams.has("sortBy") || searchParams.has("sortOrder")) {
+      const next = new URLSearchParams(searchParams);
+      next.set("sortBy", preference.sortBy);
+      next.set("sortOrder", preference.sortOrder);
+      setSearchParams(next, { replace: true });
+    }
+  }
+
+  function changeSortBy(value: string) {
+    const nextSortBy = value as LibrarySortBy;
+    updateSortPreference({ sortBy: nextSortBy, sortOrder: defaultSortOrderFor(nextSortBy) });
   }
 
   function changeSortOrder(value: string) {
     const nextSortOrder = value as LibrarySortOrder;
-    const preference = { sortBy, sortOrder: nextSortOrder };
-    setSortState({ libraryId, preference });
-    saveLibrarySortPreference(libraryId, preference);
+    updateSortPreference({ sortBy, sortOrder: nextSortOrder });
   }
 
   function changeMetadataStatus(value: string) {

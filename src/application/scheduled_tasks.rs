@@ -297,7 +297,13 @@ impl ScheduledTaskService {
     }
 
     pub async fn run_once(&self) {
-        if let Err(error) = self.database.refresh_recommendation_stats_if_needed().await {
+        if let Err(error) = self
+            .database
+            .refresh_recommendation_stats_if_needed(
+                crate::application::recommendations::RECOMMENDATION_COOLDOWN_BATCHES,
+            )
+            .await
+        {
             tracing::warn!(%error, "failed to refresh recommendation statistics");
         }
         let now = OffsetDateTime::now_utc();
@@ -1015,6 +1021,122 @@ fn task_key(task: &StoredScheduledTaskConfig) -> String {
 
 fn plan_key(plan: &StoredScheduledTaskPlan) -> String {
     format!("PLAN:{}", plan.id)
+}
+
+impl ScheduledTaskService {
+    pub(crate) async fn list_admin_task_activity(
+        &self,
+    ) -> Result<Vec<crate::application::admin_task_activity::AdminTaskActivity>, StorageError> {
+        crate::application::admin_task_activity::list_admin_task_activity(&self.database).await
+    }
+
+    pub(crate) async fn list_admin_library_pipeline_activity(
+        &self,
+        page: i64,
+        page_size: i64,
+    ) -> Result<
+        crate::application::admin_task_activity::AdminLibraryPipelineActivityPage,
+        StorageError,
+    > {
+        crate::application::admin_task_activity::list_admin_library_pipeline_activity(
+            &self.database,
+            page,
+            page_size,
+        )
+        .await
+    }
+
+    pub(crate) async fn list_scheduled_task_configs(
+        &self,
+        offset: i64,
+        limit: i64,
+    ) -> Result<(Vec<StoredScheduledTaskConfig>, i64), StorageError> {
+        self.database
+            .list_scheduled_task_configs(offset, limit)
+            .await
+    }
+
+    pub(crate) async fn list_scheduled_task_plans(
+        &self,
+        offset: i64,
+        limit: i64,
+        task_type: Option<&str>,
+        search: Option<&str>,
+    ) -> Result<(Vec<StoredScheduledTaskPlan>, i64), StorageError> {
+        self.database
+            .list_scheduled_task_plans(offset, limit, task_type, search)
+            .await
+    }
+
+    pub(crate) async fn create_scheduled_task_plan(
+        &self,
+        request: crate::application::admin_scheduled_tasks::ScheduledTaskPlanCreate,
+    ) -> Result<
+        Option<StoredScheduledTaskPlan>,
+        crate::application::admin_scheduled_tasks::ScheduledTaskPlanCreateError,
+    > {
+        crate::application::admin_scheduled_tasks::create_scheduled_task_plan(
+            &self.database,
+            request,
+        )
+        .await
+    }
+
+    pub(crate) async fn update_scheduled_task_plan(
+        &self,
+        plan_id: &str,
+        update: crate::application::admin_scheduled_tasks::ScheduledTaskPlanUpdate,
+    ) -> Result<
+        Option<StoredScheduledTaskPlan>,
+        crate::application::admin_scheduled_tasks::ScheduledTaskPlanUpdateError,
+    > {
+        crate::application::admin_scheduled_tasks::update_scheduled_task_plan(
+            &self.database,
+            plan_id,
+            update,
+        )
+        .await
+    }
+
+    pub(crate) async fn delete_scheduled_task_plan(
+        &self,
+        plan_id: &str,
+    ) -> Result<bool, StorageError> {
+        self.database.delete_scheduled_task_plan(plan_id).await
+    }
+
+    pub(crate) async fn run_scheduled_task_plan(
+        &self,
+        plan_id: &str,
+    ) -> Result<
+        crate::application::admin_scheduled_tasks::ScheduledTaskPlanRun,
+        crate::application::admin_scheduled_tasks::ScheduledTaskPlanRunError,
+    > {
+        crate::application::admin_scheduled_tasks::run_scheduled_task_plan(
+            &self.database,
+            Some(self),
+            plan_id,
+        )
+        .await
+    }
+
+    pub(crate) async fn update_scheduled_task_config(
+        &self,
+        libraries: &crate::application::libraries::LibraryService,
+        plugins: &PluginService,
+        update: crate::application::admin_scheduled_tasks::ScheduledTaskConfigUpdate,
+    ) -> Result<
+        StoredScheduledTaskConfig,
+        crate::application::admin_scheduled_tasks::ScheduledTaskConfigUpdateError,
+    > {
+        crate::application::admin_scheduled_tasks::update_scheduled_task_config(
+            Some(&self.database),
+            Some(libraries),
+            Some(plugins),
+            update,
+        )
+        .await
+    }
 }
 
 #[cfg(test)]

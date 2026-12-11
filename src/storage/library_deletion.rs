@@ -122,6 +122,11 @@ pub(crate) const MEDIA_ITEM_CHILD_DELETES: &[(&str, &str, DeletionParent)] = &[
         DeletionParent::MediaItems,
     ),
     (
+        "item_metadata_completeness_snapshots",
+        "item_id",
+        DeletionParent::MediaItems,
+    ),
+    (
         "media_content_restriction_index",
         "item_id",
         DeletionParent::MediaItems,
@@ -176,6 +181,7 @@ pub(crate) const MEDIA_ITEM_CHILD_DELETES: &[(&str, &str, DeletionParent)] = &[
         DeletionParent::MediaItems,
     ),
     ("person_credits", "item_id", DeletionParent::MediaItems),
+    ("person_credit_items", "item_id", DeletionParent::MediaItems),
     (
         "person_index_item_state",
         "item_id",

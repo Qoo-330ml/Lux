@@ -68,9 +68,7 @@ impl Database {
                         .collect::<Vec<_>>()
                         .join(" ");
                     let error_cases = state_cases.clone();
-                    let ids = std::iter::repeat_n("?", chunk.len())
-                        .collect::<Vec<_>>()
-                        .join(", ");
+                    let ids = crate::storage::repository::sql_placeholders(chunk.len());
                     let query = format!(
                         "UPDATE scan_manifest_deltas
                  SET state = CASE id {state_cases} ELSE state END,

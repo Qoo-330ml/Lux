@@ -18,6 +18,24 @@ pub(crate) async fn automatic_probe_concurrency() -> usize {
     cpu_capacity::automatic_probe_concurrency().await
 }
 
+/// Returns `(worker_threads, max_blocking_threads)` for the process Tokio runtime, bounded by
+/// container cgroup CPU quota/cpuset and capped at 128 blocking threads unless overridden via
+/// `LUX_TOKIO_WORKER_THREADS` / `LUX_TOKIO_MAX_BLOCKING_THREADS`.
+pub fn tokio_runtime_thread_budget() -> (usize, usize) {
+    let capacity = cpu_capacity::discover_cpu_capacity_sync();
+    let worker_override = std::env::var("LUX_TOKIO_WORKER_THREADS")
+        .ok()
+        .and_then(|raw| raw.trim().parse::<usize>().ok());
+    let blocking_override = std::env::var("LUX_TOKIO_MAX_BLOCKING_THREADS")
+        .ok()
+        .and_then(|raw| raw.trim().parse::<usize>().ok());
+    cpu_capacity::runtime_thread_budget_for_cores(
+        capacity.effective_cores,
+        worker_override,
+        blocking_override,
+    )
+}
+
 const CGROUP_ROOT: &str = "/sys/fs/cgroup";
 const MEDIA_PATH: &str = "/media";
 const HOME_LATENCY_SAMPLE_CAPACITY: usize = 64;
@@ -461,6 +479,11 @@ impl ResourceMetrics {
 }
 
 #[derive(Debug, Serialize)]
+#[cfg_attr(feature = "ts-bindings", derive(ts_rs::TS))]
+#[cfg_attr(
+    feature = "ts-bindings",
+    ts(export, export_to = "web/src/lib/api/generated/")
+)]
 pub struct ResourceSnapshot {
     pub runtime_seconds: u64,
     pub cpu: CpuSnapshot,
@@ -471,6 +494,11 @@ pub struct ResourceSnapshot {
 }
 
 #[derive(Debug, Default, Serialize)]
+#[cfg_attr(feature = "ts-bindings", derive(ts_rs::TS))]
+#[cfg_attr(
+    feature = "ts-bindings",
+    ts(export, export_to = "web/src/lib/api/generated/")
+)]
 pub struct MetadataPerformanceSnapshot {
     pub counters: BTreeMap<String, u64>,
     #[serde(rename = "stageP95Ms")]
@@ -537,6 +565,11 @@ fn percentile95(samples: &VecDeque<u64>) -> Option<u64> {
 }
 
 #[derive(Debug, Serialize)]
+#[cfg_attr(feature = "ts-bindings", derive(ts_rs::TS))]
+#[cfg_attr(
+    feature = "ts-bindings",
+    ts(export, export_to = "web/src/lib/api/generated/")
+)]
 pub struct CpuSnapshot {
     pub available: bool,
     pub source: &'static str,
@@ -551,6 +584,11 @@ pub struct CpuSnapshot {
 }
 
 #[derive(Debug, Serialize)]
+#[cfg_attr(feature = "ts-bindings", derive(ts_rs::TS))]
+#[cfg_attr(
+    feature = "ts-bindings",
+    ts(export, export_to = "web/src/lib/api/generated/")
+)]
 pub struct MemorySnapshot {
     pub available: bool,
     pub source: &'static str,
@@ -566,6 +604,11 @@ pub struct MemorySnapshot {
 }
 
 #[derive(Debug, Serialize)]
+#[cfg_attr(feature = "ts-bindings", derive(ts_rs::TS))]
+#[cfg_attr(
+    feature = "ts-bindings",
+    ts(export, export_to = "web/src/lib/api/generated/")
+)]
 pub struct MediaStorageSnapshot {
     pub available: bool,
     pub source: &'static str,

@@ -351,3 +351,87 @@ async fn metadata_rescan_keeps_repaired_episode_thumbnail_on_its_canonical_path(
     assert_eq!(thumbnail_path, canonical_path.to_string_lossy());
     Ok(())
 }
+
+#[tokio::test]
+async fn series_directory_tmdb_tag_blocks_conflicting_tvshow_nfo_pollution()
+-> Result<(), Box<dyn std::error::Error>> {
+    let temp_dir = tempfile::tempdir()?;
+    let config = Config {
+        http_addr: "127.0.0.1:8097".parse()?,
+        config_dir: temp_dir.path().join("config"),
+    };
+    let root = temp_dir.path().join("Shows");
+    let series_dir = root.join("中国动漫/2019/灵笼 (2019) {tmdb-91097}");
+    let season_dir = series_dir.join("Season 2");
+    tokio::fs::create_dir_all(&season_dir).await?;
+    tokio::fs::write(
+        season_dir.join("灵笼-S02E06.strm"),
+        "https://example.invalid/ep6",
+    )
+    .await?;
+    tokio::fs::write(
+        series_dir.join("tvshow.nfo"),
+        r#"<tvshow>
+  <title>夏威夷特勤组</title>
+  <year>2010</year>
+  <plot>错误的剧集简介</plot>
+  <tmdbid>32798</tmdbid>
+  <imdbid>tt0118480</imdbid>
+  <tvdbid>73068</tvdbid>
+  <actor><name>错配演员甲</name><tmdbid>999001</tmdbid></actor>
+</tvshow>"#,
+    )
+    .await?;
+
+    let database = Database::connect(&config).await?;
+    let libraries = LibraryService::new(database.clone());
+    let library = libraries
+        .create_library("Shows", LibraryKind::Series, false)
+        .await?;
+    libraries
+        .add_root(library.id, root.to_str().ok_or("non-utf8 root")?)
+        .await?;
+    LibraryScanner::new(database.clone())
+        .scan_series_library(library.id)
+        .await?;
+
+    let people = PeopleService::new(config.config_dir.clone()).with_database(database.clone());
+    let report = MetadataEnricher::new(database.clone())
+        .with_people(people.clone())
+        .with_nfo_store(LocalNfoMetadataStore::new(database.clone()))
+        .enrich_series_library(library.id)
+        .await?;
+    assert_eq!(report.nfo_loaded, 0);
+    assert_eq!(report.nfo_skipped, 1);
+
+    let (series_id, title, production_year, provider_ids_json): (
+        String,
+        String,
+        Option<i64>,
+        Option<String>,
+    ) = sqlx::query_as(
+        "SELECT id, title, production_year, provider_ids_json
+         FROM media_items WHERE item_type = 'SERIES' LIMIT 1",
+    )
+    .fetch_one(database.pool())
+    .await?;
+    assert_eq!(title, "灵笼");
+    assert_eq!(production_year, Some(2019));
+    let provider_ids: BTreeMap<String, String> =
+        serde_json::from_str(provider_ids_json.as_deref().unwrap_or("{}"))?;
+    assert!(
+        provider_ids
+            .iter()
+            .any(|(k, v)| k.eq_ignore_ascii_case("tmdb") && v == "91097"),
+        "{provider_ids:?}"
+    );
+    assert!(
+        !provider_ids
+            .values()
+            .any(|v| v == "32798" || v == "tt0118480" || v == "73068"),
+        "{provider_ids:?}"
+    );
+    let actors = people.list_item_actors(&series_id).await?;
+    assert!(actors.is_empty(), "{actors:?}");
+    Ok(())
+}

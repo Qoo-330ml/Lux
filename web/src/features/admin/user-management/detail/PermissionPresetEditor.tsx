@@ -9,7 +9,7 @@ export function AdminUserPermissionPresetEditor({ user }: { user: AdminUser }) {
   const confirm = useLuxConfirm();
   const queryClient = useQueryClient();
   const presetsQuery = useQuery({
-    queryKey: ["admin", "user-permission-presets"],
+    queryKey: queryKeys.adminUserPermissionPresets,
     queryFn: () => api.adminUserPermissionPresets(),
   });
   const [selectedPresetId, setSelectedPresetId] = useState("");
@@ -23,9 +23,9 @@ export function AdminUserPermissionPresetEditor({ user }: { user: AdminUser }) {
       setSelectedPresetId("");
       setError("");
       setNotice("角色预设已应用，用户资料正在刷新。");
-      void queryClient.invalidateQueries({ queryKey: ["admin", "user", user.id] });
-      void queryClient.invalidateQueries({ queryKey: ["admin", "user-access", user.id] });
-      void queryClient.invalidateQueries({ queryKey: ["admin", "user", user.id, "playback-policy"] });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.adminUser(user.id) });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.adminUserAccess(user.id) });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.adminUserPlaybackPolicy(user.id) });
       void queryClient.invalidateQueries({ queryKey: queryKeys.adminUsers });
     },
     onError: (cause) => {

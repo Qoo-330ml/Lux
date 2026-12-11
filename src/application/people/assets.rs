@@ -394,10 +394,11 @@ impl PeopleService {
 
         let url =
             Url::parse(image_url).map_err(|source| PeopleError::InvalidUrl(source.to_string()))?;
-        if url.scheme() != "https"
+        let loopback_http_allowed = self.allow_loopback_http && url.scheme() == "http";
+        if (!loopback_http_allowed && url.scheme() != "https")
             || url.host_str().is_none_or(str::is_empty)
             || url.path().is_empty()
-            || url.port().is_some()
+            || (!loopback_http_allowed && url.port().is_some())
             || url.query().is_some()
             || url.fragment().is_some()
             || !url.username().is_empty()
@@ -414,7 +415,7 @@ impl PeopleService {
             PeopleError::Download("actor profile image client is unavailable".to_owned())
         })?;
         let client = image_http
-            .checked_request_client(&url, false)
+            .checked_request_client(&url, self.allow_loopback_http)
             .await
             .map_err(|error| match error {
                 ImageWriteError::InvalidUrl(_) => PeopleError::InvalidUrl(

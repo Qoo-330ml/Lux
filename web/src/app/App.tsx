@@ -13,7 +13,7 @@ import { AcceptInvitationPage } from "../features/auth/AcceptInvitationPage";
 import { RegisterPage } from "../features/auth/RegisterPage";
 import { SetupPage } from "../features/auth/SetupPage";
 import { HomePage } from "../features/home/HomePage";
-import { ImageVariantsContext } from "../features/home/image-variants";
+import { ImageVariantsContext } from "../lib/media/image-variants";
 import {
   adminEntryPath,
   prefetchAdminPage,

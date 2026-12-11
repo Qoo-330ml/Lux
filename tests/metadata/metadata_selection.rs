@@ -4080,6 +4080,549 @@ async fn workflow_two_scan_automatically_matches_and_writes_metadata()
     Ok(())
 }
 
+#[derive(Clone)]
+struct ActorProfileStubScraper {
+    calls: Arc<Mutex<Vec<&'static str>>>,
+    cast: Vec<luxd::application::scraper::ScraperActorCredit>,
+}
+
+impl luxd::application::scraper::ScraperAdapter for ActorProfileStubScraper {
+    fn provider_key(&self) -> &str {
+        "tmdb"
+    }
+
+    fn search(
+        &self,
+        _request: luxd::application::scraper::ScraperSearchRequest,
+    ) -> luxd::application::scraper::ScraperFuture<
+        '_,
+        Result<
+            luxd::application::scraper::ScraperSearchResponse,
+            luxd::application::scraper::ScraperError,
+        >,
+    > {
+        Box::pin(async {
+            self.calls.lock().expect("calls lock").push("search");
+            Ok(luxd::application::scraper::ScraperSearchResponse::default())
+        })
+    }
+
+    fn get(
+        &self,
+        request: luxd::application::scraper::ScraperGetRequest,
+    ) -> luxd::application::scraper::ScraperFuture<
+        '_,
+        Result<
+            luxd::application::scraper::ScraperMetadata,
+            luxd::application::scraper::ScraperError,
+        >,
+    > {
+        Box::pin(async move {
+            if matches!(
+                request.item_type,
+                luxd::application::scraper::ScraperItemType::Person
+            ) {
+                return Ok(luxd::application::scraper::ScraperMetadata::default());
+            }
+            self.calls.lock().expect("calls lock").push("get");
+            Ok(luxd::application::scraper::ScraperMetadata::default())
+        })
+    }
+
+    fn bundle(
+        &self,
+        _request: luxd::application::scraper::ScraperGetRequest,
+    ) -> luxd::application::scraper::ScraperFuture<
+        '_,
+        Result<
+            luxd::application::scraper::ScraperMetadataBundle,
+            luxd::application::scraper::ScraperError,
+        >,
+    > {
+        Box::pin(async {
+            self.calls.lock().expect("calls lock").push("bundle");
+            Err(luxd::application::scraper::ScraperError::Plugin(
+                luxd::application::plugins::PluginServiceError::Unavailable(
+                    "bundle disabled in actor profile test stub".to_owned(),
+                ),
+            ))
+        })
+    }
+
+    fn images(
+        &self,
+        _request: luxd::application::scraper::ScraperImageRequest,
+    ) -> luxd::application::scraper::ScraperFuture<
+        '_,
+        Result<
+            luxd::application::scraper::ScraperImagesResponse,
+            luxd::application::scraper::ScraperError,
+        >,
+    > {
+        Box::pin(async {
+            self.calls.lock().expect("calls lock").push("images");
+            Ok(luxd::application::scraper::ScraperImagesResponse::default())
+        })
+    }
+
+    fn credits(
+        &self,
+        _request: luxd::application::scraper::ScraperGetRequest,
+    ) -> luxd::application::scraper::ScraperFuture<
+        '_,
+        Result<
+            luxd::application::scraper::ScraperCreditsResponse,
+            luxd::application::scraper::ScraperError,
+        >,
+    > {
+        let cast = self.cast.clone();
+        Box::pin(async move {
+            self.calls.lock().expect("calls lock").push("credits");
+            Ok(luxd::application::scraper::ScraperCreditsResponse {
+                cast,
+                crew: Vec::new(),
+            })
+        })
+    }
+
+    fn external_ids(
+        &self,
+        _request: luxd::application::scraper::ScraperGetRequest,
+    ) -> luxd::application::scraper::ScraperFuture<
+        '_,
+        Result<
+            luxd::application::scraper::ScraperExternalIdsResponse,
+            luxd::application::scraper::ScraperError,
+        >,
+    > {
+        Box::pin(async {
+            self.calls.lock().expect("calls lock").push("external_ids");
+            Ok(luxd::application::scraper::ScraperExternalIdsResponse::default())
+        })
+    }
+
+    fn trailers(
+        &self,
+        _request: luxd::application::scraper::ScraperGetRequest,
+    ) -> luxd::application::scraper::ScraperFuture<
+        '_,
+        Result<
+            luxd::application::scraper::ScraperTrailersResponse,
+            luxd::application::scraper::ScraperError,
+        >,
+    > {
+        Box::pin(async {
+            self.calls.lock().expect("calls lock").push("trailers");
+            Ok(luxd::application::scraper::ScraperTrailersResponse::default())
+        })
+    }
+}
+
+#[tokio::test]
+async fn fill_missing_backfills_missing_actor_avatars_for_existing_nfo_cast_and_stops_after_sync()
+-> Result<(), Box<dyn std::error::Error>> {
+    let fixture = prepare_fixture(false).await?;
+    tokio::fs::write(
+        fixture.movie_dir.join("movie.nfo"),
+        r#"<movie>
+  <title>Example Movie</title>
+  <originaltitle>Example Movie</originaltitle>
+  <plot>Overview</plot>
+  <year>2020</year>
+  <premiered>2020-01-01</premiered>
+  <rating>8.0</rating>
+  <director tmdbid="101">Director</director>
+  <credits tmdbid="102">Writer</credits>
+  <trailer>https://example.invalid/trailer</trailer>
+  <uniqueid type="tmdb" default="true">603</uniqueid>
+  <uniqueid type="imdb">tt0133093</uniqueid>
+  <actor>
+    <name>基努·里维斯</name>
+    <role>尼奥</role>
+    <order>0</order>
+    <tmdbid>6384</tmdbid>
+  </actor>
+  <actor>
+    <name>Laurence Fishburne</name>
+    <role>墨菲斯</role>
+    <order>1</order>
+  </actor>
+  <actor>
+    <name>无头像演员</name>
+    <role>路人</role>
+    <order>2</order>
+    <tmdbid>99999</tmdbid>
+  </actor>
+</movie>"#,
+    )
+    .await?;
+    tokio::fs::write(fixture.movie_dir.join("poster.png"), PNG_1X1).await?;
+
+    let people = PeopleService::with_image_download_config(
+        fixture.config.config_dir.clone(),
+        local_image_config(),
+        None,
+    )
+    .with_database(fixture.database.clone());
+    let library_id: String = sqlx::query_scalar("SELECT library_id FROM media_items WHERE id = ?")
+        .bind(&fixture.item_id)
+        .fetch_one(fixture.database.pool())
+        .await?;
+    MetadataEnricher::new(fixture.database.clone())
+        .with_people(people.clone())
+        .enrich_movie_library(library_id.parse()?)
+        .await?;
+    set_library_image_strategy(
+        &fixture.database,
+        &fixture.item_id,
+        json!({
+            "poster": true,
+            "backdrop": false,
+            "artwork": false,
+            "banner": false,
+            "logo": false,
+            "thumbnail": false,
+            "disc": false,
+            "wallpaper": false
+        }),
+    )
+    .await?;
+    sqlx::query("UPDATE libraries SET scraper_id = 'tmdb' WHERE id = ?")
+        .bind(&library_id)
+        .execute(fixture.database.pool())
+        .await?;
+    sqlx::query(
+        "UPDATE media_items SET
+            original_language = 'en',
+            provider_ids_json = ?,
+            metadata_scraper_id = 'tmdb',
+            identification_status = 'ONLINE_CONFIRMED'
+         WHERE id = ?",
+    )
+    .bind(json!({"tmdb": "603", "imdb": "tt0133093"}).to_string())
+    .bind(&fixture.item_id)
+    .execute(fixture.database.pool())
+    .await?;
+    // Simulate a pre-fix run that already marked CREDITS as AVAILABLE without syncing actor avatars.
+    sqlx::query(
+        "INSERT INTO metadata_capability_attempts
+             (item_id, provider, provider_id, capability, status)
+         VALUES (?, 'tmdb', '603', 'CREDITS', 'AVAILABLE')",
+    )
+    .bind(&fixture.item_id)
+    .execute(fixture.database.pool())
+    .await?;
+
+    let (image_url, image_server) = start_image_stub().await?;
+    let calls = Arc::new(Mutex::new(Vec::<&'static str>::new()));
+    let scraper = ScraperProvider::from_adapter(ActorProfileStubScraper {
+        calls: Arc::clone(&calls),
+        cast: vec![
+            luxd::application::scraper::ScraperActorCredit {
+                provider_id: "6384".to_owned(),
+                name: Some("Keanu Reeves".to_owned()),
+                character: Some("Neo".to_owned()),
+                order: Some(0),
+                profile_url: Some(format!("{image_url}/poster")),
+            },
+            luxd::application::scraper::ScraperActorCredit {
+                provider_id: "2975".to_owned(),
+                name: Some("Laurence Fishburne".to_owned()),
+                character: Some("Morpheus".to_owned()),
+                order: Some(1),
+                profile_url: Some(format!("{image_url}/poster-first")),
+            },
+            luxd::application::scraper::ScraperActorCredit {
+                provider_id: "99999".to_owned(),
+                name: Some("No Photo Actor".to_owned()),
+                character: Some("Extra".to_owned()),
+                order: Some(2),
+                profile_url: None,
+            },
+            luxd::application::scraper::ScraperActorCredit {
+                provider_id: "530".to_owned(),
+                name: Some("Carrie-Anne Moss".to_owned()),
+                character: Some("Trinity".to_owned()),
+                order: Some(3),
+                profile_url: Some(format!("{image_url}/logo")),
+            },
+        ],
+    });
+    let selection = MetadataSelectionService::with_config_dir(
+        fixture.database.clone(),
+        ImageWriteService::with_config_and_config_dir(
+            fixture.database.clone(),
+            local_image_config(),
+            fixture.config.config_dir.clone(),
+        )?,
+        fixture.config.config_dir.clone(),
+    )
+    .with_people(people.clone());
+    let service = MetadataReidentifyService::with_selection(
+        fixture.database.clone(),
+        scraper,
+        Some(selection),
+    );
+
+    let first_job = service
+        .create_item_refresh_job(&fixture.item_id, MetadataRefreshMode::FillMissing)
+        .await?;
+    service.run(&first_job.id).await;
+
+    assert_eq!(
+        calls.lock().expect("calls lock").as_slice(),
+        ["credits"],
+        "fill-missing should only request credits when only actor avatars are missing"
+    );
+
+    let actors = people.list_item_actors(&fixture.item_id).await?;
+    assert_eq!(
+        actors.len(),
+        3,
+        "fill-missing must keep the existing 3 NFO actors without appending extra online actors"
+    );
+    assert_eq!(actors[0].name, "基努·里维斯");
+    assert_eq!(actors[0].character.as_deref(), Some("尼奥"));
+    assert!(
+        actors[0].image_url.is_some(),
+        "actor matched by tmdbid must have its avatar downloaded"
+    );
+    assert_eq!(actors[1].name, "Laurence Fishburne");
+    assert_eq!(actors[1].character.as_deref(), Some("墨菲斯"));
+    assert!(
+        actors[1].image_url.is_some(),
+        "actor without tmdbid in NFO must receive its id and avatar via fill-missing"
+    );
+    assert_eq!(actors[2].name, "无头像演员");
+    assert!(
+        actors[2].image_url.is_none(),
+        "actor without upstream profile_url remains without an avatar"
+    );
+    assert!(
+        people
+            .profile_image_for_provider(Some("tmdb"), "6384")
+            .await?
+            .is_some()
+    );
+    assert!(
+        people
+            .profile_image_for_provider(Some("tmdb"), "2975")
+            .await?
+            .is_some()
+    );
+
+    let people_file =
+        library_item_directory(&fixture.config.config_dir, &fixture.item_id)?.join("people.json");
+    let stored_people: Value = serde_json::from_slice(&tokio::fs::read(&people_file).await?)?;
+    assert_eq!(stored_people["onlineProfilesSynced"], true);
+
+    let second_job = service
+        .create_item_refresh_job(&fixture.item_id, MetadataRefreshMode::FillMissing)
+        .await?;
+    service.run(&second_job.id).await;
+    assert_eq!(
+        calls.lock().expect("calls lock").as_slice(),
+        ["credits"],
+        "a second fill-missing run must not refetch credits when an actor genuinely has no upstream avatar"
+    );
+
+    image_server.abort();
+    Ok(())
+}
+
+#[tokio::test]
+async fn fill_missing_backs_off_transient_actor_avatar_failures_and_retries_when_due()
+-> Result<(), Box<dyn std::error::Error>> {
+    let fixture = prepare_fixture(false).await?;
+    tokio::fs::write(
+        fixture.movie_dir.join("movie.nfo"),
+        r#"<movie>
+  <title>Example Movie</title>
+  <originaltitle>Example Movie</originaltitle>
+  <plot>Overview</plot>
+  <year>2020</year>
+  <premiered>2020-01-01</premiered>
+  <rating>8.0</rating>
+  <director tmdbid="101">Director</director>
+  <credits tmdbid="102">Writer</credits>
+  <trailer>https://example.invalid/trailer</trailer>
+  <uniqueid type="tmdb" default="true">603</uniqueid>
+  <uniqueid type="imdb">tt0133093</uniqueid>
+  <actor>
+    <name>基努·里维斯</name>
+    <role>尼奥</role>
+    <order>0</order>
+    <tmdbid>6384</tmdbid>
+  </actor>
+</movie>"#,
+    )
+    .await?;
+    tokio::fs::write(fixture.movie_dir.join("poster.png"), PNG_1X1).await?;
+
+    let people = PeopleService::with_image_download_config(
+        fixture.config.config_dir.clone(),
+        local_image_config(),
+        None,
+    )
+    .with_database(fixture.database.clone());
+    let library_id: String = sqlx::query_scalar("SELECT library_id FROM media_items WHERE id = ?")
+        .bind(&fixture.item_id)
+        .fetch_one(fixture.database.pool())
+        .await?;
+    MetadataEnricher::new(fixture.database.clone())
+        .with_people(people.clone())
+        .enrich_movie_library(library_id.parse()?)
+        .await?;
+    set_library_image_strategy(
+        &fixture.database,
+        &fixture.item_id,
+        json!({
+            "poster": true,
+            "backdrop": false,
+            "artwork": false,
+            "banner": false,
+            "logo": false,
+            "thumbnail": false,
+            "disc": false,
+            "wallpaper": false
+        }),
+    )
+    .await?;
+    sqlx::query("UPDATE libraries SET scraper_id = 'tmdb' WHERE id = ?")
+        .bind(&library_id)
+        .execute(fixture.database.pool())
+        .await?;
+    sqlx::query(
+        "UPDATE media_items SET
+            original_language = 'en',
+            provider_ids_json = ?,
+            metadata_scraper_id = 'tmdb',
+            identification_status = 'ONLINE_CONFIRMED'
+         WHERE id = ?",
+    )
+    .bind(json!({"tmdb": "603", "imdb": "tt0133093"}).to_string())
+    .bind(&fixture.item_id)
+    .execute(fixture.database.pool())
+    .await?;
+
+    let fail_avatar = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let fail_flag = Arc::clone(&fail_avatar);
+    let avatar_app = Router::new().route(
+        "/actor.png",
+        get(move || {
+            let fail_flag = Arc::clone(&fail_flag);
+            async move {
+                if fail_flag.load(Ordering::SeqCst) {
+                    Response::builder()
+                        .status(StatusCode::SERVICE_UNAVAILABLE)
+                        .body(Body::empty())
+                        .unwrap()
+                } else {
+                    Response::builder()
+                        .header(CONTENT_TYPE, "image/png")
+                        .body(Body::from(PNG_1X1.to_vec()))
+                        .unwrap()
+                }
+            }
+        }),
+    );
+    let avatar_listener = TcpListener::bind("127.0.0.1:0").await?;
+    let avatar_address = avatar_listener.local_addr()?;
+    let avatar_server = tokio::spawn(async move { axum::serve(avatar_listener, avatar_app).await });
+
+    let calls = Arc::new(Mutex::new(Vec::<&'static str>::new()));
+    let scraper = ScraperProvider::from_adapter(ActorProfileStubScraper {
+        calls: Arc::clone(&calls),
+        cast: vec![luxd::application::scraper::ScraperActorCredit {
+            provider_id: "6384".to_owned(),
+            name: Some("Keanu Reeves".to_owned()),
+            character: Some("Neo".to_owned()),
+            order: Some(0),
+            profile_url: Some(format!("http://{avatar_address}/actor.png")),
+        }],
+    });
+    let selection = MetadataSelectionService::with_config_dir(
+        fixture.database.clone(),
+        ImageWriteService::with_config_and_config_dir(
+            fixture.database.clone(),
+            local_image_config(),
+            fixture.config.config_dir.clone(),
+        )?,
+        fixture.config.config_dir.clone(),
+    )
+    .with_people(people.clone());
+    let service = MetadataReidentifyService::with_selection(
+        fixture.database.clone(),
+        scraper,
+        Some(selection),
+    );
+
+    let first_job = service
+        .create_item_refresh_job(&fixture.item_id, MetadataRefreshMode::FillMissing)
+        .await?;
+    service.run(&first_job.id).await;
+    assert_eq!(calls.lock().expect("calls lock").as_slice(), ["credits"]);
+    assert!(
+        people
+            .profile_image_for_provider(Some("tmdb"), "6384")
+            .await?
+            .is_none()
+    );
+
+    let people_file =
+        library_item_directory(&fixture.config.config_dir, &fixture.item_id)?.join("people.json");
+    let mut stored_people: Value = serde_json::from_slice(&tokio::fs::read(&people_file).await?)?;
+    assert!(
+        stored_people.get("onlineProfilesSynced").is_none(),
+        "transient download failure must not mark online profiles as synced"
+    );
+    assert_eq!(stored_people["profileSyncAttempts"], 1);
+    assert!(
+        stored_people["profileSyncRetryAfter"]
+            .as_i64()
+            .is_some_and(|retry_after| retry_after > 0)
+    );
+
+    // Immediate retry during backoff is suppressed.
+    let second_job = service
+        .create_item_refresh_job(&fixture.item_id, MetadataRefreshMode::FillMissing)
+        .await?;
+    service.run(&second_job.id).await;
+    assert_eq!(
+        calls.lock().expect("calls lock").as_slice(),
+        ["credits"],
+        "fill-missing must respect backoff after a transient avatar download failure"
+    );
+
+    // Expire backoff and let the upstream image recover.
+    stored_people["profileSyncRetryAfter"] = json!(1);
+    tokio::fs::write(&people_file, serde_json::to_vec_pretty(&stored_people)?).await?;
+    fail_avatar.store(false, Ordering::SeqCst);
+
+    let third_job = service
+        .create_item_refresh_job(&fixture.item_id, MetadataRefreshMode::FillMissing)
+        .await?;
+    service.run(&third_job.id).await;
+    assert_eq!(
+        calls.lock().expect("calls lock").as_slice(),
+        ["credits", "credits"],
+        "fill-missing must retry actor avatar download after backoff expires"
+    );
+    assert!(
+        people
+            .profile_image_for_provider(Some("tmdb"), "6384")
+            .await?
+            .is_some(),
+        "actor avatar must be downloaded once the upstream recovers"
+    );
+    let synced_people: Value = serde_json::from_slice(&tokio::fs::read(&people_file).await?)?;
+    assert_eq!(synced_people["onlineProfilesSynced"], true);
+    assert!(synced_people.get("profileSyncRetryAfter").is_none());
+
+    avatar_server.abort();
+    Ok(())
+}
+
 struct Fixture {
     _temp_dir: TempDir,
     config: Config,
@@ -4390,4 +4933,289 @@ fn local_image_config() -> luxd::application::images::ImageDownloadConfig {
         direct_connection_only: true,
         ..Default::default()
     }
+}
+
+#[tokio::test]
+async fn season_and_episode_selection_writes_standard_root_tags()
+-> Result<(), Box<dyn std::error::Error>> {
+    let fixture = prepare_series_fixture().await?;
+    let episode_id: String =
+        sqlx::query_scalar("SELECT id FROM media_items WHERE item_type = 'EPISODE' LIMIT 1")
+            .fetch_one(fixture.database.pool())
+            .await?;
+    tokio::fs::write(
+        fixture.season_dir.join("Example.Show.S01E01.nfo"),
+        "<movie><title>旧单集错误标签</title></movie>",
+    )
+    .await?;
+
+    let season_candidate_id = insert_candidate(
+        &fixture.database,
+        &fixture.season_id,
+        json!({
+            "title": "第 1 季",
+            "overview": "第一季简介"
+        }),
+    )
+    .await?;
+    let episode_candidate_id = insert_candidate(
+        &fixture.database,
+        &episode_id,
+        json!({
+            "title": "第 1 集",
+            "overview": "第一集简介"
+        }),
+    )
+    .await?;
+    let selection = MetadataSelectionService::new(
+        fixture.database.clone(),
+        ImageWriteService::with_config(fixture.database.clone(), local_image_config())?,
+    );
+
+    selection
+        .select(
+            &fixture.season_id,
+            &season_candidate_id,
+            MetadataSelectionMode::FillMissing,
+        )
+        .await?;
+    selection
+        .select(
+            &episode_id,
+            &episode_candidate_id,
+            MetadataSelectionMode::FillMissing,
+        )
+        .await?;
+
+    let season_nfo = tokio::fs::read_to_string(fixture.season_dir.join("season01.nfo")).await?;
+    assert!(season_nfo.starts_with("<season>"), "{season_nfo}");
+    assert!(season_nfo.ends_with("</season>"), "{season_nfo}");
+
+    let episode_nfo =
+        tokio::fs::read_to_string(fixture.season_dir.join("Example.Show.S01E01.nfo")).await?;
+    assert!(episode_nfo.starts_with("<episodedetails>"), "{episode_nfo}");
+    assert!(episode_nfo.ends_with("</episodedetails>"), "{episode_nfo}");
+    assert!(!episode_nfo.contains("<movie>"), "{episode_nfo}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn series_selection_with_conflicting_local_tvshow_nfo_skips_polluted_actors_and_ids()
+-> Result<(), Box<dyn std::error::Error>> {
+    for supplemental in [false, true] {
+        let temp_dir = tempfile::tempdir()?;
+        let root = temp_dir.path().join("Shows");
+        let series_dir = root.join("中国动漫/2019/灵笼 (2019) {tmdb-91097}");
+        let season_dir = series_dir.join("Season 2");
+        tokio::fs::create_dir_all(&season_dir).await?;
+        tokio::fs::write(season_dir.join("灵笼-S02E06.mkv"), b"episode").await?;
+        tokio::fs::write(
+            series_dir.join("tvshow.nfo"),
+            r#"<tvshow>
+  <title>夏威夷特勤组</title>
+  <year>2010</year>
+  <plot>错配旧简介</plot>
+  <rating>7.9</rating>
+  <uniqueid type="Tmdb" default="true">32798</uniqueid>
+  <uniqueid type="IMDB">tt0118480</uniqueid>
+  <tmdbid>32798</tmdbid>
+  <imdbid>tt0118480</imdbid>
+  <tvdbid>73068</tvdbid>
+  <actor><name>矢岛晶子</name><role>错配角色</role><tmdbid>999001</tmdbid></actor>
+</tvshow>"#,
+        )
+        .await?;
+
+        let config = Config {
+            http_addr: "127.0.0.1:8097".parse()?,
+            config_dir: temp_dir.path().join("config"),
+        };
+        let database = Database::connect(&config).await?;
+        let setup = SetupService::new(database.clone())?;
+        setup.complete("Admin", "Admin", "correct password").await?;
+        let libraries = LibraryService::new(database.clone());
+        let library = libraries
+            .create_library("Shows", LibraryKind::Series, false)
+            .await?;
+        libraries
+            .add_root(library.id, root.to_str().ok_or("non-utf8 root")?)
+            .await?;
+        LibraryScanner::new(database.clone())
+            .scan_series_library(library.id)
+            .await?;
+        let series_id: String =
+            sqlx::query_scalar("SELECT id FROM media_items WHERE item_type = 'SERIES' LIMIT 1")
+                .fetch_one(database.pool())
+                .await?;
+
+        let candidate_id = Uuid::now_v7().to_string();
+        sqlx::query(
+            "INSERT INTO metadata_candidates
+             (id, item_id, provider, provider_id, candidate_json, score, status)
+             VALUES (?, ?, 'TMDB', '91097', ?, 100, 'PENDING')",
+        )
+        .bind(&candidate_id)
+        .bind(&series_id)
+        .bind(
+            json!({
+                "title": "灵笼",
+                "overview": "末日废土科幻动画",
+                "productionYear": 2019,
+                "providerIds": { "Tmdb": "91097", "Tvdb": "362356" },
+                "actors": [{
+                    "id": "2001",
+                    "name": "黄莺",
+                    "character": "冉冰",
+                    "order": 0
+                }]
+            })
+            .to_string(),
+        )
+        .execute(database.pool())
+        .await?;
+
+        let people = PeopleService::new(config.config_dir.clone()).with_database(database.clone());
+        let selection = MetadataSelectionService::with_config_dir(
+            database.clone(),
+            ImageWriteService::with_config_and_config_dir(
+                database.clone(),
+                local_image_config(),
+                config.config_dir.clone(),
+            )?,
+            config.config_dir.clone(),
+        )
+        .with_people(people.clone());
+
+        selection
+            .select_with_scraper(
+                &series_id,
+                &candidate_id,
+                MetadataSelectionMode::FillMissing,
+                Some("tmdb"),
+                supplemental,
+            )
+            .await?;
+
+        let stored_provider_ids_json: String =
+            sqlx::query_scalar("SELECT provider_ids_json FROM media_items WHERE id = ?")
+                .bind(&series_id)
+                .fetch_one(database.pool())
+                .await?;
+        let stored_provider_ids: std::collections::BTreeMap<String, String> =
+            serde_json::from_str(&stored_provider_ids_json)?;
+        assert_eq!(
+            stored_provider_ids.get("tmdb").map(String::as_str),
+            Some("91097")
+        );
+        assert!(
+            !stored_provider_ids.contains_key("Tmdb"),
+            "{stored_provider_ids:?}"
+        );
+        assert!(
+            !stored_provider_ids
+                .keys()
+                .any(|k| k.eq_ignore_ascii_case("imdb")),
+            "conflicting imdb id must not leak into DB: {stored_provider_ids:?}"
+        );
+
+        let indexed_rows: Vec<(String, String)> = sqlx::query_as(
+            "SELECT provider, provider_id FROM media_item_provider_ids WHERE media_item_id = ? ORDER BY provider, provider_id",
+        )
+        .bind(&series_id)
+        .fetch_all(database.pool())
+        .await?;
+        assert!(
+            indexed_rows
+                .iter()
+                .all(|(p, id)| !(p == "tmdb" && id == "32798") && id != "tt0118480"),
+            "{indexed_rows:?}"
+        );
+
+        let actors = people.list_item_actors(&series_id).await?;
+        assert_eq!(actors.len(), 1, "supplemental={supplemental}: {actors:?}");
+        assert_eq!(actors[0].name, "黄莺");
+
+        let written_nfo = tokio::fs::read_to_string(series_dir.join("tvshow.nfo")).await?;
+        assert!(!written_nfo.contains("矢岛晶子"), "{written_nfo}");
+        assert!(!written_nfo.contains("32798"), "{written_nfo}");
+        assert!(!written_nfo.contains("tt0118480"), "{written_nfo}");
+        if !supplemental {
+            assert!(!written_nfo.contains("73068"), "{written_nfo}");
+            assert_eq!(
+                written_nfo.matches("<uniqueid type=\"tmdb\"").count(),
+                1,
+                "{written_nfo}"
+            );
+            assert_eq!(
+                written_nfo.matches("<tmdbid>91097</tmdbid>").count(),
+                1,
+                "{written_nfo}"
+            );
+            assert!(
+                written_nfo.contains("<tmdbid>91097</tmdbid>"),
+                "{written_nfo}"
+            );
+            assert!(
+                written_nfo.contains("<tvdbid>362356</tvdbid>"),
+                "{written_nfo}"
+            );
+
+            let fixture = Fixture {
+                _temp_dir: temp_dir,
+                config,
+                database: database.clone(),
+                setup,
+                item_id: series_id.clone(),
+                movie_dir: series_dir.clone(),
+            };
+            let (base_url, lux_server) = start_lux(&fixture).await?;
+            let client = reqwest::Client::builder().no_proxy().build()?;
+            let emby_login = client
+                .post(format!("{base_url}/Users/AuthenticateByName"))
+                .header(
+                    reqwest::header::AUTHORIZATION,
+                    r#"Emby Client="MetadataSelectionTest", Device="Mac", DeviceId="test-device", Version="1""#,
+                )
+                .json(&json!({ "Username": "Admin", "Pw": "correct password" }))
+                .send()
+                .await?;
+            assert_eq!(emby_login.status(), StatusCode::OK);
+            let emby_login_body: Value = emby_login.json().await?;
+            let user_id = emby_login_body["User"]["Id"]
+                .as_str()
+                .ok_or("missing emby user id")?
+                .to_owned();
+            let emby_token = emby_login_body["AccessToken"]
+                .as_str()
+                .ok_or("missing emby access token")?
+                .to_owned();
+
+            let by_provider = client
+                .get(format!(
+                    "{base_url}/emby/Users/{user_id}/Items?AnyProviderIdEquals=tmdb.91097&Recursive=true"
+                ))
+                .header("X-Emby-Token", &emby_token)
+                .send()
+                .await?;
+            assert_eq!(by_provider.status(), StatusCode::OK);
+            let by_provider_body: Value = by_provider.json().await?;
+            assert_eq!(
+                by_provider_body["TotalRecordCount"], 1,
+                "{by_provider_body}"
+            );
+            assert_eq!(by_provider_body["Items"][0]["ProviderIds"]["Tmdb"], "91097");
+            assert_eq!(
+                by_provider_body["Items"][0]["ProviderIds"]["Tvdb"],
+                "362356"
+            );
+            assert!(
+                by_provider_body["Items"][0]["ProviderIds"]
+                    .get("Imdb")
+                    .is_none(),
+                "{by_provider_body}"
+            );
+            lux_server.abort();
+        }
+    }
+    Ok(())
 }

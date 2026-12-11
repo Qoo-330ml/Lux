@@ -186,9 +186,8 @@ impl Database {
                 .map(|(sequence, _, _, _)| *sequence)
                 .filter(|sequence| !inserted_sequences.contains(sequence))
                 .collect::<Vec<_>>();
-            let placeholders = std::iter::repeat_n("?", existing_sequences.len())
-                .collect::<Vec<_>>()
-                .join(", ");
+            let placeholders =
+                crate::storage::repository::sql_placeholders(existing_sequences.len());
             let mut select = self
                 .query_as::<(i64, String, String, i64)>(sqlx::AssertSqlSafe(format!(
                     "SELECT batch_sequence, id, source_refs_json, source_count

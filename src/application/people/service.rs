@@ -5,7 +5,7 @@ use std::{
     io::Cursor,
     path::{Component, Path, PathBuf},
     sync::Arc,
-    time::{Instant, SystemTime, UNIX_EPOCH},
+    time::Instant,
 };
 
 #[cfg(test)]
@@ -23,13 +23,12 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use tokio::{
     fs,
-    io::AsyncWriteExt,
     sync::{Mutex as AsyncMutex, OnceCell, Semaphore},
     time::{Duration, sleep},
 };
 use uuid::Uuid;
 
-use crate::application::images::ImageHttpClient;
+use crate::application::images::{ImageDownloadConfig, ImageHttpClient};
 use crate::application::metadata_paths::{
     MetadataPathError, canonical_person_directory, library_item_directory, lux_person_directory,
     metadata_root, people_directory, people_index_directory, people_index_path,
@@ -363,8 +362,58 @@ struct StoredPeopleRelation {
     media_title: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     media_production_year: Option<i32>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    online_profiles_synced: bool,
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    profile_sync_attempts: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    profile_sync_retry_after: Option<i64>,
     #[serde(default)]
     actors: Vec<StoredActor>,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct ItemActorRelationState {
+    pub exists: bool,
+    pub missing_profile_images: bool,
+    pub profile_sync_retry_after: Option<i64>,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
+fn is_zero_u32(value: &u32) -> bool {
+    *value == 0
+}
+
+fn item_actor_relation_state_from_relation(
+    relation: Option<StoredPeopleRelation>,
+) -> ItemActorRelationState {
+    let Some(relation) = relation else {
+        return ItemActorRelationState::default();
+    };
+    let has_actor_missing_image = relation
+        .actors
+        .iter()
+        .any(stored_actor_missing_profile_image);
+    ItemActorRelationState {
+        exists: true,
+        missing_profile_images: !relation.online_profiles_synced && has_actor_missing_image,
+        profile_sync_retry_after: relation.profile_sync_retry_after,
+    }
+}
+
+fn stored_actor_missing_profile_image(actor: &StoredActor) -> bool {
+    !actor.name.trim().is_empty()
+        && (actor
+            .image_file
+            .as_deref()
+            .is_none_or(|value| value.trim().is_empty())
+            || actor
+                .pending_assets
+                .iter()
+                .any(|asset| asset == PENDING_PROFILE_IMAGE))
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -511,6 +560,7 @@ struct PersonDecisionOperation {
 struct PersonAssetResult {
     image_file: Option<String>,
     pending_assets: Vec<String>,
+    profile_download_failed: bool,
 }
 
 impl PersonAssetResult {
@@ -524,6 +574,7 @@ impl PersonAssetResult {
                 PENDING_PROFILE_IMAGE.to_owned(),
                 PENDING_PERSON_INDEX.to_owned(),
             ],
+            profile_download_failed: true,
         }
     }
 }
@@ -592,27 +643,43 @@ struct PersonManifestRestoreReport {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "ts-bindings", derive(ts_rs::TS))]
+#[cfg_attr(
+    feature = "ts-bindings",
+    ts(export, export_to = "web/src/lib/api/generated/")
+)]
 #[serde(rename_all = "camelCase")]
 pub struct ActorView {
     pub id: String,
     #[serde(skip)]
     pub(crate) lookup_id: String,
+    #[cfg_attr(feature = "ts-bindings", ts(optional = nullable))]
     pub provider: Option<String>,
     pub name: String,
+    #[cfg_attr(feature = "ts-bindings", ts(optional = nullable))]
     pub character: Option<String>,
     pub is_favorite: bool,
+    #[cfg_attr(feature = "ts-bindings", ts(optional = nullable))]
     pub date_created: Option<i64>,
+    #[cfg_attr(feature = "ts-bindings", ts(optional = nullable))]
     pub image_url: Option<String>,
+    #[cfg_attr(feature = "ts-bindings", ts(optional = nullable))]
     pub biography: Option<String>,
+    #[cfg_attr(feature = "ts-bindings", ts(optional = nullable))]
     pub birthday: Option<String>,
+    #[cfg_attr(feature = "ts-bindings", ts(optional = nullable))]
     pub deathday: Option<String>,
+    #[cfg_attr(feature = "ts-bindings", ts(optional = nullable))]
     pub known_for_department: Option<String>,
+    #[cfg_attr(feature = "ts-bindings", ts(optional = nullable))]
     pub place_of_birth: Option<String>,
     pub provider_ids: BTreeMap<String, String>,
     pub genres: Vec<String>,
     pub tags: Vec<String>,
     pub production_locations: Vec<String>,
+    #[cfg_attr(feature = "ts-bindings", ts(optional = nullable))]
     pub premiere_date: Option<String>,
+    #[cfg_attr(feature = "ts-bindings", ts(optional = nullable))]
     pub production_year: Option<i64>,
     pub taglines: Vec<String>,
 }
@@ -624,17 +691,40 @@ pub struct PersonImage {
     pub content_length: u64,
 }
 
+const MANIFEST_DIR_INDEX_TTL: Duration = Duration::from_secs(5 * 60);
+
+type KeyedAsyncLocks = crate::application::keyed_lock::KeyedAsyncLocks<String>;
+
+pub(super) struct CachedManifestDirIndex {
+    pub(super) entries: HashMap<String, PathBuf>,
+    pub(super) refreshed_at: Instant,
+}
+
+impl CachedManifestDirIndex {
+    pub(super) fn new(entries: HashMap<String, PathBuf>) -> Self {
+        Self {
+            entries,
+            refreshed_at: Instant::now(),
+        }
+    }
+
+    pub(super) fn is_fresh(&self) -> bool {
+        self.refreshed_at.elapsed() < MANIFEST_DIR_INDEX_TTL
+    }
+}
+
 #[derive(Clone)]
 pub struct PeopleService {
     config_dir: PathBuf,
     /// The checked image download client for actor profile images. It shares the image writer's
     /// proxy and timeout policy, and every request is pinned to the addresses checked for it.
     image_http: Option<ImageHttpClient>,
+    allow_loopback_http: bool,
     database: Option<Database>,
     rebuild_lock: Arc<AsyncMutex<()>>,
-    person_asset_locks: Arc<AsyncMutex<HashMap<String, Arc<AsyncMutex<()>>>>>,
-    relation_locks: Arc<AsyncMutex<HashMap<String, Arc<AsyncMutex<()>>>>>,
-    manifest_dir_index: Arc<AsyncMutex<Option<HashMap<String, PathBuf>>>>,
+    person_asset_locks: KeyedAsyncLocks,
+    relation_locks: KeyedAsyncLocks,
+    manifest_dir_index: Arc<AsyncMutex<Option<CachedManifestDirIndex>>>,
     manifest_dir_index_scan_lock: Arc<AsyncMutex<()>>,
     rebuild_coordinator: PersonIndexRebuildCoordinator,
 }
@@ -682,9 +772,44 @@ impl PeopleService {
         Self::with_proxy(config_dir, proxy_url)
     }
 
+    pub fn with_image_download_config(
+        config_dir: PathBuf,
+        download_config: ImageDownloadConfig,
+        proxy_url: Option<String>,
+    ) -> Self {
+        Self::with_download_config(config_dir, download_config, proxy_url)
+    }
+
     pub fn with_database(mut self, database: Database) -> Self {
         self.database = Some(database);
         self
+    }
+
+    pub(crate) async fn find_user_person_favorite(
+        &self,
+        user_id: &str,
+        person_id: &str,
+    ) -> Result<bool, crate::storage::StorageError> {
+        let Some(database) = self.database.as_ref() else {
+            return Ok(false);
+        };
+        database.find_user_person_favorite(user_id, person_id).await
+    }
+
+    pub(crate) async fn set_user_person_favorite(
+        &self,
+        user_id: &str,
+        person_id: &str,
+        favorite: bool,
+    ) -> Result<(), crate::storage::StorageError> {
+        let Some(database) = self.database.as_ref() else {
+            return Err(crate::storage::StorageError::Conflict(
+                "people database is unavailable".to_owned(),
+            ));
+        };
+        database
+            .set_user_person_favorite(user_id, person_id, favorite)
+            .await
     }
 
     async fn mark_person_manifest_restore_pending(&self) -> Result<(), PeopleError> {
@@ -713,30 +838,59 @@ impl PeopleService {
         }
     }
 
+    pub(super) async fn person_asset_lock_for(&self, key: &str) -> Arc<AsyncMutex<()>> {
+        self.person_asset_locks.lock_for(key).await
+    }
+
     pub(super) async fn relation_lock_for(&self, relation_path: &Path) -> Arc<AsyncMutex<()>> {
-        let key = relation_path.to_string_lossy().into_owned();
-        let mut locks = self.relation_locks.lock().await;
-        locks
-            .entry(key)
-            .or_insert_with(|| Arc::new(AsyncMutex::new(())))
-            .clone()
+        let key = relation_path.to_string_lossy();
+        self.relation_locks.lock_for(key.as_ref()).await
+    }
+
+    #[cfg(test)]
+    async fn relation_locks_len(&self) -> usize {
+        self.relation_locks.len().await
+    }
+
+    #[cfg(test)]
+    async fn person_asset_locks_len(&self) -> usize {
+        self.person_asset_locks.len().await
     }
 
     fn with_proxy(config_dir: PathBuf, proxy_url: Option<String>) -> Self {
+        Self::with_download_config(config_dir, ImageDownloadConfig::default(), proxy_url)
+    }
+
+    fn with_download_config(
+        config_dir: PathBuf,
+        download_config: ImageDownloadConfig,
+        proxy_url: Option<String>,
+    ) -> Self {
         // Actor profile images download through the image writer's checked client, which pins the
         // request to the addresses the host check approved. An unusable proxy falls back to a
         // direct client; a broken TLS backend leaves the download unavailable instead of silently
         // fetching through an unchecked client.
-        let image_http = ImageHttpClient::new(proxy_url, std::time::Duration::from_secs(10), false)
-            .or_else(|_| ImageHttpClient::new(None, std::time::Duration::from_secs(10), false))
-            .ok();
+        let image_http = ImageHttpClient::new(
+            proxy_url,
+            download_config.timeout,
+            download_config.direct_connection_only,
+        )
+        .or_else(|_| {
+            ImageHttpClient::new(
+                None,
+                download_config.timeout,
+                download_config.direct_connection_only,
+            )
+        })
+        .ok();
         Self {
             config_dir,
             image_http,
+            allow_loopback_http: download_config.allow_loopback_http,
             database: None,
             rebuild_lock: Arc::new(AsyncMutex::new(())),
-            person_asset_locks: Arc::new(AsyncMutex::new(HashMap::new())),
-            relation_locks: Arc::new(AsyncMutex::new(HashMap::new())),
+            person_asset_locks: KeyedAsyncLocks::default(),
+            relation_locks: KeyedAsyncLocks::default(),
             manifest_dir_index: Arc::new(AsyncMutex::new(None)),
             manifest_dir_index_scan_lock: Arc::new(AsyncMutex::new(())),
             rebuild_coordinator: PersonIndexRebuildCoordinator::default(),
@@ -744,29 +898,55 @@ impl PeopleService {
     }
 
     pub async fn item_actor_relation_exists(&self, item_id: &str) -> Result<bool, PeopleError> {
+        self.item_actor_relation_state(item_id)
+            .await
+            .map(|state| state.exists)
+    }
+
+    pub async fn item_actor_relation_state(
+        &self,
+        item_id: &str,
+    ) -> Result<ItemActorRelationState, PeopleError> {
         let new_path = library_item_directory(&self.config_dir, item_id)
             .map_err(PeopleError::from)?
             .join("people.json");
-        if read_relation(&new_path).await?.is_some() {
-            return Ok(true);
+        if let Some(relation) = read_relation(&new_path).await? {
+            return Ok(item_actor_relation_state_from_relation(Some(relation)));
         }
         let legacy_path = self
             .legacy_people_dir()
             .join(LEGACY_ITEMS_DIR)
             .join(format!("{item_id}.json"));
-        Ok(read_relation(&legacy_path).await?.is_some())
+        Ok(item_actor_relation_state_from_relation(
+            read_relation(&legacy_path).await?,
+        ))
     }
 
+    #[cfg(test)]
     pub(crate) async fn item_actor_relation_exists_with_page_cache(
         &self,
         item_id: &str,
         cache: &LocalActorRelationPageCache,
     ) -> Result<(bool, bool), PeopleError> {
+        let (state, loaded) = self
+            .item_actor_relation_state_with_page_cache(item_id, cache)
+            .await?;
+        Ok((state.exists, loaded))
+    }
+
+    pub(crate) async fn item_actor_relation_state_with_page_cache(
+        &self,
+        item_id: &str,
+        cache: &LocalActorRelationPageCache,
+    ) -> Result<(ItemActorRelationState, bool), PeopleError> {
         let new_path = library_item_directory(&self.config_dir, item_id)
             .map_err(PeopleError::from)?
             .join("people.json");
-        if read_relation(&new_path).await?.is_some() {
-            return Ok((true, false));
+        if let Some(relation) = read_relation(&new_path).await? {
+            return Ok((
+                item_actor_relation_state_from_relation(Some(relation)),
+                false,
+            ));
         }
 
         let mut loaded = false;
@@ -782,14 +962,15 @@ impl PeopleService {
             .legacy_people_dir()
             .join(LEGACY_ITEMS_DIR)
             .join(format!("{item_id}.json"));
-        match legacy_item_ids {
+        let relation = match legacy_item_ids {
             Ok(snapshot) if snapshot.item_ids.contains(item_id) => {
-                Ok((read_relation(&legacy_path).await?.is_some(), loaded))
+                read_relation(&legacy_path).await?
             }
-            Ok(snapshot) if snapshot.complete => Ok((false, loaded)),
-            Ok(_) => Ok((read_relation(&legacy_path).await?.is_some(), loaded)),
-            Err(_directory_error) => Ok((read_relation(&legacy_path).await?.is_some(), loaded)),
-        }
+            Ok(snapshot) if snapshot.complete => None,
+            Ok(_) => read_relation(&legacy_path).await?,
+            Err(_directory_error) => read_relation(&legacy_path).await?,
+        };
+        Ok((item_actor_relation_state_from_relation(relation), loaded))
     }
 
     async fn read_legacy_item_relation_ids(
@@ -1171,7 +1352,7 @@ mod tests {
         sync::Arc,
         sync::atomic::{AtomicUsize, Ordering},
     };
-    use tokio::sync::{Mutex as AsyncMutex, Semaphore};
+    use tokio::sync::Semaphore;
 
     use super::{
         ActorCredit, DeferredNfoActorCredits, LOCAL_NFO_PERSON_ASSET_BATCH_CONCURRENCY,
@@ -1385,23 +1566,80 @@ mod tests {
                 .path()
                 .to_owned(),
         );
-        let first = {
-            let mut locks = service.person_asset_locks.lock().await;
-            locks
-                .entry("lux-000001".to_owned())
-                .or_insert_with(|| Arc::new(AsyncMutex::new(())))
-                .clone()
-        };
-        let second = {
-            let mut locks = service.person_asset_locks.lock().await;
-            locks
-                .entry("lux-000002".to_owned())
-                .or_insert_with(|| Arc::new(AsyncMutex::new(())))
-                .clone()
-        };
+        let first = service.person_asset_lock_for("lux-000001").await;
+        let second = service.person_asset_lock_for("lux-000002").await;
         assert!(!Arc::ptr_eq(&first, &second));
         let _first_guard = first.lock().await;
         assert!(second.try_lock().is_ok());
+    }
+
+    #[tokio::test]
+    async fn keyed_locks_reclaim_dropped_entries_instead_of_growing_unboundedly() {
+        let temp_dir = tempfile::tempdir().expect("temporary directory");
+        let service = PeopleService::new(temp_dir.path().to_owned());
+
+        let active = service
+            .relation_lock_for(Path::new("active-item/people.json"))
+            .await;
+        let same_active = service
+            .relation_lock_for(Path::new("active-item/people.json"))
+            .await;
+        assert!(
+            Arc::ptr_eq(&active, &same_active),
+            "concurrent callers for the same key must share one lock"
+        );
+
+        let active_asset = service.person_asset_lock_for("lux-active").await;
+        for index in 0..320 {
+            let path = std::path::PathBuf::from(format!("ephemeral-{index}/people.json"));
+            let _lock = service.relation_lock_for(&path).await;
+            let _asset_lock = service
+                .person_asset_lock_for(&format!("lux-ephemeral-{index}"))
+                .await;
+        }
+
+        assert!(
+            service.relation_locks_len().await < 100,
+            "dropped relation locks must be pruned instead of leaking forever"
+        );
+        assert!(
+            service.person_asset_locks_len().await < 100,
+            "dropped person asset locks must be pruned instead of leaking forever"
+        );
+        let still_active = service
+            .relation_lock_for(Path::new("active-item/people.json"))
+            .await;
+        assert!(
+            Arc::ptr_eq(&active, &still_active),
+            "pruning must keep locks that still have live holders"
+        );
+        let still_active_asset = service.person_asset_lock_for("lux-active").await;
+        assert!(
+            Arc::ptr_eq(&active_asset, &still_active_asset),
+            "pruning must keep active person asset locks"
+        );
+
+        // Verify manifest_dir_index drops expired entries cleanly.
+        {
+            let mut entries = std::collections::HashMap::new();
+            entries.insert(
+                "lux-000001".to_owned(),
+                temp_dir.path().join("expired-manifest.json"),
+            );
+            *service.manifest_dir_index.lock().await = Some(super::CachedManifestDirIndex {
+                entries,
+                refreshed_at: std::time::Instant::now()
+                    .checked_sub(super::MANIFEST_DIR_INDEX_TTL + std::time::Duration::from_secs(1))
+                    .expect("expired timestamp"),
+            });
+        }
+        let (populated, found) = service
+            .cached_person_manifest_path("lux-000001")
+            .await
+            .expect("manifest cache lookup");
+        assert!(!populated);
+        assert!(found.is_none());
+        assert!(service.manifest_dir_index.lock().await.is_none());
     }
 
     #[tokio::test]
@@ -1705,6 +1943,7 @@ mod tests {
             media_title: Some("Old Movie".to_owned()),
             media_production_year: Some(2020),
             actors: Vec::new(),
+            ..super::StoredPeopleRelation::default()
         };
         let current = crate::storage::StoredItemSourceLocator {
             root_path: "/library".to_owned(),
@@ -1763,6 +2002,7 @@ mod tests {
             media_title: Some("抓娃娃".to_owned()),
             media_production_year: Some(2024),
             actors: Vec::new(),
+            ..super::StoredPeopleRelation::default()
         };
         let current = crate::storage::StoredItemSourceLocator {
             root_path: "/media/strm/video/movie/华语电影".to_owned(),
@@ -1869,6 +2109,7 @@ mod tests {
                 pending_assets: Vec::new(),
                 person: None,
             }],
+            ..super::StoredPeopleRelation::default()
         };
         let bridge_actor = ActorCredit {
             id: "1313123".to_owned(),
@@ -4095,10 +4336,13 @@ mod tests {
             .await;
         assert_eq!(failures.len(), 1);
         assert_eq!(failures[0].item_ids, ["item-retry"]);
-        let failed_credit_count: i64 =
-            sqlx::query_scalar("SELECT COUNT(*) FROM person_credits WHERE item_id = 'item-retry'")
-                .fetch_one(database.pool())
-                .await?;
+        let failed_credit_count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM person_credit_links pcl
+             JOIN person_credit_items pci ON pci.item_seq = pcl.item_seq
+             WHERE pci.item_id = 'item-retry'",
+        )
+        .fetch_one(database.pool())
+        .await?;
         let failed_state_count: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM person_index_item_state WHERE item_id = 'item-retry'",
         )
@@ -4166,10 +4410,13 @@ mod tests {
                 .is_empty(),
             "replaying the same relation update should remain idempotent"
         );
-        let credit_count: i64 =
-            sqlx::query_scalar("SELECT COUNT(*) FROM person_credits WHERE item_id = 'item-retry'")
-                .fetch_one(database.pool())
-                .await?;
+        let credit_count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM person_credit_links pcl
+             JOIN person_credit_items pci ON pci.item_seq = pcl.item_seq
+             WHERE pci.item_id = 'item-retry'",
+        )
+        .fetch_one(database.pool())
+        .await?;
         assert_eq!(credit_count, 1);
         assert_relation_checksum_matches_file(&database, &config.config_dir, "item-retry").await?;
 
@@ -4290,7 +4537,9 @@ mod tests {
         .await?;
         assert_eq!(stored_checksum, relation_checksum);
         let credit_count: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM person_credits WHERE item_id = 'item-restart-recovery'",
+            "SELECT COUNT(*) FROM person_credit_links pcl
+             JOIN person_credit_items pci ON pci.item_seq = pcl.item_seq
+             WHERE pci.item_id = 'item-restart-recovery'",
         )
         .fetch_one(restarted_database.pool())
         .await?;

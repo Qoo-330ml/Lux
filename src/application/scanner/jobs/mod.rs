@@ -177,6 +177,67 @@ pub struct ScanJob {
     pub scan_phase: String,
 }
 
+impl ScanJobService {
+    pub(crate) async fn list_enabled_library_ids(&self) -> Result<Vec<String>, StorageError> {
+        self.database.list_enabled_library_ids().await
+    }
+
+    pub(crate) async fn find_scan_job(
+        &self,
+        job_id: &str,
+    ) -> Result<Option<crate::storage::StoredScanJob>, StorageError> {
+        self.database.find_scan_job(job_id).await
+    }
+
+    pub(crate) async fn find_admin_scan_job(
+        &self,
+        job_id: &str,
+    ) -> Result<Option<crate::application::admin_scan_jobs::AdminScanJob>, StorageError> {
+        crate::application::admin_scan_jobs::find_admin_scan_job(&self.database, job_id).await
+    }
+
+    pub(crate) async fn list_admin_scan_jobs(
+        &self,
+        status: Option<&str>,
+        has_postprocessing_issues: Option<bool>,
+        offset: i64,
+        limit: i64,
+    ) -> Result<Vec<crate::application::admin_scan_jobs::AdminScanJob>, StorageError> {
+        crate::application::admin_scan_jobs::list_admin_scan_jobs(
+            &self.database,
+            status,
+            has_postprocessing_issues,
+            offset,
+            limit,
+        )
+        .await
+    }
+
+    pub(crate) async fn list_admin_scan_job_events(
+        &self,
+        config_dir: Option<&std::path::Path>,
+        job_id: &str,
+        level: Option<&str>,
+        event_code: Option<&str>,
+        offset: i64,
+        limit: i64,
+    ) -> Result<
+        (i64, Vec<crate::observability::logs::ScanJobLogEvent>),
+        crate::application::admin_scan_jobs::AdminScanJobEventsError,
+    > {
+        crate::application::admin_scan_jobs::list_admin_scan_job_events(
+            Some(&self.database),
+            config_dir,
+            job_id,
+            level,
+            event_code,
+            offset,
+            limit,
+        )
+        .await
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ScanBatchReport {
     pub status: String,

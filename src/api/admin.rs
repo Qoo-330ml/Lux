@@ -7,7 +7,7 @@ pub(super) use admin_common::{
     require_admin, require_admin_web_session, resolve_shared_admin_api_key,
     secure_cookie_for_request, user_avatar_error,
 };
-#[path = "admin/admin_users.rs"]
+#[path = "admin/admin_users/mod.rs"]
 mod admin_users;
 pub(super) use admin_users::user_json;
 #[path = "admin/admin_settings.rs"]
@@ -78,96 +78,24 @@ pub(super) use admin_logs_events::{
 
 pub(super) fn api_routes() -> Router<ReadyAppState> {
     Router::new()
-        .merge(users_routes())
+        .merge(admin_users::api_routes())
         .merge(admin_user_invitations::api_routes())
         .merge(admin_user_registrations::api_routes())
-        .merge(settings_routes())
-        .merge(transcoding_routes())
-        .merge(libraries_routes())
-        .merge(items_routes())
-        .merge(people_routes())
-        .merge(metadata_routes())
-        .merge(plugins_routes())
-        .merge(emby_migration_routes())
-        .merge(scheduled_tasks_routes())
-        .merge(jobs_routes())
-        .merge(danmaku_routes())
-        .merge(webhooks_routes())
-        .merge(logs_events_routes())
-        .merge(health_routes())
-        .merge(database_diagnostics_routes())
-        .merge(performance_metrics_routes())
-        .merge(dashboard_routes())
-}
-
-pub(super) fn users_routes() -> Router<ReadyAppState> {
-    admin_users::api_routes()
-}
-
-pub(super) fn settings_routes() -> Router<ReadyAppState> {
-    admin_settings::api_routes()
-}
-
-pub(super) fn transcoding_routes() -> Router<ReadyAppState> {
-    admin_transcoding::api_routes()
-}
-
-pub(super) fn libraries_routes() -> Router<ReadyAppState> {
-    admin_libraries::api_routes()
-}
-
-pub(super) fn items_routes() -> Router<ReadyAppState> {
-    admin_items::api_routes()
-}
-
-pub(super) fn people_routes() -> Router<ReadyAppState> {
-    admin_people::api_routes()
-}
-
-pub(super) fn metadata_routes() -> Router<ReadyAppState> {
-    admin_metadata::api_routes()
-}
-
-pub(super) fn plugins_routes() -> Router<ReadyAppState> {
-    admin_plugins::api_routes()
-}
-
-pub(super) fn emby_migration_routes() -> Router<ReadyAppState> {
-    admin_emby_migration::api_routes()
-}
-
-pub(super) fn scheduled_tasks_routes() -> Router<ReadyAppState> {
-    admin_scheduled_tasks::api_routes()
-}
-
-pub(super) fn jobs_routes() -> Router<ReadyAppState> {
-    admin_jobs::api_routes()
-}
-
-pub(super) fn danmaku_routes() -> Router<ReadyAppState> {
-    admin_danmaku::api_routes()
-}
-
-pub(super) fn webhooks_routes() -> Router<ReadyAppState> {
-    admin_webhooks::api_routes()
-}
-
-pub(super) fn logs_events_routes() -> Router<ReadyAppState> {
-    admin_logs_events::api_routes()
-}
-
-pub(super) fn health_routes() -> Router<ReadyAppState> {
-    admin_health::api_routes()
-}
-
-pub(super) fn database_diagnostics_routes() -> Router<ReadyAppState> {
-    admin_database_diagnostics::api_routes()
-}
-
-pub(super) fn dashboard_routes() -> Router<ReadyAppState> {
-    admin_dashboard::api_routes()
-}
-
-pub(super) fn performance_metrics_routes() -> Router<ReadyAppState> {
-    admin_performance::api_routes()
+        .merge(admin_settings::api_routes())
+        .merge(admin_transcoding::api_routes())
+        .merge(admin_libraries::api_routes())
+        .merge(admin_items::api_routes())
+        .merge(admin_people::api_routes())
+        .merge(admin_metadata::api_routes())
+        .merge(admin_plugins::api_routes())
+        .merge(admin_emby_migration::api_routes())
+        .merge(admin_scheduled_tasks::api_routes())
+        .merge(admin_jobs::api_routes())
+        .merge(admin_danmaku::api_routes())
+        .merge(admin_webhooks::api_routes())
+        .merge(admin_logs_events::api_routes())
+        .merge(admin_health::api_routes())
+        .merge(admin_database_diagnostics::api_routes())
+        .merge(admin_performance::api_routes())
+        .merge(admin_dashboard::api_routes())
 }

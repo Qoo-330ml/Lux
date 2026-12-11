@@ -914,6 +914,51 @@
       "name": "catalog_items_recent_sort",
       "sqlite": 252,
       "postgres": 252
+    },
+    {
+      "name": "slim_catalog_read_model_and_guard_triggers",
+      "sqlite": 253,
+      "postgres": 253
+    },
+    {
+      "name": "index_series_next_people_merge_and_clear_legacy_nfo_json",
+      "sqlite": 254,
+      "postgres": 254
+    },
+    {
+      "name": "drop_device_pairings",
+      "sqlite": 255,
+      "postgres": 255
+    },
+    {
+      "name": "prune_redundant_large_indexes",
+      "sqlite": 256,
+      "postgres": 257
+    },
+    {
+      "name": "drop_unused_completeness_missing_index",
+      "sqlite": 257,
+      "postgres": 258
+    },
+    {
+      "name": "prune_phase3_redundant_indexes",
+      "sqlite": 258,
+      "postgres": 259
+    },
+    {
+      "name": "drop_filesystem_backfill_index",
+      "sqlite": 259,
+      "postgres": 260
+    },
+    {
+      "name": "item_metadata_completeness_snapshots",
+      "sqlite": 260,
+      "postgres": 261
+    },
+    {
+      "name": "compact_person_credits",
+      "sqlite": 261,
+      "postgres": 263
     }
   ],
   "sqlite_only": [
@@ -1263,10 +1308,20 @@
       "name": "home_unavailable_series_index",
       "postgres": 224,
       "reason": "PostgreSQL-only: extension, statement-level trigger function or index"
+    },
+    {
+      "name": "postgres_hot_fillfactor_and_autovacuum",
+      "postgres": 256,
+      "reason": "PostgreSQL-only: extension, statement-level trigger function or index"
+    },
+    {
+      "name": "media_streams_and_item_images_fillfactor",
+      "postgres": 262,
+      "reason": "PostgreSQL-only: table storage parameters (fillfactor and autovacuum)"
     }
   ],
   "ordering": {
-    "shared_names": 183,
+    "shared_names": 192,
     "rank_mismatches": 84,
     "note": "Migration histories evolved with different SQLite-only/PostgreSQL-only interleaving, so the shared names are not in the same relative order. New migrations must keep a pair adjacent in both directories, which keeps this count from growing."
   }

@@ -1,8 +1,4 @@
-use std::{
-    path::PathBuf,
-    sync::Arc,
-    time::{Duration, SystemTime, UNIX_EPOCH},
-};
+use std::{path::PathBuf, sync::Arc, time::Duration};
 
 use crate::{
     application::{
@@ -135,11 +131,7 @@ async fn run_user_cleanup_pass(
     avatars: &UserAvatarService,
     config_dir: Option<&std::path::Path>,
 ) {
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs()
-        .min(i64::MAX as u64) as i64;
+    let now = crate::clock::unix_timestamp();
     drain_expired_users(database, avatars, now).await;
     drain_expired_user_activity(database, now).await;
     drain_expired_session_history(database, now).await;
@@ -389,10 +381,7 @@ mod tests {
         })
         .await?;
         database.set_user_activity_retention_days(1).await?;
-        let now = std::time::SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs() as i64;
+        let now = crate::clock::unix_timestamp();
         sqlx::query(
             "INSERT INTO user_activity_events (id, user_id, event_type, occurred_at)
              VALUES ('worker-expired-event', 'retention-worker-user', 'AUTH_LOGIN', ?)",
@@ -430,10 +419,7 @@ mod tests {
             backlog > usize::try_from(USER_CLEANUP_BATCH_SIZE).unwrap_or(50),
             "the fixture must exceed one batch"
         );
-        let now = std::time::SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs() as i64;
+        let now = crate::clock::unix_timestamp();
         for index in 0..backlog {
             let user_id = format!("backlog-user-{index}");
             database

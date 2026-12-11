@@ -81,7 +81,11 @@ pub(crate) struct ScraperFirstRetryState {
 
 impl ThumbnailService {
     pub fn new(database: Database) -> Self {
-        Self::with_runner(database, PathBuf::from("ffmpeg"), Duration::from_secs(30))
+        Self::with_runner(
+            database,
+            crate::config::ffmpeg_executable_path(),
+            Duration::from_secs(30),
+        )
     }
 
     pub fn with_runner(

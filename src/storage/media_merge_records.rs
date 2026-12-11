@@ -300,9 +300,7 @@ impl Database {
         }
         let mut states = Vec::<MergeItemStateRow>::new();
         for chunk in merged_item_ids.chunks(MAX_MERGE_RECORD_ROWS_PER_STATEMENT) {
-            let placeholders = std::iter::repeat_n("?", chunk.len())
-                .collect::<Vec<_>>()
-                .join(", ");
+            let placeholders = sql_placeholders(chunk.len());
             let mut query = self.query_as::<MergeItemStateSelectRow>(sqlx::AssertSqlSafe(format!(
                 "SELECT id, item_type, parent_id, series_id, merged_into_item_id,
                         CASE WHEN series_id IS NULL THEN id ELSE series_id END AS owner_id
@@ -360,9 +358,7 @@ impl Database {
 
         let mut sources = Vec::<(String, String, String, i64)>::new();
         for chunk in states.chunks(MAX_MERGE_RECORD_ROWS_PER_STATEMENT) {
-            let placeholders = std::iter::repeat_n("?", chunk.len())
-                .collect::<Vec<_>>()
-                .join(", ");
+            let placeholders = sql_placeholders(chunk.len());
             let mut query =
                 self.query_as::<MergeSourceStateSelectRow>(sqlx::AssertSqlSafe(format!(
                     "SELECT id, item_id, CAST(is_default AS BIGINT) AS is_default
@@ -555,9 +551,7 @@ impl Database {
             let values = std::iter::repeat_n("(?, ?, ?, ?)", chunk.len())
                 .collect::<Vec<_>>()
                 .join(", ");
-            let id_placeholders = std::iter::repeat_n("?", chunk.len())
-                .collect::<Vec<_>>()
-                .join(", ");
+            let id_placeholders = sql_placeholders(chunk.len());
             let mut query = self.query(sqlx::AssertSqlSafe(format!(
                 "WITH merge_map(item_id, parent_id, series_id, merged_into_item_id) AS
                      (VALUES {values})
@@ -607,9 +601,7 @@ impl Database {
             let values = std::iter::repeat_n("(?, ?, ?)", chunk.len())
                 .collect::<Vec<_>>()
                 .join(", ");
-            let id_placeholders = std::iter::repeat_n("?", chunk.len())
-                .collect::<Vec<_>>()
-                .join(", ");
+            let id_placeholders = sql_placeholders(chunk.len());
             let mut query = self.query(sqlx::AssertSqlSafe(format!(
                 "WITH merge_map(source_id, item_id, is_default) AS (VALUES {values})
                  UPDATE media_sources
@@ -823,9 +815,7 @@ impl Database {
             .iter()
             .take(MAX_IDENTITY_MERGE_GROUP_ITEMS as usize)
             .collect::<Vec<_>>();
-        let placeholders = std::iter::repeat_n("?", item_ids.len())
-            .collect::<Vec<_>>()
-            .join(", ");
+        let placeholders = sql_placeholders(item_ids.len());
         let mut query = self.query_as::<IdentityGroupSourcePathRow>(sqlx::AssertSqlSafe(format!(
             "SELECT source.item_id AS item_id, entry.relative_path AS relative_path
              FROM media_sources source

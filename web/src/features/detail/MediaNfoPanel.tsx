@@ -71,23 +71,23 @@ export function MediaNfoPanel({
   const displayedStudios = details?.studios ? (showAllStudios ? details.studios : details.studios.slice(0, 4)) : [];
 
   return (
-    <section className="lux-media-nfo space-y-4" aria-labelledby="media-nfo-heading">
+    <section className="lux-media-nfo" aria-labelledby="media-nfo-heading">
       {/* Section Header */}
-      <div className="lux-media-nfo-heading flex items-baseline justify-between pb-3">
+      <div className="lux-media-nfo-heading">
         <div className="lux-heading-lead">
-          <h2 id="media-nfo-heading" className="text-xl md:text-2xl font-bold text-white tracking-tight">更多信息</h2>
+          <h2 id="media-nfo-heading">更多信息</h2>
           <span className="lux-section-heading-sub">ARCHIVE & DETAILS</span>
         </div>
-        <span className="text-xs text-[var(--lux-subtle)]">{headingSource}</span>
+        <span className="lux-media-nfo-source">{headingSource}</span>
       </div>
 
       {hasCardContent ? (
-        <div className="lux-media-nfo-content space-y-3">
+        <div className="lux-media-nfo-content">
           {/* Taxonomy Row: Genres, Rating Certification, and Tagline */}
-          <div className="lux-media-nfo-taxonomy flex flex-col md:flex-row md:items-center justify-between gap-3">
-            <div className="flex flex-wrap items-center gap-2">
+          <div className="lux-media-nfo-taxonomy">
+            <div className="lux-media-nfo-taxonomy-lead">
               {genreTags.length ? (
-                <div className="lux-media-nfo-genre-tags flex flex-wrap gap-1.5" aria-label="类型">
+                <div className="lux-media-nfo-genre-tags" aria-label="类型">
                   {genreTags.map((genre) => (
                     <span key={genre} className="lux-badge-pill">{genre}</span>
                   ))}
@@ -97,13 +97,13 @@ export function MediaNfoPanel({
                 <span className="lux-badge-pill lux-badge-accent">分级 {details.certification}</span>
               ) : null}
               {details?.countries?.length ? (
-                <span className="text-xs text-[var(--lux-subtle)] ml-2">
-                  国家/地区: <span className="text-[var(--lux-muted)]">{details.countries.join(" · ")}</span>
+                <span className="lux-media-nfo-countries">
+                  国家/地区: <span className="lux-media-nfo-countries-value">{details.countries.join(" · ")}</span>
                 </span>
               ) : null}
             </div>
 
-            {/* Tagline relocated above cast in MediaDetailPage: lux-media-nfo-tagline font-serif */}
+            {/* Tagline relocated above cast in MediaDetailPage: lux-media-nfo-tagline */}
 
             {/* Test invariants */}
             {details?.studios?.length ? (
@@ -128,18 +128,18 @@ export function MediaNfoPanel({
 
           {/* Adaptive Vitals Grid (6-column layout matching prototype) */}
           {hasRating || dateCard || runtimeCard || originalLanguage || statusCard || extraSummaryRows.length > 0 ? (
-            <div className="lux-media-nfo-grid grid grid-cols-2 sm:grid-cols-3 md:grid-cols-6 gap-3">
+            <div className="lux-media-nfo-grid">
               {/* 1. Rating Block (2 cols on md) */}
               {hasRating ? (
-                <div className="lux-media-nfo-rating col-span-2 sm:col-span-1 md:col-span-2 p-3.5 rounded-lg bg-black/30 border border-[var(--lux-line-soft)] flex flex-col justify-center" aria-label="评分与投票数">
-                  <span className="text-xs text-[var(--lux-subtle)]">综合评分</span>
-                  <div className="lux-media-nfo-rating-val flex items-baseline gap-1.5 mt-0.5">
-                    <strong className="text-3xl font-bold tracking-tight text-white">
+                <div className="lux-media-nfo-rating" aria-label="评分与投票数">
+                  <span>综合评分</span>
+                  <div className="lux-media-nfo-rating-val">
+                    <strong>
                       {details?.rating}
-                      <small className="text-xs text-[var(--lux-subtle)] font-normal"> / 10</small>
+                      <small> / 10</small>
                     </strong>
                     {details?.votes != null ? (
-                      <span className="lux-media-nfo-votes text-xs text-[var(--lux-subtle)] ml-2">{details.votes} 票</span>
+                      <span className="lux-media-nfo-votes">{details.votes} 票</span>
                     ) : null}
                   </div>
                 </div>
@@ -149,10 +149,10 @@ export function MediaNfoPanel({
               {dateCard ? (
                 <div className="lux-media-nfo-overview contents">
                   <div className="lux-media-nfo-summary contents">
-                    <div className="lux-media-nfo-row p-3 rounded-lg bg-black/20 border border-[var(--lux-line-soft)] flex flex-col justify-center">
-                      <span className="text-xs text-[var(--lux-subtle)]">{dateCard.label}</span>
-                      <strong className="text-sm font-semibold text-white mt-0.5 truncate">{dateCard.value}</strong>
-                      {dateCard.subValue ? <span className="text-xs text-[var(--lux-subtle)] truncate">{dateCard.subValue}</span> : null}
+                    <div className="lux-media-nfo-row">
+                      <span>{dateCard.label}</span>
+                      <strong>{dateCard.value}</strong>
+                      {dateCard.subValue ? <span>{dateCard.subValue}</span> : null}
                     </div>
                   </div>
                 </div>
@@ -160,21 +160,21 @@ export function MediaNfoPanel({
 
               {/* 3. Runtime Card */}
               {runtimeCard ? (
-                <div className="lux-media-nfo-row p-3 rounded-lg bg-black/20 border border-[var(--lux-line-soft)] flex flex-col justify-center">
-                  <span className="text-xs text-[var(--lux-subtle)]">{runtimeCard.label}</span>
-                  <strong className="text-sm font-semibold text-white mt-0.5 truncate">{runtimeCard.value}</strong>
-                  {runtimeCard.subValue ? <span className="text-xs text-[var(--lux-subtle)] truncate">{runtimeCard.subValue}</span> : null}
+                <div className="lux-media-nfo-row">
+                  <span>{runtimeCard.label}</span>
+                  <strong>{runtimeCard.value}</strong>
+                  {runtimeCard.subValue ? <span>{runtimeCard.subValue}</span> : null}
                 </div>
               ) : null}
 
               {/* 4. Language Card (inside lux-media-nfo-identity for test invariants) */}
               <div className="lux-media-nfo-identity contents" aria-label="影片信息">
                 {originalLanguage ? (
-                  <div className="lux-media-nfo-identity-item p-3 rounded-lg bg-black/20 border border-[var(--lux-line-soft)] flex flex-col justify-center">
-                    <span className="text-xs text-[var(--lux-subtle)]">原始语言</span>
-                    <strong className="text-sm font-semibold text-white mt-0.5 truncate">{languageLabel(originalLanguage)}</strong>
+                  <div className="lux-media-nfo-identity-item">
+                    <span>原始语言</span>
+                    <strong>{languageLabel(originalLanguage)}</strong>
                     {languageSubLabel(originalLanguage) ? (
-                      <span className="text-xs text-[var(--lux-subtle)] truncate">{languageSubLabel(originalLanguage)}</span>
+                      <span>{languageSubLabel(originalLanguage)}</span>
                     ) : null}
                   </div>
                 ) : null}
@@ -184,19 +184,19 @@ export function MediaNfoPanel({
 
               {/* 5. Status Card */}
               {statusCard ? (
-                <div className="lux-media-nfo-row p-3 rounded-lg bg-black/20 border border-[var(--lux-line-soft)] flex flex-col justify-center">
-                  <span className="text-xs text-[var(--lux-subtle)]">{statusCard.label}</span>
-                  <strong className="text-sm font-semibold text-white mt-0.5 truncate">{statusCard.value}</strong>
-                  {statusCard.subValue ? <span className="text-xs text-[var(--lux-subtle)] truncate">{statusCard.subValue}</span> : null}
+                <div className="lux-media-nfo-row">
+                  <span>{statusCard.label}</span>
+                  <strong>{statusCard.value}</strong>
+                  {statusCard.subValue ? <span>{statusCard.subValue}</span> : null}
                 </div>
               ) : null}
 
               {/* Extra TV series rows if any */}
               {extraSummaryRows.map(({ label, value, subValue }) => (
-                <div key={label} className="lux-media-nfo-row p-3 rounded-lg bg-black/20 border border-[var(--lux-line-soft)] flex flex-col justify-center">
-                  <span className="text-xs text-[var(--lux-subtle)]">{label}</span>
-                  <strong className="text-sm font-semibold text-white mt-0.5 truncate">{value}</strong>
-                  {subValue ? <span className="text-xs text-[var(--lux-subtle)] truncate">{subValue}</span> : null}
+                <div key={label} className="lux-media-nfo-row">
+                  <span>{label}</span>
+                  <strong>{value}</strong>
+                  {subValue ? <span>{subValue}</span> : null}
                 </div>
               ))}
             </div>
@@ -204,20 +204,20 @@ export function MediaNfoPanel({
 
           {/* Directors, Writers & Studios */}
           {details?.directors?.length || details?.writers?.length || details?.studios?.length ? (
-            <div className="lux-media-nfo-secondary grid grid-cols-1 md:grid-cols-2 gap-4 text-xs" aria-label="制作与来源信息">
-              <div className="space-y-1.5">
+            <div className="lux-media-nfo-secondary" aria-label="制作与来源信息">
+              <div className="lux-media-nfo-credits">
                 {details?.directors?.length ? (
-                  <div className="flex items-baseline gap-3">
-                    <span className="text-[var(--lux-subtle)] w-10 shrink-0">导演</span>
-                    <span className="text-[var(--lux-text)] font-medium">
+                  <div className="lux-media-nfo-credit-row">
+                    <span className="lux-media-nfo-credit-label">导演</span>
+                    <span className="lux-media-nfo-credit-value">
                       {details.directors.map((d) => d.name).join("、")}
                     </span>
                   </div>
                 ) : null}
                 {details?.writers?.length ? (
-                  <div className="flex items-baseline gap-3">
-                    <span className="text-[var(--lux-subtle)] w-10 shrink-0">编剧</span>
-                    <span className="text-[var(--lux-text)] font-medium">
+                  <div className="lux-media-nfo-credit-row">
+                    <span className="lux-media-nfo-credit-label">编剧</span>
+                    <span className="lux-media-nfo-credit-value">
                       {details.writers.map((w) => w.name).join("、")}
                     </span>
                   </div>
@@ -225,9 +225,9 @@ export function MediaNfoPanel({
               </div>
 
               {details?.studios?.length ? (
-                <div className="space-y-1.5">
-                  <span className="text-[var(--lux-subtle)] block">出品机构</span>
-                  <div className="lux-media-nfo-studios flex flex-wrap items-center gap-1.5 text-[var(--lux-muted)]">
+                <div className="lux-media-nfo-studios-group">
+                  <span className="lux-media-nfo-studios-label">出品机构</span>
+                  <div className="lux-media-nfo-studios">
                     {displayedStudios.map((s) => (
                       <span key={s} className="lux-badge-pill">{s}</span>
                     ))}
@@ -235,7 +235,7 @@ export function MediaNfoPanel({
                       <button
                         type="button"
                         onClick={() => setShowAllStudios(true)}
-                        className="lux-badge-pill text-[var(--lux-silver-accent)] cursor-pointer"
+                        className="lux-badge-pill lux-media-nfo-studios-more"
                       >
                         +{details.studios.length - 4} 家出品方...
                       </button>
@@ -248,20 +248,20 @@ export function MediaNfoPanel({
 
           {/* Collection Banner */}
           {details?.setName || details?.setId ? (
-            <div className="lux-media-nfo-collection-card p-3.5 rounded-xl bg-black/35 border border-[var(--lux-line-soft)] hover:border-[var(--lux-line)] transition-all flex items-center justify-between gap-4 cursor-pointer">
-              <div className="flex items-center gap-3.5">
+            <div className="lux-media-nfo-collection-card">
+              <div className="lux-media-nfo-collection-lead">
                 <div className="lux-collection-icon-badge" aria-hidden="true">
                   <Layers size={20} strokeWidth={1.8} />
                 </div>
-                <div className="lux-collection-info space-y-0.5">
+                <div className="lux-collection-info">
                   <span className="lux-collection-eyebrow">THE COMPLETE COLLECTION</span>
-                  <div className="lux-collection-title flex items-baseline gap-2">
+                  <div className="lux-collection-title">
                     <span className="lux-collection-name">{details.setName || collection}</span>
                     <span className="lux-collection-sub">Franchise · 系列</span>
                   </div>
                 </div>
               </div>
-              <div className="text-xs text-[var(--lux-muted)] hover:text-white flex items-center gap-1.5 transition-colors font-medium">
+              <div className="lux-media-nfo-collection-cta">
                 <span>浏览系列全部作品</span>
                 <span aria-hidden="true">→</span>
               </div>
@@ -270,9 +270,9 @@ export function MediaNfoPanel({
 
           {/* External Database IDs & Links */}
           {providerIds.length || details?.website || details?.trailers?.length ? (
-            <div className="flex flex-wrap items-center justify-between gap-3 pt-3.5">
-              <div className="flex flex-wrap items-center gap-2 text-xs">
-                <span className="text-[var(--lux-subtle)] mr-1">外部条目:</span>
+            <div className="lux-media-nfo-external-row">
+              <div className="lux-media-nfo-providers">
+                <span className="lux-media-nfo-providers-label">外部条目:</span>
                 {providerIds.map(([provider, id]) => (
                   <a
                     key={`${provider}-${id}`}
@@ -281,26 +281,26 @@ export function MediaNfoPanel({
                     rel="noreferrer"
                     className="lux-badge-pill lux-media-nfo-provider-badge"
                   >
-                    <strong className="text-white font-mono">{provider.toUpperCase()}</strong>
-                    <span className="text-[var(--lux-subtle)]">{id}</span>
+                    <strong>{provider.toUpperCase()}</strong>
+                    <span>{id}</span>
                   </a>
                 ))}
               </div>
 
               {details?.website || details?.trailers?.length ? (
-                <div className="lux-media-nfo-links flex items-center gap-2 text-xs" aria-label="本地 NFO 链接">
+                <div className="lux-media-nfo-links" aria-label="本地 NFO 链接">
                   <span className="lux-media-nfo-links-label lux-visually-hidden">更多来源</span>
-                  <div className="lux-media-nfo-links-list flex items-center gap-2">
+                  <div className="lux-media-nfo-links-list">
                     {details?.website && isHttpUrl(details.website) ? (
                       <a href={details.website} target="_blank" rel="noreferrer" className="lux-badge-pill" aria-label="官方网站">
                         <span>官方网站</span>
-                        <span className="text-[var(--lux-subtle)]">↗</span>
+                        <span className="lux-media-nfo-link-arrow">↗</span>
                       </a>
                     ) : null}
                     {(details?.trailers ?? []).filter(isHttpUrl).map((trailer, index) => (
                       <a href={trailer} target="_blank" rel="noreferrer" className="lux-badge-pill" aria-label={`预告片 ${index + 1}`} key={trailer}>
                         <span>预告片 {index + 1}</span>
-                        <span className="text-[var(--lux-subtle)]">↗</span>
+                        <span className="lux-media-nfo-link-arrow">↗</span>
                       </a>
                     ))}
                   </div>
@@ -312,7 +312,7 @@ export function MediaNfoPanel({
       ) : null}
 
       {mediaInfo ? (
-        <section className="lux-media-nfo-media space-y-4" aria-labelledby="media-file-heading">
+        <section className="lux-media-nfo-media" aria-labelledby="media-file-heading">
           <MediaInfoContent
             {...mediaInfo}
             addedAtLabel={addedAtLabel}

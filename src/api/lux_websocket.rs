@@ -305,7 +305,7 @@ pub(super) async fn lux_websocket(
         Ok(user) => user,
         Err(response) => {
             log_handshake_rejected(unauthenticated_reason(response.status()), response.status());
-            return response;
+            return *response;
         }
     };
     let user_id = user.id.to_string();

@@ -824,7 +824,7 @@ describe("MediaDetailPage series hierarchy", () => {
     expect(container.querySelector(".lux-media-nfo-content")?.querySelector(".lux-surface-panel, .lux-media-nfo-card")).toBeNull();
     expect(container.querySelector(".lux-media-nfo-taxonomy")?.className).not.toContain("border-b");
     expect(container.querySelector(".lux-media-nfo-secondary")?.className).not.toContain("border-t");
-    expect(container.querySelector(".lux-media-nfo-tagline")?.className).toContain("font-serif");
+    expect(container.querySelector(".lux-media-nfo-tagline")?.className).toContain("lux-detail-tagline");
     expect(container.querySelector(".lux-media-nfo")?.textContent).toContain("动作");
     expect(container.querySelector(".lux-media-nfo")?.textContent).toContain("导演甲");
     expect(container.querySelector(".lux-media-nfo")?.textContent).toContain("编剧甲");

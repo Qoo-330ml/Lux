@@ -812,8 +812,8 @@ FNOS 部署新镜像后用 FileBar 的普通用户 115 秒传场景验证实际�
 Lux 服务端监听 UDP `7359`，对大小写不敏感的 `who is EmbyServer?` UTF-8/UTF-16LE 请求返回 Emby 兼容的
 `Address`、`Id`、`Name` JSON。`LUX_DISCOVERY_ADVERTISE_URL` 可为 Docker、反向代理和多网卡部署指定客户端可达的
 HTTP(S) 基地址；未设置时服务端按请求来源选择本机接口和 HTTP 端口。协议、地址校验、无关包过滤和关闭生命周期已有
-`tests/discovery.rs` 与 `discovery` 模块单测覆盖。该记录只证明 Lux 服务端协议，不宣称 Prism 或其他客户端已完成真实
-局域网发现；Docker 多网卡/广播验证和客户端以 `Id` 去重、并行探测两个地址的行为待 Prism 阶段验证。
+`tests/discovery.rs` 与 `discovery` 模块单测覆盖。该记录只证明 Lux 服务端协议，不宣称第三方客户端已完成真实
+局域网发现；Docker 多网卡/广播验证和客户端以 `Id` 去重、并行探测两个地址的行为待客户端实机验证。
 
 ## LUX-254 Emby 客户端服务端转码（2026-09-15）
 
@@ -1550,6 +1550,7 @@ Lux 原生 `schemaVersion: 1` 合同不变，原生白名单仍生效。
 - LUX-166 元数据对象路径回归：Rust 路径契约测试已验证 `collections`、`genres`、`studios`、`tags` 的展示名桶、provider/object ID 身份和越界拒绝；本任务不改变客户端 API 行为。
 - LUX-167 元数据对象快照回归：合集刷新协议测试已验证数据库关系更新后生成 `collection.json`，快照写入失败映射为可重试的服务错误；genres、studios、tags 尚无在线对象数据源，因此仅验证共用存储能力。
 - 2026-08-28 VidHub 长时间播放恢复兼容：Emby 直放入口的短期 HMAC 票据有效期延长至 12 小时，覆盖 VidHub 暂停、切后台或网络恢复后复用播放地址的场景；该期限只保护重新进入 Lux 播放入口的请求，不限制已建立的上游直连播放时长。`src/application/playback/session.rs` 增加了有效期回归测试，远端实例需重新部署后复测。
+- 2026-12-06 Lux 客户端平台身份识别修复：`/api/v1/playback/sessions/{id}/events` 与 `/api/v1/items/{id}/progress` 在携带客户端令牌（`X-Lux-Token` / `X-Emby-Token` / `Bearer`）时不再硬编码 `"Lux"` / `"Web"`，而是结合 `access_tokens` 设备信息与 `User-Agent`（`LuxPlayer/<ver> (<platform>)`，含 `AndroidTV` → `Android TV`）记录真实设备与细分平台客户端名（`Lux iOS` / `Lux iPadOS` / `Lux Android` / `Lux Android TV`）；登录与设备清单同步按上述规则识别 `deviceType`（非 Lux 客户端仍回退 `EMBY`），浏览器 `lux_session` Cookie 请求保持原有 `"Lux"` / `"Web"` 标识。`tests/api_web/web_playback.rs` 与 `src/auth/emby.rs` 已加入自动化回归覆盖，真机联调待客户端同步改造后复测。
 
 ## LUX-025 本机探针进度（2026-08-02）
 

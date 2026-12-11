@@ -2,7 +2,7 @@ import { useInfiniteQuery, useQuery } from "@tanstack/react-query";
 import { api } from "../../lib/api/client";
 import { queryKeys, queryRefreshIntervals } from "../../lib/api/query-keys";
 import type { MediaItem } from "../../lib/api/types";
-import { useRealtimeConnectionState } from "../activity/useUserEvents";
+import { useRealtimeConnectionState } from "../../lib/realtime/connection-context";
 
 export function useMediaEpisodes(item: MediaItem) {
   const isSeries = item.itemType === "SERIES";
@@ -36,6 +36,7 @@ export function useMediaEpisodes(item: MediaItem) {
       seasonId: episodeSeasonId,
     }),
     initialPageParam: 1,
+    maxPages: 5,
     getNextPageParam: (lastPage) => {
       const page = lastPage.page ?? 1;
       const pageSize = lastPage.pageSize ?? 100;

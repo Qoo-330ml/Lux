@@ -7,12 +7,12 @@ import type { MediaItem } from "../../lib/api/types";
 import { MediaSourcePanel, MediaSourceProvider, useMediaSource } from "./MediaSourcePanel";
 import { MediaCastSection, MediaNfoSection, MediaStillsSection } from "./MediaDetailSections";
 import { MediaMergeSourcesSection } from "./MediaMergeSourcesSection";
-import { mediaTitle } from "../home/media-display";
+import { mediaTitle } from "../../lib/media/display";
 import { MediaDetailActions, MediaDetailActionControls, MediaDetailMobileHeader } from "./MediaDetailActions";
 import { MediaEpisodesProvider, MediaEpisodesSection } from "./MediaEpisodesSection";
 import { MediaSimilarSection } from "./MediaSimilarSection";
 import { MediaDetailArtwork, MediaDetailHero, MediaSeriesProvider } from "./MediaDetailHero";
-import { useRealtimeConnectionState } from "../activity/useUserEvents";
+import { useRealtimeConnectionState } from "../../lib/realtime/connection-context";
 
 export function MediaDetailPage() {
   const { itemId = "" } = useParams();
@@ -65,7 +65,7 @@ function MediaDetailContent({ media }: { media: MediaItem }) {
           <MediaEpisodesSection item={media}>
           {mediaTagline ? (
             <div className="lux-detail-tagline-wrap">
-              <div className="lux-detail-tagline lux-media-nfo-tagline font-serif">
+              <div className="lux-detail-tagline lux-media-nfo-tagline">
                 <span className="lux-tagline-quote" aria-hidden="true">“</span>
                 <span className="lux-tagline-text">{mediaTagline}</span>
                 <span className="lux-tagline-quote" aria-hidden="true">”</span>

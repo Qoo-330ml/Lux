@@ -68,9 +68,7 @@ pub(crate) struct EmbeddedSubtitleService {
 impl EmbeddedSubtitleService {
     pub(crate) fn new() -> Self {
         Self::with_limits(
-            std::env::var_os("LUX_FFMPEG_PATH")
-                .map(PathBuf::from)
-                .unwrap_or_else(|| PathBuf::from("ffmpeg")),
+            crate::config::ffmpeg_executable_path(),
             DEFAULT_TIMEOUT,
             DEFAULT_MAX_OUTPUT_BYTES,
             DEFAULT_CONCURRENCY,

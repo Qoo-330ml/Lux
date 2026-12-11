@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>配置教程 — Lux</title>
-  <meta name="description" content="Lux 配置教程：Docker 部署、首次初始化、创建媒体库、刮削、连接 Emby 客户端、反向代理、PostgreSQL 与并发调优。">
+  <meta name="description" content="Lux 配置教程：Docker 部署、GPU 转码、首次初始化、创建媒体库、刮削、连接 Lux 客户端与 Emby 客户端、反向代理、PostgreSQL 与并发调优。">
   <meta name="theme-color" content="#0a0a0b">
   <link rel="icon" type="image/svg+xml" href="assets/favicon.svg">
   <link rel="stylesheet" href="style.css">
@@ -14,6 +14,7 @@
     <a class="brand" href="./"><img src="assets/logo-white.svg" alt="" width="26" height="26"><span>Lux</span></a>
     <nav>
       <a href="./">首页</a>
+      <a href="./#client">客户端</a>
       <a href="docs.html">配置教程</a>
       <a href="plugin-dev.html">插件开发</a>
       <a class="gh" href="https://github.com/Qoo-330ml/Lux" rel="noopener">GitHub</a>
@@ -47,10 +48,11 @@
     container_name: lux
     environment:
       LUX_SCAN_CONCURRENCY: ${LUX_SCAN_CONCURRENCY:-4}
-      LUX_PROBE_CONCURRENCY: ${LUX_PROBE_CONCURRENCY:-8}
       LUX_FFMPEG_CONCURRENCY: ${LUX_FFMPEG_CONCURRENCY:-2}
+    mem_limit: 2g
     ports:
       - "8097:8097"
+      - "7359:7359/udp"
     volumes:
       - ./config:/config:rw
       - ./media:/media:rw
@@ -59,10 +61,22 @@
 <pre id="c2"><code>docker compose up -d</code></pre></div>
       <table>
         <tr><th>宿主机</th><th>容器</th><th>用途</th></tr>
-        <tr><td><code>./config</code></td><td><code>/config</code></td><td>数据库、插件、配置和日志；<strong>必须持久化</strong></td></tr>
-        <tr><td><code>./media</code></td><td><code>/media</code></td><td>媒体库；需要读写权限以支持 NFO 和图片写回</td></tr>
+        <tr><td><code>./config</code></td><td><code>/config</code></td><td>数据库、插件、配置和日志；<strong>必须持久化</strong>，建议放在本机 SSD，不要放 SMB/NFS</td></tr>
+        <tr><td><code>./media</code></td><td><code>/media</code></td><td>媒体库；需要读写权限以支持 NFO、图片和弹幕写回</td></tr>
+        <tr><td><code>8097/tcp</code></td><td><code>8097</code></td><td>Lux Web、Lux API 与 Emby 兼容 HTTP / WebSocket</td></tr>
+        <tr><td><code>7359/udp</code></td><td><code>7359/udp</code></td><td>局域网自动发现（可选）</td></tr>
       </table>
       <div class="callout">媒体在 NAS 的其他目录？把 <code>./media:/media</code> 改成实际路径，例如 <code>/volume1/video:/media</code>。后面添加媒体库时填写的是<strong>容器内路径</strong>（如 <code>/media/Movies</code>）。</div>
+      <h3>启用 GPU 硬件转码（可选）</h3>
+      <p>Web 端遇到浏览器放不了的格式时，服务端可以按需转码。想用 GPU，把设备映射进容器后重建：</p>
+      <div class="code"><button class="copy" type="button" data-copy="c6">复制</button>
+<pre id="c6"><code>    # Intel / AMD（VAAPI、QSV）：确认宿主机存在 /dev/dri/renderD128
+    devices:
+      - /dev/dri:/dev/dri
+    # NVIDIA（NVENC）：需安装驱动与 nvidia-container-toolkit
+    # gpus: all
+    # runtime: nvidia</code></pre></div>
+      <p>转码并发、临时目录配额和编码参数在「管理控制台 → 转码」里设置；控制台只会列出本机实际可用的硬件编码器。</p>
 
       <h2 id="setup">2. 首次初始化</h2>
       <ol class="steps">
@@ -75,9 +89,9 @@
       <h2 id="library">3. 创建媒体库</h2>
       <ol class="steps">
         <li><strong>进入管理控制台 → 媒体库</strong>点击新建媒体库。</li>
-        <li><strong>选择类型</strong>电影、电视剧或混合。</li>
-        <li><strong>添加根路径</strong>填写容器内路径，如 <code>/media/Movies</code>。一个媒体库可以添加多个根路径。</li>
-        <li><strong>启动扫描</strong>扫描在后台任务中进行，可暂停、恢复、取消和重试；之后基于文件事件做增量更新。</li>
+        <li><strong>选择类型</strong>电影、电视剧、混合或家庭视频。</li>
+        <li><strong>添加根路径</strong>填写容器内路径，如 <code>/media/Movies</code>。一个媒体库可以添加多个根路径，本地文件和 <code>.strm</code> 可以混放。</li>
+        <li><strong>启动扫描</strong>扫描在后台任务中进行，可暂停、恢复、取消和重试；之后通过文件系统实时监听做局部增量更新（可按库开关）。</li>
       </ol>
       <p>推荐目录结构（NFO 与图片放在媒体旁，Lux 优先读取本地数据）：</p>
       <div class="code"><pre><code>/media/Movies/
@@ -92,20 +106,30 @@
 
       <h2 id="scrape">4. 刮削与匹配</h2>
       <ol class="steps">
-        <li><strong>安装并配置刮削插件</strong>在管理控制台的插件库中安装 TMDb 等元数据插件。</li>
-        <li><strong>处理待匹配条目</strong>低置信度的条目会进入候选匹配，手动确认即可；可锁定字段，避免被后续刮削覆盖。</li>
+        <li><strong>安装并配置刮削插件</strong>在「插件商店」安装 TMDb 等元数据插件；每个媒体库可以编排多个刮削器，并指定主用、备用或补充角色。</li>
+        <li><strong>处理待确认条目</strong>低置信度的条目会进入「待确认」，可以批量确认或重新识别；可锁定字段，避免被后续刮削覆盖。</li>
         <li><strong>管理图片</strong>海报、背景图等可在管理端调整，并原子写回到媒体目录。</li>
+        <li><strong>按需装其他插件</strong>弹幕匹配、评分同步、片头片尾检测、STRM 探测、Emby 数据迁移、通知渠道等都在插件商店里。</li>
       </ol>
       <div class="callout">刮削、NFO 解析和 <code>ffprobe</code> 都在后台任务里完成，不会占用你浏览和播放时的请求。</div>
 
       <h2 id="clients">5. 连接客户端</h2>
-      <p>Lux 提供 Emby 兼容接口，在支持 Emby 的第三方客户端里按“Emby 服务器”添加即可：</p>
+      <p>Lux 有三种看片方式，可以同时用，进度和收藏在服务端统一保存：</p>
+      <h3>浏览器（Lux Web）</h3>
+      <p>登录 <code>http://NAS地址:8097/</code> 后直接点播放。能直放的片源原样直放；浏览器解不了时会先尝试客户端解码降级，再按需升级为服务端转码（见<a href="#deploy">第 1 节</a>的 GPU 设置）。</p>
+      <h3>Lux 客户端（iPhone / iPad / Android）</h3>
       <ol class="steps">
-        <li><strong>在客户端选择添加 Emby 服务器</strong>VidHub、SenPlayer、Infuse、Harbor、Hills、Yamby 等。</li>
-        <li><strong>填写地址</strong><code>http://NAS地址:8097</code>；使用反向代理则填写 HTTPS 域名。</li>
-        <li><strong>填写 Lux 用户名和密码</strong>在“用户与权限”里可以为家人创建独立账号，并按媒体库设置访问权限。</li>
+        <li><strong>安装</strong>Android 从 <a href="https://github.com/Qoo-330ml/Lux/releases/tag/android-mobile" rel="noopener">GitHub Release</a> 下载 APK（大多数设备选 <code>arm64-v8a</code>）；iPhone / iPad 通过 TestFlight 安装，测试资格到 <a href="https://t.me/lux_prism" rel="noopener">Telegram 群</a>获取。</li>
+        <li><strong>添加服务器</strong>填写 <code>http://NAS地址:8097</code> 或你的 HTTPS 域名；内网、外网地址可以作为多条线路一起保存，客户端会按延迟自动切换。</li>
+        <li><strong>登录</strong>使用 Lux 账号登录即可。</li>
       </ol>
-      <div class="callout warn">Lux 以<strong>直放</strong>为主，不做转码、HLS 或字幕格式转换；能否播放某种编码、渲染某种字幕取决于客户端。各客户端的实测记录见 <a href="https://github.com/Qoo-330ml/Lux/blob/main/docs/COMPATIBILITY.md" rel="noopener">兼容性文档</a>。</div>
+      <h3>第三方 Emby 客户端</h3>
+      <ol class="steps">
+        <li><strong>在客户端选择添加 Emby 服务器</strong>VidHub、SenPlayer、Infuse、Harbor、Hills、Yamby、网易爆米花等。局域网内开放了 <code>7359/udp</code> 时，部分客户端能自动发现服务器。</li>
+        <li><strong>填写地址</strong><code>http://NAS地址:8097</code>；使用反向代理则填写 HTTPS 域名。</li>
+        <li><strong>填写 Lux 用户名和密码</strong>在「用户与权限」里可以为家人创建独立账号，并按媒体库设置访问权限。</li>
+      </ol>
+      <div class="callout warn">第三方客户端能否播放某种编码、渲染某种字幕取决于客户端本身；<code>.strm</code> 永远只直连，不经服务端转码或代理。各客户端的实测记录见 <a href="https://github.com/Qoo-330ml/Lux/blob/main/docs/COMPATIBILITY.md" rel="noopener">兼容性文档</a>。</div>
 
       <h2 id="remote">6. 远程访问</h2>
       <h3>Nginx 反向代理</h3>
@@ -156,18 +180,20 @@
       timeout: 5s
       retries: 5
     restart: unless-stopped</code></pre></div>
-      <p>首次引导里选择 PostgreSQL，主机填 <code>postgres</code>，端口填 <code>5432</code>，保存后点击页面上的“重启 Lux”。也可以填写环境中已有的 PostgreSQL。</p>
+      <p>首次引导里选择 PostgreSQL，主机填 <code>postgres</code>，端口填 <code>5432</code>，保存后点击页面上的“重启 Lux”。也可以填写环境中已有的 PostgreSQL。仓库自带的 <a href="https://github.com/Qoo-330ml/Lux/blob/main/compose.yaml" rel="noopener">compose.yaml</a> 已经内置 <code>postgres</code> profile，在 <code>.env</code> 设置 <code>LUX_POSTGRES_PASSWORD</code> 后执行 <code>docker compose --profile postgres up -d</code> 即可。</p>
 
       <h2 id="tuning">8. 并发调优</h2>
       <p>在 Compose 同目录的 <code>.env</code> 中设置，修改后执行 <code>docker compose up -d --force-recreate lux</code>（单纯重启不会更新环境变量）：</p>
       <table>
         <tr><th>变量</th><th>含义</th><th>范围 / 默认</th></tr>
         <tr><td><code>LUX_SCAN_CONCURRENCY</code></td><td>文件扫描并发上限</td><td>1–1024 / 4</td></tr>
-        <tr><td><code>LUX_PROBE_CONCURRENCY</code></td><td>媒体技术信息探测（ffprobe）并发</td><td>1–512 / 8</td></tr>
+        <tr><td><code>LUX_PROBE_CONCURRENCY</code></td><td>媒体技术信息探测（ffprobe）并发</td><td>1–512 / 留空自动预算</td></tr>
         <tr><td><code>LUX_FFMPEG_CONCURRENCY</code></td><td>缩略图生成（ffmpeg）并发</td><td>1–4 / 2</td></tr>
-        <tr><td><code>LUX_DB_MAX_CONNECTIONS</code></td><td>数据库连接池大小</td><td>1–100 / SQLite 8、PostgreSQL 20</td></tr>
+        <tr><td><code>LUX_BACKGROUND_CPU_BUDGET</code></td><td>后台重工作共享名额（扫描、NFO/图片、ffprobe、缩略图）</td><td>1–32 / 留空按 CPU 推导</td></tr>
+        <tr><td><code>LUX_DB_MAX_CONNECTIONS</code></td><td>数据库连接池大小</td><td>1–100 / 8</td></tr>
+        <tr><td><code>LUX_MEMORY_LIMIT</code></td><td>容器内存上限（Compose 的 <code>mem_limit</code>）</td><td>默认 2g，保持有限值以启用内存感知降级</td></tr>
       </table>
-      <div class="callout">需要限制硬件占用时，请同时调低前三个变量。实际并发还会根据 CPU、内存和存储延迟自动降级；SQLite 入库保持单写者，增加连接数不会突破这一限制。</div>
+      <div class="callout">需要限制硬件占用时，优先调低 <code>LUX_BACKGROUND_CPU_BUDGET</code> 和扫描并发。实际并发还会根据 CPU、内存、前台延迟和存储延迟自动降级；SQLite 入库保持单写者，增加连接数不会突破这一限制。完整变量见仓库的 <a href="https://github.com/Qoo-330ml/Lux/blob/main/.env.example" rel="noopener">.env.example</a>。</div>
 
       <h2 id="upgrade">9. 升级</h2>
       <div class="code"><button class="copy" type="button" data-copy="c5">复制</button>
@@ -177,11 +203,13 @@ docker compose up -d</code></pre></div>
 
       <h2 id="faq">10. 常见问题</h2>
       <h3>Web 端能直接播放吗？</h3>
-      <p>暂不支持 Web 播放（浏览器解码能力有限），请使用第三方 Emby 客户端播放。</p>
+      <p>可以。Lux Web 内置 LuxPlayer，支持多版本与音轨切换、内嵌和外挂字幕、片头片尾跳过与自动连播。追求最好的解码体验，仍推荐用 Lux 客户端或 VidHub、SenPlayer、Infuse 等原生播放器。</p>
       <h3>支持转码吗？</h3>
-      <p>不支持。Lux 首版只做直放。</p>
+      <p>支持受控的按需转码，只服务于 Web 播放：能直放就直放，不行再按 Remux → 音频转码 → GPU 硬件转码 → 软件转码逐档升级，并受管理员设置的并发与临时目录配额限制。<code>.strm</code> 永远只直连；不做多码率自适应、字幕烧录或在线字幕下载。</p>
+      <h3>Lux 客户端是开源的吗？</h3>
+      <p>不是。Lux 客户端是独立发布的闭源应用，除了 Lux 服务端，也能连接其他常见的家庭媒体服务器。问题反馈同样可以到 GitHub Issues 或 Telegram 群。</p>
       <h3>能和 Emby 同时用吗？</h3>
-      <p>它们是两个独立服务，使用不同端口即可。注意 Lux 会向媒体目录写回 NFO 和图片，若 Emby 指向同一目录，请先确认两者的写回设置不会互相覆盖。</p>
+      <p>它们是两个独立服务，使用不同端口即可。注意 Lux 会向媒体目录写回 NFO 和图片，若 Emby 指向同一目录，请先确认两者的写回设置不会互相覆盖。想彻底换过来，可以用 Emby 数据迁移插件把用户、观看进度和收藏搬到 Lux。</p>
       <h3>遇到问题怎么反馈？</h3>
       <p>到 <a href="https://github.com/Qoo-330ml/Lux/issues" rel="noopener">GitHub Issues</a> 提交，并附上客户端版本、平台、脱敏后的请求路径、状态码和关键响应字段。请不要贴出密码、令牌或完整的 <code>.strm</code> 地址。</p>
     </article>

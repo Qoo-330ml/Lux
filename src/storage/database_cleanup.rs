@@ -8,6 +8,17 @@ const DATABASE_CLEANUP_RUNNING: &str = "RUNNING";
 const DATABASE_CLEANUP_COMPLETED: &str = "COMPLETED";
 const SCAN_JOB_EVENTS_LOG_MIGRATION_MARKER: &str = "scan_job_events_config_log_migration_v1";
 const AUDIT_EVENTS_LOG_MIGRATION_MARKER: &str = "audit_events_config_log_migration_v1";
+const MEDIA_STREAM_DETAILS_COMPACTION_CURSOR: &str = "media_stream_details_compaction_v1_cursor";
+const MEDIA_STREAM_DETAILS_COMPACTION_DONE: &str = "COMPLETED";
+const NFO_CACHE_JSON_COMPACTION_CURSOR: &str = "nfo_cache_json_compaction_v1_cursor";
+const NFO_CACHE_JSON_COMPACTION_DONE: &str = "COMPLETED";
+const IMAGE_ATTEMPTS_NO_IMAGE_DEDUP_CURSOR: &str =
+    "metadata_image_attempts_no_image_dedup_v1_cursor";
+const IMAGE_ATTEMPTS_NO_IMAGE_DEDUP_DONE: &str = "COMPLETED";
+const COMPLETENESS_SNAPSHOT_COMPACTION_CURSOR: &str = "completeness_snapshot_compaction_v1_cursor";
+const COMPLETENESS_SNAPSHOT_COMPACTION_DONE: &str = "COMPLETED";
+const PERSON_CREDITS_COMPACTION_CURSOR: &str = "person_credits_compaction_v1_cursor";
+const PERSON_CREDITS_COMPACTION_DONE: &str = "COMPLETED";
 const CLEANUP_BATCH_SIZE: i64 = 1_000;
 /// Grace period so a batch is never removed while its worker is still finishing it.
 const LOCAL_METADATA_BATCH_RETENTION_SECONDS: i64 = 3_600;
@@ -188,9 +199,7 @@ impl Database {
                     source,
                 })?;
 
-            let placeholders = std::iter::repeat_n("?", ids.len())
-                .collect::<Vec<_>>()
-                .join(", ");
+            let placeholders = sql_placeholders(ids.len());
             let delete_query = format!("DELETE FROM scan_job_events WHERE id IN ({placeholders})");
             let mut statement = self.query(sqlx::AssertSqlSafe(delete_query));
             for id in &ids {
@@ -352,9 +361,7 @@ impl Database {
                     source,
                 })?;
 
-            let placeholders = std::iter::repeat_n("?", ids.len())
-                .collect::<Vec<_>>()
-                .join(", ");
+            let placeholders = sql_placeholders(ids.len());
             let delete_query = format!("DELETE FROM audit_events WHERE id IN ({placeholders})");
             let mut statement = self.query(sqlx::AssertSqlSafe(delete_query));
             for id in &ids {
@@ -845,16 +852,21 @@ const TASK_HISTORY_RETENTION_INITIAL_DELAY: std::time::Duration =
     std::time::Duration::from_secs(15 * 60);
 const TASK_HISTORY_RETENTION_INTERVAL: std::time::Duration =
     std::time::Duration::from_secs(24 * 60 * 60);
+/// Shorter retry delay used while draining a large historical backlog (e.g. after upgrading a
+/// long-lived deployment) so millions of expired rows clear within hours instead of weeks.
+const TASK_HISTORY_RETENTION_CATCHUP_INTERVAL: std::time::Duration =
+    std::time::Duration::from_secs(5 * 60);
 const TASK_HISTORY_PRUNE_BATCH: i64 = 500;
 const TASK_HISTORY_PRUNE_MAX_BATCHES: u32 = 100;
 const METADATA_CANDIDATE_PRUNE_BATCH: i64 = 2_000;
-/// Orphaned targets are tiny rows, so a larger batch drains a leftover backlog within a few rounds
-/// while each statement still stops as soon as it has collected its batch.
+/// Orphaned targets and terminal job-item rows are small, bounded per-statement deletes so a
+/// larger batch drains multi-million-row backlogs quickly without exceeding the statement timeout.
 const ORPHAN_TARGET_PRUNE_BATCH: i64 = 2_000;
+const TERMINAL_JOB_ITEM_PRUNE_BATCH: i64 = 2_000;
 /// Wall-clock budget for one retention round. The batch count alone does not bound the work: a
 /// single unbounded batch can run for minutes, so the round also stops once this budget is spent
 /// and resumes on the next scheduled run.
-const TASK_HISTORY_PRUNE_TIME_BUDGET: std::time::Duration = std::time::Duration::from_secs(30);
+const TASK_HISTORY_PRUNE_TIME_BUDGET: std::time::Duration = std::time::Duration::from_secs(45);
 /// Per-statement cap for one retention batch. It matches the round budget so a statement that is
 /// unexpectedly slow is cancelled inside its own batch instead of holding a pooled connection for
 /// the connection-wide 30 minute statement timeout.
@@ -895,7 +907,7 @@ mod prune_sql {
     pub(super) const METADATA_REIDENTIFY_JOBS: &str = "DELETE FROM metadata_reidentify_jobs
          WHERE id IN (
              SELECT id FROM metadata_reidentify_jobs
-             WHERE status IN ('COMPLETED', 'CANCELLED', 'FAILED')
+             WHERE status IN ('COMPLETED', 'COMPLETED_WITH_ISSUES', 'DEFERRED', 'CANCELLED', 'FAILED')
                AND created_at < ?
              ORDER BY created_at, id
              LIMIT ?
@@ -945,6 +957,87 @@ mod prune_sql {
              WHERE job.id IS NULL
              LIMIT ?
          )";
+    /// Completed scan targets whose post-processing stages all settled are never retried.
+    pub(super) const COMPLETED_SCAN_JOB_TARGETS: &str = "DELETE FROM scan_job_targets
+         WHERE (job_id, target_type, target_id) IN (
+             SELECT target.job_id, target.target_type, target.target_id
+             FROM scan_job_targets target
+             JOIN scan_jobs job ON job.id = target.job_id
+             WHERE job.status IN ('COMPLETED', 'CANCELLED', 'FAILED')
+               AND job.scan_phase <> 'POSTPROCESSING'
+               AND target.probe_state NOT IN ('PENDING', 'FAILED')
+               AND target.metadata_state NOT IN ('PENDING', 'FAILED')
+               AND target.thumbnail_state NOT IN ('PENDING', 'FAILED')
+             LIMIT ?
+         )";
+    /// Deduplication scratch rows used only while a scan job is `RUNNING` to increment
+    /// `scan_jobs.processed_media_count`. No reader consults them once the job finishes.
+    pub(super) const TERMINAL_SCAN_JOB_PROCESSED_MEDIA_ITEMS: &str =
+        "DELETE FROM scan_job_processed_media_items
+         WHERE (job_id, media_item_id) IN (
+             SELECT item.job_id, item.media_item_id
+             FROM scan_job_processed_media_items item
+             JOIN scan_jobs job ON job.id = item.job_id
+             WHERE job.status IN ('COMPLETED', 'CANCELLED', 'FAILED')
+             LIMIT ?
+         )";
+    /// Per-file change queue entries are consumed during scan and post-processing only.
+    pub(super) const TERMINAL_SCAN_JOB_FILE_CHANGES: &str = "DELETE FROM scan_job_file_changes
+         WHERE (job_id, library_root_id, relative_path) IN (
+             SELECT change.job_id, change.library_root_id, change.relative_path
+             FROM scan_job_file_changes change
+             JOIN scan_jobs job ON job.id = change.job_id
+             WHERE job.status IN ('COMPLETED', 'CANCELLED', 'FAILED')
+               AND job.scan_phase <> 'POSTPROCESSING'
+             LIMIT ?
+         )";
+    /// Retrying a failed or cancelled chapter detection job always creates a fresh library job,
+    /// so terminal per-source items have no remaining readers while the parent summary stays.
+    pub(super) const TERMINAL_CHAPTER_DETECTION_JOB_ITEMS: &str =
+        "DELETE FROM chapter_detection_job_items
+         WHERE (job_id, source_id) IN (
+             SELECT item.job_id, item.source_id
+             FROM chapter_detection_job_items item
+             JOIN chapter_detection_jobs job ON job.id = item.job_id
+             WHERE job.status IN ('COMPLETED', 'CANCELLED', 'FAILED')
+             LIMIT ?
+         )";
+    /// Retrying a library-wide danmaku sweep creates a fresh sweep without reading old items.
+    /// Single-item and `MANUAL` jobs keep their single row so single-item retry stays intact.
+    pub(super) const TERMINAL_BULK_DANMAKU_MATCH_JOB_ITEMS: &str =
+        "DELETE FROM danmaku_match_job_items
+         WHERE id IN (
+             SELECT item.id
+             FROM danmaku_match_job_items item
+             JOIN danmaku_match_jobs job ON job.id = item.job_id
+             WHERE job.status IN ('COMPLETED', 'CANCELLED', 'FAILED')
+               AND job.kind <> 'MANUAL'
+               AND job.total_count > 1
+             LIMIT ?
+         )";
+    /// Fully `COMPLETED` metadata reidentify jobs are not retryable and already record their
+    /// summary counts on the parent row.
+    pub(super) const COMPLETED_METADATA_REIDENTIFY_JOB_ITEMS: &str =
+        "DELETE FROM metadata_reidentify_job_items
+         WHERE (job_id, item_id) IN (
+             SELECT item.job_id, item.item_id
+             FROM metadata_reidentify_job_items item
+             JOIN metadata_reidentify_jobs job ON job.id = item.job_id
+             WHERE job.status = 'COMPLETED'
+             LIMIT ?
+         )";
+    /// Per-item match diagnostics of finished Emby migration jobs are pruned on the task-history
+    /// window while the parent `emby_migration_jobs` audit summary stays for 90 days.
+    pub(super) const EXPIRED_EMBY_MIGRATION_ITEM_MATCHES: &str =
+        "DELETE FROM emby_migration_item_matches
+         WHERE (job_id, emby_item_id) IN (
+             SELECT item.job_id, item.emby_item_id
+             FROM emby_migration_item_matches item
+             JOIN emby_migration_jobs job ON job.id = item.job_id
+             WHERE job.status IN ('COMPLETED', 'CANCELLED', 'FAILED')
+               AND COALESCE(job.finished_at, job.updated_at, job.created_at) < ?
+             LIMIT ?
+         )";
     /// Superseded selections are gated by one status plus the `item_id` lookup, which keeps the
     /// driving scan on the status range and lets the correlated lookup stay index-only.
     pub(super) const METADATA_CANDIDATE_SUPERSEDED: &str = "DELETE FROM metadata_candidates
@@ -967,6 +1060,62 @@ mod prune_sql {
              ORDER BY candidate.created_at, candidate.id
              LIMIT ?
          )";
+    /// Compact settled `SELECTED` rows once any asynchronous post-selection actor enrichment has
+    /// finished (`updated_at < cutoff`); keeps the audit stub without retaining full TMDb JSON
+    /// payloads indefinitely.
+    pub(super) const METADATA_CANDIDATE_COMPACT_SELECTED_PAYLOAD: &str =
+        "UPDATE metadata_candidates
+         SET candidate_json = '{}', updated_at = unixepoch()
+         WHERE id IN (
+             SELECT id FROM metadata_candidates
+             WHERE status = 'SELECTED'
+               AND candidate_json <> '{}'
+               AND updated_at < ?
+             ORDER BY created_at, id
+             LIMIT ?
+         )";
+    /// Successful image downloads are already recorded in `item_images`; once settled, `AVAILABLE`
+    /// attempt rows behave identically to absent rows in `claim_metadata_image_attempt` and are
+    /// ignored by `metadata_request_plan`.
+    pub(super) const METADATA_IMAGE_ATTEMPTS_AVAILABLE: &str = "DELETE FROM metadata_image_attempts
+         WHERE (item_id, image_type, candidate_key) IN (
+             SELECT item_id, image_type, candidate_key
+             FROM metadata_image_attempts
+             WHERE status = 'AVAILABLE'
+               AND updated_at < ?
+             LIMIT ?
+         )";
+    /// Failed image attempts whose retry cooldown expired well before the retention cutoff no
+    /// longer gate future downloads. `UNAVAILABLE` rows are preserved to avoid repeating 404s.
+    pub(super) const METADATA_IMAGE_ATTEMPTS_EXPIRED_FAILED: &str =
+        "DELETE FROM metadata_image_attempts
+         WHERE (item_id, image_type, candidate_key) IN (
+             SELECT item_id, image_type, candidate_key
+             FROM metadata_image_attempts
+             WHERE status = 'FAILED'
+               AND next_retry_at IS NOT NULL
+               AND next_retry_at < ?
+             ORDER BY next_retry_at
+             LIMIT ?
+         )";
+    /// `NO_IMAGE` negative-cache rows whose `(item_id, image_type)` is already satisfied by a
+    /// stored `item_images` row are never consulted by fill-missing again and can be reclaimed.
+    pub(super) const METADATA_IMAGE_ATTEMPTS_SATISFIED_UNAVAILABLE: &str =
+        "DELETE FROM metadata_image_attempts
+         WHERE (item_id, image_type, candidate_key) IN (
+             SELECT mia.item_id, mia.image_type, mia.candidate_key
+             FROM metadata_image_attempts mia
+             WHERE mia.status = 'UNAVAILABLE'
+               AND mia.error_code = 'NO_IMAGE'
+               AND mia.updated_at < ?
+               AND EXISTS (
+                   SELECT 1
+                   FROM item_images ii
+                   WHERE ii.item_id = mia.item_id
+                     AND ii.image_type = mia.image_type
+               )
+             LIMIT ?
+         )";
 }
 
 /// Terminal account records (invitations, mail, merge history) are kept this long for audits.
@@ -984,6 +1133,22 @@ pub(crate) struct AccountRecordPurge {
     pub user_registration_requests: u64,
     pub emby_migration_jobs: u64,
     pub metadata_candidates: u64,
+    /// Historical `SELECTED` candidates whose oversized JSON payload was compacted to `{}`.
+    pub metadata_candidate_payloads_compacted: u64,
+    /// Settled `AVAILABLE` and cooldown-expired `FAILED` rows removed from
+    /// `metadata_image_attempts`.
+    pub metadata_image_attempts: u64,
+    /// Legacy `media_streams` rows whose `details_json` had placeholder defaults stripped.
+    pub media_stream_details_compacted: u64,
+    /// Legacy `media_item_nfo_cache` rows re-encoded into compact JSON (hex fingerprints and
+    /// omitted null/empty fields).
+    pub nfo_cache_json_compacted: u64,
+    /// Legacy per-capability `item_metadata_completeness` rows compacted into 1-row-per-item
+    /// bitmask snapshots in `item_metadata_completeness_snapshots`.
+    pub completeness_rows_compacted: u64,
+    /// Legacy denormalized `person_credits` rows migrated into normalized
+    /// `(person_credit_items, person_credit_actors, person_credit_links)` tables.
+    pub person_credits_compacted: u64,
 }
 
 impl Database {
@@ -1246,9 +1411,30 @@ pub struct TaskHistoryRetentionReport {
     pub danmaku_match_jobs: u64,
     pub strm_probe_jobs: u64,
     pub metadata_candidates: u64,
+    /// Historical `SELECTED` candidates whose oversized JSON payload was compacted to `{}`.
+    pub metadata_candidate_payloads_compacted: u64,
+    /// Settled `AVAILABLE` and cooldown-expired `FAILED` rows removed from
+    /// `metadata_image_attempts`.
+    pub metadata_image_attempts: u64,
+    /// Legacy `media_streams` rows whose `details_json` had placeholder defaults stripped.
+    pub media_stream_details_compacted: u64,
+    /// Legacy `media_item_nfo_cache` rows re-encoded into compact JSON (hex fingerprints and
+    /// omitted null/empty fields).
+    pub nfo_cache_json_compacted: u64,
+    /// Legacy per-capability `item_metadata_completeness` rows compacted into 1-row-per-item
+    /// bitmask snapshots in `item_metadata_completeness_snapshots`.
+    pub completeness_rows_compacted: u64,
+    /// Legacy denormalized `person_credits` rows migrated into normalized
+    /// `(person_credit_items, person_credit_actors, person_credit_links)` tables.
+    pub person_credits_compacted: u64,
     /// Targets left behind by jobs that no longer exist. `scan_job_targets` has no foreign key to
     /// `scan_jobs`, so these rows are never removed by a cascade.
     pub scan_job_targets: u64,
+    /// Per-item execution scratch rows removed from terminal jobs whose parent summaries remain.
+    pub terminal_job_items: u64,
+    /// True when the round hit its per-round time or batch budget and another catch-up pass is
+    /// likely to find more expired rows.
+    pub hit_budget: bool,
     /// Tables whose prune statement failed in this round. A failing table never stops the other
     /// tables: the previous implementation propagated the first error and left every later table
     /// unpruned, which silently accumulated expired history.
@@ -1349,9 +1535,7 @@ impl Database {
                 .await?;
             self.archive_playback_history_for_items(&mut transaction, &candidates)
                 .await?;
-            let placeholders = std::iter::repeat_n("?", candidates.len())
-                .collect::<Vec<_>>()
-                .join(", ");
+            let placeholders = sql_placeholders(candidates.len());
             let delete = format!("DELETE FROM media_items WHERE id IN ({placeholders})");
             let mut statement = self.query(sqlx::AssertSqlSafe(delete));
             for id in &candidates {
@@ -1486,9 +1670,7 @@ impl Database {
             if item_ids.is_empty() {
                 break;
             }
-            let placeholders = std::iter::repeat_n("?", item_ids.len())
-                .collect::<Vec<_>>()
-                .join(", ");
+            let placeholders = sql_placeholders(item_ids.len());
             let mut statement = self.query(sqlx::AssertSqlSafe(format!(
                 "UPDATE media_sources
                  SET is_default = CASE WHEN id = (
@@ -1665,6 +1847,863 @@ impl Database {
         }
     }
 
+    /// Incrementally compacts legacy `media_streams.details_json` payloads using a resumable
+    /// primary-key cursor stored in `lux_meta`. Once the table is scanned once, subsequent
+    /// retention rounds return immediately in a single metadata read.
+    async fn compact_legacy_media_stream_details(
+        &self,
+        failed: &mut Vec<&'static str>,
+        batch: i64,
+        deadline: std::time::Instant,
+    ) -> (u64, bool) {
+        match self
+            .compact_legacy_media_stream_details_inner(batch, deadline)
+            .await
+        {
+            Ok(outcome) => outcome,
+            Err(error) => {
+                tracing::warn!(
+                    %error,
+                    table = "media_streams_details_compaction",
+                    "task history retention could not compact legacy media_streams details; continuing"
+                );
+                failed.push("media_streams_details_compaction");
+                (0, false)
+            }
+        }
+    }
+
+    async fn compact_legacy_media_stream_details_inner(
+        &self,
+        batch: i64,
+        deadline: std::time::Instant,
+    ) -> Result<(u64, bool), StorageError> {
+        let mut cursor = self
+            .query_scalar::<Option<String>>("SELECT value FROM lux_meta WHERE key = ?")
+            .bind(MEDIA_STREAM_DETAILS_COMPACTION_CURSOR)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(self.sqlx_err())?
+            .flatten()
+            .unwrap_or_default();
+        if cursor == MEDIA_STREAM_DETAILS_COMPACTION_DONE {
+            return Ok((0, false));
+        }
+
+        let mut compacted_total = 0_u64;
+        let mut more_remaining = false;
+        let page_limit = batch.clamp(1, 1_000);
+        for _ in 0..TASK_HISTORY_PRUNE_MAX_BATCHES {
+            if std::time::Instant::now() >= deadline {
+                more_remaining = true;
+                break;
+            }
+            let rows = self
+                .query(
+                    "SELECT id, details_json
+                     FROM media_streams
+                     WHERE id > ?
+                     ORDER BY id
+                     LIMIT ?",
+                )
+                .bind(&cursor)
+                .bind(page_limit)
+                .fetch_all(&self.pool)
+                .await
+                .map_err(self.sqlx_err())?;
+            if rows.is_empty() {
+                self.upsert_lux_meta_value(
+                    MEDIA_STREAM_DETAILS_COMPACTION_CURSOR,
+                    MEDIA_STREAM_DETAILS_COMPACTION_DONE,
+                )
+                .await?;
+                return Ok((compacted_total, false));
+            }
+            let mut last_id = cursor.clone();
+            let mut updates: Vec<(String, Option<String>)> = Vec::new();
+            for row in &rows {
+                let id: String = row.get("id");
+                last_id = id.clone();
+                let Some(raw) = row.get::<Option<String>, _>("details_json") else {
+                    continue;
+                };
+                let compacted =
+                    crate::storage::payload_compaction::compact_stream_details_json(&raw);
+                if compacted.as_deref() != Some(raw.as_str()) {
+                    updates.push((id, compacted));
+                }
+            }
+            if !updates.is_empty() {
+                let mut transaction = self.pool.begin().await.map_err(self.sqlx_err())?;
+                for (id, compacted) in &updates {
+                    self.query(
+                        "UPDATE media_streams
+                         SET details_json = ?, updated_at = unixepoch()
+                         WHERE id = ?",
+                    )
+                    .bind(compacted.as_deref())
+                    .bind(id)
+                    .execute(&mut *transaction)
+                    .await
+                    .map_err(self.sqlx_err())?;
+                }
+                transaction.commit().await.map_err(self.sqlx_err())?;
+                compacted_total = compacted_total.saturating_add(updates.len() as u64);
+            }
+            cursor = last_id;
+            if rows.len() < usize::try_from(page_limit).unwrap_or(usize::MAX) {
+                self.upsert_lux_meta_value(
+                    MEDIA_STREAM_DETAILS_COMPACTION_CURSOR,
+                    MEDIA_STREAM_DETAILS_COMPACTION_DONE,
+                )
+                .await?;
+                return Ok((compacted_total, false));
+            }
+            self.upsert_lux_meta_value(MEDIA_STREAM_DETAILS_COMPACTION_CURSOR, &cursor)
+                .await?;
+            more_remaining = true;
+        }
+        Ok((compacted_total, more_remaining))
+    }
+
+    /// Incrementally re-encodes legacy verbose `media_item_nfo_cache.json` payloads (byte-array
+    /// fingerprints and explicit `null`/`[]`/`{}` fields) into the compact JSON format using a
+    /// resumable primary-key cursor stored in `lux_meta`.
+    async fn compact_legacy_nfo_cache_json(
+        &self,
+        failed: &mut Vec<&'static str>,
+        batch: i64,
+        deadline: std::time::Instant,
+    ) -> (u64, bool) {
+        match self
+            .compact_legacy_nfo_cache_json_inner(batch, deadline)
+            .await
+        {
+            Ok(outcome) => outcome,
+            Err(error) => {
+                tracing::warn!(
+                    %error,
+                    table = "nfo_cache_json_compaction",
+                    "task history retention could not compact legacy media_item_nfo_cache json; continuing"
+                );
+                failed.push("nfo_cache_json_compaction");
+                (0, false)
+            }
+        }
+    }
+
+    async fn compact_legacy_nfo_cache_json_inner(
+        &self,
+        batch: i64,
+        deadline: std::time::Instant,
+    ) -> Result<(u64, bool), StorageError> {
+        let mut cursor = self
+            .query_scalar::<Option<String>>("SELECT value FROM lux_meta WHERE key = ?")
+            .bind(NFO_CACHE_JSON_COMPACTION_CURSOR)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(self.sqlx_err())?
+            .flatten()
+            .unwrap_or_default();
+        if cursor == NFO_CACHE_JSON_COMPACTION_DONE {
+            return Ok((0, false));
+        }
+
+        let mut compacted_total = 0_u64;
+        let mut more_remaining = false;
+        let page_limit = batch.clamp(1, 1_000);
+        for _ in 0..TASK_HISTORY_PRUNE_MAX_BATCHES {
+            if std::time::Instant::now() >= deadline {
+                more_remaining = true;
+                break;
+            }
+            let rows = self
+                .query(
+                    "SELECT item_id, json
+                     FROM media_item_nfo_cache
+                     WHERE item_id > ?
+                     ORDER BY item_id
+                     LIMIT ?",
+                )
+                .bind(&cursor)
+                .bind(page_limit)
+                .fetch_all(&self.pool)
+                .await
+                .map_err(self.sqlx_err())?;
+            if rows.is_empty() {
+                self.upsert_lux_meta_value(
+                    NFO_CACHE_JSON_COMPACTION_CURSOR,
+                    NFO_CACHE_JSON_COMPACTION_DONE,
+                )
+                .await?;
+                return Ok((compacted_total, false));
+            }
+            let mut last_id = cursor.clone();
+            let mut updates: Vec<(String, String, String, i64)> = Vec::new();
+            for row in &rows {
+                let item_id: String = row.get("item_id");
+                last_id = item_id.clone();
+                let raw: String = row.get("json");
+                if let Some(compacted) =
+                    crate::storage::payload_compaction::compact_local_nfo_cache_json(&raw)
+                {
+                    let bytes = i64::try_from(compacted.len()).unwrap_or(i64::MAX);
+                    updates.push((item_id, raw, compacted, bytes));
+                }
+            }
+            if !updates.is_empty() {
+                let mut transaction = self.pool.begin().await.map_err(self.sqlx_err())?;
+                for (item_id, raw, compacted, bytes) in &updates {
+                    // Compare against the exact original JSON so a concurrent NFO write cannot be
+                    // overwritten by a stale compaction snapshot.
+                    let updated = self
+                        .query(
+                            "UPDATE media_item_nfo_cache
+                             SET json = ?, bytes = ?, updated_at = unixepoch()
+                             WHERE item_id = ? AND json = ?",
+                        )
+                        .bind(compacted)
+                        .bind(bytes)
+                        .bind(item_id)
+                        .bind(raw)
+                        .execute(&mut *transaction)
+                        .await
+                        .map_err(self.sqlx_err())?
+                        .rows_affected();
+                    compacted_total = compacted_total.saturating_add(updated);
+                }
+                transaction.commit().await.map_err(self.sqlx_err())?;
+            }
+            cursor = last_id;
+            if rows.len() < usize::try_from(page_limit).unwrap_or(usize::MAX) {
+                self.upsert_lux_meta_value(
+                    NFO_CACHE_JSON_COMPACTION_CURSOR,
+                    NFO_CACHE_JSON_COMPACTION_DONE,
+                )
+                .await?;
+                return Ok((compacted_total, false));
+            }
+            self.upsert_lux_meta_value(NFO_CACHE_JSON_COMPACTION_CURSOR, &cursor)
+                .await?;
+            more_remaining = true;
+        }
+        Ok((compacted_total, more_remaining))
+    }
+
+    /// Incrementally removes legacy duplicate `NO_IMAGE` rows in `metadata_image_attempts` that
+    /// were previously written under both a full plugin ID (for example `org.lux.tmdb`) and its
+    /// canonical provider key (`tmdb`). Readers only ever consult the canonical provider key, so
+    /// plugin-ID rows whose canonical sibling already exists are purely redundant.
+    async fn dedup_legacy_plugin_no_image_attempts(
+        &self,
+        failed: &mut Vec<&'static str>,
+        batch: i64,
+        deadline: std::time::Instant,
+    ) -> (u64, bool) {
+        match self
+            .dedup_legacy_plugin_no_image_attempts_inner(batch, deadline)
+            .await
+        {
+            Ok(outcome) => outcome,
+            Err(error) => {
+                tracing::warn!(
+                    %error,
+                    table = "metadata_image_attempts_no_image_dedup",
+                    "task history retention could not deduplicate legacy plugin NO_IMAGE attempts; continuing"
+                );
+                failed.push("metadata_image_attempts_no_image_dedup");
+                (0, false)
+            }
+        }
+    }
+
+    async fn dedup_legacy_plugin_no_image_attempts_inner(
+        &self,
+        batch: i64,
+        deadline: std::time::Instant,
+    ) -> Result<(u64, bool), StorageError> {
+        let mut cursor = self
+            .query_scalar::<Option<String>>("SELECT value FROM lux_meta WHERE key = ?")
+            .bind(IMAGE_ATTEMPTS_NO_IMAGE_DEDUP_CURSOR)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(self.sqlx_err())?
+            .flatten()
+            .unwrap_or_default();
+        if cursor == IMAGE_ATTEMPTS_NO_IMAGE_DEDUP_DONE {
+            return Ok((0, false));
+        }
+
+        let plugin_ids: Vec<String> = self
+            .query_scalar(
+                "SELECT scraper_id FROM (
+                     SELECT scraper_id FROM libraries
+                     WHERE scraper_id IS NOT NULL AND trim(scraper_id) <> ''
+                     UNION
+                     SELECT metadata_scraper_id AS scraper_id FROM media_items
+                     WHERE metadata_scraper_id IS NOT NULL AND trim(metadata_scraper_id) <> ''
+                 ) distinct_scrapers",
+            )
+            .fetch_all(&self.pool)
+            .await
+            .map_err(self.sqlx_err())?;
+        let plugin_pairs: Vec<(String, String)> = plugin_ids
+            .into_iter()
+            .filter_map(|plugin_id| {
+                let trimmed = plugin_id.trim();
+                let canonical =
+                    crate::storage::payload_compaction::provider_key_from_plugin_id(trimmed);
+                (!canonical.is_empty() && trimmed != canonical)
+                    .then(|| (trimmed.to_owned(), canonical))
+            })
+            .collect();
+        if plugin_pairs.is_empty() {
+            self.upsert_lux_meta_value(
+                IMAGE_ATTEMPTS_NO_IMAGE_DEDUP_CURSOR,
+                IMAGE_ATTEMPTS_NO_IMAGE_DEDUP_DONE,
+            )
+            .await?;
+            return Ok((0, false));
+        }
+
+        let mut deleted_total = 0_u64;
+        let mut more_remaining = false;
+        let page_limit = batch.clamp(1, 200);
+        for _ in 0..TASK_HISTORY_PRUNE_MAX_BATCHES {
+            if std::time::Instant::now() >= deadline {
+                more_remaining = true;
+                break;
+            }
+            let item_ids: Vec<String> = self
+                .query_scalar(
+                    "SELECT DISTINCT item_id
+                     FROM metadata_image_attempts
+                     WHERE status = 'UNAVAILABLE'
+                       AND error_code = 'NO_IMAGE'
+                       AND item_id > ?
+                     ORDER BY item_id
+                     LIMIT ?",
+                )
+                .bind(&cursor)
+                .bind(page_limit)
+                .fetch_all(&self.pool)
+                .await
+                .map_err(self.sqlx_err())?;
+            if item_ids.is_empty() {
+                self.upsert_lux_meta_value(
+                    IMAGE_ATTEMPTS_NO_IMAGE_DEDUP_CURSOR,
+                    IMAGE_ATTEMPTS_NO_IMAGE_DEDUP_DONE,
+                )
+                .await?;
+                return Ok((deleted_total, false));
+            }
+            let placeholders = sql_placeholders(item_ids.len());
+            let item_query = format!(
+                "SELECT mi.id, mi.provider_ids_json, series.provider_ids_json AS series_provider_ids_json
+                 FROM media_items mi
+                 LEFT JOIN media_items series ON series.id = mi.series_id
+                 WHERE mi.id IN ({placeholders})"
+            );
+            let mut item_stmt = self.query(sqlx::AssertSqlSafe(item_query));
+            for item_id in &item_ids {
+                item_stmt = item_stmt.bind(item_id);
+            }
+            let item_rows = item_stmt
+                .fetch_all(&self.pool)
+                .await
+                .map_err(self.sqlx_err())?;
+            let mut item_provider_ids: std::collections::HashMap<String, Vec<(String, String)>> =
+                std::collections::HashMap::with_capacity(item_rows.len());
+            for row in item_rows {
+                let id: String = row.get("id");
+                let mut pairs = Vec::new();
+                for column in ["provider_ids_json", "series_provider_ids_json"] {
+                    if let Some(raw) = row.get::<Option<String>, _>(column)
+                        && let Ok(map) =
+                            serde_json::from_str::<std::collections::BTreeMap<String, String>>(&raw)
+                    {
+                        for (provider, provider_id) in map {
+                            let provider_id = provider_id.trim();
+                            if !provider_id.is_empty() {
+                                pairs.push((provider.to_ascii_lowercase(), provider_id.to_owned()));
+                            }
+                        }
+                    }
+                }
+                item_provider_ids.insert(id, pairs);
+            }
+
+            let attempts_query = format!(
+                "SELECT item_id, image_type, candidate_key
+                 FROM metadata_image_attempts
+                 WHERE status = 'UNAVAILABLE'
+                   AND error_code = 'NO_IMAGE'
+                   AND item_id IN ({placeholders})"
+            );
+            let mut attempts_stmt = self.query(sqlx::AssertSqlSafe(attempts_query));
+            for item_id in &item_ids {
+                attempts_stmt = attempts_stmt.bind(item_id);
+            }
+            let attempt_rows = attempts_stmt
+                .fetch_all(&self.pool)
+                .await
+                .map_err(self.sqlx_err())?;
+            let mut attempts_by_item: std::collections::HashMap<
+                String,
+                std::collections::HashSet<(String, String)>,
+            > = std::collections::HashMap::new();
+            let mut image_types_by_item: std::collections::HashMap<
+                String,
+                std::collections::HashSet<String>,
+            > = std::collections::HashMap::new();
+            for row in attempt_rows {
+                let item_id: String = row.get("item_id");
+                let image_type: String = row.get("image_type");
+                let candidate_key: String = row.get("candidate_key");
+                image_types_by_item
+                    .entry(item_id.clone())
+                    .or_default()
+                    .insert(image_type.clone());
+                attempts_by_item
+                    .entry(item_id)
+                    .or_default()
+                    .insert((image_type, candidate_key));
+            }
+
+            let mut to_delete: Vec<(String, String, String)> = Vec::new();
+            for item_id in &item_ids {
+                let Some(existing_attempts) = attempts_by_item.get(item_id) else {
+                    continue;
+                };
+                let Some(image_types) = image_types_by_item.get(item_id) else {
+                    continue;
+                };
+                let Some(provider_ids) = item_provider_ids.get(item_id) else {
+                    continue;
+                };
+                for (plugin_id, canonical_provider) in &plugin_pairs {
+                    for (provider, provider_id) in provider_ids {
+                        if provider != canonical_provider
+                            && !provider.eq_ignore_ascii_case(plugin_id)
+                        {
+                            continue;
+                        }
+                        for image_type in image_types {
+                            let canonical_key =
+                                crate::storage::payload_compaction::image_no_candidate_key(
+                                    canonical_provider,
+                                    image_type,
+                                    provider_id,
+                                );
+                            if !existing_attempts.contains(&(image_type.clone(), canonical_key)) {
+                                continue;
+                            }
+                            let plugin_key =
+                                crate::storage::payload_compaction::image_no_candidate_key(
+                                    plugin_id,
+                                    image_type,
+                                    provider_id,
+                                );
+                            if existing_attempts.contains(&(image_type.clone(), plugin_key.clone()))
+                            {
+                                to_delete.push((item_id.clone(), image_type.clone(), plugin_key));
+                            }
+                        }
+                    }
+                }
+            }
+            to_delete.sort_unstable();
+            to_delete.dedup();
+            if !to_delete.is_empty() {
+                let mut transaction = self.pool.begin().await.map_err(self.sqlx_err())?;
+                for chunk in to_delete.chunks(200) {
+                    let predicates = std::iter::repeat_n(
+                        "(item_id = ? AND image_type = ? AND candidate_key = ?)",
+                        chunk.len(),
+                    )
+                    .collect::<Vec<_>>()
+                    .join(" OR ");
+                    let delete_sql = format!(
+                        "DELETE FROM metadata_image_attempts
+                         WHERE status = 'UNAVAILABLE'
+                           AND error_code = 'NO_IMAGE'
+                           AND ({predicates})"
+                    );
+                    let mut stmt = self.query(sqlx::AssertSqlSafe(delete_sql));
+                    for (item_id, image_type, candidate_key) in chunk {
+                        stmt = stmt.bind(item_id).bind(image_type).bind(candidate_key);
+                    }
+                    let removed = stmt
+                        .execute(&mut *transaction)
+                        .await
+                        .map_err(self.sqlx_err())?
+                        .rows_affected();
+                    deleted_total = deleted_total.saturating_add(removed);
+                }
+                transaction.commit().await.map_err(self.sqlx_err())?;
+            }
+
+            if let Some(last_id) = item_ids.last() {
+                cursor = last_id.clone();
+            }
+            if item_ids.len() < usize::try_from(page_limit).unwrap_or(usize::MAX) {
+                self.upsert_lux_meta_value(
+                    IMAGE_ATTEMPTS_NO_IMAGE_DEDUP_CURSOR,
+                    IMAGE_ATTEMPTS_NO_IMAGE_DEDUP_DONE,
+                )
+                .await?;
+                return Ok((deleted_total, false));
+            }
+            self.upsert_lux_meta_value(IMAGE_ATTEMPTS_NO_IMAGE_DEDUP_CURSOR, &cursor)
+                .await?;
+            more_remaining = true;
+        }
+        Ok((deleted_total, more_remaining))
+    }
+
+    /// Incrementally compacts settled `READY` per-capability rows from `item_metadata_completeness`
+    /// into 1-row-per-item bitmask snapshots in `item_metadata_completeness_snapshots` using a
+    /// resumable primary-key cursor stored in `lux_meta`. Items with non-`READY` rows, mixed
+    /// fingerprints, or non-standard capabilities are left untouched in `item_metadata_completeness`.
+    async fn compact_legacy_completeness_snapshots(
+        &self,
+        failed: &mut Vec<&'static str>,
+        batch: i64,
+        deadline: std::time::Instant,
+    ) -> (u64, bool) {
+        match self
+            .compact_legacy_completeness_snapshots_inner(batch, deadline)
+            .await
+        {
+            Ok(outcome) => outcome,
+            Err(error) => {
+                tracing::warn!(
+                    %error,
+                    table = "completeness_snapshot_compaction",
+                    "task history retention could not compact legacy item_metadata_completeness rows; continuing"
+                );
+                failed.push("completeness_snapshot_compaction");
+                (0, false)
+            }
+        }
+    }
+
+    async fn compact_legacy_completeness_snapshots_inner(
+        &self,
+        batch: i64,
+        deadline: std::time::Instant,
+    ) -> Result<(u64, bool), StorageError> {
+        let mut cursor = self
+            .query_scalar::<Option<String>>("SELECT value FROM lux_meta WHERE key = ?")
+            .bind(COMPLETENESS_SNAPSHOT_COMPACTION_CURSOR)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(self.sqlx_err())?
+            .flatten()
+            .unwrap_or_default();
+        if cursor == COMPLETENESS_SNAPSHOT_COMPACTION_DONE {
+            return Ok((0, false));
+        }
+
+        let mut compacted_total = 0_u64;
+        let mut more_remaining = false;
+        let page_limit = batch.clamp(1, 200);
+        for _ in 0..TASK_HISTORY_PRUNE_MAX_BATCHES {
+            if std::time::Instant::now() >= deadline {
+                more_remaining = true;
+                break;
+            }
+            let item_ids: Vec<String> = self
+                .query_scalar(
+                    "SELECT DISTINCT item_id
+                     FROM item_metadata_completeness
+                     WHERE item_id > ?
+                     ORDER BY item_id
+                     LIMIT ?",
+                )
+                .bind(&cursor)
+                .bind(page_limit)
+                .fetch_all(&self.pool)
+                .await
+                .map_err(self.sqlx_err())?;
+            if item_ids.is_empty() {
+                self.upsert_lux_meta_value(
+                    COMPLETENESS_SNAPSHOT_COMPACTION_CURSOR,
+                    COMPLETENESS_SNAPSHOT_COMPACTION_DONE,
+                )
+                .await?;
+                return Ok((compacted_total, false));
+            }
+            let placeholders = sql_placeholders(item_ids.len());
+            let fetch_sql = format!(
+                "SELECT item_id, capability, local_state, is_missing, input_fingerprint, checked_at
+                 FROM item_metadata_completeness
+                 WHERE item_id IN ({placeholders})
+                 ORDER BY item_id, capability"
+            );
+            let mut fetch_stmt = self.query(sqlx::AssertSqlSafe(fetch_sql));
+            for item_id in &item_ids {
+                fetch_stmt = fetch_stmt.bind(item_id);
+            }
+            let rows = fetch_stmt
+                .fetch_all(&self.pool)
+                .await
+                .map_err(self.sqlx_err())?;
+            #[allow(clippy::type_complexity)]
+            let mut by_item: std::collections::BTreeMap<
+                String,
+                Vec<(String, String, Option<i64>, Option<Vec<u8>>, Option<i64>)>,
+            > = std::collections::BTreeMap::new();
+            for row in rows {
+                by_item.entry(row.get("item_id")).or_default().push((
+                    row.get("capability"),
+                    row.get("local_state"),
+                    row.get("is_missing"),
+                    row.get("input_fingerprint"),
+                    row.get("checked_at"),
+                ));
+            }
+
+            struct CompactCompletenessSnapshot {
+                item_id: String,
+                input_fingerprint: Vec<u8>,
+                checked_mask: i64,
+                missing_mask: i64,
+                checked_at: Option<i64>,
+            }
+            let mut snapshots_to_compact: Vec<CompactCompletenessSnapshot> = Vec::new();
+            for (item_id, item_rows) in by_item {
+                let mut shared_fp: Option<Vec<u8>> = None;
+                let mut checked_mask: i64 = 0;
+                let mut missing_mask: i64 = 0;
+                let mut max_checked_at: Option<i64> = None;
+                let mut eligible = !item_rows.is_empty();
+                for (capability, state, is_missing, fp, checked_at) in &item_rows {
+                    if state != "READY" {
+                        eligible = false;
+                        break;
+                    }
+                    let Some(is_missing) = *is_missing else {
+                        eligible = false;
+                        break;
+                    };
+                    let Some(fp) = fp.as_ref().filter(|bytes| !bytes.is_empty()) else {
+                        eligible = false;
+                        break;
+                    };
+                    let Some(bit) = super::metadata::completeness_capability_bit(capability.trim())
+                    else {
+                        eligible = false;
+                        break;
+                    };
+                    match &shared_fp {
+                        Some(existing) if existing != fp => {
+                            eligible = false;
+                            break;
+                        }
+                        None => shared_fp = Some(fp.clone()),
+                        _ => {}
+                    }
+                    checked_mask |= bit;
+                    if is_missing != 0 {
+                        missing_mask |= bit;
+                    }
+                    if let Some(checked_at) = *checked_at {
+                        max_checked_at = Some(
+                            max_checked_at.map_or(checked_at, |current| current.max(checked_at)),
+                        );
+                    }
+                }
+                if eligible && let Some(fp) = shared_fp {
+                    snapshots_to_compact.push(CompactCompletenessSnapshot {
+                        item_id,
+                        input_fingerprint: fp,
+                        checked_mask,
+                        missing_mask,
+                        checked_at: max_checked_at,
+                    });
+                }
+            }
+
+            if !snapshots_to_compact.is_empty() {
+                let mut transaction = self.pool.begin().await.map_err(self.sqlx_err())?;
+                for snapshot in &snapshots_to_compact {
+                    // Only delete rows that are still `READY` with the exact fingerprint we
+                    // compacted, so a concurrent invalidation or write is never lost.
+                    let deleted = self
+                        .query(
+                            "DELETE FROM item_metadata_completeness
+                             WHERE item_id = ?
+                               AND local_state = 'READY'
+                               AND input_fingerprint = ?",
+                        )
+                        .bind(&snapshot.item_id)
+                        .bind(&snapshot.input_fingerprint)
+                        .execute(&mut *transaction)
+                        .await
+                        .map_err(self.sqlx_err())?
+                        .rows_affected();
+                    if deleted == 0 {
+                        continue;
+                    }
+                    self.query(
+                        "INSERT INTO item_metadata_completeness_snapshots (
+                             item_id, input_fingerprint, checked_mask, missing_mask, checked_at, updated_at
+                         ) VALUES (?, ?, ?, ?, ?, unixepoch())
+                         ON CONFLICT(item_id) DO UPDATE SET
+                             checked_mask = CASE
+                                 WHEN item_metadata_completeness_snapshots.input_fingerprint = excluded.input_fingerprint
+                                     THEN item_metadata_completeness_snapshots.checked_mask | excluded.checked_mask
+                                 ELSE item_metadata_completeness_snapshots.checked_mask
+                             END,
+                             missing_mask = CASE
+                                 WHEN item_metadata_completeness_snapshots.input_fingerprint = excluded.input_fingerprint
+                                     THEN item_metadata_completeness_snapshots.missing_mask | excluded.missing_mask
+                                 ELSE item_metadata_completeness_snapshots.missing_mask
+                             END,
+                             checked_at = COALESCE(
+                                 item_metadata_completeness_snapshots.checked_at,
+                                 excluded.checked_at
+                             ),
+                             updated_at = unixepoch()",
+                    )
+                    .bind(&snapshot.item_id)
+                    .bind(&snapshot.input_fingerprint)
+                    .bind(snapshot.checked_mask)
+                    .bind(snapshot.missing_mask)
+                    .bind(snapshot.checked_at)
+                    .execute(&mut *transaction)
+                    .await
+                    .map_err(self.sqlx_err())?;
+                    compacted_total = compacted_total.saturating_add(deleted);
+                }
+                transaction.commit().await.map_err(self.sqlx_err())?;
+            }
+
+            if let Some(last_id) = item_ids.last() {
+                cursor = last_id.clone();
+            }
+            if item_ids.len() < usize::try_from(page_limit).unwrap_or(usize::MAX) {
+                self.upsert_lux_meta_value(
+                    COMPLETENESS_SNAPSHOT_COMPACTION_CURSOR,
+                    COMPLETENESS_SNAPSHOT_COMPACTION_DONE,
+                )
+                .await?;
+                return Ok((compacted_total, false));
+            }
+            self.upsert_lux_meta_value(COMPLETENESS_SNAPSHOT_COMPACTION_CURSOR, &cursor)
+                .await?;
+            more_remaining = true;
+        }
+        Ok((compacted_total, more_remaining))
+    }
+
+    /// Incrementally migrates legacy denormalized `person_credits` rows into the compact
+    /// normalized `(person_credit_items, person_credit_actors, person_credit_links)` tables and
+    /// deletes the migrated legacy rows so post-retention `VACUUM FULL` reclaims the legacy heap
+    /// and B-tree indexes.
+    async fn compact_legacy_person_credits(
+        &self,
+        failed: &mut Vec<&'static str>,
+        batch: i64,
+        deadline: std::time::Instant,
+    ) -> (u64, bool) {
+        match self
+            .compact_legacy_person_credits_inner(batch, deadline)
+            .await
+        {
+            Ok(outcome) => outcome,
+            Err(error) => {
+                tracing::warn!(
+                    %error,
+                    table = "person_credits_compaction",
+                    "task history retention could not compact legacy person_credits; continuing"
+                );
+                failed.push("person_credits_compaction");
+                (0, false)
+            }
+        }
+    }
+
+    async fn compact_legacy_person_credits_inner(
+        &self,
+        batch: i64,
+        deadline: std::time::Instant,
+    ) -> Result<(u64, bool), StorageError> {
+        let mut cursor = self
+            .query_scalar::<Option<String>>("SELECT value FROM lux_meta WHERE key = ?")
+            .bind(PERSON_CREDITS_COMPACTION_CURSOR)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(self.sqlx_err())?
+            .flatten()
+            .unwrap_or_default();
+        if cursor == PERSON_CREDITS_COMPACTION_DONE {
+            return Ok((0, false));
+        }
+
+        let mut compacted_total = 0_u64;
+        let mut more_remaining = false;
+        let page_limit = batch.clamp(1, 200);
+        for _ in 0..TASK_HISTORY_PRUNE_MAX_BATCHES {
+            if std::time::Instant::now() >= deadline {
+                more_remaining = true;
+                break;
+            }
+            let item_ids: Vec<String> = self
+                .query_scalar(
+                    "SELECT DISTINCT item_id
+                     FROM person_credits
+                     WHERE item_id > ?
+                     ORDER BY item_id
+                     LIMIT ?",
+                )
+                .bind(&cursor)
+                .bind(page_limit)
+                .fetch_all(&self.pool)
+                .await
+                .map_err(self.sqlx_err())?;
+            if item_ids.is_empty() {
+                self.upsert_lux_meta_value(
+                    PERSON_CREDITS_COMPACTION_CURSOR,
+                    PERSON_CREDITS_COMPACTION_DONE,
+                )
+                .await?;
+                return Ok((compacted_total, false));
+            }
+            let compacted = self.compact_legacy_person_credits_page(&item_ids).await?;
+            compacted_total = compacted_total.saturating_add(compacted);
+            if let Some(last_id) = item_ids.last() {
+                cursor = last_id.clone();
+            }
+            if item_ids.len() < usize::try_from(page_limit).unwrap_or(usize::MAX) {
+                self.upsert_lux_meta_value(
+                    PERSON_CREDITS_COMPACTION_CURSOR,
+                    PERSON_CREDITS_COMPACTION_DONE,
+                )
+                .await?;
+                return Ok((compacted_total, false));
+            }
+            self.upsert_lux_meta_value(PERSON_CREDITS_COMPACTION_CURSOR, &cursor)
+                .await?;
+            more_remaining = true;
+        }
+        Ok((compacted_total, more_remaining))
+    }
+
+    async fn upsert_lux_meta_value(&self, key: &str, value: &str) -> Result<(), StorageError> {
+        self.query(
+            "INSERT INTO lux_meta (key, value) VALUES (?, ?)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        )
+        .bind(key)
+        .bind(value)
+        .execute(&self.pool)
+        .await
+        .map(|_| ())
+        .map_err(self.sqlx_err())
+    }
+
     /// Deletes one bounded pass of finished job history and resolved candidates.
     ///
     /// Each table is pruned independently within a shared wall-clock budget, so one failing table
@@ -1736,7 +2775,78 @@ impl Database {
                 ORPHAN_TARGET_PRUNE_BATCH.max(batch),
                 deadline,
             )
-            .await;
+            .await
+            .saturating_add(
+                self.prune_orphan_table(
+                    &mut failed,
+                    "completed_scan_job_targets",
+                    prune_sql::COMPLETED_SCAN_JOB_TARGETS,
+                    ORPHAN_TARGET_PRUNE_BATCH.max(batch),
+                    deadline,
+                )
+                .await,
+            );
+        let terminal_item_batch = TERMINAL_JOB_ITEM_PRUNE_BATCH.max(batch);
+        let terminal_job_items = self
+            .prune_orphan_table(
+                &mut failed,
+                "scan_job_processed_media_items",
+                prune_sql::TERMINAL_SCAN_JOB_PROCESSED_MEDIA_ITEMS,
+                terminal_item_batch,
+                deadline,
+            )
+            .await
+            .saturating_add(
+                self.prune_orphan_table(
+                    &mut failed,
+                    "scan_job_file_changes",
+                    prune_sql::TERMINAL_SCAN_JOB_FILE_CHANGES,
+                    terminal_item_batch,
+                    deadline,
+                )
+                .await,
+            )
+            .saturating_add(
+                self.prune_orphan_table(
+                    &mut failed,
+                    "chapter_detection_job_items",
+                    prune_sql::TERMINAL_CHAPTER_DETECTION_JOB_ITEMS,
+                    terminal_item_batch,
+                    deadline,
+                )
+                .await,
+            )
+            .saturating_add(
+                self.prune_orphan_table(
+                    &mut failed,
+                    "danmaku_match_job_items",
+                    prune_sql::TERMINAL_BULK_DANMAKU_MATCH_JOB_ITEMS,
+                    terminal_item_batch,
+                    deadline,
+                )
+                .await,
+            )
+            .saturating_add(
+                self.prune_orphan_table(
+                    &mut failed,
+                    "metadata_reidentify_job_items",
+                    prune_sql::COMPLETED_METADATA_REIDENTIFY_JOB_ITEMS,
+                    terminal_item_batch,
+                    deadline,
+                )
+                .await,
+            )
+            .saturating_add(
+                self.prune_table(
+                    &mut failed,
+                    "emby_migration_item_matches",
+                    prune_sql::EXPIRED_EMBY_MIGRATION_ITEM_MATCHES,
+                    cutoff,
+                    terminal_item_batch,
+                    deadline,
+                )
+                .await,
+            );
         let rejected = self
             .prune_table(
                 &mut failed,
@@ -1767,6 +2877,89 @@ impl Database {
                 deadline,
             )
             .await;
+        let settled_grace_cutoff =
+            current_unix_timestamp().saturating_sub(retention_seconds.clamp(0, SECONDS_PER_DAY));
+        let metadata_candidate_payloads_compacted = self
+            .prune_table(
+                &mut failed,
+                "metadata_candidate_selected_payloads",
+                prune_sql::METADATA_CANDIDATE_COMPACT_SELECTED_PAYLOAD,
+                settled_grace_cutoff,
+                METADATA_CANDIDATE_PRUNE_BATCH.max(batch),
+                deadline,
+            )
+            .await;
+        let metadata_image_attempts = self
+            .prune_table(
+                &mut failed,
+                "metadata_image_attempts_available",
+                prune_sql::METADATA_IMAGE_ATTEMPTS_AVAILABLE,
+                settled_grace_cutoff,
+                terminal_item_batch,
+                deadline,
+            )
+            .await
+            .saturating_add(
+                self.prune_table(
+                    &mut failed,
+                    "metadata_image_attempts_expired_failed",
+                    prune_sql::METADATA_IMAGE_ATTEMPTS_EXPIRED_FAILED,
+                    cutoff,
+                    terminal_item_batch,
+                    deadline,
+                )
+                .await,
+            )
+            .saturating_add(
+                self.prune_table(
+                    &mut failed,
+                    "metadata_image_attempts_satisfied_unavailable",
+                    prune_sql::METADATA_IMAGE_ATTEMPTS_SATISFIED_UNAVAILABLE,
+                    settled_grace_cutoff,
+                    terminal_item_batch,
+                    deadline,
+                )
+                .await,
+            );
+        let (deduped_no_image_attempts, no_image_dedup_pending) = self
+            .dedup_legacy_plugin_no_image_attempts(&mut failed, batch, deadline)
+            .await;
+        let metadata_image_attempts =
+            metadata_image_attempts.saturating_add(deduped_no_image_attempts);
+        let (media_stream_details_compacted, stream_compaction_pending) = self
+            .compact_legacy_media_stream_details(&mut failed, batch, deadline)
+            .await;
+        let (nfo_cache_json_compacted, nfo_compaction_pending) = self
+            .compact_legacy_nfo_cache_json(&mut failed, batch, deadline)
+            .await;
+        let (completeness_rows_compacted, completeness_compaction_pending) = self
+            .compact_legacy_completeness_snapshots(&mut failed, batch, deadline)
+            .await;
+        let (person_credits_compacted, person_credits_compaction_pending) = self
+            .compact_legacy_person_credits(&mut failed, batch, deadline)
+            .await;
+        let hit_budget = std::time::Instant::now() >= deadline
+            || stream_compaction_pending
+            || nfo_compaction_pending
+            || no_image_dedup_pending
+            || completeness_compaction_pending
+            || person_credits_compaction_pending
+            || terminal_job_items
+                >= u64::try_from(terminal_item_batch)
+                    .unwrap_or(u64::MAX)
+                    .saturating_mul(u64::from(TASK_HISTORY_PRUNE_MAX_BATCHES))
+            || metadata_reidentify_jobs
+                >= u64::try_from(batch)
+                    .unwrap_or(u64::MAX)
+                    .saturating_mul(u64::from(TASK_HISTORY_PRUNE_MAX_BATCHES))
+            || metadata_candidate_payloads_compacted
+                >= u64::try_from(METADATA_CANDIDATE_PRUNE_BATCH.max(batch))
+                    .unwrap_or(u64::MAX)
+                    .saturating_mul(u64::from(TASK_HISTORY_PRUNE_MAX_BATCHES))
+            || metadata_image_attempts
+                >= u64::try_from(terminal_item_batch)
+                    .unwrap_or(u64::MAX)
+                    .saturating_mul(u64::from(TASK_HISTORY_PRUNE_MAX_BATCHES));
         Ok(TaskHistoryRetentionReport {
             strm_probe_jobs,
             chapter_detection_jobs,
@@ -1774,9 +2967,17 @@ impl Database {
             metadata_reidentify_jobs,
             scan_jobs,
             scan_job_targets,
+            terminal_job_items,
             metadata_candidates: rejected
                 .saturating_add(superseded)
                 .saturating_add(expired_pending),
+            metadata_candidate_payloads_compacted,
+            metadata_image_attempts,
+            media_stream_details_compacted,
+            nfo_cache_json_compacted,
+            completeness_rows_compacted,
+            person_credits_compacted,
+            hit_budget,
             failed,
         })
     }
@@ -1791,11 +2992,12 @@ impl Database {
         }
         let database = self.clone();
         tokio::spawn(async move {
+            const POST_RETENTION_MAINTENANCE_ROW_THRESHOLD: u64 = 50_000;
+            const POST_RETENTION_MAINTENANCE_MAX_ROUNDS: usize = 6;
             tokio::time::sleep(TASK_HISTORY_RETENTION_INITIAL_DELAY).await;
-            let mut ticker = tokio::time::interval(TASK_HISTORY_RETENTION_INTERVAL);
-            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            let mut mutated_since_maintenance: u64 = 0;
             loop {
-                ticker.tick().await;
+                let mut next_delay = TASK_HISTORY_RETENTION_INTERVAL;
                 match database
                     .prune_task_history(
                         retention_days.saturating_mul(SECONDS_PER_DAY),
@@ -1810,14 +3012,27 @@ impl Database {
                                 "task history retention left some tables unpruned"
                             );
                         }
-                        if report.scan_jobs > 0
-                            || report.metadata_reidentify_jobs > 0
-                            || report.chapter_detection_jobs > 0
-                            || report.danmaku_match_jobs > 0
-                            || report.strm_probe_jobs > 0
-                            || report.metadata_candidates > 0
-                            || report.scan_job_targets > 0
-                        {
+                        if report.hit_budget {
+                            next_delay = TASK_HISTORY_RETENTION_CATCHUP_INTERVAL;
+                        }
+                        let round_mutations = report
+                            .scan_jobs
+                            .saturating_add(report.metadata_reidentify_jobs)
+                            .saturating_add(report.chapter_detection_jobs)
+                            .saturating_add(report.danmaku_match_jobs)
+                            .saturating_add(report.strm_probe_jobs)
+                            .saturating_add(report.metadata_candidates)
+                            .saturating_add(report.metadata_candidate_payloads_compacted)
+                            .saturating_add(report.metadata_image_attempts)
+                            .saturating_add(report.media_stream_details_compacted)
+                            .saturating_add(report.nfo_cache_json_compacted)
+                            .saturating_add(report.completeness_rows_compacted)
+                            .saturating_add(report.person_credits_compacted)
+                            .saturating_add(report.scan_job_targets)
+                            .saturating_add(report.terminal_job_items);
+                        mutated_since_maintenance =
+                            mutated_since_maintenance.saturating_add(round_mutations);
+                        if round_mutations > 0 {
                             tracing::info!(
                                 scan_jobs = report.scan_jobs,
                                 metadata_reidentify_jobs = report.metadata_reidentify_jobs,
@@ -1825,14 +3040,35 @@ impl Database {
                                 danmaku_match_jobs = report.danmaku_match_jobs,
                                 strm_probe_jobs = report.strm_probe_jobs,
                                 metadata_candidates = report.metadata_candidates,
+                                metadata_candidate_payloads_compacted =
+                                    report.metadata_candidate_payloads_compacted,
+                                metadata_image_attempts = report.metadata_image_attempts,
+                                media_stream_details_compacted =
+                                    report.media_stream_details_compacted,
+                                nfo_cache_json_compacted = report.nfo_cache_json_compacted,
+                                completeness_rows_compacted = report.completeness_rows_compacted,
+                                person_credits_compacted = report.person_credits_compacted,
                                 scan_job_targets = report.scan_job_targets,
+                                terminal_job_items = report.terminal_job_items,
+                                hit_budget = report.hit_budget,
                                 failed = report.failed.len(),
                                 "pruned expired task history"
                             );
                         }
+                        if !report.hit_budget
+                            && mutated_since_maintenance >= POST_RETENTION_MAINTENANCE_ROW_THRESHOLD
+                        {
+                            mutated_since_maintenance = 0;
+                            database
+                                .run_post_retention_maintenance(
+                                    POST_RETENTION_MAINTENANCE_MAX_ROUNDS,
+                                )
+                                .await;
+                        }
                     }
                     Err(error) => tracing::warn!(%error, "task history retention failed"),
                 }
+                tokio::time::sleep(next_delay).await;
             }
         });
     }
@@ -2137,6 +3373,929 @@ mod task_history_retention_tests {
             .fetch_one(&database.pool)
             .await?;
         assert_eq!(jobs, 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn retention_deletes_expired_deferred_and_completed_with_issues_reidentify_jobs()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let directory = tempfile::tempdir()?;
+        let database = Database::connect(&Config {
+            http_addr: "127.0.0.1:8097".parse()?,
+            config_dir: directory.path().join("config"),
+        })
+        .await?;
+        database
+            .query(
+                "INSERT INTO libraries (id, name, kind) VALUES ('retention-library', 'Retention', 'MOVIE')",
+            )
+            .execute(&database.pool)
+            .await?;
+        database
+            .query(
+                "INSERT INTO media_items (id, library_id, item_type, title, sort_title, identification_status)
+                 VALUES ('retention-item', 'retention-library', 'MOVIE', 'Retention', 'retention', 'LOCAL_CONFIRMED')",
+            )
+            .execute(&database.pool)
+            .await?;
+        let now = current_unix_timestamp();
+        database
+            .query(
+                "INSERT INTO metadata_reidentify_jobs (id, library_id, mode, status, created_at)
+                 VALUES ('old-deferred', 'retention-library', 'FILL_MISSING', 'DEFERRED', 1),
+                        ('old-issues', 'retention-library', 'FILL_MISSING', 'COMPLETED_WITH_ISSUES', 2),
+                        ('recent-deferred', 'retention-library', 'FILL_MISSING', 'DEFERRED', ?),
+                        ('old-running', 'retention-library', 'FILL_MISSING', 'RUNNING', 1)",
+            )
+            .bind(now)
+            .execute(&database.pool)
+            .await?;
+        database
+            .query(
+                "INSERT INTO metadata_reidentify_job_items (job_id, item_id, status)
+                 VALUES ('old-deferred', 'retention-item', 'FAILED'),
+                        ('old-issues', 'retention-item', 'FAILED'),
+                        ('recent-deferred', 'retention-item', 'FAILED'),
+                        ('old-running', 'retention-item', 'RUNNING')",
+            )
+            .execute(&database.pool)
+            .await?;
+
+        let report = database.prune_task_history(100, 10).await?;
+        assert!(report.failed.is_empty());
+        assert_eq!(report.metadata_reidentify_jobs, 2);
+
+        let remaining_jobs: Vec<String> = database
+            .query_scalar("SELECT id FROM metadata_reidentify_jobs ORDER BY id")
+            .fetch_all(&database.pool)
+            .await?;
+        assert_eq!(
+            remaining_jobs,
+            vec!["old-running".to_owned(), "recent-deferred".to_owned()]
+        );
+        let remaining_items: Vec<String> = database
+            .query_scalar("SELECT job_id FROM metadata_reidentify_job_items ORDER BY job_id")
+            .fetch_all(&database.pool)
+            .await?;
+        assert_eq!(
+            remaining_items,
+            vec!["old-running".to_owned(), "recent-deferred".to_owned()]
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn retention_prunes_terminal_job_item_tables_without_touching_active_or_retryable_rows()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let directory = tempfile::tempdir()?;
+        let database = Database::connect(&Config {
+            http_addr: "127.0.0.1:8097".parse()?,
+            config_dir: directory.path().join("config"),
+        })
+        .await?;
+        database
+            .query(
+                "INSERT INTO libraries (id, name, kind) VALUES ('retention-library', 'Retention', 'MOVIE')",
+            )
+            .execute(&database.pool)
+            .await?;
+        database
+            .query(
+                "INSERT INTO library_roots (id, library_id, canonical_path, display_path, is_available, is_writable)
+                 VALUES ('root-1', 'retention-library', '/media', '/media', 1, 1)",
+            )
+            .execute(&database.pool)
+            .await?;
+        database
+            .query(
+                "INSERT INTO media_items (id, library_id, item_type, title, sort_title, identification_status)
+                 VALUES ('item-1', 'retention-library', 'MOVIE', 'Movie 1', 'movie 1', 'LOCAL_CONFIRMED'),
+                        ('item-2', 'retention-library', 'MOVIE', 'Movie 2', 'movie 2', 'LOCAL_CONFIRMED')",
+            )
+            .execute(&database.pool)
+            .await?;
+        database
+            .query(
+                "INSERT INTO media_sources (id, item_id, source_kind)
+                 VALUES ('source-1', 'item-1', 'LOCAL_FILE'),
+                        ('source-2', 'item-2', 'LOCAL_FILE')",
+            )
+            .execute(&database.pool)
+            .await?;
+        let now = current_unix_timestamp();
+
+        // 1. Scan jobs: completed idle vs completed postprocessing vs running
+        database
+            .query(
+                "INSERT INTO scan_jobs (id, library_id, job_type, status, scan_phase, generation, created_at)
+                 VALUES ('scan-done', 'retention-library', 'RECONCILE_LIBRARY', 'COMPLETED', 'IDLE', 'g1', ?),
+                        ('scan-post', 'retention-library', 'RECONCILE_LIBRARY', 'COMPLETED', 'POSTPROCESSING', 'g2', ?),
+                        ('scan-run', 'retention-library', 'RECONCILE_LIBRARY', 'RUNNING', 'IDLE', 'g3', ?)",
+            )
+            .bind(now)
+            .bind(now)
+            .bind(now)
+            .execute(&database.pool)
+            .await?;
+        database
+            .query(
+                "INSERT INTO scan_job_processed_media_items (job_id, media_item_id)
+                 VALUES ('scan-done', 'item-1'),
+                        ('scan-post', 'item-1'),
+                        ('scan-run', 'item-1')",
+            )
+            .execute(&database.pool)
+            .await?;
+        database
+            .query(
+                "INSERT INTO scan_job_file_changes (job_id, library_root_id, relative_path, change_kind, processing_state)
+                 VALUES ('scan-done', 'root-1', 'a.mkv', 'ADD', 'DONE'),
+                        ('scan-post', 'root-1', 'b.mkv', 'ADD', 'PENDING'),
+                        ('scan-run', 'root-1', 'c.mkv', 'ADD', 'PENDING')",
+            )
+            .execute(&database.pool)
+            .await?;
+
+        // 2. Chapter detection jobs: failed (terminal) vs running
+        database
+            .query(
+                "INSERT INTO chapter_detection_jobs (
+                     id, library_id, plugin_id, status, concurrency,
+                     intro_window_seconds, credits_window_seconds, match_threshold, created_at
+                 )
+                 VALUES ('chap-failed', 'retention-library', 'plugin-1', 'FAILED', 1, 60, 60, 0.8, ?),
+                        ('chap-run', 'retention-library', 'plugin-1', 'RUNNING', 1, 60, 60, 0.8, ?)",
+            )
+            .bind(now)
+            .bind(now)
+            .execute(&database.pool)
+            .await?;
+        database
+            .query(
+                "INSERT INTO chapter_detection_job_items (job_id, source_id, item_id, season_id, source_fingerprint, status)
+                 VALUES ('chap-failed', 'source-1', 'item-1', 'item-1', X'01', 'FAILED'),
+                        ('chap-run', 'source-1', 'item-1', 'item-1', X'01', 'PENDING')",
+            )
+            .execute(&database.pool)
+            .await?;
+
+        // 3. Danmaku match jobs: bulk failed (prunable), manual failed (keep for retry),
+        //    single-item sweep failed (keep for retry), running (keep)
+        database
+            .query(
+                "INSERT INTO danmaku_match_jobs (id, library_id, kind, status, concurrency, total_count, created_at)
+                 VALUES ('dm-bulk-failed', 'retention-library', 'SWEEP', 'FAILED', 1, 2, ?),
+                        ('dm-manual-failed', 'retention-library', 'MANUAL', 'FAILED', 1, 1, ?),
+                        ('dm-single-failed', 'retention-library', 'SWEEP', 'FAILED', 1, 1, ?),
+                        ('dm-run', 'retention-library', 'SWEEP', 'RUNNING', 1, 2, ?)",
+            )
+            .bind(now)
+            .bind(now)
+            .bind(now)
+            .bind(now)
+            .execute(&database.pool)
+            .await?;
+        database
+            .query(
+                "INSERT INTO danmaku_match_job_items (id, job_id, media_source_id, status)
+                 VALUES ('dm-i1', 'dm-bulk-failed', 'source-1', 'SKIPPED'),
+                        ('dm-i2', 'dm-bulk-failed', 'source-2', 'FAILED'),
+                        ('dm-i3', 'dm-manual-failed', 'source-1', 'FAILED'),
+                        ('dm-i4', 'dm-single-failed', 'source-1', 'FAILED'),
+                        ('dm-i5', 'dm-run', 'source-1', 'PENDING')",
+            )
+            .execute(&database.pool)
+            .await?;
+
+        // 4. Metadata reidentify jobs: completed (prunable items) vs failed (keep items for retry)
+        database
+            .query(
+                "INSERT INTO metadata_reidentify_jobs (id, library_id, mode, status, created_at)
+                 VALUES ('reid-done', 'retention-library', 'FILL_MISSING', 'COMPLETED', ?),
+                        ('reid-failed', 'retention-library', 'FILL_MISSING', 'FAILED', ?)",
+            )
+            .bind(now)
+            .bind(now)
+            .execute(&database.pool)
+            .await?;
+        database
+            .query(
+                "INSERT INTO metadata_reidentify_job_items (job_id, item_id, status)
+                 VALUES ('reid-done', 'item-1', 'COMPLETED'),
+                        ('reid-failed', 'item-1', 'COMPLETED'),
+                        ('reid-failed', 'item-2', 'FAILED')",
+            )
+            .execute(&database.pool)
+            .await?;
+
+        let report = database
+            .prune_task_history(14 * SECONDS_PER_DAY, 100)
+            .await?;
+        assert!(report.failed.is_empty());
+        assert_eq!(report.terminal_job_items, 7);
+
+        let proc_remaining: Vec<String> = database
+            .query_scalar("SELECT job_id FROM scan_job_processed_media_items ORDER BY job_id")
+            .fetch_all(&database.pool)
+            .await?;
+        assert_eq!(proc_remaining, vec!["scan-run".to_owned()]);
+
+        let changes_remaining: Vec<String> = database
+            .query_scalar("SELECT job_id FROM scan_job_file_changes ORDER BY job_id")
+            .fetch_all(&database.pool)
+            .await?;
+        assert_eq!(
+            changes_remaining,
+            vec!["scan-post".to_owned(), "scan-run".to_owned()]
+        );
+
+        let chap_remaining: Vec<String> = database
+            .query_scalar("SELECT job_id FROM chapter_detection_job_items ORDER BY job_id")
+            .fetch_all(&database.pool)
+            .await?;
+        assert_eq!(chap_remaining, vec!["chap-run".to_owned()]);
+
+        let dm_remaining: Vec<String> = database
+            .query_scalar("SELECT id FROM danmaku_match_job_items ORDER BY id")
+            .fetch_all(&database.pool)
+            .await?;
+        assert_eq!(
+            dm_remaining,
+            vec!["dm-i3".to_owned(), "dm-i4".to_owned(), "dm-i5".to_owned()]
+        );
+
+        let reid_remaining: Vec<String> = database
+            .query_scalar(
+                "SELECT job_id || ':' || item_id FROM metadata_reidentify_job_items ORDER BY job_id, item_id",
+            )
+            .fetch_all(&database.pool)
+            .await?;
+        assert_eq!(
+            reid_remaining,
+            vec![
+                "reid-failed:item-1".to_owned(),
+                "reid-failed:item-2".to_owned()
+            ]
+        );
+
+        // Parent summary rows remain intact during the retention window.
+        let dm_jobs: i64 = database
+            .query_scalar("SELECT COUNT(*) FROM danmaku_match_jobs")
+            .fetch_one(&database.pool)
+            .await?;
+        assert_eq!(dm_jobs, 4);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn retention_compacts_selected_candidate_payloads_and_prunes_settled_image_attempts()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let directory = tempfile::tempdir()?;
+        let database = Database::connect(&Config {
+            http_addr: "127.0.0.1:8097".parse()?,
+            config_dir: directory.path().join("config"),
+        })
+        .await?;
+        database
+            .query(
+                "INSERT INTO libraries (id, name, kind) VALUES ('retention-library', 'Retention', 'MOVIE')",
+            )
+            .execute(&database.pool)
+            .await?;
+        database
+            .query(
+                "INSERT INTO media_items (id, library_id, item_type, title, sort_title, identification_status)
+                 VALUES ('item-1', 'retention-library', 'MOVIE', 'Movie 1', 'movie 1', 'LOCAL_CONFIRMED'),
+                        ('item-2', 'retention-library', 'MOVIE', 'Movie 2', 'movie 2', 'LOCAL_CONFIRMED')",
+            )
+            .execute(&database.pool)
+            .await?;
+        let now = current_unix_timestamp();
+        database
+            .query(
+                "INSERT INTO metadata_candidates (
+                     id, item_id, provider, provider_id, candidate_json, score, status, created_at, updated_at
+                 ) VALUES
+                     ('selected-fat', 'item-1', 'TMDB', '10', '{\"title\":\"Big Payload\"}', 95, 'SELECTED', 1, 1),
+                     ('selected-fresh', 'item-2', 'TMDB', '12', '{\"title\":\"Fresh Enrichment Payload\"}', 96, 'SELECTED', ?, ?),
+                     ('pending-fat', 'item-1', 'TMDB', '11', '{\"title\":\"Pending Payload\"}', 80, 'PENDING', ?, ?)",
+            )
+            .bind(now)
+            .bind(now)
+            .bind(now)
+            .bind(now)
+            .execute(&database.pool)
+            .await?;
+        database
+            .query(
+                "INSERT INTO metadata_image_attempts (
+                     item_id, image_type, candidate_key, status, attempt_count,
+                     last_attempt_at, next_retry_at, claimed_until, updated_at
+                 ) VALUES
+                     ('item-1', 'POSTER', 'old-avail', 'AVAILABLE', 1, 1, NULL, NULL, 1),
+                     ('item-1', 'POSTER', 'fresh-avail', 'AVAILABLE', 1, ?, NULL, NULL, ?),
+                     ('item-1', 'POSTER', 'old-failed', 'FAILED', 2, 1, 10, NULL, 1),
+                     ('item-1', 'POSTER', 'cooling-failed', 'FAILED', 2, ?, ?, NULL, ?),
+                     ('item-1', 'FANART', 'unavail', 'UNAVAILABLE', 1, 1, NULL, NULL, 1),
+                     ('item-1', 'LOGO', 'running', 'RUNNING', 1, ?, NULL, ?, ?)",
+            )
+            .bind(now)
+            .bind(now)
+            .bind(now)
+            .bind(now + 3_600)
+            .bind(now)
+            .bind(now)
+            .bind(now + 300)
+            .bind(now)
+            .execute(&database.pool)
+            .await?;
+
+        let report = database.prune_task_history(100, 10).await?;
+        assert!(report.failed.is_empty());
+        assert_eq!(report.metadata_candidate_payloads_compacted, 1);
+        assert_eq!(report.metadata_image_attempts, 2);
+
+        let selected_json: String = database
+            .query_scalar(
+                "SELECT candidate_json FROM metadata_candidates WHERE id = 'selected-fat'",
+            )
+            .fetch_one(&database.pool)
+            .await?;
+        let fresh_selected_json: String = database
+            .query_scalar(
+                "SELECT candidate_json FROM metadata_candidates WHERE id = 'selected-fresh'",
+            )
+            .fetch_one(&database.pool)
+            .await?;
+        let pending_json: String = database
+            .query_scalar("SELECT candidate_json FROM metadata_candidates WHERE id = 'pending-fat'")
+            .fetch_one(&database.pool)
+            .await?;
+        assert_eq!(selected_json, "{}");
+        assert_eq!(
+            fresh_selected_json,
+            "{\"title\":\"Fresh Enrichment Payload\"}"
+        );
+        assert_eq!(pending_json, "{\"title\":\"Pending Payload\"}");
+
+        let remaining_attempts: Vec<String> = database
+            .query_scalar(
+                "SELECT candidate_key FROM metadata_image_attempts ORDER BY candidate_key",
+            )
+            .fetch_all(&database.pool)
+            .await?;
+        assert_eq!(
+            remaining_attempts,
+            vec![
+                "cooling-failed".to_owned(),
+                "fresh-avail".to_owned(),
+                "running".to_owned(),
+                "unavail".to_owned(),
+            ]
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn retention_compacts_legacy_media_stream_details_once_and_marks_cursor_done()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let directory = tempfile::tempdir()?;
+        let database = Database::connect(&Config {
+            http_addr: "127.0.0.1:8097".parse()?,
+            config_dir: directory.path().join("config"),
+        })
+        .await?;
+        database
+            .query(
+                "INSERT INTO libraries (id, name, kind) VALUES ('retention-library', 'Retention', 'MOVIE')",
+            )
+            .execute(&database.pool)
+            .await?;
+        database
+            .query(
+                "INSERT INTO media_items (id, library_id, item_type, title, sort_title, identification_status)
+                 VALUES ('item-1', 'retention-library', 'MOVIE', 'Movie 1', 'movie 1', 'LOCAL_CONFIRMED')",
+            )
+            .execute(&database.pool)
+            .await?;
+        database
+            .query(
+                "INSERT INTO media_sources (id, item_id, source_kind)
+                 VALUES ('source-1', 'item-1', 'LOCAL_FILE')",
+            )
+            .execute(&database.pool)
+            .await?;
+        database
+            .query(
+                "INSERT INTO media_streams (id, media_source_id, stream_index, stream_type, codec, details_json)
+                 VALUES
+                     ('s1', 'source-1', 0, 'AUDIO', 'aac', '{\"AverageFrameRate\":\"0/0\",\"BitRate\":\"384000\",\"RealFrameRate\":\"0/0\"}'),
+                     ('s2', 'source-1', 1, 'SUBTITLE', 'subrip', '{\"ExtendedVideoType\":\"None\",\"IsInterlaced\":false}')",
+            )
+            .execute(&database.pool)
+            .await?;
+
+        let first = database.prune_task_history(100, 10).await?;
+        assert!(first.failed.is_empty());
+        assert_eq!(first.media_stream_details_compacted, 2);
+
+        let audio_json: Option<String> = database
+            .query_scalar("SELECT details_json FROM media_streams WHERE id = 's1'")
+            .fetch_one(&database.pool)
+            .await?;
+        let subtitle_json: Option<String> = database
+            .query_scalar("SELECT details_json FROM media_streams WHERE id = 's2'")
+            .fetch_one(&database.pool)
+            .await?;
+        assert_eq!(audio_json.as_deref(), Some("{\"BitRate\":\"384000\"}"));
+        assert_eq!(subtitle_json, None);
+
+        // Second pass skips immediately via the persisted COMPLETED cursor.
+        let second = database.prune_task_history(100, 10).await?;
+        assert!(second.failed.is_empty());
+        assert_eq!(second.media_stream_details_compacted, 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn retention_prunes_expired_emby_migration_item_matches_while_keeping_parent_job()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let directory = tempfile::tempdir()?;
+        let database = Database::connect(&Config {
+            http_addr: "127.0.0.1:8097".parse()?,
+            config_dir: directory.path().join("config"),
+        })
+        .await?;
+        let now = current_unix_timestamp();
+        database
+            .query(
+                "INSERT INTO users (id, username_normalized, display_name, password_hash, is_admin)
+                 VALUES ('admin-1', 'admin', 'Admin', 'hash', 1)",
+            )
+            .execute(&database.pool)
+            .await?;
+        database
+            .query(
+                "INSERT INTO emby_migration_jobs (
+                     id, plugin_id, created_by_user_id, source_label, source_base_url,
+                     secret_ref, status, phase, dry_run, merge_policy, created_at, updated_at, finished_at
+                 ) VALUES
+                     ('mig-old', 'plugin', 'admin-1', 'old', 'https://example.invalid', 'secret', 'COMPLETED', 'FINALIZING', 0, 'MERGE', 1, 1, 1),
+                     ('mig-recent', 'plugin', 'admin-1', 'recent', 'https://example.invalid', 'secret', 'COMPLETED', 'FINALIZING', 0, 'MERGE', ?, ?, ?),
+                     ('mig-running', 'plugin', 'admin-1', 'run', 'https://example.invalid', 'secret', 'RUNNING', 'MATCHING', 0, 'MERGE', 1, 1, NULL)",
+            )
+            .bind(now)
+            .bind(now)
+            .bind(now)
+            .execute(&database.pool)
+            .await?;
+        database
+            .query(
+                "INSERT INTO emby_migration_item_matches (
+                     job_id, emby_item_id, emby_item_type, match_method, status, detail_json
+                 ) VALUES
+                     ('mig-old', 'e1', 'Movie', 'TMDB_ID', 'MATCHED', '{\"big\":true}'),
+                     ('mig-recent', 'e2', 'Movie', 'TMDB_ID', 'MATCHED', '{\"big\":true}'),
+                     ('mig-running', 'e3', 'Movie', 'TMDB_ID', 'MATCHED', '{\"big\":true}')",
+            )
+            .execute(&database.pool)
+            .await?;
+
+        let report = database.prune_task_history(100, 10).await?;
+        assert!(report.failed.is_empty());
+        assert_eq!(report.terminal_job_items, 1);
+
+        let remaining_matches: Vec<String> = database
+            .query_scalar("SELECT job_id FROM emby_migration_item_matches ORDER BY job_id")
+            .fetch_all(&database.pool)
+            .await?;
+        assert_eq!(
+            remaining_matches,
+            vec!["mig-recent".to_owned(), "mig-running".to_owned()]
+        );
+        // Parent migration audit record stays intact until the 90-day account-record purge.
+        let job_count: i64 = database
+            .query_scalar("SELECT COUNT(*) FROM emby_migration_jobs")
+            .fetch_one(&database.pool)
+            .await?;
+        assert_eq!(job_count, 3);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn retention_compacts_legacy_nfo_cache_json_once_and_marks_cursor_done()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let directory = tempfile::tempdir()?;
+        let config = Config {
+            http_addr: "127.0.0.1:0".parse()?,
+            config_dir: directory.path().join("config"),
+        };
+        let database = Database::connect(&config).await?;
+        database
+            .query("INSERT INTO libraries (id, name, kind) VALUES ('lib-1', 'Movies', 'MOVIE')")
+            .execute(&database.pool)
+            .await?;
+        database
+            .query(
+                "INSERT INTO media_items (id, library_id, item_type, title, sort_title, identification_status)
+                 VALUES
+                     ('item-a', 'lib-1', 'MOVIE', 'A', 'a', 'ONLINE_CONFIRMED'),
+                     ('item-b', 'lib-1', 'MOVIE', 'B', 'b', 'ONLINE_CONFIRMED')",
+            )
+            .execute(&database.pool)
+            .await?;
+        let fingerprint = [9_u8; 32];
+        let legacy_json = serde_json::json!({
+            "schemaVersion": 2,
+            "semanticFingerprint": fingerprint.to_vec(),
+            "relationFingerprint": fingerprint.to_vec(),
+            "details": {
+                "rating": 7.5,
+                "votes": null,
+                "tagline": null,
+                "premiered": null,
+                "releaseDate": null,
+                "runtime": null,
+                "status": null,
+                "originalLanguage": null,
+                "aired": null,
+                "lastAirDate": null,
+                "website": null,
+                "setName": null,
+                "setId": null,
+                "certification": null,
+                "countries": [],
+                "genres": ["Sci-Fi"],
+                "studios": [],
+                "tags": [],
+                "providerIds": {},
+                "directors": [],
+                "writers": [],
+                "seasonNumber": null,
+                "episodeNumber": null,
+                "trailers": []
+            }
+        })
+        .to_string();
+        let compact_json = crate::application::nfo::encode_local_nfo_cache(
+            &crate::application::nfo::LocalNfoDetails {
+                rating: Some(8.0),
+                ..Default::default()
+            },
+            Some(&fingerprint),
+            Some(&fingerprint),
+        )?;
+        database
+            .query(
+                "INSERT INTO media_item_nfo_cache (item_id, fingerprint, json, bytes)
+                 VALUES ('item-a', ?, ?, ?), ('item-b', ?, ?, ?)",
+            )
+            .bind(fingerprint.to_vec())
+            .bind(&legacy_json)
+            .bind(legacy_json.len() as i64)
+            .bind(fingerprint.to_vec())
+            .bind(&compact_json)
+            .bind(compact_json.len() as i64)
+            .execute(&database.pool)
+            .await?;
+
+        let first = database.prune_task_history(100, 10).await?;
+        assert!(first.failed.is_empty());
+        assert_eq!(first.nfo_cache_json_compacted, 1);
+
+        let (stored_json, stored_bytes): (String, i64) = database
+            .query_as("SELECT json, bytes FROM media_item_nfo_cache WHERE item_id = 'item-a'")
+            .fetch_one(&database.pool)
+            .await?;
+        assert!(stored_json.len() * 2 < legacy_json.len());
+        assert_eq!(stored_bytes, stored_json.len() as i64);
+        let decoded = crate::application::nfo::local_nfo_details_from_cache_json(&stored_json)
+            .expect("compacted nfo cache must decode cleanly");
+        assert_eq!(decoded.rating, Some(7.5));
+        assert_eq!(decoded.genres, vec!["Sci-Fi".to_owned()]);
+
+        let cursor: Option<String> = database
+            .query_scalar("SELECT value FROM lux_meta WHERE key = ?")
+            .bind(NFO_CACHE_JSON_COMPACTION_CURSOR)
+            .fetch_one(&database.pool)
+            .await?;
+        assert_eq!(cursor.as_deref(), Some(NFO_CACHE_JSON_COMPACTION_DONE));
+
+        let second = database.prune_task_history(100, 10).await?;
+        assert_eq!(second.nfo_cache_json_compacted, 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn retention_deduplicates_legacy_plugin_no_image_attempts_and_keeps_canonical_rows()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let directory = tempfile::tempdir()?;
+        let config = Config {
+            http_addr: "127.0.0.1:0".parse()?,
+            config_dir: directory.path().join("config"),
+        };
+        let database = Database::connect(&config).await?;
+        database
+            .query(
+                "INSERT INTO libraries (id, name, kind, scraper_id)
+                 VALUES ('lib-1', 'Shows', 'SERIES', 'org.lux.tmdb')",
+            )
+            .execute(&database.pool)
+            .await?;
+        database
+            .query(
+                "INSERT INTO media_items (
+                     id, library_id, item_type, title, sort_title, identification_status,
+                     series_id, provider_ids_json, metadata_scraper_id
+                 ) VALUES
+                     ('series-1', 'lib-1', 'SERIES', 'Show', 'show', 'ONLINE_CONFIRMED', NULL, '{\"tmdb\":\"42\"}', 'org.lux.tmdb'),
+                     ('ep-1', 'lib-1', 'EPISODE', 'Ep 1', 'ep 1', 'ONLINE_CONFIRMED', 'series-1', '{}', 'org.lux.tmdb')",
+            )
+            .execute(&database.pool)
+            .await?;
+        let canonical_key =
+            crate::application::images::image_no_candidate_key("tmdb", "POSTER", "42");
+        let duplicate_plugin_key =
+            crate::application::images::image_no_candidate_key("org.lux.tmdb", "POSTER", "42");
+        // A plugin key with NO canonical sibling must be preserved so negative-cache coverage is
+        // never lost.
+        let orphan_plugin_key =
+            crate::application::images::image_no_candidate_key("org.lux.tmdb", "BANNER", "42");
+        database
+            .query(
+                "INSERT INTO metadata_image_attempts (
+                     item_id, image_type, candidate_key, status, attempt_count, error_code, updated_at
+                 ) VALUES
+                     ('ep-1', 'POSTER', ?, 'UNAVAILABLE', 1, 'NO_IMAGE', 100),
+                     ('ep-1', 'POSTER', ?, 'UNAVAILABLE', 1, 'NO_IMAGE', 100),
+                     ('ep-1', 'BANNER', ?, 'UNAVAILABLE', 1, 'NO_IMAGE', 100)",
+            )
+            .bind(&canonical_key)
+            .bind(&duplicate_plugin_key)
+            .bind(&orphan_plugin_key)
+            .execute(&database.pool)
+            .await?;
+
+        let first = database.prune_task_history(100, 10).await?;
+        assert!(first.failed.is_empty());
+        assert_eq!(first.metadata_image_attempts, 1);
+
+        let remaining: Vec<(String, String)> = database
+            .query_as(
+                "SELECT image_type, candidate_key
+                 FROM metadata_image_attempts
+                 ORDER BY image_type, candidate_key",
+            )
+            .fetch_all(&database.pool)
+            .await?;
+        assert_eq!(
+            remaining,
+            vec![
+                ("BANNER".to_owned(), orphan_plugin_key),
+                ("POSTER".to_owned(), canonical_key),
+            ]
+        );
+        let cursor: Option<String> = database
+            .query_scalar("SELECT value FROM lux_meta WHERE key = ?")
+            .bind(IMAGE_ATTEMPTS_NO_IMAGE_DEDUP_CURSOR)
+            .fetch_one(&database.pool)
+            .await?;
+        assert_eq!(cursor.as_deref(), Some(IMAGE_ATTEMPTS_NO_IMAGE_DEDUP_DONE));
+
+        let second = database.prune_task_history(100, 10).await?;
+        assert_eq!(second.metadata_image_attempts, 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn retention_compacts_legacy_completeness_rows_into_one_snapshot_per_item()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let directory = tempfile::tempdir()?;
+        let config = Config {
+            http_addr: "127.0.0.1:0".parse()?,
+            config_dir: directory.path().join("config"),
+        };
+        let database = Database::connect(&config).await?;
+        database
+            .query("INSERT INTO libraries (id, name, kind) VALUES ('lib-1', 'Movies', 'MOVIE')")
+            .execute(&database.pool)
+            .await?;
+        database
+            .query(
+                "INSERT INTO media_items (id, library_id, item_type, title, sort_title, identification_status)
+                 VALUES
+                     ('item-compact', 'lib-1', 'MOVIE', 'Compact', 'compact', 'LOCAL_CONFIRMED'),
+                     ('item-running', 'lib-1', 'MOVIE', 'Running', 'running', 'LOCAL_CONFIRMED')",
+            )
+            .execute(&database.pool)
+            .await?;
+        let fp = b"completeness-fp-v1".to_vec();
+        database
+            .query(
+                "INSERT INTO item_metadata_completeness (
+                     item_id, capability, local_state, is_missing, input_fingerprint, checked_at
+                 ) VALUES
+                     ('item-compact', 'METADATA', 'READY', 0, ?, 100),
+                     ('item-compact', 'POSTER', 'READY', 1, ?, 101),
+                     ('item-compact', 'FANART', 'READY', 1, ?, 102),
+                     ('item-running', 'METADATA', 'READY', 0, ?, 100),
+                     ('item-running', 'POSTER', 'RUNNING', NULL, ?, NULL)",
+            )
+            .bind(&fp)
+            .bind(&fp)
+            .bind(&fp)
+            .bind(&fp)
+            .bind(&fp)
+            .execute(&database.pool)
+            .await?;
+
+        let first = database.prune_task_history(100, 10).await?;
+        assert!(first.failed.is_empty());
+        assert_eq!(first.completeness_rows_compacted, 3);
+
+        // `item-compact` moved cleanly to 1 snapshot row; `item-running` stayed untouched.
+        let legacy_compact: i64 = database
+            .query_scalar(
+                "SELECT COUNT(*) FROM item_metadata_completeness WHERE item_id = 'item-compact'",
+            )
+            .fetch_one(&database.pool)
+            .await?;
+        assert_eq!(legacy_compact, 0);
+        let legacy_running: i64 = database
+            .query_scalar(
+                "SELECT COUNT(*) FROM item_metadata_completeness WHERE item_id = 'item-running'",
+            )
+            .fetch_one(&database.pool)
+            .await?;
+        assert_eq!(legacy_running, 2);
+
+        let poster = database
+            .find_item_metadata_completeness("item-compact", "POSTER")
+            .await?
+            .expect("compacted poster must stay readable");
+        assert_eq!(poster.local_state, "READY");
+        assert_eq!(poster.is_missing, Some(true));
+        assert_eq!(poster.input_fingerprint.as_deref(), Some(fp.as_slice()));
+        let metadata = database
+            .find_item_metadata_completeness("item-compact", "METADATA")
+            .await?
+            .expect("compacted metadata must stay readable");
+        assert_eq!(metadata.is_missing, Some(false));
+        assert!(
+            database
+                .find_item_metadata_completeness("item-compact", "BANNER")
+                .await?
+                .is_none()
+        );
+
+        let missing_posters = database
+            .list_confirmed_missing_metadata("POSTER", None, 10)
+            .await?;
+        assert_eq!(missing_posters.len(), 1);
+        assert_eq!(missing_posters[0].item_id, "item-compact");
+
+        let second = database.prune_task_history(100, 10).await?;
+        assert_eq!(second.completeness_rows_compacted, 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn prune_task_history_reclaims_no_image_attempts_already_satisfied_by_item_images()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let directory = tempfile::tempdir()?;
+        let database = Database::connect(&Config {
+            http_addr: "127.0.0.1:0".parse()?,
+            config_dir: directory.path().join("config"),
+        })
+        .await?;
+        let old = current_unix_timestamp() - 48 * 60 * 60;
+        database
+            .query("INSERT INTO libraries (id, name, kind) VALUES ('lib-img', 'Movies', 'MOVIE')")
+            .execute(&database.pool)
+            .await?;
+        database
+            .query(
+                "INSERT INTO media_items (id, library_id, item_type, title, sort_title, identification_status)
+                 VALUES ('item-img', 'lib-img', 'MOVIE', 'Sample', 'sample', 'ONLINE_CONFIRMED')",
+            )
+            .execute(&database.pool)
+            .await?;
+        database
+            .query(
+                "INSERT INTO item_images (id, item_id, image_type, image_index, local_path, source, file_size)
+                 VALUES ('img-poster', 'item-img', 'POSTER', 0, 'images/poster.jpg', 'LOCAL', 1234)",
+            )
+            .execute(&database.pool)
+            .await?;
+        database
+            .query(
+                "INSERT INTO metadata_image_attempts
+                 (item_id, image_type, candidate_key, status, attempt_count, last_attempt_at, error_code, updated_at)
+                 VALUES
+                 ('item-img', 'POSTER', 'no-poster', 'UNAVAILABLE', 1, ?, 'NO_IMAGE', ?),
+                 ('item-img', 'FANART', 'no-fanart', 'UNAVAILABLE', 1, ?, 'NO_IMAGE', ?)",
+            )
+            .bind(old)
+            .bind(old)
+            .bind(old)
+            .bind(old)
+            .execute(&database.pool)
+            .await?;
+
+        let report = database.prune_task_history(30 * 86_400, 100).await?;
+        assert!(report.failed.is_empty(), "{:?}", report.failed);
+        assert_eq!(report.metadata_image_attempts, 1);
+
+        let remaining: Vec<String> = database
+            .query_scalar(
+                "SELECT image_type FROM metadata_image_attempts WHERE item_id = 'item-img'",
+            )
+            .fetch_all(&database.pool)
+            .await?;
+        assert_eq!(remaining, vec!["FANART"]);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn retention_compacts_legacy_person_credits_into_normalized_tables_and_preserves_reads()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let directory = tempfile::tempdir()?;
+        let database = Database::connect(&Config {
+            http_addr: "127.0.0.1:0".parse()?,
+            config_dir: directory.path().join("config"),
+        })
+        .await?;
+        database
+            .query("INSERT INTO libraries (id, name, kind) VALUES ('lib-pc', 'Shows', 'SERIES')")
+            .execute(&database.pool)
+            .await?;
+        database
+            .query(
+                "INSERT INTO media_items (id, library_id, item_type, title, sort_title, identification_status, has_available_source)
+                 VALUES
+                 ('ep-1', 'lib-pc', 'EPISODE', 'Ep 1', 'ep 1', 'ONLINE_CONFIRMED', 1),
+                 ('ep-2', 'lib-pc', 'EPISODE', 'Ep 2', 'ep 2', 'ONLINE_CONFIRMED', 1)",
+            )
+            .execute(&database.pool)
+            .await?;
+        database
+            .query(
+                "INSERT INTO person_credits (
+                    item_id, person_id, lux_person_id, person_type, person_name, provider, role,
+                    sort_order, biography, provider_ids_json, genres_json, tags_json,
+                    production_locations_json, taglines_json
+                 ) VALUES
+                 ('ep-1', 'p-100', 'lux-000100', 'Actor', '沈腾', 'douban', '主角', 0, '演员简介', '{}', '[]', '[]', '[]', '[]'),
+                 ('ep-2', 'p-100', 'lux-000100', 'Actor', '沈腾', 'douban', '主角', 0, NULL, '{}', '[]', '[]', '[]', '[]')",
+            )
+            .execute(&database.pool)
+            .await?;
+
+        let first = database.prune_task_history(30 * 86_400, 100).await?;
+        assert!(first.failed.is_empty(), "{:?}", first.failed);
+        assert_eq!(first.person_credits_compacted, 2);
+
+        let legacy_left: i64 = database
+            .query_scalar("SELECT COUNT(*) FROM person_credits")
+            .fetch_one(&database.pool)
+            .await?;
+        assert_eq!(legacy_left, 0);
+        let actor_rows: i64 = database
+            .query_scalar("SELECT COUNT(*) FROM person_credit_actors")
+            .fetch_one(&database.pool)
+            .await?;
+        let link_rows: i64 = database
+            .query_scalar("SELECT COUNT(*) FROM person_credit_links")
+            .fetch_one(&database.pool)
+            .await?;
+        assert_eq!(actor_rows, 1, "shared actor must be deduplicated to 1 row");
+        assert_eq!(link_rows, 2, "both episode links must be preserved");
+
+        let (credits, total) = database
+            .list_person_credits_for_library(
+                "lib-pc",
+                "Actor",
+                crate::storage::PersonListOptions {
+                    recursive: true,
+                    sort_by: crate::storage::PersonSort::Name,
+                    descending: false,
+                    offset: 0,
+                    limit: 10,
+                },
+            )
+            .await?;
+        assert_eq!(total, 1);
+        assert_eq!(credits[0].person_name, "沈腾");
+        assert_eq!(credits[0].biography.as_deref(), Some("演员简介"));
+        assert_eq!(credits[0].lux_person_id.as_deref(), Some("lux-000100"));
+
+        let item_ids = database
+            .list_person_credit_item_ids(&["lib-pc".to_owned()], "Actor", "lux-000100", None, 10)
+            .await?;
+        assert_eq!(item_ids, vec!["ep-1", "ep-2"]);
+
+        let second = database.prune_task_history(30 * 86_400, 100).await?;
+        assert_eq!(second.person_credits_compacted, 0);
         Ok(())
     }
 }

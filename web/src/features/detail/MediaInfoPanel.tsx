@@ -1,7 +1,7 @@
 import { useState } from "react";
 import type { MediaSource, MediaStream } from "../../lib/api/types";
 import { HorizontalScrollRail } from "../../components/layout/HorizontalScrollRail";
-import { mediaTypeLabel, runtimeLabel } from "../home/media-display";
+import { mediaTypeLabel, runtimeLabel } from "../../lib/media/display";
 
 const LANGUAGE_NAMES: Record<string, string> = {
   en: "英语",
@@ -38,7 +38,7 @@ export type MediaInfoPanelProps = {
 
 export function MediaInfoPanel(props: MediaInfoPanelProps) {
   return (
-    <section className="lux-media-info space-y-4" aria-labelledby="media-info-heading">
+    <section className="lux-media-info" aria-labelledby="media-info-heading">
       <MediaInfoContent {...props} showHeader />
     </section>
   );
@@ -77,16 +77,16 @@ export function MediaInfoContent({
   };
 
   return (
-    <div className="space-y-4">
+    <div className="lux-media-info-body">
       {showHeader ? (
-        <div className="flex flex-col sm:flex-row sm:items-baseline justify-between gap-2 pb-3">
-          <div className="flex items-baseline gap-3">
+        <div className="lux-media-info-header">
+          <div className="lux-media-info-header-lead">
             <div className="lux-media-nfo-media-heading">
-              <h3 id="media-file-heading" className="text-xl md:text-2xl font-bold text-white tracking-tight">媒体文件</h3>
+              <h3 id="media-file-heading">媒体文件</h3>
             </div>
             <span className="lux-section-heading-sub">MEDIA FILES</span>
             {compactSummaryValues.length ? (
-              <span id="media-source-pill" className="lux-media-file-summary is-compact text-xs text-[var(--lux-subtle)]">
+              <span id="media-source-pill" className="lux-media-file-summary is-compact">
                 {compactSummaryValues.join(" · ")}
                 {includeMetadataRows ? (
                   <>
@@ -98,41 +98,41 @@ export function MediaInfoContent({
               </span>
             ) : null}
           </div>
-          <span id="media-stream-count-badge" className="text-xs text-[var(--lux-subtle)]">
+          <span id="media-stream-count-badge" className="lux-media-info-stream-count">
             {streams.length ? `${streams.length} 条媒体轨` : "暂无轨道信息"}
           </span>
         </div>
       ) : null}
 
       {/* Quick Specs & File Facts Ribbon */}
-      <div className="lux-surface-panel lux-media-file-facts p-3.5 text-xs">
+      <div className="lux-surface-panel lux-media-file-facts">
         <div className="lux-media-file-facts-summary">
-          <div className="flex flex-wrap items-center gap-2.5">
+          <div className="lux-media-file-facts-list">
             {source.container ? (
-              <span id="fact-container" className="px-2 py-0.5 rounded bg-white/[0.06] text-white font-mono font-medium">
+              <span id="fact-container" className="lux-media-file-fact-container">
                 {source.container.toUpperCase()}
               </span>
             ) : null}
             {formatBytes(source.size) ? (
               <>
-                <span id="fact-size" className="text-[var(--lux-muted)]">{formatBytes(source.size)}</span>
-                <span className="text-[var(--lux-subtle)]">·</span>
+                <span id="fact-size" className="lux-media-file-fact-value">{formatBytes(source.size)}</span>
+                <span className="lux-media-file-fact-sep">·</span>
               </>
             ) : null}
             {formatBitrate(source.bitrate) ? (
               <>
-                <span id="fact-bitrate" className="text-[var(--lux-muted)]">{formatBitrate(source.bitrate)}</span>
-                <span className="text-[var(--lux-subtle)]">·</span>
+                <span id="fact-bitrate" className="lux-media-file-fact-value">{formatBitrate(source.bitrate)}</span>
+                <span className="lux-media-file-fact-sep">·</span>
               </>
             ) : null}
             {runtimeLabel(source.durationTicks) ? (
               <>
-                <span id="fact-runtime" className="text-[var(--lux-muted)]">{runtimeLabel(source.durationTicks)}</span>
-                <span className="text-[var(--lux-subtle)]">·</span>
+                <span id="fact-runtime" className="lux-media-file-fact-value">{runtimeLabel(source.durationTicks)}</span>
+                <span className="lux-media-file-fact-sep">·</span>
               </>
             ) : null}
             {source.sourceKind ? (
-              <span id="fact-source-kind" className="text-[var(--lux-muted)]">
+              <span id="fact-source-kind" className="lux-media-file-fact-value">
                 {source.sourceKind === "STRM_URL" ? "STRM 远程播放源" : "本地媒体文件"}
               </span>
             ) : null}
@@ -146,7 +146,7 @@ export function MediaInfoContent({
               className="lux-media-details-toggle"
             >
               <span>媒体源地址与技术详情</span>
-              <span id="url-drawer-chevron" className="text-[var(--lux-subtle)] transition-transform">
+              <span id="url-drawer-chevron" className="lux-media-details-chevron">
                 {showAddress ? "▲" : "▼"}
               </span>
             </button>
@@ -186,9 +186,9 @@ export function MediaInfoContent({
 
       {/* LUX NATIVE HORIZONTAL SCROLL RAIL (精修版横向排列) */}
       {streams.length ? (
-        <div className="relative group">
-          <HorizontalScrollRail className="lux-media-stream-rail overflow-x-auto pb-3 pt-1" ariaLabel="媒体轨道">
-            <div id="lux-stream-rail" className="lux-media-stream-grid flex flex-nowrap items-stretch gap-3 min-w-full">
+        <div className="lux-media-stream-rail-wrap">
+          <HorizontalScrollRail className="lux-media-stream-rail" ariaLabel="媒体轨道">
+            <div id="lux-stream-rail" className="lux-media-stream-grid">
               {streams.map((stream, idx) => (
                 <MediaStreamCard
                   key={`${stream.type ?? "stream"}-${stream.index}`}
@@ -232,24 +232,24 @@ function MediaStreamCard({
     <article className="lux-media-stream-card" aria-label={`${typeLabel}轨道 ${index + 1}`}>
       {/* Card Top: Heading & Badges */}
       <div className="lux-media-stream-heading">
-        <div className="lux-media-stream-heading-top flex items-center justify-between gap-2">
-          <span className="lux-media-stream-type text-xs font-semibold uppercase tracking-wider text-[var(--lux-silver-accent)]">
+        <div className="lux-media-stream-heading-top">
+          <span className="lux-media-stream-type">
             {typeLabel}
           </span>
-          <span className="lux-media-stream-index text-[11px] font-mono text-[var(--lux-subtle)]">
+          <span className="lux-media-stream-index">
             #{index + 1}
           </span>
         </div>
 
-        <h3 className="text-sm font-bold text-white mt-1 truncate" title={title}>
+        <h3 title={title}>
           {title}
         </h3>
 
-        <div className="lux-media-stream-badges flex flex-wrap gap-1 mt-2.5">
+        <div className="lux-media-stream-badges">
           {badges.map((b) => (
             <span
               key={b.label}
-              className={`lux-badge-pill text-[11px] py-0 px-1.5 ${b.accent ? "lux-badge-accent is-default" : ""}`}
+              className={`lux-badge-pill lux-media-stream-badge ${b.accent ? "lux-badge-accent is-default" : ""}`}
             >
               {b.label}
             </span>
@@ -259,13 +259,11 @@ function MediaStreamCard({
 
       {/* Card Bottom: Balanced Key-Value Rows */}
       {rows.length ? (
-        <div className="lux-media-stream-details grid gap-1 pt-3 mt-3 text-xs">
+        <div className="lux-media-stream-details">
           {rows.map(([label, value]) => (
-            <div key={label} className="lux-media-nfo-row flex items-center justify-between gap-2 py-0.5">
-              <span className="text-[var(--lux-subtle)] shrink-0">{label}</span>
-              <strong className="font-mono font-medium text-[var(--lux-text)] truncate text-right">
-                {value}
-              </strong>
+            <div key={label} className="lux-media-nfo-row">
+              <span>{label}</span>
+              <strong>{value}</strong>
             </div>
           ))}
         </div>

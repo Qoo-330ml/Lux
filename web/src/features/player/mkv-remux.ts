@@ -1,5 +1,6 @@
 import { Box, createFile } from "mp4box";
 import { copyBytes, type MatroskaTrack } from "./matroska-demuxer";
+import { startsWithStartCode } from "./mse-utils";
 
 type RemuxFile = ReturnType<typeof createFile>;
 
@@ -160,10 +161,6 @@ function concat(...arrays: Uint8Array[]) {
     offset += array.byteLength;
   }
   return output;
-}
-
-function startsWithStartCode(data: Uint8Array) {
-  return data.byteLength >= 4 && data[0] === 0 && data[1] === 0 && (data[2] === 1 || data[2] === 0 && data[3] === 1);
 }
 
 function findStartCode(data: Uint8Array, start: number) {

@@ -1,6 +1,8 @@
 import { useMutation, useQuery } from "@tanstack/react-query";
 import { useEffect, useRef, useState, type KeyboardEvent } from "react";
 import { api } from "../../lib/api/client";
+import { queryKeys } from "../../lib/api/query-keys";
+import { useDebouncedValue } from "../../lib/hooks/useDebouncedValue";
 import type {
   AdminAccountPreferenceCopyGroups,
   AdminAccountPreferenceCopyPreview,
@@ -30,7 +32,7 @@ const DEFAULT_GROUPS: AdminAccountPreferenceCopyGroups = {
 export function AdminUserPreferenceCopyDialog({ targets, onClose, onApplied }: Props) {
   const dialogRef = useRef<HTMLDivElement>(null);
   const [sourceSearchInput, setSourceSearchInput] = useState("");
-  const [sourceSearch, setSourceSearch] = useState("");
+  const sourceSearch = useDebouncedValue(sourceSearchInput.trim(), 250);
   const [sourceUserId, setSourceUserId] = useState("");
   const [groups, setGroups] = useState(DEFAULT_GROUPS);
   const [results, setResults] = useState<Array<{ userId: string; name: string; success: boolean; errorCode: string | null }> | null>(null);
@@ -38,7 +40,7 @@ export function AdminUserPreferenceCopyDialog({ targets, onClose, onApplied }: P
   const targetSnapshot = useState(() => targets)[0];
   const targetIds = targetSnapshot.map((target) => target.id);
   const sourceUsers = useQuery({
-    queryKey: ["admin", "users", "preference-copy-source", sourceSearch],
+    queryKey: queryKeys.adminUserPreferenceCopySource(sourceSearch),
     queryFn: () => api.adminUsers({
       page: 1,
       pageSize: 100,
@@ -49,7 +51,7 @@ export function AdminUserPreferenceCopyDialog({ targets, onClose, onApplied }: P
     }),
   });
   const libraryCatalog = useQuery({
-    queryKey: ["admin", "libraries"],
+    queryKey: queryKeys.adminLibraries,
     queryFn: () => api.adminLibraries(),
   });
   const libraryNames = new Map((libraryCatalog.data?.libraries ?? []).map((library) => [library.id, library.name]));
@@ -78,11 +80,6 @@ export function AdminUserPreferenceCopyDialog({ targets, onClose, onApplied }: P
       preview.reset();
     },
   });
-
-  useEffect(() => {
-    const timer = window.setTimeout(() => setSourceSearch(sourceSearchInput.trim()), 250);
-    return () => window.clearTimeout(timer);
-  }, [sourceSearchInput]);
 
   useEffect(() => {
     dialogRef.current?.querySelector<HTMLButtonElement>("[data-dialog-close]")?.focus();

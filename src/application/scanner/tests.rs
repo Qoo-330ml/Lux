@@ -1754,7 +1754,13 @@ async fn local_metadata_worker_persists_capability_missing()
         )
         .bind(&item_id)
         .fetch_one(database.pool())
-        .await?,
+        .await?
+            + sqlx::query_scalar::<_, i64>(
+                "SELECT COUNT(*) FROM item_metadata_completeness_snapshots WHERE item_id = ?",
+            )
+            .bind(&item_id)
+            .fetch_one(database.pool())
+            .await?,
         0,
         "a failed local NFO read cannot confirm missing capabilities"
     );
@@ -1792,27 +1798,21 @@ async fn local_metadata_worker_persists_capability_missing()
             .bind(library.id.to_string())
             .fetch_one(database.pool())
             .await?;
-            let poster: Option<(String, Option<i64>)> = sqlx::query_as(
-                "SELECT local_state, is_missing FROM item_metadata_completeness
-                     WHERE item_id = ? AND capability = 'POSTER'",
-            )
-            .bind(&item_id)
-            .fetch_optional(database.pool())
-            .await?;
-            let metadata: Option<(String, Option<i64>)> = sqlx::query_as(
-                "SELECT local_state, is_missing FROM item_metadata_completeness
-                     WHERE item_id = ? AND capability = 'METADATA'",
-            )
-            .bind(&item_id)
-            .fetch_optional(database.pool())
-            .await?;
+            let poster = database
+                .find_item_metadata_completeness(&item_id, "POSTER")
+                .await
+                .map_err(|error| sqlx::Error::Protocol(error.to_string()))?;
+            let metadata = database
+                .find_item_metadata_completeness(&item_id, "METADATA")
+                .await
+                .map_err(|error| sqlx::Error::Protocol(error.to_string()))?;
             if backfill_status == "COMPLETED"
-                && poster
-                    .as_ref()
-                    .is_some_and(|state| state == &("READY".to_owned(), Some(0)))
-                && metadata
-                    .as_ref()
-                    .is_some_and(|state| state == &("READY".to_owned(), Some(1)))
+                && poster.as_ref().is_some_and(|state| {
+                    state.local_state == "READY" && state.is_missing == Some(false)
+                })
+                && metadata.as_ref().is_some_and(|state| {
+                    state.local_state == "READY" && state.is_missing == Some(true)
+                })
             {
                 return Ok::<(), sqlx::Error>(());
             }
@@ -1854,17 +1854,14 @@ async fn local_metadata_worker_persists_capability_missing()
             .bind(&scan_job.id)
             .fetch_optional(database.pool())
             .await?;
-            let poster: Option<(String, Option<i64>)> = sqlx::query_as(
-                "SELECT local_state, is_missing FROM item_metadata_completeness
-                     WHERE item_id = ? AND capability = 'POSTER'",
-            )
-            .bind(&outbox_item_id)
-            .fetch_optional(database.pool())
-            .await?;
+            let poster = database
+                .find_item_metadata_completeness(&outbox_item_id, "POSTER")
+                .await
+                .map_err(|error| sqlx::Error::Protocol(error.to_string()))?;
             if batch_status.as_deref() == Some("COMPLETED")
-                && poster
-                    .as_ref()
-                    .is_some_and(|state| state == &("READY".to_owned(), Some(0)))
+                && poster.as_ref().is_some_and(|state| {
+                    state.local_state == "READY" && state.is_missing == Some(false)
+                })
             {
                 return Ok::<(), sqlx::Error>(());
             }
@@ -1970,15 +1967,15 @@ async fn local_metadata_backfill_is_local_only_with_unified_scraping_switch()
             .bind(library.id.to_string())
             .fetch_one(database.pool())
             .await?;
-            let completeness: i64 = sqlx::query_scalar(
-                "SELECT COUNT(*) FROM item_metadata_completeness
-                 WHERE item_id = ? AND capability = 'METADATA'
-                   AND local_state = 'READY'",
-            )
-            .bind(&item_id)
-            .fetch_one(database.pool())
-            .await?;
-            if status == "COMPLETED" && completeness == 1 {
+            let completeness = database
+                .find_item_metadata_completeness(&item_id, "METADATA")
+                .await
+                .map_err(|error| sqlx::Error::Protocol(error.to_string()))?;
+            if status == "COMPLETED"
+                && completeness
+                    .as_ref()
+                    .is_some_and(|state| state.local_state == "READY")
+            {
                 return Ok::<(), sqlx::Error>(());
             }
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
@@ -2081,16 +2078,13 @@ async fn local_metadata_skips_unreadable_images_without_stalling_batches_or_back
     .bind(&library_id)
     .fetch_one(database.pool())
     .await?;
-    assert_eq!(
-        sqlx::query_scalar::<_, i64>(
-            "SELECT COUNT(*) FROM item_metadata_completeness
-             WHERE item_id = ? AND capability = 'METADATA'
-               AND local_state = 'READY' AND is_missing = 1",
-        )
-        .bind(&backfill_item_id)
-        .fetch_one(database.pool())
-        .await?,
-        1,
+    let backfill_metadata = database
+        .find_item_metadata_completeness(&backfill_item_id, "METADATA")
+        .await?;
+    assert!(
+        backfill_metadata
+            .as_ref()
+            .is_some_and(|state| state.local_state == "READY" && state.is_missing == Some(true)),
         "a bad local image must not stop local metadata completeness"
     );
     let backfill_error: Option<String> = sqlx::query_scalar(
@@ -2138,16 +2132,13 @@ async fn local_metadata_skips_unreadable_images_without_stalling_batches_or_back
     .bind(&library_id)
     .fetch_one(database.pool())
     .await?;
-    assert_eq!(
-        sqlx::query_scalar::<_, i64>(
-            "SELECT COUNT(*) FROM item_metadata_completeness
-             WHERE item_id = ? AND capability = 'METADATA'
-               AND local_state = 'READY' AND is_missing = 1",
-        )
-        .bind(&outbox_item_id)
-        .fetch_one(database.pool())
-        .await?,
-        1,
+    let outbox_metadata = database
+        .find_item_metadata_completeness(&outbox_item_id, "METADATA")
+        .await?;
+    assert!(
+        outbox_metadata
+            .as_ref()
+            .is_some_and(|state| state.local_state == "READY" && state.is_missing == Some(true)),
         "a bad local image must not stop the new-item outbox batch"
     );
     let batch_error: Option<String> = sqlx::query_scalar(
@@ -2624,16 +2615,13 @@ async fn incremental_metadata_dispatch_uses_the_scan_job_policy_snapshot()
         vec!["SERIES", "SEASON", "EPISODE", "EPISODE"],
         "the incremental fixture must contain the episode hierarchy"
     );
-    assert_eq!(
-        sqlx::query_scalar::<_, i64>(
-            "SELECT COUNT(*) FROM item_metadata_completeness
-                 WHERE item_id = ? AND capability = 'METADATA'
-                   AND local_state = 'READY' AND is_missing = 1",
-        )
-        .bind(&incremental_item_id)
-        .fetch_one(database.pool())
-        .await?,
-        1,
+    let incremental_metadata = database
+        .find_item_metadata_completeness(&incremental_item_id, "METADATA")
+        .await?;
+    assert!(
+        incremental_metadata
+            .as_ref()
+            .is_some_and(|state| state.local_state == "READY" && state.is_missing == Some(true)),
         "incremental local metadata must persist missing episode metadata before online dispatch"
     );
     assert_eq!(
@@ -2784,38 +2772,37 @@ async fn incremental_metadata_dispatch_uses_the_scan_job_policy_snapshot()
     .bind(&library_id)
     .fetch_one(database.pool())
     .await?;
-    assert_eq!(
-        sqlx::query_scalar::<_, i64>(
-            "SELECT COUNT(*) FROM item_metadata_completeness
-                 WHERE item_id = ? AND capability = 'METADATA'
-                   AND local_state = 'READY' AND is_missing = 1",
-        )
-        .bind(&opted_out_item_id)
-        .fetch_one(database.pool())
-        .await?,
-        1,
+    let opted_out_metadata = database
+        .find_item_metadata_completeness(&opted_out_item_id, "METADATA")
+        .await?;
+    assert!(
+        opted_out_metadata
+            .as_ref()
+            .is_some_and(|state| state.local_state == "READY" && state.is_missing == Some(true)),
         "an opted-out incremental job still persists episode metadata missing state"
     );
+    let hierarchy_ids: Vec<String> = sqlx::query_scalar(
+        "SELECT id FROM media_items WHERE id = ?
+         UNION SELECT parent_id FROM media_items WHERE id = ? AND parent_id IS NOT NULL
+         UNION SELECT series_id FROM media_items WHERE id = ? AND series_id IS NOT NULL",
+    )
+    .bind(&opted_out_item_id)
+    .bind(&opted_out_item_id)
+    .bind(&opted_out_item_id)
+    .fetch_all(database.pool())
+    .await?;
+    let mut ready_missing_hierarchy = 0_i64;
+    for hierarchy_id in &hierarchy_ids {
+        if database
+            .find_item_metadata_completeness(hierarchy_id, "METADATA")
+            .await?
+            .is_some_and(|state| state.local_state == "READY" && state.is_missing == Some(true))
+        {
+            ready_missing_hierarchy += 1;
+        }
+    }
     assert_eq!(
-        sqlx::query_scalar::<_, i64>(
-            "SELECT COUNT(DISTINCT item.id) FROM media_items item
-                 JOIN item_metadata_completeness completeness ON completeness.item_id = item.id
-                 WHERE item.library_id = ? AND item.item_type IN ('SERIES', 'SEASON', 'EPISODE')
-                   AND item.id IN (
-                       SELECT id FROM media_items WHERE id = ?
-                       UNION SELECT parent_id FROM media_items WHERE id = ?
-                       UNION SELECT series_id FROM media_items WHERE id = ?
-                   )
-                   AND completeness.capability = 'METADATA'
-                   AND completeness.local_state = 'READY' AND completeness.is_missing = 1",
-        )
-        .bind(&library_id)
-        .bind(&opted_out_item_id)
-        .bind(&opted_out_item_id)
-        .bind(&opted_out_item_id)
-        .fetch_one(database.pool())
-        .await?,
-        3,
+        ready_missing_hierarchy, 3,
         "an opted-out incremental scan still records local missing metadata for the hierarchy"
     );
     assert_eq!(

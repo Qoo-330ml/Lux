@@ -10,7 +10,6 @@ use tokio::{fs, io::AsyncWriteExt, process::Command, sync::Mutex as AsyncMutex};
 
 use crate::{
     application::libraries::LibraryService,
-    config::DatabaseBackend,
     observability::resources::{ResourceMetrics, ResourceSnapshot},
     storage::{Database, DatabasePoolSnapshot},
 };
@@ -82,6 +81,11 @@ pub enum AdminHealthError {
 }
 
 #[derive(Debug, Serialize)]
+#[cfg_attr(feature = "ts-bindings", derive(ts_rs::TS))]
+#[cfg_attr(
+    feature = "ts-bindings",
+    ts(export, export_to = "web/src/lib/api/generated/")
+)]
 #[serde(rename_all = "camelCase")]
 pub struct AdminHealthReport {
     status: &'static str,
@@ -102,11 +106,21 @@ impl AdminHealthReport {
 }
 
 #[derive(Debug, Serialize)]
+#[cfg_attr(feature = "ts-bindings", derive(ts_rs::TS))]
+#[cfg_attr(
+    feature = "ts-bindings",
+    ts(export, export_to = "web/src/lib/api/generated/")
+)]
 struct AdminHealthRuntime {
     seconds: u64,
 }
 
 #[derive(Debug, Serialize)]
+#[cfg_attr(feature = "ts-bindings", derive(ts_rs::TS))]
+#[cfg_attr(
+    feature = "ts-bindings",
+    ts(export, export_to = "web/src/lib/api/generated/")
+)]
 #[serde(rename_all = "camelCase")]
 struct AdminHealthDatabase {
     status: &'static str,
@@ -117,6 +131,11 @@ struct AdminHealthDatabase {
 }
 
 #[derive(Debug, Serialize)]
+#[cfg_attr(feature = "ts-bindings", derive(ts_rs::TS))]
+#[cfg_attr(
+    feature = "ts-bindings",
+    ts(export, export_to = "web/src/lib/api/generated/")
+)]
 #[serde(rename_all = "camelCase")]
 struct AdminHealthDatabasePool {
     max_connections: u32,
@@ -127,17 +146,32 @@ struct AdminHealthDatabasePool {
 }
 
 #[derive(Debug, Serialize)]
+#[cfg_attr(feature = "ts-bindings", derive(ts_rs::TS))]
+#[cfg_attr(
+    feature = "ts-bindings",
+    ts(export, export_to = "web/src/lib/api/generated/")
+)]
 struct AdminHealthConfig {
     available: bool,
     writable: bool,
 }
 
 #[derive(Debug, Serialize)]
+#[cfg_attr(feature = "ts-bindings", derive(ts_rs::TS))]
+#[cfg_attr(
+    feature = "ts-bindings",
+    ts(export, export_to = "web/src/lib/api/generated/")
+)]
 struct AdminHealthAvailability {
     available: bool,
 }
 
 #[derive(Debug, Serialize)]
+#[cfg_attr(feature = "ts-bindings", derive(ts_rs::TS))]
+#[cfg_attr(
+    feature = "ts-bindings",
+    ts(export, export_to = "web/src/lib/api/generated/")
+)]
 #[serde(rename_all = "camelCase")]
 struct AdminHealthJobs {
     scan_running: i64,
@@ -146,6 +180,11 @@ struct AdminHealthJobs {
 }
 
 #[derive(Debug, Serialize)]
+#[cfg_attr(feature = "ts-bindings", derive(ts_rs::TS))]
+#[cfg_attr(
+    feature = "ts-bindings",
+    ts(export, export_to = "web/src/lib/api/generated/")
+)]
 #[serde(rename_all = "camelCase")]
 struct AdminHealthLibrary {
     id: String,
@@ -223,10 +262,7 @@ pub async fn admin_health_report(
         .await
         .map_err(|_| AdminHealthError::MetadataJobsUnavailable)?
         .len();
-    let (database_backend, journal_mode) = match database.backend() {
-        DatabaseBackend::Sqlite => ("SQLITE", "wal"),
-        DatabaseBackend::Postgres => ("POSTGRESQL", ""),
-    };
+    let (database_backend, journal_mode) = database.health_backend_info();
     let status = if probes.database_writable
         && probes.config_available
         && probes.config_writable

@@ -329,11 +329,7 @@ impl Database {
         known_policy: Option<&crate::storage::UserPlaybackPolicy>,
     ) -> Result<Option<PlaybackAdmissionResult>, StorageError> {
         let mut transaction = self.begin_playback_admission_transaction().await?;
-        let row_lock = if self.backend() == crate::config::DatabaseBackend::Postgres {
-            " FOR UPDATE"
-        } else {
-            ""
-        };
+        let row_lock = self.for_update_clause();
         let known_policy = known_policy.copied().filter(|_| row_lock.is_empty());
         let policy = match known_policy {
             Some(policy) => (policy.can_play, policy.max_simultaneous_playbacks),
@@ -863,9 +859,7 @@ impl Database {
             return Ok(());
         }
 
-        let parent_placeholders = std::iter::repeat_n("?", parent_ids.len())
-            .collect::<Vec<_>>()
-            .join(", ");
+        let parent_placeholders = sql_placeholders(parent_ids.len());
         let mut transaction = self.pool.begin().await.map_err(self.sqlx_err())?;
         let parent_state_sql = format!(
             "WITH parent_scope AS (
@@ -1576,9 +1570,7 @@ impl Database {
         if play_session_ids.is_empty() {
             return Ok(Vec::new());
         }
-        let placeholders = std::iter::repeat_n("?", play_session_ids.len())
-            .collect::<Vec<_>>()
-            .join(", ");
+        let placeholders = sql_placeholders(play_session_ids.len());
         let query = format!(
             "SELECT id, user_id, item_id, media_source_id, play_session_id,
                     tier, plan, state, temp_dir, is_admin, expires_at, last_heartbeat_at,
@@ -1730,9 +1722,7 @@ impl Database {
         if sessions.is_empty() {
             return Ok(Vec::new());
         }
-        let placeholders = std::iter::repeat_n("?", sessions.len())
-            .collect::<Vec<_>>()
-            .join(", ");
+        let placeholders = sql_placeholders(sessions.len());
         let sql = format!(
             "UPDATE web_playback_sessions
              SET state = 'STOPPED', updated_at = ?

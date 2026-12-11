@@ -1,5 +1,8 @@
 import type { MediaSource, MediaStream, WebPlaybackSessionStats } from "../../lib/api/types";
+import { formatBitrate, formatCodec } from "../../lib/format/media";
 import type { PlaybackEngineStats } from "./playback-engine";
+
+export { formatBitrate, formatCodec } from "../../lib/format/media";
 
 /**
  * Pure formatting and model building for the player's information panel.
@@ -74,13 +77,6 @@ export type PlayerInfoInput = {
   nowMs?: number;
 };
 
-export function formatBitrate(bitsPerSecond: number | null | undefined): string | null {
-  if (typeof bitsPerSecond !== "number" || !Number.isFinite(bitsPerSecond) || bitsPerSecond <= 0) return null;
-  if (bitsPerSecond < 1_000_000) return `${Math.round(bitsPerSecond / 1_000)} kbps`;
-  const megabits = bitsPerSecond / 1_000_000;
-  return `${megabits >= 10 ? Math.round(megabits) : megabits.toFixed(1)} Mbps`;
-}
-
 export function formatKbps(kilobitsPerSecond: number | null | undefined): string | null {
   if (typeof kilobitsPerSecond !== "number" || !Number.isFinite(kilobitsPerSecond) || kilobitsPerSecond <= 0) return null;
   return formatBitrate(kilobitsPerSecond * 1_000);
@@ -115,36 +111,6 @@ export function formatResolution(
   if (typeof width !== "number" || typeof height !== "number") return null;
   if (!Number.isFinite(width) || !Number.isFinite(height) || width <= 0 || height <= 0) return null;
   return `${Math.round(width)}×${Math.round(height)}`;
-}
-
-const CODEC_LABELS: Record<string, string> = {
-  h264: "H.264",
-  avc: "H.264",
-  avc1: "H.264",
-  hevc: "HEVC",
-  h265: "HEVC",
-  hvc1: "HEVC",
-  av1: "AV1",
-  vp9: "VP9",
-  vp8: "VP8",
-  mpeg4: "MPEG-4",
-  mpeg2video: "MPEG-2",
-  aac: "AAC",
-  ac3: "AC-3",
-  eac3: "E-AC-3",
-  dts: "DTS",
-  truehd: "TrueHD",
-  flac: "FLAC",
-  opus: "Opus",
-  mp3: "MP3",
-  vorbis: "Vorbis",
-};
-
-export function formatCodec(codec: string | null | undefined): string | null {
-  if (!codec) return null;
-  const normalized = codec.trim().toLowerCase();
-  if (!normalized) return null;
-  return CODEC_LABELS[normalized] ?? codec.trim().toUpperCase();
 }
 
 const CONTAINER_LABELS: Record<string, string> = {

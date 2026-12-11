@@ -5,7 +5,7 @@ import { mediaStyles, stylesheet as allStyles } from "./style-source.mjs";
 
 const stylesheet = allStyles;
 const identifierStyles = readFileSync(new URL("../src/features/media/MediaIdentifier.css", import.meta.url), "utf8");
-const luxSelectSource = readFileSync(new URL("../src/components/LuxSelect.tsx", import.meta.url), "utf8");
+const luxSelectSource = readFileSync(new URL("../src/components/ui/LuxSelect.tsx", import.meta.url), "utf8");
 const pluginStyles = readFileSync(new URL("../src/features/admin/plugin-library.css", import.meta.url), "utf8");
 const notificationStyles = readFileSync(new URL("../src/features/admin/notifications.css", import.meta.url), "utf8");
 const indexHtml = readFileSync(new URL("../index.html", import.meta.url), "utf8");

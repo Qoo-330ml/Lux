@@ -164,6 +164,8 @@ describe("HomePage shelves", () => {
     await waitForHomeUpdate(() => expect(container.querySelector('.lux-continue-card')?.textContent).toContain("继续中的电影"));
     expect(container.querySelector('[aria-label="最新华语电影"] .lux-horizontal-scroll-viewport')).not.toBeNull();
     expect(container.querySelector<HTMLAnchorElement>('[aria-label="最新华语电影"] .lux-section-heading h2 a'))
+      .toMatchObject({ href: `${window.location.origin}/libraries/library-1?sortBy=DateCreated&sortOrder=Descending` });
+    expect(container.querySelector<HTMLAnchorElement>('[aria-label="我的媒体库"] .lux-library-card a'))
       .toMatchObject({ href: `${window.location.origin}/libraries/library-1` });
     expect([...container.querySelectorAll(".lux-home-content .lux-section h2")].map((heading) => heading.textContent))
       .toEqual(["我的媒体库", "继续观看", "最新华语电影"]);

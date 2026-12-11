@@ -1,0 +1,396 @@
+/* Operations page redesign: compact status header, segmented tabs, railed run cards, console-style log. */
+.lux-admin-operations-page { display: grid; gap: 16px; align-content: start; }
+
+.lux-operations-heading { align-items: flex-end; justify-content: space-between; margin: 0; }
+
+.lux-operations-heading > div { position: static; width: auto; height: auto; overflow: visible; clip: auto; clip-path: none; white-space: normal; }
+
+.lux-operations-heading:not(:has(> .lux-button)) { height: auto; margin-bottom: 28px; }
+
+.lux-operations-heading h1 { margin: 9px 0 7px; }
+
+.lux-operations-heading p { margin: 0; color: var(--lux-muted); font-size: .8rem; }
+
+.lux-operations-summary { gap: 10px; border: 0; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); }
+
+.lux-operations-stat { align-items: center; padding: 12px 14px; border: 1px solid var(--lux-line-soft); border-radius: 12px; background: rgba(255,255,255,.03); }
+
+.lux-operations-stat + .lux-operations-stat { border-left: 1px solid var(--lux-line-soft); }
+
+.lux-operations-stat strong { margin-top: 0; font-size: 1.5rem; line-height: 1.1; }
+
+.lux-operations-stat p { margin-top: 2px; }
+
+.lux-operations-stat.is-warn { border-color: rgba(226,163,75,.34); background: rgba(226,163,75,.06); }
+
+.lux-operations-tabs { gap: 4px; width: fit-content; max-width: 100%; margin-top: 0; padding: 4px; overflow-x: auto; border: 1px solid var(--lux-line-soft); border-radius: 12px; background: rgba(255,255,255,.03); }
+
+.lux-operations-tab { min-height: 34px; padding: 0 14px; border: 0; border-radius: 9px; white-space: nowrap; }
+
+.lux-operations-tab.is-active { color: #fff; background: rgba(255,255,255,.1); box-shadow: inset 0 0 0 1px var(--lux-line); }
+
+.lux-operations-section { padding: 0; }
+
+.lux-operations-section-heading { margin-bottom: 14px; }
+
+.lux-operations-section-heading h2 { margin: 4px 0 4px; font-size: 1.05rem; }
+
+/* Scheme A: compact execution table with status rail, inline progress, and on-demand detail rows. */
+.lux-operations-runs-note {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 14px;
+  padding: 9px 13px;
+  border: 1px solid var(--lux-line-soft);
+  border-radius: 10px;
+  background: rgba(255, 255, 255, .025);
+  color: var(--lux-muted);
+  font-size: .74rem;
+  line-height: 1.45;
+}
+
+.lux-operations-runs-note svg { flex: 0 0 auto; color: var(--lux-subtle); }
+
+.lux-admin-job-list { display: block; }
+
+.lux-runs-table-wrap {
+  container-type: inline-size;
+  overflow: auto;
+  border: 1px solid var(--lux-line-soft);
+  border-radius: 14px;
+  background: rgba(255, 255, 255, .018);
+}
+
+.lux-runs-table {
+  width: 100%;
+  border-collapse: separate;
+  border-spacing: 0;
+  font-size: .78rem;
+}
+
+.lux-runs-table thead th {
+  position: sticky;
+  inset-block-start: 0;
+  z-index: 1;
+  padding: 10px 14px;
+  border-bottom: 1px solid var(--lux-line-soft);
+  background: rgba(18, 18, 22, .94);
+  color: var(--lux-subtle);
+  font-size: .68rem;
+  font-weight: 550;
+  text-align: left;
+  white-space: nowrap;
+}
+
+.lux-admin-job-row { --job-rail: var(--lux-line); }
+
+.lux-admin-job-row:has(.status-running, .status-pending, .status-queued, .status-postprocessing) { --job-rail: var(--lux-status-active); }
+
+.lux-admin-job-row:has(.status-completed) { --job-rail: var(--lux-status-success); }
+
+.lux-admin-job-row:has(.status-failed) { --job-rail: var(--lux-status-danger); }
+
+.lux-admin-job-row:has(.status-completed-with-issues, .status-deferred) { --job-rail: var(--lux-status-warning); }
+
+.lux-admin-job-row td {
+  padding: 12px 14px;
+  border-bottom: 1px solid var(--lux-line-soft);
+  vertical-align: middle;
+  transition: background .16s ease;
+}
+
+.lux-admin-job-row td:first-child {
+  padding-left: 16px;
+  box-shadow: inset 3px 0 0 var(--job-rail);
+}
+
+.lux-runs-table tbody tr:last-child td { border-bottom: 0; }
+
+.lux-admin-job-row:hover td { background: rgba(255, 255, 255, .03); }
+
+.lux-admin-job-row.is-expanded td { border-bottom-color: transparent; background: rgba(255, 255, 255, .025); }
+
+.lux-runs-task-cell {
+  display: flex;
+  align-items: flex-start;
+  gap: 11px;
+  min-width: 0;
+}
+
+.lux-runs-task-copy { min-width: 0; display: grid; gap: 3px; }
+
+.lux-runs-task-cell .lux-job-icon {
+  flex: 0 0 auto;
+  width: 32px;
+  height: 32px;
+  margin-top: 1px;
+  border: 1px solid var(--lux-line-soft);
+  border-radius: 9px;
+  background: rgba(255, 255, 255, .045);
+  color: var(--lux-muted);
+}
+
+.lux-runs-task-cell .lux-job-icon.is-active {
+  border-color: color-mix(in srgb, var(--lux-status-active) 34%, transparent);
+  background: color-mix(in srgb, var(--lux-status-active) 12%, transparent);
+  color: var(--lux-status-active);
+}
+
+.lux-runs-task-cell .lux-job-icon.is-completed {
+  border-color: color-mix(in srgb, var(--lux-status-success) 32%, transparent);
+  background: color-mix(in srgb, var(--lux-status-success) 10%, transparent);
+  color: var(--lux-status-success);
+}
+
+.lux-runs-task-cell .lux-job-icon.is-warn {
+  border-color: color-mix(in srgb, var(--lux-status-warning) 34%, transparent);
+  background: color-mix(in srgb, var(--lux-status-warning) 11%, transparent);
+  color: var(--lux-status-warning);
+}
+
+.lux-runs-task-cell .lux-job-icon.is-failed {
+  border-color: color-mix(in srgb, var(--lux-status-danger) 34%, transparent);
+  background: color-mix(in srgb, var(--lux-status-danger) 11%, transparent);
+  color: var(--lux-status-danger);
+}
+
+.lux-admin-job-heading { flex-wrap: wrap; align-items: center; gap: 8px; }
+
+.lux-admin-job-heading strong { font-size: .84rem; font-weight: 600; letter-spacing: -.01em; }
+
+.lux-admin-job-heading .lux-admin-job-attention { margin-top: 0; font-size: .68rem; }
+
+.lux-admin-job-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 6px;
+  color: var(--lux-subtle);
+  font-size: .71rem;
+}
+
+.lux-admin-job-meta .lux-admin-job-context { flex: 0 1 auto; }
+
+.lux-admin-job-meta-sep { color: var(--lux-subtle); }
+
+.lux-admin-job-library {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 1px 6px;
+  border: 1px solid var(--lux-line-soft);
+  border-radius: 5px;
+  background: rgba(255, 255, 255, .04);
+  color: var(--lux-muted);
+  font-size: .67rem;
+}
+
+.lux-admin-job-current-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  max-width: min(360px, 100%);
+  margin-top: 3px;
+  padding: 3px 8px;
+  border: 1px solid var(--lux-line-soft);
+  border-radius: 6px;
+  background: rgba(0, 0, 0, .24);
+  font-size: .68rem;
+}
+
+.lux-admin-job-current-item span { flex: 0 0 auto; color: var(--lux-subtle); }
+
+.lux-admin-job-current-item code {
+  min-width: 0;
+  overflow: hidden;
+  color: var(--lux-text);
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.lux-runs-col-status { white-space: nowrap; }
+
+.lux-runs-col-progress { min-width: 165px; }
+
+.lux-runs-progress-cell { display: grid; gap: 5px; }
+
+.lux-admin-job-progress-wrap {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 0;
+}
+
+.lux-admin-job-progress-wrap .lux-job-progress {
+  flex: 1 1 auto;
+  height: 5px;
+  margin-top: 0;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, .1);
+}
+
+.lux-admin-job-progress-wrap .lux-job-progress span {
+  border-radius: 999px;
+  background: linear-gradient(90deg, color-mix(in srgb, var(--lux-status-active) 70%, var(--lux-accent)), var(--lux-accent));
+  transition: width .28s var(--lux-ease);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .lux-job-progress.is-indeterminate span { animation-duration: 10s; }
+}
+
+.lux-admin-job-progress-pct {
+  flex: 0 0 auto;
+  color: var(--lux-text);
+  font-size: .71rem;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+.lux-runs-table .lux-admin-job-count {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  color: var(--lux-muted);
+  font-size: .72rem;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.lux-runs-time-cell { display: grid; gap: 3px; white-space: nowrap; }
+
+.lux-runs-time-cell .lux-admin-job-duration { margin: 0; color: var(--lux-text); font-size: .73rem; }
+
+.lux-runs-time-cell .lux-admin-job-finished-at {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  margin: 0;
+  color: var(--lux-subtle);
+  font-size: .68rem;
+  font-variant-numeric: tabular-nums;
+}
+
+.lux-runs-col-actions { width: 1%; white-space: nowrap; text-align: right; }
+
+.lux-runs-col-actions .lux-admin-job-actions { justify-content: flex-end; }
+
+.lux-admin-job-detail-row td {
+  padding: 0 14px 14px 58px;
+  border-bottom: 1px solid var(--lux-line-soft);
+  box-shadow: inset 3px 0 0 var(--job-rail);
+  background: rgba(0, 0, 0, .18);
+}
+
+.lux-runs-detail-panel { display: grid; gap: 8px; }
+
+.lux-runs-detail-panel .lux-admin-job-error { margin-top: 0; }
+
+.lux-runs-detail-panel .lux-admin-job-details { margin-top: 0; }
+
+@container (width < 720px) {
+  .lux-runs-table thead { display: none; }
+  .lux-runs-table, .lux-runs-table tbody, .lux-runs-table tr, .lux-runs-table td { display: block; width: 100%; }
+  .lux-admin-job-row { padding: 12px 14px; border-bottom: 1px solid var(--lux-line-soft); box-shadow: inset 3px 0 0 var(--job-rail); }
+  .lux-admin-job-row td { padding: 4px 0; border-bottom: 0; box-shadow: none; }
+  .lux-admin-job-row td:first-child { padding-left: 0; box-shadow: none; }
+  .lux-runs-col-status, .lux-runs-col-progress, .lux-runs-col-time, .lux-runs-col-actions { padding-left: 43px !important; }
+  .lux-runs-col-actions { text-align: left; }
+  .lux-runs-col-actions .lux-admin-job-actions { justify-content: flex-start; padding-top: 4px; }
+  .lux-admin-job-detail-row td { padding: 4px 14px 14px; }
+}
+
+html[data-lux-theme="light"] .lux-operations-runs-note { background: rgba(28, 28, 34, .035); }
+html[data-lux-theme="light"] .lux-runs-table-wrap { background: rgba(255, 255, 255, .86); }
+html[data-lux-theme="light"] .lux-runs-table thead th { background: rgba(244, 243, 241, .96); }
+html[data-lux-theme="light"] .lux-admin-job-row:hover td { background: rgba(28, 28, 34, .03); }
+html[data-lux-theme="light"] .lux-admin-job-row.is-expanded td { background: rgba(28, 28, 34, .025); }
+html[data-lux-theme="light"] .lux-runs-task-cell .lux-job-icon:not(.is-active):not(.is-completed):not(.is-warn):not(.is-failed) { background: rgba(28, 28, 34, .045); }
+html[data-lux-theme="light"] .lux-admin-job-library { background: rgba(28, 28, 34, .045); }
+html[data-lux-theme="light"] .lux-admin-job-current-item { background: rgba(28, 28, 34, .04); }
+html[data-lux-theme="light"] .lux-admin-job-progress-wrap .lux-job-progress { background: rgba(28, 28, 34, .1); }
+html[data-lux-theme="light"] .lux-admin-job-detail-row td { background: rgba(28, 28, 34, .035); }
+
+/* Logs: terminal-style console with fixed columns. */
+.lux-operations-log-toolbar { padding: 8px; border: 1px solid var(--lux-line-soft); border-radius: 12px 12px 0 0; background: rgba(255,255,255,.03); margin-bottom: 0; }
+
+.lux-log-export-panel { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px 20px; margin-bottom: 14px; padding: 10px 14px; border: 1px solid var(--lux-line-soft); border-radius: 12px; background: rgba(255,255,255,.02); }
+
+.lux-log-export-controls { display: flex; flex-wrap: wrap; align-items: end; gap: 10px; }
+
+.lux-log-export-controls label { display: grid; gap: 4px; color: var(--lux-subtle); font-size: .66rem; }
+
+.lux-log-export-controls input { min-height: 37px; padding: 0 9px; border: 1px solid var(--lux-line-soft); border-radius: 8px; color: var(--lux-text); background: rgba(255,255,255,.04); font: inherit; }
+
+.lux-log-export-controls input:focus { border-color: rgba(255,255,255,.46); outline: 0; box-shadow: 0 0 0 3px rgba(255,255,255,.06); }
+
+.lux-log-export-panel .lux-error-copy, .lux-log-export-success { margin: 0; font-size: .68rem; }
+
+.lux-log-export-success { color: #9bdcb3; }
+
+.lux-admin-log-list { gap: 0; overflow: hidden; border: 1px solid var(--lux-line-soft); border-top: 0; border-radius: 0 0 12px 12px; background: rgba(0,0,0,.22); font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+
+.lux-operations-log-row { position: relative; display: grid; grid-template-columns: 54px minmax(0, 1fr) auto auto; align-items: start; gap: 12px; padding: 9px 14px 9px 16px; border-bottom: 1px solid var(--lux-line-soft); }
+
+.lux-operations-log-row:first-child { border-top: 1px solid var(--lux-line-soft); }
+
+.lux-operations-log-row:last-child { border-bottom: 0; }
+
+.lux-operations-log-row::before { position: absolute; inset: 0 auto 0 0; width: 2px; background: var(--lux-status-success); opacity: .55; content: ""; }
+
+.lux-operations-log-row:hover { background: rgba(255,255,255,.035); }
+
+.lux-operations-log-row.is-warn::before { background: var(--lux-status-warning); opacity: 1; }
+
+.lux-operations-log-row.is-warn .lux-operations-log-level { color: #f3c788; }
+
+.lux-operations-log-row.is-error::before { background: var(--lux-status-danger); opacity: 1; }
+
+.lux-operations-log-row.is-error .lux-operations-log-level { color: #f3aab8; }
+
+.lux-operations-log-row.is-error { background: rgba(220,89,115,.06); }
+
+.lux-operations-log-row .lux-operations-log-level { padding: 2px 0; text-align: center; border-radius: 5px; background: rgba(255,255,255,.06); }
+
+.lux-operations-log-row time { color: var(--lux-subtle); font-size: .65rem; font-variant-numeric: tabular-nums; white-space: nowrap; padding-top: 3px; }
+
+.lux-operations-log-copy strong { font-family: inherit; font-weight: 600; }
+
+.lux-admin-log-list > .lux-operations-empty { margin: 14px; font-family: system-ui, sans-serif; }
+
+html[data-lux-theme="light"] .lux-operations-stat,
+html[data-lux-theme="light"] .lux-operations-tabs,
+html[data-lux-theme="light"] .lux-operations-log-toolbar,
+html[data-lux-theme="light"] .lux-log-export-panel { background: rgba(255,255,255,.7); }
+
+html[data-lux-theme="light"] .lux-operations-tab.is-active { color: var(--lux-text); background: rgba(28,28,34,.08); }
+
+html[data-lux-theme="light"] .lux-admin-log-list { background: rgba(28,28,34,.04); }
+
+html[data-lux-theme="light"] .lux-operations-log-row:hover { background: rgba(28,28,34,.05); }
+
+@media (max-width: 900px) {
+  .lux-operations-summary { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .lux-operations-tabs { width: 100%; }
+  .lux-operations-tab { flex: 1 1 0; justify-content: center; padding: 0 8px; }
+  .lux-operations-log-toolbar { flex-wrap: wrap; }
+  .lux-operations-log-row { grid-template-columns: 48px minmax(0, 1fr) auto; }
+  .lux-operations-log-row time { grid-column: 2; grid-row: 2; padding-top: 0; }
+  .lux-operations-log-row > .lux-icon-button { grid-column: 3; grid-row: 1 / span 2; }
+  .lux-log-export-controls { display: grid; grid-template-columns: 1fr 1fr; align-items: end; }
+  .lux-log-export-controls .lux-button { grid-column: 1 / -1; }
+}
+
+/* System log details: label/value rows instead of raw JSON. */
+.lux-operations-log-details { display: grid; gap: 4px; margin: 8px 0 0; padding: 8px 10px; border: 1px solid var(--lux-line-soft); border-radius: 7px; background: rgba(0,0,0,.14); list-style: none; }
+
+.lux-operations-log-details li { display: grid; grid-template-columns: minmax(96px, max-content) minmax(0, 1fr); gap: 10px; font-size: .68rem; line-height: 1.5; }
+
+.lux-operations-log-details li span { color: var(--lux-subtle); }
+
+.lux-operations-log-details li strong { min-width: 0; color: var(--lux-text); font-weight: 500; overflow-wrap: anywhere; }
+
+html[data-lux-theme="light"] .lux-operations-log-details { background: rgba(28,28,34,.04); }
+

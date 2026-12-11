@@ -90,7 +90,9 @@ impl EmbyActivityCache {
 /// a rule change can never be served stale.
 struct CachedEmbyPrincipal {
     user: UserRecord,
-    device: EmbyDeviceInfo,
+    user_id: String,
+    normalized_device_id: Option<String>,
+    normalized_client_name: Option<String>,
     /// Captured before the credential was read; a hit is only served while it is still current.
     snapshot: AuthCacheEpochSnapshot,
 }
@@ -164,6 +166,18 @@ impl EmbyAuthService {
         device: &EmbyDeviceInfo,
         client_ip: Option<IpAddr>,
     ) -> Result<Option<EmbyAuthResult>, EmbyAuthError> {
+        self.authenticate_with_ip_and_device_type(username, password, device, client_ip, None)
+            .await
+    }
+
+    pub async fn authenticate_with_ip_and_device_type(
+        &self,
+        username: &str,
+        password: &str,
+        device: &EmbyDeviceInfo,
+        client_ip: Option<IpAddr>,
+        device_type: Option<&str>,
+    ) -> Result<Option<EmbyAuthResult>, EmbyAuthError> {
         let Some(user) = self
             .users
             .authenticate_emby_name(username, password)
@@ -171,7 +185,8 @@ impl EmbyAuthService {
         else {
             return Ok(None);
         };
-        self.create_access_token(user, device, client_ip).await
+        self.create_access_token(user, device, client_ip, device_type)
+            .await
     }
 
     pub async fn find_failed_authentication_user_id(
@@ -214,10 +229,25 @@ impl EmbyAuthService {
         device: &EmbyDeviceInfo,
         client_ip: Option<IpAddr>,
     ) -> Result<Option<EmbyAuthResult>, EmbyAuthError> {
+        self.authenticate_user_id_with_ip_and_device_type(
+            user_id, password, device, client_ip, None,
+        )
+        .await
+    }
+
+    pub async fn authenticate_user_id_with_ip_and_device_type(
+        &self,
+        user_id: &str,
+        password: &str,
+        device: &EmbyDeviceInfo,
+        client_ip: Option<IpAddr>,
+        device_type: Option<&str>,
+    ) -> Result<Option<EmbyAuthResult>, EmbyAuthError> {
         let Some(user) = self.users.authenticate_by_id(user_id, password).await? else {
             return Ok(None);
         };
-        self.create_access_token(user, device, client_ip).await
+        self.create_access_token(user, device, client_ip, device_type)
+            .await
     }
 
     async fn create_access_token(
@@ -225,6 +255,7 @@ impl EmbyAuthService {
         user: UserRecord,
         device: &EmbyDeviceInfo,
         client_ip: Option<IpAddr>,
+        device_type: Option<&str>,
     ) -> Result<Option<EmbyAuthResult>, EmbyAuthError> {
         if self
             .user_access_blacklist_matches(&user.id.to_string(), device)
@@ -245,6 +276,9 @@ impl EmbyAuthService {
         let token_id = UserId::new().to_string();
         let token_hash = hash_token(&token);
         let user_id = user.id.to_string();
+        let resolved_device_type = device_type
+            .and_then(normalize_lux_platform)
+            .or_else(|| lux_platform_from_client_name(&device.client));
         self.database
             .create_access_token(NewAccessToken {
                 id: &token_id,
@@ -254,7 +288,7 @@ impl EmbyAuthService {
                 client_name: &device.client,
                 device_name: &device.device,
                 client_version: &device.version,
-                device_type: None,
+                device_type: resolved_device_type.as_deref(),
             })
             .await?;
         Ok(Some(EmbyAuthResult {
@@ -446,19 +480,33 @@ impl EmbyAuthService {
             // string would still open a write transaction on every request.
             return Ok(None);
         };
-        let user_id = principal.user.id.to_string();
-        // Both checks keep the baseline query shape: the IP rules are counted on their own (with
-        // `MAX + 1` rows so an over-limit rule set fails closed) and the device/client rules are
-        // matched by one EXISTS query. A shared rule snapshot ordered by rule type would truncate
-        // the `IP_CIDR` rows first and let a blocked client through.
-        if self.is_user_ip_blacklisted(&user_id, client_ip).await? {
-            self.database.revoke_access_token(&token_hash).await?;
-            return Ok(None);
+        // Evaluate IP rules (bounded at `MAX + 1` rows so an over-limit rule set fails closed) and
+        // device/client `EXISTS` matching in one round-trip, without truncating `IP_CIDR` rows.
+        let (ip_rules, device_or_client_matched) = self
+            .database
+            .evaluate_user_access_blacklist_snapshot(
+                &principal.user_id,
+                principal.normalized_device_id.as_deref(),
+                principal.normalized_client_name.as_deref(),
+                MAX_ACTIVE_IP_BLACKLIST_RULES_PER_REQUEST as i64 + 1,
+            )
+            .await
+            .map_err(|_| EmbyAuthError::AccessRulesUnavailable)?;
+        if ip_rules.len() > MAX_ACTIVE_IP_BLACKLIST_RULES_PER_REQUEST {
+            return Err(EmbyAuthError::AccessRulesUnavailable);
         }
-        if self
-            .user_access_blacklist_matches(&user_id, &principal.device)
-            .await?
-        {
+        if !ip_rules.is_empty() {
+            let ip_blocked = match client_ip {
+                Some(client_ip) => ip_blacklist_rules_match_address(client_ip, &ip_rules)
+                    .map_err(|_| EmbyAuthError::AccessRulesUnavailable)?,
+                None => true,
+            };
+            if ip_blocked {
+                self.database.revoke_access_token(&token_hash).await?;
+                return Ok(None);
+            }
+        }
+        if device_or_client_matched {
             self.database.revoke_access_token(&token_hash).await?;
             return Ok(None);
         }
@@ -499,19 +547,25 @@ impl EmbyAuthService {
             return Ok(None);
         }
         let user = user_record(stored.user)?;
-        let device = EmbyDeviceInfo {
-            client: stored.device.client_name,
-            device: stored.device.device_name,
-            device_id: stored.device.device_id,
-            version: stored.device.client_version,
-            user_id: None,
-        };
+        let user_id = user.id.to_string();
+        let normalized_device_id = normalize_user_access_blacklist_value(
+            UserAccessBlacklistRuleType::Device,
+            &stored.device.device_id,
+        )
+        .ok();
+        let normalized_client_name = normalize_user_access_blacklist_value(
+            UserAccessBlacklistRuleType::Client,
+            &stored.device.client_name,
+        )
+        .ok();
         if epochs.principal_is_current(snapshot) {
             self.principal_cache.store(
                 cache_key,
                 CachedEmbyPrincipal {
                     user: user.clone(),
-                    device: device.clone(),
+                    user_id: user_id.clone(),
+                    normalized_device_id: normalized_device_id.clone(),
+                    normalized_client_name: normalized_client_name.clone(),
                     snapshot,
                 },
                 Instant::now(),
@@ -519,7 +573,9 @@ impl EmbyAuthService {
         }
         Ok(Some(Arc::new(CachedEmbyPrincipal {
             user,
-            device,
+            user_id,
+            normalized_device_id,
+            normalized_client_name,
             snapshot,
         })))
     }
@@ -550,11 +606,7 @@ impl EmbyAuthService {
         {
             return Ok(None);
         }
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |elapsed| {
-                i64::try_from(elapsed.as_secs()).unwrap_or(i64::MAX)
-            });
+        let now = crate::clock::unix_timestamp();
         let expires_at = expires_at.min(now.saturating_add(PLAYBACK_TOKEN_MAX_TTL_SECONDS));
         let token = format!(
             "{PLAYBACK_TOKEN_PREFIX}{item_public_id}_{}",
@@ -700,6 +752,65 @@ impl EmbyDeviceInfo {
         }
         info
     }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct LuxPlayerUserAgent {
+    pub version: Option<String>,
+    pub platform: String,
+}
+
+/// Normalizes a Lux native client platform label (`AndroidTV` -> `Android TV`).
+pub fn normalize_lux_platform(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 64 || trimmed.chars().any(char::is_control) {
+        return None;
+    }
+    match trimmed.to_ascii_lowercase().as_str() {
+        "ios" => Some("iOS".to_owned()),
+        "ipados" => Some("iPadOS".to_owned()),
+        "android" => Some("Android".to_owned()),
+        "androidtv" | "android tv" | "android-tv" | "android_tv" => Some("Android TV".to_owned()),
+        "macos" => Some("macOS".to_owned()),
+        "tvos" => Some("tvOS".to_owned()),
+        "visionos" => Some("visionOS".to_owned()),
+        _ => Some(trimmed.to_owned()),
+    }
+}
+
+/// Parses `LuxPlayer/<version> (<platform>)` User-Agent values sent by Lux native clients.
+pub fn parse_lux_player_user_agent(user_agent: &str) -> Option<LuxPlayerUserAgent> {
+    let rest = user_agent.trim().strip_prefix("LuxPlayer/")?;
+    let (raw_version, after_paren) = rest.split_once('(')?;
+    let (raw_platform, _) = after_paren.split_once(')')?;
+    let raw_platform = raw_platform.split(';').next().unwrap_or(raw_platform);
+    let platform = normalize_lux_platform(raw_platform)?;
+    let raw_version = raw_version.trim();
+    let version = (!raw_version.is_empty()
+        && raw_version.len() <= 64
+        && !raw_version.chars().any(char::is_control))
+    .then(|| raw_version.to_owned());
+    Some(LuxPlayerUserAgent { version, platform })
+}
+
+/// Extracts the normalized Lux app platform from a subdivided client name (`Lux iOS`, etc.).
+pub fn lux_platform_from_client_name(client: &str) -> Option<String> {
+    let trimmed = client.trim();
+    let prefix = trimmed.get(..4)?;
+    if !prefix.eq_ignore_ascii_case("lux ") {
+        return None;
+    }
+    let suffix = trimmed.get(4..)?.trim();
+    match suffix.to_ascii_lowercase().as_str() {
+        "ios" | "ipados" | "android" | "androidtv" | "android tv" | "android-tv" | "android_tv"
+        | "macos" | "tvos" | "visionos" => normalize_lux_platform(suffix),
+        _ => None,
+    }
+}
+
+/// Builds the canonical subdivided client display name for a normalized Lux platform.
+pub fn lux_client_name_for_platform(platform: &str) -> String {
+    format!("Lux {platform}")
 }
 
 #[derive(Clone, Debug)]
@@ -870,8 +981,8 @@ mod route_token_tests {
         assert!(service.resolve_token(&token).await?.is_some());
         assert_eq!(
             database.query_count(),
-            4,
-            "one JOIN for the credential and device, one IP-rule read, one device/client match, \
+            3,
+            "one JOIN for the credential and device, one combined blacklist snapshot read, \
              one throttled activity touch"
         );
         Ok(())
@@ -886,8 +997,8 @@ mod route_token_tests {
         assert!(service.resolve_token(&token).await?.is_some());
         assert_eq!(
             database.query_count(),
-            2,
-            "the credential is cached; the two rule checks are still read per request"
+            1,
+            "the credential is cached; IP and device/client rule checks share a single query"
         );
 
         service.logout(&token).await?;
@@ -907,7 +1018,7 @@ mod route_token_tests {
         assert!(service.resolve_token(&token).await?.is_some());
         database.reset_query_count();
         assert!(service.resolve_token(&token).await?.is_some());
-        assert_eq!(database.query_count(), 2);
+        assert_eq!(database.query_count(), 1);
 
         add_rule(&database, Some(&user_id), "DEVICE", "device-cache").await;
         database.reset_query_count();
@@ -992,7 +1103,7 @@ mod route_token_tests {
                 .await?
                 .is_some()
         );
-        assert_eq!(database.query_count(), 2);
+        assert_eq!(database.query_count(), 1);
 
         assert_eq!(
             database
@@ -1017,7 +1128,7 @@ mod route_token_tests {
         assert!(service.resolve_token(&token).await?.is_some());
         database.reset_query_count();
         assert!(service.resolve_token(&token).await?.is_some());
-        assert_eq!(database.query_count(), 2);
+        assert_eq!(database.query_count(), 1);
 
         add_rule(&database, None, "CLIENT", "emby client").await;
         assert!(
@@ -1034,7 +1145,7 @@ mod route_token_tests {
         assert!(service.resolve_token(&token).await?.is_some());
         database.reset_query_count();
         assert!(service.resolve_token(&token).await?.is_some());
-        assert_eq!(database.query_count(), 2);
+        assert_eq!(database.query_count(), 1);
 
         database
             .update_user(
@@ -1067,7 +1178,7 @@ mod route_token_tests {
         assert!(service.resolve_token(&token).await?.is_some());
         database.reset_query_count();
         assert!(service.resolve_token(&token).await?.is_some());
-        assert_eq!(database.query_count(), 2);
+        assert_eq!(database.query_count(), 1);
 
         assert!(database.delete_user(&user_id).await?);
         assert!(service.resolve_token(&token).await?.is_none());
@@ -1092,7 +1203,7 @@ mod route_token_tests {
                 .await?
                 .is_some()
         );
-        assert_eq!(database.query_count(), 2);
+        assert_eq!(database.query_count(), 1);
 
         assert!(
             service
@@ -1148,5 +1259,82 @@ mod activity_throttle_tests {
         cache.mark_touched(b"token-new", now);
         assert_eq!(cache.token_touches.len(), ACTIVITY_CACHE_MAX_ENTRIES);
         assert!(!cache.token_touches.contains_key(b"token-old".as_slice()));
+    }
+}
+
+#[cfg(test)]
+mod lux_platform_parsing_tests {
+    use super::{
+        LuxPlayerUserAgent, lux_client_name_for_platform, lux_platform_from_client_name,
+        parse_lux_player_user_agent,
+    };
+
+    #[test]
+    fn parses_lux_player_user_agents_and_normalizes_android_tv() {
+        assert_eq!(
+            parse_lux_player_user_agent("LuxPlayer/1.0.2 (iOS)"),
+            Some(LuxPlayerUserAgent {
+                version: Some("1.0.2".to_owned()),
+                platform: "iOS".to_owned(),
+            })
+        );
+        assert_eq!(
+            parse_lux_player_user_agent("LuxPlayer/1.0 (iPadOS)"),
+            Some(LuxPlayerUserAgent {
+                version: Some("1.0".to_owned()),
+                platform: "iPadOS".to_owned(),
+            })
+        );
+        assert_eq!(
+            parse_lux_player_user_agent("LuxPlayer/0.1.0 (Android)"),
+            Some(LuxPlayerUserAgent {
+                version: Some("0.1.0".to_owned()),
+                platform: "Android".to_owned(),
+            })
+        );
+        assert_eq!(
+            parse_lux_player_user_agent("LuxPlayer/0.1.0 (AndroidTV)"),
+            Some(LuxPlayerUserAgent {
+                version: Some("0.1.0".to_owned()),
+                platform: "Android TV".to_owned(),
+            })
+        );
+        assert_eq!(
+            parse_lux_player_user_agent("LuxPlayer/1.2.3 (macOS) CFNetwork/1568"),
+            Some(LuxPlayerUserAgent {
+                version: Some("1.2.3".to_owned()),
+                platform: "macOS".to_owned(),
+            })
+        );
+        assert_eq!(parse_lux_player_user_agent("Mozilla/5.0"), None);
+        assert_eq!(parse_lux_player_user_agent("LuxPlayer/1.0"), None);
+    }
+
+    #[test]
+    fn extracts_platform_from_subdivided_client_names() {
+        assert_eq!(
+            lux_platform_from_client_name("Lux iOS").as_deref(),
+            Some("iOS")
+        );
+        assert_eq!(
+            lux_platform_from_client_name("Lux iPadOS").as_deref(),
+            Some("iPadOS")
+        );
+        assert_eq!(
+            lux_platform_from_client_name("Lux Android").as_deref(),
+            Some("Android")
+        );
+        assert_eq!(
+            lux_platform_from_client_name("Lux Android TV").as_deref(),
+            Some("Android TV")
+        );
+        assert_eq!(
+            lux_platform_from_client_name("Lux AndroidTV").as_deref(),
+            Some("Android TV")
+        );
+        assert_eq!(lux_platform_from_client_name("Lux"), None);
+        assert_eq!(lux_platform_from_client_name("Lux Web"), None);
+        assert_eq!(lux_platform_from_client_name("Infuse"), None);
+        assert_eq!(lux_client_name_for_platform("Android TV"), "Lux Android TV");
     }
 }

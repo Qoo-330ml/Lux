@@ -38,7 +38,7 @@ pub(crate) async fn admin_start_item_scan(
     State(state): State<ReadyAppState>,
 ) -> Response {
     if let Err(response) = require_admin(&headers, &state, true).await {
-        return response;
+        return *response;
     }
     if item_id.parse::<crate::domain::ids::ItemId>().is_err() {
         return api_error(
@@ -115,7 +115,7 @@ pub(crate) async fn admin_update_item_subtitle(
     Json(request): Json<UpdateExternalSubtitleRequest>,
 ) -> Response {
     if let Err(response) = require_admin(&headers, &state, true).await {
-        return response;
+        return *response;
     }
     if item_id.parse::<crate::domain::ids::ItemId>().is_err() || request.source_id.trim().is_empty()
     {
@@ -155,7 +155,6 @@ pub(crate) async fn admin_update_item_subtitle(
         )
         .into_response();
     }
-    let database = state.database();
     let title = request
         .title
         .as_deref()
@@ -166,7 +165,8 @@ pub(crate) async fn admin_update_item_subtitle(
         .as_deref()
         .map(str::trim)
         .filter(|value| !value.is_empty());
-    let updated = match database
+    let updated = match state
+        .catalog()
         .update_external_subtitle(ExternalSubtitleUpdate {
             item_id: &item_id,
             media_source_id: request.source_id.trim(),
@@ -217,7 +217,7 @@ pub(crate) async fn admin_delete_item(
     State(state): State<ReadyAppState>,
 ) -> Response {
     if let Err(response) = require_admin(&headers, &state, true).await {
-        return response;
+        return *response;
     }
     delete_media_item(&headers, &state, &item_id, query.source_id.as_deref()).await
 }
@@ -306,7 +306,7 @@ pub(crate) async fn admin_refresh_collection(
     State(state): State<ReadyAppState>,
 ) -> Response {
     if let Err(response) = require_admin(&headers, &state, true).await {
-        return response;
+        return *response;
     }
     let collections = state.collections();
     match collections.refresh_for_item(&item_id).await {
@@ -378,7 +378,7 @@ pub(crate) async fn admin_list_item_merge_records(
     State(state): State<ReadyAppState>,
 ) -> Response {
     if let Err(response) = require_admin(&headers, &state, false).await {
-        return response;
+        return *response;
     }
     if item_id.parse::<crate::domain::ids::ItemId>().is_err() {
         return api_error(
@@ -425,7 +425,7 @@ pub(crate) async fn admin_unmerge_items(
     Json(request): Json<UnmergeItemsRequest>,
 ) -> Response {
     if let Err(response) = require_admin(&headers, &state, true).await {
-        return response;
+        return *response;
     }
     if request
         .primary_item_id

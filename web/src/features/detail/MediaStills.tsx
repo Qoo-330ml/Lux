@@ -1,7 +1,7 @@
 import type { ItemImage } from "../../lib/api/types";
 import { HorizontalScrollRail } from "../../components/layout/HorizontalScrollRail";
-import { stillImageUrl } from "../home/media-display";
-import { useImageVariants } from "../home/image-variants";
+import { stillImageUrl } from "../../lib/media/display";
+import { useImageVariants } from "../../lib/media/image-variants";
 
 const stillImageTypeOrder: Record<string, number> = {
   FANART: 0,

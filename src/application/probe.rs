@@ -743,10 +743,18 @@ fn copy_detail_fields(
         .iter()
         .filter_map(|(source, target)| {
             let value = object.get(*source)?;
-            (!value.is_null()).then(|| ((*target).to_owned(), value.clone()))
+            is_meaningful_stream_detail(target, value)
+                .then(|| ((*target).to_owned(), value.clone()))
         })
         .collect()
 }
+
+/// Returns `false` for probe default/placeholder values that carry no information but otherwise
+/// bloat every audio and subtitle row in `media_streams.details_json` (for example `"0/0"` frame
+/// rates on audio tracks or `"ExtendedVideoSubType": "None"` and `false` flags on subtitles).
+#[cfg(test)]
+pub(crate) use crate::storage::payload_compaction::compact_stream_details_json;
+pub(crate) use crate::storage::payload_compaction::is_meaningful_stream_detail;
 
 fn parse_integer(value: &Value, field: &str) -> Result<i64, ProbeError> {
     let text = scalar_text(value)
@@ -2494,5 +2502,48 @@ mod tests {
         assert!(source.get("Id").is_none());
         assert!(source.get("ItemId").is_none());
         assert!(source.get("Path").is_none());
+    }
+
+    #[test]
+    fn compact_stream_details_drops_placeholder_defaults_and_preserves_meaningful_fields() {
+        use super::compact_stream_details_json;
+
+        let subtitle = r#"{"DisplayLanguage":"Chinese","ExtendedVideoSubType":"None","ExtendedVideoSubTypeDescription":"None","ExtendedVideoType":"None","IsHearingImpaired":false,"IsInterlaced":false,"IsTextSubtitleStream":true,"TimeBase":"1/1000"}"#;
+        let compacted_subtitle =
+            compact_stream_details_json(subtitle).expect("subtitle keeps meaningful keys");
+        let parsed: serde_json::Value =
+            serde_json::from_str(&compacted_subtitle).expect("valid compacted subtitle json");
+        assert_eq!(parsed["DisplayLanguage"], "Chinese");
+        assert_eq!(parsed["IsTextSubtitleStream"], true);
+        assert_eq!(parsed["TimeBase"], "1/1000");
+        assert!(parsed.get("ExtendedVideoType").is_none());
+        assert!(parsed.get("ExtendedVideoSubType").is_none());
+        assert!(parsed.get("ExtendedVideoSubTypeDescription").is_none());
+        assert!(parsed.get("IsHearingImpaired").is_none());
+        assert!(parsed.get("IsInterlaced").is_none());
+
+        let audio = r#"{"AverageFrameRate":"0/0","BitRate":"384000","ChannelLayout":"5.1(side)","Channels":6,"RealFrameRate":"0/0","SampleRate":"48000"}"#;
+        let compacted_audio =
+            compact_stream_details_json(audio).expect("audio keeps meaningful keys");
+        let parsed: serde_json::Value =
+            serde_json::from_str(&compacted_audio).expect("valid compacted audio json");
+        assert_eq!(parsed["BitRate"], "384000");
+        assert_eq!(parsed["Channels"], 6);
+        assert!(parsed.get("AverageFrameRate").is_none());
+        assert!(parsed.get("RealFrameRate").is_none());
+
+        let video = r#"{"AverageFrameRate":"24000/1001","ExtendedVideoType":"DolbyVision","Height":2160,"IsInterlaced":true,"IsHearingImpaired":true,"RealFrameRate":"24000/1001","Width":3840}"#;
+        let compacted_video =
+            compact_stream_details_json(video).expect("video keeps non-default values");
+        let parsed: serde_json::Value =
+            serde_json::from_str(&compacted_video).expect("valid compacted video json");
+        assert_eq!(parsed["AverageFrameRate"], "24000/1001");
+        assert_eq!(parsed["ExtendedVideoType"], "DolbyVision");
+        assert_eq!(parsed["IsInterlaced"], true);
+        assert_eq!(parsed["IsHearingImpaired"], true);
+
+        let all_noise = r#"{"AverageFrameRate":"0/0","ExtendedVideoType":"None","IsInterlaced":false,"Title":"  ","BitRate":"N/A"}"#;
+        assert_eq!(compact_stream_details_json(all_noise), None);
+        assert_eq!(compact_stream_details_json("{}"), None);
     }
 }

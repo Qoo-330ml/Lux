@@ -20,6 +20,11 @@
 .lux-admin-user-playback-form { display: grid; gap: 14px; max-width: 620px; }
 .lux-admin-user-playback-form .lux-admin-muted { margin: 0; line-height: 1.55; }
 .lux-admin-user-permissions { max-width: 760px; border: 1px solid var(--lux-line-soft); border-radius: 12px; background: color-mix(in srgb, var(--lux-surface) 65%, transparent); }
+.lux-admin-user-remote-access { display: grid; gap: 8px; max-width: 680px; margin-bottom: 16px; padding-bottom: 16px; border-bottom: 1px solid var(--lux-line-soft); }
+.lux-admin-user-remote-access .lux-choice-description { padding-left: 51px; line-height: 1.5; }
+.lux-admin-user-remote-access-feedback { margin: 0; font-size: .75rem; }
+.lux-admin-user-remote-access-feedback[role="status"] { color: var(--lux-muted); }
+.lux-admin-user-remote-access-feedback[role="alert"] { color: var(--lux-danger, #d86d6d); }
 .lux-admin-user-access-form { display: grid; gap: 14px; max-width: 680px; }
 .lux-admin-user-access-form .lux-admin-muted { margin: 0; line-height: 1.55; }
 .lux-admin-user-access-modes { display: grid; gap: 8px; min-width: 0; margin: 0; padding: 0; border: 0; }

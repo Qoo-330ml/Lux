@@ -93,14 +93,26 @@
 `types.ts` 中 221 个导出类型的绝大部分（含整个 `Admin*` 家族）对应的是 `src/api/admin/**` 与 `src/api/users.rs` 的路由，
 不在本次清点范围内，但同样属于 (b)。
 
-### 清点中发现的既有漂移（本次不修，先记录）
+### 清点中发现的既有漂移（状态跟踪）
 
-这些都是「手工镜像」已经对不上的实例，可作为后续任务的验收样本：
+这些都是「手工镜像」曾经对不上的实例：
 
-1. `GET /api/v1/libraries/{library_id}/latest` 只返回 `{items}`，而 `client.ts:646` 按 `PageResponse<MediaItem>` 解读（`page`/`pageSize`/`total`/`hasNext` 全为 `undefined`）。
-2. `GET /api/v1/libraries` 的 `kind` 取值来自 `LibraryKind::as_str()`，`types.ts` 写死为 `"MOVIE" | "SERIES" | "MIXED" | "HOMEVIDEOS"`；但同一响应里还会推送常量 `GLOBAL_COLLECTION_LIBRARY_ID` 生成的「合集」卡片，其 `kind` 为 `"MIXED"`、`coverImageUrl` 恒为 `null`，属于接口层面的合成条目而非领域实体。
-3. `GET /api/v1/people` 的响应没有 `hasNext`，但前端按 `PageResponse<MediaActor>` 使用（`hasNext` 恒 `undefined`）。
-4. `GET /api/v1/playback-history` 在前端**完全没有调用点**（`grep -rn "playback-history" web/src` 为空），是 (b) 里唯一的「零消费者」路由。
+1. **已修复**：`GET /api/v1/libraries/{library_id}/latest` 原先只返回 `{items}`，现已对齐 `PageResponse<MediaItem>`（补齐 `total`、`page`、`pageSize`、`hasNext`）。
+2. **保留说明**：`GET /api/v1/libraries` 的 `kind` 取值来自 `LibraryKind::as_str()`，`types.ts` 写死为 `"MOVIE" | "SERIES" | "MIXED" | "HOMEVIDEOS"`；同一响应里推送常量 `GLOBAL_COLLECTION_LIBRARY_ID` 生成的「合集」卡片，其 `kind` 为 `"MIXED"`、`coverImageUrl` 恒为 `null`，属于接口层面的合成条目。
+3. **已修复**：`GET /api/v1/people` 原先缺少 `hasNext`，现已切换为具名 `ts-rs` 结构体 `LuxPeopleSearchResponse` 并补齐 `hasNext`。
+4. **保留说明**：`GET /api/v1/playback-history` 在前端没有调用点，属保留查询端点。
+5. **已修复**：`/api/v1/*` 路径下的空响应体 4xx/5xx 错误响应（非 `HEAD`）现由 `http_middleware.rs` 统一规范化为 `ApiErrorEnvelope`（`{ error: { code, message, requestId } }`），Emby 命名空间继续保持裸状态码。
+
+### 阶段 4 扩展（架构治理 §4.3 & §4.7）
+
+在既有 12 个 `ts-rs` 绑定基础上，新增 20 个 Rust 权威生成绑定（总计 **32 个** `.ts` 文件，位于 `web/src/lib/api/generated/`）：
+
+| 家族 | 新增生成类型 | Rust 定义位置 | Web 接入点 |
+| --- | --- | --- | --- |
+| 错误信封 | `ApiErrorCode`、`ApiError`、`ApiErrorEnvelope` | `src/api/lux/mod.rs` | `web/src/lib/api/types/common.ts` |
+| 图片搜索 | `ImageSearchResult`、`ImageSearchResponse` | `src/api/media/images.rs` | `web/src/lib/api/types/catalog.ts` |
+| 人物搜索与视图 | `ActorView`、`LuxPeopleSearchResponse` | `src/application/people/service.rs`、`src/api/lux_people.rs` | `web/src/lib/api/types/catalog.ts`（`MediaActor` 直接基于 `ActorView` 派生） |
+| 运维健康报告 | `AdminHealthReport` 及 7 个子结构体 + `ResourceSnapshot` 及 4 个资源快照结构体 | `src/application/admin_health.rs`、`src/observability/resources.rs` | `web/src/lib/api/types/admin-operations.ts`（`AdminHealth = AdminHealthReport`） |
 
 ## (b) → 具名结构体的工作量估算
 

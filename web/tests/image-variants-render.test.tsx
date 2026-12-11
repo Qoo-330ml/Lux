@@ -5,7 +5,7 @@ import { createRoot, type Root } from "react-dom/client";
 import { MemoryRouter } from "react-router-dom";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { MediaCardVisual } from "../src/features/home/media-card-visual";
-import { ImageVariantsContext } from "../src/features/home/image-variants";
+import { ImageVariantsContext } from "../src/lib/media/image-variants";
 import { MediaStills } from "../src/features/detail/MediaStills";
 import type { ItemImage, MediaItem } from "../src/lib/api/types";
 

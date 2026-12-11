@@ -38,11 +38,7 @@ impl Database {
 
         let mut job_ids = Vec::new();
         let mut remaining = requests.to_vec();
-        let lock_clause = if self.backend == DatabaseBackend::Postgres {
-            " FOR UPDATE"
-        } else {
-            ""
-        };
+        let lock_clause = self.for_update_clause();
         let query = format!(
             "SELECT id, total_count
              FROM metadata_reidentify_jobs
@@ -191,9 +187,7 @@ impl Database {
             if batch.is_empty() {
                 continue;
             }
-            let placeholders = std::iter::repeat_n("?", batch.len())
-                .collect::<Vec<_>>()
-                .join(", ");
+            let placeholders = crate::storage::repository::sql_placeholders(batch.len());
             let query = format!(
                 "UPDATE metadata_reidentify_job_items
                  SET automatic_retry_consumed = 1, updated_at = unixepoch()
@@ -243,9 +237,7 @@ impl Database {
         let mut transaction = self.begin_metadata_write_transaction().await?;
         self.lock_media_items_for_update(&mut transaction, item_ids)
             .await?;
-        let placeholders = std::iter::repeat_n("?", item_ids.len())
-            .collect::<Vec<_>>()
-            .join(", ");
+        let placeholders = crate::storage::repository::sql_placeholders(item_ids.len());
         let mut statement = self
             .query(sqlx::AssertSqlSafe(format!(
                 "SELECT jobs.id, job_items.item_id

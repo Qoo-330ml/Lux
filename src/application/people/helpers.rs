@@ -23,17 +23,8 @@ pub(super) fn parse_relation(bytes: &[u8]) -> Result<StoredPeopleRelation, Peopl
         return Ok(StoredPeopleRelation {
             schema_version: 0,
             generation: 0,
-            source_fingerprint: None,
-            item_id: None,
-            source_key: None,
-            source_root: None,
-            source_relative_path: None,
-            media_fingerprint: None,
-            media_size: None,
-            media_modified_at: None,
-            media_title: None,
-            media_production_year: None,
             actors,
+            ..StoredPeopleRelation::default()
         });
     }
     let relation = serde_json::from_value::<StoredPeopleRelation>(value)
@@ -64,12 +55,15 @@ pub(super) fn relation_snapshot_checksum(bytes: &[u8]) -> String {
 }
 
 pub(super) fn decode_fingerprint(value: &str) -> Option<Vec<u8>> {
-    if value.is_empty() || value.len() % 2 != 0 {
+    if value.is_empty() {
         return None;
     }
-    let mut decoded = Vec::with_capacity(value.len() / 2);
-    let bytes = value.as_bytes();
-    for pair in bytes.chunks_exact(2) {
+    let (pairs, remainder) = value.as_bytes().as_chunks::<2>();
+    if !remainder.is_empty() {
+        return None;
+    }
+    let mut decoded = Vec::with_capacity(pairs.len());
+    for pair in pairs {
         let high = (pair[0] as char).to_digit(16)?;
         let low = (pair[1] as char).to_digit(16)?;
         decoded.push(((high << 4) | low) as u8);
@@ -922,11 +916,7 @@ pub(super) fn is_zero_u64(value: &u64) -> bool {
 }
 
 pub(super) fn current_people_unix_timestamp() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .ok()
-        .and_then(|duration| i64::try_from(duration.as_secs()).ok())
-        .unwrap_or_default()
+    crate::clock::unix_timestamp()
 }
 
 pub(super) fn person_metadata_fields(metadata: &PersonMetadata) -> Vec<&'static str> {
@@ -1196,49 +1186,36 @@ pub(super) async fn create_private_dir(path: &Path) -> Result<(), PeopleError> {
 }
 
 pub(super) async fn write_atomically(path: &Path, bytes: &[u8]) -> Result<(), PeopleError> {
-    let parent = path.parent().ok_or_else(|| PeopleError::Io {
-        path: path.to_owned(),
-        source: std::io::Error::new(std::io::ErrorKind::InvalidInput, "missing parent"),
+    crate::application::fs_atomic::write_file_atomically(
+        path,
+        bytes,
+        crate::application::fs_atomic::AtomicWriteOptions {
+            temp_suffix: "people.tmp",
+            reject_symlink_target: false,
+            overwrite: true,
+            private_mode_0600: false,
+            require_parent_and_name: true,
+        },
+    )
+    .await
+    .map_err(|error| match error {
+        crate::application::fs_atomic::AtomicWriteError::InvalidPath(path) => PeopleError::Io {
+            path,
+            source: std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid people path"),
+        },
+        crate::application::fs_atomic::AtomicWriteError::Io { path, source } => {
+            PeopleError::Io { path, source }
+        }
+        crate::application::fs_atomic::AtomicWriteError::SymlinkTarget(path)
+        | crate::application::fs_atomic::AtomicWriteError::AlreadyExists(path) => PeopleError::Io {
+            path,
+            source: std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "invalid atomic people write target",
+            ),
+        },
     })?;
-    let file_name = path
-        .file_name()
-        .and_then(|value| value.to_str())
-        .ok_or_else(|| PeopleError::Io {
-            path: path.to_owned(),
-            source: std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid file name"),
-        })?;
-    let temporary = parent.join(format!(".{file_name}.{}.tmp", Uuid::now_v7()));
-    let result = async {
-        let mut file = fs::File::create(&temporary)
-            .await
-            .map_err(|source| PeopleError::Io {
-                path: temporary.clone(),
-                source,
-            })?;
-        file.write_all(bytes)
-            .await
-            .map_err(|source| PeopleError::Io {
-                path: temporary.clone(),
-                source,
-            })?;
-        file.sync_all().await.map_err(|source| PeopleError::Io {
-            path: temporary.clone(),
-            source,
-        })?;
-        drop(file);
-        fs::rename(&temporary, path)
-            .await
-            .map_err(|source| PeopleError::Io {
-                path: path.to_owned(),
-                source,
-            })?;
-        restrict_permissions(path, false).await
-    }
-    .await;
-    if result.is_err() {
-        let _ = fs::remove_file(&temporary).await;
-    }
-    result
+    restrict_permissions(path, false).await
 }
 
 pub(super) async fn write_atomically_if_changed(

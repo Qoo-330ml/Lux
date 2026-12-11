@@ -8,5 +8,5 @@ export { LuxDialog, type LuxDialogProps } from "./LuxDialog";
 export { LuxDisclosure, type LuxDisclosureProps } from "./LuxDisclosure";
 export { LuxProgress, type LuxProgressProps } from "./LuxProgress";
 export { LuxSelectField, type LuxSelectFieldProps } from "./LuxSelectField";
-export { LuxSelect, type LuxSelectOption, type LuxSelectProps } from "../LuxSelect";
+export { LuxSelect, type LuxSelectOption, type LuxSelectProps } from "./LuxSelect";
 export { LuxTextarea, type LuxTextareaProps, LuxTextField, type LuxTextFieldProps } from "./LuxTextField";

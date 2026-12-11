@@ -2,6 +2,100 @@ import type { ChangelogRelease } from "../types";
 
 export const changelogReleases07: ChangelogRelease[] = [
   {
+    version: "0.7.37",
+    date: "2026-12-11",
+    sections: [
+      { kind: "changed", items: [
+        "⚡ perf(storage): 索引瘦身、膨胀回收与数据清理 — 删掉没人用的大索引、合并 person_credits 查询索引，清理已结算的图片尝试、过期 Emby 匹配和已完成的延迟任务；PostgreSQL 高变更表调高 fillfactor 利用 HOT 更新，并按 pg_stats 估算膨胀比例交给 autovacuum。SQLite 迁移 0256/0257，PostgreSQL 0256–0258。",
+        "⚡ perf(storage): 候选与详情存储压缩 — 选中的元数据候选 JSON 压缩保存并推迟到演员补充窗口之后，media_streams.details_json 去掉占位默认值，presence 查询 SQL 一并整理，减少无意义的行膨胀。",
+      ] },
+      { kind: "fixed", items: [
+        "🐛 fix(emby): 本地文件的 MediaSources.Path 不再为 null（PR #65） — 之前部分客户端在选择播放源或下载时可能因为这个空值出错；现在本地文件输出非空合成路径，并把合成 Path 的构造与回退归一化到同一处。",
+      ] },
+    ],
+  },
+  {
+    version: "0.7.36",
+    date: "2026-12-06",
+    sections: [
+      { kind: "added", items: [
+        "✨ feat(web): 用户权限页多了「允许远程访问」开关 — 管理员在用户详情里直接切换该账号能否从内网/回环以外访问，改完立即生效并更新缓存；开启或关闭都会给出提示，失败在原位提示重试。以前这个策略只能在接口里调，界面上看不到。",
+      ] },
+      { kind: "fixed", items: [
+        "🐛 fix(metadata): NFO 根标签与 provider ID 大小写修正（PR #63） — 写回 NFO 时按条目类型选择 <movie>/<tvshow>/<season>/<episodedetails> 根标签，provider ID 全链路统一小写，不再出现 Tmdb 与 tmdb 并存的重复节点；已在线确认或带路径标记的条目不会再被标题冲突的本地 NFO 串片，候选覆盖磁盘 NFO 时会重建干净的一份。",
+        "🐛 fix(emby): 剧集与季度条目能给出 STRM 目录路径了（PR #64） — 批量查代表性的活跃 STRM 分集源路径，推导相对媒体库根的剧集/季度目录，年份嵌套、Season/Specials 和没有季目录的平铺剧集都支持，且永远不会暴露媒体库根；本地媒体与空容器仍走占位回退。",
+        "🐛 fix(playback): 原生 Lux 客户端的播放会话不再记成「Lux / Web」 — 用客户端令牌播放时，正在播放和设备列表现在按访问令牌的设备信息与 User-Agent（LuxPlayer/<版本> (<platform>)，AndroidTV 归一为 Android TV）显示真实设备和平台（Lux iOS / iPadOS / Android / Android TV）；登录与设备清单也按同一规则识别设备类型，非 Lux 客户端仍记作 Emby。浏览器网页会话保持原样。真机联调还需客户端同步上报同样的 User-Agent。",
+      ] },
+    ],
+  },
+  {
+    version: "0.7.35",
+    date: "2026-12-02",
+    sections: [
+      { kind: "fixed", items: [
+        "🐛 fix(catalog): 开启读模型后媒体库分页顺序恢复正常 — 之前分页结果按主键顺序返回，排序看起来失效；现在按已排好的分页 id 重排，并把阴影查询的 ORDER BY 与列表排序对齐（补标题决胜键、评分为空的行稳定排最后）。",
+        "🐛 fix(web): 首页「最新 XX」点进去就是按入库时间排的 — 链接现在带上 sortBy=DateCreated&sortOrder=Descending（虚拟合集库除外），媒体库页会读取 URL 里的排序参数，之后在工具栏改排序仍然即时生效。",
+      ] },
+      { kind: "changed", items: [
+        "📝 docs(readme): README 重写 — 明确当前定位（Rust 核心 + 同源 Web + Emby 兼容层）、授权说明前置、按媒体库/元数据/播放/插件/客户端分组的特性总览，并单列已知限制（受控转码边界、.strm 地址可见性、容器以 root 运行、明确不做的范围）。",
+        "📝 docs(site): 官网刷新 — 首页特性网格围绕 Web 分级播放、插件商店、Emby 兼容层与运维重写，新增 Lux 客户端区（iOS TestFlight、Android APK 入口），配置指南同步 GPU 转码、客户端连接、调优默认值与常见问题。",
+      ] },
+    ],
+  },
+  {
+    version: "0.7.34",
+    date: "2026-11-30",
+    sections: [
+      { kind: "added", items: [
+        "✨ feat(recommendations): 轮播按类型均衡选片，并给新片留位置 — 候选池现在分别取前 100 部高分电影和前 100 部高分剧集，再补上最近 30 天新入库或新更的 40 条；7 个位置里优先留最多 2 个给新资源，其余从均衡池抽。冷却从 7 个批次扩到 21 个，评分对 8.5 分以上做衰减抑制虚高冷门片，连载老剧只按最近播出年份拿温和加分。",
+        "✨ feat(people): fill-missing 刷新会给已有 NFO 演员补头像 — 以前只补元数据、图片和演职员，NFO 里已有但没存头像的演员一直空着。现在请求计划带上头像检查，只给已有演员补缺、不追加在线演员；失败会退避重试，同步成功后不再重复请求。",
+      ] },
+      { kind: "changed", items: [
+        "♻️ refactor(arch): Stage 5 架构治理收尾 — storage 的 users/catalog、38.9k 行的 repository_tests、application 9 个巨型服务、API 的几个大模块和 Web 的 types.ts 与四个超大页面全部按域拆开；分层门禁覆盖 346 个 Rust 生产文件与 335 个 Web 文件，API 直连数据库预算从 144 降到 101。",
+        "♻️ refactor(web): 去掉 Tailwind v4 和三个没用的样式依赖 — 新增独立的 reset.css，react.css / admin.css 按语义主题令牌拆成域样式表，ts-rs 生成的 TypeScript 绑定从 12 个扩到 32 个，分页与错误契约和实际响应对齐。",
+        "♻️ refactor(startup): Setup 模式不再启动 ready-only 后台任务，选完 Setup/Ready 之前空转的 worker 都关掉了。",
+      ] },
+    ],
+  },
+  {
+    version: "0.7.33",
+    date: "2026-11-29",
+    sections: [
+      { kind: "added", items: [
+        "✨ feat(recommendations): 推荐给新片加权 — 发行年份是当年的条目加 18 分、上一年度加 9 分，用来把新片抬到候选池前面；连载剧按 production_year 与 last_air_date 里较新的年份比较，不在 SQL 里做不安全整数转换。",
+      ] },
+      { kind: "changed", items: [
+        "♻️ refactor(arch): 前后端按子域重新拆模块 — 后端把 legacy / media / emby_catalog / playback 与 storage 的几个大文件拆成子域模块，Web 把 api/client.ts 拆成传输层加 6 个域客户端；分层边界改成脚本门禁（0 循环依赖、0 越层，另加 API 直连数据库的只减不增棘轮），Rust 1.100 的 clippy 在全部目标上清零。外部 API、Emby 兼容与数据库结构都没有变化。",
+      ] },
+    ],
+  },
+  {
+    version: "0.7.32",
+    date: "2026-11-27",
+    sections: [
+      { kind: "added", items: [
+        "✨ feat(recommendations): 首页轮播每天换一批，最近 7 天不重复 — 去掉了固定的两个置顶位，7 个位置都参与确定性加权抽样；每日候选池从 40 扩到 100，保留最近 7 天的批次，先在近 7 天没上过轮播的条目里挑，不够再按最久未展示回退。已看过的条目不再叠加最近播放的 +30 好感度；跨过 UTC 02:00 换批后，服务端和浏览器的轮播缓存都立即失效，不会继续显示上一批。",
+      ] },
+    ],
+  },
+  {
+    version: "0.7.31",
+    date: "2026-11-27",
+    sections: [
+      { kind: "added", items: [
+        "✨ feat(emby): 搜索按 ParentId 限定范围，新增条目祖先链 — /Items、/Users/{id}/Items 与 /Search/Hints 带 SearchTerm 时只在请求的媒体库或子树里搜，并照旧执行媒体库权限；新增 /Items/{id}/Ancestors 返回直到所属媒体库的父链；/Library/VirtualFolders 的 ItemCount 改成一次聚合，不再逐库查询。",
+      ] },
+      { kind: "changed", items: [
+        "💥 breaking(auth): 退役的 Lux Prism 桌面客户端与设备配对整体删除 — 配对接口、device_pairings 表、两份 ADR 和前端入口都移除了，迁移 0255 会直接删表；还在用旧桌面客户端或自己调配对接口的部署需要改用 Web 或 Emby 兼容登录。",
+        "⚡ perf(storage): 读模型瘦身与新索引 — 迁移 0253 删掉没人读的统计表、两个多余索引和 catalog_items 上 11 个无读者列，outbox 触发器改成只在该变的列变化时才级联；0254 补了 series_next 与人物合并相关索引，并清掉 0228 之后重复保存的 NFO 内联 JSON。",
+        "⚡ perf(cache): 缓存都加了字节上限 — 插件响应缓存、目录页缓存、弹幕流式校验结论和共享 API Key 哈希缓存都按预算淘汰、令牌撤销即失效，长时间运行不再缓慢涨内存。",
+        "⚡ perf(api): 图片与 Emby 路由更快 — 图片解析与变体生成走短路，Emby 字段投影减少重复分配，黑名单合成一条查询、可信代理 CIDR 做缓存，Tokio 线程池按负载配置。",
+        "⚡ perf(runtime): 内存与热路径 — Linux 容器里给 jemalloc 配 decay/arena，PeopleService 的锁表与 manifest 映射会淘汰，扫描任务终态回收，STRM 与 webhook 复用固定地址的客户端池，身份合并改成事件驱动。",
+        "⚡ perf(web): 播放器 MSE 缓冲加背压 — 按缓冲水位做背压与分段淘汰，字幕 worker 停止时真正退出，详情页无限查询加上限，长时间播放不再一路吃内存。",
+      ] },
+    ],
+  },
+  {
     version: "0.7.30",
     date: "2026-11-24",
     sections: [

@@ -1,17 +1,21 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { Ban, KeyRound, Plus, RotateCcw, Search, ShieldCheck, Trash2, UserCheck, X } from "lucide-react";
+import { Plus, RotateCcw, Search, Trash2 } from "lucide-react";
 import { FormEvent, useEffect, useRef, useState } from "react";
 import { Link, useSearchParams } from "react-router-dom";
 import { api } from "../../lib/api/client";
 import { queryKeys } from "../../lib/api/query-keys";
-import type { AdminUser, AdminUserListStatus, AdminUserPermissionPresetBatchErrorCode, AdminUserSortBy, AdminUserSortOrder, AdminUserStatusBatchErrorCode } from "../../lib/api/types";
+import { useDebouncedValue } from "../../lib/hooks/useDebouncedValue";
+import type { AdminUser, AdminUserListStatus, AdminUserSortBy, AdminUserSortOrder } from "../../lib/api/types";
 import { AdminUserPermissionCopyDialog } from "./AdminUserPermissionCopyDialog";
 import { AdminUserPreferenceCopyDialog } from "./AdminUserPreferenceCopyDialog";
 import { AdminUserInvitationsPanel } from "./AdminUserInvitationsPanel";
 import { AdminUserRegistrationsPanel } from "./AdminUserRegistrationsPanel";
+import { CreateUserDrawer, type CreateUserFormState } from "./users/CreateUserDrawer";
+import { UserBatchResultsPanel, type BatchPresetResultState, type BatchStatusResultState } from "./users/UserBatchResultsPanel";
+import { accessTags, ActiveUserRow, avatarInitial, UserMenu, UserStatusBadge } from "./users/UserRowAndMenu";
 import { UsersWorkspace, type UsersViewKey } from "./users/UsersWorkspace";
 import { formatRelativeTime, formatTimestamp } from "./users/format";
-import { LuxButton, LuxIconButton, LuxSelectField, LuxSwitch, LuxTextField, useLuxConfirm , luxButtonClass } from "../../components/ui";
+import { LuxButton, LuxSelectField, LuxTextField, useLuxConfirm, luxButtonClass } from "../../components/ui";
 
 const VIEW_LABELS: Record<UsersViewKey, string> = {
   users: "全部用户",
@@ -29,7 +33,7 @@ export function AdminUsersPage() {
   const [page, setPage] = useState(1);
   const [pageSize, setPageSize] = useState(20);
   const [searchInput, setSearchInput] = useState("");
-  const [search, setSearch] = useState("");
+  const search = useDebouncedValue(searchInput.trim(), 250);
   const [status, setStatus] = useState<AdminUserListStatus>("all");
   const [sortBy, setSortBy] = useState<AdminUserSortBy>("lastActivityAt");
   const [sortOrder, setSortOrder] = useState<AdminUserSortOrder>("desc");
@@ -37,12 +41,12 @@ export function AdminUsersPage() {
   const [openMenuId, setOpenMenuId] = useState<string | null>(null);
   const [actionError, setActionError] = useState("");
   const [createOpen, setCreateOpen] = useState(false);
-  const [form, setForm] = useState({ username: "", displayName: "", password: "", isAdmin: false });
+  const [form, setForm] = useState<CreateUserFormState>({ username: "", displayName: "", password: "", isAdmin: false });
   const [formError, setFormError] = useState("");
   const [batchPresetId, setBatchPresetId] = useState("");
-  const [batchResults, setBatchResults] = useState<{ presetName: string; results: Array<{ userId: string; userName: string; success: boolean; errorCode: AdminUserPermissionPresetBatchErrorCode | null }> } | null>(null);
+  const [batchResults, setBatchResults] = useState<BatchPresetResultState | null>(null);
   const [batchError, setBatchError] = useState("");
-  const [batchStatusResults, setBatchStatusResults] = useState<{ isDisabled: boolean; results: Array<{ userId: string; userName: string; success: boolean; errorCode: AdminUserStatusBatchErrorCode | null }> } | null>(null);
+  const [batchStatusResults, setBatchStatusResults] = useState<BatchStatusResultState | null>(null);
   const [batchStatusError, setBatchStatusError] = useState("");
   const [copyDialogOpen, setCopyDialogOpen] = useState(false);
   const [permissionCopyDialogOpen, setPermissionCopyDialogOpen] = useState(false);
@@ -52,11 +56,6 @@ export function AdminUsersPage() {
   const createFirstFieldRef = useRef<HTMLInputElement>(null);
   const batchPanelHeadingRef = useRef<HTMLHeadingElement>(null);
   const listHeadingRef = useRef<HTMLHeadingElement>(null);
-
-  useEffect(() => {
-    const timer = window.setTimeout(() => setSearch(searchInput.trim()), 250);
-    return () => window.clearTimeout(timer);
-  }, [searchInput]);
 
   useEffect(() => setPage(1), [view, pageSize, search, status, sortBy, sortOrder]);
 
@@ -105,7 +104,7 @@ export function AdminUsersPage() {
   });
   const settings = useQuery({ queryKey: queryKeys.adminSettings, queryFn: () => api.adminSettings(), enabled: view === "users" || view === "deleted" });
   const permissionPresets = useQuery({
-    queryKey: ["admin", "user-permission-presets"],
+    queryKey: queryKeys.adminUserPermissionPresets,
     queryFn: () => api.adminUserPermissionPresets(),
     enabled: view === "users" && selectedUserIds.length > 0,
   });
@@ -534,18 +533,14 @@ export function AdminUsersPage() {
                 </div>
               </footer>
             </section>
-            {batchResults || batchStatusResults ? (
-              <section className="lux-users-card" aria-label="批量结果">
-                <div className="lux-users-card-heading">
-                  <div><h2>批量结果</h2><p>结果保留到下一次批量操作或离开当前筛选。</p></div>
-                  <LuxButton tone="secondary" size="compact" type="button" onClick={() => { setBatchResults(null); setBatchStatusResults(null); }}>关闭结果</LuxButton>
-                </div>
-                <div className="lux-users-card-body" style={{ display: "grid", gap: 12 }}>
-                  {batchResults ? <div role="status" aria-label="批量应用结果"><strong style={{ fontSize: ".8rem" }}>角色预设“{batchResults.presetName}”的应用结果</strong><ul style={{ display: "grid", gap: 4, margin: "8px 0 0", padding: 0, listStyle: "none", fontSize: ".76rem" }}>{batchResults.results.map((result) => <li key={result.userId} className={result.success ? "is-success" : "is-failure"}>{result.userName}：{result.success ? "成功" : batchPermissionPresetErrorMessage(result.errorCode)}</li>)}</ul></div> : null}
-                  {batchStatusResults ? <div role="status" aria-label="批量账号状态结果"><strong style={{ fontSize: ".8rem" }}>批量{batchStatusResults.isDisabled ? "禁用" : "启用"}结果</strong><ul style={{ display: "grid", gap: 4, margin: "8px 0 0", padding: 0, listStyle: "none", fontSize: ".76rem" }}>{batchStatusResults.results.map((result) => <li key={result.userId} className={result.success ? "is-success" : "is-failure"}>{result.userName}：{result.success ? "成功" : batchUserStatusErrorMessage(result.errorCode)}</li>)}</ul></div> : null}
-                </div>
-              </section>
-            ) : null}
+            <UserBatchResultsPanel
+              batchResults={batchResults}
+              batchStatusResults={batchStatusResults}
+              onClear={() => {
+                setBatchResults(null);
+                setBatchStatusResults(null);
+              }}
+            />
             {view === "users" && selectedOnCurrentPage.length > 0 ? (
               <section className="lux-users-selection" role="region" aria-label="批量操作" aria-labelledby="lux-users-batch-title">
                 <strong id="lux-users-batch-title" ref={batchPanelHeadingRef} tabIndex={-1}>当前页已选 {selectedOnCurrentPage.length} 人</strong>
@@ -573,29 +568,15 @@ export function AdminUsersPage() {
         )}
       </UsersWorkspace>
       {createOpen ? (
-        <>
-          <div className="lux-users-drawer-scrim" onClick={closeCreate} aria-hidden="true" />
-          <aside className="lux-users-drawer" role="dialog" aria-modal="true" aria-label="创建用户">
-            <div className="lux-users-drawer-head">
-              <div><h2>创建用户</h2><p>创建后可在用户详情里配置权限，或直接应用角色预设。</p></div>
-              <LuxIconButton className="lux-icon-button-small" type="button" aria-label="关闭创建用户" onClick={closeCreate}><X size={16} aria-hidden="true" /></LuxIconButton>
-            </div>
-            <form className="lux-admin-form lux-users-drawer-form" onSubmit={submit} aria-label="创建用户">
-              <div className="lux-users-drawer-body">
-                <label>用户名<LuxTextField ref={createFirstFieldRef} value={form.username} onChange={(event) => setForm({ ...form, username: event.target.value })} autoComplete="off" /></label>
-                <label>显示名称<LuxTextField value={form.displayName} onChange={(event) => setForm({ ...form, displayName: event.target.value })} /></label>
-                <label>初始密码<LuxTextField type="password" value={form.password} onChange={(event) => setForm({ ...form, password: event.target.value })} autoComplete="new-password" /></label>
-                <LuxSwitch className="lux-admin-toggle" checked={form.isAdmin} onChange={(event) => setForm({ ...form, isAdmin: event.target.checked })} label="服务器管理员" />
-                <p className="lux-admin-muted" style={{ margin: 0, fontSize: ".72rem", lineHeight: 1.55 }}>用户名创建后不可修改；初始密码需要用户首次登录后自行更换。</p>
-                {formError ? <p className="lux-error-copy" role="alert">{formError}</p> : null}
-              </div>
-              <div className="lux-users-drawer-foot">
-                <LuxButton tone="secondary" type="button" onClick={closeCreate}>取消</LuxButton>
-                <LuxButton tone="primary" type="submit" disabled={create.isPending}>{create.isPending ? "创建中…" : "创建用户"}</LuxButton>
-              </div>
-            </form>
-          </aside>
-        </>
+        <CreateUserDrawer
+          form={form}
+          formError={formError}
+          pending={create.isPending}
+          firstFieldRef={createFirstFieldRef}
+          onChange={setForm}
+          onClose={closeCreate}
+          onSubmit={submit}
+        />
       ) : null}
       {copyDialogOpen ? <AdminUserPreferenceCopyDialog
         targets={selectedOnCurrentPage.map((user) => ({ id: user.id, name: user.displayName || user.usernameNormalized }))}
@@ -617,161 +598,6 @@ export function AdminUsersPage() {
   );
 }
 
-function ActiveUserRow({ user, graceDays, selected, disabled, menuOpen, onSelect, onToggleMenu, onDisable, onEnable, onDelete, onCopyPermission, onCopyPreference }: {
-  user: AdminUser;
-  graceDays?: number;
-  selected: boolean;
-  disabled: boolean;
-  menuOpen: boolean;
-  onSelect: (selected: boolean) => void;
-  onToggleMenu: () => void;
-  onDisable: () => void;
-  onEnable: () => void;
-  onDelete: () => void;
-  onCopyPermission: () => void;
-  onCopyPreference: () => void;
-}) {
-  const displayName = user.displayName || user.usernameNormalized;
-  const detailHref = `/admin/users/${encodeURIComponent(user.id)}`;
-  return (
-    <tr className={`lux-users-row${selected ? " is-selected" : ""}${user.isDisabled ? " is-disabled" : ""}`}>
-      <td className="lux-users-col-check">
-        <label className="lux-admin-user-select">
-          <input type="checkbox" aria-label={`选择${displayName}`} checked={selected} disabled={disabled} onChange={(event) => onSelect(event.target.checked)} />
-          <span className="lux-visually-hidden">选择账户参与当前页批量操作</span>
-        </label>
-      </td>
-      <td>
-        <div className="lux-users-account">
-          <Link className="lux-users-avatar" to={detailHref} tabIndex={-1} aria-hidden="true">{avatarInitial(user)}</Link>
-          <div className="lux-users-account-copy">
-            <Link className="lux-users-account-name" to={detailHref}>{displayName}</Link>
-            <span className="lux-users-account-meta"><Link className="lux-users-account-username" to={detailHref} tabIndex={-1} aria-hidden="true">@{user.usernameNormalized}</Link>{user.email ? ` · ${user.email}` : ""}</span>
-          </div>
-        </div>
-      </td>
-      <td className="lux-users-col-access">
-        <div className="lux-users-tags">{accessTags(user)}</div>
-      </td>
-      <td><RelativeTime value={user.lastActivityAt} /></td>
-      <td><UserStatusBadge user={user} /></td>
-      <td className="lux-users-col-actions">
-        <Link className={luxButtonClass({ tone: "secondary", size: "compact" })} to={`/admin/users/${encodeURIComponent(user.id)}`}>管理</Link>
-        <UserMenu
-          user={user}
-          graceDays={graceDays}
-          open={menuOpen}
-          disabled={disabled}
-          onToggle={onToggleMenu}
-          onDisable={onDisable}
-          onEnable={onEnable}
-          onDelete={onDelete}
-          onCopyPermission={onCopyPermission}
-          onCopyPreference={onCopyPreference}
-        />
-      </td>
-    </tr>
-  );
-}
-
-function UserMenu({ user, graceDays, open, disabled, onToggle, onDisable, onEnable, onDelete, onCopyPermission, onCopyPreference }: {
-  user: AdminUser;
-  graceDays?: number;
-  open: boolean;
-  disabled: boolean;
-  onToggle: () => void;
-  onDisable: () => void;
-  onEnable: () => void;
-  onDelete: () => void;
-  onCopyPermission: () => void;
-  onCopyPreference: () => void;
-}) {
-  const displayName = user.displayName || user.usernameNormalized;
-  return (
-    <div className="lux-users-menu-wrap" data-user-menu>
-      <LuxIconButton className="lux-icon-button-small" type="button" aria-label={`更多操作：${displayName}`} aria-expanded={open} aria-haspopup="menu" onClick={onToggle} disabled={disabled}>
-        <MenuDots />
-      </LuxIconButton>
-      {open ? (
-        <div className="lux-users-menu" role="menu">
-          <Link role="menuitem" to={`/admin/users/${encodeURIComponent(user.id)}`}>查看详情</Link>
-          <button role="menuitem" type="button" onClick={onCopyPermission}><ShieldCheck size={14} aria-hidden="true" />复制权限…</button>
-          <button role="menuitem" type="button" onClick={onCopyPreference}><KeyRound size={14} aria-hidden="true" />复制偏好…</button>
-          <div className="lux-users-menu-divider" role="separator" />
-          {user.isDisabled ? (
-            <button role="menuitem" type="button" aria-label={`启用${displayName}账户`} onClick={onEnable}><UserCheck size={14} aria-hidden="true" />启用用户</button>
-          ) : (
-            <button role="menuitem" type="button" aria-label={`禁用${displayName}账户`} onClick={onDisable}><Ban size={14} aria-hidden="true" />禁用用户</button>
-          )}
-          <button role="menuitem" className="is-danger" type="button" aria-label={`删除${displayName}账户`} title={graceDays === undefined ? "按当前服务端设置移入回收站" : `移入回收站，保留 ${graceDays} 天`} onClick={onDelete}><Trash2 size={14} aria-hidden="true" />移入回收站</button>
-        </div>
-      ) : null}
-    </div>
-  );
-}
-
-function UserStatusBadge({ user }: { user: AdminUser }) {
-  return (
-    <span className="lux-users-status">
-      {user.isDisabled
-        ? <span className="lux-user-badge is-warn">已禁用</span>
-        : <span className="lux-user-badge is-ok">正常</span>}
-      {(user.currentPlaybackCount ?? 0) > 0 ? <span className="lux-user-badge">播放中 {user.currentPlaybackCount}</span> : null}
-    </span>
-  );
-}
-
-function accessTags(user: AdminUser) {
-  return (
-    <>
-      {user.canManageServer ? <span className="lux-users-tag is-strong">管理员</span> : null}
-      <span className="lux-users-tag">{user.canRemoteAccess ? "远程访问" : "仅本地"}</span>
-      {user.canDownload ? <span className="lux-users-tag">允许下载</span> : null}
-    </>
-  );
-}
-
-function RelativeTime({ value }: { value?: number | null }) {
-  if (!value) return <span style={{ color: "var(--lux-subtle)" }}>暂无</span>;
-  const date = new Date(value * 1000);
-  return <time dateTime={date.toISOString()} title={date.toLocaleString()}>{formatRelativeTime(value)}</time>;
-}
-
-function avatarInitial(user: AdminUser): string {
-  const name = user.displayName || user.usernameNormalized || "?";
-  return name.trim().slice(0, 1).toUpperCase();
-}
-
-function MenuDots() {
-  return (
-    <svg width="17" height="17" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
-      <circle cx="6" cy="12" r="1.6" /><circle cx="12" cy="12" r="1.6" /><circle cx="18" cy="12" r="1.6" />
-    </svg>
-  );
-}
-
 function AdminUserState({ label, error = false }: { label: string; error?: boolean }) {
   return <section className="lux-admin-page-state" role={error ? "alert" : "status"}><h1>{error ? "用户数据加载失败" : "正在加载用户"}</h1><p>{label}</p></section>;
 }
-
-function batchPermissionPresetErrorMessage(errorCode: AdminUserPermissionPresetBatchErrorCode | null) {
-  switch (errorCode) {
-    case "INVALID_USER_ID": return "用户标识无效";
-    case "USER_NOT_FOUND": return "用户不存在或已删除";
-    case "LAST_MANAGER": return "最后一个管理员不能失去管理权限";
-    case "INVALID_SNAPSHOT": return "预设权限快照无效";
-    case "STORAGE_UNAVAILABLE": return "保存失败，请稍后重试";
-    default: return "操作失败";
-  }
-}
-
-function batchUserStatusErrorMessage(errorCode: AdminUserStatusBatchErrorCode | null) {
-  switch (errorCode) {
-    case "INVALID_USER_ID": return "用户标识无效";
-    case "USER_NOT_FOUND": return "用户不存在或已删除";
-    case "LAST_MANAGER": return "最后一个管理员不能失去管理权限";
-    case "STORAGE_UNAVAILABLE": return "保存失败，请稍后重试";
-    default: return "操作失败";
-  }
-}
-

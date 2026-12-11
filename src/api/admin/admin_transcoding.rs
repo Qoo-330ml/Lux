@@ -28,7 +28,7 @@ pub(crate) async fn admin_transcoding_sessions(
     State(state): State<ReadyAppState>,
 ) -> Response {
     if let Err(response) = require_admin(&headers, &state, false).await {
-        return response;
+        return *response;
     }
     let service = state.web_playback();
     let listing = match service.live_transcoding_sessions(24).await {
@@ -130,11 +130,10 @@ pub(crate) async fn admin_stop_transcoding_session(
     State(state): State<ReadyAppState>,
 ) -> Response {
     if let Err(response) = require_admin(&headers, &state, true).await {
-        return response;
+        return *response;
     }
-    let database = state.database();
     let service = state.web_playback();
-    let session = match database.find_web_playback_session(&session_id).await {
+    let session = match service.find_web_playback_session(&session_id).await {
         Ok(Some(session)) if session.plan == "SERVER_HLS" && session.state == "ACTIVE" => session,
         Ok(_) => return StatusCode::NOT_FOUND.into_response(),
         Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
@@ -177,13 +176,16 @@ pub(crate) async fn admin_transcoding_history(
     State(state): State<ReadyAppState>,
 ) -> Response {
     if let Err(response) = require_admin(&headers, &state, false).await {
-        return response;
+        return *response;
     }
-    let database = state.database();
     let page = query.page.unwrap_or(1).clamp(1, 10_000);
     let page_size = query.page_size.unwrap_or(10).clamp(1, 50);
     let offset = page.saturating_sub(1).saturating_mul(page_size);
-    let (items, total) = match database.transcoding_history_page(page_size, offset).await {
+    let (items, total) = match state
+        .web_playback()
+        .transcoding_history_page(page_size, offset)
+        .await
+    {
         Ok(result) => result,
         Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
     };

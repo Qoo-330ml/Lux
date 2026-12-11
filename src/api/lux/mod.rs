@@ -1,6 +1,11 @@
 use serde::Serialize;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "ts-bindings", derive(ts_rs::TS))]
+#[cfg_attr(
+    feature = "ts-bindings",
+    ts(export, export_to = "web/src/lib/api/generated/")
+)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum ApiErrorCode {
     AuthenticationRequired,
@@ -10,11 +15,6 @@ pub enum ApiErrorCode {
     DatabaseConfigurationRequired,
     DatabaseConnectionFailed,
     DatabaseRestartRequired,
-    DevicePairingCancelled,
-    DevicePairingConsumed,
-    DevicePairingExpired,
-    DevicePairingInvalidSecret,
-    DevicePairingNotFound,
     Internal,
     InvalidRequest,
     LibraryPathUnavailable,
@@ -41,11 +41,6 @@ impl ApiErrorCode {
             Self::DatabaseConfigurationRequired => "DATABASE_CONFIGURATION_REQUIRED",
             Self::DatabaseConnectionFailed => "DATABASE_CONNECTION_FAILED",
             Self::DatabaseRestartRequired => "DATABASE_RESTART_REQUIRED",
-            Self::DevicePairingCancelled => "DEVICE_PAIRING_CANCELLED",
-            Self::DevicePairingConsumed => "DEVICE_PAIRING_CONSUMED",
-            Self::DevicePairingExpired => "DEVICE_PAIRING_EXPIRED",
-            Self::DevicePairingInvalidSecret => "DEVICE_PAIRING_INVALID_SECRET",
-            Self::DevicePairingNotFound => "DEVICE_PAIRING_NOT_FOUND",
             Self::Internal => "INTERNAL",
             Self::InvalidRequest => "INVALID_REQUEST",
             Self::LibraryPathUnavailable => "LIBRARY_PATH_UNAVAILABLE",
@@ -65,6 +60,11 @@ impl ApiErrorCode {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "ts-bindings", derive(ts_rs::TS))]
+#[cfg_attr(
+    feature = "ts-bindings",
+    ts(export, export_to = "web/src/lib/api/generated/")
+)]
 #[serde(rename_all = "camelCase")]
 pub struct ApiError {
     pub code: ApiErrorCode,
@@ -87,6 +87,11 @@ impl ApiError {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "ts-bindings", derive(ts_rs::TS))]
+#[cfg_attr(
+    feature = "ts-bindings",
+    ts(export, export_to = "web/src/lib/api/generated/")
+)]
 pub struct ApiErrorEnvelope {
     pub error: ApiError,
 }

@@ -3546,3 +3546,339 @@ async fn web_playback_range_rejects_a_forbidden_strm_target_without_leaking_its_
     server.abort();
     Ok(())
 }
+
+#[tokio::test]
+async fn client_token_playback_events_and_progress_record_client_platform_instead_of_web()
+-> Result<(), Box<dyn std::error::Error>> {
+    let temp_dir = tempfile::tempdir()?;
+    let config = Config {
+        http_addr: "127.0.0.1:8097".parse()?,
+        config_dir: temp_dir.path().join("config"),
+    };
+    let database = Database::connect(&config).await?;
+    let setup = SetupService::new(database.clone())?;
+    setup
+        .complete("Admin", "Administrator", "correct password")
+        .await?;
+    sqlx::query("UPDATE users SET max_simultaneous_playbacks = 0")
+        .execute(database.pool())
+        .await?;
+    let libraries = LibraryService::new(database.clone());
+    let library = libraries
+        .create_library("Movies", LibraryKind::Movie, false)
+        .await?;
+    let root = temp_dir.path().join("Movies");
+    tokio::fs::create_dir_all(&root).await?;
+    tokio::fs::write(root.join("ClientPlatform (2024).mp4"), b"mp4").await?;
+    libraries
+        .add_root(library.id, root.to_str().ok_or("non-utf8 root")?)
+        .await?;
+    LibraryScanner::new(database.clone())
+        .scan_movie_library(library.id)
+        .await?;
+
+    let item_id: String = sqlx::query_scalar("SELECT id FROM media_items LIMIT 1")
+        .fetch_one(database.pool())
+        .await?;
+    let source_id: String =
+        sqlx::query_scalar("SELECT id FROM media_sources WHERE item_id = ? LIMIT 1")
+            .bind(&item_id)
+            .fetch_one(database.pool())
+            .await?;
+
+    let app_state = AppState::ready(
+        config,
+        database.clone(),
+        setup,
+        WebAuthService::new(database.clone())?,
+        EmbyAuthService::new(database.clone())?,
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let address = listener.local_addr()?;
+    let server =
+        tokio::spawn(async move { axum::serve(listener, app_with_state(app_state)).await });
+    let base_url = format!("http://{address}");
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .build()
+        .expect("test client");
+
+    let web_login = client
+        .post(format!("{base_url}/api/v1/auth/login"))
+        .json(&json!({ "username": "admin", "password": "correct password" }))
+        .send()
+        .await?;
+    assert_eq!(web_login.status(), reqwest::StatusCode::OK);
+    let session_cookie =
+        cookie_value(web_login.headers(), "lux_session").ok_or("missing session cookie")?;
+    let csrf_cookie = cookie_value(web_login.headers(), "lux_csrf").ok_or("missing csrf cookie")?;
+    let web_cookies = format!("lux_session={session_cookie}; lux_csrf={csrf_cookie}");
+
+    // 1. New client with subdivided Client="Lux iOS" + LuxPlayer UA.
+    let ios_login = client
+        .post(format!("{base_url}/Users/AuthenticateByName"))
+        .header(
+            reqwest::header::AUTHORIZATION,
+            r#"MediaBrowser Client="Lux iOS", Device="iPhone 16 Pro", DeviceId="ios-dev-1", Version="1.0.2""#,
+        )
+        .header(reqwest::header::USER_AGENT, "LuxPlayer/1.0.2 (iOS)")
+        .json(&json!({ "Username": "admin", "Pw": "correct password" }))
+        .send()
+        .await?;
+    assert_eq!(ios_login.status(), reqwest::StatusCode::OK);
+    let ios_token = ios_login.json::<Value>().await?["AccessToken"]
+        .as_str()
+        .ok_or("missing iOS access token")?
+        .to_owned();
+
+    let ios_token_device_type: Option<String> = sqlx::query_scalar(
+        "SELECT device_type FROM access_tokens WHERE device_id = 'ios-dev-1' LIMIT 1",
+    )
+    .fetch_one(database.pool())
+    .await?;
+    assert_eq!(ios_token_device_type.as_deref(), Some("iOS"));
+
+    let ios_user_device_type: Option<String> = sqlx::query_scalar(
+        "SELECT device_type FROM user_devices WHERE device_id = 'ios-dev-1' LIMIT 1",
+    )
+    .fetch_one(database.pool())
+    .await?;
+    assert_eq!(ios_user_device_type.as_deref(), Some("iOS"));
+
+    let ios_session_resp = client
+        .post(format!("{base_url}/api/v1/playback/sessions"))
+        .header("X-Lux-Token", &ios_token)
+        .header(reqwest::header::USER_AGENT, "LuxPlayer/1.0.2 (iOS)")
+        .json(&json!({
+            "itemId": item_id,
+            "sourceId": source_id,
+            "capabilities": { "directPlay": true, "hls": false }
+        }))
+        .send()
+        .await?;
+    assert_eq!(ios_session_resp.status(), reqwest::StatusCode::OK);
+    let ios_session_body = ios_session_resp.json::<Value>().await?;
+    let ios_session_id = ios_session_body["sessionId"]
+        .as_str()
+        .ok_or("missing iOS sessionId")?
+        .to_owned();
+    let ios_play_session_id = ios_session_body["playSessionId"]
+        .as_str()
+        .ok_or("missing iOS playSessionId")?
+        .to_owned();
+
+    let ios_event = client
+        .post(format!(
+            "{base_url}/api/v1/playback/sessions/{ios_session_id}/events"
+        ))
+        .header("X-Lux-Token", &ios_token)
+        .header(reqwest::header::USER_AGENT, "LuxPlayer/1.0.2 (iOS)")
+        .json(&json!({
+            "eventId": "ios-evt-1",
+            "sequence": 1,
+            "state": "PLAYING",
+            "positionTicks": 100,
+            "durationTicks": 1_000
+        }))
+        .send()
+        .await?;
+    assert_eq!(ios_event.status(), reqwest::StatusCode::OK);
+
+    let dashboard = client
+        .get(format!("{base_url}/api/v1/admin/dashboard"))
+        .header(COOKIE, &web_cookies)
+        .send()
+        .await?;
+    assert_eq!(dashboard.status(), reqwest::StatusCode::OK);
+    let dashboard_body = dashboard.json::<Value>().await?;
+    let ios_now_playing = dashboard_body["nowPlaying"]
+        .as_array()
+        .and_then(|items| {
+            items
+                .iter()
+                .find(|entry| entry["playSessionId"] == ios_play_session_id)
+        })
+        .ok_or("missing iOS nowPlaying entry")?;
+    assert_eq!(ios_now_playing["client"], "Lux iOS");
+    assert_eq!(ios_now_playing["clientVersion"], "1.0.2");
+    assert_eq!(ios_now_playing["deviceId"], "ios-dev-1");
+    assert_eq!(ios_now_playing["deviceName"], "iPhone 16 Pro");
+    assert_eq!(ios_now_playing["deviceType"], "iOS");
+
+    // 2. Legacy token with Client="Lux" + AndroidTV User-Agent (without space).
+    let tv_login = client
+        .post(format!("{base_url}/Users/AuthenticateByName"))
+        .header(
+            reqwest::header::AUTHORIZATION,
+            r#"MediaBrowser Client="Lux", Device="SHIELD TV", DeviceId="tv-dev-1", Version="0.9.5""#,
+        )
+        .header(reqwest::header::USER_AGENT, "LuxPlayer/0.9.5 (AndroidTV)")
+        .json(&json!({ "Username": "admin", "Pw": "correct password" }))
+        .send()
+        .await?;
+    assert_eq!(tv_login.status(), reqwest::StatusCode::OK);
+    let tv_token = tv_login.json::<Value>().await?["AccessToken"]
+        .as_str()
+        .ok_or("missing TV access token")?
+        .to_owned();
+
+    let tv_session_resp = client
+        .post(format!("{base_url}/api/v1/playback/sessions"))
+        .header("X-Lux-Token", &tv_token)
+        .header(reqwest::header::USER_AGENT, "LuxPlayer/0.9.5 (AndroidTV)")
+        .json(&json!({
+            "itemId": item_id,
+            "sourceId": source_id,
+            "capabilities": { "directPlay": true, "hls": false }
+        }))
+        .send()
+        .await?;
+    assert_eq!(tv_session_resp.status(), reqwest::StatusCode::OK);
+    let tv_session_body = tv_session_resp.json::<Value>().await?;
+    let tv_session_id = tv_session_body["sessionId"]
+        .as_str()
+        .ok_or("missing TV sessionId")?
+        .to_owned();
+    let tv_play_session_id = tv_session_body["playSessionId"]
+        .as_str()
+        .ok_or("missing TV playSessionId")?
+        .to_owned();
+
+    let tv_event = client
+        .post(format!(
+            "{base_url}/api/v1/playback/sessions/{tv_session_id}/events"
+        ))
+        .header("X-Lux-Token", &tv_token)
+        .header(reqwest::header::USER_AGENT, "LuxPlayer/0.9.5 (AndroidTV)")
+        .json(&json!({
+            "eventId": "tv-evt-1",
+            "sequence": 1,
+            "state": "PLAYING",
+            "positionTicks": 200,
+            "durationTicks": 1_000
+        }))
+        .send()
+        .await?;
+    assert_eq!(tv_event.status(), reqwest::StatusCode::OK);
+
+    let dashboard_tv = client
+        .get(format!("{base_url}/api/v1/admin/dashboard"))
+        .header(COOKIE, &web_cookies)
+        .send()
+        .await?
+        .json::<Value>()
+        .await?;
+    let tv_now_playing = dashboard_tv["nowPlaying"]
+        .as_array()
+        .and_then(|items| {
+            items
+                .iter()
+                .find(|entry| entry["playSessionId"] == tv_play_session_id)
+        })
+        .ok_or("missing TV nowPlaying entry")?;
+    assert_eq!(tv_now_playing["client"], "Lux Android TV");
+    assert_eq!(tv_now_playing["clientVersion"], "0.9.5");
+    assert_eq!(tv_now_playing["deviceId"], "tv-dev-1");
+    assert_eq!(tv_now_playing["deviceName"], "SHIELD TV");
+    assert_eq!(tv_now_playing["deviceType"], "Android TV");
+
+    // 3. Direct progress endpoint (/api/v1/items/{id}/progress) with Android token.
+    let android_login = client
+        .post(format!("{base_url}/Users/AuthenticateByName"))
+        .header(
+            reqwest::header::AUTHORIZATION,
+            r#"MediaBrowser Client="Lux Android", Device="Pixel 9", DeviceId="android-dev-1", Version="1.1.0""#,
+        )
+        .header(reqwest::header::USER_AGENT, "LuxPlayer/1.1.0 (Android)")
+        .json(&json!({ "Username": "admin", "Pw": "correct password" }))
+        .send()
+        .await?;
+    assert_eq!(android_login.status(), reqwest::StatusCode::OK);
+    let android_token = android_login.json::<Value>().await?["AccessToken"]
+        .as_str()
+        .ok_or("missing Android access token")?
+        .to_owned();
+
+    let progress_resp = client
+        .post(format!("{base_url}/api/v1/items/{item_id}/progress"))
+        .header("X-Lux-Token", &android_token)
+        .header(reqwest::header::USER_AGENT, "LuxPlayer/1.1.0 (Android)")
+        .json(&json!({
+            "positionTicks": 300,
+            "durationTicks": 1_000,
+            "state": "PLAYING"
+        }))
+        .send()
+        .await?;
+    assert_eq!(progress_resp.status(), reqwest::StatusCode::NO_CONTENT);
+
+    let (p_device_id, p_client, p_device_name, p_client_version, p_device_type): (
+        String,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+    ) = sqlx::query_as(
+        "SELECT device_id, client, device_name, client_version, device_type
+         FROM playback_sessions WHERE device_id = 'android-dev-1' LIMIT 1",
+    )
+    .fetch_one(database.pool())
+    .await?;
+    assert_eq!(p_device_id, "android-dev-1");
+    assert_eq!(p_client.as_deref(), Some("Lux Android"));
+    assert_eq!(p_device_name.as_deref(), Some("Pixel 9"));
+    assert_eq!(p_client_version.as_deref(), Some("1.1.0"));
+    assert_eq!(p_device_type.as_deref(), Some("Android"));
+
+    // 4. Web cookie request keeps Web identity.
+    let (web_session_id, _) = create_direct_ticket(
+        &client,
+        &base_url,
+        &web_cookies,
+        &csrf_cookie,
+        &item_id,
+        &source_id,
+        None,
+    )
+    .await?;
+    let web_play_session_id = format!("lux-web:{web_session_id}");
+    let web_event = client
+        .post(format!(
+            "{base_url}/api/v1/playback/sessions/{web_session_id}/events"
+        ))
+        .header(COOKIE, &web_cookies)
+        .header("x-csrf-token", &csrf_cookie)
+        .json(&json!({
+            "eventId": "web-evt-1",
+            "sequence": 1,
+            "state": "PLAYING",
+            "positionTicks": 400,
+            "durationTicks": 1_000
+        }))
+        .send()
+        .await?;
+    assert_eq!(web_event.status(), reqwest::StatusCode::OK);
+
+    let dashboard_web = client
+        .get(format!("{base_url}/api/v1/admin/dashboard"))
+        .header(COOKIE, &web_cookies)
+        .send()
+        .await?
+        .json::<Value>()
+        .await?;
+    let web_now_playing = dashboard_web["nowPlaying"]
+        .as_array()
+        .and_then(|items| {
+            items
+                .iter()
+                .find(|entry| entry["playSessionId"] == web_play_session_id)
+        })
+        .ok_or("missing Web nowPlaying entry")?;
+    assert_eq!(web_now_playing["client"], "Lux");
+    assert_eq!(web_now_playing["deviceId"], "lux-web");
+    assert_eq!(web_now_playing["deviceName"], "Web");
+    assert_eq!(web_now_playing["deviceType"], "Web");
+
+    server.abort();
+    Ok(())
+}

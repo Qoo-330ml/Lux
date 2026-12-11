@@ -4,7 +4,7 @@ import { api } from "../../lib/api/client";
 import { queryKeys } from "../../lib/api/query-keys";
 import type { DatabaseSetupInput, SetupDatabaseBackend } from "../../lib/api/types";
 import { LuxLogo } from "../../components/LuxLogo";
-import { LuxSelect } from "../../components/LuxSelect";
+import { LuxSelect } from "../../components/ui";
 import { LuxButton, LuxRadio, LuxTextField } from "../../components/ui";
 
 type DatabaseSetupPanelProps = {

@@ -8,6 +8,270 @@ Lux 的版本变更记录，从 `0.1.0` 开始按版本倒序排列。
 >
 > 发版时两处都要改：本文档，以及应用内「设置 → 更新日志」页面使用的内置列表：新版本条目追加到 `web/src/features/admin/changelog/releases/` 下对应大版本的文件（如 `v0-7.ts`）；新大版本需新增文件，并在 `releases/index.ts` 中按倒序插入（该页面不读取本文件）。
 
+## [0.7.37] - 2026-12-11
+
+这版几乎全是存储层的瘦身与清理：删掉没人用的大索引、给 PostgreSQL 高变更表调 fillfactor 并回收膨胀，把选中的候选 JSON 压缩、
+清理已结算的图片尝试与延迟任务，顺手修了本地文件在 Emby 端 `MediaSources.Path` 为空的问题。
+
+### ⚡ perf
+
+* **storage:** 索引瘦身与膨胀回收（迁移 0256–0258）
+
+  删除没有查询使用的大索引（指纹统计索引、`completeness_missing` 索引），合并 `person_credits` 的查询索引，并清理一批过期数据：
+  已结算的图片尝试、到期的 Emby 匹配记录、已完成的延迟 reidentify 任务与终态任务的临时行。PostgreSQL 侧给高变更表调高
+  `fillfactor` 以利用 HOT 更新、按 `pg_stats` 估算膨胀比例，并把人工回收阈值交给 autovacuum。SQLite 对应迁移为 0256、0257，
+  PostgreSQL 为 0256–0258。
+
+* **storage:** 候选与详情的存储压缩
+
+  选中的元数据候选 JSON 会压缩后再保存，并推迟到演员补充窗口结束之后，避免在批次中途改写；`media_streams.details_json` 去掉
+  占位默认值，presence 查询的 SQL 也一并整理，减少无意义的行膨胀。
+
+### 🐛 fix
+
+* **emby:** 本地文件的 `MediaSources.Path` 不再为 `null`（PR #65）
+
+  本地文件条目在 Emby 详情里可能返回 `null` 的 `Path`，部分客户端会因此在选择播放源或下载时出错。现在对本地文件输出非空的合成
+  路径，并把合成 `Path` 的构造与回退归一化到同一处，避免不同入口产生不同形状。
+
+## [0.7.36] - 2026-12-06
+
+这版给了管理端一个远程访问开关，让原生 Lux 客户端在播放会话和登录设备里显示真实的设备与平台，并修了 NFO 根标签与
+provider ID 大小写造成的重复/串片问题，以及 Emby 端 SERIES / SEASON 条目缺 STRM 目录路径的问题。
+
+### ✨ feat
+
+* **web:** 用户权限页新增「允许远程访问」开关
+
+  管理员在用户详情的「权限」区块里可以直接切换该账号能否从内网与回环地址以外访问，改动立即提交（`canRemoteAccess`），成功后
+  同步更新详情与列表缓存并给出「已开启远程访问」/「已关闭远程访问，仅允许本地访问」提示；失败在原位提示重试。之前这个策略只能
+  通过接口调整，界面上看不到也改不了。
+
+### 🐛 fix
+
+* **playback:** 原生 Lux 客户端的播放会话与设备身份不再被写成「Lux / Web」
+
+  携带客户端令牌（`X-Lux-Token` / `X-Emby-Token` / `Bearer`）时，`/api/v1/playback/sessions/{id}/events` 与
+  `/api/v1/items/{id}/progress` 以前固定记录 `"Lux"` / `"Web"`，管理台的正在播放和设备列表因此分不清是手机、平板还是电视。
+  现在结合 `access_tokens` 的设备信息与 `User-Agent`（`LuxPlayer/<版本> (<platform>)`，`AndroidTV` 归一为 `Android TV`）记录真实
+  设备与细分平台名（`Lux iOS` / `Lux iPadOS` / `Lux Android` / `Lux Android TV`）；登录与设备清单也按同一规则识别 `deviceType`，
+  非 Lux 客户端仍回退 `EMBY`。浏览器 `lux_session` Cookie 请求保持原来的 `"Lux"` / `"Web"` 标识不变。
+
+  真机联调还需要客户端侧同步上报同一格式的 `User-Agent`，完成后复测；本轮已加自动化回归（`tests/api_web/web_playback.rs`、
+  `src/auth/emby.rs`）。
+
+* **metadata:** NFO 根标签、provider ID 大小写与本地 NFO 冲突（PR #63）
+
+  写回 NFO 时按条目类型选择根标签（`<movie>` / `<tvshow>` / `<season>` / `<episodedetails>`），自闭合的根标签也会被归一；
+  provider ID 的键从存储、enricher、NFO 写回、候选替换一直到 Emby/Lux DTO 统一小写，消除 `Tmdb` 与 `tmdb` 并存导致的重复
+  `uniqueid` / `*id` 节点。`ONLINE_CONFIRMED` 与带路径标记（`{tmdb-...}`）的条目不再被标题冲突的本地 NFO 串片污染，候选选择
+  覆盖磁盘 NFO 时会重建一份干净的 NFO。
+
+* **emby:** SERIES 与 SEASON 条目返回 STRM 目录路径（PR #64）
+
+  剧集与季度容器现在会批量查询代表性的活跃 `STRM_URL` 分集源路径（每批 500、确定性排序、SQLite 与 PostgreSQL 通用），再用
+  `scanner::parse_season_directory` 推导出相对媒体库根的剧集/季度目录：年份嵌套、标准 `Season`/`Specials` 和没有季目录的平铺剧集
+  都能给出正确路径，并且永远不会把媒体库根自身暴露出去。非 STRM 的本地媒体和空容器继续回退到 `emby_safe_path` 占位。
+
+## [0.7.35] - 2026-12-02
+
+这版修的是两处「顺序」问题：开启读模型后媒体库分页会按主键顺序返回，排序看起来失效；首页「最新 XX」栏目点进去也不是按入库时间排的。
+另外把 README 和官网重写了一遍。
+
+### 🐛 fix
+
+* **catalog:** 读模型分页保持排序
+
+  `read_model_rows_for_ids` 之前按 `IN (...)` 的主键顺序返回结果，多条目分页时页内顺序被打乱；现在按
+  `shadow_catalog_library_page` 返回的已排序 id 重新排列。同时把 `shadow_catalog_library_page` 的 `ORDER BY` 与
+  `catalog_item_order` 对齐：补上 `sort_title` 决胜键，`SortTitle` 降序的决胜方向一致，评分与年份为 `NULL` 的行在
+  SQLite 与 PostgreSQL 上都稳定排在最后。
+
+* **web:** 首页「最新 XX」按入库时间打开，媒体库页支持 URL 排序参数
+
+  首页最新栏目的链接现在带 `?sortBy=DateCreated&sortOrder=Descending` 进入媒体库页（虚拟全局合集库除外），点进去看到的
+  就是按入库时间倒序的结果；`LibraryPage` 会读取 URL 里的 `sortBy`/`sortOrder`，之后在工具栏改排序仍是即时切换，不会
+  被 URL 拉回去。
+
+### 📝 docs
+
+* **readme:** 重写定位、授权说明与已知限制
+
+  README 改成以当前能力为基线：一句话定位（Rust 核心 + 同源 Web + Emby 兼容层）、授权说明前置、特性总览（媒体库与元数据
+  治理、分级播放、插件、Emby 客户端），并单列「已知限制」（受控转码边界、`.strm` 地址可见性、容器以 root 运行、明确不做的
+  范围）。
+
+* **site:** 官网首页与配置指南刷新
+
+  GitHub Pages 首页的特性网格围绕 Web 分级播放、插件商店、Emby 兼容层与运维重写，新增 Lux 客户端区（iOS TestFlight 与
+  Android APK 入口），配置指南同步了 GPU 转码、客户端连接、调优默认值与常见问题。
+
+## [0.7.34] - 2026-11-30
+
+这版一半是推荐算法的第二轮调优，一半是架构治理收尾：轮播改成按媒体类型均衡取候选、给新入库和新更剧集预留席位、冷却窗口拉到 21 个
+批次；Stage 5 把 storage / application / API / Web 剩下的大文件全部拆开，去掉 Tailwind v4，ts-rs 绑定扩到 32 个，`.database()`
+直连预算从 144 降到 101。另外 fill-missing 刷新现在会给已有 NFO 演员补头像。
+
+### ✨ feat
+
+* **recommendations:** 按类型均衡候选、预留新片席位、冷却窗口 21 批次
+
+  候选池在 SQL 层按媒体类型分别取前 100 个高分电影与前 100 个高分剧集（避免单一类型因评分分布差异把另一类型挤出去），再补充最近
+  30 天内新入库或有新单集入库的未看资源前 40 条；最终仍用确定性排名加权无放回抽样（衰减指数 `0.45`，无首屏固定锚点）生成最多 7 个
+  推荐，其中优先预留最多 2 个席位给近 30 天的新资源，其余从均衡池抽取。冷却从 7 个批次扩到 21 个批次，候选不足时按最久未展示回退。
+
+  评分映射改成分段线性：`0–8.5` 分每分 `+5`（最多 `+42.5`），`8.5–10` 分每分 `+1`（最多 `+1.5`），抑制 9.0 以上虚高冷门片垄断；
+  发行年份的调整按首播与连载区分（当年首播 `+18`、上一年首播 `+9`，往年首播但持续更新的连载剧按 `last_air_date` 给 `+6`/`+3`）；
+  入库新鲜度改用 `COALESCE(catalog_items.recent_added_at, media_items.added_at)`，跟得上新分集。抽样阶段另加「单一媒体类型最多占
+  4 个」的限制（候选不足时放宽），批次历史保留 21 天。前端轮播缓存绑定批次键，长驻标签页回到前台或跨过换批点时立即拉新批次。
+
+* **people:** fill-missing 刷新补齐已有 NFO 演员的头像
+
+  以前 fill-missing 只看元数据、图片、演职员、外部 ID 和预告，NFO 里已存在但没存头像的演员会一直空着。现在请求计划里多了
+  `needs_actor_profiles`，并按条目关系记录在线头像同步状态（是否已同步、尝试次数、下次重试时间）：只给已有演员补缺失头像、不追加
+  在线演员列表；下载失败会退避并在到期后重试，同步成功后不再重复请求。同时允许显式开启回环 HTTP 的头像地址。
+
+### ♻️ refactor
+
+* **arch:** Stage 5 把剩余大文件全部拆开
+
+  `storage/users.rs` 与 `storage/catalog.rs` 拆成子域模块，`repository_tests.rs`（38.9k 行）拆成 10 个域模块，`application` 里 9 个巨型
+  服务（合计 58k 行）按职责拆分，API 的 `admin_users`、`users`、`emby_handlers` 也拆开。分层门禁覆盖 346 个 Rust 生产文件与 335 个
+  Web 文件，0 循环、0 越层；`.database()` 直连预算从 144 降到 101。
+
+* **api:** 对齐分页与错误契约，ts-rs 绑定扩到 32 个
+
+  `GET /api/v1/libraries/{id}/latest`、`GET /api/v1/people` 等接口的 Web 类型与实际响应对齐（`items` 信封与 `hasNext`），生成的
+  TypeScript 绑定从 12 个增加到 32 个，`check-api-types.sh` 一起更新。
+
+* **web:** 去掉 Tailwind v4，样式按语义令牌拆分
+
+  删除 Tailwind v4 与三个未使用的样式依赖（`clsx`、`class-variance-authority`、`tailwind-merge`），新增独立的 `reset.css`；`types.ts`
+  拆成 8 个无环域模块，四个超大页面按区块拆分，`react.css` / `admin.css` 按语义主题令牌拆成域样式表。
+
+* **startup:** Setup 模式不再启动 ready-only 的后台任务
+
+  选择 Setup 与 Ready 路由之前会先构建全部服务并启动后台 worker 的历史行为，现在只在 Ready 模式启动这些任务，Setup 模式不再空转。
+
+本轮没有数据库迁移；合并 stage5 时，5 个被拆分路径与新功能冲突，均按语义移植到新模块（演员身份匹配与头像重试、`needs_actor_profiles`、
+均衡候选池的查询与 `recent_arrival_rank`、以及对应测试），`cargo check --all-targets --all-features` 通过。
+
+## [0.7.33] - 2026-11-29
+
+这版主体是一次分阶段的架构治理（23 个提交、276 个文件）：Rust 与 Web 两侧按分层规则重新切模块，把历史上最大的几个文件拆开，并用脚本
+把边界规则变成可执行的门禁。功能上只加了推荐评分里的「当年度 / 上一年度」加权。
+
+### ✨ feat
+
+* **recommendations:** 推荐评分给当年度与上一年度加权
+
+  按当前 UTC 年份，发行年份等于当年的条目在推荐评分上加 18 分、上一年度加 9 分，用来把新片抬到候选池前列。连载剧按
+  `production_year` 与 `last_air_date` 前四位年份中较新的那个参与比较，且不在 SQL 里做不安全的整数转换。
+
+### ♻️ refactor
+
+* **arch:** 分层边界变成可执行门禁
+
+  `src/domain`、`clock.rs`、`security.rs` 不得引用其它内部模块；`config` / `network` 不得依赖 application、api、storage、auth；
+  storage 生产代码不得上漏到 application/api/auth；application 不得引用 api，也不得按 `DatabaseBackend::` 分支；api 生产代码
+  不得直接用 `sqlx`。`scripts/check-arch-boundaries.py` 现在覆盖 316 个 Rust 生产文件与 293 个 Web TS/TSX 文件，报 0 个循环依赖、
+  0 个越层，并新增「每个 API 文件直连 `.database()` 的次数」棘轮，只减不增。后端分支数从 28 个文件 / 267 个分支降到
+  22 个文件 / 247 个分支。
+
+* **arch:** 后端按子域拆分
+
+  `api/legacy.rs` 拆出 `state.rs`、`http_middleware.rs`、`legacy_tests.rs`；`media.rs` 拆成 catalog / item / image / streaming / DTO
+  五个模块；`emby_catalog.rs` 拆成 query / views / listing / detail / DTO；`playback.rs` 拆成 Emby、Lux Web 与用户标记三块；
+  `storage` 的 catalog、users、library 拆成 9 个子域模块。同时统一了 `SupportedImageFormat`、原子文件写入、`PinnedClientCache`
+  的 LRU、时钟、`KeyedAsyncLocks`、SQL 占位符与 `CatalogBind` 绑定，并把应用层残留的 `DatabaseBackend` 分支全部消掉。
+
+* **arch:** Web 按域拆分
+
+  `lib/api/client.ts` 拆成一个传输层加 6 个域客户端；注册计划工作台、媒体库、任务与账户页拆开；跨文件重复的 CSS 选择器去重，
+  `LuxSelect` 收进 `ui/`；统一 query key 与请求传输，打断 features 之间的 import 环，把媒体、实时、鉴权等共享 context 上提。
+
+* **quality:** Rust 1.100 的 clippy 全量清零
+
+  `cargo clippy --locked --all-targets --all-features -- -D warnings` 在 lib、bin 与全部集成测试上 0 警告，顺带修掉一个触发
+  `module_inception` 的嵌套测试模块命名。
+
+外部契约没有变化：本轮没有数据库迁移，Lux API 与 Emby 兼容层的路由、DTO 与状态码保持原样。逐阶段的验证快照记录在
+`docs/ARCHITECTURE-GOVERNANCE.md`。
+
+## [0.7.32] - 2026-11-27
+
+这版换了首屏推荐轮播的选片方式：不再留两个固定置顶位，7 个位置都参与轮换，并且对最近 7 天已经上过轮播的条目做冷却避让；
+推荐批次缓存（服务端与浏览器）都绑到当前批次键上，跨过 UTC 02:00 之后马上换成新一批，而不是继续显示旧缓存。
+
+### ✨ feat
+
+* **recommendations:** 轮播加 7 天冷却、去掉固定锚位，批次缓存绑定批次键
+
+  - 去掉首屏固定的 2 个置顶锚位，7 个精选位全部由「确定性排名加权无放回抽样」产生，同一批次内稳定、跨批次更换。
+  - 每日候选池从 40 扩到 100，并保留最近 7 天的每日批次；抽样时先在近 7 批次没上过轮播的条目里挑，挑不够再按「最久
+    未展示」回退。
+  - 已看条目不再叠加最多 +30 的最近播放新鲜度加分；「播放活跃度资源最多占 5 个」的约束从 SQL 预截断（候选池只剩 40 条
+    时会被误伤）移到精选抽样阶段，候选不足时放宽。
+  - `HomeService` 的快照缓存与 Web `sessionStorage` 的轮播缓存都绑定当前批次键，跨过 UTC 02:00 的批次后立刻拿到新一批。
+
+推荐统计仍只在每日批次刷新时物化，首页请求不会因此变慢；本轮没有数据库迁移。
+
+## [0.7.31] - 2026-11-27
+
+这版是一次大扫除式的性能版本：数据库读模型瘦身并加了守卫触发器、补了两轮索引，几个缓存都加了字节上限，Web 播放器的 MSE
+缓冲有了背压和淘汰，还有一批热路径从「每次都查 / 每次都写」改成事件驱动或缓存命中。功能上补齐 Emby 的搜索作用域、条目祖先
+链和虚拟文件夹条目数；同时删掉了已退役的 Lux Prism 桌面客户端与设备配对子系统。
+
+### 💥 BREAKING CHANGES
+
+* **auth:** 删除退役的 Lux Prism 桌面客户端与设备配对子系统
+
+  配对相关的接口、存储、安全辅助与前端入口整体移除（`src/auth/device_pairings.rs`、`src/storage/device_pairings.rs`、
+  `tests/auth_users/device_pairings.rs`，以及 ADR-041、ADR-047），迁移 0255 直接删除 `device_pairings` 表。仍在使用旧桌面
+  客户端或自行调用配对接口的部署需要改用 Web 或 Emby 兼容登录。
+
+### ✨ feat
+
+* **emby:** 搜索结果按 `ParentId` 限定范围，新增条目祖先链与虚拟文件夹条目数
+
+  `GET /Items`、`GET /Users/{userId}/Items` 与 `/Search/Hints` 带 `SearchTerm` 时只在请求的 `ParentId` 子树内搜索（媒体库，
+  或下属的剧集/季/文件夹/合集子树），并照旧执行媒体库 ACL；实现是一条 SQLite/PostgreSQL 通用的 `WITH RECURSIVE` CTE，没有
+  新增后端分支。新增 `GET /Items/{id}/Ancestors`（含 `/emby` 前缀），按标准 `BaseItemDto` 返回直到所属媒体库的父链，鉴权
+  与 ACL 一致，条目不存在或无权返回 404。`GET /Library/VirtualFolders` 的 `ItemCount` 改成一次 `GROUP BY` 聚合，电影、剧集、
+  混合与家庭视频库都不再逐库查询。
+
+### ⚡ perf
+
+* **storage:** 读模型瘦身与新索引（迁移 0253、0254）
+
+  0253 删掉没有读者的 `catalog_item_stats`、两个多余索引和 `catalog_items` 上 11 个无读者的列，退役两套不再驱动任何列的
+  outbox 触发器，其余触发器补上列清单与 `WHEN` 守卫，只在层级、可用性或入库时间真的变化时才级联刷新；SQLite 的
+  `has_available_source` 触发器也加了空操作守卫，避免把没变的行标脏。0254 给 `user_series_next` 的外键和 `people` 合并相关
+  列补索引，并清理 `media_items.nfo_metadata_json` 里 0228 之后就重复保存的内联 JSON。
+
+* **api/images:** 图片解析与 Emby 字段投影提速
+
+  图片解析与变体生成走更短的路径，Emby 路由与字段投影减少重复分配，Tokio 线程池按负载配置；黑名单查询合并成一条，解析好的
+  可信代理 CIDR 做缓存，中间件开销进一步削减。
+
+* **cache:** 缓存全部加上字节上限
+
+  `ProviderResponseCache` 有总字节预算并把磁盘持久化改成流式；目录页缓存共享 `Arc<CatalogPage>` 且按字节封顶；弹幕播放 XML
+  改为流式输出并缓存流式校验结论；共享管理员 API Key 的哈希做带 epoch 失效的缓存，令牌撤销时整批失效。
+
+* **runtime:** 内存与热路径
+
+  Linux 容器里给 jemalloc 配置 decay 与 arena 上限；`PeopleService` 的锁表与 manifest 映射会淘汰，扫描任务的终态记录也会
+  回收；STRM 播放与 webhook 复用固定地址的 reqwest 客户端池；身份合并改成事件驱动、封面与日志缓冲改成流式；设备观察写入按
+  设备时间窗节流；推荐统计的空闲检查不再取锁、也不唤醒 outbox；`choose_preferred_canonical_person` 改成只读查询。
+
+* **web:** MSE 播放缓冲加背压与淘汰
+
+  HEVC/MKV 播放引擎给 MSE 加上按缓冲水位的背压与分段淘汰，字幕 worker 在停止时真正终止，详情页的无限查询加上上限，避免
+  长时间播放或反复切换后内存一路涨。
+
+迁移 0253–0255 会在升级时自动执行；0255 删除 `device_pairings` 表，回滚只能靠备份。
+
 ## [0.7.30] - 2026-11-24
 
 这版几乎全是安全与稳定性收紧：图片、STRM、webhook 与 Emby 迁移四条访问外部地址的路径统一到同一套「解析一次、只连校验过的

@@ -1,6 +1,7 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useState } from "react";
 import { api } from "../../../../../lib/api/client";
+import { queryKeys } from "../../../../../lib/api/query-keys";
 import type { AdminUser, AdminUserPlaybackSession } from "../../../../../lib/api/types";
 import { LuxButton, LuxProgress, useLuxConfirm } from "../../../../../components/ui";
 import { AdminUserManagementState } from "../../AdminUserManagementState";
@@ -12,7 +13,7 @@ export function AdminUserPlaybackSessionsPanel({ user }: { user: AdminUser }) {
   const [notice, setNotice] = useState("");
   const [actionError, setActionError] = useState("");
   const sessionsQuery = useQuery({
-    queryKey: ["admin", "user", user.id, "playback-sessions", page],
+    queryKey: queryKeys.adminUserPlaybackSessions(user.id, page),
     queryFn: () => api.adminUserPlaybackSessions(user.id, page, 20),
   });
   const stopSession = useMutation({
@@ -24,7 +25,7 @@ export function AdminUserPlaybackSessionsPanel({ user }: { user: AdminUser }) {
         setPage((currentPage) => Math.max(1, currentPage - 1));
       }
       await queryClient.invalidateQueries({
-        queryKey: ["admin", "user", user.id, "playback-sessions"],
+        queryKey: queryKeys.adminUserPlaybackSessionsRoot(user.id),
       });
     },
     onError: (cause) => {

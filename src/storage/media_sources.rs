@@ -125,9 +125,7 @@ impl Database {
         if relative_paths.is_empty() {
             return Ok(None);
         }
-        let placeholders = std::iter::repeat_n("?", relative_paths.len())
-            .collect::<Vec<_>>()
-            .join(", ");
+        let placeholders = sql_placeholders(relative_paths.len());
         let query = format!(
             "SELECT DISTINCT current_item.id
              FROM filesystem_entries entry
@@ -220,9 +218,7 @@ impl Database {
             if chunk.is_empty() {
                 continue;
             }
-            let placeholders = std::iter::repeat_n("?", chunk.len())
-                .collect::<Vec<_>>()
-                .join(", ");
+            let placeholders = sql_placeholders(chunk.len());
             let query = format!(
                 "WITH source_items(item_id) AS (
                      SELECT item_id
@@ -574,9 +570,7 @@ impl Database {
         if source_pairs.is_empty() {
             return Ok(true);
         }
-        let source_placeholders = std::iter::repeat_n("?", source_pairs.len())
-            .collect::<Vec<_>>()
-            .join(", ");
+        let source_placeholders = sql_placeholders(source_pairs.len());
         let mut lookup = self.query_as::<(String, String, Option<String>, Option<String>)>(
             sqlx::AssertSqlSafe(format!(
                 "SELECT ms.id, ms.item_id, old_item.parent_id, old_item.series_id
@@ -647,9 +641,7 @@ impl Database {
         if item_ids.is_empty() {
             return Ok(());
         }
-        let placeholders = std::iter::repeat_n("?", item_ids.len())
-            .collect::<Vec<_>>()
-            .join(", ");
+        let placeholders = sql_placeholders(item_ids.len());
         let mut update_query = self.query(sqlx::AssertSqlSafe(format!(
             "UPDATE media_items
              SET removed_at = unixepoch(), updated_at = unixepoch()

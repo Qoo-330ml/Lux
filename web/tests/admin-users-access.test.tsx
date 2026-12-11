@@ -213,6 +213,68 @@ describe("AdminUserDetailPage library access scope", () => {
     expect(container.textContent).toContain("读取媒体库权限失败：网络错误");
   });
 
+  it("toggles remote access via updateAdminUser and preserves cached profile fields", async () => {
+    const queryClient = renderWithRemoteAccess(false);
+    const update = vi.spyOn(api, "updateAdminUser").mockResolvedValue({
+      user: makeUser({ canRemoteAccess: true }),
+    });
+    await waitForAccessEditor();
+
+    const toggle = findRemoteAccessSwitch();
+    expect(toggle.checked).toBe(false);
+    expect(container.querySelector(".lux-users-detail-tags")?.textContent).toContain("仅本地访问");
+
+    await act(async () => {
+      toggle.click();
+      await vi.waitFor(() => expect(update).toHaveBeenCalledWith("user-1", { canRemoteAccess: true }));
+    });
+
+    expect(findRemoteAccessSwitch().checked).toBe(true);
+    expect(container.querySelector(".lux-users-detail-tags")?.textContent).toContain("允许远程访问");
+    expect(container.querySelector('[role="status"]')?.textContent).toBe("已开启远程访问。");
+    expect(queryClient.getQueryData<{ user: AdminUser }>(["admin", "user", "user-1"])?.user).toMatchObject({
+      canRemoteAccess: true,
+      email: "viewer@example.com",
+      presetSource: "Family",
+    });
+    expect(queryClient.getQueryState(queryKeys.adminUsers)?.isInvalidated).toBe(true);
+  });
+
+  it("shows an error and keeps the previous remote access state when saving fails", async () => {
+    renderWithRemoteAccess(true);
+    const update = vi.spyOn(api, "updateAdminUser").mockRejectedValue(new Error("保存超时"));
+    await waitForAccessEditor();
+
+    const toggle = findRemoteAccessSwitch();
+    expect(toggle.checked).toBe(true);
+
+    await act(async () => {
+      toggle.click();
+      await vi.waitFor(() => expect(update).toHaveBeenCalledWith("user-1", { canRemoteAccess: false }));
+      await vi.waitFor(() => expect(container.querySelector('[role="alert"]')?.textContent).toContain("保存超时"));
+    });
+
+    expect(findRemoteAccessSwitch().checked).toBe(true);
+    expect(container.querySelector(".lux-users-detail-tags")?.textContent).toContain("允许远程访问");
+  });
+
+  function renderWithRemoteAccess(canRemoteAccess: boolean) {
+    mockAdminData("ALL", [], {
+      canRemoteAccess,
+      email: "viewer@example.com",
+      presetSource: "Family",
+    });
+    const queryClient = renderPermissions();
+    queryClient.setQueryData(queryKeys.adminUsers, { users: [], total: 0 });
+    return queryClient;
+  }
+
+  function findRemoteAccessSwitch() {
+    const toggle = container.querySelector<HTMLInputElement>('input[role="switch"][aria-label="允许远程访问"]');
+    expect(toggle, "remote access switch").toBeTruthy();
+    return toggle!;
+  }
+
   function mockAdminData(
     libraryAccessMode: "ALL" | "SELECTED" | "NONE",
     libraryIds: string[],

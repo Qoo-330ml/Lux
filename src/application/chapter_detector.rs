@@ -47,7 +47,6 @@ const MAX_CREDITS_WINDOW_SECONDS: i64 = 600;
 const MIN_MATCH_DURATION_TICKS: i64 = 10_000_000;
 const MAX_FINGERPRINT_BYTES: usize = 384 * 1024;
 const FFMPEG_TIMEOUT: Duration = Duration::from_secs(90);
-const FFMPEG_BINARY: &str = "ffmpeg";
 const JOB_ERROR: &str = "one or more chapter detection sources failed";
 const NO_FINGERPRINT: &[u8] = &[];
 const LOCAL_MIN_EPISODES_PER_SEASON: usize = 3;
@@ -155,7 +154,7 @@ impl ChapterDetectionService {
         Self {
             database,
             plugins,
-            ffmpeg_binary: PathBuf::from(FFMPEG_BINARY),
+            ffmpeg_binary: crate::config::ffmpeg_executable_path(),
             ffmpeg_timeout: FFMPEG_TIMEOUT,
         }
     }
@@ -1282,14 +1281,12 @@ fn canonicalize_raw_fingerprint(raw: &[u8]) -> Result<Vec<u8>, FingerprintError>
     if raw.is_empty() {
         return Err(FingerprintError::EmptyOutput);
     }
-    if raw.len() % std::mem::size_of::<u32>() != 0 {
+    let (chunks, remainder) = raw.as_chunks::<{ std::mem::size_of::<u32>() }>();
+    if !remainder.is_empty() {
         return Err(FingerprintError::MalformedOutput);
     }
     let mut canonical = Vec::with_capacity(raw.len());
-    for point in raw.chunks_exact(std::mem::size_of::<u32>()) {
-        let bytes: [u8; 4] = point
-            .try_into()
-            .map_err(|_| FingerprintError::MalformedOutput)?;
+    for &bytes in chunks {
         canonical.extend_from_slice(&u32::from_ne_bytes(bytes).to_le_bytes());
     }
     Ok(canonical)

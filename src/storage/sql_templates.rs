@@ -601,7 +601,7 @@ pub(crate) fn manifest_presence_update_template(
             );
             builder.push_bind()?;
             builder.push_static(
-                " AND current.relative_path = incoming.relative_path AND current.fingerprint = incoming.fingerprint AND current.entry_kind = 'FILE' AND current.is_missing = 0 AND current.entry_kind = 'FILE' AND current.is_missing = 0",
+                " AND current.relative_path = incoming.relative_path AND current.fingerprint = incoming.fingerprint AND current.entry_kind = 'FILE' AND current.is_missing = 0",
             );
         } else {
             builder.push_static(
@@ -1352,7 +1352,7 @@ mod tests {
             "WITH incoming(filesystem_entry_id, relative_path, fingerprint, size, modified_at, device, inode) AS (VALUES ($1, $2, $3, $4, $5, $6, $7), ($8, $9, $10, $11, $12, $13, $14))"
         ));
         assert!(postgres_update.ends_with(
-            "last_seen_generation = $15, last_seen_change_kind = NULL FROM incoming WHERE current.id = incoming.filesystem_entry_id AND current.library_root_id = $16 AND current.relative_path = incoming.relative_path AND current.fingerprint = incoming.fingerprint AND current.entry_kind = 'FILE' AND current.is_missing = 0 AND current.entry_kind = 'FILE' AND current.is_missing = 0"
+            "last_seen_generation = $15, last_seen_change_kind = NULL FROM incoming WHERE current.id = incoming.filesystem_entry_id AND current.library_root_id = $16 AND current.relative_path = incoming.relative_path AND current.fingerprint = incoming.fingerprint AND current.entry_kind = 'FILE' AND current.is_missing = 0"
         ));
 
         let readback = manifest_presence_readback_template(&cache, DatabaseBackend::Postgres, 2)

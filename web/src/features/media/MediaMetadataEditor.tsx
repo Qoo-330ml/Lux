@@ -2,7 +2,7 @@ import { Lock, Save, Unlock, X } from "lucide-react";
 import { FormEvent, useEffect, useRef, useState } from "react";
 import { api } from "../../lib/api/client";
 import type { ItemMetadata, MediaItem, MetadataFieldName } from "../../lib/api/types";
-import { mediaTitle } from "../home/media-display";
+import { mediaTitle } from "../../lib/media/display";
 import { LuxButton, LuxTextField, LuxTextarea } from "../../components/ui";
 
 type MediaMetadataEditorProps = {

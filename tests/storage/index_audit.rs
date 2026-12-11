@@ -286,3 +286,107 @@ async fn the_surviving_availability_indexes_answer_the_dropped_indexes_predicate
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn redundant_fingerprint_stat_and_person_lookup_indexes_stay_consolidated()
+-> Result<(), Box<dyn std::error::Error>> {
+    let _serial = INDEX_SERIAL.lock().await;
+    let temp_dir = tempfile::tempdir()?;
+    let database = test_database(&temp_dir).await?;
+
+    for dropped in [
+        "idx_filesystem_entries_scan_fingerprint_stat_lookup",
+        "idx_filesystem_entries_local_metadata_backfill",
+        "idx_person_credits_person_lookup",
+        "idx_item_metadata_completeness_missing",
+        "idx_metadata_image_attempts_item",
+        "idx_chapter_detection_source_states_retry",
+        "idx_danmaku_tracks_status",
+        "idx_danmaku_tracks_provider_episode",
+        "idx_person_credits_lux_person",
+    ] {
+        let count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = ?",
+        )
+        .bind(dropped)
+        .fetch_one(database.pool())
+        .await?;
+        assert_eq!(count, 0, "{dropped} should stay dropped");
+    }
+
+    let source_url_plan = explain(
+        &database,
+        "EXPLAIN QUERY PLAN
+         SELECT source_url FROM item_images
+         WHERE item_id = 'item-a' AND image_type = 'FANART'
+           AND source_url IS NOT NULL
+           AND source_url IN ('https://example.invalid/a.jpg')",
+    )
+    .await?;
+    assert!(
+        source_url_plan
+            .iter()
+            .any(|detail| detail.contains("idx_item_images_source_url")),
+        "partial idx_item_images_source_url must serve source_url lookups: {source_url_plan:?}"
+    );
+
+    for (label, sql) in [
+        (
+            "lux_person_id only lookup",
+            "EXPLAIN QUERY PLAN
+             SELECT item_id FROM person_credits
+             WHERE lux_person_id = 'lux-1'",
+        ),
+        (
+            "person_type + lux_person_id lookup",
+            "EXPLAIN QUERY PLAN
+             SELECT item_id FROM person_credits
+             WHERE person_type = 'Actor' AND lux_person_id = 'lux-1'",
+        ),
+    ] {
+        let plan = explain(&database, sql).await?;
+        assert!(
+            plan.iter()
+                .any(|detail| detail.contains("idx_person_credits_lux_person_id")),
+            "{label} must use consolidated idx_person_credits_lux_person_id: {plan:?}"
+        );
+    }
+
+    let columns: Vec<String> = sqlx::query_scalar(
+        "SELECT name FROM pragma_index_info('idx_person_credits_person_item') ORDER BY seqno",
+    )
+    .fetch_all(database.pool())
+    .await?;
+    assert_eq!(
+        columns,
+        vec![
+            "person_type".to_owned(),
+            "person_id".to_owned(),
+            "provider".to_owned(),
+            "item_id".to_owned()
+        ]
+    );
+
+    for (label, sql) in [
+        (
+            "person_type + person_id lookup",
+            "EXPLAIN QUERY PLAN
+             SELECT item_id FROM person_credits INDEXED BY idx_person_credits_person_item
+             WHERE person_type = 'Actor' AND person_id = '12345'",
+        ),
+        (
+            "person_type + provider + person_id lookup",
+            "EXPLAIN QUERY PLAN
+             SELECT item_id FROM person_credits INDEXED BY idx_person_credits_person_item
+             WHERE person_type = 'Actor' AND provider = 'TMDB' AND person_id = '12345'",
+        ),
+    ] {
+        let plan = explain(&database, sql).await?;
+        assert!(
+            plan.iter()
+                .any(|detail| { detail.contains("COVERING INDEX idx_person_credits_person_item") }),
+            "{label} must run as a covering scan on idx_person_credits_person_item: {plan:?}"
+        );
+    }
+    Ok(())
+}

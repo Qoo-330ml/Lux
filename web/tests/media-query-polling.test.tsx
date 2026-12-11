@@ -5,7 +5,7 @@ import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { MemoryRouter, Route, Routes } from "react-router-dom";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { RealtimeConnectionContext, type RealtimeConnectionState } from "../src/features/activity/useUserEvents";
+import { RealtimeConnectionContext, type RealtimeConnectionState } from "../src/lib/realtime/connection-context";
 import { MediaDetailPage } from "../src/features/detail/MediaDetailPage";
 import { HomePage } from "../src/features/home/HomePage";
 import { api } from "../src/lib/api/client";

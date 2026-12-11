@@ -35,12 +35,30 @@ pub(crate) use auth_cache::{AuthCacheEpochSnapshot, AuthCacheEpochs};
 #[path = "outbox_signals.rs"]
 mod outbox_signals;
 pub(crate) use outbox_signals::OutboxSignals;
-#[path = "catalog.rs"]
+#[path = "auth_sessions.rs"]
+mod auth_sessions;
+#[path = "catalog/mod.rs"]
 mod catalog;
+#[path = "chapters.rs"]
+mod chapters;
+#[path = "danmaku.rs"]
+mod danmaku;
 #[path = "database_cleanup.rs"]
 mod database_cleanup;
 #[path = "database_diagnostics.rs"]
 mod database_diagnostics;
+#[path = "global_collections.rs"]
+mod global_collections;
+#[path = "item_images.rs"]
+mod item_images;
+#[path = "nfo_index.rs"]
+mod nfo_index;
+#[path = "recommendations.rs"]
+mod recommendations;
+#[path = "scheduled_tasks.rs"]
+mod scheduled_tasks;
+#[path = "server_settings.rs"]
+mod server_settings;
 pub use database_diagnostics::DatabaseDiagnosticsSnapshot;
 #[path = "database_maintenance.rs"]
 mod database_maintenance;
@@ -48,8 +66,6 @@ pub use database_maintenance::{
     DEFAULT_MAINTENANCE_INITIAL_DELAY_SECONDS, DEFAULT_MAINTENANCE_INTERVAL_SECONDS,
     MaintenanceCandidate, MaintenanceReport, SqliteStatisticsRefresh,
 };
-#[path = "device_pairings.rs"]
-mod device_pairings;
 #[path = "emby_migration.rs"]
 mod emby_migration;
 #[path = "jobs.rs"]
@@ -126,7 +142,7 @@ mod playback_history_archive;
 #[path = "user_series_next.rs"]
 mod user_series_next;
 pub(crate) use user_series_next::ResumePointerQuery;
-#[path = "users.rs"]
+#[path = "users/mod.rs"]
 mod users;
 #[path = "watch_state_archive.rs"]
 mod watch_state_archive;
@@ -353,7 +369,6 @@ mod manifest_positive_index_batch_tests {
 }
 
 pub use database_cleanup::DatabaseLifecycleCleanupReport;
-pub(crate) use device_pairings::DevicePairingRedeemResult;
 
 pub(crate) use emby_migration::{
     EmbyMigrationHandledItemBatch, EmbyMigrationImportRecordBatch, EmbyMigrationItemMatchBatch,
@@ -571,7 +586,8 @@ pub(crate) struct WriteLockGuard {
     caller: &'static std::panic::Location<'static>,
     acquired_at: Instant,
     /// Signalled when the guarded write finishes, so the outbox consumers see the committed rows.
-    outbox_signals: Arc<OutboxSignals>,
+    /// `None` for maintenance/derived locks whose tables do not feed any outbox trigger.
+    outbox_signals: Option<Arc<OutboxSignals>>,
 }
 
 /// How long one writer may hold a process-wide write lock before the hold is reported.
@@ -583,7 +599,9 @@ impl Drop for WriteLockGuard {
         // that goes through `acquire_metadata_write_lock` wakes the derived-data consumers without
         // each write site having to remember to. On PostgreSQL there is no shared lock (the guard
         // carries none) but the drop still signals.
-        self.outbox_signals.notify_writers();
+        if let Some(outbox_signals) = &self.outbox_signals {
+            outbox_signals.notify_writers();
+        }
         let held = self.acquired_at.elapsed();
         if held >= WRITE_LOCK_HOLD_LOG_THRESHOLD {
             tracing::warn!(
@@ -601,7 +619,7 @@ async fn acquire_write_lock_after(
     operation: &'static str,
     threshold: Duration,
     caller: &'static std::panic::Location<'static>,
-    outbox_signals: Arc<OutboxSignals>,
+    outbox_signals: Option<Arc<OutboxSignals>>,
 ) -> WriteLockGuard {
     match tokio::time::timeout(threshold, lock.clone().lock_owned()).await {
         Ok(guard) => WriteLockGuard {
@@ -652,7 +670,28 @@ fn acquire_write_lock(
             operation,
             WRITE_LOCK_WAIT_LOG_THRESHOLD,
             caller,
-            outbox_signals,
+            Some(outbox_signals),
+        )
+        .await
+    }
+}
+
+/// Serialises a writer whose tables do not feed any outbox trigger, so releasing the lock never
+/// wakes the derived-data outbox consumers.
+#[track_caller]
+fn acquire_write_lock_without_outbox_signal(
+    lock: &Arc<AsyncMutex<()>>,
+    operation: &'static str,
+) -> impl std::future::Future<Output = WriteLockGuard> {
+    let caller = std::panic::Location::caller();
+    let lock = lock.clone();
+    async move {
+        acquire_write_lock_after(
+            &lock,
+            operation,
+            WRITE_LOCK_WAIT_LOG_THRESHOLD,
+            caller,
+            None,
         )
         .await
     }
@@ -1456,7 +1495,7 @@ impl Database {
                         "metadata_write",
                         WRITE_LOCK_WAIT_LOG_THRESHOLD,
                         caller,
-                        outbox_signals,
+                        Some(outbox_signals),
                     )
                     .await,
                 )
@@ -1468,7 +1507,7 @@ impl Database {
                     operation: "metadata_write",
                     caller,
                     acquired_at: Instant::now(),
-                    outbox_signals,
+                    outbox_signals: Some(outbox_signals),
                 })
             }
         }
@@ -1585,9 +1624,7 @@ impl Database {
         unique_ids.sort_unstable();
         unique_ids.dedup();
         for chunk in unique_ids.chunks(BATCH_INSERT_CHUNK_SIZE) {
-            let placeholders = std::iter::repeat_n("?", chunk.len())
-                .collect::<Vec<_>>()
-                .join(", ");
+            let placeholders = sql_placeholders(chunk.len());
             let query = format!(
                 "SELECT id FROM media_items
                  WHERE id IN ({placeholders}) ORDER BY id FOR UPDATE"
@@ -1683,6 +1720,42 @@ impl Database {
         self.backend
     }
 
+    pub(crate) fn health_backend_info(&self) -> (&'static str, &'static str) {
+        match self.backend {
+            DatabaseBackend::Sqlite => ("SQLITE", "wal"),
+            DatabaseBackend::Postgres => ("POSTGRESQL", ""),
+        }
+    }
+
+    pub(crate) fn supports_concurrent_writers(&self) -> bool {
+        matches!(self.backend, DatabaseBackend::Postgres)
+    }
+
+    fn for_update_clause(&self) -> &'static str {
+        if matches!(self.backend, DatabaseBackend::Postgres) {
+            " FOR UPDATE"
+        } else {
+            ""
+        }
+    }
+
+    #[cfg(test)]
+    fn for_update_skip_locked_clause(&self) -> &'static str {
+        if matches!(self.backend, DatabaseBackend::Postgres) {
+            " FOR UPDATE SKIP LOCKED"
+        } else {
+            ""
+        }
+    }
+
+    fn for_update_of_clause(&self, targets: &str) -> std::borrow::Cow<'static, str> {
+        if matches!(self.backend, DatabaseBackend::Postgres) {
+            std::borrow::Cow::Owned(format!(" FOR UPDATE OF {targets}"))
+        } else {
+            std::borrow::Cow::Borrowed("")
+        }
+    }
+
     fn scalar_max_function(&self) -> &'static str {
         match self.backend {
             DatabaseBackend::Sqlite => "MAX",
@@ -1695,110 +1768,6 @@ impl Database {
             DatabaseBackend::Sqlite => "MIN",
             DatabaseBackend::Postgres => "LEAST",
         }
-    }
-
-    pub(crate) async fn recommendation_rating_median(
-        &self,
-        library_ids: &[String],
-    ) -> Result<f64, StorageError> {
-        let mut cache_key = library_ids.to_vec();
-        cache_key.sort_unstable();
-        cache_key.dedup();
-        let now = current_unix_timestamp();
-        {
-            // Only the map lookup happens under the lock; the queries below run without it so a
-            // slow database does not serialize unrelated cache readers.
-            let cache = self.recommendation_rating_median_cache.lock().await;
-            if let Some(entry) = cache.values.get(&cache_key)
-                && recommendation_rating_cache_is_fresh(now, entry.calculated_at)
-            {
-                return Ok(entry.value);
-            }
-        }
-
-        let persistent_key = cache_key.join("\u{001f}");
-        if let Some(row) = self
-            .query(
-                "SELECT median_rating, calculated_at
-                 FROM recommendation_rating_cache
-                 WHERE cache_key = ?",
-            )
-            .bind(&persistent_key)
-            .fetch_optional(&self.pool)
-            .await
-            .map_err(self.sqlx_err())?
-        {
-            let row = RecommendationRatingMedianRow::from_row(&row).map_err(self.sqlx_err())?;
-            if recommendation_rating_cache_is_fresh(now, row.calculated_at) {
-                let median = row.median_rating;
-                self.recommendation_rating_median_cache
-                    .lock()
-                    .await
-                    .values
-                    .insert(
-                        cache_key,
-                        RecommendationRatingMedianEntry {
-                            value: median,
-                            calculated_at: row.calculated_at,
-                        },
-                    );
-                return Ok(median);
-            }
-        }
-
-        let placeholders = std::iter::repeat_n("?", cache_key.len())
-            .collect::<Vec<_>>()
-            .join(", ");
-        let query = format!(
-            "SELECT COALESCE(AVG(rating), 0.0)
-             FROM (
-                 SELECT mi.rating,
-                        ROW_NUMBER() OVER (ORDER BY mi.rating, mi.id) AS rating_rank,
-                        COUNT(*) OVER () AS rating_count
-                 FROM media_items mi
-                 JOIN libraries l ON l.id = mi.library_id AND l.is_enabled = 1
-                 WHERE mi.removed_at IS NULL{CATALOG_VISIBLE_PREDICATE}
-                   AND mi.item_type IN ('MOVIE', 'SERIES')
-                   AND mi.library_id IN ({placeholders})
-                   AND mi.rating IS NOT NULL
-             ) AS rating_values
-             WHERE rating_rank IN ((rating_count + 1) / 2, (rating_count + 2) / 2)"
-        );
-        let mut statement = self.query_scalar::<f64>(sqlx::AssertSqlSafe(query));
-        for library_id in &cache_key {
-            statement = statement.bind(library_id);
-        }
-        let median = statement
-            .fetch_one(&self.pool)
-            .await
-            .map_err(self.sqlx_err())?;
-        let calculated_at = current_unix_timestamp();
-        self.query(
-            "INSERT INTO recommendation_rating_cache
-                 (cache_key, median_rating, calculated_at)
-             VALUES (?, ?, ?)
-             ON CONFLICT(cache_key) DO UPDATE SET
-                 median_rating = excluded.median_rating,
-                 calculated_at = excluded.calculated_at",
-        )
-        .bind(&persistent_key)
-        .bind(median)
-        .bind(calculated_at)
-        .execute(&self.pool)
-        .await
-        .map_err(self.sqlx_err())?;
-        self.recommendation_rating_median_cache
-            .lock()
-            .await
-            .values
-            .insert(
-                cache_key,
-                RecommendationRatingMedianEntry {
-                    value: median,
-                    calculated_at,
-                },
-            );
-        Ok(median)
     }
 
     pub async fn schema_version(&self) -> Result<i64, StorageError> {
@@ -1933,6 +1902,10 @@ impl Database {
     /// still current; storage writes bump them after committing.
     pub(crate) fn auth_cache(&self) -> &AuthCacheEpochs {
         &self.auth_cache
+    }
+
+    pub(crate) fn auth_cache_epochs(&self) -> Arc<AuthCacheEpochs> {
+        Arc::clone(&self.auth_cache)
     }
 
     /// The wake-up signal of the mail outbox queue this database owns.
@@ -2131,6 +2104,7 @@ pub(crate) struct CachedDashboardStats {
 pub(crate) struct StoredCatalogItemCounts {
     pub(crate) movie_count: i64,
     pub(crate) series_count: i64,
+    pub(crate) video_count: i64,
     pub(crate) episode_count: i64,
     pub(crate) box_set_count: i64,
     pub(crate) item_count: i64,
@@ -4487,6 +4461,8 @@ pub(crate) struct StoredCatalogRow {
     pub(crate) stream_is_external: Option<bool>,
     pub(crate) stream_is_default: Option<bool>,
     pub(crate) stream_is_forced: Option<bool>,
+    pub(crate) has_recent_playback: bool,
+    pub(crate) recent_arrival_rank: Option<i64>,
 }
 
 #[derive(Debug)]
@@ -4989,9 +4965,7 @@ fn catalog_filter_where_clause<'a>(
     let mut where_clause = format!(
         "WHERE mi.removed_at IS NULL
          AND mi.library_id IN ({})",
-        std::iter::repeat_n("?", library_ids.len())
-            .collect::<Vec<_>>()
-            .join(", ")
+        sql_placeholders(library_ids.len())
     );
     let mut binds = library_ids
         .iter()
@@ -5035,12 +5009,7 @@ fn catalog_filter_where_clause<'a>(
     if let Some(item_ids) = item_ids
         && !item_ids.is_empty()
     {
-        id_predicates.push(format!(
-            "mi.id IN ({})",
-            std::iter::repeat_n("?", item_ids.len())
-                .collect::<Vec<_>>()
-                .join(", ")
-        ));
+        id_predicates.push(format!("mi.id IN ({})", sql_placeholders(item_ids.len())));
         binds.extend(
             item_ids
                 .iter()
@@ -5053,9 +5022,7 @@ fn catalog_filter_where_clause<'a>(
         id_predicates.push(format!(
             "EXISTS (SELECT 1 FROM media_sources ms_filter
                      WHERE ms_filter.item_id = mi.id AND ms_filter.id IN ({}))",
-            std::iter::repeat_n("?", media_source_ids.len())
-                .collect::<Vec<_>>()
-                .join(", ")
+            sql_placeholders(media_source_ids.len())
         ));
         binds.extend(
             media_source_ids
@@ -5096,7 +5063,52 @@ fn catalog_filter_where_clause<'a>(
     }
     if let Some(person_id) = person_id {
         where_clause.push_str(
-            " AND EXISTS (
+            " AND (EXISTS (
+                 SELECT 1
+                 FROM person_credit_actors actor_filter
+                 JOIN person_credit_links link_filter ON link_filter.actor_seq = actor_filter.actor_seq
+                 JOIN person_credit_items item_filter ON item_filter.item_seq = link_filter.item_seq
+                 JOIN media_items credit_item ON credit_item.id = item_filter.item_id
+                 LEFT JOIN person_identities identity_filter
+                   ON identity_filter.provider = actor_filter.provider
+                  AND identity_filter.provider_id = actor_filter.person_id
+                 WHERE actor_filter.person_type = ?
+                   AND (
+                       actor_filter.person_id = ?
+                       OR actor_filter.lux_person_id = ?
+                       OR identity_filter.person_id = ?
+                   )
+                   AND credit_item.removed_at IS NULL
+                   AND (
+                       credit_item.has_available_source = 1
+                       OR (
+                           credit_item.item_type IN ('SERIES', 'SEASON', 'BOX_SET', 'FOLDER')
+                           AND EXISTS (
+                               SELECT 1
+                               FROM media_items visible_credit_child
+                               WHERE visible_credit_child.removed_at IS NULL
+                                 AND visible_credit_child.has_available_source = 1
+                                 AND (
+                                     visible_credit_child.parent_id = credit_item.id
+                                     OR visible_credit_child.series_id = credit_item.id
+                                 )
+                           )
+                       )
+                   )
+                   AND (
+                       item_filter.item_id = mi.id
+                       OR credit_item.series_id = mi.id
+                       OR EXISTS (
+                           SELECT 1
+                           FROM media_items credit_parent
+                           WHERE credit_parent.id = credit_item.parent_id
+                             AND (
+                                 credit_parent.series_id = mi.id
+                                 OR credit_parent.parent_id = mi.id
+                             )
+                       )
+                   )
+             ) OR EXISTS (
                  SELECT 1
                  FROM person_credits person_filter
                  JOIN media_items credit_item ON credit_item.id = person_filter.item_id
@@ -5139,19 +5151,19 @@ fn catalog_filter_where_clause<'a>(
                              )
                        )
                    )
-             )",
+             ))",
         );
-        binds.push(CatalogBind::Text("Actor"));
-        binds.push(CatalogBind::Text(person_id));
-        binds.push(CatalogBind::Text(person_id));
-        binds.push(CatalogBind::Text(person_id));
+        for _ in 0..2 {
+            binds.push(CatalogBind::Text("Actor"));
+            binds.push(CatalogBind::Text(person_id));
+            binds.push(CatalogBind::Text(person_id));
+            binds.push(CatalogBind::Text(person_id));
+        }
     }
     if !item_types.is_empty() {
         where_clause.push_str(&format!(
             " AND mi.item_type IN ({})",
-            std::iter::repeat_n("?", item_types.len())
-                .collect::<Vec<_>>()
-                .join(", ")
+            sql_placeholders(item_types.len())
         ));
         binds.extend(
             item_types
@@ -5162,9 +5174,7 @@ fn catalog_filter_where_clause<'a>(
     if !excluded_item_types.is_empty() {
         where_clause.push_str(&format!(
             " AND mi.item_type NOT IN ({})",
-            std::iter::repeat_n("?", excluded_item_types.len())
-                .collect::<Vec<_>>()
-                .join(", ")
+            sql_placeholders(excluded_item_types.len())
         ));
         binds.extend(
             excluded_item_types
@@ -5175,9 +5185,7 @@ fn catalog_filter_where_clause<'a>(
     if !years.is_empty() {
         where_clause.push_str(&format!(
             " AND mi.production_year IN ({})",
-            std::iter::repeat_n("?", years.len())
-                .collect::<Vec<_>>()
-                .join(", ")
+            sql_placeholders(years.len())
         ));
         binds.extend(years.iter().copied().map(CatalogBind::Integer));
     }
@@ -5192,9 +5200,7 @@ fn catalog_filter_where_clause<'a>(
                   AND facet_filter.kind = '{kind}'
                   AND facet_filter.name_key IN ({})
             )",
-            std::iter::repeat_n("?", keys.len())
-                .collect::<Vec<_>>()
-                .join(", ")
+            sql_placeholders(keys.len())
         ));
         binds.extend(keys.iter().map(|key| CatalogBind::Text(key.as_str())));
     }
@@ -5368,9 +5374,7 @@ fn append_content_restriction_predicate_for_item_alias<'a>(
     }
 
     if !restrictions.blocked_tags.is_empty() {
-        let placeholders = std::iter::repeat_n("?", restrictions.blocked_tags.len())
-            .collect::<Vec<_>>()
-            .join(", ");
+        let placeholders = sql_placeholders(restrictions.blocked_tags.len());
         violations.push(format!(
             "EXISTS (
                 SELECT 1 FROM media_content_restriction_tags blocked_tag
@@ -5386,9 +5390,7 @@ fn append_content_restriction_predicate_for_item_alias<'a>(
         );
     }
     if !restrictions.allowed_tags.is_empty() {
-        let placeholders = std::iter::repeat_n("?", restrictions.allowed_tags.len())
-            .collect::<Vec<_>>()
-            .join(", ");
+        let placeholders = sql_placeholders(restrictions.allowed_tags.len());
         violations.push(format!(
             "NOT EXISTS (
                 SELECT 1 FROM media_content_restriction_tags allowed_tag
@@ -5556,6 +5558,67 @@ enum CatalogBind<'a> {
     Text(&'a str),
     Integer(i64),
     Real(f64),
+}
+
+trait BindCatalogValue<'q>: Sized {
+    fn bind_catalog_value(self, bind: CatalogBind<'q>) -> Self;
+}
+
+impl<'q> BindCatalogValue<'q> for sqlx::query::Query<'q, Any, sqlx::any::AnyArguments> {
+    fn bind_catalog_value(self, bind: CatalogBind<'q>) -> Self {
+        match bind {
+            CatalogBind::Text(value) => self.bind(value),
+            CatalogBind::Integer(value) => self.bind(value),
+            CatalogBind::Real(value) => self.bind(value),
+        }
+    }
+}
+
+impl<'q, O> BindCatalogValue<'q> for sqlx::query::QueryAs<'q, Any, O, sqlx::any::AnyArguments> {
+    fn bind_catalog_value(self, bind: CatalogBind<'q>) -> Self {
+        match bind {
+            CatalogBind::Text(value) => self.bind(value),
+            CatalogBind::Integer(value) => self.bind(value),
+            CatalogBind::Real(value) => self.bind(value),
+        }
+    }
+}
+
+impl<'q, O> BindCatalogValue<'q> for sqlx::query::QueryScalar<'q, Any, O, sqlx::any::AnyArguments> {
+    fn bind_catalog_value(self, bind: CatalogBind<'q>) -> Self {
+        match bind {
+            CatalogBind::Text(value) => self.bind(value),
+            CatalogBind::Integer(value) => self.bind(value),
+            CatalogBind::Real(value) => self.bind(value),
+        }
+    }
+}
+
+fn bind_catalog_values<'q, Q, B, I>(mut statement: Q, binds: I) -> Q
+where
+    Q: BindCatalogValue<'q>,
+    B: std::borrow::Borrow<CatalogBind<'q>>,
+    I: IntoIterator<Item = B>,
+{
+    for bind in binds {
+        statement = statement.bind_catalog_value(*bind.borrow());
+    }
+    statement
+}
+
+/// Formats `count` positional SQL placeholders separated by `", "` (e.g. `"?, ?, ?"`).
+pub(in crate::storage) fn sql_placeholders(count: usize) -> String {
+    if count == 0 {
+        return String::new();
+    }
+    let mut out = String::with_capacity(count * 3 - 2);
+    for index in 0..count {
+        if index > 0 {
+            out.push_str(", ");
+        }
+        out.push('?');
+    }
+    out
 }
 
 #[derive(Clone, Copy)]
@@ -6199,23 +6262,6 @@ pub(crate) struct NewPlaybackAccessToken<'a> {
     pub(crate) client_version: &'a str,
     pub(crate) playback_session_id: &'a str,
     pub(crate) expires_at: i64,
-}
-
-pub(crate) struct NewDevicePairing<'a> {
-    pub(crate) id: &'a str,
-    pub(crate) user_id: &'a str,
-    pub(crate) secret_hash: &'a [u8],
-    pub(crate) expires_at: i64,
-}
-
-pub(crate) struct NewDeviceAccessToken<'a> {
-    pub(crate) id: &'a str,
-    pub(crate) token_hash: &'a [u8],
-    pub(crate) device_id: &'a str,
-    pub(crate) client_name: &'a str,
-    pub(crate) device_name: &'a str,
-    pub(crate) client_version: &'a str,
-    pub(crate) device_type: Option<&'a str>,
 }
 
 pub(crate) struct NewLibrary<'a> {
@@ -8183,7 +8229,7 @@ mod stored_row_decoding_tests {
 }
 
 #[cfg(test)]
-#[path = "repository_tests.rs"]
+#[path = "repository_tests/mod.rs"]
 mod repository_tests;
 
 #[cfg(all(test, feature = "performance-benchmarks"))]

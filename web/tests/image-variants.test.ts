@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
-import { episodeCardImageUrl, imageUrl } from "../src/features/home/media-display";
-import { imageVariantWidth, withImageWidth } from "../src/features/home/image-variants";
+import { episodeCardImageUrl, imageUrl } from "../src/lib/media/display";
+import { imageVariantWidth, withImageWidth } from "../src/lib/media/image-variants";
 import type { MediaItem } from "../src/lib/api/types";
 
 const item = {

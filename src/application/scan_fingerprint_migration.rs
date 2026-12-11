@@ -1,6 +1,6 @@
 use std::{
     path::{Component, Path, PathBuf},
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, UNIX_EPOCH},
 };
 
 #[cfg(unix)]
@@ -449,11 +449,7 @@ fn retry_delay(attempts: i64, reason: &str) -> Duration {
 }
 
 fn unix_timestamp() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .ok()
-        .and_then(|duration| i64::try_from(duration.as_secs()).ok())
-        .unwrap_or(i64::MAX)
+    crate::clock::unix_timestamp()
 }
 
 async fn wait_or_shutdown(

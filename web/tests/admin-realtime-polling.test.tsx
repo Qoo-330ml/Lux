@@ -15,10 +15,7 @@ import { MemoryRouter, Route, Routes } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { LuxShell } from "../src/components/layout/LuxShell";
 import { ScanActivityPopover } from "../src/features/activity/ScanActivityPopover";
-import {
-  RealtimeConnectionContext,
-  type RealtimeConnectionState,
-} from "../src/features/activity/useUserEvents";
+import { RealtimeConnectionContext, type RealtimeConnectionState } from "../src/lib/realtime/connection-context";
 import { AdminDashboardPage } from "../src/features/admin/AdminDashboardPage";
 import { AdminLibraryDeletionPanel } from "../src/features/admin/AdminLibraryDeletionPanel";
 import { AdminOperationsPage } from "../src/features/admin/AdminOperationsPage";

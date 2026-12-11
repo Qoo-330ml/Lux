@@ -435,9 +435,27 @@ impl PeopleService {
         provider: &str,
         actors: &[ActorCredit],
     ) -> Result<usize, PeopleError> {
-        self.persist_item_actors_with_source(item_id, provider, actors, None, None)
+        self.persist_item_actors_with_profile_sync(item_id, provider, actors, true)
             .await
-            .map(|report| report.stored_count)
+    }
+
+    pub(crate) async fn persist_item_actors_with_profile_sync(
+        &self,
+        item_id: &str,
+        provider: &str,
+        actors: &[ActorCredit],
+        online_profiles_checked: bool,
+    ) -> Result<usize, PeopleError> {
+        self.persist_item_actors_with_source(
+            item_id,
+            provider,
+            actors,
+            None,
+            None,
+            online_profiles_checked,
+        )
+        .await
+        .map(|report| report.stored_count)
     }
 
     pub async fn persist_nfo_item_actors(
@@ -453,6 +471,7 @@ impl PeopleService {
             actors,
             Some(source_fingerprint),
             None,
+            false,
         )
         .await
     }
@@ -471,6 +490,7 @@ impl PeopleService {
             actors,
             Some(source_fingerprint),
             Some(deferred_credits),
+            false,
         )
         .await
     }
@@ -676,6 +696,7 @@ impl PeopleService {
         actors: &[ActorCredit],
         source_fingerprint: Option<&[u8]>,
         deferred_credits: Option<&DeferredNfoActorCredits>,
+        online_profiles_checked: bool,
     ) -> Result<ActorPersistReport, PeopleError> {
         let relation_path = library_item_directory(&self.config_dir, item_id)
             .map_err(PeopleError::from)?
@@ -688,17 +709,19 @@ impl PeopleService {
         let _relation_guard = relation_guard.lock().await;
         let lock_path = relation_path.with_file_name(".people.json.lock");
         let _file_lock_guard = acquire_exclusive_file_lock(&lock_path).await?;
-        self.persist_item_actors_with_source_locked(
+        Box::pin(self.persist_item_actors_with_source_locked(
             item_id,
             provider,
             actors,
             source_fingerprint,
             &relation_path,
             deferred_credits,
-        )
+            online_profiles_checked,
+        ))
         .await
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) async fn persist_item_actors_with_source_locked(
         &self,
         item_id: &str,
@@ -707,6 +730,7 @@ impl PeopleService {
         source_fingerprint: Option<&[u8]>,
         relation_path: &Path,
         deferred_credits: Option<&DeferredNfoActorCredits>,
+        online_profiles_checked: bool,
     ) -> Result<ActorPersistReport, PeopleError> {
         let previous_relation = read_relation(relation_path).await?;
         let source_locator = if let Some(database) = &self.database {
@@ -856,10 +880,14 @@ impl PeopleService {
             .await;
         let mut stored = Vec::with_capacity(resolved_actors.len());
         let mut pending_assets = Vec::new();
+        let mut any_profile_download_failed = false;
         for (resolved, assets) in resolved_actors.into_iter().zip(asset_results) {
             let has_stable_identity = resolved.person_key.is_some();
             if has_stable_identity && !assets.pending_assets.is_empty() {
                 pending_assets.push(resolved.actor_id.clone());
+            }
+            if assets.profile_download_failed {
+                any_profile_download_failed = true;
             }
             let lux_person_id = resolved
                 .person_key
@@ -892,6 +920,13 @@ impl PeopleService {
         }
 
         stored.sort_by_key(|actor| actor.order.unwrap_or(i32::MAX));
+        let (online_profiles_synced, profile_sync_attempts, profile_sync_retry_after) =
+            resolve_profile_sync_state(
+                previous_relation.as_ref(),
+                &stored,
+                online_profiles_checked,
+                any_profile_download_failed,
+            );
         let relation = StoredPeopleRelation {
             schema_version: PEOPLE_RELATION_SCHEMA_VERSION,
             generation: previous_relation
@@ -921,6 +956,9 @@ impl PeopleService {
             media_production_year: source_locator
                 .as_ref()
                 .and_then(|locator| locator.production_year),
+            online_profiles_synced,
+            profile_sync_attempts,
+            profile_sync_retry_after,
             actors: stored,
         };
         let bytes = serde_json::to_vec_pretty(&relation)
@@ -1325,13 +1363,7 @@ impl PeopleService {
             .filter(|key| key.starts_with("lux-"))
             .map(str::to_owned)
             .unwrap_or_else(|| format!("{provider}:{provider_id}"));
-        let person_asset_lock = {
-            let mut locks = self.person_asset_locks.lock().await;
-            locks
-                .entry(lock_key)
-                .or_insert_with(|| Arc::new(AsyncMutex::new(())))
-                .clone()
-        };
+        let person_asset_lock = self.person_asset_lock_for(&lock_key).await;
         let _person_asset_guard = person_asset_lock.lock().await;
         let mut pending_assets = Vec::new();
         let person_dir = if let Some(person_key) = person_key.filter(|key| key.starts_with("lux-"))
@@ -1348,6 +1380,7 @@ impl PeopleService {
                     return PersonAssetResult {
                         image_file: None,
                         pending_assets,
+                        profile_download_failed: false,
                     };
                 }
             }
@@ -1374,6 +1407,7 @@ impl PeopleService {
                             return PersonAssetResult {
                                 image_file: None,
                                 pending_assets,
+                                profile_download_failed: false,
                             };
                         }
                     }
@@ -1388,6 +1422,7 @@ impl PeopleService {
                     return PersonAssetResult {
                         image_file: None,
                         pending_assets,
+                        profile_download_failed: false,
                     };
                 }
             }
@@ -1402,6 +1437,7 @@ impl PeopleService {
             return PersonAssetResult {
                 image_file: None,
                 pending_assets,
+                profile_download_failed: true,
             };
         }
         if person_key.is_some_and(|key| key.starts_with("lux-"))
@@ -1463,6 +1499,7 @@ impl PeopleService {
             }
         }
 
+        let mut profile_download_failed = false;
         let image_file = match self
             .ensure_profile_image(
                 provider_id,
@@ -1476,6 +1513,9 @@ impl PeopleService {
             Ok(image_file) => image_file,
             Err(error) => {
                 tracing::warn!(person_id = %provider_id, %error, "actor profile image was not cached");
+                if is_transient_profile_image_error(&error) {
+                    profile_download_failed = true;
+                }
                 pending_assets.push(PENDING_PROFILE_IMAGE.to_owned());
                 None
             }
@@ -1486,7 +1526,11 @@ impl PeopleService {
                     .await,
                 Ok(Some(_))
             );
-        if !image_available {
+        if !image_available
+            && !pending_assets
+                .iter()
+                .any(|asset| asset == PENDING_PROFILE_IMAGE)
+        {
             pending_assets.push(PENDING_PROFILE_IMAGE.to_owned());
         }
 
@@ -1567,6 +1611,7 @@ impl PeopleService {
         PersonAssetResult {
             image_file,
             pending_assets,
+            profile_download_failed,
         }
     }
 
@@ -1742,4 +1787,108 @@ fn resolve_merged_redirect(redirects: &HashMap<String, String>, person_id: &str)
         current = next;
     }
     Some(current.clone())
+}
+
+fn is_transient_profile_image_error(error: &PeopleError) -> bool {
+    match error {
+        PeopleError::Download(_) | PeopleError::Io { .. } => true,
+        PeopleError::UpstreamStatus(status) => matches!(*status, 408 | 429 | 500..=599),
+        PeopleError::InvalidComponent(_)
+        | PeopleError::MetadataPath(_)
+        | PeopleError::InvalidUrl(_)
+        | PeopleError::InvalidImage(_)
+        | PeopleError::Serialization(_)
+        | PeopleError::NotFound(_)
+        | PeopleError::Conflict(_)
+        | PeopleError::Storage(_)
+        | PeopleError::Symlink(_) => false,
+    }
+}
+
+fn resolve_profile_sync_state(
+    previous_relation: Option<&StoredPeopleRelation>,
+    stored: &[StoredActor],
+    online_profiles_checked: bool,
+    any_profile_download_failed: bool,
+) -> (bool, u32, Option<i64>) {
+    if online_profiles_checked {
+        if any_profile_download_failed {
+            let attempts = previous_relation
+                .map(|relation| relation.profile_sync_attempts)
+                .unwrap_or(0)
+                .saturating_add(1);
+            let retry_after = Some(profile_sync_retry_after(unix_now_seconds(), attempts));
+            return (false, attempts, retry_after);
+        }
+        return (true, 0, None);
+    }
+
+    let Some(previous) = previous_relation else {
+        return (false, 0, None);
+    };
+    let all_missing_existed = stored
+        .iter()
+        .filter(|actor| stored_actor_missing_profile_image(actor))
+        .all(|actor| {
+            previous
+                .actors
+                .iter()
+                .any(|prior| stored_actor_matches_previous(actor, prior))
+        });
+    if all_missing_existed {
+        if previous.online_profiles_synced {
+            return (true, 0, None);
+        }
+        if previous.profile_sync_attempts > 0 {
+            return (
+                false,
+                previous.profile_sync_attempts,
+                previous.profile_sync_retry_after,
+            );
+        }
+    }
+    (false, 0, None)
+}
+
+fn stored_actor_matches_previous(actor: &StoredActor, previous: &StoredActor) -> bool {
+    if let (Some(left), Some(right)) = (actor.person_key.as_deref(), previous.person_key.as_deref())
+        && left == right
+    {
+        return true;
+    }
+    if let (Some(left_id), Some(right_id)) = (actor.id.as_deref(), previous.id.as_deref())
+        && !left_id.trim().is_empty()
+        && !right_id.trim().is_empty()
+        && actor.provider.eq_ignore_ascii_case(&previous.provider)
+        && left_id.eq_ignore_ascii_case(right_id)
+    {
+        return true;
+    }
+    if actor.identities.iter().any(|left| {
+        previous.identities.iter().any(|right| {
+            left.provider.eq_ignore_ascii_case(&right.provider)
+                && left.id.eq_ignore_ascii_case(&right.id)
+        })
+    }) {
+        return true;
+    }
+    actor.id.is_none()
+        && previous.id.is_none()
+        && actor.name.trim().eq_ignore_ascii_case(previous.name.trim())
+}
+
+fn profile_sync_retry_after(now: i64, attempts: u32) -> i64 {
+    let exponent = attempts.saturating_sub(1).min(5);
+    let delay = 300_i64
+        .saturating_mul(1_i64.checked_shl(exponent).unwrap_or(i64::MAX))
+        .min(86_400);
+    now.saturating_add(delay)
+}
+
+fn unix_now_seconds() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |duration| {
+            i64::try_from(duration.as_secs()).unwrap_or(i64::MAX)
+        })
 }

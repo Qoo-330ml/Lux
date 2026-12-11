@@ -80,7 +80,7 @@ pub(crate) async fn admin_list_webhook_destinations(
     State(state): State<ReadyAppState>,
 ) -> Response {
     if let Err(response) = require_admin(&headers, &state, false).await {
-        return response;
+        return *response;
     }
     let (offset, limit) = match lux_page_params(&query) {
         Ok(value) => value,
@@ -120,7 +120,7 @@ pub(crate) async fn admin_get_webhook_destination(
     State(state): State<ReadyAppState>,
 ) -> Response {
     if let Err(response) = require_admin(&headers, &state, false).await {
-        return response;
+        return *response;
     }
     let Some(service) = state.webhooks() else {
         return api_error(
@@ -150,7 +150,7 @@ pub(crate) async fn admin_create_webhook_destination(
     Json(request): Json<WebhookDestinationCreateRequest>,
 ) -> Response {
     if let Err(response) = require_admin(&headers, &state, true).await {
-        return response;
+        return *response;
     }
     let Some(service) = state.webhooks() else {
         return api_error(
@@ -200,7 +200,7 @@ pub(crate) async fn admin_update_webhook_destination(
     Json(request): Json<WebhookDestinationUpdateRequest>,
 ) -> Response {
     if let Err(response) = require_admin(&headers, &state, true).await {
-        return response;
+        return *response;
     }
     let Some(service) = state.webhooks() else {
         return api_error(
@@ -237,7 +237,7 @@ pub(crate) async fn admin_delete_webhook_destination(
     State(state): State<ReadyAppState>,
 ) -> Response {
     if let Err(response) = require_admin(&headers, &state, true).await {
-        return response;
+        return *response;
     }
     let Some(service) = state.webhooks() else {
         return api_error(
@@ -260,7 +260,7 @@ pub(crate) async fn admin_test_webhook_destination(
     State(state): State<ReadyAppState>,
 ) -> Response {
     if let Err(response) = require_admin(&headers, &state, true).await {
-        return response;
+        return *response;
     }
     let Some(service) = state.webhooks() else {
         return api_error(
@@ -284,7 +284,7 @@ pub(crate) async fn admin_rotate_webhook_secret(
     body: Option<Json<WebhookSecretRotateRequest>>,
 ) -> Response {
     if let Err(response) = require_admin(&headers, &state, true).await {
-        return response;
+        return *response;
     }
     let Some(service) = state.webhooks() else {
         return api_error(
@@ -323,7 +323,7 @@ pub(crate) async fn admin_list_webhook_deliveries(
     State(state): State<ReadyAppState>,
 ) -> Response {
     if let Err(response) = require_admin(&headers, &state, false).await {
-        return response;
+        return *response;
     }
     let (offset, limit) = match page_params(query.page, query.page_size) {
         Ok(value) => value,
@@ -382,7 +382,7 @@ pub(crate) async fn admin_retry_webhook_delivery(
     State(state): State<ReadyAppState>,
 ) -> Response {
     if let Err(response) = require_admin(&headers, &state, true).await {
-        return response;
+        return *response;
     }
     let Some(service) = state.webhooks() else {
         return api_error(

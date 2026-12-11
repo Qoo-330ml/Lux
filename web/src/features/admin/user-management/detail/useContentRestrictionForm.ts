@@ -1,6 +1,7 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { FormEvent, useState } from "react";
 import { ApiError, api } from "../../../../lib/api/client";
+import { queryKeys } from "../../../../lib/api/query-keys";
 import type {
   AdminUser,
   AdminUserContentRestrictionPolicy,
@@ -27,7 +28,7 @@ type ContentRestrictionFormDraft = Pick<
  */
 export function useContentRestrictionForm(user: AdminUser) {
   const queryClient = useQueryClient();
-  const queryKey = ["admin", "user", user.id, "content-restrictions"];
+  const queryKey = queryKeys.adminUserContentRestrictions(user.id);
   const policyQuery = useQuery({
     queryKey,
     queryFn: () => api.adminUserContentRestrictions(user.id),

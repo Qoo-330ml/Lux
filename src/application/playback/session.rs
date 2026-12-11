@@ -1,10 +1,4 @@
-use std::{
-    collections::HashMap,
-    fmt,
-    net::IpAddr,
-    sync::Arc,
-    time::{Duration, SystemTime, UNIX_EPOCH},
-};
+use std::{collections::HashMap, fmt, net::IpAddr, sync::Arc, time::Duration};
 
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use hmac::{Hmac, Mac};
@@ -275,6 +269,23 @@ pub struct WebPlaybackSessionService {
     hls: HlsManager,
     start_locks: SessionStartLocks,
     cleanup: WebPlaybackSessionCleanup,
+}
+
+impl WebPlaybackSessionService {
+    pub(crate) async fn find_web_playback_session(
+        &self,
+        session_id: &str,
+    ) -> Result<Option<crate::storage::StoredWebPlaybackSession>, StorageError> {
+        self.database.find_web_playback_session(session_id).await
+    }
+
+    pub(crate) async fn transcoding_history_page(
+        &self,
+        limit: i64,
+        offset: i64,
+    ) -> Result<(Vec<crate::storage::StoredTranscodingHistory>, i64), StorageError> {
+        self.database.transcoding_history_page(limit, offset).await
+    }
 }
 
 /// Wakes the reaper after a session was created, which is when the next deadline can move closer.
@@ -2249,11 +2260,7 @@ impl ResourceSigner {
 }
 
 pub fn unix_timestamp() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .ok()
-        .and_then(|duration| i64::try_from(duration.as_secs()).ok())
-        .unwrap_or_default()
+    crate::clock::unix_timestamp()
 }
 
 /// Length-prefixes every field so a resource name containing a newline cannot shift the

@@ -614,6 +614,149 @@ describe("LibraryPage infinite scroll", () => {
     await vi.waitFor(() => expect(container.querySelector("[role='combobox'][aria-label='排序方式']")?.textContent).toContain("发行日期"));
   });
 
+  it("uses URL sort params when opened from a homepage latest rail and keeps toolbar changes interactive", async () => {
+    localStorage.setItem("lux.library.sort:library-1", JSON.stringify({
+      sortBy: "PremiereDate",
+      sortOrder: "Descending",
+    }));
+    vi.spyOn(api, "libraries").mockResolvedValue({
+      libraries: [{ id: "library-1", name: "电影", kind: "MOVIE" }],
+    });
+    const libraryItems = vi.spyOn(api, "libraryItems").mockResolvedValue({
+      items: [{ id: "movie-1", title: "最新电影", itemType: "MOVIE" }],
+      page: 1,
+      pageSize: 24,
+      total: 1,
+    });
+
+    container = document.createElement("div");
+    document.body.append(container);
+    root = createRoot(container);
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+
+    await act(async () => {
+      root?.render(createElement(
+        QueryClientProvider,
+        { client: queryClient },
+        createElement(
+          MemoryRouter,
+          { initialEntries: ["/libraries/library-1?sortBy=DateCreated&sortOrder=Descending"] },
+          createElement(
+            Routes,
+            null,
+            createElement(Route, { path: "/libraries/:libraryId", element: createElement(LibraryPage) }),
+          ),
+        ),
+      ));
+    });
+
+    await act(async () => {
+      await vi.waitFor(() => expect(libraryItems).toHaveBeenCalledWith("library-1", 1, "MOVIE,SERIES", {
+        fields: "card",
+        count: false,
+        sortBy: "DateCreated",
+        sortOrder: "Descending",
+      }));
+    });
+    expect(container.querySelector("[role='combobox'][aria-label='排序方式']")?.textContent).toContain("最近添加");
+    expect(container.querySelector("[role='combobox'][aria-label='排序顺序']")?.textContent).toContain("从新到旧");
+    // Merely arriving from the latest rail must not overwrite the user's saved default for "My Libraries".
+    expect(JSON.parse(localStorage.getItem("lux.library.sort:library-1") ?? "null")).toEqual({
+      sortBy: "PremiereDate",
+      sortOrder: "Descending",
+    });
+
+    const sortBy = container.querySelector<HTMLButtonElement>("[role='combobox'][aria-label='排序方式']");
+    await act(async () => {
+      if (!sortBy) throw new Error("sort selector was not rendered");
+      sortBy.click();
+    });
+    await act(async () => {
+      const ratingOption = document.querySelector<HTMLButtonElement>("[role='option'][data-value='CommunityRating']");
+      if (!ratingOption) throw new Error("rating sort option was not rendered");
+      ratingOption.click();
+    });
+    await act(async () => {
+      await vi.waitFor(() => expect(libraryItems).toHaveBeenLastCalledWith("library-1", 1, "MOVIE,SERIES", {
+        fields: "card",
+        count: false,
+        sortBy: "CommunityRating",
+        sortOrder: "Descending",
+      }));
+    });
+    expect(container.querySelector("[role='combobox'][aria-label='排序方式']")?.textContent).toContain("评分");
+    expect(JSON.parse(localStorage.getItem("lux.library.sort:library-1") ?? "null")).toEqual({
+      sortBy: "CommunityRating",
+      sortOrder: "Descending",
+    });
+
+    const sortOrder = container.querySelector<HTMLButtonElement>("[role='combobox'][aria-label='排序顺序']");
+    await act(async () => {
+      if (!sortOrder) throw new Error("sort order selector was not rendered");
+      sortOrder.click();
+    });
+    await act(async () => {
+      const ascOption = document.querySelector<HTMLButtonElement>("[role='option'][data-value='Ascending']");
+      if (!ascOption) throw new Error("ascending sort option was not rendered");
+      ascOption.click();
+    });
+    await act(async () => {
+      await vi.waitFor(() => expect(libraryItems).toHaveBeenLastCalledWith("library-1", 1, "MOVIE,SERIES", {
+        fields: "card",
+        count: false,
+        sortBy: "CommunityRating",
+        sortOrder: "Ascending",
+      }));
+    });
+    expect(container.querySelector("[role='combobox'][aria-label='排序顺序']")?.textContent).toContain("从低到高");
+  });
+
+  it("ignores invalid URL sort params and falls back to the saved preference", async () => {
+    localStorage.setItem("lux.library.sort:library-1", JSON.stringify({
+      sortBy: "CommunityRating",
+      sortOrder: "Descending",
+    }));
+    vi.spyOn(api, "libraries").mockResolvedValue({
+      libraries: [{ id: "library-1", name: "电影", kind: "MOVIE" }],
+    });
+    const libraryItems = vi.spyOn(api, "libraryItems").mockResolvedValue({
+      items: [{ id: "movie-1", title: "示例电影", itemType: "MOVIE" }],
+      page: 1,
+      pageSize: 24,
+      total: 1,
+    });
+
+    container = document.createElement("div");
+    document.body.append(container);
+    root = createRoot(container);
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+
+    await act(async () => {
+      root?.render(createElement(
+        QueryClientProvider,
+        { client: queryClient },
+        createElement(
+          MemoryRouter,
+          { initialEntries: ["/libraries/library-1?sortBy=Invalid&sortOrder=Sideways"] },
+          createElement(
+            Routes,
+            null,
+            createElement(Route, { path: "/libraries/:libraryId", element: createElement(LibraryPage) }),
+          ),
+        ),
+      ));
+    });
+
+    await act(async () => {
+      await vi.waitFor(() => expect(libraryItems).toHaveBeenCalledWith("library-1", 1, "MOVIE,SERIES", {
+        fields: "card",
+        count: false,
+        sortBy: "CommunityRating",
+        sortOrder: "Descending",
+      }));
+    });
+  });
+
   it("opens with the pending metadata filter from a task result", async () => {
     vi.spyOn(api, "libraries").mockResolvedValue({
       libraries: [{ id: "library-1", name: "电影", kind: "MOVIE" }],

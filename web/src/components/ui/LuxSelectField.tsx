@@ -1,5 +1,5 @@
 import { Children, isValidElement, type ChangeEvent, type ReactNode } from "react";
-import { LuxSelect, type LuxSelectOption } from "../LuxSelect";
+import { LuxSelect, type LuxSelectOption } from "./LuxSelect";
 
 /**
  * 把 `<option>` / `<optgroup>` 子节点折叠为 LuxSelect 的选项列表，

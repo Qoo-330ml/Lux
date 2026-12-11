@@ -280,11 +280,11 @@ fn write_private_file_atomically(target: &Path, temporary: &Path, bytes: &[u8]) 
         }
         file.write_all(bytes)?;
         #[cfg(test)]
-        maybe_fail_at(InjectedFailure::BeforeFileSync)?;
+        maybe_fail_at(InjectedFailure::FileSync)?;
         file.sync_all()?;
         drop(file);
         #[cfg(test)]
-        maybe_fail_at(InjectedFailure::BeforeRename)?;
+        maybe_fail_at(InjectedFailure::Rename)?;
         std::fs::rename(temporary, target)?;
         #[cfg(unix)]
         if let Some(parent) = target.parent()
@@ -309,7 +309,7 @@ fn write_private_file_atomically(target: &Path, temporary: &Path, bytes: &[u8]) 
 #[cfg(unix)]
 fn sync_directory(directory: &Path) -> io::Result<()> {
     #[cfg(test)]
-    maybe_fail_at(InjectedFailure::BeforeDirectorySync)?;
+    maybe_fail_at(InjectedFailure::DirectorySync)?;
     std::fs::File::open(directory)?.sync_all()
 }
 
@@ -378,7 +378,7 @@ fn tighten_directory_permissions(config_dir: &Path, mode: u32) -> io::Result<()>
     use std::os::unix::fs::PermissionsExt;
 
     #[cfg(test)]
-    maybe_fail_at(InjectedFailure::BeforeDirectoryTightening)?;
+    maybe_fail_at(InjectedFailure::DirectoryTightening)?;
     std::fs::set_permissions(config_dir, std::fs::Permissions::from_mode(mode))
 }
 
@@ -390,10 +390,10 @@ fn restrict_shared_write_access(_config_dir: &Path) -> io::Result<()> {
 #[cfg(test)]
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum InjectedFailure {
-    BeforeFileSync,
-    BeforeRename,
-    BeforeDirectorySync,
-    BeforeDirectoryTightening,
+    FileSync,
+    Rename,
+    DirectorySync,
+    DirectoryTightening,
 }
 
 #[cfg(test)]
@@ -537,12 +537,12 @@ mod tests {
 
     #[test]
     fn atomic_write_cleans_up_after_a_write_failure() -> Result<(), Box<dyn std::error::Error>> {
-        assert_injected_failure_keeps_previous_file(InjectedFailure::BeforeFileSync)
+        assert_injected_failure_keeps_previous_file(InjectedFailure::FileSync)
     }
 
     #[test]
     fn atomic_write_cleans_up_after_a_rename_failure() -> Result<(), Box<dyn std::error::Error>> {
-        assert_injected_failure_keeps_previous_file(InjectedFailure::BeforeRename)
+        assert_injected_failure_keeps_previous_file(InjectedFailure::Rename)
     }
 
     #[cfg(unix)]
@@ -552,7 +552,7 @@ mod tests {
         let directory = tempdir()?;
         let target = directory.path().join("database.json");
         let temporary = directory.path().join(".database.json.test.tmp");
-        INJECTED_FAILURE.with(|injected| injected.set(Some(InjectedFailure::BeforeDirectorySync)));
+        INJECTED_FAILURE.with(|injected| injected.set(Some(InjectedFailure::DirectorySync)));
 
         let result = write_private_file_atomically(&target, &temporary, b"replacement");
         INJECTED_FAILURE.with(|injected| injected.set(None));
@@ -573,8 +573,7 @@ mod tests {
         let config_dir = directory.path().join("config");
         std::fs::create_dir(&config_dir)?;
         std::fs::set_permissions(&config_dir, std::fs::Permissions::from_mode(0o777))?;
-        INJECTED_FAILURE
-            .with(|injected| injected.set(Some(InjectedFailure::BeforeDirectoryTightening)));
+        INJECTED_FAILURE.with(|injected| injected.set(Some(InjectedFailure::DirectoryTightening)));
 
         let result = prepare_private_config_directory(&config_dir);
         INJECTED_FAILURE.with(|injected| injected.set(None));

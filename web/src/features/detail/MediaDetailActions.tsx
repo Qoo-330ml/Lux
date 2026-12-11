@@ -12,7 +12,7 @@ import { useMediaSource } from "./MediaSourcePanel";
 import { MediaEpisodePlayButton } from "./MediaEpisodesSection";
 import { streamsOfType } from "./media-source";
 import { LuxLogo } from "../../components/LuxLogo";
-import { useRealtimeConnectionState } from "../activity/useUserEvents";
+import { useRealtimeConnectionState } from "../../lib/realtime/connection-context";
 import { LuxButton , luxButtonClass } from "../../components/ui";
 
 const LazyMetadataEditor = lazy(() => import("../media/MediaMetadataEditor").then((module) => ({ default: module.MediaMetadataEditor })));
@@ -128,7 +128,7 @@ export function MediaDetailActions({ item, pendingReview, children }: {
       const result = await api.confirmAdminMetadata([item.id]);
       await Promise.all([
         queryClient.invalidateQueries({ queryKey: queryKeys.item(item.id) }),
-        queryClient.invalidateQueries({ queryKey: ["library", item.libraryId ?? ""] }),
+        queryClient.invalidateQueries({ queryKey: queryKeys.libraryPrefix(item.libraryId ?? "") }),
         queryClient.invalidateQueries({ queryKey: pendingItemsQueryKey }),
       ]);
       if (result.failedCount > 0) setError("当前待确认候选确认失败，请重新搜索候选后再试。");
