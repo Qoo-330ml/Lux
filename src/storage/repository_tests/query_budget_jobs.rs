@@ -3396,7 +3396,10 @@ async fn danmaku_track_upsert_skips_redundant_writes_and_batches_progress() {
     .fetch_one(database.pool())
     .await
     .expect("updated_at");
-    assert_eq!(updated_at, 123, "unchanged danmaku track must not rewrite row");
+    assert_eq!(
+        updated_at, 123,
+        "unchanged danmaku track must not rewrite row"
+    );
 
     database
         .create_danmaku_match_job(crate::storage::NewDanmakuMatchJob {

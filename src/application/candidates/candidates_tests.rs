@@ -11,11 +11,12 @@ mod tests {
         candidate_disc_urls, candidate_images_by_type, candidate_payload, capability_needs_request,
         completeness_capabilities, credits_need_actor_relation_check,
         default_image_selection_policy, enrich_actor_metadata, explicitly_unavailable_image_types,
-        explicitly_unavailable_image_types_for_plan, generic_candidate_actors, image_attempt_identities, local_metadata_completeness_plan,
-        merge_actor_values, merge_supplemental_movie_nfo, metadata_completeness_fingerprint,
-        metadata_match_score, metadata_request_plan, metadata_request_plan_has_work,
-        parse_image_selection_policy, replace_provider_id_with_candidate,
-        run_bounded_completeness_plan_tasks, selected_scraper_provider_id,
+        explicitly_unavailable_image_types_for_plan, generic_candidate_actors,
+        image_attempt_identities, local_metadata_completeness_plan, merge_actor_values,
+        merge_supplemental_movie_nfo, metadata_completeness_fingerprint, metadata_match_score,
+        metadata_request_plan, metadata_request_plan_has_work, parse_image_selection_policy,
+        replace_provider_id_with_candidate, run_bounded_completeness_plan_tasks,
+        selected_scraper_provider_id,
     };
     use crate::application::images::ImageWriteService;
     use crate::application::scraper::{

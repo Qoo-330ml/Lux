@@ -2678,9 +2678,11 @@ async fn rebuilding_people_migrates_legacy_local_actor_favorites_and_assets_afte
     // a user favorite, and an uploaded avatar under that old ID, and an older rebuild schema ran.
     let old_local_a = legacy_local_id("群演甲", Some("路人A"));
     let old_local_b = legacy_local_id("群演甲", Some("路人B"));
-    sqlx::query("DELETE FROM person_credit_items WHERE item_id IN ('legacy-local-a', 'legacy-local-b')")
-        .execute(database.pool())
-        .await?;
+    sqlx::query(
+        "DELETE FROM person_credit_items WHERE item_id IN ('legacy-local-a', 'legacy-local-b')",
+    )
+    .execute(database.pool())
+    .await?;
     sqlx::query(
         "INSERT INTO person_credits (item_id, person_id, person_type, person_name, provider, role)
          VALUES
