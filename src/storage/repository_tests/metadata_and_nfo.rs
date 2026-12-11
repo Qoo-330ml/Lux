@@ -1724,8 +1724,11 @@ async fn confirming_person_match_moves_identity_and_credit_atomically() {
         target.id
     );
     let lux_id: String = sqlx::query_scalar(
-        "SELECT lux_person_id FROM person_credits
-             WHERE item_id = 'item-confirm'",
+        "SELECT pca.lux_person_id
+         FROM person_credit_links pcl
+         JOIN person_credit_items pci ON pci.item_seq = pcl.item_seq
+         JOIN person_credit_actors pca ON pca.actor_seq = pcl.actor_seq
+         WHERE pci.item_id = 'item-confirm'",
     )
     .fetch_one(database.pool())
     .await
@@ -1755,8 +1758,11 @@ async fn confirming_person_match_moves_identity_and_credit_atomically() {
         old.id
     );
     let restored_lux_id: String = sqlx::query_scalar(
-        "SELECT lux_person_id FROM person_credits
-             WHERE item_id = 'item-confirm'",
+        "SELECT pca.lux_person_id
+         FROM person_credit_links pcl
+         JOIN person_credit_items pci ON pci.item_seq = pcl.item_seq
+         JOIN person_credit_actors pca ON pca.actor_seq = pcl.actor_seq
+         WHERE pci.item_id = 'item-confirm'",
     )
     .fetch_one(database.pool())
     .await
@@ -1851,11 +1857,16 @@ async fn splitting_person_identity_allocates_a_new_lux_person_and_repoints_credi
             .id,
         split.id
     );
-    let lux_id: String =
-        sqlx::query_scalar("SELECT lux_person_id FROM person_credits WHERE item_id = 'item-split'")
-            .fetch_one(database.pool())
-            .await
-            .expect("credit owner");
+    let lux_id: String = sqlx::query_scalar(
+        "SELECT pca.lux_person_id
+         FROM person_credit_links pcl
+         JOIN person_credit_items pci ON pci.item_seq = pcl.item_seq
+         JOIN person_credit_actors pca ON pca.actor_seq = pcl.actor_seq
+         WHERE pci.item_id = 'item-split'",
+    )
+    .fetch_one(database.pool())
+    .await
+    .expect("credit owner");
     assert_eq!(lux_id, split.id);
 }
 
@@ -2755,8 +2766,9 @@ async fn person_credit_page_replacement_commits_all_items_atomically() {
             .is_err()
     );
     let row_count: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM person_credits
-         WHERE item_id IN ('credit-page-a', 'credit-page-b')",
+        "SELECT COUNT(*) FROM person_credit_links pcl
+         JOIN person_credit_items pci ON pci.item_seq = pcl.item_seq
+         WHERE pci.item_id IN ('credit-page-a', 'credit-page-b')",
     )
     .fetch_one(database.pool())
     .await
@@ -2794,8 +2806,9 @@ async fn person_credit_page_replacement_commits_all_items_atomically() {
         ]
     );
     let stored_credit_count: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM person_credits
-         WHERE item_id IN ('credit-page-a', 'credit-page-b')",
+        "SELECT COUNT(*) FROM person_credit_links pcl
+         JOIN person_credit_items pci ON pci.item_seq = pcl.item_seq
+         WHERE pci.item_id IN ('credit-page-a', 'credit-page-b')",
     )
     .fetch_one(database.pool())
     .await
@@ -2856,8 +2869,10 @@ async fn person_credit_refresh_preserves_unchanged_rows() {
         .await
         .expect("initial credits");
     let unchanged_row_id: i64 = sqlx::query_scalar(
-        "SELECT rowid FROM person_credits
-         WHERE item_id = 'credit-refresh-item' AND person_id = 'person-1'",
+        "SELECT pcl.rowid FROM person_credit_links pcl
+         JOIN person_credit_items pci ON pci.item_seq = pcl.item_seq
+         JOIN person_credit_actors pca ON pca.actor_seq = pcl.actor_seq
+         WHERE pci.item_id = 'credit-refresh-item' AND pca.person_id = 'person-1'",
     )
     .fetch_one(database.pool())
     .await
@@ -2865,8 +2880,13 @@ async fn person_credit_refresh_preserves_unchanged_rows() {
     sqlx::query(
         "CREATE TABLE person_credit_update_probe (count INTEGER NOT NULL);
          INSERT INTO person_credit_update_probe (count) VALUES (0);
-         CREATE TRIGGER person_credit_update_probe_trigger
-         AFTER UPDATE ON person_credits
+         CREATE TRIGGER person_credit_link_update_probe_trigger
+         AFTER UPDATE ON person_credit_links
+         BEGIN
+             UPDATE person_credit_update_probe SET count = count + 1;
+         END;
+         CREATE TRIGGER person_credit_actor_update_probe_trigger
+         AFTER UPDATE ON person_credit_actors
          BEGIN
              UPDATE person_credit_update_probe SET count = count + 1;
          END;",
@@ -2880,8 +2900,10 @@ async fn person_credit_refresh_preserves_unchanged_rows() {
         .await
         .expect("unchanged credits");
     let same_row_id: i64 = sqlx::query_scalar(
-        "SELECT rowid FROM person_credits
-         WHERE item_id = 'credit-refresh-item' AND person_id = 'person-1'",
+        "SELECT pcl.rowid FROM person_credit_links pcl
+         JOIN person_credit_items pci ON pci.item_seq = pcl.item_seq
+         JOIN person_credit_actors pca ON pca.actor_seq = pcl.actor_seq
+         WHERE pci.item_id = 'credit-refresh-item' AND pca.person_id = 'person-1'",
     )
     .fetch_one(database.pool())
     .await
@@ -2901,8 +2923,11 @@ async fn person_credit_refresh_preserves_unchanged_rows() {
         .await
         .expect("changed credits");
     let changed_credit: (i64, String, Option<String>) = sqlx::query_as(
-        "SELECT rowid, person_name, lux_person_id FROM person_credits
-         WHERE item_id = 'credit-refresh-item' AND person_id = 'person-1'",
+        "SELECT pcl.rowid, pca.person_name, pca.lux_person_id
+         FROM person_credit_links pcl
+         JOIN person_credit_items pci ON pci.item_seq = pcl.item_seq
+         JOIN person_credit_actors pca ON pca.actor_seq = pcl.actor_seq
+         WHERE pci.item_id = 'credit-refresh-item' AND pca.person_id = 'person-1'",
     )
     .fetch_one(database.pool())
     .await
@@ -2916,8 +2941,10 @@ async fn person_credit_refresh_preserves_unchanged_rows() {
         .expect("changed update count");
     assert_eq!(changed_updates, 1);
     let remaining_people: Vec<String> = sqlx::query_scalar(
-        "SELECT person_id FROM person_credits
-         WHERE item_id = 'credit-refresh-item' ORDER BY person_id",
+        "SELECT pca.person_id FROM person_credit_links pcl
+         JOIN person_credit_items pci ON pci.item_seq = pcl.item_seq
+         JOIN person_credit_actors pca ON pca.actor_seq = pcl.actor_seq
+         WHERE pci.item_id = 'credit-refresh-item' ORDER BY pca.person_id",
     )
     .fetch_all(database.pool())
     .await

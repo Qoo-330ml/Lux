@@ -17,6 +17,8 @@ const IMAGE_ATTEMPTS_NO_IMAGE_DEDUP_CURSOR: &str =
 const IMAGE_ATTEMPTS_NO_IMAGE_DEDUP_DONE: &str = "COMPLETED";
 const COMPLETENESS_SNAPSHOT_COMPACTION_CURSOR: &str = "completeness_snapshot_compaction_v1_cursor";
 const COMPLETENESS_SNAPSHOT_COMPACTION_DONE: &str = "COMPLETED";
+const PERSON_CREDITS_COMPACTION_CURSOR: &str = "person_credits_compaction_v1_cursor";
+const PERSON_CREDITS_COMPACTION_DONE: &str = "COMPLETED";
 const CLEANUP_BATCH_SIZE: i64 = 1_000;
 /// Grace period so a batch is never removed while its worker is still finishing it.
 const LOCAL_METADATA_BATCH_RETENTION_SECONDS: i64 = 3_600;
@@ -1144,6 +1146,9 @@ pub(crate) struct AccountRecordPurge {
     /// Legacy per-capability `item_metadata_completeness` rows compacted into 1-row-per-item
     /// bitmask snapshots in `item_metadata_completeness_snapshots`.
     pub completeness_rows_compacted: u64,
+    /// Legacy denormalized `person_credits` rows migrated into normalized
+    /// `(person_credit_items, person_credit_actors, person_credit_links)` tables.
+    pub person_credits_compacted: u64,
 }
 
 impl Database {
@@ -1419,6 +1424,9 @@ pub struct TaskHistoryRetentionReport {
     /// Legacy per-capability `item_metadata_completeness` rows compacted into 1-row-per-item
     /// bitmask snapshots in `item_metadata_completeness_snapshots`.
     pub completeness_rows_compacted: u64,
+    /// Legacy denormalized `person_credits` rows migrated into normalized
+    /// `(person_credit_items, person_credit_actors, person_credit_links)` tables.
+    pub person_credits_compacted: u64,
     /// Targets left behind by jobs that no longer exist. `scan_job_targets` has no foreign key to
     /// `scan_jobs`, so these rows are never removed by a cascade.
     pub scan_job_targets: u64,
@@ -2590,6 +2598,99 @@ impl Database {
         Ok((compacted_total, more_remaining))
     }
 
+    /// Incrementally migrates legacy denormalized `person_credits` rows into the compact
+    /// normalized `(person_credit_items, person_credit_actors, person_credit_links)` tables and
+    /// deletes the migrated legacy rows so post-retention `VACUUM FULL` reclaims the legacy heap
+    /// and B-tree indexes.
+    async fn compact_legacy_person_credits(
+        &self,
+        failed: &mut Vec<&'static str>,
+        batch: i64,
+        deadline: std::time::Instant,
+    ) -> (u64, bool) {
+        match self
+            .compact_legacy_person_credits_inner(batch, deadline)
+            .await
+        {
+            Ok(outcome) => outcome,
+            Err(error) => {
+                tracing::warn!(
+                    %error,
+                    table = "person_credits_compaction",
+                    "task history retention could not compact legacy person_credits; continuing"
+                );
+                failed.push("person_credits_compaction");
+                (0, false)
+            }
+        }
+    }
+
+    async fn compact_legacy_person_credits_inner(
+        &self,
+        batch: i64,
+        deadline: std::time::Instant,
+    ) -> Result<(u64, bool), StorageError> {
+        let mut cursor = self
+            .query_scalar::<Option<String>>("SELECT value FROM lux_meta WHERE key = ?")
+            .bind(PERSON_CREDITS_COMPACTION_CURSOR)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(self.sqlx_err())?
+            .flatten()
+            .unwrap_or_default();
+        if cursor == PERSON_CREDITS_COMPACTION_DONE {
+            return Ok((0, false));
+        }
+
+        let mut compacted_total = 0_u64;
+        let mut more_remaining = false;
+        let page_limit = batch.clamp(1, 200);
+        for _ in 0..TASK_HISTORY_PRUNE_MAX_BATCHES {
+            if std::time::Instant::now() >= deadline {
+                more_remaining = true;
+                break;
+            }
+            let item_ids: Vec<String> = self
+                .query_scalar(
+                    "SELECT DISTINCT item_id
+                     FROM person_credits
+                     WHERE item_id > ?
+                     ORDER BY item_id
+                     LIMIT ?",
+                )
+                .bind(&cursor)
+                .bind(page_limit)
+                .fetch_all(&self.pool)
+                .await
+                .map_err(self.sqlx_err())?;
+            if item_ids.is_empty() {
+                self.upsert_lux_meta_value(
+                    PERSON_CREDITS_COMPACTION_CURSOR,
+                    PERSON_CREDITS_COMPACTION_DONE,
+                )
+                .await?;
+                return Ok((compacted_total, false));
+            }
+            let compacted = self.compact_legacy_person_credits_page(&item_ids).await?;
+            compacted_total = compacted_total.saturating_add(compacted);
+            if let Some(last_id) = item_ids.last() {
+                cursor = last_id.clone();
+            }
+            if item_ids.len() < usize::try_from(page_limit).unwrap_or(usize::MAX) {
+                self.upsert_lux_meta_value(
+                    PERSON_CREDITS_COMPACTION_CURSOR,
+                    PERSON_CREDITS_COMPACTION_DONE,
+                )
+                .await?;
+                return Ok((compacted_total, false));
+            }
+            self.upsert_lux_meta_value(PERSON_CREDITS_COMPACTION_CURSOR, &cursor)
+                .await?;
+            more_remaining = true;
+        }
+        Ok((compacted_total, more_remaining))
+    }
+
     async fn upsert_lux_meta_value(&self, key: &str, value: &str) -> Result<(), StorageError> {
         self.query(
             "INSERT INTO lux_meta (key, value) VALUES (?, ?)
@@ -2834,11 +2935,15 @@ impl Database {
         let (completeness_rows_compacted, completeness_compaction_pending) = self
             .compact_legacy_completeness_snapshots(&mut failed, batch, deadline)
             .await;
+        let (person_credits_compacted, person_credits_compaction_pending) = self
+            .compact_legacy_person_credits(&mut failed, batch, deadline)
+            .await;
         let hit_budget = std::time::Instant::now() >= deadline
             || stream_compaction_pending
             || nfo_compaction_pending
             || no_image_dedup_pending
             || completeness_compaction_pending
+            || person_credits_compaction_pending
             || terminal_job_items
                 >= u64::try_from(terminal_item_batch)
                     .unwrap_or(u64::MAX)
@@ -2871,6 +2976,7 @@ impl Database {
             media_stream_details_compacted,
             nfo_cache_json_compacted,
             completeness_rows_compacted,
+            person_credits_compacted,
             hit_budget,
             failed,
         })
@@ -2921,6 +3027,7 @@ impl Database {
                             .saturating_add(report.media_stream_details_compacted)
                             .saturating_add(report.nfo_cache_json_compacted)
                             .saturating_add(report.completeness_rows_compacted)
+                            .saturating_add(report.person_credits_compacted)
                             .saturating_add(report.scan_job_targets)
                             .saturating_add(report.terminal_job_items);
                         mutated_since_maintenance =
@@ -2940,6 +3047,7 @@ impl Database {
                                     report.media_stream_details_compacted,
                                 nfo_cache_json_compacted = report.nfo_cache_json_compacted,
                                 completeness_rows_compacted = report.completeness_rows_compacted,
+                                person_credits_compacted = report.person_credits_compacted,
                                 scan_job_targets = report.scan_job_targets,
                                 terminal_job_items = report.terminal_job_items,
                                 hit_budget = report.hit_budget,
@@ -4105,6 +4213,89 @@ mod task_history_retention_tests {
             .fetch_all(&database.pool)
             .await?;
         assert_eq!(remaining, vec!["FANART"]);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn retention_compacts_legacy_person_credits_into_normalized_tables_and_preserves_reads()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let directory = tempfile::tempdir()?;
+        let database = Database::connect(&Config {
+            http_addr: "127.0.0.1:0".parse()?,
+            config_dir: directory.path().join("config"),
+        })
+        .await?;
+        database
+            .query("INSERT INTO libraries (id, name, kind) VALUES ('lib-pc', 'Shows', 'SERIES')")
+            .execute(&database.pool)
+            .await?;
+        database
+            .query(
+                "INSERT INTO media_items (id, library_id, item_type, title, sort_title, identification_status, has_available_source)
+                 VALUES
+                 ('ep-1', 'lib-pc', 'EPISODE', 'Ep 1', 'ep 1', 'ONLINE_CONFIRMED', 1),
+                 ('ep-2', 'lib-pc', 'EPISODE', 'Ep 2', 'ep 2', 'ONLINE_CONFIRMED', 1)",
+            )
+            .execute(&database.pool)
+            .await?;
+        database
+            .query(
+                "INSERT INTO person_credits (
+                    item_id, person_id, lux_person_id, person_type, person_name, provider, role,
+                    sort_order, biography, provider_ids_json, genres_json, tags_json,
+                    production_locations_json, taglines_json
+                 ) VALUES
+                 ('ep-1', 'p-100', 'lux-000100', 'Actor', '沈腾', 'douban', '主角', 0, '演员简介', '{}', '[]', '[]', '[]', '[]'),
+                 ('ep-2', 'p-100', 'lux-000100', 'Actor', '沈腾', 'douban', '主角', 0, NULL, '{}', '[]', '[]', '[]', '[]')",
+            )
+            .execute(&database.pool)
+            .await?;
+
+        let first = database.prune_task_history(30 * 86_400, 100).await?;
+        assert!(first.failed.is_empty(), "{:?}", first.failed);
+        assert_eq!(first.person_credits_compacted, 2);
+
+        let legacy_left: i64 = database
+            .query_scalar("SELECT COUNT(*) FROM person_credits")
+            .fetch_one(&database.pool)
+            .await?;
+        assert_eq!(legacy_left, 0);
+        let actor_rows: i64 = database
+            .query_scalar("SELECT COUNT(*) FROM person_credit_actors")
+            .fetch_one(&database.pool)
+            .await?;
+        let link_rows: i64 = database
+            .query_scalar("SELECT COUNT(*) FROM person_credit_links")
+            .fetch_one(&database.pool)
+            .await?;
+        assert_eq!(actor_rows, 1, "shared actor must be deduplicated to 1 row");
+        assert_eq!(link_rows, 2, "both episode links must be preserved");
+
+        let (credits, total) = database
+            .list_person_credits_for_library(
+                "lib-pc",
+                "Actor",
+                crate::storage::PersonListOptions {
+                    recursive: true,
+                    sort_by: crate::storage::PersonSort::Name,
+                    descending: false,
+                    offset: 0,
+                    limit: 10,
+                },
+            )
+            .await?;
+        assert_eq!(total, 1);
+        assert_eq!(credits[0].person_name, "沈腾");
+        assert_eq!(credits[0].biography.as_deref(), Some("演员简介"));
+        assert_eq!(credits[0].lux_person_id.as_deref(), Some("lux-000100"));
+
+        let item_ids = database
+            .list_person_credit_item_ids(&["lib-pc".to_owned()], "Actor", "lux-000100", None, 10)
+            .await?;
+        assert_eq!(item_ids, vec!["ep-1", "ep-2"]);
+
+        let second = database.prune_task_history(30 * 86_400, 100).await?;
+        assert_eq!(second.person_credits_compacted, 0);
         Ok(())
     }
 }

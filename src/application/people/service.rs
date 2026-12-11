@@ -4336,10 +4336,13 @@ mod tests {
             .await;
         assert_eq!(failures.len(), 1);
         assert_eq!(failures[0].item_ids, ["item-retry"]);
-        let failed_credit_count: i64 =
-            sqlx::query_scalar("SELECT COUNT(*) FROM person_credits WHERE item_id = 'item-retry'")
-                .fetch_one(database.pool())
-                .await?;
+        let failed_credit_count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM person_credit_links pcl
+             JOIN person_credit_items pci ON pci.item_seq = pcl.item_seq
+             WHERE pci.item_id = 'item-retry'",
+        )
+        .fetch_one(database.pool())
+        .await?;
         let failed_state_count: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM person_index_item_state WHERE item_id = 'item-retry'",
         )
@@ -4407,10 +4410,13 @@ mod tests {
                 .is_empty(),
             "replaying the same relation update should remain idempotent"
         );
-        let credit_count: i64 =
-            sqlx::query_scalar("SELECT COUNT(*) FROM person_credits WHERE item_id = 'item-retry'")
-                .fetch_one(database.pool())
-                .await?;
+        let credit_count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM person_credit_links pcl
+             JOIN person_credit_items pci ON pci.item_seq = pcl.item_seq
+             WHERE pci.item_id = 'item-retry'",
+        )
+        .fetch_one(database.pool())
+        .await?;
         assert_eq!(credit_count, 1);
         assert_relation_checksum_matches_file(&database, &config.config_dir, "item-retry").await?;
 
@@ -4531,7 +4537,9 @@ mod tests {
         .await?;
         assert_eq!(stored_checksum, relation_checksum);
         let credit_count: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM person_credits WHERE item_id = 'item-restart-recovery'",
+            "SELECT COUNT(*) FROM person_credit_links pcl
+             JOIN person_credit_items pci ON pci.item_seq = pcl.item_seq
+             WHERE pci.item_id = 'item-restart-recovery'",
         )
         .fetch_one(restarted_database.pool())
         .await?;

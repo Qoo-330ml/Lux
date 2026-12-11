@@ -2221,9 +2221,11 @@ async fn person_credit_replacement_batches_large_credit_sets() {
         .replace_person_credits("item-large-credits", &credits)
         .await
         .expect("large credit replacement");
-    assert_eq!(database.query_count(), 4);
+    assert_eq!(database.query_count(), 8);
     let stored_count: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM person_credits WHERE item_id = 'item-large-credits'",
+        "SELECT COUNT(*) FROM person_credit_links pcl
+         JOIN person_credit_items pci ON pci.item_seq = pcl.item_seq
+         WHERE pci.item_id = 'item-large-credits'",
     )
     .fetch_one(database.pool())
     .await

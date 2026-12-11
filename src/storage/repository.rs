@@ -5063,7 +5063,52 @@ fn catalog_filter_where_clause<'a>(
     }
     if let Some(person_id) = person_id {
         where_clause.push_str(
-            " AND EXISTS (
+            " AND (EXISTS (
+                 SELECT 1
+                 FROM person_credit_actors actor_filter
+                 JOIN person_credit_links link_filter ON link_filter.actor_seq = actor_filter.actor_seq
+                 JOIN person_credit_items item_filter ON item_filter.item_seq = link_filter.item_seq
+                 JOIN media_items credit_item ON credit_item.id = item_filter.item_id
+                 LEFT JOIN person_identities identity_filter
+                   ON identity_filter.provider = actor_filter.provider
+                  AND identity_filter.provider_id = actor_filter.person_id
+                 WHERE actor_filter.person_type = ?
+                   AND (
+                       actor_filter.person_id = ?
+                       OR actor_filter.lux_person_id = ?
+                       OR identity_filter.person_id = ?
+                   )
+                   AND credit_item.removed_at IS NULL
+                   AND (
+                       credit_item.has_available_source = 1
+                       OR (
+                           credit_item.item_type IN ('SERIES', 'SEASON', 'BOX_SET', 'FOLDER')
+                           AND EXISTS (
+                               SELECT 1
+                               FROM media_items visible_credit_child
+                               WHERE visible_credit_child.removed_at IS NULL
+                                 AND visible_credit_child.has_available_source = 1
+                                 AND (
+                                     visible_credit_child.parent_id = credit_item.id
+                                     OR visible_credit_child.series_id = credit_item.id
+                                 )
+                           )
+                       )
+                   )
+                   AND (
+                       item_filter.item_id = mi.id
+                       OR credit_item.series_id = mi.id
+                       OR EXISTS (
+                           SELECT 1
+                           FROM media_items credit_parent
+                           WHERE credit_parent.id = credit_item.parent_id
+                             AND (
+                                 credit_parent.series_id = mi.id
+                                 OR credit_parent.parent_id = mi.id
+                             )
+                       )
+                   )
+             ) OR EXISTS (
                  SELECT 1
                  FROM person_credits person_filter
                  JOIN media_items credit_item ON credit_item.id = person_filter.item_id
@@ -5106,12 +5151,14 @@ fn catalog_filter_where_clause<'a>(
                              )
                        )
                    )
-             )",
+             ))",
         );
-        binds.push(CatalogBind::Text("Actor"));
-        binds.push(CatalogBind::Text(person_id));
-        binds.push(CatalogBind::Text(person_id));
-        binds.push(CatalogBind::Text(person_id));
+        for _ in 0..2 {
+            binds.push(CatalogBind::Text("Actor"));
+            binds.push(CatalogBind::Text(person_id));
+            binds.push(CatalogBind::Text(person_id));
+            binds.push(CatalogBind::Text(person_id));
+        }
     }
     if !item_types.is_empty() {
         where_clause.push_str(&format!(

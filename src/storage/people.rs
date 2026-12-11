@@ -112,41 +112,70 @@ fn canonical_people_matches_by_normalized_name(
     matches
 }
 
-fn sql_value_changed(left: &str, right: &str) -> String {
-    format!(
-        "(({left} IS NULL AND {right} IS NOT NULL)
-         OR ({left} IS NOT NULL AND {right} IS NULL)
-         OR ({left} IS NOT NULL AND {right} IS NOT NULL AND {left} <> {right}))"
-    )
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+struct PersonActorKey {
+    person_type: String,
+    provider: String,
+    person_id: String,
 }
 
-fn person_credit_change_predicate() -> String {
-    [
-        "person_name",
-        "sort_order",
-        "biography",
-        "birthday",
-        "deathday",
-        "known_for_department",
-        "place_of_birth",
-        "provider_ids_json",
-        "genres_json",
-        "tags_json",
-        "production_locations_json",
-        "premiere_date",
-        "production_year",
-        "taglines_json",
-        "lux_person_id",
-    ]
-    .into_iter()
-    .map(|column| {
-        sql_value_changed(
-            &format!("person_credits.{column}"),
-            &format!("excluded.{column}"),
-        )
-    })
-    .collect::<Vec<_>>()
-    .join(" OR ")
+#[derive(Clone, Debug)]
+struct PreparedPersonActor {
+    person_type: String,
+    provider: String,
+    person_id: String,
+    lux_person_id: Option<String>,
+    person_name: String,
+    biography: Option<String>,
+    birthday: Option<String>,
+    deathday: Option<String>,
+    known_for_department: Option<String>,
+    place_of_birth: Option<String>,
+    provider_ids_json: Option<String>,
+    genres_json: Option<String>,
+    tags_json: Option<String>,
+    production_locations_json: Option<String>,
+    premiere_date: Option<String>,
+    production_year: Option<i64>,
+    taglines_json: Option<String>,
+}
+
+fn non_empty_json_option(raw: String, empty: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed == empty {
+        None
+    } else {
+        Some(raw)
+    }
+}
+
+fn merge_option_text(target: &mut Option<String>, incoming: Option<String>) {
+    if target.is_none() {
+        *target = incoming;
+    }
+}
+
+fn merge_option_i64(target: &mut Option<i64>, incoming: Option<i64>) {
+    if target.is_none() {
+        *target = incoming;
+    }
+}
+
+fn person_credit_actor_change_predicate() -> &'static str {
+    "person_credit_actors.person_name <> excluded.person_name
+     OR (excluded.lux_person_id IS NOT NULL AND person_credit_actors.lux_person_id IS DISTINCT FROM excluded.lux_person_id)
+     OR (excluded.biography IS NOT NULL AND person_credit_actors.biography IS DISTINCT FROM excluded.biography)
+     OR (excluded.birthday IS NOT NULL AND person_credit_actors.birthday IS DISTINCT FROM excluded.birthday)
+     OR (excluded.deathday IS NOT NULL AND person_credit_actors.deathday IS DISTINCT FROM excluded.deathday)
+     OR (excluded.known_for_department IS NOT NULL AND person_credit_actors.known_for_department IS DISTINCT FROM excluded.known_for_department)
+     OR (excluded.place_of_birth IS NOT NULL AND person_credit_actors.place_of_birth IS DISTINCT FROM excluded.place_of_birth)
+     OR (excluded.provider_ids_json IS NOT NULL AND person_credit_actors.provider_ids_json IS DISTINCT FROM excluded.provider_ids_json)
+     OR (excluded.genres_json IS NOT NULL AND person_credit_actors.genres_json IS DISTINCT FROM excluded.genres_json)
+     OR (excluded.tags_json IS NOT NULL AND person_credit_actors.tags_json IS DISTINCT FROM excluded.tags_json)
+     OR (excluded.production_locations_json IS NOT NULL AND person_credit_actors.production_locations_json IS DISTINCT FROM excluded.production_locations_json)
+     OR (excluded.premiere_date IS NOT NULL AND person_credit_actors.premiere_date IS DISTINCT FROM excluded.premiere_date)
+     OR (excluded.production_year IS NOT NULL AND person_credit_actors.production_year IS DISTINCT FROM excluded.production_year)
+     OR (excluded.taglines_json IS NOT NULL AND person_credit_actors.taglines_json IS DISTINCT FROM excluded.taglines_json)"
 }
 
 impl Database {
@@ -494,6 +523,368 @@ impl Database {
         Ok(())
     }
 
+    async fn upsert_person_credit_actors_in_transaction(
+        &self,
+        transaction: &mut sqlx::Transaction<'_, Any>,
+        actors: &[PreparedPersonActor],
+    ) -> Result<std::collections::HashMap<PersonActorKey, i64>, StorageError> {
+        let mut actor_seqs = std::collections::HashMap::with_capacity(actors.len());
+        if actors.is_empty() {
+            return Ok(actor_seqs);
+        }
+        const ACTOR_CHUNK_SIZE: usize = 50;
+        let change_predicate = person_credit_actor_change_predicate();
+        for chunk in actors.chunks(ACTOR_CHUNK_SIZE) {
+            let placeholders = std::iter::repeat_n(
+                "(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                chunk.len(),
+            )
+            .collect::<Vec<_>>()
+            .join(", ");
+            let mut upsert = self.query(sqlx::AssertSqlSafe(format!(
+                "INSERT INTO person_credit_actors (
+                    person_type, provider, person_id, lux_person_id, person_name,
+                    biography, birthday, deathday, known_for_department, place_of_birth,
+                    provider_ids_json, genres_json, tags_json, production_locations_json,
+                    premiere_date, production_year, taglines_json
+                 ) VALUES {placeholders}
+                 ON CONFLICT (person_type, provider, person_id) DO UPDATE SET
+                    lux_person_id = COALESCE(excluded.lux_person_id, person_credit_actors.lux_person_id),
+                    person_name = excluded.person_name,
+                    biography = COALESCE(excluded.biography, person_credit_actors.biography),
+                    birthday = COALESCE(excluded.birthday, person_credit_actors.birthday),
+                    deathday = COALESCE(excluded.deathday, person_credit_actors.deathday),
+                    known_for_department = COALESCE(excluded.known_for_department, person_credit_actors.known_for_department),
+                    place_of_birth = COALESCE(excluded.place_of_birth, person_credit_actors.place_of_birth),
+                    provider_ids_json = COALESCE(excluded.provider_ids_json, person_credit_actors.provider_ids_json),
+                    genres_json = COALESCE(excluded.genres_json, person_credit_actors.genres_json),
+                    tags_json = COALESCE(excluded.tags_json, person_credit_actors.tags_json),
+                    production_locations_json = COALESCE(excluded.production_locations_json, person_credit_actors.production_locations_json),
+                    premiere_date = COALESCE(excluded.premiere_date, person_credit_actors.premiere_date),
+                    production_year = COALESCE(excluded.production_year, person_credit_actors.production_year),
+                    taglines_json = COALESCE(excluded.taglines_json, person_credit_actors.taglines_json)
+                 WHERE {change_predicate}"
+            )));
+            for actor in chunk {
+                upsert = upsert
+                    .bind(&actor.person_type)
+                    .bind(&actor.provider)
+                    .bind(&actor.person_id)
+                    .bind(&actor.lux_person_id)
+                    .bind(&actor.person_name)
+                    .bind(&actor.biography)
+                    .bind(&actor.birthday)
+                    .bind(&actor.deathday)
+                    .bind(&actor.known_for_department)
+                    .bind(&actor.place_of_birth)
+                    .bind(&actor.provider_ids_json)
+                    .bind(&actor.genres_json)
+                    .bind(&actor.tags_json)
+                    .bind(&actor.production_locations_json)
+                    .bind(&actor.premiere_date)
+                    .bind(actor.production_year)
+                    .bind(&actor.taglines_json);
+            }
+            upsert
+                .execute(&mut **transaction)
+                .await
+                .map_err(self.sqlx_err())?;
+
+            let predicates = std::iter::repeat_n(
+                "(person_type = ? AND provider = ? AND person_id = ?)",
+                chunk.len(),
+            )
+            .collect::<Vec<_>>()
+            .join(" OR ");
+            let mut lookup = self.query(sqlx::AssertSqlSafe(format!(
+                "SELECT actor_seq, person_type, provider, person_id
+                 FROM person_credit_actors
+                 WHERE {predicates}"
+            )));
+            for actor in chunk {
+                lookup = lookup
+                    .bind(&actor.person_type)
+                    .bind(&actor.provider)
+                    .bind(&actor.person_id);
+            }
+            let rows = lookup
+                .fetch_all(&mut **transaction)
+                .await
+                .map_err(self.sqlx_err())?;
+            for row in rows {
+                let actor_seq: i64 = row.try_get("actor_seq").map_err(self.sqlx_err())?;
+                let key = PersonActorKey {
+                    person_type: row.try_get("person_type").map_err(self.sqlx_err())?,
+                    provider: row.try_get("provider").map_err(self.sqlx_err())?,
+                    person_id: row.try_get("person_id").map_err(self.sqlx_err())?,
+                };
+                actor_seqs.insert(key, actor_seq);
+            }
+        }
+        Ok(actor_seqs)
+    }
+
+    async fn resolve_person_credit_item_seq_in_transaction(
+        &self,
+        transaction: &mut sqlx::Transaction<'_, Any>,
+        item_id: &str,
+    ) -> Result<(i64, bool), StorageError> {
+        if let Some(item_seq) = self
+            .query_scalar::<i64>("SELECT item_seq FROM person_credit_items WHERE item_id = ?")
+            .bind(item_id)
+            .fetch_optional(&mut **transaction)
+            .await
+            .map_err(self.sqlx_err())?
+        {
+            return Ok((item_seq, false));
+        }
+        self.query(
+            "INSERT INTO person_credit_items (item_id) VALUES (?)
+             ON CONFLICT(item_id) DO NOTHING",
+        )
+        .bind(item_id)
+        .execute(&mut **transaction)
+        .await
+        .map_err(self.sqlx_err())?;
+        let item_seq = self
+            .query_scalar::<i64>("SELECT item_seq FROM person_credit_items WHERE item_id = ?")
+            .bind(item_id)
+            .fetch_one(&mut **transaction)
+            .await
+            .map_err(self.sqlx_err())?;
+        Ok((item_seq, true))
+    }
+
+    /// Migrates one bounded page of legacy `person_credits` rows (identified by `item_ids`) into
+    /// the normalized `(person_credit_items, person_credit_actors, person_credit_links)` tables
+    /// and deletes the migrated legacy rows inside one transaction.
+    pub(crate) async fn compact_legacy_person_credits_page(
+        &self,
+        item_ids: &[String],
+    ) -> Result<u64, StorageError> {
+        if item_ids.is_empty() {
+            return Ok(0);
+        }
+        let _write_guard = acquire_write_lock(
+            &self.person_credits_write_lock,
+            "person_credits",
+            self.outbox_signals(),
+        )
+        .await;
+        let mut transaction = self.begin_metadata_write_transaction().await?;
+        let placeholders = sql_placeholders(item_ids.len());
+        let mut load = self.query(sqlx::AssertSqlSafe(format!(
+            "SELECT pc.item_id, pc.person_type, pc.provider, pc.person_id, pc.lux_person_id,
+                    pc.person_name, pc.role, pc.sort_order, pc.biography, pc.birthday,
+                    pc.deathday, pc.known_for_department, pc.place_of_birth,
+                    pc.provider_ids_json, pc.genres_json, pc.tags_json,
+                    pc.production_locations_json, pc.premiere_date, pc.production_year,
+                    pc.taglines_json
+             FROM person_credits pc
+             JOIN media_items mi ON mi.id = pc.item_id
+             WHERE pc.item_id IN ({placeholders})
+             ORDER BY pc.item_id, pc.sort_order, pc.person_type, pc.provider, pc.person_id, pc.role"
+        )));
+        for item_id in item_ids {
+            load = load.bind(item_id);
+        }
+        let rows = load
+            .fetch_all(&mut *transaction)
+            .await
+            .map_err(self.sqlx_err())?;
+
+        let mut distinct_item_ids: Vec<String> = Vec::new();
+        let mut seen_items: HashSet<String> = HashSet::new();
+        let mut actors_by_key: std::collections::HashMap<PersonActorKey, usize> =
+            std::collections::HashMap::new();
+        let mut prepared_actors: Vec<PreparedPersonActor> = Vec::new();
+        let mut links: Vec<(String, PersonActorKey, String, i64)> = Vec::with_capacity(rows.len());
+
+        for row in rows {
+            let item_id: String = row.try_get("item_id").map_err(self.sqlx_err())?;
+            if seen_items.insert(item_id.clone()) {
+                distinct_item_ids.push(item_id.clone());
+            }
+            let person_type: String = row.try_get("person_type").map_err(self.sqlx_err())?;
+            let provider: String = row.try_get("provider").map_err(self.sqlx_err())?;
+            let person_id: String = row.try_get("person_id").map_err(self.sqlx_err())?;
+            let lux_person_id: Option<String> = row
+                .try_get::<Option<String>, _>("lux_person_id")
+                .map_err(self.sqlx_err())?
+                .filter(|v| !v.is_empty());
+            let person_name: String = row.try_get("person_name").map_err(self.sqlx_err())?;
+            let role: String = row.try_get("role").map_err(self.sqlx_err())?;
+            let sort_order: i64 = row.try_get("sort_order").map_err(self.sqlx_err())?;
+            let biography: Option<String> = row.try_get("biography").map_err(self.sqlx_err())?;
+            let birthday: Option<String> = row.try_get("birthday").map_err(self.sqlx_err())?;
+            let deathday: Option<String> = row.try_get("deathday").map_err(self.sqlx_err())?;
+            let known_for_department: Option<String> = row
+                .try_get("known_for_department")
+                .map_err(self.sqlx_err())?;
+            let place_of_birth: Option<String> =
+                row.try_get("place_of_birth").map_err(self.sqlx_err())?;
+            let provider_ids_json = row
+                .try_get::<Option<String>, _>("provider_ids_json")
+                .map_err(self.sqlx_err())?
+                .and_then(|raw| non_empty_json_option(raw, "{}"));
+            let genres_json = row
+                .try_get::<Option<String>, _>("genres_json")
+                .map_err(self.sqlx_err())?
+                .and_then(|raw| non_empty_json_option(raw, "[]"));
+            let tags_json = row
+                .try_get::<Option<String>, _>("tags_json")
+                .map_err(self.sqlx_err())?
+                .and_then(|raw| non_empty_json_option(raw, "[]"));
+            let production_locations_json = row
+                .try_get::<Option<String>, _>("production_locations_json")
+                .map_err(self.sqlx_err())?
+                .and_then(|raw| non_empty_json_option(raw, "[]"));
+            let premiere_date: Option<String> =
+                row.try_get("premiere_date").map_err(self.sqlx_err())?;
+            let production_year: Option<i64> =
+                row.try_get("production_year").map_err(self.sqlx_err())?;
+            let taglines_json = row
+                .try_get::<Option<String>, _>("taglines_json")
+                .map_err(self.sqlx_err())?
+                .and_then(|raw| non_empty_json_option(raw, "[]"));
+
+            let actor_key = PersonActorKey {
+                person_type: person_type.clone(),
+                provider: provider.clone(),
+                person_id: person_id.clone(),
+            };
+            if let Some(&idx) = actors_by_key.get(&actor_key) {
+                let existing = &mut prepared_actors[idx];
+                if existing.person_name.is_empty() && !person_name.is_empty() {
+                    existing.person_name = person_name;
+                }
+                merge_option_text(&mut existing.lux_person_id, lux_person_id);
+                merge_option_text(&mut existing.biography, biography);
+                merge_option_text(&mut existing.birthday, birthday);
+                merge_option_text(&mut existing.deathday, deathday);
+                merge_option_text(&mut existing.known_for_department, known_for_department);
+                merge_option_text(&mut existing.place_of_birth, place_of_birth);
+                merge_option_text(&mut existing.provider_ids_json, provider_ids_json);
+                merge_option_text(&mut existing.genres_json, genres_json);
+                merge_option_text(&mut existing.tags_json, tags_json);
+                merge_option_text(
+                    &mut existing.production_locations_json,
+                    production_locations_json,
+                );
+                merge_option_text(&mut existing.premiere_date, premiere_date);
+                merge_option_i64(&mut existing.production_year, production_year);
+                merge_option_text(&mut existing.taglines_json, taglines_json);
+            } else {
+                let idx = prepared_actors.len();
+                actors_by_key.insert(actor_key.clone(), idx);
+                prepared_actors.push(PreparedPersonActor {
+                    person_type,
+                    provider,
+                    person_id,
+                    lux_person_id,
+                    person_name,
+                    biography,
+                    birthday,
+                    deathday,
+                    known_for_department,
+                    place_of_birth,
+                    provider_ids_json,
+                    genres_json,
+                    tags_json,
+                    production_locations_json,
+                    premiere_date,
+                    production_year,
+                    taglines_json,
+                });
+            }
+            links.push((item_id, actor_key, role, sort_order));
+        }
+
+        let mut item_seqs = std::collections::HashMap::with_capacity(distinct_item_ids.len());
+        for chunk in distinct_item_ids.chunks(200) {
+            let values = std::iter::repeat_n("(?)", chunk.len())
+                .collect::<Vec<_>>()
+                .join(", ");
+            let mut insert_items = self.query(sqlx::AssertSqlSafe(format!(
+                "INSERT INTO person_credit_items (item_id) VALUES {values}
+                 ON CONFLICT(item_id) DO NOTHING"
+            )));
+            for item_id in chunk {
+                insert_items = insert_items.bind(item_id);
+            }
+            insert_items
+                .execute(&mut *transaction)
+                .await
+                .map_err(self.sqlx_err())?;
+
+            let in_placeholders = sql_placeholders(chunk.len());
+            let mut lookup_items = self.query(sqlx::AssertSqlSafe(format!(
+                "SELECT item_seq, item_id FROM person_credit_items
+                 WHERE item_id IN ({in_placeholders})"
+            )));
+            for item_id in chunk {
+                lookup_items = lookup_items.bind(item_id);
+            }
+            for row in lookup_items
+                .fetch_all(&mut *transaction)
+                .await
+                .map_err(self.sqlx_err())?
+            {
+                let item_seq: i64 = row.try_get("item_seq").map_err(self.sqlx_err())?;
+                let item_id: String = row.try_get("item_id").map_err(self.sqlx_err())?;
+                item_seqs.insert(item_id, item_seq);
+            }
+        }
+
+        let actor_seqs = self
+            .upsert_person_credit_actors_in_transaction(&mut transaction, &prepared_actors)
+            .await?;
+
+        let mut resolved_links: Vec<(i64, i64, String, i64)> = Vec::with_capacity(links.len());
+        for (item_id, actor_key, role, sort_order) in links {
+            if let (Some(&item_seq), Some(&actor_seq)) =
+                (item_seqs.get(&item_id), actor_seqs.get(&actor_key))
+            {
+                resolved_links.push((item_seq, actor_seq, role, sort_order));
+            }
+        }
+        for chunk in resolved_links.chunks(200) {
+            let values = std::iter::repeat_n("(?, ?, ?, ?)", chunk.len())
+                .collect::<Vec<_>>()
+                .join(", ");
+            let mut insert_links = self.query(sqlx::AssertSqlSafe(format!(
+                "INSERT INTO person_credit_links (item_seq, actor_seq, role, sort_order)
+                 VALUES {values}
+                 ON CONFLICT (item_seq, actor_seq, role) DO NOTHING"
+            )));
+            for (item_seq, actor_seq, role, sort_order) in chunk {
+                insert_links = insert_links
+                    .bind(*item_seq)
+                    .bind(*actor_seq)
+                    .bind(role)
+                    .bind(*sort_order);
+            }
+            insert_links
+                .execute(&mut *transaction)
+                .await
+                .map_err(self.sqlx_err())?;
+        }
+
+        let mut delete_legacy = self.query(sqlx::AssertSqlSafe(format!(
+            "DELETE FROM person_credits WHERE item_id IN ({placeholders})"
+        )));
+        for item_id in item_ids {
+            delete_legacy = delete_legacy.bind(item_id);
+        }
+        let deleted = delete_legacy
+            .execute(&mut *transaction)
+            .await
+            .map_err(self.sqlx_err())?
+            .rows_affected();
+        transaction.commit().await.map_err(self.sqlx_err())?;
+        Ok(deleted)
+    }
+
     async fn replace_person_credits_in_transaction(
         &self,
         transaction: &mut sqlx::Transaction<'_, Any>,
@@ -504,151 +895,208 @@ impl Database {
     ) -> Result<(), StorageError> {
         let mut seen_keys = HashSet::with_capacity(credits.len());
         let mut duplicates_skipped = 0;
-        let mut prepared = Vec::with_capacity(credits.len());
+        let mut actors_by_key: std::collections::HashMap<PersonActorKey, usize> =
+            std::collections::HashMap::with_capacity(credits.len());
+        let mut prepared_actors: Vec<PreparedPersonActor> = Vec::with_capacity(credits.len());
+        let mut prepared_links: Vec<(PersonActorKey, &str, i64)> =
+            Vec::with_capacity(credits.len());
+
         for credit in credits {
             let key = person_credit_key(credit);
             if !seen_keys.insert(key) {
                 duplicates_skipped += 1;
                 continue;
             }
-            let provider_ids_json = serde_json::to_string(&credit.provider_ids)
-                .map_err(|source| StorageError::Serialization(source.to_string()))?;
-            let genres_json = serde_json::to_string(&credit.genres)
-                .map_err(|source| StorageError::Serialization(source.to_string()))?;
-            let tags_json = serde_json::to_string(&credit.tags)
-                .map_err(|source| StorageError::Serialization(source.to_string()))?;
-            let production_locations_json = serde_json::to_string(&credit.production_locations)
-                .map_err(|source| StorageError::Serialization(source.to_string()))?;
-            let taglines_json = serde_json::to_string(&credit.taglines)
-                .map_err(|source| StorageError::Serialization(source.to_string()))?;
-            prepared.push((
-                credit,
-                provider_ids_json,
-                genres_json,
-                tags_json,
-                production_locations_json,
-                taglines_json,
-            ));
+            let provider_ids_json = if credit.provider_ids.is_empty() {
+                None
+            } else {
+                Some(
+                    serde_json::to_string(&credit.provider_ids)
+                        .map_err(|source| StorageError::Serialization(source.to_string()))?,
+                )
+            };
+            let genres_json = if credit.genres.is_empty() {
+                None
+            } else {
+                Some(
+                    serde_json::to_string(&credit.genres)
+                        .map_err(|source| StorageError::Serialization(source.to_string()))?,
+                )
+            };
+            let tags_json = if credit.tags.is_empty() {
+                None
+            } else {
+                Some(
+                    serde_json::to_string(&credit.tags)
+                        .map_err(|source| StorageError::Serialization(source.to_string()))?,
+                )
+            };
+            let production_locations_json = if credit.production_locations.is_empty() {
+                None
+            } else {
+                Some(
+                    serde_json::to_string(&credit.production_locations)
+                        .map_err(|source| StorageError::Serialization(source.to_string()))?,
+                )
+            };
+            let taglines_json = if credit.taglines.is_empty() {
+                None
+            } else {
+                Some(
+                    serde_json::to_string(&credit.taglines)
+                        .map_err(|source| StorageError::Serialization(source.to_string()))?,
+                )
+            };
+            let actor_key = PersonActorKey {
+                person_type: credit.person_type.clone(),
+                provider: credit.provider.clone(),
+                person_id: credit.person_id.clone(),
+            };
+            if let Some(&idx) = actors_by_key.get(&actor_key) {
+                let existing = &mut prepared_actors[idx];
+                if existing.person_name.is_empty() && !credit.person_name.is_empty() {
+                    existing.person_name = credit.person_name.clone();
+                }
+                merge_option_text(&mut existing.lux_person_id, credit.lux_person_id.clone());
+                merge_option_text(&mut existing.biography, credit.biography.clone());
+                merge_option_text(&mut existing.birthday, credit.birthday.clone());
+                merge_option_text(&mut existing.deathday, credit.deathday.clone());
+                merge_option_text(
+                    &mut existing.known_for_department,
+                    credit.known_for_department.clone(),
+                );
+                merge_option_text(&mut existing.place_of_birth, credit.place_of_birth.clone());
+                merge_option_text(&mut existing.provider_ids_json, provider_ids_json);
+                merge_option_text(&mut existing.genres_json, genres_json);
+                merge_option_text(&mut existing.tags_json, tags_json);
+                merge_option_text(
+                    &mut existing.production_locations_json,
+                    production_locations_json,
+                );
+                merge_option_text(&mut existing.premiere_date, credit.premiere_date.clone());
+                merge_option_i64(&mut existing.production_year, credit.production_year);
+                merge_option_text(&mut existing.taglines_json, taglines_json);
+            } else {
+                let idx = prepared_actors.len();
+                actors_by_key.insert(actor_key.clone(), idx);
+                prepared_actors.push(PreparedPersonActor {
+                    person_type: credit.person_type.clone(),
+                    provider: credit.provider.clone(),
+                    person_id: credit.person_id.clone(),
+                    lux_person_id: credit.lux_person_id.clone(),
+                    person_name: credit.person_name.clone(),
+                    biography: credit.biography.clone(),
+                    birthday: credit.birthday.clone(),
+                    deathday: credit.deathday.clone(),
+                    known_for_department: credit.known_for_department.clone(),
+                    place_of_birth: credit.place_of_birth.clone(),
+                    provider_ids_json,
+                    genres_json,
+                    tags_json,
+                    production_locations_json,
+                    premiere_date: credit.premiere_date.clone(),
+                    production_year: credit.production_year,
+                    taglines_json,
+                });
+            }
+            prepared_links.push((actor_key, credit.role.as_str(), credit.sort_order));
         }
-        let existing_keys = self
-            .query(
-                "SELECT person_id, person_type, provider, role
-                 FROM person_credits
-                 WHERE item_id = ?",
-            )
+
+        // Remove any uncompacted legacy rows for this item so normalized storage is authoritative.
+        self.query("DELETE FROM person_credits WHERE item_id = ?")
             .bind(item_id)
-            .fetch_all(&mut **transaction)
+            .execute(&mut **transaction)
             .await
-            .map_err(self.sqlx_err())?
-            .into_iter()
-            .map(|row| PersonCreditKey {
-                person_id: row.get("person_id"),
-                person_type: row.get("person_type"),
-                provider: row.get("provider"),
-                role: row.get("role"),
-            })
-            .collect::<HashSet<_>>();
-        let obsolete_keys = existing_keys
-            .difference(&seen_keys)
-            .cloned()
-            .collect::<Vec<_>>();
-        for chunk in obsolete_keys.chunks(100) {
-            if chunk.is_empty() {
-                continue;
-            }
-            let predicates = std::iter::repeat_n(
-                "(person_type = ? AND provider = ? AND person_id = ? AND role = ?)",
-                chunk.len(),
-            )
-            .collect::<Vec<_>>()
-            .join(" OR ");
-            let mut statement = self.query(sqlx::AssertSqlSafe(format!(
-                "DELETE FROM person_credits
-                 WHERE item_id = ? AND ({predicates})"
-            )));
-            statement = statement.bind(item_id);
-            for key in chunk {
-                statement = statement
-                    .bind(&key.person_type)
-                    .bind(&key.provider)
-                    .bind(&key.person_id)
-                    .bind(&key.role);
-            }
-            statement
+            .map_err(self.sqlx_err())?;
+
+        if prepared_links.is_empty() {
+            self.query("DELETE FROM person_credit_items WHERE item_id = ?")
+                .bind(item_id)
                 .execute(&mut **transaction)
                 .await
                 .map_err(self.sqlx_err())?;
-        }
-        let change_predicate = person_credit_change_predicate();
-        const PERSON_CREDIT_INSERT_CHUNK_SIZE: usize = 40;
-        for chunk in prepared.chunks(PERSON_CREDIT_INSERT_CHUNK_SIZE) {
-            let placeholders = std::iter::repeat_n(
-                "(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                chunk.len(),
-            )
-            .collect::<Vec<_>>()
-            .join(", ");
-            let mut statement = self.query(sqlx::AssertSqlSafe(format!(
-                "INSERT INTO person_credits (
-                    item_id, person_id, person_type, person_name, provider, role,
-                    sort_order, biography, birthday, deathday, known_for_department,
-                    place_of_birth, provider_ids_json, genres_json, tags_json,
-                    production_locations_json, premiere_date, production_year, taglines_json,
-                    lux_person_id
-                ) VALUES {placeholders}
-                ON CONFLICT (item_id, person_type, provider, person_id, role) DO UPDATE SET
-                    person_name = excluded.person_name,
-                    sort_order = excluded.sort_order,
-                    biography = excluded.biography,
-                    birthday = excluded.birthday,
-                    deathday = excluded.deathday,
-                    known_for_department = excluded.known_for_department,
-                    place_of_birth = excluded.place_of_birth,
-                    provider_ids_json = excluded.provider_ids_json,
-                    genres_json = excluded.genres_json,
-                    tags_json = excluded.tags_json,
-                    production_locations_json = excluded.production_locations_json,
-                    premiere_date = excluded.premiere_date,
-                    production_year = excluded.production_year,
-                    taglines_json = excluded.taglines_json,
-                    lux_person_id = excluded.lux_person_id
-                WHERE {change_predicate}"
-            )));
-            for (
-                credit,
-                provider_ids_json,
-                genres_json,
-                tags_json,
-                production_locations_json,
-                taglines_json,
-            ) in chunk
-            {
-                statement = statement
-                    .bind(item_id)
-                    .bind(&credit.person_id)
-                    .bind(&credit.person_type)
-                    .bind(&credit.person_name)
-                    .bind(&credit.provider)
-                    .bind(&credit.role)
-                    .bind(credit.sort_order)
-                    .bind(&credit.biography)
-                    .bind(&credit.birthday)
-                    .bind(&credit.deathday)
-                    .bind(&credit.known_for_department)
-                    .bind(&credit.place_of_birth)
-                    .bind(provider_ids_json)
-                    .bind(genres_json)
-                    .bind(tags_json)
-                    .bind(production_locations_json)
-                    .bind(&credit.premiere_date)
-                    .bind(credit.production_year)
-                    .bind(taglines_json)
-                    .bind(&credit.lux_person_id);
+        } else {
+            let (item_seq, newly_inserted) = self
+                .resolve_person_credit_item_seq_in_transaction(transaction, item_id)
+                .await?;
+            let actor_seqs = self
+                .upsert_person_credit_actors_in_transaction(transaction, &prepared_actors)
+                .await?;
+            let mut desired_link_keys: HashSet<(i64, String)> =
+                HashSet::with_capacity(prepared_links.len());
+            let mut link_rows: Vec<(i64, &str, i64)> = Vec::with_capacity(prepared_links.len());
+            for (actor_key, role, sort_order) in &prepared_links {
+                if let Some(&actor_seq) = actor_seqs.get(actor_key) {
+                    desired_link_keys.insert((actor_seq, (*role).to_owned()));
+                    link_rows.push((actor_seq, *role, *sort_order));
+                }
             }
-            statement
-                .execute(&mut **transaction)
-                .await
-                .map_err(self.sqlx_err())?;
+            if !newly_inserted {
+                let existing_links = self
+                    .query("SELECT actor_seq, role FROM person_credit_links WHERE item_seq = ?")
+                    .bind(item_seq)
+                    .fetch_all(&mut **transaction)
+                    .await
+                    .map_err(self.sqlx_err())?
+                    .into_iter()
+                    .map(|row| {
+                        Ok((
+                            row.try_get::<i64, _>("actor_seq")?,
+                            row.try_get::<String, _>("role")?,
+                        ))
+                    })
+                    .collect::<Result<HashSet<_>, sqlx::Error>>()
+                    .map_err(self.sqlx_err())?;
+                let obsolete_links = existing_links
+                    .difference(&desired_link_keys)
+                    .cloned()
+                    .collect::<Vec<_>>();
+                for chunk in obsolete_links.chunks(100) {
+                    if chunk.is_empty() {
+                        continue;
+                    }
+                    let predicates =
+                        std::iter::repeat_n("(actor_seq = ? AND role = ?)", chunk.len())
+                            .collect::<Vec<_>>()
+                            .join(" OR ");
+                    let mut delete = self.query(sqlx::AssertSqlSafe(format!(
+                        "DELETE FROM person_credit_links
+                         WHERE item_seq = ? AND ({predicates})"
+                    )));
+                    delete = delete.bind(item_seq);
+                    for (actor_seq, role) in chunk {
+                        delete = delete.bind(*actor_seq).bind(role);
+                    }
+                    delete
+                        .execute(&mut **transaction)
+                        .await
+                        .map_err(self.sqlx_err())?;
+                }
+            }
+            const PERSON_CREDIT_LINK_CHUNK_SIZE: usize = 200;
+            for chunk in link_rows.chunks(PERSON_CREDIT_LINK_CHUNK_SIZE) {
+                let placeholders = std::iter::repeat_n("(?, ?, ?, ?)", chunk.len())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let mut upsert = self.query(sqlx::AssertSqlSafe(format!(
+                    "INSERT INTO person_credit_links (item_seq, actor_seq, role, sort_order)
+                     VALUES {placeholders}
+                     ON CONFLICT (item_seq, actor_seq, role) DO UPDATE SET
+                         sort_order = excluded.sort_order
+                     WHERE person_credit_links.sort_order <> excluded.sort_order"
+                )));
+                for (actor_seq, role, sort_order) in chunk {
+                    upsert = upsert
+                        .bind(item_seq)
+                        .bind(*actor_seq)
+                        .bind(*role)
+                        .bind(*sort_order);
+                }
+                upsert
+                    .execute(&mut **transaction)
+                    .await
+                    .map_err(self.sqlx_err())?;
+            }
         }
         if duplicates_skipped > 0 {
             tracing::debug!(
@@ -685,19 +1133,37 @@ impl Database {
         )
         .await;
         let mut transaction = self.begin_metadata_write_transaction().await?;
-        let result = self
-            .query("DELETE FROM person_credits WHERE item_id = ?")
+        let links_deleted = self
+            .query(
+                "DELETE FROM person_credit_links
+                 WHERE item_seq IN (
+                     SELECT item_seq FROM person_credit_items WHERE item_id = ?
+                 )",
+            )
+            .bind(item_id)
+            .execute(&mut *transaction)
+            .await
+            .map_err(self.sqlx_err())?
+            .rows_affected();
+        self.query("DELETE FROM person_credit_items WHERE item_id = ?")
             .bind(item_id)
             .execute(&mut *transaction)
             .await
             .map_err(self.sqlx_err())?;
+        let legacy_deleted = self
+            .query("DELETE FROM person_credits WHERE item_id = ?")
+            .bind(item_id)
+            .execute(&mut *transaction)
+            .await
+            .map_err(self.sqlx_err())?
+            .rows_affected();
         self.query("DELETE FROM person_index_item_state WHERE item_id = ?")
             .bind(item_id)
             .execute(&mut *transaction)
             .await
             .map_err(self.sqlx_err())?;
         transaction.commit().await.map_err(self.sqlx_err())?;
-        Ok(result.rows_affected())
+        Ok(links_deleted.saturating_add(legacy_deleted))
     }
 
     pub(crate) async fn migrate_person_favorite_ids(
@@ -1060,12 +1526,20 @@ impl Database {
     ) -> Result<Vec<StoredCanonicalPersonMatch>, StorageError> {
         let rows = self
             .query(
-                "SELECT p.id, p.display_name, pc.birthday
+                "SELECT p.id, p.display_name, credit_birthdays.birthday
                  FROM people p
-                 LEFT JOIN person_credits pc
-                   ON pc.lux_person_id = p.id AND pc.person_type = 'Actor'
+                 LEFT JOIN (
+                     SELECT lux_person_id, birthday
+                     FROM person_credit_actors
+                     WHERE person_type = 'Actor' AND lux_person_id IS NOT NULL
+                     UNION
+                     SELECT lux_person_id, birthday
+                     FROM person_credits
+                     WHERE person_type = 'Actor' AND lux_person_id IS NOT NULL
+                 ) credit_birthdays
+                   ON credit_birthdays.lux_person_id = p.id
                  WHERE p.status = 'ACTIVE' AND p.normalized_name = ?
-                 ORDER BY p.id, pc.birthday",
+                 ORDER BY p.id, credit_birthdays.birthday",
             )
             .bind(normalized_name)
             .fetch_all(&self.pool)
@@ -1084,12 +1558,20 @@ impl Database {
     ) -> Result<Vec<StoredCanonicalPersonMatch>, StorageError> {
         let rows = self
             .query(
-                "SELECT p.id, p.display_name, pc.birthday
+                "SELECT p.id, p.display_name, credit_birthdays.birthday
                  FROM people p
-                 LEFT JOIN person_credits pc
-                   ON pc.lux_person_id = p.id AND pc.person_type = 'Actor'
+                 LEFT JOIN (
+                     SELECT lux_person_id, birthday
+                     FROM person_credit_actors
+                     WHERE person_type = 'Actor' AND lux_person_id IS NOT NULL
+                     UNION
+                     SELECT lux_person_id, birthday
+                     FROM person_credits
+                     WHERE person_type = 'Actor' AND lux_person_id IS NOT NULL
+                 ) credit_birthdays
+                   ON credit_birthdays.lux_person_id = p.id
                  WHERE p.status = 'ACTIVE' AND p.normalized_name = ?
-                 ORDER BY p.id, pc.birthday",
+                 ORDER BY p.id, credit_birthdays.birthday",
             )
             .bind(normalized_name)
             .fetch_all(&mut **transaction)
@@ -1425,6 +1907,16 @@ impl Database {
             .await
             .map_err(self.sqlx_err())?;
             self.query(
+                "UPDATE person_credit_actors SET lux_person_id = ?
+                 WHERE provider = ? AND person_id = ?",
+            )
+            .bind(target_person_id)
+            .bind(&candidate.provider)
+            .bind(&candidate.provider_id)
+            .execute(&mut *transaction)
+            .await
+            .map_err(self.sqlx_err())?;
+            self.query(
                 "UPDATE person_credits SET lux_person_id = ?
                  WHERE provider = ? AND person_id = ?",
             )
@@ -1547,6 +2039,16 @@ impl Database {
             .map_err(self.sqlx_err())?;
         }
         self.query(
+            "UPDATE person_credit_actors SET lux_person_id = ?
+             WHERE provider = ? AND person_id = ?",
+        )
+        .bind(previous_person_id.as_deref())
+        .bind(&candidate.provider)
+        .bind(&candidate.provider_id)
+        .execute(&mut *transaction)
+        .await
+        .map_err(self.sqlx_err())?;
+        self.query(
             "UPDATE person_credits SET lux_person_id = ?
              WHERE provider = ? AND person_id = ?",
         )
@@ -1642,6 +2144,16 @@ impl Database {
         .await
         .map_err(self.sqlx_err())?;
         self.query(
+            "UPDATE person_credit_actors SET lux_person_id = ?
+             WHERE provider = ? AND person_id = ?",
+        )
+        .bind(&new_person_id)
+        .bind(provider)
+        .bind(provider_id)
+        .execute(&mut *transaction)
+        .await
+        .map_err(self.sqlx_err())?;
+        self.query(
             "UPDATE person_credits SET lux_person_id = ?
              WHERE provider = ? AND person_id = ?",
         )
@@ -1729,10 +2241,21 @@ impl Database {
         let mut credits_by_id = std::collections::HashMap::<String, i64>::new();
         let mut credits_query = self.query(sqlx::AssertSqlSafe(format!(
             "SELECT lux_person_id, COUNT(*) AS credit_count
-             FROM person_credits
-             WHERE lux_person_id IN ({placeholders})
+             FROM (
+                 SELECT pca.lux_person_id
+                 FROM person_credit_actors pca
+                 JOIN person_credit_links pcl ON pcl.actor_seq = pca.actor_seq
+                 WHERE pca.lux_person_id IN ({placeholders})
+                 UNION ALL
+                 SELECT lux_person_id
+                 FROM person_credits
+                 WHERE lux_person_id IN ({placeholders})
+             ) credits
              GROUP BY lux_person_id"
         )));
+        for id in unique_ids {
+            credits_query = credits_query.bind(id);
+        }
         for id in unique_ids {
             credits_query = credits_query.bind(id);
         }
@@ -1883,6 +2406,17 @@ impl Database {
         .bind(confidence)
         .bind(evidence_json)
         .bind(now)
+        .bind(source_person_id)
+        .execute(&mut **transaction)
+        .await
+        .map_err(self.sqlx_err())?;
+
+        self.query(
+            "UPDATE person_credit_actors
+             SET lux_person_id = ?
+             WHERE lux_person_id = ? AND lux_person_id IS NOT NULL",
+        )
+        .bind(target_person_id)
         .bind(source_person_id)
         .execute(&mut **transaction)
         .await
@@ -2555,6 +3089,27 @@ impl Database {
         let query = format!(
             "SELECT candidate.item_id
              FROM (
+                 SELECT pci.item_id
+                 FROM person_credit_actors pca
+                 JOIN person_credit_links pcl ON pcl.actor_seq = pca.actor_seq
+                 JOIN person_credit_items pci ON pci.item_seq = pcl.item_seq
+                 WHERE pca.person_type = ? AND pca.person_id = ?
+                 UNION
+                 SELECT pci.item_id
+                 FROM person_credit_actors pca
+                 JOIN person_credit_links pcl ON pcl.actor_seq = pca.actor_seq
+                 JOIN person_credit_items pci ON pci.item_seq = pcl.item_seq
+                 WHERE pca.person_type = ? AND pca.lux_person_id = ?
+                 UNION
+                 SELECT pci.item_id
+                 FROM person_identities pi
+                 JOIN person_credit_actors pca
+                   ON pca.provider = pi.provider
+                  AND pca.person_id = pi.provider_id
+                 JOIN person_credit_links pcl ON pcl.actor_seq = pca.actor_seq
+                 JOIN person_credit_items pci ON pci.item_seq = pcl.item_seq
+                 WHERE pca.person_type = ? AND pi.person_id = ?
+                 UNION
                  SELECT pc.item_id
                  FROM person_credits pc
                  WHERE pc.person_type = ? AND pc.person_id = ?
@@ -2578,7 +3133,7 @@ impl Database {
              LIMIT ?"
         );
         let mut statement = self.query(sqlx::AssertSqlSafe(query));
-        for _ in 0..3 {
+        for _ in 0..6 {
             statement = statement.bind(person_type).bind(person_id);
         }
         for library_id in library_ids {
@@ -2613,7 +3168,12 @@ impl Database {
             return Ok((Vec::new(), 0));
         }
         let placeholders = sql_placeholders(library_ids.len());
-        let person_group = "COALESCE(
+        let normalized_person_group = "COALESCE(
+            NULLIF(pca.lux_person_id, ''),
+            NULLIF(pi.person_id, ''),
+            pca.provider || ':' || pca.person_id
+        )";
+        let legacy_person_group = "COALESCE(
             NULLIF(pc.lux_person_id, ''),
             NULLIF(pi.person_id, ''),
             pc.provider || ':' || pc.person_id
@@ -2626,42 +3186,81 @@ impl Database {
         };
         let count_query = format!(
             "SELECT COUNT(*) FROM (
-                 SELECT {person_group}
-                 FROM person_credits pc
-                 JOIN media_items mi ON mi.id = pc.item_id
-                 LEFT JOIN person_identities pi
-                   ON pi.provider = pc.provider
-                  AND pi.provider_id = pc.person_id
-                 WHERE mi.library_id IN ({placeholders})
-                   AND mi.removed_at IS NULL
-                   {recursive_clause}
-                   AND pc.person_type = ?
-                 GROUP BY {person_group}
-             )"
+                 SELECT person_group
+                 FROM (
+                     SELECT {normalized_person_group} AS person_group
+                     FROM person_credit_links pcl
+                     JOIN person_credit_items pci ON pci.item_seq = pcl.item_seq
+                     JOIN person_credit_actors pca ON pca.actor_seq = pcl.actor_seq
+                     JOIN media_items mi ON mi.id = pci.item_id
+                     LEFT JOIN person_identities pi
+                       ON pi.provider = pca.provider
+                      AND pi.provider_id = pca.person_id
+                     WHERE mi.library_id IN ({placeholders})
+                       AND mi.removed_at IS NULL
+                       {recursive_clause}
+                       AND pca.person_type = ?
+                     UNION ALL
+                     SELECT {legacy_person_group} AS person_group
+                     FROM person_credits pc
+                     JOIN media_items mi ON mi.id = pc.item_id
+                     LEFT JOIN person_identities pi
+                       ON pi.provider = pc.provider
+                      AND pi.provider_id = pc.person_id
+                     WHERE mi.library_id IN ({placeholders})
+                       AND mi.removed_at IS NULL
+                       {recursive_clause}
+                       AND pc.person_type = ?
+                 ) grouped_people
+                 GROUP BY person_group
+             ) distinct_people"
         );
         let mut count_statement = self.query_scalar::<i64>(sqlx::AssertSqlSafe(count_query));
-        for library_id in library_ids {
-            count_statement = count_statement.bind(library_id);
-        }
-        if !options.recursive {
+        for _ in 0..2 {
             for library_id in library_ids {
                 count_statement = count_statement.bind(library_id);
             }
+            if !options.recursive {
+                for library_id in library_ids {
+                    count_statement = count_statement.bind(library_id);
+                }
+            }
+            count_statement = count_statement.bind(person_type);
         }
         let total: i64 = count_statement
-            .bind(person_type)
             .fetch_one(&self.pool)
             .await
             .map_err(self.sqlx_err())?;
         let list_query = format!(
             "WITH eligible_person_credits AS (
+                 SELECT pci.item_id,
+                        pca.person_type,
+                        pca.provider,
+                        pca.person_id,
+                        pcl.role,
+                        mi.added_at,
+                        pca.actor_seq,
+                        {normalized_person_group} AS person_group
+                 FROM person_credit_links pcl
+                 JOIN person_credit_items pci ON pci.item_seq = pcl.item_seq
+                 JOIN person_credit_actors pca ON pca.actor_seq = pcl.actor_seq
+                 JOIN media_items mi ON mi.id = pci.item_id
+                 LEFT JOIN person_identities pi
+                   ON pi.provider = pca.provider
+                  AND pi.provider_id = pca.person_id
+                 WHERE mi.library_id IN ({placeholders})
+                   AND mi.removed_at IS NULL
+                   {recursive_clause}
+                   AND pca.person_type = ?
+                 UNION ALL
                  SELECT pc.item_id,
                         pc.person_type,
                         pc.provider,
                         pc.person_id,
                         pc.role,
                         mi.added_at,
-                        {person_group} AS person_group
+                        NULL AS actor_seq,
+                        {legacy_person_group} AS person_group
                  FROM person_credits pc
                  JOIN media_items mi ON mi.id = pc.item_id
                  LEFT JOIN person_identities pi
@@ -2703,28 +3302,31 @@ impl Database {
                     representative.production_year,
                     representative.taglines_json
              FROM (
-                 SELECT pc.item_id,
-                        pc.person_id,
-                        pc.lux_person_id,
-                        pc.provider,
-                        pc.person_name,
-                        pc.role,
+                 SELECT ranked.item_id,
+                        ranked.person_id,
+                        COALESCE(pca.lux_person_id, pc.lux_person_id) AS lux_person_id,
+                        ranked.provider,
+                        COALESCE(pca.person_name, pc.person_name) AS person_name,
+                        ranked.role,
                         ranked.date_created,
-                        pc.biography,
-                        pc.birthday,
-                        pc.deathday,
-                        pc.known_for_department,
-                        pc.place_of_birth,
-                        pc.provider_ids_json,
-                        pc.genres_json,
-                        pc.tags_json,
-                        pc.production_locations_json,
-                        pc.premiere_date,
-                        pc.production_year,
-                        pc.taglines_json
+                        COALESCE(pca.biography, pc.biography) AS biography,
+                        COALESCE(pca.birthday, pc.birthday) AS birthday,
+                        COALESCE(pca.deathday, pc.deathday) AS deathday,
+                        COALESCE(pca.known_for_department, pc.known_for_department) AS known_for_department,
+                        COALESCE(pca.place_of_birth, pc.place_of_birth) AS place_of_birth,
+                        COALESCE(pca.provider_ids_json, pc.provider_ids_json, '{{}}') AS provider_ids_json,
+                        COALESCE(pca.genres_json, pc.genres_json, '[]') AS genres_json,
+                        COALESCE(pca.tags_json, pc.tags_json, '[]') AS tags_json,
+                        COALESCE(pca.production_locations_json, pc.production_locations_json, '[]') AS production_locations_json,
+                        COALESCE(pca.premiere_date, pc.premiere_date) AS premiere_date,
+                        COALESCE(pca.production_year, pc.production_year) AS production_year,
+                        COALESCE(pca.taglines_json, pc.taglines_json, '[]') AS taglines_json
                  FROM ranked_person_credits ranked
-                 JOIN person_credits pc
-                   ON pc.item_id = ranked.item_id
+                 LEFT JOIN person_credit_actors pca
+                   ON pca.actor_seq = ranked.actor_seq
+                 LEFT JOIN person_credits pc
+                   ON ranked.actor_seq IS NULL
+                  AND pc.item_id = ranked.item_id
                   AND pc.person_type = ranked.person_type
                   AND pc.provider = ranked.provider
                   AND pc.person_id = ranked.person_id
@@ -2735,16 +3337,18 @@ impl Database {
              LIMIT ? OFFSET ?"
         );
         let mut list_statement = self.query(sqlx::AssertSqlSafe(list_query));
-        for library_id in library_ids {
-            list_statement = list_statement.bind(library_id);
-        }
-        if !options.recursive {
+        for _ in 0..2 {
             for library_id in library_ids {
                 list_statement = list_statement.bind(library_id);
             }
+            if !options.recursive {
+                for library_id in library_ids {
+                    list_statement = list_statement.bind(library_id);
+                }
+            }
+            list_statement = list_statement.bind(person_type);
         }
         let rows = list_statement
-            .bind(person_type)
             .bind(options.limit)
             .bind(options.offset)
             .fetch_all(&self.pool)
@@ -2774,47 +3378,94 @@ impl Database {
             .replace('%', "\\%")
             .replace('_', "\\_");
         let like_query = format!("%{escaped}%");
-        let person_group = "COALESCE(
+        let normalized_person_group = "COALESCE(
+            NULLIF(pca.lux_person_id, ''),
+            NULLIF(pi.person_id, ''),
+            pca.provider || ':' || pca.person_id
+        )";
+        let legacy_person_group = "COALESCE(
             NULLIF(pc.lux_person_id, ''),
             NULLIF(pi.person_id, ''),
             pc.provider || ':' || pc.person_id
         )";
         let count_query = format!(
             "SELECT COUNT(*) FROM (
-                 SELECT {person_group}
-                 FROM person_credits pc
-                 JOIN media_items mi ON mi.id = pc.item_id
-                 JOIN libraries l ON l.id = mi.library_id AND l.is_enabled = 1
-                 LEFT JOIN person_identities pi
-                   ON pi.provider = pc.provider
-                  AND pi.provider_id = pc.person_id
-                 WHERE mi.library_id IN ({placeholders})
-                   AND mi.removed_at IS NULL
-                   {CATALOG_VISIBLE_PREDICATE}
-                   AND pc.person_type = ?
-                   AND pc.person_name LIKE ? ESCAPE '\\'
-                 GROUP BY {person_group}
-             )"
+                 SELECT person_group
+                 FROM (
+                     SELECT {normalized_person_group} AS person_group
+                     FROM person_credit_actors pca
+                     JOIN person_credit_links pcl ON pcl.actor_seq = pca.actor_seq
+                     JOIN person_credit_items pci ON pci.item_seq = pcl.item_seq
+                     JOIN media_items mi ON mi.id = pci.item_id
+                     JOIN libraries l ON l.id = mi.library_id AND l.is_enabled = 1
+                     LEFT JOIN person_identities pi
+                       ON pi.provider = pca.provider
+                      AND pi.provider_id = pca.person_id
+                     WHERE mi.library_id IN ({placeholders})
+                       AND mi.removed_at IS NULL
+                       {CATALOG_VISIBLE_PREDICATE}
+                       AND pca.person_type = ?
+                       AND pca.person_name LIKE ? ESCAPE '\\'
+                     UNION ALL
+                     SELECT {legacy_person_group} AS person_group
+                     FROM person_credits pc
+                     JOIN media_items mi ON mi.id = pc.item_id
+                     JOIN libraries l ON l.id = mi.library_id AND l.is_enabled = 1
+                     LEFT JOIN person_identities pi
+                       ON pi.provider = pc.provider
+                      AND pi.provider_id = pc.person_id
+                     WHERE mi.library_id IN ({placeholders})
+                       AND mi.removed_at IS NULL
+                       {CATALOG_VISIBLE_PREDICATE}
+                       AND pc.person_type = ?
+                       AND pc.person_name LIKE ? ESCAPE '\\'
+                 ) grouped_people
+                 GROUP BY person_group
+             ) distinct_people"
         );
         let mut count_statement = self.query_scalar::<i64>(sqlx::AssertSqlSafe(count_query));
-        for library_id in library_ids {
-            count_statement = count_statement.bind(library_id);
+        for _ in 0..2 {
+            for library_id in library_ids {
+                count_statement = count_statement.bind(library_id);
+            }
+            count_statement = count_statement.bind(person_type).bind(&like_query);
         }
         let total = count_statement
-            .bind(person_type)
-            .bind(&like_query)
             .fetch_one(&self.pool)
             .await
             .map_err(self.sqlx_err())?;
         let list_query = format!(
             "WITH eligible_person_credits AS (
+                 SELECT pci.item_id,
+                        pca.person_type,
+                        pca.provider,
+                        pca.person_id,
+                        pcl.role,
+                        mi.added_at,
+                        pca.actor_seq,
+                        {normalized_person_group} AS person_group
+                 FROM person_credit_actors pca
+                 JOIN person_credit_links pcl ON pcl.actor_seq = pca.actor_seq
+                 JOIN person_credit_items pci ON pci.item_seq = pcl.item_seq
+                 JOIN media_items mi ON mi.id = pci.item_id
+                 JOIN libraries l ON l.id = mi.library_id AND l.is_enabled = 1
+                 LEFT JOIN person_identities pi
+                   ON pi.provider = pca.provider
+                  AND pi.provider_id = pca.person_id
+                 WHERE mi.library_id IN ({placeholders})
+                   AND mi.removed_at IS NULL
+                   {CATALOG_VISIBLE_PREDICATE}
+                   AND pca.person_type = ?
+                   AND pca.person_name LIKE ? ESCAPE '\\'
+                 UNION ALL
                  SELECT pc.item_id,
                         pc.person_type,
                         pc.provider,
                         pc.person_id,
                         pc.role,
                         mi.added_at,
-                        {person_group} AS person_group
+                        NULL AS actor_seq,
+                        {legacy_person_group} AS person_group
                  FROM person_credits pc
                  JOIN media_items mi ON mi.id = pc.item_id
                  JOIN libraries l ON l.id = mi.library_id AND l.is_enabled = 1
@@ -2858,28 +3509,31 @@ impl Database {
                     representative.production_year,
                     representative.taglines_json
              FROM (
-                 SELECT pc.item_id,
-                        pc.person_id,
-                        pc.lux_person_id,
-                        pc.provider,
-                        pc.person_name,
-                        pc.role,
+                 SELECT ranked.item_id,
+                        ranked.person_id,
+                        COALESCE(pca.lux_person_id, pc.lux_person_id) AS lux_person_id,
+                        ranked.provider,
+                        COALESCE(pca.person_name, pc.person_name) AS person_name,
+                        ranked.role,
                         ranked.date_created,
-                        pc.biography,
-                        pc.birthday,
-                        pc.deathday,
-                        pc.known_for_department,
-                        pc.place_of_birth,
-                        pc.provider_ids_json,
-                        pc.genres_json,
-                        pc.tags_json,
-                        pc.production_locations_json,
-                        pc.premiere_date,
-                        pc.production_year,
-                        pc.taglines_json
+                        COALESCE(pca.biography, pc.biography) AS biography,
+                        COALESCE(pca.birthday, pc.birthday) AS birthday,
+                        COALESCE(pca.deathday, pc.deathday) AS deathday,
+                        COALESCE(pca.known_for_department, pc.known_for_department) AS known_for_department,
+                        COALESCE(pca.place_of_birth, pc.place_of_birth) AS place_of_birth,
+                        COALESCE(pca.provider_ids_json, pc.provider_ids_json, '{{}}') AS provider_ids_json,
+                        COALESCE(pca.genres_json, pc.genres_json, '[]') AS genres_json,
+                        COALESCE(pca.tags_json, pc.tags_json, '[]') AS tags_json,
+                        COALESCE(pca.production_locations_json, pc.production_locations_json, '[]') AS production_locations_json,
+                        COALESCE(pca.premiere_date, pc.premiere_date) AS premiere_date,
+                        COALESCE(pca.production_year, pc.production_year) AS production_year,
+                        COALESCE(pca.taglines_json, pc.taglines_json, '[]') AS taglines_json
                  FROM ranked_person_credits ranked
-                 JOIN person_credits pc
-                   ON pc.item_id = ranked.item_id
+                 LEFT JOIN person_credit_actors pca
+                   ON pca.actor_seq = ranked.actor_seq
+                 LEFT JOIN person_credits pc
+                   ON ranked.actor_seq IS NULL
+                  AND pc.item_id = ranked.item_id
                   AND pc.person_type = ranked.person_type
                   AND pc.provider = ranked.provider
                   AND pc.person_id = ranked.person_id
@@ -2893,12 +3547,13 @@ impl Database {
              LIMIT ? OFFSET ?"
         );
         let mut statement = self.query(sqlx::AssertSqlSafe(list_query));
-        for library_id in library_ids {
-            statement = statement.bind(library_id);
+        for _ in 0..2 {
+            for library_id in library_ids {
+                statement = statement.bind(library_id);
+            }
+            statement = statement.bind(person_type).bind(&like_query);
         }
         let rows = statement
-            .bind(person_type)
-            .bind(&like_query)
             .bind(query.trim())
             .bind(limit.clamp(1, MAX_BACKGROUND_PAGE_SIZE))
             .bind(offset.max(0))
@@ -2922,58 +3577,124 @@ impl Database {
             return Ok(Vec::new());
         }
         let placeholders = sql_placeholders(library_ids.len());
-        let person_group = "COALESCE(
+        let normalized_person_group = "COALESCE(
+            NULLIF(pca.lux_person_id, ''),
+            NULLIF(pi.person_id, ''),
+            pca.provider || ':' || pca.person_id
+        )";
+        let legacy_person_group = "COALESCE(
             NULLIF(pc.lux_person_id, ''),
             NULLIF(pi.person_id, ''),
             pc.provider || ':' || pc.person_id
         )";
         let query = format!(
-            "SELECT MIN(pc.item_id) AS item_id,
-                    MIN(pc.person_id) AS person_id,
-                    MIN(pc.lux_person_id) AS lux_person_id,
-                    MIN(pc.provider) AS provider,
-                    MIN(pc.person_name) AS person_name,
-                    MIN(pc.role) AS role,
-                    MIN(mi.added_at) AS date_created,
-                    MIN(pc.biography) AS biography,
-                    MIN(pc.birthday) AS birthday,
-                    MIN(pc.deathday) AS deathday,
-                    MIN(pc.known_for_department) AS known_for_department,
-                    MIN(pc.place_of_birth) AS place_of_birth,
-                    MIN(pc.provider_ids_json) AS provider_ids_json,
-                    MIN(pc.genres_json) AS genres_json,
-                    MIN(pc.tags_json) AS tags_json,
-                    MIN(pc.production_locations_json) AS production_locations_json,
-                    MIN(pc.premiere_date) AS premiere_date,
-                    MIN(pc.production_year) AS production_year,
-                    MIN(pc.taglines_json) AS taglines_json
-             FROM person_credits pc
-             JOIN media_items mi ON mi.id = pc.item_id
-             LEFT JOIN person_identities pi
-               ON pi.provider = pc.provider
-              AND pi.provider_id = pc.person_id
-             WHERE mi.library_id IN ({placeholders})
-               AND mi.removed_at IS NULL
-               AND pc.person_type = ?
-               AND (
-                   pc.person_id = ?
-                   OR pc.lux_person_id = ?
-                   OR pi.person_id = ?
-               )
-             GROUP BY {person_group}
-             ORDER BY CASE WHEN MIN(pc.provider) = '' THEN 1 ELSE 0 END,
-                      MIN(pc.provider) ASC,
-                      MIN(pc.person_id) ASC"
+            "SELECT MIN(matched.item_id) AS item_id,
+                    MIN(matched.person_id) AS person_id,
+                    MIN(matched.lux_person_id) AS lux_person_id,
+                    MIN(matched.provider) AS provider,
+                    MIN(matched.person_name) AS person_name,
+                    MIN(matched.role) AS role,
+                    MIN(matched.added_at) AS date_created,
+                    MIN(matched.biography) AS biography,
+                    MIN(matched.birthday) AS birthday,
+                    MIN(matched.deathday) AS deathday,
+                    MIN(matched.known_for_department) AS known_for_department,
+                    MIN(matched.place_of_birth) AS place_of_birth,
+                    MIN(matched.provider_ids_json) AS provider_ids_json,
+                    MIN(matched.genres_json) AS genres_json,
+                    MIN(matched.tags_json) AS tags_json,
+                    MIN(matched.production_locations_json) AS production_locations_json,
+                    MIN(matched.premiere_date) AS premiere_date,
+                    MIN(matched.production_year) AS production_year,
+                    MIN(matched.taglines_json) AS taglines_json
+             FROM (
+                 SELECT pci.item_id,
+                        pca.person_id,
+                        pca.lux_person_id,
+                        pca.provider,
+                        pca.person_name,
+                        pcl.role,
+                        mi.added_at,
+                        pca.biography,
+                        pca.birthday,
+                        pca.deathday,
+                        pca.known_for_department,
+                        pca.place_of_birth,
+                        COALESCE(pca.provider_ids_json, '{{}}') AS provider_ids_json,
+                        COALESCE(pca.genres_json, '[]') AS genres_json,
+                        COALESCE(pca.tags_json, '[]') AS tags_json,
+                        COALESCE(pca.production_locations_json, '[]') AS production_locations_json,
+                        pca.premiere_date,
+                        pca.production_year,
+                        COALESCE(pca.taglines_json, '[]') AS taglines_json,
+                        {normalized_person_group} AS person_group
+                 FROM person_credit_actors pca
+                 JOIN person_credit_links pcl ON pcl.actor_seq = pca.actor_seq
+                 JOIN person_credit_items pci ON pci.item_seq = pcl.item_seq
+                 JOIN media_items mi ON mi.id = pci.item_id
+                 LEFT JOIN person_identities pi
+                   ON pi.provider = pca.provider
+                  AND pi.provider_id = pca.person_id
+                 WHERE mi.library_id IN ({placeholders})
+                   AND mi.removed_at IS NULL
+                   AND pca.person_type = ?
+                   AND (
+                       pca.person_id = ?
+                       OR pca.lux_person_id = ?
+                       OR pi.person_id = ?
+                   )
+                 UNION ALL
+                 SELECT pc.item_id,
+                        pc.person_id,
+                        pc.lux_person_id,
+                        pc.provider,
+                        pc.person_name,
+                        pc.role,
+                        mi.added_at,
+                        pc.biography,
+                        pc.birthday,
+                        pc.deathday,
+                        pc.known_for_department,
+                        pc.place_of_birth,
+                        pc.provider_ids_json,
+                        pc.genres_json,
+                        pc.tags_json,
+                        pc.production_locations_json,
+                        pc.premiere_date,
+                        pc.production_year,
+                        pc.taglines_json,
+                        {legacy_person_group} AS person_group
+                 FROM person_credits pc
+                 JOIN media_items mi ON mi.id = pc.item_id
+                 LEFT JOIN person_identities pi
+                   ON pi.provider = pc.provider
+                  AND pi.provider_id = pc.person_id
+                 WHERE mi.library_id IN ({placeholders})
+                   AND mi.removed_at IS NULL
+                   AND pc.person_type = ?
+                   AND (
+                       pc.person_id = ?
+                       OR pc.lux_person_id = ?
+                       OR pi.person_id = ?
+                   )
+             ) matched
+             GROUP BY matched.person_group
+             ORDER BY CASE WHEN MIN(matched.provider) = '' THEN 1 ELSE 0 END,
+                      MIN(matched.provider) ASC,
+                      MIN(matched.person_id) ASC"
         );
         let mut statement = self.query(sqlx::AssertSqlSafe(query));
-        for library_id in library_ids {
-            statement = statement.bind(library_id);
+        for _ in 0..2 {
+            for library_id in library_ids {
+                statement = statement.bind(library_id);
+            }
+            statement = statement
+                .bind(person_type)
+                .bind(person_id)
+                .bind(person_id)
+                .bind(person_id);
         }
         let rows = statement
-            .bind(person_type)
-            .bind(person_id)
-            .bind(person_id)
-            .bind(person_id)
             .fetch_all(&self.pool)
             .await
             .map_err(self.sqlx_err())?
@@ -2994,52 +3715,112 @@ impl Database {
             return Ok(Vec::new());
         }
         let placeholders = sql_placeholders(library_ids.len());
-        let person_group = "COALESCE(
+        let normalized_person_group = "COALESCE(
+            NULLIF(pca.lux_person_id, ''),
+            NULLIF(pi.person_id, ''),
+            pca.provider || ':' || pca.person_id
+        )";
+        let legacy_person_group = "COALESCE(
             NULLIF(pc.lux_person_id, ''),
             NULLIF(pi.person_id, ''),
             pc.provider || ':' || pc.person_id
         )";
         let query = format!(
-            "SELECT MIN(pc.item_id) AS item_id,
-                    MIN(pc.person_id) AS person_id,
-                    MIN(pc.lux_person_id) AS lux_person_id,
-                    MIN(pc.provider) AS provider,
-                    MIN(pc.person_name) AS person_name,
-                    MIN(pc.role) AS role,
-                    MIN(mi.added_at) AS date_created,
-                    MIN(pc.biography) AS biography,
-                    MIN(pc.birthday) AS birthday,
-                    MIN(pc.deathday) AS deathday,
-                    MIN(pc.known_for_department) AS known_for_department,
-                    MIN(pc.place_of_birth) AS place_of_birth,
-                    MIN(pc.provider_ids_json) AS provider_ids_json,
-                    MIN(pc.genres_json) AS genres_json,
-                    MIN(pc.tags_json) AS tags_json,
-                    MIN(pc.production_locations_json) AS production_locations_json,
-                    MIN(pc.premiere_date) AS premiere_date,
-                    MIN(pc.production_year) AS production_year,
-                    MIN(pc.taglines_json) AS taglines_json
-             FROM person_credits pc
-             JOIN media_items mi ON mi.id = pc.item_id
-             LEFT JOIN person_identities pi
-               ON pi.provider = pc.provider
-              AND pi.provider_id = pc.person_id
-             WHERE mi.library_id IN ({placeholders})
-               AND mi.removed_at IS NULL
-               AND pc.person_type = ?
-               AND pc.person_name = ?
-             GROUP BY {person_group}
-             ORDER BY CASE WHEN MIN(pc.provider) = '' THEN 1 ELSE 0 END,
-                      MIN(pc.provider) ASC,
-                      MIN(pc.person_id) ASC"
+            "SELECT MIN(matched.item_id) AS item_id,
+                    MIN(matched.person_id) AS person_id,
+                    MIN(matched.lux_person_id) AS lux_person_id,
+                    MIN(matched.provider) AS provider,
+                    MIN(matched.person_name) AS person_name,
+                    MIN(matched.role) AS role,
+                    MIN(matched.added_at) AS date_created,
+                    MIN(matched.biography) AS biography,
+                    MIN(matched.birthday) AS birthday,
+                    MIN(matched.deathday) AS deathday,
+                    MIN(matched.known_for_department) AS known_for_department,
+                    MIN(matched.place_of_birth) AS place_of_birth,
+                    MIN(matched.provider_ids_json) AS provider_ids_json,
+                    MIN(matched.genres_json) AS genres_json,
+                    MIN(matched.tags_json) AS tags_json,
+                    MIN(matched.production_locations_json) AS production_locations_json,
+                    MIN(matched.premiere_date) AS premiere_date,
+                    MIN(matched.production_year) AS production_year,
+                    MIN(matched.taglines_json) AS taglines_json
+             FROM (
+                 SELECT pci.item_id,
+                        pca.person_id,
+                        pca.lux_person_id,
+                        pca.provider,
+                        pca.person_name,
+                        pcl.role,
+                        mi.added_at,
+                        pca.biography,
+                        pca.birthday,
+                        pca.deathday,
+                        pca.known_for_department,
+                        pca.place_of_birth,
+                        COALESCE(pca.provider_ids_json, '{{}}') AS provider_ids_json,
+                        COALESCE(pca.genres_json, '[]') AS genres_json,
+                        COALESCE(pca.tags_json, '[]') AS tags_json,
+                        COALESCE(pca.production_locations_json, '[]') AS production_locations_json,
+                        pca.premiere_date,
+                        pca.production_year,
+                        COALESCE(pca.taglines_json, '[]') AS taglines_json,
+                        {normalized_person_group} AS person_group
+                 FROM person_credit_actors pca
+                 JOIN person_credit_links pcl ON pcl.actor_seq = pca.actor_seq
+                 JOIN person_credit_items pci ON pci.item_seq = pcl.item_seq
+                 JOIN media_items mi ON mi.id = pci.item_id
+                 LEFT JOIN person_identities pi
+                   ON pi.provider = pca.provider
+                  AND pi.provider_id = pca.person_id
+                 WHERE mi.library_id IN ({placeholders})
+                   AND mi.removed_at IS NULL
+                   AND pca.person_type = ?
+                   AND pca.person_name = ?
+                 UNION ALL
+                 SELECT pc.item_id,
+                        pc.person_id,
+                        pc.lux_person_id,
+                        pc.provider,
+                        pc.person_name,
+                        pc.role,
+                        mi.added_at,
+                        pc.biography,
+                        pc.birthday,
+                        pc.deathday,
+                        pc.known_for_department,
+                        pc.place_of_birth,
+                        pc.provider_ids_json,
+                        pc.genres_json,
+                        pc.tags_json,
+                        pc.production_locations_json,
+                        pc.premiere_date,
+                        pc.production_year,
+                        pc.taglines_json,
+                        {legacy_person_group} AS person_group
+                 FROM person_credits pc
+                 JOIN media_items mi ON mi.id = pc.item_id
+                 LEFT JOIN person_identities pi
+                   ON pi.provider = pc.provider
+                  AND pi.provider_id = pc.person_id
+                 WHERE mi.library_id IN ({placeholders})
+                   AND mi.removed_at IS NULL
+                   AND pc.person_type = ?
+                   AND pc.person_name = ?
+             ) matched
+             GROUP BY matched.person_group
+             ORDER BY CASE WHEN MIN(matched.provider) = '' THEN 1 ELSE 0 END,
+                      MIN(matched.provider) ASC,
+                      MIN(matched.person_id) ASC"
         );
         let mut statement = self.query(sqlx::AssertSqlSafe(query));
-        for library_id in library_ids {
-            statement = statement.bind(library_id);
+        for _ in 0..2 {
+            for library_id in library_ids {
+                statement = statement.bind(library_id);
+            }
+            statement = statement.bind(person_type).bind(person_name);
         }
         let rows = statement
-            .bind(person_type)
-            .bind(person_name)
             .fetch_all(&self.pool)
             .await
             .map_err(self.sqlx_err())?

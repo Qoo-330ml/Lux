@@ -643,7 +643,9 @@ async fn rebuilding_people_does_not_clear_index_when_metadata_library_root_is_mi
         )
         .await?;
     let before: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM person_credits WHERE item_id = 'item-metadata-root-missing'",
+        "SELECT COUNT(*) FROM person_credit_links pcl
+         JOIN person_credit_items pci ON pci.item_seq = pcl.item_seq
+         WHERE pci.item_id = 'item-metadata-root-missing'",
     )
     .fetch_one(database.pool())
     .await?;
@@ -653,7 +655,9 @@ async fn rebuilding_people_does_not_clear_index_when_metadata_library_root_is_mi
 
     assert_eq!(service.rebuild_person_credit_index().await?, 0);
     let after: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM person_credits WHERE item_id = 'item-metadata-root-missing'",
+        "SELECT COUNT(*) FROM person_credit_links pcl
+         JOIN person_credit_items pci ON pci.item_seq = pcl.item_seq
+         WHERE pci.item_id = 'item-metadata-root-missing'",
     )
     .fetch_one(database.pool())
     .await?;
@@ -783,6 +787,9 @@ async fn rebuilding_people_does_not_restore_relation_snapshot_when_index_state_i
         )
         .await?;
     people.rebuild_person_credit_index().await?;
+    sqlx::query("DELETE FROM person_credit_items")
+        .execute(database.pool())
+        .await?;
     sqlx::query("DELETE FROM person_credits")
         .execute(database.pool())
         .await?;
@@ -802,11 +809,14 @@ async fn rebuilding_people_does_not_restore_relation_snapshot_when_index_state_i
 
     people.rebuild_person_credit_index().await?;
 
-    let restored_count: i64 =
-        sqlx::query_scalar("SELECT COUNT(*) FROM person_credits WHERE item_id = ?")
-            .bind(&item_id)
-            .fetch_one(database.pool())
-            .await?;
+    let restored_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM person_credit_links pcl
+         JOIN person_credit_items pci ON pci.item_seq = pcl.item_seq
+         WHERE pci.item_id = ?",
+    )
+    .bind(&item_id)
+    .fetch_one(database.pool())
+    .await?;
     assert_eq!(restored_count, 0);
     Ok(())
 }
@@ -869,12 +879,16 @@ async fn rebuilding_people_clears_index_for_missing_item_metadata_directory()
 
     assert_eq!(service.rebuild_person_credit_index().await?, 2);
     let missing_count: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM person_credits WHERE item_id = 'item-metadata-missing'",
+        "SELECT COUNT(*) FROM person_credit_links pcl
+         JOIN person_credit_items pci ON pci.item_seq = pcl.item_seq
+         WHERE pci.item_id = 'item-metadata-missing'",
     )
     .fetch_one(database.pool())
     .await?;
     let kept_count: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM person_credits WHERE item_id = 'item-metadata-kept'",
+        "SELECT COUNT(*) FROM person_credit_links pcl
+         JOIN person_credit_items pci ON pci.item_seq = pcl.item_seq
+         WHERE pci.item_id = 'item-metadata-kept'",
     )
     .fetch_one(database.pool())
     .await?;
@@ -956,11 +970,14 @@ async fn rebuilding_people_keeps_quarantined_relation_after_source_restore()
         .join("metadata/quarantine/people-relations");
     let mut quarantined = tokio::fs::read_dir(&quarantine_root).await?;
     assert!(quarantined.next_entry().await?.is_some());
-    let quarantined_count: i64 =
-        sqlx::query_scalar("SELECT COUNT(*) FROM person_credits WHERE item_id = ?")
-            .bind(&item_id)
-            .fetch_one(database.pool())
-            .await?;
+    let quarantined_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM person_credit_links pcl
+         JOIN person_credit_items pci ON pci.item_seq = pcl.item_seq
+         WHERE pci.item_id = ?",
+    )
+    .bind(&item_id)
+    .fetch_one(database.pool())
+    .await?;
     assert_eq!(quarantined_count, 0);
 
     sqlx::query("UPDATE filesystem_entries SET fingerprint = ? WHERE id = ?")
@@ -998,11 +1015,14 @@ async fn rebuilding_people_keeps_quarantined_relation_after_source_restore()
     }
     assert_eq!(startup_status, "COMPLETED");
     assert!(!relation_path.exists());
-    let restored_count: i64 =
-        sqlx::query_scalar("SELECT COUNT(*) FROM person_credits WHERE item_id = ?")
-            .bind(&item_id)
-            .fetch_one(database.pool())
-            .await?;
+    let restored_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM person_credit_links pcl
+         JOIN person_credit_items pci ON pci.item_seq = pcl.item_seq
+         WHERE pci.item_id = ?",
+    )
+    .bind(&item_id)
+    .fetch_one(database.pool())
+    .await?;
     assert_eq!(restored_count, 0);
     let mut remaining = tokio::fs::read_dir(&quarantine_root).await?;
     assert!(remaining.next_entry().await?.is_some());
@@ -1175,6 +1195,9 @@ async fn emby_persons_lists_library_actors_with_shared_admin_key()
         }))?,
     )
     .await?;
+    sqlx::query("DELETE FROM person_credit_items")
+        .execute(database.pool())
+        .await?;
     sqlx::query("DELETE FROM person_credits")
         .execute(database.pool())
         .await?;
@@ -1832,7 +1855,11 @@ async fn emby_item_update_accepts_local_only_actor() -> Result<(), Box<dyn std::
     let people = PeopleService::new(config.config_dir.clone()).with_database(database.clone());
     assert!(people.rebuild_person_credit_index().await? > 0);
     let person_id: String = sqlx::query_scalar(
-        "SELECT person_id FROM person_credits WHERE item_id = ? AND person_name = ?",
+        "SELECT pca.person_id
+         FROM person_credit_links pcl
+         JOIN person_credit_items pci ON pci.item_seq = pcl.item_seq
+         JOIN person_credit_actors pca ON pca.actor_seq = pcl.actor_seq
+         WHERE pci.item_id = ? AND pca.person_name = ?",
     )
     .bind(&item_id)
     .bind("本地演员")
@@ -2068,7 +2095,11 @@ async fn local_actors_without_provider_id_merge_across_roles_and_rebuild_backfil
     .await?;
     people.rebuild_person_credit_index().await?;
     let backfilled_lux_id: Option<String> = sqlx::query_scalar(
-        "SELECT lux_person_id FROM person_credits WHERE item_id = 'legacy-id-movie' AND person_name = '已知演员'",
+        "SELECT pca.lux_person_id
+         FROM person_credit_links pcl
+         JOIN person_credit_items pci ON pci.item_seq = pcl.item_seq
+         JOIN person_credit_actors pca ON pca.actor_seq = pcl.actor_seq
+         WHERE pci.item_id = 'legacy-id-movie' AND pca.person_name = '已知演员'",
     )
     .fetch_one(database.pool())
     .await?;
@@ -2214,9 +2245,11 @@ async fn multi_identity_actor_collision_auto_merges_canonical_people_on_persist_
     assert_eq!(merged_status, "MERGED");
 
     let unmerged_credits: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM person_credits
-         WHERE item_id IN ('merge-tmdb-only', 'merge-imdb-only', 'merge-both-ids')
-           AND lux_person_id <> ?",
+        "SELECT COUNT(*) FROM person_credit_links pcl
+         JOIN person_credit_items pci ON pci.item_seq = pcl.item_seq
+         JOIN person_credit_actors pca ON pca.actor_seq = pcl.actor_seq
+         WHERE pci.item_id IN ('merge-tmdb-only', 'merge-imdb-only', 'merge-both-ids')
+           AND pca.lux_person_id <> ?",
     )
     .bind(&tmdb_lux_id)
     .fetch_one(database.pool())
@@ -2294,7 +2327,11 @@ async fn multi_identity_actor_collision_auto_merges_canonical_people_on_persist_
         .await?;
     assert_eq!(mali_total, 1);
     let mali_credit_lux: Option<String> = sqlx::query_scalar(
-        "SELECT lux_person_id FROM person_credits WHERE item_id = 'rebuild-both-ids' AND person_name = '马丽'",
+        "SELECT pca.lux_person_id
+         FROM person_credit_links pcl
+         JOIN person_credit_items pci ON pci.item_seq = pcl.item_seq
+         JOIN person_credit_actors pca ON pca.actor_seq = pcl.actor_seq
+         WHERE pci.item_id = 'rebuild-both-ids' AND pca.person_name = '马丽'",
     )
     .fetch_one(database.pool())
     .await?;
@@ -2641,14 +2678,19 @@ async fn rebuilding_people_migrates_legacy_local_actor_favorites_and_assets_afte
     // a user favorite, and an uploaded avatar under that old ID, and an older rebuild schema ran.
     let old_local_a = legacy_local_id("群演甲", Some("路人A"));
     let old_local_b = legacy_local_id("群演甲", Some("路人B"));
-    sqlx::query("UPDATE person_credits SET person_id = ? WHERE item_id = 'legacy-local-a'")
-        .bind(&old_local_a)
+    sqlx::query("DELETE FROM person_credit_items WHERE item_id IN ('legacy-local-a', 'legacy-local-b')")
         .execute(database.pool())
         .await?;
-    sqlx::query("UPDATE person_credits SET person_id = ? WHERE item_id = 'legacy-local-b'")
-        .bind(&old_local_b)
-        .execute(database.pool())
-        .await?;
+    sqlx::query(
+        "INSERT INTO person_credits (item_id, person_id, person_type, person_name, provider, role)
+         VALUES
+         ('legacy-local-a', ?, 'Actor', '群演甲', '', '路人A'),
+         ('legacy-local-b', ?, 'Actor', '群演甲', '', '路人B')",
+    )
+    .bind(&old_local_a)
+    .bind(&old_local_b)
+    .execute(database.pool())
+    .await?;
     sqlx::query("DELETE FROM person_index_item_state")
         .execute(database.pool())
         .await?;
@@ -2948,21 +2990,30 @@ async fn rebuild_preserves_and_recovers_legacy_v1_relations_after_v2_device_drif
     assert!(recovered_relation_path.exists());
     assert!(stale_quarantine.exists());
 
-    let preserved_credits: i64 =
-        sqlx::query_scalar("SELECT COUNT(*) FROM person_credits WHERE item_id = ?")
-            .bind(&preserved_id)
-            .fetch_one(database.pool())
-            .await?;
-    let recovered_credits: i64 =
-        sqlx::query_scalar("SELECT COUNT(*) FROM person_credits WHERE item_id = ?")
-            .bind(&recovered_id)
-            .fetch_one(database.pool())
-            .await?;
-    let stale_credits: i64 =
-        sqlx::query_scalar("SELECT COUNT(*) FROM person_credits WHERE item_id = ?")
-            .bind(&stale_id)
-            .fetch_one(database.pool())
-            .await?;
+    let preserved_credits: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM person_credit_links pcl
+         JOIN person_credit_items pci ON pci.item_seq = pcl.item_seq
+         WHERE pci.item_id = ?",
+    )
+    .bind(&preserved_id)
+    .fetch_one(database.pool())
+    .await?;
+    let recovered_credits: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM person_credit_links pcl
+         JOIN person_credit_items pci ON pci.item_seq = pcl.item_seq
+         WHERE pci.item_id = ?",
+    )
+    .bind(&recovered_id)
+    .fetch_one(database.pool())
+    .await?;
+    let stale_credits: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM person_credit_links pcl
+         JOIN person_credit_items pci ON pci.item_seq = pcl.item_seq
+         WHERE pci.item_id = ?",
+    )
+    .bind(&stale_id)
+    .fetch_one(database.pool())
+    .await?;
     assert_eq!(preserved_credits, 1);
     assert_eq!(recovered_credits, 1);
     assert_eq!(stale_credits, 0);
@@ -3198,7 +3249,10 @@ async fn startup_backfill_reparses_pre_upgrade_dual_nfos_and_merges_existing_peo
                 .search_actors(&[library.id.to_string()], "沈腾", 0, 20)
                 .await?;
             let credit_count: i64 = sqlx::query_scalar(
-                "SELECT COUNT(*) FROM person_credits WHERE item_id IN (?, ?, ?) AND person_name = '沈腾'",
+                "SELECT COUNT(*) FROM person_credit_links pcl
+                 JOIN person_credit_items pci ON pci.item_seq = pcl.item_seq
+                 JOIN person_credit_actors pca ON pca.actor_seq = pcl.actor_seq
+                 WHERE pci.item_id IN (?, ?, ?) AND pca.person_name = '沈腾'",
             )
             .bind(&pegasus2_id)
             .bind(&extra_id)
@@ -3224,7 +3278,11 @@ async fn startup_backfill_reparses_pre_upgrade_dual_nfos_and_merges_existing_peo
             .search_actors(&[library.id.to_string()], "沈腾", 0, 20)
             .await?;
         let credits: Vec<(String, String, String, Option<String>)> = sqlx::query_as(
-            "SELECT item_id, person_id, provider, lux_person_id FROM person_credits WHERE person_name = '沈腾'",
+            "SELECT pci.item_id, pca.person_id, pca.provider, pca.lux_person_id
+             FROM person_credit_links pcl
+             JOIN person_credit_items pci ON pci.item_seq = pcl.item_seq
+             JOIN person_credit_actors pca ON pca.actor_seq = pcl.actor_seq
+             WHERE pca.person_name = '沈腾'",
         )
         .fetch_all(database.pool())
         .await?;

@@ -1371,7 +1371,11 @@ async fn movie_enrichment_complementarily_merges_same_film_movie_nfo_and_per_fil
     assert_eq!(same_actors[0].id, "nm7613067");
     assert_eq!(same_actors[0].provider.as_deref(), Some("imdb"));
     let lux_person_id: Option<String> = sqlx::query_scalar(
-        "SELECT lux_person_id FROM person_credits WHERE item_id = ? AND person_name = '沈腾'",
+        "SELECT pca.lux_person_id
+         FROM person_credit_links pcl
+         JOIN person_credit_items pci ON pci.item_seq = pcl.item_seq
+         JOIN person_credit_actors pca ON pca.actor_seq = pcl.actor_seq
+         WHERE pci.item_id = ? AND pca.person_name = '沈腾'",
     )
     .bind(&same_item_id)
     .fetch_one(database.pool())

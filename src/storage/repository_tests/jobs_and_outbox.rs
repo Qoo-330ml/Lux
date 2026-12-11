@@ -2017,15 +2017,21 @@ async fn person_credits_migration_creates_the_index_table() {
         )
         .await
         .expect("person credits");
-    let stored_credit_count: i64 =
-        sqlx::query_scalar("SELECT COUNT(*) FROM person_credits WHERE item_id = 'item-credits'")
-            .fetch_one(database.pool())
-            .await
-            .expect("stored person credit count");
+    let stored_credit_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM person_credit_links pcl
+         JOIN person_credit_items pci ON pci.item_seq = pcl.item_seq
+         WHERE pci.item_id = 'item-credits'",
+    )
+    .fetch_one(database.pool())
+    .await
+    .expect("stored person credit count");
     assert_eq!(stored_credit_count, 3);
     let stored_name: String = sqlx::query_scalar(
-        "SELECT person_name FROM person_credits
-             WHERE item_id = 'item-credits' AND person_id = '1' AND provider = 'tmdb'",
+        "SELECT pca.person_name
+         FROM person_credit_links pcl
+         JOIN person_credit_items pci ON pci.item_seq = pcl.item_seq
+         JOIN person_credit_actors pca ON pca.actor_seq = pcl.actor_seq
+         WHERE pci.item_id = 'item-credits' AND pca.person_id = '1' AND pca.provider = 'tmdb'",
     )
     .fetch_one(database.pool())
     .await

@@ -1175,7 +1175,7 @@ mod tests {
         .fetch_one(database.pool())
         .await?;
         sqlx::query(
-            "CREATE TRIGGER reject_nfo_person_credit BEFORE INSERT ON person_credits
+            "CREATE TRIGGER reject_nfo_person_credit BEFORE INSERT ON person_credit_links
              BEGIN SELECT RAISE(ABORT, 'injected actor credit failure'); END",
         )
         .execute(database.pool())
@@ -1222,8 +1222,9 @@ mod tests {
             "the failed chunk should roll back atomically"
         );
         let failed_chunk_credits: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM person_credits
-             WHERE item_id IN (
+            "SELECT COUNT(*) FROM person_credit_links pcl
+             JOIN person_credit_items pci ON pci.item_seq = pcl.item_seq
+             WHERE pci.item_id IN (
                  SELECT id FROM media_items WHERE library_id = ? AND title IN ('Movie Two', 'Movie Three')
              )",
         )
@@ -1298,8 +1299,9 @@ mod tests {
             "valid item credits should flush as one page batch"
         );
         let credits: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM person_credits
-             WHERE item_id IN (
+            "SELECT COUNT(*) FROM person_credit_links pcl
+             JOIN person_credit_items pci ON pci.item_seq = pcl.item_seq
+             WHERE pci.item_id IN (
                  SELECT id FROM media_items WHERE library_id = ? AND title IN ('Movie Two', 'Movie Three')
              )",
         )

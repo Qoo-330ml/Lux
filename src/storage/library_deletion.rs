@@ -181,6 +181,7 @@ pub(crate) const MEDIA_ITEM_CHILD_DELETES: &[(&str, &str, DeletionParent)] = &[
         DeletionParent::MediaItems,
     ),
     ("person_credits", "item_id", DeletionParent::MediaItems),
+    ("person_credit_items", "item_id", DeletionParent::MediaItems),
     (
         "person_index_item_state",
         "item_id",
