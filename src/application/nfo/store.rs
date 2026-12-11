@@ -61,7 +61,7 @@ mod compact_fingerprint_serde {
                     return Err(E::custom("fingerprint hex string has odd length"));
                 }
                 let mut bytes = Vec::with_capacity(value.len() / 2);
-                for pair in value.as_bytes().chunks_exact(2) {
+                for pair in value.as_bytes().as_chunks::<2>().0 {
                     let pair_str = std::str::from_utf8(pair)
                         .map_err(|_| E::custom("fingerprint hex contains invalid utf-8"))?;
                     let byte = u8::from_str_radix(pair_str, 16)
@@ -170,25 +170,8 @@ pub(crate) fn encode_local_nfo_cache(
     .map_err(|error| LocalNfoMetadataStoreError::Serialization(error.to_string()))
 }
 
-/// Re-encodes an existing `media_item_nfo_cache.json` payload into the compact representation
-/// (hex fingerprints + omitted empty/null fields). Returns `Some(compacted)` only when valid and
-/// strictly smaller than `json`, preserving legacy bare-details rows and versioned envelopes alike.
-pub(crate) fn compact_local_nfo_cache_json(json: &str) -> Option<String> {
-    let value = serde_json::from_str::<serde_json::Value>(json).ok()?;
-    let compacted = if value.get("schemaVersion").is_some() {
-        let decoded = decode_local_nfo_cache(json).ok()?;
-        encode_local_nfo_cache(
-            &decoded.details,
-            decoded.semantic_fingerprint.as_deref(),
-            decoded.relation_fingerprint.as_deref(),
-        )
-        .ok()?
-    } else {
-        let details = serde_json::from_value::<LocalNfoDetails>(value).ok()?;
-        serde_json::to_string(&details).ok()?
-    };
-    (compacted.len() < json.len()).then_some(compacted)
-}
+#[cfg(test)]
+pub(crate) use crate::storage::payload_compaction::compact_local_nfo_cache_json;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct LocalNfoMetadataState {

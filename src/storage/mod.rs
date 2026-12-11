@@ -1,3 +1,4 @@
+pub(crate) mod payload_compaction;
 mod repository;
 
 pub(crate) struct CatalogSearchQuery<'a> {

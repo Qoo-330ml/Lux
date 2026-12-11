@@ -1464,7 +1464,7 @@ impl Database {
                 .map(|stream| {
                     stream
                         .details_json
-                        .and_then(crate::application::probe::compact_stream_details_json)
+                        .and_then(crate::storage::payload_compaction::compact_stream_details_json)
                 })
                 .collect();
             let mut statement = self.query(sqlx::AssertSqlSafe(query));

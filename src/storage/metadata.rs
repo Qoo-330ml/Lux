@@ -41,6 +41,14 @@ pub(super) fn completeness_capability_bit(capability: &str) -> Option<i64> {
         .map(|index| 1_i64 << index)
 }
 
+struct LegacyCompletenessRow {
+    local_state: String,
+    input_fingerprint: Option<Vec<u8>>,
+    retry_after: Option<i64>,
+}
+
+type CompletenessSnapshotQueryRow = (Vec<u8>, i64, i64, Option<i64>, i64);
+
 pub(super) fn decode_completeness_mask(mask: i64) -> Vec<&'static str> {
     STANDARD_COMPLETENESS_CAPABILITIES
         .iter()
@@ -581,17 +589,16 @@ impl Database {
                 .fetch_all(&mut *transaction)
                 .await
                 .map_err(self.sqlx_err())?;
-            let mut legacy_by_item: HashMap<String, Vec<(String, Option<Vec<u8>>, Option<i64>)>> =
-                HashMap::new();
+            let mut legacy_by_item: HashMap<String, Vec<LegacyCompletenessRow>> = HashMap::new();
             for row in legacy_rows {
                 legacy_by_item
                     .entry(row.get::<String, _>("item_id"))
                     .or_default()
-                    .push((
-                        row.get::<String, _>("local_state"),
-                        row.get::<Option<Vec<u8>>, _>("input_fingerprint"),
-                        row.get::<Option<i64>, _>("retry_after"),
-                    ));
+                    .push(LegacyCompletenessRow {
+                        local_state: row.get::<String, _>("local_state"),
+                        input_fingerprint: row.get::<Option<Vec<u8>>, _>("input_fingerprint"),
+                        retry_after: row.get::<Option<i64>, _>("retry_after"),
+                    });
             }
 
             let mut snapshot_upserts: Vec<(&str, &[u8], i64, i64, i64)> = Vec::new();
@@ -605,10 +612,13 @@ impl Database {
                 let batch_fp = results[indices[0]].input_fingerprint;
 
                 if let Some(legacy_entries) = legacy_by_item.get(*item_id) {
-                    let has_blocking_legacy = legacy_entries.iter().any(|(state, fp, retry)| {
-                        fp.as_deref() == Some(batch_fp)
-                            && (matches!(state.as_str(), "PENDING" | "RUNNING" | "READY")
-                                || (state == "FAILED" && retry.is_some_and(|at| at > now)))
+                    let has_blocking_legacy = legacy_entries.iter().any(|entry| {
+                        entry.input_fingerprint.as_deref() == Some(batch_fp)
+                            && (matches!(
+                                entry.local_state.as_str(),
+                                "PENDING" | "RUNNING" | "READY"
+                            ) || (entry.local_state == "FAILED"
+                                && entry.retry_after.is_some_and(|at| at > now)))
                     });
                     if has_blocking_legacy {
                         fallback_indices.extend_from_slice(indices);
@@ -1282,7 +1292,7 @@ impl Database {
         let Some(bit) = completeness_capability_bit(trimmed_capability) else {
             return Ok(None);
         };
-        let snapshot: Option<(Vec<u8>, i64, i64, Option<i64>, i64)> = self
+        let snapshot: Option<CompletenessSnapshotQueryRow> = self
             .query_as(
                 "SELECT input_fingerprint, checked_mask, missing_mask, checked_at, updated_at
                  FROM item_metadata_completeness_snapshots

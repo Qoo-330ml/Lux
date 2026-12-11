@@ -1901,7 +1901,8 @@ impl Database {
                 let Some(raw) = row.get::<Option<String>, _>("details_json") else {
                     continue;
                 };
-                let compacted = crate::application::probe::compact_stream_details_json(&raw);
+                let compacted =
+                    crate::storage::payload_compaction::compact_stream_details_json(&raw);
                 if compacted.as_deref() != Some(raw.as_str()) {
                     updates.push((id, compacted));
                 }
@@ -2017,7 +2018,8 @@ impl Database {
                 let item_id: String = row.get("item_id");
                 last_id = item_id.clone();
                 let raw: String = row.get("json");
-                if let Some(compacted) = crate::application::nfo::compact_local_nfo_cache_json(&raw)
+                if let Some(compacted) =
+                    crate::storage::payload_compaction::compact_local_nfo_cache_json(&raw)
                 {
                     let bytes = i64::try_from(compacted.len()).unwrap_or(i64::MAX);
                     updates.push((item_id, raw, compacted, bytes));
@@ -2123,7 +2125,8 @@ impl Database {
             .into_iter()
             .filter_map(|plugin_id| {
                 let trimmed = plugin_id.trim();
-                let canonical = crate::application::scraper::provider_key_from_plugin_id(trimmed);
+                let canonical =
+                    crate::storage::payload_compaction::provider_key_from_plugin_id(trimmed);
                 (!canonical.is_empty() && trimmed != canonical)
                     .then(|| (trimmed.to_owned(), canonical))
             })
@@ -2260,19 +2263,21 @@ impl Database {
                             continue;
                         }
                         for image_type in image_types {
-                            let canonical_key = crate::application::images::image_no_candidate_key(
-                                canonical_provider,
-                                image_type,
-                                provider_id,
-                            );
+                            let canonical_key =
+                                crate::storage::payload_compaction::image_no_candidate_key(
+                                    canonical_provider,
+                                    image_type,
+                                    provider_id,
+                                );
                             if !existing_attempts.contains(&(image_type.clone(), canonical_key)) {
                                 continue;
                             }
-                            let plugin_key = crate::application::images::image_no_candidate_key(
-                                plugin_id,
-                                image_type,
-                                provider_id,
-                            );
+                            let plugin_key =
+                                crate::storage::payload_compaction::image_no_candidate_key(
+                                    plugin_id,
+                                    image_type,
+                                    provider_id,
+                                );
                             if existing_attempts.contains(&(image_type.clone(), plugin_key.clone()))
                             {
                                 to_delete.push((item_id.clone(), image_type.clone(), plugin_key));
@@ -2433,8 +2438,14 @@ impl Database {
                 ));
             }
 
-            let mut snapshots_to_compact: Vec<(String, Vec<u8>, i64, i64, Option<i64>)> =
-                Vec::new();
+            struct CompactCompletenessSnapshot {
+                item_id: String,
+                input_fingerprint: Vec<u8>,
+                checked_mask: i64,
+                missing_mask: i64,
+                checked_at: Option<i64>,
+            }
+            let mut snapshots_to_compact: Vec<CompactCompletenessSnapshot> = Vec::new();
             for (item_id, item_rows) in by_item {
                 let mut shared_fp: Option<Vec<u8>> = None;
                 let mut checked_mask: i64 = 0;
@@ -2478,19 +2489,19 @@ impl Database {
                     }
                 }
                 if eligible && let Some(fp) = shared_fp {
-                    snapshots_to_compact.push((
+                    snapshots_to_compact.push(CompactCompletenessSnapshot {
                         item_id,
-                        fp,
+                        input_fingerprint: fp,
                         checked_mask,
                         missing_mask,
-                        max_checked_at,
-                    ));
+                        checked_at: max_checked_at,
+                    });
                 }
             }
 
             if !snapshots_to_compact.is_empty() {
                 let mut transaction = self.pool.begin().await.map_err(self.sqlx_err())?;
-                for (item_id, fp, checked_mask, missing_mask, checked_at) in &snapshots_to_compact {
+                for snapshot in &snapshots_to_compact {
                     // Only delete rows that are still `READY` with the exact fingerprint we
                     // compacted, so a concurrent invalidation or write is never lost.
                     let deleted = self
@@ -2500,8 +2511,8 @@ impl Database {
                                AND local_state = 'READY'
                                AND input_fingerprint = ?",
                         )
-                        .bind(item_id)
-                        .bind(fp)
+                        .bind(&snapshot.item_id)
+                        .bind(&snapshot.input_fingerprint)
                         .execute(&mut *transaction)
                         .await
                         .map_err(self.sqlx_err())?
@@ -2530,11 +2541,11 @@ impl Database {
                              ),
                              updated_at = unixepoch()",
                     )
-                    .bind(item_id)
-                    .bind(fp)
-                    .bind(*checked_mask)
-                    .bind(*missing_mask)
-                    .bind(*checked_at)
+                    .bind(&snapshot.item_id)
+                    .bind(&snapshot.input_fingerprint)
+                    .bind(snapshot.checked_mask)
+                    .bind(snapshot.missing_mask)
+                    .bind(snapshot.checked_at)
                     .execute(&mut *transaction)
                     .await
                     .map_err(self.sqlx_err())?;
