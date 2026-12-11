@@ -2,6 +2,19 @@ import type { ChangelogRelease } from "../types";
 
 export const changelogReleases07: ChangelogRelease[] = [
   {
+    version: "0.7.37",
+    date: "2026-12-11",
+    sections: [
+      { kind: "changed", items: [
+        "⚡ perf(storage): 索引瘦身、膨胀回收与数据清理 — 删掉没人用的大索引、合并 person_credits 查询索引，清理已结算的图片尝试、过期 Emby 匹配和已完成的延迟任务；PostgreSQL 高变更表调高 fillfactor 利用 HOT 更新，并按 pg_stats 估算膨胀比例交给 autovacuum。SQLite 迁移 0256/0257，PostgreSQL 0256–0258。",
+        "⚡ perf(storage): 候选与详情存储压缩 — 选中的元数据候选 JSON 压缩保存并推迟到演员补充窗口之后，media_streams.details_json 去掉占位默认值，presence 查询 SQL 一并整理，减少无意义的行膨胀。",
+      ] },
+      { kind: "fixed", items: [
+        "🐛 fix(emby): 本地文件的 MediaSources.Path 不再为 null（PR #65） — 之前部分客户端在选择播放源或下载时可能因为这个空值出错；现在本地文件输出非空合成路径，并把合成 Path 的构造与回退归一化到同一处。",
+      ] },
+    ],
+  },
+  {
     version: "0.7.36",
     date: "2026-12-06",
     sections: [
