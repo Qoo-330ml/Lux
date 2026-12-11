@@ -11,7 +11,7 @@ mod tests {
         candidate_disc_urls, candidate_images_by_type, candidate_payload, capability_needs_request,
         completeness_capabilities, credits_need_actor_relation_check,
         default_image_selection_policy, enrich_actor_metadata, explicitly_unavailable_image_types,
-        generic_candidate_actors, image_attempt_identities, local_metadata_completeness_plan,
+        explicitly_unavailable_image_types_for_plan, generic_candidate_actors, image_attempt_identities, local_metadata_completeness_plan,
         merge_actor_values, merge_supplemental_movie_nfo, metadata_completeness_fingerprint,
         metadata_match_score, metadata_request_plan, metadata_request_plan_has_work,
         parse_image_selection_policy, replace_provider_id_with_candidate,
@@ -1099,6 +1099,51 @@ mod tests {
             ),
             vec!["LOGO"]
         );
+    }
+
+    #[test]
+    fn explicitly_unavailable_image_types_respects_plan_missing_mask_and_policy() {
+        let default_policy = ImageSelectionPolicy::from_json(None, None);
+        let fanart_bit = 1_u16
+            << SCRAPER_IMAGE_TYPES
+                .iter()
+                .position(|image_type| *image_type == "FANART")
+                .expect("FANART bit");
+        let thumb_bit = 1_u16
+            << SCRAPER_IMAGE_TYPES
+                .iter()
+                .position(|image_type| *image_type == "THUMB")
+                .expect("THUMB bit");
+        let plan_with_mask = MetadataRequestPlan {
+            needs_images: true,
+            image_policy: Some(default_policy),
+            missing_image_mask: fanart_bit | thumb_bit,
+            ..MetadataRequestPlan::default()
+        };
+        assert_eq!(
+            explicitly_unavailable_image_types_for_plan(plan_with_mask, "EPISODE", None, None),
+            vec!["FANART", "THUMB"]
+        );
+
+        let plan_with_policy_only = MetadataRequestPlan {
+            needs_images: true,
+            image_policy: Some(default_policy),
+            missing_image_mask: 0,
+            ..MetadataRequestPlan::default()
+        };
+        let policy_types = explicitly_unavailable_image_types_for_plan(
+            plan_with_policy_only,
+            "EPISODE",
+            None,
+            None,
+        );
+        for disabled in ["BANNER", "DISC", "ART", "WALLPAPER"] {
+            assert!(
+                !policy_types.contains(&disabled),
+                "disabled default type {disabled} must not be recorded as UNAVAILABLE"
+            );
+        }
+        assert!(policy_types.contains(&"FANART"));
     }
 
     #[test]

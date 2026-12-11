@@ -810,6 +810,8 @@ impl MetadataCandidateService {
                 && let Err(error) = self
                     .record_explicitly_unavailable_images(
                         item_id,
+                        &current.item_type,
+                        plan,
                         scraper,
                         &provider_id,
                         details
@@ -1219,6 +1221,8 @@ impl MetadataCandidateService {
             {
                 self.record_explicitly_unavailable_images(
                     item_id,
+                    &current.item_type,
+                    plan,
                     scraper,
                     &parent.provider_id,
                     metadata.poster_url.as_deref(),
@@ -1441,15 +1445,19 @@ impl MetadataCandidateService {
             .map_err(MetadataCandidateError::Storage)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) async fn record_explicitly_unavailable_images(
         &self,
         item_id: &str,
+        item_type: &str,
+        plan: MetadataRequestPlan,
         scraper: &ScraperProvider,
         provider_id: &str,
         poster_url: Option<&str>,
         backdrop_url: Option<&str>,
     ) -> Result<(), MetadataCandidateError> {
-        let image_types = explicitly_unavailable_image_types(poster_url, backdrop_url);
+        let image_types =
+            explicitly_unavailable_image_types_for_plan(plan, item_type, poster_url, backdrop_url);
         if image_types.is_empty() {
             return Ok(());
         }
@@ -1509,6 +1517,37 @@ pub(super) fn explicitly_unavailable_image_types(
             _ => true,
         })
         .collect()
+}
+
+/// Restricts `NO_IMAGE` attempt recording to image types the current request plan actually wants,
+/// preventing disabled artwork types (such as DISC/BANNER/ART/WALLPAPER under default settings)
+/// and already-present local images from fanning out into redundant `metadata_image_attempts` rows.
+pub(super) fn explicitly_unavailable_image_types_for_plan(
+    plan: MetadataRequestPlan,
+    item_type: &str,
+    poster_url: Option<&str>,
+    backdrop_url: Option<&str>,
+) -> Vec<&'static str> {
+    let candidates = explicitly_unavailable_image_types(poster_url, backdrop_url);
+    if plan.missing_image_mask != 0 {
+        return candidates
+            .into_iter()
+            .filter(|image_type| {
+                SCRAPER_IMAGE_TYPES
+                    .iter()
+                    .position(|candidate| candidate == image_type)
+                    .is_some_and(|index| plan.missing_image_mask & (1_u16 << index) != 0)
+            })
+            .collect();
+    }
+    if let Some(policy) = plan.image_policy {
+        let enabled = policy.enabled_types_for_item_type(item_type);
+        return candidates
+            .into_iter()
+            .filter(|image_type| enabled.contains(image_type))
+            .collect();
+    }
+    candidates
 }
 
 pub(super) struct CandidateMetadata {

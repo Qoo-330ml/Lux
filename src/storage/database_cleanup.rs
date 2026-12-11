@@ -1096,6 +1096,24 @@ mod prune_sql {
              ORDER BY next_retry_at
              LIMIT ?
          )";
+    /// `NO_IMAGE` negative-cache rows whose `(item_id, image_type)` is already satisfied by a
+    /// stored `item_images` row are never consulted by fill-missing again and can be reclaimed.
+    pub(super) const METADATA_IMAGE_ATTEMPTS_SATISFIED_UNAVAILABLE: &str =
+        "DELETE FROM metadata_image_attempts
+         WHERE (item_id, image_type, candidate_key) IN (
+             SELECT mia.item_id, mia.image_type, mia.candidate_key
+             FROM metadata_image_attempts mia
+             WHERE mia.status = 'UNAVAILABLE'
+               AND mia.error_code = 'NO_IMAGE'
+               AND mia.updated_at < ?
+               AND EXISTS (
+                   SELECT 1
+                   FROM item_images ii
+                   WHERE ii.item_id = mia.item_id
+                     AND ii.image_type = mia.image_type
+               )
+             LIMIT ?
+         )";
 }
 
 /// Terminal account records (invitations, mail, merge history) are kept this long for audits.
@@ -2790,6 +2808,17 @@ impl Database {
                     deadline,
                 )
                 .await,
+            )
+            .saturating_add(
+                self.prune_table(
+                    &mut failed,
+                    "metadata_image_attempts_satisfied_unavailable",
+                    prune_sql::METADATA_IMAGE_ATTEMPTS_SATISFIED_UNAVAILABLE,
+                    settled_grace_cutoff,
+                    terminal_item_batch,
+                    deadline,
+                )
+                .await,
             );
         let (deduped_no_image_attempts, no_image_dedup_pending) = self
             .dedup_legacy_plugin_no_image_attempts(&mut failed, batch, deadline)
@@ -4019,6 +4048,63 @@ mod task_history_retention_tests {
 
         let second = database.prune_task_history(100, 10).await?;
         assert_eq!(second.completeness_rows_compacted, 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn prune_task_history_reclaims_no_image_attempts_already_satisfied_by_item_images()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let directory = tempfile::tempdir()?;
+        let database = Database::connect(&Config {
+            http_addr: "127.0.0.1:0".parse()?,
+            config_dir: directory.path().join("config"),
+        })
+        .await?;
+        let old = current_unix_timestamp() - 48 * 60 * 60;
+        database
+            .query("INSERT INTO libraries (id, name, kind) VALUES ('lib-img', 'Movies', 'MOVIE')")
+            .execute(&database.pool)
+            .await?;
+        database
+            .query(
+                "INSERT INTO media_items (id, library_id, item_type, title, sort_title, identification_status)
+                 VALUES ('item-img', 'lib-img', 'MOVIE', 'Sample', 'sample', 'ONLINE_CONFIRMED')",
+            )
+            .execute(&database.pool)
+            .await?;
+        database
+            .query(
+                "INSERT INTO item_images (id, item_id, image_type, image_index, local_path, source, file_size)
+                 VALUES ('img-poster', 'item-img', 'POSTER', 0, 'images/poster.jpg', 'LOCAL', 1234)",
+            )
+            .execute(&database.pool)
+            .await?;
+        database
+            .query(
+                "INSERT INTO metadata_image_attempts
+                 (item_id, image_type, candidate_key, status, attempt_count, last_attempt_at, error_code, updated_at)
+                 VALUES
+                 ('item-img', 'POSTER', 'no-poster', 'UNAVAILABLE', 1, ?, 'NO_IMAGE', ?),
+                 ('item-img', 'FANART', 'no-fanart', 'UNAVAILABLE', 1, ?, 'NO_IMAGE', ?)",
+            )
+            .bind(old)
+            .bind(old)
+            .bind(old)
+            .bind(old)
+            .execute(&database.pool)
+            .await?;
+
+        let report = database.prune_task_history(30 * 86_400, 100).await?;
+        assert!(report.failed.is_empty(), "{:?}", report.failed);
+        assert_eq!(report.metadata_image_attempts, 1);
+
+        let remaining: Vec<String> = database
+            .query_scalar(
+                "SELECT image_type FROM metadata_image_attempts WHERE item_id = 'item-img'",
+            )
+            .fetch_all(&database.pool)
+            .await?;
+        assert_eq!(remaining, vec!["FANART"]);
         Ok(())
     }
 }
