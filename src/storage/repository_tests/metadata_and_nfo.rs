@@ -550,7 +550,16 @@ async fn local_metadata_completeness_claim_result_and_enqueue_are_atomic() {
             .bind(&item_id)
             .fetch_one(database.pool())
             .await
-            .expect("count completeness rows after rollback"),
+            .expect("count completeness rows after rollback")
+            + database
+                .query_scalar::<i64>(
+                    "SELECT COUNT(*) FROM item_metadata_completeness_snapshots
+                     WHERE item_id = ?",
+                )
+                .bind(&item_id)
+                .fetch_one(database.pool())
+                .await
+                .expect("count completeness snapshot rows after rollback"),
         0,
         "failed transaction must not leave a RUNNING or READY claim"
     );
@@ -595,17 +604,30 @@ async fn local_metadata_completeness_claim_result_and_enqueue_are_atomic() {
         retry_a.scheduled_job_ids.len() + retry_b.scheduled_job_ids.len(),
         1
     );
+    let poster_state = database
+        .find_item_metadata_completeness(&item_id, "POSTER")
+        .await
+        .expect("read completed poster completeness state")
+        .expect("poster completeness snapshot present");
+    assert_eq!(poster_state.local_state, "READY");
+    assert_eq!(poster_state.is_missing, Some(true));
+    let metadata_state = database
+        .find_item_metadata_completeness(&item_id, "METADATA")
+        .await
+        .expect("read completed metadata completeness state")
+        .expect("metadata completeness snapshot present");
+    assert_eq!(metadata_state.local_state, "READY");
+    assert_eq!(metadata_state.is_missing, Some(false));
     assert_eq!(
         database
             .query_scalar::<i64>(
-                "SELECT COUNT(*) FROM item_metadata_completeness
-                 WHERE item_id = ? AND local_state = 'READY'",
+                "SELECT COUNT(*) FROM item_metadata_completeness_snapshots WHERE item_id = ?",
             )
             .bind(&item_id)
             .fetch_one(database.pool())
             .await
-            .expect("read completed completeness states"),
-        2
+            .expect("count compact completeness snapshot row"),
+        1
     );
     let job_id = retry_a
         .scheduled_job_ids

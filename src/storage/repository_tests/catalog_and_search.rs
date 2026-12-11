@@ -5044,6 +5044,7 @@ async fn media_item_batch_removes_every_child_table_row() -> Result<(), Box<dyn 
         ("item_images", "item_id"),
         ("item_aliases", "item_id"),
         ("item_metadata_completeness", "item_id"),
+        ("item_metadata_completeness_snapshots", "item_id"),
         ("media_item_provider_ids", "media_item_id"),
         ("media_content_restriction_index_queue", "item_id"),
     ] {

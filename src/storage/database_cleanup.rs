@@ -12,8 +12,11 @@ const MEDIA_STREAM_DETAILS_COMPACTION_CURSOR: &str = "media_stream_details_compa
 const MEDIA_STREAM_DETAILS_COMPACTION_DONE: &str = "COMPLETED";
 const NFO_CACHE_JSON_COMPACTION_CURSOR: &str = "nfo_cache_json_compaction_v1_cursor";
 const NFO_CACHE_JSON_COMPACTION_DONE: &str = "COMPLETED";
-const IMAGE_ATTEMPTS_NO_IMAGE_DEDUP_CURSOR: &str = "metadata_image_attempts_no_image_dedup_v1_cursor";
+const IMAGE_ATTEMPTS_NO_IMAGE_DEDUP_CURSOR: &str =
+    "metadata_image_attempts_no_image_dedup_v1_cursor";
 const IMAGE_ATTEMPTS_NO_IMAGE_DEDUP_DONE: &str = "COMPLETED";
+const COMPLETENESS_SNAPSHOT_COMPACTION_CURSOR: &str = "completeness_snapshot_compaction_v1_cursor";
+const COMPLETENESS_SNAPSHOT_COMPACTION_DONE: &str = "COMPLETED";
 const CLEANUP_BATCH_SIZE: i64 = 1_000;
 /// Grace period so a batch is never removed while its worker is still finishing it.
 const LOCAL_METADATA_BATCH_RETENTION_SECONDS: i64 = 3_600;
@@ -1120,6 +1123,9 @@ pub(crate) struct AccountRecordPurge {
     /// Legacy `media_item_nfo_cache` rows re-encoded into compact JSON (hex fingerprints and
     /// omitted null/empty fields).
     pub nfo_cache_json_compacted: u64,
+    /// Legacy per-capability `item_metadata_completeness` rows compacted into 1-row-per-item
+    /// bitmask snapshots in `item_metadata_completeness_snapshots`.
+    pub completeness_rows_compacted: u64,
 }
 
 impl Database {
@@ -1392,6 +1398,9 @@ pub struct TaskHistoryRetentionReport {
     /// Legacy `media_item_nfo_cache` rows re-encoded into compact JSON (hex fingerprints and
     /// omitted null/empty fields).
     pub nfo_cache_json_compacted: u64,
+    /// Legacy per-capability `item_metadata_completeness` rows compacted into 1-row-per-item
+    /// bitmask snapshots in `item_metadata_completeness_snapshots`.
+    pub completeness_rows_compacted: u64,
     /// Targets left behind by jobs that no longer exist. `scan_job_targets` has no foreign key to
     /// `scan_jobs`, so these rows are never removed by a cascade.
     pub scan_job_targets: u64,
@@ -2174,10 +2183,8 @@ impl Database {
                 .fetch_all(&self.pool)
                 .await
                 .map_err(self.sqlx_err())?;
-            let mut item_provider_ids: std::collections::HashMap<
-                String,
-                Vec<(String, String)>,
-            > = std::collections::HashMap::with_capacity(item_rows.len());
+            let mut item_provider_ids: std::collections::HashMap<String, Vec<(String, String)>> =
+                std::collections::HashMap::with_capacity(item_rows.len());
             for row in item_rows {
                 let id: String = row.get("id");
                 let mut pairs = Vec::new();
@@ -2321,6 +2328,237 @@ impl Database {
             more_remaining = true;
         }
         Ok((deleted_total, more_remaining))
+    }
+
+    /// Incrementally compacts settled `READY` per-capability rows from `item_metadata_completeness`
+    /// into 1-row-per-item bitmask snapshots in `item_metadata_completeness_snapshots` using a
+    /// resumable primary-key cursor stored in `lux_meta`. Items with non-`READY` rows, mixed
+    /// fingerprints, or non-standard capabilities are left untouched in `item_metadata_completeness`.
+    async fn compact_legacy_completeness_snapshots(
+        &self,
+        failed: &mut Vec<&'static str>,
+        batch: i64,
+        deadline: std::time::Instant,
+    ) -> (u64, bool) {
+        match self
+            .compact_legacy_completeness_snapshots_inner(batch, deadline)
+            .await
+        {
+            Ok(outcome) => outcome,
+            Err(error) => {
+                tracing::warn!(
+                    %error,
+                    table = "completeness_snapshot_compaction",
+                    "task history retention could not compact legacy item_metadata_completeness rows; continuing"
+                );
+                failed.push("completeness_snapshot_compaction");
+                (0, false)
+            }
+        }
+    }
+
+    async fn compact_legacy_completeness_snapshots_inner(
+        &self,
+        batch: i64,
+        deadline: std::time::Instant,
+    ) -> Result<(u64, bool), StorageError> {
+        let mut cursor = self
+            .query_scalar::<Option<String>>("SELECT value FROM lux_meta WHERE key = ?")
+            .bind(COMPLETENESS_SNAPSHOT_COMPACTION_CURSOR)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(self.sqlx_err())?
+            .flatten()
+            .unwrap_or_default();
+        if cursor == COMPLETENESS_SNAPSHOT_COMPACTION_DONE {
+            return Ok((0, false));
+        }
+
+        let mut compacted_total = 0_u64;
+        let mut more_remaining = false;
+        let page_limit = batch.clamp(1, 200);
+        for _ in 0..TASK_HISTORY_PRUNE_MAX_BATCHES {
+            if std::time::Instant::now() >= deadline {
+                more_remaining = true;
+                break;
+            }
+            let item_ids: Vec<String> = self
+                .query_scalar(
+                    "SELECT DISTINCT item_id
+                     FROM item_metadata_completeness
+                     WHERE item_id > ?
+                     ORDER BY item_id
+                     LIMIT ?",
+                )
+                .bind(&cursor)
+                .bind(page_limit)
+                .fetch_all(&self.pool)
+                .await
+                .map_err(self.sqlx_err())?;
+            if item_ids.is_empty() {
+                self.upsert_lux_meta_value(
+                    COMPLETENESS_SNAPSHOT_COMPACTION_CURSOR,
+                    COMPLETENESS_SNAPSHOT_COMPACTION_DONE,
+                )
+                .await?;
+                return Ok((compacted_total, false));
+            }
+            let placeholders = sql_placeholders(item_ids.len());
+            let fetch_sql = format!(
+                "SELECT item_id, capability, local_state, is_missing, input_fingerprint, checked_at
+                 FROM item_metadata_completeness
+                 WHERE item_id IN ({placeholders})
+                 ORDER BY item_id, capability"
+            );
+            let mut fetch_stmt = self.query(sqlx::AssertSqlSafe(fetch_sql));
+            for item_id in &item_ids {
+                fetch_stmt = fetch_stmt.bind(item_id);
+            }
+            let rows = fetch_stmt
+                .fetch_all(&self.pool)
+                .await
+                .map_err(self.sqlx_err())?;
+            #[allow(clippy::type_complexity)]
+            let mut by_item: std::collections::BTreeMap<
+                String,
+                Vec<(String, String, Option<i64>, Option<Vec<u8>>, Option<i64>)>,
+            > = std::collections::BTreeMap::new();
+            for row in rows {
+                by_item.entry(row.get("item_id")).or_default().push((
+                    row.get("capability"),
+                    row.get("local_state"),
+                    row.get("is_missing"),
+                    row.get("input_fingerprint"),
+                    row.get("checked_at"),
+                ));
+            }
+
+            let mut snapshots_to_compact: Vec<(String, Vec<u8>, i64, i64, Option<i64>)> =
+                Vec::new();
+            for (item_id, item_rows) in by_item {
+                let mut shared_fp: Option<Vec<u8>> = None;
+                let mut checked_mask: i64 = 0;
+                let mut missing_mask: i64 = 0;
+                let mut max_checked_at: Option<i64> = None;
+                let mut eligible = !item_rows.is_empty();
+                for (capability, state, is_missing, fp, checked_at) in &item_rows {
+                    if state != "READY" {
+                        eligible = false;
+                        break;
+                    }
+                    let Some(is_missing) = *is_missing else {
+                        eligible = false;
+                        break;
+                    };
+                    let Some(fp) = fp.as_ref().filter(|bytes| !bytes.is_empty()) else {
+                        eligible = false;
+                        break;
+                    };
+                    let Some(bit) = super::metadata::completeness_capability_bit(capability.trim())
+                    else {
+                        eligible = false;
+                        break;
+                    };
+                    match &shared_fp {
+                        Some(existing) if existing != fp => {
+                            eligible = false;
+                            break;
+                        }
+                        None => shared_fp = Some(fp.clone()),
+                        _ => {}
+                    }
+                    checked_mask |= bit;
+                    if is_missing != 0 {
+                        missing_mask |= bit;
+                    }
+                    if let Some(checked_at) = *checked_at {
+                        max_checked_at = Some(
+                            max_checked_at.map_or(checked_at, |current| current.max(checked_at)),
+                        );
+                    }
+                }
+                if eligible && let Some(fp) = shared_fp {
+                    snapshots_to_compact.push((
+                        item_id,
+                        fp,
+                        checked_mask,
+                        missing_mask,
+                        max_checked_at,
+                    ));
+                }
+            }
+
+            if !snapshots_to_compact.is_empty() {
+                let mut transaction = self.pool.begin().await.map_err(self.sqlx_err())?;
+                for (item_id, fp, checked_mask, missing_mask, checked_at) in &snapshots_to_compact {
+                    // Only delete rows that are still `READY` with the exact fingerprint we
+                    // compacted, so a concurrent invalidation or write is never lost.
+                    let deleted = self
+                        .query(
+                            "DELETE FROM item_metadata_completeness
+                             WHERE item_id = ?
+                               AND local_state = 'READY'
+                               AND input_fingerprint = ?",
+                        )
+                        .bind(item_id)
+                        .bind(fp)
+                        .execute(&mut *transaction)
+                        .await
+                        .map_err(self.sqlx_err())?
+                        .rows_affected();
+                    if deleted == 0 {
+                        continue;
+                    }
+                    self.query(
+                        "INSERT INTO item_metadata_completeness_snapshots (
+                             item_id, input_fingerprint, checked_mask, missing_mask, checked_at, updated_at
+                         ) VALUES (?, ?, ?, ?, ?, unixepoch())
+                         ON CONFLICT(item_id) DO UPDATE SET
+                             checked_mask = CASE
+                                 WHEN item_metadata_completeness_snapshots.input_fingerprint = excluded.input_fingerprint
+                                     THEN item_metadata_completeness_snapshots.checked_mask | excluded.checked_mask
+                                 ELSE item_metadata_completeness_snapshots.checked_mask
+                             END,
+                             missing_mask = CASE
+                                 WHEN item_metadata_completeness_snapshots.input_fingerprint = excluded.input_fingerprint
+                                     THEN item_metadata_completeness_snapshots.missing_mask | excluded.missing_mask
+                                 ELSE item_metadata_completeness_snapshots.missing_mask
+                             END,
+                             checked_at = COALESCE(
+                                 item_metadata_completeness_snapshots.checked_at,
+                                 excluded.checked_at
+                             ),
+                             updated_at = unixepoch()",
+                    )
+                    .bind(item_id)
+                    .bind(fp)
+                    .bind(*checked_mask)
+                    .bind(*missing_mask)
+                    .bind(*checked_at)
+                    .execute(&mut *transaction)
+                    .await
+                    .map_err(self.sqlx_err())?;
+                    compacted_total = compacted_total.saturating_add(deleted);
+                }
+                transaction.commit().await.map_err(self.sqlx_err())?;
+            }
+
+            if let Some(last_id) = item_ids.last() {
+                cursor = last_id.clone();
+            }
+            if item_ids.len() < usize::try_from(page_limit).unwrap_or(usize::MAX) {
+                self.upsert_lux_meta_value(
+                    COMPLETENESS_SNAPSHOT_COMPACTION_CURSOR,
+                    COMPLETENESS_SNAPSHOT_COMPACTION_DONE,
+                )
+                .await?;
+                return Ok((compacted_total, false));
+            }
+            self.upsert_lux_meta_value(COMPLETENESS_SNAPSHOT_COMPACTION_CURSOR, &cursor)
+                .await?;
+            more_remaining = true;
+        }
+        Ok((compacted_total, more_remaining))
     }
 
     async fn upsert_lux_meta_value(&self, key: &str, value: &str) -> Result<(), StorageError> {
@@ -2545,17 +2783,22 @@ impl Database {
         let (deduped_no_image_attempts, no_image_dedup_pending) = self
             .dedup_legacy_plugin_no_image_attempts(&mut failed, batch, deadline)
             .await;
-        let metadata_image_attempts = metadata_image_attempts.saturating_add(deduped_no_image_attempts);
+        let metadata_image_attempts =
+            metadata_image_attempts.saturating_add(deduped_no_image_attempts);
         let (media_stream_details_compacted, stream_compaction_pending) = self
             .compact_legacy_media_stream_details(&mut failed, batch, deadline)
             .await;
         let (nfo_cache_json_compacted, nfo_compaction_pending) = self
             .compact_legacy_nfo_cache_json(&mut failed, batch, deadline)
             .await;
+        let (completeness_rows_compacted, completeness_compaction_pending) = self
+            .compact_legacy_completeness_snapshots(&mut failed, batch, deadline)
+            .await;
         let hit_budget = std::time::Instant::now() >= deadline
             || stream_compaction_pending
             || nfo_compaction_pending
             || no_image_dedup_pending
+            || completeness_compaction_pending
             || terminal_job_items
                 >= u64::try_from(terminal_item_batch)
                     .unwrap_or(u64::MAX)
@@ -2587,6 +2830,7 @@ impl Database {
             metadata_image_attempts,
             media_stream_details_compacted,
             nfo_cache_json_compacted,
+            completeness_rows_compacted,
             hit_budget,
             failed,
         })
@@ -2636,6 +2880,7 @@ impl Database {
                             .saturating_add(report.metadata_image_attempts)
                             .saturating_add(report.media_stream_details_compacted)
                             .saturating_add(report.nfo_cache_json_compacted)
+                            .saturating_add(report.completeness_rows_compacted)
                             .saturating_add(report.scan_job_targets)
                             .saturating_add(report.terminal_job_items);
                         mutated_since_maintenance =
@@ -2654,6 +2899,7 @@ impl Database {
                                 media_stream_details_compacted =
                                     report.media_stream_details_compacted,
                                 nfo_cache_json_compacted = report.nfo_cache_json_compacted,
+                                completeness_rows_compacted = report.completeness_rows_compacted,
                                 scan_job_targets = report.scan_job_targets,
                                 terminal_job_items = report.terminal_job_items,
                                 hit_budget = report.hit_budget,
@@ -3670,6 +3916,98 @@ mod task_history_retention_tests {
 
         let second = database.prune_task_history(100, 10).await?;
         assert_eq!(second.metadata_image_attempts, 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn retention_compacts_legacy_completeness_rows_into_one_snapshot_per_item()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let directory = tempfile::tempdir()?;
+        let config = Config {
+            http_addr: "127.0.0.1:0".parse()?,
+            config_dir: directory.path().join("config"),
+        };
+        let database = Database::connect(&config).await?;
+        database
+            .query("INSERT INTO libraries (id, name, kind) VALUES ('lib-1', 'Movies', 'MOVIE')")
+            .execute(&database.pool)
+            .await?;
+        database
+            .query(
+                "INSERT INTO media_items (id, library_id, item_type, title, sort_title, identification_status)
+                 VALUES
+                     ('item-compact', 'lib-1', 'MOVIE', 'Compact', 'compact', 'LOCAL_CONFIRMED'),
+                     ('item-running', 'lib-1', 'MOVIE', 'Running', 'running', 'LOCAL_CONFIRMED')",
+            )
+            .execute(&database.pool)
+            .await?;
+        let fp = b"completeness-fp-v1".to_vec();
+        database
+            .query(
+                "INSERT INTO item_metadata_completeness (
+                     item_id, capability, local_state, is_missing, input_fingerprint, checked_at
+                 ) VALUES
+                     ('item-compact', 'METADATA', 'READY', 0, ?, 100),
+                     ('item-compact', 'POSTER', 'READY', 1, ?, 101),
+                     ('item-compact', 'FANART', 'READY', 1, ?, 102),
+                     ('item-running', 'METADATA', 'READY', 0, ?, 100),
+                     ('item-running', 'POSTER', 'RUNNING', NULL, ?, NULL)",
+            )
+            .bind(&fp)
+            .bind(&fp)
+            .bind(&fp)
+            .bind(&fp)
+            .bind(&fp)
+            .execute(&database.pool)
+            .await?;
+
+        let first = database.prune_task_history(100, 10).await?;
+        assert!(first.failed.is_empty());
+        assert_eq!(first.completeness_rows_compacted, 3);
+
+        // `item-compact` moved cleanly to 1 snapshot row; `item-running` stayed untouched.
+        let legacy_compact: i64 = database
+            .query_scalar(
+                "SELECT COUNT(*) FROM item_metadata_completeness WHERE item_id = 'item-compact'",
+            )
+            .fetch_one(&database.pool)
+            .await?;
+        assert_eq!(legacy_compact, 0);
+        let legacy_running: i64 = database
+            .query_scalar(
+                "SELECT COUNT(*) FROM item_metadata_completeness WHERE item_id = 'item-running'",
+            )
+            .fetch_one(&database.pool)
+            .await?;
+        assert_eq!(legacy_running, 2);
+
+        let poster = database
+            .find_item_metadata_completeness("item-compact", "POSTER")
+            .await?
+            .expect("compacted poster must stay readable");
+        assert_eq!(poster.local_state, "READY");
+        assert_eq!(poster.is_missing, Some(true));
+        assert_eq!(poster.input_fingerprint.as_deref(), Some(fp.as_slice()));
+        let metadata = database
+            .find_item_metadata_completeness("item-compact", "METADATA")
+            .await?
+            .expect("compacted metadata must stay readable");
+        assert_eq!(metadata.is_missing, Some(false));
+        assert!(
+            database
+                .find_item_metadata_completeness("item-compact", "BANNER")
+                .await?
+                .is_none()
+        );
+
+        let missing_posters = database
+            .list_confirmed_missing_metadata("POSTER", None, 10)
+            .await?;
+        assert_eq!(missing_posters.len(), 1);
+        assert_eq!(missing_posters[0].item_id, "item-compact");
+
+        let second = database.prune_task_history(100, 10).await?;
+        assert_eq!(second.completeness_rows_compacted, 0);
         Ok(())
     }
 }

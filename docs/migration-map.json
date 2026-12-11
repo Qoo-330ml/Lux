@@ -949,6 +949,11 @@
       "name": "drop_filesystem_backfill_index",
       "sqlite": 259,
       "postgres": 260
+    },
+    {
+      "name": "item_metadata_completeness_snapshots",
+      "sqlite": 260,
+      "postgres": 261
     }
   ],
   "sqlite_only": [
@@ -1306,7 +1311,7 @@
     }
   ],
   "ordering": {
-    "shared_names": 190,
+    "shared_names": 191,
     "rank_mismatches": 84,
     "note": "Migration histories evolved with different SQLite-only/PostgreSQL-only interleaving, so the shared names are not in the same relative order. New migrations must keep a pair adjacent in both directories, which keeps this count from growing."
   }

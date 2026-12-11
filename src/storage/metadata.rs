@@ -14,6 +14,41 @@ const MAX_ITEM_METADATA_COMPLETENESS_PAGE_SIZE: i64 = 100;
 const MAX_ITEM_METADATA_COMPLETENESS_CHECK_BATCH_SIZE: usize = 512;
 const ITEM_METADATA_COMPLETENESS_WRITE_BATCH_SIZE: usize = 100;
 
+/// Standard capabilities packed into 1-row-per-item bitmasks in
+/// `item_metadata_completeness_snapshots`. Any other capability name falls back
+/// transparently to `item_metadata_completeness`.
+pub(super) const STANDARD_COMPLETENESS_CAPABILITIES: [&str; 14] = [
+    "METADATA",
+    "POSTER",
+    "FANART",
+    "THUMB",
+    "LOGO",
+    "BANNER",
+    "DISC",
+    "ART",
+    "WALLPAPER",
+    "CREDITS",
+    "ACTOR_PROFILES",
+    "TRAILERS",
+    "EXTERNAL_IDS",
+    "BACKDROP",
+];
+
+pub(super) fn completeness_capability_bit(capability: &str) -> Option<i64> {
+    STANDARD_COMPLETENESS_CAPABILITIES
+        .iter()
+        .position(|candidate| *candidate == capability)
+        .map(|index| 1_i64 << index)
+}
+
+pub(super) fn decode_completeness_mask(mask: i64) -> Vec<&'static str> {
+    STANDARD_COMPLETENESS_CAPABILITIES
+        .iter()
+        .enumerate()
+        .filter_map(|(index, capability)| ((mask & (1_i64 << index)) != 0).then_some(*capability))
+        .collect()
+}
+
 fn validate_item_metadata_completeness_key(
     item_id: &str,
     capability: &str,
@@ -449,9 +484,10 @@ impl Database {
         self.lock_media_items_for_update(&mut transaction, &lock_ids)
             .await?;
 
-        let claimed_indices = self
-            .claim_local_metadata_completeness_checks_in_transaction(&mut transaction, &checks)
-            .await?;
+        let candidate_set = candidate_ids
+            .iter()
+            .map(String::as_str)
+            .collect::<HashSet<_>>();
         let due_retry_item_ids = self
             .list_due_local_metadata_fill_missing_retries_in_transaction(
                 &mut transaction,
@@ -459,39 +495,280 @@ impl Database {
                 &candidate_ids,
             )
             .await?;
-        let candidate_set = candidate_ids
-            .iter()
-            .map(String::as_str)
-            .collect::<HashSet<_>>();
         let mut eligible_item_ids = due_retry_item_ids;
-        let claimed_results = claimed_indices
-            .iter()
-            .map(|index| {
+
+        // Group results by item so standard single-fingerprint items persist in one compact
+        // bitmask row in `item_metadata_completeness_snapshots` instead of 8-12 per-capability
+        // rows in `item_metadata_completeness`.
+        let mut grouped_indices: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
+        for (index, result) in results.iter().enumerate() {
+            grouped_indices
+                .entry(result.item_id)
+                .or_default()
+                .push(index);
+        }
+
+        let mut snapshot_item_ids: Vec<&str> = Vec::with_capacity(grouped_indices.len());
+        let mut fallback_indices: Vec<usize> = Vec::new();
+        for (item_id, indices) in &grouped_indices {
+            let first_fp = results[indices[0]].input_fingerprint;
+            let snapshot_eligible = indices.iter().all(|index| {
                 let result = &results[*index];
+                result.input_fingerprint == first_fp
+                    && completeness_capability_bit(result.capability.trim()).is_some()
+            });
+            if snapshot_eligible {
+                snapshot_item_ids.push(*item_id);
+            } else {
+                fallback_indices.extend_from_slice(indices);
+            }
+        }
+
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()
+            .and_then(|duration| i64::try_from(duration.as_secs()).ok())
+            .unwrap_or_default();
+        let mut commit = ItemMetadataCompletenessCommit::default();
+
+        for item_chunk in snapshot_item_ids.chunks(ITEM_METADATA_COMPLETENESS_WRITE_BATCH_SIZE) {
+            let placeholders = sql_placeholders(item_chunk.len());
+            let active_query = format!(
+                "SELECT item.id, snap.input_fingerprint, snap.checked_mask, snap.missing_mask
+                 FROM media_items item
+                 LEFT JOIN item_metadata_completeness_snapshots snap ON snap.item_id = item.id
+                 WHERE item.id IN ({placeholders})
+                   AND item.library_id = ?
+                   AND item.removed_at IS NULL"
+            );
+            let mut active_stmt = self.query(sqlx::AssertSqlSafe(active_query));
+            for item_id in item_chunk {
+                active_stmt = active_stmt.bind(*item_id);
+            }
+            let active_rows = active_stmt
+                .bind(library_id)
+                .fetch_all(&mut *transaction)
+                .await
+                .map_err(self.sqlx_err())?;
+            let mut active_snapshots: HashMap<String, Option<(Vec<u8>, i64, i64)>> =
+                HashMap::with_capacity(active_rows.len());
+            for row in active_rows {
+                let id: String = row.get("id");
+                let existing = row
+                    .get::<Option<Vec<u8>>, _>("input_fingerprint")
+                    .map(|fp| {
+                        (
+                            fp,
+                            row.get::<Option<i64>, _>("checked_mask")
+                                .unwrap_or_default(),
+                            row.get::<Option<i64>, _>("missing_mask")
+                                .unwrap_or_default(),
+                        )
+                    });
+                active_snapshots.insert(id, existing);
+            }
+
+            let legacy_query = format!(
+                "SELECT item_id, local_state, input_fingerprint, retry_after
+                 FROM item_metadata_completeness
+                 WHERE item_id IN ({placeholders})"
+            );
+            let mut legacy_stmt = self.query(sqlx::AssertSqlSafe(legacy_query));
+            for item_id in item_chunk {
+                legacy_stmt = legacy_stmt.bind(*item_id);
+            }
+            let legacy_rows = legacy_stmt
+                .fetch_all(&mut *transaction)
+                .await
+                .map_err(self.sqlx_err())?;
+            let mut legacy_by_item: HashMap<String, Vec<(String, Option<Vec<u8>>, Option<i64>)>> =
+                HashMap::new();
+            for row in legacy_rows {
+                legacy_by_item
+                    .entry(row.get::<String, _>("item_id"))
+                    .or_default()
+                    .push((
+                        row.get::<String, _>("local_state"),
+                        row.get::<Option<Vec<u8>>, _>("input_fingerprint"),
+                        row.get::<Option<i64>, _>("retry_after"),
+                    ));
+            }
+
+            let mut snapshot_upserts: Vec<(&str, &[u8], i64, i64, i64)> = Vec::new();
+            let mut stale_legacy_items: Vec<&str> = Vec::new();
+
+            for item_id in item_chunk {
+                let Some(existing_snapshot) = active_snapshots.get(*item_id) else {
+                    continue;
+                };
+                let indices = &grouped_indices[item_id];
+                let batch_fp = results[indices[0]].input_fingerprint;
+
+                if let Some(legacy_entries) = legacy_by_item.get(*item_id) {
+                    let has_blocking_legacy = legacy_entries.iter().any(|(state, fp, retry)| {
+                        fp.as_deref() == Some(batch_fp)
+                            && (matches!(state.as_str(), "PENDING" | "RUNNING" | "READY")
+                                || (state == "FAILED" && retry.is_some_and(|at| at > now)))
+                    });
+                    if has_blocking_legacy {
+                        fallback_indices.extend_from_slice(indices);
+                        continue;
+                    }
+                    stale_legacy_items.push(*item_id);
+                }
+
+                let mut requested_mask: i64 = 0;
+                let mut requested_missing_mask: i64 = 0;
+                let mut checked_at: i64 = i64::MIN;
+                for index in indices {
+                    let result = &results[*index];
+                    if let Some(bit) = completeness_capability_bit(result.capability.trim()) {
+                        requested_mask |= bit;
+                        if result.is_missing {
+                            requested_missing_mask |= bit;
+                        }
+                    }
+                    checked_at = checked_at.max(result.checked_at);
+                }
+
+                match existing_snapshot {
+                    Some((existing_fp, existing_checked, existing_missing))
+                        if existing_fp.as_slice() == batch_fp =>
+                    {
+                        let newly_claimed = requested_mask & !*existing_checked;
+                        if newly_claimed == 0 {
+                            continue;
+                        }
+                        let new_checked = *existing_checked | newly_claimed;
+                        let new_missing = (*existing_missing & !newly_claimed)
+                            | (requested_missing_mask & newly_claimed);
+                        commit.updated_count = commit
+                            .updated_count
+                            .saturating_add(newly_claimed.count_ones() as usize);
+                        if (requested_missing_mask & newly_claimed) != 0
+                            && candidate_set.contains(*item_id)
+                        {
+                            eligible_item_ids.push((*item_id).to_owned());
+                        }
+                        snapshot_upserts.push((
+                            *item_id,
+                            batch_fp,
+                            new_checked,
+                            new_missing,
+                            checked_at,
+                        ));
+                    }
+                    _ => {
+                        commit.updated_count = commit
+                            .updated_count
+                            .saturating_add(requested_mask.count_ones() as usize);
+                        if requested_missing_mask != 0 && candidate_set.contains(*item_id) {
+                            eligible_item_ids.push((*item_id).to_owned());
+                        }
+                        snapshot_upserts.push((
+                            *item_id,
+                            batch_fp,
+                            requested_mask,
+                            requested_missing_mask,
+                            checked_at,
+                        ));
+                    }
+                }
+            }
+
+            if !snapshot_upserts.is_empty() {
+                let values =
+                    std::iter::repeat_n("(?, ?, ?, ?, ?, unixepoch())", snapshot_upserts.len())
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                let upsert_query = format!(
+                    "INSERT INTO item_metadata_completeness_snapshots (
+                         item_id, input_fingerprint, checked_mask, missing_mask, checked_at, updated_at
+                     ) VALUES {values}
+                     ON CONFLICT(item_id) DO UPDATE SET
+                         input_fingerprint = excluded.input_fingerprint,
+                         checked_mask = excluded.checked_mask,
+                         missing_mask = excluded.missing_mask,
+                         checked_at = excluded.checked_at,
+                         updated_at = unixepoch()"
+                );
+                let mut upsert_stmt = self.query(sqlx::AssertSqlSafe(upsert_query));
+                for (item_id, fp, checked_mask, missing_mask, checked_at) in &snapshot_upserts {
+                    upsert_stmt = upsert_stmt
+                        .bind(*item_id)
+                        .bind(fp.to_vec())
+                        .bind(*checked_mask)
+                        .bind(*missing_mask)
+                        .bind(*checked_at);
+                }
+                upsert_stmt
+                    .execute(&mut *transaction)
+                    .await
+                    .map_err(self.sqlx_err())?;
+            }
+
+            if !stale_legacy_items.is_empty() {
+                let delete_placeholders = sql_placeholders(stale_legacy_items.len());
+                let delete_query = format!(
+                    "DELETE FROM item_metadata_completeness WHERE item_id IN ({delete_placeholders})"
+                );
+                let mut delete_stmt = self.query(sqlx::AssertSqlSafe(delete_query));
+                for item_id in &stale_legacy_items {
+                    delete_stmt = delete_stmt.bind(*item_id);
+                }
+                delete_stmt
+                    .execute(&mut *transaction)
+                    .await
+                    .map_err(self.sqlx_err())?;
+            }
+        }
+
+        let mut legacy_claimed_results = Vec::new();
+        if !fallback_indices.is_empty() {
+            fallback_indices.sort_unstable();
+            let fallback_checks = fallback_indices
+                .iter()
+                .map(|index| checks[*index])
+                .collect::<Vec<_>>();
+            let claimed_offsets = self
+                .claim_local_metadata_completeness_checks_in_transaction(
+                    &mut transaction,
+                    &fallback_checks,
+                )
+                .await?;
+            for offset in claimed_offsets {
+                let result = &results[fallback_indices[offset]];
                 if result.is_missing && candidate_set.contains(result.item_id) {
                     eligible_item_ids.push(result.item_id.to_owned());
                 }
-                NewItemMetadataCompletenessResult {
+                legacy_claimed_results.push(NewItemMetadataCompletenessResult {
                     item_id: result.item_id,
                     capability: result.capability,
                     input_fingerprint: result.input_fingerprint,
                     is_missing: result.is_missing,
                     checked_at: result.checked_at,
-                }
-            })
-            .collect::<Vec<_>>();
+                });
+            }
+        }
+
         eligible_item_ids.sort_unstable();
         eligible_item_ids.dedup();
 
-        let commit = self
-            .complete_local_metadata_results_in_transaction(
-                &mut transaction,
-                library_id,
-                &claimed_results,
-                &eligible_item_ids,
-                auto_match_policy,
-            )
-            .await?;
+        if !legacy_claimed_results.is_empty() || !eligible_item_ids.is_empty() {
+            let legacy_commit = self
+                .complete_local_metadata_results_in_transaction(
+                    &mut transaction,
+                    library_id,
+                    &legacy_claimed_results,
+                    &eligible_item_ids,
+                    auto_match_policy,
+                )
+                .await?;
+            commit.updated_count = commit
+                .updated_count
+                .saturating_add(legacy_commit.updated_count);
+            commit.scheduled_job_ids = legacy_commit.scheduled_job_ids;
+        }
         transaction.commit().await.map_err(self.sqlx_err())?;
         Ok(commit)
     }
@@ -655,6 +932,37 @@ impl Database {
                     .or_default()
                     .push((row.get("capability"), row.get("input_fingerprint")));
             }
+
+            let snapshot_query = format!(
+                "SELECT snap.item_id, snap.input_fingerprint, snap.missing_mask
+                 FROM item_metadata_completeness_snapshots snap
+                 JOIN media_items item ON item.id = snap.item_id
+                 WHERE item.library_id = ? AND item.removed_at IS NULL
+                   AND item.merged_into_item_id IS NULL
+                   AND item.item_type IN ('MOVIE', 'SERIES', 'SEASON', 'EPISODE')
+                   AND snap.missing_mask <> 0
+                   AND snap.item_id IN ({placeholders})
+                 ORDER BY snap.item_id"
+            );
+            let mut snapshot_statement = self
+                .query(sqlx::AssertSqlSafe(snapshot_query))
+                .bind(library_id);
+            for item_id in item_batch {
+                snapshot_statement = snapshot_statement.bind(item_id);
+            }
+            for row in snapshot_statement
+                .fetch_all(&mut **transaction)
+                .await
+                .map_err(self.sqlx_err())?
+            {
+                let item_id: String = row.get("item_id");
+                let fingerprint: Vec<u8> = row.get("input_fingerprint");
+                let missing_mask: i64 = row.get("missing_mask");
+                let entry = missing_by_item.entry(item_id).or_default();
+                for capability in decode_completeness_mask(missing_mask) {
+                    entry.push((capability.to_owned(), Some(fingerprint.clone())));
+                }
+            }
         }
 
         let mut requests = Vec::with_capacity(item_ids.len());
@@ -708,6 +1016,50 @@ impl Database {
         let item_ids = vec![item_id.to_owned()];
         self.lock_media_items_for_update(&mut transaction, &item_ids)
             .await?;
+        let trimmed_capability = capability.trim();
+        if let Some(bit) = completeness_capability_bit(trimmed_capability) {
+            let existing_snapshot: Option<(Vec<u8>, i64, i64)> = self
+                .query_as(
+                    "SELECT input_fingerprint, checked_mask, missing_mask
+                     FROM item_metadata_completeness_snapshots
+                     WHERE item_id = ?",
+                )
+                .bind(item_id)
+                .fetch_optional(&mut *transaction)
+                .await
+                .map_err(self.sqlx_err())?;
+            if let Some((snap_fp, checked_mask, missing_mask)) = existing_snapshot {
+                if snap_fp.as_slice() == input_fingerprint {
+                    if (checked_mask & bit) != 0 {
+                        transaction.commit().await.map_err(self.sqlx_err())?;
+                        return Ok(false);
+                    }
+                } else {
+                    let remaining_checked = checked_mask & !bit;
+                    if remaining_checked == 0 {
+                        self.query(
+                            "DELETE FROM item_metadata_completeness_snapshots WHERE item_id = ?",
+                        )
+                        .bind(item_id)
+                        .execute(&mut *transaction)
+                        .await
+                        .map_err(self.sqlx_err())?;
+                    } else {
+                        self.query(
+                            "UPDATE item_metadata_completeness_snapshots
+                             SET checked_mask = ?, missing_mask = ?, updated_at = unixepoch()
+                             WHERE item_id = ?",
+                        )
+                        .bind(remaining_checked)
+                        .bind(missing_mask & !bit)
+                        .bind(item_id)
+                        .execute(&mut *transaction)
+                        .await
+                        .map_err(self.sqlx_err())?;
+                    }
+                }
+            }
+        }
         let changed = self
             .query_scalar::<String>(
                 "INSERT INTO item_metadata_completeness (
@@ -910,19 +1262,51 @@ impl Database {
                 "invalid item metadata completeness key".into(),
             ));
         }
-        self.query(
-            "SELECT item_id, capability, local_state, is_missing, input_fingerprint,
-                    checked_at, retry_after, error, updated_at
-             FROM item_metadata_completeness WHERE item_id = ? AND capability = ?",
+        let trimmed_capability = capability.trim();
+        if let Some(row) = self
+            .query(
+                "SELECT item_id, capability, local_state, is_missing, input_fingerprint,
+                        checked_at, retry_after, error, updated_at
+                 FROM item_metadata_completeness WHERE item_id = ? AND capability = ?",
+            )
+            .bind(item_id)
+            .bind(trimmed_capability)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(self.sqlx_err())?
+        {
+            return stored_item_metadata_completeness(row)
+                .map(Some)
+                .map_err(self.sqlx_err());
+        }
+        let Some(bit) = completeness_capability_bit(trimmed_capability) else {
+            return Ok(None);
+        };
+        let snapshot: Option<(Vec<u8>, i64, i64, Option<i64>, i64)> = self
+            .query_as(
+                "SELECT input_fingerprint, checked_mask, missing_mask, checked_at, updated_at
+                 FROM item_metadata_completeness_snapshots
+                 WHERE item_id = ?",
+            )
+            .bind(item_id)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(self.sqlx_err())?;
+        Ok(
+            snapshot.and_then(|(fp, checked_mask, missing_mask, checked_at, updated_at)| {
+                ((checked_mask & bit) != 0).then(|| StoredItemMetadataCompleteness {
+                    item_id: item_id.to_owned(),
+                    capability: trimmed_capability.to_owned(),
+                    local_state: "READY".to_owned(),
+                    is_missing: Some((missing_mask & bit) != 0),
+                    input_fingerprint: Some(fp),
+                    checked_at,
+                    retry_after: None,
+                    error: None,
+                    updated_at,
+                })
+            }),
         )
-        .bind(item_id)
-        .bind(capability.trim())
-        .fetch_optional(&self.pool)
-        .await
-        .map_err(self.sqlx_err())?
-        .map(stored_item_metadata_completeness)
-        .transpose()
-        .map_err(self.sqlx_err())
     }
 
     // Read only by the storage regression tests; see `find_item_metadata_completeness` for why
@@ -984,10 +1368,72 @@ impl Database {
             .await
         }
         .map_err(self.sqlx_err())?;
-        rows.into_iter()
+        let mut items = rows
+            .into_iter()
             .map(stored_item_metadata_completeness)
             .collect::<Result<Vec<_>, _>>()
-            .map_err(self.sqlx_err())
+            .map_err(self.sqlx_err())?;
+        let trimmed_capability = capability.trim();
+        if let Some(bit) = completeness_capability_bit(trimmed_capability) {
+            let snap_rows: Vec<(String, Vec<u8>, Option<i64>, i64)> = if let Some(after_item_id) =
+                after_item_id
+            {
+                self.query_as(
+                    "SELECT snap.item_id, snap.input_fingerprint, snap.checked_at, snap.updated_at
+                         FROM item_metadata_completeness_snapshots snap
+                         JOIN media_items ON media_items.id = snap.item_id
+                         WHERE (snap.checked_mask & ?) <> 0
+                           AND (snap.missing_mask & ?) <> 0
+                           AND media_items.removed_at IS NULL
+                           AND snap.item_id > ?
+                         ORDER BY snap.item_id LIMIT ?",
+                )
+                .bind(bit)
+                .bind(bit)
+                .bind(after_item_id)
+                .bind(limit)
+                .fetch_all(&self.pool)
+                .await
+                .map_err(self.sqlx_err())?
+            } else {
+                self.query_as(
+                    "SELECT snap.item_id, snap.input_fingerprint, snap.checked_at, snap.updated_at
+                         FROM item_metadata_completeness_snapshots snap
+                         JOIN media_items ON media_items.id = snap.item_id
+                         WHERE (snap.checked_mask & ?) <> 0
+                           AND (snap.missing_mask & ?) <> 0
+                           AND media_items.removed_at IS NULL
+                         ORDER BY snap.item_id LIMIT ?",
+                )
+                .bind(bit)
+                .bind(bit)
+                .bind(limit)
+                .fetch_all(&self.pool)
+                .await
+                .map_err(self.sqlx_err())?
+            };
+            let existing_ids: HashSet<String> =
+                items.iter().map(|entry| entry.item_id.clone()).collect();
+            for (item_id, fp, checked_at, updated_at) in snap_rows {
+                if existing_ids.contains(&item_id) {
+                    continue;
+                }
+                items.push(StoredItemMetadataCompleteness {
+                    item_id,
+                    capability: trimmed_capability.to_owned(),
+                    local_state: "READY".to_owned(),
+                    is_missing: Some(true),
+                    input_fingerprint: Some(fp),
+                    checked_at,
+                    retry_after: None,
+                    error: None,
+                    updated_at,
+                });
+            }
+            items.sort_by(|left, right| left.item_id.cmp(&right.item_id));
+            items.truncate(usize::try_from(limit).unwrap_or(usize::MAX));
+        }
+        Ok(items)
     }
 }
 
