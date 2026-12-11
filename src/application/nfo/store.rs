@@ -9,10 +9,7 @@ pub struct LocalNfoMetadataStore {
 mod compact_fingerprint_serde {
     use serde::{Deserializer, Serializer, de};
 
-    pub(super) fn serialize<S>(
-        value: &Option<Vec<u8>>,
-        serializer: S,
-    ) -> Result<S::Ok, S::Error>
+    pub(super) fn serialize<S>(value: &Option<Vec<u8>>, serializer: S) -> Result<S::Ok, S::Error>
     where
         S: Serializer,
     {

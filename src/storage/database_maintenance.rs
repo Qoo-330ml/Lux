@@ -114,7 +114,10 @@ impl MaintenanceReport {
     }
 }
 
-pub(crate) fn next_maintenance_delay(interval_seconds: u64, report: &MaintenanceReport) -> Duration {
+pub(crate) fn next_maintenance_delay(
+    interval_seconds: u64,
+    report: &MaintenanceReport,
+) -> Duration {
     let seconds = if report.hit_budget() {
         interval_seconds.min(DEFAULT_MAINTENANCE_CATCHUP_INTERVAL_SECONDS)
     } else {

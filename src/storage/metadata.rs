@@ -1375,10 +1375,9 @@ impl Database {
             .map_err(self.sqlx_err())?;
         let trimmed_capability = capability.trim();
         if let Some(bit) = completeness_capability_bit(trimmed_capability) {
-            let snap_rows: Vec<(String, Vec<u8>, Option<i64>, i64)> = if let Some(after_item_id) =
-                after_item_id
-            {
-                self.query_as(
+            let snap_rows: Vec<(String, Vec<u8>, Option<i64>, i64)> =
+                if let Some(after_item_id) = after_item_id {
+                    self.query_as(
                     "SELECT snap.item_id, snap.input_fingerprint, snap.checked_at, snap.updated_at
                          FROM item_metadata_completeness_snapshots snap
                          JOIN media_items ON media_items.id = snap.item_id
@@ -1395,8 +1394,8 @@ impl Database {
                 .fetch_all(&self.pool)
                 .await
                 .map_err(self.sqlx_err())?
-            } else {
-                self.query_as(
+                } else {
+                    self.query_as(
                     "SELECT snap.item_id, snap.input_fingerprint, snap.checked_at, snap.updated_at
                          FROM item_metadata_completeness_snapshots snap
                          JOIN media_items ON media_items.id = snap.item_id
@@ -1411,7 +1410,7 @@ impl Database {
                 .fetch_all(&self.pool)
                 .await
                 .map_err(self.sqlx_err())?
-            };
+                };
             let existing_ids: HashSet<String> =
                 items.iter().map(|entry| entry.item_id.clone()).collect();
             for (item_id, fp, checked_at, updated_at) in snap_rows {
