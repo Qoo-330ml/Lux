@@ -19,6 +19,7 @@ jobs:
     outputs:
       updated: ${{ steps.sync.outputs.updated }}
       revision: ${{ steps.sync.outputs.revision }}
+      test_sha: ${{ steps.sync.outputs.test_sha }}
 
     steps:
       - name: Check out main
@@ -35,7 +36,8 @@ jobs:
 
           git fetch origin main test
           git reset --hard origin/main
-          if [[ "$(git rev-parse 'origin/main^{tree}')" == "$(git rev-parse 'origin/test^{tree}')" ]]; then
+          test_sha="$(git rev-parse origin/test)"
+          if [[ "$(git rev-parse 'origin/main^{tree}')" == "$(git rev-parse "${test_sha}^{tree}")" ]]; then
             echo "updated=false" >> "$GITHUB_OUTPUT"
             echo "main content already matches test."
             exit 0
@@ -43,11 +45,12 @@ jobs:
 
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git read-tree --reset -u origin/test
+          git read-tree --reset -u "$test_sha"
           git commit -m "Sync main content to test"
           git push origin HEAD:main
           echo "updated=true" >> "$GITHUB_OUTPUT"
           echo "revision=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          echo "test_sha=${test_sha}" >> "$GITHUB_OUTPUT"
 
   publish:
     name: Publish latest from main
@@ -56,4 +59,6 @@ jobs:
     uses: ./.github/workflows/dockerhub.yml
     with:
       source_sha: ${{ needs.sync.outputs.revision }}
+      promote_from_tag: test
+      expected_revision: ${{ needs.sync.outputs.test_sha }}
     secrets: inherit

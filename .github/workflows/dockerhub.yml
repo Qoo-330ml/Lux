@@ -15,6 +15,14 @@ on:
         description: "Commit to build when called by another workflow"
         required: false
         type: string
+      promote_from_tag:
+        description: "Existing multi-arch tag in the same repository to promote instead of rebuilding"
+        required: false
+        type: string
+      expected_revision:
+        description: "Git commit SHA that every architecture of promote_from_tag must match before promotion"
+        required: false
+        type: string
 
 # A push can be delivered more than once. Serialize registry writes for the
 # same ref so concurrent runs cannot overwrite architecture tags while a
@@ -35,8 +43,245 @@ env:
   RUNTIME_IMAGE_TAG: trixie-jellyfin-ffmpeg7-v1
 
 jobs:
+  promote:
+    name: Promote existing image manifest
+    if: github.event_name == 'workflow_call' && inputs.promote_from_tag != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    outputs:
+      promoted: ${{ steps.promote.outputs.promoted }}
+      digest: ${{ steps.promote.outputs.digest }}
+
+    steps:
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to Docker Hub
+        uses: docker/login-action@v3
+        with:
+          registry: docker.io
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Extract final image metadata
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: docker.io/${{ env.IMAGE_NAMESPACE }}/${{ env.IMAGE_NAME }}
+          tags: |
+            type=raw,value=test,enable=${{ github.ref == 'refs/heads/test' }}
+            type=raw,value=latest,enable=${{ github.ref == 'refs/heads/main' }}
+
+      - name: Verify and promote matching multi-arch manifest
+        id: promote
+        shell: bash
+        env:
+          SOURCE_TAG: ${{ inputs.promote_from_tag }}
+          EXPECTED_REVISION: ${{ inputs.expected_revision }}
+          TARGET_TAGS: ${{ steps.meta.outputs.tags }}
+        run: |
+          set -euo pipefail
+
+          retry_imagetools() {
+            local attempts=4
+            local delay=5
+            while true; do
+              if "$@"; then
+                return 0
+              fi
+              attempts=$((attempts - 1))
+              if (( attempts == 0 )); then
+                return 1
+              fi
+              echo "Docker Hub request failed; retrying in ${delay}s..." >&2
+              sleep "$delay"
+              delay=$((delay * 2))
+            done
+          }
+
+          if [[ -z "${EXPECTED_REVISION:-}" ]]; then
+            echo "::warning::expected_revision was not provided; falling back to full build."
+            echo "promoted=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          if [[ -z "${TARGET_TAGS:-}" ]]; then
+            echo "::warning::No target tags configured for ${GITHUB_REF:-unknown}; falling back to full build."
+            echo "promoted=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          repo="docker.io/${IMAGE_NAMESPACE}/${IMAGE_NAME}"
+          source_image="${repo}:${SOURCE_TAG}"
+          inspect_file="$(mktemp)"
+          trap 'rm -f "$inspect_file"' EXIT
+
+          if ! retry_imagetools docker buildx imagetools inspect "$source_image" >"$inspect_file" 2>&1; then
+            if grep -Eqi 'manifest unknown|not found|name unknown' "$inspect_file"; then
+              echo "::warning::Source image ${source_image} does not exist yet; falling back to full build."
+              echo "promoted=false" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            cat "$inspect_file" >&2
+            exit 1
+          fi
+
+          source_digest="$(awk '
+            $1 == "Digest:" && !found {
+              print $2
+              found = 1
+            }
+          ' "$inspect_file")"
+          if [[ ! "$source_digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            cat "$inspect_file" >&2
+            echo "::warning::Could not parse an immutable digest for ${source_image}; falling back to full build."
+            echo "promoted=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          source_ref="${repo}@${source_digest}"
+          raw_manifest="$(retry_imagetools docker buildx imagetools inspect --raw "$source_ref")"
+          images_json="$(retry_imagetools docker buildx imagetools inspect --format '{{json .Image}}' "$source_ref" 2>/dev/null || echo '{}')"
+
+          verify_output="$(
+            REPO="$repo" \
+            EXPECTED_REVISION="$EXPECTED_REVISION" \
+            RAW_MANIFEST="$raw_manifest" \
+            IMAGES_JSON="$images_json" \
+            python3 - <<'PY'
+          import json
+          import os
+          import subprocess
+          import sys
+
+          repo = os.environ["REPO"]
+          expected_revision = os.environ["EXPECTED_REVISION"].strip()
+          raw_manifest = json.loads(os.environ["RAW_MANIFEST"])
+          try:
+              images_doc = json.loads(os.environ.get("IMAGES_JSON") or "{}")
+          except json.JSONDecodeError:
+              images_doc = {}
+
+          required_arches = ("amd64", "arm64")
+          arch_digests = {}
+          for entry in raw_manifest.get("manifests") or []:
+              annotations = entry.get("annotations") or {}
+              if annotations.get("vnd.docker.reference.type") == "attestation-manifest":
+                  continue
+              platform = entry.get("platform") or {}
+              if platform.get("os") != "linux":
+                  continue
+              arch = platform.get("architecture")
+              digest = entry.get("digest")
+              if arch in required_arches and isinstance(digest, str) and digest.startswith("sha256:"):
+                  arch_digests[arch] = digest
+
+          missing = [arch for arch in required_arches if arch not in arch_digests]
+          if missing:
+              print(f"STATUS=mismatch")
+              print(f"REASON=missing required linux platforms in source manifest: {', '.join(missing)}")
+              sys.exit(0)
+
+          def extract_revision(doc):
+              if not isinstance(doc, dict):
+                  return None
+              cfg = doc.get("config") or doc.get("Config")
+              if not isinstance(cfg, dict):
+                  return None
+              labels = cfg.get("Labels") or cfg.get("labels")
+              if not isinstance(labels, dict):
+                  return None
+              rev = labels.get("org.opencontainers.image.revision")
+              return rev.strip() if isinstance(rev, str) else None
+
+          revisions = {}
+          for arch in required_arches:
+              platform_key = f"linux/{arch}"
+              rev = None
+              if isinstance(images_doc, dict) and platform_key in images_doc:
+                  rev = extract_revision(images_doc[platform_key])
+              if not rev:
+                  proc = subprocess.run(
+                      [
+                          "docker",
+                          "buildx",
+                          "imagetools",
+                          "inspect",
+                          "--format",
+                          "{{json .Image}}",
+                          f"{repo}@{arch_digests[arch]}",
+                      ],
+                      check=False,
+                      capture_output=True,
+                      text=True,
+                  )
+                  if proc.returncode == 0 and proc.stdout.strip():
+                      try:
+                          rev = extract_revision(json.loads(proc.stdout))
+                      except json.JSONDecodeError:
+                          rev = None
+              revisions[arch] = rev or "<missing>"
+
+          if any(revisions[arch] != expected_revision for arch in required_arches):
+              summary = ", ".join(f"{arch}={revisions[arch]}" for arch in required_arches)
+              print("STATUS=mismatch")
+              print(f"REASON=expected revision {expected_revision}, got {summary}")
+              sys.exit(0)
+
+          print("STATUS=match")
+          print(f"AMD64_DIGEST={arch_digests['amd64']}")
+          print(f"ARM64_DIGEST={arch_digests['arm64']}")
+          PY
+          )"
+
+          status=""
+          reason=""
+          amd64_digest=""
+          arm64_digest=""
+          while IFS='=' read -r k v; do
+            case "$k" in
+              STATUS) status="$v" ;;
+              REASON) reason="$v" ;;
+              AMD64_DIGEST) amd64_digest="$v" ;;
+              ARM64_DIGEST) arm64_digest="$v" ;;
+            esac
+          done <<< "$verify_output"
+
+          if [[ "$status" != "match" ]]; then
+            echo "::warning::Cannot promote ${source_image} (${source_digest}): ${reason}; falling back to full build."
+            echo "promoted=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          while IFS= read -r tag; do
+            [[ -z "$tag" ]] && continue
+            echo "Promoting immutable manifest ${source_ref} to ${tag} (identical digest to ${source_image})."
+            retry_imagetools docker buildx imagetools create \
+              --tag "$tag" \
+              "$source_ref"
+            retry_imagetools docker buildx imagetools create \
+              --tag "${tag}-amd64" \
+              "${repo}@${amd64_digest}"
+            retry_imagetools docker buildx imagetools create \
+              --tag "${tag}-arm64" \
+              "${repo}@${arm64_digest}"
+          done <<< "$TARGET_TAGS"
+
+          {
+            echo "promoted=true"
+            echo "digest=${source_digest}"
+          } >> "$GITHUB_OUTPUT"
+
   build:
     name: Build ${{ matrix.arch }} image
+    needs: [promote]
+    if: >-
+      !cancelled() && (
+        needs.promote.result == 'skipped' ||
+        (needs.promote.result == 'success' && needs.promote.outputs.promoted != 'true')
+      )
     strategy:
       fail-fast: false
       matrix:
@@ -269,8 +514,15 @@ jobs:
 
   notify:
     name: Notify Telegram after main publish
-    needs: manifest
-    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    needs: [promote, manifest]
+    if: >-
+      !cancelled() &&
+      github.ref == 'refs/heads/main' &&
+      github.event_name != 'pull_request' &&
+      (
+        (needs.promote.result == 'success' && needs.promote.outputs.promoted == 'true') ||
+        needs.manifest.result == 'success'
+      )
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
