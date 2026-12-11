@@ -939,6 +939,11 @@
       "name": "drop_unused_completeness_missing_index",
       "sqlite": 257,
       "postgres": 258
+    },
+    {
+      "name": "prune_phase3_redundant_indexes",
+      "sqlite": 258,
+      "postgres": 259
     }
   ],
   "sqlite_only": [
@@ -1296,7 +1301,7 @@
     }
   ],
   "ordering": {
-    "shared_names": 188,
+    "shared_names": 189,
     "rank_mismatches": 84,
     "note": "Migration histories evolved with different SQLite-only/PostgreSQL-only interleaving, so the shared names are not in the same relative order. New migrations must keep a pair adjacent in both directories, which keeps this count from growing."
   }

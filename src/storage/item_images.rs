@@ -630,6 +630,7 @@ impl Database {
             let query = format!(
                 "SELECT source_url FROM item_images
                  WHERE item_id = ? AND image_type = ?
+                   AND source_url IS NOT NULL
                    AND source_url IN ({placeholders})"
             );
             let mut statement = self.query_scalar::<String>(sqlx::AssertSqlSafe(query));
