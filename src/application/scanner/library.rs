@@ -1596,11 +1596,11 @@ impl LibraryScanner {
         })
     }
 
-    async fn ensure_hierarchy_item(
+    async fn find_or_adopt_hierarchy_item(
         &self,
-        item: NewHierarchyItem<'_>,
+        item: &NewHierarchyItem<'_>,
         legacy_identity: Option<&str>,
-    ) -> Result<(String, bool), ScannerError> {
+    ) -> Result<Option<String>, ScannerError> {
         if let Some(existing) = self
             .database
             .find_media_item_by_identity(item.identity_key)
@@ -1617,7 +1617,7 @@ impl LibraryScanner {
                 )
                 .await?;
             self.database.restore_media_item(&existing.id).await?;
-            return Ok((existing.id, false));
+            return Ok(Some(existing.id));
         }
         if let Some(legacy_identity) = legacy_identity
             && let Some(existing) = self
@@ -1640,7 +1640,21 @@ impl LibraryScanner {
                 )
                 .await?;
             self.database.restore_media_item(&existing.id).await?;
-            return Ok((existing.id, false));
+            return Ok(Some(existing.id));
+        }
+        Ok(None)
+    }
+
+    async fn ensure_hierarchy_item(
+        &self,
+        item: NewHierarchyItem<'_>,
+        legacy_identity: Option<&str>,
+    ) -> Result<(String, bool), ScannerError> {
+        if let Some(existing_id) = self
+            .find_or_adopt_hierarchy_item(&item, legacy_identity)
+            .await?
+        {
+            return Ok((existing_id, false));
         }
         let id = item.id.to_owned();
         self.database.insert_hierarchy_item(item).await?;
@@ -1717,55 +1731,83 @@ impl LibraryScanner {
         let legacy_season_identity = legacy_series_identity
             .as_deref()
             .map(|identity| format!("{identity}:season:{}", hierarchy.season_number));
-        let (season_id, season_created) = self
-            .ensure_hierarchy_item(
-                NewHierarchyItem {
-                    id: &season_new_id,
-                    library_id: library_id_text,
-                    item_type: "SEASON",
-                    parent_id: Some(&series_id),
-                    series_id: Some(&series_id),
-                    season_number: Some(i64::from(hierarchy.season_number)),
-                    episode_number: None,
-                    absolute_number: None,
-                    title: &season_title,
-                    sort_title: &season_sort_title,
-                    original_title: Some(&season_title),
-                    production_year: None,
-                    provider_ids_json: None,
-                    identification_status: "PENDING",
-                    identity_key: &season_identity,
-                },
-                legacy_season_identity.as_deref(),
-            )
-            .await?;
+        let season_item = NewHierarchyItem {
+            id: &season_new_id,
+            library_id: library_id_text,
+            item_type: "SEASON",
+            parent_id: Some(&series_id),
+            series_id: Some(&series_id),
+            season_number: Some(i64::from(hierarchy.season_number)),
+            episode_number: None,
+            absolute_number: None,
+            title: &season_title,
+            sort_title: &season_sort_title,
+            original_title: Some(&season_title),
+            production_year: None,
+            provider_ids_json: None,
+            identification_status: "PENDING",
+            identity_key: &season_identity,
+        };
+        let (season_id, season_created) = if let Some(existing_id) = self
+            .find_or_adopt_hierarchy_item(&season_item, legacy_season_identity.as_deref())
+            .await?
+        {
+            (existing_id, false)
+        } else if !series_created
+            && let Some(existing_id) = self
+                .database
+                .find_existing_season_for_series(&series_id, i64::from(hierarchy.season_number))
+                .await?
+        {
+            self.database.restore_media_item(&existing_id).await?;
+            (existing_id, false)
+        } else {
+            self.database.insert_hierarchy_item(season_item).await?;
+            (season_new_id, true)
+        };
         let episode_identity = Self::episode_identity_key(root, hierarchy, parsed);
         let episode_title = parsed.title.clone();
         let episode_sort_title = episode_title.to_lowercase();
         let episode_new_id = ItemId::new().to_string();
         let legacy_episode_identity = format!("episode:{}:{}", root.id, relative_path);
-        let (episode_id, episode_created) = self
-            .ensure_hierarchy_item(
-                NewHierarchyItem {
-                    id: &episode_new_id,
-                    library_id: library_id_text,
-                    item_type: "EPISODE",
-                    parent_id: Some(&season_id),
-                    series_id: Some(&series_id),
-                    season_number: Some(i64::from(hierarchy.season_number)),
-                    episode_number: Some(i64::from(parsed.episode)),
-                    absolute_number: parsed.absolute_number.map(i64::from),
-                    title: &episode_title,
-                    sort_title: &episode_sort_title,
-                    original_title: Some(&episode_title),
-                    production_year: None,
-                    provider_ids_json: None,
-                    identification_status: "PENDING",
-                    identity_key: &episode_identity,
-                },
-                Some(&legacy_episode_identity),
-            )
-            .await?;
+        let episode_item = NewHierarchyItem {
+            id: &episode_new_id,
+            library_id: library_id_text,
+            item_type: "EPISODE",
+            parent_id: Some(&season_id),
+            series_id: Some(&series_id),
+            season_number: Some(i64::from(hierarchy.season_number)),
+            episode_number: Some(i64::from(parsed.episode)),
+            absolute_number: parsed.absolute_number.map(i64::from),
+            title: &episode_title,
+            sort_title: &episode_sort_title,
+            original_title: Some(&episode_title),
+            production_year: None,
+            provider_ids_json: None,
+            identification_status: "PENDING",
+            identity_key: &episode_identity,
+        };
+        let (episode_id, episode_created) = if let Some(existing_id) = self
+            .find_or_adopt_hierarchy_item(&episode_item, Some(&legacy_episode_identity))
+            .await?
+        {
+            (existing_id, false)
+        } else if !season_created
+            && let Some(existing_id) = self
+                .database
+                .find_existing_episode_for_season_from_other_identity(
+                    &season_id,
+                    i64::from(parsed.episode),
+                    &episode_identity,
+                )
+                .await?
+        {
+            self.database.restore_media_item(&existing_id).await?;
+            (existing_id, false)
+        } else {
+            self.database.insert_hierarchy_item(episode_item).await?;
+            (episode_new_id, true)
+        };
         Ok(EnsuredEpisodeHierarchy {
             episode_id,
             created_items: usize::from(series_created)
