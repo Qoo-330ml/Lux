@@ -1,4 +1,4 @@
-import { Database, MessageSquareText, MoreHorizontal, Play, ScanLine, ScanSearch } from "lucide-react";
+import { Database, MessageSquareText, MoreHorizontal, Play, ScanLine, ScanSearch, X } from "lucide-react";
 import { createPortal } from "react-dom";
 import { Link } from "react-router-dom";
 import { memo, useCallback, useMemo, useRef, useState, type MouseEvent } from "react";
@@ -93,22 +93,50 @@ export const MediaCard = memo(function MediaCard({ item, landscape = false, meta
   );
 });
 
-export function ContinueWatchingRail({ items, total }: { items: MediaItem[]; total?: number }) {
+export function ContinueWatchingRail({
+  items,
+  total,
+  onRemove,
+  removingIds,
+  removeError,
+}: {
+  items: MediaItem[];
+  total?: number;
+  onRemove?: (item: MediaItem) => void;
+  removingIds?: ReadonlySet<string>;
+  removeError?: string;
+}) {
   if (!items.length) return null;
   const itemCount = total ?? items.length;
   return (
     <section className="lux-section" aria-labelledby="continue-watching-heading">
       <div className="lux-section-heading"><h2 id="continue-watching-heading">继续观看</h2><span>{itemCount} 项</span></div>
+      {removeError ? <p className="lux-editor-error" role="alert">{removeError}</p> : null}
       <HorizontalScrollRail className="lux-home-rail" ariaLabel="继续观看">
         <div className="lux-media-rail lux-continue-rail">
-          {items.map((item) => <ContinueWatchingCard item={item} key={item.id} />)}
+          {items.map((item) => (
+            <ContinueWatchingCard
+              item={item}
+              key={item.id}
+              onRemove={onRemove}
+              removing={removingIds?.has(item.id) ?? false}
+            />
+          ))}
         </div>
       </HorizontalScrollRail>
     </section>
   );
 }
 
-function ContinueWatchingCard({ item }: { item: MediaItem }) {
+function ContinueWatchingCard({
+  item,
+  onRemove,
+  removing = false,
+}: {
+  item: MediaItem;
+  onRemove?: (item: MediaItem) => void;
+  removing?: boolean;
+}) {
   const { enabled } = useImageVariants();
   const image = imageUrl(item, "fanart", enabled ? 360 : undefined)
     ?? imageUrl(item, "poster", enabled ? 360 : undefined);
@@ -125,22 +153,36 @@ function ContinueWatchingCard({ item }: { item: MediaItem }) {
   const recency = recentPlaybackLabel(item);
   const accessibleLabel = `继续播放 ${title}，${subtitle}${remaining ? `，还剩 ${remaining}` : ""}${recency ? `，${recency}` : ""}`;
   return (
-    <Link className="lux-continue-card" to={`/watch/${item.id}`} aria-label={accessibleLabel}>
-      <div className="lux-media-art">
-        {image ? <img src={image} alt="" loading="lazy" decoding="async" /> : <MediaPlaceholder item={item} />}
-        <EpisodeCount item={item} />
-        <span className="lux-media-hover-play" aria-hidden="true"><Play size={22} fill="currentColor" /></span>
-        {progress > 0 && progress < 100 ? <span className="lux-progress"><span style={{ width: `${progress}%` }} /></span> : null}
-      </div>
-      <div className="lux-continue-copy">
-        <div className="lux-continue-primary">
-          <strong>{title}</strong>
-          {remaining ? <span className="lux-continue-remaining">还剩 {remaining}</span> : null}
+    <div className="lux-continue-card-shell">
+      <Link className="lux-continue-card" to={`/watch/${item.id}`} aria-label={accessibleLabel}>
+        <div className="lux-media-art">
+          {image ? <img src={image} alt="" loading="lazy" decoding="async" /> : <MediaPlaceholder item={item} />}
+          <EpisodeCount item={item} />
+          <span className="lux-media-hover-play" aria-hidden="true"><Play size={22} fill="currentColor" /></span>
+          {progress > 0 && progress < 100 ? <span className="lux-progress"><span style={{ width: `${progress}%` }} /></span> : null}
         </div>
-        <small className="lux-continue-context">{subtitle}</small>
-        {recency ? <small className="lux-continue-recency">{recency}</small> : null}
-      </div>
-    </Link>
+        <div className="lux-continue-copy">
+          <div className="lux-continue-primary">
+            <strong>{title}</strong>
+            {remaining ? <span className="lux-continue-remaining">还剩 {remaining}</span> : null}
+          </div>
+          <small className="lux-continue-context">{subtitle}</small>
+          {recency ? <small className="lux-continue-recency">{recency}</small> : null}
+        </div>
+      </Link>
+      {onRemove ? (
+        <button
+          type="button"
+          className="lux-continue-remove"
+          aria-label={`从继续观看移除 ${title}`}
+          title="从继续观看移除"
+          disabled={removing}
+          onClick={() => onRemove(item)}
+        >
+          <span className="lux-continue-remove-icon" aria-hidden="true"><X size={15} /></span>
+        </button>
+      ) : null}
+    </div>
   );
 }
 

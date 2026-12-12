@@ -231,6 +231,24 @@
 
 .lux-continue-card { display: block; flex: 0 0 280px; min-width: 0; }
 
+.lux-continue-card-shell { position: relative; flex: 0 0 280px; min-width: 0; }
+
+.lux-continue-card-shell .lux-continue-card { width: 100%; }
+
+.lux-continue-remove { position: absolute; z-index: 4; top: 4px; right: 4px; display: grid; place-items: center; width: 44px; height: 44px; padding: 0; border: 0; color: #fff; background: transparent; cursor: pointer; opacity: 0; pointer-events: none; transition: opacity .2s ease, transform .2s var(--lux-ease); }
+
+.lux-continue-remove::before { position: absolute; inset: 0; width: 30px; height: 30px; margin: auto; box-sizing: border-box; border: 1px solid rgba(255,255,255,.32); border-radius: 50%; background: rgba(8,8,10,.68); box-shadow: 0 6px 16px rgba(0,0,0,.32); content: ""; pointer-events: none; transition: background .2s ease, border-color .2s ease, transform .2s var(--lux-ease); }
+
+.lux-continue-remove-icon { position: relative; z-index: 1; display: grid; place-items: center; }
+
+.lux-continue-card-shell:hover .lux-continue-remove, .lux-continue-card-shell:focus-within .lux-continue-remove, .lux-continue-remove:focus-visible { opacity: 1; pointer-events: auto; }
+
+.lux-continue-remove:hover::before { border-color: rgba(255,255,255,.62); background: rgba(18,18,22,.88); transform: scale(1.06); }
+
+.lux-continue-remove:focus-visible { outline: 2px solid var(--lux-accent, #fff); outline-offset: -4px; border-radius: 50%; }
+
+.lux-continue-remove:disabled { opacity: .55; cursor: wait; }
+
 .lux-continue-card .lux-media-art { aspect-ratio: 16 / 9; border-radius: 12px; }
 
 .lux-continue-card:hover .lux-media-art img { filter: brightness(.72); transform: scale(1.045); }

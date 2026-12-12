@@ -19,6 +19,10 @@ pub(super) fn api_routes() -> Router<ReadyAppState> {
         )
         .route("/api/v1/continue-watching", get(lux_list_continue_watching))
         .route(
+            "/api/v1/continue-watching/{item_id}",
+            delete(lux_remove_continue_watching),
+        )
+        .route(
             "/api/v1/libraries/{library_id}/items",
             get(lux_list_library_items),
         )

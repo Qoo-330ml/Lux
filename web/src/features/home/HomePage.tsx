@@ -1,12 +1,12 @@
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Info, Play } from "lucide-react";
 import { Link } from "react-router-dom";
-import { memo, useEffect, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { HorizontalScrollRail } from "../../components/layout/HorizontalScrollRail";
 import { api } from "../../lib/api/client";
 import { queryKeys, queryRefreshIntervals } from "../../lib/api/query-keys";
 import { GLOBAL_COLLECTION_LIBRARY_ID } from "../../lib/api/types";
-import type { Library, LuxUser, MediaItem } from "../../lib/api/types";
+import type { Library, LuxUser, MediaItem, PageResponse } from "../../lib/api/types";
 import { readAccountSettings } from "../account/account-settings";
 import {
   clearHomeCarouselCache,
@@ -118,6 +118,60 @@ export function HomePage({ user }: { user: LuxUser }) {
     };
   }, [carousel.dataUpdatedAt, queryClient]);
 
+  const [removingContinueIds, setRemovingContinueIds] = useState<ReadonlySet<string>>(() => new Set());
+  const [continueRemoveError, setContinueRemoveError] = useState<string>();
+  const handleRemoveContinueWatching = useCallback(async (item: MediaItem) => {
+    setContinueRemoveError(undefined);
+    setRemovingContinueIds((current) => {
+      const next = new Set(current);
+      next.add(item.id);
+      return next;
+    });
+    await queryClient.cancelQueries({ queryKey: queryKeys.homeContinueWatching });
+    const previous = queryClient.getQueryData<PageResponse<MediaItem>>(queryKeys.homeContinueWatching);
+    if (previous) {
+      const previousItems = previous.items ?? EMPTY_MEDIA_ITEMS;
+      const remainingItems = previousItems.filter((entry) => entry.id !== item.id);
+      const removedCount = previousItems.length - remainingItems.length;
+      const previousTotal = previous.total ?? previousItems.length;
+      queryClient.setQueryData<PageResponse<MediaItem>>(queryKeys.homeContinueWatching, {
+        ...previous,
+        items: remainingItems,
+        total: Math.max(0, previousTotal - removedCount),
+      });
+    }
+    try {
+      await api.removeContinueWatching(item.id);
+      void queryClient.invalidateQueries({ queryKey: queryKeys.homeContinueWatching });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.home });
+    } catch (cause) {
+      if (previous) {
+        const previousItems = previous.items ?? EMPTY_MEDIA_ITEMS;
+        queryClient.setQueryData<PageResponse<MediaItem>>(queryKeys.homeContinueWatching, (current) => {
+          if (!current) return previous;
+          const currentItems = current.items ?? EMPTY_MEDIA_ITEMS;
+          if (currentItems.some((entry) => entry.id === item.id)) return current;
+          const originalIndex = previousItems.findIndex((entry) => entry.id === item.id);
+          const restored = [...currentItems];
+          const insertAt = originalIndex >= 0 ? Math.min(originalIndex, restored.length) : restored.length;
+          restored.splice(insertAt, 0, item);
+          return {
+            ...current,
+            items: restored,
+            total: Math.max(restored.length, (current.total ?? currentItems.length) + 1),
+          };
+        });
+      }
+      setContinueRemoveError(cause instanceof Error ? cause.message : "移除继续观看失败，请重试。");
+    } finally {
+      setRemovingContinueIds((current) => {
+        const next = new Set(current);
+        next.delete(item.id);
+        return next;
+      });
+    }
+  }, [queryClient]);
+
   const continueWatching = continueWatchingQuery.data?.items ?? EMPTY_MEDIA_ITEMS;
   const slides = useMemo(() => heroSlides({
     recommended: carousel.data?.recommended ?? EMPTY_MEDIA_ITEMS,
@@ -170,7 +224,16 @@ export function HomePage({ user }: { user: LuxUser }) {
           </section>
         ) : null}
         {accountSettings.showContinueWatching && continueWatching.length ? (
-          <ContinueWatchingRail items={continueWatching} total={continueWatchingQuery.data?.total} />
+          <ContinueWatchingRail
+            items={continueWatching}
+            total={continueWatchingQuery.data?.total}
+            onRemove={(item) => void handleRemoveContinueWatching(item)}
+            removingIds={removingContinueIds}
+            removeError={continueRemoveError}
+          />
+        ) : null}
+        {accountSettings.showContinueWatching && !continueWatching.length && continueRemoveError ? (
+          <div className="lux-editor-error" role="alert">{continueRemoveError}</div>
         ) : null}
         {accountSettings.showContinueWatching && continueWatchingQuery.error && !continueWatchingQuery.data ? (
           <div className="lux-editor-error" role="alert">

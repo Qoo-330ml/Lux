@@ -56,6 +56,13 @@ export class CatalogApiClient extends AuthApiClient {
     );
   }
 
+  removeContinueWatching(itemId: string) {
+    return this.request<void>(
+      `/api/v1/continue-watching/${encodeURIComponent(itemId)}`,
+      { method: "DELETE" },
+    );
+  }
+
   homeLibraryLatest(libraryId: string, signal?: AbortSignal) {
     return withHomeRequestTimeout(
       (requestSignal) => this.request<PageResponse<MediaItem>>(

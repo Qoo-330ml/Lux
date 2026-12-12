@@ -4,7 +4,7 @@ import { act, useState, type ReactNode } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter } from "react-router-dom";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { ContinueWatchingRail, MediaCard, MediaRail, posterUrlWithFallback, recentPlaybackLabel } from "../src/features/home/media";
 
 (globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -213,6 +213,45 @@ describe("ContinueWatchingRail", () => {
     expect(card?.getAttribute("href")).toBe("/watch/video-continue");
     expect(card?.querySelector(".lux-continue-copy small")?.textContent).toBe("其他视频");
     expect(card?.querySelector(".lux-progress span")?.getAttribute("style")).toContain("width: 40%");
+  });
+
+  it("renders a sibling remove button outside the card link and invokes onRemove", () => {
+    container = document.createElement("div");
+    document.body.append(container);
+    root = createRoot(container);
+    const onRemove = vi.fn();
+    const item = {
+      id: "movie-remove-1",
+      title: "星际穿越",
+      itemType: "MOVIE" as const,
+      runtimeTicks: 72_000_000_000,
+      userData: { positionTicks: 18_000_000_000 },
+    };
+
+    act(() => {
+      root.render(
+        <MemoryRouter>
+          <ContinueWatchingRail
+            items={[item]}
+            onRemove={onRemove}
+            removeError="移除失败，请重试"
+          />
+        </MemoryRouter>,
+      );
+    });
+
+    const link = container.querySelector<HTMLAnchorElement>(".lux-continue-card");
+    const button = container.querySelector<HTMLButtonElement>(".lux-continue-remove");
+    expect(link).not.toBeNull();
+    expect(button).not.toBeNull();
+    expect(link?.contains(button)).toBe(false);
+    expect(button?.getAttribute("aria-label")).toBe("从继续观看移除 星际穿越");
+    expect(container.querySelector('[role="alert"]')?.textContent).toContain("移除失败，请重试");
+
+    act(() => {
+      button?.click();
+    });
+    expect(onRemove).toHaveBeenCalledWith(item);
   });
 
   it("shows latest media ratings as numeric TMDb-blue pills", () => {

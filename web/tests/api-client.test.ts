@@ -2745,4 +2745,20 @@ describe("LuxApiClient", () => {
       cookie.restore();
     }
   });
+
+  it("removes an item from continue watching with DELETE and CSRF token", async () => {
+    const fetchMock = vi.spyOn(globalThis, "fetch").mockResolvedValue(new Response(null, { status: 204 }));
+    const cookie = installCookieDocument("lux_csrf=csrf-token");
+
+    try {
+      const client = new LuxApiClient();
+      await expect(client.removeContinueWatching("item/1")).resolves.toBeUndefined();
+      const [path, options] = fetchMock.mock.calls[0] ?? [];
+      expect(path).toBe("/api/v1/continue-watching/item%2F1");
+      expect(options?.method).toBe("DELETE");
+      expect((options?.headers as Headers).get("X-CSRF-Token")).toBe("csrf-token");
+    } finally {
+      cookie.restore();
+    }
+  });
 });
