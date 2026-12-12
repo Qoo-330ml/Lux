@@ -1187,7 +1187,10 @@ impl LibraryScanner {
         let ensured = self
             .ensure_episode_hierarchy(library_id_text, root, &relative_path, &parsed, &hierarchy)
             .await?;
-        if let Some(existing_entry) = existing_entry {
+        if let Some(existing_entry) = existing_entry
+            .as_ref()
+            .filter(|entry| entry.item_id.is_some())
+        {
             let hierarchy_changed = self
                 .database
                 .reassign_media_source_item(&existing_entry.id, &ensured.episode_id)
@@ -1251,21 +1254,37 @@ impl LibraryScanner {
             });
         }
 
-        let entry_id = FilesystemEntryId::new().to_string();
-        self.database
-            .insert_filesystem_entry(NewFilesystemEntry {
-                id: &entry_id,
-                library_root_id: &root.id,
-                relative_path: &relative_path,
-                entry_kind: "FILE",
-                size,
-                modified_at,
-                device,
-                inode,
-                fingerprint: &fingerprint,
-                last_seen_generation: generation,
-            })
-            .await?;
+        let entry_id = if let Some(orphan_entry) = existing_entry {
+            self.database
+                .update_filesystem_entry(FilesystemEntryUpdate {
+                    id: &orphan_entry.id,
+                    size,
+                    modified_at,
+                    fingerprint: &fingerprint,
+                    device,
+                    inode,
+                    last_seen_generation: generation,
+                })
+                .await?;
+            orphan_entry.id
+        } else {
+            let entry_id = FilesystemEntryId::new().to_string();
+            self.database
+                .insert_filesystem_entry(NewFilesystemEntry {
+                    id: &entry_id,
+                    library_root_id: &root.id,
+                    relative_path: &relative_path,
+                    entry_kind: "FILE",
+                    size,
+                    modified_at,
+                    device,
+                    inode,
+                    fingerprint: &fingerprint,
+                    last_seen_generation: generation,
+                })
+                .await?;
+            entry_id
+        };
         let source_id = SourceId::new().to_string();
         let container = path
             .extension()
@@ -1392,7 +1411,10 @@ impl LibraryScanner {
                 .await?
             }
         };
-        if let Some(existing_entry) = existing_entry {
+        if let Some(existing_entry) = existing_entry
+            .as_ref()
+            .filter(|entry| entry.item_id.is_some())
+        {
             if existing_entry.fingerprint.as_deref() == Some(fingerprint.as_slice()) {
                 let expected_parent_identity =
                     movie_parent_folder_identity(&root.id, &relative_path);
@@ -1477,45 +1499,71 @@ impl LibraryScanner {
             root.id,
             relative_path
         );
-        let item_id = ItemId::new().to_string();
-        self.database
-            .insert_hierarchy_item(NewHierarchyItem {
-                id: &item_id,
-                library_id: library_id_text,
-                item_type: if home_video { "VIDEO" } else { "UNRESOLVED" },
-                parent_id: None,
-                series_id: None,
-                season_number: None,
-                episode_number: None,
-                absolute_number: None,
-                title: &title,
-                sort_title: &sort_title,
-                original_title: Some(&title),
-                production_year: None,
-                provider_ids_json: None,
-                identification_status: if home_video {
-                    "LOCAL_CONFIRMED"
-                } else {
-                    "PENDING"
-                },
-                identity_key: &identity_key,
-            })
-            .await?;
-        let entry_id = FilesystemEntryId::new().to_string();
-        self.database
-            .insert_filesystem_entry(NewFilesystemEntry {
-                id: &entry_id,
-                library_root_id: &root.id,
-                relative_path: &relative_path,
-                entry_kind: "FILE",
-                size,
-                modified_at,
-                device,
-                inode,
-                fingerprint: &fingerprint,
-                last_seen_generation: generation,
-            })
-            .await?;
+        let (item_id, created_item) = if let Some(existing_item) = self
+            .database
+            .find_media_item_by_identity(&identity_key)
+            .await?
+        {
+            self.database.restore_media_item(&existing_item.id).await?;
+            (existing_item.id, false)
+        } else {
+            let item_id = ItemId::new().to_string();
+            self.database
+                .insert_hierarchy_item(NewHierarchyItem {
+                    id: &item_id,
+                    library_id: library_id_text,
+                    item_type: if home_video { "VIDEO" } else { "UNRESOLVED" },
+                    parent_id: None,
+                    series_id: None,
+                    season_number: None,
+                    episode_number: None,
+                    absolute_number: None,
+                    title: &title,
+                    sort_title: &sort_title,
+                    original_title: Some(&title),
+                    production_year: None,
+                    provider_ids_json: None,
+                    identification_status: if home_video {
+                        "LOCAL_CONFIRMED"
+                    } else {
+                        "PENDING"
+                    },
+                    identity_key: &identity_key,
+                })
+                .await?;
+            (item_id, true)
+        };
+        let entry_id = if let Some(orphan_entry) = existing_entry {
+            self.database
+                .update_filesystem_entry(FilesystemEntryUpdate {
+                    id: &orphan_entry.id,
+                    size,
+                    modified_at,
+                    fingerprint: &fingerprint,
+                    device,
+                    inode,
+                    last_seen_generation: generation,
+                })
+                .await?;
+            orphan_entry.id
+        } else {
+            let entry_id = FilesystemEntryId::new().to_string();
+            self.database
+                .insert_filesystem_entry(NewFilesystemEntry {
+                    id: &entry_id,
+                    library_root_id: &root.id,
+                    relative_path: &relative_path,
+                    entry_kind: "FILE",
+                    size,
+                    modified_at,
+                    device,
+                    inode,
+                    fingerprint: &fingerprint,
+                    last_seen_generation: generation,
+                })
+                .await?;
+            entry_id
+        };
         let source_id = SourceId::new().to_string();
         let container = path
             .extension()
@@ -1542,7 +1590,7 @@ impl LibraryScanner {
             .await?;
         Ok(ScanReport {
             discovered_files: 1,
-            created_items: 1,
+            created_items: usize::from(created_item),
             created_sources: 1,
             ..ScanReport::default()
         })
@@ -2009,6 +2057,9 @@ impl LibraryScanner {
             device,
             inode,
         ) {
+            return Ok(MovieQuickScanResult::Rescan);
+        }
+        if existing_entry.item_id.is_none() {
             return Ok(MovieQuickScanResult::Rescan);
         }
         let expected_parent_identity =
