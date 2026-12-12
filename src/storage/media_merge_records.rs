@@ -880,17 +880,38 @@ impl Database {
     }
 }
 
-const EDITION_SOURCE_COUNT_SQL: &str = "CASE WHEN mi.item_type = 'SERIES' THEN (
-        SELECT COUNT(*) FROM media_sources episode_source
-        JOIN media_items episode ON episode.id = episode_source.item_id
-        WHERE episode.series_id = mi.id
-          AND episode_source.edition_name IS NOT NULL
-          AND episode_source.edition_name <> ''
-    ) ELSE (
+const EDITION_SOURCE_COUNT_SQL: &str =
+    "CASE WHEN mi.item_type = 'SERIES' THEN CAST(0 AS BIGINT) ELSE (
         SELECT COUNT(*) FROM media_sources source
         WHERE source.item_id = mi.id
           AND source.edition_name IS NOT NULL
-          AND source.edition_name <> ''
+          AND lower(trim(source.edition_name)) IN (
+              'director''s cut',
+              'directors cut',
+              'director cut',
+              'extended cut',
+              'extended',
+              'unrated',
+              'theatrical',
+              'theatrical cut',
+              'ultimate',
+              'ultimate cut',
+              'ultimate edition',
+              'final',
+              'final cut',
+              'special',
+              'special edition',
+              'remastered',
+              'uncut',
+              'redux',
+              'imax',
+              '导演剪辑版',
+              '加长版',
+              '未删减版',
+              '终极版',
+              '重制版',
+              '特别版'
+          )
     ) END";
 
 fn stored_identity_group_items(
@@ -1325,6 +1346,142 @@ mod tests {
             .collect::<std::collections::HashMap<_, _>>();
         assert_eq!(edition_flags.get("provider-a"), Some(&0));
         assert_eq!(edition_flags.get("provider-b"), Some(&1));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn edition_source_count_ignores_series_labels_and_non_cut_movie_variants()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (_temp_dir, database) = test_database().await?;
+        let library = LibraryService::new(database.clone())
+            .create_library("Mixed", LibraryKind::Mixed, false)
+            .await?;
+        let library_id = library.id.to_string();
+
+        // Movies: explicit cut editions still count, while release-group / quality variant labels
+        // do not block auto-merge.
+        for (id, edition) in [
+            ("movie-plain", None),
+            ("movie-variant", Some("HHWEB")),
+            ("movie-hdr", Some("HDR")),
+            ("movie-cut", Some("Extended Cut")),
+            ("movie-zh-cut", Some("导演剪辑版")),
+        ] {
+            insert_item(
+                &database,
+                &library_id,
+                id,
+                "MOVIE",
+                None,
+                None,
+                None,
+                None,
+                Some(r#"{"tmdb":"101"}"#),
+                Some(2026),
+                id,
+            )
+            .await?;
+            insert_source(&database, &format!("source-{id}"), id, edition, 1).await?;
+        }
+        let movie_key = StoredIdentityMergeCandidateKey {
+            library_id: library_id.clone(),
+            item_type: "MOVIE".to_owned(),
+            provider: Some("tmdb".to_owned()),
+            provider_id: Some("101".to_owned()),
+            sort_title: None,
+            production_year: None,
+        };
+        let movie_items = database
+            .list_provider_identity_group_items(&movie_key)
+            .await?;
+        let movie_editions = movie_items
+            .iter()
+            .map(|item| (item.id.as_str(), item.edition_source_count))
+            .collect::<std::collections::HashMap<_, _>>();
+        assert_eq!(movie_editions.get("movie-plain"), Some(&0));
+        assert_eq!(movie_editions.get("movie-variant"), Some(&0));
+        assert_eq!(movie_editions.get("movie-hdr"), Some(&0));
+        assert_eq!(movie_editions.get("movie-cut"), Some(&1));
+        assert_eq!(movie_editions.get("movie-zh-cut"), Some(&1));
+
+        // Series: episode-level edition labels (season folder labels, release group suffixes, or
+        // episode words like "Special"/"Final") never count as an independent series cut.
+        for (series_id, edition) in [
+            ("series-hdr", Some("HDR")),
+            ("series-group", Some("HHWEB")),
+            ("series-special", Some("Special")),
+        ] {
+            insert_item(
+                &database,
+                &library_id,
+                series_id,
+                "SERIES",
+                None,
+                None,
+                None,
+                None,
+                Some(r#"{"tmdb":"202"}"#),
+                Some(2026),
+                "云初令",
+            )
+            .await?;
+            let season_id = format!("{series_id}-s01");
+            insert_item(
+                &database,
+                &library_id,
+                &season_id,
+                "SEASON",
+                Some(series_id),
+                Some(series_id),
+                Some(1),
+                None,
+                None,
+                None,
+                "Season 01",
+            )
+            .await?;
+            let episode_id = format!("{series_id}-s01e01");
+            insert_item(
+                &database,
+                &library_id,
+                &episode_id,
+                "EPISODE",
+                Some(&season_id),
+                Some(series_id),
+                Some(1),
+                Some(1),
+                None,
+                None,
+                "Episode 01",
+            )
+            .await?;
+            insert_source(
+                &database,
+                &format!("source-{episode_id}"),
+                &episode_id,
+                edition,
+                1,
+            )
+            .await?;
+        }
+        let series_key = StoredIdentityMergeCandidateKey {
+            library_id: library_id.clone(),
+            item_type: "SERIES".to_owned(),
+            provider: Some("tmdb".to_owned()),
+            provider_id: Some("202".to_owned()),
+            sort_title: None,
+            production_year: None,
+        };
+        let series_items = database
+            .list_provider_identity_group_items(&series_key)
+            .await?;
+        assert_eq!(series_items.len(), 3);
+        assert!(
+            series_items
+                .iter()
+                .all(|item| item.edition_source_count == 0),
+            "series episode source labels must not veto series auto-merge: {series_items:?}"
+        );
         Ok(())
     }
 
