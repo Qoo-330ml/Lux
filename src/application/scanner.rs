@@ -91,6 +91,10 @@ pub(crate) const SUPPORTED_MOVIE_EXTENSIONS: [&str; 11] = [
     "mkv", "mp4", "strm", "ts", "m2ts", "mov", "webm", "avi", "asf", "wmv", "flv",
 ];
 
+pub fn is_supported_media_file(path: &Path) -> bool {
+    library::is_supported_movie_file(path)
+}
+
 mod jobs;
 mod library;
 mod manifest;

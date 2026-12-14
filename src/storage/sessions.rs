@@ -593,6 +593,7 @@ impl Database {
         item_id: &str,
         hidden: bool,
     ) -> Result<(), StorageError> {
+        let mut transaction = self.pool.begin().await.map_err(self.sqlx_err())?;
         self.query(
             "INSERT INTO user_item_state (user_id, item_id, hide_from_resume)
              VALUES (?, ?, ?)
@@ -604,10 +605,12 @@ impl Database {
         .bind(user_id)
         .bind(item_id)
         .bind(database_flag(hidden))
-        .execute(&self.pool)
+        .execute(&mut *transaction)
         .await
-        .map(|_| ())
-        .map_err(self.sqlx_err())
+        .map_err(self.sqlx_err())?;
+        self.refresh_user_series_next_for_item_in(&mut transaction, user_id, item_id)
+            .await?;
+        transaction.commit().await.map_err(self.sqlx_err())
     }
 
     pub(crate) async fn set_user_item_favorite(
@@ -739,8 +742,11 @@ impl Database {
                     THEN user_item_state.last_played_at
                     ELSE excluded.last_played_at END,
                 last_play_session_id = excluded.last_play_session_id,
+                hide_from_resume = 0,
                 version = user_item_state.version + CASE
-                    WHEN {same_session} AND excluded.position_ticks <= user_item_state.position_ticks
+                    WHEN {same_session}
+                         AND excluded.position_ticks <= user_item_state.position_ticks
+                         AND user_item_state.hide_from_resume = 0
                     THEN 0 ELSE 1 END
              WHERE {same_session} OR {newer_session}
              RETURNING last_play_session_id, is_played"

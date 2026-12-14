@@ -203,6 +203,16 @@ async fn repair_historical_data(database: &Database) {
         ),
         Err(error) => error!(%error, "default media source normalization failed"),
     }
+    match database
+        .repair_orphaned_media_filesystem_entries(
+            luxd::application::scanner::is_supported_media_file,
+        )
+        .await
+    {
+        Ok(0) => {}
+        Ok(repaired) => info!(repaired, "orphaned media filesystem entries cleaned up"),
+        Err(error) => error!(%error, "orphaned media filesystem entry repair failed"),
+    }
     match database.run_database_lifecycle_cleanup().await {
         Ok(Some(report)) => {
             info!(

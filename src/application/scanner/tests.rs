@@ -3668,3 +3668,366 @@ async fn season_directories_with_a_label_merge_into_multi_version_episodes()
     assert_eq!(labels, vec![Some("DV".to_owned()), Some("HDR".to_owned())]);
     Ok(())
 }
+
+#[tokio::test]
+async fn merged_series_batch_and_manifest_scans_attach_ongoing_episodes_to_primary()
+-> Result<(), Box<dyn std::error::Error>> {
+    use crate::{
+        application::{item_merge::ItemMergeService, libraries::LibraryService},
+        config::Config,
+        library::LibraryKind,
+        storage::Database,
+    };
+
+    let temp_dir = tempfile::tempdir()?;
+    let config = Config {
+        http_addr: "127.0.0.1:8097".parse()?,
+        config_dir: temp_dir.path().join("config"),
+    };
+    let root_a = temp_dir.path().join("115");
+    let root_b = temp_dir.path().join("123");
+    let show_a_s1 = root_a
+        .join("国产剧")
+        .join("云初令 (2026) {tmdb-999001}")
+        .join("Season 01");
+    let show_b_s1 = root_b
+        .join("国产剧")
+        .join("云初令 (2026) {tmdb-999001}")
+        .join("Season 01");
+    tokio::fs::create_dir_all(&show_a_s1).await?;
+    tokio::fs::create_dir_all(&show_b_s1).await?;
+    tokio::fs::write(
+        show_a_s1.join("云初令.S01E01.1080p.strm"),
+        "http://example.invalid/a/s01e01\n",
+    )
+    .await?;
+    tokio::fs::write(
+        show_a_s1.join("云初令.S01E02.1080p.strm"),
+        "http://example.invalid/a/s01e02\n",
+    )
+    .await?;
+    tokio::fs::write(
+        show_b_s1.join("云初令.S01E01.2160p-HHWEB.strm"),
+        "http://example.invalid/b/s01e01\n",
+    )
+    .await?;
+
+    let database = Database::connect(&config).await?;
+    let libraries = LibraryService::new(database.clone());
+    let library = libraries
+        .create_library("剧集", LibraryKind::Series, false)
+        .await?;
+    libraries
+        .add_root(library.id, root_a.to_str().ok_or("non-utf8 root a")?)
+        .await?;
+    libraries
+        .add_root(library.id, root_b.to_str().ok_or("non-utf8 root b")?)
+        .await?;
+
+    let scan_jobs = ScanJobService::new(database.clone());
+    let initial_job = scan_jobs.create_movie_scan_job(library.id).await?;
+    scan_jobs
+        .run_to_completion(&initial_job.id, 100, None)
+        .await?;
+
+    let library_id_text = library.id.to_string();
+    let merge_report = ItemMergeService::new(database.clone())
+        .merge_identity_duplicates(Some(&library_id_text), 10)
+        .await?;
+    assert_eq!(merge_report.groups_merged, 1);
+
+    let primary_series_id: String = sqlx::query_scalar(
+        "SELECT id FROM media_items
+         WHERE library_id = ? AND item_type = 'SERIES'
+           AND removed_at IS NULL AND merged_into_item_id IS NULL",
+    )
+    .bind(&library_id_text)
+    .fetch_one(database.pool())
+    .await?;
+
+    // Secondary root gets an overlapping episode (S01E02), a brand-new episode (S01E03),
+    // and a brand-new season (S02E01).
+    let show_b_s2 = root_b
+        .join("国产剧")
+        .join("云初令 (2026) {tmdb-999001}")
+        .join("Season 02");
+    tokio::fs::create_dir_all(&show_b_s2).await?;
+    tokio::fs::write(
+        show_b_s1.join("云初令.S01E02.2160p-HHWEB.strm"),
+        "http://example.invalid/b/s01e02\n",
+    )
+    .await?;
+    tokio::fs::write(
+        show_b_s1.join("云初令.S01E03.2160p-HHWEB.strm"),
+        "http://example.invalid/b/s01e03\n",
+    )
+    .await?;
+    tokio::fs::write(
+        show_b_s2.join("云初令.S02E01.2160p-HHWEB.strm"),
+        "http://example.invalid/b/s02e01\n",
+    )
+    .await?;
+
+    let second_job = scan_jobs.create_movie_scan_job(library.id).await?;
+    scan_jobs
+        .run_to_completion(&second_job.id, 100, None)
+        .await?;
+
+    let active_seasons: Vec<(i64, String)> = sqlx::query_as(
+        "SELECT season_number, series_id FROM media_items
+         WHERE library_id = ? AND item_type = 'SEASON'
+           AND removed_at IS NULL AND merged_into_item_id IS NULL
+         ORDER BY season_number, id",
+    )
+    .bind(&library_id_text)
+    .fetch_all(database.pool())
+    .await?;
+    assert_eq!(
+        active_seasons,
+        vec![
+            (1, primary_series_id.clone()),
+            (2, primary_series_id.clone()),
+        ],
+        "new season from merged secondary root must attach to primary series without duplicates"
+    );
+
+    let episode_sources: Vec<(i64, i64, i64, i64)> = sqlx::query_as(
+        "SELECT mi.season_number, mi.episode_number,
+                COUNT(ms.id) AS source_count,
+                SUM(CASE WHEN ms.is_default = 1 THEN 1 ELSE 0 END) AS default_count
+         FROM media_items mi
+         JOIN media_sources ms ON ms.item_id = mi.id
+         WHERE mi.library_id = ? AND mi.item_type = 'EPISODE'
+           AND mi.series_id = ? AND mi.removed_at IS NULL AND mi.merged_into_item_id IS NULL
+         GROUP BY mi.id
+         ORDER BY mi.season_number, mi.episode_number, mi.id",
+    )
+    .bind(&library_id_text)
+    .bind(&primary_series_id)
+    .fetch_all(database.pool())
+    .await?;
+    assert_eq!(
+        episode_sources,
+        vec![(1, 1, 2, 1), (1, 2, 2, 1), (1, 3, 1, 1), (2, 1, 1, 1),],
+        "overlapping and new episodes from merged secondary root must attach cleanly to primary"
+    );
+
+    // Primary root later catches up with S01E03 and S02E01; neither season nor episode may duplicate.
+    let show_a_s2 = root_a
+        .join("国产剧")
+        .join("云初令 (2026) {tmdb-999001}")
+        .join("Season 02");
+    tokio::fs::create_dir_all(&show_a_s2).await?;
+    tokio::fs::write(
+        show_a_s1.join("云初令.S01E03.1080p.strm"),
+        "http://example.invalid/a/s01e03\n",
+    )
+    .await?;
+    tokio::fs::write(
+        show_a_s2.join("云初令.S02E01.1080p.strm"),
+        "http://example.invalid/a/s02e01\n",
+    )
+    .await?;
+
+    let third_job = scan_jobs.create_movie_scan_job(library.id).await?;
+    scan_jobs
+        .run_to_completion(&third_job.id, 100, None)
+        .await?;
+
+    // Also re-scan via LibraryScanner::scan_series_library so .strm single-item rescan stays idempotent.
+    LibraryScanner::new(database.clone())
+        .scan_series_library(library.id)
+        .await?;
+
+    let final_seasons: Vec<(i64, String)> = sqlx::query_as(
+        "SELECT season_number, series_id FROM media_items
+         WHERE library_id = ? AND item_type = 'SEASON'
+           AND removed_at IS NULL AND merged_into_item_id IS NULL
+         ORDER BY season_number, id",
+    )
+    .bind(&library_id_text)
+    .fetch_all(database.pool())
+    .await?;
+    assert_eq!(
+        final_seasons,
+        vec![
+            (1, primary_series_id.clone()),
+            (2, primary_series_id.clone()),
+        ]
+    );
+
+    let final_episodes: Vec<(i64, i64, i64, i64)> = sqlx::query_as(
+        "SELECT mi.season_number, mi.episode_number,
+                COUNT(ms.id) AS source_count,
+                SUM(CASE WHEN ms.is_default = 1 THEN 1 ELSE 0 END) AS default_count
+         FROM media_items mi
+         JOIN media_sources ms ON ms.item_id = mi.id
+         WHERE mi.library_id = ? AND mi.item_type = 'EPISODE'
+           AND mi.series_id = ? AND mi.removed_at IS NULL AND mi.merged_into_item_id IS NULL
+         GROUP BY mi.id
+         ORDER BY mi.season_number, mi.episode_number, mi.id",
+    )
+    .bind(&library_id_text)
+    .bind(&primary_series_id)
+    .fetch_all(database.pool())
+    .await?;
+    assert_eq!(
+        final_episodes,
+        vec![(1, 1, 2, 1), (1, 2, 2, 1), (1, 3, 2, 1), (2, 1, 2, 1),]
+    );
+
+    let hidden_series_episodes: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM media_items
+         WHERE library_id = ? AND item_type = 'EPISODE'
+           AND series_id <> ? AND removed_at IS NULL AND merged_into_item_id IS NULL",
+    )
+    .bind(&library_id_text)
+    .bind(&primary_series_id)
+    .fetch_one(database.pool())
+    .await?;
+    assert_eq!(hidden_series_episodes, 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn merged_series_single_item_and_chained_merge_scans_avoid_duplicate_seasons_and_episodes()
+-> Result<(), Box<dyn std::error::Error>> {
+    use crate::{
+        application::{item_merge::ItemMergeService, libraries::LibraryService},
+        config::Config,
+        library::LibraryKind,
+        storage::Database,
+    };
+
+    let temp_dir = tempfile::tempdir()?;
+    let config = Config {
+        http_addr: "127.0.0.1:8097".parse()?,
+        config_dir: temp_dir.path().join("config"),
+    };
+    let root_a = temp_dir.path().join("root-a");
+    let root_b = temp_dir.path().join("root-b");
+    let root_c = temp_dir.path().join("root-c");
+    // Top-level series directory triggers `ensure_episode_hierarchy` single-item path on rescan;
+    // chained merge C -> B -> A exercises multi-hop merge resolution.
+    for (dir, file_s1, content) in [
+        (
+            root_a.join("Ongoing Show (2026)").join("Season 01"),
+            "Ongoing.Show.S01E01.mkv",
+            "a1",
+        ),
+        (
+            root_b.join("Ongoing Show (2026)").join("Season 01"),
+            "Ongoing.Show.S01E01.mkv",
+            "b1",
+        ),
+        (
+            root_c.join("Ongoing Show (2026)").join("Season 01"),
+            "Ongoing.Show.S01E01.mkv",
+            "c1",
+        ),
+    ] {
+        tokio::fs::create_dir_all(&dir).await?;
+        tokio::fs::write(dir.join(file_s1), content).await?;
+    }
+    tokio::fs::write(
+        root_a
+            .join("Ongoing Show (2026)")
+            .join("Season 01")
+            .join("Ongoing.Show.S01E02.mkv"),
+        "a2",
+    )
+    .await?;
+    let a_s2 = root_a.join("Ongoing Show (2026)").join("Season 02");
+    tokio::fs::create_dir_all(&a_s2).await?;
+    tokio::fs::write(a_s2.join("Ongoing.Show.S02E01.mkv"), "a201").await?;
+
+    let database = Database::connect(&config).await?;
+    let libraries = LibraryService::new(database.clone());
+    let library = libraries
+        .create_library("Mixed", LibraryKind::Mixed, false)
+        .await?;
+    let root_a_rec = libraries
+        .add_root(library.id, root_a.to_str().ok_or("non-utf8 root a")?)
+        .await?
+        .root;
+    let root_b_rec = libraries
+        .add_root(library.id, root_b.to_str().ok_or("non-utf8 root b")?)
+        .await?
+        .root;
+    let root_c_rec = libraries
+        .add_root(library.id, root_c.to_str().ok_or("non-utf8 root c")?)
+        .await?
+        .root;
+
+    let scanner = LibraryScanner::new(database.clone());
+    scanner.scan_mixed_library(library.id).await?;
+
+    let series_for_root = |root_id: String| {
+        let database = database.clone();
+        async move {
+            sqlx::query_scalar::<_, String>(
+                "SELECT id FROM media_items
+                 WHERE item_type = 'SERIES' AND identity_key = ?",
+            )
+            .bind(format!("series:{root_id}:Ongoing Show (2026)"))
+            .fetch_one(database.pool())
+            .await
+        }
+    };
+    let series_a = series_for_root(root_a_rec.id.to_string()).await?;
+    let series_b = series_for_root(root_b_rec.id.to_string()).await?;
+    let series_c = series_for_root(root_c_rec.id.to_string()).await?;
+
+    let merge_service = ItemMergeService::new(database.clone());
+    merge_service
+        .merge(&series_b, &[series_b.clone(), series_c.clone()])
+        .await?;
+    merge_service
+        .merge(&series_a, &[series_a.clone(), series_b.clone()])
+        .await?;
+
+    // Now Root C (two hops away from Root A!) gets overlapping S01E02 and overlapping Season 02 S02E01.
+    let c_s1 = root_c.join("Ongoing Show (2026)").join("Season 01");
+    let c_s2 = root_c.join("Ongoing Show (2026)").join("Season 02");
+    tokio::fs::create_dir_all(&c_s2).await?;
+    tokio::fs::write(c_s1.join("Ongoing.Show.S01E02.mkv"), "c2").await?;
+    tokio::fs::write(c_s2.join("Ongoing.Show.S02E01.mkv"), "c201").await?;
+
+    scanner.scan_mixed_library(library.id).await?;
+
+    let library_id_text = library.id.to_string();
+    let active_seasons: Vec<(i64, String)> = sqlx::query_as(
+        "SELECT season_number, series_id FROM media_items
+         WHERE library_id = ? AND item_type = 'SEASON'
+           AND removed_at IS NULL AND merged_into_item_id IS NULL
+         ORDER BY season_number, id",
+    )
+    .bind(&library_id_text)
+    .fetch_all(database.pool())
+    .await?;
+    assert_eq!(
+        active_seasons,
+        vec![(1, series_a.clone()), (2, series_a.clone())]
+    );
+
+    let active_episodes: Vec<(i64, i64, i64, i64)> = sqlx::query_as(
+        "SELECT mi.season_number, mi.episode_number,
+                COUNT(ms.id) AS source_count,
+                SUM(CASE WHEN ms.is_default = 1 THEN 1 ELSE 0 END) AS default_count
+         FROM media_items mi
+         JOIN media_sources ms ON ms.item_id = mi.id
+         WHERE mi.library_id = ? AND mi.item_type = 'EPISODE'
+           AND mi.series_id = ? AND mi.removed_at IS NULL AND mi.merged_into_item_id IS NULL
+         GROUP BY mi.id
+         ORDER BY mi.season_number, mi.episode_number, mi.id",
+    )
+    .bind(&library_id_text)
+    .bind(&series_a)
+    .fetch_all(database.pool())
+    .await?;
+    assert_eq!(
+        active_episodes,
+        vec![(1, 1, 3, 1), (1, 2, 2, 1), (2, 1, 2, 1),]
+    );
+    Ok(())
+}

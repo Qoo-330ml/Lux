@@ -724,7 +724,9 @@ impl LibraryScanner {
         if inferred_suffix.is_none()
             && !has_multi_part_marker(file_name)
             && !has_source_variant_marker(file_name)
-            && let Some(existing_entry) = existing_entry.as_ref()
+            && let Some(existing_entry) = existing_entry
+                .as_ref()
+                .filter(|entry| entry.item_id.is_some())
         {
             if existing_entry.fingerprint.as_deref() == Some(fingerprint.as_slice()) {
                 self.database
@@ -806,7 +808,10 @@ impl LibraryScanner {
         self.database
             .repair_movie_parent_folder(library_id_text, &root.id, &relative_path, &item_id)
             .await?;
-        if let Some(existing_entry) = existing_entry {
+        if let Some(existing_entry) = existing_entry
+            .as_ref()
+            .filter(|entry| entry.item_id.is_some())
+        {
             let reassigned = self
                 .database
                 .reassign_media_source_item(&existing_entry.id, &item_id)
@@ -864,21 +869,37 @@ impl LibraryScanner {
             return Ok(report);
         }
 
-        let entry_id = FilesystemEntryId::new().to_string();
-        self.database
-            .insert_filesystem_entry(NewFilesystemEntry {
-                id: &entry_id,
-                library_root_id: &root.id,
-                relative_path: &relative_path,
-                entry_kind: "FILE",
-                size,
-                modified_at,
-                device,
-                inode,
-                fingerprint: &fingerprint,
-                last_seen_generation: generation,
-            })
-            .await?;
+        let entry_id = if let Some(orphan_entry) = existing_entry {
+            self.database
+                .update_filesystem_entry(FilesystemEntryUpdate {
+                    id: &orphan_entry.id,
+                    size,
+                    modified_at,
+                    fingerprint: &fingerprint,
+                    device,
+                    inode,
+                    last_seen_generation: generation,
+                })
+                .await?;
+            orphan_entry.id
+        } else {
+            let entry_id = FilesystemEntryId::new().to_string();
+            self.database
+                .insert_filesystem_entry(NewFilesystemEntry {
+                    id: &entry_id,
+                    library_root_id: &root.id,
+                    relative_path: &relative_path,
+                    entry_kind: "FILE",
+                    size,
+                    modified_at,
+                    device,
+                    inode,
+                    fingerprint: &fingerprint,
+                    last_seen_generation: generation,
+                })
+                .await?;
+            entry_id
+        };
         let source_id = SourceId::new().to_string();
         let container = path
             .extension()

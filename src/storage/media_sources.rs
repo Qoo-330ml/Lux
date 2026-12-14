@@ -571,14 +571,19 @@ impl Database {
             return Ok(true);
         }
         let source_placeholders = sql_placeholders(source_pairs.len());
-        let mut lookup = self.query_as::<(String, String, Option<String>, Option<String>)>(
-            sqlx::AssertSqlSafe(format!(
-                "SELECT ms.id, ms.item_id, old_item.parent_id, old_item.series_id
-                 FROM media_sources ms
-                 JOIN media_items old_item ON old_item.id = ms.item_id
-                 WHERE ms.id IN ({source_placeholders})"
-            )),
-        );
+        let mut lookup = self.query_as::<(
+            String,
+            String,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+        )>(sqlx::AssertSqlSafe(format!(
+            "SELECT ms.id, ms.item_id, old_item.parent_id, old_item.series_id,
+                    ms.filesystem_entry_id
+             FROM media_sources ms
+             JOIN media_items old_item ON old_item.id = ms.item_id
+             WHERE ms.id IN ({source_placeholders})"
+        )));
         for (_, source_id) in source_pairs {
             lookup = lookup.bind(source_id);
         }
@@ -588,9 +593,11 @@ impl Database {
             .map_err(self.sqlx_err())?;
         let requested_pairs = source_pairs.iter().copied().collect::<HashSet<_>>();
         if rows.len() != source_pairs.len()
-            || rows.iter().any(|(stored_source_id, stored_item_id, _, _)| {
-                !requested_pairs.contains(&(stored_item_id.as_str(), stored_source_id.as_str()))
-            })
+            || rows
+                .iter()
+                .any(|(stored_source_id, stored_item_id, _, _, _)| {
+                    !requested_pairs.contains(&(stored_item_id.as_str(), stored_source_id.as_str()))
+                })
         {
             return Ok(false);
         }
@@ -598,13 +605,17 @@ impl Database {
         let mut item_ids = HashSet::with_capacity(rows.len());
         let mut parent_ids = HashSet::with_capacity(rows.len());
         let mut series_ids = HashSet::with_capacity(rows.len());
-        for (_, old_item_id, parent_id, series_id) in rows {
+        let mut filesystem_entry_ids = HashSet::with_capacity(rows.len());
+        for (_, old_item_id, parent_id, series_id, filesystem_entry_id) in rows {
             item_ids.insert(old_item_id);
             if let Some(parent_id) = parent_id {
                 parent_ids.insert(parent_id);
             }
             if let Some(series_id) = series_id {
                 series_ids.insert(series_id);
+            }
+            if let Some(filesystem_entry_id) = filesystem_entry_id {
+                filesystem_entry_ids.insert(filesystem_entry_id);
             }
         }
 
@@ -623,6 +634,19 @@ impl Database {
             .map_err(self.sqlx_err())?;
         if usize::try_from(deleted.rows_affected()).unwrap_or(usize::MAX) != source_pairs.len() {
             return Ok(false);
+        }
+        if !filesystem_entry_ids.is_empty() {
+            let entry_placeholders = sql_placeholders(filesystem_entry_ids.len());
+            let mut delete_entries = self.query(sqlx::AssertSqlSafe(format!(
+                "DELETE FROM filesystem_entries WHERE id IN ({entry_placeholders})"
+            )));
+            for entry_id in &filesystem_entry_ids {
+                delete_entries = delete_entries.bind(entry_id);
+            }
+            delete_entries
+                .execute(&mut **transaction)
+                .await
+                .map_err(self.sqlx_err())?;
         }
         self.mark_media_items_removed_in_transaction(transaction, &item_ids)
             .await?;

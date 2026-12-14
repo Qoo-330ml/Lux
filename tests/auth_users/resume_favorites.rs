@@ -1472,6 +1472,341 @@ async fn watch_history_lists_the_users_played_items_newest_first()
     Ok(())
 }
 
+#[tokio::test]
+async fn lux_web_can_remove_items_from_continue_watching_and_refresh_series_pointers()
+-> Result<(), Box<dyn std::error::Error>> {
+    let temp_dir = tempfile::tempdir()?;
+    let config = Config {
+        http_addr: "127.0.0.1:8097".parse()?,
+        config_dir: temp_dir.path().join("config"),
+    };
+    let database = Database::connect(&config).await?;
+    let setup = SetupService::new(database.clone())?;
+    let admin = setup.complete("Admin", "Admin", "correct password").await?;
+    let viewer = UserStore::new(database.clone())?
+        .create_user("viewer", "Viewer", "viewer password", false)
+        .await?;
+
+    let libraries = LibraryService::new(database.clone());
+    let movie_lib = libraries
+        .create_library("Movies", LibraryKind::Movie, false)
+        .await?;
+    let series_lib = libraries
+        .create_library("Shows", LibraryKind::Series, false)
+        .await?;
+    let restricted_lib = libraries
+        .create_library("Restricted", LibraryKind::Movie, false)
+        .await?;
+
+    sqlx::query("UPDATE users SET library_access_mode = 'SELECTED' WHERE id = ?")
+        .bind(viewer.id.to_string())
+        .execute(database.pool())
+        .await?;
+    for lib_id in [movie_lib.id, series_lib.id] {
+        sqlx::query(
+            "INSERT INTO user_library_access (user_id, library_id, can_view) VALUES (?, ?, 1)",
+        )
+        .bind(viewer.id.to_string())
+        .bind(lib_id.to_string())
+        .execute(database.pool())
+        .await?;
+    }
+
+    let movie_root = temp_dir.path().join("Movies");
+    let series_root = temp_dir.path().join("Shows");
+    let restricted_root = temp_dir.path().join("Restricted");
+    tokio::fs::create_dir_all(&movie_root).await?;
+    tokio::fs::create_dir_all(series_root.join("Demo Show").join("Season 1")).await?;
+    tokio::fs::create_dir_all(&restricted_root).await?;
+    tokio::fs::write(movie_root.join("Alpha.Movie.2024.mkv"), b"alpha").await?;
+    tokio::fs::write(
+        series_root
+            .join("Demo Show")
+            .join("Season 1")
+            .join("Demo.Show.S01E01.mkv"),
+        b"ep1",
+    )
+    .await?;
+    tokio::fs::write(restricted_root.join("Secret.Movie.2024.mkv"), b"secret").await?;
+
+    libraries
+        .add_root(movie_lib.id, movie_root.to_str().ok_or("non-utf8")?)
+        .await?;
+    libraries
+        .add_root(series_lib.id, series_root.to_str().ok_or("non-utf8")?)
+        .await?;
+    libraries
+        .add_root(
+            restricted_lib.id,
+            restricted_root.to_str().ok_or("non-utf8")?,
+        )
+        .await?;
+
+    let scanner = LibraryScanner::new(database.clone());
+    scanner.scan_movie_library(movie_lib.id).await?;
+    let jobs = ScanJobService::new(database.clone());
+    let series_job = jobs.create_movie_scan_job(series_lib.id).await?;
+    jobs.run_to_completion(&series_job.id, 100, None).await?;
+    scanner.scan_movie_library(restricted_lib.id).await?;
+
+    let movie_id: String =
+        sqlx::query_scalar("SELECT id FROM media_items WHERE title = 'Alpha Movie'")
+            .fetch_one(database.pool())
+            .await?;
+    let (episode_id, series_id): (String, String) = sqlx::query_as(
+        "SELECT id, series_id FROM media_items
+         WHERE library_id = ? AND item_type = 'EPISODE' LIMIT 1",
+    )
+    .bind(series_lib.id.to_string())
+    .fetch_one(database.pool())
+    .await?;
+    let restricted_id: String =
+        sqlx::query_scalar("SELECT id FROM media_items WHERE title = 'Secret Movie'")
+            .fetch_one(database.pool())
+            .await?;
+
+    sqlx::query("UPDATE media_sources SET duration_ticks = 2000000000 WHERE item_id IN (?, ?, ?)")
+        .bind(&movie_id)
+        .bind(&episode_id)
+        .bind(&restricted_id)
+        .execute(database.pool())
+        .await?;
+    sqlx::query("UPDATE media_items SET runtime_ticks = 2000000000 WHERE id IN (?, ?, ?)")
+        .bind(&movie_id)
+        .bind(&episode_id)
+        .bind(&restricted_id)
+        .execute(database.pool())
+        .await?;
+
+    let admin_id = admin.id.to_string();
+    let viewer_id = viewer.id.to_string();
+    for user_id in [&admin_id, &viewer_id] {
+        sqlx::query(
+            "INSERT INTO user_item_state (user_id, item_id, position_ticks, is_favorite, last_played_at)
+             VALUES (?, ?, 1300000000, 1, 1800000000), (?, ?, 1300000000, 0, 1800000100)",
+        )
+        .bind(user_id)
+        .bind(&movie_id)
+        .bind(user_id)
+        .bind(&episode_id)
+        .execute(database.pool())
+        .await?;
+    }
+
+    let auth = WebAuthService::new(database.clone())?;
+    let emby_auth = EmbyAuthService::new(database.clone())?;
+    let app = app_with_state(AppState::ready(
+        config,
+        database.clone(),
+        setup,
+        auth,
+        emby_auth,
+    ));
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let address = listener.local_addr()?;
+    let server = tokio::spawn(async move { axum::serve(listener, app).await });
+    let base_url = format!("http://{address}");
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .build()
+        .expect("test client");
+
+    // 1) Anonymous request is rejected with 401.
+    let unauth = client
+        .delete(format!("{base_url}/api/v1/continue-watching/{movie_id}"))
+        .send()
+        .await?;
+    assert_eq!(unauth.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+    let admin_login = client
+        .post(format!("{base_url}/api/v1/auth/login"))
+        .json(&json!({ "username": "admin", "password": "correct password" }))
+        .send()
+        .await?;
+    let admin_session = cookie_value(&admin_login, "lux_session")?;
+    let admin_csrf = cookie_value(&admin_login, "lux_csrf")?;
+    let admin_cookie = format!("lux_session={admin_session}; lux_csrf={admin_csrf}");
+
+    let viewer_login = client
+        .post(format!("{base_url}/api/v1/auth/login"))
+        .json(&json!({ "username": "viewer", "password": "viewer password" }))
+        .send()
+        .await?;
+    let viewer_session = cookie_value(&viewer_login, "lux_session")?;
+    let viewer_csrf = cookie_value(&viewer_login, "lux_csrf")?;
+    let viewer_cookie = format!("lux_session={viewer_session}; lux_csrf={viewer_csrf}");
+
+    // Report progress on the episode so user_series_next has a live derived pointer.
+    let ep_progress = client
+        .post(format!("{base_url}/api/v1/items/{episode_id}/progress"))
+        .header(COOKIE, &admin_cookie)
+        .header("X-CSRF-Token", &admin_csrf)
+        .json(&json!({
+            "positionTicks": 1_300_000_000_i64,
+            "durationTicks": 2_000_000_000_i64,
+            "state": "PAUSED"
+        }))
+        .send()
+        .await?;
+    assert_eq!(ep_progress.status(), reqwest::StatusCode::NO_CONTENT);
+
+    let pointer_before: Option<String> = sqlx::query_scalar(
+        "SELECT next_item_id FROM user_series_next WHERE user_id = ? AND series_id = ?",
+    )
+    .bind(&admin_id)
+    .bind(&series_id)
+    .fetch_optional(database.pool())
+    .await?;
+    assert_eq!(pointer_before.as_deref(), Some(episode_id.as_str()));
+
+    // 2) Missing CSRF token is rejected with 403.
+    let missing_csrf = client
+        .delete(format!("{base_url}/api/v1/continue-watching/{movie_id}"))
+        .header(COOKIE, &admin_cookie)
+        .send()
+        .await?;
+    assert_eq!(missing_csrf.status(), reqwest::StatusCode::FORBIDDEN);
+
+    // 3) Restricted item and unknown item return 404.
+    let denied = client
+        .delete(format!(
+            "{base_url}/api/v1/continue-watching/{restricted_id}"
+        ))
+        .header(COOKIE, &viewer_cookie)
+        .header("X-CSRF-Token", &viewer_csrf)
+        .send()
+        .await?;
+    assert_eq!(denied.status(), reqwest::StatusCode::NOT_FOUND);
+
+    let missing = client
+        .delete(format!(
+            "{base_url}/api/v1/continue-watching/{}",
+            uuid::Uuid::now_v7()
+        ))
+        .header(COOKIE, &admin_cookie)
+        .header("X-CSRF-Token", &admin_csrf)
+        .send()
+        .await?;
+    assert_eq!(missing.status(), reqwest::StatusCode::NOT_FOUND);
+
+    // 4) Admin removes the movie (idempotent) without losing watch history or affecting viewer.
+    for _ in 0..2 {
+        let removed = client
+            .delete(format!("{base_url}/api/v1/continue-watching/{movie_id}"))
+            .header(COOKIE, &admin_cookie)
+            .header("X-CSRF-Token", &admin_csrf)
+            .send()
+            .await?;
+        assert_eq!(removed.status(), reqwest::StatusCode::NO_CONTENT);
+    }
+
+    let admin_cw = client
+        .get(format!(
+            "{base_url}/api/v1/continue-watching?page=1&pageSize=10"
+        ))
+        .header(COOKIE, &admin_cookie)
+        .send()
+        .await?
+        .json::<Value>()
+        .await?;
+    assert_eq!(admin_cw["total"], 1);
+    assert_eq!(admin_cw["items"][0]["id"], episode_id);
+
+    let admin_history = client
+        .get(format!(
+            "{base_url}/api/v1/watch-history?page=1&pageSize=10"
+        ))
+        .header(COOKIE, &admin_cookie)
+        .send()
+        .await?
+        .json::<Value>()
+        .await?;
+    let history_ids: Vec<&str> = admin_history["items"]
+        .as_array()
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|item| item["id"].as_str())
+                .collect()
+        })
+        .unwrap_or_default();
+    assert!(history_ids.contains(&movie_id.as_str()));
+
+    let viewer_cw = client
+        .get(format!(
+            "{base_url}/api/v1/continue-watching?page=1&pageSize=10"
+        ))
+        .header(COOKIE, &viewer_cookie)
+        .send()
+        .await?
+        .json::<Value>()
+        .await?;
+    assert_eq!(viewer_cw["total"], 2);
+
+    // 5) Admin removes the episode and user_series_next pointer is refreshed immediately.
+    let removed_ep = client
+        .delete(format!("{base_url}/api/v1/continue-watching/{episode_id}"))
+        .header(COOKIE, &admin_cookie)
+        .header("X-CSRF-Token", &admin_csrf)
+        .send()
+        .await?;
+    assert_eq!(removed_ep.status(), reqwest::StatusCode::NO_CONTENT);
+
+    let admin_cw_after_ep = client
+        .get(format!(
+            "{base_url}/api/v1/continue-watching?page=1&pageSize=10"
+        ))
+        .header(COOKIE, &admin_cookie)
+        .send()
+        .await?
+        .json::<Value>()
+        .await?;
+    assert_eq!(admin_cw_after_ep["total"], 0);
+    assert_eq!(admin_cw_after_ep["items"].as_array().map(Vec::len), Some(0));
+
+    let pointer_after: Option<String> = sqlx::query_scalar(
+        "SELECT next_item_id FROM user_series_next WHERE user_id = ? AND series_id = ?",
+    )
+    .bind(&admin_id)
+    .bind(&series_id)
+    .fetch_optional(database.pool())
+    .await?;
+    assert_eq!(
+        pointer_after, None,
+        "hiding the only in-progress episode must clear the derived user_series_next pointer"
+    );
+
+    // 6) Resuming playback later automatically un-hides the item from continue-watching.
+    let resumed = client
+        .post(format!("{base_url}/api/v1/items/{movie_id}/progress"))
+        .header(COOKIE, &admin_cookie)
+        .header("X-CSRF-Token", &admin_csrf)
+        .json(&json!({
+            "positionTicks": 1_400_000_000_i64,
+            "durationTicks": 2_000_000_000_i64,
+            "state": "PAUSED"
+        }))
+        .send()
+        .await?;
+    assert_eq!(resumed.status(), reqwest::StatusCode::NO_CONTENT);
+
+    let admin_cw_restored = client
+        .get(format!(
+            "{base_url}/api/v1/continue-watching?page=1&pageSize=10"
+        ))
+        .header(COOKIE, &admin_cookie)
+        .send()
+        .await?
+        .json::<Value>()
+        .await?;
+    assert_eq!(admin_cw_restored["total"], 1);
+    assert_eq!(admin_cw_restored["items"][0]["id"], movie_id);
+
+    server.abort();
+    database.close().await;
+    Ok(())
+}
+
 fn cookie_value(
     response: &reqwest::Response,
     name: &str,

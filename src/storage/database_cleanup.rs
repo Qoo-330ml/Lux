@@ -3,6 +3,8 @@ use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
 const DATABASE_CLEANUP_MARKER: &str = "database_lifecycle_cleanup_v1";
 const MEDIA_SOURCE_DEFAULT_REPAIR_MARKER: &str = "startup_repair_media_source_defaults_v1";
+const ORPHANED_MEDIA_FILESYSTEM_ENTRY_REPAIR_MARKER: &str =
+    "startup_repair_orphaned_media_filesystem_entries_v1";
 const DATABASE_CLEANUP_PENDING: &str = "PENDING";
 const DATABASE_CLEANUP_RUNNING: &str = "RUNNING";
 const DATABASE_CLEANUP_COMPLETED: &str = "COMPLETED";
@@ -1699,6 +1701,79 @@ impl Database {
         if repaired > 0 {
             self.signal_outbox_consumers();
         }
+        Ok(repaired)
+    }
+
+    /// Removes orphaned media-file rows from `filesystem_entries` left behind when an earlier
+    /// version deleted `media_sources` without deleting their matching `filesystem_entries`.
+    /// Sidecar files (NFOs, subtitles, artwork) intentionally have no `media_sources` row and are
+    /// kept intact via `is_media_path`.
+    pub async fn repair_orphaned_media_filesystem_entries<F>(
+        &self,
+        is_media_path: F,
+    ) -> Result<u64, StorageError>
+    where
+        F: Fn(&std::path::Path) -> bool,
+    {
+        if self
+            .startup_repair_completed(ORPHANED_MEDIA_FILESYSTEM_ENTRY_REPAIR_MARKER)
+            .await?
+        {
+            return Ok(0);
+        }
+        let mut cursor = String::new();
+        let mut repaired = 0_u64;
+        loop {
+            let candidates: Vec<(String, String)> = self
+                .query_as(
+                    "SELECT fe.id, fe.relative_path
+                     FROM filesystem_entries fe
+                     WHERE fe.entry_kind = 'FILE'
+                       AND fe.id > ?
+                       AND NOT EXISTS (
+                           SELECT 1 FROM media_sources ms
+                           WHERE ms.filesystem_entry_id = fe.id
+                       )
+                     ORDER BY fe.id
+                     LIMIT ?",
+                )
+                .bind(&cursor)
+                .bind(SOURCE_DEFAULT_REPAIR_BATCH_SIZE)
+                .fetch_all(&self.pool)
+                .await
+                .map_err(self.sqlx_err())?;
+            if candidates.is_empty() {
+                break;
+            }
+            if let Some((last_id, _)) = candidates.last() {
+                cursor = last_id.clone();
+            }
+            let orphan_ids: Vec<&str> = candidates
+                .iter()
+                .filter(|(_, relative_path)| is_media_path(std::path::Path::new(relative_path)))
+                .map(|(id, _)| id.as_str())
+                .collect();
+            if !orphan_ids.is_empty() {
+                let placeholders = sql_placeholders(orphan_ids.len());
+                let mut delete = self.query(sqlx::AssertSqlSafe(format!(
+                    "DELETE FROM filesystem_entries WHERE id IN ({placeholders})"
+                )));
+                for id in &orphan_ids {
+                    delete = delete.bind(id);
+                }
+                let deleted = delete
+                    .execute(&self.pool)
+                    .await
+                    .map_err(self.sqlx_err())?
+                    .rows_affected();
+                repaired = repaired.saturating_add(deleted);
+            }
+            if candidates.len() < usize::try_from(SOURCE_DEFAULT_REPAIR_BATCH_SIZE).unwrap_or(500) {
+                break;
+            }
+        }
+        self.mark_startup_repair_completed(ORPHANED_MEDIA_FILESYSTEM_ENTRY_REPAIR_MARKER)
+            .await?;
         Ok(repaired)
     }
 

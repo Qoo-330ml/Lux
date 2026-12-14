@@ -1259,4 +1259,80 @@ describe("HomePage shelves", () => {
     });
     expect(heroSlidesTracker).not.toHaveBeenCalled();
   });
+
+  it("optimistically removes a continue-watching item and rolls back on failure", async () => {
+    const firstItem = {
+      id: "cw-1",
+      title: "第一部电影",
+      itemType: "MOVIE" as const,
+      runtimeTicks: 72_000_000_000,
+      userData: { positionTicks: 18_000_000_000 },
+    };
+    const secondItem = {
+      id: "cw-2",
+      title: "第二部电影",
+      itemType: "MOVIE" as const,
+      runtimeTicks: 72_000_000_000,
+      userData: { positionTicks: 24_000_000_000 },
+    };
+    mockHomeSections({
+      libraries: [],
+      recommended: [],
+      continueWatching: [firstItem, secondItem],
+      continueWatchingTotal: 2,
+    });
+    const removeSpy = vi.spyOn(api, "removeContinueWatching")
+      .mockResolvedValueOnce(undefined)
+      .mockRejectedValueOnce(new Error("网络异常"));
+
+    container = document.createElement("div");
+    document.body.append(container);
+    root = createRoot(container);
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+
+    await act(async () => {
+      root?.render(
+        <QueryClientProvider client={queryClient}>
+          <MemoryRouter>
+            <HomePage user={user} />
+          </MemoryRouter>
+        </QueryClientProvider>,
+      );
+    });
+    await waitForHomeUpdate(() => {
+      expect(container?.querySelectorAll(".lux-continue-card")).toHaveLength(2);
+    });
+
+    // Update mock so refetch after first removal reflects the server state.
+    vi.spyOn(api, "homeContinueWatching").mockResolvedValue({
+      items: [secondItem],
+      total: 1,
+    });
+
+    const firstRemove = container.querySelector<HTMLButtonElement>(
+      'button[aria-label="从继续观看移除 第一部电影"]',
+    );
+    expect(firstRemove).not.toBeNull();
+    await act(async () => {
+      firstRemove?.click();
+    });
+    expect(removeSpy).toHaveBeenCalledWith("cw-1");
+    await waitForHomeUpdate(() => {
+      expect(container?.querySelectorAll(".lux-continue-card")).toHaveLength(1);
+      expect(container?.querySelector(".lux-continue-card")?.textContent).toContain("第二部电影");
+    });
+
+    // Second removal fails: item should roll back and display an alert.
+    const secondRemove = container.querySelector<HTMLButtonElement>(
+      'button[aria-label="从继续观看移除 第二部电影"]',
+    );
+    expect(secondRemove).not.toBeNull();
+    await act(async () => {
+      secondRemove?.click();
+    });
+    await waitForHomeUpdate(() => {
+      expect(container?.querySelectorAll(".lux-continue-card")).toHaveLength(1);
+      expect(container?.querySelector('[role="alert"]')?.textContent).toContain("网络异常");
+    });
+  });
 });

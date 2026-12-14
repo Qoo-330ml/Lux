@@ -61,6 +61,7 @@
   .lux-media-card { flex-basis: 150px; }
   .lux-media-card-landscape { flex-basis: 260px; }
   .lux-continue-card { flex-basis: 260px; }
+  .lux-continue-card-shell { flex-basis: 260px; }
   :root { --lux-header-height: calc(90px + max(0px, calc(env(safe-area-inset-top) - 18px))); --lux-page-top: calc(114px + max(0px, calc(env(safe-area-inset-top) - 18px))); }
   
   
@@ -299,6 +300,7 @@
   .lux-media-art-shell.is-touch-hovered > .lux-media-actions, .lux-media-art-shell:focus-within > .lux-media-actions { opacity: 1; pointer-events: auto; transform: none; }
   .lux-library-card-cover-shell:not(.is-touch-hovered):not(:focus-within) .lux-library-card-menu-trigger:not(:focus-visible):not([aria-expanded="true"]) { opacity: 0; pointer-events: none; transform: translateY(3px); }
   .lux-library-card-cover-shell.is-touch-hovered .lux-library-card-menu-trigger, .lux-library-card-menu-trigger:focus-visible, .lux-library-card-menu-trigger[aria-expanded="true"] { opacity: 1; pointer-events: auto; transform: none; }
+  .lux-continue-remove { opacity: .92; pointer-events: auto; }
 }
 
 @media (pointer: coarse) {

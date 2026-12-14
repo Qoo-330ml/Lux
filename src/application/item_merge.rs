@@ -174,9 +174,24 @@ impl ItemMergeService {
         if items.len() < 2 {
             return Ok(());
         }
-        // Explicit editions (Director's Cut, Extended, ...) stay independent logic items.
-        if items.iter().any(|item| item.edition_source_count > 0) {
-            report.groups_skipped += 1;
+        // Explicit cut editions (Director's Cut, Extended Cut, ...) stay independent logic items,
+        // while the remaining standard duplicates in the same group still converge.
+        let mut skipped_explicit_edition = false;
+        let items = items
+            .into_iter()
+            .filter(|item| {
+                if item.edition_source_count > 0 {
+                    skipped_explicit_edition = true;
+                    false
+                } else {
+                    true
+                }
+            })
+            .collect::<Vec<_>>();
+        if items.len() < 2 {
+            if skipped_explicit_edition {
+                report.groups_skipped += 1;
+            }
             return Ok(());
         }
         // Provider IDs come from sidecar NFOs that may point at another film. The folder year is
@@ -650,6 +665,141 @@ mod tests {
         assert_eq!(report.groups_merged, 0);
         assert!(report.groups_skipped >= 1);
         assert_eq!(merged_into(&database, "extended").await?, None);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn explicit_edition_does_not_block_standard_duplicates_in_the_same_group()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (_temp_dir, database) = test_database().await?;
+        let library = LibraryService::new(database.clone())
+            .create_library("Movies", LibraryKind::Movie, false)
+            .await?;
+        let library_id = library.id.to_string();
+        let provider = Some(r#"{"tmdb":"13"}"#);
+        for (id, edition) in [
+            ("theatrical-a", None),
+            ("theatrical-b", Some("HHWEB")),
+            ("extended", Some("Extended Cut")),
+        ] {
+            insert_item(
+                &database,
+                &library_id,
+                id,
+                "MOVIE",
+                None,
+                None,
+                None,
+                None,
+                "Cut Movie",
+                Some(2024),
+                provider,
+            )
+            .await?;
+            insert_source(&database, &format!("source-{id}"), id, edition).await?;
+        }
+
+        let service = ItemMergeService::new(database.clone());
+        let report = service.merge_identity_duplicates(None, 10).await?;
+        assert_eq!(report.groups_merged, 1);
+        assert_eq!(report.items_merged, 1);
+        assert_eq!(
+            merged_into(&database, "theatrical-b").await?.as_deref(),
+            Some("theatrical-a")
+        );
+        assert_eq!(merged_into(&database, "extended").await?, None);
+
+        let second = service.merge_identity_duplicates(None, 10).await?;
+        assert_eq!(second.groups_merged, 0);
+        assert_eq!(merged_into(&database, "extended").await?, None);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn series_with_episode_edition_labels_still_auto_merge()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (_temp_dir, database) = test_database().await?;
+        let library = LibraryService::new(database.clone())
+            .create_library("Shows", LibraryKind::Series, false)
+            .await?;
+        let library_id = library.id.to_string();
+        let provider = Some(r#"{"tmdb":"88"}"#);
+        for (series_id, edition) in [
+            ("series-a", Some("HDR")),
+            ("series-b", Some("HHWEB")),
+            ("series-c", Some("Special")),
+        ] {
+            insert_item(
+                &database,
+                &library_id,
+                series_id,
+                "SERIES",
+                None,
+                None,
+                None,
+                None,
+                "云初令",
+                Some(2026),
+                provider,
+            )
+            .await?;
+            let season_id = format!("{series_id}-season-1");
+            insert_item(
+                &database,
+                &library_id,
+                &season_id,
+                "SEASON",
+                Some(series_id),
+                Some(series_id),
+                Some(1),
+                None,
+                "Season 01",
+                None,
+                None,
+            )
+            .await?;
+            let episode_id = format!("{series_id}-s01e01");
+            insert_item(
+                &database,
+                &library_id,
+                &episode_id,
+                "EPISODE",
+                Some(&season_id),
+                Some(series_id),
+                Some(1),
+                Some(1),
+                "第 1 集",
+                None,
+                None,
+            )
+            .await?;
+            insert_source(
+                &database,
+                &format!("{episode_id}-source"),
+                &episode_id,
+                edition,
+            )
+            .await?;
+        }
+
+        let service = ItemMergeService::new(database.clone());
+        let report = service.merge_identity_duplicates(None, 10).await?;
+        assert_eq!(report.groups_merged, 1);
+        assert_eq!(report.items_merged, 2);
+        assert_eq!(
+            merged_into(&database, "series-b").await?.as_deref(),
+            Some("series-a")
+        );
+        assert_eq!(
+            merged_into(&database, "series-c").await?.as_deref(),
+            Some("series-a")
+        );
+        let episode_sources: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM media_sources WHERE item_id = 'series-a-s01e01'",
+        )
+        .fetch_one(database.pool())
+        .await?;
+        assert_eq!(episode_sources, 3);
         Ok(())
     }
 

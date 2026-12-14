@@ -1187,7 +1187,10 @@ impl LibraryScanner {
         let ensured = self
             .ensure_episode_hierarchy(library_id_text, root, &relative_path, &parsed, &hierarchy)
             .await?;
-        if let Some(existing_entry) = existing_entry {
+        if let Some(existing_entry) = existing_entry
+            .as_ref()
+            .filter(|entry| entry.item_id.is_some())
+        {
             let hierarchy_changed = self
                 .database
                 .reassign_media_source_item(&existing_entry.id, &ensured.episode_id)
@@ -1251,21 +1254,37 @@ impl LibraryScanner {
             });
         }
 
-        let entry_id = FilesystemEntryId::new().to_string();
-        self.database
-            .insert_filesystem_entry(NewFilesystemEntry {
-                id: &entry_id,
-                library_root_id: &root.id,
-                relative_path: &relative_path,
-                entry_kind: "FILE",
-                size,
-                modified_at,
-                device,
-                inode,
-                fingerprint: &fingerprint,
-                last_seen_generation: generation,
-            })
-            .await?;
+        let entry_id = if let Some(orphan_entry) = existing_entry {
+            self.database
+                .update_filesystem_entry(FilesystemEntryUpdate {
+                    id: &orphan_entry.id,
+                    size,
+                    modified_at,
+                    fingerprint: &fingerprint,
+                    device,
+                    inode,
+                    last_seen_generation: generation,
+                })
+                .await?;
+            orphan_entry.id
+        } else {
+            let entry_id = FilesystemEntryId::new().to_string();
+            self.database
+                .insert_filesystem_entry(NewFilesystemEntry {
+                    id: &entry_id,
+                    library_root_id: &root.id,
+                    relative_path: &relative_path,
+                    entry_kind: "FILE",
+                    size,
+                    modified_at,
+                    device,
+                    inode,
+                    fingerprint: &fingerprint,
+                    last_seen_generation: generation,
+                })
+                .await?;
+            entry_id
+        };
         let source_id = SourceId::new().to_string();
         let container = path
             .extension()
@@ -1392,7 +1411,10 @@ impl LibraryScanner {
                 .await?
             }
         };
-        if let Some(existing_entry) = existing_entry {
+        if let Some(existing_entry) = existing_entry
+            .as_ref()
+            .filter(|entry| entry.item_id.is_some())
+        {
             if existing_entry.fingerprint.as_deref() == Some(fingerprint.as_slice()) {
                 let expected_parent_identity =
                     movie_parent_folder_identity(&root.id, &relative_path);
@@ -1477,45 +1499,71 @@ impl LibraryScanner {
             root.id,
             relative_path
         );
-        let item_id = ItemId::new().to_string();
-        self.database
-            .insert_hierarchy_item(NewHierarchyItem {
-                id: &item_id,
-                library_id: library_id_text,
-                item_type: if home_video { "VIDEO" } else { "UNRESOLVED" },
-                parent_id: None,
-                series_id: None,
-                season_number: None,
-                episode_number: None,
-                absolute_number: None,
-                title: &title,
-                sort_title: &sort_title,
-                original_title: Some(&title),
-                production_year: None,
-                provider_ids_json: None,
-                identification_status: if home_video {
-                    "LOCAL_CONFIRMED"
-                } else {
-                    "PENDING"
-                },
-                identity_key: &identity_key,
-            })
-            .await?;
-        let entry_id = FilesystemEntryId::new().to_string();
-        self.database
-            .insert_filesystem_entry(NewFilesystemEntry {
-                id: &entry_id,
-                library_root_id: &root.id,
-                relative_path: &relative_path,
-                entry_kind: "FILE",
-                size,
-                modified_at,
-                device,
-                inode,
-                fingerprint: &fingerprint,
-                last_seen_generation: generation,
-            })
-            .await?;
+        let (item_id, created_item) = if let Some(existing_item) = self
+            .database
+            .find_media_item_by_identity(&identity_key)
+            .await?
+        {
+            self.database.restore_media_item(&existing_item.id).await?;
+            (existing_item.id, false)
+        } else {
+            let item_id = ItemId::new().to_string();
+            self.database
+                .insert_hierarchy_item(NewHierarchyItem {
+                    id: &item_id,
+                    library_id: library_id_text,
+                    item_type: if home_video { "VIDEO" } else { "UNRESOLVED" },
+                    parent_id: None,
+                    series_id: None,
+                    season_number: None,
+                    episode_number: None,
+                    absolute_number: None,
+                    title: &title,
+                    sort_title: &sort_title,
+                    original_title: Some(&title),
+                    production_year: None,
+                    provider_ids_json: None,
+                    identification_status: if home_video {
+                        "LOCAL_CONFIRMED"
+                    } else {
+                        "PENDING"
+                    },
+                    identity_key: &identity_key,
+                })
+                .await?;
+            (item_id, true)
+        };
+        let entry_id = if let Some(orphan_entry) = existing_entry {
+            self.database
+                .update_filesystem_entry(FilesystemEntryUpdate {
+                    id: &orphan_entry.id,
+                    size,
+                    modified_at,
+                    fingerprint: &fingerprint,
+                    device,
+                    inode,
+                    last_seen_generation: generation,
+                })
+                .await?;
+            orphan_entry.id
+        } else {
+            let entry_id = FilesystemEntryId::new().to_string();
+            self.database
+                .insert_filesystem_entry(NewFilesystemEntry {
+                    id: &entry_id,
+                    library_root_id: &root.id,
+                    relative_path: &relative_path,
+                    entry_kind: "FILE",
+                    size,
+                    modified_at,
+                    device,
+                    inode,
+                    fingerprint: &fingerprint,
+                    last_seen_generation: generation,
+                })
+                .await?;
+            entry_id
+        };
         let source_id = SourceId::new().to_string();
         let container = path
             .extension()
@@ -1542,17 +1590,17 @@ impl LibraryScanner {
             .await?;
         Ok(ScanReport {
             discovered_files: 1,
-            created_items: 1,
+            created_items: usize::from(created_item),
             created_sources: 1,
             ..ScanReport::default()
         })
     }
 
-    async fn ensure_hierarchy_item(
+    async fn find_or_adopt_hierarchy_item(
         &self,
-        item: NewHierarchyItem<'_>,
+        item: &NewHierarchyItem<'_>,
         legacy_identity: Option<&str>,
-    ) -> Result<(String, bool), ScannerError> {
+    ) -> Result<Option<String>, ScannerError> {
         if let Some(existing) = self
             .database
             .find_media_item_by_identity(item.identity_key)
@@ -1569,7 +1617,7 @@ impl LibraryScanner {
                 )
                 .await?;
             self.database.restore_media_item(&existing.id).await?;
-            return Ok((existing.id, false));
+            return Ok(Some(existing.id));
         }
         if let Some(legacy_identity) = legacy_identity
             && let Some(existing) = self
@@ -1592,7 +1640,21 @@ impl LibraryScanner {
                 )
                 .await?;
             self.database.restore_media_item(&existing.id).await?;
-            return Ok((existing.id, false));
+            return Ok(Some(existing.id));
+        }
+        Ok(None)
+    }
+
+    async fn ensure_hierarchy_item(
+        &self,
+        item: NewHierarchyItem<'_>,
+        legacy_identity: Option<&str>,
+    ) -> Result<(String, bool), ScannerError> {
+        if let Some(existing_id) = self
+            .find_or_adopt_hierarchy_item(&item, legacy_identity)
+            .await?
+        {
+            return Ok((existing_id, false));
         }
         let id = item.id.to_owned();
         self.database.insert_hierarchy_item(item).await?;
@@ -1669,55 +1731,83 @@ impl LibraryScanner {
         let legacy_season_identity = legacy_series_identity
             .as_deref()
             .map(|identity| format!("{identity}:season:{}", hierarchy.season_number));
-        let (season_id, season_created) = self
-            .ensure_hierarchy_item(
-                NewHierarchyItem {
-                    id: &season_new_id,
-                    library_id: library_id_text,
-                    item_type: "SEASON",
-                    parent_id: Some(&series_id),
-                    series_id: Some(&series_id),
-                    season_number: Some(i64::from(hierarchy.season_number)),
-                    episode_number: None,
-                    absolute_number: None,
-                    title: &season_title,
-                    sort_title: &season_sort_title,
-                    original_title: Some(&season_title),
-                    production_year: None,
-                    provider_ids_json: None,
-                    identification_status: "PENDING",
-                    identity_key: &season_identity,
-                },
-                legacy_season_identity.as_deref(),
-            )
-            .await?;
+        let season_item = NewHierarchyItem {
+            id: &season_new_id,
+            library_id: library_id_text,
+            item_type: "SEASON",
+            parent_id: Some(&series_id),
+            series_id: Some(&series_id),
+            season_number: Some(i64::from(hierarchy.season_number)),
+            episode_number: None,
+            absolute_number: None,
+            title: &season_title,
+            sort_title: &season_sort_title,
+            original_title: Some(&season_title),
+            production_year: None,
+            provider_ids_json: None,
+            identification_status: "PENDING",
+            identity_key: &season_identity,
+        };
+        let (season_id, season_created) = if let Some(existing_id) = self
+            .find_or_adopt_hierarchy_item(&season_item, legacy_season_identity.as_deref())
+            .await?
+        {
+            (existing_id, false)
+        } else if !series_created
+            && let Some(existing_id) = self
+                .database
+                .find_existing_season_for_series(&series_id, i64::from(hierarchy.season_number))
+                .await?
+        {
+            self.database.restore_media_item(&existing_id).await?;
+            (existing_id, false)
+        } else {
+            self.database.insert_hierarchy_item(season_item).await?;
+            (season_new_id, true)
+        };
         let episode_identity = Self::episode_identity_key(root, hierarchy, parsed);
         let episode_title = parsed.title.clone();
         let episode_sort_title = episode_title.to_lowercase();
         let episode_new_id = ItemId::new().to_string();
         let legacy_episode_identity = format!("episode:{}:{}", root.id, relative_path);
-        let (episode_id, episode_created) = self
-            .ensure_hierarchy_item(
-                NewHierarchyItem {
-                    id: &episode_new_id,
-                    library_id: library_id_text,
-                    item_type: "EPISODE",
-                    parent_id: Some(&season_id),
-                    series_id: Some(&series_id),
-                    season_number: Some(i64::from(hierarchy.season_number)),
-                    episode_number: Some(i64::from(parsed.episode)),
-                    absolute_number: parsed.absolute_number.map(i64::from),
-                    title: &episode_title,
-                    sort_title: &episode_sort_title,
-                    original_title: Some(&episode_title),
-                    production_year: None,
-                    provider_ids_json: None,
-                    identification_status: "PENDING",
-                    identity_key: &episode_identity,
-                },
-                Some(&legacy_episode_identity),
-            )
-            .await?;
+        let episode_item = NewHierarchyItem {
+            id: &episode_new_id,
+            library_id: library_id_text,
+            item_type: "EPISODE",
+            parent_id: Some(&season_id),
+            series_id: Some(&series_id),
+            season_number: Some(i64::from(hierarchy.season_number)),
+            episode_number: Some(i64::from(parsed.episode)),
+            absolute_number: parsed.absolute_number.map(i64::from),
+            title: &episode_title,
+            sort_title: &episode_sort_title,
+            original_title: Some(&episode_title),
+            production_year: None,
+            provider_ids_json: None,
+            identification_status: "PENDING",
+            identity_key: &episode_identity,
+        };
+        let (episode_id, episode_created) = if let Some(existing_id) = self
+            .find_or_adopt_hierarchy_item(&episode_item, Some(&legacy_episode_identity))
+            .await?
+        {
+            (existing_id, false)
+        } else if !season_created
+            && let Some(existing_id) = self
+                .database
+                .find_existing_episode_for_season_from_other_identity(
+                    &season_id,
+                    i64::from(parsed.episode),
+                    &episode_identity,
+                )
+                .await?
+        {
+            self.database.restore_media_item(&existing_id).await?;
+            (existing_id, false)
+        } else {
+            self.database.insert_hierarchy_item(episode_item).await?;
+            (episode_new_id, true)
+        };
         Ok(EnsuredEpisodeHierarchy {
             episode_id,
             created_items: usize::from(series_created)
@@ -2009,6 +2099,9 @@ impl LibraryScanner {
             device,
             inode,
         ) {
+            return Ok(MovieQuickScanResult::Rescan);
+        }
+        if existing_entry.item_id.is_none() {
             return Ok(MovieQuickScanResult::Rescan);
         }
         let expected_parent_identity =

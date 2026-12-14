@@ -232,3 +232,34 @@ pub(in super::super) async fn lux_set_played(
         Err(status) => status.into_response(),
     }
 }
+
+pub(in super::super) async fn lux_remove_continue_watching(
+    headers: HeaderMap,
+    Path(item_id): Path<String>,
+    State(state): State<ReadyAppState>,
+) -> Response {
+    let user = match require_web_user(&headers, &state).await {
+        Ok(user) => user,
+        Err(response) => return *response,
+    };
+    if let Err(response) = require_web_csrf(&headers, &state).await {
+        return *response;
+    }
+    let principal = AccessPrincipal::new(user.id, user.is_admin);
+    let user_id = user.id.to_string();
+    match state
+        .catalog()
+        .set_resume_hidden(principal, &item_id, true)
+        .await
+    {
+        Ok(_) => {
+            state.home().invalidate_user(&user_id);
+            state.user_events.publish_home_coalesced_for(&user_id).await;
+            StatusCode::NO_CONTENT.into_response()
+        }
+        Err(CatalogError::LibraryNotFound | CatalogError::AccessDenied) => {
+            StatusCode::NOT_FOUND.into_response()
+        }
+        Err(CatalogError::Storage(_)) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+    }
+}

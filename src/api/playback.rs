@@ -112,5 +112,5 @@ pub(super) use lux_web::{
 };
 pub(super) use user_item_flags::{
     LuxFavoriteRequest, emby_mark_favorite, emby_mark_played, emby_unmark_favorite,
-    emby_unmark_played, lux_set_favorite, lux_set_played,
+    emby_unmark_played, lux_remove_continue_watching, lux_set_favorite, lux_set_played,
 };

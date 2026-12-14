@@ -168,6 +168,7 @@
   .lux-library-rail { display: flex; width: max-content; min-width: 100%; }
   .lux-library-card { flex: 0 0 min(180px, 56vw); }
   .lux-home-content .lux-continue-card { flex-basis: min(190px, 58vw); }
+  .lux-home-content .lux-continue-card-shell { flex-basis: min(190px, 58vw); }
   .lux-home-content .lux-media-rail:not(.lux-continue-rail) .lux-media-card:not(.lux-media-card-landscape) { flex-basis: min(160px, 50vw); }
   
   
