@@ -448,7 +448,10 @@ jobs:
   manifest:
     name: Merge Docker Hub manifest
     needs: build
-    if: github.event_name != 'pull_request'
+    if: >-
+      !cancelled() &&
+      github.event_name != 'pull_request' &&
+      needs.build.result == 'success'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
