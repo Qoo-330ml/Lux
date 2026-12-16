@@ -1205,7 +1205,9 @@ impl ImageWriteService {
     ) -> Result<reqwest::Response, ImageWriteError> {
         let mut retry_count = 0;
         loop {
-            let response = client.get(url.clone()).send().await;
+            let response = apply_remote_image_headers(client.get(url.clone()), url)
+                .send()
+                .await;
             match response {
                 Ok(response)
                     if retry_count < IMAGE_DOWNLOAD_MAX_RETRIES

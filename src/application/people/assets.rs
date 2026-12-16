@@ -423,8 +423,9 @@ impl PeopleService {
                 ),
                 other => PeopleError::Download(other.to_string()),
             })?;
-        let response = client
-            .get(url)
+        let request =
+            crate::application::images::apply_remote_image_headers(client.get(url.clone()), &url);
+        let response = request
             .send()
             .await
             .map_err(|source| PeopleError::Download(source.to_string()))?;

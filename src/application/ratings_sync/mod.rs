@@ -49,7 +49,8 @@ use self::{
 use crate::{
     application::{
         nfo::{NfoWriteService, RatingsNfoPatch, RatingsWriteOutcome},
-        plugins::PluginService,
+        plugin_runtime::PluginRuntimeError,
+        plugins::{PluginService, PluginServiceError},
         scanner::{ScanJobError, ScanJobService},
     },
     domain::ids::LibraryId,
@@ -571,13 +572,21 @@ impl RatingsSyncService {
                     None => break,
                 }
             }
-            self.send_batch(plugin_id, chunk, state, shutdown, retry, allow_retry)
+            let saw_rate_limit = self
+                .send_batch(plugin_id, chunk, state, shutdown, retry, allow_retry)
                 .await?;
+            if saw_rate_limit && allow_retry && !queue.is_empty() {
+                if sleep_or_shutdown(shutdown, self.timing.rate_limit_delay).await {
+                    return Err(RatingsSyncError::Cancelled);
+                }
+            }
         }
         Ok(())
     }
 
     /// Sends one batch, writes what it returned and records what has to be tried again.
+    ///
+    /// Returns `true` when the batch observed upstream rate limiting.
     async fn send_batch(
         &self,
         plugin_id: &str,
@@ -586,7 +595,7 @@ impl RatingsSyncService {
         shutdown: &mut watch::Receiver<bool>,
         retry: &mut VecDeque<PendingItem>,
         allow_retry: bool,
-    ) -> Result<(), RatingsSyncError> {
+    ) -> Result<bool, RatingsSyncError> {
         let entries = deduplicate(chunk);
         let items = entries
             .iter()
@@ -601,6 +610,7 @@ impl RatingsSyncService {
         };
         let positions = index_by_input(&keys);
         let mut handled = vec![false; entries.len()];
+        let mut saw_rate_limit = false;
         for result in results {
             let key = output::canonical_json(&result.input);
             let Some(position) = positions
@@ -639,6 +649,9 @@ impl RatingsSyncService {
                     match failure {
                         ItemFailure::NotFound => state.counters.skipped_not_found += count,
                         ItemFailure::RateLimited | ItemFailure::Upstream if allow_retry => {
+                            if failure == ItemFailure::RateLimited {
+                                saw_rate_limit = true;
+                            }
                             for item_id in &entry.item_ids {
                                 retry.push_back(PendingItem {
                                     item_id: item_id.clone(),
@@ -647,6 +660,9 @@ impl RatingsSyncService {
                             }
                         }
                         ItemFailure::RateLimited | ItemFailure::Upstream => {
+                            if failure == ItemFailure::RateLimited {
+                                saw_rate_limit = true;
+                            }
                             state.counters.failed += count;
                         }
                         ItemFailure::Fatal => return Err(RatingsSyncError::Unauthorized),
@@ -667,7 +683,7 @@ impl RatingsSyncService {
                 "ratings sync got no result for an item"
             );
         }
-        Ok(())
+        Ok(saw_rate_limit)
     }
 }
 
@@ -714,6 +730,16 @@ impl RatingsSyncService {
                 .await
             {
                 Ok(value) => return Ok(value),
+                Err(PluginServiceError::Runtime(PluginRuntimeError::Plugin {
+                    ref code, ..
+                })) if code.eq_ignore_ascii_case("TRAKT_NOT_CONFIGURED") => {
+                    return Err(RatingsSyncError::PluginNotConfigured);
+                }
+                Err(PluginServiceError::Runtime(PluginRuntimeError::Plugin {
+                    ref code, ..
+                })) if code.eq_ignore_ascii_case("TRAKT_UNAUTHORIZED") => {
+                    return Err(RatingsSyncError::Unauthorized);
+                }
                 Err(_) => {
                     if attempt >= self.timing.batch_backoff.len() {
                         return Err(RatingsSyncError::BatchFailed);

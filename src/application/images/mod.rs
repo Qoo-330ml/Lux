@@ -807,6 +807,26 @@ fn image_http_builder(
     })
 }
 
+const DOUBAN_IMAGE_REFERER: &str = "https://movie.douban.com/";
+const DOUBAN_IMAGE_USER_AGENT: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+
+pub(crate) fn apply_remote_image_headers(
+    request: reqwest::RequestBuilder,
+    url: &Url,
+) -> reqwest::RequestBuilder {
+    let is_douban_cdn = url.host_str().is_some_and(|host| {
+        let lowered = host.to_ascii_lowercase();
+        lowered == "doubanio.com" || lowered.ends_with(".doubanio.com")
+    });
+    if is_douban_cdn {
+        request
+            .header(reqwest::header::REFERER, DOUBAN_IMAGE_REFERER)
+            .header(reqwest::header::USER_AGENT, DOUBAN_IMAGE_USER_AGENT)
+    } else {
+        request
+    }
+}
+
 mod read_and_candidates;
 mod write_service;
 pub use read_and_candidates::*;

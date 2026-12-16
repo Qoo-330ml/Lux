@@ -2166,6 +2166,15 @@ impl PluginService {
         } else if is_chapter_detector_plugin(plugin) {
             chapter_detector_settings_from_values(plugin, &fields, &values)?;
         }
+        for task in &plugin.manifest.scheduled_tasks {
+            let schedule = values
+                .get(&task.schedule_config_key)
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .unwrap_or(task.default_schedule.as_str());
+            validate_cron(schedule).map_err(|_| PluginServiceError::InvalidConfig)?;
+        }
         self.write_plugin_config(&plugin_id, &values).await?;
         if is_login_background_plugin(plugin) {
             self.request_login_background_refresh();
@@ -3715,19 +3724,21 @@ pub(super) fn normalize_plugin_config_for_fields(
     if plugin.manifest.id == TMDB_PLUGIN_ID {
         normalize_tmdb_language_values(&mut values, fields);
     }
-    if !is_danmaku_plugin(plugin) {
-        return values;
-    }
-    let Some(field) = fields.iter().find(|field| field.key == "libraryIds") else {
-        return values;
-    };
-    let valid_ids = field
-        .options
-        .iter()
-        .map(|option| option.value.as_str())
-        .collect::<HashSet<_>>();
-    if let Some(Value::Array(ids)) = values.get_mut("libraryIds") {
-        ids.retain(|value| value.as_str().is_some_and(|id| valid_ids.contains(id)));
+    for field in fields {
+        let is_library_selector = field.options_source.as_deref()
+            == Some(CONFIG_OPTIONS_SOURCE_MEDIA_LIBRARIES)
+            || (is_danmaku_plugin(plugin) && field.key == "libraryIds");
+        if !is_library_selector {
+            continue;
+        }
+        let valid_ids = field
+            .options
+            .iter()
+            .map(|option| option.value.as_str())
+            .collect::<HashSet<_>>();
+        if let Some(Value::Array(ids)) = values.get_mut(&field.key) {
+            ids.retain(|value| value.as_str().is_some_and(|id| valid_ids.contains(id)));
+        }
     }
     values
 }

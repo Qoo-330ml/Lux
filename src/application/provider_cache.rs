@@ -642,7 +642,7 @@ fn provider_for_key(key: &str) -> &str {
 pub(crate) fn ttl_for_method(method: &str) -> i64 {
     match method {
         "metadata.search" => 5 * 60,
-        "metadata.get" | "metadata.images" | "metadata.credits" => 24 * 60 * 60,
+        "metadata.get" | "metadata.bundle" | "metadata.images" | "metadata.credits" => 24 * 60 * 60,
         "metadata.externalIds" | "metadata.trailers" => 7 * 24 * 60 * 60,
         _ => 60 * 60,
     }

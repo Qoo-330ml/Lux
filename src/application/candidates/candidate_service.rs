@@ -415,16 +415,50 @@ impl MetadataCandidateService {
                 same_title && same_year
             })
         });
-        let (response, direct_details) = if let Some(provider_id) = direct_provider_id.as_deref() {
-            let details = if plan.needs_metadata || plan == MetadataRequestPlan::full() {
-                Some(
-                    scraper
-                        .get_generic(ScraperGetRequest::new(item_type, provider_id, "zh-CN"))
-                        .await
-                        .map_err(MetadataCandidateError::Scraper)?,
+        let (response, direct_details, direct_bundle) = if let Some(provider_id) =
+            direct_provider_id.as_deref()
+        {
+            let (bundle, details) = if plan.capability_count() > 1
+                && matches!(
+                    item_type,
+                    crate::application::scraper::ScraperItemType::Movie
+                        | crate::application::scraper::ScraperItemType::Series
+                ) {
+                if let Ok(bundle) = scraper
+                    .bundle_generic(ScraperGetRequest::new(item_type, provider_id, "zh-CN"))
+                    .await
+                {
+                    let meta = bundle.metadata.clone();
+                    (Some(bundle), Some(meta))
+                } else if plan.needs_metadata || plan == MetadataRequestPlan::full() {
+                    (
+                        None,
+                        Some(
+                            scraper
+                                .get_generic(ScraperGetRequest::new(
+                                    item_type,
+                                    provider_id,
+                                    "zh-CN",
+                                ))
+                                .await
+                                .map_err(MetadataCandidateError::Scraper)?,
+                        ),
+                    )
+                } else {
+                    (None, None)
+                }
+            } else if plan.needs_metadata || plan == MetadataRequestPlan::full() {
+                (
+                    None,
+                    Some(
+                        scraper
+                            .get_generic(ScraperGetRequest::new(item_type, provider_id, "zh-CN"))
+                            .await
+                            .map_err(MetadataCandidateError::Scraper)?,
+                    ),
                 )
             } else {
-                None
+                (None, None)
             };
             let mut provider_ids = current_provider_ids(current);
             if let Some(details) = details.as_ref() {
@@ -472,12 +506,14 @@ impl MetadataCandidateService {
                     }],
                 },
                 details,
+                bundle,
             )
         } else {
             (
                 search_generic(scraper, item_type, query, year, automatic_match)
                     .await
                     .map_err(MetadataCandidateError::Scraper)?,
+                None,
                 None,
             )
         };
@@ -578,13 +614,16 @@ impl MetadataCandidateService {
                 ));
                 continue;
             }
-            let bundle = if direct_details.is_none()
+            let bundle = if let Some(bundle) = direct_bundle.as_ref() {
+                Some(bundle.clone())
+            } else if direct_details.is_none()
                 && plan.capability_count() > 1
                 && matches!(
                     item_type,
                     crate::application::scraper::ScraperItemType::Movie
                         | crate::application::scraper::ScraperItemType::Series
-                ) {
+                )
+            {
                 scraper
                     .bundle_generic(ScraperGetRequest::new(
                         item_type,
@@ -1689,6 +1728,12 @@ pub(super) fn capability_error_is_permanent(error: &ScraperError) -> bool {
         ScraperError::Provider(message) => {
             let message = message.to_ascii_lowercase();
             message.contains("not found") || message.contains("404")
+        }
+        ScraperError::Plugin(crate::application::plugins::PluginServiceError::Runtime(
+            crate::application::plugin_runtime::PluginRuntimeError::Plugin { code, .. },
+        )) => {
+            let code = code.to_ascii_lowercase();
+            code == "plugin_provider_not_found" || code == "not_found" || code == "404"
         }
         _ => false,
     }

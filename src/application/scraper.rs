@@ -1552,7 +1552,10 @@ fn is_negative_scraper_error(error: &ScraperError) -> bool {
             crate::application::plugin_runtime::PluginRuntimeError::Plugin { code, .. },
         )) => {
             let code = code.to_ascii_lowercase();
-            code == "not_found" || code == "notfound" || code == "404"
+            code == "not_found"
+                || code == "notfound"
+                || code == "404"
+                || code == "plugin_provider_not_found"
         }
         ScraperError::Plugin(_)
         | ScraperError::Storage(_)
