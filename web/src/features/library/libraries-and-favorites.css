@@ -1,0 +1,505 @@
+/* Cinema gallery styles for LibrariesPage (Plan A) and continuous browse/filter styles for FavoritesPage (Plan B). */
+
+/* ==================== Filter Pills & Header Controls ==================== */
+
+.lux-browse-filter-pills {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.lux-browse-filter-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 34px;
+  padding: 0 13px;
+  border: 1px solid var(--lux-line-soft);
+  border-radius: 999px;
+  color: var(--lux-muted);
+  background: var(--lux-surface-tint);
+  font-size: 0.78rem;
+  font-weight: 500;
+  cursor: pointer;
+  transition: color 0.18s ease, background 0.18s ease, border-color 0.18s ease, transform 0.18s var(--lux-ease);
+}
+
+.lux-browse-filter-pill:hover {
+  border-color: var(--lux-line);
+  color: var(--lux-text);
+  background: var(--lux-surface-hover);
+}
+
+.lux-browse-filter-pill.is-active {
+  border-color: transparent;
+  color: var(--lux-accent-foreground);
+  background: var(--lux-accent);
+  font-weight: 600;
+}
+
+.lux-browse-filter-count {
+  font-size: 0.7rem;
+  opacity: 0.72;
+  font-variant-numeric: tabular-nums;
+}
+
+.lux-favorites-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.lux-favorites-sort-select {
+  min-height: 34px;
+  padding: 0 28px 0 13px;
+  border: 1px solid var(--lux-line-soft);
+  border-radius: 999px;
+  color: var(--lux-muted);
+  background: var(--lux-surface-tint);
+  font-size: 0.78rem;
+  cursor: pointer;
+  outline: 0;
+  transition: border-color 0.18s ease, color 0.18s ease, background 0.18s ease;
+}
+
+.lux-favorites-sort-select:hover,
+.lux-favorites-sort-select:focus-visible {
+  border-color: var(--lux-line);
+  color: var(--lux-text);
+  background: var(--lux-surface-hover);
+}
+
+/* ==================== Libraries Gallery (Plan A) ==================== */
+
+.lux-libraries-gallery {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(min(285px, 100%), 1fr));
+  gap: 24px 20px;
+  align-items: start;
+}
+
+.lux-libraries-gallery .lux-library-card-gallery {
+  flex: none;
+  width: 100%;
+  transition: transform 0.24s var(--lux-ease);
+}
+
+.lux-libraries-gallery .lux-library-card-gallery:hover {
+  transform: translateY(-4px);
+}
+
+.lux-libraries-gallery .lux-library-card-gallery .lux-library-card-cover {
+  border-radius: 12px;
+  border-color: var(--lux-line-soft);
+  box-shadow: 0 14px 32px rgba(0, 0, 0, 0.3);
+  transition: border-color 0.24s ease, box-shadow 0.24s ease;
+}
+
+.lux-libraries-gallery .lux-library-card-gallery:hover .lux-library-card-cover {
+  border-color: var(--lux-line);
+  box-shadow: 0 20px 44px rgba(0, 0, 0, 0.42);
+}
+
+.lux-libraries-gallery .lux-library-card-gallery .lux-library-card-cover::before {
+  position: absolute;
+  z-index: 2;
+  inset: 0;
+  background: linear-gradient(180deg, rgba(8, 8, 12, 0.04) 28%, rgba(8, 8, 12, 0.52) 100%);
+  content: "";
+  pointer-events: none;
+}
+
+.lux-global-collection-library-cover[data-mosaic-tone="movie"] {
+  background: linear-gradient(118deg, #271e1b 0%, #4b3124 48%, #16161b 100%);
+}
+
+.lux-global-collection-library-cover[data-mosaic-tone="movie"]::before {
+  background: linear-gradient(90deg, rgba(15, 15, 19, 0.24) 0%, rgba(15, 15, 19, 0.12) 42%, transparent 72%),
+    radial-gradient(circle at 24% 50%, rgba(217, 154, 71, 0.32), transparent 54%);
+}
+
+.lux-global-collection-library-cover[data-mosaic-tone="movie"] .lux-global-collection-library-cover-title > span::before {
+  background: #e2a457;
+}
+
+.lux-global-collection-library-cover[data-mosaic-tone="series"] {
+  background: linear-gradient(118deg, #1b2430 0%, #2b3f56 48%, #14151a 100%);
+}
+
+.lux-global-collection-library-cover[data-mosaic-tone="series"]::before {
+  background: linear-gradient(90deg, rgba(15, 15, 19, 0.22) 0%, rgba(15, 15, 19, 0.1) 42%, transparent 72%),
+    radial-gradient(circle at 24% 50%, rgba(96, 165, 250, 0.28), transparent 54%);
+}
+
+.lux-global-collection-library-cover[data-mosaic-tone="series"] .lux-global-collection-library-cover-title > span::before {
+  background: #63a4ff;
+}
+
+.lux-global-collection-library-cover[data-mosaic-tone="home"] {
+  background: linear-gradient(118deg, #252422 0%, #463c32 48%, #161618 100%);
+}
+
+.lux-global-collection-library-cover[data-mosaic-tone="home"] .lux-global-collection-library-cover-title > span::before {
+  background: #d99a47;
+}
+
+.lux-global-collection-library-cover[data-mosaic-tone="mixed"] {
+  background: linear-gradient(118deg, #1b2a27 0%, #2c4a42 48%, #14171a 100%);
+}
+
+.lux-global-collection-library-cover[data-mosaic-tone="mixed"] .lux-global-collection-library-cover-title > span::before {
+  background: #54c59b;
+}
+
+.lux-library-kind-badge {
+  position: absolute;
+  z-index: 3;
+  left: 10px;
+  bottom: 10px;
+  display: inline-flex;
+  align-items: center;
+  padding: 4px 9px;
+  border: 1px solid rgba(255, 255, 255, 0.18);
+  border-radius: 999px;
+  color: rgba(255, 255, 255, 0.92);
+  background: rgba(12, 12, 16, 0.68);
+  backdrop-filter: blur(10px);
+  -webkit-backdrop-filter: blur(10px);
+  font-size: 0.68rem;
+  font-weight: 550;
+  line-height: 1.1;
+  pointer-events: none;
+}
+
+.lux-library-kind-badge.is-collection {
+  border-color: rgba(229, 184, 105, 0.42);
+  color: #f6d598;
+  background: rgba(34, 24, 14, 0.74);
+}
+
+.lux-libraries-gallery .lux-library-card-gallery .lux-library-card-copy {
+  display: grid;
+  gap: 4px;
+  padding: 11px 2px 0;
+}
+
+.lux-libraries-gallery .lux-library-card-gallery strong {
+  font-size: 0.94rem;
+  font-weight: 600;
+  letter-spacing: -0.015em;
+}
+
+.lux-library-card-subtitle {
+  display: block;
+  overflow: hidden;
+  color: var(--lux-subtle);
+  font-size: 0.74rem;
+  line-height: 1.35;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* ==================== Favorites Page (Plan B) ==================== */
+
+.lux-favorites-feedback {
+  margin: 0 0 16px;
+  padding: 10px 14px;
+  border: 1px solid var(--lux-line-soft);
+  border-radius: 10px;
+  color: var(--lux-muted);
+  background: var(--lux-surface-tint);
+  font-size: 0.8rem;
+}
+
+.lux-favorites-feedback.is-error {
+  border-color: color-mix(in srgb, var(--lux-status-danger) 42%, transparent);
+  color: var(--lux-status-danger);
+  background: color-mix(in srgb, var(--lux-status-danger) 8%, transparent);
+}
+
+.lux-favorite-card-toggle {
+  position: absolute;
+  z-index: 6;
+  left: 9px;
+  bottom: 9px;
+  display: grid;
+  place-items: center;
+  width: 30px;
+  height: 30px;
+  padding: 0;
+  border: 1px solid rgba(255, 255, 255, 0.24);
+  border-radius: 50%;
+  color: #f46684;
+  background: rgba(12, 12, 16, 0.74);
+  backdrop-filter: blur(8px);
+  -webkit-backdrop-filter: blur(8px);
+  box-shadow: 0 6px 16px rgba(0, 0, 0, 0.3);
+  cursor: pointer;
+  transition: transform 0.18s var(--lux-ease), background 0.18s ease, border-color 0.18s ease, opacity 0.18s ease;
+}
+
+.lux-favorite-card-toggle:hover:not(:disabled) {
+  transform: scale(1.1);
+  border-color: rgba(244, 102, 132, 0.6);
+  background: rgba(244, 102, 132, 0.24);
+}
+
+.lux-favorite-card-toggle:focus-visible {
+  outline: 2px solid var(--lux-focus-ring);
+  outline-offset: 2px;
+}
+
+.lux-favorite-card-toggle:disabled {
+  opacity: 0.5;
+  cursor: wait;
+}
+
+.lux-favorites-footer {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+  margin-top: 34px;
+}
+
+.lux-favorites-load-more {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  min-height: 40px;
+  padding: 0 22px;
+  border: 1px solid var(--lux-line);
+  border-radius: 999px;
+  color: var(--lux-text);
+  background: var(--lux-surface);
+  font-size: 0.84rem;
+  font-weight: 550;
+  cursor: pointer;
+  transition: background 0.18s ease, border-color 0.18s ease, transform 0.18s var(--lux-ease);
+}
+
+.lux-favorites-load-more:hover:not(:disabled) {
+  background: var(--lux-surface-hover);
+  transform: translateY(-1px);
+}
+
+.lux-favorites-load-more:disabled {
+  opacity: 0.65;
+  cursor: wait;
+}
+
+.lux-favorites-footer-hint {
+  color: var(--lux-subtle);
+  font-size: 0.76rem;
+  font-variant-numeric: tabular-nums;
+}
+
+.lux-favorites-spinner {
+  animation: lux-fav-spin 0.85s linear infinite;
+}
+
+@keyframes lux-fav-spin {
+  to { transform: rotate(360deg); }
+}
+
+/* ==================== Centered Empty / Error Stage ==================== */
+
+.lux-browse-empty-stage {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 12px;
+  margin-top: 16px;
+  padding: 60px 24px;
+  border: 1px solid var(--lux-line-soft);
+  border-radius: 20px;
+  background: radial-gradient(circle at 50% 0%, color-mix(in srgb, var(--lux-accent) 8%, transparent), transparent 60%),
+    var(--lux-surface-tint);
+  text-align: center;
+}
+
+.lux-browse-empty-icon {
+  display: grid;
+  place-items: center;
+  width: 56px;
+  height: 56px;
+  margin-bottom: 4px;
+  border: 1px solid var(--lux-line-soft);
+  border-radius: 16px;
+  color: var(--lux-muted);
+  background: var(--lux-surface);
+  box-shadow: 0 12px 28px rgba(0, 0, 0, 0.22);
+}
+
+.lux-browse-empty-icon.is-favorite {
+  color: #f46684;
+}
+
+.lux-browse-empty-stage h2 {
+  margin: 0;
+  color: var(--lux-text);
+  font-size: 1.12rem;
+  font-weight: 650;
+  letter-spacing: -0.02em;
+}
+
+.lux-browse-empty-stage p {
+  margin: 0;
+  max-width: 390px;
+  color: var(--lux-muted);
+  font-size: 0.84rem;
+  line-height: 1.6;
+}
+
+.lux-browse-empty-cta {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 38px;
+  margin-top: 6px;
+  padding: 0 20px;
+  border: 0;
+  border-radius: 999px;
+  color: var(--lux-accent-foreground);
+  background: var(--lux-accent);
+  font-size: 0.82rem;
+  font-weight: 600;
+  text-decoration: none;
+  cursor: pointer;
+  transition: opacity 0.18s ease, transform 0.18s var(--lux-ease);
+}
+
+.lux-browse-empty-cta:hover {
+  opacity: 0.92;
+  transform: translateY(-1px);
+}
+
+/* ==================== Loading Skeletons ==================== */
+
+@keyframes lux-browse-shimmer {
+  0% { background-position: 200% 0; }
+  100% { background-position: -200% 0; }
+}
+
+.lux-skel-block {
+  display: block;
+  border-radius: 8px;
+  background: linear-gradient(
+    90deg,
+    rgba(255, 255, 255, 0.045) 25%,
+    rgba(255, 255, 255, 0.11) 50%,
+    rgba(255, 255, 255, 0.045) 75%
+  );
+  background-size: 200% 100%;
+  animation: lux-browse-shimmer 1.5s infinite linear;
+}
+
+.lux-skel-title {
+  width: 118px;
+  height: 32px;
+}
+
+.lux-skel-pill {
+  width: 74px;
+  height: 22px;
+  border-radius: 999px;
+}
+
+.lux-library-skeleton-cover {
+  width: 100%;
+  aspect-ratio: 16 / 9;
+  border-radius: 12px;
+}
+
+.lux-library-skeleton-name {
+  width: 56%;
+  height: 16px;
+  margin-top: 12px;
+}
+
+.lux-library-skeleton-sub {
+  width: 78%;
+  height: 12px;
+  margin-top: 7px;
+}
+
+.lux-poster-skeleton-art {
+  width: 100%;
+  aspect-ratio: 2 / 3;
+  border-radius: 10px;
+}
+
+.lux-poster-skeleton-title {
+  width: 74%;
+  height: 14px;
+  margin-top: 10px;
+}
+
+.lux-poster-skeleton-meta {
+  width: 46%;
+  height: 11px;
+  margin-top: 6px;
+}
+
+/* ==================== Light Theme ==================== */
+
+html[data-lux-theme="light"] .lux-libraries-gallery .lux-library-card-gallery .lux-library-card-cover {
+  box-shadow: 0 12px 26px rgba(24, 24, 34, 0.1);
+}
+
+html[data-lux-theme="light"] .lux-libraries-gallery .lux-library-card-gallery:hover .lux-library-card-cover {
+  box-shadow: 0 18px 36px rgba(24, 24, 34, 0.16);
+}
+
+html[data-lux-theme="light"] .lux-browse-empty-icon {
+  box-shadow: 0 10px 24px rgba(24, 24, 34, 0.09);
+}
+
+html[data-lux-theme="light"] .lux-skel-block {
+  background: linear-gradient(
+    90deg,
+    rgba(24, 24, 32, 0.05) 25%,
+    rgba(24, 24, 32, 0.11) 50%,
+    rgba(24, 24, 32, 0.05) 75%
+  );
+  background-size: 200% 100%;
+}
+
+/* ==================== Responsive & Reduced Motion ==================== */
+
+@media (max-width: 700px) {
+  .lux-libraries-gallery {
+    grid-template-columns: 1fr;
+    gap: 18px;
+  }
+
+  .lux-browse-empty-stage {
+    padding: 44px 18px;
+  }
+}
+
+@media (max-width: 560px) {
+  .lux-browse-filter-pill,
+  .lux-favorites-sort-select,
+  .lux-favorites-load-more {
+    min-height: var(--lux-button-height-touch);
+  }
+
+  .lux-favorites-controls {
+    width: 100%;
+  }
+
+  .lux-favorites-sort-select {
+    width: 100%;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .lux-skel-block,
+  .lux-favorites-spinner {
+    animation: none;
+  }
+}

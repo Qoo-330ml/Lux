@@ -16,7 +16,7 @@ describe("FavoritesPage", () => {
 
   beforeEach(() => {
     vi.spyOn(api, "favorites").mockResolvedValue({
-      items: [{ id: "movie-1", title: "收藏电影", itemType: "MOVIE" }],
+      items: [{ id: "movie-1", title: "收藏电影", itemType: "MOVIE", productionYear: 2024, rating: 8.6 }],
       page: 1,
       pageSize: 24,
       total: 1,
@@ -29,13 +29,13 @@ describe("FavoritesPage", () => {
     vi.restoreAllMocks();
   });
 
-  it("loads and renders the user's favorite media", async () => {
+  function renderFavorites() {
     container = document.createElement("div");
     document.body.append(container);
     root = createRoot(container);
     const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
 
-    await act(async () => {
+    act(() => {
       root?.render(
         <QueryClientProvider client={queryClient}>
           <MemoryRouter>
@@ -44,12 +44,139 @@ describe("FavoritesPage", () => {
         </QueryClientProvider>,
       );
     });
+    return { container, queryClient };
+  }
+
+  it("renders a poster grid skeleton while loading favorites", () => {
+    vi.spyOn(api, "favorites").mockImplementation(() => new Promise(() => {}));
+    const { container } = renderFavorites();
+
+    const skeleton = container.querySelector<HTMLElement>(".lux-favorites-skeleton");
+    expect(skeleton).not.toBeNull();
+    expect(skeleton?.getAttribute("aria-busy")).toBe("true");
+    expect(container.querySelectorAll(".lux-poster-skeleton-card").length).toBeGreaterThanOrEqual(6);
+  });
+
+  it("loads and renders the user's favorite media", async () => {
+    const { container } = renderFavorites();
     await act(async () => {
-      await new Promise((resolve) => setTimeout(resolve, 0));
+      await vi.waitFor(() => {
+        expect(container.querySelector(".lux-media-copy strong")?.textContent).toBe("收藏电影");
+      });
     });
 
     expect(container.querySelector("h1")?.textContent).toBe("我的收藏");
-    expect(container.querySelector(".lux-media-card strong")?.textContent).toBe("收藏电影");
     expect(container.textContent).toContain("共 1 项");
+    expect(container.querySelector(".lux-admin-pagination")).toBeNull();
+  });
+
+  it("supports load-more pagination, type filtering, and rating/year sorting", async () => {
+    const favoritesSpy = vi.spyOn(api, "favorites").mockImplementation(async (page = 1) => {
+      if (page === 1) {
+        return {
+          items: [
+            { id: "movie-a", title: "沙丘2", itemType: "MOVIE", productionYear: 2024, rating: 8.6 },
+            { id: "series-a", title: "葬送的芙莉莲", itemType: "SERIES", productionYear: 2023, rating: 9.4 },
+          ],
+          page: 1,
+          pageSize: 2,
+          total: 3,
+          hasNext: true,
+        };
+      }
+      return {
+        items: [
+          { id: "movie-b", title: "星际穿越", itemType: "MOVIE", productionYear: 2014, rating: 9.3 },
+        ],
+        page: 2,
+        pageSize: 2,
+        total: 3,
+        hasNext: false,
+      };
+    });
+
+    const { container } = renderFavorites();
+    await act(async () => {
+      await vi.waitFor(() => {
+        expect(container.querySelectorAll(".lux-media-card").length).toBe(2);
+      });
+    });
+
+    const loadMoreBtn = container.querySelector<HTMLButtonElement>("[data-favorites-load-more]");
+    expect(loadMoreBtn).not.toBeNull();
+    expect(loadMoreBtn?.textContent).toContain("加载更多收藏");
+
+    await act(async () => {
+      loadMoreBtn?.click();
+    });
+    await act(async () => {
+      await vi.waitFor(() => {
+        expect(container.querySelectorAll(".lux-media-card").length).toBe(3);
+      });
+    });
+    expect(favoritesSpy).toHaveBeenCalledWith(2);
+
+    // Filter to MOVIE only
+    const movieFilter = container.querySelector<HTMLButtonElement>('[data-favorites-type-filter="MOVIE"]');
+    expect(movieFilter).not.toBeNull();
+    await act(async () => {
+      movieFilter?.click();
+    });
+    expect(Array.from(container.querySelectorAll(".lux-media-copy strong")).map((el) => el.textContent)).toEqual([
+      "沙丘2",
+      "星际穿越",
+    ]);
+
+    // Sort by rating descending -> 星际穿越 (9.3) before 沙丘2 (8.6)
+    const sortSelect = container.querySelector<HTMLSelectElement>("[data-favorites-sort]");
+    expect(sortSelect).not.toBeNull();
+    await act(async () => {
+      if (sortSelect) {
+        sortSelect.value = "rating";
+        sortSelect.dispatchEvent(new Event("change", { bubbles: true }));
+      }
+    });
+    expect(Array.from(container.querySelectorAll(".lux-media-copy strong")).map((el) => el.textContent)).toEqual([
+      "星际穿越",
+      "沙丘2",
+    ]);
+  });
+
+  it("allows quick unfavorite from the card heart button and updates the list", async () => {
+    const setFavoriteSpy = vi.spyOn(api, "setFavorite").mockResolvedValue({ isFavorite: false });
+    const { container } = renderFavorites();
+
+    await act(async () => {
+      await vi.waitFor(() => {
+        expect(container.querySelector(".lux-media-copy strong")?.textContent).toBe("收藏电影");
+      });
+    });
+
+    const unfavButton = container.querySelector<HTMLButtonElement>('[data-unfavorite-item="movie-1"]');
+    expect(unfavButton).not.toBeNull();
+    await act(async () => {
+      unfavButton?.click();
+    });
+
+    await act(async () => {
+      await vi.waitFor(() => {
+        expect(setFavoriteSpy).toHaveBeenCalledWith("movie-1", false);
+        expect(container.querySelector(".lux-browse-empty-stage")).not.toBeNull();
+      });
+    });
+  });
+
+  it("renders a centered empty stage when there are no favorites", async () => {
+    vi.spyOn(api, "favorites").mockResolvedValue({ items: [], page: 1, pageSize: 24, total: 0 });
+    const { container } = renderFavorites();
+
+    await act(async () => {
+      await vi.waitFor(() => {
+        expect(container.querySelector(".lux-browse-empty-stage")).not.toBeNull();
+      });
+    });
+
+    expect(container.textContent).toContain("还没有收藏内容");
+    expect(container.querySelector('.lux-browse-empty-stage a[href="/libraries"]')).not.toBeNull();
   });
 });
