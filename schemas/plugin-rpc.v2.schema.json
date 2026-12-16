@@ -1,0 +1,144 @@
+{
+  "$defs": {
+    "helloResult": {
+      "properties": {
+        "apiVersion": {
+          "minimum": 1,
+          "type": "integer"
+        },
+        "capabilities": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "id": {
+          "type": "string"
+        },
+        "maxInflight": {
+          "minimum": 1,
+          "type": "integer"
+        },
+        "name": {
+          "type": "string"
+        },
+        "protocolVersion": {
+          "minimum": 1,
+          "type": "integer"
+        },
+        "supportsBidirectionalRpc": {
+          "type": "boolean"
+        },
+        "supportsConfigReload": {
+          "type": "boolean"
+        },
+        "version": {
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
+    "hostToPluginMethods": {
+      "enum": [
+        "plugin.hello",
+        "plugin.health",
+        "plugin.shutdown",
+        "plugin.config_changed",
+        "event.dispatch",
+        "task.run",
+        "task.cancel"
+      ]
+    },
+    "pluginToHostMethods": {
+      "enum": [
+        "host.kv.get",
+        "host.kv.set",
+        "host.kv.delete",
+        "host.kv.list",
+        "host.library.list",
+        "host.item.get",
+        "host.item.list",
+        "host.playback.userState",
+        "host.task.reportProgress"
+      ]
+    },
+    "request": {
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "minLength": 1,
+          "type": "string"
+        },
+        "method": {
+          "minLength": 1,
+          "type": "string"
+        },
+        "params": {}
+      },
+      "required": [
+        "id",
+        "method",
+        "params"
+      ],
+      "type": "object"
+    },
+    "response": {
+      "additionalProperties": false,
+      "oneOf": [
+        {
+          "required": [
+            "result"
+          ]
+        },
+        {
+          "required": [
+            "error"
+          ]
+        }
+      ],
+      "properties": {
+        "error": {
+          "$ref": "#/$defs/rpcError"
+        },
+        "id": {
+          "minLength": 1,
+          "type": "string"
+        },
+        "result": {}
+      },
+      "required": [
+        "id"
+      ],
+      "type": "object"
+    },
+    "rpcError": {
+      "additionalProperties": false,
+      "properties": {
+        "code": {
+          "minLength": 1,
+          "type": "string"
+        },
+        "message": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "code",
+        "message"
+      ],
+      "type": "object"
+    }
+  },
+  "$id": "https://lux.dev/schemas/plugin-rpc.v2.schema.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "Full-duplex newline-delimited JSON framing over stdin/stdout (4 MiB max per frame). Objects with 'method' are requests in either direction; objects with 'result' or 'error' are responses.",
+  "oneOf": [
+    {
+      "$ref": "#/$defs/request"
+    },
+    {
+      "$ref": "#/$defs/response"
+    }
+  ],
+  "title": "Lux Plugin Bidirectional Stdio JSON-RPC Envelope (v2)"
+}

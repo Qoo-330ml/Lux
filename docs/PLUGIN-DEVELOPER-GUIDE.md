@@ -564,7 +564,8 @@ zip -r ../org.example.ip-demo-0.1.0.zip manifest.json bin/
 
 发布前逐项确认：
 
-- [ ] `manifest.json` 的 `formatVersion` 与 `apiVersion` 均为 `1`。
+- [ ] `manifest.json` 的 `formatVersion` 为 `1`，`apiVersion` 为 `1`（领域插槽）或 `2`（启用通用原语）。
+- [ ] 如使用 `apiVersion: 2` 与 `permissions.hostApi`，已在 `plugin.hello` 中声明 `supportsBidirectionalRpc: true` 并正确处理 `HOST_PERMISSION_DENIED` / `HOST_QUOTA_EXCEEDED`。
 - [ ] `id` 不使用 `org.lux.*`，只含允许的字符，长度不超过 128。
 - [ ] `type`、`category` 与 `capabilities` 的组合符合第 4.2 节的表格。
 - [ ] `configFields` 中的敏感字段标记为 `sensitive: true` 或 `password`。

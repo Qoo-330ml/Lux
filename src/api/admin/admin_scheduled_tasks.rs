@@ -148,6 +148,19 @@ pub(crate) fn scheduled_task_run_json(run: &ScheduledTaskRun) -> Value {
         ScheduledTaskRun::RatingsSync { run_id, library_id } => {
             json!({ "runId": run_id, "libraryId": library_id })
         }
+        ScheduledTaskRun::PluginTask {
+            run_id,
+            plugin_id,
+            task_type,
+            owner_id,
+        } => {
+            json!({
+                "runId": run_id,
+                "pluginId": plugin_id,
+                "taskType": task_type,
+                "ownerId": owner_id,
+            })
+        }
     }
 }
 
@@ -172,6 +185,9 @@ pub(crate) fn scheduled_task_error(headers: &HeaderMap, error: ScheduledTaskErro
         | ScheduledTaskError::Danmaku(DanmakuServiceError::AlreadyActive)
         | ScheduledTaskError::RatingsSync(
             crate::application::ratings_sync::RatingsSyncError::AlreadyActive,
+        )
+        | ScheduledTaskError::PluginTask(
+            crate::application::plugins::PluginTaskStartError::AlreadyActive,
         ) => (
             StatusCode::CONFLICT,
             lux::ApiErrorCode::InvalidRequest,
@@ -186,6 +202,7 @@ pub(crate) fn scheduled_task_error(headers: &HeaderMap, error: ScheduledTaskErro
         | ScheduledTaskError::Cover(_)
         | ScheduledTaskError::Danmaku(_)
         | ScheduledTaskError::RatingsSync(_)
+        | ScheduledTaskError::PluginTask(_)
         | ScheduledTaskError::Storage(_) => (
             StatusCode::SERVICE_UNAVAILABLE,
             lux::ApiErrorCode::DatabaseUnavailable,

@@ -1371,7 +1371,8 @@ fn danmaku_plugin_error(headers: &HeaderMap, error: PluginServiceError) -> Respo
         .into_response(),
         PluginServiceError::UnknownPlugin(_)
         | PluginServiceError::Unavailable(_)
-        | PluginServiceError::InvalidConfig => api_error(
+        | PluginServiceError::InvalidConfig
+        | PluginServiceError::PermissionApprovalRequired(_) => api_error(
             headers,
             StatusCode::CONFLICT,
             lux::ApiErrorCode::PluginUnavailable,

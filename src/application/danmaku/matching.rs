@@ -159,6 +159,7 @@ pub(super) fn danmaku_plugin_error_code(error: &PluginServiceError) -> &'static 
         PluginServiceError::UnknownPlugin(_) | PluginServiceError::Unavailable(_) => {
             "PLUGIN_UNAVAILABLE"
         }
+        PluginServiceError::PermissionApprovalRequired(_) => "PLUGIN_PERMISSION_APPROVAL_REQUIRED",
         PluginServiceError::Unsupported(_) => "PLUGIN_UNSUPPORTED",
         PluginServiceError::InvalidRequest(_) => "PLUGIN_INVALID_REQUEST",
         PluginServiceError::InvalidConfig => "PLUGIN_NOT_CONFIGURED",

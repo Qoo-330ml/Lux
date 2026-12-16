@@ -637,24 +637,23 @@ async fn legacy_v1_plugin_without_lifecycle_methods_degrades_cleanly()
 #[test]
 fn committed_plugin_json_schemas_match_protocol_crate() -> Result<(), Box<dyn std::error::Error>> {
     use luxd::application::plugin_protocol::schema::{
-        MANIFEST_SCHEMA_FILENAME, RPC_SCHEMA_FILENAME, manifest_v1_schema, rpc_v1_schema,
+        MANIFEST_SCHEMA_FILENAME, MANIFEST_V2_SCHEMA_FILENAME, RPC_SCHEMA_FILENAME,
+        RPC_V2_SCHEMA_FILENAME, manifest_v1_schema, manifest_v2_schema, rpc_v1_schema,
+        rpc_v2_schema,
     };
 
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("schemas");
-    let manifest_disk: serde_json::Value =
-        serde_json::from_slice(&fs::read(root.join(MANIFEST_SCHEMA_FILENAME))?)?;
-    let rpc_disk: serde_json::Value =
-        serde_json::from_slice(&fs::read(root.join(RPC_SCHEMA_FILENAME))?)?;
-
-    assert_eq!(
-        manifest_disk,
-        manifest_v1_schema(),
-        "schemas/{MANIFEST_SCHEMA_FILENAME} drifted from lux-plugin-protocol; run `cargo run -p lux-plugin-cli -- schema --out-dir schemas`"
-    );
-    assert_eq!(
-        rpc_disk,
-        rpc_v1_schema(),
-        "schemas/{RPC_SCHEMA_FILENAME} drifted from lux-plugin-protocol; run `cargo run -p lux-plugin-cli -- schema --out-dir schemas`"
-    );
+    for (filename, expected) in [
+        (MANIFEST_SCHEMA_FILENAME, manifest_v1_schema()),
+        (RPC_SCHEMA_FILENAME, rpc_v1_schema()),
+        (MANIFEST_V2_SCHEMA_FILENAME, manifest_v2_schema()),
+        (RPC_V2_SCHEMA_FILENAME, rpc_v2_schema()),
+    ] {
+        let on_disk: serde_json::Value = serde_json::from_slice(&fs::read(root.join(filename))?)?;
+        assert_eq!(
+            on_disk, expected,
+            "schemas/{filename} drifted from lux-plugin-protocol; run `cargo run -p lux-plugin-cli -- schema --out-dir schemas`"
+        );
+    }
     Ok(())
 }

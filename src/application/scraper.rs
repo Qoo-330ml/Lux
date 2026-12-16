@@ -1943,7 +1943,8 @@ impl ScraperFailureCause {
             ScraperError::InvalidResponse(_) => Self::InvalidResponse,
             ScraperError::Plugin(error) => match error {
                 PluginServiceError::UnknownPlugin(_) => Self::PluginNotInstalled,
-                PluginServiceError::Unavailable(_) => Self::PluginDisabled,
+                PluginServiceError::Unavailable(_)
+                | PluginServiceError::PermissionApprovalRequired(_) => Self::PluginDisabled,
                 PluginServiceError::Unsupported(_) => Self::PluginUnsupported,
                 PluginServiceError::InvalidRequest(_) => Self::PluginInvalidRequest,
                 PluginServiceError::InvalidConfig => Self::PluginConfigInvalid,

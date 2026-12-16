@@ -14,12 +14,15 @@ use crate::danmaku_xml::validate_danmaku_xml;
 
 pub const PLUGIN_FORMAT_VERSION: u32 = 1;
 pub const PLUGIN_API_VERSION: u32 = 1;
+pub const PLUGIN_API_VERSION_V2: u32 = 2;
 pub const PLUGIN_CATEGORY_SCRAPER: &str = "SCRAPER";
 pub const PLUGIN_CATEGORY_MEDIA: &str = "MEDIA";
 pub const PLUGIN_CATEGORY_NETWORK: &str = "NETWORK";
 pub const PLUGIN_CATEGORY_NOTIFICATION: &str = "NOTIFICATION";
 pub const PLUGIN_CATEGORY_MIGRATION: &str = "MIGRATION";
 pub const PLUGIN_CATEGORY_UTILITY: &str = "UTILITY";
+pub const PLUGIN_CATEGORY_AUTOMATION: &str = "AUTOMATION";
+pub const PLUGIN_CATEGORY_INTEGRATION: &str = "INTEGRATION";
 pub const PLUGIN_TYPE_MEDIA_PROBE: &str = "media_probe";
 pub const PLUGIN_TYPE_IP_LOCATION: &str = "ip_location";
 pub const PLUGIN_TYPE_STRM_RESOLVER: &str = "strm_resolver";
@@ -28,6 +31,52 @@ pub const PLUGIN_TYPE_NOTIFICATION: &str = "notification";
 pub const PLUGIN_TYPE_DATA_MIGRATION: &str = "data_migration";
 pub const PLUGIN_TYPE_DANMAKU: &str = "danmaku";
 pub const PLUGIN_TYPE_LOGIN_BACKGROUND: &str = "login_background";
+pub const PLUGIN_TYPE_GENERAL: &str = "general";
+pub const EVENTS_SUBSCRIBE_CAPABILITY: &str = "events.subscribe";
+pub const TASKS_RUN_CAPABILITY: &str = "tasks.run";
+pub const PLUGIN_TASK_TYPE_PREFIX: &str = "PLUGIN_TASK:";
+pub const HOST_API_KV_SELF: &str = "kv.self";
+pub const HOST_API_CATALOG_READ: &str = "catalog.read";
+pub const HOST_API_PLAYBACK_READ: &str = "playback.read";
+pub const HOST_API_TASK_PROGRESS: &str = "task.progress";
+pub const ALL_HOST_API_PERMISSIONS: [&str; 4] = [
+    HOST_API_KV_SELF,
+    HOST_API_CATALOG_READ,
+    HOST_API_PLAYBACK_READ,
+    HOST_API_TASK_PROGRESS,
+];
+pub const ALL_SUBSCRIBABLE_EVENTS: [&str; 10] = [
+    "MEDIA_ADDED",
+    "MEDIA_REMOVED",
+    "METADATA_UPDATED",
+    "SCAN_COMPLETED",
+    "SCAN_FAILED",
+    "JOB_FAILED",
+    "PLAYBACK_STARTED",
+    "PLAYBACK_PAUSED",
+    "PLAYBACK_PROGRESS",
+    "PLAYBACK_STOPPED",
+];
+pub const MAX_PLUGIN_KV_KEY_CHARS: usize = 256;
+pub const MAX_PLUGIN_KV_VALUE_BYTES: usize = 64 * 1024;
+pub const MAX_PLUGIN_KV_TOTAL_BYTES: usize = 16 * 1024 * 1024;
+pub const PLUGIN_CONFIG_CHANGED_METHOD: &str = "plugin.config_changed";
+pub const EVENT_DISPATCH_METHOD: &str = "event.dispatch";
+pub const TASK_RUN_METHOD: &str = "task.run";
+pub const TASK_CANCEL_METHOD: &str = "task.cancel";
+pub const HOST_KV_GET_METHOD: &str = "host.kv.get";
+pub const HOST_KV_SET_METHOD: &str = "host.kv.set";
+pub const HOST_KV_DELETE_METHOD: &str = "host.kv.delete";
+pub const HOST_KV_LIST_METHOD: &str = "host.kv.list";
+pub const HOST_LIBRARY_LIST_METHOD: &str = "host.library.list";
+pub const HOST_ITEM_GET_METHOD: &str = "host.item.get";
+pub const HOST_ITEM_LIST_METHOD: &str = "host.item.list";
+pub const HOST_PLAYBACK_USER_STATE_METHOD: &str = "host.playback.userState";
+pub const HOST_TASK_REPORT_PROGRESS_METHOD: &str = "host.task.reportProgress";
+pub const HOST_PERMISSION_DENIED_CODE: &str = "HOST_PERMISSION_DENIED";
+pub const HOST_QUOTA_EXCEEDED_CODE: &str = "HOST_QUOTA_EXCEEDED";
+pub const HOST_RPC_NOT_ENABLED_CODE: &str = "HOST_RPC_NOT_ENABLED";
+pub const HOST_RPC_BUSY_CODE: &str = "HOST_RPC_BUSY";
 pub const MEDIA_PROBE_CAPABILITY: &str = "media.probe";
 pub const IP_LOCATION_CAPABILITY: &str = "ip.location";
 pub const STRM_RESOLVE_CAPABILITY: &str = "strm.resolve";
@@ -117,6 +166,8 @@ pub struct PluginManifest {
     pub supported_media_source_kinds: Vec<String>,
     #[serde(default)]
     pub capabilities: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub subscribed_events: Vec<String>,
     #[serde(default)]
     pub emby_routes: Vec<PluginEmbyRoute>,
     #[serde(default)]
@@ -157,12 +208,13 @@ impl PluginManifest {
                 self.format_version
             )));
         }
-        if self.api_version != PLUGIN_API_VERSION {
+        if !matches!(self.api_version, PLUGIN_API_VERSION | PLUGIN_API_VERSION_V2) {
             return Err(PluginManifestError::Invalid(format!(
                 "unsupported apiVersion {}",
                 self.api_version
             )));
         }
+        let is_v2 = self.api_version >= PLUGIN_API_VERSION_V2;
         validate_identifier("id", &self.id, 128)?;
         validate_text("name", &self.name, 256)?;
         validate_semver(&self.version)?;
@@ -376,10 +428,80 @@ impl PluginManifest {
                     ));
                 }
             }
+            PLUGIN_TYPE_GENERAL => {
+                if !is_v2 {
+                    return Err(PluginManifestError::Invalid(
+                        "general plugins require apiVersion 2".to_owned(),
+                    ));
+                }
+                if !matches!(
+                    self.category.as_str(),
+                    PLUGIN_CATEGORY_AUTOMATION
+                        | PLUGIN_CATEGORY_UTILITY
+                        | PLUGIN_CATEGORY_MEDIA
+                        | PLUGIN_CATEGORY_INTEGRATION
+                ) {
+                    return Err(PluginManifestError::Invalid(
+                        "general plugins must use AUTOMATION, UTILITY, MEDIA, or INTEGRATION category"
+                            .to_owned(),
+                    ));
+                }
+                if self.capabilities.is_empty() {
+                    return Err(PluginManifestError::Invalid(
+                        "general plugins must declare at least one capability".to_owned(),
+                    ));
+                }
+            }
             _ => {
                 return Err(PluginManifestError::Invalid(format!(
                     "unsupported plugin type: {}",
                     self.plugin_type
+                )));
+            }
+        }
+        let declares_events = self
+            .capabilities
+            .iter()
+            .any(|capability| capability == EVENTS_SUBSCRIBE_CAPABILITY);
+        let declares_tasks = self
+            .capabilities
+            .iter()
+            .any(|capability| capability == TASKS_RUN_CAPABILITY);
+        if !is_v2 && (declares_events || declares_tasks) {
+            return Err(PluginManifestError::Invalid(
+                "events.subscribe and tasks.run capabilities require apiVersion 2".to_owned(),
+            ));
+        }
+        if !is_v2 && !self.subscribed_events.is_empty() {
+            return Err(PluginManifestError::Invalid(
+                "subscribedEvents requires apiVersion 2".to_owned(),
+            ));
+        }
+        if !self.subscribed_events.is_empty() && !declares_events {
+            return Err(PluginManifestError::Invalid(
+                "subscribedEvents requires the events.subscribe capability".to_owned(),
+            ));
+        }
+        if declares_events && self.subscribed_events.is_empty() {
+            return Err(PluginManifestError::Invalid(
+                "events.subscribe requires at least one entry in subscribedEvents".to_owned(),
+            ));
+        }
+        if self.subscribed_events.len() > ALL_SUBSCRIBABLE_EVENTS.len() {
+            return Err(PluginManifestError::Invalid(
+                "manifest declares too many subscribedEvents".to_owned(),
+            ));
+        }
+        let mut seen_events = std::collections::HashSet::new();
+        for event in &self.subscribed_events {
+            if !ALL_SUBSCRIBABLE_EVENTS.contains(&event.as_str()) {
+                return Err(PluginManifestError::Invalid(format!(
+                    "unsupported subscribed event: {event}"
+                )));
+            }
+            if !seen_events.insert(event.as_str()) {
+                return Err(PluginManifestError::Invalid(format!(
+                    "duplicate subscribed event: {event}"
                 )));
             }
         }
@@ -576,7 +698,7 @@ impl PluginManifest {
             .collect::<std::collections::HashMap<_, _>>();
         let mut task_types = std::collections::HashSet::new();
         for task in &self.scheduled_tasks {
-            task.validate(&config_fields)?;
+            task.validate(&config_fields, is_v2, declares_tasks)?;
             if !task_types.insert(task.task_type.as_str()) {
                 return Err(PluginManifestError::Invalid(format!(
                     "duplicate scheduled task type: {}",
@@ -584,7 +706,18 @@ impl PluginManifest {
                 )));
             }
         }
-        self.permissions.validate()?;
+        if declares_tasks
+            && !self
+                .scheduled_tasks
+                .iter()
+                .any(|task| is_plugin_custom_task_type(&task.task_type))
+        {
+            return Err(PluginManifestError::Invalid(
+                "tasks.run requires at least one PLUGIN_TASK:<slug> entry in scheduledTasks"
+                    .to_owned(),
+            ));
+        }
+        self.permissions.validate(is_v2)?;
         for file in &self.files {
             validate_relative_path("manifest file", &file.path)?;
             if !is_sha256(&file.sha256) {
@@ -711,6 +844,7 @@ pub struct PluginScheduledTask {
     pub owner_type: String,
     pub name: String,
     pub description: String,
+    #[serde(default)]
     pub schedule_config_key: String,
     pub default_schedule: String,
     #[serde(default)]
@@ -725,8 +859,26 @@ impl PluginScheduledTask {
     fn validate(
         &self,
         config_fields: &std::collections::HashMap<&str, &PluginConfigField>,
+        is_v2: bool,
+        declares_tasks_run: bool,
     ) -> Result<(), PluginManifestError> {
-        validate_identifier("scheduled task type", &self.task_type, 128)?;
+        let is_custom_task = self.task_type.starts_with(PLUGIN_TASK_TYPE_PREFIX);
+        if is_custom_task {
+            if !is_v2 || !declares_tasks_run {
+                return Err(PluginManifestError::Invalid(
+                    "PLUGIN_TASK:* scheduled tasks require apiVersion 2 and tasks.run capability"
+                        .to_owned(),
+                ));
+            }
+            if !is_plugin_custom_task_type(&self.task_type) {
+                return Err(PluginManifestError::Invalid(format!(
+                    "invalid custom scheduled task type: {}",
+                    self.task_type
+                )));
+            }
+        } else {
+            validate_identifier("scheduled task type", &self.task_type, 128)?;
+        }
         validate_text("scheduled task name", &self.name, 256)?;
         validate_text("scheduled task description", &self.description, 1024)?;
         if !matches!(self.owner_type.as_str(), "GLOBAL" | "LIBRARY") {
@@ -735,21 +887,24 @@ impl PluginScheduledTask {
                 self.owner_type
             )));
         }
-        validate_identifier(
-            "scheduled task scheduleConfigKey",
-            &self.schedule_config_key,
-            64,
-        )?;
-        let Some(schedule_field) = config_fields.get(self.schedule_config_key.as_str()) else {
-            return Err(PluginManifestError::Invalid(format!(
-                "scheduled task scheduleConfigKey does not reference a config field: {}",
-                self.schedule_config_key
-            )));
-        };
-        if schedule_field.input_type != "text" {
-            return Err(PluginManifestError::Invalid(
-                "scheduled task scheduleConfigKey must reference a text config field".to_owned(),
-            ));
+        if !self.schedule_config_key.is_empty() || !is_custom_task {
+            validate_identifier(
+                "scheduled task scheduleConfigKey",
+                &self.schedule_config_key,
+                64,
+            )?;
+            let Some(schedule_field) = config_fields.get(self.schedule_config_key.as_str()) else {
+                return Err(PluginManifestError::Invalid(format!(
+                    "scheduled task scheduleConfigKey does not reference a config field: {}",
+                    self.schedule_config_key
+                )));
+            };
+            if schedule_field.input_type != "text" {
+                return Err(PluginManifestError::Invalid(
+                    "scheduled task scheduleConfigKey must reference a text config field"
+                        .to_owned(),
+                ));
+            }
         }
         validate_cron(&self.default_schedule).map_err(|error| {
             PluginManifestError::Invalid(format!("invalid scheduled task defaultSchedule: {error}"))
@@ -853,14 +1008,38 @@ pub struct PluginPermissions {
     pub image_hosts: Vec<String>,
     #[serde(default)]
     pub filesystem: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub host_api: Vec<String>,
 }
 
 impl PluginPermissions {
-    fn validate(&self) -> Result<(), PluginManifestError> {
-        if self.network.len() > 32 || self.image_hosts.len() > 32 || self.filesystem.len() > 16 {
+    fn validate(&self, is_v2: bool) -> Result<(), PluginManifestError> {
+        if self.network.len() > 32
+            || self.image_hosts.len() > 32
+            || self.filesystem.len() > 16
+            || self.host_api.len() > 16
+        {
             return Err(PluginManifestError::Invalid(
                 "manifest declares too many permissions".to_owned(),
             ));
+        }
+        if !is_v2 && !self.host_api.is_empty() {
+            return Err(PluginManifestError::Invalid(
+                "permissions.hostApi requires apiVersion 2".to_owned(),
+            ));
+        }
+        let mut seen_host_api = std::collections::HashSet::new();
+        for permission in &self.host_api {
+            if !ALL_HOST_API_PERMISSIONS.contains(&permission.as_str()) {
+                return Err(PluginManifestError::Invalid(format!(
+                    "unsupported hostApi permission: {permission}"
+                )));
+            }
+            if !seen_host_api.insert(permission.as_str()) {
+                return Err(PluginManifestError::Invalid(format!(
+                    "duplicate hostApi permission: {permission}"
+                )));
+            }
         }
         for host in &self.network {
             validate_text("network permission", host, 255)?;
@@ -877,6 +1056,33 @@ impl PluginPermissions {
             validate_identifier("filesystem permission", path, 64)?;
         }
         Ok(())
+    }
+}
+
+/// Validates a generic v2 plugin scheduled task type (`PLUGIN_TASK:<slug>`).
+pub fn is_plugin_custom_task_type(task_type: &str) -> bool {
+    let Some(slug) = task_type.strip_prefix(PLUGIN_TASK_TYPE_PREFIX) else {
+        return false;
+    };
+    !slug.is_empty()
+        && slug.len() <= 64
+        && slug.bytes().all(|byte| {
+            byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'-' | b'_')
+        })
+}
+
+/// Maps a Host RPC method name to the `permissions.hostApi` permission required to invoke it.
+pub fn required_host_api_permission(method: &str) -> Option<&'static str> {
+    match method {
+        HOST_KV_GET_METHOD | HOST_KV_SET_METHOD | HOST_KV_DELETE_METHOD | HOST_KV_LIST_METHOD => {
+            Some(HOST_API_KV_SELF)
+        }
+        HOST_LIBRARY_LIST_METHOD | HOST_ITEM_GET_METHOD | HOST_ITEM_LIST_METHOD => {
+            Some(HOST_API_CATALOG_READ)
+        }
+        HOST_PLAYBACK_USER_STATE_METHOD => Some(HOST_API_PLAYBACK_READ),
+        HOST_TASK_REPORT_PROGRESS_METHOD => Some(HOST_API_TASK_PROGRESS),
+        _ => None,
     }
 }
 
@@ -1441,11 +1647,75 @@ pub struct PluginResponse {
     pub error: Option<PluginRpcError>,
 }
 
+impl PluginResponse {
+    pub fn ok(id: impl Into<String>, result: Value) -> Self {
+        Self {
+            id: id.into(),
+            result: Some(result),
+            error: None,
+        }
+    }
+
+    pub fn error(
+        id: impl Into<String>,
+        code: impl Into<String>,
+        message: impl Into<String>,
+    ) -> Self {
+        Self {
+            id: id.into(),
+            result: None,
+            error: Some(PluginRpcError {
+                code: code.into(),
+                message: message.into(),
+            }),
+        }
+    }
+}
+
+/// Discriminated stdio JSON-RPC line for bidirectional v2 framing.
+///
+/// Any JSON object containing a string `method` field is parsed as a [`PluginRequest`]; all other
+/// JSON objects are parsed as a [`PluginResponse`].
+#[derive(Clone, Debug)]
+pub enum PluginWireMessage {
+    Request(PluginRequest),
+    Response(PluginResponse),
+}
+
+impl PluginWireMessage {
+    pub fn from_slice(bytes: &[u8]) -> Result<Self, serde_json::Error> {
+        let value: Value = serde_json::from_slice(bytes)?;
+        let is_request = value
+            .as_object()
+            .and_then(|object| object.get("method"))
+            .and_then(Value::as_str)
+            .is_some();
+        if is_request {
+            serde_json::from_value(value).map(Self::Request)
+        } else {
+            serde_json::from_value(value).map(Self::Response)
+        }
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PluginRpcError {
     pub code: String,
     pub message: String,
+}
+
+/// `plugin.hello` request parameters sent by the host on v2 process startup (and empty `{}` on v1 probes).
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginHelloRpcRequest {
+    pub host_version: String,
+    pub protocol_version: u32,
+    pub plugin_id: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub granted_permissions: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub host_capabilities: Vec<String>,
 }
 
 /// Optional `plugin.hello` RPC response returned by a plugin when probed by the host.
@@ -1460,8 +1730,275 @@ pub struct PluginHelloRpcResult {
     pub version: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub api_version: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub protocol_version: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_inflight: Option<u32>,
+    #[serde(default)]
+    pub supports_config_reload: bool,
+    #[serde(default)]
+    pub supports_bidirectional_rpc: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub capabilities: Vec<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginConfigChangedRpcRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config_path: Option<String>,
+    pub revision: u64,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EventDispatchRpcRequest {
+    pub event_id: String,
+    pub event_type: String,
+    pub occurred_at: i64,
+    pub payload: Value,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EventDispatchRpcResult {
+    #[serde(default = "default_true")]
+    pub handled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TaskRunRpcRequest {
+    pub run_id: String,
+    pub task_type: String,
+    pub owner_type: String,
+    pub owner_id: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub library_ids: Vec<String>,
+    pub trigger: String,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TaskRunRpcResult {
+    #[serde(default = "default_task_completed")]
+    pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub processed: Option<u64>,
+}
+
+fn default_task_completed() -> String {
+    "COMPLETED".to_owned()
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TaskCancelRpcRequest {
+    pub run_id: String,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TaskCancelRpcResult {
+    #[serde(default = "default_true")]
+    pub cancelled: bool,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct HostKvGetRequest {
+    pub key: String,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HostKvGetResult {
+    pub found: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub updated_at: Option<i64>,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct HostKvSetRequest {
+    pub key: String,
+    pub value: Value,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HostKvSetResult {
+    pub ok: bool,
+    pub bytes: usize,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct HostKvDeleteRequest {
+    pub key: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HostKvDeleteResult {
+    pub deleted: bool,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct HostKvListRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prefix: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cursor: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HostKvListEntry {
+    pub key: String,
+    pub bytes: usize,
+    pub updated_at: i64,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HostKvListResult {
+    pub keys: Vec<HostKvListEntry>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HostLibrarySummary {
+    pub id: String,
+    pub name: String,
+    pub library_type: String,
+    pub enabled: bool,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HostLibraryListResult {
+    pub libraries: Vec<HostLibrarySummary>,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct HostItemGetRequest {
+    pub item_id: String,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HostItemSummary {
+    pub id: String,
+    pub library_id: String,
+    pub item_type: String,
+    pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub original_title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub production_year: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub series_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub season_number: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub episode_number: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime_ticks: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rating: Option<f64>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub provider_ids: BTreeMap<String, String>,
+    pub added_at: i64,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HostItemGetResult {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub item: Option<HostItemSummary>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct HostItemListRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub library_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub item_type: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub offset: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<i64>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HostItemListResult {
+    pub items: Vec<HostItemSummary>,
+    pub total: i64,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct HostPlaybackUserStateRequest {
+    pub user_id: String,
+    pub item_ids: Vec<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HostPlaybackUserStateEntry {
+    pub item_id: String,
+    pub played: bool,
+    pub position_ticks: i64,
+    pub play_count: i64,
+    pub favorite: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_played_at: Option<i64>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HostPlaybackUserStateResult {
+    pub user_id: String,
+    pub states: Vec<HostPlaybackUserStateEntry>,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct HostTaskReportProgressRequest {
+    pub run_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub progress: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub processed: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total: Option<u64>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HostTaskReportProgressResult {
+    pub accepted: bool,
 }
 
 /// Health state returned by `plugin.health`.
@@ -2153,8 +2690,9 @@ fn is_sha256(value: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        NotificationSendRpcRequest, NotificationSendRpcResult, NotificationSendStatus,
-        PluginManifest,
+        HOST_API_KV_SELF, HOST_KV_GET_METHOD, NotificationSendRpcRequest,
+        NotificationSendRpcResult, NotificationSendStatus, PLUGIN_TYPE_GENERAL, PluginManifest,
+        PluginWireMessage, required_host_api_permission,
     };
     use serde_json::json;
 
@@ -2384,5 +2922,95 @@ mod tests {
                 .expect("result should deserialize");
         assert_eq!(decoded.status, NotificationSendStatus::Retryable);
         assert_eq!(decoded.retry_after_seconds, Some(30));
+    }
+
+    #[test]
+    fn v2_general_manifest_validates_events_tasks_and_host_api_permissions() {
+        let manifest = PluginManifest::from_value(json!({
+            "formatVersion": 1,
+            "id": "org.example.watch-sync",
+            "name": "Watch Sync",
+            "version": "0.1.0",
+            "apiVersion": 2,
+            "runtime": { "kind": "process", "entrypoint": "bin/watch-sync" },
+            "type": "general",
+            "category": "AUTOMATION",
+            "capabilities": ["events.subscribe", "tasks.run"],
+            "subscribedEvents": ["PLAYBACK_STOPPED", "MEDIA_ADDED"],
+            "scheduledTasks": [
+                {
+                    "taskType": "PLUGIN_TASK:sync-watch-history",
+                    "ownerType": "GLOBAL",
+                    "name": "Sync Watch History",
+                    "description": "Synchronizes watch history with external tracker",
+                    "defaultSchedule": "0 */6 * * *"
+                }
+            ],
+            "permissions": {
+                "network": ["api.trakt.tv"],
+                "hostApi": ["kv.self", "catalog.read", "playback.read", "task.progress"]
+            }
+        }))
+        .expect("v2 general manifest should validate");
+
+        assert_eq!(manifest.api_version, 2);
+        assert_eq!(manifest.plugin_type, PLUGIN_TYPE_GENERAL);
+        assert_eq!(manifest.subscribed_events.len(), 2);
+        assert_eq!(manifest.permissions.host_api.len(), 4);
+    }
+
+    #[test]
+    fn v1_manifests_reject_v2_only_primitives() {
+        let general_v1 = PluginManifest::from_value(json!({
+            "formatVersion": 1,
+            "id": "org.example.bad-general",
+            "name": "Bad General",
+            "version": "0.1.0",
+            "apiVersion": 1,
+            "runtime": { "kind": "process", "entrypoint": "bin/bad" },
+            "type": "general",
+            "category": "AUTOMATION",
+            "capabilities": ["events.subscribe"]
+        }));
+        assert!(general_v1.is_err());
+
+        let host_api_v1 = PluginManifest::from_value(json!({
+            "formatVersion": 1,
+            "id": "org.example.bad-host-api",
+            "name": "Bad Host API",
+            "version": "0.1.0",
+            "apiVersion": 1,
+            "runtime": { "kind": "process", "entrypoint": "bin/bad" },
+            "type": "danmaku",
+            "category": "MEDIA",
+            "capabilities": ["danmaku.match"],
+            "permissions": { "hostApi": ["kv.self"] }
+        }));
+        assert!(host_api_v1.is_err());
+    }
+
+    #[test]
+    fn wire_message_discriminates_bidirectional_requests_and_responses() {
+        let req_bytes = br#"{"id":"h-1","method":"host.kv.get","params":{"key":"cursor"}}"#;
+        match PluginWireMessage::from_slice(req_bytes).expect("request should parse") {
+            PluginWireMessage::Request(req) => {
+                assert_eq!(req.id, "h-1");
+                assert_eq!(req.method, HOST_KV_GET_METHOD);
+                assert_eq!(
+                    required_host_api_permission(&req.method),
+                    Some(HOST_API_KV_SELF)
+                );
+            }
+            PluginWireMessage::Response(_) => panic!("expected request frame"),
+        }
+
+        let resp_bytes = br#"{"id":"p-1","result":{"handled":true}}"#;
+        match PluginWireMessage::from_slice(resp_bytes).expect("response should parse") {
+            PluginWireMessage::Response(resp) => {
+                assert_eq!(resp.id, "p-1");
+                assert!(resp.error.is_none());
+            }
+            PluginWireMessage::Request(_) => panic!("expected response frame"),
+        }
     }
 }

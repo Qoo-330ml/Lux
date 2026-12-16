@@ -765,3 +765,35 @@ PLUGIN_INTERNAL_ERROR
 ## TMDb 插件
 
 `org.lux.tmdb` 是对 Emby `MovieDb.dll` 行为的独立重写，不加载原始 DLL。功能范围包括电影、剧集、季、集、人物、合集、图片、外部 ID、预告片、语言、缓存、限流、重试和 TMDb v3 API Key。插件使用自己的缓存目录；Lux 负责最终元数据持久化、NFO/图片回写和 Emby DTO 映射。
+
+---
+
+## Plugin Platform v2 通用原语合同（`apiVersion: 2`，ADR-055 Phase 2）
+
+在完全兼容 `apiVersion: 1` 的基础上，Lux 现已支持 `apiVersion: 2` 通用扩展原语（Schema 见 `schemas/plugin-manifest.v2.schema.json` 与 `schemas/plugin-rpc.v2.schema.json`，可通过 `lux-plugin schema --out-dir ...` 导出）：
+
+### 1. 通用插件类型 `type: "general"`
+- 允许分类：`AUTOMATION`、`UTILITY`、`MEDIA`、`INTEGRATION`。
+- 必须声明至少一个能力（如 `events.subscribe`、`tasks.run`）。
+
+### 2. 启动握手与热配置通知
+- v2 插件进程启动后宿主首先发送 `plugin.hello`（携带 `hostVersion`、`protocolVersion: 2`、`pluginId`、`grantedPermissions`、`hostCapabilities`）。
+- 插件返回 `{"protocolVersion": 2, "supportsBidirectionalRpc": true, "supportsConfigReload": true, "maxInflight": 16}` 即可开启双向 Host RPC 与配置热通知（`plugin.config_changed`）。
+
+### 3. 声明式事件钩子（`events.subscribe`）
+- 需要在 `capabilities` 中声明 `"events.subscribe"` 并在 `subscribedEvents` 中列出订阅的事件（`MEDIA_ADDED`、`MEDIA_REMOVED`、`METADATA_UPDATED`、`SCAN_COMPLETED`、`SCAN_FAILED`、`JOB_FAILED`、`PLAYBACK_STARTED`、`PLAYBACK_PAUSED`、`PLAYBACK_PROGRESS`、`PLAYBACK_STOPPED`）。
+- 事件通过 `event.dispatch` 异步非阻塞投递（5 秒超时 + 有界指数退避重试），宿主会在投递前递归剔除路径、直链、凭据与邮箱等敏感字段。
+
+### 4. 通用插件定时任务（`tasks.run`）
+- 需要在 `capabilities` 中声明 `"tasks.run"` 并在 `scheduledTasks` 中声明 `taskType: "PLUGIN_TASK:<slug>"`（`<slug>` 为 1–64 字符的小写字母/数字/`-`/`_`；`scheduleConfigKey` 可省略以直接使用 `defaultSchedule`）。
+- 到点或管理员手动触发时宿主通过 `task.run` 调用插件，并支持 `task.cancel` 取消及 `host.task.reportProgress` 进度上报。
+
+### 5. 双向受控 Host RPC 与权限确认门禁（`permissions.hostApi`）
+- 同一条 stdin/stdout JSON 行通道上，含 `method` 字段的行视为请求，含 `result`/`error` 的行视为响应；单插件进程最多并发 8 个 Host RPC（单次超时 10 秒）。
+- 声明了 `permissions.hostApi` 的插件在安装后默认处于禁用状态；管理员通过 `PUT /api/v1/admin/plugins/{plugin_id}/enabled` 启用时必须显式提交 `approveHostApi` 确认完整权限清单，否则返回 `409 Conflict`（`PLUGIN_PERMISSION_APPROVAL_REQUIRED`）。
+- 当前支持的 Host API 权限与方法：
+  - `kv.self`：`host.kv.get`、`host.kv.set`、`host.kv.delete`、`host.kv.list`（单键 ≤ 64 KiB、单插件总额 ≤ 16 MiB，超限返回 `HOST_QUOTA_EXCEEDED`）
+  - `catalog.read`：`host.library.list`、`host.item.get`、`host.item.list`（严格只读投影，永不暴露物理路径与 STRM 直链）
+  - `playback.read`：`host.playback.userState`（按不透明 `userId` + `itemIds` 返回观看状态，不含用户凭据）
+  - `task.progress`：`host.task.reportProgress`（仅允许向自身活跃 `runId` 上报进度）
+- 未声明或未获管理员确认的 Host API 调用将由宿主直接返回 `HOST_PERMISSION_DENIED`。

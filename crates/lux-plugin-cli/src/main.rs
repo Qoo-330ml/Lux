@@ -3,7 +3,9 @@ use std::{env, path::PathBuf, process::ExitCode, time::Duration};
 use lux_plugin_cli::{
     default_timeout, dev_call, export_schemas, run_conformance, validate_plugin_path,
 };
-use lux_plugin_protocol::schema::{manifest_v1_schema, rpc_v1_schema};
+use lux_plugin_protocol::schema::{
+    manifest_v1_schema, manifest_v2_schema, rpc_v1_schema, rpc_v2_schema,
+};
 use serde_json::{Value, json};
 
 fn main() -> ExitCode {
@@ -97,13 +99,19 @@ fn cmd_schema(args: &[String]) -> Result<(), String> {
     }
 
     if let Some(dir) = out_dir {
-        let (manifest_path, rpc_path) = export_schemas(&dir)?;
-        println!("wrote {}", manifest_path.display());
-        println!("wrote {}", rpc_path.display());
+        for path in export_schemas(&dir)? {
+            println!("wrote {}", path.display());
+        }
     } else {
         let combined = json!({
-            "manifest": manifest_v1_schema(),
-            "rpc": rpc_v1_schema(),
+            "v1": {
+                "manifest": manifest_v1_schema(),
+                "rpc": rpc_v1_schema(),
+            },
+            "v2": {
+                "manifest": manifest_v2_schema(),
+                "rpc": rpc_v2_schema(),
+            },
         });
         println!(
             "{}",

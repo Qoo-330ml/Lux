@@ -18,7 +18,7 @@ use serde_json::{Map, Value, json};
 use tokio::{
     fs,
     io::AsyncWriteExt,
-    sync::{Mutex, RwLock},
+    sync::{Mutex, RwLock, Semaphore},
 };
 use uuid::Uuid;
 
@@ -40,19 +40,22 @@ use crate::{
             DANMAKU_SEARCH_CAPABILITY, DANMAKU_SEARCH_METHOD, DanmakuFetchResult,
             DanmakuFetchRpcRequest, DanmakuMatchRpcRequest, DanmakuMatchRpcResult,
             DanmakuMatchStatus, DanmakuSearchResult, DanmakuSearchRpcRequest,
-            EMBY_MIGRATION_CAPABILITY, IP_LOCATION_CAPABILITY, IpLocationRpcRequest,
+            EMBY_MIGRATION_CAPABILITY, EVENT_DISPATCH_METHOD, EVENTS_SUBSCRIBE_CAPABILITY,
+            EventDispatchRpcRequest, IP_LOCATION_CAPABILITY, IpLocationRpcRequest,
             IpLocationRpcResult, LOGIN_BACKGROUND_GET_CAPABILITY, LOGIN_BACKGROUND_GET_METHOD,
             LoginBackgroundRpcResult, MEDIA_PROBE_CAPABILITY, METADATA_SEARCH_CAPABILITY,
             MediaProbeRpcResult, MediaProbeRpcStreamType, NOTIFICATION_SEND_CAPABILITY,
-            NOTIFICATION_SEND_METHOD, NotificationSendRpcResult, PLUGIN_CATEGORY_MEDIA,
-            PLUGIN_CATEGORY_MIGRATION, PLUGIN_CATEGORY_NETWORK, PLUGIN_CATEGORY_NOTIFICATION,
-            PLUGIN_CATEGORY_SCRAPER, PLUGIN_CATEGORY_UTILITY, PLUGIN_TYPE_CHAPTER_DETECTOR,
-            PLUGIN_TYPE_DANMAKU, PLUGIN_TYPE_DATA_MIGRATION, PLUGIN_TYPE_IP_LOCATION,
-            PLUGIN_TYPE_LOGIN_BACKGROUND, PLUGIN_TYPE_MEDIA_PROBE, PLUGIN_TYPE_NOTIFICATION,
-            PLUGIN_TYPE_STRM_RESOLVER, PluginConfigField, PluginConfigOption,
-            PluginEmbyRouteRequest, PluginEmbyRouteResponse, SECRET_CONFIG_FIELD_KEY,
-            STRM_RESOLVE_CAPABILITY, STRM_RESOLVE_METHOD, StrmResolveRpcRequest,
-            StrmResolveRpcResult, StrmResolveStatus, declares_danmaku_manual_match,
+            NOTIFICATION_SEND_METHOD, NotificationSendRpcResult, PLUGIN_API_VERSION,
+            PLUGIN_API_VERSION_V2, PLUGIN_CATEGORY_MEDIA, PLUGIN_CATEGORY_MIGRATION,
+            PLUGIN_CATEGORY_NETWORK, PLUGIN_CATEGORY_NOTIFICATION, PLUGIN_CATEGORY_SCRAPER,
+            PLUGIN_CATEGORY_UTILITY, PLUGIN_TYPE_CHAPTER_DETECTOR, PLUGIN_TYPE_DANMAKU,
+            PLUGIN_TYPE_DATA_MIGRATION, PLUGIN_TYPE_IP_LOCATION, PLUGIN_TYPE_LOGIN_BACKGROUND,
+            PLUGIN_TYPE_MEDIA_PROBE, PLUGIN_TYPE_NOTIFICATION, PLUGIN_TYPE_STRM_RESOLVER,
+            PluginConfigField, PluginConfigOption, PluginEmbyRouteRequest, PluginEmbyRouteResponse,
+            SECRET_CONFIG_FIELD_KEY, STRM_RESOLVE_CAPABILITY, STRM_RESOLVE_METHOD,
+            StrmResolveRpcRequest, StrmResolveRpcResult, StrmResolveStatus, TASK_CANCEL_METHOD,
+            TASK_RUN_METHOD, TASKS_RUN_CAPABILITY, TaskCancelRpcRequest, TaskCancelRpcResult,
+            TaskRunRpcRequest, declares_danmaku_manual_match, is_plugin_custom_task_type,
             is_valid_login_background_asset_id,
         },
         plugin_runtime::{
@@ -171,6 +174,43 @@ pub struct PluginService {
     /// Deadline for one danmaku plugin RPC. Production keeps the supervisor default; tests lower
     /// it so the timeout path does not have to wait the full 30 s.
     danmaku_call_timeout: Duration,
+    task_tracker: Arc<host_api::PluginTaskTracker>,
+    event_dispatch_semaphore: Arc<Semaphore>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PluginTaskRunHandle {
+    pub run_id: String,
+    pub plugin_id: String,
+    pub task_type: String,
+    pub owner_id: String,
+}
+
+#[derive(Debug)]
+pub enum PluginTaskStartError {
+    AlreadyActive,
+    Unavailable,
+    Unsupported,
+    Storage(StorageError),
+}
+
+impl fmt::Display for PluginTaskStartError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::AlreadyActive => formatter.write_str("plugin task is already running"),
+            Self::Unavailable => formatter.write_str("plugin task is unavailable"),
+            Self::Unsupported => formatter.write_str("plugin task is unsupported"),
+            Self::Storage(error) => error.fmt(formatter),
+        }
+    }
+}
+
+impl std::error::Error for PluginTaskStartError {}
+
+impl From<StorageError> for PluginTaskStartError {
+    fn from(error: StorageError) -> Self {
+        Self::Storage(error)
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -219,10 +259,16 @@ pub struct PluginView {
     pub name: String,
     pub description: String,
     pub category: String,
+    pub api_version: u32,
     pub version: Option<String>,
     pub runtime: Option<String>,
     pub provider_key: Option<String>,
     pub capabilities: Vec<String>,
+    pub subscribed_events: Vec<String>,
+    pub declared_network_permissions: Vec<String>,
+    pub declared_host_api: Vec<String>,
+    pub granted_host_api: Vec<String>,
+    pub requires_permission_approval: bool,
     pub status: String,
     pub running: bool,
     pub last_error: Option<String>,
@@ -253,6 +299,8 @@ pub enum PluginServiceError {
     /// text, so it never carries an upstream address, token or user input.
     InvalidRequest(&'static str),
     InvalidConfig,
+    /// Enabling this plugin requires explicit admin confirmation of its declared `permissions.hostApi`.
+    PermissionApprovalRequired(Vec<String>),
     NoUpdate,
     InvalidResponse,
     ImageAsset(LoginBackgroundAssetError),
@@ -279,6 +327,11 @@ impl fmt::Display for PluginServiceError {
                 write!(formatter, "invalid plugin request: {reason}")
             }
             Self::InvalidConfig => formatter.write_str("invalid plugin configuration"),
+            Self::PermissionApprovalRequired(required) => write!(
+                formatter,
+                "explicit admin approval is required for hostApi permissions: {}",
+                required.join(", ")
+            ),
             Self::NoUpdate => formatter.write_str("plugin is already up to date"),
             Self::InvalidResponse => formatter.write_str("plugin returned an invalid response"),
             Self::ImageAsset(error) => error.fmt(formatter),
@@ -303,6 +356,7 @@ impl std::error::Error for PluginServiceError {
             | Self::Unsupported(_)
             | Self::InvalidRequest(_)
             | Self::InvalidConfig
+            | Self::PermissionApprovalRequired(_)
             | Self::NoUpdate
             | Self::InvalidResponse => None,
         }
@@ -749,6 +803,8 @@ impl From<StorageError> for PluginServiceError {
     }
 }
 
+pub mod host_api;
+pub use host_api::PluginTaskProgressSnapshot;
 mod service;
 #[allow(unused_imports)]
 use service::*;

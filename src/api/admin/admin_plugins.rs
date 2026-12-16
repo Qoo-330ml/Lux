@@ -354,6 +354,8 @@ pub(crate) async fn admin_uninstall_plugin(
 #[serde(rename_all = "camelCase")]
 pub(crate) struct PluginEnabledRequest {
     pub(crate) enabled: bool,
+    #[serde(default)]
+    pub(crate) approve_host_api: Option<Vec<String>>,
 }
 
 pub(crate) async fn admin_update_plugin_enabled(
@@ -373,7 +375,14 @@ pub(crate) async fn admin_update_plugin_enabled(
     {
         tracing::error!(%error, "STRM probe jobs could not be cancelled before plugin disable");
     }
-    match plugins.set_enabled(&plugin_id, request.enabled).await {
+    match plugins
+        .set_enabled_with_approval(
+            &plugin_id,
+            request.enabled,
+            request.approve_host_api.as_deref(),
+        )
+        .await
+    {
         Ok(plugin) => {
             if is_media_probe {
                 let service = state.strm_probe();
@@ -437,7 +446,7 @@ pub(crate) async fn admin_update_plugin_config(
             if selection_changed && let Err(error) = state.strm_probe().cancel_active_jobs().await {
                 tracing::error!(%error, "STRM probe jobs could not be cancelled after library selection changed");
             }
-            plugins.restart(&plugin_id).await;
+            plugins.reload_or_restart(&plugin_id).await;
             if selection_changed
                 && plugins
                     .enabled_media_info_settings()
@@ -540,6 +549,24 @@ pub(crate) fn plugin_error(headers: &HeaderMap, error: PluginServiceError) -> Re
             "插件配置无效",
         )
         .into_response(),
+        PluginServiceError::PermissionApprovalRequired(required) => {
+            let request_id = headers
+                .get("x-request-id")
+                .and_then(|value| value.to_str().ok())
+                .unwrap_or("unknown");
+            (
+                StatusCode::CONFLICT,
+                Json(json!({
+                    "error": {
+                        "code": "PLUGIN_PERMISSION_APPROVAL_REQUIRED",
+                        "message": "启用该插件前需管理员明确确认其声明的 Host API 权限清单",
+                        "requestId": request_id,
+                        "requiredHostApi": required,
+                    }
+                })),
+            )
+                .into_response()
+        }
         PluginServiceError::Unsupported(_) => api_error(
             headers,
             StatusCode::CONFLICT,
@@ -746,10 +773,18 @@ pub(crate) fn plugin_json(plugin: &crate::application::plugins::PluginView) -> V
         "name": plugin.name,
         "description": plugin.description,
         "category": plugin.category,
+        "apiVersion": plugin.api_version,
         "version": plugin.version,
         "runtime": plugin.runtime,
         "providerKey": plugin.provider_key,
         "capabilities": plugin.capabilities,
+        "subscribedEvents": plugin.subscribed_events,
+        "permissions": {
+            "network": plugin.declared_network_permissions,
+            "hostApi": plugin.declared_host_api,
+        },
+        "grantedHostApi": plugin.granted_host_api,
+        "requiresPermissionApproval": plugin.requires_permission_approval,
         "status": plugin.status,
         "running": plugin.running,
         "lastError": plugin.last_error,

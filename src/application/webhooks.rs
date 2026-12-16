@@ -704,6 +704,14 @@ impl WebhookService {
         occurred_at: i64,
         data: Value,
     ) -> Result<Option<String>, WebhookError> {
+        if let Some(plugins) = self.plugins.as_ref() {
+            plugins.dispatch_event_async(
+                event_type.as_str(),
+                uuid::Uuid::now_v7().to_string(),
+                occurred_at,
+                data.clone(),
+            );
+        }
         let destinations = self
             .database
             .notifications()

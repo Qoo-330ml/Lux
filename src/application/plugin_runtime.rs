@@ -2,10 +2,12 @@ use std::{
     collections::{HashMap, HashSet, VecDeque},
     fmt,
     fs::{self, File},
+    future::Future,
     io::{self, Read, Write},
     path::{Path, PathBuf},
+    pin::Pin,
     sync::{
-        Arc, Weak,
+        Arc, OnceLock, Weak,
         atomic::{AtomicBool, Ordering},
     },
     time::Duration,
@@ -16,7 +18,7 @@ use sha2::{Digest, Sha256};
 use tokio::{
     io::{AsyncBufRead, AsyncBufReadExt, AsyncWriteExt, BufReader, BufWriter},
     process::{Child, ChildStderr, ChildStdin, ChildStdout, Command},
-    sync::{Mutex, RwLock, Semaphore, oneshot},
+    sync::{Mutex, OnceCell, RwLock, Semaphore, oneshot},
     task::JoinSet,
     time::{Instant, timeout, timeout_at},
 };
@@ -25,9 +27,11 @@ use uuid::Uuid;
 use zip::ZipArchive;
 
 use super::plugin_protocol::{
-    PLUGIN_HEALTH_METHOD, PLUGIN_HELLO_METHOD, PLUGIN_SHUTDOWN_METHOD, PLUGIN_TYPE_NOTIFICATION,
-    PluginHealthRpcResult, PluginHelloRpcResult, PluginManifest, PluginManifestError,
-    PluginRequest, PluginResponse,
+    ALL_HOST_API_PERMISSIONS, HOST_RPC_BUSY_CODE, HOST_RPC_NOT_ENABLED_CODE, PLUGIN_API_VERSION_V2,
+    PLUGIN_CONFIG_CHANGED_METHOD, PLUGIN_HEALTH_METHOD, PLUGIN_HELLO_METHOD,
+    PLUGIN_SHUTDOWN_METHOD, PLUGIN_TYPE_NOTIFICATION, PluginConfigChangedRpcRequest,
+    PluginHealthRpcResult, PluginHelloRpcRequest, PluginHelloRpcResult, PluginManifest,
+    PluginManifestError, PluginRequest, PluginResponse, PluginRpcError, PluginWireMessage,
 };
 
 const MAX_PLUGIN_ARCHIVE_BYTES: u64 = 128 * 1024 * 1024;
@@ -55,6 +59,31 @@ const PLUGIN_SHUTDOWN_GRACE_PERIOD: Duration = Duration::from_millis(500);
 const PLUGIN_SHUTDOWN_EXIT_WAIT: Duration = Duration::from_millis(150);
 /// Timeout for optional lifecycle probes (`plugin.hello` / `plugin.health`).
 const PLUGIN_LIFECYCLE_PROBE_TIMEOUT: Duration = Duration::from_secs(3);
+/// Maximum concurrent Plugin -> Host RPC calls per plugin process (prevents host saturation/deadlock).
+const MAX_HOST_RPC_INFLIGHT: usize = 8;
+/// Hard deadline for a single Plugin -> Host RPC call.
+const HOST_RPC_CALL_TIMEOUT: Duration = Duration::from_secs(10);
+/// Timeout for v2 `plugin.hello` startup handshake and `plugin.config_changed` notifications.
+const V2_LIFECYCLE_TIMEOUT: Duration = Duration::from_secs(5);
+
+pub type HostRpcFuture<'a> =
+    Pin<Box<dyn Future<Output = Result<serde_json::Value, PluginRpcError>> + Send + 'a>>;
+
+pub type HostPermissionsFuture<'a> = Pin<Box<dyn Future<Output = Vec<String>> + Send + 'a>>;
+
+/// Handles reverse Plugin -> Host RPC calls over v2 bidirectional stdio framing.
+pub trait HostRpcHandler: Send + Sync {
+    fn handle<'a>(
+        &'a self,
+        plugin_id: &'a str,
+        method: &'a str,
+        params: serde_json::Value,
+    ) -> HostRpcFuture<'a>;
+
+    fn granted_permissions<'a>(&'a self, _plugin_id: &'a str) -> HostPermissionsFuture<'a> {
+        Box::pin(async { Vec::new() })
+    }
+}
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct PluginLogEntry {
@@ -251,6 +280,7 @@ pub struct PluginSupervisor {
     network_proxy_url: Option<String>,
     /// Plugin ids that must reach their upstream without the configured outbound proxy.
     proxy_bypass: Vec<String>,
+    host_rpc_handler: Arc<OnceLock<Arc<dyn HostRpcHandler>>>,
 }
 
 impl PluginSupervisor {
@@ -268,7 +298,21 @@ impl PluginSupervisor {
             config_dir: None,
             network_proxy_url: None,
             proxy_bypass: Vec::new(),
+            host_rpc_handler: Arc::new(OnceLock::new()),
         }
+    }
+
+    pub fn with_host_rpc_handler(self, handler: Arc<dyn HostRpcHandler>) -> Self {
+        let _ = self.host_rpc_handler.set(handler);
+        self
+    }
+
+    pub fn set_host_rpc_handler(&self, handler: Arc<dyn HostRpcHandler>) {
+        let _ = self.host_rpc_handler.set(handler);
+    }
+
+    fn current_host_rpc_handler(&self) -> Option<Arc<dyn HostRpcHandler>> {
+        self.host_rpc_handler.get().cloned()
     }
 
     pub fn with_call_timeout(mut self, call_timeout: Duration) -> Self {
@@ -379,6 +423,7 @@ impl PluginSupervisor {
                     self.proxy_url_for(plugin_id),
                     self.bypasses_proxy(plugin_id),
                     Arc::clone(&self.stderr_logs),
+                    self.current_host_rpc_handler(),
                 ) {
                     Ok(process) => process,
                     Err(error) => {
@@ -390,6 +435,12 @@ impl PluginSupervisor {
                 process
             }
         };
+        if plugin.manifest.api_version >= PLUGIN_API_VERSION_V2
+            && method != PLUGIN_HELLO_METHOD
+            && method != PLUGIN_SHUTDOWN_METHOD
+        {
+            let _ = process.ensure_v2_handshake().await;
+        }
         let call_timeout = timeout.unwrap_or(self.call_timeout);
         let result = process.call(method, params, call_timeout).await;
         if let Err(error) = &result {
@@ -454,6 +505,7 @@ impl PluginSupervisor {
             self.proxy_url_for(plugin_id),
             self.bypasses_proxy(plugin_id),
             Arc::clone(&self.stderr_logs),
+            self.current_host_rpc_handler(),
         ) {
             Ok(process) => process,
             Err(error) => {
@@ -461,6 +513,12 @@ impl PluginSupervisor {
                 return Err(error);
             }
         };
+        if plugin.manifest.api_version >= PLUGIN_API_VERSION_V2
+            && method != PLUGIN_HELLO_METHOD
+            && method != PLUGIN_SHUTDOWN_METHOD
+        {
+            let _ = process.ensure_v2_handshake().await;
+        }
         let result = process.call(method, params, call_timeout).await;
         process.stop().await;
         if let Err(error) = &result {
@@ -618,6 +676,7 @@ impl PluginSupervisor {
                     self.proxy_url_for(plugin_id),
                     self.bypasses_proxy(plugin_id),
                     Arc::clone(&self.stderr_logs),
+                    self.current_host_rpc_handler(),
                 ) {
                     Ok(process) => process,
                     Err(error) => {
@@ -629,13 +688,37 @@ impl PluginSupervisor {
                 process
             }
         };
+        let params = if method == PLUGIN_HELLO_METHOD
+            && plugin.manifest.api_version >= PLUGIN_API_VERSION_V2
+        {
+            let granted = match self.current_host_rpc_handler() {
+                Some(handler) => handler.granted_permissions(plugin_id).await,
+                None => Vec::new(),
+            };
+            serde_json::to_value(PluginHelloRpcRequest {
+                host_version: env!("CARGO_PKG_VERSION").to_owned(),
+                protocol_version: PLUGIN_API_VERSION_V2,
+                plugin_id: plugin_id.to_owned(),
+                granted_permissions: granted,
+                host_capabilities: ALL_HOST_API_PERMISSIONS
+                    .iter()
+                    .map(|permission| (*permission).to_owned())
+                    .collect(),
+            })
+            .unwrap_or_else(|_| serde_json::json!({}))
+        } else {
+            serde_json::json!({})
+        };
         let result = process
-            .call(
-                method,
-                serde_json::json!({}),
-                PLUGIN_LIFECYCLE_PROBE_TIMEOUT,
-            )
+            .call(method, params, PLUGIN_LIFECYCLE_PROBE_TIMEOUT)
             .await;
+        if method == PLUGIN_HELLO_METHOD
+            && plugin.manifest.api_version >= PLUGIN_API_VERSION_V2
+            && let Ok(ref value) = result
+            && let Ok(hello) = serde_json::from_value::<PluginHelloRpcResult>(value.clone())
+        {
+            process.apply_v2_hello(&hello);
+        }
         match result {
             Ok(value) => Ok(Some(value)),
             Err(error) if is_unsupported_method_error(&error) => Ok(None),
@@ -661,6 +744,38 @@ impl PluginSupervisor {
                 Err(error)
             }
         }
+    }
+
+    /// Notifies a live v2 plugin that supports hot config reload (`supportsConfigReload: true`).
+    ///
+    /// Returns `true` if the running process acknowledged `plugin.config_changed` (so no restart
+    /// is needed), or `false` if the caller should fall back to restarting the plugin process.
+    pub async fn notify_config_changed(&self, plugin_id: &str, revision: u64) -> bool {
+        let process = {
+            let processes = self.processes.lock().await;
+            processes.get(plugin_id).cloned()
+        };
+        let Some(process) = process else {
+            return false;
+        };
+        if process.is_terminated() || !process.supports_config_reload() {
+            return false;
+        }
+        let config_path = self.config_dir.as_ref().map(|dir| {
+            dir.join("plugin-config")
+                .join(format!("{plugin_id}.json"))
+                .to_string_lossy()
+                .into_owned()
+        });
+        let params = serde_json::to_value(PluginConfigChangedRpcRequest {
+            config_path,
+            revision,
+        })
+        .unwrap_or_else(|_| serde_json::json!({ "revision": revision }));
+        process
+            .call(PLUGIN_CONFIG_CHANGED_METHOD, params, V2_LIFECYCLE_TIMEOUT)
+            .await
+            .is_ok()
     }
 
     /// Returns up to `limit` most recent stderr lines captured for `plugin_id`, oldest first.
@@ -759,10 +874,17 @@ fn should_recycle_after_timeout(available_permits: usize) -> bool {
 }
 
 struct PluginProcess {
+    plugin_id: String,
+    api_version: u32,
     child: Mutex<Child>,
     stdin: Mutex<BufWriter<ChildStdin>>,
     pending: Mutex<HashMap<String, oneshot::Sender<Result<serde_json::Value, PluginRuntimeError>>>>,
     inflight: Semaphore,
+    host_rpc_handler: Option<Arc<dyn HostRpcHandler>>,
+    host_rpc_inflight: Arc<Semaphore>,
+    bidirectional_rpc_enabled: AtomicBool,
+    config_reload_enabled: AtomicBool,
+    v2_handshake: OnceCell<()>,
     terminated: AtomicBool,
 }
 
@@ -892,8 +1014,8 @@ impl PluginProcess {
                     .await;
                 return;
             }
-            let response: PluginResponse = match serde_json::from_slice(&response_line) {
-                Ok(response) => response,
+            let message = match PluginWireMessage::from_slice(&response_line) {
+                Ok(message) => message,
                 Err(error) => {
                     process
                         .fail_pending(format!("invalid plugin response: {error}"))
@@ -902,15 +1024,149 @@ impl PluginProcess {
                     return;
                 }
             };
-            let Some(sender) = process.pending.lock().await.remove(&response.id) else {
-                process
-                    .fail_pending("plugin response ID has no pending request".to_owned())
-                    .await;
-                process.kill_child().await;
-                return;
-            };
-            let _ = sender.send(response_result(response));
+            match message {
+                PluginWireMessage::Response(response) => {
+                    let Some(sender) = process.pending.lock().await.remove(&response.id) else {
+                        process
+                            .fail_pending("plugin response ID has no pending request".to_owned())
+                            .await;
+                        process.kill_child().await;
+                        return;
+                    };
+                    let _ = sender.send(response_result(response));
+                }
+                PluginWireMessage::Request(request) => {
+                    process.dispatch_host_rpc_request(request);
+                }
+            }
         }
+    }
+
+    fn apply_v2_hello(&self, hello: &PluginHelloRpcResult) {
+        if hello.supports_bidirectional_rpc {
+            self.bidirectional_rpc_enabled
+                .store(true, Ordering::Release);
+        }
+        if hello.supports_config_reload {
+            self.config_reload_enabled.store(true, Ordering::Release);
+        }
+    }
+
+    fn supports_config_reload(&self) -> bool {
+        self.config_reload_enabled.load(Ordering::Acquire)
+    }
+
+    async fn ensure_v2_handshake(self: &Arc<Self>) -> Result<(), PluginRuntimeError> {
+        if self.api_version < PLUGIN_API_VERSION_V2 {
+            return Ok(());
+        }
+        let process = Arc::clone(self);
+        self.v2_handshake
+            .get_or_init(|| async move {
+                let granted = match &process.host_rpc_handler {
+                    Some(handler) => handler.granted_permissions(&process.plugin_id).await,
+                    None => Vec::new(),
+                };
+                let params = serde_json::to_value(PluginHelloRpcRequest {
+                    host_version: env!("CARGO_PKG_VERSION").to_owned(),
+                    protocol_version: PLUGIN_API_VERSION_V2,
+                    plugin_id: process.plugin_id.clone(),
+                    granted_permissions: granted,
+                    host_capabilities: ALL_HOST_API_PERMISSIONS
+                        .iter()
+                        .map(|permission| (*permission).to_owned())
+                        .collect(),
+                })
+                .unwrap_or_else(|_| serde_json::json!({}));
+                match process
+                    .call(PLUGIN_HELLO_METHOD, params, V2_LIFECYCLE_TIMEOUT)
+                    .await
+                {
+                    Ok(value) => {
+                        if let Ok(hello) = serde_json::from_value::<PluginHelloRpcResult>(value) {
+                            process.apply_v2_hello(&hello);
+                        }
+                    }
+                    Err(error) if is_unsupported_method_error(&error) => {}
+                    Err(error) => {
+                        warn!(
+                            plugin_id = %process.plugin_id,
+                            %error,
+                            "v2 plugin.hello handshake failed"
+                        );
+                    }
+                }
+            })
+            .await;
+        Ok(())
+    }
+
+    async fn write_response(&self, response: &PluginResponse) {
+        let Ok(mut line) = serde_json::to_vec(response) else {
+            return;
+        };
+        line.push(b'\n');
+        let mut stdin = self.stdin.lock().await;
+        if stdin.write_all(&line).await.is_ok() {
+            let _ = stdin.flush().await;
+        }
+    }
+
+    fn dispatch_host_rpc_request(self: &Arc<Self>, request: PluginRequest) {
+        let process = Arc::clone(self);
+        if self.api_version < PLUGIN_API_VERSION_V2
+            || !self.bidirectional_rpc_enabled.load(Ordering::Acquire)
+        {
+            tokio::spawn(async move {
+                let response = PluginResponse::error(
+                    request.id,
+                    HOST_RPC_NOT_ENABLED_CODE,
+                    "bidirectional Host RPC requires apiVersion 2 and supportsBidirectionalRpc in plugin.hello",
+                );
+                process.write_response(&response).await;
+            });
+            return;
+        }
+        let Some(handler) = self.host_rpc_handler.clone() else {
+            tokio::spawn(async move {
+                let response = PluginResponse::error(
+                    request.id,
+                    HOST_RPC_NOT_ENABLED_CODE,
+                    "host RPC handler is not configured",
+                );
+                process.write_response(&response).await;
+            });
+            return;
+        };
+        let Ok(permit) = Arc::clone(&self.host_rpc_inflight).try_acquire_owned() else {
+            tokio::spawn(async move {
+                let response = PluginResponse::error(
+                    request.id,
+                    HOST_RPC_BUSY_CODE,
+                    "too many concurrent Host RPC requests",
+                );
+                process.write_response(&response).await;
+            });
+            return;
+        };
+        tokio::spawn(async move {
+            let _permit = permit;
+            let response = match timeout(
+                HOST_RPC_CALL_TIMEOUT,
+                handler.handle(&process.plugin_id, &request.method, request.params),
+            )
+            .await
+            {
+                Ok(Ok(result)) => PluginResponse::ok(request.id, result),
+                Ok(Err(error)) => PluginResponse::error(request.id, error.code, error.message),
+                Err(_) => PluginResponse::error(
+                    request.id,
+                    "HOST_RPC_TIMEOUT",
+                    "host RPC request timed out",
+                ),
+            };
+            process.write_response(&response).await;
+        });
     }
 
     async fn fail_pending(&self, message: String) {
@@ -1024,6 +1280,7 @@ fn spawn_process(
     network_proxy_url: Option<&str>,
     bypass_proxy: bool,
     stderr_logs: PluginStderrLogStore,
+    host_rpc_handler: Option<Arc<dyn HostRpcHandler>>,
 ) -> Result<Arc<PluginProcess>, PluginRuntimeError> {
     let entrypoint = absolute_runtime_path(&plugin.entrypoint).map_err(PluginRuntimeError::Io)?;
     let root_path = absolute_runtime_path(&plugin.root_path).map_err(PluginRuntimeError::Io)?;
@@ -1066,10 +1323,17 @@ fn spawn_process(
         tokio::spawn(capture_plugin_stderr(plugin_id, stderr, stderr_logs));
     }
     let process = Arc::new(PluginProcess {
+        plugin_id: plugin.manifest.id.clone(),
+        api_version: plugin.manifest.api_version,
         child: Mutex::new(child),
         stdin: Mutex::new(BufWriter::new(stdin)),
         pending: Mutex::new(HashMap::new()),
         inflight: Semaphore::new(MAX_PLUGIN_INFLIGHT),
+        host_rpc_handler,
+        host_rpc_inflight: Arc::new(Semaphore::new(MAX_HOST_RPC_INFLIGHT)),
+        bidirectional_rpc_enabled: AtomicBool::new(false),
+        config_reload_enabled: AtomicBool::new(false),
+        v2_handshake: OnceCell::new(),
         terminated: AtomicBool::new(false),
     });
     let weak = Arc::downgrade(&process);

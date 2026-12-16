@@ -22,7 +22,8 @@ use crate::{
         library_covers::{
             AUTO_LIBRARY_COVER_TASK_TYPE, LibraryCoverError, LibraryCoverJob, LibraryCoverService,
         },
-        plugins::PluginService,
+        plugin_protocol::{PLUGIN_TASK_TYPE_PREFIX, is_plugin_custom_task_type},
+        plugins::{PluginService, PluginTaskStartError},
         probe::MediaProbeService,
         ratings_sync::{RatingsSyncError, RatingsSyncService},
         reidentify::{
@@ -103,10 +104,16 @@ pub enum ScheduledTaskRun {
         run_id: String,
         library_id: String,
     },
+    PluginTask {
+        run_id: String,
+        plugin_id: String,
+        task_type: String,
+        owner_id: String,
+    },
 }
 
 impl ScheduledTaskRun {
-    pub const fn task_type(&self) -> &'static str {
+    pub fn task_type(&self) -> &str {
         match self {
             Self::Reconciliation { .. } => RECONCILIATION_TASK_TYPE,
             Self::Metadata { .. } => METADATA_TASK_TYPE,
@@ -115,6 +122,7 @@ impl ScheduledTaskRun {
             Self::AutoLibraryCover { .. } => AUTO_LIBRARY_COVER_TASK_TYPE,
             Self::DanmakuMatch { .. } => DANMAKU_MATCH_TASK_TYPE,
             Self::RatingsSync { .. } => RATINGS_SYNC_TASK_TYPE,
+            Self::PluginTask { task_type, .. } => task_type.as_str(),
         }
     }
 }
@@ -134,6 +142,7 @@ pub enum ScheduledTaskError {
     Cover(LibraryCoverError),
     Danmaku(DanmakuServiceError),
     RatingsSync(RatingsSyncError),
+    PluginTask(PluginTaskStartError),
     Storage(StorageError),
 }
 
@@ -155,6 +164,7 @@ impl fmt::Display for ScheduledTaskError {
             Self::Cover(error) => error.fmt(formatter),
             Self::Danmaku(error) => error.fmt(formatter),
             Self::RatingsSync(error) => error.fmt(formatter),
+            Self::PluginTask(error) => error.fmt(formatter),
             Self::Storage(error) => error.fmt(formatter),
         }
     }
@@ -392,7 +402,8 @@ impl ScheduledTaskService {
                     match error {
                         ScheduledTaskError::Scan(ScanJobError::AlreadyActive(_))
                         | ScheduledTaskError::Strm(StrmProbeError::AlreadyActive)
-                        | ScheduledTaskError::RatingsSync(RatingsSyncError::AlreadyActive) => {}
+                        | ScheduledTaskError::RatingsSync(RatingsSyncError::AlreadyActive)
+                        | ScheduledTaskError::PluginTask(PluginTaskStartError::AlreadyActive) => {}
                         error => {
                             tracing::warn!(task = %key, %error, "scheduled task did not start")
                         }
@@ -472,7 +483,8 @@ impl ScheduledTaskService {
         match error {
             ScheduledTaskError::Scan(ScanJobError::AlreadyActive(_))
             | ScheduledTaskError::Strm(StrmProbeError::AlreadyActive)
-            | ScheduledTaskError::RatingsSync(RatingsSyncError::AlreadyActive) => {}
+            | ScheduledTaskError::RatingsSync(RatingsSyncError::AlreadyActive)
+            | ScheduledTaskError::PluginTask(PluginTaskStartError::AlreadyActive) => {}
             error => tracing::warn!(task = %key, %error, "scheduled task did not start"),
         }
     }
@@ -572,6 +584,10 @@ impl ScheduledTaskService {
             }
             ("LIBRARY", RATINGS_SYNC_TASK_TYPE) => {
                 self.run_ratings_sync(owner_id, task.plugin_id.as_deref())
+                    .await
+            }
+            (owner_type, task_type) if is_plugin_custom_task_type(task_type) => {
+                self.run_plugin_task(owner_type, owner_id, task_type, task.plugin_id.as_deref())
                     .await
             }
             _ => Err(ScheduledTaskError::UnsupportedTask),
@@ -745,6 +761,27 @@ impl ScheduledTaskService {
         })
     }
 
+    async fn run_plugin_task(
+        &self,
+        owner_type: &str,
+        owner_id: &str,
+        task_type: &str,
+        plugin_id: Option<&str>,
+    ) -> Result<ScheduledTaskRun, ScheduledTaskError> {
+        let plugin_id = plugin_id.ok_or(ScheduledTaskError::ServiceUnavailable)?;
+        let handle = self
+            .plugins
+            .start_plugin_task(plugin_id, task_type, owner_type, owner_id, "SCHEDULED")
+            .await
+            .map_err(ScheduledTaskError::PluginTask)?;
+        Ok(ScheduledTaskRun::PluginTask {
+            run_id: handle.run_id,
+            plugin_id: handle.plugin_id,
+            task_type: handle.task_type,
+            owner_id: handle.owner_id,
+        })
+    }
+
     async fn run_auto_library_cover(
         &self,
         library_id: &str,
@@ -782,7 +819,18 @@ fn normalize_scheduled_task_request(
 ) -> Result<(String, String, String), ScheduledTaskError> {
     let owner_type = owner_type.trim().to_ascii_uppercase();
     let owner_id = owner_id.trim().to_owned();
-    let task_type = task_type.trim().to_ascii_uppercase();
+    let trimmed_task_type = task_type.trim();
+    let task_type = if trimmed_task_type.len() > PLUGIN_TASK_TYPE_PREFIX.len()
+        && trimmed_task_type[..PLUGIN_TASK_TYPE_PREFIX.len()]
+            .eq_ignore_ascii_case(PLUGIN_TASK_TYPE_PREFIX)
+    {
+        format!(
+            "{PLUGIN_TASK_TYPE_PREFIX}{}",
+            trimmed_task_type[PLUGIN_TASK_TYPE_PREFIX.len()..].to_ascii_lowercase()
+        )
+    } else {
+        trimmed_task_type.to_ascii_uppercase()
+    };
     if !matches!(owner_type.as_str(), "GLOBAL" | "LIBRARY") || owner_id.is_empty() {
         return Err(ScheduledTaskError::InvalidOwner);
     }
@@ -791,6 +839,9 @@ fn normalize_scheduled_task_request(
     }
     if owner_type == "LIBRARY" && owner_id.parse::<LibraryId>().is_err() {
         return Err(ScheduledTaskError::InvalidOwner);
+    }
+    if is_plugin_custom_task_type(&task_type) {
+        return Ok((owner_type, owner_id, task_type));
     }
     if owner_type == "GLOBAL"
         && !matches!(
@@ -992,16 +1043,17 @@ fn scheduler_schedule_values(
     is_enabled: bool,
 ) -> Option<CronSchedule> {
     if !is_enabled
-        || !matches!(
-            task_type,
-            RECONCILIATION_TASK_TYPE
-                | METADATA_TASK_TYPE
-                | STRM_MEDIA_INFO_TASK_TYPE
-                | CHAPTER_DETECTION_TASK_TYPE
-                | AUTO_LIBRARY_COVER_TASK_TYPE
-                | DANMAKU_MATCH_TASK_TYPE
-                | RATINGS_SYNC_TASK_TYPE
-        )
+        || (!is_plugin_custom_task_type(task_type)
+            && !matches!(
+                task_type,
+                RECONCILIATION_TASK_TYPE
+                    | METADATA_TASK_TYPE
+                    | STRM_MEDIA_INFO_TASK_TYPE
+                    | CHAPTER_DETECTION_TASK_TYPE
+                    | AUTO_LIBRARY_COVER_TASK_TYPE
+                    | DANMAKU_MATCH_TASK_TYPE
+                    | RATINGS_SYNC_TASK_TYPE
+            ))
     {
         return None;
     }

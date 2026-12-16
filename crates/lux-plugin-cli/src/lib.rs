@@ -1,17 +1,27 @@
 use std::{
+    collections::BTreeMap,
     fs::{self, File},
     io::{self, BufRead, BufReader, Read, Write},
     path::{Component, Path, PathBuf},
     process::{Child, Command, Stdio},
     sync::mpsc,
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use lux_plugin_protocol::{
-    PLUGIN_HEALTH_METHOD, PLUGIN_HELLO_METHOD, PLUGIN_SHUTDOWN_METHOD, PluginHealthRpcResult,
+    ALL_HOST_API_PERMISSIONS, HOST_ITEM_GET_METHOD, HOST_ITEM_LIST_METHOD, HOST_KV_DELETE_METHOD,
+    HOST_KV_GET_METHOD, HOST_KV_LIST_METHOD, HOST_KV_SET_METHOD, HOST_LIBRARY_LIST_METHOD,
+    HOST_PERMISSION_DENIED_CODE, HOST_PLAYBACK_USER_STATE_METHOD, HOST_RPC_NOT_ENABLED_CODE,
+    HOST_TASK_REPORT_PROGRESS_METHOD, PLUGIN_API_VERSION_V2, PLUGIN_HEALTH_METHOD,
+    PLUGIN_HELLO_METHOD, PLUGIN_SHUTDOWN_METHOD, PluginHealthRpcResult, PluginHelloRpcRequest,
     PluginHelloRpcResult, PluginManifest, PluginRequest, PluginResponse, PluginShutdownRpcResult,
-    schema::{MANIFEST_SCHEMA_FILENAME, RPC_SCHEMA_FILENAME, manifest_v1_schema, rpc_v1_schema},
+    PluginWireMessage, required_host_api_permission,
+    schema::{
+        MANIFEST_SCHEMA_FILENAME, MANIFEST_V2_SCHEMA_FILENAME, RPC_SCHEMA_FILENAME,
+        RPC_V2_SCHEMA_FILENAME, manifest_v1_schema, manifest_v2_schema, rpc_v1_schema,
+        rpc_v2_schema,
+    },
 };
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -249,22 +259,26 @@ fn validate_plugin_zip(archive_path: &Path) -> Result<ValidationSummary, String>
     })
 }
 
-pub fn export_schemas(out_dir: &Path) -> Result<(PathBuf, PathBuf), String> {
+pub fn export_schemas(out_dir: &Path) -> Result<Vec<PathBuf>, String> {
     fs::create_dir_all(out_dir)
         .map_err(|error| format!("cannot create {}: {error}", out_dir.display()))?;
-    let manifest_path = out_dir.join(MANIFEST_SCHEMA_FILENAME);
-    let rpc_path = out_dir.join(RPC_SCHEMA_FILENAME);
-    let mut manifest_json = serde_json::to_string_pretty(&manifest_v1_schema())
-        .map_err(|error| format!("failed serializing manifest schema: {error}"))?;
-    manifest_json.push('\n');
-    let mut rpc_json = serde_json::to_string_pretty(&rpc_v1_schema())
-        .map_err(|error| format!("failed serializing rpc schema: {error}"))?;
-    rpc_json.push('\n');
-    fs::write(&manifest_path, manifest_json)
-        .map_err(|error| format!("cannot write {}: {error}", manifest_path.display()))?;
-    fs::write(&rpc_path, rpc_json)
-        .map_err(|error| format!("cannot write {}: {error}", rpc_path.display()))?;
-    Ok((manifest_path, rpc_path))
+    let files = [
+        (MANIFEST_SCHEMA_FILENAME, manifest_v1_schema()),
+        (RPC_SCHEMA_FILENAME, rpc_v1_schema()),
+        (MANIFEST_V2_SCHEMA_FILENAME, manifest_v2_schema()),
+        (RPC_V2_SCHEMA_FILENAME, rpc_v2_schema()),
+    ];
+    let mut written = Vec::with_capacity(files.len());
+    for (filename, schema) in files {
+        let path = out_dir.join(filename);
+        let mut encoded = serde_json::to_string_pretty(&schema)
+            .map_err(|error| format!("failed serializing {filename}: {error}"))?;
+        encoded.push('\n');
+        fs::write(&path, encoded)
+            .map_err(|error| format!("cannot write {}: {error}", path.display()))?;
+        written.push(path);
+    }
+    Ok(written)
 }
 
 struct MockHostSession {
@@ -272,6 +286,11 @@ struct MockHostSession {
     stdin: Option<std::process::ChildStdin>,
     stdout_rx: mpsc::Receiver<Result<Vec<u8>, String>>,
     next_id: u64,
+    plugin_id: String,
+    api_version: u32,
+    granted_host_api: Vec<String>,
+    supports_bidirectional_rpc: bool,
+    kv: BTreeMap<String, Value>,
 }
 
 impl MockHostSession {
@@ -359,7 +378,188 @@ impl MockHostSession {
             stdin: Some(stdin),
             stdout_rx,
             next_id: 1,
+            plugin_id: manifest.id.clone(),
+            api_version: manifest.api_version,
+            granted_host_api: manifest.permissions.host_api.clone(),
+            supports_bidirectional_rpc: false,
+            kv: BTreeMap::new(),
         })
+    }
+
+    fn write_json_bytes(&mut self, mut line: Vec<u8>) -> Result<(), String> {
+        line.push(b'\n');
+        let stdin = self
+            .stdin
+            .as_mut()
+            .ok_or_else(|| "plugin stdin already closed".to_owned())?;
+        stdin
+            .write_all(&line)
+            .and_then(|()| stdin.flush())
+            .map_err(|error| format!("failed writing to plugin stdin: {error}"))
+    }
+
+    fn handle_mock_host_rpc(&mut self, request: PluginRequest) -> PluginResponse {
+        if self.api_version < PLUGIN_API_VERSION_V2 || !self.supports_bidirectional_rpc {
+            return PluginResponse::error(
+                request.id,
+                HOST_RPC_NOT_ENABLED_CODE,
+                "bidirectional Host RPC requires apiVersion 2 and supportsBidirectionalRpc in plugin.hello",
+            );
+        }
+        let Some(required) = required_host_api_permission(&request.method) else {
+            return PluginResponse::error(
+                request.id,
+                "METHOD_NOT_FOUND",
+                format!("unknown host RPC method: {}", request.method),
+            );
+        };
+        if !self.granted_host_api.iter().any(|perm| perm == required) {
+            return PluginResponse::error(
+                request.id,
+                HOST_PERMISSION_DENIED_CODE,
+                format!("missing hostApi permission '{required}'"),
+            );
+        }
+        match request.method.as_str() {
+            HOST_KV_GET_METHOD => {
+                let Some(key) = request.params.get("key").and_then(Value::as_str) else {
+                    return PluginResponse::error(request.id, "INVALID_PARAMS", "key is required");
+                };
+                match self.kv.get(key) {
+                    Some(value) => PluginResponse::ok(
+                        request.id,
+                        json!({ "found": true, "value": value, "updatedAt": 1700000000 }),
+                    ),
+                    None => PluginResponse::ok(
+                        request.id,
+                        json!({ "found": false, "value": null, "updatedAt": null }),
+                    ),
+                }
+            }
+            HOST_KV_SET_METHOD => {
+                let Some(key) = request.params.get("key").and_then(Value::as_str) else {
+                    return PluginResponse::error(request.id, "INVALID_PARAMS", "key is required");
+                };
+                let value = request.params.get("value").cloned().unwrap_or(Value::Null);
+                let bytes = serde_json::to_vec(&value).map(|v| v.len()).unwrap_or(0);
+                self.kv.insert(key.to_owned(), value);
+                PluginResponse::ok(request.id, json!({ "ok": true, "bytes": bytes }))
+            }
+            HOST_KV_DELETE_METHOD => {
+                let Some(key) = request.params.get("key").and_then(Value::as_str) else {
+                    return PluginResponse::error(request.id, "INVALID_PARAMS", "key is required");
+                };
+                let deleted = self.kv.remove(key).is_some();
+                PluginResponse::ok(request.id, json!({ "deleted": deleted }))
+            }
+            HOST_KV_LIST_METHOD => {
+                let prefix = request.params.get("prefix").and_then(Value::as_str);
+                let keys = self
+                    .kv
+                    .iter()
+                    .filter(|(k, _)| prefix.is_none_or(|p| k.starts_with(p)))
+                    .map(|(k, v)| {
+                        json!({
+                            "key": k,
+                            "bytes": serde_json::to_vec(v).map(|b| b.len()).unwrap_or(0),
+                            "updatedAt": 1700000000
+                        })
+                    })
+                    .collect::<Vec<_>>();
+                PluginResponse::ok(request.id, json!({ "keys": keys, "nextCursor": null }))
+            }
+            HOST_LIBRARY_LIST_METHOD => PluginResponse::ok(
+                request.id,
+                json!({
+                    "libraries": [{
+                        "id": "lib-mock-1",
+                        "name": "Mock Movies",
+                        "libraryType": "MOVIE",
+                        "enabled": true
+                    }]
+                }),
+            ),
+            HOST_ITEM_GET_METHOD => {
+                let item_id = request
+                    .params
+                    .get("itemId")
+                    .and_then(Value::as_str)
+                    .unwrap_or("item-mock-1");
+                PluginResponse::ok(
+                    request.id,
+                    json!({
+                        "item": {
+                            "id": item_id,
+                            "libraryId": "lib-mock-1",
+                            "itemType": "MOVIE",
+                            "title": "Mock Movie",
+                            "productionYear": 2024,
+                            "providerIds": { "tmdb": "603" },
+                            "addedAt": 1700000000
+                        }
+                    }),
+                )
+            }
+            HOST_ITEM_LIST_METHOD => PluginResponse::ok(
+                request.id,
+                json!({
+                    "items": [{
+                        "id": "item-mock-1",
+                        "libraryId": "lib-mock-1",
+                        "itemType": "MOVIE",
+                        "title": "Mock Movie",
+                        "productionYear": 2024,
+                        "providerIds": { "tmdb": "603" },
+                        "addedAt": 1700000000
+                    }],
+                    "total": 1
+                }),
+            ),
+            HOST_PLAYBACK_USER_STATE_METHOD => {
+                let user_id = request
+                    .params
+                    .get("userId")
+                    .and_then(Value::as_str)
+                    .unwrap_or("user-mock-1");
+                PluginResponse::ok(request.id, json!({ "userId": user_id, "states": [] }))
+            }
+            HOST_TASK_REPORT_PROGRESS_METHOD => {
+                PluginResponse::ok(request.id, json!({ "accepted": true }))
+            }
+            _ => PluginResponse::error(request.id, "METHOD_NOT_FOUND", "unknown host RPC method"),
+        }
+    }
+
+    fn hello_params(&self) -> Value {
+        if self.api_version >= PLUGIN_API_VERSION_V2 {
+            serde_json::to_value(PluginHelloRpcRequest {
+                host_version: env!("CARGO_PKG_VERSION").to_owned(),
+                protocol_version: PLUGIN_API_VERSION_V2,
+                plugin_id: self.plugin_id.clone(),
+                granted_permissions: self.granted_host_api.clone(),
+                host_capabilities: ALL_HOST_API_PERMISSIONS
+                    .iter()
+                    .map(|p| (*p).to_owned())
+                    .collect(),
+            })
+            .unwrap_or_else(|_| json!({}))
+        } else {
+            json!({})
+        }
+    }
+
+    fn handshake_if_v2(&mut self, timeout: Duration) {
+        if self.api_version < PLUGIN_API_VERSION_V2 {
+            return;
+        }
+        let params = self.hello_params();
+        if let Ok(response) = self.call(PLUGIN_HELLO_METHOD, params, timeout)
+            && response.error.is_none()
+            && let Some(result) = response.result
+            && let Ok(hello) = serde_json::from_value::<PluginHelloRpcResult>(result)
+        {
+            self.supports_bidirectional_rpc = hello.supports_bidirectional_rpc;
+        }
     }
 
     fn call(
@@ -371,45 +571,57 @@ impl MockHostSession {
         let id = format!("cli-{}", self.next_id);
         self.next_id += 1;
         let request = PluginRequest::new(id.clone(), method, params);
-        let mut line = serde_json::to_vec(&request)
+        let bytes = serde_json::to_vec(&request)
             .map_err(|error| format!("failed encoding request: {error}"))?;
-        line.push(b'\n');
-        let stdin = self
-            .stdin
-            .as_mut()
-            .ok_or_else(|| "plugin stdin already closed".to_owned())?;
-        stdin
-            .write_all(&line)
-            .and_then(|()| stdin.flush())
-            .map_err(|error| format!("failed writing to plugin stdin: {error}"))?;
+        self.write_json_bytes(bytes)?;
 
-        let raw = self
-            .stdout_rx
-            .recv_timeout(timeout)
-            .map_err(|error| match error {
-                mpsc::RecvTimeoutError::Timeout => {
-                    format!(
-                        "timed out after {} ms waiting for '{method}'",
-                        timeout.as_millis()
-                    )
-                }
-                mpsc::RecvTimeoutError::Disconnected => {
-                    format!("plugin closed stdout before answering '{method}'")
-                }
-            })??;
+        let deadline = Instant::now() + timeout;
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(format!(
+                    "timed out after {} ms waiting for '{method}'",
+                    timeout.as_millis()
+                ));
+            }
+            let raw = self
+                .stdout_rx
+                .recv_timeout(remaining)
+                .map_err(|error| match error {
+                    mpsc::RecvTimeoutError::Timeout => {
+                        format!(
+                            "timed out after {} ms waiting for '{method}'",
+                            timeout.as_millis()
+                        )
+                    }
+                    mpsc::RecvTimeoutError::Disconnected => {
+                        format!("plugin closed stdout before answering '{method}'")
+                    }
+                })??;
 
-        let response: PluginResponse = serde_json::from_slice(&raw)
-            .map_err(|error| format!("stdout line is not a valid PluginResponse JSON: {error}"))?;
-        if response.id != id {
-            return Err(format!(
-                "response id mismatch: expected '{id}', got '{}'",
-                response.id
-            ));
+            let message = PluginWireMessage::from_slice(&raw)
+                .map_err(|error| format!("stdout line is not a valid RPC JSON frame: {error}"))?;
+            match message {
+                PluginWireMessage::Request(host_req) => {
+                    let reply = self.handle_mock_host_rpc(host_req);
+                    let bytes = serde_json::to_vec(&reply)
+                        .map_err(|error| format!("failed encoding host RPC reply: {error}"))?;
+                    self.write_json_bytes(bytes)?;
+                }
+                PluginWireMessage::Response(response) => {
+                    if response.id != id {
+                        return Err(format!(
+                            "response id mismatch: expected '{id}', got '{}'",
+                            response.id
+                        ));
+                    }
+                    if response.result.is_none() && response.error.is_none() {
+                        return Err("response contains neither result nor error".to_owned());
+                    }
+                    return Ok(response);
+                }
+            }
         }
-        if response.result.is_none() && response.error.is_none() {
-            return Err("response contains neither result nor error".to_owned());
-        }
-        Ok(response)
     }
 
     fn shutdown(mut self) -> Result<bool, String> {
@@ -469,6 +681,9 @@ pub fn dev_call(
     let _ = validate_plugin_directory(&dir)?;
     let manifest = read_and_validate_manifest(&dir.join("manifest.json"))?;
     let mut session = MockHostSession::spawn(&dir, &manifest, config_path, echo_stderr)?;
+    if method != PLUGIN_HELLO_METHOD && method != PLUGIN_SHUTDOWN_METHOD {
+        session.handshake_if_v2(timeout);
+    }
     let response = session.call(method, params, timeout)?;
     let _ = session.shutdown();
     Ok(response)
@@ -532,8 +747,9 @@ pub fn run_conformance(
         }
     }
 
-    // 2. Optional plugin.hello
-    match session.call(PLUGIN_HELLO_METHOD, json!({}), timeout) {
+    // 2. Optional plugin.hello (v2 plugins receive PluginHelloRpcRequest)
+    let hello_params = session.hello_params();
+    match session.call(PLUGIN_HELLO_METHOD, hello_params, timeout) {
         Ok(response) => {
             if let Some(error) = response.error {
                 if is_unsupported_error_code(&error.code) {
@@ -552,11 +768,17 @@ pub fn run_conformance(
                 }
             } else if let Some(result) = response.result {
                 match serde_json::from_value::<PluginHelloRpcResult>(result) {
-                    Ok(hello) => checks.push(ConformanceCheck {
-                        name: "lifecycle.hello",
-                        status: "pass",
-                        detail: format!("id={:?}, apiVersion={:?}", hello.id, hello.api_version),
-                    }),
+                    Ok(hello) => {
+                        session.supports_bidirectional_rpc = hello.supports_bidirectional_rpc;
+                        checks.push(ConformanceCheck {
+                            name: "lifecycle.hello",
+                            status: "pass",
+                            detail: format!(
+                                "id={:?}, apiVersion={:?}, bidirectional={}",
+                                hello.id, hello.api_version, hello.supports_bidirectional_rpc
+                            ),
+                        });
+                    }
                     Err(error) => {
                         passed = false;
                         checks.push(ConformanceCheck {
@@ -854,14 +1076,101 @@ mod tests {
     #[test]
     fn schema_export_writes_valid_json_files() {
         let temp = tempdir().expect("tempdir");
-        let (manifest_path, rpc_path) = export_schemas(temp.path()).expect("export schemas");
-        let manifest_val: serde_json::Value =
-            serde_json::from_slice(&fs::read(manifest_path).expect("read manifest schema"))
+        let paths = export_schemas(temp.path()).expect("export schemas");
+        assert_eq!(paths.len(), 4);
+        let manifest_v1: serde_json::Value =
+            serde_json::from_slice(&fs::read(&paths[0]).expect("read v1 manifest schema"))
                 .expect("valid json");
-        let rpc_val: serde_json::Value =
-            serde_json::from_slice(&fs::read(rpc_path).expect("read rpc schema"))
+        let rpc_v1: serde_json::Value =
+            serde_json::from_slice(&fs::read(&paths[1]).expect("read v1 rpc schema"))
                 .expect("valid json");
-        assert_eq!(manifest_val["properties"]["apiVersion"]["const"], 1);
-        assert!(rpc_val["$defs"]["request"].is_object());
+        let manifest_v2: serde_json::Value =
+            serde_json::from_slice(&fs::read(&paths[2]).expect("read v2 manifest schema"))
+                .expect("valid json");
+        let rpc_v2: serde_json::Value =
+            serde_json::from_slice(&fs::read(&paths[3]).expect("read v2 rpc schema"))
+                .expect("valid json");
+        assert_eq!(manifest_v1["properties"]["apiVersion"]["const"], 1);
+        assert!(rpc_v1["$defs"]["request"].is_object());
+        assert_eq!(manifest_v2["properties"]["apiVersion"]["const"], 2);
+        assert!(rpc_v2["$defs"]["pluginToHostMethods"].is_object());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn v2_dev_call_serves_mock_bidirectional_host_kv_and_catalog() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp = tempdir().expect("tempdir");
+        let plugin_dir = temp.path().join("v2-plugin");
+        fs::create_dir_all(plugin_dir.join("binaries")).expect("binaries dir");
+        let bin = plugin_dir.join("binaries/plugin");
+        let script = r#"#!/usr/bin/env python3
+import json, sys
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+for line in sys.stdin:
+    msg = json.loads(line)
+    if "method" not in msg:
+        continue
+    req_id = msg["id"]
+    method = msg["method"]
+    if method == "plugin.hello":
+        send({"id": req_id, "result": {"protocolVersion": 2, "supportsBidirectionalRpc": True}})
+    elif method == "event.dispatch":
+        send({"id": "h1", "method": "host.kv.set", "params": {"key": "lastEvent", "value": msg["params"]["eventId"]}})
+        kv_set_resp = json.loads(sys.stdin.readline())
+        send({"id": "h2", "method": "host.kv.get", "params": {"key": "lastEvent"}})
+        kv_get_resp = json.loads(sys.stdin.readline())
+        send({"id": req_id, "result": {"handled": True, "stored": kv_get_resp["result"]["value"], "bytes": kv_set_resp["result"]["bytes"]}})
+    elif method == "plugin.shutdown":
+        send({"id": req_id, "result": {"ok": True}})
+        break
+    else:
+        send({"id": req_id, "error": {"code": "METHOD_NOT_FOUND", "message": "unknown"}})
+"#;
+        fs::write(&bin, script).expect("write script");
+        fs::set_permissions(&bin, fs::Permissions::from_mode(0o700)).expect("chmod");
+        let manifest = json!({
+            "formatVersion": 1,
+            "id": "org.example.v2-cli-demo",
+            "name": "V2 CLI Demo",
+            "version": "0.1.0",
+            "apiVersion": 2,
+            "runtime": { "kind": "process", "entrypoint": "binaries/plugin" },
+            "type": "general",
+            "category": "AUTOMATION",
+            "capabilities": ["events.subscribe"],
+            "subscribedEvents": ["PLAYBACK_STOPPED"],
+            "permissions": { "hostApi": ["kv.self"] }
+        });
+        fs::write(
+            plugin_dir.join("manifest.json"),
+            serde_json::to_vec_pretty(&manifest).expect("manifest json"),
+        )
+        .expect("write manifest");
+
+        let response = dev_call(
+            &plugin_dir,
+            "event.dispatch",
+            json!({
+                "eventId": "ev-42",
+                "eventType": "PLAYBACK_STOPPED",
+                "occurredAt": 1700000000,
+                "payload": { "itemId": "item-1" }
+            }),
+            None,
+            default_timeout(),
+            false,
+        )
+        .expect("v2 dev call succeeds");
+        assert!(response.error.is_none());
+        assert_eq!(
+            response.result.as_ref().and_then(|v| v["stored"].as_str()),
+            Some("ev-42")
+        );
     }
 }

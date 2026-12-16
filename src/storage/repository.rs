@@ -53,6 +53,11 @@ mod global_collections;
 mod item_images;
 #[path = "nfo_index.rs"]
 mod nfo_index;
+#[path = "plugin_platform.rs"]
+mod plugin_platform;
+pub(crate) use plugin_platform::{
+    PluginKvSetOutcome, StoredPluginHostItem, StoredPluginKvEntry, StoredPluginKvMeta,
+};
 #[path = "recommendations.rs"]
 mod recommendations;
 #[path = "scheduled_tasks.rs"]
