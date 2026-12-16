@@ -7,7 +7,7 @@
 //! `danmaku_match_job_items.error_code` values. Calling the plugin and writing
 //! the sidecar belong to the per-item worker in the `job` module.
 
-use std::fmt;
+use std::{collections::HashSet, fmt};
 
 use reqwest::Url;
 
@@ -124,8 +124,11 @@ pub(super) fn match_file_name_candidates(
             candidates.push(title_with_episode_suffix(title, file_name, source));
         }
     }
-    candidates.retain(|candidate| !candidate.trim().is_empty());
-    candidates.dedup();
+    let mut seen = HashSet::new();
+    candidates.retain(|candidate| {
+        let trimmed = candidate.trim();
+        !trimmed.is_empty() && seen.insert(candidate.clone())
+    });
     candidates
 }
 
@@ -142,11 +145,11 @@ fn title_with_episode_suffix(title: &str, file_name: &str, source: &StoredDanmak
     let season = season.or_else(|| parsed.as_ref().and_then(|value| value.season));
     let episode = episode.or_else(|| parsed.as_ref().and_then(|value| value.episode));
     let mut result = title.trim().to_owned();
-    if let Some(season) = season {
-        result.push_str(&format!(" S{season:02}"));
-    }
-    if let Some(episode) = episode {
-        result.push_str(&format!("E{episode:02}"));
+    match (season, episode) {
+        (Some(season), Some(episode)) => result.push_str(&format!(" S{season:02}E{episode:02}")),
+        (Some(season), None) => result.push_str(&format!(" S{season:02}")),
+        (None, Some(episode)) => result.push_str(&format!(" E{episode:02}")),
+        (None, None) => {}
     }
     result
 }
@@ -238,6 +241,36 @@ mod tests {
         assert_eq!(
             match_file_name_candidates("Original.S01E01.mkv", &source, &settings),
             vec!["简体剧名 S02E03", "English Show S02E03"]
+        );
+    }
+
+    #[test]
+    fn episode_without_season_keeps_space_and_deduplicates_non_adjacent_candidates() {
+        let source = StoredDanmakuSource {
+            source_id: "source-1".to_owned(),
+            root_path: "/media".to_owned(),
+            relative_path: "Show/Episode 03.mkv".to_owned(),
+            item_type: Some("EPISODE".to_owned()),
+            season_number: None,
+            episode_number: Some(3),
+            title: Some("第 3 集".to_owned()),
+            original_title: None,
+            series_title: Some("单季番".to_owned()),
+            series_original_title: Some("Demo".to_owned()),
+        };
+        let settings = DanmakuSettings {
+            library_ids: vec!["library-1".to_owned()],
+            match_original_filename: true,
+            match_simplified_traditional_titles: true,
+            match_english_title: true,
+            concurrency: 2,
+            overwrite: false,
+            schedule: DEFAULT_DANMAKU_MATCH_SCHEDULE.to_owned(),
+        };
+
+        assert_eq!(
+            match_file_name_candidates("Demo E03", &source, &settings),
+            vec!["Demo E03", "单季番 E03"]
         );
     }
 }
