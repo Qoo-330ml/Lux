@@ -76,13 +76,31 @@ pub fn classify_strm_target(contents: &str) -> StrmTarget {
         };
     };
 
-    let kind = if is_http_url(&value) {
-        StrmTargetKind::Url
-    } else if has_scheme(&value, "smb") {
-        StrmTargetKind::Smb
-    } else if has_scheme(&value, "ftp") {
-        StrmTargetKind::Ftp
-    } else if is_path_target(&value) {
+    if is_http_url(&value) {
+        return StrmTarget {
+            kind: StrmTargetKind::Url,
+            value: Some(encode_http_url_spaces(&value)),
+        };
+    }
+    if has_scheme(&value, "smb") {
+        return StrmTarget {
+            kind: StrmTargetKind::Smb,
+            value: Some(value),
+        };
+    }
+    if has_scheme(&value, "ftp") {
+        return StrmTarget {
+            kind: StrmTargetKind::Ftp,
+            value: Some(value),
+        };
+    }
+    if let Some(local_path) = strip_file_uri(&value) {
+        return StrmTarget {
+            kind: StrmTargetKind::Path,
+            value: Some(local_path),
+        };
+    }
+    let kind = if is_path_target(&value) {
         StrmTargetKind::Path
     } else {
         StrmTargetKind::Unsupported
@@ -95,7 +113,26 @@ pub fn classify_strm_target(contents: &str) -> StrmTarget {
 
 fn normalize_target_line(line: &str) -> Option<String> {
     let line = line.trim().trim_start_matches('\u{feff}').trim();
-    (!line.is_empty()).then(|| line.to_owned())
+    if line.is_empty() || line.starts_with('#') {
+        return None;
+    }
+    Some(line.to_owned())
+}
+
+fn encode_http_url_spaces(url: &str) -> String {
+    if !url.contains(' ') {
+        return url.to_owned();
+    }
+    url.replace(' ', "%20")
+}
+
+fn strip_file_uri(value: &str) -> Option<String> {
+    if !has_scheme(value, "file") {
+        return None;
+    }
+    let rest = &value["file://".len()..];
+    let path = rest.strip_prefix("localhost").unwrap_or(rest);
+    (!path.is_empty()).then(|| path.to_owned())
 }
 
 fn is_http_url(value: &str) -> bool {
@@ -267,5 +304,21 @@ mod tests {
             .await,
             Err(super::StrmLocalPathError::Forbidden)
         );
+    }
+
+    #[test]
+    fn skips_m3u_and_kodi_comment_lines_and_encodes_url_spaces_and_file_uris() {
+        let target = classify_strm_target(
+            "\u{feff}#EXTM3U\n#KODIPROP:inputstream=inputstream.adaptive\n#EXTVLCOPT:http-user-agent=Test\nhttps://media.example/My Movie 2026.mkv\n",
+        );
+        assert_eq!(target.kind, StrmTargetKind::Url);
+        assert_eq!(
+            target.value.as_deref(),
+            Some("https://media.example/My%20Movie%202026.mkv")
+        );
+
+        let file_target = classify_strm_target("file:///mnt/media/movie.mkv");
+        assert_eq!(file_target.kind, StrmTargetKind::Path);
+        assert_eq!(file_target.value.as_deref(), Some("/mnt/media/movie.mkv"));
     }
 }

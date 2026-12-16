@@ -29,9 +29,10 @@ use zip::ZipArchive;
 use super::plugin_protocol::{
     ALL_HOST_API_PERMISSIONS, HOST_RPC_BUSY_CODE, HOST_RPC_NOT_ENABLED_CODE, PLUGIN_API_VERSION_V2,
     PLUGIN_CONFIG_CHANGED_METHOD, PLUGIN_HEALTH_METHOD, PLUGIN_HELLO_METHOD,
-    PLUGIN_SHUTDOWN_METHOD, PLUGIN_TYPE_NOTIFICATION, PluginConfigChangedRpcRequest,
-    PluginHealthRpcResult, PluginHelloRpcRequest, PluginHelloRpcResult, PluginManifest,
-    PluginManifestError, PluginRequest, PluginResponse, PluginRpcError, PluginWireMessage,
+    PLUGIN_SHUTDOWN_METHOD, PLUGIN_TYPE_DATA_MIGRATION, PLUGIN_TYPE_NOTIFICATION,
+    PluginConfigChangedRpcRequest, PluginHealthRpcResult, PluginHelloRpcRequest,
+    PluginHelloRpcResult, PluginManifest, PluginManifestError, PluginRequest, PluginResponse,
+    PluginRpcError, PluginWireMessage,
 };
 
 const MAX_PLUGIN_ARCHIVE_BYTES: u64 = 128 * 1024 * 1024;
@@ -661,7 +662,10 @@ impl PluginSupervisor {
             .get(plugin_id)
             .cloned()
             .ok_or_else(|| PluginRuntimeError::UnknownPlugin(plugin_id.to_owned()))?;
-        let allow_config_access = plugin.manifest.plugin_type != PLUGIN_TYPE_NOTIFICATION;
+        let allow_config_access = !matches!(
+            plugin.manifest.plugin_type.as_str(),
+            PLUGIN_TYPE_NOTIFICATION | PLUGIN_TYPE_DATA_MIGRATION
+        );
         let process = {
             let mut processes = self.processes.lock().await;
             if let Some(process) = processes.get(plugin_id).cloned()

@@ -233,15 +233,23 @@ impl EmbyMigrationService {
     }
 
     pub async fn resume_job(&self, job_id: &str) -> Result<bool, EmbyMigrationServiceError> {
+        let _creation_guard = self.execution.creation.lock().await;
         let job = self
             .database
             .find_emby_migration_job(job_id)
             .await?
             .ok_or(EmbyMigrationServiceError::NotFound)?;
-        if !matches!(job.status.as_str(), "PENDING" | "RUNNING" | "FAILED") {
+        let resumable_shutdown_cancel =
+            job.status == "CANCELLED" && job.error.as_deref() == Some("SERVER_SHUTDOWN");
+        if !matches!(job.status.as_str(), "PENDING" | "RUNNING" | "FAILED")
+            && !resumable_shutdown_cancel
+        {
             return Err(EmbyMigrationServiceError::InvalidState);
         }
-        if job.status == "FAILED" {
+        if matches!(job.status.as_str(), "FAILED" | "CANCELLED") {
+            if self.database.has_active_emby_migration_job().await? {
+                return Err(EmbyMigrationServiceError::AlreadyActive);
+            }
             self.database
                 .update_emby_migration_job_status(job_id, "PENDING", &job.phase, None)
                 .await?;
@@ -565,7 +573,11 @@ impl EmbyMigrationService {
                 )
                 .await?;
             database_write_ms += write_started.elapsed().as_millis();
-            user_links.push((user.clone(), prepared.link.lux_user_id.clone()));
+            user_links.push((
+                user.clone(),
+                prepared.link.lux_user_id.clone(),
+                prepared.link.status == "AUTO_CREATED",
+            ));
             user_links_reports.push(prepared.link);
             if let Some(binding) = prepared.binding {
                 pending_user_bindings.push(binding);
@@ -659,9 +671,10 @@ impl EmbyMigrationService {
             MAX_PERSON_IDENTITY_CACHE_IDENTITIES,
         );
         let mut person_identity_cache_hits = 0_u64;
+        let mut emby_to_lux_series_ids = HashMap::<String, String>::new();
         let user_ids = user_links
             .iter()
-            .map(|(user, _)| user.id.clone())
+            .map(|(user, _, _)| user.id.clone())
             .collect::<Vec<_>>();
         let resume_cursor = MigrationResumeCursor::parse(&job.cursor_json);
         let resume_user_index = resume_cursor.as_ref().and_then(|cursor| {
@@ -670,7 +683,8 @@ impl EmbyMigrationService {
                 .as_deref()
                 .and_then(|user_id| user_ids.iter().position(|id| id == user_id))
         });
-        for (user_index, (user, lux_user_id)) in user_links.into_iter().enumerate() {
+        for (user_index, (user, lux_user_id, is_auto_created)) in user_links.into_iter().enumerate()
+        {
             if resume_user_index.is_some_and(|resume_index| user_index < resume_index) {
                 continue;
             }
@@ -875,9 +889,9 @@ impl EmbyMigrationService {
                         // retry does not re-read Lux identities for work that will be skipped.
                         state_items =
                             retain_unhandled_state_items(state_items, &already_handled_item_ids);
-                        let identity_index = if !state_items.is_empty() {
+                        let identity_indexes = if !state_items.is_empty() {
                             let candidate_started = Instant::now();
-                            let identity_index = Some(
+                            let identity_indexes = Some(
                                 self.load_media_identity_index_cached(
                                     &state_items,
                                     target_library_filter.as_deref(),
@@ -887,7 +901,7 @@ impl EmbyMigrationService {
                                 .await?,
                             );
                             candidate_query_ms += candidate_started.elapsed().as_millis();
-                            identity_index
+                            identity_indexes
                         } else {
                             None
                         };
@@ -907,7 +921,7 @@ impl EmbyMigrationService {
                             let Some(user_data) = item.user_data.as_ref() else {
                                 continue;
                             };
-                            let Some(identity_index) = identity_index.as_ref() else {
+                            let Some(identity_indexes) = identity_indexes.as_ref() else {
                                 continue;
                             };
                             handled_items.push(EmbyMigrationHandledItemBatch {
@@ -915,12 +929,49 @@ impl EmbyMigrationService {
                                 emby_item_id: item.id.clone(),
                             });
                             processed += 1;
-                            let outcome = match_item(&item, identity_index);
+                            let primary_outcome = match_item_with_series_context(
+                                &item,
+                                &identity_indexes.selected,
+                                Some(&emby_to_lux_series_ids),
+                            );
+                            let (outcome, detail_index) = if primary_outcome.status == "UNMATCHED"
+                                && let Some(fallback_index) =
+                                    identity_indexes.excluded_fallback.as_ref()
+                            {
+                                let fallback_outcome = match_item_with_series_context(
+                                    &item,
+                                    fallback_index,
+                                    Some(&emby_to_lux_series_ids),
+                                );
+                                if fallback_outcome.lux_item_id.is_some() {
+                                    (fallback_outcome, fallback_index)
+                                } else {
+                                    (primary_outcome, &identity_indexes.selected)
+                                }
+                            } else {
+                                (primary_outcome, &identity_indexes.selected)
+                            };
+                            if let Some(lux_item_id) = outcome.lux_item_id.as_deref() {
+                                if item.item_type == "Series" {
+                                    emby_to_lux_series_ids
+                                        .insert(item.id.clone(), lux_item_id.to_owned());
+                                } else if let Some(emby_series_id) = item.series_id.as_deref()
+                                    && let Some(lux_series_id) = detail_index
+                                        .by_id
+                                        .get(lux_item_id)
+                                        .and_then(|idx| detail_index.identities.get(*idx))
+                                        .and_then(|identity| identity.series_id.as_deref())
+                                {
+                                    emby_to_lux_series_ids
+                                        .entry(emby_series_id.to_owned())
+                                        .or_insert_with(|| lux_series_id.to_owned());
+                                }
+                            }
                             let target_library_id = outcome
                                 .lux_item_id
                                 .as_deref()
-                                .and_then(|item_id| identity_index.library_id(item_id));
-                            let mut detail = migration_item_detail(&item, &outcome, identity_index);
+                                .and_then(|item_id| detail_index.library_id(item_id));
+                            let mut detail = migration_item_detail(&item, &outcome, detail_index);
                             let target_library_allowed = target_library_is_selected(
                                 target_library_ids.as_ref(),
                                 target_library_id.as_deref(),
@@ -1031,27 +1082,79 @@ impl EmbyMigrationService {
             }
             if !job.dry_run && scope.library_access {
                 if let Some(lux_user_id) = lux_user_id.as_deref() {
+                    let write_started = Instant::now();
                     match &library_access_plan {
                         LibraryAccessPlan::Exact(allowed_library_ids) => {
-                            let library_updates = enabled_library_ids
-                                .as_deref()
-                                .unwrap_or_default()
-                                .iter()
-                                .filter(|library_id| {
-                                    target_library_is_selected(
-                                        target_library_ids.as_ref(),
-                                        Some(library_id),
+                            if user.enable_all_folders && target_library_ids.is_none() {
+                                self.database
+                                    .replace_user_library_access_mode(lux_user_id, "ALL", &[])
+                                    .await?;
+                            } else if !user.enable_all_folders
+                                && (target_library_ids.is_none() || is_auto_created)
+                            {
+                                // Restricted users must stay in SELECTED mode even when they
+                                // have zero allowed libraries; never fall back to ALL.
+                                let mut allowed = enabled_library_ids
+                                    .as_deref()
+                                    .unwrap_or_default()
+                                    .iter()
+                                    .filter(|library_id| {
+                                        target_library_is_selected(
+                                            target_library_ids.as_ref(),
+                                            Some(library_id),
+                                        ) && allowed_library_ids.contains(*library_id)
+                                    })
+                                    .cloned()
+                                    .collect::<Vec<_>>();
+                                allowed.sort_unstable();
+                                allowed.dedup();
+                                self.database
+                                    .replace_user_library_access_mode(
+                                        lux_user_id,
+                                        "SELECTED",
+                                        &allowed,
                                     )
-                                })
-                                .map(|library_id| {
-                                    (library_id.clone(), allowed_library_ids.contains(library_id))
-                                })
-                                .collect::<Vec<_>>();
-                            let write_started = Instant::now();
-                            self.database
-                                .set_user_library_access_batch(lux_user_id, &library_updates)
-                                .await?;
-                            database_write_ms += write_started.elapsed().as_millis();
+                                    .await?;
+                            } else {
+                                let library_updates = enabled_library_ids
+                                    .as_deref()
+                                    .unwrap_or_default()
+                                    .iter()
+                                    .filter(|library_id| {
+                                        target_library_is_selected(
+                                            target_library_ids.as_ref(),
+                                            Some(library_id),
+                                        )
+                                    })
+                                    .map(|library_id| {
+                                        (
+                                            library_id.clone(),
+                                            allowed_library_ids.contains(library_id),
+                                        )
+                                    })
+                                    .collect::<Vec<_>>();
+                                self.database
+                                    .set_user_library_access_batch(lux_user_id, &library_updates)
+                                    .await?;
+                                // Guard against set_user_library_access_batch flipping a restricted
+                                // user with zero viewable libraries back to ALL.
+                                if !user.enable_all_folders
+                                    && self
+                                        .database
+                                        .user_library_access_mode(lux_user_id)
+                                        .await?
+                                        .as_deref()
+                                        == Some("ALL")
+                                {
+                                    self.database
+                                        .replace_user_library_access_mode(
+                                            lux_user_id,
+                                            "SELECTED",
+                                            &[],
+                                        )
+                                        .await?;
+                                }
+                            }
                         }
                         LibraryAccessPlan::Derived => {
                             let imported_library_ids = self
@@ -1068,14 +1171,29 @@ impl EmbyMigrationService {
                                 })
                                 .map(|library_id| (library_id, true))
                                 .collect::<Vec<_>>();
-                            let write_started = Instant::now();
-                            self.database
-                                .set_user_library_access_batch(lux_user_id, &library_updates)
-                                .await?;
-                            database_write_ms += write_started.elapsed().as_millis();
+                            if library_updates.is_empty()
+                                && is_auto_created
+                                && !user.enable_all_folders
+                            {
+                                self.database
+                                    .replace_user_library_access_mode(lux_user_id, "SELECTED", &[])
+                                    .await?;
+                            } else {
+                                self.database
+                                    .set_user_library_access_batch(lux_user_id, &library_updates)
+                                    .await?;
+                            }
                         }
-                        LibraryAccessPlan::Disabled | LibraryAccessPlan::Unavailable => {}
+                        LibraryAccessPlan::Unavailable => {
+                            if is_auto_created && !user.enable_all_folders {
+                                self.database
+                                    .replace_user_library_access_mode(lux_user_id, "SELECTED", &[])
+                                    .await?;
+                            }
+                        }
+                        LibraryAccessPlan::Disabled => {}
                     }
+                    database_write_ms += write_started.elapsed().as_millis();
                 }
             }
 
@@ -1310,6 +1428,9 @@ impl EmbyMigrationService {
         self.database
             .update_emby_migration_job_status(job_id, "RUNNING", "FINALIZING", None)
             .await?;
+        if !job.dry_run && scope.item_state && matched > 0 {
+            self.database.rebuild_user_series_next().await?;
+        }
         self.database
             .update_emby_migration_job_progress(&EmbyMigrationJobProgress {
                 id: job_id,
@@ -1324,6 +1445,10 @@ impl EmbyMigrationService {
         self.database
             .update_emby_migration_job_status(job_id, "COMPLETED", "FINALIZING", None)
             .await?;
+        if job.dry_run {
+            let secret_path = self.config_dir.join("plugin-secrets").join(&job.secret_ref);
+            let _ = fs::remove_file(secret_path).await;
+        }
         let finalizing_ms = finalizing_started.elapsed().as_millis();
         tracing::info!(
             job_id = %job_id,
@@ -1457,7 +1582,9 @@ impl EmbyMigrationService {
             secret_ref: Some(job.secret_ref.clone()),
             emby_user_id: source_user.id.clone(),
             emby_username: source_user_name.to_owned(),
-            password_pending: source_user.has_password && !source_user.is_disabled,
+            password_pending: status == "AUTO_CREATED"
+                && source_user.has_password
+                && !source_user.is_disabled,
         };
         Ok(PreparedMigrationUser {
             link: StoredEmbyMigrationUserLink {
@@ -1510,41 +1637,116 @@ impl EmbyMigrationService {
         items: &[MigrationItem],
         lookups: &[MigrationMediaIdentityLookup],
         target_library_filter: Option<&[String]>,
-    ) -> Result<MigrationMediaIdentityIndex, EmbyMigrationServiceError> {
-        let mut identities = self
-            .database
-            .list_migration_media_identity_candidates_filtered(lookups, target_library_filter)
-            .await?;
+        cache: &mut MigrationMediaIdentityCache,
+        cache_hits: &mut u64,
+    ) -> Result<MigrationPageIdentityIndexes, EmbyMigrationServiceError> {
+        let filter_key = target_library_filter.map(ToOwned::to_owned);
+        let mut selected_identities = Vec::new();
+        let mut seen_selected_ids = HashSet::new();
+        let mut missing_lookups = Vec::new();
 
-        // Keep the explicit TARGET_LIBRARY_EXCLUDED report for items that are
-        // found only outside the selected whitelist.  This fallback is
-        // intentionally limited to unresolved page items; normal matches never
-        // read identities from excluded libraries.
-        if target_library_filter.is_some() {
-            let selected_index = MigrationMediaIdentityIndex::new(identities.clone());
+        for lookup in lookups {
+            let item_key = MigrationMediaItemCacheKey {
+                lookup: lookup.clone(),
+                target_library_ids: filter_key.clone(),
+            };
+            if let Some(cached) = cache.get_item(&item_key) {
+                *cache_hits += 1;
+                for identity in cached {
+                    if seen_selected_ids.insert(identity.id.clone()) {
+                        selected_identities.push(identity.clone());
+                    }
+                }
+            } else {
+                missing_lookups.push(lookup.clone());
+            }
+        }
+
+        if !missing_lookups.is_empty() {
+            let fetched = self
+                .database
+                .list_migration_media_identity_candidates_filtered(
+                    &missing_lookups,
+                    target_library_filter,
+                )
+                .await?;
+            let fetched_index = MigrationMediaIdentityIndex::new(fetched.clone());
+            for lookup in &missing_lookups {
+                let mut matched_for_lookup = Vec::new();
+                let mut seen_for_lookup = HashSet::new();
+                for (provider, provider_id) in &lookup.provider_ids {
+                    let normalized = provider_id.trim().to_ascii_lowercase();
+                    if let Some(indices) = fetched_index.by_provider.get(&(
+                        lookup.item_type.clone(),
+                        provider.trim().to_ascii_lowercase(),
+                        normalized,
+                    )) {
+                        for idx in indices {
+                            if seen_for_lookup.insert(*idx) {
+                                matched_for_lookup.push(fetched_index.identities[*idx].clone());
+                            }
+                        }
+                    }
+                }
+                let normalized_title = normalize_title(&lookup.title);
+                if !normalized_title.is_empty()
+                    && let Some(indices) = fetched_index
+                        .by_title
+                        .get(&(lookup.item_type.clone(), normalized_title))
+                {
+                    for idx in indices {
+                        if seen_for_lookup.insert(*idx) {
+                            matched_for_lookup.push(fetched_index.identities[*idx].clone());
+                        }
+                    }
+                }
+                cache.insert_item(
+                    MigrationMediaItemCacheKey {
+                        lookup: lookup.clone(),
+                        target_library_ids: filter_key.clone(),
+                    },
+                    matched_for_lookup,
+                );
+            }
+            for identity in fetched {
+                if seen_selected_ids.insert(identity.id.clone()) {
+                    selected_identities.push(identity);
+                }
+            }
+        }
+
+        let selected = MigrationMediaIdentityIndex::new(selected_identities);
+        // Keep the explicit TARGET_LIBRARY_EXCLUDED report isolated in its own
+        // index so candidates from excluded libraries can never pollute unique
+        // matches inside the selected whitelist.
+        let excluded_fallback = if target_library_filter.is_some() {
             let fallback_items = items
                 .iter()
-                .filter(|item| needs_unfiltered_library_fallback(item, &selected_index))
+                .filter(|item| needs_unfiltered_library_fallback(item, &selected))
                 .cloned()
                 .collect::<Vec<_>>();
             if !fallback_items.is_empty() {
                 let fallback_lookups = migration_media_identity_lookups(&fallback_items);
-                let mut seen_ids = identities
-                    .iter()
-                    .map(|identity| identity.id.clone())
-                    .collect::<HashSet<_>>();
-                for identity in self
+                let fallback_identities = self
                     .database
                     .list_migration_media_identity_candidates(&fallback_lookups)
-                    .await?
-                {
-                    if seen_ids.insert(identity.id.clone()) {
-                        identities.push(identity);
-                    }
+                    .await?;
+                if fallback_identities.is_empty() {
+                    None
+                } else {
+                    Some(MigrationMediaIdentityIndex::new(fallback_identities))
                 }
+            } else {
+                None
             }
-        }
-        Ok(MigrationMediaIdentityIndex::new(identities))
+        } else {
+            None
+        };
+
+        Ok(MigrationPageIdentityIndexes {
+            selected,
+            excluded_fallback,
+        })
     }
 
     pub(super) async fn load_media_identity_index_cached(
@@ -1553,20 +1755,16 @@ impl EmbyMigrationService {
         target_library_filter: Option<&[String]>,
         cache: &mut MigrationMediaIdentityCache,
         cache_hits: &mut u64,
-    ) -> Result<MigrationMediaIdentityIndex, EmbyMigrationServiceError> {
-        let key = MigrationMediaIdentityCacheKey {
-            lookups: migration_media_identity_lookups(items),
-            target_library_ids: target_library_filter.map(ToOwned::to_owned),
-        };
-        if let Some(index) = cache.get(&key) {
-            *cache_hits += 1;
-            return Ok(index.clone());
-        }
-        let index = self
-            .load_media_identity_index_with_lookups(items, &key.lookups, target_library_filter)
-            .await?;
-        cache.insert(key, index.clone());
-        Ok(index)
+    ) -> Result<MigrationPageIdentityIndexes, EmbyMigrationServiceError> {
+        let lookups = migration_media_identity_lookups(items);
+        self.load_media_identity_index_with_lookups(
+            items,
+            &lookups,
+            target_library_filter,
+            cache,
+            cache_hits,
+        )
+        .await
     }
 
     pub(super) fn prefetch_migration_page(
@@ -1802,6 +2000,12 @@ impl EmbyMigrationService {
         job_id: &str,
         phase: &str,
     ) -> Result<(), EmbyMigrationServiceError> {
+        if let Ok(Some(job)) = self.database.find_emby_migration_job(job_id).await
+            && job.dry_run
+        {
+            let secret_path = self.config_dir.join("plugin-secrets").join(&job.secret_ref);
+            let _ = fs::remove_file(secret_path).await;
+        }
         self.database
             .update_emby_migration_job_status(job_id, "CANCELLED", phase, None)
             .await?;

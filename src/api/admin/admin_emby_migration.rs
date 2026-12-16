@@ -236,30 +236,51 @@ pub(crate) fn emby_migration_error(
     headers: &HeaderMap,
     error: EmbyMigrationServiceError,
 ) -> Response {
-    let (status, message) = match error {
-        EmbyMigrationServiceError::InvalidInput(_) => {
-            (StatusCode::BAD_REQUEST, "Emby 迁移参数无效")
-        }
-        EmbyMigrationServiceError::NotFound => (StatusCode::NOT_FOUND, "迁移任务不存在"),
-        EmbyMigrationServiceError::InvalidState => {
-            (StatusCode::CONFLICT, "迁移任务状态不允许此操作")
-        }
-        EmbyMigrationServiceError::AlreadyActive => {
-            (StatusCode::CONFLICT, "已有 Emby 迁移正在执行或等待执行")
-        }
+    let (status, code, message) = match error {
+        EmbyMigrationServiceError::InvalidInput(_) => (
+            StatusCode::BAD_REQUEST,
+            lux::ApiErrorCode::InvalidRequest,
+            "Emby 迁移参数无效",
+        ),
+        EmbyMigrationServiceError::NotFound => (
+            StatusCode::NOT_FOUND,
+            lux::ApiErrorCode::NotFound,
+            "迁移任务不存在",
+        ),
+        EmbyMigrationServiceError::InvalidState => (
+            StatusCode::CONFLICT,
+            lux::ApiErrorCode::VersionConflict,
+            "迁移任务状态不允许此操作",
+        ),
+        EmbyMigrationServiceError::AlreadyActive => (
+            StatusCode::CONFLICT,
+            lux::ApiErrorCode::CatalogBusy,
+            "已有 Emby 迁移正在执行或等待执行",
+        ),
         EmbyMigrationServiceError::Plugin(
             crate::application::plugins::PluginServiceError::InvalidConfig,
-        ) => (StatusCode::BAD_REQUEST, "Emby 迁移插件配置无效"),
-        EmbyMigrationServiceError::Plugin(_) => {
-            (StatusCode::SERVICE_UNAVAILABLE, "Emby 迁移插件暂时不可用")
-        }
-        EmbyMigrationServiceError::Storage(_)
-        | EmbyMigrationServiceError::User(_)
-        | EmbyMigrationServiceError::Io(_) => {
-            (StatusCode::SERVICE_UNAVAILABLE, "Emby 迁移服务暂时不可用")
-        }
+        ) => (
+            StatusCode::BAD_REQUEST,
+            lux::ApiErrorCode::InvalidRequest,
+            "Emby 迁移插件配置无效",
+        ),
+        EmbyMigrationServiceError::Plugin(_) => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            lux::ApiErrorCode::PluginUnavailable,
+            "Emby 迁移插件暂时不可用",
+        ),
+        EmbyMigrationServiceError::Storage(_) => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            lux::ApiErrorCode::DatabaseUnavailable,
+            "Emby 迁移服务暂时不可用",
+        ),
+        EmbyMigrationServiceError::User(_) | EmbyMigrationServiceError::Io(_) => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            lux::ApiErrorCode::Internal,
+            "Emby 迁移服务暂时不可用",
+        ),
     };
-    api_error(headers, status, lux::ApiErrorCode::InvalidRequest, message).into_response()
+    api_error(headers, status, code, message).into_response()
 }
 
 pub(crate) async fn admin_list_emby_migration_users(

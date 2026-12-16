@@ -107,13 +107,16 @@ pub(super) fn next_migration_cursor(
     }
     let next_user_id = user_ids.get(user_index + 1)?.clone();
     if scope.item_state {
-        Some(MigrationResumeCursor {
-            kind: Some("USER_STATE".to_owned()),
-            user_id: Some(next_user_id),
-            state_filter: Some(MigrationUserStateFilter::Played),
-            start_index: 0,
-        })
-    } else if scope.person_favorites {
+        if let Some(first_filter) = scope.selected_item_state_filters().first().copied() {
+            return Some(MigrationResumeCursor {
+                kind: Some("USER_STATE".to_owned()),
+                user_id: Some(next_user_id),
+                state_filter: Some(first_filter),
+                start_index: 0,
+            });
+        }
+    }
+    if scope.person_favorites {
         Some(MigrationResumeCursor {
             kind: Some("PERSON_FAVORITES".to_owned()),
             user_id: Some(next_user_id),
@@ -199,13 +202,37 @@ pub(super) fn assemble_recovered_migration_page(
     pages.sort_unstable_by_key(|(page_start, _)| *page_start);
     let total_record_count = pages.iter().find_map(|(_, page)| page.total_record_count);
     let requested_end = start_index.saturating_add(requested_limit);
-    let next_start_index = match total_record_count {
-        Some(total) => (requested_end < total).then_some(requested_end),
-        None => pages
-            .iter()
-            .filter_map(|(_, page)| page.next_start_index)
-            .max()
-            .or_else(|| (requested_end > start_index).then_some(requested_end)),
+    let next_start_index = if pages.len() == 1 && invalid_items.is_empty() {
+        // Normal unsplit page: trust the plugin's computed cursor so truncated
+        // pages never skip items and terminal pages with unknown totals terminate.
+        pages[0].1.next_start_index
+    } else {
+        match total_record_count {
+            Some(total) => {
+                if invalid_items.is_empty() {
+                    pages
+                        .iter()
+                        .filter_map(|(_, page)| page.next_start_index)
+                        .max()
+                        .filter(|next| *next < total)
+                } else {
+                    (requested_end < total).then_some(requested_end)
+                }
+            }
+            None => {
+                let any_valid_items = pages.iter().any(|(_, page)| !page.items.is_empty());
+                pages
+                    .iter()
+                    .filter_map(|(_, page)| page.next_start_index)
+                    .max()
+                    .or_else(|| {
+                        (!any_valid_items
+                            && !invalid_items.is_empty()
+                            && requested_end > start_index)
+                            .then_some(requested_end)
+                    })
+            }
+        }
     };
     let history_capability = pages
         .first()
@@ -233,6 +260,10 @@ pub(super) fn is_invalid_migration_response(error: &PluginServiceError) -> bool 
         PluginServiceError::InvalidResponse => true,
         PluginServiceError::Runtime(PluginRuntimeError::Plugin { code, .. }) => {
             code.eq_ignore_ascii_case("PLUGIN_INVALID_RESPONSE")
+        }
+        PluginServiceError::Runtime(PluginRuntimeError::Protocol(message)) => {
+            let lower = message.to_ascii_lowercase();
+            lower.contains("too large") || lower.contains("frame") || lower.contains("limit")
         }
         _ => false,
     }
@@ -644,17 +675,22 @@ pub(super) struct MatchOutcome {
     pub(super) status: &'static str,
 }
 
+pub(super) struct MigrationPageIdentityIndexes {
+    pub(super) selected: MigrationMediaIdentityIndex,
+    pub(super) excluded_fallback: Option<MigrationMediaIdentityIndex>,
+}
+
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
-pub(super) struct MigrationMediaIdentityCacheKey {
-    pub(super) lookups: Vec<MigrationMediaIdentityLookup>,
+pub(super) struct MigrationMediaItemCacheKey {
+    pub(super) lookup: MigrationMediaIdentityLookup,
     pub(super) target_library_ids: Option<Vec<String>>,
 }
 
 pub(super) struct MigrationMediaIdentityCache {
     pub(super) max_entries: usize,
     pub(super) max_identities: usize,
-    pub(super) identity_count: usize,
-    pub(super) entries: HashMap<MigrationMediaIdentityCacheKey, MigrationMediaIdentityIndex>,
+    pub(super) item_entries: HashMap<MigrationMediaItemCacheKey, Vec<StoredMigrationMediaIdentity>>,
+    pub(super) item_identity_count: usize,
 }
 
 impl MigrationMediaIdentityCache {
@@ -662,55 +698,53 @@ impl MigrationMediaIdentityCache {
         Self {
             max_entries: max_entries.max(1),
             max_identities: max_identities.max(1),
-            identity_count: 0,
-            entries: HashMap::new(),
+            item_entries: HashMap::new(),
+            item_identity_count: 0,
         }
     }
 
-    pub(super) fn get(
+    pub(super) fn get_item(
         &self,
-        key: &MigrationMediaIdentityCacheKey,
-    ) -> Option<&MigrationMediaIdentityIndex> {
-        self.entries.get(key)
+        key: &MigrationMediaItemCacheKey,
+    ) -> Option<&[StoredMigrationMediaIdentity]> {
+        self.item_entries.get(key).map(Vec::as_slice)
     }
 
-    pub(super) fn insert(
+    pub(super) fn insert_item(
         &mut self,
-        key: MigrationMediaIdentityCacheKey,
-        index: MigrationMediaIdentityIndex,
+        key: MigrationMediaItemCacheKey,
+        identities: Vec<StoredMigrationMediaIdentity>,
     ) {
-        let identity_count = index.identities.len();
-        if identity_count > self.max_identities {
+        let count = identities.len();
+        if count > self.max_identities {
             return;
         }
-        let existing_identity_count = self
-            .entries
+        let existing_count = self
+            .item_entries
             .get(&key)
-            .map(|previous| previous.identities.len())
+            .map(Vec::len)
             .unwrap_or_default();
-        let projected_identity_count = self
-            .identity_count
-            .saturating_sub(existing_identity_count)
-            .saturating_add(identity_count);
-        if (!self.entries.contains_key(&key) && self.entries.len() >= self.max_entries)
-            || projected_identity_count > self.max_identities
+        let projected = self
+            .item_identity_count
+            .saturating_sub(existing_count)
+            .saturating_add(count);
+        if (!self.item_entries.contains_key(&key) && self.item_entries.len() >= self.max_entries)
+            || projected > self.max_identities
         {
             // A whole-cache eviction is deliberate: the cache is a bounded
             // acceleration layer for one migration run, not a second index.
-            self.entries.clear();
-            self.identity_count = 0;
+            self.item_entries.clear();
+            self.item_identity_count = 0;
         }
-        if let Some(previous) = self.entries.insert(key, index) {
-            self.identity_count = self
-                .identity_count
-                .saturating_sub(previous.identities.len());
+        if let Some(previous) = self.item_entries.insert(key, identities) {
+            self.item_identity_count = self.item_identity_count.saturating_sub(previous.len());
         }
-        self.identity_count = self.identity_count.saturating_add(identity_count);
+        self.item_identity_count = self.item_identity_count.saturating_add(count);
     }
 
     #[cfg(test)]
     pub(super) fn len(&self) -> usize {
-        self.entries.len()
+        self.item_entries.len()
     }
 }
 
@@ -811,11 +845,15 @@ impl MigrationMediaIdentityIndex {
                 continue;
             };
             for (provider, value) in provider_ids {
+                let normalized_value = value.trim().to_ascii_lowercase();
+                if normalized_value.is_empty() {
+                    continue;
+                }
                 by_provider
                     .entry((
                         identity.item_type.clone(),
-                        provider.to_ascii_lowercase(),
-                        value,
+                        provider.trim().to_ascii_lowercase(),
+                        normalized_value,
                     ))
                     .or_insert_with(Vec::new)
                     .push(index);
@@ -991,6 +1029,14 @@ pub(super) fn match_item(
     item: &MigrationItem,
     index: &MigrationMediaIdentityIndex,
 ) -> MatchOutcome {
+    match_item_with_series_context(item, index, None)
+}
+
+pub(super) fn match_item_with_series_context(
+    item: &MigrationItem,
+    index: &MigrationMediaIdentityIndex,
+    emby_to_lux_series_ids: Option<&HashMap<String, String>>,
+) -> MatchOutcome {
     let expected_type = match item.item_type.as_str() {
         "Movie" => "MOVIE",
         "Series" => "SERIES",
@@ -998,14 +1044,42 @@ pub(super) fn match_item(
         "Episode" => "EPISODE",
         _ => return unmatched("unsupported item type"),
     };
+    let expected_lux_series_id = item
+        .series_id
+        .as_deref()
+        .and_then(|series_id| emby_to_lux_series_ids?.get(series_id))
+        .map(String::as_str);
     let mut provider_matches = HashSet::new();
     for (source_key, source_value) in &item.provider_ids {
+        let normalized_value = source_value.trim().to_ascii_lowercase();
+        if normalized_value.is_empty() {
+            continue;
+        }
         if let Some(candidates) = index.by_provider.get(&(
             expected_type.to_owned(),
-            source_key.to_ascii_lowercase(),
-            source_value.clone(),
+            source_key.trim().to_ascii_lowercase(),
+            normalized_value,
         )) {
             provider_matches.extend(candidates.iter().copied());
+        }
+    }
+    if let Some(lux_series_id) = expected_lux_series_id
+        && provider_matches.len() > 1
+        && matches!(expected_type, "SEASON" | "EPISODE")
+    {
+        let narrowed = provider_matches
+            .iter()
+            .copied()
+            .filter(|candidate_index| {
+                index
+                    .identities
+                    .get(*candidate_index)
+                    .and_then(|identity| identity.series_id.as_deref())
+                    == Some(lux_series_id)
+            })
+            .collect::<HashSet<_>>();
+        if !narrowed.is_empty() {
+            provider_matches = narrowed;
         }
     }
     if provider_matches.len() == 1 {
@@ -1055,16 +1129,30 @@ pub(super) fn match_item(
         let Some(identity) = index.identities.get(*candidate_index) else {
             return false;
         };
-        (match (item.production_year, identity.production_year) {
+        let year_ok = match (item.production_year, identity.production_year) {
             (Some(source_year), Some(target_year)) => (source_year - target_year).abs() <= 1,
             _ => true,
-        }) && (expected_type != "EPISODE"
-            || (item
+        };
+        let series_ok = match (expected_type, expected_lux_series_id) {
+            ("SEASON" | "EPISODE", Some(lux_series_id)) => {
+                identity.series_id.as_deref() == Some(lux_series_id)
+            }
+            _ => true,
+        };
+        let number_ok = match expected_type {
+            "EPISODE" => {
+                item.index_number
+                    .is_none_or(|number| identity.episode_number == Some(number))
+                    && item
+                        .parent_index_number
+                        .is_none_or(|number| identity.season_number == Some(number))
+            }
+            "SEASON" => item
                 .index_number
-                .is_none_or(|number| identity.episode_number == Some(number))
-                && item
-                    .parent_index_number
-                    .is_none_or(|number| identity.season_number == Some(number))))
+                .is_none_or(|number| identity.season_number == Some(number)),
+            _ => true,
+        };
+        year_ok && series_ok && number_ok
     });
     if title_matches.len() == 1 {
         return MatchOutcome {
@@ -1174,14 +1262,24 @@ pub(super) fn normalize_person_name(value: &str) -> String {
         .collect()
 }
 
+fn parse_emby_timestamp(value: &str) -> Option<i64> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    OffsetDateTime::parse(trimmed, &Rfc3339)
+        .or_else(|_| OffsetDateTime::parse(&format!("{trimmed}Z"), &Rfc3339))
+        .ok()
+        .map(|value| value.unix_timestamp())
+}
+
 pub(super) fn incoming_state(
     data: &MigrationUserData,
 ) -> Result<StoredItemState, EmbyMigrationServiceError> {
     let last_played_at = data
         .last_played_date
         .as_deref()
-        .and_then(|value| OffsetDateTime::parse(value, &Rfc3339).ok())
-        .map(|value| value.unix_timestamp());
+        .and_then(parse_emby_timestamp);
     Ok(StoredItemState {
         position_ticks: data.playback_position_ticks,
         is_played: data.played,

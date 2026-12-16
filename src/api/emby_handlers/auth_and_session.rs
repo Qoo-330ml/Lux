@@ -60,6 +60,42 @@ pub(in super::super) async fn emby_authenticate(
             StatusCode::UNAUTHORIZED.into_response()
         }
         Ok(None) => {
+            if let Ok(true) = state
+                .emby_migration()
+                .authenticate_pending_user(&request.username, &request.password)
+                .await
+            {
+                match auth
+                    .authenticate_with_ip_and_device_type(
+                        &request.username,
+                        &request.password,
+                        &device,
+                        client_ip,
+                        device_type.as_deref(),
+                    )
+                    .await
+                {
+                    Ok(Some(result)) => {
+                        return emby_authentication_success_response(
+                            &headers, &state, &auth, &login_key, client_ip, result,
+                        )
+                        .await;
+                    }
+                    Err(crate::auth::emby::EmbyAuthError::AccessDenied) => {
+                        state.login_rate_limiter.release_attempt(&login_key).await;
+                        return StatusCode::UNAUTHORIZED.into_response();
+                    }
+                    Err(crate::auth::emby::EmbyAuthError::AccessRulesUnavailable) => {
+                        state.login_rate_limiter.release_attempt(&login_key).await;
+                        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+                    }
+                    Err(_) => {
+                        state.login_rate_limiter.release_attempt(&login_key).await;
+                        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+                    }
+                    Ok(None) => {}
+                }
+            }
             // The reservation taken by `try_acquire` already counts this credential failure.
             // §18.3: every failed credential check emits the parseable event, including an
             // unknown username - guessing usernames is exactly what the ban list is for. Reuse

@@ -3014,7 +3014,7 @@ impl PluginService {
         }
         let value = self
             .supervisor
-            .call_isolated_with_timeout(
+            .call_with_timeout(
                 plugin_id,
                 "media.probe",
                 media_probe_params(

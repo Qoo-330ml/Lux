@@ -442,7 +442,7 @@ impl Database {
                         mi.poster_fallback_required,
                         CASE WHEN EXISTS (
                             SELECT 1 FROM media_streams mt
-                            WHERE mt.media_source_id = ms.id
+                            WHERE mt.media_source_id = ms.id AND mt.is_external = 0
                         ) OR ms.duration_ticks IS NOT NULL
                             OR ms.bitrate IS NOT NULL
                             OR (ms.container IS NOT NULL AND lower(ms.container) <> 'strm')
@@ -485,7 +485,7 @@ impl Database {
                         mi.poster_fallback_required,
                         CASE WHEN EXISTS (
                             SELECT 1 FROM media_streams mt
-                            WHERE mt.media_source_id = ms.id
+                            WHERE mt.media_source_id = ms.id AND mt.is_external = 0
                         ) OR ms.duration_ticks IS NOT NULL
                             OR ms.bitrate IS NOT NULL
                             OR (ms.container IS NOT NULL AND lower(ms.container) <> 'strm')
@@ -536,7 +536,7 @@ impl Database {
                     mi.poster_fallback_required,
                     CASE WHEN EXISTS (
                         SELECT 1 FROM media_streams mt
-                        WHERE mt.media_source_id = ms.id
+                        WHERE mt.media_source_id = ms.id AND mt.is_external = 0
                     ) OR ms.duration_ticks IS NOT NULL
                         OR ms.bitrate IS NOT NULL
                         OR (ms.container IS NOT NULL AND lower(ms.container) <> 'strm')
@@ -620,7 +620,7 @@ impl Database {
                         mi.poster_fallback_required,
                         CASE WHEN EXISTS (
                             SELECT 1 FROM media_streams mt
-                            WHERE mt.media_source_id = ms.id
+                            WHERE mt.media_source_id = ms.id AND mt.is_external = 0
                         ) OR ms.duration_ticks IS NOT NULL
                             OR ms.bitrate IS NOT NULL
                             OR (ms.container IS NOT NULL AND lower(ms.container) <> 'strm')
@@ -665,7 +665,7 @@ impl Database {
                         mi.poster_fallback_required,
                         CASE WHEN EXISTS (
                             SELECT 1 FROM media_streams mt
-                            WHERE mt.media_source_id = ms.id
+                            WHERE mt.media_source_id = ms.id AND mt.is_external = 0
                         ) OR ms.duration_ticks IS NOT NULL
                             OR ms.bitrate IS NOT NULL
                             OR (ms.container IS NOT NULL AND lower(ms.container) <> 'strm')
@@ -1443,11 +1443,48 @@ impl Database {
         .execute(&mut **transaction)
         .await
         .map_err(self.sqlx_err())?;
-        self.query("DELETE FROM media_streams WHERE media_source_id = ?")
-            .bind(update.source_id)
-            .execute(&mut **transaction)
-            .await
-            .map_err(self.sqlx_err())?;
+        let includes_external_streams = update.streams.iter().any(|stream| stream.is_external);
+        if includes_external_streams {
+            self.query("DELETE FROM media_streams WHERE media_source_id = ?")
+                .bind(update.source_id)
+                .execute(&mut **transaction)
+                .await
+                .map_err(self.sqlx_err())?;
+        } else {
+            // Preserve sidecar/external subtitle rows when a remote STRM probe only
+            // supplies embedded streams, and shift existing external indexes past the
+            // new embedded stream range to avoid duplicate stream_index collisions.
+            self.query("DELETE FROM media_streams WHERE media_source_id = ? AND is_external = 0")
+                .bind(update.source_id)
+                .execute(&mut **transaction)
+                .await
+                .map_err(self.sqlx_err())?;
+            let max_embedded_index = update
+                .streams
+                .iter()
+                .map(|stream| stream.stream_index)
+                .max()
+                .unwrap_or(-1);
+            let existing_external_ids: Vec<String> = self
+                .query_scalar(
+                    "SELECT id FROM media_streams
+                     WHERE media_source_id = ? AND is_external = 1
+                     ORDER BY stream_index ASC, id ASC",
+                )
+                .bind(update.source_id)
+                .fetch_all(&mut **transaction)
+                .await
+                .map_err(self.sqlx_err())?;
+            for (offset, external_id) in existing_external_ids.into_iter().enumerate() {
+                let next_index = max_embedded_index.saturating_add(1 + offset as i64);
+                self.query("UPDATE media_streams SET stream_index = ? WHERE id = ?")
+                    .bind(next_index)
+                    .bind(external_id)
+                    .execute(&mut **transaction)
+                    .await
+                    .map_err(self.sqlx_err())?;
+            }
+        }
         for batch in update.streams.chunks(MEDIA_STREAM_INSERT_BATCH_SIZE) {
             let values = std::iter::repeat_n("(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", batch.len())
                 .collect::<Vec<_>>()
@@ -1488,25 +1525,27 @@ impl Database {
                 .await
                 .map_err(self.sqlx_err())?;
         }
-        self.query("DELETE FROM media_info_chapters WHERE media_source_id = ?")
-            .bind(update.source_id)
-            .execute(&mut **transaction)
-            .await
-            .map_err(self.sqlx_err())?;
-        for chapter in update.chapters {
-            self.query(
-                "INSERT INTO media_info_chapters (
-                    id, media_source_id, start_position_ticks, name, chapter_index
-                 ) VALUES (?, ?, ?, ?, ?)",
-            )
-            .bind(Uuid::now_v7().to_string())
-            .bind(update.source_id)
-            .bind(chapter.start_position_ticks)
-            .bind(&chapter.name)
-            .bind(chapter.chapter_index)
-            .execute(&mut **transaction)
-            .await
-            .map_err(self.sqlx_err())?;
+        if !update.chapters.is_empty() {
+            self.query("DELETE FROM media_info_chapters WHERE media_source_id = ?")
+                .bind(update.source_id)
+                .execute(&mut **transaction)
+                .await
+                .map_err(self.sqlx_err())?;
+            for chapter in update.chapters {
+                self.query(
+                    "INSERT INTO media_info_chapters (
+                        id, media_source_id, start_position_ticks, name, chapter_index
+                     ) VALUES (?, ?, ?, ?, ?)",
+                )
+                .bind(Uuid::now_v7().to_string())
+                .bind(update.source_id)
+                .bind(chapter.start_position_ticks)
+                .bind(&chapter.name)
+                .bind(chapter.chapter_index)
+                .execute(&mut **transaction)
+                .await
+                .map_err(self.sqlx_err())?;
+            }
         }
         Ok(())
     }

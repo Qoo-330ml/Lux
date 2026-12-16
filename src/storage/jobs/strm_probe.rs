@@ -30,7 +30,7 @@ impl Database {
         .execute(&mut *transaction)
         .await
         .map_err(self.sqlx_err())?;
-        if job.total_count > 0 {
+        if job.total_count > 0 && job.media_info_enabled {
             self.mark_strm_probe_sources_pending_in_transaction(
                 &mut transaction,
                 job.library_id,
@@ -269,6 +269,7 @@ impl Database {
             "UPDATE strm_probe_jobs
              SET status = CASE WHEN cancel_requested = 1 THEN 'CANCELLED' ELSE ? END,
                  error = CASE WHEN cancel_requested = 1 THEN NULL ELSE ? END,
+                 target_user_agent = NULL,
                  finished_at = unixepoch(), updated_at = unixepoch()
              WHERE id = ? AND status IN ('PENDING', 'RUNNING')",
         )

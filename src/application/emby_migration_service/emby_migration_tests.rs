@@ -271,34 +271,42 @@ mod tests {
     #[test]
     fn media_identity_page_cache_is_bounded_and_reuses_equivalent_keys() {
         let mut cache = MigrationMediaIdentityCache::new(2, 2);
-        let first_key = MigrationMediaIdentityCacheKey {
-            lookups: Vec::new(),
+        let sample_lookup = MigrationMediaIdentityLookup {
+            item_type: "MOVIE".to_owned(),
+            title: "Film".to_owned(),
+            title_pattern: "%film%".to_owned(),
+            production_year: None,
+            season_number: None,
+            episode_number: None,
+            provider_ids: vec![("tmdb".to_owned(), "1".to_owned())],
+        };
+        let first_key = MigrationMediaItemCacheKey {
+            lookup: sample_lookup.clone(),
             target_library_ids: None,
         };
-        let first_index = MigrationMediaIdentityIndex::new(Vec::new());
 
-        cache.insert(first_key.clone(), first_index);
-        assert!(cache.get(&first_key).is_some());
+        cache.insert_item(first_key.clone(), Vec::new());
+        assert!(cache.get_item(&first_key).is_some());
 
         for target_library_id in ["library-1", "library-2", "library-3"] {
-            cache.insert(
-                MigrationMediaIdentityCacheKey {
-                    lookups: Vec::new(),
+            cache.insert_item(
+                MigrationMediaItemCacheKey {
+                    lookup: sample_lookup.clone(),
                     target_library_ids: Some(vec![target_library_id.to_owned()]),
                 },
-                MigrationMediaIdentityIndex::new(Vec::new()),
+                Vec::new(),
             );
         }
 
         assert!(cache.len() <= 2);
 
         let mut identity_limited_cache = MigrationMediaIdentityCache::new(4, 1);
-        identity_limited_cache.insert(
-            MigrationMediaIdentityCacheKey {
-                lookups: Vec::new(),
+        identity_limited_cache.insert_item(
+            MigrationMediaItemCacheKey {
+                lookup: sample_lookup.clone(),
                 target_library_ids: None,
             },
-            MigrationMediaIdentityIndex::new(vec![StoredMigrationMediaIdentity {
+            vec![StoredMigrationMediaIdentity {
                 id: "identity-1".to_owned(),
                 library_id: "library-1".to_owned(),
                 item_type: "MOVIE".to_owned(),
@@ -308,14 +316,14 @@ mod tests {
                 series_id: None,
                 season_number: None,
                 episode_number: None,
-            }]),
+            }],
         );
-        identity_limited_cache.insert(
-            MigrationMediaIdentityCacheKey {
-                lookups: Vec::new(),
+        identity_limited_cache.insert_item(
+            MigrationMediaItemCacheKey {
+                lookup: sample_lookup,
                 target_library_ids: Some(vec!["library-2".to_owned()]),
             },
-            MigrationMediaIdentityIndex::new(vec![StoredMigrationMediaIdentity {
+            vec![StoredMigrationMediaIdentity {
                 id: "identity-2".to_owned(),
                 library_id: "library-2".to_owned(),
                 item_type: "MOVIE".to_owned(),
@@ -325,7 +333,7 @@ mod tests {
                 series_id: None,
                 season_number: None,
                 episode_number: None,
-            }]),
+            }],
         );
         assert!(identity_limited_cache.len() <= 1);
     }
@@ -2081,5 +2089,144 @@ done
         let state = incoming_state(&data).expect("valid numeric state should be accepted");
         assert_eq!(state.last_played_at, None);
         assert_eq!(state.position_ticks, 10);
+    }
+
+    #[test]
+    fn naive_iso_last_played_date_falls_back_to_utc() {
+        let data = MigrationUserData {
+            playback_position_ticks: 0,
+            played: true,
+            is_favorite: false,
+            play_count: 1,
+            last_played_date: Some("2026-08-21T12:00:00".to_owned()),
+        };
+        let state = incoming_state(&data).expect("naive ISO timestamp should parse as UTC");
+        assert!(state.last_played_at.is_some());
+    }
+
+    #[test]
+    fn unsplit_truncated_page_keeps_plugin_cursor_and_unknown_total_terminal_stops() {
+        let truncated = assemble_recovered_migration_page(
+            0,
+            500,
+            vec![(0, migration_page_with_items(&["a", "b"], 0, 1000))],
+            Vec::new(),
+        );
+        assert_eq!(truncated.page.next_start_index, Some(2));
+
+        let terminal_unknown_total = assemble_recovered_migration_page(
+            0,
+            500,
+            vec![(
+                0,
+                MigrationItemPage {
+                    items: Vec::new(),
+                    start_index: 0,
+                    total_record_count: None,
+                    next_start_index: None,
+                    history_capability: HistoryCapability::ItemState,
+                },
+            )],
+            Vec::new(),
+        );
+        assert_eq!(terminal_unknown_total.page.next_start_index, None);
+    }
+
+    #[test]
+    fn episode_title_fallback_uses_series_context_and_provider_ids_are_case_insensitive() {
+        let index = MigrationMediaIdentityIndex::new(vec![
+            StoredMigrationMediaIdentity {
+                id: "lux-ep-a".to_owned(),
+                library_id: "lib-1".to_owned(),
+                item_type: "EPISODE".to_owned(),
+                title: "Pilot".to_owned(),
+                production_year: None,
+                series_id: Some("lux-series-a".to_owned()),
+                season_number: Some(1),
+                episode_number: Some(1),
+                provider_ids_json: None,
+            },
+            StoredMigrationMediaIdentity {
+                id: "lux-ep-b".to_owned(),
+                library_id: "lib-1".to_owned(),
+                item_type: "EPISODE".to_owned(),
+                title: "Pilot".to_owned(),
+                production_year: None,
+                series_id: Some("lux-series-b".to_owned()),
+                season_number: Some(1),
+                episode_number: Some(1),
+                provider_ids_json: None,
+            },
+            StoredMigrationMediaIdentity {
+                id: "lux-movie-1".to_owned(),
+                library_id: "lib-1".to_owned(),
+                item_type: "MOVIE".to_owned(),
+                title: "The Shawshank Redemption".to_owned(),
+                production_year: Some(1994),
+                series_id: None,
+                season_number: None,
+                episode_number: None,
+                provider_ids_json: Some(r#"{"imdb":"tt0111161"}"#.to_owned()),
+            },
+        ]);
+
+        let episode = MigrationItem {
+            id: "emby-ep-1".to_owned(),
+            name: "Pilot".to_owned(),
+            item_type: "Episode".to_owned(),
+            production_year: None,
+            provider_ids: BTreeMap::new(),
+            parent_id: None,
+            series_id: Some("emby-series-b".to_owned()),
+            season_id: None,
+            index_number: Some(1),
+            parent_index_number: Some(1),
+            user_data: None,
+        };
+        assert_eq!(match_item(&episode, &index).status, "CONFLICT");
+        let mut series_map = HashMap::new();
+        series_map.insert("emby-series-b".to_owned(), "lux-series-b".to_owned());
+        let resolved = match_item_with_series_context(&episode, &index, Some(&series_map));
+        assert_eq!(resolved.status, "MATCHED");
+        assert_eq!(resolved.lux_item_id.as_deref(), Some("lux-ep-b"));
+
+        let movie = MigrationItem {
+            id: "emby-movie-1".to_owned(),
+            name: "Different Title".to_owned(),
+            item_type: "Movie".to_owned(),
+            production_year: None,
+            provider_ids: BTreeMap::from([("Imdb".to_owned(), " TT0111161 ".to_owned())]),
+            parent_id: None,
+            series_id: None,
+            season_id: None,
+            index_number: None,
+            parent_index_number: None,
+            user_data: None,
+        };
+        let movie_match = match_item(&movie, &index);
+        assert_eq!(movie_match.status, "MATCHED");
+        assert_eq!(movie_match.lux_item_id.as_deref(), Some("lux-movie-1"));
+    }
+
+    #[test]
+    fn next_migration_cursor_uses_first_selected_filter_for_next_user() {
+        let mut scope = MigrationScope::default();
+        scope.item_state = true;
+        scope.person_favorites = false;
+        scope.item_state_filters = Some(vec![MigrationUserStateFilter::Favorite]);
+        let cursor = next_migration_cursor(
+            &["u1".to_owned(), "u2".to_owned()],
+            0,
+            MigrationPageKind::UserState(MigrationUserStateFilter::Favorite),
+            Some(MigrationUserStateFilter::Favorite),
+            None,
+            &scope,
+        )
+        .expect("should advance to next user");
+        assert_eq!(cursor.user_id.as_deref(), Some("u2"));
+        assert_eq!(
+            cursor.state_filter,
+            Some(MigrationUserStateFilter::Favorite)
+        );
     }
 }

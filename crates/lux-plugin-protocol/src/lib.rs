@@ -1422,7 +1422,8 @@ fn valid_import_detail(key: &str, value: &Value) -> bool {
         }
         "AverageFrameRate" | "RealFrameRate" => valid_frame_rate(value),
         "SampleRate" => valid_nonnegative_integer(value),
-        "DisplayLanguage"
+        "Title"
+        | "DisplayLanguage"
         | "TimeBase"
         | "VideoRange"
         | "VideoRangeType"

@@ -53,6 +53,12 @@ const PROGRESS_UPDATE_EVERY: usize = 32;
 const CANCEL_CHECK_EVERY: usize = 32;
 const PROGRESS_UPDATE_INTERVAL: Duration = Duration::from_secs(1);
 const MAX_PENDING_PLAYBACK_PROBES: usize = 128;
+const PLAYBACK_PROBE_TRANSIENT_COOLDOWN: Duration = Duration::from_secs(300);
+const PLAYBACK_PROBE_PERMANENT_COOLDOWN: Duration = Duration::from_secs(1800);
+const HOST_RATE_LIMIT_COOLDOWN: Duration = Duration::from_secs(5);
+const HOST_SERVER_ERROR_BACKOFF: Duration = Duration::from_secs(1);
+const MAX_HOST_COOLDOWN_WAIT: Duration = Duration::from_secs(15);
+const MAX_TRANSIENT_PROBE_RETRIES: usize = 1;
 
 #[derive(Clone, Copy, Debug)]
 pub struct StrmProbeOptions {
@@ -92,6 +98,11 @@ pub struct StrmProbeService {
     incremental_creation_lock: Arc<Mutex<()>>,
     configured_start_scheduled: Arc<AtomicBool>,
     playback_probe_sources: Arc<StdMutex<HashSet<String>>>,
+    /// Per-source failure cooldown for playback-triggered probes so repeated HTTP Range
+    /// requests on a broken STRM never spin up infinite jobs and ffprobe processes.
+    playback_probe_cooldowns: Arc<StdMutex<HashMap<String, Instant>>>,
+    /// Per-host rate-limit cooldown shared across bulk and playback probes.
+    host_cooldowns: Arc<StdMutex<HashMap<String, Instant>>>,
     /// Serializes playback-triggered probes so a burst of plays adds at most one extra plugin
     /// process to whatever bulk job is running.
     playback_probe_slot: Arc<Semaphore>,
@@ -108,6 +119,8 @@ impl StrmProbeService {
             incremental_creation_lock: Arc::new(Mutex::new(())),
             configured_start_scheduled: Arc::new(AtomicBool::new(false)),
             playback_probe_sources: Arc::new(StdMutex::new(HashSet::new())),
+            playback_probe_cooldowns: Arc::new(StdMutex::new(HashMap::new())),
+            host_cooldowns: Arc::new(StdMutex::new(HashMap::new())),
             playback_probe_slot: Arc::new(Semaphore::new(1)),
             resources: ResourceMetrics::new(),
         }
@@ -287,6 +300,13 @@ impl StrmProbeService {
         let Ok(runtime) = tokio::runtime::Handle::try_current() else {
             return false;
         };
+        let now = Instant::now();
+        if let Ok(mut cooldowns) = self.playback_probe_cooldowns.lock() {
+            cooldowns.retain(|_, until| *until > now);
+            if cooldowns.get(source_id).is_some_and(|until| *until > now) {
+                return false;
+            }
+        }
         let Ok(mut pending_sources) = self.playback_probe_sources.lock() else {
             return false;
         };
@@ -418,12 +438,14 @@ impl StrmProbeService {
         else {
             return Ok(None);
         };
-        if source.has_media_info
-            || !source
-                .external_url
-                .as_deref()
-                .is_some_and(validate_remote_media_url)
-        {
+        let target_probeable = source.external_url.as_deref().is_some_and(|target| {
+            validate_remote_media_url(target)
+                && matches!(
+                    classify_strm_target(target).kind,
+                    StrmTargetKind::Url | StrmTargetKind::Path | StrmTargetKind::Ftp
+                )
+        });
+        if source.has_media_info || !target_probeable {
             return Ok(None);
         }
         Ok(Some((library_id, settings)))
@@ -892,7 +914,7 @@ impl StrmProbeService {
                     .is_none()
             };
         if !media_info_needed && !thumbnail_needed {
-            return SourceOutcome::skipped(source.source_id);
+            return SourceOutcome::skipped(source.source_id, source.has_media_info);
         }
         let Some(url) = source.external_url else {
             return SourceOutcome::failed(
@@ -936,19 +958,49 @@ impl StrmProbeService {
                 );
             }
         };
-        let result = self
-            .plugins
-            .probe_media_with_options(
-                &url,
-                media_info_needed,
-                thumbnail_needed,
-                options.thumbnail_position_percent,
-                user_agent,
-            )
-            .await;
+        let target_host = extract_url_host(&url);
+        let mut attempt = 0_usize;
+        let result = loop {
+            if let Some(host) = target_host.as_deref() {
+                self.wait_for_host_cooldown(host).await;
+            }
+            let call_result = self
+                .plugins
+                .probe_media_with_options(
+                    &url,
+                    media_info_needed,
+                    thumbnail_needed,
+                    options.thumbnail_position_percent,
+                    user_agent,
+                )
+                .await;
+            match call_result {
+                Ok(output) => break Ok(output),
+                Err(error) => {
+                    let is_rate_limited = is_probe_rate_limited(&error);
+                    let is_server_error = is_probe_server_error(&error);
+                    if is_rate_limited && let Some(host) = target_host.as_deref() {
+                        self.record_host_cooldown(host, HOST_RATE_LIMIT_COOLDOWN);
+                    }
+                    if attempt < MAX_TRANSIENT_PROBE_RETRIES && (is_rate_limited || is_server_error)
+                    {
+                        attempt += 1;
+                        let backoff = if is_rate_limited {
+                            HOST_RATE_LIMIT_COOLDOWN
+                        } else {
+                            HOST_SERVER_ERROR_BACKOFF
+                        };
+                        tokio::time::sleep(backoff).await;
+                        continue;
+                    }
+                    break Err(error);
+                }
+            }
+        };
         drop(permit);
         match result {
             Ok(result) => {
+                self.clear_playback_cooldown(&source.source_id);
                 let mut outcome = SourceOutcome::ready(
                     source.source_id,
                     source.item_id,
@@ -962,6 +1014,7 @@ impl StrmProbeService {
                 outcome
             }
             Err(error) => {
+                self.record_playback_cooldown(&source.source_id, is_permanent_probe_error(&error));
                 SourceOutcome::failed(&source.source_id, failure_status(&error), error.to_string())
             }
         }
@@ -998,9 +1051,11 @@ impl StrmProbeService {
         outcome: SourceOutcome,
     ) -> Result<usize, StrmProbeError> {
         if outcome.skipped {
-            self.database
-                .mark_media_probe_ready(&outcome.source_id)
-                .await?;
+            if outcome.has_media_info {
+                self.database
+                    .mark_media_probe_ready(&outcome.source_id)
+                    .await?;
+            }
             return Ok(0);
         }
         let log_context = ProbeLogContext {
@@ -1201,6 +1256,94 @@ impl StrmProbeService {
         }
         Ok(())
     }
+
+    fn record_playback_cooldown(&self, source_id: &str, permanent: bool) {
+        let duration = if permanent {
+            PLAYBACK_PROBE_PERMANENT_COOLDOWN
+        } else {
+            PLAYBACK_PROBE_TRANSIENT_COOLDOWN
+        };
+        if let Ok(mut cooldowns) = self.playback_probe_cooldowns.lock() {
+            let now = Instant::now();
+            if cooldowns.len() >= 1024 {
+                cooldowns.retain(|_, until| *until > now);
+            }
+            cooldowns.insert(source_id.to_owned(), now + duration);
+        }
+    }
+
+    fn clear_playback_cooldown(&self, source_id: &str) {
+        if let Ok(mut cooldowns) = self.playback_probe_cooldowns.lock() {
+            cooldowns.remove(source_id);
+        }
+    }
+
+    fn record_host_cooldown(&self, host: &str, duration: Duration) {
+        if let Ok(mut cooldowns) = self.host_cooldowns.lock() {
+            let now = Instant::now();
+            if cooldowns.len() >= 256 {
+                cooldowns.retain(|_, until| *until > now);
+            }
+            let deadline = now + duration;
+            cooldowns
+                .entry(host.to_owned())
+                .and_modify(|existing| {
+                    if deadline > *existing {
+                        *existing = deadline;
+                    }
+                })
+                .or_insert(deadline);
+        }
+    }
+
+    async fn wait_for_host_cooldown(&self, host: &str) {
+        let wait_duration = self.host_cooldowns.lock().ok().and_then(|cooldowns| {
+            let deadline = *cooldowns.get(host)?;
+            let now = Instant::now();
+            (deadline > now).then(|| (deadline - now).min(MAX_HOST_COOLDOWN_WAIT))
+        });
+        if let Some(duration) = wait_duration {
+            tokio::time::sleep(duration).await;
+        }
+    }
+}
+
+fn extract_url_host(url: &str) -> Option<String> {
+    url::Url::parse(url)
+        .ok()
+        .and_then(|parsed| parsed.host_str().map(|host| host.to_ascii_lowercase()))
+}
+
+fn is_probe_rate_limited(error: &PluginServiceError) -> bool {
+    matches!(
+        error,
+        PluginServiceError::Runtime(PluginRuntimeError::Plugin { code, .. })
+            if code == "MEDIA_PROBE_HTTP_429"
+    )
+}
+
+fn is_probe_server_error(error: &PluginServiceError) -> bool {
+    matches!(
+        error,
+        PluginServiceError::Runtime(PluginRuntimeError::Plugin { code, .. })
+            if code == "MEDIA_PROBE_HTTP_5XX"
+    )
+}
+
+fn is_permanent_probe_error(error: &PluginServiceError) -> bool {
+    matches!(
+        error,
+        PluginServiceError::Runtime(PluginRuntimeError::Plugin { code, .. })
+            if matches!(
+                code.as_str(),
+                "MEDIA_PROBE_HTTP_401"
+                    | "MEDIA_PROBE_HTTP_403"
+                    | "MEDIA_PROBE_HTTP_404"
+                    | "MEDIA_PROBE_INVALID_URL"
+                    | "MEDIA_PROBE_UNSUPPORTED_PROTOCOL"
+                    | "MEDIA_PROBE_INVALID_MEDIA"
+            )
+    )
 }
 
 struct ProbeProgress {
@@ -1775,6 +1918,7 @@ struct SourceOutcome {
     result: Option<MediaProbeOutput>,
     media_info_needed: bool,
     thumbnail_needed: bool,
+    has_media_info: bool,
     skipped: bool,
     failure_status: String,
     error: String,
@@ -1803,6 +1947,7 @@ impl SourceOutcome {
             skipped: false,
             media_info_needed,
             thumbnail_needed,
+            has_media_info: true,
             failure_status: String::new(),
             error: String::new(),
             relative_path: String::new(),
@@ -1811,7 +1956,7 @@ impl SourceOutcome {
         }
     }
 
-    fn skipped(source_id: String) -> Self {
+    fn skipped(source_id: String, has_media_info: bool) -> Self {
         Self {
             source_id,
             item_id: String::new(),
@@ -1822,6 +1967,7 @@ impl SourceOutcome {
             skipped: true,
             media_info_needed: false,
             thumbnail_needed: false,
+            has_media_info,
             failure_status: String::new(),
             error: String::new(),
             relative_path: String::new(),
@@ -1841,6 +1987,7 @@ impl SourceOutcome {
             skipped: false,
             media_info_needed: false,
             thumbnail_needed: false,
+            has_media_info: false,
             failure_status: status.to_owned(),
             error,
             relative_path: String::new(),
@@ -1876,9 +2023,10 @@ async fn probe_target(
     strm_relative_path: &str,
 ) -> Result<String, &'static str> {
     let classified = classify_strm_target(target);
+    let value = classified.value.as_deref().unwrap_or(target.trim());
     match classified.kind {
-        StrmTargetKind::Url | StrmTargetKind::Ftp => Ok(target.trim().to_owned()),
-        StrmTargetKind::Path => canonical_local_strm_target(root_path, strm_relative_path, target)
+        StrmTargetKind::Url | StrmTargetKind::Ftp => Ok(value.to_owned()),
+        StrmTargetKind::Path => canonical_local_strm_target(root_path, strm_relative_path, value)
             .await
             .map(|path| path.to_string_lossy().into_owned())
             .map_err(|_| "STRM local target is missing or not a file"),
