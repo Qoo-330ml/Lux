@@ -2151,6 +2151,95 @@ mod tests {
         assert!(!error.is_retryable());
         assert!(message.contains("current_item_id=current-item"));
         assert!(message.contains("conflicting_item_id=conflicting-item"));
+        assert!(!MetadataError::NfoCache(LocalNfoMetadataStoreError::TooLarge).is_retryable());
+        assert!(
+            !MetadataError::FileSizeOutOfRange {
+                path: PathBuf::from("/media/too-large.nfo"),
+                size: u64::MAX,
+            }
+            .is_retryable()
+        );
+    }
+
+    #[tokio::test]
+    async fn malformed_local_nfo_is_classified_as_non_retryable_for_movies_and_episodes()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let directory = tempfile::tempdir()?;
+        let config = crate::config::Config {
+            http_addr: "127.0.0.1:8097".parse()?,
+            config_dir: directory.path().join("config"),
+        };
+        let media_root = directory.path().join("series");
+        let season_dir = media_root.join("Show (2024)").join("Season 1");
+        tokio::fs::create_dir_all(&season_dir).await?;
+        tokio::fs::write(season_dir.join("Show - S01E01.mkv"), b"ep1").await?;
+        tokio::fs::write(
+            season_dir.join("Show - S01E01.nfo"),
+            b"<episodedetails><title>Good Ep</title></episodedetails>",
+        )
+        .await?;
+        tokio::fs::write(season_dir.join("Show - S01E02.mkv"), b"ep2").await?;
+        tokio::fs::write(
+            season_dir.join("Show - S01E02.nfo"),
+            b"<episodedetails><title>Broken Ep",
+        )
+        .await?;
+
+        let database = Database::connect(&config).await?;
+        let library_service = crate::application::libraries::LibraryService::new(database.clone());
+        let library = library_service
+            .create_library("Series", crate::library::LibraryKind::Series, false)
+            .await?;
+        library_service
+            .add_root(
+                library.id,
+                media_root.to_str().ok_or("non-UTF8 media root")?,
+            )
+            .await?;
+        crate::application::scanner::LibraryScanner::new(database.clone())
+            .scan_series_library(library.id)
+            .await?;
+
+        let entry_ids: Vec<String> = sqlx::query_scalar(
+            "SELECT entry.id FROM filesystem_entries entry
+             JOIN media_sources source ON source.filesystem_entry_id = entry.id
+             WHERE entry.entry_kind = 'FILE'
+             ORDER BY entry.relative_path",
+        )
+        .fetch_all(database.pool())
+        .await?;
+        assert_eq!(entry_ids.len(), 2);
+
+        let broken_item_id: String = sqlx::query_scalar(
+            "SELECT source.item_id FROM media_sources source
+             JOIN filesystem_entries entry ON entry.id = source.filesystem_entry_id
+             WHERE entry.relative_path LIKE '%S01E02.mkv'",
+        )
+        .fetch_one(database.pool())
+        .await?;
+
+        let enricher = MetadataEnricher::new(database.clone())
+            .with_nfo_store(LocalNfoMetadataStore::new(database.clone()));
+        let image_batch = enricher
+            .index_scan_local_metadata_batch_images(&entry_ids)
+            .await?;
+        let batch = enricher
+            .enrich_scan_local_metadata_batch_nfo(image_batch.sources, &[])
+            .await?;
+
+        assert_eq!(batch.report.nfo_loaded, 1);
+        assert_eq!(batch.report.nfo_failed, 1);
+        assert_eq!(batch.report.failed_item_ids, vec![broken_item_id.clone()]);
+        assert_eq!(
+            batch.report.non_retryable_failed_item_ids,
+            vec![broken_item_id]
+        );
+        assert_eq!(
+            batch.report.retryable_failed_item_count(),
+            0,
+            "deterministic NFO XML parse failures must not wedge backfill/outbox retries"
+        );
+        Ok(())
     }
 
     #[test]

@@ -5360,3 +5360,130 @@ async fn recommendation_candidate_pool_balances_movies_series_and_marks_recent_a
         "already-played recent items must not be tagged as recent arrivals"
     );
 }
+
+#[tokio::test]
+async fn catalog_items_visibility_partial_indexes_cover_split_count_queries()
+-> Result<(), Box<dyn std::error::Error>> {
+    use crate::storage::{ReadModelPageQuery, ReadModelSort, test_database};
+
+    let (_temp, database) = test_database().await?;
+    sqlx::query("INSERT INTO libraries (id, name, kind) VALUES ('idx-lib', 'Index Lib', 'SERIES')")
+        .execute(database.pool())
+        .await?;
+    for (id, item_type, has_source, parent_id, series_id) in [
+        ("idx-movie", "MOVIE", 1_i64, None, None),
+        ("idx-series-visible", "SERIES", 0, None, None),
+        ("idx-series-empty", "SERIES", 0, None, None),
+        (
+            "idx-season-visible",
+            "SEASON",
+            0,
+            Some("idx-series-visible"),
+            Some("idx-series-visible"),
+        ),
+        (
+            "idx-episode",
+            "EPISODE",
+            1,
+            Some("idx-season-visible"),
+            Some("idx-series-visible"),
+        ),
+    ] {
+        sqlx::query(
+            "INSERT INTO media_items (
+                 id, library_id, item_type, title, sort_title, identification_status,
+                 has_available_source, parent_id, series_id
+             ) VALUES (?, 'idx-lib', ?, ?, ?, 'LOCAL_CONFIRMED', ?, ?, ?)",
+        )
+        .bind(id)
+        .bind(item_type)
+        .bind(id)
+        .bind(id)
+        .bind(has_source)
+        .bind(parent_id)
+        .bind(series_id)
+        .execute(database.pool())
+        .await?;
+    }
+    database.rebuild_catalog_items_batch(None, 100).await?;
+
+    let item_types = [String::from("MOVIE"), String::from("SERIES")];
+    let (ids, total) = database
+        .shadow_catalog_library_page(&ReadModelPageQuery {
+            library_id: "idx-lib",
+            item_types: &item_types,
+            excluded_item_types: &[],
+            sort: ReadModelSort::SortTitle,
+            descending: false,
+            offset: 0,
+            limit: 20,
+            include_total: true,
+        })
+        .await?;
+    assert_eq!(ids, vec!["idx-movie", "idx-series-visible"]);
+    assert_eq!(total, 2);
+
+    let explain_details = |sql: &'static str| {
+        let pool = database.pool().clone();
+        async move {
+            let rows = sqlx::query(sql).fetch_all(&pool).await?;
+            Ok::<Vec<String>, sqlx::Error>(
+                rows.into_iter()
+                    .map(|row| sqlx::Row::get::<String, _>(&row, 3))
+                    .collect(),
+            )
+        }
+    };
+
+    let available_plan = explain_details(
+        "EXPLAIN QUERY PLAN
+         SELECT COUNT(*) FROM catalog_items ci
+         WHERE ci.library_id = 'idx-lib'
+           AND ci.removed_at IS NULL AND ci.merged_into IS NULL
+           AND ci.item_type IN ('MOVIE', 'SERIES')
+           AND ci.has_available_source = 1",
+    )
+    .await?;
+    assert!(
+        available_plan
+            .iter()
+            .any(|line| line.contains("idx_catalog_items_available_type")
+                || line.contains("idx_catalog_items_visibility")),
+        "available count must use a covering visibility index: {available_plan:?}"
+    );
+
+    let parent_plan = explain_details(
+        "EXPLAIN QUERY PLAN
+         SELECT 1 FROM catalog_items visible_child
+         WHERE visible_child.removed_at IS NULL
+           AND visible_child.merged_into IS NULL
+           AND visible_child.has_available_source = 1
+           AND visible_child.parent_id IS NOT NULL
+           AND visible_child.parent_id = 'idx-season-visible'",
+    )
+    .await?;
+    assert!(
+        parent_plan
+            .iter()
+            .any(|line| line.contains("idx_catalog_items_visible_parent")),
+        "parent child-visibility EXISTS must use idx_catalog_items_visible_parent: {parent_plan:?}"
+    );
+
+    let series_plan = explain_details(
+        "EXPLAIN QUERY PLAN
+         SELECT 1 FROM catalog_items visible_child
+         WHERE visible_child.removed_at IS NULL
+           AND visible_child.merged_into IS NULL
+           AND visible_child.has_available_source = 1
+           AND visible_child.series_id IS NOT NULL
+           AND visible_child.series_id = 'idx-series-visible'",
+    )
+    .await?;
+    assert!(
+        series_plan
+            .iter()
+            .any(|line| line.contains("idx_catalog_items_visible_series")),
+        "series child-visibility EXISTS must use idx_catalog_items_visible_series: {series_plan:?}"
+    );
+    Ok(())
+}

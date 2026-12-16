@@ -1253,4 +1253,59 @@ mod tests {
         assert!(movie_text.ends_with("</custom>"), "{movie_text}");
         Ok(())
     }
+
+    #[test]
+    fn parse_local_nfo_allows_many_predefined_entities_while_bounding_structural_events() {
+        let repeated_quotes = "&quot;".repeat(32_768);
+        let repeated_apos = "&apos;".repeat(32_768);
+        let interleaved = "a&quot;".repeat(25_000);
+
+        for (label, payload, expected_suffix) in [
+            (
+                "32768 repeated &quot;",
+                format!(
+                    "<episodedetails><title>第 99 集</title><plot>剧情开始{repeated_quotes}</plot><season>1</season><episode>99</episode></episodedetails>"
+                ),
+                "\"\"\"",
+            ),
+            (
+                "32768 repeated &apos;",
+                format!("<movie><title>Episode</title><plot>Intro{repeated_apos}</plot></movie>"),
+                "'''",
+            ),
+            (
+                "interleaved text and entities",
+                format!("<movie><title>Interleaved</title><plot>{interleaved}</plot></movie>"),
+                "a\"a\"",
+            ),
+        ] {
+            let projection = parse_local_nfo_projection(payload.as_bytes())
+                .unwrap_or_else(|error| panic!("{label} should parse cleanly: {error}"));
+            assert!(
+                projection.metadata.title.is_some(),
+                "{label} should preserve title"
+            );
+
+            let (semantic_projection, semantic_fp) =
+                parse_local_nfo_projection_with_semantic_fingerprint(payload.as_bytes())
+                    .unwrap_or_else(|error| {
+                        panic!("{label} should parse with semantic fingerprint: {error}")
+                    });
+            assert!(!semantic_fp.is_empty(), "{label} should emit semantic fp");
+            let overview = semantic_projection
+                .metadata
+                .overview
+                .as_deref()
+                .unwrap_or_default();
+            assert!(
+                overview.ends_with(expected_suffix),
+                "{label} should decode entity text in semantic mode"
+            );
+        }
+
+        let too_many_tags = format!("<movie>{}</movie>", "<x/>".repeat(MAX_LOCAL_NFO_EVENTS + 1));
+        let error = parse_local_nfo_projection(too_many_tags.as_bytes())
+            .expect_err("excessive structural XML elements must still fail with TooManyEvents");
+        assert!(matches!(error, NfoError::TooManyEvents));
+    }
 }

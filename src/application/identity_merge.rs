@@ -20,8 +20,9 @@ use tokio::{
 };
 use uuid::Uuid;
 
-/// Coalescing window after a storage outbox write before sweeping for duplicate identities.
-const IDENTITY_MERGE_COALESCE_DELAY: Duration = Duration::from_secs(2);
+/// Coalescing window after a storage outbox write or scan completion before sweeping for duplicate
+/// identities.
+const IDENTITY_MERGE_COALESCE_DELAY: Duration = Duration::from_secs(10);
 const IDENTITY_MERGE_RETRY_INTERVAL: Duration = Duration::from_secs(300);
 /// Pause between consecutive passes while a large backfill is still producing merges.
 const IDENTITY_MERGE_DRAIN_PAUSE: Duration = Duration::from_millis(250);
@@ -156,14 +157,13 @@ async fn run_identity_merge_worker(
             }
             continue;
         }
-        let coalesce = tokio::select! {
-            _ = notify.notified() => false,
-            () = signals.notified_identity_merge() => true,
+        tokio::select! {
+            _ = notify.notified() => {},
+            () = signals.notified_identity_merge() => {},
             _ = shutdown_receiver.changed() => return,
-        };
-        if coalesce && !coalesce_delay.is_zero() {
+        }
+        if !coalesce_delay.is_zero() {
             tokio::select! {
-                _ = notify.notified() => {}
                 _ = tokio::time::sleep(coalesce_delay) => {}
                 _ = shutdown_receiver.changed() => return,
             }
@@ -246,6 +246,18 @@ mod tests {
         assert!(
             database.query_count() >= 2,
             "catalog outbox signal must wake the identity merge worker after coalescing"
+        );
+
+        database.reset_query_count();
+        for _ in 0..5 {
+            notify.notify_one();
+            tokio::time::sleep(Duration::from_millis(3)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        assert!(
+            database.query_count() <= 4,
+            "rapid explicit notifications must coalesce into one merge pass, ran {} queries",
+            database.query_count()
         );
 
         worker.shutdown().await;

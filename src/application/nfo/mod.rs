@@ -521,6 +521,7 @@ fn parse_local_nfo_projection_inner(
     let mut current_actor = None;
     let mut depth = 0_usize;
     let mut event_count = 0_usize;
+    let mut in_text_run = false;
     let mut semantic_tokens = include_semantic_fingerprint.then(Vec::new);
     let mut ratings_depth = None;
     let mut rating_entries: Vec<ParsedRatingEntry> = Vec::new();
@@ -528,11 +529,29 @@ fn parse_local_nfo_projection_inner(
     let mut active_rating_field: Option<ActiveRatingField> = None;
 
     loop {
-        event_count = event_count.saturating_add(1);
-        if event_count > MAX_LOCAL_NFO_EVENTS {
-            return Err(NfoError::TooManyEvents);
+        // Count a contiguous run of text and predefined/character entity references as one text
+        // event. Total input and decoded field sizes remain bounded by `MAX_LOCAL_NFO_BYTES` and
+        // `MAX_MOVIE_NFO_DETAILS_TEXT_BYTES`, while structural XML floods still hit
+        // `MAX_LOCAL_NFO_EVENTS`.
+        let event = reader.read_event_into(&mut buffer);
+        let counts_toward_limit = match &event {
+            Ok(Event::Text(_) | Event::GeneralRef(_)) => {
+                let first_in_run = !in_text_run;
+                in_text_run = true;
+                first_in_run
+            }
+            _ => {
+                in_text_run = false;
+                true
+            }
+        };
+        if counts_toward_limit {
+            event_count = event_count.saturating_add(1);
+            if event_count > MAX_LOCAL_NFO_EVENTS {
+                return Err(NfoError::TooManyEvents);
+            }
         }
-        match reader.read_event_into(&mut buffer) {
+        match event {
             Ok(Event::Eof) => {
                 if depth != 0 {
                     return Err(NfoError::Unbalanced);

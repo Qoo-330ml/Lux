@@ -614,6 +614,42 @@ fn read_model_order_clause(sort: ReadModelSort, descending: bool) -> &'static st
     }
 }
 
+/// Split `EXISTS` child-visibility predicate for source-less containers (`SERIES`, `SEASON`,
+/// `BOX_SET`, `FOLDER`).
+///
+/// Keeping `parent_id` and `series_id` in separate `EXISTS` clauses lets both SQLite and
+/// PostgreSQL probe `idx_catalog_items_visible_parent` and `idx_catalog_items_visible_series`
+/// directly via index-only scans instead of combining them into a `BitmapOr` + heap recheck.
+const CATALOG_VISIBLE_CHILD_EXISTS_SQL: &str = "(
+    EXISTS (
+        SELECT 1 FROM catalog_items visible_child
+        WHERE visible_child.removed_at IS NULL
+          AND visible_child.merged_into IS NULL
+          AND visible_child.has_available_source = 1
+          AND visible_child.parent_id IS NOT NULL
+          AND visible_child.parent_id = ci.item_id
+    )
+    OR EXISTS (
+        SELECT 1 FROM catalog_items visible_child
+        WHERE visible_child.removed_at IS NULL
+          AND visible_child.merged_into IS NULL
+          AND visible_child.has_available_source = 1
+          AND visible_child.series_id IS NOT NULL
+          AND visible_child.series_id = ci.item_id
+    )
+    OR EXISTS (
+        SELECT 1 FROM collection_items visible_collection_item
+        JOIN collections visible_collection
+          ON visible_collection.id = visible_collection_item.collection_id
+        JOIN catalog_items visible_child
+          ON visible_child.item_id = visible_collection_item.item_id
+        WHERE visible_collection.item_id = ci.item_id
+          AND visible_child.removed_at IS NULL
+          AND visible_child.merged_into IS NULL
+          AND visible_child.has_available_source = 1
+    )
+)";
+
 impl Database {
     /// Shadow query for the default library list: ids and total only, so it can be compared with
     /// the authoritative path without changing the response.
@@ -635,46 +671,27 @@ impl Database {
         // Mirrors `CATALOG_VISIBLE_PREDICATE`: an item with a source is visible, and so is a
         // series, season, box set or folder without one when a visible child (or collection
         // member) exists. Requiring `has_available_source = 1` alone hid every series.
-        let mut conditions = vec![
+        let mut base_conditions = vec![
             "ci.library_id = ?".to_owned(),
             "ci.removed_at IS NULL".to_owned(),
             "ci.merged_into IS NULL".to_owned(),
-            "(ci.has_available_source = 1
-              OR (ci.item_type IN ('SERIES', 'SEASON', 'BOX_SET', 'FOLDER') AND (
-                  EXISTS (
-                      SELECT 1 FROM catalog_items visible_child
-                      WHERE visible_child.removed_at IS NULL
-                        AND visible_child.merged_into IS NULL
-                        AND visible_child.has_available_source = 1
-                        AND (visible_child.parent_id = ci.item_id
-                             OR visible_child.series_id = ci.item_id)
-                  )
-                  OR EXISTS (
-                      SELECT 1 FROM collection_items visible_collection_item
-                      JOIN collections visible_collection
-                        ON visible_collection.id = visible_collection_item.collection_id
-                      JOIN catalog_items visible_child
-                        ON visible_child.item_id = visible_collection_item.item_id
-                      WHERE visible_collection.item_id = ci.item_id
-                        AND visible_child.removed_at IS NULL
-                        AND visible_child.merged_into IS NULL
-                        AND visible_child.has_available_source = 1
-                  )
-              )))"
-            .to_owned(),
         ];
         if !item_types.is_empty() {
             let placeholders = sql_placeholders(item_types.len());
-            conditions.push(format!("ci.item_type IN ({placeholders})"));
+            base_conditions.push(format!("ci.item_type IN ({placeholders})"));
         }
         if !excluded_item_types.is_empty() {
             let placeholders = sql_placeholders(excluded_item_types.len());
-            conditions.push(format!("ci.item_type NOT IN ({placeholders})"));
+            base_conditions.push(format!("ci.item_type NOT IN ({placeholders})"));
         }
-        let where_clause = conditions.join(" AND ");
+        let base_where = base_conditions.join(" AND ");
         let list_query = format!(
             "SELECT ci.item_id FROM catalog_items ci
-             WHERE {where_clause}
+             WHERE {base_where}
+               AND (ci.has_available_source = 1
+                    OR (ci.item_type IN ('SERIES', 'SEASON', 'BOX_SET', 'FOLDER')
+                        AND ci.has_available_source = 0
+                        AND {CATALOG_VISIBLE_CHILD_EXISTS_SQL}))
              ORDER BY {order_clause}
              LIMIT ? OFFSET ?"
         );
@@ -697,20 +714,47 @@ impl Database {
             .map(|(id,)| id)
             .collect::<Vec<_>>();
         let total = if include_total {
-            let count_query = format!("SELECT COUNT(*) FROM catalog_items ci WHERE {where_clause}");
-            let mut count_statement = self
-                .query_scalar::<i64>(sqlx::AssertSqlSafe(count_query))
-                .bind(library_id);
-            for item_type in item_types {
-                count_statement = count_statement.bind(item_type);
-            }
-            for item_type in excluded_item_types {
-                count_statement = count_statement.bind(item_type);
-            }
-            count_statement
-                .fetch_one(&self.pool)
-                .await
-                .map_err(self.sqlx_err())?
+            // Split the count into two disjoint, index-backed branches (available items vs
+            // source-less containers with visible children) so neither SQLite nor PostgreSQL falls
+            // back to scanning every item in the library to evaluate the top-level `OR`.
+            let available_count_query = format!(
+                "SELECT COUNT(*) FROM catalog_items ci
+                 WHERE {base_where} AND ci.has_available_source = 1"
+            );
+            let container_count_query = format!(
+                "SELECT COUNT(*) FROM catalog_items ci
+                 WHERE {base_where}
+                   AND ci.has_available_source = 0
+                   AND ci.item_type IN ('SERIES', 'SEASON', 'BOX_SET', 'FOLDER')
+                   AND {CATALOG_VISIBLE_CHILD_EXISTS_SQL}"
+            );
+            let count_branch = |sql: String| {
+                let mut count_statement = self
+                    .query_scalar::<i64>(sqlx::AssertSqlSafe(sql))
+                    .bind(library_id);
+                for item_type in item_types {
+                    count_statement = count_statement.bind(item_type);
+                }
+                for item_type in excluded_item_types {
+                    count_statement = count_statement.bind(item_type);
+                }
+                count_statement
+            };
+            let (available_total, container_total) = tokio::try_join!(
+                async {
+                    count_branch(available_count_query)
+                        .fetch_one(&self.pool)
+                        .await
+                        .map_err(self.sqlx_err())
+                },
+                async {
+                    count_branch(container_count_query)
+                        .fetch_one(&self.pool)
+                        .await
+                        .map_err(self.sqlx_err())
+                },
+            )?;
+            available_total.saturating_add(container_total)
         } else {
             0
         };
@@ -752,27 +796,7 @@ impl Database {
         let visible = format!(
             "ci.removed_at IS NULL AND ci.merged_into IS NULL AND (
                  ({available_types} AND ci.has_available_source = 1)
-                 OR ({container_types} AND ci.has_available_source = 0 AND (
-                     EXISTS (
-                         SELECT 1 FROM catalog_items visible_child
-                         WHERE visible_child.removed_at IS NULL
-                           AND visible_child.merged_into IS NULL
-                           AND visible_child.has_available_source = 1
-                           AND (visible_child.parent_id = ci.item_id
-                                OR visible_child.series_id = ci.item_id)
-                     )
-                     OR EXISTS (
-                         SELECT 1 FROM collection_items visible_collection_item
-                         JOIN collections visible_collection
-                           ON visible_collection.id = visible_collection_item.collection_id
-                         JOIN catalog_items visible_child
-                           ON visible_child.item_id = visible_collection_item.item_id
-                         WHERE visible_collection.item_id = ci.item_id
-                           AND visible_child.removed_at IS NULL
-                           AND visible_child.merged_into IS NULL
-                           AND visible_child.has_available_source = 1
-                     )
-                 ))
+                 OR ({container_types} AND ci.has_available_source = 0 AND {CATALOG_VISIBLE_CHILD_EXISTS_SQL})
              )"
         );
         // One bounded subquery per library keeps the `(library_id, effective_added_at)` index
@@ -840,25 +864,7 @@ impl Database {
              WHERE ci.library_id IN ({placeholders})
                AND ci.removed_at IS NULL AND ci.merged_into IS NULL
                AND {container_types} AND ci.has_available_source = 0
-               AND (EXISTS (
-                        SELECT 1 FROM catalog_items visible_child
-                        WHERE visible_child.removed_at IS NULL
-                          AND visible_child.merged_into IS NULL
-                          AND visible_child.has_available_source = 1
-                          AND (visible_child.parent_id = ci.item_id
-                               OR visible_child.series_id = ci.item_id)
-                    )
-                    OR EXISTS (
-                        SELECT 1 FROM collection_items visible_collection_item
-                        JOIN collections visible_collection
-                          ON visible_collection.id = visible_collection_item.collection_id
-                        JOIN catalog_items visible_child
-                          ON visible_child.item_id = visible_collection_item.item_id
-                        WHERE visible_collection.item_id = ci.item_id
-                          AND visible_child.removed_at IS NULL
-                          AND visible_child.merged_into IS NULL
-                          AND visible_child.has_available_source = 1
-                    ))"
+               AND {CATALOG_VISIBLE_CHILD_EXISTS_SQL}"
         );
         let count_scope = |sql: &str| {
             let mut statement = self.query_scalar::<i64>(sqlx::AssertSqlSafe(sql.to_owned()));
@@ -901,7 +907,8 @@ impl Database {
         if query.library_ids.is_empty() {
             return Ok(Vec::new());
         }
-        let branch = "SELECT id, library_id FROM (
+        let branch = format!(
+            "SELECT id, library_id FROM (
                 SELECT ci.item_id AS id, ci.library_id,
                        ci.latest_added_at,
                        ci.sort_title
@@ -911,35 +918,16 @@ impl Database {
                   AND ci.item_type IN ('MOVIE', 'SERIES')
                   AND (
                       ci.has_available_source = 1
-                      OR (ci.item_type = 'SERIES' AND ci.has_available_source = 0 AND (
-                          EXISTS (
-                              SELECT 1 FROM catalog_items visible_child
-                              WHERE visible_child.removed_at IS NULL
-                                AND visible_child.merged_into IS NULL
-                                AND visible_child.has_available_source = 1
-                                AND (visible_child.parent_id = ci.item_id
-                                     OR visible_child.series_id = ci.item_id)
-                          )
-                          OR EXISTS (
-                              SELECT 1 FROM collection_items visible_collection_item
-                              JOIN collections visible_collection
-                                ON visible_collection.id = visible_collection_item.collection_id
-                              JOIN catalog_items visible_child
-                                ON visible_child.item_id = visible_collection_item.item_id
-                              WHERE visible_collection.item_id = ci.item_id
-                                AND visible_child.removed_at IS NULL
-                                AND visible_child.merged_into IS NULL
-                                AND visible_child.has_available_source = 1
-                          )
-                      ))
+                      OR (ci.item_type = 'SERIES' AND ci.has_available_source = 0 AND {CATALOG_VISIBLE_CHILD_EXISTS_SQL})
                   )
                 ORDER BY latest_added_at DESC, ci.sort_title, ci.item_id
                 LIMIT ?
-            )";
+            )"
+        );
         let sql = query
             .library_ids
             .iter()
-            .map(|_| branch)
+            .map(|_| branch.as_str())
             .collect::<Vec<_>>()
             .join(" UNION ALL ");
         let mut statement = self.query_as::<(String, String)>(sqlx::AssertSqlSafe(sql));

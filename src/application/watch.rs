@@ -33,6 +33,13 @@ use crate::{
 
 const EVENT_CHANNEL_CAPACITY: usize = 256;
 const DEFAULT_DEBOUNCE: Duration = Duration::from_millis(250);
+const DEFAULT_MAX_BATCH_WAIT: Duration = Duration::from_secs(2);
+const REALTIME_WATCH_IDLE_DEBOUNCE: Duration = Duration::from_secs(1);
+const REALTIME_WATCH_IDLE_MAX_WAIT: Duration = Duration::from_secs(5);
+const REALTIME_WATCH_BURST_DEBOUNCE: Duration = Duration::from_secs(5);
+const REALTIME_WATCH_BURST_MAX_WAIT: Duration = Duration::from_secs(15);
+const REALTIME_WATCH_BURST_COOLDOWN: Duration = Duration::from_secs(15);
+const MAX_WATCH_BATCH_PATHS: usize = 256;
 const WATCHER_INIT_CONCURRENCY: usize = 2;
 /// Fallback re-read of the enabled library roots.
 ///
@@ -127,26 +134,22 @@ impl LibraryWatcher {
     }
 
     pub async fn next_batch(&mut self) -> Option<Vec<FileChange>> {
-        let first = self.receiver.recv().await?;
-        let mut coalescer = EventCoalescer::new(DEFAULT_DEBOUNCE);
-        coalescer.push(first);
-        let deadline = tokio::time::sleep(coalescer.debounce());
-        tokio::pin!(deadline);
-        loop {
-            tokio::select! {
-                event = self.receiver.recv() => match event {
-                    Some(event) => {
-                        coalescer.push(event);
-                        deadline
-                            .as_mut()
-                            .reset(tokio::time::Instant::now() + coalescer.debounce());
-                    }
-                    None => break,
-                },
-                _ = &mut deadline => break,
-            }
-        }
-        Some(coalescer.finish())
+        self.next_batch_with_window(
+            DEFAULT_DEBOUNCE,
+            DEFAULT_MAX_BATCH_WAIT,
+            MAX_WATCH_BATCH_PATHS,
+        )
+        .await
+        .map(|(changes, _hit_cap)| changes)
+    }
+
+    async fn next_batch_with_window(
+        &mut self,
+        debounce: Duration,
+        max_wait: Duration,
+        max_paths: usize,
+    ) -> Option<(Vec<FileChange>, bool)> {
+        collect_batch_from_receiver(&mut self.receiver, debounce, max_wait, max_paths).await
     }
 
     pub fn stats(&self) -> WatchStats {
@@ -396,7 +399,16 @@ impl LibraryWatchService {
                 return;
             }
         };
-        while let Some(batch) = watcher.next_batch().await {
+        let mut window = AdaptiveWatchWindow::default();
+        loop {
+            let (debounce, max_wait) = window.next_window(tokio::time::Instant::now());
+            let Some((batch, hit_cap)) = watcher
+                .next_batch_with_window(debounce, max_wait, MAX_WATCH_BATCH_PATHS)
+                .await
+            else {
+                break;
+            };
+            window.record_batch(tokio::time::Instant::now(), batch.len(), hit_cap);
             let changes = filter_internal_metadata_changes(batch)
                 .await
                 .into_iter()
@@ -547,9 +559,88 @@ impl EventCoalescer {
             .collect()
     }
 
+    fn len(&self) -> usize {
+        self.changes.len()
+    }
+
     fn debounce(&self) -> Duration {
         self.debounce
     }
+}
+
+#[derive(Default)]
+struct AdaptiveWatchWindow {
+    last_batch_at: Option<tokio::time::Instant>,
+    burst_active: bool,
+}
+
+impl AdaptiveWatchWindow {
+    fn next_window(&self, now: tokio::time::Instant) -> (Duration, Duration) {
+        let recent_batch = self.last_batch_at.is_some_and(|previous| {
+            now.saturating_duration_since(previous) < REALTIME_WATCH_BURST_COOLDOWN
+        });
+        if recent_batch || self.burst_active {
+            (REALTIME_WATCH_BURST_DEBOUNCE, REALTIME_WATCH_BURST_MAX_WAIT)
+        } else {
+            (REALTIME_WATCH_IDLE_DEBOUNCE, REALTIME_WATCH_IDLE_MAX_WAIT)
+        }
+    }
+
+    fn record_batch(&mut self, finished_at: tokio::time::Instant, batch_len: usize, hit_cap: bool) {
+        let back_to_back = self.last_batch_at.is_some_and(|previous| {
+            finished_at.saturating_duration_since(previous) < REALTIME_WATCH_BURST_COOLDOWN
+        });
+        self.burst_active = hit_cap || back_to_back || batch_len >= 16;
+        self.last_batch_at = Some(finished_at);
+    }
+}
+
+async fn collect_batch_from_receiver(
+    receiver: &mut mpsc::Receiver<FileChange>,
+    debounce: Duration,
+    max_wait: Duration,
+    max_paths: usize,
+) -> Option<(Vec<FileChange>, bool)> {
+    let first = receiver.recv().await?;
+    let mut coalescer = EventCoalescer::new(debounce);
+    coalescer.push(first);
+    let max_paths = max_paths.max(1);
+    if coalescer.len() >= max_paths {
+        return Some((coalescer.finish(), true));
+    }
+    let started_at = tokio::time::Instant::now();
+    let max_deadline = started_at + max_wait.max(debounce);
+    let quiet_deadline =
+        tokio::time::sleep_until((started_at + coalescer.debounce()).min(max_deadline));
+    tokio::pin!(quiet_deadline);
+    let mut hit_cap = false;
+    loop {
+        tokio::select! {
+            event = receiver.recv() => match event {
+                Some(event) => {
+                    coalescer.push(event);
+                    if coalescer.len() >= max_paths {
+                        hit_cap = true;
+                        break;
+                    }
+                    let now = tokio::time::Instant::now();
+                    if now >= max_deadline {
+                        hit_cap = true;
+                        break;
+                    }
+                    quiet_deadline
+                        .as_mut()
+                        .reset((now + coalescer.debounce()).min(max_deadline));
+                }
+                None => break,
+            },
+            _ = &mut quiet_deadline => {
+                hit_cap = tokio::time::Instant::now() >= max_deadline;
+                break;
+            }
+        }
+    }
+    Some((coalescer.finish(), hit_cap))
 }
 
 fn merge_kind(previous: ChangeKind, next: ChangeKind) -> ChangeKind {
@@ -1005,5 +1096,68 @@ printf '%s' '{"format":{"format_name":"matroska","duration":"30","bit_rate":"128
         .await?;
         assert_eq!(status, "READY");
         Ok(())
+    }
+
+    #[test]
+    fn adaptive_watch_window_escalates_on_burst_and_recovers_after_cooldown() {
+        let start = tokio::time::Instant::now();
+        let mut window = AdaptiveWatchWindow::default();
+        assert_eq!(
+            window.next_window(start),
+            (REALTIME_WATCH_IDLE_DEBOUNCE, REALTIME_WATCH_IDLE_MAX_WAIT)
+        );
+
+        window.record_batch(start + Duration::from_secs(1), 2, false);
+        assert_eq!(
+            window.next_window(start + Duration::from_secs(3)),
+            (REALTIME_WATCH_BURST_DEBOUNCE, REALTIME_WATCH_BURST_MAX_WAIT),
+            "back-to-back writes within cooldown must coalesce into larger burst windows"
+        );
+
+        let after_cooldown = start + Duration::from_secs(1) + REALTIME_WATCH_BURST_COOLDOWN;
+        assert_eq!(
+            window.next_window(after_cooldown),
+            (REALTIME_WATCH_IDLE_DEBOUNCE, REALTIME_WATCH_IDLE_MAX_WAIT),
+            "idle libraries must recover the responsive 1s debounce after the cooldown expires"
+        );
+    }
+
+    #[tokio::test]
+    async fn collect_batch_flushes_when_max_wait_or_max_paths_is_reached() {
+        let (sender, mut receiver) = mpsc::channel(32);
+        let producer = tokio::spawn(async move {
+            for index in 0..8 {
+                let _ = sender
+                    .send(FileChange {
+                        path: PathBuf::from(format!("/media/show/ep-{index}.jpg")),
+                        kind: ChangeKind::Create,
+                    })
+                    .await;
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        });
+
+        let (batch, hit_cap) = collect_batch_from_receiver(
+            &mut receiver,
+            Duration::from_millis(60),
+            Duration::from_millis(90),
+            3,
+        )
+        .await
+        .expect("batch");
+        assert_eq!(batch.len(), 3);
+        assert!(hit_cap, "hitting max_paths must flush immediately");
+
+        let (timed_batch, timed_cap) = collect_batch_from_receiver(
+            &mut receiver,
+            Duration::from_millis(60),
+            Duration::from_millis(75),
+            32,
+        )
+        .await
+        .expect("second batch");
+        assert!(!timed_batch.is_empty());
+        assert!(timed_cap || timed_batch.len() <= 5);
+        let _ = producer.await;
     }
 }

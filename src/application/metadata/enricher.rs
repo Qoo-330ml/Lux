@@ -2112,8 +2112,15 @@ impl MetadataEnricher {
         }
         let bytes: Arc<[u8]> = match fs::read(nfo_path).await {
             Ok(bytes) => Arc::from(bytes),
-            Err(_) => {
+            Err(error) => {
+                tracing::warn!(
+                    item_id,
+                    nfo_path = %nfo_path.display(),
+                    %error,
+                    "local NFO file could not be read; will retry"
+                );
                 report.nfo_failed = 1;
+                report.mark_item_failed(item_id);
                 return Ok(report);
             }
         };
@@ -2208,7 +2215,13 @@ impl MetadataEnricher {
         };
         let (projection, semantic_fingerprint) = match parsed_projection {
             Ok(parsed) => parsed,
-            Err(_) => {
+            Err(error) => {
+                tracing::warn!(
+                    item_id,
+                    nfo_path = %nfo_path.display(),
+                    %error,
+                    "local NFO could not be parsed; skipping item"
+                );
                 if let Some(local_nfo) = &self.local_nfo {
                     local_nfo
                         .clear_item(item_id)
@@ -2229,6 +2242,11 @@ impl MetadataEnricher {
                         .await?;
                 }
                 report.nfo_failed = 1;
+                if matches!(error, NfoError::Io(_)) {
+                    report.mark_item_failed(item_id);
+                } else {
+                    report.mark_item_non_retryable_failed(item_id);
+                }
                 return Ok(report);
             }
         };

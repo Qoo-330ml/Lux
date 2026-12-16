@@ -3065,6 +3065,52 @@ mod tests {
         Ok(())
     }
 
+    #[tokio::test]
+    async fn cold_library_pages_are_cleared_without_background_sql_queries()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (_directory, database, principal, library_id) =
+            read_model_library_page_fixture().await?;
+        let catalog = super::CatalogService::new(
+            database.clone(),
+            crate::application::access::MediaAccessService::new(database.clone()),
+        );
+        let cache = catalog.library_page_cache.clone();
+        let filter = refresh_mode_filter();
+
+        let _ = catalog
+            .list_library_items_in_scope_with_projection(
+                principal,
+                &library_id,
+                &filter,
+                None,
+                0,
+                10,
+                super::CatalogItemProjection::Full,
+            )
+            .await?;
+        assert!(cache.cached_total_bytes() > 0);
+
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        catalog.invalidate_library_pages();
+        database.reset_query_count();
+
+        cache
+            .refresh_entries_with_window(&catalog, std::time::Duration::from_millis(15))
+            .await;
+
+        assert_eq!(
+            database.query_count(),
+            0,
+            "cold library pages outside the active warm window must not execute background SQL"
+        );
+        assert_eq!(
+            cache.cached_total_bytes(),
+            0,
+            "cold invalidated library pages must release their stale bytes"
+        );
+        Ok(())
+    }
+
     /// Yamby's home screen asks each library for its newest items as
     /// `Items/Latest?ParentId=<library>&GroupItems=true&MediaTypes=Video&Limit=16`, which Lux turns
     /// into `item_types = [MOVIE, SERIES]` ordered by `DateCreated` descending. A series owns no

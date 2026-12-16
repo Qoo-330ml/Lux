@@ -109,7 +109,6 @@ impl ScanJobService {
             )
             .await;
             self.clear_cancellation_flag(&job.id);
-            self.notify_identity_merge();
             return Ok(ScanBatchReport {
                 status: "COMPLETED".to_owned(),
                 processed: 0,
@@ -188,6 +187,9 @@ impl ScanJobService {
                 next_count,
             )
             .await?;
+        if created_items > 0 {
+            self.notify_identity_merge();
+        }
         self.record_event(&job.id, "INFO", "BATCH_COMPLETED", "局部扫描批次完成", "{}")
             .await;
         Ok(ScanBatchReport {

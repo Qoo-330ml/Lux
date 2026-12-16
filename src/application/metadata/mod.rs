@@ -2408,7 +2408,12 @@ pub enum MetadataError {
 
 impl MetadataError {
     fn is_retryable(&self) -> bool {
-        !matches!(self, Self::ConflictingMovieIdentity { .. })
+        !matches!(
+            self,
+            Self::ConflictingMovieIdentity { .. }
+                | Self::FileSizeOutOfRange { .. }
+                | Self::NfoCache(LocalNfoMetadataStoreError::TooLarge)
+        )
     }
 }
 

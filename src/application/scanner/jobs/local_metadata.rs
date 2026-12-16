@@ -36,6 +36,67 @@ pub(in crate::application::scanner) const SCAN_LOCAL_METADATA_SHUTDOWN_DRAIN_TIM
     Duration::from_secs(10);
 
 pub(in crate::application::scanner) const SCAN_LOCAL_METADATA_RETRY_DELAY_SECONDS: i64 = 30;
+pub(in crate::application::scanner) const SCAN_LOCAL_METADATA_MAX_RETRY_DELAY_SECONDS: i64 =
+    6 * 60 * 60;
+
+pub(in crate::application::scanner) fn scan_local_metadata_retry_delay_seconds(
+    consecutive_failures: i64,
+) -> i64 {
+    let exponent = u32::try_from(consecutive_failures.saturating_sub(1).clamp(0, 16)).unwrap_or(16);
+    SCAN_LOCAL_METADATA_RETRY_DELAY_SECONDS
+        .saturating_mul(1_i64 << exponent)
+        .min(SCAN_LOCAL_METADATA_MAX_RETRY_DELAY_SECONDS)
+}
+
+struct BackfillRootFailure {
+    cursor_entry_id: Option<String>,
+    consecutive_failures: i64,
+}
+
+#[derive(Clone, Default)]
+pub(in crate::application::scanner) struct BackfillFailureTracker {
+    consecutive_by_root: Arc<Mutex<HashMap<String, BackfillRootFailure>>>,
+}
+
+impl BackfillFailureTracker {
+    fn record_failure(&self, library_root_id: &str, cursor_entry_id: Option<&str>) -> i64 {
+        let Ok(mut state) = self.consecutive_by_root.lock() else {
+            return 1;
+        };
+        let cursor = cursor_entry_id.map(str::to_owned);
+        match state.get_mut(library_root_id) {
+            Some(entry) if entry.cursor_entry_id == cursor => {
+                entry.consecutive_failures = entry.consecutive_failures.saturating_add(1);
+                entry.consecutive_failures
+            }
+            _ => {
+                state.insert(
+                    library_root_id.to_owned(),
+                    BackfillRootFailure {
+                        cursor_entry_id: cursor,
+                        consecutive_failures: 1,
+                    },
+                );
+                1
+            }
+        }
+    }
+
+    fn clear_root(&self, library_root_id: &str) {
+        if let Ok(mut state) = self.consecutive_by_root.lock() {
+            state.remove(library_root_id);
+        }
+    }
+}
+
+pub(in crate::application::scanner) struct PreparedScanLocalMetadataBatch {
+    pub(in crate::application::scanner) batch_id: String,
+    pub(in crate::application::scanner) scan_job_id: String,
+    pub(in crate::application::scanner) attempts: i64,
+    pub(in crate::application::scanner) source_snapshot: Vec<StoredScanLocalMetadataSource>,
+    pub(in crate::application::scanner) non_retryable_item_ids: Vec<String>,
+    pub(in crate::application::scanner) image_skipped_item_ids: Vec<String>,
+}
 
 pub(in crate::application::scanner) const MAX_SCAN_LOCAL_METADATA_SOURCE_IDS: usize = 256;
 
@@ -79,15 +140,10 @@ pub(in crate::application::scanner) async fn process_scan_local_metadata_batch(
     home: Option<&HomeService>,
     user_events: &UserEventHub,
     batch: StoredScanLocalMetadataBatch,
-) -> Option<(
-    String,
-    String,
-    Vec<StoredScanLocalMetadataSource>,
-    Vec<String>,
-    Vec<String>,
-)> {
+) -> Option<PreparedScanLocalMetadataBatch> {
     let batch_id = batch.id.clone();
     let scan_job_id = batch.job_id.clone();
+    let batch_attempts = batch.attempts;
     let source_ids = match serde_json::from_str::<Vec<String>>(&batch.source_refs_json) {
         Ok(source_ids)
             if source_ids.len() == usize::try_from(batch.source_count).unwrap_or(usize::MAX)
@@ -101,8 +157,13 @@ pub(in crate::application::scanner) async fn process_scan_local_metadata_batch(
             source_ids
         }
         _ => {
-            fail_scan_local_metadata_batch(database, &batch_id, "invalid source reference batch")
-                .await;
+            fail_scan_local_metadata_batch(
+                database,
+                &batch_id,
+                batch_attempts,
+                "invalid source reference batch",
+            )
+            .await;
             return None;
         }
     };
@@ -116,12 +177,18 @@ pub(in crate::application::scanner) async fn process_scan_local_metadata_batch(
                 item_ids
             }
             _ => {
-                fail_scan_local_metadata_batch(database, &batch_id, "invalid NFO exclusion list")
-                    .await;
+                fail_scan_local_metadata_batch(
+                    database,
+                    &batch_id,
+                    batch_attempts,
+                    "invalid NFO exclusion list",
+                )
+                .await;
                 return None;
             }
         };
 
+    let mut images_changed = false;
     let result = if batch.images_completed_at.is_some() {
         database
             .list_scan_local_metadata_sources(&source_ids)
@@ -134,6 +201,7 @@ pub(in crate::application::scanner) async fn process_scan_local_metadata_batch(
             .await
         {
             Ok(batch) => {
+                images_changed = batch.report.images_found > 0;
                 if !batch.report.failed_item_ids.is_empty() {
                     Err(format!(
                         "{} local image item(s) failed",
@@ -163,22 +231,25 @@ pub(in crate::application::scanner) async fn process_scan_local_metadata_batch(
             Err(error) => Err(error.to_string()),
         }
     };
-    if let Some(home) = home {
-        home.invalidate_directory();
+    if images_changed {
+        if let Some(home) = home {
+            home.invalidate_directory();
+        }
+        user_events.publish_home_coalesced().await;
     }
-    user_events.publish_home_coalesced().await;
 
     match result {
-        Ok((source_snapshot, image_skipped_item_ids)) => Some((
+        Ok((source_snapshot, image_skipped_item_ids)) => Some(PreparedScanLocalMetadataBatch {
             batch_id,
             scan_job_id,
+            attempts: batch_attempts,
             source_snapshot,
             non_retryable_item_ids,
             image_skipped_item_ids,
-        )),
+        }),
         Err(error) => {
             tracing::warn!(batch_id, %error, "local image batch failed and will be retried");
-            fail_scan_local_metadata_batch(database, &batch_id, &error).await;
+            fail_scan_local_metadata_batch(database, &batch_id, batch_attempts, &error).await;
             None
         }
     }
@@ -188,13 +259,17 @@ pub(in crate::application::scanner) async fn finish_scan_local_metadata_batch(
     database: &Database,
     enricher: &MetadataEnricher,
     context: LocalMetadataCompletionContext<'_>,
-    batch_id: &str,
-    scan_job_id: &str,
-    source_snapshot: Vec<StoredScanLocalMetadataSource>,
-    completion_issues: (&[String], &[String]),
+    prepared: PreparedScanLocalMetadataBatch,
 ) {
-    let (existing_non_retryable_item_ids, image_skipped_item_ids) = completion_issues;
-    let mut non_retryable_item_ids = existing_non_retryable_item_ids.to_vec();
+    let PreparedScanLocalMetadataBatch {
+        batch_id,
+        scan_job_id,
+        attempts: batch_attempts,
+        source_snapshot,
+        mut non_retryable_item_ids,
+        image_skipped_item_ids,
+    } = prepared;
+    let mut nfo_changed = false;
     let result = match enricher
         .enrich_scan_local_metadata_batch_nfo(source_snapshot, &non_retryable_item_ids)
         .await
@@ -203,6 +278,7 @@ pub(in crate::application::scanner) async fn finish_scan_local_metadata_batch(
             report,
             source_identities,
         }) => {
+            nfo_changed = report.nfo_loaded > 0;
             for item_id in &report.non_retryable_failed_item_ids {
                 if !non_retryable_item_ids.contains(item_id) {
                     non_retryable_item_ids.push(item_id.clone());
@@ -215,14 +291,14 @@ pub(in crate::application::scanner) async fn finish_scan_local_metadata_batch(
                 ))
             } else {
                 let issue = local_metadata_completion_issue(
-                    image_skipped_item_ids,
+                    &image_skipped_item_ids,
                     &non_retryable_item_ids,
                 );
                 complete_local_metadata_completeness(
                     database,
                     context.metadata_selection,
                     context.metadata_reidentify,
-                    LocalMetadataCompletenessTrigger::ScanJob(scan_job_id),
+                    LocalMetadataCompletenessTrigger::ScanJob(&scan_job_id),
                     &source_identities,
                     &non_retryable_item_ids,
                     context.user_events,
@@ -233,15 +309,17 @@ pub(in crate::application::scanner) async fn finish_scan_local_metadata_batch(
         }
         Err(error) => Err(error.to_string()),
     };
-    if let Some(home) = context.home {
-        home.invalidate_directory();
+    if nfo_changed {
+        if let Some(home) = context.home {
+            home.invalidate_directory();
+        }
+        context.user_events.publish_home_coalesced().await;
     }
-    context.user_events.publish_home_coalesced().await;
 
     match result {
         Ok(issue) => match database
             .complete_scan_local_metadata_batch_with_outcome(
-                batch_id,
+                &batch_id,
                 issue.as_deref(),
                 &non_retryable_item_ids,
             )
@@ -253,7 +331,8 @@ pub(in crate::application::scanner) async fn finish_scan_local_metadata_batch(
                 tracing::warn!(batch_id, %error, "local metadata batch completion could not be saved");
                 fail_scan_local_metadata_batch_with_non_retryable_item_ids(
                     database,
-                    batch_id,
+                    &batch_id,
+                    batch_attempts,
                     "local metadata completion failed",
                     &non_retryable_item_ids,
                 )
@@ -264,7 +343,8 @@ pub(in crate::application::scanner) async fn finish_scan_local_metadata_batch(
             tracing::warn!(batch_id, %error, "local NFO batch failed and will be retried");
             fail_scan_local_metadata_batch_with_non_retryable_item_ids(
                 database,
-                batch_id,
+                &batch_id,
+                batch_attempts,
                 &error,
                 &non_retryable_item_ids,
             )
@@ -273,13 +353,19 @@ pub(in crate::application::scanner) async fn finish_scan_local_metadata_batch(
     }
 }
 
-async fn fail_scan_local_metadata_batch(database: &Database, batch_id: &str, error: &str) {
+async fn fail_scan_local_metadata_batch(
+    database: &Database,
+    batch_id: &str,
+    attempts: i64,
+    error: &str,
+) {
+    let delay = scan_local_metadata_retry_delay_seconds(attempts);
     let retry_at = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |duration| {
             i64::try_from(duration.as_secs()).unwrap_or(i64::MAX)
         })
-        .checked_add(SCAN_LOCAL_METADATA_RETRY_DELAY_SECONDS)
+        .checked_add(delay)
         .unwrap_or(i64::MAX);
     if let Err(storage_error) = database
         .fail_scan_local_metadata_batch(batch_id, error, Some(retry_at))
@@ -292,15 +378,17 @@ async fn fail_scan_local_metadata_batch(database: &Database, batch_id: &str, err
 async fn fail_scan_local_metadata_batch_with_non_retryable_item_ids(
     database: &Database,
     batch_id: &str,
+    attempts: i64,
     error: &str,
     non_retryable_item_ids: &[String],
 ) {
+    let delay = scan_local_metadata_retry_delay_seconds(attempts);
     let retry_at = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |duration| {
             i64::try_from(duration.as_secs()).unwrap_or(i64::MAX)
         })
-        .checked_add(SCAN_LOCAL_METADATA_RETRY_DELAY_SECONDS)
+        .checked_add(delay)
         .unwrap_or(i64::MAX);
     if let Err(storage_error) = database
         .fail_scan_local_metadata_batch_with_non_retryable_item_ids(
@@ -341,14 +429,16 @@ pub(in crate::application::scanner) async fn process_scan_local_metadata_backfil
     user_events: &UserEventHub,
     page: &StoredScanLocalMetadataBackfillPage,
 ) -> Result<(Vec<StoredScanLocalMetadataSource>, Vec<String>), String> {
-    let result = enricher
+    let batch = enricher
         .index_scan_local_metadata_batch_images(&page.entry_ids)
-        .await;
-    if let Some(home) = home {
-        home.invalidate_directory();
+        .await
+        .map_err(|error| error.to_string())?;
+    if batch.report.images_found > 0 {
+        if let Some(home) = home {
+            home.invalidate_directory();
+        }
+        user_events.publish_home_coalesced().await;
     }
-    user_events.publish_home_coalesced().await;
-    let batch = result.map_err(|error| error.to_string())?;
     if !batch.report.failed_item_ids.is_empty() {
         return Err(format!(
             "{} local image item(s) failed",
@@ -369,11 +459,13 @@ pub(in crate::application::scanner) async fn finish_scan_local_metadata_backfill
     database: &Database,
     enricher: &MetadataEnricher,
     context: LocalMetadataCompletionContext<'_>,
+    failure_tracker: &BackfillFailureTracker,
     page: StoredScanLocalMetadataBackfillPage,
     source_snapshot: Vec<StoredScanLocalMetadataSource>,
     image_skipped_item_ids: &[String],
 ) {
     let mut non_retryable_item_ids = page.non_retryable_item_ids.clone();
+    let mut nfo_changed = false;
     let result = match enricher
         .enrich_scan_local_metadata_batch_nfo(source_snapshot, &page.non_retryable_item_ids)
         .await
@@ -382,6 +474,7 @@ pub(in crate::application::scanner) async fn finish_scan_local_metadata_backfill
             report,
             source_identities,
         }) => {
+            nfo_changed = report.nfo_loaded > 0;
             for item_id in &report.non_retryable_failed_item_ids {
                 if !non_retryable_item_ids.contains(item_id) {
                     non_retryable_item_ids.push(item_id.clone());
@@ -412,17 +505,21 @@ pub(in crate::application::scanner) async fn finish_scan_local_metadata_backfill
         }
         Err(error) => Err(error.to_string()),
     };
-    if let Some(home) = context.home {
-        home.invalidate_directory();
+    if nfo_changed {
+        if let Some(home) = context.home {
+            home.invalidate_directory();
+        }
+        context.user_events.publish_home_coalesced().await;
     }
-    context.user_events.publish_home_coalesced().await;
 
     match result {
         Ok(issue) => match database
             .complete_scan_local_metadata_backfill_page_with_optional_issue(&page, issue.as_deref())
             .await
         {
-            Ok(true) => {}
+            Ok(true) => {
+                failure_tracker.clear_root(&page.library_root_id);
+            }
             Ok(false) => tracing::debug!(
                 library_root_id = %page.library_root_id,
                 "local metadata backfill page was already terminal or changed"
@@ -435,6 +532,7 @@ pub(in crate::application::scanner) async fn finish_scan_local_metadata_backfill
                 );
                 fail_scan_local_metadata_backfill_page(
                     database,
+                    failure_tracker,
                     &page,
                     "local metadata backfill completion failed",
                     &non_retryable_item_ids,
@@ -443,16 +541,22 @@ pub(in crate::application::scanner) async fn finish_scan_local_metadata_backfill
             }
         },
         Err(error) => {
+            let consecutive_failures = failure_tracker
+                .record_failure(&page.library_root_id, page.cursor_entry_id.as_deref());
+            let retry_delay_seconds = scan_local_metadata_retry_delay_seconds(consecutive_failures);
             tracing::warn!(
                 library_root_id = %page.library_root_id,
+                consecutive_failures,
+                retry_delay_seconds,
                 %error,
                 "local metadata backfill NFO failed and will be retried"
             );
-            fail_scan_local_metadata_backfill_page(
+            fail_scan_local_metadata_backfill_page_with_delay(
                 database,
                 &page,
                 &error,
                 &non_retryable_item_ids,
+                retry_delay_seconds,
             )
             .await;
         }
@@ -461,16 +565,37 @@ pub(in crate::application::scanner) async fn finish_scan_local_metadata_backfill
 
 pub(in crate::application::scanner) async fn fail_scan_local_metadata_backfill_page(
     database: &Database,
+    failure_tracker: &BackfillFailureTracker,
     page: &StoredScanLocalMetadataBackfillPage,
     error: &str,
     non_retryable_item_ids: &[String],
+) {
+    let consecutive_failures =
+        failure_tracker.record_failure(&page.library_root_id, page.cursor_entry_id.as_deref());
+    let retry_delay_seconds = scan_local_metadata_retry_delay_seconds(consecutive_failures);
+    fail_scan_local_metadata_backfill_page_with_delay(
+        database,
+        page,
+        error,
+        non_retryable_item_ids,
+        retry_delay_seconds,
+    )
+    .await;
+}
+
+async fn fail_scan_local_metadata_backfill_page_with_delay(
+    database: &Database,
+    page: &StoredScanLocalMetadataBackfillPage,
+    error: &str,
+    non_retryable_item_ids: &[String],
+    retry_delay_seconds: i64,
 ) {
     let retry_at = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |duration| {
             i64::try_from(duration.as_secs()).unwrap_or(i64::MAX)
         })
-        .checked_add(SCAN_LOCAL_METADATA_RETRY_DELAY_SECONDS)
+        .checked_add(retry_delay_seconds)
         .unwrap_or(i64::MAX);
     if let Err(storage_error) = database
         .fail_scan_local_metadata_backfill_page_with_exclusions(
@@ -936,6 +1061,7 @@ async fn run_scan_local_metadata_outbox_worker(
         context.local_nfo.as_ref(),
         &context.resources,
     );
+    let failure_tracker = BackfillFailureTracker::default();
     let mut nfo_tasks = JoinSet::new();
     loop {
         if *shutdown.borrow() {
@@ -973,6 +1099,7 @@ async fn run_scan_local_metadata_outbox_worker(
                         process_scan_local_metadata_backfill_page(
                             &context,
                             &enricher,
+                            &failure_tracker,
                             &mut nfo_tasks,
                             page,
                         )
@@ -1057,13 +1184,7 @@ async fn process_scan_local_metadata_outbox_batch(
     nfo_tasks: &mut JoinSet<String>,
     batch: StoredScanLocalMetadataBatch,
 ) {
-    let Some((
-        batch_id,
-        scan_job_id,
-        source_snapshot,
-        non_retryable_item_ids,
-        image_skipped_item_ids,
-    )) = process_scan_local_metadata_batch(
+    let Some(prepared) = process_scan_local_metadata_batch(
         &context.database,
         enricher,
         context.home.as_ref(),
@@ -1074,13 +1195,14 @@ async fn process_scan_local_metadata_outbox_batch(
     else {
         return;
     };
-    notify_local_metadata_images_waiter(&context.image_notifications, &scan_job_id);
+    notify_local_metadata_images_waiter(&context.image_notifications, &prepared.scan_job_id);
     let database = context.database.clone();
     let enricher = enricher.clone();
     let metadata_selection = context.metadata_selection.clone();
     let metadata_reidentify = context.metadata_reidentify.clone();
     let home = context.home.clone();
     let user_events = context.user_events.clone();
+    let batch_id = prepared.batch_id.clone();
     nfo_tasks.spawn(async move {
         let completion_context = LocalMetadataCompletionContext {
             metadata_selection: metadata_selection.as_ref(),
@@ -1088,16 +1210,7 @@ async fn process_scan_local_metadata_outbox_batch(
             home: home.as_ref(),
             user_events: &user_events,
         };
-        finish_scan_local_metadata_batch(
-            &database,
-            &enricher,
-            completion_context,
-            &batch_id,
-            &scan_job_id,
-            source_snapshot,
-            (&non_retryable_item_ids, &image_skipped_item_ids),
-        )
-        .await;
+        finish_scan_local_metadata_batch(&database, &enricher, completion_context, prepared).await;
         batch_id
     });
 }
@@ -1105,6 +1218,7 @@ async fn process_scan_local_metadata_outbox_batch(
 async fn process_scan_local_metadata_backfill_page(
     context: &ScanLocalMetadataOutboxWorkerContext,
     enricher: &MetadataEnricher,
+    failure_tracker: &BackfillFailureTracker,
     nfo_tasks: &mut JoinSet<String>,
     page: StoredScanLocalMetadataBackfillPage,
 ) {
@@ -1123,6 +1237,7 @@ async fn process_scan_local_metadata_backfill_page(
             let metadata_reidentify = context.metadata_reidentify.clone();
             let home = context.home.clone();
             let user_events = context.user_events.clone();
+            let failure_tracker = failure_tracker.clone();
             let library_root_id = page.library_root_id.clone();
             nfo_tasks.spawn(async move {
                 let completion_context = LocalMetadataCompletionContext {
@@ -1135,6 +1250,7 @@ async fn process_scan_local_metadata_backfill_page(
                     &database,
                     &enricher,
                     completion_context,
+                    &failure_tracker,
                     page,
                     source_snapshot,
                     &image_skipped_item_ids,
@@ -1149,7 +1265,14 @@ async fn process_scan_local_metadata_backfill_page(
                 %error,
                 "local metadata backfill image stage failed and will be retried"
             );
-            fail_scan_local_metadata_backfill_page(&context.database, &page, &error, &[]).await;
+            fail_scan_local_metadata_backfill_page(
+                &context.database,
+                failure_tracker,
+                &page,
+                &error,
+                &[],
+            )
+            .await;
         }
     }
 }
@@ -1405,10 +1528,14 @@ impl ScanJobService {
             &self.resources,
         );
         let mut failed_items = 0_usize;
+        let mut metadata_changed = false;
         for chunk in entry_ids.chunks(64) {
             let source_snapshot = match enricher.index_scan_local_metadata_batch_images(chunk).await
             {
-                Ok(batch) => batch.sources,
+                Ok(batch) => {
+                    metadata_changed |= batch.report.images_found > 0;
+                    batch.sources
+                }
                 Err(error) => {
                     tracing::warn!(%error, "local metadata refresh could not index images");
                     failed_items += 1;
@@ -1423,6 +1550,7 @@ impl ScanJobService {
                     report,
                     source_identities,
                 }) => {
+                    metadata_changed |= report.nfo_loaded > 0;
                     failed_items += report.failed_item_ids.len();
                     if let Err(error) = complete_local_metadata_completeness(
                         &self.database,
@@ -1449,10 +1577,12 @@ impl ScanJobService {
             failed_items,
             "local metadata refresh finished"
         );
-        if let Some(home) = &self.home {
-            home.invalidate_directory();
+        if metadata_changed {
+            if let Some(home) = &self.home {
+                home.invalidate_directory();
+            }
+            self.user_events.publish_home_coalesced().await;
         }
-        self.user_events.publish_home_coalesced().await;
     }
 
     pub(in crate::application::scanner) fn notify_local_metadata_outbox_worker(&self) {
@@ -2007,5 +2137,101 @@ mod outbox_worker_tests {
             .expect("shutdown must not wait for the fallback")
             .expect("worker task");
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn unchanged_backfill_page_does_not_invalidate_home_cache()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (_temp, database) = test_database().await?;
+        let media_root = tempfile::tempdir()?;
+        let root = root_id(&database, media_root.path()).await?;
+        let access = crate::application::access::MediaAccessService::new(database.clone());
+        let home = HomeService::new(
+            crate::application::catalog::CatalogService::new(database.clone(), access),
+            LibraryService::new(database.clone()),
+        );
+        let principal = crate::application::access::AccessPrincipal::new(
+            crate::domain::ids::UserId::new(),
+            false,
+        );
+        let before = home.snapshot(principal, Vec::new()).await?;
+
+        let enricher = MetadataEnricher::new(database.clone());
+        let user_events = UserEventHub::new();
+        let page = StoredScanLocalMetadataBackfillPage {
+            library_root_id: root,
+            cursor_entry_id: None,
+            entry_ids: Vec::new(),
+            non_retryable_item_ids: Vec::new(),
+            next_cursor_entry_id: "cursor-1".to_owned(),
+            has_more: false,
+            attempts: 1,
+        };
+        let (sources, skipped) = process_scan_local_metadata_backfill_images(
+            &enricher,
+            Some(&home),
+            &user_events,
+            &page,
+        )
+        .await
+        .map_err(|error| format!("image stage failed: {error}"))?;
+        let after_images = home.snapshot(principal, Vec::new()).await?;
+        assert!(
+            Arc::ptr_eq(&before, &after_images),
+            "image backfill with zero discovered images must not invalidate cached home snapshots"
+        );
+
+        let completion_context = LocalMetadataCompletionContext {
+            metadata_selection: None,
+            metadata_reidentify: None,
+            home: Some(&home),
+            user_events: &user_events,
+        };
+        let failure_tracker = BackfillFailureTracker::default();
+        finish_scan_local_metadata_backfill_page(
+            &database,
+            &enricher,
+            completion_context,
+            &failure_tracker,
+            page,
+            sources,
+            &skipped,
+        )
+        .await;
+        let after_nfo = home.snapshot(principal, Vec::new()).await?;
+        assert!(
+            Arc::ptr_eq(&before, &after_nfo),
+            "NFO backfill with zero loaded NFOs must not invalidate cached home snapshots"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn retry_delay_backs_off_exponentially_up_to_six_hours() {
+        assert_eq!(scan_local_metadata_retry_delay_seconds(0), 30);
+        assert_eq!(scan_local_metadata_retry_delay_seconds(1), 30);
+        assert_eq!(scan_local_metadata_retry_delay_seconds(2), 60);
+        assert_eq!(scan_local_metadata_retry_delay_seconds(3), 120);
+        assert_eq!(scan_local_metadata_retry_delay_seconds(4), 240);
+        assert_eq!(scan_local_metadata_retry_delay_seconds(10), 15_360);
+        assert_eq!(
+            scan_local_metadata_retry_delay_seconds(11),
+            SCAN_LOCAL_METADATA_MAX_RETRY_DELAY_SECONDS
+        );
+        assert_eq!(
+            scan_local_metadata_retry_delay_seconds(100_000),
+            SCAN_LOCAL_METADATA_MAX_RETRY_DELAY_SECONDS
+        );
+    }
+
+    #[test]
+    fn backfill_failure_tracker_increments_per_cursor_and_resets_on_progress() {
+        let tracker = BackfillFailureTracker::default();
+        assert_eq!(tracker.record_failure("root-1", Some("cursor-a")), 1);
+        assert_eq!(tracker.record_failure("root-1", Some("cursor-a")), 2);
+        assert_eq!(tracker.record_failure("root-1", Some("cursor-a")), 3);
+        assert_eq!(tracker.record_failure("root-1", Some("cursor-b")), 1);
+        tracker.clear_root("root-1");
+        assert_eq!(tracker.record_failure("root-1", Some("cursor-b")), 1);
     }
 }

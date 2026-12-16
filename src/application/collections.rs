@@ -246,19 +246,32 @@ pub struct GlobalCollectionSyncWorker {
     task: Arc<tokio::sync::Mutex<Option<JoinHandle<()>>>>,
 }
 
+const GLOBAL_COLLECTION_SYNC_COALESCE_DELAY: Duration = Duration::from_secs(1);
+
 impl GlobalCollectionSyncWorker {
     pub fn start(database: Database) -> Self {
-        Self::start_with_timings(
+        Self::start_with_coalesce(
             database,
             GLOBAL_COLLECTION_SYNC_RETRY_DELAY,
             GLOBAL_COLLECTION_SYNC_IDLE_FALLBACK,
+            GLOBAL_COLLECTION_SYNC_COALESCE_DELAY,
         )
     }
 
+    #[cfg(test)]
     fn start_with_timings(
         database: Database,
         retry_delay: Duration,
         idle_fallback: Duration,
+    ) -> Self {
+        Self::start_with_coalesce(database, retry_delay, idle_fallback, Duration::ZERO)
+    }
+
+    fn start_with_coalesce(
+        database: Database,
+        retry_delay: Duration,
+        idle_fallback: Duration,
+        coalesce_delay: Duration,
     ) -> Self {
         let (shutdown_sender, shutdown_receiver) = watch::channel(false);
         let task = tokio::spawn(run_global_collection_sync_worker(
@@ -266,6 +279,7 @@ impl GlobalCollectionSyncWorker {
             shutdown_receiver,
             retry_delay,
             idle_fallback,
+            coalesce_delay,
         ));
         Self {
             shutdown_sender,
@@ -288,6 +302,7 @@ async fn run_global_collection_sync_worker(
     mut shutdown_receiver: watch::Receiver<bool>,
     retry_delay: Duration,
     idle_fallback: Duration,
+    coalesce_delay: Duration,
 ) {
     loop {
         if *shutdown_receiver.borrow() {
@@ -327,6 +342,7 @@ async fn run_global_collection_sync_worker(
                 &database,
                 &mut shutdown_receiver,
                 idle_fallback,
+                coalesce_delay,
             )
             .await
             {
@@ -447,16 +463,26 @@ async fn wait_for_global_collection_sync_work(
     database: &Database,
     shutdown_receiver: &mut watch::Receiver<bool>,
     delay: Duration,
+    coalesce_delay: Duration,
 ) -> bool {
     if *shutdown_receiver.borrow() {
         return true;
     }
     let signals = database.outbox_signals();
-    tokio::select! {
-        () = signals.notified_collections() => false,
+    let signalled = tokio::select! {
+        () = signals.notified_collections() => true,
         () = tokio::time::sleep(delay) => false,
-        changed = shutdown_receiver.changed() => changed.is_err() || *shutdown_receiver.borrow(),
+        changed = shutdown_receiver.changed() => {
+            if changed.is_err() || *shutdown_receiver.borrow() {
+                return true;
+            }
+            return false;
+        }
+    };
+    if signalled && !coalesce_delay.is_zero() {
+        return wait_for_global_collection_sync_retry(shutdown_receiver, coalesce_delay).await;
     }
+    false
 }
 
 /// Waits `delay` before retrying a failed attempt; write signals do not shorten it.

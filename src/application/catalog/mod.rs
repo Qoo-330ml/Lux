@@ -157,13 +157,14 @@ impl ReadModelMode {
 }
 
 const LIBRARY_PAGE_CACHE_TTL: Duration = Duration::from_secs(15);
-const LIBRARY_PAGE_REFRESH_DEBOUNCE: Duration = Duration::from_secs(2);
+const LIBRARY_PAGE_REFRESH_DEBOUNCE: Duration = Duration::from_secs(5);
+const LIBRARY_PAGE_ACTIVE_WARM_WINDOW: Duration = Duration::from_secs(5 * 60);
 const MAX_LIBRARY_PAGE_CACHE_ENTRIES: usize = 256;
 /// Upper bound on estimated heap bytes held across cached library pages. Emby pages can carry up
 /// to 1,000 full items with per-stream `details_json`, so an entry count cap alone is not enough.
 const MAX_LIBRARY_PAGE_CACHE_BYTES: usize = 32 * 1024 * 1024;
 // Cold pages are refreshed on demand; the background worker keeps only hot pages warm.
-const MAX_LIBRARY_PAGE_REFRESH_ENTRIES: usize = 64;
+const MAX_LIBRARY_PAGE_REFRESH_ENTRIES: usize = 16;
 const MAX_SEARCH_FLIGHTS: usize = 256;
 const DEFAULT_SEARCH_ITEM_TYPES: [&str; 2] = ["MOVIE", "SERIES"];
 /// Item kinds that can carry playback progress, so the watch history only lists playable leaves.
@@ -607,6 +608,15 @@ impl LibraryPageCache {
     }
 
     async fn refresh_entries(&self, service: &CatalogService) {
+        self.refresh_entries_with_window(service, LIBRARY_PAGE_ACTIVE_WARM_WINDOW)
+            .await;
+    }
+
+    async fn refresh_entries_with_window(
+        &self,
+        service: &CatalogService,
+        active_warm_window: Duration,
+    ) {
         let entries = self
             .entries
             .lock()
@@ -614,10 +624,24 @@ impl LibraryPageCache {
             .iter()
             .map(|(key, entry)| (key.clone(), entry.clone()))
             .collect::<Vec<_>>();
-        let recently_accessed = entries
-            .into_iter()
-            .map(|(key, entry)| (entry.last_accessed(), (key, entry)))
-            .collect::<Vec<_>>();
+        let generation = self.generation.load(Ordering::Acquire);
+        let mut recently_accessed = Vec::new();
+        for (key, entry) in entries {
+            let accessed_at = entry.last_accessed();
+            if accessed_at.elapsed() <= active_warm_window {
+                recently_accessed.push((accessed_at, (key, entry)));
+            } else if let Ok(_compute_guard) = entry.compute_lock.try_lock() {
+                let mut cached = entry.value.lock().await;
+                if cached.as_ref().is_some_and(|snapshot| {
+                    snapshot.generation != generation
+                        || snapshot.refreshed_at.elapsed() >= LIBRARY_PAGE_CACHE_TTL
+                }) {
+                    *cached = None;
+                    let released = entry.estimated_bytes.swap(0, Ordering::AcqRel);
+                    self.total_bytes.fetch_sub(released, Ordering::AcqRel);
+                }
+            }
+        }
         let entries = take_recent_entries(recently_accessed, MAX_LIBRARY_PAGE_REFRESH_ENTRIES);
         for (key, entry) in entries {
             let Ok(_compute_guard) = entry.compute_lock.try_lock() else {

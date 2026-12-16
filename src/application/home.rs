@@ -21,8 +21,10 @@ use crate::application::{
 use crate::storage::{AccessEpoch, UserContentRestrictions};
 
 const HOME_USER_CACHE_TTL: Duration = Duration::from_secs(15);
-const HOME_REFRESH_DEBOUNCE: Duration = Duration::from_secs(2);
+const HOME_REFRESH_DEBOUNCE: Duration = Duration::from_secs(5);
 const HOME_INVALIDATION_DEBOUNCE: Duration = Duration::from_millis(100);
+const HOME_ACTIVE_WARM_WINDOW: Duration = Duration::from_secs(5 * 60);
+const MAX_HOME_BACKGROUND_REFRESH_ENTRIES: usize = 8;
 const MAX_HOME_CACHE_ENTRIES: usize = 256;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -77,6 +79,23 @@ struct HomeCacheEntry {
     content_restrictions: Option<UserContentRestrictions>,
     value: Mutex<Option<CachedSnapshot>>,
     compute_lock: Mutex<()>,
+    last_accessed_at: StdMutex<Instant>,
+}
+
+impl HomeCacheEntry {
+    fn touch(&self) {
+        *self
+            .last_accessed_at
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Instant::now();
+    }
+
+    fn last_accessed(&self) -> Instant {
+        *self
+            .last_accessed_at
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
 }
 
 struct CachedSnapshot {
@@ -282,6 +301,7 @@ impl HomeService {
         let entry = self
             .entry(key, principal, content_restrictions.clone())
             .await;
+        entry.touch();
         loop {
             let generation = self.inner.generation.load(Ordering::Acquire);
             let user_generation = self.user_generation(&user_id);
@@ -527,12 +547,22 @@ impl HomeService {
                     content_restrictions,
                     value: Mutex::new(None),
                     compute_lock: Mutex::new(()),
+                    last_accessed_at: StdMutex::new(Instant::now()),
                 })
             })
             .clone()
     }
 
     async fn refresh_cached_entries(&self, force: bool) -> bool {
+        self.refresh_cached_entries_with_window(force, HOME_ACTIVE_WARM_WINDOW)
+            .await
+    }
+
+    async fn refresh_cached_entries_with_window(
+        &self,
+        force: bool,
+        active_warm_window: Duration,
+    ) -> bool {
         let generation = self.inner.generation.load(Ordering::Acquire);
         let scan_refresh_epoch = self.inner.scan_refresh_epoch.load(Ordering::Acquire);
         if force
@@ -541,16 +571,47 @@ impl HomeService {
         {
             return false;
         }
-        let entries = self
+        let mut candidates = self
             .inner
             .entries
             .lock()
             .await
             .values()
             .cloned()
+            .map(|entry| (entry.last_accessed(), entry))
             .collect::<Vec<_>>();
+        candidates.sort_by(|(left, _), (right, _)| right.cmp(left));
+        let mut active_entries = Vec::new();
+        let mut cold_entries = Vec::new();
+        for (accessed_at, entry) in candidates {
+            if accessed_at.elapsed() <= active_warm_window
+                && active_entries.len() < MAX_HOME_BACKGROUND_REFRESH_ENTRIES
+            {
+                active_entries.push(entry);
+            } else {
+                cold_entries.push(entry);
+            }
+        }
+        // Cold entries (idle past `HOME_ACTIVE_WARM_WINDOW` or outside the hot cap) are never
+        // prewarmed in the background; drop their cached snapshot with zero SQL so a returning
+        // user computes fresh data on demand without stale reads after `flush_scan_invalidation`.
+        for cold_entry in cold_entries {
+            if let Ok(_compute_guard) = cold_entry.compute_lock.try_lock() {
+                if force {
+                    *cold_entry.value.lock().await = None;
+                } else {
+                    let mut cached = cold_entry.value.lock().await;
+                    if cached.as_ref().is_some_and(|snapshot| {
+                        snapshot.generation != generation
+                            || snapshot.refreshed_at.elapsed() >= HOME_USER_CACHE_TTL
+                    }) {
+                        *cached = None;
+                    }
+                }
+            }
+        }
         let mut refreshed_all = true;
-        for entry in entries {
+        for entry in active_entries {
             let user_id = entry.principal.user_id_string();
             let compute_guard = if force {
                 Some(entry.compute_lock.lock().await)
@@ -1602,5 +1663,49 @@ mod tests {
         assert!(emby_resume.items.iter().any(|item| item.id == item_ids[5]));
         assert!(!emby_resume.items.iter().any(|item| item.id == item_ids[0]));
         assert!(!emby_resume.items.iter().any(|item| item.id == item_ids[1]));
+    }
+
+    #[tokio::test]
+    async fn inactive_home_entries_skip_background_rebuild_and_refresh_on_next_access() {
+        let temp_dir = tempfile::tempdir().expect("temporary directory should be available");
+        let config = Config {
+            http_addr: "127.0.0.1:8097".parse().expect("test address"),
+            config_dir: temp_dir.path().join("config"),
+        };
+        let database = Database::connect(&config).await.expect("database");
+        let access = MediaAccessService::new(database.clone());
+        let home = HomeService::new(
+            CatalogService::new(database.clone(), access),
+            LibraryService::new(database.clone()),
+        );
+        let cold_user = AccessPrincipal::new(UserId::new(), false);
+        let initial = home
+            .cached_snapshot(cold_user, &[])
+            .await
+            .expect("initial snapshot");
+
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        database.reset_query_count();
+
+        // Force-refresh (scan flush) with a 15ms active window must drop the cold entry's cached
+        // snapshot without hitting the database.
+        assert!(
+            home.refresh_cached_entries_with_window(true, Duration::from_millis(15))
+                .await
+        );
+        assert_eq!(
+            database.query_count(),
+            0,
+            "cold home cache entries must not trigger background SQL rebuilds"
+        );
+
+        let rebuilt = home
+            .cached_snapshot(cold_user, &[])
+            .await
+            .expect("on-demand rebuilt snapshot");
+        assert!(
+            !std::ptr::eq(initial.as_ref(), rebuilt.as_ref()),
+            "returning cold user must still rebuild fresh data on demand"
+        );
     }
 }
