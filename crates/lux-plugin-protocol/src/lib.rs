@@ -1810,7 +1810,7 @@ impl DanmakuFetchResult {
 }
 
 /// Trims an opaque provider identifier and enforces the host length and character rules.
-fn normalized_danmaku_identifier(value: &str, max_chars: usize) -> Option<String> {
+pub fn normalized_danmaku_identifier(value: &str, max_chars: usize) -> Option<String> {
     let trimmed = value.trim();
     (!trimmed.is_empty()
         && trimmed.chars().count() <= max_chars
