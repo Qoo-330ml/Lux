@@ -6,6 +6,7 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter } from "react-router-dom";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { ContinueWatchingRail, MediaCard, MediaRail, posterUrlWithFallback, recentPlaybackLabel } from "../src/features/home/media";
+import { GLOBAL_COLLECTION_LIBRARY_ID } from "../src/lib/api/types";
 
 (globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -299,6 +300,49 @@ describe("ContinueWatchingRail", () => {
     expect(container.querySelector(".lux-card-rating")?.classList.contains("lux-rating")).toBe(true);
     expect(container.querySelector(".lux-media-episode-count")?.textContent).toBe("12 集");
     expect(container.querySelector(".lux-media-art")?.textContent).toContain("12 集");
+  });
+
+  it("links global collection cards to the collection detail page", () => {
+    container = document.createElement("div");
+    document.body.append(container);
+    root = createRoot(container);
+
+    act(() => {
+      root.render(
+        <TestQueryProvider>
+          <MemoryRouter>
+            <MediaRail
+              title="最新合集"
+              items={[{ id: "box-1", title: "示例合集", itemType: "BOX_SET", libraryId: GLOBAL_COLLECTION_LIBRARY_ID }]}
+            />
+          </MemoryRouter>
+        </TestQueryProvider>,
+      );
+    });
+
+    const hrefs = Array.from(container.querySelectorAll<HTMLAnchorElement>(".lux-media-card a[href]"), (link) => link.getAttribute("href"));
+    expect(hrefs.length).toBeGreaterThan(0);
+    expect(new Set(hrefs)).toEqual(new Set(["/collections/box-1"]));
+  });
+
+  it("keeps library-scoped box sets on the item detail page", () => {
+    container = document.createElement("div");
+    document.body.append(container);
+    root = createRoot(container);
+
+    act(() => {
+      root.render(
+        <TestQueryProvider>
+          <MemoryRouter>
+            <MediaCard item={{ id: "box-local", title: "库内合集", itemType: "BOX_SET", libraryId: "library-1" }} />
+          </MemoryRouter>
+        </TestQueryProvider>,
+      );
+    });
+
+    const hrefs = Array.from(container.querySelectorAll<HTMLAnchorElement>(".lux-media-card a[href]"), (link) => link.getAttribute("href"));
+    expect(hrefs.length).toBeGreaterThan(0);
+    expect(new Set(hrefs)).toEqual(new Set(["/items/box-local"]));
   });
 
   it("shows a season episode count on the poster", () => {

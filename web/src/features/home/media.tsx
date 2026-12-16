@@ -57,7 +57,9 @@ export const MediaCard = memo(function MediaCard({ item, landscape = false, meta
     }
   }, [item.id]);
 
-  const detailHref = detailHrefOverride ?? `/items/${item.id}${detailSearch ?? ""}`;
+  const detailHref = detailHrefOverride ?? (isGlobalCollection(item)
+    ? `/collections/${encodeURIComponent(item.id)}`
+    : `/items/${item.id}${detailSearch ?? ""}`);
   const openEditor = useCallback((next: MediaCardEditor) => setEditor(next), []);
   const openDanmaku = useCallback(() => setEditor("danmaku"), []);
   const openDeleteDialog = useCallback(() => setDeleteOpen(true), []);
@@ -92,6 +94,10 @@ export const MediaCard = memo(function MediaCard({ item, landscape = false, meta
     </>
   );
 });
+
+function isGlobalCollection(item: MediaItem) {
+  return item.itemType === "BOX_SET" && item.libraryId === GLOBAL_COLLECTION_LIBRARY_ID;
+}
 
 export function ContinueWatchingRail({
   items,
