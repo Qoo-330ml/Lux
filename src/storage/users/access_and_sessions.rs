@@ -893,6 +893,9 @@ impl Database {
             .await
             .map_err(self.sqlx_err())?
             .rows_affected();
+        let now = current_unix_timestamp();
+        self.revoke_all_emby_direct_playback_tickets_for_user(user_id, now)
+            .await?;
         if revoked > 0 {
             self.auth_cache().invalidate_credentials();
             self.auth_cache().invalidate_users();

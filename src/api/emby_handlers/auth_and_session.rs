@@ -306,7 +306,7 @@ pub(super) fn lux_platform_from_request(
         .or_else(|| client_name.and_then(crate::auth::emby::lux_platform_from_client_name))
 }
 
-pub(super) fn bounded_emby_device_field(value: &str) -> Option<String> {
+pub(in super::super) fn bounded_emby_device_field(value: &str) -> Option<String> {
     let value = value.trim();
     (!value.is_empty() && value.len() <= 256 && !value.chars().any(char::is_control))
         .then(|| value.to_owned())

@@ -1432,48 +1432,8 @@ impl Database {
                 .fetch_one(&mut *transaction)
                 .await
                 .map_err(self.sqlx_err())?;
-            self.query(
-                "UPDATE web_sessions
-                 SET revoked_at = ?, updated_at = ?
-                 WHERE user_id = ? AND revoked_at IS NULL",
-            )
-            .bind(now)
-            .bind(now)
-            .bind(user_id)
-            .execute(&mut *transaction)
-            .await
-            .map_err(self.sqlx_err())?;
-            self.query(
-                "UPDATE access_tokens
-                 SET revoked_at = ?, updated_at = ?
-                 WHERE user_id = ? AND revoked_at IS NULL",
-            )
-            .bind(now)
-            .bind(now)
-            .bind(user_id)
-            .execute(&mut *transaction)
-            .await
-            .map_err(self.sqlx_err())?;
-            self.query(
-                "UPDATE playback_sessions
-                 SET state = 'STOPPED', is_paused = 0, last_event_at = ?
-                 WHERE user_id = ? AND state IN ('PLAYING', 'PAUSED')",
-            )
-            .bind(now)
-            .bind(user_id)
-            .execute(&mut *transaction)
-            .await
-            .map_err(self.sqlx_err())?;
-            self.query(
-                "UPDATE web_playback_sessions
-                 SET state = 'STOPPED', updated_at = ?
-                 WHERE user_id = ? AND state = 'ACTIVE'",
-            )
-            .bind(now)
-            .bind(user_id)
-            .execute(&mut *transaction)
-            .await
-            .map_err(self.sqlx_err())?;
+            self.revoke_user_sessions_and_playback_in_transaction(&mut transaction, user_id, now)
+                .await?;
         }
         transaction.commit().await.map_err(self.sqlx_err())?;
         // Disabling, demoting or re-flagging a user must invalidate the cached principal and
@@ -1601,6 +1561,20 @@ impl Database {
         .execute(&mut *transaction)
         .await
         .map_err(self.sqlx_err())?;
+        self.revoke_user_sessions_and_playback_in_transaction(&mut transaction, user_id, now)
+            .await?;
+        transaction.commit().await.map_err(self.sqlx_err())?;
+        self.access_changes.invalidate_user(user_id);
+        self.auth_cache().invalidate_users();
+        Ok(Some(hls_session_ids))
+    }
+
+    async fn revoke_user_sessions_and_playback_in_transaction(
+        &self,
+        transaction: &mut sqlx::Transaction<'_, sqlx::Any>,
+        user_id: &str,
+        now: i64,
+    ) -> Result<(), StorageError> {
         self.query(
             "UPDATE web_sessions
              SET revoked_at = ?, updated_at = ?
@@ -1609,7 +1583,7 @@ impl Database {
         .bind(now)
         .bind(now)
         .bind(user_id)
-        .execute(&mut *transaction)
+        .execute(&mut **transaction)
         .await
         .map_err(self.sqlx_err())?;
         self.query(
@@ -1620,7 +1594,7 @@ impl Database {
         .bind(now)
         .bind(now)
         .bind(user_id)
-        .execute(&mut *transaction)
+        .execute(&mut **transaction)
         .await
         .map_err(self.sqlx_err())?;
         self.query(
@@ -1630,7 +1604,7 @@ impl Database {
         )
         .bind(now)
         .bind(user_id)
-        .execute(&mut *transaction)
+        .execute(&mut **transaction)
         .await
         .map_err(self.sqlx_err())?;
         self.query(
@@ -1640,13 +1614,22 @@ impl Database {
         )
         .bind(now)
         .bind(user_id)
-        .execute(&mut *transaction)
+        .execute(&mut **transaction)
         .await
         .map_err(self.sqlx_err())?;
-        transaction.commit().await.map_err(self.sqlx_err())?;
-        self.access_changes.invalidate_user(user_id);
-        self.auth_cache().invalidate_users();
-        Ok(Some(hls_session_ids))
+        self.query(
+            "UPDATE emby_direct_playback_tickets
+             SET revoked_at = CASE WHEN created_at > ? THEN created_at ELSE ? END
+             WHERE user_id = ? AND revoked_at IS NULL AND expires_at >= ?",
+        )
+        .bind(now)
+        .bind(now)
+        .bind(user_id)
+        .bind(now)
+        .execute(&mut **transaction)
+        .await
+        .map_err(self.sqlx_err())?;
+        Ok(())
     }
 
     pub(crate) async fn restore_deleted_user(&self, user_id: &str) -> Result<bool, StorageError> {

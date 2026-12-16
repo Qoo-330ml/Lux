@@ -707,6 +707,23 @@ impl WebPlaybackSessionService {
         Ok(())
     }
 
+    pub(crate) async fn direct_ticket_missing_context_blocked(
+        &self,
+        user_id: &str,
+        authorization_device_id: Option<&str>,
+        authorization_client_name: Option<&str>,
+    ) -> Result<bool, StorageError> {
+        if authorization_device_id.is_some() && authorization_client_name.is_some() {
+            return Ok(false);
+        }
+        let (device_rules_active, client_rules_active) = self
+            .database
+            .active_user_access_device_client_blacklist_rules(user_id)
+            .await?;
+        Ok((authorization_device_id.is_none() && device_rules_active)
+            || (authorization_client_name.is_none() && client_rules_active))
+    }
+
     pub(crate) async fn register_emby_direct_playback_ticket(
         &self,
         user_id: &str,
@@ -888,6 +905,15 @@ impl WebPlaybackSessionService {
         if revoked {
             self.record_emby_direct_ticket_rule_hit(ticket, reason, now)
                 .await;
+        }
+        if let Some(web_session_id) = ticket.play_session_id.strip_prefix("lux-web:")
+            && let Err(error) = self.stop(web_session_id, &ticket.user_id).await
+        {
+            tracing::warn!(
+                session_id = %web_session_id,
+                %error,
+                "failed to stop web playback session after direct ticket rule hit"
+            );
         }
         Ok(())
     }
@@ -1754,10 +1780,14 @@ impl WebPlaybackSessionService {
         self.database
             .release_playback_admission(user_id, &session.play_session_id, now)
             .await?;
-        // The playback-only Emby token exists solely to carry this session's media URLs, so it
-        // must not outlive it, even if the caller forgets to drop the URL.
+        // The playback-only Emby token and its direct stream ticket exist solely to carry this
+        // session's media URLs, so neither may outlive it, even if the caller forgets to drop the
+        // URL.
         self.database
             .revoke_playback_access_tokens(session_id)
+            .await?;
+        self.database
+            .revoke_emby_direct_playback_ticket(user_id, &session.play_session_id, now)
             .await?;
         Ok(())
     }
@@ -2011,7 +2041,7 @@ async fn reap_web_playback_sessions(database: &Database, hls: &HlsManager) {
         .await
     {
         Ok(sessions) => {
-            record_and_stop_hls_sessions(database, hls, sessions, TranscodingOutcome::Expired)
+            record_and_stop_hls_sessions(database, hls, sessions, TranscodingOutcome::Expired, now)
                 .await;
         }
         Err(error) => {
@@ -2020,7 +2050,7 @@ async fn reap_web_playback_sessions(database: &Database, hls: &HlsManager) {
     }
     match database.take_expired_web_playback_sessions(now).await {
         Ok(sessions) => {
-            record_and_stop_hls_sessions(database, hls, sessions, TranscodingOutcome::Expired)
+            record_and_stop_hls_sessions(database, hls, sessions, TranscodingOutcome::Expired, now)
                 .await;
         }
         Err(error) => {
@@ -2057,16 +2087,27 @@ async fn record_and_stop_hls_sessions(
     hls: &HlsManager,
     sessions: Vec<StoredWebPlaybackSession>,
     outcome: TranscodingOutcome,
+    now: i64,
 ) {
     for session in &sessions {
         record_transcoding_snapshot(database, hls, session, outcome, None).await;
         // Expired and stale sessions are reaped without going through `stop`, so their
-        // playback-only tokens are revoked here instead.
+        // playback-only tokens and direct playback tickets are revoked here instead.
         if let Err(error) = database.revoke_playback_access_tokens(&session.id).await {
             tracing::warn!(
                 session_id = %session.id,
                 %error,
                 "failed to revoke playback tokens of a reaped session"
+            );
+        }
+        if let Err(error) = database
+            .revoke_emby_direct_playback_ticket(&session.user_id, &session.play_session_id, now)
+            .await
+        {
+            tracing::warn!(
+                session_id = %session.id,
+                %error,
+                "failed to revoke direct playback ticket of a reaped session"
             );
         }
     }
@@ -4710,6 +4751,101 @@ while :; do sleep 1; done
         tokio::time::timeout(std::time::Duration::from_secs(2), service.shutdown())
             .await
             .expect("shutdown must stop the idle reaper");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn stop_revokes_direct_playback_ticket_alongside_playback_token()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (_temp_dir, config, database, user_id, item_id) = cleanup_fixture().await?;
+        let service = WebPlaybackSessionService::new(database.clone(), config.config_dir.clone());
+        let now = unix_timestamp();
+        insert_cleanup_session(
+            &database,
+            &user_id,
+            &item_id,
+            "stop-ticket-session",
+            now + 900,
+            now,
+        )
+        .await?;
+        service
+            .register_emby_direct_playback_ticket(
+                &user_id,
+                "lux-web:stop-ticket-session",
+                Some("device-1"),
+                Some("Lux Android"),
+                now + 900,
+                now,
+            )
+            .await?;
+
+        service.stop("stop-ticket-session", &user_id).await?;
+
+        assert_eq!(
+            session_state(&database, "stop-ticket-session").await?,
+            "STOPPED"
+        );
+        let ticket = database
+            .find_emby_direct_playback_ticket(&user_id, "lux-web:stop-ticket-session")
+            .await?
+            .ok_or("missing direct playback ticket")?;
+        assert!(ticket.revoked_at.is_some());
+        tokio::time::timeout(std::time::Duration::from_secs(2), service.shutdown())
+            .await
+            .expect("shutdown must stop the reaper");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn reaping_stale_session_revokes_direct_playback_ticket()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (_temp_dir, config, database, user_id, item_id) = cleanup_fixture().await?;
+        let service = WebPlaybackSessionService::new(database.clone(), config.config_dir.clone());
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        let now = unix_timestamp();
+        insert_cleanup_session(
+            &database,
+            &user_id,
+            &item_id,
+            "stale-ticket-session",
+            now + 900,
+            now - super::WEB_PLAYBACK_STALE_AFTER_SECONDS - 10,
+        )
+        .await?;
+        service
+            .register_emby_direct_playback_ticket(
+                &user_id,
+                "lux-web:stale-ticket-session",
+                Some("device-1"),
+                Some("Lux Android"),
+                now + 900,
+                now - 30,
+            )
+            .await?;
+        super::notify_web_playback_sessions_changed(&service);
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        loop {
+            let state = session_state(&database, "stale-ticket-session").await?;
+            let ticket = database
+                .find_emby_direct_playback_ticket(&user_id, "lux-web:stale-ticket-session")
+                .await?
+                .ok_or("missing direct playback ticket")?;
+            if state != "ACTIVE" && ticket.revoked_at.is_some() {
+                assert_eq!(state, "STOPPED");
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "reaper must stop stale session and revoke its direct ticket (state={state}, revoked_at={:?})",
+                ticket.revoked_at
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        tokio::time::timeout(std::time::Duration::from_secs(2), service.shutdown())
+            .await
+            .expect("shutdown must stop the reaper");
         Ok(())
     }
 }

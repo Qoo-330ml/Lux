@@ -1351,6 +1351,26 @@ impl Database {
         .map_err(self.sqlx_err())
     }
 
+    pub(crate) async fn revoke_all_emby_direct_playback_tickets_for_user(
+        &self,
+        user_id: &str,
+        revoked_at: i64,
+    ) -> Result<u64, StorageError> {
+        self.query(
+            "UPDATE emby_direct_playback_tickets
+             SET revoked_at = CASE WHEN created_at > ? THEN created_at ELSE ? END
+             WHERE user_id = ? AND revoked_at IS NULL AND expires_at >= ?",
+        )
+        .bind(revoked_at)
+        .bind(revoked_at)
+        .bind(user_id)
+        .bind(revoked_at)
+        .execute(&self.pool)
+        .await
+        .map(|result| result.rows_affected())
+        .map_err(self.sqlx_err())
+    }
+
     pub(crate) async fn delete_expired_emby_direct_playback_tickets(
         &self,
         now: i64,
