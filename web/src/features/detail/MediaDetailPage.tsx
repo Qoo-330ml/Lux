@@ -1,9 +1,9 @@
 import "./detail.css";
 import { useQuery } from "@tanstack/react-query";
-import { useParams, useSearchParams } from "react-router-dom";
+import { Navigate, useParams, useSearchParams } from "react-router-dom";
 import { api } from "../../lib/api/client";
 import { queryKeys, queryRefreshIntervals } from "../../lib/api/query-keys";
-import type { MediaItem } from "../../lib/api/types";
+import { GLOBAL_COLLECTION_LIBRARY_ID, type MediaItem } from "../../lib/api/types";
 import { MediaSourcePanel, MediaSourceProvider, useMediaSource } from "./MediaSourcePanel";
 import { MediaCastSection, MediaNfoSection, MediaStillsSection } from "./MediaDetailSections";
 import { MediaMergeSourcesSection } from "./MediaMergeSourcesSection";
@@ -28,6 +28,9 @@ export function MediaDetailPage() {
   });
   if (item.isPending) return <section className="lux-page-state"><p>正在加载媒体详情…</p></section>;
   if (item.error) return <section className="lux-page-state"><h1>媒体详情加载失败</h1><p>{item.error.message}</p></section>;
+  if (item.data.itemType === "BOX_SET" && item.data.libraryId === GLOBAL_COLLECTION_LIBRARY_ID) {
+    return <Navigate replace to={`/collections/${encodeURIComponent(item.data.id)}`} />;
+  }
   return <MediaSourceProvider key={itemId} item={item.data} requestedSourceId={routeParams.get("sourceId") ?? undefined}>
     <MediaSeriesProvider media={item.data}>
     <MediaEpisodesProvider item={item.data}>
