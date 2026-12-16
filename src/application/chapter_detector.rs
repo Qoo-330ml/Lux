@@ -26,6 +26,7 @@ use crate::{
             ChapterDetectMarkerType, ChapterDetectRpcMarker, ChapterDetectRpcRequest,
             ChapterFingerprintRpcEpisode, ChapterLookupRpcEpisode, ChapterLookupRpcRequest,
         },
+        plugin_runtime::PluginRuntimeError,
         plugins::{PluginService, PluginServiceError},
     },
     domain::ids::LibraryId,
@@ -54,6 +55,10 @@ const REMOTE_MIN_EPISODES_PER_SEASON: usize = 1;
 const FOUND_REFRESH_INTERVAL_SECONDS: i64 = 30 * 24 * 60 * 60;
 const NOT_FOUND_RETRY_INTERVAL_SECONDS: i64 = 7 * 24 * 60 * 60;
 const FAILED_RETRY_INTERVAL_SECONDS: i64 = 24 * 60 * 60;
+const CHAPTER_LOOKUP_RATE_LIMITED_CODE: &str = "CHAPTER_LOOKUP_RATE_LIMITED";
+const MIN_REMOTE_RATE_LIMIT_SECONDS: i64 = 60;
+const DEFAULT_REMOTE_RATE_LIMIT_SECONDS: i64 = 60 * 60;
+const MAX_REMOTE_RATE_LIMIT_SECONDS: i64 = 7 * 24 * 60 * 60;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ChapterDetectionOptions {
@@ -147,6 +152,8 @@ pub struct ChapterDetectionService {
     plugins: PluginService,
     ffmpeg_binary: PathBuf,
     ffmpeg_timeout: Duration,
+    remote_rate_limits: Arc<tokio::sync::RwLock<HashMap<String, i64>>>,
+    remote_lookup_locks: Arc<tokio::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
 }
 
 impl ChapterDetectionService {
@@ -156,7 +163,44 @@ impl ChapterDetectionService {
             plugins,
             ffmpeg_binary: crate::config::ffmpeg_executable_path(),
             ffmpeg_timeout: FFMPEG_TIMEOUT,
+            remote_rate_limits: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
+            remote_lookup_locks: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
         }
+    }
+
+    async fn active_remote_rate_limit(&self, plugin_id: &str) -> Option<i64> {
+        let now = OffsetDateTime::now_utc().unix_timestamp();
+        let until = {
+            let limits = self.remote_rate_limits.read().await;
+            limits.get(plugin_id).copied()
+        }?;
+        if until <= now {
+            self.remote_rate_limits.write().await.remove(plugin_id);
+            return None;
+        }
+        Some((until - now).max(1))
+    }
+
+    async fn record_remote_rate_limit(&self, plugin_id: &str, retry_after_secs: i64) -> i64 {
+        let clamped =
+            retry_after_secs.clamp(MIN_REMOTE_RATE_LIMIT_SECONDS, MAX_REMOTE_RATE_LIMIT_SECONDS);
+        let until = OffsetDateTime::now_utc()
+            .unix_timestamp()
+            .saturating_add(clamped);
+        let mut limits = self.remote_rate_limits.write().await;
+        let entry = limits.entry(plugin_id.to_owned()).or_insert(until);
+        if until > *entry {
+            *entry = until;
+        }
+        clamped
+    }
+
+    async fn remote_lookup_lock(&self, plugin_id: &str) -> Arc<tokio::sync::Mutex<()>> {
+        let mut locks = self.remote_lookup_locks.lock().await;
+        locks
+            .entry(plugin_id.to_owned())
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+            .clone()
     }
 
     pub fn with_ffmpeg(mut self, binary: impl Into<PathBuf>, timeout: Duration) -> Self {
@@ -487,6 +531,7 @@ impl ChapterDetectionService {
         let mut processed = job.processed_count.max(0).min(job.total_count.max(0));
         let mut failed = false;
         let mut cancelled = false;
+        let mut rate_limit_error: Option<String> = None;
         let remote_lookup = self
             .plugins
             .is_chapter_lookup_plugin(&job.plugin_id)
@@ -504,6 +549,12 @@ impl ChapterDetectionService {
                 .await?
             {
                 cancelled = true;
+                break;
+            }
+            if remote_lookup
+                && let Some(remaining) = self.active_remote_rate_limit(&job.plugin_id).await
+            {
+                rate_limit_error = Some(format_rate_limit_job_error(remaining));
                 break;
             }
             let pending = self
@@ -548,7 +599,13 @@ impl ChapterDetectionService {
                         cancelled = true;
                         break;
                     }
-                    let (outcomes, season_failed) = self
+                    if remote_lookup
+                        && let Some(remaining) = self.active_remote_rate_limit(&job.plugin_id).await
+                    {
+                        rate_limit_error = Some(format_rate_limit_job_error(remaining));
+                        break;
+                    }
+                    let (outcomes, season_failed, batch_rate_limit) = self
                         .process_season(
                             &job,
                             items.to_vec(),
@@ -558,6 +615,10 @@ impl ChapterDetectionService {
                         )
                         .await?;
                     failed |= season_failed;
+                    if let Some(message) = batch_rate_limit {
+                        rate_limit_error = Some(message);
+                        break;
+                    }
                     let mut updates = Vec::with_capacity(outcomes.len());
                     let mut batch_cursor = None;
                     for outcome in outcomes {
@@ -595,14 +656,14 @@ impl ChapterDetectionService {
                             .await?;
                     }
                 }
-                if cancelled {
+                if cancelled || rate_limit_error.is_some() {
                     break;
                 }
                 if let Some(context) = next_context {
                     season_contexts.insert(season_id, context);
                 }
             }
-            if cancelled {
+            if cancelled || rate_limit_error.is_some() {
                 break;
             }
         }
@@ -615,6 +676,8 @@ impl ChapterDetectionService {
         }
         let (status, error) = if cancelled {
             ("CANCELLED", None)
+        } else if let Some(message) = rate_limit_error.as_deref() {
+            ("FAILED", Some(message))
         } else if failed {
             ("FAILED", Some(JOB_ERROR))
         } else {
@@ -633,7 +696,7 @@ impl ChapterDetectionService {
         concurrency: usize,
         remote_lookup: bool,
         protected_source_ids: &HashSet<String>,
-    ) -> Result<(Vec<SourceOutcome>, bool), ChapterDetectionError> {
+    ) -> Result<(Vec<SourceOutcome>, bool, Option<String>), ChapterDetectionError> {
         if remote_lookup {
             return self
                 .process_remote_season(job, items, protected_source_ids)
@@ -643,6 +706,7 @@ impl ChapterDetectionService {
             return Ok((
                 items.into_iter().map(SourceOutcome::skipped).collect(),
                 false,
+                None,
             ));
         }
         let semaphore = Arc::new(tokio::sync::Semaphore::new(concurrency));
@@ -739,7 +803,7 @@ impl ChapterDetectionService {
                 }
             }
         }
-        Ok((outcomes, season_failed))
+        Ok((outcomes, season_failed, None))
     }
 
     async fn process_remote_season(
@@ -747,7 +811,7 @@ impl ChapterDetectionService {
         job: &StoredChapterDetectionJob,
         items: Vec<StoredChapterDetectionItem>,
         protected_source_ids: &HashSet<String>,
-    ) -> Result<(Vec<SourceOutcome>, bool), ChapterDetectionError> {
+    ) -> Result<(Vec<SourceOutcome>, bool, Option<String>), ChapterDetectionError> {
         let mut outcomes = Vec::with_capacity(items.len());
         let mut episodes = Vec::new();
         for item in items {
@@ -764,12 +828,31 @@ impl ChapterDetectionService {
             outcomes.push(SourceOutcome::remote(item, key));
         }
         if episodes.is_empty() {
-            return Ok((outcomes, false));
+            return Ok((outcomes, false, None));
         }
         let request = ChapterLookupRpcRequest { episodes };
+        let lock = self.remote_lookup_lock(&job.plugin_id).await;
+        let _guard = lock.lock().await;
+        if let Some(remaining) = self.active_remote_rate_limit(&job.plugin_id).await {
+            return Ok((
+                Vec::new(),
+                true,
+                Some(format_rate_limit_job_error(remaining)),
+            ));
+        }
         let result = match self.plugins.lookup_chapters(&job.plugin_id, request).await {
             Ok(result) => result,
             Err(error) => {
+                if let Some(retry_after_secs) = remote_rate_limit_retry_after_seconds(&error) {
+                    let cooldown = self
+                        .record_remote_rate_limit(&job.plugin_id, retry_after_secs)
+                        .await;
+                    return Ok((
+                        Vec::new(),
+                        true,
+                        Some(format_rate_limit_job_error(cooldown)),
+                    ));
+                }
                 let message = sanitize_error(error.to_string());
                 for outcome in &mut outcomes {
                     if outcome.fingerprint_available {
@@ -777,9 +860,10 @@ impl ChapterDetectionService {
                         outcome.error = Some(message.clone());
                     }
                 }
-                return Ok((outcomes, true));
+                return Ok((outcomes, true, None));
             }
         };
+        drop(_guard);
         let mut markers_by_key = HashMap::<String, Vec<ChapterDetectRpcMarker>>::new();
         for marker in result.markers {
             markers_by_key
@@ -807,7 +891,7 @@ impl ChapterDetectionService {
                 }
             }
         }
-        Ok((outcomes, season_failed))
+        Ok((outcomes, season_failed, None))
     }
 
     async fn fingerprint_item(
@@ -1470,6 +1554,30 @@ fn sanitize_error(value: String) -> String {
     value.chars().take(512).collect()
 }
 
+fn remote_rate_limit_retry_after_seconds(error: &PluginServiceError) -> Option<i64> {
+    let PluginServiceError::Runtime(PluginRuntimeError::Plugin { code, message }) = error else {
+        return None;
+    };
+    if code != CHAPTER_LOOKUP_RATE_LIMITED_CODE {
+        return None;
+    }
+    let parsed = message
+        .split("retry_after_seconds=")
+        .nth(1)
+        .map(|rest| {
+            rest.chars()
+                .take_while(|character| character.is_ascii_digit())
+                .collect::<String>()
+        })
+        .and_then(|digits| digits.parse::<i64>().ok())
+        .unwrap_or(DEFAULT_REMOTE_RATE_LIMIT_SECONDS);
+    Some(parsed.clamp(MIN_REMOTE_RATE_LIMIT_SECONDS, MAX_REMOTE_RATE_LIMIT_SECONDS))
+}
+
+fn format_rate_limit_job_error(retry_after_secs: i64) -> String {
+    format!("remote chapter source rate limited; retry after {retry_after_secs}s")
+}
+
 fn remote_lookup_episode(
     item: &StoredChapterDetectionItem,
     key: String,
@@ -1717,10 +1825,11 @@ fn should_refresh_source(
 mod tests {
     use super::{
         ChapterDetectionOptions, EligibleChapterDetectionSource, FingerprintError,
-        StoredChapterDetectionItem, append_context_candidates, canonicalize_raw_fingerprint,
-        chapter_batch_ranges, chapter_batch_ranges_with_limit, chapter_input_fingerprint,
-        chapter_source_state_matches, minimum_episode_count, provider_ids, remote_lookup_episode,
-        should_refresh_source,
+        PluginRuntimeError, PluginServiceError, StoredChapterDetectionItem,
+        append_context_candidates, canonicalize_raw_fingerprint, chapter_batch_ranges,
+        chapter_batch_ranges_with_limit, chapter_input_fingerprint, chapter_source_state_matches,
+        minimum_episode_count, provider_ids, remote_lookup_episode,
+        remote_rate_limit_retry_after_seconds, should_refresh_source,
     };
 
     #[test]
@@ -1993,5 +2102,32 @@ mod tests {
                 .count(),
             5
         );
+    }
+
+    #[test]
+    fn parses_remote_rate_limit_retry_after_and_ignores_generic_errors() {
+        let rate_limited = PluginServiceError::Runtime(PluginRuntimeError::Plugin {
+            code: "CHAPTER_LOOKUP_RATE_LIMITED".to_owned(),
+            message: "TheIntroDB usage limit exceeded; retry_after_seconds=50536".to_owned(),
+        });
+        assert_eq!(
+            remote_rate_limit_retry_after_seconds(&rate_limited),
+            Some(50_536)
+        );
+
+        let fallback = PluginServiceError::Runtime(PluginRuntimeError::Plugin {
+            code: "CHAPTER_LOOKUP_RATE_LIMITED".to_owned(),
+            message: "quota exceeded".to_owned(),
+        });
+        assert_eq!(
+            remote_rate_limit_retry_after_seconds(&fallback),
+            Some(3_600)
+        );
+
+        let generic = PluginServiceError::Runtime(PluginRuntimeError::Plugin {
+            code: "CHAPTER_LOOKUP_UPSTREAM_ERROR".to_owned(),
+            message: "TheIntroDB request failed".to_owned(),
+        });
+        assert_eq!(remote_rate_limit_retry_after_seconds(&generic), None);
     }
 }
