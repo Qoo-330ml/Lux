@@ -1,5 +1,5 @@
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     fmt,
     fs::{self, File},
     io::{self, Read, Write},
@@ -14,10 +14,11 @@ use std::{
 use sha2::{Digest, Sha256};
 use tokio::{
     io::{AsyncBufRead, AsyncBufReadExt, AsyncWriteExt, BufReader, BufWriter},
-    process::{Child, ChildStdin, ChildStdout, Command},
+    process::{Child, ChildStderr, ChildStdin, ChildStdout, Command},
     sync::{Mutex, RwLock, Semaphore, oneshot},
     time::{Instant, timeout_at},
 };
+use tracing::warn;
 use uuid::Uuid;
 use zip::ZipArchive;
 
@@ -39,6 +40,21 @@ const MAX_PLUGIN_INFLIGHT: usize = 16;
 pub const MAX_PLUGIN_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 /// Message the stdout reader uses when a plugin line exceeds [`MAX_PLUGIN_RESPONSE_BYTES`].
 pub(crate) const PLUGIN_RESPONSE_TOO_LARGE: &str = "plugin response is too large";
+
+/// Maximum number of recent stderr lines retained per plugin in memory.
+pub const MAX_PLUGIN_STDERR_LINES: usize = 200;
+/// Maximum byte length stored for a single plugin stderr line before truncation.
+const MAX_PLUGIN_STDERR_LINE_BYTES: usize = 8 * 1024;
+const PLUGIN_STDERR_TRUNCATED_SUFFIX: &str = " ...(truncated)";
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PluginLogEntry {
+    pub timestamp: i64,
+    pub stream: &'static str,
+    pub message: String,
+}
+
+type PluginStderrLogStore = Arc<Mutex<HashMap<String, VecDeque<PluginLogEntry>>>>;
 
 #[derive(Clone, Debug)]
 enum PluginConfigAccess {
@@ -221,6 +237,7 @@ pub struct PluginSupervisor {
     catalog: Arc<RwLock<PluginCatalog>>,
     processes: Arc<Mutex<std::collections::HashMap<String, Arc<PluginProcess>>>>,
     last_errors: Arc<Mutex<HashMap<String, String>>>,
+    stderr_logs: PluginStderrLogStore,
     call_timeout: Duration,
     config_dir: Option<PathBuf>,
     network_proxy_url: Option<String>,
@@ -238,6 +255,7 @@ impl PluginSupervisor {
             catalog,
             processes: Arc::new(Mutex::new(std::collections::HashMap::new())),
             last_errors: Arc::new(Mutex::new(HashMap::new())),
+            stderr_logs: Arc::new(Mutex::new(HashMap::new())),
             call_timeout: DEFAULT_PLUGIN_CALL_TIMEOUT,
             config_dir: None,
             network_proxy_url: None,
@@ -352,6 +370,7 @@ impl PluginSupervisor {
                     self.config_access(&plugin, allow_config_access),
                     self.proxy_url_for(plugin_id),
                     self.bypasses_proxy(plugin_id),
+                    Arc::clone(&self.stderr_logs),
                 ) {
                     Ok(process) => process,
                     Err(error) => {
@@ -426,6 +445,7 @@ impl PluginSupervisor {
             self.config_access(&plugin, true),
             self.proxy_url_for(plugin_id),
             self.bypasses_proxy(plugin_id),
+            Arc::clone(&self.stderr_logs),
         ) {
             Ok(process) => process,
             Err(error) => {
@@ -474,6 +494,21 @@ impl PluginSupervisor {
             return;
         };
         process.stop().await;
+    }
+
+    /// Returns up to `limit` most recent stderr lines captured for `plugin_id`, oldest first.
+    pub async fn recent_logs(&self, plugin_id: &str, limit: usize) -> Vec<PluginLogEntry> {
+        let limit = limit.clamp(1, MAX_PLUGIN_STDERR_LINES);
+        let logs = self.stderr_logs.lock().await;
+        let Some(entries) = logs.get(plugin_id) else {
+            return Vec::new();
+        };
+        let skip = entries.len().saturating_sub(limit);
+        entries.iter().skip(skip).cloned().collect()
+    }
+
+    pub async fn clear_logs(&self, plugin_id: &str) {
+        self.stderr_logs.lock().await.remove(plugin_id);
     }
 
     async fn record_error(&self, plugin_id: &str, error: &PluginRuntimeError) {
@@ -771,6 +806,7 @@ fn spawn_process(
     config_access: PluginConfigAccess,
     network_proxy_url: Option<&str>,
     bypass_proxy: bool,
+    stderr_logs: PluginStderrLogStore,
 ) -> Result<Arc<PluginProcess>, PluginRuntimeError> {
     let entrypoint = absolute_runtime_path(&plugin.entrypoint).map_err(PluginRuntimeError::Io)?;
     let root_path = absolute_runtime_path(&plugin.root_path).map_err(PluginRuntimeError::Io)?;
@@ -814,11 +850,9 @@ fn spawn_process(
         .stdout
         .take()
         .ok_or_else(|| PluginRuntimeError::Protocol("plugin stdout was not captured".to_owned()))?;
-    if let Some(mut stderr) = child.stderr.take() {
-        tokio::spawn(async move {
-            let mut sink = tokio::io::sink();
-            let _ = tokio::io::copy(&mut stderr, &mut sink).await;
-        });
+    if let Some(stderr) = child.stderr.take() {
+        let plugin_id = plugin.manifest.id.clone();
+        tokio::spawn(capture_plugin_stderr(plugin_id, stderr, stderr_logs));
     }
     let process = Arc::new(PluginProcess {
         child: Mutex::new(child),
@@ -908,6 +942,118 @@ where
             return Ok(line.len());
         }
     }
+}
+
+async fn capture_plugin_stderr(
+    plugin_id: String,
+    stderr: ChildStderr,
+    stderr_logs: PluginStderrLogStore,
+) {
+    capture_plugin_stderr_reader(&plugin_id, BufReader::new(stderr), &stderr_logs).await;
+}
+
+async fn capture_plugin_stderr_reader<R>(
+    plugin_id: &str,
+    mut reader: R,
+    stderr_logs: &PluginStderrLogStore,
+) where
+    R: AsyncBufRead + Unpin,
+{
+    let mut raw_line = Vec::with_capacity(512);
+    loop {
+        match read_stderr_line_bounded(&mut reader, &mut raw_line, MAX_PLUGIN_STDERR_LINE_BYTES)
+            .await
+        {
+            Ok(None) => break,
+            Ok(Some(truncated)) => {
+                let Some(message) = sanitize_stderr_line(&raw_line, truncated) else {
+                    continue;
+                };
+                warn!(
+                    target: "lux::plugin_stderr",
+                    plugin_id = %plugin_id,
+                    message = %message,
+                    "plugin stderr"
+                );
+                let mut logs = stderr_logs.lock().await;
+                let ring = logs.entry(plugin_id.to_owned()).or_default();
+                if ring.len() >= MAX_PLUGIN_STDERR_LINES {
+                    ring.pop_front();
+                }
+                ring.push_back(PluginLogEntry {
+                    timestamp: crate::clock::unix_timestamp(),
+                    stream: "stderr",
+                    message,
+                });
+            }
+            Err(_) => break,
+        }
+    }
+}
+
+/// Reads one newline-delimited stderr line while capping in-memory storage at `max_bytes`.
+///
+/// Any bytes beyond `max_bytes` before the newline are drained without growing `out`, returning
+/// `Ok(Some(true))` to mark truncation and `Ok(None)` at EOF.
+async fn read_stderr_line_bounded<R>(
+    reader: &mut R,
+    out: &mut Vec<u8>,
+    max_bytes: usize,
+) -> io::Result<Option<bool>>
+where
+    R: AsyncBufRead + Unpin,
+{
+    out.clear();
+    let mut read_any = false;
+    let mut truncated = false;
+    loop {
+        let (chunk_len, found_newline) = {
+            let available = reader.fill_buf().await?;
+            if available.is_empty() {
+                return Ok(read_any.then_some(truncated));
+            }
+            read_any = true;
+            let newline = available.iter().position(|byte| *byte == b'\n');
+            let chunk_len = newline.map_or(available.len(), |index| index + 1);
+            let remaining = max_bytes.saturating_sub(out.len());
+            if remaining > 0 {
+                let copy_len = chunk_len.min(remaining);
+                out.extend_from_slice(&available[..copy_len]);
+                if copy_len < chunk_len {
+                    truncated = true;
+                }
+            } else {
+                truncated = true;
+            }
+            (chunk_len, newline.is_some())
+        };
+        reader.consume(chunk_len);
+        if found_newline {
+            return Ok(Some(truncated));
+        }
+    }
+}
+
+fn sanitize_stderr_line(raw: &[u8], truncated: bool) -> Option<String> {
+    let decoded = String::from_utf8_lossy(raw);
+    let trimmed = decoded.trim_end_matches(['\r', '\n']);
+    let mut sanitized = String::with_capacity(trimmed.len() + PLUGIN_STDERR_TRUNCATED_SUFFIX.len());
+    for ch in trimmed.chars() {
+        if ch == '\t' || !ch.is_control() {
+            sanitized.push(ch);
+        } else {
+            sanitized.push(' ');
+        }
+    }
+    let trimmed_clean = sanitized.trim();
+    if trimmed_clean.is_empty() && !truncated {
+        return None;
+    }
+    let mut result = trimmed_clean.to_owned();
+    if truncated {
+        result.push_str(PLUGIN_STDERR_TRUNCATED_SUFFIX);
+    }
+    Some(result)
 }
 
 fn discover_directory(path: &Path) -> Result<DiscoveredPlugin, PluginDiscoveryError> {
@@ -1244,5 +1390,55 @@ mod tests {
                     .path()
                     .join("plugin-config/org.lux.login-background-test.json")
         ));
+    }
+
+    #[tokio::test]
+    async fn stderr_capture_retains_bounded_ring_and_truncates_oversized_lines() {
+        let supervisor = PluginSupervisor::new(PluginCatalog::default());
+        let mut payload = String::new();
+        for index in 0..(MAX_PLUGIN_STDERR_LINES + 5) {
+            payload.push_str(&format!("line-{index}\n"));
+        }
+        let oversized = "x".repeat(MAX_PLUGIN_STDERR_LINE_BYTES + 128);
+        payload.push_str(&oversized);
+        payload.push('\n');
+        payload.push_str("   \n");
+        payload.push_str("final\x07alert\n");
+
+        capture_plugin_stderr_reader(
+            "org.example.demo",
+            BufReader::with_capacity(64, std::io::Cursor::new(payload.into_bytes())),
+            &supervisor.stderr_logs,
+        )
+        .await;
+
+        let all = supervisor
+            .recent_logs("org.example.demo", MAX_PLUGIN_STDERR_LINES + 50)
+            .await;
+        assert_eq!(all.len(), MAX_PLUGIN_STDERR_LINES);
+        assert_eq!(all[0].message, "line-7");
+        assert_eq!(all[all.len() - 2].stream, "stderr");
+        assert!(
+            all[all.len() - 2]
+                .message
+                .ends_with(PLUGIN_STDERR_TRUNCATED_SUFFIX)
+        );
+        assert!(
+            all[all.len() - 2].message.len()
+                <= MAX_PLUGIN_STDERR_LINE_BYTES + PLUGIN_STDERR_TRUNCATED_SUFFIX.len()
+        );
+        assert_eq!(all[all.len() - 1].message, "final alert");
+
+        let tail = supervisor.recent_logs("org.example.demo", 2).await;
+        assert_eq!(tail.len(), 2);
+        assert_eq!(tail[1].message, "final alert");
+
+        supervisor.clear_logs("org.example.demo").await;
+        assert!(
+            supervisor
+                .recent_logs("org.example.demo", 10)
+                .await
+                .is_empty()
+        );
     }
 }

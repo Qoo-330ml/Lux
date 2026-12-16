@@ -483,20 +483,25 @@ PLUGIN_INTERNAL_ERROR      插件内部错误
 |---|---|
 | `LUX_PLUGIN_ID` | 插件 ID |
 | `LUX_PLUGIN_PROTOCOL_VERSION` | 清单中的 `apiVersion` |
-| `LUX_PLUGIN_CONFIG_PATH` | 本插件专属的配置文件绝对路径（metadata 与 `login_background` 插件只拿到这个） |
-| `LUX_CONFIG_DIR` | 旧兼容：共享配置目录，仅适用于非 metadata、非 `login_background` 插件，**新插件不要依赖** |
+| `LUX_PLUGIN_CONFIG_PATH` | 本插件专属的配置文件绝对路径（当前 v1 中 `metadata` 与 `login_background` 插件只拿到这个） |
+| `LUX_CONFIG_DIR` | 过渡兼容：共享配置目录，当前 v1 中非 `metadata`、非 `login_background` 插件会收到该变量（不含 `LUX_PLUGIN_CONFIG_PATH`），配置文件位于 `$LUX_CONFIG_DIR/plugin-config/$LUX_PLUGIN_ID.json`；计划在后续版本统一收敛为 `LUX_PLUGIN_CONFIG_PATH` |
 | `LUX_PROXY_URL` 与 `HTTP_PROXY`、`HTTPS_PROXY`、`ALL_PROXY` | 管理员配置了网络代理时注入；被绕过的插件不注入 |
 
 插件的工作目录是插件包的根目录。
 
 ### 7.1 配置文件
 
-- `LUX_PLUGIN_CONFIG_PATH` 指向的文件是 JSON 对象，键为 `configFields` 中声明的 `key`。
+- 专属配置文件（`$LUX_PLUGIN_CONFIG_PATH` 或过渡期 `$LUX_CONFIG_DIR/plugin-config/$LUX_PLUGIN_ID.json`）是 JSON 对象，键为 `configFields` 中声明的 `key`。
 - 文件可能不存在（尚未保存配置）。插件应使用自己的默认值，不能因此崩溃。
 - 敏感字段也会写入该文件，因此插件不能把它们打印到 stderr 或写到其他位置。
 - 配置由管理员通过 Lux 管理页面修改。插件不应自行修改该文件。
 
-### 7.2 宿主不提供的东西
+### 7.2 诊断日志（`stderr`）
+
+- 插件写入 `stderr` 的内容会被宿主按行采集（单行上限 8 KiB，超长自动截断并去除控制字符），同步输出到 Lux 结构化日志（`target = "lux::plugin_stderr"`），并在内存中按插件保留最近 200 行。
+- 管理员和开发者可通过 `GET /api/v1/admin/plugins/{plugin_id}/logs?limit=100` 直接查看插件最近的 `stderr` 输出，无需进容器翻文件。
+
+### 7.3 宿主不提供的东西
 
 - 不提供 Lux 数据库或 HTTP API 的访问地址或令牌。插件不能调用 Lux 的 `/api/v1/...` 接口。
 - 不提供媒体库的文件列表、路径或扫描结果。插件只能处理宿主传入的单个对象。
@@ -544,8 +549,7 @@ zip -r ../org.example.ip-demo-0.1.0.zip manifest.json bin/
    停止插件时直接终止进程。不要依赖这些方法做初始化或优雅退出。
 2. **插件目录的生效时机**：SDK 文档约定插件目录只在 Lux 启动时扫描，而商店安装路径另有即时生效的说明。升级插件后，
    请以部署环境的实际行为为准，并在测试时重启 Lux。
-3. **官方插件 ID 有特殊行为，但这些行为不适用于第三方插件。** 例如默认的 IP 归属地插件、片头片尾章节源的代理绕过、
-   都是 Lux 对官方 ID 写死的逻辑。第三方插件不应依赖它们，也不应使用 `org.lux.*` 作为自己的 ID。
+3. **少量历史特例仍仅适用于官方 ID。** `danmaku`、`media_probe`、`data_migration` 和 `chapter_detector` 均已改为按 `capabilities` 发现，第三方插件使用自己的 ID（不要使用 `org.lux.*`）即可正常调度；但 `login_background` 的宿主托管 `type: "image"` 上传字段及默认代理绕过列表目前仍属于第一方兼容保留项。
 4. **不要把凭据写进 manifest、日志或 `error.message`。** 凭据只能来自配置文件中的敏感字段。
 5. **不要信任宿主传入的数据以外的信息。** 例如不要假设 `url` 一定是可访问的，也不要假设 `providerId` 是数字。
 6. **不要在 stdout 上打印任何非协议内容**，哪怕是一行调试信息，也会导致整个响应被判为无效。

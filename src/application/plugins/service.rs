@@ -555,7 +555,10 @@ impl PluginService {
         {
             self.request_login_background_refresh();
         }
-        if plugin_id == MEDIA_INFO_PLUGIN_ID {
+        if current_catalog
+            .get(&plugin_id)
+            .is_some_and(is_media_probe_plugin)
+        {
             self.sync_media_info_scheduled_task().await?;
         } else if current_catalog
             .get(&plugin_id)
@@ -589,6 +592,7 @@ impl PluginService {
         self.provider_cache.clear_provider(&plugin_id).await;
         let _catalog_refresh_guard = self.catalog_refresh_lock.lock().await;
         self.supervisor.stop(&plugin_id).await;
+        self.supervisor.clear_logs(&plugin_id).await;
         // The process may have answered one last request while it was stopping; drop those
         // responses too, now that no process can still be running with the removed config.
         self.provider_cache.clear_provider(&plugin_id).await;
@@ -597,8 +601,8 @@ impl PluginService {
             .map_err(PluginServiceError::ConfigIo)?;
         self.database.uninstall_plugin(&plugin_id).await?;
         self.invalidate_scraper_client_cache();
-        if plugin_id == MEDIA_INFO_PLUGIN_ID {
-            self.database.disable_strm_media_info_task().await?;
+        if is_media_probe_plugin(plugin) {
+            self.sync_media_info_scheduled_task().await?;
         } else if is_chapter_detector_plugin(plugin) {
             self.sync_chapter_detection_scheduled_tasks().await?;
         }
@@ -610,10 +614,16 @@ impl PluginService {
     }
 
     pub async fn prune_media_info_library_ids(&self) -> Result<(), PluginServiceError> {
-        let mut values = self.read_plugin_config(MEDIA_INFO_PLUGIN_ID).await?;
-        let Some(library_ids) = values.get_mut("libraryIds").and_then(Value::as_array_mut) else {
-            return Ok(());
-        };
+        let catalog = self.catalog_snapshot().await;
+        let mut target_ids = catalog
+            .plugins
+            .iter()
+            .filter(|plugin| is_media_probe_plugin(plugin))
+            .map(|plugin| plugin.manifest.id.clone())
+            .collect::<Vec<_>>();
+        if !target_ids.iter().any(|id| id == MEDIA_INFO_PLUGIN_ID) {
+            target_ids.push(MEDIA_INFO_PLUGIN_ID.to_owned());
+        }
         let valid_library_ids = self
             .database
             .list_libraries()
@@ -622,25 +632,41 @@ impl PluginService {
             .filter(|library| library.is_enabled)
             .map(|library| library.id)
             .collect::<HashSet<_>>();
-        let before = library_ids.len();
-        library_ids.retain(|value| {
-            value
-                .as_str()
-                .is_some_and(|library_id| valid_library_ids.contains(library_id))
-        });
-        if library_ids.len() == before {
+        let mut changed = false;
+        for plugin_id in target_ids {
+            let mut values = self.read_plugin_config(&plugin_id).await?;
+            let Some(library_ids) = values.get_mut("libraryIds").and_then(Value::as_array_mut)
+            else {
+                continue;
+            };
+            let before = library_ids.len();
+            library_ids.retain(|value| {
+                value
+                    .as_str()
+                    .is_some_and(|library_id| valid_library_ids.contains(library_id))
+            });
+            if library_ids.len() != before {
+                self.write_plugin_config(&plugin_id, &values).await?;
+                changed = true;
+            }
+        }
+        if !changed {
             return Ok(());
         }
-        self.write_plugin_config(MEDIA_INFO_PLUGIN_ID, &values)
-            .await?;
         self.sync_media_info_scheduled_task().await
     }
 
     pub async fn prune_danmaku_library_ids(&self) -> Result<(), PluginServiceError> {
-        let mut values = self.read_plugin_config(DANMAKU_PLUGIN_ID).await?;
-        let Some(library_ids) = values.get_mut("libraryIds").and_then(Value::as_array_mut) else {
-            return Ok(());
-        };
+        let catalog = self.catalog_snapshot().await;
+        let mut target_ids = catalog
+            .plugins
+            .iter()
+            .filter(|plugin| is_danmaku_plugin(plugin))
+            .map(|plugin| plugin.manifest.id.clone())
+            .collect::<Vec<_>>();
+        if !target_ids.iter().any(|id| id == DANMAKU_PLUGIN_ID) {
+            target_ids.push(DANMAKU_PLUGIN_ID.to_owned());
+        }
         let valid_library_ids = self
             .database
             .list_libraries()
@@ -649,16 +675,27 @@ impl PluginService {
             .filter(|library| library.is_enabled)
             .map(|library| library.id)
             .collect::<HashSet<_>>();
-        let before = library_ids.len();
-        library_ids.retain(|value| {
-            value
-                .as_str()
-                .is_some_and(|library_id| valid_library_ids.contains(library_id))
-        });
-        if library_ids.len() == before {
+        let mut changed = false;
+        for plugin_id in target_ids {
+            let mut values = self.read_plugin_config(&plugin_id).await?;
+            let Some(library_ids) = values.get_mut("libraryIds").and_then(Value::as_array_mut)
+            else {
+                continue;
+            };
+            let before = library_ids.len();
+            library_ids.retain(|value| {
+                value
+                    .as_str()
+                    .is_some_and(|library_id| valid_library_ids.contains(library_id))
+            });
+            if library_ids.len() != before {
+                self.write_plugin_config(&plugin_id, &values).await?;
+                changed = true;
+            }
+        }
+        if !changed {
             return Ok(());
         }
-        self.write_plugin_config(DANMAKU_PLUGIN_ID, &values).await?;
         self.sync_manifest_scheduled_tasks().await
     }
 
@@ -684,7 +721,10 @@ impl PluginService {
         }
         self.install_remote_package(&entry, true).await?;
         let current_catalog = self.catalog_snapshot().await;
-        if plugin_id == MEDIA_INFO_PLUGIN_ID {
+        if current_catalog
+            .get(&plugin_id)
+            .is_some_and(is_media_probe_plugin)
+        {
             self.sync_media_info_scheduled_task().await?;
         } else if current_catalog
             .get(&plugin_id)
@@ -726,7 +766,7 @@ impl PluginService {
         {
             self.request_login_background_refresh();
         }
-        if plugin_id == MEDIA_INFO_PLUGIN_ID {
+        if catalog.get(&plugin_id).is_some_and(is_media_probe_plugin) {
             self.sync_media_info_scheduled_task().await?;
         } else if catalog
             .get(&plugin_id)
@@ -891,29 +931,139 @@ impl PluginService {
         serde_json::from_value(value).map_err(|_| PluginServiceError::InvalidResponse)
     }
 
+    pub async fn recent_logs(
+        &self,
+        plugin_id: &str,
+        limit: usize,
+    ) -> Result<(String, Vec<PluginLogEntry>), PluginServiceError> {
+        let catalog = self.catalog_snapshot().await;
+        let plugin_id = self.canonical_plugin_id(plugin_id, &catalog);
+        self.ensure_known_plugin(&plugin_id, &catalog)?;
+        let logs = self.supervisor.recent_logs(&plugin_id, limit).await;
+        Ok((plugin_id, logs))
+    }
+
+    pub async fn is_media_probe_plugin(&self, plugin_id: &str) -> bool {
+        let catalog = self.catalog_snapshot().await;
+        let plugin_id = self.canonical_plugin_id(plugin_id, &catalog);
+        catalog.get(&plugin_id).is_some_and(is_media_probe_plugin)
+    }
+
+    async fn resolve_capability_candidate<F>(
+        &self,
+        catalog: &PluginCatalog,
+        preferred_id: &str,
+        predicate: F,
+    ) -> Result<Option<(DiscoveredPlugin, bool, bool)>, PluginServiceError>
+    where
+        F: Fn(&DiscoveredPlugin) -> bool,
+    {
+        let candidates = catalog
+            .plugins
+            .iter()
+            .filter(|plugin| predicate(plugin))
+            .collect::<Vec<_>>();
+        if candidates.is_empty() {
+            return Ok(None);
+        }
+        let candidate_ids = candidates
+            .iter()
+            .map(|plugin| plugin.manifest.id.clone())
+            .collect::<Vec<_>>();
+        let statuses = self
+            .database
+            .list_plugin_installation_statuses_by_ids(&candidate_ids)
+            .await?;
+
+        let select_from_tier =
+            |want_installed: bool, want_enabled: bool| -> Option<DiscoveredPlugin> {
+                let mut first_match: Option<&DiscoveredPlugin> = None;
+                for plugin in &candidates {
+                    let status = statuses.get(&plugin.manifest.id).copied();
+                    let installed = status.is_some();
+                    let enabled = status == Some(true);
+                    if installed == want_installed && enabled == want_enabled {
+                        if plugin.manifest.id == preferred_id {
+                            return Some((*plugin).clone());
+                        }
+                        if first_match.is_none() {
+                            first_match = Some(*plugin);
+                        }
+                    }
+                }
+                first_match.cloned()
+            };
+
+        if let Some(plugin) = select_from_tier(true, true) {
+            return Ok(Some((plugin, true, true)));
+        }
+        if let Some(plugin) = select_from_tier(true, false) {
+            return Ok(Some((plugin, true, false)));
+        }
+        if let Some(plugin) = select_from_tier(false, false) {
+            return Ok(Some((plugin, false, false)));
+        }
+        Ok(None)
+    }
+
+    async fn resolve_danmaku_manual_match_candidate(
+        &self,
+        catalog: &PluginCatalog,
+    ) -> Result<Option<(DiscoveredPlugin, bool, bool)>, PluginServiceError> {
+        if let Some((plugin, installed, enabled)) = self
+            .resolve_capability_candidate(catalog, DANMAKU_PLUGIN_ID, |plugin| {
+                is_danmaku_plugin(plugin) && declares_danmaku_manual_match(&plugin.manifest)
+            })
+            .await?
+            && installed
+            && enabled
+        {
+            return Ok(Some((plugin, installed, enabled)));
+        }
+        self.resolve_capability_candidate(catalog, DANMAKU_PLUGIN_ID, is_danmaku_plugin)
+            .await
+    }
+
+    pub async fn active_data_migration_config_values(
+        &self,
+    ) -> Result<Map<String, Value>, PluginServiceError> {
+        let catalog = self.catalog_snapshot().await;
+        let (plugin, _, _) = self
+            .resolve_capability_candidate(
+                &catalog,
+                EMBY_MIGRATION_PLUGIN_ID,
+                is_data_migration_plugin,
+            )
+            .await?
+            .ok_or_else(|| {
+                PluginServiceError::UnknownPlugin(EMBY_MIGRATION_PLUGIN_ID.to_owned())
+            })?;
+        self.plugin_config_values(&plugin.manifest.id).await
+    }
+
     pub async fn call_migration(
         &self,
         method: &str,
         params: Value,
     ) -> Result<Value, PluginServiceError> {
         let catalog = self.catalog_snapshot().await;
-        let plugin = catalog.get(EMBY_MIGRATION_PLUGIN_ID).ok_or_else(|| {
-            PluginServiceError::UnknownPlugin(EMBY_MIGRATION_PLUGIN_ID.to_owned())
-        })?;
-        if !is_data_migration_plugin(plugin) {
-            return Err(PluginServiceError::Unavailable(
-                EMBY_MIGRATION_PLUGIN_ID.to_owned(),
-            ));
-        }
-        let (installed, enabled) = self.plugin_state(EMBY_MIGRATION_PLUGIN_ID).await?;
+        let (plugin, installed, enabled) = self
+            .resolve_capability_candidate(
+                &catalog,
+                EMBY_MIGRATION_PLUGIN_ID,
+                is_data_migration_plugin,
+            )
+            .await?
+            .ok_or_else(|| {
+                PluginServiceError::UnknownPlugin(EMBY_MIGRATION_PLUGIN_ID.to_owned())
+            })?;
+        let plugin_id = &plugin.manifest.id;
         if !installed || !enabled {
-            return Err(PluginServiceError::Unavailable(
-                EMBY_MIGRATION_PLUGIN_ID.to_owned(),
-            ));
+            return Err(PluginServiceError::Unavailable(plugin_id.clone()));
         }
         let value = self
             .supervisor
-            .call_without_config_access(EMBY_MIGRATION_PLUGIN_ID, method, params)
+            .call_without_config_access(plugin_id, method, params)
             .await
             .map_err(PluginServiceError::Runtime)?;
         if serde_json::to_vec(&value)
@@ -1084,28 +1234,21 @@ impl PluginService {
             return Err(PluginServiceError::InvalidResponse);
         }
         let catalog = self.catalog_snapshot().await;
-        let plugin = catalog
-            .get(DANMAKU_PLUGIN_ID)
+        let (plugin, installed, enabled) = self
+            .resolve_capability_candidate(&catalog, DANMAKU_PLUGIN_ID, is_danmaku_plugin)
+            .await?
             .ok_or_else(|| PluginServiceError::UnknownPlugin(DANMAKU_PLUGIN_ID.to_owned()))?;
-        if !is_danmaku_plugin(plugin) {
-            return Err(PluginServiceError::Unavailable(
-                DANMAKU_PLUGIN_ID.to_owned(),
-            ));
-        }
-        let (installed, enabled) = self.plugin_state(DANMAKU_PLUGIN_ID).await?;
+        let plugin_id = plugin.manifest.id.clone();
         if !installed || !enabled {
-            return Err(PluginServiceError::Unavailable(
-                DANMAKU_PLUGIN_ID.to_owned(),
-            ));
+            return Err(PluginServiceError::Unavailable(plugin_id));
         }
-        let view = self.dynamic_view(plugin, installed, enabled).await?;
+        let view = self.dynamic_view(&plugin, installed, enabled).await?;
         if !view.available {
-            return Err(PluginServiceError::Unavailable(
-                DANMAKU_PLUGIN_ID.to_owned(),
-            ));
+            return Err(PluginServiceError::Unavailable(plugin_id));
         }
         let value = self
             .call_danmaku_rpc(
+                &plugin_id,
                 DANMAKU_MATCH_METHOD,
                 serde_json::to_value(DanmakuMatchRpcRequest {
                     file_name: file_name.to_owned(),
@@ -1133,18 +1276,17 @@ impl PluginService {
 
     pub async fn has_available_danmaku(&self) -> Result<bool, PluginServiceError> {
         let catalog = self.catalog_snapshot().await;
-        let Some(plugin) = catalog.get(DANMAKU_PLUGIN_ID) else {
+        let Some((plugin, installed, enabled)) = self
+            .resolve_capability_candidate(&catalog, DANMAKU_PLUGIN_ID, is_danmaku_plugin)
+            .await?
+        else {
             return Ok(false);
         };
-        if !is_danmaku_plugin(plugin) {
-            return Ok(false);
-        }
-        let (installed, enabled) = self.plugin_state(DANMAKU_PLUGIN_ID).await?;
         if !installed || !enabled {
             return Ok(false);
         }
         Ok(self
-            .dynamic_view(plugin, installed, enabled)
+            .dynamic_view(&plugin, installed, enabled)
             .await?
             .available)
     }
@@ -1160,20 +1302,16 @@ impl PluginService {
     /// because the answer only decides whether an optional interface is exposed.
     pub async fn danmaku_manual_match_supported(&self) -> bool {
         let catalog = self.catalog_snapshot().await;
-        let Some(plugin) = catalog.get(DANMAKU_PLUGIN_ID) else {
+        let Ok(Some((plugin, installed, enabled))) =
+            self.resolve_danmaku_manual_match_candidate(&catalog).await
+        else {
             return false;
         };
-        if !declares_danmaku_manual_match(&plugin.manifest) {
-            return false;
-        }
-        let Ok((installed, enabled)) = self.plugin_state(DANMAKU_PLUGIN_ID).await else {
-            return false;
-        };
-        if !installed || !enabled {
+        if !declares_danmaku_manual_match(&plugin.manifest) || !installed || !enabled {
             return false;
         }
         matches!(
-            self.dynamic_view(plugin, installed, enabled).await,
+            self.dynamic_view(&plugin, installed, enabled).await,
             Ok(view) if view.available
         )
     }
@@ -1198,10 +1336,12 @@ impl PluginService {
                 "danmaku search needs a 1-200 character query and a 1-50 limit",
             )
         })?;
-        self.require_danmaku_manual_match_plugin().await?;
+        let plugin_id = self.require_danmaku_manual_match_plugin().await?;
         let params =
             serde_json::to_value(&request).map_err(|_| PluginServiceError::InvalidResponse)?;
-        let value = self.call_danmaku_rpc(DANMAKU_SEARCH_METHOD, params).await?;
+        let value = self
+            .call_danmaku_rpc(&plugin_id, DANMAKU_SEARCH_METHOD, params)
+            .await?;
         DanmakuSearchResult::from_value(value, request.limit)
             .map_err(|_| PluginServiceError::InvalidResponse)
     }
@@ -1226,10 +1366,12 @@ impl PluginService {
                 "danmaku fetch needs a 1-64 character provider label and a 1-128 character episode id",
             )
         })?;
-        self.require_danmaku_manual_match_plugin().await?;
+        let plugin_id = self.require_danmaku_manual_match_plugin().await?;
         let params =
             serde_json::to_value(&request).map_err(|_| PluginServiceError::InvalidResponse)?;
-        let value = self.call_danmaku_rpc(DANMAKU_FETCH_METHOD, params).await?;
+        let value = self
+            .call_danmaku_rpc(&plugin_id, DANMAKU_FETCH_METHOD, params)
+            .await?;
         let result = DanmakuFetchResult::from_value(value)
             .map_err(|_| PluginServiceError::InvalidResponse)?;
         result
@@ -1245,16 +1387,13 @@ impl PluginService {
     /// application service, which must not report an unconfigured plugin as "not supported".
     pub(crate) async fn require_danmaku_manual_match_plugin(
         &self,
-    ) -> Result<(), PluginServiceError> {
+    ) -> Result<String, PluginServiceError> {
         let catalog = self.catalog_snapshot().await;
-        let plugin = catalog
-            .get(DANMAKU_PLUGIN_ID)
+        let (plugin, installed, enabled) = self
+            .resolve_danmaku_manual_match_candidate(&catalog)
+            .await?
             .ok_or_else(|| PluginServiceError::UnknownPlugin(DANMAKU_PLUGIN_ID.to_owned()))?;
-        if !is_danmaku_plugin(plugin) {
-            return Err(PluginServiceError::Unavailable(
-                DANMAKU_PLUGIN_ID.to_owned(),
-            ));
-        }
+        let plugin_id = plugin.manifest.id.clone();
         for capability in [DANMAKU_SEARCH_CAPABILITY, DANMAKU_FETCH_CAPABILITY] {
             if !plugin
                 .manifest
@@ -1265,22 +1404,17 @@ impl PluginService {
                 return Err(PluginServiceError::Unsupported(capability));
             }
         }
-        let (installed, enabled) = self.plugin_state(DANMAKU_PLUGIN_ID).await?;
         if !installed || !enabled {
-            return Err(PluginServiceError::Unavailable(
-                DANMAKU_PLUGIN_ID.to_owned(),
-            ));
+            return Err(PluginServiceError::Unavailable(plugin_id));
         }
-        let view = self.dynamic_view(plugin, installed, enabled).await?;
+        let view = self.dynamic_view(&plugin, installed, enabled).await?;
         if !view.configured {
             return Err(PluginServiceError::InvalidConfig);
         }
         if !view.available {
-            return Err(PluginServiceError::Unavailable(
-                DANMAKU_PLUGIN_ID.to_owned(),
-            ));
+            return Err(PluginServiceError::Unavailable(plugin_id));
         }
-        Ok(())
+        Ok(plugin_id)
     }
 
     /// One danmaku RPC with the host deadline applied.
@@ -1290,16 +1424,12 @@ impl PluginService {
     /// `InvalidResponse` (`PLUGIN_INVALID_RESPONSE`) instead of the unavailable/runtime bucket.
     pub(super) async fn call_danmaku_rpc(
         &self,
+        plugin_id: &str,
         method: &'static str,
         params: Value,
     ) -> Result<Value, PluginServiceError> {
         self.supervisor
-            .call_isolated_with_timeout(
-                DANMAKU_PLUGIN_ID,
-                method,
-                params,
-                self.danmaku_call_timeout,
-            )
+            .call_isolated_with_timeout(plugin_id, method, params, self.danmaku_call_timeout)
             .await
             .map_err(|error| {
                 if error.is_oversized_response() {
@@ -1530,24 +1660,24 @@ impl PluginService {
         let mut stored_values = self.read_plugin_config(&plugin_id).await?;
         stored_values.extend(values);
         let values = merge_default_config_values(&fields, stored_values);
-        let mut values = normalize_plugin_config_for_fields(&plugin_id, &fields, values);
+        let mut values = normalize_plugin_config_for_fields(plugin, &fields, values);
         if is_chapter_detector_plugin(plugin) {
             values.remove("libraryIds");
         }
         let values = validate_config_values(&fields, &values)?;
-        validate_dynamic_plugin_config(&plugin_id, &values)?;
-        if plugin_id == MEDIA_INFO_PLUGIN_ID {
+        validate_dynamic_plugin_config(plugin, &values)?;
+        if is_media_probe_plugin(plugin) {
             media_info_schedule(&values)?;
-        } else if plugin_id == DANMAKU_PLUGIN_ID {
+        } else if is_danmaku_plugin(plugin) {
             danmaku_schedule(&values)?;
         } else if is_chapter_detector_plugin(plugin) {
-            chapter_detector_settings_from_values(&plugin_id, &fields, &values)?;
+            chapter_detector_settings_from_values(plugin, &fields, &values)?;
         }
         self.write_plugin_config(&plugin_id, &values).await?;
         if is_login_background_plugin(plugin) {
             self.request_login_background_refresh();
         }
-        if plugin_id == MEDIA_INFO_PLUGIN_ID {
+        if is_media_probe_plugin(plugin) {
             self.sync_media_info_scheduled_task().await?;
         } else if is_chapter_detector_plugin(plugin) {
             self.sync_chapter_detection_scheduled_tasks().await?;
@@ -1592,9 +1722,9 @@ impl PluginService {
 
         let mut values =
             merge_default_config_values(&fields, self.read_plugin_config(&plugin_id).await?);
-        values = normalize_plugin_config_for_fields(&plugin_id, &fields, values);
+        values = normalize_plugin_config_for_fields(plugin, &fields, values);
         values = validate_config_values(&fields, &values)?;
-        validate_dynamic_plugin_config(&plugin_id, &values)?;
+        validate_dynamic_plugin_config(plugin, &values)?;
 
         let assets = LoginBackgroundAssetStore::new(self.config_dir.clone());
         let uploaded = assets
@@ -1606,7 +1736,7 @@ impl PluginService {
             Value::String(uploaded.asset_id.clone()),
         );
         let values = match validate_config_values(&fields, &values).and_then(|values| {
-            validate_dynamic_plugin_config(&plugin_id, &values)?;
+            validate_dynamic_plugin_config(plugin, &values)?;
             Ok(values)
         }) {
             Ok(values) => values,
@@ -1641,36 +1771,40 @@ impl PluginService {
             .ok_or_else(|| PluginServiceError::UnknownPlugin(plugin_id.clone()))?;
         let fields = self.config_fields_for_plugin(plugin).await?;
         let values = normalize_plugin_config_for_fields(
-            &plugin_id,
+            plugin,
             &fields,
             merge_default_config_values(&fields, self.read_plugin_config(&plugin_id).await?),
         );
         let values = validate_config_values(&fields, &values)?;
-        validate_dynamic_plugin_config(&plugin_id, &values)?;
+        validate_dynamic_plugin_config(plugin, &values)?;
         Ok(values)
     }
 
     pub async fn danmaku_settings(&self) -> Result<DanmakuSettings, PluginServiceError> {
         let catalog = self.catalog_snapshot().await;
-        let plugin = catalog
-            .get(DANMAKU_PLUGIN_ID)
+        let (plugin, _, _) = self
+            .resolve_capability_candidate(&catalog, DANMAKU_PLUGIN_ID, is_danmaku_plugin)
+            .await?
             .ok_or_else(|| PluginServiceError::UnknownPlugin(DANMAKU_PLUGIN_ID.to_owned()))?;
-        let fields = self.config_fields_for_plugin(plugin).await?;
+        let plugin_id = &plugin.manifest.id;
+        let fields = self.config_fields_for_plugin(&plugin).await?;
         let values = normalize_plugin_config_for_fields(
-            DANMAKU_PLUGIN_ID,
+            &plugin,
             &fields,
-            merge_default_config_values(&fields, self.read_plugin_config(DANMAKU_PLUGIN_ID).await?),
+            merge_default_config_values(&fields, self.read_plugin_config(plugin_id).await?),
         );
         let values = validate_config_values(&fields, &values)?;
-        validate_dynamic_plugin_config(DANMAKU_PLUGIN_ID, &values)?;
-        let library_ids = values
-            .get("libraryIds")
-            .and_then(Value::as_array)
-            .ok_or(PluginServiceError::InvalidConfig)?
-            .iter()
-            .filter_map(Value::as_str)
-            .map(str::to_owned)
-            .collect();
+        validate_dynamic_plugin_config(&plugin, &values)?;
+        let declares_library_ids = fields.iter().any(|field| field.key == "libraryIds");
+        let library_ids = match values.get("libraryIds").and_then(Value::as_array) {
+            Some(ids) => ids
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect(),
+            None if !declares_library_ids => Vec::new(),
+            None => return Err(PluginServiceError::InvalidConfig),
+        };
         Ok(DanmakuSettings {
             library_ids,
             match_original_filename: values
@@ -1701,22 +1835,21 @@ impl PluginService {
         let schedule = schedule.trim();
         validate_cron(schedule).map_err(|_| PluginServiceError::InvalidConfig)?;
         let catalog = self.catalog_snapshot().await;
-        let plugin = catalog
-            .get(DANMAKU_PLUGIN_ID)
+        let (plugin, _, _) = self
+            .resolve_capability_candidate(&catalog, DANMAKU_PLUGIN_ID, is_danmaku_plugin)
+            .await?
             .ok_or_else(|| PluginServiceError::UnknownPlugin(DANMAKU_PLUGIN_ID.to_owned()))?;
-        let fields = self.config_fields_for_plugin(plugin).await?;
+        let plugin_id = &plugin.manifest.id;
+        let fields = self.config_fields_for_plugin(&plugin).await?;
         let mut values = merge_default_config_values(
             &fields,
-            normalize_plugin_config(
-                DANMAKU_PLUGIN_ID,
-                self.read_plugin_config(DANMAKU_PLUGIN_ID).await?,
-            ),
+            normalize_plugin_config(plugin_id, self.read_plugin_config(plugin_id).await?),
         );
         values.insert("schedule".to_owned(), Value::String(schedule.to_owned()));
         let values = validate_config_values(&fields, &values)?;
-        validate_dynamic_plugin_config(DANMAKU_PLUGIN_ID, &values)?;
+        validate_dynamic_plugin_config(&plugin, &values)?;
         danmaku_schedule(&values)?;
-        self.write_plugin_config(DANMAKU_PLUGIN_ID, &values).await?;
+        self.write_plugin_config(plugin_id, &values).await?;
         self.sync_manifest_scheduled_tasks().await
     }
 
@@ -1727,22 +1860,20 @@ impl PluginService {
         let schedule = schedule.trim();
         validate_cron(schedule).map_err(|_| PluginServiceError::InvalidConfig)?;
         let catalog = self.catalog_snapshot().await;
-        let plugin = catalog
-            .get(MEDIA_INFO_PLUGIN_ID)
+        let (plugin, _, _) = self
+            .resolve_capability_candidate(&catalog, MEDIA_INFO_PLUGIN_ID, is_media_probe_plugin)
+            .await?
             .ok_or_else(|| PluginServiceError::UnknownPlugin(MEDIA_INFO_PLUGIN_ID.to_owned()))?;
-        let fields = self.config_fields_for_plugin(plugin).await?;
+        let plugin_id = &plugin.manifest.id;
+        let fields = self.config_fields_for_plugin(&plugin).await?;
         let mut values = merge_default_config_values(
             &fields,
-            normalize_plugin_config(
-                MEDIA_INFO_PLUGIN_ID,
-                self.read_plugin_config(MEDIA_INFO_PLUGIN_ID).await?,
-            ),
+            normalize_plugin_config(plugin_id, self.read_plugin_config(plugin_id).await?),
         );
         values.insert("schedule".to_owned(), Value::String(schedule.to_owned()));
         let values = validate_config_values(&fields, &values)?;
         media_info_schedule(&values)?;
-        self.write_plugin_config(MEDIA_INFO_PLUGIN_ID, &values)
-            .await?;
+        self.write_plugin_config(plugin_id, &values).await?;
         self.sync_media_info_scheduled_task().await
     }
 
@@ -1768,7 +1899,7 @@ impl PluginService {
         );
         values.insert("schedule".to_owned(), Value::String(schedule.to_owned()));
         let values = validate_config_values(&fields, &values)?;
-        chapter_detector_settings_from_values(&plugin_id, &fields, &values)?;
+        chapter_detector_settings_from_values(plugin, &fields, &values)?;
         self.write_plugin_config(&plugin_id, &values).await?;
         self.sync_chapter_detection_scheduled_tasks().await
     }
@@ -1805,59 +1936,73 @@ impl PluginService {
         );
         values.insert(schedule_key, Value::String(schedule.to_owned()));
         let values = validate_config_values(&fields, &values)?;
-        validate_dynamic_plugin_config(&plugin_id, &values)?;
+        validate_dynamic_plugin_config(plugin, &values)?;
         self.write_plugin_config(&plugin_id, &values).await?;
         self.sync_manifest_scheduled_tasks().await
     }
 
     pub async fn media_info_settings(&self) -> Result<MediaInfoSettings, PluginServiceError> {
         let catalog = self.catalog_snapshot().await;
-        let plugin = catalog
-            .get(MEDIA_INFO_PLUGIN_ID)
+        let (plugin, _, _) = self
+            .resolve_capability_candidate(&catalog, MEDIA_INFO_PLUGIN_ID, is_media_probe_plugin)
+            .await?
             .ok_or_else(|| PluginServiceError::UnknownPlugin(MEDIA_INFO_PLUGIN_ID.to_owned()))?;
+        self.media_info_settings_for_plugin(&plugin).await
+    }
+
+    async fn media_info_settings_for_plugin(
+        &self,
+        plugin: &DiscoveredPlugin,
+    ) -> Result<MediaInfoSettings, PluginServiceError> {
         let fields = self.config_fields_for_plugin(plugin).await?;
         let values = merge_default_config_values(
             &fields,
-            self.read_plugin_config(MEDIA_INFO_PLUGIN_ID).await?,
+            self.read_plugin_config(&plugin.manifest.id).await?,
         );
         let values = validate_config_values(&fields, &values)?;
-        let library_ids = values
-            .get("libraryIds")
-            .and_then(Value::as_array)
-            .ok_or(PluginServiceError::InvalidConfig)?
-            .iter()
-            .map(|value| {
-                value
-                    .as_str()
-                    .ok_or(PluginServiceError::InvalidConfig)
-                    .and_then(|value| {
-                        value
-                            .parse::<LibraryId>()
-                            .map_err(|_| PluginServiceError::InvalidConfig)
-                    })
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        let existing_info_policy = values
+        let declares_field = |key: &str| fields.iter().any(|field| field.key == key);
+        let library_ids = match values.get("libraryIds").and_then(Value::as_array) {
+            Some(ids) => ids
+                .iter()
+                .map(|value| {
+                    value
+                        .as_str()
+                        .ok_or(PluginServiceError::InvalidConfig)
+                        .and_then(|value| {
+                            value
+                                .parse::<LibraryId>()
+                                .map_err(|_| PluginServiceError::InvalidConfig)
+                        })
+                })
+                .collect::<Result<Vec<_>, _>>()?,
+            None if !declares_field("libraryIds") => Vec::new(),
+            None => return Err(PluginServiceError::InvalidConfig),
+        };
+        let include_ready = match values
             .get(MEDIA_INFO_EXISTING_INFO_POLICY_KEY)
             .and_then(Value::as_str)
-            .ok_or(PluginServiceError::InvalidConfig)?;
-        let include_ready = match existing_info_policy {
-            MEDIA_INFO_EXISTING_INFO_POLICY_SKIP => false,
-            MEDIA_INFO_EXISTING_INFO_POLICY_OVERWRITE => true,
+        {
+            Some(MEDIA_INFO_EXISTING_INFO_POLICY_SKIP) => false,
+            Some(MEDIA_INFO_EXISTING_INFO_POLICY_OVERWRITE) => true,
+            None if !declares_field(MEDIA_INFO_EXISTING_INFO_POLICY_KEY) => false,
             _ => return Err(PluginServiceError::InvalidConfig),
+        };
+        let concurrency = match values.get("concurrency").and_then(Value::as_i64) {
+            Some(concurrency) => concurrency,
+            None if !declares_field("concurrency") => 2,
+            None => return Err(PluginServiceError::InvalidConfig),
+        };
+        let write_sidecars = match values.get("writeSidecars").and_then(Value::as_bool) {
+            Some(write_sidecars) => write_sidecars,
+            None if !declares_field("writeSidecars") => true,
+            None => return Err(PluginServiceError::InvalidConfig),
         };
         let schedule = media_info_schedule(&values)?;
         Ok(MediaInfoSettings {
             library_ids,
-            concurrency: values
-                .get("concurrency")
-                .and_then(Value::as_i64)
-                .ok_or(PluginServiceError::InvalidConfig)?,
+            concurrency,
             include_ready,
-            write_sidecars: values
-                .get("writeSidecars")
-                .and_then(Value::as_bool)
-                .ok_or(PluginServiceError::InvalidConfig)?,
+            write_sidecars,
             media_info_enabled: optional_bool_config(&values, "mediaInfoEnabled", true)?,
             thumbnail_enabled: optional_bool_config(&values, "thumbnailEnabled", false)?,
             thumbnail_position_percent: optional_i64_config(
@@ -1874,11 +2019,17 @@ impl PluginService {
     pub async fn enabled_media_info_settings(
         &self,
     ) -> Result<Option<MediaInfoSettings>, PluginServiceError> {
-        let (installed, enabled) = self.plugin_state(MEDIA_INFO_PLUGIN_ID).await?;
+        let catalog = self.catalog_snapshot().await;
+        let Some((plugin, installed, enabled)) = self
+            .resolve_capability_candidate(&catalog, MEDIA_INFO_PLUGIN_ID, is_media_probe_plugin)
+            .await?
+        else {
+            return Ok(None);
+        };
         if !installed || !enabled {
             return Ok(None);
         }
-        self.media_info_settings().await.map(Some)
+        self.media_info_settings_for_plugin(&plugin).await.map(Some)
     }
 
     pub async fn chapter_detector_settings(
@@ -1897,7 +2048,7 @@ impl PluginService {
         stored_values.remove("libraryIds");
         let values =
             merge_default_config_values(&fields, normalize_plugin_config(plugin_id, stored_values));
-        chapter_detector_settings_from_values(plugin_id, &fields, &values)
+        chapter_detector_settings_from_values(plugin, &fields, &values)
     }
 
     pub async fn enabled_chapter_detector_settings(
@@ -2018,29 +2169,30 @@ impl PluginService {
     }
 
     pub async fn sync_media_info_scheduled_task(&self) -> Result<(), PluginServiceError> {
-        let (installed, enabled) = self.plugin_state(MEDIA_INFO_PLUGIN_ID).await?;
+        let catalog = self.catalog_snapshot().await;
+        let Some((plugin, installed, enabled)) = self
+            .resolve_capability_candidate(&catalog, MEDIA_INFO_PLUGIN_ID, is_media_probe_plugin)
+            .await?
+        else {
+            self.database.disable_strm_media_info_task().await?;
+            return Ok(());
+        };
         if !installed {
             self.database.disable_strm_media_info_task().await?;
             return Ok(());
         }
-        let catalog = self.catalog_snapshot().await;
-        let plugin = catalog
-            .get(MEDIA_INFO_PLUGIN_ID)
-            .ok_or_else(|| PluginServiceError::UnknownPlugin(MEDIA_INFO_PLUGIN_ID.to_owned()))?;
-        let fields = self.config_fields_for_plugin(plugin).await?;
+        let plugin_id = &plugin.manifest.id;
+        let fields = self.config_fields_for_plugin(&plugin).await?;
         let values = merge_default_config_values(
             &fields,
-            normalize_plugin_config(
-                MEDIA_INFO_PLUGIN_ID,
-                self.read_plugin_config(MEDIA_INFO_PLUGIN_ID).await?,
-            ),
+            normalize_plugin_config(plugin_id, self.read_plugin_config(plugin_id).await?),
         );
         let schedule = media_info_schedule(&values)
             .unwrap_or_else(|_| DEFAULT_STRM_MEDIA_INFO_SCHEDULE.to_owned());
         let configured = validate_config_values(&fields, &values).is_ok()
-            && self.media_info_settings().await.is_ok();
+            && self.media_info_settings_for_plugin(&plugin).await.is_ok();
         self.database
-            .upsert_strm_media_info_task(&schedule, enabled && configured)
+            .upsert_strm_media_info_task(plugin_id, &schedule, enabled && configured)
             .await?;
         Ok(())
     }
@@ -2092,7 +2244,7 @@ impl PluginService {
                 normalize_plugin_config(plugin_id, self.read_plugin_config(plugin_id).await?),
             );
             let config_valid = validate_config_values(&fields, &values).is_ok()
-                && validate_dynamic_plugin_config(plugin_id, &values).is_ok();
+                && validate_dynamic_plugin_config(plugin, &values).is_ok();
             self.database
                 .disable_plugin_scheduled_tasks(plugin_id, &task_types)
                 .await?;
@@ -2177,9 +2329,7 @@ impl PluginService {
         libraries: Option<&[StoredLibrary]>,
     ) -> Result<Vec<PluginConfigField>, PluginServiceError> {
         let mut fields = plugin.manifest.config_fields.clone();
-        if plugin.manifest.id == MEDIA_INFO_PLUGIN_ID
-            && !fields.iter().any(|field| field.key == "schedule")
-        {
+        if is_media_probe_plugin(plugin) && !fields.iter().any(|field| field.key == "schedule") {
             // Older STRM media-info manifests predate host-managed scheduling. Keep their
             // persisted configuration editable from the task page and migrate the schedule
             // into the same plugin config file when it is first changed.
@@ -2348,27 +2498,18 @@ impl PluginService {
         user_agent: Option<&str>,
     ) -> Result<MediaProbeOutput, PluginServiceError> {
         let catalog = self.catalog_snapshot().await;
-        let plugin = catalog
-            .get(MEDIA_INFO_PLUGIN_ID)
+        let (plugin, installed, enabled) = self
+            .resolve_capability_candidate(&catalog, MEDIA_INFO_PLUGIN_ID, is_media_probe_plugin)
+            .await?
             .ok_or_else(|| PluginServiceError::UnknownPlugin(MEDIA_INFO_PLUGIN_ID.to_owned()))?;
-        if !plugin
-            .manifest
-            .capabilities
-            .iter()
-            .any(|capability| capability == MEDIA_PROBE_CAPABILITY)
-            || !self
-                .database
-                .is_plugin_installed(MEDIA_INFO_PLUGIN_ID)
-                .await?
-        {
-            return Err(PluginServiceError::Unavailable(
-                MEDIA_INFO_PLUGIN_ID.to_owned(),
-            ));
+        let plugin_id = &plugin.manifest.id;
+        if !installed || !enabled {
+            return Err(PluginServiceError::Unavailable(plugin_id.clone()));
         }
         let value = self
             .supervisor
             .call_isolated_with_timeout(
-                MEDIA_INFO_PLUGIN_ID,
+                plugin_id,
                 "media.probe",
                 media_probe_params(
                     url,
@@ -2819,7 +2960,7 @@ impl PluginService {
             stored_values.remove("libraryIds");
         }
         let config_values = normalize_plugin_config_for_fields(
-            &plugin.manifest.id,
+            plugin,
             &config_fields,
             merge_default_config_values(&config_fields, stored_values),
         );
@@ -2830,7 +2971,7 @@ impl PluginService {
         let configured = is_notification_plugin(plugin)
             || config_fields.is_empty()
             || (validate_config_values(&config_fields, &config_values).is_ok()
-                && validate_dynamic_plugin_config(&plugin.manifest.id, &config_values).is_ok());
+                && validate_dynamic_plugin_config(plugin, &config_values).is_ok());
         let enabled = installed && enabled && !disabled_by_other_ip_provider;
         let available = enabled && configured;
         Ok(PluginView {
@@ -3051,15 +3192,15 @@ pub(super) fn canonical_tmdb_language_value(
 }
 
 pub(super) fn normalize_plugin_config_for_fields(
-    plugin_id: &str,
+    plugin: &DiscoveredPlugin,
     fields: &[PluginConfigField],
     values: Map<String, Value>,
 ) -> Map<String, Value> {
-    let mut values = normalize_plugin_config(plugin_id, values);
-    if plugin_id == TMDB_PLUGIN_ID {
+    let mut values = normalize_plugin_config(&plugin.manifest.id, values);
+    if plugin.manifest.id == TMDB_PLUGIN_ID {
         normalize_tmdb_language_values(&mut values, fields);
     }
-    if plugin_id != DANMAKU_PLUGIN_ID {
+    if !is_danmaku_plugin(plugin) {
         return values;
     }
     let Some(field) = fields.iter().find(|field| field.key == "libraryIds") else {
@@ -3077,10 +3218,18 @@ pub(super) fn normalize_plugin_config_for_fields(
 }
 
 pub(super) fn validate_dynamic_plugin_config(
-    plugin_id: &str,
+    plugin: &DiscoveredPlugin,
     values: &Map<String, Value>,
 ) -> Result<(), PluginServiceError> {
-    if plugin_id != DANMAKU_PLUGIN_ID {
+    if !is_danmaku_plugin(plugin) {
+        return Ok(());
+    }
+    if !plugin
+        .manifest
+        .config_fields
+        .iter()
+        .any(|field| field.key == "providerBaseUrl")
+    {
         return Ok(());
     }
     let provider_url = values
@@ -3125,12 +3274,12 @@ pub(super) fn danmaku_schedule(values: &Map<String, Value>) -> Result<String, Pl
 }
 
 pub(super) fn chapter_detector_settings_from_values(
-    plugin_id: &str,
+    plugin: &DiscoveredPlugin,
     fields: &[PluginConfigField],
     values: &Map<String, Value>,
 ) -> Result<ChapterDetectorSettings, PluginServiceError> {
     let values = validate_config_values(fields, values)?;
-    let default_schedule = if plugin_id == THEINTRODB_CHAPTER_SOURCE_ID {
+    let default_schedule = if is_chapter_lookup_plugin(plugin) {
         DEFAULT_ONLINE_CHAPTER_DETECTION_SCHEDULE
     } else {
         DEFAULT_CHAPTER_DETECTION_SCHEDULE

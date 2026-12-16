@@ -1392,6 +1392,7 @@ impl Database {
 
     pub(crate) async fn upsert_strm_media_info_task(
         &self,
+        plugin_id: &str,
         schedule: &str,
         is_enabled: bool,
     ) -> Result<(), StorageError> {
@@ -1405,7 +1406,7 @@ impl Database {
                 "STRM_MEDIA_INFO",
                 "STRM 媒体信息扫描",
                 "按插件配置周期扫描选定媒体库的 STRM 外部媒体信息并写入 JSON 旁车。",
-                "org.lux.strm-media-info",
+                plugin_id,
                 schedule,
                 is_enabled,
                 "{}",
@@ -1418,7 +1419,7 @@ impl Database {
              ) VALUES (
                 'GLOBAL', 'global', 'STRM_MEDIA_INFO', 'STRM 媒体信息扫描',
                 '按插件配置周期扫描选定媒体库的 STRM 外部媒体信息并写入 JSON 旁车。',
-                'PLUGIN', 'org.lux.strm-media-info', ?, ?, '{}', ?
+                'PLUGIN', ?, ?, ?, '{}', ?
              )
              ON CONFLICT(owner_type, owner_id, task_type) DO UPDATE SET
                 task_name = excluded.task_name,
@@ -1430,6 +1431,7 @@ impl Database {
                 plan_id = excluded.plan_id,
                 updated_at = unixepoch()",
         )
+        .bind(plugin_id)
         .bind(schedule)
         .bind(database_flag(is_enabled))
         .bind(&plan_id)
@@ -1453,8 +1455,7 @@ impl Database {
         self.query(
             "UPDATE scheduled_task_plans
              SET is_enabled = 0, cron_or_interval = NULL, updated_at = unixepoch()
-             WHERE scope_type = 'GLOBAL' AND task_type = 'STRM_MEDIA_INFO'
-               AND plugin_id = 'org.lux.strm-media-info'",
+             WHERE scope_type = 'GLOBAL' AND task_type = 'STRM_MEDIA_INFO'",
         )
         .execute(&mut *transaction)
         .await

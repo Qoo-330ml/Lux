@@ -48,13 +48,16 @@ use crate::{
             PLUGIN_CATEGORY_MIGRATION, PLUGIN_CATEGORY_NETWORK, PLUGIN_CATEGORY_NOTIFICATION,
             PLUGIN_CATEGORY_SCRAPER, PLUGIN_CATEGORY_UTILITY, PLUGIN_TYPE_CHAPTER_DETECTOR,
             PLUGIN_TYPE_DANMAKU, PLUGIN_TYPE_DATA_MIGRATION, PLUGIN_TYPE_IP_LOCATION,
-            PLUGIN_TYPE_LOGIN_BACKGROUND, PLUGIN_TYPE_NOTIFICATION, PLUGIN_TYPE_STRM_RESOLVER,
-            PluginConfigField, PluginConfigOption, PluginEmbyRouteRequest, PluginEmbyRouteResponse,
-            SECRET_CONFIG_FIELD_KEY, STRM_RESOLVE_CAPABILITY, STRM_RESOLVE_METHOD,
-            StrmResolveRpcRequest, StrmResolveRpcResult, StrmResolveStatus,
-            declares_danmaku_manual_match, is_valid_login_background_asset_id,
+            PLUGIN_TYPE_LOGIN_BACKGROUND, PLUGIN_TYPE_MEDIA_PROBE, PLUGIN_TYPE_NOTIFICATION,
+            PLUGIN_TYPE_STRM_RESOLVER, PluginConfigField, PluginConfigOption,
+            PluginEmbyRouteRequest, PluginEmbyRouteResponse, SECRET_CONFIG_FIELD_KEY,
+            STRM_RESOLVE_CAPABILITY, STRM_RESOLVE_METHOD, StrmResolveRpcRequest,
+            StrmResolveRpcResult, StrmResolveStatus, declares_danmaku_manual_match,
+            is_valid_login_background_asset_id,
         },
-        plugin_runtime::{DiscoveredPlugin, PluginCatalog, PluginRuntimeError, PluginSupervisor},
+        plugin_runtime::{
+            DiscoveredPlugin, PluginCatalog, PluginLogEntry, PluginRuntimeError, PluginSupervisor,
+        },
         plugin_store::{
             PluginStore, PluginStoreEntry, PluginStoreError, PluginStoreIndex, is_newer_version,
             merge_catalogs,
@@ -508,6 +511,16 @@ fn is_strm_resolver_plugin(plugin: &DiscoveredPlugin) -> bool {
             .capabilities
             .iter()
             .any(|capability| capability == STRM_RESOLVE_CAPABILITY)
+}
+
+fn is_media_probe_plugin(plugin: &DiscoveredPlugin) -> bool {
+    plugin.manifest.plugin_type == PLUGIN_TYPE_MEDIA_PROBE
+        && plugin.manifest.category == PLUGIN_CATEGORY_MEDIA
+        && plugin
+            .manifest
+            .capabilities
+            .iter()
+            .any(|capability| capability == MEDIA_PROBE_CAPABILITY)
 }
 
 fn is_danmaku_plugin(plugin: &DiscoveredPlugin) -> bool {

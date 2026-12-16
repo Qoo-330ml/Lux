@@ -46,6 +46,10 @@ pub(super) fn api_routes() -> Router<ReadyAppState> {
             post(admin_run_plugin),
         )
         .route(
+            "/api/v1/admin/plugins/{plugin_id}/logs",
+            get(admin_plugin_logs),
+        )
+        .route(
             "/api/v1/admin/plugin-store",
             get(admin_plugin_store).put(admin_update_plugin_store),
         )
@@ -320,7 +324,7 @@ pub(crate) async fn admin_uninstall_plugin(
         return *response;
     }
     let plugins = state.plugins();
-    if is_strm_media_info_plugin(&plugin_id)
+    if plugins.is_media_probe_plugin(&plugin_id).await
         && let Err(error) = state.strm_probe().cancel_active_jobs().await
     {
         tracing::error!(%error, "STRM probe jobs could not be cancelled before plugin uninstall");
@@ -358,7 +362,8 @@ pub(crate) async fn admin_update_plugin_enabled(
         return *response;
     }
     let plugins = state.plugins();
-    if is_strm_media_info_plugin(&plugin_id)
+    let is_media_probe = plugins.is_media_probe_plugin(&plugin_id).await;
+    if is_media_probe
         && !request.enabled
         && let Err(error) = state.strm_probe().cancel_active_jobs().await
     {
@@ -366,7 +371,7 @@ pub(crate) async fn admin_update_plugin_enabled(
     }
     match plugins.set_enabled(&plugin_id, request.enabled).await {
         Ok(plugin) => {
-            if is_strm_media_info_plugin(&plugin_id) {
+            if is_media_probe {
                 let service = state.strm_probe();
                 if request.enabled {
                     service.schedule_configured_jobs_when_available();
@@ -412,7 +417,7 @@ pub(crate) async fn admin_update_plugin_config(
         return *response;
     }
     let plugins = state.plugins();
-    let is_strm_media_info = is_strm_media_info_plugin(&plugin_id);
+    let is_strm_media_info = plugins.is_media_probe_plugin(&plugin_id).await;
     let previous_library_ids = if is_strm_media_info {
         configured_media_info_library_ids(plugins).await
     } else {
@@ -455,13 +460,6 @@ pub(crate) async fn admin_update_plugin_config(
         }
         Err(error) => plugin_error(&headers, error),
     }
-}
-
-fn is_strm_media_info_plugin(plugin_id: &str) -> bool {
-    matches!(
-        plugin_id,
-        crate::application::plugins::MEDIA_INFO_PLUGIN_ID | "org.lux.media-info"
-    )
 }
 
 async fn configured_media_info_library_ids(plugins: &PluginService) -> Option<Vec<String>> {
@@ -644,7 +642,7 @@ pub(crate) async fn admin_run_plugin(
     if let Err(response) = require_admin(&headers, &state, true).await {
         return *response;
     }
-    if plugin_id != crate::application::plugins::MEDIA_INFO_PLUGIN_ID {
+    if !state.plugins().is_media_probe_plugin(&plugin_id).await {
         return api_error(
             &headers,
             StatusCode::BAD_REQUEST,
@@ -683,6 +681,45 @@ pub(crate) async fn admin_run_plugin(
         })),
     )
         .into_response()
+}
+
+#[derive(Deserialize)]
+pub(crate) struct PluginLogsQuery {
+    #[serde(default)]
+    pub(crate) limit: Option<usize>,
+}
+
+pub(crate) async fn admin_plugin_logs(
+    headers: HeaderMap,
+    Path(plugin_id): Path<String>,
+    Query(query): Query<PluginLogsQuery>,
+    State(state): State<ReadyAppState>,
+) -> Response {
+    if let Err(response) = require_admin(&headers, &state, false).await {
+        return *response;
+    }
+    let limit = query.limit.unwrap_or(100).clamp(
+        1,
+        crate::application::plugin_runtime::MAX_PLUGIN_STDERR_LINES,
+    );
+    match state.plugins().recent_logs(&plugin_id, limit).await {
+        Ok((canonical_id, logs)) => (
+            StatusCode::OK,
+            Json(json!({
+                "pluginId": canonical_id,
+                "logs": logs
+                    .into_iter()
+                    .map(|entry| json!({
+                        "timestamp": entry.timestamp,
+                        "stream": entry.stream,
+                        "message": entry.message,
+                    }))
+                    .collect::<Vec<_>>(),
+            })),
+        )
+            .into_response(),
+        Err(error) => plugin_error(&headers, error),
+    }
 }
 
 pub(crate) fn plugin_json(plugin: &crate::application::plugins::PluginView) -> Value {

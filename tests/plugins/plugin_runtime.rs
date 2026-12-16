@@ -486,3 +486,51 @@ async fn metadata_plugins_receive_only_their_dedicated_config_path()
     supervisor.stop_all().await;
     Ok(())
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn captures_plugin_stderr_into_recent_logs_buffer() -> Result<(), Box<dyn std::error::Error>>
+{
+    use luxd::application::plugin_runtime::PluginSupervisor;
+    use std::os::unix::fs::PermissionsExt;
+
+    let root = tempdir()?;
+    let plugin = root.path().join("example");
+    fs::create_dir_all(plugin.join("binaries"))?;
+    let entrypoint = plugin.join("binaries/plugin");
+    fs::write(
+        &entrypoint,
+        b"#!/bin/sh\necho 'plugin boot diagnostic' >&2\nwhile IFS= read -r line; do id=$(printf '%s' \"$line\" | sed -n 's/.*\"id\":\"\\([^\"]*\\)\".*/\\1/p'); echo \"handled $id\" >&2; printf '{\"id\":\"%s\",\"result\":{\"ok\":true}}\\n' \"$id\"; done\n",
+    )?;
+    fs::set_permissions(&entrypoint, fs::Permissions::from_mode(0o700))?;
+    write_manifest(&plugin, "binaries/plugin");
+    write_trusted_keys(root.path());
+
+    let catalog = PluginCatalog::discover(root.path());
+    let supervisor = PluginSupervisor::new(catalog).with_config_dir(root.path().join("config"));
+    let result = supervisor
+        .call("org.lux.example", "plugin.health", json!({}))
+        .await?;
+    assert_eq!(result["ok"], true);
+
+    let mut logs = Vec::new();
+    for _ in 0..20 {
+        logs = supervisor.recent_logs("org.lux.example", 20).await;
+        if logs.len() >= 2 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    assert!(
+        logs.iter()
+            .any(|entry| entry.message == "plugin boot diagnostic"),
+        "expected boot diagnostic in logs: {logs:?}"
+    );
+    assert!(
+        logs.iter()
+            .any(|entry| entry.message.starts_with("handled ")),
+        "expected per-request stderr line in logs: {logs:?}"
+    );
+    supervisor.stop_all().await;
+    Ok(())
+}

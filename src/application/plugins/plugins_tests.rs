@@ -62,7 +62,28 @@ mod plugin_update_tests {
             ),
         ]);
 
-        let normalized = normalize_plugin_config_for_fields(TMDB_PLUGIN_ID, &fields, values);
+        let tmdb_manifest =
+            crate::application::plugin_protocol::PluginManifest::from_value(json!({
+                "formatVersion": 1,
+                "id": TMDB_PLUGIN_ID,
+                "name": "TMDb",
+                "version": "1.0.0",
+                "apiVersion": 1,
+                "runtime": {"kind": "process", "entrypoint": "binaries/plugin"},
+                "type": "metadata",
+                "category": "SCRAPER",
+                "capabilities": ["metadata.search"],
+                "files": []
+            }))
+            .expect("tmdb manifest");
+        let tmdb_plugin = crate::application::plugin_runtime::DiscoveredPlugin {
+            manifest: tmdb_manifest,
+            source_path: std::path::PathBuf::from("tmdb"),
+            root_path: std::path::PathBuf::from("tmdb"),
+            entrypoint: std::path::PathBuf::from("tmdb/binaries/plugin"),
+            is_archive: false,
+        };
+        let normalized = normalize_plugin_config_for_fields(&tmdb_plugin, &fields, values);
 
         assert_eq!(normalized["preferredLanguage"], "en-US");
         assert_eq!(normalized["fallbackLanguages"], json!(["zh-CN", "zh-TW"]));
@@ -115,6 +136,7 @@ mod plugin_update_tests {
 
 #[cfg(test)]
 mod plugin_discovery_tests {
+    use base64::Engine as _;
     use serde_json::{Map, json};
     use tempfile::tempdir;
 
@@ -716,6 +738,203 @@ done
             view.configured,
             "a missing per-destination credential must not mark the notifier unconfigured"
         );
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn third_party_danmaku_plugin_works_without_official_id_or_provider_base_url()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::os::unix::fs::PermissionsExt;
+
+        use crate::{application::plugin_protocol::DanmakuMatchStatus, config::Config};
+
+        const PLUGIN_ID: &str = "org.example.custom-danmaku";
+        let temp = tempfile::tempdir()?;
+        let config_dir = temp.path().to_path_buf();
+        let plugin_dir = config_dir.join(format!("plugins/{PLUGIN_ID}"));
+        tokio::fs::create_dir_all(plugin_dir.join("binaries")).await?;
+        let entrypoint = plugin_dir.join("binaries/plugin");
+        let xml_b64 = base64::engine::general_purpose::STANDARD.encode(
+            r#"<?xml version="1.0" encoding="utf-8"?><i><d p="1,1,25,16777215,0,0,0,0">hi</d></i>"#,
+        );
+        let script = format!(
+            "#!/bin/sh\n\
+             echo 'custom danmaku starting' >&2\n\
+             while IFS= read -r line; do\n\
+               id=$(printf '%s' \"$line\" | sed -n 's/.*\"id\":\"\\([^\"]*\\)\".*/\\1/p')\n\
+               method=$(printf '%s' \"$line\" | sed -n 's/.*\"method\":\"\\([^\"]*\\)\".*/\\1/p')\n\
+               case \"$method\" in\n\
+                 danmaku.match)\n\
+                   printf '{{\"id\":\"%s\",\"result\":{{\"status\":\"MATCHED\",\"provider\":\"custom\",\"animeId\":\"a1\",\"episodeId\":\"e1\",\"xmlBase64\":\"{xml_b64}\"}}}}\\n' \"$id\"\n\
+                   ;;\n\
+                 danmaku.search)\n\
+                   printf '{{\"id\":\"%s\",\"result\":{{\"candidates\":[{{\"provider\":\"custom\",\"animeId\":\"a1\",\"animeTitle\":\"Demo\",\"episodes\":[{{\"episodeId\":\"e1\",\"title\":\"EP1\"}}]}}]}}}}\\n' \"$id\"\n\
+                   ;;\n\
+                 danmaku.fetch)\n\
+                   printf '{{\"id\":\"%s\",\"result\":{{\"xmlBase64\":\"{xml_b64}\"}}}}\\n' \"$id\"\n\
+                   ;;\n\
+               esac\n\
+             done\n"
+        );
+        tokio::fs::write(&entrypoint, script).await?;
+        std::fs::set_permissions(&entrypoint, std::fs::Permissions::from_mode(0o700))?;
+        tokio::fs::write(
+            plugin_dir.join("manifest.json"),
+            serde_json::to_vec_pretty(&json!({
+                "formatVersion": 1,
+                "id": PLUGIN_ID,
+                "name": "Custom Danmaku",
+                "version": "0.1.0",
+                "apiVersion": 1,
+                "runtime": {"kind": "process", "entrypoint": "binaries/plugin"},
+                "type": "danmaku",
+                "category": "MEDIA",
+                "capabilities": ["danmaku.match", "danmaku.search", "danmaku.fetch"],
+                "configFields": [],
+                "permissions": {"network": [], "filesystem": []},
+                "files": []
+            }))?,
+        )
+        .await?;
+
+        let config = Config {
+            http_addr: "127.0.0.1:8097".parse()?,
+            config_dir: config_dir.clone(),
+        };
+        let database = Database::connect(&config).await?;
+        let service = PluginService::new_without_login_background_worker_for_test(
+            database.clone(),
+            config_dir,
+        );
+        service.install(PLUGIN_ID).await?;
+
+        assert!(service.has_available_danmaku().await?);
+        assert!(service.danmaku_manual_match_supported().await);
+        let settings = service.danmaku_settings().await?;
+        assert!(settings.library_ids.is_empty());
+
+        let matched = service.match_danmaku("Demo.S01E01.mkv").await?;
+        assert_eq!(matched.status, DanmakuMatchStatus::Matched);
+        assert_eq!(matched.episode_id.as_deref(), Some("e1"));
+
+        let search = service.search_danmaku("Demo", 10).await?;
+        assert_eq!(search.candidates.len(), 1);
+        assert_eq!(search.candidates[0].anime_title, "Demo");
+
+        let fetched = service.fetch_danmaku(Some("custom"), "e1").await?;
+        assert!(!fetched.xml_base64.is_empty());
+
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        let (canonical_id, logs) = service.recent_logs(PLUGIN_ID, 20).await?;
+        assert_eq!(canonical_id, PLUGIN_ID);
+        assert!(
+            logs.iter()
+                .any(|entry| entry.message.contains("custom danmaku starting")),
+            "expected stderr line in recent_logs, got: {logs:?}"
+        );
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn third_party_media_probe_and_migration_plugins_work_without_official_ids()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::os::unix::fs::PermissionsExt;
+
+        use crate::config::Config;
+
+        const PROBE_ID: &str = "org.example.custom-probe";
+        const MIGRATION_ID: &str = "org.example.custom-migration";
+        let temp = tempfile::tempdir()?;
+        let config_dir = temp.path().to_path_buf();
+
+        let probe_dir = config_dir.join(format!("plugins/{PROBE_ID}"));
+        tokio::fs::create_dir_all(probe_dir.join("binaries")).await?;
+        let probe_bin = probe_dir.join("binaries/plugin");
+        tokio::fs::write(
+            &probe_bin,
+            "#!/bin/sh\n\
+             while IFS= read -r line; do\n\
+               id=$(printf '%s' \"$line\" | sed -n 's/.*\"id\":\"\\([^\"]*\\)\".*/\\1/p')\n\
+               printf '{\"id\":\"%s\",\"result\":{\"container\":\"mkv\",\"durationTicks\":600000000,\"bitrate\":1000000,\"streams\":[{\"streamIndex\":0,\"streamType\":\"VIDEO\",\"codec\":\"h264\",\"isDefault\":true,\"isForced\":false,\"details\":{\"width\":1920,\"height\":1080}}]}}\\n' \"$id\"\n\
+             done\n",
+        )
+        .await?;
+        std::fs::set_permissions(&probe_bin, std::fs::Permissions::from_mode(0o700))?;
+        tokio::fs::write(
+            probe_dir.join("manifest.json"),
+            serde_json::to_vec_pretty(&json!({
+                "formatVersion": 1,
+                "id": PROBE_ID,
+                "name": "Custom Probe",
+                "version": "0.1.0",
+                "apiVersion": 1,
+                "runtime": {"kind": "process", "entrypoint": "binaries/plugin"},
+                "type": "media_probe",
+                "category": "MEDIA",
+                "capabilities": ["media.probe"],
+                "configFields": [],
+                "permissions": {"network": [], "filesystem": []},
+                "files": []
+            }))?,
+        )
+        .await?;
+
+        let mig_dir = config_dir.join(format!("plugins/{MIGRATION_ID}"));
+        tokio::fs::create_dir_all(mig_dir.join("binaries")).await?;
+        let mig_bin = mig_dir.join("binaries/plugin");
+        tokio::fs::write(
+            &mig_bin,
+            "#!/bin/sh\n\
+             while IFS= read -r line; do\n\
+               id=$(printf '%s' \"$line\" | sed -n 's/.*\"id\":\"\\([^\"]*\\)\".*/\\1/p')\n\
+               printf '{\"id\":\"%s\",\"result\":{\"serverName\":\"CustomServer\",\"ok\":true}}\\n' \"$id\"\n\
+             done\n",
+        )
+        .await?;
+        std::fs::set_permissions(&mig_bin, std::fs::Permissions::from_mode(0o700))?;
+        tokio::fs::write(
+            mig_dir.join("manifest.json"),
+            serde_json::to_vec_pretty(&json!({
+                "formatVersion": 1,
+                "id": MIGRATION_ID,
+                "name": "Custom Migration",
+                "version": "0.1.0",
+                "apiVersion": 1,
+                "runtime": {"kind": "process", "entrypoint": "binaries/plugin"},
+                "type": "data_migration",
+                "category": "MIGRATION",
+                "capabilities": ["migration.emby"],
+                "configFields": [],
+                "permissions": {"network": [], "filesystem": []},
+                "files": []
+            }))?,
+        )
+        .await?;
+
+        let config = Config {
+            http_addr: "127.0.0.1:8097".parse()?,
+            config_dir: config_dir.clone(),
+        };
+        let database = Database::connect(&config).await?;
+        let service = PluginService::new_without_login_background_worker_for_test(
+            database.clone(),
+            config_dir,
+        );
+        service.install(PROBE_ID).await?;
+        service.install(MIGRATION_ID).await?;
+
+        assert!(service.is_media_probe_plugin(PROBE_ID).await);
+        assert!(service.enabled_media_info_settings().await?.is_some());
+        let probed = service
+            .probe_media("https://media.example.com/demo.mkv")
+            .await?;
+        assert_eq!(probed.container.as_deref(), Some("mkv"));
+        assert_eq!(probed.duration_ticks, Some(600_000_000));
+
+        let mig = service.call_migration("migration.test", json!({})).await?;
+        assert_eq!(mig["serverName"], "CustomServer");
         Ok(())
     }
 }

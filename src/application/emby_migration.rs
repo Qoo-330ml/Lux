@@ -14,7 +14,7 @@ use super::{
         MIGRATION_LIST_USERS_METHOD, MIGRATION_PERSON_FAVORITES_METHOD, MIGRATION_TEST_METHOD,
         MIGRATION_USER_STATE_METHOD,
     },
-    plugins::{EMBY_MIGRATION_PLUGIN_ID, PluginService, PluginServiceError},
+    plugins::{PluginService, PluginServiceError},
 };
 
 const MAX_SOURCE_URL_LENGTH: usize = 2048;
@@ -613,10 +613,7 @@ impl EmbyMigrationPluginClient {
     }
 
     pub async fn configured_source(&self) -> Result<EmbyMigrationSource, PluginServiceError> {
-        let values = self
-            .plugins
-            .plugin_config_values(EMBY_MIGRATION_PLUGIN_ID)
-            .await?;
+        let values = self.plugins.active_data_migration_config_values().await?;
         emby_migration_source_from_values(&values)
     }
 

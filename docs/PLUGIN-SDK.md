@@ -144,7 +144,7 @@ ID 去重，同一 ID 以最高 SemVer 版本为准。目录使用以下 v1 格�
   "name": "TMDb Metadata",
   "description": "TMDb metadata and image provider",
   "version": "1.0.0",
-  "apiVersion": "1",
+  "apiVersion": 1,
   "runtime": {
     "kind": "process",
     "entrypoint": "binaries/${platform}-${arch}/lux-plugin-tmdb"
@@ -212,7 +212,8 @@ metadata 与 `login_background` 插件启动时只通过 `LUX_PLUGIN_CONFIG_PATH
 需求的非 metadata、非登录背景插件，不能被这两类插件依赖。
 
 `type` 当前允许 `metadata`、`media_probe`、`ip_location`、`strm_resolver`、`chapter_detector`、
-`data_migration`、`danmaku` 和 `login_background`。媒体探测插件必须同时声明
+`notification`、`data_migration`、`danmaku` 和 `login_background`。`danmaku`、`media_probe`、`data_migration`
+和 `chapter_detector` 均按能力（`capabilities`）发现，不再绑定 `org.lux.*` 官方插件 ID。媒体探测插件必须同时声明
 `category: "MEDIA"` 和 `capabilities: ["media.probe"]`。例如商店中的
 `org.lux.strm-media-info` 使用以下 manifest 核心字段：
 
@@ -274,7 +275,7 @@ Actions 在 `ubuntu-24.04` 与 `ubuntu-24.04-arm` runner 上分别构建。Relea
 
 ## RPC 方法
 
-消息使用 JSON-RPC 风格的 `id`、`method`、`params`、`result` 和 `error` 字段，通过插件进程 stdin/stdout 传输。插件 stdout 只允许输出协议消息，诊断日志写 stderr。
+消息使用 JSON-RPC 风格的 `id`、`method`、`params`、`result` 和 `error` 字段，通过插件进程 stdin/stdout 传输。插件 stdout 只允许输出协议消息，诊断日志写 stderr。宿主会按行采集插件 `stderr`（单行截断上限 8 KiB、每插件内存环形缓冲保留最近 200 行），同时写入 Lux 结构化日志并可通过管理员接口 `GET /api/v1/admin/plugins/{plugin_id}/logs` 查询。
 
 方法：
 
