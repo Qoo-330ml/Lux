@@ -86,41 +86,39 @@ function MediaSourceSelector({
       aria-labelledby={versionSources.length > 1 ? "media-source-heading" : undefined}
       aria-label={versionSources.length > 1 ? undefined : "播放轨道选择"}
     >
-      {versionSources.length > 1 ? <div className="lux-track-selector">
-        <div className="lux-section-heading">
-          <h2 id="media-source-heading">选择版本</h2>
-          <span>{versionSources.length} 个版本</span>
-        </div>
-        <div className="lux-source-select lux-track-select">
-          <LuxSelect
-            value={selectedSourceId ?? sources[0]?.id ?? ""}
-            options={options}
-            menuClassName="lux-track-select-menu"
-            onChange={onSelect}
-            aria-labelledby="media-source-heading"
+      <div className="lux-source-controls">
+        {versionSources.length > 1 ? <div className="lux-track-selector lux-source-control">
+          <div className="lux-section-heading">
+            <h2 id="media-source-heading">选择版本</h2>
+            <span>{versionSources.length} 个版本</span>
+          </div>
+          <div className="lux-source-select lux-track-select">
+            <LuxSelect
+              value={selectedSourceId ?? sources[0]?.id ?? ""}
+              options={options}
+              menuClassName="lux-track-select-menu"
+              onChange={onSelect}
+              aria-labelledby="media-source-heading"
+            />
+          </div>
+        </div> : null}
+        {audioStreams.length ? (
+          <MediaTrackSelector
+            type="AUDIO"
+            streams={audioStreams}
+            selectedStreamIndex={selectedAudioStreamIndex}
+            onSelect={onAudioSelect}
           />
-        </div>
-      </div> : null}
-      {audioStreams.length || subtitleStreams.length ? (
-        <div className="lux-track-selectors">
-          {audioStreams.length ? (
-            <MediaTrackSelector
-              type="AUDIO"
-              streams={audioStreams}
-              selectedStreamIndex={selectedAudioStreamIndex}
-              onSelect={onAudioSelect}
-            />
-          ) : null}
-          {subtitleStreams.length ? (
-            <MediaTrackSelector
-              type="SUBTITLE"
-              streams={subtitleStreams}
-              selectedStreamIndex={selectedSubtitleStreamIndex}
-              onSelect={onSubtitleSelect}
-            />
-          ) : null}
-        </div>
-      ) : null}
+        ) : null}
+        {subtitleStreams.length ? (
+          <MediaTrackSelector
+            type="SUBTITLE"
+            streams={subtitleStreams}
+            selectedStreamIndex={selectedSubtitleStreamIndex}
+            onSelect={onSubtitleSelect}
+          />
+        ) : null}
+      </div>
     </section>
   );
 }
@@ -143,7 +141,7 @@ function MediaTrackSelector({
     label: streamLabel(stream, label, index),
   }));
   return (
-    <div className="lux-track-selector" data-track-selector={type.toLowerCase()}>
+    <div className="lux-track-selector lux-source-control" data-track-selector={type.toLowerCase()}>
       <div className="lux-section-heading">
         <h2 id={headingId}>选择{label}</h2>
         <span>{streams.length} 条{label}轨</span>

@@ -317,7 +317,8 @@ describe("MediaDetailPage series hierarchy", () => {
       .toBe(queryRefreshIntervals.mediaSurface);
     expect(queryClient.getQueryCache().find({ queryKey: queryKeys.itemImages("series-1") })?.options.refetchInterval)
       .toBe(queryRefreshIntervals.mediaSurface);
-    expect(container.querySelector(".lux-season-tabs")).toBeNull();
+    expect(container.querySelectorAll(".lux-season-tab")).toHaveLength(2);
+    expect(container.querySelector(".lux-season-tab.is-active")?.textContent).toContain("第一季");
     expect(container.querySelector(".lux-season-episode-list")).toBeNull();
   });
 

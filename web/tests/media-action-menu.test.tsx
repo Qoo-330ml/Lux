@@ -379,4 +379,32 @@ describe("MediaActionMenu", () => {
     expect(document.body.querySelector("[role=menu]")).toBeNull();
     outside.remove();
   });
+
+  it("renders merge sources action with count when onManageMergeSources is provided", async () => {
+    const onManageMergeSources = vi.fn();
+    container = document.createElement("div");
+    document.body.append(container);
+    root = createRoot(container);
+
+    act(() => {
+      root.render(
+        <MemoryRouter>
+          <MediaActionMenu
+            item={{ id: "item-1", title: "二毛", itemType: "MOVIE" }}
+            onEditMetadata={() => undefined}
+            onEditImages={() => undefined}
+            onManageMergeSources={onManageMergeSources}
+            mergeSourceCount={2}
+          />
+        </MemoryRouter>,
+      );
+    });
+    await act(async () => container.querySelector<HTMLButtonElement>(".lux-media-actions-trigger")?.click());
+
+    const item = document.body.querySelector<HTMLButtonElement>("[data-action=merge-sources]");
+    expect(item?.textContent?.replace(/\s+/g, " ").trim()).toBe("合并来源（2）");
+
+    await act(async () => item?.click());
+    expect(onManageMergeSources).toHaveBeenCalledOnce();
+  });
 });

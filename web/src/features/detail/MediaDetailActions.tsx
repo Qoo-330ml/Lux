@@ -21,8 +21,11 @@ const LazySubtitleEditor = lazy(() => import("../media/MediaSubtitleEditor").the
 const LazyDanmakuDialog = lazy(() => import("../media/MediaDanmakuDialog").then((module) => ({ default: module.MediaDanmakuDialog })));
 const LazyIdentifier = lazy(() => import("../media/MediaIdentifier").then((module) => ({ default: module.MediaIdentifier })));
 const LazyDeleteDialog = lazy(() => import("../media/MediaDeleteDialog").then((module) => ({ default: module.MediaDeleteDialog })));
+const LazyMergeSourcesDialog = lazy(() => import("../media/MediaMergeSourcesDialog").then((module) => ({ default: module.MediaMergeSourcesDialog })));
 
-type EditorKind = "metadata" | "images" | "subtitles" | "danmaku" | "identify";
+const MERGEABLE_ITEM_TYPES = new Set(["MOVIE", "SERIES"]);
+
+type EditorKind = "metadata" | "images" | "subtitles" | "danmaku" | "identify" | "merges";
 type ActionContextValue = {
   item: MediaItem;
   sourceId?: string;
@@ -44,6 +47,8 @@ type ActionContextValue = {
   setMetadataLock: (locked: boolean) => void;
   confirmMetadata: () => void;
   updatePlaybackFlag: (kind: "favorite" | "played") => void;
+  showMergeSourcesAction: boolean;
+  activeMergeCount: number;
 };
 const ActionContext = createContext<ActionContextValue | undefined>(undefined);
 
@@ -69,6 +74,22 @@ export function MediaDetailActions({ item, pendingReview, children }: {
     queryFn: () => api.libraryItems(item.libraryId ?? "", 1, undefined, { metadataStatus: "PENDING", pageSize: 100 }),
     enabled: pendingReview && Boolean(item.libraryId),
   });
+  const session = useQuery({
+    queryKey: queryKeys.me,
+    queryFn: () => api.me(),
+    retry: false,
+    staleTime: 5 * 60 * 1000,
+  });
+  const canManageMerges = session.data?.user?.canManageServer === true
+    && MERGEABLE_ITEM_TYPES.has(item.itemType ?? "");
+  const mergeRecords = useQuery({
+    queryKey: queryKeys.adminItemMerges(item.id),
+    queryFn: () => api.adminItemMerges(item.id),
+    enabled: canManageMerges,
+    staleTime: 30 * 1000,
+  });
+  const activeMergeCount = (mergeRecords.data?.records ?? []).filter((record) => record.undoneAt == null).length;
+  const showMergeSourcesAction = canManageMerges && (activeMergeCount > 0 || mergeRecords.isError);
   const metadataRefreshMode = useItemMetadataRefreshMode(item);
   const [editor, setEditor] = useState<EditorKind>();
   const [deleteOpen, setDeleteOpen] = useState(false);
@@ -187,6 +208,8 @@ export function MediaDetailActions({ item, pendingReview, children }: {
     setMetadataLock: (locked) => void setMetadataLock(locked),
     confirmMetadata: () => void confirmMetadata(),
     updatePlaybackFlag: (kind) => void updatePlaybackFlag(kind),
+    showMergeSourcesAction,
+    activeMergeCount,
   };
 
   function closeEditor() {
@@ -208,6 +231,7 @@ export function MediaDetailActions({ item, pendingReview, children }: {
         void queryClient.invalidateQueries({ queryKey: queryKeys.item(item.id) });
         void queryClient.invalidateQueries({ queryKey: pendingItemsQueryKey });
       }} /> : null}
+      {editor === "merges" ? <LazyMergeSourcesDialog item={item} onClose={closeEditor} /> : null}
     </MediaEditorBoundary> : null}
   </ActionContext>;
 }
@@ -254,6 +278,8 @@ export const MediaDetailActionMenu = memo(function MediaDetailActionMenu({ class
     onScanFolder={actions.scanLibrary}
     onLockMetadata={() => actions.setMetadataLock(true)}
     onUnlockMetadata={() => actions.setMetadataLock(false)}
+    onManageMergeSources={actions.showMergeSourcesAction ? () => actions.setEditor("merges") : undefined}
+    mergeSourceCount={actions.activeMergeCount}
   />;
 });
 

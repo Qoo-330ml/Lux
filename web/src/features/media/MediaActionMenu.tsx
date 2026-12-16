@@ -1,4 +1,4 @@
-import { Download, Ellipsis, FileDown, Image as ImageIcon, Lock, MessageSquareText, Pencil, RefreshCw, ScanLine, ScanSearch, Subtitles, Trash2, Unlock, X } from "lucide-react";
+import { Download, Ellipsis, FileDown, Image as ImageIcon, Lock, MessageSquareText, Pencil, RefreshCw, ScanLine, ScanSearch, Split, Subtitles, Trash2, Unlock, X } from "lucide-react";
 import { createPortal } from "react-dom";
 import { useEffect, useRef, useState } from "react";
 import type { MediaItem, MetadataRefreshMode } from "../../lib/api/types";
@@ -17,6 +17,8 @@ type MediaActionMenuProps = {
   onRefreshMetadata?: () => void;
   refreshMode?: MetadataRefreshMode;
   onScanFolder?: () => void;
+  onManageMergeSources?: () => void;
+  mergeSourceCount?: number;
   className?: string;
   sourceId?: string;
   showLabel?: boolean;
@@ -76,7 +78,7 @@ function canDeleteMediaSource(item: MediaItem) {
   return !NON_MEDIA_ITEM_TYPES.has(item.itemType ?? "");
 }
 
-export function MediaActionMenu({ item, onEditMetadata, onEditImages, onEditSubtitles, onScrapeDanmaku, onDelete, onIdentify, onLockMetadata, onUnlockMetadata, onRefreshMetadata, refreshMode, onScanFolder, className = "", sourceId, showLabel = false, contextPoint = null }: MediaActionMenuProps) {
+export function MediaActionMenu({ item, onEditMetadata, onEditImages, onEditSubtitles, onScrapeDanmaku, onDelete, onIdentify, onLockMetadata, onUnlockMetadata, onRefreshMetadata, refreshMode, onScanFolder, onManageMergeSources, mergeSourceCount, className = "", sourceId, showLabel = false, contextPoint = null }: MediaActionMenuProps) {
   const [open, setOpen] = useState(false);
   const [anchorPoint, setAnchorPoint] = useState<{ x: number; y: number } | null>(null);
   const rootRef = useRef<HTMLDivElement>(null);
@@ -304,6 +306,21 @@ export function MediaActionMenu({ item, onEditMetadata, onEditImages, onEditSubt
             >
               <Unlock size={17} aria-hidden="true" />
               <span>解锁元数据</span>
+            </button>
+          ) : null}
+          {onManageMergeSources ? (
+            <button
+              className="lux-media-action"
+              data-action="merge-sources"
+              type="button"
+              role="menuitem"
+              onClick={() => {
+                setOpen(false);
+                onManageMergeSources();
+              }}
+            >
+              <Split size={17} aria-hidden="true" />
+              <span>{mergeSourceCount && mergeSourceCount > 0 ? `合并来源（${mergeSourceCount}）` : "合并来源"}</span>
             </button>
           ) : null}
         </div>,

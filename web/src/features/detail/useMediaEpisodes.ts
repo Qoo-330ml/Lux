@@ -1,3 +1,4 @@
+import { useEffect, useState } from "react";
 import { useInfiniteQuery, useQuery } from "@tanstack/react-query";
 import { api } from "../../lib/api/client";
 import { queryKeys, queryRefreshIntervals } from "../../lib/api/query-keys";
@@ -10,6 +11,12 @@ export function useMediaEpisodes(item: MediaItem) {
   const isEpisode = item.itemType === "EPISODE";
   const realtimeState = useRealtimeConnectionState();
   const refetchInterval = realtimeState === "connected" ? false : queryRefreshIntervals.mediaSurface;
+  const [selectedSeasonId, setSelectedSeasonId] = useState<string | undefined>(undefined);
+
+  useEffect(() => {
+    setSelectedSeasonId(undefined);
+  }, [item.id]);
+
   const seasons = useQuery({
     queryKey: queryKeys.children(item.id, "SEASON"),
     queryFn: () => api.children(item.id, { itemType: "SEASON" }),
@@ -17,8 +24,10 @@ export function useMediaEpisodes(item: MediaItem) {
     refetchInterval,
     refetchIntervalInBackground: false,
   });
-  const activeSeasonId = seasons.data?.items?.[0]?.id;
-  const singleSeason = seasons.data?.items?.length === 1 ? seasons.data.items[0] : undefined;
+  const seasonItems = seasons.data?.items ?? [];
+  const activeSeason = seasonItems.find((season) => season.id === selectedSeasonId) ?? seasonItems[0];
+  const activeSeasonId = activeSeason?.id;
+  const singleSeason = seasonItems.length === 1 ? seasonItems[0] : undefined;
   const hierarchySeriesId = !isSeries ? item.seriesId ?? item.parentId ?? undefined : undefined;
   const episodeSeriesId = isSeries ? item.id : hierarchySeriesId;
   const episodeSeasonId = isSeries
@@ -50,5 +59,15 @@ export function useMediaEpisodes(item: MediaItem) {
   const episodeItems = episodes.data?.pages.flatMap((page) => page.items ?? []) ?? [];
   const episodeQueryEnabled = Boolean(episodeSeriesId && episodeSeasonId && (isSeries || isSeason || isEpisode));
   const pending = (isSeries && seasons.isPending) || (episodes.isPending && episodeQueryEnabled);
-  return { seasons, singleSeason, episodes, episodeItems, pending };
+  return {
+    seasons,
+    seasonItems,
+    activeSeason,
+    selectedSeasonId: activeSeasonId,
+    selectSeason: setSelectedSeasonId,
+    singleSeason,
+    episodes,
+    episodeItems,
+    pending,
+  };
 }

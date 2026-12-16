@@ -1057,20 +1057,6 @@ html[data-lux-theme="light"] .lux-detail-watched-status.is-played { border-color
   .lux-media-address-row { grid-template-columns: minmax(0, 1fr) auto; gap: 8px; }
 }
 
-.lux-detail-merge-sources { order: 0; margin-bottom: 24px; }
-
-.lux-detail-page .lux-detail-merge-sources h2 { font-size: 1.15rem; font-weight: 700; letter-spacing: .02em; line-height: 1.2; }
-
-.lux-detail-merge-list { display: grid; gap: 8px; margin: 12px 0 0; padding: 0; list-style: none; }
-
-.lux-detail-merge-item { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; padding: 10px 12px; border: 1px solid var(--lux-line, rgba(255,255,255,.12)); border-radius: 10px; }
-
-.lux-detail-merge-title { font-weight: 600; }
-
-.lux-detail-merge-meta { color: var(--lux-muted); font-size: .78rem; }
-
-.lux-detail-merge-confirm { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 8px; }
-
 /* Semantic rules replacing former Tailwind utility classes in MediaInfoPanel and MediaNfoPanel. */
 .lux-media-info,
 .lux-media-info-body,
@@ -1165,3 +1151,89 @@ html[data-lux-theme="light"] .lux-media-nfo-grid .lux-media-nfo-identity-item > 
 html[data-lux-theme="light"] .lux-media-nfo-collection-cta:hover { color: var(--lux-text); }
 html[data-lux-theme="light"] .lux-media-nfo-grid .lux-media-nfo-row,
 html[data-lux-theme="light"] .lux-media-nfo-grid .lux-media-nfo-identity-item { background: rgba(28,28,34,.035); }
+
+/* Restrained MediaDetailPage refinements (skeleton, inline independent track controls, stills lightbox, in-place seasons, episode metadata) */
+.lux-detail-skel-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; margin-top: 8px; }
+.lux-detail-skel-pill-btn { width: 112px; height: 48px; border-radius: 999px; }
+.lux-detail-skel-circle { width: 48px; height: 48px; border-radius: 50%; }
+.lux-detail-skel-controls { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 10px; }
+.lux-detail-skel-control { width: min(220px, 100%); height: 58px; border-radius: 12px; }
+.lux-detail-skel-cast-section { margin-top: 64px; padding-top: 24px; }
+.lux-detail-skel-cast-rail { display: flex; gap: 24px; overflow: hidden; }
+.lux-detail-skel-cast-item { display: grid; justify-items: center; gap: 8px; flex: 0 0 96px; }
+.lux-detail-skel-avatar { width: 84px; height: 84px; border-radius: 50%; }
+
+.lux-detail-error-stage { display: grid; place-items: center; min-height: 60vh; padding: 32px 16px; }
+.lux-detail-error-card { display: grid; justify-items: center; gap: 12px; width: min(440px, 100%); padding: 34px 28px; border: 1px solid var(--lux-line-soft); border-radius: 18px; background: var(--lux-surface); backdrop-filter: blur(16px); -webkit-backdrop-filter: blur(16px); text-align: center; }
+.lux-detail-error-card h1 { margin: 0; font-family: var(--lux-editorial-font-family); font-size: 1.24rem; }
+.lux-detail-error-card p { margin: 0; color: var(--lux-muted); font-size: .88rem; line-height: 1.6; }
+.lux-detail-error-icon { display: grid; place-items: center; width: 46px; height: 46px; border: 1px solid var(--lux-line); border-radius: 50%; color: var(--lux-muted); background: var(--lux-surface-tint); }
+.lux-detail-error-actions { display: flex; flex-wrap: wrap; justify-content: center; gap: 10px; margin-top: 6px; }
+
+.lux-source-controls { display: flex; flex-wrap: wrap; align-items: stretch; gap: 10px; }
+.lux-source-controls > .lux-source-control { flex: 0 1 236px; min-width: min(100%, 190px); max-width: 280px; gap: 4px; padding: 7px 11px 6px; border: 1px solid var(--lux-line-soft); border-radius: 12px; background: var(--lux-surface); backdrop-filter: blur(14px); -webkit-backdrop-filter: blur(14px); transition: border-color .18s ease, background .18s ease; }
+.lux-source-controls > .lux-source-control:hover { border-color: var(--lux-line); }
+.lux-source-controls > .lux-source-control .lux-section-heading h2 { font-size: .72rem; font-weight: 600; color: var(--lux-subtle); }
+.lux-source-controls > .lux-source-control .lux-track-select .lux-select-trigger { min-height: 30px; padding: 2px 2px 2px 0; border: 0; border-radius: 6px; background: transparent; box-shadow: none; font-size: .78rem; }
+.lux-source-controls > .lux-source-control .lux-track-select .lux-select-trigger:hover:not(:disabled) { background: transparent; }
+
+.lux-media-stills-trigger { position: relative; display: block; width: 100%; height: 100%; padding: 0; border: 0; background: transparent; cursor: zoom-in; }
+.lux-media-stills-trigger img { transition: transform .26s var(--lux-ease); }
+.lux-media-stills-trigger:hover img, .lux-media-stills-trigger:focus-visible img { transform: scale(1.03); }
+.lux-media-stills-trigger:focus-visible { outline: 2px solid var(--lux-accent); outline-offset: -2px; border-radius: 11px; }
+.lux-media-stills-zoom-badge { position: absolute; top: 10px; right: 10px; display: grid; place-items: center; width: 30px; height: 30px; border: 1px solid rgba(255,255,255,.22); border-radius: 50%; color: #fff; background: rgba(8,8,12,.68); backdrop-filter: blur(8px); -webkit-backdrop-filter: blur(8px); opacity: 0; transform: scale(.9); transition: opacity .18s ease, transform .18s var(--lux-ease); pointer-events: none; }
+.lux-media-stills-trigger:hover .lux-media-stills-zoom-badge, .lux-media-stills-trigger:focus-visible .lux-media-stills-zoom-badge { opacity: 1; transform: scale(1); }
+
+.lux-stills-lightbox-backdrop { position: fixed; z-index: 90; inset: 0; display: grid; place-items: center; padding: max(20px, env(safe-area-inset-top)) max(20px, env(safe-area-inset-right)) max(20px, env(safe-area-inset-bottom)) max(20px, env(safe-area-inset-left)); background: rgba(4,4,8,.88); backdrop-filter: blur(12px); -webkit-backdrop-filter: blur(12px); }
+.lux-stills-lightbox { display: grid; gap: 14px; width: min(1160px, 100%); max-height: 100%; }
+.lux-stills-lightbox-bar { display: flex; align-items: center; justify-content: space-between; gap: 16px; color: rgba(255,255,255,.88); font-size: .86rem; font-variant-numeric: tabular-nums; }
+.lux-stills-lightbox-close { display: grid; place-items: center; width: 38px; height: 38px; padding: 0; border: 1px solid rgba(255,255,255,.22); border-radius: 50%; color: #fff; background: rgba(255,255,255,.08); cursor: pointer; transition: background .16s ease; }
+.lux-stills-lightbox-close:hover { background: rgba(255,255,255,.18); }
+.lux-stills-lightbox-stage { position: relative; display: grid; place-items: center; min-height: 220px; }
+.lux-stills-lightbox-image { display: block; max-width: 100%; max-height: min(78vh, 78dvh); width: auto; height: auto; border: 1px solid rgba(255,255,255,.16); border-radius: 12px; background: #0c0c10; box-shadow: 0 28px 80px rgba(0,0,0,.65); object-fit: contain; }
+.lux-stills-lightbox-nav { position: absolute; top: 50%; transform: translateY(-50%); display: grid; place-items: center; width: 44px; height: 44px; padding: 0; border: 1px solid rgba(255,255,255,.24); border-radius: 50%; color: #fff; background: rgba(10,10,14,.72); backdrop-filter: blur(8px); -webkit-backdrop-filter: blur(8px); cursor: pointer; transition: background .16s ease, transform .16s var(--lux-ease); }
+.lux-stills-lightbox-nav.is-prev { left: 14px; }
+.lux-stills-lightbox-nav.is-next { right: 14px; }
+.lux-stills-lightbox-nav:hover { background: rgba(255,255,255,.2); }
+
+.lux-season-card-select { display: block; width: 100%; padding: 0; border: 0; background: transparent; color: inherit; cursor: pointer; text-align: left; }
+.lux-season-card-select:focus-visible { outline: 2px solid var(--lux-accent); outline-offset: 4px; border-radius: 10px; }
+.lux-season-card.is-selected { color: #fff; }
+.lux-season-card.is-selected .lux-season-card-art { border-color: rgba(245,158,11,.72); box-shadow: 0 0 0 2px rgba(245,158,11,.24), 0 16px 32px rgba(0,0,0,.34); }
+.lux-season-card-footer { display: flex; align-items: center; justify-content: space-between; gap: 6px; min-width: 0; }
+.lux-season-card-footer strong { text-align: left; }
+.lux-season-card-detail-link { flex: 0 0 auto; color: var(--lux-subtle); font-size: .7rem; text-decoration: none; white-space: nowrap; }
+.lux-season-card-detail-link:hover { color: var(--lux-text); text-decoration: underline; }
+
+.lux-season-episodes.is-in-series { margin-top: 32px; padding-top: 0; }
+.lux-season-episodes-head-right { display: inline-flex; align-items: center; gap: 12px; color: var(--lux-subtle); font-size: .78rem; }
+.lux-episode-view-switch { display: inline-flex; align-items: center; gap: 2px; padding: 2px; border: 1px solid var(--lux-line-soft); border-radius: 999px; background: var(--lux-surface-tint); }
+.lux-episode-view-btn { display: inline-flex; align-items: center; gap: 4px; height: 26px; padding: 0 10px; border: 0; border-radius: 999px; color: var(--lux-muted); background: transparent; font: inherit; font-size: .74rem; cursor: pointer; transition: color .16s ease, background .16s ease; }
+.lux-episode-view-btn:hover { color: var(--lux-text); }
+.lux-episode-view-btn.is-active { color: var(--lux-text); background: var(--lux-surface-hover); font-weight: 600; }
+
+.lux-season-tabs { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 16px; }
+.lux-season-tab { display: inline-flex; align-items: center; gap: 6px; height: 32px; padding: 0 14px; border: 1px solid var(--lux-line-soft); border-radius: 999px; color: var(--lux-muted); background: var(--lux-surface-tint); font: inherit; font-size: .78rem; cursor: pointer; transition: border-color .16s ease, color .16s ease, background .16s ease; }
+.lux-season-tab:hover { border-color: var(--lux-line); color: var(--lux-text); }
+.lux-season-tab.is-active { border-color: var(--lux-line); color: #fff; background: rgba(255,255,255,.14); font-weight: 600; }
+.lux-season-tab-count { opacity: .72; font-size: .72rem; font-variant-numeric: tabular-nums; }
+
+.lux-season-episode-watched { position: absolute; top: 7px; left: 7px; z-index: 2; display: inline-flex; align-items: center; gap: 3px; padding: 2px 7px; border: 1px solid rgba(155,226,183,.45); border-radius: 999px; color: #a7f3d0; background: rgba(16,42,28,.84); backdrop-filter: blur(6px); -webkit-backdrop-filter: blur(6px); font-size: .66rem; font-weight: 600; line-height: 1.2; pointer-events: none; }
+.lux-season-episode-runtime { position: absolute; right: 7px; bottom: 8px; z-index: 2; padding: 2px 6px; border-radius: 5px; color: rgba(255,255,255,.94); background: rgba(8,8,12,.76); backdrop-filter: blur(6px); -webkit-backdrop-filter: blur(6px); font-size: .68rem; font-weight: 500; font-variant-numeric: tabular-nums; line-height: 1.2; pointer-events: none; }
+.lux-season-episode-progress { position: absolute; right: 0; bottom: 0; left: 0; z-index: 2; height: 3.5px; background: rgba(255,255,255,.22); pointer-events: none; }
+.lux-season-episode-progress > span { display: block; height: 100%; background: #fbbf24; }
+
+.lux-season-episode-list.is-grid { grid-template-columns: repeat(auto-fill, minmax(248px, 1fr)); gap: 16px; }
+.lux-season-episode-list.is-grid .lux-season-episode-row { grid-template-columns: 1fr; align-items: start; gap: 10px; padding: 10px; border: 1px solid var(--lux-line-soft); border-radius: 12px; background: var(--lux-surface-tint); }
+.lux-season-episode-list.is-grid .lux-season-episode-row:hover { border-color: var(--lux-line); }
+.lux-season-episode-list.is-grid .lux-season-episode-arrow { display: none; }
+
+html[data-lux-theme="light"] .lux-source-controls > .lux-source-control { border-color: var(--lux-line-soft); background: rgba(255,255,255,.68); }
+html[data-lux-theme="light"] .lux-season-card.is-selected { color: var(--lux-text); }
+html[data-lux-theme="light"] .lux-season-card.is-selected .lux-season-card-art { border-color: rgba(180,83,9,.68); box-shadow: 0 0 0 2px rgba(245,158,11,.22), 0 14px 28px rgba(30,30,38,.14); }
+html[data-lux-theme="light"] .lux-season-episode-list.is-grid .lux-season-episode-row { background: rgba(255,255,255,.56); }
+
+@media (max-width: 560px) {
+  .lux-source-controls > .lux-source-control { flex: 1 1 100%; max-width: none; }
+  .lux-stills-lightbox-nav { width: 38px; height: 38px; }
+}
