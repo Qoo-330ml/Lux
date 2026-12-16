@@ -46,7 +46,9 @@
         "plugin.config_changed",
         "event.dispatch",
         "task.run",
-        "task.cancel"
+        "task.cancel",
+        "subtitle.search",
+        "subtitle.download"
       ]
     },
     "pluginToHostMethods": {
@@ -59,6 +61,12 @@
         "host.item.get",
         "host.item.list",
         "host.playback.userState",
+        "host.playback.markPlayed",
+        "host.playback.updateProgress",
+        "host.sidecar.writeSubtitle",
+        "host.sidecar.writeDanmaku",
+        "host.item.upsertChapters",
+        "host.item.upsertRatings",
         "host.task.reportProgress"
       ]
     },

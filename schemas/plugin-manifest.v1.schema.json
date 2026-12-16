@@ -392,6 +392,7 @@
         "notification",
         "data_migration",
         "danmaku",
+        "subtitle",
         "login_background"
       ],
       "type": "string"

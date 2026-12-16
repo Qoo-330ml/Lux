@@ -230,6 +230,11 @@
               "kv.self",
               "catalog.read",
               "playback.read",
+              "playback.write",
+              "sidecar.subtitle.write",
+              "sidecar.danmaku.write",
+              "metadata.chapters.write",
+              "metadata.ratings.write",
               "task.progress"
             ],
             "type": "string"
@@ -435,6 +440,7 @@
         "notification",
         "data_migration",
         "danmaku",
+        "subtitle",
         "login_background"
       ],
       "type": "string"

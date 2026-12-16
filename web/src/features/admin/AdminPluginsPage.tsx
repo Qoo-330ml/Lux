@@ -92,7 +92,10 @@ export function AdminPluginsPage() {
     },
   });
   const toggleEnabled = useMutation({
-    mutationFn: ({ pluginId, enabled }: { pluginId: string; enabled: boolean }) => api.updateAdminPluginEnabled(pluginId, enabled),
+    mutationFn: ({ pluginId, enabled, approveHostApi }: { pluginId: string; enabled: boolean; approveHostApi?: string[] }) =>
+      approveHostApi !== undefined
+        ? api.updateAdminPluginEnabled(pluginId, enabled, approveHostApi)
+        : api.updateAdminPluginEnabled(pluginId, enabled),
     onSuccess: () => {
       void queryClient.invalidateQueries({ queryKey: queryKeys.adminPlugins });
       void queryClient.invalidateQueries({ queryKey: queryKeys.adminInstalledPlugins });
@@ -207,7 +210,7 @@ export function AdminPluginsPage() {
         <button className={mode === "installed" ? "is-active" : ""} type="button" aria-pressed={mode === "installed"} onClick={() => setMode("installed")}>已安装管理<span>{installedPlugins.data?.total ?? installedPlugins.data?.plugins?.length ?? 0}</span></button>
       </nav>
       <section className="lux-admin-plugin-grid" aria-label="可用插件">
-        {items.length === 0 ? <div className="lux-admin-empty"><PackageOpen size={24} /><h2>{mode === "store" ? "暂无可用插件" : "还没有已安装插件"}</h2><p>{mode === "store" ? "插件目录为空，请稍后重试。" : "从插件商店安装插件后，会在这里统一配置和管理。"}</p></div> : items.map((plugin) => <PluginCard key={plugin.id} plugin={plugin} installing={install.isPending && install.variables === plugin.id} installedManagement={mode === "installed"} toggling={toggleEnabled.isPending && toggleEnabled.variables?.pluginId === plugin.id} uninstalling={uninstall.isPending && uninstall.variables === plugin.id} updating={update.isPending && update.variables === plugin.id} onInstall={() => install.mutate(plugin.id)} onToggleEnabled={(enabled) => toggleEnabled.mutate({ pluginId: plugin.id, enabled })} onUninstall={() => uninstall.mutate(plugin.id)} onUpdate={() => update.mutate(plugin.id)} />)}
+        {items.length === 0 ? <div className="lux-admin-empty"><PackageOpen size={24} /><h2>{mode === "store" ? "暂无可用插件" : "还没有已安装插件"}</h2><p>{mode === "store" ? "插件目录为空，请稍后重试。" : "从插件商店安装插件后，会在这里统一配置和管理。"}</p></div> : items.map((plugin) => <PluginCard key={plugin.id} plugin={plugin} installing={install.isPending && install.variables === plugin.id} installedManagement={mode === "installed"} toggling={toggleEnabled.isPending && toggleEnabled.variables?.pluginId === plugin.id} uninstalling={uninstall.isPending && uninstall.variables === plugin.id} updating={update.isPending && update.variables === plugin.id} onInstall={() => install.mutate(plugin.id)} onToggleEnabled={(enabled, approveHostApi) => toggleEnabled.mutate({ pluginId: plugin.id, enabled, approveHostApi })} onUninstall={() => uninstall.mutate(plugin.id)} onUpdate={() => update.mutate(plugin.id)} />)}
       </section>
       {install.error || uninstall.error || toggleEnabled.error || update.error || checkUpdates.error ? <p className="lux-error-copy" role="alert">{install.error?.message || uninstall.error?.message || toggleEnabled.error?.message || update.error?.message || checkUpdates.error?.message}</p> : null}
     </div>

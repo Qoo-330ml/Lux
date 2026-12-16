@@ -668,3 +668,279 @@
   .lux-admin-plugin-tabs { display: flex; width: 100%; }
   .lux-admin-plugin-tabs button { flex: 1; justify-content: center; min-height: var(--lux-button-height-touch); }
 }
+
+.lux-admin-plugin-api-badge,
+.lux-admin-plugin-approval-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 7px;
+  border-radius: 999px;
+  font-size: .68rem;
+  font-weight: 650;
+}
+
+.lux-admin-plugin-api-badge {
+  border: 1px solid var(--lux-line-soft);
+  color: var(--lux-muted);
+  background: color-mix(in srgb, var(--lux-text) 5%, transparent);
+}
+
+.lux-admin-plugin-approval-badge {
+  border: 1px solid color-mix(in srgb, #f59e0b 45%, transparent);
+  color: #fbbf24;
+  background: color-mix(in srgb, #f59e0b 14%, transparent);
+}
+
+.lux-admin-plugin-permission-dialog {
+  width: min(100%, 580px);
+}
+
+.lux-admin-plugin-diagnostics-dialog {
+  width: min(100%, 760px);
+}
+
+.lux-admin-plugin-permission-eyebrow {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--lux-muted);
+  font-size: .74rem;
+  font-weight: 650;
+}
+
+.lux-admin-plugin-permission-list {
+  display: grid;
+  gap: 10px;
+  margin: 0 0 16px;
+  padding: 0;
+  list-style: none;
+}
+
+.lux-admin-plugin-permission-item {
+  padding: 12px 14px;
+  border: 1px solid var(--lux-line-soft);
+  border-radius: 10px;
+  background: color-mix(in srgb, var(--lux-text) 3.5%, transparent);
+}
+
+.lux-admin-plugin-permission-item-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 6px;
+}
+
+.lux-admin-plugin-permission-item p {
+  margin: 0;
+  color: var(--lux-subtle);
+  font-size: .74rem;
+  line-height: 1.5;
+}
+
+.lux-admin-plugin-permission-badges {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.lux-admin-plugin-permission-badges code,
+.lux-admin-plugin-permission-tags code {
+  padding: 2px 6px;
+  border-radius: 6px;
+  font-size: .7rem;
+  color: var(--lux-text);
+  background: color-mix(in srgb, var(--lux-text) 8%, transparent);
+}
+
+.lux-admin-plugin-permission-tier {
+  padding: 2px 6px;
+  border-radius: 999px;
+  font-size: .68rem;
+  font-weight: 650;
+}
+
+.lux-admin-plugin-permission-tier.is-read {
+  color: #38bdf8;
+  background: color-mix(in srgb, #38bdf8 14%, transparent);
+}
+
+.lux-admin-plugin-permission-tier.is-write {
+  color: #fbbf24;
+  background: color-mix(in srgb, #f59e0b 16%, transparent);
+}
+
+.lux-admin-plugin-permission-tier.is-new {
+  color: #a78bfa;
+  background: color-mix(in srgb, #8b5cf6 16%, transparent);
+}
+
+.lux-admin-plugin-permission-extra {
+  display: grid;
+  gap: 6px;
+  margin-bottom: 14px;
+  font-size: .74rem;
+  color: var(--lux-muted);
+}
+
+.lux-admin-plugin-permission-tags {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.lux-admin-plugin-permission-confirm-check {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  margin: 14px 0 18px;
+  padding: 12px 14px;
+  border: 1px solid var(--lux-line);
+  border-radius: 10px;
+  font-size: .78rem;
+  color: var(--lux-text);
+  background: color-mix(in srgb, var(--lux-text) 4%, transparent);
+  cursor: pointer;
+}
+
+.lux-admin-plugin-permission-confirm-check input {
+  margin-top: 2px;
+  accent-color: var(--lux-accent);
+}
+
+.lux-admin-plugin-health-summary {
+  display: grid;
+  gap: 10px;
+  margin-bottom: 16px;
+  padding: 14px;
+  border: 1px solid var(--lux-line-soft);
+  border-radius: 10px;
+  background: color-mix(in srgb, var(--lux-text) 3.5%, transparent);
+}
+
+.lux-admin-plugin-health-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.lux-admin-plugin-health-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: .78rem;
+  font-weight: 650;
+  color: var(--lux-text);
+}
+
+.lux-admin-plugin-health-badges {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.lux-admin-plugin-health-pill {
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: .7rem;
+  font-weight: 650;
+}
+
+.lux-admin-plugin-health-pill.is-ok {
+  color: #4ade80;
+  background: color-mix(in srgb, #22c55e 16%, transparent);
+}
+
+.lux-admin-plugin-health-pill.is-degraded {
+  color: #fbbf24;
+  background: color-mix(in srgb, #f59e0b 16%, transparent);
+}
+
+.lux-admin-plugin-health-pill.is-error {
+  color: var(--lux-danger);
+  background: color-mix(in srgb, var(--lux-danger) 16%, transparent);
+}
+
+.lux-admin-plugin-health-pill.is-idle {
+  color: var(--lux-muted);
+  background: color-mix(in srgb, var(--lux-text) 8%, transparent);
+}
+
+.lux-admin-plugin-health-detail {
+  margin: 0;
+  color: var(--lux-subtle);
+  font-size: .74rem;
+}
+
+.lux-admin-plugin-logs-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-bottom: 10px;
+}
+
+.lux-admin-plugin-logs-count {
+  font-size: .76rem;
+  font-weight: 650;
+  color: var(--lux-muted);
+}
+
+.lux-admin-plugin-logs-controls {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+
+.lux-admin-plugin-logs-autorefresh {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: .74rem;
+  color: var(--lux-muted);
+  cursor: pointer;
+}
+
+.lux-admin-plugin-logs-viewer {
+  max-height: 360px;
+  overflow-y: auto;
+  padding: 12px;
+  border: 1px solid var(--lux-line-soft);
+  border-radius: 10px;
+  background: rgba(0, 0, 0, .35);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: .74rem;
+  line-height: 1.55;
+}
+
+.lux-admin-plugin-logs-empty {
+  margin: 0;
+  color: var(--lux-subtle);
+  font-family: inherit;
+}
+
+.lux-admin-plugin-log-line {
+  display: grid;
+  grid-template-columns: auto auto 1fr;
+  gap: 8px;
+  padding: 2px 0;
+  word-break: break-word;
+}
+
+.lux-admin-plugin-log-time {
+  color: var(--lux-subtle);
+}
+
+.lux-admin-plugin-log-stream {
+  color: #fbbf24;
+}
+
+.lux-admin-plugin-log-msg {
+  color: var(--lux-text);
+}

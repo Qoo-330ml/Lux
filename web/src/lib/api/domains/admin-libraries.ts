@@ -19,6 +19,8 @@ import type {
   AdminMetadataReidentifyStart,
   AdminPlugin,
   AdminPluginConfigImageUpload,
+  AdminPluginHealthReport,
+  AdminPluginLogsResponse,
   AdminPluginStore,
   AdminWebhookDelivery,
   AdminWebhookDestination,
@@ -253,10 +255,23 @@ export class AdminLibrariesApiClient extends PlaybackApiClient {
     );
   }
 
-  updateAdminPluginEnabled(pluginId: string, enabled: boolean) {
+  updateAdminPluginEnabled(pluginId: string, enabled: boolean, approveHostApi?: string[]) {
+    const payload = approveHostApi ? { enabled, approveHostApi } : { enabled };
     return this.request<{ plugin: AdminPlugin }>(
       `/api/v1/admin/plugins/${encodeURIComponent(pluginId)}/enabled`,
-      { method: "PATCH", body: JSON.stringify({ enabled }) },
+      { method: "PATCH", body: JSON.stringify(payload) },
+    );
+  }
+
+  adminPluginLogs(pluginId: string, limit = 200) {
+    return this.request<AdminPluginLogsResponse>(
+      `/api/v1/admin/plugins/${encodeURIComponent(pluginId)}/logs?limit=${encodeURIComponent(String(limit))}`,
+    );
+  }
+
+  adminPluginHealth(pluginId: string) {
+    return this.request<AdminPluginHealthReport>(
+      `/api/v1/admin/plugins/${encodeURIComponent(pluginId)}/health`,
     );
   }
 

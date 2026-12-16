@@ -790,10 +790,26 @@ PLUGIN_INTERNAL_ERROR
 
 ### 5. 双向受控 Host RPC 与权限确认门禁（`permissions.hostApi`）
 - 同一条 stdin/stdout JSON 行通道上，含 `method` 字段的行视为请求，含 `result`/`error` 的行视为响应；单插件进程最多并发 8 个 Host RPC（单次超时 10 秒）。
-- 声明了 `permissions.hostApi` 的插件在安装后默认处于禁用状态；管理员通过 `PUT /api/v1/admin/plugins/{plugin_id}/enabled` 启用时必须显式提交 `approveHostApi` 确认完整权限清单，否则返回 `409 Conflict`（`PLUGIN_PERMISSION_APPROVAL_REQUIRED`）。
-- 当前支持的 Host API 权限与方法：
+- 声明了 `permissions.hostApi` 的插件在安装后默认处于禁用状态；管理员通过 `PATCH /api/v1/admin/plugins/{plugin_id}/enabled` 启用时必须显式提交 `approveHostApi` 确认完整权限清单（管理后台 Web UI 会自动弹出权限审查确认窗），否则返回 `409 Conflict`（`PLUGIN_PERMISSION_APPROVAL_REQUIRED`）。
+- 当前支持的全部 9 项 Host API 权限与方法（ADR-055 Phase 2 + Phase 3）：
   - `kv.self`：`host.kv.get`、`host.kv.set`、`host.kv.delete`、`host.kv.list`（单键 ≤ 64 KiB、单插件总额 ≤ 16 MiB，超限返回 `HOST_QUOTA_EXCEEDED`）
   - `catalog.read`：`host.library.list`、`host.item.get`、`host.item.list`（严格只读投影，永不暴露物理路径与 STRM 直链）
   - `playback.read`：`host.playback.userState`（按不透明 `userId` + `itemIds` 返回观看状态，不含用户凭据）
+  - `playback.write`：`host.playback.markPlayed`、`host.playback.updateProgress`（校验用户与条目存在，幂等写回观看状态并记录审计日志）
+  - `sidecar.subtitle.write`：`host.sidecar.writeSubtitle`（校验语言/格式 `srt`/`ass`/`ssa`/`vtt` 与 10 MiB 上限，在规范化媒体根内原子落盘并索引至 `media_streams`，不向插件返回本地路径）
+  - `sidecar.danmaku.write`：`host.sidecar.writeDanmaku`（执行 `validate_danmaku_xml` 后原子落盘并登记 `danmaku_tracks`，不向插件返回本地路径）
+  - `metadata.chapters.write`：`host.item.upsertChapters`（仅允许 `IntroStart` / `IntroEnd` / `CreditsStart` 标记，按 `provider_id = plugin_id` 隔离写入）
+  - `metadata.ratings.write`：`host.item.upsertRatings`（校验 `0.0..=10.0` 区间并更新影片评分与来源）
   - `task.progress`：`host.task.reportProgress`（仅允许向自身活跃 `runId` 上报进度）
 - 未声明或未获管理员确认的 Host API 调用将由宿主直接返回 `HOST_PERMISSION_DENIED`。
+
+### 6. 字幕插件插槽（`type: "subtitle"`，`apiVersion: 2`，ADR-055 Phase 3）
+- 必须声明 `apiVersion: 2`、`type: "subtitle"`、`category: "MEDIA"`，并同时声明 `capabilities: ["subtitle.search", "subtitle.download"]`。
+- 宿主方法：
+  - `subtitle.search`：传入 `itemId`、`itemType`、`title`、`originalTitle`、`year`、`seasonNumber`、`episodeNumber`、`languages`、`providerIds`、`durationSeconds`，返回 `candidates` 列表。
+  - `subtitle.download`：传入 `candidateId`、可选 `language` / `format`，返回经校验的字幕文本（格式限 `srt`/`ass`/`ssa`/`vtt`，大小 ≤ 10 MiB，不含 NUL 字节）。
+- 字幕插件可配合 `sidecar.subtitle.write` Host API 或由宿主统一落盘索引。
+
+### 7. 开发者 CLI 与自建插件源
+- 使用 `lux-plugin init --lang rust|python|go --template general|danmaku|metadata|subtitle` 快速生成可运行项目骨架。
+- 完整的 ZIP 打包规范、SHA-256 校验与自建 `index.json` 发布流程见 [PLUGIN-STORE-PUBLISHING.md](PLUGIN-STORE-PUBLISHING.md)。

@@ -1,3 +1,5 @@
+pub mod scaffold;
+
 use std::{
     collections::BTreeMap,
     fs::{self, File},
@@ -10,13 +12,16 @@ use std::{
 };
 
 use lux_plugin_protocol::{
-    ALL_HOST_API_PERMISSIONS, HOST_ITEM_GET_METHOD, HOST_ITEM_LIST_METHOD, HOST_KV_DELETE_METHOD,
+    ALL_HOST_API_PERMISSIONS, HOST_ITEM_GET_METHOD, HOST_ITEM_LIST_METHOD,
+    HOST_ITEM_UPSERT_CHAPTERS_METHOD, HOST_ITEM_UPSERT_RATINGS_METHOD, HOST_KV_DELETE_METHOD,
     HOST_KV_GET_METHOD, HOST_KV_LIST_METHOD, HOST_KV_SET_METHOD, HOST_LIBRARY_LIST_METHOD,
-    HOST_PERMISSION_DENIED_CODE, HOST_PLAYBACK_USER_STATE_METHOD, HOST_RPC_NOT_ENABLED_CODE,
-    HOST_TASK_REPORT_PROGRESS_METHOD, PLUGIN_API_VERSION_V2, PLUGIN_HEALTH_METHOD,
-    PLUGIN_HELLO_METHOD, PLUGIN_SHUTDOWN_METHOD, PluginHealthRpcResult, PluginHelloRpcRequest,
-    PluginHelloRpcResult, PluginManifest, PluginRequest, PluginResponse, PluginShutdownRpcResult,
-    PluginWireMessage, required_host_api_permission,
+    HOST_PERMISSION_DENIED_CODE, HOST_PLAYBACK_MARK_PLAYED_METHOD,
+    HOST_PLAYBACK_UPDATE_PROGRESS_METHOD, HOST_PLAYBACK_USER_STATE_METHOD,
+    HOST_RPC_NOT_ENABLED_CODE, HOST_SIDECAR_WRITE_DANMAKU_METHOD,
+    HOST_SIDECAR_WRITE_SUBTITLE_METHOD, HOST_TASK_REPORT_PROGRESS_METHOD, PLUGIN_API_VERSION_V2,
+    PLUGIN_HEALTH_METHOD, PLUGIN_HELLO_METHOD, PLUGIN_SHUTDOWN_METHOD, PluginHealthRpcResult,
+    PluginHelloRpcRequest, PluginHelloRpcResult, PluginManifest, PluginRequest, PluginResponse,
+    PluginShutdownRpcResult, PluginWireMessage, required_host_api_permission,
     schema::{
         MANIFEST_SCHEMA_FILENAME, MANIFEST_V2_SCHEMA_FILENAME, RPC_SCHEMA_FILENAME,
         RPC_V2_SCHEMA_FILENAME, manifest_v1_schema, manifest_v2_schema, rpc_v1_schema,
@@ -522,6 +527,150 @@ impl MockHostSession {
                     .and_then(Value::as_str)
                     .unwrap_or("user-mock-1");
                 PluginResponse::ok(request.id, json!({ "userId": user_id, "states": [] }))
+            }
+            HOST_PLAYBACK_MARK_PLAYED_METHOD => {
+                let item_id = request
+                    .params
+                    .get("itemId")
+                    .and_then(Value::as_str)
+                    .unwrap_or("item-mock-1");
+                let played = request
+                    .params
+                    .get("played")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true);
+                PluginResponse::ok(
+                    request.id,
+                    json!({ "ok": true, "itemId": item_id, "played": played, "positionTicks": 0 }),
+                )
+            }
+            HOST_PLAYBACK_UPDATE_PROGRESS_METHOD => {
+                let item_id = request
+                    .params
+                    .get("itemId")
+                    .and_then(Value::as_str)
+                    .unwrap_or("item-mock-1");
+                let position_ticks = request
+                    .params
+                    .get("positionTicks")
+                    .and_then(Value::as_i64)
+                    .unwrap_or(0);
+                let played = request
+                    .params
+                    .get("played")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                PluginResponse::ok(
+                    request.id,
+                    json!({
+                        "ok": true,
+                        "itemId": item_id,
+                        "played": played,
+                        "positionTicks": position_ticks
+                    }),
+                )
+            }
+            HOST_SIDECAR_WRITE_SUBTITLE_METHOD => {
+                let item_id = request
+                    .params
+                    .get("itemId")
+                    .and_then(Value::as_str)
+                    .unwrap_or("item-mock-1");
+                let language = request
+                    .params
+                    .get("language")
+                    .and_then(Value::as_str)
+                    .unwrap_or("zh-cn");
+                let format = request
+                    .params
+                    .get("format")
+                    .and_then(Value::as_str)
+                    .unwrap_or("srt");
+                let bytes = request
+                    .params
+                    .get("content")
+                    .and_then(Value::as_str)
+                    .map(str::len)
+                    .unwrap_or(0);
+                PluginResponse::ok(
+                    request.id,
+                    json!({
+                        "ok": true,
+                        "itemId": item_id,
+                        "mediaSourceId": "source-mock-1",
+                        "language": language,
+                        "format": format,
+                        "bytes": bytes,
+                        "streamIndex": 1
+                    }),
+                )
+            }
+            HOST_SIDECAR_WRITE_DANMAKU_METHOD => {
+                let item_id = request
+                    .params
+                    .get("itemId")
+                    .and_then(Value::as_str)
+                    .unwrap_or("item-mock-1");
+                let bytes = request
+                    .params
+                    .get("xml")
+                    .and_then(Value::as_str)
+                    .map(str::len)
+                    .unwrap_or(0);
+                PluginResponse::ok(
+                    request.id,
+                    json!({
+                        "ok": true,
+                        "itemId": item_id,
+                        "mediaSourceId": "source-mock-1",
+                        "bytes": bytes
+                    }),
+                )
+            }
+            HOST_ITEM_UPSERT_CHAPTERS_METHOD => {
+                let item_id = request
+                    .params
+                    .get("itemId")
+                    .and_then(Value::as_str)
+                    .unwrap_or("item-mock-1");
+                let count = request
+                    .params
+                    .get("chapters")
+                    .and_then(Value::as_array)
+                    .map(Vec::len)
+                    .unwrap_or(0);
+                PluginResponse::ok(
+                    request.id,
+                    json!({
+                        "ok": true,
+                        "itemId": item_id,
+                        "mediaSourceId": "source-mock-1",
+                        "count": count
+                    }),
+                )
+            }
+            HOST_ITEM_UPSERT_RATINGS_METHOD => {
+                let item_id = request
+                    .params
+                    .get("itemId")
+                    .and_then(Value::as_str)
+                    .unwrap_or("item-mock-1");
+                let rating = request.params.get("rating").and_then(Value::as_f64);
+                let count = request
+                    .params
+                    .get("ratings")
+                    .and_then(Value::as_array)
+                    .map(Vec::len)
+                    .unwrap_or(1);
+                PluginResponse::ok(
+                    request.id,
+                    json!({
+                        "ok": true,
+                        "itemId": item_id,
+                        "updatedRating": rating.unwrap_or(8.5),
+                        "ratingsCount": count
+                    }),
+                )
             }
             HOST_TASK_REPORT_PROGRESS_METHOD => {
                 PluginResponse::ok(request.id, json!({ "accepted": true }))
@@ -1172,5 +1321,54 @@ for line in sys.stdin:
             response.result.as_ref().and_then(|v| v["stored"].as_str()),
             Some("ev-42")
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn init_generates_valid_projects_for_all_languages_and_runnable_python_scaffolds() {
+        use crate::scaffold::{InitOptions, ScaffoldLang, ScaffoldTemplate, init_plugin_project};
+        use lux_plugin_protocol::PluginManifest;
+        use serde_json::Value;
+
+        let root = tempdir().expect("tempdir");
+        for template in [
+            ScaffoldTemplate::General,
+            ScaffoldTemplate::Subtitle,
+            ScaffoldTemplate::Danmaku,
+            ScaffoldTemplate::Metadata,
+        ] {
+            for lang in [ScaffoldLang::Python, ScaffoldLang::Rust, ScaffoldLang::Go] {
+                let out_dir = root
+                    .path()
+                    .join(format!("{}-{}", lang.as_str(), template.as_str()));
+                let plugin_id = format!("org.example.{}.{}", lang.as_str(), template.as_str());
+                let result = init_plugin_project(&InitOptions {
+                    lang,
+                    template,
+                    plugin_id: plugin_id.clone(),
+                    name: format!("Test {} {}", lang.as_str(), template.as_str()),
+                    out_dir: out_dir.clone(),
+                })
+                .expect("init succeeds");
+                assert!(result.written_files.len() >= 4);
+
+                let manifest_raw =
+                    fs::read(out_dir.join("manifest.json")).expect("manifest exists");
+                let manifest_val: Value =
+                    serde_json::from_slice(&manifest_raw).expect("valid manifest json");
+                let manifest =
+                    PluginManifest::from_value(manifest_val).expect("manifest validates");
+                assert_eq!(manifest.id, plugin_id);
+
+                if lang == ScaffoldLang::Python {
+                    let summary =
+                        validate_plugin_path(&out_dir).expect("python scaffold validates");
+                    assert_eq!(summary.plugin_id, plugin_id);
+                    let report = run_conformance(&out_dir, None, default_timeout())
+                        .expect("python scaffold passes conformance");
+                    assert!(report.passed, "conformance failed: {:?}", report.checks);
+                }
+            }
+        }
     }
 }

@@ -210,9 +210,77 @@ export function isUploadedPluginImage(value: unknown) {
   return typeof value === "string" && /^sha256:[a-f0-9]{64}$/.test(value);
 }
 
+export type HostApiPermissionMeta = {
+  label: string;
+  description: string;
+  tier: "read" | "write";
+};
+
+export const HOST_API_PERMISSION_META: Record<string, HostApiPermissionMeta> = {
+  "kv.self": {
+    label: "插件自有键值存储",
+    description: "仅读写本插件隔离命名空间内的 KV 状态（单键 ≤ 64 KiB，总计 ≤ 16 MiB）。",
+    tier: "write",
+  },
+  "catalog.read": {
+    label: "媒体目录只读查询",
+    description: "分页读取媒体库与影片标题、年份、外部 ID 等元数据，不包含本地路径与直链。",
+    tier: "read",
+  },
+  "playback.read": {
+    label: "观看状态只读查询",
+    description: "读取已授权用户的已看标记、播放进度与收藏状态，不包含凭据信息。",
+    tier: "read",
+  },
+  "playback.write": {
+    label: "观看状态受控写回",
+    description: "允许标记影片已看/未看或更新播放进度，写入经宿主审计与幂等校验。",
+    tier: "write",
+  },
+  "sidecar.subtitle.write": {
+    label: "字幕旁车受控写入",
+    description: "向宿主提交字幕文本并由宿主校验格式后原子落盘与登记索引，插件不接触路径。",
+    tier: "write",
+  },
+  "sidecar.danmaku.write": {
+    label: "弹幕旁车受控写入",
+    description: "向宿主提交弹幕 XML 并经安全校验后原子落盘与登记索引。",
+    tier: "write",
+  },
+  "metadata.chapters.write": {
+    label: "章节标记受控写入",
+    description: "写入片头/片尾跳过标记（IntroStart / IntroEnd / CreditsStart），按插件独立隔离。",
+    tier: "write",
+  },
+  "metadata.ratings.write": {
+    label: "影片评分受控写入",
+    description: "更新影片结构化评分与评分来源，数值经宿主范围校验。",
+    tier: "write",
+  },
+  "task.progress": {
+    label: "任务进度上报",
+    description: "在自身定时任务运行期间向宿主汇报当前执行进度与摘要。",
+    tier: "write",
+  },
+};
+
+export function hostApiPermissionInfo(permission: string): HostApiPermissionMeta {
+  return HOST_API_PERMISSION_META[permission] ?? {
+    label: permission,
+    description: "向宿主请求该 Host API 权限。",
+    tier: permission.endsWith(".read") ? "read" : "write",
+  };
+}
+
 export function pluginCategoryLabel(category: string) {
   const normalized = category.trim().toUpperCase();
   if (normalized === "SCRAPER") return "刮削器";
+  if (normalized === "MEDIA") return "媒体";
+  if (normalized === "NETWORK") return "网络";
+  if (normalized === "NOTIFICATION") return "通知";
+  if (normalized === "MIGRATION") return "迁移";
+  if (normalized === "AUTOMATION") return "自动化";
+  if (normalized === "INTEGRATION") return "集成";
   if (normalized === "PLAYBACK") return "播放";
   if (normalized === "UTILITY") return "工具";
   return category || "未分类";

@@ -65,9 +65,17 @@ export type AdminPlugin = {
   name: string;
   description: string;
   category: string;
+  apiVersion?: number;
   version?: string | null;
   runtime?: string | null;
   capabilities?: string[];
+  subscribedEvents?: string[];
+  permissions?: {
+    network?: string[];
+    hostApi?: string[];
+  };
+  grantedHostApi?: string[];
+  requiresPermissionApproval?: boolean;
   status?: string;
   running?: boolean;
   lastError?: string | null;
@@ -84,6 +92,43 @@ export type AdminPlugin = {
   configSource: "PLUGIN_DEFAULT" | "CUSTOM" | "ENVIRONMENT" | "READ_ACCESS_TOKEN" | "NONE" | string;
   latestVersion?: string | null;
   updateAvailable?: boolean;
+};
+
+export type AdminPluginLogEntry = {
+  timestamp: number;
+  stream: string;
+  message: string;
+};
+
+export type AdminPluginLogsResponse = {
+  pluginId: string;
+  logs: AdminPluginLogEntry[];
+};
+
+export type AdminPluginHealthReport = {
+  pluginId: string;
+  running: boolean;
+  lastError?: string | null;
+  helloSupported: boolean;
+  hello?: {
+    id?: string;
+    name?: string;
+    version?: string;
+    apiVersion?: number;
+    protocolVersion?: number;
+    maxInflight?: number;
+    supportsConfigReload?: boolean;
+    supportsBidirectionalRpc?: boolean;
+    capabilities?: string[];
+  } | null;
+  healthSupported: boolean;
+  health?: {
+    status: "ok" | "degraded" | "error" | string;
+    available?: boolean;
+    configured?: boolean;
+    message?: string | null;
+    details?: unknown;
+  } | null;
 };
 
 export type ChapterSource = {

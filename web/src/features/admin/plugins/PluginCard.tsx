@@ -1,10 +1,12 @@
-import { CheckCircle2, Download, PackageOpen, RefreshCw, Settings2, Trash2, X } from "lucide-react";
+import { CheckCircle2, Download, PackageOpen, RefreshCw, Settings2, ShieldAlert, Terminal, Trash2, X } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { AdminPlugin } from "../../../lib/api/types";
 import { LuxButton, LuxIconButton } from "../../../components/ui";
 import { EmbyMigrationPluginConfig } from "../EmbyMigrationPluginConfig";
 import { pluginCategoryLabel } from "./configHelpers";
 import { PluginConfigForm } from "./PluginConfigForm";
+import { PluginDiagnosticsDialog } from "./PluginDiagnosticsDialog";
+import { PluginPermissionApprovalDialog } from "./PluginPermissionApprovalDialog";
 
 export function PluginCard({ plugin, installing, installedManagement, toggling, uninstalling, updating, onInstall, onToggleEnabled, onUninstall, onUpdate }: {
   plugin: AdminPlugin;
@@ -14,18 +16,24 @@ export function PluginCard({ plugin, installing, installedManagement, toggling, 
   uninstalling: boolean;
   updating: boolean;
   onInstall: () => void;
-  onToggleEnabled: (enabled: boolean) => void;
+  onToggleEnabled: (enabled: boolean, approveHostApi?: string[]) => void;
   onUninstall: () => void;
   onUpdate: () => void;
 }) {
   const [open, setOpen] = useState(false);
   const [uninstallDialogOpen, setUninstallDialogOpen] = useState(false);
+  const [permissionDialogOpen, setPermissionDialogOpen] = useState(false);
+  const [diagnosticsOpen, setDiagnosticsOpen] = useState(false);
   const closeRef = useRef<HTMLButtonElement>(null);
   const uninstallCancelRef = useRef<HTMLButtonElement>(null);
   const isEmbyMigration = plugin.capabilities?.includes("migration.emby") === true;
   const canConfigure = plugin.installed && plugin.configurable && plugin.configFields.length > 0;
   const toggleBlockedByProvider = plugin.unavailableReason === "OTHER_IP_LOCATION_PLUGIN_INSTALLED";
+  const declaredHostApi = plugin.permissions?.hostApi ?? [];
+  const needsApproval = Boolean(plugin.requiresPermissionApproval && declaredHostApi.length > 0);
   const closeDialog = useCallback(() => setOpen(false), []);
+  const closePermissionDialog = useCallback(() => setPermissionDialogOpen(false), []);
+  const closeDiagnosticsDialog = useCallback(() => setDiagnosticsOpen(false), []);
 
   useEffect(() => {
     if (!open) return;
@@ -62,6 +70,8 @@ export function PluginCard({ plugin, installing, installedManagement, toggling, 
           <div className="lux-admin-plugin-meta" aria-label="插件版本和分类">
             <span className="lux-admin-plugin-version">{plugin.version ? `v${plugin.version}` : "版本未知"}{plugin.latestVersion && plugin.latestVersion !== plugin.version ? ` · 最新 v${plugin.latestVersion}` : ""}</span>
             <span className="lux-admin-plugin-category">{pluginCategoryLabel(plugin.category)}</span>
+            {plugin.apiVersion && plugin.apiVersion >= 2 ? <span className="lux-admin-plugin-api-badge">v{plugin.apiVersion}</span> : null}
+            {needsApproval ? <span className="lux-admin-plugin-approval-badge"><ShieldAlert size={11} aria-hidden="true" /> 待确认权限</span> : null}
           </div>
         </div>
         <p title={plugin.description}>{plugin.description}</p>
@@ -70,10 +80,25 @@ export function PluginCard({ plugin, installing, installedManagement, toggling, 
         {installedManagement && plugin.installed ? (
           <>
             {plugin.updateAvailable ? <LuxButton tone="secondary" className="lux-admin-plugin-update-button" type="button" aria-label={`更新插件 ${plugin.name}`} disabled={updating || uninstalling} onClick={onUpdate}><RefreshCw size={14} /> {updating ? "更新中…" : "更新插件"}</LuxButton> : null}
-            <button className={`lux-admin-plugin-enable-switch${plugin.enabled ? " is-enabled" : ""}`} type="button" role="switch" aria-checked={plugin.enabled} aria-label={toggleBlockedByProvider ? `由其他插件停用 ${plugin.name}` : `${plugin.enabled ? "禁用" : "启用"} ${plugin.name}`} disabled={toggling || uninstalling || toggleBlockedByProvider} onClick={() => onToggleEnabled(!plugin.enabled)}>
+            <button
+              className={`lux-admin-plugin-enable-switch${plugin.enabled ? " is-enabled" : ""}`}
+              type="button"
+              role="switch"
+              aria-checked={plugin.enabled}
+              aria-label={toggleBlockedByProvider ? `由其他插件停用 ${plugin.name}` : `${plugin.enabled ? "禁用" : "启用"} ${plugin.name}`}
+              disabled={toggling || uninstalling || toggleBlockedByProvider}
+              onClick={() => {
+                if (!plugin.enabled && needsApproval) {
+                  setPermissionDialogOpen(true);
+                } else {
+                  onToggleEnabled(!plugin.enabled);
+                }
+              }}
+            >
               <span className="lux-admin-plugin-enable-switch-track" aria-hidden="true"><span /></span>
               <span>{plugin.enabled ? "已启用" : "已禁用"}</span>
             </button>
+            <button className="lux-admin-plugin-config-button" type="button" aria-label={`查看 ${plugin.name} 日志`} onClick={() => setDiagnosticsOpen(true)}><Terminal size={14} /> 日志</button>
             <button className="lux-admin-plugin-uninstall-button" type="button" aria-label={`卸载 ${plugin.name}`} disabled={uninstalling} onClick={() => setUninstallDialogOpen(true)}><Trash2 size={14} /> 卸载</button>
           </>
         ) : plugin.installed ? (
@@ -106,6 +131,23 @@ export function PluginCard({ plugin, installing, installedManagement, toggling, 
             </div>
           </section>
         </div>
+      ) : null}
+      {permissionDialogOpen ? (
+        <PluginPermissionApprovalDialog
+          plugin={plugin}
+          submitting={toggling}
+          onCancel={closePermissionDialog}
+          onApprove={(approvedHostApi) => {
+            setPermissionDialogOpen(false);
+            onToggleEnabled(true, approvedHostApi);
+          }}
+        />
+      ) : null}
+      {diagnosticsOpen && plugin.installed ? (
+        <PluginDiagnosticsDialog
+          plugin={plugin}
+          onClose={closeDiagnosticsDialog}
+        />
       ) : null}
     </article>
   );

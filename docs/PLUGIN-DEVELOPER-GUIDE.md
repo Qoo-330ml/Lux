@@ -181,7 +181,7 @@ Lux 对插件包有硬性上限，超出即拒绝安装（来源：`src/applicat
   官方插件（`org.lux.*`）冲突。
 - `version` 是插件自身版本，建议遵循 SemVer。
 - `formatVersion` 是包格式版本，目前只能为 `1`。
-- `apiVersion` 是 RPC 合同版本，目前只能为 `1`。
+- `apiVersion` 是 RPC 合同版本，支持 `1`（传统领域插槽）与 `2`（通用扩展原语、双向 Host API 与字幕插槽）。
 - 三者不能混用：修改插件版本不需要改 `apiVersion`；只有升级 RPC 合同时才改它。
 
 ---
@@ -197,7 +197,7 @@ Lux 对插件包有硬性上限，超出即拒绝安装（来源：`src/applicat
 | `name` | 是 | 界面显示名称 |
 | `description` | 否 | 简短描述 |
 | `version` | 是 | 插件版本 |
-| `apiVersion` | 是 | 固定为 `1` |
+| `apiVersion` | 是 | `1` 或 `2`（v2 启用通用原语与双向 Host RPC） |
 | `runtime` | 是 | `{"kind": "process", "entrypoint": "..."}`，目前只支持 `process` |
 | `type` | 是 | 插件类型，见 4.2 |
 | `category` | 是 | 分类，必须与类型匹配，见 4.2 |
@@ -224,6 +224,8 @@ Lux 对插件包有硬性上限，超出即拒绝安装（来源：`src/applicat
 | `danmaku` | `MEDIA` | `danmaku.match`；可选 `danmaku.search` 与 `danmaku.fetch` 必须同时声明 | 弹幕匹配，见第 6.7 节 |
 | `data_migration` | `MIGRATION` | `migration.emby` | 从 Emby 等系统迁移数据，见第 6.10 节 |
 | `login_background` | `UTILITY` | 只能是 `login_background.get` | 登录页背景，见第 6.9 节 |
+| `subtitle`（v2） | `MEDIA` | 必须同时声明 `subtitle.search` 与 `subtitle.download` | 第三方字幕检索与下载插槽（见 `docs/PLUGIN-SDK.md`） |
+| `general`（v2） | `AUTOMATION` / `UTILITY` / `MEDIA` / `INTEGRATION` | 至少一项能力（如 `events.subscribe` / `tasks.run`） | 通用事件自动化、定时任务与受控 Host RPC 扩展 |
 
 约束：
 

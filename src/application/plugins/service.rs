@@ -1813,6 +1813,110 @@ impl PluginService {
             })
     }
 
+    pub async fn list_subtitle_plugins(&self) -> Result<Vec<PluginView>, PluginServiceError> {
+        let catalog = self.catalog_snapshot().await;
+        let subtitle_plugins = catalog
+            .plugins
+            .iter()
+            .filter(|plugin| is_subtitle_plugin(plugin))
+            .collect::<Vec<_>>();
+        let plugin_ids = subtitle_plugins
+            .iter()
+            .map(|plugin| plugin.manifest.id.clone())
+            .collect::<Vec<_>>();
+        let states = self
+            .database
+            .list_plugin_installation_statuses_by_ids(&plugin_ids)
+            .await?;
+        let mut views = Vec::new();
+        for plugin in subtitle_plugins {
+            if states.get(&plugin.manifest.id).copied() != Some(true) {
+                continue;
+            }
+            views.push(self.dynamic_view(plugin, true, true).await?);
+        }
+        Ok(views)
+    }
+
+    pub async fn search_subtitles(
+        &self,
+        plugin_id: &str,
+        request: SubtitleSearchRpcRequest,
+    ) -> Result<SubtitleSearchRpcResult, PluginServiceError> {
+        let plugin = self.require_enabled_subtitle_plugin(plugin_id).await?;
+        let params =
+            serde_json::to_value(request).map_err(|_| PluginServiceError::InvalidConfig)?;
+        let result = self
+            .supervisor
+            .call(&plugin.manifest.id, SUBTITLE_SEARCH_METHOD, params)
+            .await
+            .map_err(PluginServiceError::Runtime)?;
+        let parsed: SubtitleSearchRpcResult =
+            serde_json::from_value(result).map_err(|_| PluginServiceError::InvalidResponse)?;
+        if parsed.candidates.len() > 200 {
+            return Err(PluginServiceError::InvalidResponse);
+        }
+        Ok(parsed)
+    }
+
+    pub async fn download_subtitle(
+        &self,
+        plugin_id: &str,
+        request: SubtitleDownloadRpcRequest,
+    ) -> Result<SubtitleDownloadRpcResult, PluginServiceError> {
+        let plugin = self.require_enabled_subtitle_plugin(plugin_id).await?;
+        if request.candidate_id.trim().is_empty() || request.candidate_id.len() > 256 {
+            return Err(PluginServiceError::InvalidRequest(
+                "invalid subtitle candidateId",
+            ));
+        }
+        let params =
+            serde_json::to_value(request).map_err(|_| PluginServiceError::InvalidConfig)?;
+        let result = self
+            .supervisor
+            .call(&plugin.manifest.id, SUBTITLE_DOWNLOAD_METHOD, params)
+            .await
+            .map_err(PluginServiceError::Runtime)?;
+        let mut parsed: SubtitleDownloadRpcResult =
+            serde_json::from_value(result).map_err(|_| PluginServiceError::InvalidResponse)?;
+        let normalized_format = parsed
+            .format
+            .trim()
+            .trim_start_matches('.')
+            .to_ascii_lowercase();
+        if !ALLOWED_SUBTITLE_FORMATS.contains(&normalized_format.as_str())
+            || parsed.content.is_empty()
+            || parsed.content.len() > MAX_SUBTITLE_BYTES
+            || parsed.content.as_bytes().contains(&0)
+            || parsed.language.trim().is_empty()
+            || parsed.language.len() > 16
+        {
+            return Err(PluginServiceError::InvalidResponse);
+        }
+        parsed.format = normalized_format;
+        parsed.language = parsed.language.trim().to_ascii_lowercase();
+        Ok(parsed)
+    }
+
+    async fn require_enabled_subtitle_plugin(
+        &self,
+        plugin_id: &str,
+    ) -> Result<DiscoveredPlugin, PluginServiceError> {
+        let catalog = self.catalog_snapshot().await;
+        let plugin = catalog
+            .get(plugin_id)
+            .cloned()
+            .ok_or_else(|| PluginServiceError::UnknownPlugin(plugin_id.to_owned()))?;
+        if !is_subtitle_plugin(&plugin) {
+            return Err(PluginServiceError::Unsupported(SUBTITLE_SEARCH_CAPABILITY));
+        }
+        let (installed, enabled) = self.plugin_state(plugin_id).await?;
+        if !installed || !enabled {
+            return Err(PluginServiceError::Unavailable(plugin_id.to_owned()));
+        }
+        Ok(plugin)
+    }
+
     pub async fn has_available_chapter_detector(
         &self,
         plugin_id: &str,

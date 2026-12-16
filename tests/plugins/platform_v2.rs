@@ -6,7 +6,9 @@ use luxd::{
     api::{AppState, app_with_state},
     application::{
         libraries::LibraryService,
+        plugin_protocol::{SubtitleDownloadRpcRequest, SubtitleSearchRpcRequest},
         plugins::PluginService,
+        scanner::LibraryScanner,
         scheduled_tasks::{ScheduledTaskRun, ScheduledTaskService},
         setup::SetupService,
         strm_probe::StrmProbeService,
@@ -514,5 +516,404 @@ async fn v2_general_watch_sync_plugin_end_to_end_events_tasks_kv_catalog_and_per
     assert_eq!(after_reload["configReloads"], 1);
 
     let _ = plugins.set_enabled("org.example.watch-sync", false).await?;
+    Ok(())
+}
+
+#[cfg(unix)]
+const V2_SUBTITLE_AND_WRITEBACK_SCRIPT: &str = r#"#!/usr/bin/env python3
+from collections import deque
+import json
+import sys
+
+next_host_id = 1
+pending_requests = deque()
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+def call_host(method, params):
+    global next_host_id
+    req_id = f"host-{next_host_id}"
+    next_host_id += 1
+    send({"id": req_id, "method": method, "params": params})
+    while True:
+        raw = sys.stdin.readline()
+        if not raw:
+            raise RuntimeError("EOF waiting for host response")
+        if not raw.strip():
+            continue
+        msg = json.loads(raw)
+        if msg.get("id") == req_id and "method" not in msg:
+            return msg
+        if "method" in msg:
+            pending_requests.append(msg)
+
+def next_request():
+    if pending_requests:
+        return pending_requests.popleft()
+    while True:
+        raw = sys.stdin.readline()
+        if not raw:
+            return None
+        if not raw.strip():
+            continue
+        msg = json.loads(raw)
+        if "method" in msg:
+            return msg
+
+while True:
+    msg = next_request()
+    if msg is None:
+        break
+    req_id = msg["id"]
+    method = msg["method"]
+    params = msg.get("params") or {}
+
+    if method == "plugin.hello":
+        send({
+            "id": req_id,
+            "result": {
+                "id": "org.example.subtitle-sync",
+                "name": "Example Subtitle & Writeback",
+                "version": "1.0.0",
+                "apiVersion": 2,
+                "protocolVersion": 2,
+                "maxInflight": 8,
+                "supportsBidirectionalRpc": True,
+                "supportsConfigReload": True,
+                "capabilities": ["subtitle.search", "subtitle.download"]
+            }
+        })
+    elif method == "plugin.health":
+        send({"id": req_id, "result": {"status": "ok", "message": "ready"}})
+    elif method == "plugin.shutdown":
+        send({"id": req_id, "result": {"ok": True}})
+        break
+    elif method == "subtitle.search":
+        send({
+            "id": req_id,
+            "result": {
+                "candidates": [{
+                    "id": "cand-zh-1",
+                    "title": f"{params.get('title', 'Movie')} 简体中文字幕",
+                    "language": "zh-CN",
+                    "format": "srt",
+                    "hearingImpaired": False,
+                    "forced": False,
+                    "score": 0.98,
+                    "provider": "example"
+                }]
+            }
+        })
+    elif method == "subtitle.download":
+        send({
+            "id": req_id,
+            "result": {
+                "format": "srt",
+                "language": params.get("language") or "zh-CN",
+                "content": "1\n00:00:01,000 --> 00:00:03,000\n你好 Lux 字幕插件\n",
+                "title": "简体中文",
+                "forced": False,
+                "hearingImpaired": False
+            }
+        })
+    elif method == "phase3.exercise":
+        listed = call_host("host.item.list", {"limit": 10})
+        item_id = ((listed.get("result") or {}).get("items") or [{}])[0].get("id")
+        user_id = params["userId"]
+        srt_text = "1\n00:00:01,000 --> 00:00:03,000\n你好 Lux\n"
+        sub_ok = call_host("host.sidecar.writeSubtitle", {
+            "itemId": item_id,
+            "language": "zh-CN",
+            "format": "srt",
+            "content": srt_text,
+            "title": "简体中文",
+            "default": True,
+            "forced": False,
+            "overwrite": False
+        })
+        sub_conflict = call_host("host.sidecar.writeSubtitle", {
+            "itemId": item_id,
+            "language": "zh-CN",
+            "format": "srt",
+            "content": srt_text,
+            "overwrite": False
+        })
+        sub_bad_fmt = call_host("host.sidecar.writeSubtitle", {
+            "itemId": item_id,
+            "language": "zh-CN",
+            "format": "exe",
+            "content": "bad",
+            "overwrite": True
+        })
+        danmaku_xml = '<i><d p="1.5,1,25,16777215,1700000000,0,0,1">高能预警</d></i>'
+        dm_ok = call_host("host.sidecar.writeDanmaku", {
+            "itemId": item_id,
+            "xml": danmaku_xml,
+            "overwrite": True
+        })
+        dm_bad = call_host("host.sidecar.writeDanmaku", {
+            "itemId": item_id,
+            "xml": "<not-danmaku/>",
+            "overwrite": True
+        })
+        pb_progress = call_host("host.playback.updateProgress", {
+            "userId": user_id,
+            "itemId": item_id,
+            "positionTicks": 420000000
+        })
+        pb_played = call_host("host.playback.markPlayed", {
+            "userId": user_id,
+            "itemId": item_id,
+            "played": True
+        })
+        pb_state = call_host("host.playback.userState", {
+            "userId": user_id,
+            "itemIds": [item_id]
+        })
+        ch_ok = call_host("host.item.upsertChapters", {
+            "itemId": item_id,
+            "chapters": [
+                {"startPositionTicks": 100000000, "name": "Intro", "markerType": "IntroStart", "confidence": 0.95},
+                {"startPositionTicks": 950000000, "name": "Intro End", "markerType": "IntroEnd", "confidence": 0.95},
+                {"startPositionTicks": 5000000000, "name": "Credits", "markerType": "CreditsStart", "confidence": 0.9}
+            ]
+        })
+        ch_bad = call_host("host.item.upsertChapters", {
+            "itemId": item_id,
+            "chapters": [
+                {"startPositionTicks": 500, "name": "Intro", "markerType": "IntroStart"},
+                {"startPositionTicks": 400, "name": "End", "markerType": "IntroEnd"}
+            ]
+        })
+        rating_ok = call_host("host.item.upsertRatings", {
+            "itemId": item_id,
+            "ratings": [
+                {"source": "trakt", "value": 8.7, "votes": 1200, "maxValue": 10.0, "default": True}
+            ]
+        })
+        item_after = call_host("host.item.get", {"itemId": item_id})
+        sys.stderr.write("phase3 exercise finished\n")
+        sys.stderr.flush()
+        send({
+            "id": req_id,
+            "result": {
+                "subOk": sub_ok,
+                "subConflictCode": (sub_conflict.get("error") or {}).get("code"),
+                "subBadFmtCode": (sub_bad_fmt.get("error") or {}).get("code"),
+                "dmOk": dm_ok,
+                "dmBadCode": (dm_bad.get("error") or {}).get("code"),
+                "pbProgress": pb_progress,
+                "pbPlayed": pb_played,
+                "pbState": pb_state,
+                "chOk": ch_ok,
+                "chBadCode": (ch_bad.get("error") or {}).get("code"),
+                "ratingOk": rating_ok,
+                "itemAfter": item_after,
+            }
+        })
+    else:
+        send({"id": req_id, "error": {"code": "METHOD_NOT_FOUND", "message": "unknown"}})
+"#;
+
+#[cfg(unix)]
+async fn seed_v2_subtitle_writeback_plugin(
+    config_dir: &Path,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let plugin_dir = config_dir.join("plugins/org.example.subtitle-sync");
+    let bin_dir = plugin_dir.join("binaries");
+    tokio::fs::create_dir_all(&bin_dir).await?;
+    let entrypoint = bin_dir.join("plugin");
+    tokio::fs::write(&entrypoint, V2_SUBTITLE_AND_WRITEBACK_SCRIPT).await?;
+    std::fs::set_permissions(&entrypoint, std::fs::Permissions::from_mode(0o700))?;
+    let manifest = json!({
+        "formatVersion": 1,
+        "id": "org.example.subtitle-sync",
+        "name": "Example Subtitle & Writeback",
+        "description": "v2 subtitle slot + Phase 3 controlled write-back Host API test plugin",
+        "version": "1.0.0",
+        "apiVersion": 2,
+        "runtime": { "kind": "process", "entrypoint": "binaries/plugin" },
+        "type": "subtitle",
+        "category": "MEDIA",
+        "capabilities": ["subtitle.search", "subtitle.download"],
+        "permissions": {
+            "hostApi": [
+                "catalog.read",
+                "playback.read",
+                "playback.write",
+                "sidecar.subtitle.write",
+                "sidecar.danmaku.write",
+                "metadata.chapters.write",
+                "metadata.ratings.write"
+            ]
+        },
+        "files": []
+    });
+    tokio::fs::write(
+        plugin_dir.join("manifest.json"),
+        serde_json::to_vec_pretty(&manifest)?,
+    )
+    .await?;
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn v2_subtitle_slot_and_phase3_writeback_host_apis_end_to_end()
+-> Result<(), Box<dyn std::error::Error>> {
+    let temp = tempfile::tempdir()?;
+    let config_dir = temp.path().join("config");
+    let media_root = temp.path().join("media");
+    tokio::fs::create_dir_all(&media_root).await?;
+    tokio::fs::write(media_root.join("Inception.2010.mkv"), b"dummy-video").await?;
+    seed_v2_subtitle_writeback_plugin(&config_dir).await?;
+
+    let config = Config {
+        http_addr: "127.0.0.1:8097".parse()?,
+        config_dir: config_dir.clone(),
+    };
+    let database = Database::connect(&config).await?;
+    let setup = SetupService::new(database.clone())?;
+    let admin = setup.complete("admin", "Admin", "Password123!").await?;
+
+    let libraries = LibraryService::new(database.clone());
+    let library = libraries
+        .create_library("Movies", LibraryKind::Movie, false)
+        .await?;
+    libraries
+        .add_root(
+            library.id,
+            media_root.to_str().ok_or("non-utf8 media root")?,
+        )
+        .await?;
+    LibraryScanner::new(database.clone())
+        .scan_movie_library(library.id)
+        .await?;
+
+    let plugins = PluginService::new(database.clone(), config_dir.clone());
+    let install = plugins.install("org.example.subtitle-sync").await?;
+    assert!(!install.plugin.enabled);
+    let approved = plugins
+        .set_enabled_with_approval(
+            "org.example.subtitle-sync",
+            true,
+            Some(&[
+                "catalog.read".to_owned(),
+                "playback.read".to_owned(),
+                "playback.write".to_owned(),
+                "sidecar.subtitle.write".to_owned(),
+                "sidecar.danmaku.write".to_owned(),
+                "metadata.chapters.write".to_owned(),
+                "metadata.ratings.write".to_owned(),
+            ]),
+        )
+        .await?;
+    assert!(approved.enabled);
+
+    // 1. Subtitle slot discovery + search + download
+    let subtitle_plugins = plugins.list_subtitle_plugins().await?;
+    assert_eq!(subtitle_plugins.len(), 1);
+    assert_eq!(subtitle_plugins[0].id, "org.example.subtitle-sync");
+
+    let search = plugins
+        .search_subtitles(
+            "org.example.subtitle-sync",
+            SubtitleSearchRpcRequest {
+                item_id: "lookup-1".to_owned(),
+                item_type: "MOVIE".to_owned(),
+                title: "Inception".to_owned(),
+                year: Some(2010),
+                languages: vec!["zh-CN".to_owned()],
+                ..Default::default()
+            },
+        )
+        .await?;
+    assert_eq!(search.candidates.len(), 1);
+    assert_eq!(search.candidates[0].id, "cand-zh-1");
+
+    let downloaded = plugins
+        .download_subtitle(
+            "org.example.subtitle-sync",
+            SubtitleDownloadRpcRequest {
+                candidate_id: "cand-zh-1".to_owned(),
+                language: Some("zh-CN".to_owned()),
+                format: Some("srt".to_owned()),
+            },
+        )
+        .await?;
+    assert_eq!(downloaded.format, "srt");
+    assert_eq!(downloaded.language, "zh-cn");
+    assert!(downloaded.content.contains("你好 Lux 字幕插件"));
+
+    // 2. Discover scanned movie item via host.item.list and exercise all Phase 3 write-back Host APIs
+    let exercise = plugins
+        .call(
+            "org.example.subtitle-sync",
+            "phase3.exercise",
+            json!({
+                "userId": admin.id.to_string()
+            }),
+        )
+        .await?;
+
+    // Verify subtitle sidecar write, conflict protection, format check, and zero path leakage
+    let sub_result = &exercise["subOk"]["result"];
+    assert_eq!(sub_result["ok"], true);
+    assert_eq!(sub_result["language"], "zh-cn");
+    assert_eq!(sub_result["format"], "srt");
+    let sub_serialized = serde_json::to_string(sub_result)?;
+    assert!(!sub_serialized.contains(&media_root.to_string_lossy().to_string()));
+    assert_eq!(exercise["subConflictCode"], "HOST_CONFLICT");
+    assert_eq!(exercise["subBadFmtCode"], "INVALID_PARAMS");
+    let expected_sub = media_root.join("Inception.2010.zh-cn.srt");
+    assert!(expected_sub.exists(), "subtitle sidecar should be written");
+
+    // Verify danmaku sidecar write & XML validation rejection
+    assert_eq!(exercise["dmOk"]["result"]["ok"], true);
+    assert_eq!(exercise["dmBadCode"], "INVALID_PARAMS");
+    let expected_dm = media_root.join("Inception.2010.xml");
+    assert!(expected_dm.exists(), "danmaku sidecar should be written");
+
+    // Verify playback progress & markPlayed write-back
+    assert_eq!(exercise["pbProgress"]["result"]["ok"], true);
+    assert_eq!(
+        exercise["pbProgress"]["result"]["positionTicks"],
+        420_000_000
+    );
+    assert_eq!(exercise["pbPlayed"]["result"]["ok"], true);
+    assert_eq!(exercise["pbPlayed"]["result"]["played"], true);
+    let pb_states = exercise["pbState"]["result"]["states"]
+        .as_array()
+        .expect("playback states array");
+    assert_eq!(pb_states.len(), 1);
+    assert_eq!(pb_states[0]["played"], true);
+    assert_eq!(pb_states[0]["positionTicks"], 420_000_000);
+
+    // Verify chapters upsert & boundary validation
+    assert_eq!(exercise["chOk"]["result"]["ok"], true);
+    assert_eq!(exercise["chOk"]["result"]["count"], 3);
+    assert_eq!(exercise["chBadCode"], "INVALID_PARAMS");
+
+    // Verify ratings upsert reflected in host.item.get
+    assert_eq!(exercise["ratingOk"]["result"]["ok"], true);
+    let updated_rating = exercise["itemAfter"]["result"]["item"]["rating"]
+        .as_f64()
+        .expect("updated rating");
+    assert!((updated_rating - 8.7).abs() < 1e-6);
+
+    // Verify stderr logs captured
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let (_, logs) = plugins.recent_logs("org.example.subtitle-sync", 20).await?;
+    assert!(
+        logs.iter()
+            .any(|entry| entry.message.contains("phase3 exercise finished")),
+        "expected stderr line to be captured in ring buffer"
+    );
+
+    let _ = plugins
+        .set_enabled("org.example.subtitle-sync", false)
+        .await?;
     Ok(())
 }

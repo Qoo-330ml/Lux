@@ -30,21 +30,36 @@ pub const PLUGIN_TYPE_CHAPTER_DETECTOR: &str = "chapter_detector";
 pub const PLUGIN_TYPE_NOTIFICATION: &str = "notification";
 pub const PLUGIN_TYPE_DATA_MIGRATION: &str = "data_migration";
 pub const PLUGIN_TYPE_DANMAKU: &str = "danmaku";
+pub const PLUGIN_TYPE_SUBTITLE: &str = "subtitle";
 pub const PLUGIN_TYPE_LOGIN_BACKGROUND: &str = "login_background";
 pub const PLUGIN_TYPE_GENERAL: &str = "general";
 pub const EVENTS_SUBSCRIBE_CAPABILITY: &str = "events.subscribe";
 pub const TASKS_RUN_CAPABILITY: &str = "tasks.run";
+pub const SUBTITLE_SEARCH_CAPABILITY: &str = "subtitle.search";
+pub const SUBTITLE_DOWNLOAD_CAPABILITY: &str = "subtitle.download";
 pub const PLUGIN_TASK_TYPE_PREFIX: &str = "PLUGIN_TASK:";
 pub const HOST_API_KV_SELF: &str = "kv.self";
 pub const HOST_API_CATALOG_READ: &str = "catalog.read";
 pub const HOST_API_PLAYBACK_READ: &str = "playback.read";
+pub const HOST_API_PLAYBACK_WRITE: &str = "playback.write";
+pub const HOST_API_SIDECAR_SUBTITLE_WRITE: &str = "sidecar.subtitle.write";
+pub const HOST_API_SIDECAR_DANMAKU_WRITE: &str = "sidecar.danmaku.write";
+pub const HOST_API_METADATA_CHAPTERS_WRITE: &str = "metadata.chapters.write";
+pub const HOST_API_METADATA_RATINGS_WRITE: &str = "metadata.ratings.write";
 pub const HOST_API_TASK_PROGRESS: &str = "task.progress";
-pub const ALL_HOST_API_PERMISSIONS: [&str; 4] = [
+pub const ALL_HOST_API_PERMISSIONS: [&str; 9] = [
     HOST_API_KV_SELF,
     HOST_API_CATALOG_READ,
     HOST_API_PLAYBACK_READ,
+    HOST_API_PLAYBACK_WRITE,
+    HOST_API_SIDECAR_SUBTITLE_WRITE,
+    HOST_API_SIDECAR_DANMAKU_WRITE,
+    HOST_API_METADATA_CHAPTERS_WRITE,
+    HOST_API_METADATA_RATINGS_WRITE,
     HOST_API_TASK_PROGRESS,
 ];
+pub const MAX_SUBTITLE_BYTES: usize = 10 * 1024 * 1024;
+pub const ALLOWED_SUBTITLE_FORMATS: [&str; 4] = ["srt", "ass", "ssa", "vtt"];
 pub const ALL_SUBSCRIBABLE_EVENTS: [&str; 10] = [
     "MEDIA_ADDED",
     "MEDIA_REMOVED",
@@ -72,7 +87,15 @@ pub const HOST_LIBRARY_LIST_METHOD: &str = "host.library.list";
 pub const HOST_ITEM_GET_METHOD: &str = "host.item.get";
 pub const HOST_ITEM_LIST_METHOD: &str = "host.item.list";
 pub const HOST_PLAYBACK_USER_STATE_METHOD: &str = "host.playback.userState";
+pub const HOST_PLAYBACK_MARK_PLAYED_METHOD: &str = "host.playback.markPlayed";
+pub const HOST_PLAYBACK_UPDATE_PROGRESS_METHOD: &str = "host.playback.updateProgress";
+pub const HOST_SIDECAR_WRITE_SUBTITLE_METHOD: &str = "host.sidecar.writeSubtitle";
+pub const HOST_SIDECAR_WRITE_DANMAKU_METHOD: &str = "host.sidecar.writeDanmaku";
+pub const HOST_ITEM_UPSERT_CHAPTERS_METHOD: &str = "host.item.upsertChapters";
+pub const HOST_ITEM_UPSERT_RATINGS_METHOD: &str = "host.item.upsertRatings";
 pub const HOST_TASK_REPORT_PROGRESS_METHOD: &str = "host.task.reportProgress";
+pub const SUBTITLE_SEARCH_METHOD: &str = "subtitle.search";
+pub const SUBTITLE_DOWNLOAD_METHOD: &str = "subtitle.download";
 pub const HOST_PERMISSION_DENIED_CODE: &str = "HOST_PERMISSION_DENIED";
 pub const HOST_QUOTA_EXCEEDED_CODE: &str = "HOST_QUOTA_EXCEEDED";
 pub const HOST_RPC_NOT_ENABLED_CODE: &str = "HOST_RPC_NOT_ENABLED";
@@ -410,6 +433,44 @@ impl PluginManifest {
                         "danmaku plugins must declare danmaku.search and danmaku.fetch together"
                             .to_owned(),
                     ));
+                }
+            }
+            PLUGIN_TYPE_SUBTITLE => {
+                if !is_v2 {
+                    return Err(PluginManifestError::Invalid(
+                        "subtitle plugins require apiVersion 2".to_owned(),
+                    ));
+                }
+                if self.category != PLUGIN_CATEGORY_MEDIA {
+                    return Err(PluginManifestError::Invalid(
+                        "subtitle plugins must use the MEDIA category".to_owned(),
+                    ));
+                }
+                let declares_search = self
+                    .capabilities
+                    .iter()
+                    .any(|capability| capability == SUBTITLE_SEARCH_CAPABILITY);
+                let declares_download = self
+                    .capabilities
+                    .iter()
+                    .any(|capability| capability == SUBTITLE_DOWNLOAD_CAPABILITY);
+                if !declares_search || !declares_download {
+                    return Err(PluginManifestError::Invalid(
+                        "subtitle plugins must declare both subtitle.search and subtitle.download"
+                            .to_owned(),
+                    ));
+                }
+                for capability in &self.capabilities {
+                    if capability.starts_with("subtitle.")
+                        && !matches!(
+                            capability.as_str(),
+                            SUBTITLE_SEARCH_CAPABILITY | SUBTITLE_DOWNLOAD_CAPABILITY
+                        )
+                    {
+                        return Err(PluginManifestError::Invalid(format!(
+                            "unsupported subtitle capability: {capability}"
+                        )));
+                    }
                 }
             }
             PLUGIN_TYPE_DATA_MIGRATION => {
@@ -1081,6 +1142,13 @@ pub fn required_host_api_permission(method: &str) -> Option<&'static str> {
             Some(HOST_API_CATALOG_READ)
         }
         HOST_PLAYBACK_USER_STATE_METHOD => Some(HOST_API_PLAYBACK_READ),
+        HOST_PLAYBACK_MARK_PLAYED_METHOD | HOST_PLAYBACK_UPDATE_PROGRESS_METHOD => {
+            Some(HOST_API_PLAYBACK_WRITE)
+        }
+        HOST_SIDECAR_WRITE_SUBTITLE_METHOD => Some(HOST_API_SIDECAR_SUBTITLE_WRITE),
+        HOST_SIDECAR_WRITE_DANMAKU_METHOD => Some(HOST_API_SIDECAR_DANMAKU_WRITE),
+        HOST_ITEM_UPSERT_CHAPTERS_METHOD => Some(HOST_API_METADATA_CHAPTERS_WRITE),
+        HOST_ITEM_UPSERT_RATINGS_METHOD => Some(HOST_API_METADATA_RATINGS_WRITE),
         HOST_TASK_REPORT_PROGRESS_METHOD => Some(HOST_API_TASK_PROGRESS),
         _ => None,
     }
@@ -2001,6 +2069,215 @@ pub struct HostTaskReportProgressResult {
     pub accepted: bool,
 }
 
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct HostPlaybackMarkPlayedRequest {
+    pub user_id: String,
+    pub item_id: String,
+    pub played: bool,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct HostPlaybackUpdateProgressRequest {
+    pub user_id: String,
+    pub item_id: String,
+    pub position_ticks: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub played: Option<bool>,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HostPlaybackWriteResult {
+    pub ok: bool,
+    pub item_id: String,
+    pub played: bool,
+    pub position_ticks: i64,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct HostSidecarWriteSubtitleRequest {
+    pub item_id: String,
+    pub language: String,
+    pub format: String,
+    pub content: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub forced: bool,
+    #[serde(default)]
+    pub default: bool,
+    #[serde(default)]
+    pub overwrite: bool,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HostSidecarWriteSubtitleResult {
+    pub ok: bool,
+    pub item_id: String,
+    pub media_source_id: String,
+    pub language: String,
+    pub format: String,
+    pub bytes: usize,
+    pub stream_index: i64,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct HostSidecarWriteDanmakuRequest {
+    pub item_id: String,
+    pub xml: String,
+    #[serde(default)]
+    pub overwrite: bool,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HostSidecarWriteDanmakuResult {
+    pub ok: bool,
+    pub item_id: String,
+    pub media_source_id: String,
+    pub bytes: usize,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct HostChapterMarkerInput {
+    pub start_position_ticks: i64,
+    pub name: String,
+    pub marker_type: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confidence: Option<f64>,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct HostItemUpsertChaptersRequest {
+    pub item_id: String,
+    pub chapters: Vec<HostChapterMarkerInput>,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HostItemUpsertChaptersResult {
+    pub ok: bool,
+    pub item_id: String,
+    pub media_source_id: String,
+    pub count: usize,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct HostRatingEntryInput {
+    pub source: String,
+    pub value: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub votes: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_value: Option<f64>,
+    #[serde(default)]
+    pub default: bool,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct HostItemUpsertRatingsRequest {
+    pub item_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rating: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub votes: Option<i64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ratings: Vec<HostRatingEntryInput>,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HostItemUpsertRatingsResult {
+    pub ok: bool,
+    pub item_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub updated_rating: Option<f64>,
+    pub ratings_count: usize,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SubtitleSearchRpcRequest {
+    pub item_id: String,
+    pub item_type: String,
+    pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub original_title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub year: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub season_number: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub episode_number: Option<i64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub languages: Vec<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub provider_ids: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_seconds: Option<i64>,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SubtitleSearchCandidate {
+    pub id: String,
+    pub title: String,
+    pub language: String,
+    pub format: String,
+    #[serde(default)]
+    pub hearing_impaired: bool,
+    #[serde(default)]
+    pub forced: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub score: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub downloads: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SubtitleSearchRpcResult {
+    #[serde(default)]
+    pub candidates: Vec<SubtitleSearchCandidate>,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SubtitleDownloadRpcRequest {
+    pub candidate_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub language: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub format: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SubtitleDownloadRpcResult {
+    pub format: String,
+    pub language: String,
+    pub content: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub encoding: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub forced: bool,
+    #[serde(default)]
+    pub hearing_impaired: bool,
+}
+
 /// Health state returned by `plugin.health`.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -2690,9 +2967,14 @@ fn is_sha256(value: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        HOST_API_KV_SELF, HOST_KV_GET_METHOD, NotificationSendRpcRequest,
-        NotificationSendRpcResult, NotificationSendStatus, PLUGIN_TYPE_GENERAL, PluginManifest,
-        PluginWireMessage, required_host_api_permission,
+        HOST_API_KV_SELF, HOST_API_METADATA_CHAPTERS_WRITE, HOST_API_METADATA_RATINGS_WRITE,
+        HOST_API_PLAYBACK_WRITE, HOST_API_SIDECAR_DANMAKU_WRITE, HOST_API_SIDECAR_SUBTITLE_WRITE,
+        HOST_ITEM_UPSERT_CHAPTERS_METHOD, HOST_ITEM_UPSERT_RATINGS_METHOD, HOST_KV_GET_METHOD,
+        HOST_PLAYBACK_MARK_PLAYED_METHOD, HOST_PLAYBACK_UPDATE_PROGRESS_METHOD,
+        HOST_SIDECAR_WRITE_DANMAKU_METHOD, HOST_SIDECAR_WRITE_SUBTITLE_METHOD,
+        NotificationSendRpcRequest, NotificationSendRpcResult, NotificationSendStatus,
+        PLUGIN_TYPE_GENERAL, PLUGIN_TYPE_SUBTITLE, PluginManifest, PluginWireMessage,
+        required_host_api_permission,
     };
     use serde_json::json;
 
@@ -3012,5 +3294,72 @@ mod tests {
             }
             PluginWireMessage::Request(_) => panic!("expected response frame"),
         }
+    }
+
+    #[test]
+    fn v2_subtitle_manifest_and_phase3_host_api_permissions_validate() {
+        let subtitle_v2 = PluginManifest::from_value(json!({
+            "formatVersion": 1,
+            "id": "org.example.opensubtitles",
+            "name": "Example Subtitles",
+            "version": "1.0.0",
+            "apiVersion": 2,
+            "runtime": { "kind": "process", "entrypoint": "bin/subtitles" },
+            "type": "subtitle",
+            "category": "MEDIA",
+            "capabilities": ["subtitle.search", "subtitle.download"],
+            "permissions": {
+                "network": ["api.opensubtitles.com"],
+                "hostApi": [
+                    "kv.self",
+                    "catalog.read",
+                    "playback.write",
+                    "sidecar.subtitle.write",
+                    "sidecar.danmaku.write",
+                    "metadata.chapters.write",
+                    "metadata.ratings.write"
+                ]
+            }
+        }))
+        .expect("v2 subtitle manifest should validate");
+        assert_eq!(subtitle_v2.plugin_type, PLUGIN_TYPE_SUBTITLE);
+
+        let subtitle_v1 = PluginManifest::from_value(json!({
+            "formatVersion": 1,
+            "id": "org.example.opensubtitles-v1",
+            "name": "Bad v1 Subtitles",
+            "version": "1.0.0",
+            "apiVersion": 1,
+            "runtime": { "kind": "process", "entrypoint": "bin/subtitles" },
+            "type": "subtitle",
+            "category": "MEDIA",
+            "capabilities": ["subtitle.search", "subtitle.download"]
+        }));
+        assert!(subtitle_v1.is_err());
+
+        assert_eq!(
+            required_host_api_permission(HOST_PLAYBACK_MARK_PLAYED_METHOD),
+            Some(HOST_API_PLAYBACK_WRITE)
+        );
+        assert_eq!(
+            required_host_api_permission(HOST_PLAYBACK_UPDATE_PROGRESS_METHOD),
+            Some(HOST_API_PLAYBACK_WRITE)
+        );
+        assert_eq!(
+            required_host_api_permission(HOST_SIDECAR_WRITE_SUBTITLE_METHOD),
+            Some(HOST_API_SIDECAR_SUBTITLE_WRITE)
+        );
+        assert_eq!(
+            required_host_api_permission(HOST_SIDECAR_WRITE_DANMAKU_METHOD),
+            Some(HOST_API_SIDECAR_DANMAKU_WRITE)
+        );
+        assert_eq!(
+            required_host_api_permission(HOST_ITEM_UPSERT_CHAPTERS_METHOD),
+            Some(HOST_API_METADATA_CHAPTERS_WRITE)
+        );
+        assert_eq!(
+            required_host_api_permission(HOST_ITEM_UPSERT_RATINGS_METHOD),
+            Some(HOST_API_METADATA_RATINGS_WRITE)
+        );
     }
 }

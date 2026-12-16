@@ -1,0 +1,175 @@
+// @vitest-environment jsdom
+
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { act } from "react";
+import { createRoot, type Root } from "react-dom/client";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { PluginCard } from "../src/features/admin/plugins/PluginCard";
+import { api } from "../src/lib/api/client";
+import type { AdminPlugin } from "../src/lib/api/types";
+
+(globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+
+let container: HTMLDivElement | undefined;
+let root: Root | undefined;
+
+afterEach(() => {
+  if (root) act(() => root?.unmount());
+  root = undefined;
+  container?.remove();
+  container = undefined;
+  vi.restoreAllMocks();
+});
+
+function makeV2Plugin(overrides: Partial<AdminPlugin> = {}): AdminPlugin {
+  return {
+    id: "org.example.watch-sync",
+    name: "Watch Sync",
+    description: "Sync watch history",
+    category: "AUTOMATION",
+    apiVersion: 2,
+    version: "1.0.0",
+    installed: true,
+    enabled: false,
+    configured: true,
+    available: true,
+    configurable: false,
+    configFields: [],
+    configSource: "PLUGIN_CONFIG",
+    permissions: {
+      network: ["api.trakt.tv"],
+      hostApi: ["kv.self", "catalog.read", "playback.write"],
+    },
+    subscribedEvents: ["PLAYBACK_STOPPED"],
+    grantedHostApi: [],
+    requiresPermissionApproval: true,
+    ...overrides,
+  };
+}
+
+function mountCard(
+  plugin: AdminPlugin,
+  onToggleEnabled: (enabled: boolean, approveHostApi?: string[]) => void = vi.fn(),
+) {
+  const queryClient = new QueryClient({
+    defaultOptions: { queries: { retry: false } },
+  });
+  container = document.createElement("div");
+  document.body.appendChild(container);
+  root = createRoot(container);
+  act(() => {
+    root?.render(
+      <QueryClientProvider client={queryClient}>
+        <PluginCard
+          plugin={plugin}
+          installing={false}
+          installedManagement={true}
+          toggling={false}
+          uninstalling={false}
+          updating={false}
+          onInstall={vi.fn()}
+          onToggleEnabled={onToggleEnabled}
+          onUninstall={vi.fn()}
+          onUpdate={vi.fn()}
+        />
+      </QueryClientProvider>,
+    );
+  });
+  return { container };
+}
+
+describe("PluginCard Phase 3 permission approval & diagnostics UI", () => {
+  it("opens Host API permission review modal before enabling and submits approveHostApi after acknowledgement", () => {
+    const onToggleEnabled = vi.fn();
+    const { container } = mountCard(makeV2Plugin(), onToggleEnabled);
+
+    const switchButton = container.querySelector<HTMLButtonElement>('button[role="switch"]');
+    expect(switchButton).not.toBeNull();
+    act(() => {
+      switchButton?.click();
+    });
+
+    // Must not enable immediately without explicit approval
+    expect(onToggleEnabled).not.toHaveBeenCalled();
+
+    const dialog = container.querySelector('[role="alertdialog"]');
+    expect(dialog).not.toBeNull();
+    expect(dialog?.textContent).toContain("playback.write");
+    expect(dialog?.textContent).toContain("api.trakt.tv");
+    expect(dialog?.textContent).toContain("PLAYBACK_STOPPED");
+
+    const confirmButton = Array.from(dialog?.querySelectorAll("button") ?? []).find((btn) =>
+      btn.textContent?.includes("确认授权并启用"),
+    );
+    expect(confirmButton?.disabled).toBe(true);
+
+    const checkbox = dialog?.querySelector<HTMLInputElement>('input[type="checkbox"]');
+    expect(checkbox).not.toBeNull();
+    act(() => {
+      checkbox?.click();
+    });
+    expect(confirmButton?.disabled).toBe(false);
+
+    act(() => {
+      confirmButton?.click();
+    });
+    expect(onToggleEnabled).toHaveBeenCalledTimes(1);
+    expect(onToggleEnabled).toHaveBeenCalledWith(true, [
+      "kv.self",
+      "catalog.read",
+      "playback.write",
+    ]);
+  });
+
+  it("opens diagnostics modal and renders live stderr logs and health status", async () => {
+    vi.spyOn(api, "adminPluginLogs").mockResolvedValue({
+      pluginId: "org.example.watch-sync",
+      logs: [
+        { timestamp: 1700000100, stream: "stderr", message: "synced 12 items" },
+      ],
+    });
+    vi.spyOn(api, "adminPluginHealth").mockResolvedValue({
+      pluginId: "org.example.watch-sync",
+      running: true,
+      lastError: null,
+      helloSupported: true,
+      hello: {
+        apiVersion: 2,
+        supportsBidirectionalRpc: true,
+        supportsConfigReload: true,
+      },
+      healthSupported: true,
+      health: {
+        status: "ok",
+        message: "all workers healthy",
+      },
+    });
+
+    const { container } = mountCard(
+      makeV2Plugin({
+        enabled: true,
+        requiresPermissionApproval: false,
+        grantedHostApi: ["kv.self", "catalog.read", "playback.write"],
+      }),
+    );
+
+    const logsButton = Array.from(container.querySelectorAll("button")).find((btn) =>
+      btn.getAttribute("aria-label")?.includes("日志"),
+    );
+    expect(logsButton).not.toBeNull();
+
+    await act(async () => {
+      logsButton?.click();
+    });
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    });
+
+    const dialog = container.querySelector('[role="dialog"]');
+    expect(dialog).not.toBeNull();
+    expect(dialog?.textContent).toContain("synced 12 items");
+    expect(dialog?.textContent).toContain("进程运行中");
+    expect(dialog?.textContent).toContain("双向 Host RPC");
+    expect(dialog?.textContent).toContain("all workers healthy");
+  });
+});

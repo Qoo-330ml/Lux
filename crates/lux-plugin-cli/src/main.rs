@@ -1,7 +1,9 @@
 use std::{env, path::PathBuf, process::ExitCode, time::Duration};
 
 use lux_plugin_cli::{
-    default_timeout, dev_call, export_schemas, run_conformance, validate_plugin_path,
+    default_timeout, dev_call, export_schemas, run_conformance,
+    scaffold::{InitOptions, ScaffoldLang, ScaffoldTemplate, init_plugin_project},
+    validate_plugin_path,
 };
 use lux_plugin_protocol::schema::{
     manifest_v1_schema, manifest_v2_schema, rpc_v1_schema, rpc_v2_schema,
@@ -16,6 +18,7 @@ fn main() -> ExitCode {
     }
 
     let result = match args[0].as_str() {
+        "init" => cmd_init(&args[1..]),
         "validate" => cmd_validate(&args[1..]),
         "schema" => cmd_schema(&args[1..]),
         "dev" => cmd_dev(&args[1..]),
@@ -30,6 +33,90 @@ fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+fn cmd_init(args: &[String]) -> Result<(), String> {
+    let mut lang = ScaffoldLang::Python;
+    let mut template = ScaffoldTemplate::General;
+    let mut plugin_id: Option<String> = None;
+    let mut name: Option<String> = None;
+    let mut out_dir: Option<PathBuf> = None;
+
+    let mut index = 0;
+    while index < args.len() {
+        match args[index].as_str() {
+            "--lang" => {
+                let raw = args
+                    .get(index + 1)
+                    .ok_or_else(|| "--lang requires rust, python, or go".to_owned())?;
+                lang = ScaffoldLang::parse(raw)?;
+                index += 2;
+            }
+            "--template" => {
+                let raw = args.get(index + 1).ok_or_else(|| {
+                    "--template requires general, danmaku, metadata, or subtitle".to_owned()
+                })?;
+                template = ScaffoldTemplate::parse(raw)?;
+                index += 2;
+            }
+            "--id" => {
+                plugin_id = Some(
+                    args.get(index + 1)
+                        .ok_or_else(|| "--id requires a reverse-domain plugin id".to_owned())?
+                        .clone(),
+                );
+                index += 2;
+            }
+            "--name" => {
+                name = Some(
+                    args.get(index + 1)
+                        .ok_or_else(|| "--name requires a display name".to_owned())?
+                        .clone(),
+                );
+                index += 2;
+            }
+            "--out-dir" => {
+                out_dir =
+                    Some(PathBuf::from(args.get(index + 1).ok_or_else(|| {
+                        "--out-dir requires a directory path".to_owned()
+                    })?));
+                index += 2;
+            }
+            arg if arg.starts_with('-') => {
+                return Err(format!("unknown flag '{arg}' for init"));
+            }
+            positional => {
+                if out_dir.is_none() {
+                    out_dir = Some(PathBuf::from(positional));
+                    index += 1;
+                } else {
+                    return Err(format!("unexpected positional argument '{positional}'"));
+                }
+            }
+        }
+    }
+
+    let plugin_id = plugin_id.unwrap_or_else(|| format!("org.example.{}", template.as_str()));
+    let name = name.unwrap_or_else(|| format!("Example {} Plugin", template.as_str()));
+    let out_dir = out_dir.unwrap_or_else(|| PathBuf::from(&plugin_id));
+    let result = init_plugin_project(&InitOptions {
+        lang,
+        template,
+        plugin_id: plugin_id.clone(),
+        name,
+        out_dir,
+    })?;
+    println!(
+        "Initialized {} ({}, {}) in {}",
+        plugin_id,
+        lang.as_str(),
+        template.as_str(),
+        result.out_dir.display()
+    );
+    for file in result.written_files {
+        println!("  wrote {}", file.display());
+    }
+    Ok(())
 }
 
 fn cmd_validate(args: &[String]) -> Result<(), String> {
@@ -268,6 +355,7 @@ fn print_usage() {
     println!(
         "lux-plugin - Developer CLI for Lux plugins\n\n\
          USAGE:\n\
+           lux-plugin init [--lang rust|python|go] [--template general|danmaku|metadata|subtitle] [--id <id>] [--name <name>] [--out-dir <dir>]\n\
            lux-plugin validate <dir|manifest.json|zip> [--json]\n\
            lux-plugin schema [--out-dir <dir>]\n\
            lux-plugin dev <plugin-dir> --method <rpc> [--params <json>] [--config <file>] [--timeout-ms <ms>]\n\
