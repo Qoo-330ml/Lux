@@ -243,7 +243,7 @@ pub(super) async fn emby_authentication_success_response(
     .into_response()
 }
 
-pub(super) fn bounded_emby_device_field(value: &str) -> Option<String> {
+pub(in super::super) fn bounded_emby_device_field(value: &str) -> Option<String> {
     let value = value.trim();
     (!value.is_empty() && value.len() <= 256 && !value.chars().any(char::is_control))
         .then(|| value.to_owned())

@@ -214,11 +214,47 @@ fn web_playback_device_id(headers: &HeaderMap) -> Option<String> {
     (device_id.get_version_num() == 4).then(|| device_id.to_string())
 }
 
+#[derive(Clone, Debug)]
+struct WebPlaybackAuthorizationContext {
+    device_id: Option<String>,
+    client_name: Option<String>,
+    device_name: Option<String>,
+    client_version: Option<String>,
+}
+
 async fn web_playback_authorization_context(
     headers: &HeaderMap,
     state: &ReadyAppState,
     expected_user_id: &str,
-) -> Result<(Option<String>, Option<String>), WebPlaybackSessionError> {
+) -> Result<WebPlaybackAuthorizationContext, WebPlaybackSessionError> {
+    let token = super::super::users::lux_user_token_from_headers(headers)
+        .or_else(|| emby_token_from_headers(headers));
+    if let Some(token) = token {
+        let auth = state.emby_auth();
+        let client_ip = super::request_access_ip(headers, state)
+            .await
+            .map_err(|_| WebPlaybackSessionError::AccessRulesUnavailable)?;
+        let user = auth
+            .resolve_token_with_ip(&token, client_ip)
+            .await
+            .map_err(|_| WebPlaybackSessionError::AccessRulesUnavailable)?
+            .ok_or(WebPlaybackSessionError::NotFound)?;
+        if user.id.to_string() != expected_user_id {
+            return Err(WebPlaybackSessionError::NotFound);
+        }
+        let device = auth
+            .device_info(&token)
+            .await
+            .map_err(|_| WebPlaybackSessionError::AccessRulesUnavailable)?
+            .ok_or(WebPlaybackSessionError::NotFound)?;
+        return Ok(WebPlaybackAuthorizationContext {
+            device_id: bounded_emby_device_field(&device.device_id),
+            client_name: bounded_emby_device_field(&device.client),
+            device_name: bounded_emby_device_field(&device.device),
+            client_version: bounded_emby_device_field(&device.version),
+        });
+    }
+
     if let Some(session_token) = super::request_cookie(headers, "lux_session") {
         let auth = state.auth();
         let client_ip = super::request_access_ip(headers, state)
@@ -234,42 +270,18 @@ async fn web_playback_authorization_context(
         }
         let device_id = session
             .device_id
+            .as_deref()
+            .and_then(bounded_emby_device_field)
             .or_else(|| web_playback_device_id(headers));
-        return Ok((device_id, Some("Lux Web".to_owned())));
+        return Ok(WebPlaybackAuthorizationContext {
+            device_id,
+            client_name: Some("Lux Web".to_owned()),
+            device_name: Some("Browser".to_owned()),
+            client_version: Some("1".to_owned()),
+        });
     }
 
-    let token = emby_token_from_headers(headers).or_else(|| {
-        headers
-            .get("X-Lux-Token")
-            .and_then(|value| value.to_str().ok())
-            .map(str::trim)
-            .map(|value| value.strip_prefix("Bearer ").unwrap_or(value).trim())
-            .filter(|value| !value.is_empty())
-            .map(str::to_owned)
-    });
-    let Some(token) = token else {
-        return Err(WebPlaybackSessionError::NotFound);
-    };
-    let auth = state.emby_auth();
-    let client_ip = super::request_access_ip(headers, state)
-        .await
-        .map_err(|_| WebPlaybackSessionError::AccessRulesUnavailable)?;
-    let user = auth
-        .resolve_token_with_ip(&token, client_ip)
-        .await
-        .map_err(|_| WebPlaybackSessionError::AccessRulesUnavailable)?
-        .ok_or(WebPlaybackSessionError::NotFound)?;
-    if user.id.to_string() != expected_user_id {
-        return Err(WebPlaybackSessionError::NotFound);
-    }
-    let device = auth
-        .device_info(&token)
-        .await
-        .map_err(|_| WebPlaybackSessionError::AccessRulesUnavailable)?
-        .ok_or(WebPlaybackSessionError::NotFound)?;
-    let device_id = (!device.device_id.trim().is_empty()).then_some(device.device_id);
-    let client_name = (!device.client.trim().is_empty()).then_some(device.client);
-    Ok((device_id, client_name))
+    Err(WebPlaybackSessionError::NotFound)
 }
 
 /// Expiry stamped into signed asset URLs.
@@ -494,24 +506,23 @@ async fn create_web_playback_session_json(
         )
         .await
         .map_err(|error| Box::new(web_playback_error(headers, error)))?;
-    let mut authorization_device_id = None;
+    let mut authorization_context = None;
     if !created.id.is_empty() {
-        let (device_id, client_name) =
-            match web_playback_authorization_context(headers, state, &user_id).await {
-                Ok(context) => context,
-                Err(error) => {
-                    let _ = service
-                        .fail(&created.id, &user_id, "AUTHORIZATION_FAILED")
-                        .await;
-                    return Err(Box::new(web_playback_error(headers, error)));
-                }
-            };
+        let context = match web_playback_authorization_context(headers, state, &user_id).await {
+            Ok(context) => context,
+            Err(error) => {
+                let _ = service
+                    .fail(&created.id, &user_id, "AUTHORIZATION_FAILED")
+                    .await;
+                return Err(Box::new(web_playback_error(headers, error)));
+            }
+        };
         if let Err(error) = service
             .set_authorization_context(
                 &created.id,
                 &user_id,
-                device_id.as_deref(),
-                client_name.as_deref(),
+                context.device_id.as_deref(),
+                context.client_name.as_deref(),
             )
             .await
         {
@@ -520,7 +531,7 @@ async fn create_web_playback_session_json(
                 .await;
             return Err(Box::new(web_playback_error(headers, error)));
         }
-        authorization_device_id = device_id;
+        authorization_context = Some(context);
     }
     if let WebPlaybackPlan::ServerHls { tier } = &created.plan {
         if source.source_kind != "LOCAL_FILE" {
@@ -656,7 +667,7 @@ async fn create_web_playback_session_json(
                 item_id,
                 source,
                 &created,
-                authorization_device_id.as_deref(),
+                authorization_context.as_ref(),
                 direct_url.as_deref(),
                 proxy_url.as_deref(),
             )
@@ -749,15 +760,23 @@ async fn web_direct_candidates(
     item_id: &str,
     source: &crate::storage::StoredPlaybackSource,
     created: &crate::application::playback::session::CreatedWebPlaybackSession,
-    device_id: Option<&str>,
+    authorization_context: Option<&WebPlaybackAuthorizationContext>,
     lux_url: Option<&str>,
     proxy_path: Option<&str>,
 ) -> Vec<Value> {
     let mut candidates = Vec::new();
     if proxy_path.is_some()
         && !created.id.is_empty()
+        && let Some(authorization_context) = authorization_context
         && let Some(url) = web_proxy_candidate_url(
-            headers, state, service, user, item_id, source, created, device_id,
+            headers,
+            state,
+            service,
+            user,
+            item_id,
+            source,
+            created,
+            authorization_context,
         )
         .await
     {
@@ -783,15 +802,27 @@ async fn web_proxy_candidate_url(
     item_id: &str,
     source: &crate::storage::StoredPlaybackSource,
     created: &crate::application::playback::session::CreatedWebPlaybackSession,
-    device_id: Option<&str>,
+    authorization_context: &WebPlaybackAuthorizationContext,
 ) -> Option<String> {
     let auth = state.emby_auth();
     let client_ip = super::request_access_ip(headers, state).await.ok()?;
     let device = crate::auth::emby::EmbyDeviceInfo {
-        client: "Lux Web".to_owned(),
-        device: "Browser".to_owned(),
-        device_id: device_id.map_or_else(|| created.id.clone(), str::to_owned),
-        version: "1".to_owned(),
+        client: authorization_context
+            .client_name
+            .clone()
+            .unwrap_or_else(|| "Lux Client".to_owned()),
+        device: authorization_context
+            .device_name
+            .clone()
+            .unwrap_or_else(|| "Browser".to_owned()),
+        device_id: authorization_context
+            .device_id
+            .clone()
+            .unwrap_or_else(|| created.id.clone()),
+        version: authorization_context
+            .client_version
+            .clone()
+            .unwrap_or_else(|| "1".to_owned()),
         user_id: None,
     };
     let public_item_id = super::emby_catalog::emby_public_id(item_id);
@@ -806,7 +837,7 @@ async fn web_proxy_candidate_url(
         )
         .await
         .ok()??;
-    super::emby_catalog::emby_signed_direct_stream_url_parts(
+    let url = match super::emby_catalog::emby_signed_direct_stream_url_parts(
         service,
         item_id,
         super::emby_catalog::EmbyStreamSourceParts {
@@ -819,7 +850,44 @@ async fn web_proxy_candidate_url(
         created.expires_at,
         Some(&token),
         &device.device_id,
-    )
+    ) {
+        Some(url) => url,
+        None => {
+            if let Err(error) = auth.revoke_playback_tokens(&created.id).await {
+                tracing::warn!(
+                    session_id = %created.id,
+                    %error,
+                    "failed to revoke playback token after failing to build proxy candidate URL"
+                );
+            }
+            return None;
+        }
+    };
+    let ticket_created_at = current_unix_timestamp();
+    if ticket_created_at < 0
+        || ticket_created_at > created.expires_at
+        || service
+            .register_emby_direct_playback_ticket(
+                &user.id.to_string(),
+                &created.play_session_id,
+                authorization_context.device_id.as_deref(),
+                authorization_context.client_name.as_deref(),
+                created.expires_at,
+                ticket_created_at,
+            )
+            .await
+            .is_err()
+    {
+        if let Err(error) = auth.revoke_playback_tokens(&created.id).await {
+            tracing::warn!(
+                session_id = %created.id,
+                %error,
+                "failed to revoke playback token after direct ticket registration failed"
+            );
+        }
+        return None;
+    }
+    Some(url)
 }
 
 /// Validates the optional user-selected output ceiling at the protocol boundary.

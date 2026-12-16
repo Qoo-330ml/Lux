@@ -3546,3 +3546,714 @@ async fn web_playback_range_rejects_a_forbidden_strm_target_without_leaking_its_
     server.abort();
     Ok(())
 }
+
+#[tokio::test]
+async fn web_playback_proxy_candidates_authorize_head_and_get_and_honor_acl_and_lifecycle()
+-> Result<(), Box<dyn std::error::Error>> {
+    let temp_dir = tempfile::tempdir()?;
+    let config = Config {
+        http_addr: "127.0.0.1:8097".parse()?,
+        config_dir: temp_dir.path().join("config"),
+    };
+    let database = Database::connect(&config).await?;
+    let setup = SetupService::new(database.clone())?;
+    let admin = setup.complete("Admin", "Admin", "correct password").await?;
+    let viewer = luxd::auth::users::UserStore::new(database.clone())?
+        .create_user("viewer", "Viewer", "viewer password", false)
+        .await?;
+    let libraries = LibraryService::new(database.clone());
+    let library = libraries
+        .create_library("Movies", LibraryKind::Movie, false)
+        .await?;
+    sqlx::query(
+        "INSERT INTO user_library_access (user_id, library_id, can_view)
+         VALUES (?, ?, 1)",
+    )
+    .bind(viewer.id.to_string())
+    .bind(library.id.to_string())
+    .execute(database.pool())
+    .await?;
+    sqlx::query("UPDATE users SET library_access_mode = 'SELECTED' WHERE id = ?")
+        .bind(viewer.id.to_string())
+        .execute(database.pool())
+        .await?;
+    let root = temp_dir.path().join("Movies");
+    tokio::fs::create_dir_all(&root).await?;
+    tokio::fs::write(
+        root.join("Proxy Direct Ticket Movie 2026.strm"),
+        "http://media.example.test/proxy-test.mp4\n",
+    )
+    .await?;
+    libraries
+        .add_root(library.id, root.to_str().ok_or("non-utf8 root")?)
+        .await?;
+    LibraryScanner::new(database.clone())
+        .scan_movie_library(library.id)
+        .await?;
+    let (item_id, source_id): (String, String) = sqlx::query_as(
+        "SELECT mi.id, ms.id
+         FROM media_items mi
+         JOIN media_sources ms ON ms.item_id = mi.id
+         WHERE ms.source_kind = 'STRM_URL'
+         LIMIT 1",
+    )
+    .fetch_one(database.pool())
+    .await?;
+
+    let app = app_with_state(AppState::ready(
+        config,
+        database.clone(),
+        setup,
+        WebAuthService::new(database.clone())?,
+        EmbyAuthService::new(database.clone())?,
+    ));
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let address = listener.local_addr()?;
+    let server = tokio::spawn(async move {
+        axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .await
+    });
+    let base_url = format!("http://{address}");
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()?;
+
+    let android_login = client
+        .post(format!("{base_url}/Users/AuthenticateByName"))
+        .header(
+            reqwest::header::AUTHORIZATION,
+            r#"Emby Client="Lux Android", Device="Pixel 8", DeviceId="android-device-1", Version="1.2.0""#,
+        )
+        .json(&json!({ "Username": "admin", "Pw": "correct password" }))
+        .send()
+        .await?;
+    assert_eq!(android_login.status(), reqwest::StatusCode::OK);
+    let android_token = android_login.json::<Value>().await?["AccessToken"]
+        .as_str()
+        .ok_or("missing android token")?
+        .to_owned();
+
+    let viewer_login = client
+        .post(format!("{base_url}/Users/AuthenticateByName"))
+        .header(
+            reqwest::header::AUTHORIZATION,
+            r#"Emby Client="Lux Android", Device="Pixel 7", DeviceId="viewer-device-1", Version="1.2.0""#,
+        )
+        .json(&json!({ "Username": "viewer", "Pw": "viewer password" }))
+        .send()
+        .await?;
+    assert_eq!(viewer_login.status(), reqwest::StatusCode::OK);
+    let viewer_token = viewer_login.json::<Value>().await?["AccessToken"]
+        .as_str()
+        .ok_or("missing viewer token")?
+        .to_owned();
+
+    let web_device_id = uuid::Uuid::new_v4().to_string();
+    let web_login = client
+        .post(format!("{base_url}/api/v1/auth/login"))
+        .header("x-lux-device-id", &web_device_id)
+        .json(&json!({ "username": "admin", "password": "correct password" }))
+        .send()
+        .await?;
+    assert_eq!(web_login.status(), reqwest::StatusCode::OK);
+    let web_session_cookie =
+        cookie_value(web_login.headers(), "lux_session").ok_or("missing web session")?;
+    let web_csrf_cookie =
+        cookie_value(web_login.headers(), "lux_csrf").ok_or("missing web csrf")?;
+    let web_cookies = format!("lux_session={web_session_cookie}; lux_csrf={web_csrf_cookie}");
+
+    let anon_login = client
+        .post(format!("{base_url}/api/v1/auth/login"))
+        .json(&json!({ "username": "admin", "password": "correct password" }))
+        .send()
+        .await?;
+    assert_eq!(anon_login.status(), reqwest::StatusCode::OK);
+    let anon_session_cookie =
+        cookie_value(anon_login.headers(), "lux_session").ok_or("missing anon session")?;
+    let anon_csrf_cookie =
+        cookie_value(anon_login.headers(), "lux_csrf").ok_or("missing anon csrf")?;
+    let anon_cookies = format!("lux_session={anon_session_cookie}; lux_csrf={anon_csrf_cookie}");
+
+    let capabilities = json!({
+        "directPlay": true,
+        "hls": true,
+        "videoCopyToFmp4": true,
+        "audioCopyToFmp4": true,
+        "softwareTranscode": true
+    });
+    let admin_id = admin.id.to_string();
+
+    // 1. Native Android client (`X-Lux-Token`) via `/api/v1/playback/sessions`.
+    let android_create = client
+        .post(format!("{base_url}/api/v1/playback/sessions"))
+        .header("X-Lux-Token", &android_token)
+        .json(&json!({
+            "itemId": item_id,
+            "sourceId": source_id,
+            "capabilities": capabilities,
+        }))
+        .send()
+        .await?;
+    assert_eq!(android_create.status(), reqwest::StatusCode::OK);
+    let android_body = android_create.json::<Value>().await?;
+    let android_session_id = android_body["sessionId"]
+        .as_str()
+        .ok_or("missing android sessionId")?
+        .to_owned();
+    let android_play_session_id = android_body["playSessionId"]
+        .as_str()
+        .ok_or("missing android playSessionId")?
+        .to_owned();
+    let android_proxy_url = android_body["plan"]["candidates"]
+        .as_array()
+        .and_then(|candidates| {
+            candidates
+                .iter()
+                .find(|candidate| candidate["kind"] == "proxy")
+                .and_then(|candidate| candidate["url"].as_str())
+        })
+        .ok_or("missing android proxy candidate")?
+        .to_owned();
+    let android_ticket_ctx: Option<(Option<String>, Option<String>, Option<i64>)> = sqlx::query_as(
+        "SELECT authorization_device_id, authorization_client_name, revoked_at
+         FROM emby_direct_playback_tickets
+         WHERE user_id = ? AND play_session_id = ?",
+    )
+    .bind(&admin_id)
+    .bind(&android_play_session_id)
+    .fetch_optional(database.pool())
+    .await?;
+    let android_ticket_ctx =
+        android_ticket_ctx.ok_or("missing android emby_direct_playback_tickets row")?;
+    assert_eq!(android_ticket_ctx.0.as_deref(), Some("android-device-1"));
+    assert_eq!(android_ticket_ctx.1.as_deref(), Some("Lux Android"));
+    assert_eq!(android_ticket_ctx.2, None);
+
+    let android_head = client
+        .head(format!("{base_url}{android_proxy_url}"))
+        .send()
+        .await?;
+    assert_eq!(android_head.status(), reqwest::StatusCode::FOUND);
+    assert_eq!(
+        android_head.headers()["location"],
+        "http://media.example.test/proxy-test.mp4"
+    );
+    assert_eq!(
+        active_admission_count(&database, &admin_id, &android_play_session_id).await?,
+        0,
+        "HEAD on proxy candidate must not reserve an admission slot"
+    );
+
+    let android_get = client
+        .get(format!("{base_url}{android_proxy_url}"))
+        .send()
+        .await?;
+    assert_eq!(android_get.status(), reqwest::StatusCode::FOUND);
+    assert_eq!(
+        android_get.headers()["location"],
+        "http://media.example.test/proxy-test.mp4"
+    );
+    assert_eq!(
+        active_admission_count(&database, &admin_id, &android_play_session_id).await?,
+        1,
+        "GET on proxy candidate must admit the playback session"
+    );
+
+    // 2. Native Android client (`X-Lux-Token`) via `/api/v1/playback/bootstrap`, stopped by event.
+    let android_bootstrap = client
+        .post(format!("{base_url}/api/v1/playback/bootstrap"))
+        .header("X-Lux-Token", &android_token)
+        .json(&json!({
+            "itemId": item_id,
+            "sourceId": source_id,
+            "capabilities": capabilities,
+        }))
+        .send()
+        .await?;
+    assert_eq!(android_bootstrap.status(), reqwest::StatusCode::OK);
+    let bootstrap_body = android_bootstrap.json::<Value>().await?;
+    let bootstrap_session_id = bootstrap_body["session"]["sessionId"]
+        .as_str()
+        .ok_or("missing bootstrap sessionId")?
+        .to_owned();
+    let bootstrap_play_session_id = bootstrap_body["session"]["playSessionId"]
+        .as_str()
+        .ok_or("missing bootstrap playSessionId")?
+        .to_owned();
+    let bootstrap_proxy_url = bootstrap_body["session"]["plan"]["candidates"]
+        .as_array()
+        .and_then(|candidates| {
+            candidates
+                .iter()
+                .find(|candidate| candidate["kind"] == "proxy")
+                .and_then(|candidate| candidate["url"].as_str())
+        })
+        .ok_or("missing bootstrap proxy candidate")?
+        .to_owned();
+    let bootstrap_head = client
+        .head(format!("{base_url}{bootstrap_proxy_url}"))
+        .send()
+        .await?;
+    assert_eq!(bootstrap_head.status(), reqwest::StatusCode::FOUND);
+
+    let stopped_by_event = client
+        .post(format!(
+            "{base_url}/api/v1/playback/sessions/{bootstrap_session_id}/events"
+        ))
+        .header("X-Lux-Token", &android_token)
+        .json(&json!({
+            "eventId": "stop-bootstrap-1",
+            "sequence": 1,
+            "state": "STOPPED",
+            "positionTicks": 0,
+            "durationTicks": 1_000,
+        }))
+        .send()
+        .await?;
+    assert_eq!(stopped_by_event.status(), reqwest::StatusCode::OK);
+    let bootstrap_revoked_at: Option<i64> = sqlx::query_scalar(
+        "SELECT revoked_at FROM emby_direct_playback_tickets
+         WHERE user_id = ? AND play_session_id = ?",
+    )
+    .bind(&admin_id)
+    .bind(&bootstrap_play_session_id)
+    .fetch_one(database.pool())
+    .await?;
+    assert!(bootstrap_revoked_at.is_some());
+    let bootstrap_after_stop = client
+        .get(format!("{base_url}{bootstrap_proxy_url}"))
+        .send()
+        .await?;
+    assert_eq!(bootstrap_after_stop.status(), reqwest::StatusCode::GONE);
+
+    // 3. `DELETE /api/v1/playback/sessions/{id}` revokes direct ticket too.
+    let delete_android = client
+        .delete(format!(
+            "{base_url}/api/v1/playback/sessions/{android_session_id}"
+        ))
+        .header("X-Lux-Token", &android_token)
+        .send()
+        .await?;
+    assert_eq!(delete_android.status(), reqwest::StatusCode::NO_CONTENT);
+    let android_after_delete = client
+        .get(format!("{base_url}{android_proxy_url}"))
+        .send()
+        .await?;
+    assert_eq!(android_after_delete.status(), reqwest::StatusCode::GONE);
+
+    // 4. Web cookie sessions (with and without `x-lux-device-id`) + bootstrap.
+    let web_bootstrap = client
+        .post(format!("{base_url}/api/v1/playback/bootstrap"))
+        .header(COOKIE, &web_cookies)
+        .header("x-csrf-token", &web_csrf_cookie)
+        .json(&json!({
+            "itemId": item_id,
+            "sourceId": source_id,
+            "capabilities": capabilities,
+        }))
+        .send()
+        .await?;
+    assert_eq!(web_bootstrap.status(), reqwest::StatusCode::OK);
+    let web_bootstrap_body = web_bootstrap.json::<Value>().await?;
+    let web_proxy_url = web_bootstrap_body["session"]["plan"]["candidates"]
+        .as_array()
+        .and_then(|candidates| {
+            candidates
+                .iter()
+                .find(|candidate| candidate["kind"] == "proxy")
+                .and_then(|candidate| candidate["url"].as_str())
+        })
+        .ok_or("missing web bootstrap proxy candidate")?
+        .to_owned();
+    let web_play_session_id = web_bootstrap_body["session"]["playSessionId"]
+        .as_str()
+        .ok_or("missing web playSessionId")?
+        .to_owned();
+    let web_ticket_ctx: (Option<String>, Option<String>) = sqlx::query_as(
+        "SELECT authorization_device_id, authorization_client_name
+         FROM emby_direct_playback_tickets
+         WHERE user_id = ? AND play_session_id = ?",
+    )
+    .bind(&admin_id)
+    .bind(&web_play_session_id)
+    .fetch_one(database.pool())
+    .await?;
+    assert_eq!(web_ticket_ctx.0.as_deref(), Some(web_device_id.as_str()));
+    assert_eq!(web_ticket_ctx.1.as_deref(), Some("Lux Web"));
+    let web_head = client
+        .head(format!("{base_url}{web_proxy_url}"))
+        .send()
+        .await?;
+    assert_eq!(web_head.status(), reqwest::StatusCode::FOUND);
+
+    let anon_create = client
+        .post(format!("{base_url}/api/v1/playback/sessions"))
+        .header(COOKIE, &anon_cookies)
+        .header("x-csrf-token", &anon_csrf_cookie)
+        .json(&json!({
+            "itemId": item_id,
+            "sourceId": source_id,
+            "capabilities": capabilities,
+        }))
+        .send()
+        .await?;
+    assert_eq!(anon_create.status(), reqwest::StatusCode::OK);
+    let anon_body = anon_create.json::<Value>().await?;
+    let anon_proxy_url = anon_body["plan"]["candidates"]
+        .as_array()
+        .and_then(|candidates| {
+            candidates
+                .iter()
+                .find(|candidate| candidate["kind"] == "proxy")
+                .and_then(|candidate| candidate["url"].as_str())
+        })
+        .ok_or("missing anon web proxy candidate")?
+        .to_owned();
+    let anon_play_session_id = anon_body["playSessionId"]
+        .as_str()
+        .ok_or("missing anon web playSessionId")?
+        .to_owned();
+    let anon_ticket_ctx: (Option<String>, Option<String>) = sqlx::query_as(
+        "SELECT authorization_device_id, authorization_client_name
+         FROM emby_direct_playback_tickets
+         WHERE user_id = ? AND play_session_id = ?",
+    )
+    .bind(&admin_id)
+    .bind(&anon_play_session_id)
+    .fetch_one(database.pool())
+    .await?;
+    assert_eq!(anon_ticket_ctx.0, None);
+    assert_eq!(anon_ticket_ctx.1.as_deref(), Some("Lux Web"));
+    assert_eq!(
+        client
+            .get(format!("{base_url}{anon_proxy_url}"))
+            .send()
+            .await?
+            .status(),
+        reqwest::StatusCode::FOUND
+    );
+
+    // 5. ACL isolation: CLIENT rule `"lux web"` blocks Lux Web without blocking Lux Android.
+    let android_live = client
+        .post(format!("{base_url}/api/v1/playback/sessions"))
+        .header("X-Lux-Token", &android_token)
+        .json(&json!({
+            "itemId": item_id,
+            "sourceId": source_id,
+            "capabilities": capabilities,
+        }))
+        .send()
+        .await?
+        .json::<Value>()
+        .await?;
+    let android_live_session_id = android_live["sessionId"]
+        .as_str()
+        .ok_or("missing live android sessionId")?
+        .to_owned();
+    let android_live_proxy_url = android_live["plan"]["candidates"]
+        .as_array()
+        .and_then(|candidates| {
+            candidates
+                .iter()
+                .find(|candidate| candidate["kind"] == "proxy")
+                .and_then(|candidate| candidate["url"].as_str())
+        })
+        .ok_or("missing live android proxy candidate")?
+        .to_owned();
+    let android_live_lux_url = android_live["plan"]["url"]
+        .as_str()
+        .ok_or("missing live android lux url")?
+        .to_owned();
+
+    insert_global_access_rule(
+        &database,
+        "proxy-acl-lux-web",
+        "CLIENT",
+        "lux web",
+        &admin_id,
+    )
+    .await?;
+    assert_eq!(
+        client
+            .get(format!("{base_url}{web_proxy_url}"))
+            .send()
+            .await?
+            .status(),
+        reqwest::StatusCode::GONE
+    );
+    assert_eq!(
+        client
+            .get(format!("{base_url}{android_live_proxy_url}"))
+            .send()
+            .await?
+            .status(),
+        reqwest::StatusCode::FOUND,
+        "Lux Android must not be misclassified as Lux Web"
+    );
+    sqlx::query("DELETE FROM user_access_blacklist_rules WHERE id = 'proxy-acl-lux-web'")
+        .execute(database.pool())
+        .await?;
+
+    // 6. CLIENT rule `"lux android"` blocks Lux Android proxy candidate and stops the session.
+    insert_global_access_rule(
+        &database,
+        "proxy-acl-lux-android",
+        "CLIENT",
+        "lux android",
+        &admin_id,
+    )
+    .await?;
+    assert_eq!(
+        client
+            .get(format!("{base_url}{android_live_proxy_url}"))
+            .send()
+            .await?
+            .status(),
+        reqwest::StatusCode::GONE
+    );
+    let stopped_android_state: String =
+        sqlx::query_scalar("SELECT state FROM web_playback_sessions WHERE id = ?")
+            .bind(&android_live_session_id)
+            .fetch_one(database.pool())
+            .await?;
+    assert_eq!(stopped_android_state, "STOPPED");
+    assert_eq!(
+        client
+            .get(format!("{base_url}{android_live_lux_url}"))
+            .send()
+            .await?
+            .status(),
+        reqwest::StatusCode::GONE
+    );
+    sqlx::query("DELETE FROM user_access_blacklist_rules WHERE id = 'proxy-acl-lux-android'")
+        .execute(database.pool())
+        .await?;
+
+    // 7. DEVICE rule: unrelated device fails closed for missing device context (`anon_proxy_url`),
+    //    allows known non-matching devices, and blocks matching devices.
+    let web_live = client
+        .post(format!("{base_url}/api/v1/playback/sessions"))
+        .header(COOKIE, &web_cookies)
+        .header("x-csrf-token", &web_csrf_cookie)
+        .json(&json!({
+            "itemId": item_id,
+            "sourceId": source_id,
+            "capabilities": capabilities,
+        }))
+        .send()
+        .await?
+        .json::<Value>()
+        .await?;
+    let web_live_proxy_url = web_live["plan"]["candidates"]
+        .as_array()
+        .and_then(|candidates| {
+            candidates
+                .iter()
+                .find(|candidate| candidate["kind"] == "proxy")
+                .and_then(|candidate| candidate["url"].as_str())
+        })
+        .ok_or("missing live web proxy candidate")?
+        .to_owned();
+    let android_device_live = client
+        .post(format!("{base_url}/api/v1/playback/sessions"))
+        .header("X-Lux-Token", &android_token)
+        .json(&json!({
+            "itemId": item_id,
+            "sourceId": source_id,
+            "capabilities": capabilities,
+        }))
+        .send()
+        .await?
+        .json::<Value>()
+        .await?;
+    let android_device_proxy_url = android_device_live["plan"]["candidates"]
+        .as_array()
+        .and_then(|candidates| {
+            candidates
+                .iter()
+                .find(|candidate| candidate["kind"] == "proxy")
+                .and_then(|candidate| candidate["url"].as_str())
+        })
+        .ok_or("missing android device proxy candidate")?
+        .to_owned();
+
+    insert_global_access_rule(
+        &database,
+        "proxy-acl-unrelated-device",
+        "DEVICE",
+        "unrelated-device",
+        &admin_id,
+    )
+    .await?;
+    assert_eq!(
+        client
+            .get(format!("{base_url}{anon_proxy_url}"))
+            .send()
+            .await?
+            .status(),
+        reqwest::StatusCode::GONE,
+        "ticket without device context must fail closed when any DEVICE rule is active"
+    );
+    assert_eq!(
+        client
+            .get(format!("{base_url}{web_live_proxy_url}"))
+            .send()
+            .await?
+            .status(),
+        reqwest::StatusCode::FOUND
+    );
+    assert_eq!(
+        client
+            .get(format!("{base_url}{android_device_proxy_url}"))
+            .send()
+            .await?
+            .status(),
+        reqwest::StatusCode::FOUND
+    );
+    sqlx::query("DELETE FROM user_access_blacklist_rules WHERE id = 'proxy-acl-unrelated-device'")
+        .execute(database.pool())
+        .await?;
+
+    insert_global_access_rule(
+        &database,
+        "proxy-acl-android-device",
+        "DEVICE",
+        "android-device-1",
+        &admin_id,
+    )
+    .await?;
+    assert_eq!(
+        client
+            .get(format!("{base_url}{android_device_proxy_url}"))
+            .send()
+            .await?
+            .status(),
+        reqwest::StatusCode::GONE
+    );
+    sqlx::query("DELETE FROM user_access_blacklist_rules WHERE id = 'proxy-acl-android-device'")
+        .execute(database.pool())
+        .await?;
+
+    // 8. IP_CIDR rule blocks `proxy` candidate.
+    insert_global_access_rule(
+        &database,
+        "proxy-acl-ip",
+        "IP_CIDR",
+        "127.0.0.0/8",
+        &admin_id,
+    )
+    .await?;
+    assert_eq!(
+        client
+            .get(format!("{base_url}{web_live_proxy_url}"))
+            .send()
+            .await?
+            .status(),
+        reqwest::StatusCode::GONE
+    );
+    sqlx::query("DELETE FROM user_access_blacklist_rules WHERE id = 'proxy-acl-ip'")
+        .execute(database.pool())
+        .await?;
+
+    // 9. Disabling a user revokes their active direct playback tickets.
+    let viewer_create = client
+        .post(format!("{base_url}/api/v1/playback/sessions"))
+        .header("X-Lux-Token", &viewer_token)
+        .json(&json!({
+            "itemId": item_id,
+            "sourceId": source_id,
+            "capabilities": capabilities,
+        }))
+        .send()
+        .await?;
+    assert_eq!(viewer_create.status(), reqwest::StatusCode::OK);
+    let viewer_body = viewer_create.json::<Value>().await?;
+    let viewer_proxy_url = viewer_body["plan"]["candidates"]
+        .as_array()
+        .and_then(|candidates| {
+            candidates
+                .iter()
+                .find(|candidate| candidate["kind"] == "proxy")
+                .and_then(|candidate| candidate["url"].as_str())
+        })
+        .ok_or("missing viewer proxy candidate")?
+        .to_owned();
+    assert_eq!(
+        client
+            .head(format!("{base_url}{viewer_proxy_url}"))
+            .send()
+            .await?
+            .status(),
+        reqwest::StatusCode::FOUND
+    );
+    luxd::auth::users::UserStore::new(database.clone())?
+        .update_user(
+            &viewer.id.to_string(),
+            luxd::auth::users::UserUpdate {
+                is_disabled: Some(true),
+                ..Default::default()
+            },
+        )
+        .await?;
+    assert_eq!(
+        client
+            .get(format!("{base_url}{viewer_proxy_url}"))
+            .send()
+            .await?
+            .status(),
+        reqwest::StatusCode::GONE
+    );
+
+    // 10. Fail-closed on ticket registration failure: omits `proxy` candidate and leaves no
+    //     active `PLAYBACK` token in `access_tokens`.
+    sqlx::query(
+        "CREATE TRIGGER fail_web_proxy_direct_ticket_insert
+         BEFORE INSERT ON emby_direct_playback_tickets
+         BEGIN SELECT RAISE(ABORT, 'injected web proxy ticket failure'); END",
+    )
+    .execute(database.pool())
+    .await?;
+    let fail_closed = client
+        .post(format!("{base_url}/api/v1/playback/sessions"))
+        .header("X-Lux-Token", &android_token)
+        .json(&json!({
+            "itemId": item_id,
+            "sourceId": source_id,
+            "capabilities": capabilities,
+        }))
+        .send()
+        .await?;
+    assert_eq!(fail_closed.status(), reqwest::StatusCode::OK);
+    let fail_closed_body = fail_closed.json::<Value>().await?;
+    let fail_closed_session_id = fail_closed_body["sessionId"]
+        .as_str()
+        .ok_or("missing fail-closed sessionId")?;
+    let fail_closed_kinds: Vec<&str> = fail_closed_body["plan"]["candidates"]
+        .as_array()
+        .ok_or("missing fail-closed candidates")?
+        .iter()
+        .filter_map(|candidate| candidate["kind"].as_str())
+        .collect();
+    assert_eq!(fail_closed_kinds, ["lux", "origin"]);
+    let leaked_tokens: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM access_tokens
+         WHERE playback_session_id = ? AND scope = 'PLAYBACK' AND revoked_at IS NULL",
+    )
+    .bind(fail_closed_session_id)
+    .fetch_one(database.pool())
+    .await?;
+    assert_eq!(
+        leaked_tokens, 0,
+        "failed ticket registration must not leak an active playback token"
+    );
+    sqlx::query("DROP TRIGGER fail_web_proxy_direct_ticket_insert")
+        .execute(database.pool())
+        .await?;
+
+    server.abort();
+    Ok(())
+}
