@@ -8,6 +8,81 @@ Lux 的版本变更记录，从 `0.1.0` 开始按版本倒序排列。
 >
 > 发版时两处都要改：本文档，以及应用内「设置 → 更新日志」页面使用的内置列表：新版本条目追加到 `web/src/features/admin/changelog/releases/` 下对应大版本的文件（如 `v0-7.ts`）；新大版本需新增文件，并在 `releases/index.ts` 中按倒序插入（该页面不读取本文件）。
 
+## [0.8.0] - 2026-12-16
+
+0.8.0 的主题是插件平台 v2（ADR-055）：协议抽成独立的 `lux-plugin-protocol` crate，配上 `lux-plugin` 本地 CLI，宿主补齐生命周期、
+KV 与权限，并把字幕插件的搜索/下载接进管理 API 与 Web。Web 端做了一轮整体改版，存储层继续做压缩与索引瘦身（迁移 0258–0265），
+另有弹幕、章节与扫描的若干修复。
+
+### 💥 BREAKING CHANGES
+
+* **plugins:** 插件不再收到 `LUX_CONFIG_DIR`
+
+  所有需要读配置的插件统一只从 `LUX_PLUGIN_CONFIG_PATH` 拿自己的专属配置文件路径，共享配置目录的注入已移除（`notification`
+  插件的凭据由 RPC 参数下发，两种路径都不注入）。仍依赖 `LUX_CONFIG_DIR` 读共享目录的老插件需要改成读自己的配置文件。
+
+### ✨ feat
+
+* **plugins:** 插件平台 v2（ADR-055）
+
+  - 协议单一事实源迁到 workspace 子 crate `crates/lux-plugin-protocol`，导出 Draft 2020-12 的 manifest / RPC JSON Schema
+    （v1 与 v2）。新增 `lux-plugin` CLI：`validate`（离线校验 manifest、入口与 SHA-256）、`dev`（mock 宿主单步调用并实时打印
+    stderr）、`conformance`（协议与生命周期一致性检查）、`schema`（导出 Schema 给 IDE 校验）。
+  - 生命周期方法真正接通：`plugin.hello` / `plugin.health` / `plugin.shutdown`。停用、卸载、重启或关闭服务时宿主先发
+    `plugin.shutdown` 并给 500ms 优雅退出窗口，未实现或超时再强杀；管理员可用 `GET /api/v1/admin/plugins/{plugin_id}/health`
+    探测健康状态，老插件不支持时平滑降级。
+  - v2 通用原语：`apiVersion: 2`、`type: general`、`subscribedEvents`、`permissions.hostApi`、`PLUGIN_TASK:*` 调度、双向 stdio
+    RPC、`plugin.config_changed` 热重载，以及按权限校验的 Host API（`host.kv.*`、`host.library/item.*`、
+    `host.playback.userState`、`host.task.reportProgress`）。
+  - 存储新增 `plugin_kv` 表与 `installed_plugins.granted_host_api_json`（SQLite 0263、PostgreSQL 0265），带事务性的按 key /
+    按插件配额；官方插件 ID 按能力解耦，并捕获插件的 stderr 便于排障。
+
+* **plugins:** 字幕插件的搜索与下载接进管理 API 与 Web
+
+  条目页的字幕编辑器新增插件搜索与下载入口，插件返回的候选可在界面里挑一条交给插件落盘，Web 类型与测试同步更新。
+
+* **web:** 一轮整体改版
+
+  - 首页轮播重做，按当前条目动态取色；搜索页改成固定顶部工作台；观看历史改成按天分组的「海报墙」。
+  - 合集与人物详情页重做；媒体库画廊与收藏页重做；浏览页头部与筛选浮层精简。
+  - 继续观看支持直接移除条目；多版本合并条目的「拆分」入口移进对话框；全局合集卡片与条目详情统一跳转到合集详情页。
+
+### ⚡ perf
+
+* **storage:** 压缩与索引瘦身（迁移 0258–0265）
+
+  - `person_credits` 规范化为整数键表并支持可续跑的压缩（PostgreSQL 0263、SQLite 0261）；已结算的元数据完整性压缩成单行位图
+    快照（0260 / 0262）。
+  - `media_item_nfo_cache` 改用十六进制指纹压缩并支持可续跑回填；本地元数据回填改为由 `media_sources` 驱动并删掉一个 54 MB
+    索引（0259 / 0260）；清理 phase 3 的冗余索引并瘦身图片 `source_url` 索引（0258 / 0259）；`catalog_items` 可见性改用部分
+    索引（0264）。
+  - PostgreSQL 侧 `media_streams` 与 `item_images` 调高 `fillfactor`（0262），压缩宽度按 `null_frac` 加权、压缩比调至 1.7 倍；
+    新增维护追赶轮与 64 MiB 压缩下限；`NO_IMAGE` 尝试按请求的图片计划收窄并清理已完成行。
+
+* **danmaku:** 跨库扫描限制并发并加失败退避。
+
+* **chapters:** 片头/片尾并发提取，并修正远程 ID 查找。
+
+* **scanner,storage:** 降低 PostgreSQL 压力，避免本地 NFO 回填卡死。
+
+### 🐛 fix
+
+* **danmaku:** 保留分集后缀前的空格，并对所有候选去重。
+
+* **chapters:** 插件返回 429 时熔断远程查找。
+
+* **scanner:** 删除媒体时清理 `filesystem_entries` 并恢复孤儿记录；合并剧集的连载分集路由回主层级。
+
+* **merge:** 非 cut 的版本标签不再阻止自动合并（LUX-841）。
+
+* **plugins:** 官方插件 ID 按能力解耦并捕获插件 stderr；导出 `normalized_danmaku_identifier` 给插件 crate 使用。
+
+* **web:** 全局合集从条目详情重定向到合集详情页，合集卡片链接修正。
+
+### 🔧 build
+
+* **docker:** 构建成功但 promote 被跳过时仍执行 manifest 合并；`test` 的已校验 manifest 在同步到 main 时 promote 为 `latest`。
+
 ## [0.7.37] - 2026-12-11
 
 这版几乎全是存储层的瘦身与清理：删掉没人用的大索引、给 PostgreSQL 高变更表调 fillfactor 并回收膨胀，把选中的候选 JSON 压缩、

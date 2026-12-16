@@ -1,4 +1,5 @@
 import type { ChangelogRelease } from "../types";
+import { changelogReleases08 } from "./v0-8";
 import { changelogReleases07 } from "./v0-7";
 import { changelogReleases06 } from "./v0-6";
 import { changelogReleases05 } from "./v0-5";
@@ -9,6 +10,7 @@ import { changelogReleases01 } from "./v0-1";
 
 /** 版本条目按发布顺序倒序排列，最新版本在最前。 */
 export const changelogReleases: ChangelogRelease[] = [
+  ...changelogReleases08,
   ...changelogReleases07,
   ...changelogReleases06,
   ...changelogReleases05,
