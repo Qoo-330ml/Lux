@@ -111,9 +111,6 @@
   .lux-library-selection-actions > .lux-button { flex: 1 1 120px; min-width: 0; min-height: var(--lux-button-height-touch); }
   .lux-poster-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 25px 12px; }
   .lux-library-grid { grid-template-columns: 1fr; }
-  .lux-search-panel { border-radius: 14px; flex-wrap: wrap; padding: 12px; }
-  .lux-search-panel input { flex-basis: calc(100% - 40px); min-height: 32px; }
-  .lux-search-panel .lux-button { flex: 1; }
   .lux-image-type-tabs { display: flex; overflow-x: auto; padding-bottom: 4px; scrollbar-width: none; }
   .lux-image-type-tabs::-webkit-scrollbar { display: none; }
   .lux-image-type-tabs button { flex: 0 0 78px; }
