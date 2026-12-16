@@ -192,7 +192,7 @@ describe("person detail", () => {
     expect(updatePerson).toHaveBeenCalledWith("person-3", expect.objectContaining({ name: "演员丙（编辑）" }));
   });
 
-  it("groups works into a descending year timeline with type filter, expandable biography and dossier dialog", async () => {
+  it("defaults to a continuous poster grid with year/rating sorting, supports switching to a year timeline, deduplicates dossier triggers, and expands biography", async () => {
     const longBio = "田曦薇，1997年10月14日出生于重庆市，毕业于上海戏剧学院，中国内地女演员。".repeat(4);
     vi.spyOn(api, "person").mockResolvedValue({
       id: "person-timeline",
@@ -209,7 +209,7 @@ describe("person detail", () => {
         { id: "s-2022", title: "卿卿日常", itemType: "SERIES", productionYear: 2022, rating: 8.2, episodeCount: 40 },
         { id: "s-2026", title: "嫁金钗", itemType: "SERIES", productionYear: 2026, rating: 9.0 },
         { id: "m-2026", title: "低智商犯罪", itemType: "MOVIE", premiereDate: "2026-05-01", rating: 8.0 },
-        { id: "m-unknown", title: "未定档作品", itemType: "MOVIE" },
+        { id: "m-unknown", title: "未定档作品", itemType: "MOVIE", rating: 9.5 },
       ],
       total: 4,
       page: 1,
@@ -242,6 +242,24 @@ describe("person detail", () => {
       await new Promise((resolve) => setTimeout(resolve, 0));
     });
 
+    // Defaults to continuous poster grid sorted by release year descending.
+    expect(container?.querySelector(".lux-person-timeline")).toBeNull();
+    expect(container?.querySelector<HTMLButtonElement>("[data-works-view='grid']")?.getAttribute("aria-pressed")).toBe("true");
+    const defaultGridTitles = Array.from(container?.querySelectorAll(".lux-person-works-grid .lux-media-copy strong") ?? []).map((el) => el.textContent);
+    expect(defaultGridTitles).toEqual(["嫁金钗", "低智商犯罪", "卿卿日常", "未定档作品"]);
+
+    // Supports sorting by rating in poster grid view.
+    const ratingSortBtn = container?.querySelector<HTMLButtonElement>("[data-works-sort='rating']");
+    expect(ratingSortBtn).not.toBeNull();
+    await act(async () => ratingSortBtn?.click());
+    const ratingGridTitles = Array.from(container?.querySelectorAll(".lux-person-works-grid .lux-media-copy strong") ?? []).map((el) => el.textContent);
+    expect(ratingGridTitles).toEqual(["未定档作品", "嫁金钗", "卿卿日常", "低智商犯罪"]);
+
+    // Switches to descending year timeline on demand.
+    const timelineBtn = container?.querySelector<HTMLButtonElement>("[data-works-view='timeline']");
+    expect(timelineBtn).not.toBeNull();
+    await act(async () => timelineBtn?.click());
+    expect(timelineBtn?.getAttribute("aria-pressed")).toBe("true");
     const yearHeadings = Array.from(container?.querySelectorAll(".lux-person-timeline-year-title") ?? []).map((el) => el.textContent);
     expect(yearHeadings).toEqual(["2026年", "2022年", "年份未知"]);
 
@@ -253,6 +271,7 @@ describe("person detail", () => {
     expect(bioParagraph?.classList.contains("is-clamped")).toBe(true);
     const bioToggle = container?.querySelector<HTMLButtonElement>(".lux-person-bio-toggle");
     expect(bioToggle?.getAttribute("aria-expanded")).toBe("false");
+    expect(container?.querySelectorAll(".lux-person-bio-toggle")).toHaveLength(1);
     await act(async () => bioToggle?.click());
     expect(bioToggle?.getAttribute("aria-expanded")).toBe("true");
     expect(bioParagraph?.classList.contains("is-clamped")).toBe(false);
@@ -274,5 +293,25 @@ describe("person detail", () => {
     await act(async () => dossierBtn?.click());
     expect(showModalMock).toHaveBeenCalledTimes(1);
     expect(container?.querySelector("dialog.lux-person-dossier-dialog")?.hasAttribute("open")).toBe(true);
+  });
+
+  it("renders a person detail skeleton while loading", async () => {
+    vi.spyOn(api, "person").mockReturnValue(new Promise(() => {}));
+    root = createRoot(container!);
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+
+    await act(async () => {
+      root?.render(
+        <QueryClientProvider client={queryClient}>
+          <MemoryRouter initialEntries={["/people/person-loading"]}>
+            <Routes>
+              <Route path="people/:personId" element={<PersonDetailPage />} />
+            </Routes>
+          </MemoryRouter>
+        </QueryClientProvider>,
+      );
+    });
+
+    expect(container?.querySelector(".lux-person-skeleton[aria-busy='true']")).not.toBeNull();
   });
 });

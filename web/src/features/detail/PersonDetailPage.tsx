@@ -1,5 +1,5 @@
 import "./detail.css";
-import { ArrowLeft, Heart, UserRound, X } from "lucide-react";
+import { ArrowLeft, Heart, LayoutGrid, ListTree, Star, UserRound, X } from "lucide-react";
 import { Fragment, type FormEvent, useEffect, useMemo, useRef, useState } from "react";
 import { useNavigate, useParams } from "react-router-dom";
 import { useInfiniteQuery, useQuery, useQueryClient } from "@tanstack/react-query";
@@ -32,6 +32,9 @@ type YearGroup = {
   label: string;
   items: MediaItem[];
 };
+
+type PersonWorksView = "grid" | "timeline";
+type PersonWorksSort = "year" | "rating";
 
 const BIO_CLAMP_THRESHOLD = 110;
 
@@ -66,12 +69,16 @@ export function PersonDetailPage({ user }: PersonDetailPageProps) {
   const [favoriteError, setFavoriteError] = useState<string>();
   const [bioExpanded, setBioExpanded] = useState(false);
   const [worksFilter, setWorksFilter] = useState<string>("all");
+  const [worksView, setWorksView] = useState<PersonWorksView>("grid");
+  const [worksSort, setWorksSort] = useState<PersonWorksSort>("year");
   const dossierDialogRef = useRef<HTMLDialogElement>(null);
 
   useEffect(() => {
     setImageFailed(false);
     setBioExpanded(false);
     setWorksFilter("all");
+    setWorksView("grid");
+    setWorksSort("year");
   }, [personId]);
 
   useEffect(() => {
@@ -110,6 +117,7 @@ export function PersonDetailPage({ user }: PersonDetailPageProps) {
     () => computeWorksSummary(workItems, totalWorksCount),
     [workItems, totalWorksCount],
   );
+  const averageRating = useMemo(() => computeWorksAverageRating(workItems), [workItems]);
   const typeCounts = useMemo(() => collectTypeCounts(workItems), [workItems]);
   const activeFilter = worksFilter === "all" || typeCounts.some(([type]) => type === worksFilter)
     ? worksFilter
@@ -118,10 +126,14 @@ export function PersonDetailPage({ user }: PersonDetailPageProps) {
     () => (activeFilter === "all" ? workItems : workItems.filter((item) => item.itemType === activeFilter)),
     [activeFilter, workItems],
   );
+  const sortedGridWorks = useMemo(
+    () => sortWorks(filteredWorks, worksSort),
+    [filteredWorks, worksSort],
+  );
   const yearGroups = useMemo(() => groupWorksByYear(filteredWorks), [filteredWorks]);
 
   if (person.isPending) {
-    return <section className="lux-page-state" aria-busy="true"><p>正在加载人物详情…</p></section>;
+    return <PersonLoadingSkeleton />;
   }
   if (person.error) {
     return <section className="lux-page-state" role="alert"><h1>人物详情加载失败</h1><p>{person.error.message}</p><LuxButton tone="secondary" type="button" onClick={() => navigate(-1)}>返回</LuxButton></section>;
@@ -131,7 +143,7 @@ export function PersonDetailPage({ user }: PersonDetailPageProps) {
   const image = detail.imageUrl && !imageFailed ? (
     <img key={detail.id} className="lux-person-detail-photo" src={detail.imageUrl} alt={`${detail.name} 照片`} onError={() => setImageFailed(true)} />
   ) : (
-    <div className="lux-person-detail-placeholder" role="img" aria-label={`${detail.name} 暂无照片`}><UserRound size={42} strokeWidth={1.4} /></div>
+    <div className="lux-person-detail-placeholder" role="img" aria-label={`${detail.name} 暂无照片`}><UserRound size={44} strokeWidth={1.35} /></div>
   );
   const providerIds = Object.entries(detail.providerIds ?? {});
   const genres = detail.genres ?? [];
@@ -231,10 +243,14 @@ export function PersonDetailPage({ user }: PersonDetailPageProps) {
 
   return (
     <article className="lux-person-detail-page">
-      <button className="lux-person-back" type="button" onClick={() => navigate(-1)}><ArrowLeft size={17} /> 返回</button>
+      <div className="lux-person-aura" aria-hidden="true" />
+      <button className="lux-person-back" type="button" onClick={() => navigate(-1)}><ArrowLeft size={16} aria-hidden="true" /> 返回</button>
 
       <header className="lux-person-hero">
-        <div className="lux-person-detail-photo-frame">{image}</div>
+        <div className="lux-person-detail-photo-frame">
+          {image}
+          {detail.knownForDepartment ? <span className="lux-person-portrait-badge">{departmentLabel(detail.knownForDepartment)}</span> : null}
+        </div>
 
         <div className="lux-person-detail-copy">
           <div className="lux-person-title-row">
@@ -309,29 +325,31 @@ export function PersonDetailPage({ user }: PersonDetailPageProps) {
                   ))}
                 </p>
               ) : null}
+              {totalWorksCount > 0 || worksSummary.yearSpan || averageRating ? (
+                <div className="lux-person-stat-pills" aria-label="作品概览">
+                  {totalWorksCount > 0 ? <span className="lux-person-stat-pill"><strong>{totalWorksCount} 部</strong><small>入库作品</small></span> : null}
+                  {worksSummary.yearSpan ? <span className="lux-person-stat-pill"><strong>{worksSummary.yearSpan}</strong><small>活跃跨度</small></span> : null}
+                  {averageRating ? (
+                    <span className="lux-person-stat-pill is-rating">
+                      <Star size={12} fill="currentColor" aria-hidden="true" />
+                      <strong>{averageRating}</strong>
+                      <small>均分</small>
+                    </span>
+                  ) : null}
+                </div>
+              ) : null}
               <section className="lux-person-overview" aria-label="演员简介">
                 <RichText text={biographyText} clamped={clampableBio && !bioExpanded} />
-                {clampableBio || hasSecondaryDossier ? (
+                {clampableBio ? (
                   <div className="lux-person-bio-actions">
-                    {clampableBio ? (
-                      <button
-                        type="button"
-                        className="lux-person-bio-toggle"
-                        aria-expanded={bioExpanded}
-                        onClick={() => setBioExpanded((current) => !current)}
-                      >
-                        {bioExpanded ? "收起简介" : "展开全部简介"}
-                      </button>
-                    ) : null}
-                    {hasSecondaryDossier ? (
-                      <button
-                        type="button"
-                        className="lux-person-bio-toggle"
-                        onClick={() => dossierDialogRef.current?.showModal()}
-                      >
-                        外部 ID 与更多资料
-                      </button>
-                    ) : null}
+                    <button
+                      type="button"
+                      className="lux-person-bio-toggle"
+                      aria-expanded={bioExpanded}
+                      onClick={() => setBioExpanded((current) => !current)}
+                    >
+                      {bioExpanded ? "收起简介" : "展开全部简介"}
+                    </button>
                   </div>
                 ) : null}
               </section>
@@ -348,42 +366,96 @@ export function PersonDetailPage({ user }: PersonDetailPageProps) {
 
       <section className="lux-person-works" aria-labelledby="person-works-heading">
         <div className="lux-person-works-toolbar">
-          <div className="lux-section-heading">
+          <div className="lux-section-heading lux-person-works-heading">
             <h2 id="person-works-heading">参演作品</h2>
-            <span>{totalWorksCount} 项</span>
+            <span className="lux-collection-count-pill">{totalWorksCount} 项</span>
           </div>
-          {typeCounts.length > 1 ? (
-            <div className="lux-person-filter-chips" role="group" aria-label="按类型筛选作品">
-              <button
-                type="button"
-                className="lux-person-filter-chip"
-                data-works-filter="all"
-                aria-pressed={activeFilter === "all"}
-                onClick={() => setWorksFilter("all")}
-              >
-                全部作品 ({workItems.length})
-              </button>
-              {typeCounts.map(([type, count]) => (
+          {workItems.length > 0 ? (
+            <div className="lux-person-works-controls">
+              {typeCounts.length > 1 ? (
+                <div className="lux-person-filter-chips" role="group" aria-label="按类型筛选作品">
+                  <button
+                    type="button"
+                    className="lux-person-filter-chip"
+                    data-works-filter="all"
+                    aria-pressed={activeFilter === "all"}
+                    onClick={() => setWorksFilter("all")}
+                  >
+                    全部 ({workItems.length})
+                  </button>
+                  {typeCounts.map(([type, count]) => (
+                    <button
+                      key={type}
+                      type="button"
+                      className="lux-person-filter-chip"
+                      data-works-filter={type}
+                      aria-pressed={activeFilter === type}
+                      onClick={() => setWorksFilter(type)}
+                    >
+                      {mediaTypeLabel(type)} ({count})
+                    </button>
+                  ))}
+                </div>
+              ) : null}
+
+              {worksView === "grid" && filteredWorks.length > 1 ? (
+                <div className="lux-person-filter-chips" role="group" aria-label="排序方式">
+                  <button
+                    type="button"
+                    className="lux-person-filter-chip"
+                    data-works-sort="year"
+                    aria-pressed={worksSort === "year"}
+                    onClick={() => setWorksSort("year")}
+                  >
+                    最新上映
+                  </button>
+                  <button
+                    type="button"
+                    className="lux-person-filter-chip"
+                    data-works-sort="rating"
+                    aria-pressed={worksSort === "rating"}
+                    onClick={() => setWorksSort("rating")}
+                  >
+                    评分最高
+                  </button>
+                </div>
+              ) : null}
+
+              <div className="lux-person-view-toggle" role="group" aria-label="切换展示方式">
                 <button
-                  key={type}
                   type="button"
-                  className="lux-person-filter-chip"
-                  data-works-filter={type}
-                  aria-pressed={activeFilter === type}
-                  onClick={() => setWorksFilter(type)}
+                  className="lux-person-filter-chip lux-person-view-chip"
+                  data-works-view="grid"
+                  aria-pressed={worksView === "grid"}
+                  onClick={() => setWorksView("grid")}
                 >
-                  {mediaTypeLabel(type)} ({count})
+                  <LayoutGrid size={13} aria-hidden="true" /> 海报墙
                 </button>
-              ))}
+                <button
+                  type="button"
+                  className="lux-person-filter-chip lux-person-view-chip"
+                  data-works-view="timeline"
+                  aria-pressed={worksView === "timeline"}
+                  onClick={() => setWorksView("timeline")}
+                >
+                  <ListTree size={13} aria-hidden="true" /> 时间轴
+                </button>
+              </div>
             </div>
           ) : null}
         </div>
 
-        {works.isPending ? <p className="lux-muted-copy">正在加载参演作品…</p> : null}
+        {works.isPending ? <PersonWorksSkeleton /> : null}
         {works.error ? <p className="lux-error-copy" role="alert">参演作品加载失败：{works.error.message}</p> : null}
         {!works.isPending && !works.error && !workItems.length ? <p className="lux-muted-copy">暂无已入库的参演电影或剧集。</p> : null}
 
-        {yearGroups.length > 0 ? (
+        {worksView === "grid" && sortedGridWorks.length > 0 ? (
+          <div className="lux-poster-grid lux-person-works-grid">
+            {sortedGridWorks.map((item) => <MediaCard item={item} key={item.id} />)}
+          </div>
+        ) : null}
+
+        {worksView === "timeline" && yearGroups.length > 0 ? (
           <div className="lux-person-timeline">
             {yearGroups.map((group) => (
               <section key={group.key} className="lux-person-timeline-group" aria-label={`${group.label}作品`}>
@@ -391,6 +463,7 @@ export function PersonDetailPage({ user }: PersonDetailPageProps) {
                 <div className="lux-person-timeline-header">
                   <h3 className="lux-person-timeline-year-title">{group.label}</h3>
                   <span className="lux-person-timeline-count">{group.items.length} 部</span>
+                  <span className="lux-person-timeline-rule" aria-hidden="true" />
                 </div>
                 <div className="lux-poster-grid lux-person-works-grid">
                   {group.items.map((item) => <MediaCard item={item} key={item.id} />)}
@@ -416,7 +489,10 @@ export function PersonDetailPage({ user }: PersonDetailPageProps) {
         aria-labelledby="person-dossier-title"
       >
         <div className="lux-person-dossier-head">
-          <h2 id="person-dossier-title">{detail.name} · 完整档案</h2>
+          <div>
+            <h2 id="person-dossier-title">{detail.name} · 完整档案</h2>
+            <p className="lux-person-dossier-sub">资料来源与详细元数据</p>
+          </div>
           <form method="dialog">
             <button type="submit" className="lux-person-dossier-close" aria-label="关闭弹窗" autoFocus>
               <X size={17} />
@@ -454,6 +530,49 @@ export function PersonDetailPage({ user }: PersonDetailPageProps) {
   );
 }
 
+function PersonLoadingSkeleton() {
+  return (
+    <article className="lux-person-detail-page lux-person-skeleton" aria-busy="true" aria-label="正在加载人物详情">
+      <div className="lux-detail-skel lux-detail-skel-pill" />
+      <div className="lux-person-hero">
+        <div className="lux-detail-skel lux-person-skel-portrait" />
+        <div className="lux-detail-skel-copy">
+          <div className="lux-detail-skel lux-detail-skel-title" />
+          <div className="lux-detail-skel lux-detail-skel-meta" />
+          <div className="lux-detail-skel lux-detail-skel-overview" />
+        </div>
+      </div>
+      <div className="lux-person-works">
+        <div className="lux-detail-skel lux-detail-skel-heading" />
+        <PersonWorksSkeleton />
+      </div>
+    </article>
+  );
+}
+
+function PersonWorksSkeleton() {
+  return (
+    <div className="lux-poster-grid lux-person-works-grid lux-person-works-skeleton" aria-busy="true" aria-label="正在加载参演作品">
+      {Array.from({ length: 6 }, (_, index) => (
+        <div key={index} className="lux-detail-skel-card">
+          <div className="lux-detail-skel lux-detail-skel-card-art" />
+          <div className="lux-detail-skel lux-detail-skel-card-line" />
+          <div className="lux-detail-skel lux-detail-skel-card-sub" />
+        </div>
+      ))}
+    </div>
+  );
+}
+
+function departmentLabel(department: string): string {
+  const normalized = department.trim().toLowerCase();
+  if (normalized === "acting") return "演员";
+  if (normalized === "directing") return "导演";
+  if (normalized === "writing") return "编剧";
+  if (normalized === "production") return "制片";
+  return department;
+}
+
 function resolveWorkYear(item: MediaItem): number | undefined {
   if (item.productionYear != null && Number.isInteger(item.productionYear) && item.productionYear >= 1800 && item.productionYear <= 2999) {
     return item.productionYear;
@@ -462,6 +581,26 @@ function resolveWorkYear(item: MediaItem): number | undefined {
   if (!match) return undefined;
   const year = Number(match[1]);
   return Number.isInteger(year) && year >= 1800 && year <= 2999 ? year : undefined;
+}
+
+function sortWorks(items: MediaItem[], sort: PersonWorksSort): MediaItem[] {
+  return items
+    .map((item, index) => ({ item, index, year: resolveWorkYear(item), rating: item.rating ?? -1 }))
+    .sort((left, right) => {
+      if (sort === "rating") {
+        if (right.rating !== left.rating) return right.rating - left.rating;
+        const leftYear = left.year ?? -1;
+        const rightYear = right.year ?? -1;
+        if (rightYear !== leftYear) return rightYear - leftYear;
+        return left.index - right.index;
+      }
+      const leftYear = left.year ?? -1;
+      const rightYear = right.year ?? -1;
+      if (rightYear !== leftYear) return rightYear - leftYear;
+      if (right.rating !== left.rating) return right.rating - left.rating;
+      return left.index - right.index;
+    })
+    .map((entry) => entry.item);
 }
 
 function groupWorksByYear(items: MediaItem[]): YearGroup[] {
@@ -502,6 +641,14 @@ function computeWorksSummary(items: MediaItem[], total: number): { yearSpan?: st
     yearSpan: minYear === maxYear ? `${minYear}年` : `${minYear}年–${maxYear}年`,
     total,
   };
+}
+
+function computeWorksAverageRating(items: MediaItem[]): string | undefined {
+  const ratings = items
+    .map((item) => item.rating)
+    .filter((rating): rating is number => typeof rating === "number" && Number.isFinite(rating) && rating > 0);
+  if (ratings.length === 0) return undefined;
+  return (ratings.reduce((sum, value) => sum + value, 0) / ratings.length).toFixed(1);
 }
 
 function collectTypeCounts(items: MediaItem[]): Array<[string, number]> {

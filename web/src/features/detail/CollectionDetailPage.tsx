@@ -1,12 +1,11 @@
 import "./detail.css";
 import { useInfiniteQuery, useMutation, useQueryClient } from "@tanstack/react-query";
-import { ArrowLeft, ChevronRight, X } from "lucide-react";
-import { useEffect, useRef, useState } from "react";
+import { ArrowLeft, Check, ChevronRight, Layers, Play, Sparkles, Star, X } from "lucide-react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { Link, useNavigate, useParams } from "react-router-dom";
 import { api } from "../../lib/api/client";
 import { queryKeys } from "../../lib/api/query-keys";
 import { GLOBAL_COLLECTION_LIBRARY_ID, type CollectionMember, type CollectionSourceCopy, type CollectionSourceVersion } from "../../lib/api/types";
-import { HorizontalScrollRail } from "../../components/layout/HorizontalScrollRail";
 import { mediaTitle, MediaPlaceholder } from "../../lib/media/display";
 import { MediaCardCopy, MediaCardVisual } from "../home/media-card-visual";
 import { MediaDetailArtwork } from "./MediaDetailHero";
@@ -20,9 +19,12 @@ type CollectionSourceChoice = {
   version?: CollectionSourceVersion;
 };
 
+type CollectionOrder = "asc" | "desc";
+
 export function CollectionDetailPage() {
   const { collectionId = "" } = useParams();
   const [choosingMemberId, setChoosingMemberId] = useState<string>();
+  const [order, setOrder] = useState<CollectionOrder>("asc");
   const collectionQuery = useInfiniteQuery({
     queryKey: queryKeys.collection(collectionId),
     queryFn: ({ pageParam }) => api.collection(collectionId, pageParam, COLLECTION_PAGE_SIZE),
@@ -36,31 +38,66 @@ export function CollectionDetailPage() {
     },
   });
 
+  useEffect(() => {
+    setOrder("asc");
+    setChoosingMemberId(undefined);
+  }, [collectionId]);
+
+  const firstPage = collectionQuery.data?.pages[0];
+  const members = useMemo(
+    () => collectionQuery.data?.pages.flatMap((page) => page.items ?? []) ?? [],
+    [collectionQuery.data],
+  );
+  const indexedMembers = useMemo(
+    () => members.map((member, index) => ({ member, orderNumber: index + 1 })),
+    [members],
+  );
+  const displayedMembers = useMemo(
+    () => (order === "desc" ? [...indexedMembers].reverse() : indexedMembers),
+    [indexedMembers, order],
+  );
+
   if (collectionQuery.isPending) {
-    return <section className="lux-page-state" aria-busy="true"><p>正在加载合集影片…</p></section>;
+    return <CollectionLoadingSkeleton />;
   }
   if (collectionQuery.error) {
     return <section className="lux-page-state" role="alert"><h1>合集加载失败</h1><p>{collectionQuery.error.message}</p><Link to={`/libraries/${GLOBAL_COLLECTION_LIBRARY_ID}`}>返回合集库</Link></section>;
   }
-
-  const firstPage = collectionQuery.data.pages[0];
   if (!firstPage) return null;
+
   const collection = firstPage.collection;
-  const members = collectionQuery.data.pages.flatMap((page) => page.items ?? []);
   const title = mediaTitle(collection);
   const originalTitle = collection.originalTitle?.trim();
   const choosingMember = members.find((member) => member.id === choosingMemberId);
 
+  const yearSpan = computeCollectionYearSpan(members, collection.productionYear);
+  const averageRating = computeAverageRating(members);
+  const watchedCount = members.filter((member) => Boolean(member.userData?.isPlayed)).length;
+  const progressTotal = Math.max(firstPage.total, members.length);
+  const progressPercent = progressTotal > 0 ? Math.min(100, Math.round((watchedCount / progressTotal) * 100)) : 0;
+
+  const playableMembers = members.filter((member) => member.sources.length > 0);
+  const nextMember = playableMembers.find((member) => !member.userData?.isPlayed) ?? playableMembers[0];
+  const nextSelected = nextMember ? preferredSourceChoice(nextMember) : undefined;
+  const nextHref = nextMember && nextSelected ? collectionMovieHref(collectionId, nextSelected) : undefined;
+  const nextLabel = nextMember
+    ? (watchedCount > 0 && !nextMember.userData?.isPlayed ? `继续观看 · ${mediaTitle(nextMember)}` : `开始观看 · ${mediaTitle(nextMember)}`)
+    : undefined;
+  const hasBackdrop = Boolean(collection.imageTags?.fanart);
+
   return (
     <main className="lux-detail-page lux-collection-detail">
-      <MediaDetailArtwork media={collection} placement="backdrop" />
+      {hasBackdrop ? <MediaDetailArtwork media={collection} placement="backdrop" /> : <div className="lux-collection-ambient-glow" aria-hidden="true" />}
       <div className="lux-detail-content">
         <Link className="lux-detail-collection-return lux-collection-back" to={`/libraries/${GLOBAL_COLLECTION_LIBRARY_ID}`}>
-          <ArrowLeft size={16} aria-hidden="true" /> 返回合集库
+          <ArrowLeft size={15} aria-hidden="true" /> 返回合集库
         </Link>
-        <header className="lux-detail-grid">
+        <header className="lux-detail-grid lux-collection-hero">
           <MediaDetailArtwork media={collection} placement="poster" />
           <div className="lux-detail-copy">
+            <span className="lux-collection-hero-eyebrow">
+              <Sparkles size={12} aria-hidden="true" /> THE COMPLETE COLLECTION
+            </span>
             <div className="lux-detail-title-row">
               <div className="lux-detail-title-names">
                 <h1>{title}</h1>
@@ -69,31 +106,90 @@ export function CollectionDetailPage() {
             </div>
             <div className="lux-detail-meta">
               <span>系列合集</span>
-              {collection.productionYear ? <span>{collection.productionYear}</span> : null}
-              <span>{firstPage.total} 部影片</span>
+              {yearSpan ? <span>{yearSpan}</span> : null}
+              <span>共 {firstPage.total} 部影片</span>
+              {averageRating ? (
+                <span className="lux-detail-meta-rating">
+                  <Star className="lux-rating-star" size={13} fill="currentColor" aria-hidden="true" />
+                  {averageRating} 均分
+                </span>
+              ) : null}
             </div>
             <p className="lux-detail-overview lux-collection-overview">{collection.overview?.trim() || "暂无简介。"}</p>
+
+            {nextMember || watchedCount > 0 ? (
+              <div className="lux-collection-actions-bar">
+                {nextMember && nextLabel ? (
+                  nextMember.sources.length > 1 ? (
+                    <button
+                      type="button"
+                      className="lux-button lux-button-primary lux-collection-play-cta"
+                      onClick={() => setChoosingMemberId(nextMember.id)}
+                    >
+                      <Play size={15} fill="currentColor" aria-hidden="true" />
+                      <span>{nextLabel}</span>
+                    </button>
+                  ) : nextHref ? (
+                    <Link className="lux-button lux-button-primary lux-collection-play-cta" to={nextHref}>
+                      <Play size={15} fill="currentColor" aria-hidden="true" />
+                      <span>{nextLabel}</span>
+                    </Link>
+                  ) : null
+                ) : null}
+                {watchedCount > 0 ? (
+                  <div className="lux-collection-progress-pill" aria-label={`系列观看进度 ${watchedCount} / ${progressTotal}`}>
+                    <span>系列进度 {watchedCount} / {progressTotal}</span>
+                    <span className="lux-collection-progress-track" aria-hidden="true">
+                      <span className="lux-collection-progress-fill" style={{ width: `${progressPercent}%` }} />
+                    </span>
+                  </div>
+                ) : null}
+              </div>
+            ) : null}
           </div>
         </header>
 
         <section className="lux-section lux-collection-members" aria-labelledby="collection-members-heading">
-          <div className="lux-section-heading">
-            <h2 id="collection-members-heading">合集影片</h2>
-            <span>按影片上映顺序排列</span>
+          <div className="lux-collection-members-head">
+            <div className="lux-collection-members-title">
+              <h2 id="collection-members-heading">合集影片</h2>
+              <span className="lux-collection-count-pill">{firstPage.total} 部</span>
+            </div>
+            {members.length > 1 ? (
+              <div className="lux-collection-order-toggle" role="group" aria-label="合集排序">
+                <button
+                  type="button"
+                  className="lux-detail-pill-chip"
+                  data-collection-order="asc"
+                  aria-pressed={order === "asc"}
+                  onClick={() => setOrder("asc")}
+                >
+                  上映正序
+                </button>
+                <button
+                  type="button"
+                  className="lux-detail-pill-chip"
+                  data-collection-order="desc"
+                  aria-pressed={order === "desc"}
+                  onClick={() => setOrder("desc")}
+                >
+                  最新优先
+                </button>
+              </div>
+            ) : null}
           </div>
-          {members.length ? (
-            <HorizontalScrollRail className="lux-home-rail" ariaLabel="合集影片">
-              <ol className="lux-media-rail lux-collection-work-list" aria-label={`${title} 影片列表`}>
-                {members.map((member) => (
-                  <CollectionWorkCard
-                    key={member.id}
-                    collectionId={collectionId}
-                    member={member}
-                    onChooseSource={() => setChoosingMemberId(member.id)}
-                  />
-                ))}
-              </ol>
-            </HorizontalScrollRail>
+          {displayedMembers.length ? (
+            <ol className="lux-poster-grid lux-collection-work-grid" aria-label={`${title} 影片列表`}>
+              {displayedMembers.map(({ member, orderNumber }) => (
+                <CollectionWorkCard
+                  key={member.id}
+                  collectionId={collectionId}
+                  member={member}
+                  orderNumber={orderNumber}
+                  onChooseSource={() => setChoosingMemberId(member.id)}
+                />
+              ))}
+            </ol>
           ) : (
             <div className="lux-empty-card" role="status">
               <span>这个系列目前没有可见影片。</span>
@@ -114,21 +210,50 @@ export function CollectionDetailPage() {
   );
 }
 
+function CollectionLoadingSkeleton() {
+  return (
+    <main className="lux-detail-page lux-collection-skeleton" aria-busy="true" aria-label="正在加载合集影片">
+      <div className="lux-detail-content">
+        <div className="lux-detail-skel lux-detail-skel-pill" />
+        <div className="lux-detail-grid lux-collection-hero">
+          <div className="lux-detail-skel lux-detail-skel-poster" />
+          <div className="lux-detail-skel-copy">
+            <div className="lux-detail-skel lux-detail-skel-eyebrow" />
+            <div className="lux-detail-skel lux-detail-skel-title" />
+            <div className="lux-detail-skel lux-detail-skel-meta" />
+            <div className="lux-detail-skel lux-detail-skel-overview" />
+            <div className="lux-detail-skel lux-detail-skel-cta" />
+          </div>
+        </div>
+        <div className="lux-collection-members">
+          <div className="lux-detail-skel lux-detail-skel-heading" />
+          <div className="lux-poster-grid lux-collection-work-grid">
+            {Array.from({ length: 6 }, (_, index) => (
+              <div key={index} className="lux-detail-skel-card">
+                <div className="lux-detail-skel lux-detail-skel-card-art" />
+                <div className="lux-detail-skel lux-detail-skel-card-line" />
+                <div className="lux-detail-skel lux-detail-skel-card-sub" />
+              </div>
+            ))}
+          </div>
+        </div>
+      </div>
+    </main>
+  );
+}
+
 function CollectionWorkCard({
   collectionId,
   member,
+  orderNumber,
   onChooseSource,
 }: {
   collectionId: string;
   member: CollectionMember;
+  orderNumber: number;
   onChooseSource: () => void;
 }) {
-  const choices = sourceChoices(member.sources);
-  const preferred = choices.find((choice) =>
-    choice.source.itemId === member.preferredSourceItemId
-    && (!member.preferredMediaSourceId || choice.version?.id === member.preferredMediaSourceId),
-  );
-  const selected = preferred ?? choices[0];
+  const selected = preferredSourceChoice(member);
   const sourceItem = selected ? {
     ...member,
     id: selected.source.itemId,
@@ -138,14 +263,31 @@ function CollectionWorkCard({
   } : undefined;
   const detailHref = selected ? collectionMovieHref(collectionId, selected) : undefined;
   const onActivate = member.sources.length > 1 ? onChooseSource : undefined;
+  const isWatched = Boolean(member.userData?.isPlayed);
 
   return (
     <li className="lux-media-card lux-collection-work">
       {sourceItem && detailHref ? <>
-        <MediaCardVisual item={sourceItem} landscape={false} href={detailHref} onActivate={onActivate} />
+        <div className="lux-collection-work-art-wrap">
+          <MediaCardVisual item={sourceItem} landscape={false} href={detailHref} onActivate={onActivate} />
+          <span className="lux-collection-order-badge" aria-hidden="true">#{String(orderNumber).padStart(2, "0")}</span>
+          {isWatched ? (
+            <span className="lux-collection-watched-badge">
+              <Check size={11} strokeWidth={2.6} aria-hidden="true" /> 已看
+            </span>
+          ) : null}
+          {member.sources.length > 1 ? (
+            <span className="lux-collection-source-pill">
+              <Layers size={11} aria-hidden="true" /> {member.sources.length} 来源
+            </span>
+          ) : null}
+        </div>
         <MediaCardCopy item={sourceItem} metadataAttention={false} href={detailHref} onActivate={onActivate} />
       </> : <>
-        <div className="lux-media-art"><MediaPlaceholder item={member} /></div>
+        <div className="lux-collection-work-art-wrap">
+          <div className="lux-media-art"><MediaPlaceholder item={member} /></div>
+          <span className="lux-collection-order-badge" aria-hidden="true">#{String(orderNumber).padStart(2, "0")}</span>
+        </div>
         <div className="lux-media-copy"><strong>{mediaTitle(member)}</strong></div>
         <p className="lux-muted-copy" role="status">该影片目前没有可访问的播放副本。</p>
       </>}
@@ -185,6 +327,8 @@ function CollectionSourceDialog({ collectionId, member, onClose }: { collectionI
     };
   }, []);
 
+  const choices = sourceChoices(member.sources);
+
   return (
     <dialog ref={dialogRef} className="lux-collection-source-dialog" aria-labelledby="collection-source-heading" aria-describedby="collection-source-description" onCancel={onClose} onClick={(event) => {
       if (event.target !== event.currentTarget) return;
@@ -192,25 +336,77 @@ function CollectionSourceDialog({ collectionId, member, onClose }: { collectionI
       if (event.clientX < bounds.left || event.clientX > bounds.right || event.clientY < bounds.top || event.clientY > bounds.bottom) onClose();
     }}>
       <header className="lux-detail-overview-dialog-header">
-        <div><h2 id="collection-source-heading">选择影片来源</h2><p id="collection-source-description">{mediaTitle(member)}</p></div>
+        <div>
+          <h2 id="collection-source-heading">选择影片来源</h2>
+          <p id="collection-source-description">{mediaTitle(member)} · 共 {choices.length} 个可用来源</p>
+        </div>
         <button className="lux-detail-overview-dialog-close" type="button" aria-label="关闭来源选择" onClick={onClose} autoFocus><X size={19} aria-hidden="true" /></button>
       </header>
       <div className="lux-collection-source-body" aria-busy={preference.isPending}>
         <ul className="lux-collection-source-options">
-          {sourceChoices(member.sources).map((choice) => (
-            <li key={choice.value}>
-              <button className="lux-collection-source-option" type="button" disabled={preference.isPending} onClick={() => preference.mutate(choice)}>
-                <span><strong>{choice.source.libraryName}</strong><small>{sourceChoiceLabel(choice.source, choice.version)}</small></span>
-                <ChevronRight size={18} aria-hidden="true" />
-              </button>
-            </li>
-          ))}
+          {choices.map((choice) => {
+            const isPreferred = choice.source.itemId === member.preferredSourceItemId
+              && (!member.preferredMediaSourceId || choice.version?.id === member.preferredMediaSourceId);
+            const badges = sourceVersionBadges(choice.version);
+            return (
+              <li key={choice.value}>
+                <button
+                  className={`lux-collection-source-option${isPreferred ? " is-preferred" : ""}`}
+                  type="button"
+                  disabled={preference.isPending}
+                  onClick={() => preference.mutate(choice)}
+                >
+                  <span className="lux-collection-source-option-main">
+                    <span className="lux-collection-source-option-head">
+                      <strong>{choice.source.libraryName}</strong>
+                      {isPreferred ? <span className="lux-collection-source-preferred">默认偏好</span> : null}
+                    </span>
+                    <small>{choice.source.title}</small>
+                    {badges.length > 0 ? (
+                      <span className="lux-collection-source-badges">
+                        {badges.map((badge, index) => <span key={`${badge}-${index}`} className="lux-collection-source-badge">{badge}</span>)}
+                      </span>
+                    ) : null}
+                  </span>
+                  <ChevronRight size={18} aria-hidden="true" />
+                </button>
+              </li>
+            );
+          })}
         </ul>
         {preference.isPending ? <p className="lux-muted-copy" role="status">正在打开影片…</p> : null}
         {preference.error ? <p className="lux-error-copy" role="alert">来源保存失败：{preference.error.message}，请选择来源重试。</p> : null}
       </div>
     </dialog>
   );
+}
+
+function preferredSourceChoice(member: CollectionMember): CollectionSourceChoice | undefined {
+  const choices = sourceChoices(member.sources);
+  const preferred = choices.find((choice) =>
+    choice.source.itemId === member.preferredSourceItemId
+    && (!member.preferredMediaSourceId || choice.version?.id === member.preferredMediaSourceId),
+  );
+  return preferred ?? choices[0];
+}
+
+function computeCollectionYearSpan(members: CollectionMember[], fallbackYear?: number | null): string | undefined {
+  const years = members
+    .map((member) => member.productionYear)
+    .filter((year): year is number => typeof year === "number" && Number.isInteger(year) && year >= 1800 && year <= 2999);
+  if (years.length === 0) return fallbackYear ? String(fallbackYear) : undefined;
+  const minYear = Math.min(...years);
+  const maxYear = Math.max(...years);
+  return minYear === maxYear ? String(minYear) : `${minYear} – ${maxYear}`;
+}
+
+function computeAverageRating(members: CollectionMember[]): string | undefined {
+  const ratings = members
+    .map((member) => member.rating)
+    .filter((rating): rating is number => typeof rating === "number" && Number.isFinite(rating) && rating > 0);
+  if (ratings.length === 0) return undefined;
+  const avg = ratings.reduce((sum, value) => sum + value, 0) / ratings.length;
+  return avg.toFixed(1);
 }
 
 function collectionMovieHref(collectionId: string, choice: CollectionSourceChoice) {
@@ -230,9 +426,7 @@ function sourceChoices(sources: CollectionSourceCopy[]): CollectionSourceChoice[
   });
 }
 
-function sourceChoiceLabel(source: CollectionSourceCopy, version?: CollectionSourceVersion) {
-  const versionLabel = [version?.editionName, version?.qualityLabel, version?.container?.toUpperCase()]
-    .filter((value): value is string => Boolean(value?.trim()))
-    .join(" · ");
-  return [source.title, versionLabel].filter(Boolean).join(" — ");
+function sourceVersionBadges(version?: CollectionSourceVersion): string[] {
+  return [version?.editionName, version?.qualityLabel, version?.container?.toUpperCase()]
+    .filter((value): value is string => Boolean(value?.trim()));
 }
