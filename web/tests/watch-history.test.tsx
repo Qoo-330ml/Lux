@@ -7,6 +7,9 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { MemoryRouter } from "react-router-dom";
 import { WatchHistoryPage } from "../src/features/history/WatchHistoryPage";
 import {
+  groupWatchHistoryByDay,
+  watchHistoryClockLabel,
+  watchHistoryDayGroup,
   watchHistoryProgressLabel,
   watchHistorySubtitle,
   watchHistoryTimeLabel,
@@ -17,6 +20,9 @@ import type { MediaItem } from "../src/lib/api/types";
 
 (globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
+const nowSeconds = Math.floor(Date.now() / 1000);
+const yesterdaySeconds = nowSeconds - 86_400;
+
 const episode: MediaItem = {
   id: "episode-1",
   itemType: "EPISODE",
@@ -25,10 +31,10 @@ const episode: MediaItem = {
   seriesId: "series-1",
   parentIndexNumber: 1,
   indexNumber: 2,
-  runtimeTicks: 2_000_000_000,
+  runtimeTicks: 24_000_000_000, // 40m
   userData: {
-    positionTicks: 1_000_000_000,
-    lastPlayedAt: Math.floor(Date.now() / 1000),
+    positionTicks: 12_000_000_000, // 20m -> 50%, 剩余 20m
+    lastPlayedAt: nowSeconds,
   },
 };
 
@@ -37,7 +43,7 @@ const movie: MediaItem = {
   itemType: "MOVIE",
   title: "已看完的电影",
   productionYear: 2021,
-  userData: { isPlayed: true, lastPlayedAt: Math.floor(Date.now() / 1000) - 90_000 },
+  userData: { isPlayed: true, lastPlayedAt: yesterdaySeconds },
 };
 
 describe("watch history formatting", () => {
@@ -57,6 +63,48 @@ describe("watch history formatting", () => {
     expect(watchHistoryTimeLabel(null, now)).toBeUndefined();
     expect(watchHistoryTimeLabel(0, now)).toBeUndefined();
     expect(watchHistoryTimeLabel(1.5, now)).toBeUndefined();
+  });
+
+  it("formats compact clock labels and day group headings for the poster wall", () => {
+    const now = new Date(2026, 2, 5, 21, 0);
+    const today = new Date(2026, 2, 5, 20, 14);
+    const yesterday = new Date(2026, 2, 4, 9, 5);
+    const earlierSameYear = new Date(2026, 1, 20, 8, 30);
+    const lastYear = new Date(2025, 11, 31, 23, 59);
+
+    expect(watchHistoryClockLabel(today.getTime() / 1000)).toBe("20:14");
+    expect(watchHistoryClockLabel(yesterday.getTime() / 1000)).toBe("09:05");
+    expect(watchHistoryClockLabel(null)).toBeUndefined();
+    expect(watchHistoryClockLabel(0)).toBeUndefined();
+
+    expect(watchHistoryDayGroup(today.getTime() / 1000, now)).toEqual({ key: "2026-03-05", label: "今天" });
+    expect(watchHistoryDayGroup(yesterday.getTime() / 1000, now)).toEqual({ key: "2026-03-04", label: "昨天" });
+    expect(watchHistoryDayGroup(earlierSameYear.getTime() / 1000, now)).toEqual({ key: "2026-02-20", label: "2月20日 · 周五" });
+    expect(watchHistoryDayGroup(lastYear.getTime() / 1000, now)).toEqual({ key: "2025-12-31", label: "2025年12月31日 · 周三" });
+    expect(watchHistoryDayGroup(undefined, now)).toEqual({ key: "unknown", label: "更早" });
+  });
+
+  it("groups consecutive history items by watch day while preserving server order", () => {
+    const now = new Date(2026, 2, 5, 21, 0);
+    const t1 = Math.floor(new Date(2026, 2, 5, 20, 14).getTime() / 1000);
+    const t2 = Math.floor(new Date(2026, 2, 5, 13, 0).getTime() / 1000);
+    const t3 = Math.floor(new Date(2026, 2, 4, 18, 0).getTime() / 1000);
+
+    const groups = groupWatchHistoryByDay(
+      [
+        { ...episode, id: "a", userData: { lastPlayedAt: t1 } },
+        { ...episode, id: "b", userData: { lastPlayedAt: t2 } },
+        { ...movie, id: "c", userData: { lastPlayedAt: t3 } },
+        { ...movie, id: "d", userData: {} },
+      ],
+      now,
+    );
+
+    expect(groups.map((group) => ({ label: group.label, ids: group.items.map((item) => item.id) }))).toEqual([
+      { label: "今天", ids: ["a", "b"] },
+      { label: "昨天", ids: ["c"] },
+      { label: "更早", ids: ["d"] },
+    ]);
   });
 
   it("keeps episodes grouped under their series and reports watching progress", () => {
@@ -113,33 +161,71 @@ describe("WatchHistoryPage", () => {
     });
   });
 
-  it("renders the user's history with poster, episode info, watch time and progress", async () => {
+  it("renders day-grouped 2:3 poster wall cards with progress, status, time and direct resume links", async () => {
     const view = await render();
 
     expect(view.querySelector("h1")?.textContent).toBe("观看历史");
     expect(view.textContent).toContain("共 30 项");
-    const rows = view.querySelectorAll(".lux-history-row");
-    expect(rows).toHaveLength(2);
-    expect(rows[0]?.querySelector(".lux-history-title")?.textContent).toBe("示例剧集");
-    expect(rows[0]?.textContent).toContain("S01E02·试播集");
-    expect(rows[0]?.textContent).toMatch(/今天 \d{2}:\d{2}/);
-    expect(rows[0]?.textContent).toContain("已看 50%");
-    expect(rows[0]?.querySelector<HTMLAnchorElement>(".lux-history-title")?.getAttribute("href")).toBe("/items/episode-1");
-    expect(rows[0]?.querySelector<HTMLAnchorElement>(".lux-history-resume")?.getAttribute("href")).toBe("/watch/episode-1");
-    expect(rows[0]?.querySelector<HTMLElement>(".lux-history-progress span")?.style.width).toBe("50%");
-    expect(rows[1]?.textContent).toContain("已看完");
-    expect(rows[1]?.querySelector(".lux-history-resume")?.textContent).toContain("重新播放");
+
+    const groups = view.querySelectorAll(".lux-history-group");
+    expect(groups).toHaveLength(2);
+    expect(groups[0]?.querySelector(".lux-history-day-title")?.textContent).toBe("今天");
+    expect(groups[0]?.querySelector(".lux-history-day-count")?.textContent).toBe("1 项");
+    expect(groups[1]?.querySelector(".lux-history-day-title")?.textContent).toBe("昨天");
+
+    const cards = view.querySelectorAll(".lux-history-card");
+    expect(cards).toHaveLength(2);
+
+    expect(cards[0]?.querySelector(".lux-history-title")?.textContent).toBe("示例剧集");
+    expect(cards[0]?.textContent).toContain("S01E02·试播集");
+    expect(cards[0]?.textContent).toContain("剩余 20m");
+    expect(cards[0]?.querySelector(".lux-history-time")?.textContent).toMatch(/^\d{2}:\d{2}$/);
+    expect(cards[0]?.querySelector(".lux-history-status")?.textContent).toContain("已看 50%");
+    expect(cards[0]?.querySelector<HTMLAnchorElement>(".lux-history-art")?.getAttribute("href")).toBe("/items/episode-1");
+    expect(cards[0]?.querySelector<HTMLAnchorElement>(".lux-history-title")?.getAttribute("href")).toBe("/items/episode-1");
+    expect(cards[0]?.querySelector<HTMLAnchorElement>(".lux-history-resume")?.getAttribute("href")).toBe("/watch/episode-1");
+    expect(cards[0]?.querySelector(".lux-history-resume")?.textContent).toContain("继续播放");
+    expect(cards[0]?.querySelector<HTMLElement>(".lux-history-progress span")?.style.width).toBe("50%");
+
+    expect(cards[1]?.querySelector(".lux-history-status.is-done")?.textContent).toContain("已看完");
+    expect(cards[1]?.querySelector(".lux-history-progress")).toBeNull();
+    expect(cards[1]?.querySelector(".lux-history-resume")?.textContent).toContain("重新播放");
   });
 
-  it("pages through the history on the server", async () => {
+  it("pages through the history from both the header pager and bottom pagination", async () => {
     const view = await render();
 
-    const next = Array.from(view.querySelectorAll<HTMLButtonElement>("button")).find((button) => button.textContent === "下一页");
-    expect(next?.disabled).toBe(false);
-    act(() => next?.click());
+    vi.mocked(api.watchHistory).mockResolvedValueOnce({
+      items: [movie],
+      page: 2,
+      pageSize: 24,
+      total: 30,
+      hasNext: false,
+    });
+    const headerNext = view.querySelector<HTMLButtonElement>("[aria-label='观看历史顶部翻页'] button:last-of-type");
+    expect(headerNext?.textContent).toBe("下一页");
+    expect(headerNext?.disabled).toBe(false);
+    act(() => headerNext?.click());
     await settle();
 
     expect(api.watchHistory).toHaveBeenLastCalledWith(2);
+
+    const bottomPrev = view.querySelector<HTMLButtonElement>("[aria-label='观看历史分页'] button:first-of-type");
+    expect(bottomPrev?.textContent).toBe("上一页");
+    expect(bottomPrev?.disabled).toBe(false);
+    act(() => bottomPrev?.click());
+    await settle();
+
+    expect(api.watchHistory).toHaveBeenLastCalledWith(1);
+  });
+
+  it("shows a poster wall skeleton while loading", async () => {
+    vi.mocked(api.watchHistory).mockReturnValue(new Promise(() => {}));
+    const view = await render();
+
+    expect(view.querySelector("h1")?.textContent).toBe("观看历史");
+    expect(view.querySelector(".lux-history-skeleton-grid")).not.toBeNull();
+    expect(view.textContent).toContain("正在加载观看历史…");
   });
 
   it("shows an empty state when the user has not watched anything yet", async () => {
@@ -147,7 +233,8 @@ describe("WatchHistoryPage", () => {
     const view = await render();
 
     expect(view.textContent).toContain("还没有观看记录。");
-    expect(view.querySelector(".lux-history-row")).toBeNull();
+    expect(view.querySelector(".lux-history-card")).toBeNull();
+    expect(view.querySelector(".lux-history-group")).toBeNull();
     expect(view.querySelector(".lux-history-pagination")).toBeNull();
   });
 });
