@@ -12,53 +12,53 @@ test("hero carousel derives its slide index from the list instead of remounting"
   assert.match(homePageSource, /if \(slideKeyState !== slideKey\) \{[\s\S]*?setActiveIndex\(0\);/);
 });
 
-test("hero carousel controls share a flexible row and stay at its right edge", () => {
-  const actionRowRule = stylesheet.match(/\.lux-hero-action-row\s*\{([^}]*)\}/)?.[1] ?? "";
-  const carouselRule = stylesheet.match(/\.lux-hero-carousel-controls\s*\{([^}]*)\}/)?.[1] ?? "";
+test("hero carousel centers copy, dots, and hover arrows over a full-bleed tinted backdrop", () => {
+  const heroRule = stylesheet.match(/\.lux-hero\s*\{([^}]*)\}/)?.[1] ?? "";
+  const copyRule = stylesheet.match(/\.lux-hero-copy\s*\{([^}]*)\}/)?.[1] ?? "";
+  const controlsRule = stylesheet.match(/\.lux-hero-carousel-controls\s*\{([^}]*)\}/)?.[1] ?? "";
+  const overlayRule = stylesheet.match(/\.lux-hero-overlay\s*\{([^}]*)\}/)?.[1] ?? "";
 
-  assert.match(actionRowRule, /display:\s*flex/);
-  assert.match(actionRowRule, /align-items:\s*center/);
-  assert.match(actionRowRule, /flex-wrap:\s*wrap/);
-  assert.match(actionRowRule, /width:\s*calc\(100vw\s*-\s*clamp\(24px,\s*7\.4vw,\s*150px\)\s*-\s*48px\)/);
-  assert.match(carouselRule, /margin-left:\s*auto/);
-  assert.match(carouselRule, /margin-top:\s*0/);
+  assert.match(heroRule, /flex-direction:\s*column/);
+  assert.match(heroRule, /align-items:\s*center/);
+  assert.match(copyRule, /align-items:\s*center/);
+  assert.match(copyRule, /text-align:\s*center/);
+  assert.match(controlsRule, /justify-content:\s*center/);
+  assert.match(overlayRule, /var\(--lux-hero-tint-top\)/);
+  assert.match(stylesheet, /\.lux-home-tint-bg\s*\{[^}]*var\(--lux-hero-tint-top\)/);
 });
 
-test("hero carousel uses a bordered progress dot instead of arrow controls", () => {
-  assert.doesNotMatch(stylesheet, /\.lux-hero-carousel-arrow/);
-  assert.match(stylesheet, /\.lux-hero-dot\.is-active\s*\{[^}]*border:\s*1px\s+solid/);
-  assert.match(stylesheet, /\.lux-hero-dot-progress\s*\{[^}]*animation:\s*lux-hero-dot-progress/);
-  assert.match(stylesheet, /@keyframes lux-hero-dot-progress\s*\{[\s\S]*?100%\s*\{[^}]*transform:\s*scaleX\(1\)/);
+test("hero carousel uses distance-scaled circular dots and tinted hover arrows", () => {
+  const dotCircleRule = stylesheet.match(/\.lux-hero-dot-circle\s*\{([^}]*)\}/)?.[1] ?? "";
+  const arrowRule = stylesheet.match(/\.lux-hero-arrow\s*\{([^}]*)\}/)?.[1] ?? "";
+
+  assert.match(dotCircleRule, /width:\s*var\(--lux-hero-dot-size/);
+  assert.match(dotCircleRule, /border-radius:\s*50%/);
+  assert.match(stylesheet, /\.lux-hero-dot\.is-active\.is-paused\s+\.lux-hero-dot-circle/);
+  assert.match(arrowRule, /border-radius:\s*50%/);
+  assert.match(arrowRule, /backdrop-filter:\s*blur\(18px\)/);
+  assert.match(stylesheet, /\.lux-hero:hover\s+\.lux-hero-arrow,\s*\.lux-hero-arrow:focus-visible\s*\{[^}]*opacity:\s*1/);
 });
 
-test("hero progress dot freezes whenever autoplay is paused", () => {
-  assert.match(stylesheet, /\.lux-hero-dot-progress\.is-paused\s*\{[^}]*animation-play-state:\s*paused/);
+test("hero keeps a compact vertical footprint across responsive breakpoints", () => {
+  assert.match(stylesheet, /\.lux-hero\s*\{[^}]*min-height:\s*clamp\(500px,\s*64vh,\s*620px\)/);
+  assert.match(stylesheet, /@media \(max-width: 900px\) \{[\s\S]*?\.lux-hero\s*\{\s*min-height:\s*540px/);
+  assert.match(stylesheet, /@media \(max-width: 560px\) \{[\s\S]*?\.lux-hero\s*\{\s*min-height:\s*540px/);
+  assert.match(stylesheet, /@media \(max-width: 560px\) \{[\s\S]*?\.lux-hero-arrows\s*\{\s*display:\s*none/);
 });
 
-test("hero keeps a shorter vertical footprint across responsive breakpoints", () => {
-  assert.match(stylesheet, /\.lux-hero\s*\{[^}]*min-height:\s*min\(82vh,\s*820px\)/);
-  assert.match(stylesheet, /@media \(max-width: 900px\) \{[\s\S]*?\.lux-hero\s*\{\s*min-height:\s*680px/);
-  assert.match(stylesheet, /@media \(max-width: 560px\) \{[\s\S]*?\.lux-hero\s*\{\s*min-height:\s*620px/);
-});
-
-test("hero action row returns to the copy width on small screens", () => {
-  assert.match(stylesheet, /@media \(max-width: 560px\) \{[\s\S]*?\.lux-hero-action-row\s*\{[^}]*width:\s*100%/);
-});
-
-test("hero logos fit inside the title area without distortion", () => {
+test("hero logos fit centered inside the compact title area without distortion", () => {
   const logoRule = stylesheet.match(/\.lux-hero-logo\s*\{([^}]*)\}/)?.[1] ?? "";
 
-  assert.match(logoRule, /max-height:\s*145px/);
+  assert.match(logoRule, /max-height:\s*82px/);
   assert.match(logoRule, /object-fit:\s*contain/);
-  assert.match(logoRule, /object-position:\s*left\s+center/);
+  assert.match(logoRule, /object-position:\s*center\s+bottom/);
 });
 
-test("hero text titles reserve three lines and clamp overflow", () => {
+test("hero text titles clamp overflow cleanly", () => {
   const titleRule = stylesheet.match(/\.lux-hero-title\s*\{([^}]*)\}/)?.[1] ?? "";
   const titleTextRule = stylesheet.match(/\.lux-hero-title-text\s*\{([^}]*)\}/)?.[1] ?? "";
 
-  assert.match(titleRule, /--lux-hero-title-line-height:\s*\.94em/);
-  assert.match(titleRule, /min-height:\s*calc\(3\s*\*\s*var\(--lux-hero-title-line-height\)\)/);
+  assert.match(titleRule, /--lux-hero-title-line-height:\s*1\.06em/);
   assert.match(titleTextRule, /-webkit-line-clamp:\s*3/);
   assert.match(titleTextRule, /overflow-wrap:\s*anywhere/);
 });

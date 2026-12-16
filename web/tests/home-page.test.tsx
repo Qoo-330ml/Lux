@@ -384,11 +384,11 @@ describe("HomePage shelves", () => {
       .toContain("最新资源加载失败");
   });
 
-  it("keeps carousel controls in the same row as the playback actions", async () => {
+  it("links the whole hero card to the item detail page without action buttons", async () => {
     mockHomeSections({
       libraries: [],
       recommended: [
-        { id: "featured-1", title: "精选电影", itemType: "MOVIE" },
+        { id: "featured-1", title: "精选电影", itemType: "MOVIE", productionYear: 2025, rating: 8.7, genres: ["科幻", "冒险"] },
         { id: "featured-2", title: "精选剧集", itemType: "SERIES" },
       ],
       continueWatching: [],
@@ -414,19 +414,21 @@ describe("HomePage shelves", () => {
     });
 
     await waitForHomeUpdate(() => expect(container.querySelector(".lux-hero-carousel-controls")).not.toBeNull());
-    const actionRow = container.querySelector(".lux-hero-action-row");
-    expect(actionRow).not.toBeNull();
-    expect(actionRow?.querySelector(".lux-hero-actions")).not.toBeNull();
-    expect(actionRow?.querySelector(".lux-hero-carousel-controls")).not.toBeNull();
-    expect(actionRow?.querySelector(".lux-hero-carousel-controls")?.parentElement).toBe(actionRow);
+    expect(container.querySelector(".lux-home-tint-bg")).not.toBeNull();
+    expect(container.querySelector(".lux-hero-actions")).toBeNull();
+    expect(container.querySelector<HTMLAnchorElement>(".lux-hero-card-link")?.getAttribute("href"))
+      .toBe("/items/featured-1");
+    expect(container.querySelector(".lux-hero-meta")?.textContent).toContain("2025");
+    expect(container.querySelector(".lux-hero-meta")?.textContent).toContain("8.7");
   });
 
-  it("uses clickable dots without arrows for quick selection", async () => {
+  it("renders distance-scaled dots and hover prev/next arrows for slide navigation", async () => {
     mockHomeSections({
       libraries: [],
       recommended: [
         { id: "featured-1", title: "精选电影", itemType: "MOVIE" },
         { id: "featured-2", title: "精选剧集", itemType: "SERIES" },
+        { id: "featured-3", title: "精选纪录片", itemType: "MOVIE" },
       ],
       continueWatching: [],
       recentlyAdded: [],
@@ -453,22 +455,60 @@ describe("HomePage shelves", () => {
     await waitForHomeUpdate(() => expect(container.querySelector(".lux-hero-carousel-controls")).not.toBeNull());
     expect(container.querySelector(".lux-hero-copy")?.getAttribute("aria-label")).toContain("精选电影");
     expect(container.querySelector(".lux-hero-copy-animated")).not.toBeNull();
-    const controls = container.querySelector(".lux-hero-carousel-controls");
-    expect(controls?.querySelectorAll(".lux-hero-carousel-arrow")).toHaveLength(0);
-    expect(controls?.querySelectorAll(".lux-hero-dot")).toHaveLength(2);
-    expect(controls?.querySelector(".lux-hero-dot.is-active .lux-hero-dot-progress")).not.toBeNull();
+    expect(container.querySelectorAll(".lux-hero-arrow")).toHaveLength(2);
 
-    const dots = controls?.querySelectorAll<HTMLButtonElement>(".lux-hero-dot");
+    const dots = container.querySelectorAll<HTMLButtonElement>(".lux-hero-dot");
+    expect(dots).toHaveLength(3);
+    expect(dots[0].style.getPropertyValue("--lux-hero-dot-size")).toBe("8px");
+    expect(dots[1].style.getPropertyValue("--lux-hero-dot-size")).toBe("7.2px");
+    expect(dots[2].style.getPropertyValue("--lux-hero-dot-size")).toBe("6.4px");
+
     await act(async () => {
-      dots?.[1].click();
+      dots[1].click();
     });
     await waitForHomeUpdate(() => expect(container.querySelectorAll<HTMLButtonElement>(".lux-hero-dot")[1]?.getAttribute("aria-current"))
       .toBe("true"));
     await waitForHomeUpdate(() => expect(container.querySelector(".lux-hero-copy")?.getAttribute("aria-label"))
       .toContain("精选剧集"));
-    const nextDots = container.querySelectorAll<HTMLButtonElement>(".lux-hero-dot");
-    expect(nextDots[1].getAttribute("aria-current")).toBe("true");
-    expect(nextDots[1].querySelector(".lux-hero-dot-progress")).not.toBeNull();
+    expect(container.querySelector<HTMLAnchorElement>(".lux-hero-card-link")?.getAttribute("href"))
+      .toBe("/items/featured-2");
+
+    // Clicking the next arrow wraps forward to slide 3; prev arrow moves back to slide 2.
+    await act(async () => {
+      container.querySelector<HTMLButtonElement>(".lux-hero-arrow--next")?.click();
+    });
+    await waitForHomeUpdate(() => expect(container.querySelector(".lux-hero-copy")?.getAttribute("aria-label"))
+      .toContain("精选纪录片"));
+    await act(async () => {
+      container.querySelector<HTMLButtonElement>(".lux-hero-arrow--prev")?.click();
+    });
+    await waitForHomeUpdate(() => expect(container.querySelector(".lux-hero-copy")?.getAttribute("aria-label"))
+      .toContain("精选剧集"));
+  });
+
+  it("toggles autoplay pause when clicking the active indicator dot", async () => {
+    const element = await mountCarousel();
+    try {
+      vi.useFakeTimers({ now: Date.now() });
+      const activeDot = element.querySelector<HTMLButtonElement>(".lux-hero-dot.is-active");
+      expect(progressIsPaused(element)).toBe(false);
+
+      act(() => activeDot?.click());
+      expect(progressIsPaused(element)).toBe(true);
+      act(() => vi.advanceTimersByTime(HERO_CAROUSEL_INTERVAL_MS * 2));
+      expect(activeSlideLabel(element)).toContain("第 1 条精选");
+
+      act(() => element.querySelector<HTMLButtonElement>(".lux-hero-dot.is-active")?.click());
+      expect(progressIsPaused(element)).toBe(false);
+      act(() => vi.advanceTimersByTime(HERO_CAROUSEL_INTERVAL_MS));
+      expect(activeSlideLabel(element)).toContain("第 2 条精选");
+    } finally {
+      if (vi.isFakeTimers()) {
+        act(() => root?.unmount());
+        root = undefined;
+      }
+      vi.useRealTimers();
+    }
   });
 
   it("advances to the next slide after the active dot's fill duration", async () => {
@@ -615,7 +655,7 @@ describe("HomePage shelves", () => {
   }
 
   function progressIsPaused(element: HTMLElement) {
-    return element.querySelector(".lux-hero-dot-progress")?.classList.contains("is-paused");
+    return element.querySelector(".lux-hero-dot.is-active")?.classList.contains("is-paused");
   }
 
   it("pauses the carousel while the mouse pointer rests on the hero and resumes afterwards", async () => {
@@ -937,7 +977,7 @@ describe("HomePage shelves", () => {
     }
   });
 
-  it("starts an unfinished episode when the carousel highlights its series", async () => {
+  it("opens the series detail page when the carousel highlights a series", async () => {
     mockHomeSections({
       libraries: [],
       recommended: [{ id: "series-1", title: "精选剧集", itemType: "SERIES" }],
@@ -969,9 +1009,9 @@ describe("HomePage shelves", () => {
       await new Promise((resolve) => setTimeout(resolve, 0));
     });
 
-    await waitForHomeUpdate(() => expect(container.querySelector<HTMLAnchorElement>(".lux-hero-actions a.lux-button-primary")?.getAttribute("href"))
-      .toBe("/watch/episode-7"));
-    expect(container.querySelector(".lux-hero-actions a.lux-button-primary")?.textContent).toContain("继续播放");
+    await waitForHomeUpdate(() => expect(container.querySelector<HTMLAnchorElement>(".lux-hero-card-link")?.getAttribute("href"))
+      .toBe("/items/series-1"));
+    expect(container.querySelector(".lux-hero-actions")).toBeNull();
   });
 
   it("does not promote a continue-watching episode into the carousel", async () => {
@@ -1011,7 +1051,7 @@ describe("HomePage shelves", () => {
       .not.toContain("不应进入轮播的单集");
   });
 
-  it("starts the highlighted movie from the carousel instead of opening its detail page", async () => {
+  it("opens the highlighted movie detail page when tapping the carousel card", async () => {
     mockHomeSections({
       libraries: [],
       recommended: [{ id: "movie-1", title: "精选电影", itemType: "MOVIE" }],
@@ -1037,8 +1077,46 @@ describe("HomePage shelves", () => {
       await new Promise((resolve) => setTimeout(resolve, 0));
     });
 
-    await waitForHomeUpdate(() => expect(container.querySelector<HTMLAnchorElement>(".lux-hero-actions a.lux-button-primary")?.getAttribute("href"))
-      .toBe("/watch/movie-1"));
+    await waitForHomeUpdate(() => expect(container.querySelector<HTMLAnchorElement>(".lux-hero-card-link")?.getAttribute("href"))
+      .toBe("/items/movie-1"));
+  });
+
+  it("falls back to the text title when a clear logo fails to load", async () => {
+    mockHomeSections({
+      libraries: [],
+      recommended: [{ id: "featured-logo-fail", title: "回退片名", itemType: "MOVIE", imageTags: { logo: "bad-tag" } }],
+      continueWatching: [],
+      recentlyAdded: [],
+    });
+
+    container = document.createElement("div");
+    document.body.append(container);
+    root = createRoot(container);
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+
+    await act(async () => {
+      root?.render(
+        <QueryClientProvider client={queryClient}>
+          <MemoryRouter>
+            <HomePage user={user} />
+          </MemoryRouter>
+        </QueryClientProvider>,
+      );
+    });
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+
+    const logoImg = await waitForHomeUpdate(() => {
+      const img = container.querySelector<HTMLImageElement>(".lux-hero-logo");
+      expect(img).not.toBeNull();
+      return img!;
+    });
+    act(() => {
+      logoImg.dispatchEvent(new Event("error"));
+    });
+    await waitForHomeUpdate(() => expect(container.querySelector(".lux-hero-title-text")?.textContent).toBe("回退片名"));
+    expect(container.querySelector(".lux-hero-logo")).toBeNull();
   });
 
   it("applies the smallest title size while keeping the complete title text available", async () => {

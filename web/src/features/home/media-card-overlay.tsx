@@ -10,6 +10,7 @@ type MediaCardOverlayProps = {
   selected: boolean;
   readOnly: boolean;
   children: ReactNode;
+  artOverlay?: ReactNode;
   onSelectionChange?: (itemId: string, selected: boolean) => void;
   onEditorChange: (editor: MediaCardEditor) => void;
   onScrapeDanmaku: () => void;
@@ -22,7 +23,7 @@ type MediaCardOverlayProps = {
   onUnlockMetadata: () => void;
 };
 
-export const MediaCardOverlay = memo(function MediaCardOverlay({ item, selectionMode, selected, readOnly, children, onSelectionChange, onEditorChange, onScrapeDanmaku, contextPoint, ...actions }: MediaCardOverlayProps) {
+export const MediaCardOverlay = memo(function MediaCardOverlay({ item, selectionMode, selected, readOnly, children, artOverlay, onSelectionChange, onEditorChange, onScrapeDanmaku, contextPoint, ...actions }: MediaCardOverlayProps) {
   const canInteract = !readOnly && item.itemType !== "FOLDER";
   return (
     <div className="lux-media-art-shell">
@@ -33,6 +34,7 @@ export const MediaCardOverlay = memo(function MediaCardOverlay({ item, selection
         </label>
       ) : null}
       {children}
+      {artOverlay}
       {canInteract ? <MediaActionMenu item={item} contextPoint={contextPoint} onEditMetadata={() => onEditorChange("metadata")} onEditImages={() => onEditorChange("images")} onEditSubtitles={() => onEditorChange("subtitles")} onScrapeDanmaku={onScrapeDanmaku} onIdentify={() => onEditorChange("identify")} {...actions} /> : null}
     </div>
   );

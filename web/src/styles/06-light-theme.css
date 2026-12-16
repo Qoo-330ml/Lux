@@ -85,14 +85,22 @@ html[data-lux-theme="light"] .lux-setting-field input, html[data-lux-theme="ligh
 html[data-lux-theme="light"] .lux-setting-field input:focus, html[data-lux-theme="light"] .lux-setting-field select:focus { border-color: rgba(28,28,34,.38); box-shadow: 0 0 0 3px rgba(28,28,34,.06); }
 
 
-/* Light mode keeps the artwork visible with a pale reading layer instead of black fades. */
-html[data-lux-theme="light"] .lux-hero-backdrop { filter: saturate(.92) brightness(.96); }
+/* Light mode keeps the artwork visible with a pale tinted reading layer instead of black fades. */
+html[data-lux-theme="light"] .lux-home-tint-bg { background: radial-gradient(ellipse 78% 42% at 50% 18%, color-mix(in srgb, var(--lux-hero-tint-glow) 22%, transparent) 0%, color-mix(in srgb, var(--lux-hero-tint-glow) 7%, transparent) 54%, transparent 82%), linear-gradient(180deg, var(--lux-hero-tint-top) 0%, var(--lux-hero-tint-top) 36%, var(--lux-hero-tint-bottom) 62%, color-mix(in srgb, var(--lux-hero-tint-bottom) 40%, transparent) 82%, transparent 100%); }
+
+html[data-lux-theme="light"] .lux-hero-backdrop { filter: saturate(.95) brightness(.98); }
 
 html[data-lux-theme="light"] .lux-hero-backdrop-empty { background: radial-gradient(circle at 57% 28%, rgba(210,204,215,.42), transparent 36%), linear-gradient(118deg, #e7e6e3, #f4f3f1 64%); }
 
-html[data-lux-theme="light"] .lux-hero-overlay { background: linear-gradient(90deg, rgba(244,243,241,.92) 0%, rgba(244,243,241,.72) 40%, rgba(244,243,241,.16) 78%, transparent 100%), linear-gradient(0deg, rgba(244,243,241,.98) 0%, rgba(244,243,241,.72) 24%, transparent 64%); }
+html[data-lux-theme="light"] .lux-hero-overlay { background: linear-gradient(90deg, color-mix(in srgb, var(--lux-hero-tint-top) 78%, transparent) 0%, color-mix(in srgb, var(--lux-hero-tint-top) 32%, transparent) 24%, transparent 52%, color-mix(in srgb, var(--lux-hero-tint-top) 32%, transparent) 78%, color-mix(in srgb, var(--lux-hero-tint-top) 74%, transparent) 100%), linear-gradient(0deg, var(--lux-hero-tint-top) 0%, var(--lux-hero-tint-top) 2%, color-mix(in srgb, var(--lux-hero-tint-top) 80%, transparent) 24%, color-mix(in srgb, var(--lux-hero-tint-top) 24%, transparent) 48%, transparent 70%, color-mix(in srgb, var(--lux-hero-tint-top) 24%, transparent) 100%); }
 
-html[data-lux-theme="light"] .lux-hero-title { color: var(--lux-text); text-shadow: 0 4px 20px rgba(255,255,255,.24); }
+html[data-lux-theme="light"] .lux-hero-arrow { border-color: color-mix(in srgb, var(--lux-hero-tint-glow) 28%, rgba(255,255,255,.8)); color: var(--lux-text); background: color-mix(in srgb, var(--lux-hero-tint-top) 48%, rgba(255,255,255,.72)); box-shadow: 0 6px 18px rgba(15,23,36,.14); }
+
+html[data-lux-theme="light"] .lux-hero-arrow:hover { background: color-mix(in srgb, var(--lux-hero-tint-top) 64%, rgba(255,255,255,.88)); }
+
+html[data-lux-theme="light"] .lux-hero-title { color: var(--lux-text); text-shadow: 0 4px 20px rgba(255,255,255,.28); }
+
+html[data-lux-theme="light"] .lux-hero-logo { filter: drop-shadow(0 4px 12px rgba(15,23,36,.18)); }
 
 html[data-lux-theme="light"] .lux-hero-meta { color: var(--lux-muted); }
 
@@ -100,13 +108,13 @@ html[data-lux-theme="light"] .lux-hero-meta span + span::before { color: var(--l
 
 html[data-lux-theme="light"] .lux-hero-copy p { color: var(--lux-muted); }
 
-html[data-lux-theme="light"] .lux-hero-dot { background: rgba(37,37,42,.38); }
+html[data-lux-theme="light"] .lux-hero-dot-circle { background: rgba(24,24,27,.3); }
 
-html[data-lux-theme="light"] .lux-hero-dot:hover { background: rgba(37,37,42,.68); }
+html[data-lux-theme="light"] .lux-hero-dot:hover .lux-hero-dot-circle { background: rgba(24,24,27,.62); }
 
-html[data-lux-theme="light"] .lux-hero-dot.is-active { border-color: rgba(37,37,42,.52); background: transparent; }
+html[data-lux-theme="light"] .lux-hero-dot.is-active .lux-hero-dot-circle { background: rgba(24,24,27,.88); }
 
-html[data-lux-theme="light"] .lux-hero-dot-progress { background: var(--lux-text); }
+html[data-lux-theme="light"] .lux-hero-dot.is-active.is-paused .lux-hero-dot-circle { box-shadow: 0 0 0 2px rgba(24,24,27,.28); }
 
 html[data-lux-theme="light"] .lux-button-glass { border-color: var(--lux-line); color: var(--lux-text); background: rgba(255,255,255,.56); }
 
@@ -191,7 +199,7 @@ html[data-lux-theme="light"] .lux-episode-link:hover { border-color: var(--lux-l
 html[data-lux-theme="light"] .lux-section-heading span { color: var(--lux-muted); }
 
 /* Light content surfaces keep the media hero dark, while the page below it stays readable. */
-html[data-lux-theme="light"] .lux-home-content { margin-top: 0; background: var(--lux-bg); }
+html[data-lux-theme="light"] .lux-home-content { margin-top: 18px; background: transparent; }
 
 html[data-lux-theme="light"] .lux-section-heading h2 { color: var(--lux-text); }
 
@@ -284,4 +292,4 @@ html[data-lux-theme="light"] .lux-library-dialog-section h3 { color: var(--lux-t
 
 .lux-load-more-row { display: flex; justify-content: center; padding: 18px 0 6px; }
 
-html[data-lux-theme="light"] .lux-hero-backdrop-portrait + .lux-hero-overlay { background: linear-gradient(90deg, rgba(244,243,241,.5) 0%, rgba(244,243,241,.2) 60%, transparent 100%), linear-gradient(0deg, rgba(244,243,241,.99) 2%, rgba(244,243,241,.82) 34%, rgba(244,243,241,.2) 62%, transparent 82%); }
+html[data-lux-theme="light"] .lux-hero-backdrop-portrait + .lux-hero-overlay { background: linear-gradient(0deg, var(--lux-hero-tint-top) 0%, color-mix(in srgb, var(--lux-hero-tint-top) 94%, transparent) 18%, color-mix(in srgb, var(--lux-hero-tint-top) 58%, transparent) 40%, color-mix(in srgb, var(--lux-hero-tint-top) 18%, transparent) 60%, transparent 76%); }

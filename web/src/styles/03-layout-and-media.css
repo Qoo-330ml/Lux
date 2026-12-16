@@ -18,17 +18,21 @@
 
 .lux-main-detail { background: radial-gradient(circle at 50% -10%, rgba(56, 34, 50, .22), transparent 42%), var(--lux-bg); }
 
-.lux-home { min-height: 100vh; min-height: 100dvh; }
+.lux-home { position: relative; isolation: isolate; min-height: 100vh; min-height: 100dvh; transition: --lux-hero-tint-top .45s ease-in-out, --lux-hero-tint-bottom .45s ease-in-out, --lux-hero-tint-glow .45s ease-in-out; }
 
-.lux-hero { position: relative; display: flex; align-items: flex-end; min-height: min(82vh, 820px); overflow: hidden; isolation: isolate; }
+.lux-home-tint-bg { position: absolute; z-index: 0; top: 0; right: 0; left: 0; height: 1580px; pointer-events: none; background: radial-gradient(ellipse 78% 42% at 50% 18%, color-mix(in srgb, var(--lux-hero-tint-glow) 34%, transparent) 0%, color-mix(in srgb, var(--lux-hero-tint-glow) 11%, transparent) 54%, transparent 82%), linear-gradient(180deg, var(--lux-hero-tint-top) 0%, var(--lux-hero-tint-top) 36%, var(--lux-hero-tint-bottom) 62%, color-mix(in srgb, var(--lux-hero-tint-bottom) 44%, transparent) 82%, transparent 100%); }
 
-.lux-hero-backdrop { position: absolute; z-index: -3; inset: 0; width: 100%; height: 100%; object-fit: cover; object-position: center; filter: saturate(.82) brightness(.74); transform: scale(1.015); }
+.lux-hero { position: relative; z-index: 1; display: flex; flex-direction: column; align-items: center; justify-content: flex-end; min-height: clamp(500px, 64vh, 620px); overflow: hidden; isolation: isolate; user-select: none; }
 
-/* Portrait artwork (a poster in a tall hero box): keep the top, where the faces are, and darken the
-   lower half more so the copy stays readable over printed poster titles. */
+.lux-hero-backdrop { position: absolute; z-index: -3; inset: 0; width: 100%; height: 100%; object-fit: cover; object-position: center; transform: scale(1.015); transition: transform .7s var(--lux-ease); }
+
+.lux-hero:hover .lux-hero-backdrop { transform: scale(1.03); }
+
+/* Portrait artwork (a poster in a tall hero box): keep the top, where the faces are, and fade the
+   lower half cleanly into the sampled tint so copy stays readable over printed poster titles. */
 .lux-hero-backdrop-portrait { object-position: center top; }
 
-.lux-hero-backdrop-portrait + .lux-hero-overlay { background: linear-gradient(90deg, rgba(0,0,0,.5) 0%, rgba(0,0,0,.2) 60%, transparent 100%), linear-gradient(0deg, #050506 2%, rgba(5,5,6,.78) 34%, rgba(5,5,6,.2) 62%, transparent 82%); }
+.lux-hero-backdrop-portrait + .lux-hero-overlay { background: linear-gradient(0deg, var(--lux-hero-tint-top) 0%, color-mix(in srgb, var(--lux-hero-tint-top) 92%, transparent) 18%, color-mix(in srgb, var(--lux-hero-tint-top) 56%, transparent) 40%, color-mix(in srgb, var(--lux-hero-tint-top) 16%, transparent) 60%, transparent 76%); }
 
 .lux-hero-backdrop-animated { animation: lux-hero-backdrop-in .55s ease-out both; }
 
@@ -36,9 +40,21 @@
 
 .lux-hero-backdrop-empty { background: radial-gradient(circle at 57% 28%, rgba(72, 72, 80, .32), transparent 36%), linear-gradient(118deg, #18181d, #050506 64%); }
 
-.lux-hero-overlay { position: absolute; z-index: -2; inset: 0; background: linear-gradient(90deg, rgba(0,0,0,.88) 0%, rgba(0,0,0,.55) 40%, rgba(0,0,0,.1) 78%), linear-gradient(0deg, #050506 1%, rgba(5,5,6,.45) 25%, transparent 62%); }
+.lux-hero-overlay { position: absolute; z-index: -2; inset: 0; pointer-events: none; background: linear-gradient(90deg, color-mix(in srgb, var(--lux-hero-tint-top) 72%, transparent) 0%, color-mix(in srgb, var(--lux-hero-tint-top) 28%, transparent) 24%, transparent 52%, color-mix(in srgb, var(--lux-hero-tint-top) 28%, transparent) 78%, color-mix(in srgb, var(--lux-hero-tint-top) 68%, transparent) 100%), linear-gradient(0deg, var(--lux-hero-tint-top) 0%, var(--lux-hero-tint-top) 2%, color-mix(in srgb, var(--lux-hero-tint-top) 74%, transparent) 24%, color-mix(in srgb, var(--lux-hero-tint-top) 22%, transparent) 48%, transparent 70%, color-mix(in srgb, var(--lux-hero-tint-top) 22%, transparent) 100%); }
 
-.lux-hero-copy { width: min(680px, calc(100% - 48px)); margin: 0 0 112px clamp(24px, 7.4vw, 150px); }
+.lux-hero-card-link { position: absolute; z-index: 2; inset: 0; display: block; cursor: pointer; }
+
+.lux-hero-card-link:focus-visible { outline: 2px solid var(--lux-focus-ring); outline-offset: -4px; }
+
+.lux-hero-arrows { position: absolute; z-index: 4; inset: 0; display: flex; align-items: center; justify-content: space-between; padding: 0 clamp(14px, 2.6vw, 32px); pointer-events: none; }
+
+.lux-hero-arrow { pointer-events: auto; display: grid; place-items: center; width: 40px; height: 40px; padding: 0; border: 1px solid color-mix(in srgb, var(--lux-hero-tint-glow) 38%, rgba(255,255,255,.18)); border-radius: 50%; color: var(--lux-text); background: color-mix(in srgb, var(--lux-hero-tint-top) 60%, rgba(14,17,22,.56)); box-shadow: 0 8px 24px rgba(0,0,0,.34); backdrop-filter: blur(18px); -webkit-backdrop-filter: blur(18px); opacity: 0; transform: scale(.92); transition: opacity .18s ease, transform .18s var(--lux-ease), background .16s ease, border-color .16s ease; }
+
+.lux-hero:hover .lux-hero-arrow, .lux-hero-arrow:focus-visible { opacity: 1; transform: scale(1); }
+
+.lux-hero-arrow:hover { background: color-mix(in srgb, var(--lux-hero-tint-top) 78%, rgba(255,255,255,.16)); transform: scale(1.06); }
+
+.lux-hero-copy { position: relative; z-index: 3; display: flex; flex-direction: column; align-items: center; width: min(680px, calc(100% - 48px)); margin: 0 auto 10px; padding: 0 20px; text-align: center; gap: 9px; pointer-events: none; }
 
 .lux-hero-copy-animated { animation: lux-hero-copy-in .38s ease both; }
 
@@ -46,45 +62,45 @@
 
 .lux-eyebrow { display: inline-block; color: var(--lux-muted); font-size: .68rem; font-weight: 650; letter-spacing: .18em; text-transform: uppercase; }
 
-.lux-hero-title { --lux-hero-title-line-height: .94em; max-width: 700px; min-height: calc(3 * var(--lux-hero-title-line-height)); margin: 17px 0 10px; color: #fff; font-size: clamp(2.75rem, 5.5vw, 5rem); font-weight: 700; letter-spacing: -.075em; line-height: var(--lux-hero-title-line-height); text-shadow: 0 8px 28px rgba(0,0,0,.48); }
+.lux-hero-title { --lux-hero-title-line-height: 1.06em; display: flex; align-items: flex-end; justify-content: center; max-width: 680px; min-height: 76px; margin: 0; color: #fff; font-size: clamp(2.1rem, 4vw, 3.2rem); font-weight: 700; letter-spacing: -.03em; line-height: var(--lux-hero-title-line-height); text-shadow: 0 6px 24px rgba(0,0,0,.42); }
 
 .lux-hero-title.has-logo { min-height: 0; }
 
-.lux-hero-title-text { display: -webkit-box; max-width: 700px; max-height: calc(3 * var(--lux-hero-title-line-height)); overflow: hidden; text-overflow: ellipsis; -webkit-box-orient: vertical; -webkit-line-clamp: 3; line-clamp: 3; overflow-wrap: anywhere; text-wrap: balance; font-family: var(--lux-editorial-font-family); letter-spacing: 0; }
+.lux-hero-title-text { display: -webkit-box; max-width: 680px; max-height: calc(3 * var(--lux-hero-title-line-height)); overflow: hidden; text-overflow: ellipsis; -webkit-box-orient: vertical; -webkit-line-clamp: 3; line-clamp: 3; overflow-wrap: anywhere; text-wrap: balance; font-family: var(--lux-editorial-font-family); letter-spacing: 0; }
 
-.lux-hero-title--compact { --lux-hero-title-line-height: 1em; font-size: clamp(2.35rem, 4.4vw, 3.9rem); }
+.lux-hero-title--compact { --lux-hero-title-line-height: 1.08em; font-size: clamp(1.85rem, 3.4vw, 2.75rem); }
 
-.lux-hero-title--small { --lux-hero-title-line-height: 1.06em; font-size: clamp(2rem, 3.5vw, 3.2rem); }
+.lux-hero-title--small { --lux-hero-title-line-height: 1.12em; font-size: clamp(1.6rem, 2.8vw, 2.3rem); }
 
-.lux-hero-logo { display: block; max-width: min(440px, 100%); max-height: 145px; width: auto; height: auto; object-fit: contain; object-position: left center; filter: drop-shadow(0 8px 24px rgba(0,0,0,.4)); }
+.lux-hero-logo { display: block; max-width: min(380px, 84vw); max-height: 82px; width: auto; height: auto; object-fit: contain; object-position: center bottom; filter: drop-shadow(0 6px 18px rgba(0,0,0,.42)); }
 
-.lux-hero-meta { display: flex; flex-wrap: wrap; gap: 10px; margin: 0 0 22px; color: rgba(255,255,255,.72); font-size: 1rem; }
+.lux-hero-meta { display: flex; flex-wrap: wrap; align-items: center; justify-content: center; gap: 6px 10px; margin: 0; color: rgba(255,255,255,.74); font-size: .9rem; font-weight: 500; }
 
 .lux-hero-meta span + span::before { margin-right: 10px; color: rgba(255,255,255,.35); content: "·"; }
 
-.lux-hero-copy p { display: -webkit-box; max-width: 690px; margin: 0; overflow: hidden; color: rgba(255,255,255,.68); font-size: 1.02rem; line-height: 1.65; -webkit-box-orient: vertical; -webkit-line-clamp: 3; line-clamp: 3; }
+.lux-hero-rating { display: inline-flex; align-items: center; gap: 4px; color: var(--lux-text); font-weight: 650; font-variant-numeric: tabular-nums; }
 
-.lux-hero-action-row { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; width: calc(100vw - clamp(24px, 7.4vw, 150px) - 48px); gap: 13px; margin-top: 25px; }
+.lux-hero-rating-star { color: #f4b740; font-style: normal; font-size: .85em; }
+
+.lux-hero-copy p { display: -webkit-box; max-width: 580px; margin: 0; overflow: hidden; color: rgba(255,255,255,.68); font-size: .88rem; line-height: 1.58; -webkit-box-orient: vertical; -webkit-line-clamp: 2; line-clamp: 2; }
 
 .lux-hero-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 13px; }
 
 .lux-hero-actions > img, .lux-hero-actions > .lux-theme-logo { display: none; }
 
-.lux-hero-carousel-controls { display: flex; align-items: center; gap: 13px; margin-top: 0; margin-left: auto; }
+.lux-hero-carousel-controls { position: relative; z-index: 4; display: flex; align-items: center; justify-content: center; margin: 4px auto 16px; pointer-events: auto; }
 
-.lux-hero-dots { display: flex; align-items: center; gap: 7px; }
+.lux-hero-dots { display: flex; align-items: center; justify-content: center; gap: 0; }
 
-.lux-hero-dot { display: grid; place-items: center; width: 8px; height: 8px; padding: 0; overflow: hidden; border: 0; border-radius: 50%; background: rgba(255,255,255,.38); transition: width .22s var(--lux-ease), height .22s var(--lux-ease), border-color .2s ease, background .2s ease; }
+.lux-hero-dot { display: grid; place-items: center; width: 24px; height: 28px; padding: 0; border: 0; background: transparent; cursor: pointer; }
 
-.lux-hero-dot:hover { background: rgba(255,255,255,.78); }
+.lux-hero-dot-circle { display: block; width: var(--lux-hero-dot-size, 6px); height: var(--lux-hero-dot-size, 6px); border-radius: 50%; background: rgba(255,255,255,.36); transition: width .22s var(--lux-ease), height .22s var(--lux-ease), background .2s ease, box-shadow .2s ease; }
 
-.lux-hero-dot.is-active { width: 30px; height: 10px; border: 1px solid rgba(255,255,255,.52); border-radius: 999px; background: transparent; }
+.lux-hero-dot:hover .lux-hero-dot-circle { background: rgba(255,255,255,.74); }
 
-.lux-hero-dot-progress { display: block; width: 100%; height: 100%; border-radius: inherit; background: #fff; transform: scaleX(0); transform-origin: left center; animation: lux-hero-dot-progress 8s linear both; }
+.lux-hero-dot.is-active .lux-hero-dot-circle { background: rgba(255,255,255,.92); }
 
-.lux-hero-dot-progress.is-paused { animation-play-state: paused; }
-
-@keyframes lux-hero-dot-progress { 0% { transform: scaleX(0); } 100% { transform: scaleX(1); } }
+.lux-hero-dot.is-active.is-paused .lux-hero-dot-circle { box-shadow: 0 0 0 2px rgba(255,255,255,.38); }
 
 .lux-button { display: inline-flex; align-items: center; justify-content: center; gap: 9px; min-height: var(--lux-button-height); padding: 0 var(--lux-button-padding-x); border: 1px solid transparent; border-radius: 999px; color: #111; font-size: .8rem; font-weight: 650; transition: transform .2s var(--lux-ease), border-color .2s ease, background .2s ease, box-shadow .2s ease; }
 
@@ -104,7 +120,7 @@
 
 .lux-button-glass:hover, .lux-button-secondary:hover { border-color: rgba(255,255,255,.38); background: rgba(255,255,255,.1); }
 
-.lux-home-content { position: relative; z-index: 2; width: 92%; margin: -24px auto 0; padding: 0 0 80px; }
+.lux-home-content { position: relative; z-index: 2; width: 92%; margin: 18px auto 0; padding: 0 0 80px; }
 
 .lux-home-content .lux-section-heading h2 { font-family: var(--lux-editorial-font-family); }
 

@@ -1,7 +1,7 @@
 import { Database, MessageSquareText, MoreHorizontal, Play, ScanLine, ScanSearch, X } from "lucide-react";
 import { createPortal } from "react-dom";
 import { Link } from "react-router-dom";
-import { memo, useCallback, useMemo, useRef, useState, type MouseEvent } from "react";
+import { memo, useCallback, useMemo, useRef, useState, type MouseEvent, type ReactNode } from "react";
 import { HorizontalScrollRail } from "../../components/layout/HorizontalScrollRail";
 import { api } from "../../lib/api/client";
 import { GLOBAL_COLLECTION_LIBRARY_ID } from "../../lib/api/types";
@@ -16,7 +16,7 @@ import type { MediaCardEditor } from "./media-card-editors";
 import { EpisodeCount, MediaPlaceholder, episodeTitle, imageUrl, mediaTitle, mediaTypeLabel, playbackProgress, playbackPositionTicks, remainingRuntimeLabel } from "../../lib/media/display";
 export { EpisodeCount, Rating, episodeTitle, imageUrl, mediaTitle, mediaTypeLabel, playbackPositionTicks, playbackProgress, posterUrlWithFallback, remainingRuntimeLabel, runtimeLabel } from "../../lib/media/display";
 
-export const MediaCard = memo(function MediaCard({ item, landscape = false, metadataAttention = false, detailSearch, selectionMode = false, selected = false, folderHref, detailHref: detailHrefOverride, readOnly = false, onSelectionChange }: { item: MediaItem; landscape?: boolean; metadataAttention?: boolean; detailSearch?: string; selectionMode?: boolean; selected?: boolean; folderHref?: string; detailHref?: string; readOnly?: boolean; onSelectionChange?: (itemId: string, selected: boolean) => void }) {
+export const MediaCard = memo(function MediaCard({ item, landscape = false, metadataAttention = false, detailSearch, selectionMode = false, selected = false, folderHref, detailHref: detailHrefOverride, readOnly = false, artOverlay, onSelectionChange }: { item: MediaItem; landscape?: boolean; metadataAttention?: boolean; detailSearch?: string; selectionMode?: boolean; selected?: boolean; folderHref?: string; detailHref?: string; readOnly?: boolean; artOverlay?: ReactNode; onSelectionChange?: (itemId: string, selected: boolean) => void }) {
   const metadataRefreshMode = useItemMetadataRefreshMode(item, !readOnly);
   const [editor, setEditor] = useState<MediaCardEditor>();
   const [contextPoint, setContextPoint] = useState<{ x: number; y: number } | null>(null);
@@ -83,7 +83,7 @@ export const MediaCard = memo(function MediaCard({ item, landscape = false, meta
   return (
     <>
       <article className={[landscape ? "lux-media-card lux-media-card-landscape" : "lux-media-card", selected ? "is-selected" : ""].filter(Boolean).join(" ")} onContextMenu={openContextMenu}>
-        <MediaCardOverlay item={item} selectionMode={selectionMode} selected={selected} readOnly={readOnly} onSelectionChange={onSelectionChange} onEditorChange={openEditor} onScrapeDanmaku={openDanmaku} contextPoint={contextPoint} onDelete={openDeleteDialog} onRefreshMetadata={refresh} refreshMode={metadataRefreshMode} onScanFolder={scan} onLockMetadata={lockMetadata} onUnlockMetadata={unlockMetadata}>
+        <MediaCardOverlay item={item} selectionMode={selectionMode} selected={selected} readOnly={readOnly} artOverlay={artOverlay} onSelectionChange={onSelectionChange} onEditorChange={openEditor} onScrapeDanmaku={openDanmaku} contextPoint={contextPoint} onDelete={openDeleteDialog} onRefreshMetadata={refresh} refreshMode={metadataRefreshMode} onScanFolder={scan} onLockMetadata={lockMetadata} onUnlockMetadata={unlockMetadata}>
           {visual}
         </MediaCardOverlay>
         <MediaCardCopy item={item} metadataAttention={metadataAttention} href={item.itemType === "FOLDER" ? folderHref : detailHref} />
@@ -272,8 +272,51 @@ export function positionLibraryActionMenu(
   return { left, top };
 }
 
-export function LibraryCard({ library, coverItems, onPrefetch }: { library: Library; coverItems?: MediaItem[]; onPrefetch?: () => void }) {
+function libraryKindBadgeLabel(library: Library, isSystemCollection: boolean) {
+  if (isSystemCollection) return "典藏合集";
+  switch (library.kind) {
+    case "MOVIE":
+      return "电影";
+    case "SERIES":
+      return "剧集";
+    case "HOMEVIDEOS":
+      return "家庭视频";
+    default:
+      return "混合";
+  }
+}
+
+function libraryMosaicMeta(library: Library, isSystemCollection: boolean) {
+  if (isSystemCollection) {
+    return { title: "合集", subtitle: "Collections", tone: "collection" };
+  }
+  switch (library.kind) {
+    case "MOVIE":
+      return { title: library.name, subtitle: "Cinema", tone: "movie" };
+    case "SERIES":
+      return { title: library.name, subtitle: "Series", tone: "series" };
+    case "HOMEVIDEOS":
+      return { title: library.name, subtitle: "Archive", tone: "home" };
+    default:
+      return { title: library.name, subtitle: "Library", tone: "mixed" };
+  }
+}
+
+export function LibraryCard({
+  library,
+  coverItems,
+  onPrefetch,
+  variant = "compact",
+  subtitle,
+}: {
+  library: Library;
+  coverItems?: MediaItem[];
+  onPrefetch?: () => void;
+  variant?: "compact" | "gallery";
+  subtitle?: string;
+}) {
   const isSystemCollection = library.id === GLOBAL_COLLECTION_LIBRARY_ID;
+  const isGallery = variant === "gallery";
   const cardRef = useRef<HTMLElement>(null);
   const menuTriggerRef = useRef<HTMLButtonElement>(null);
   const [menuOpen, setMenuOpen] = useState(false);
@@ -339,14 +382,39 @@ export function LibraryCard({ library, coverItems, onPrefetch }: { library: Libr
     }
   }
 
+  const hasCoverMosaic = !library.coverImageUrl && (isSystemCollection || (isGallery && Boolean(coverItems?.length)));
+  const kindBadgeLabel = libraryKindBadgeLabel(library, isSystemCollection);
+  const mosaicMeta = libraryMosaicMeta(library, isSystemCollection);
+
   return (
-    <article ref={cardRef} className="lux-library-card" onContextMenu={handleContextMenu}>
+    <article
+      ref={cardRef}
+      className={isGallery ? "lux-library-card lux-library-card-gallery" : "lux-library-card"}
+      onContextMenu={handleContextMenu}
+    >
       <div className="lux-library-card-cover-shell">
         <Link className="lux-library-card-cover-link" to={`/libraries/${library.id}`} onMouseEnter={isSystemCollection ? undefined : onPrefetch} onFocus={isSystemCollection ? undefined : onPrefetch}>
           <span className="lux-library-card-cover">
-            {library.coverImageUrl ? <img className="lux-library-cover lux-library-cover-full" src={library.coverImageUrl} alt="" loading="lazy" decoding="async" /> : isSystemCollection ? <GlobalCollectionLibraryCover items={coverItems ?? []} /> : <span className="lux-library-icon" aria-hidden="true">{library.kind === "SERIES" ? "▣" : "◈"}</span>}
+            {library.coverImageUrl ? (
+              <img className="lux-library-cover lux-library-cover-full" src={library.coverImageUrl} alt="" loading="lazy" decoding="async" />
+            ) : hasCoverMosaic ? (
+              <LibraryPosterMosaicCover
+                items={coverItems ?? []}
+                title={mosaicMeta.title}
+                subtitle={mosaicMeta.subtitle}
+                tone={mosaicMeta.tone}
+                showFallbackCards={isSystemCollection}
+              />
+            ) : (
+              <span className="lux-library-icon" aria-hidden="true">{library.kind === "SERIES" ? "▣" : "◈"}</span>
+            )}
           </span>
         </Link>
+        {isGallery ? (
+          <span className={`lux-library-kind-badge${isSystemCollection ? " is-collection" : ""}`}>
+            {kindBadgeLabel}
+          </span>
+        ) : null}
         {!isSystemCollection ? <button
           ref={menuTriggerRef}
           className="lux-library-card-menu-trigger"
@@ -360,7 +428,10 @@ export function LibraryCard({ library, coverItems, onPrefetch }: { library: Libr
         </button> : null}
       </div>
       <Link className="lux-library-card-copy-link" to={`/libraries/${library.id}`} onMouseEnter={isSystemCollection ? undefined : onPrefetch} onFocus={isSystemCollection ? undefined : onPrefetch}>
-        <span className="lux-library-card-copy"><strong>{library.name}</strong></span>
+        <span className="lux-library-card-copy">
+          <strong>{library.name}</strong>
+          {isGallery && subtitle ? <small className="lux-library-card-subtitle">{subtitle}</small> : null}
+        </span>
       </Link>
       {actionNotice ? <p className="lux-library-card-action-feedback" role="status">{actionNotice}</p> : null}
       {actionError ? <p className="lux-library-card-action-feedback is-error" role="alert">{actionError}</p> : null}
@@ -397,7 +468,19 @@ export function LibraryCard({ library, coverItems, onPrefetch }: { library: Libr
   );
 }
 
-function GlobalCollectionLibraryCover({ items }: { items: MediaItem[] }) {
+function LibraryPosterMosaicCover({
+  items,
+  title,
+  subtitle,
+  tone,
+  showFallbackCards,
+}: {
+  items: MediaItem[];
+  title: string;
+  subtitle: string;
+  tone: string;
+  showFallbackCards: boolean;
+}) {
   const { enabled } = useImageVariants();
   const posterItems = [
     ...items.filter((item) => item.posterItemId === item.id),
@@ -409,10 +492,10 @@ function GlobalCollectionLibraryCover({ items }: { items: MediaItem[] }) {
     .slice(0, 5);
 
   return (
-    <span className="lux-global-collection-library-cover" aria-hidden="true">
+    <span className="lux-global-collection-library-cover" data-mosaic-tone={tone} aria-hidden="true">
       <span className="lux-global-collection-library-cover-title">
-        <strong>合集</strong>
-        <span>Collections</span>
+        <strong>{title}</strong>
+        <span>{subtitle}</span>
       </span>
       <span className="lux-global-collection-library-cover-posters">
         {posters.length ? posters.map((poster, index) => (
@@ -424,9 +507,9 @@ function GlobalCollectionLibraryCover({ items }: { items: MediaItem[] }) {
             loading="lazy"
             decoding="async"
           />
-        )) : Array.from({ length: 5 }, (_, index) => (
+        )) : showFallbackCards ? Array.from({ length: 5 }, (_, index) => (
           <span key={index} className={`lux-global-collection-library-poster is-${index} is-fallback`} />
-        ))}
+        )) : null}
       </span>
     </span>
   );

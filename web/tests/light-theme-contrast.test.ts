@@ -51,16 +51,17 @@ function composedBadgeBackground(rule: string) {
 }
 
 describe("light theme contrast", () => {
-  it("keeps home content text readable on the light background", () => {
-    expect(lightThemeRule(".lux-home-content")).toContain("background: var(--lux-bg)");
+  it("keeps home content text readable on the light tinted background", () => {
+    expect(lightThemeRootRule()).toContain("--lux-hero-tint-top: #f4f3f1");
+    expect(lightThemeRule(".lux-home-content")).toContain("background: transparent");
     expect(lightThemeRule(".lux-section-heading h2")).toContain("color: var(--lux-text)");
     expect(lightThemeRule(".lux-library-card strong")).toContain("color: var(--lux-text)");
     expect(lightThemeRule(".lux-media-copy strong")).toContain("color: var(--lux-text)");
     expect(lightThemeRule(".lux-empty-card")).toContain("color: var(--lux-muted)");
   });
 
-  it("uses a light hero mask and readable dark hero copy", () => {
-    expect(lightThemeRule(".lux-hero-overlay")).toContain("rgba(244,243,241");
+  it("uses a light tinted hero mask and readable dark hero copy", () => {
+    expect(lightThemeRule(".lux-hero-overlay")).toContain("var(--lux-hero-tint-top)");
     expect(lightThemeRule(".lux-hero-overlay")).not.toContain("rgba(0,0,0");
     expect(lightThemeRule(".lux-hero-title")).toContain("color: var(--lux-text)");
     expect(lightThemeRule(".lux-hero-copy p")).toContain("color: var(--lux-muted)");
