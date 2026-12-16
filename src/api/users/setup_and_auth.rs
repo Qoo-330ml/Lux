@@ -80,7 +80,40 @@ pub(in super::super) async fn login_background_custom_image(
     State(state): State<ReadyAppState>,
 ) -> Response {
     let plugins = state.plugins();
-    let asset = match plugins.selected_custom_login_background_asset().await {
+    let asset_id = match plugins.selected_custom_login_background_asset_id().await {
+        Ok(Some(asset_id)) => asset_id,
+        Ok(None) => return StatusCode::NOT_FOUND.into_response(),
+        Err(
+            crate::application::plugins::PluginServiceError::InvalidConfig
+            | crate::application::plugins::PluginServiceError::UnknownPlugin(_)
+            | crate::application::plugins::PluginServiceError::Unavailable(_),
+        ) => return StatusCode::NOT_FOUND.into_response(),
+        Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+    };
+    let expected_etag = format!("\"{asset_id}\"");
+    let not_modified = headers
+        .get("If-None-Match")
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| {
+            value.split(',').any(|candidate| {
+                let candidate = candidate.trim();
+                candidate == "*"
+                    || candidate.strip_prefix("W/").unwrap_or(candidate) == expected_etag
+            })
+        });
+    if not_modified {
+        return match Response::builder()
+            .status(StatusCode::NOT_MODIFIED)
+            .header(CACHE_CONTROL, "no-cache, must-revalidate")
+            .header("X-Content-Type-Options", "nosniff")
+            .header("ETag", &expected_etag)
+            .body(Body::empty())
+        {
+            Ok(response) => response,
+            Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+        };
+    }
+    let asset = match plugins.load_custom_login_background_asset(&asset_id).await {
         Ok(Some(asset)) => asset,
         Ok(None) => return StatusCode::NOT_FOUND.into_response(),
         Err(
@@ -90,27 +123,13 @@ pub(in super::super) async fn login_background_custom_image(
         ) => return StatusCode::NOT_FOUND.into_response(),
         Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
     };
-    let not_modified = headers
-        .get("If-None-Match")
-        .and_then(|value| value.to_str().ok())
-        .is_some_and(|value| {
-            value.split(',').any(|candidate| {
-                let candidate = candidate.trim();
-                candidate == "*" || candidate.strip_prefix("W/").unwrap_or(candidate) == asset.etag
-            })
-        });
-    let (status, body) = if not_modified {
-        (StatusCode::NOT_MODIFIED, Body::empty())
-    } else {
-        (StatusCode::OK, Body::from(asset.bytes))
-    };
     match Response::builder()
-        .status(status)
+        .status(StatusCode::OK)
         .header(CONTENT_TYPE, asset.content_type)
         .header(CACHE_CONTROL, "no-cache, must-revalidate")
         .header("X-Content-Type-Options", "nosniff")
         .header("ETag", &asset.etag)
-        .body(body)
+        .body(Body::from(asset.bytes))
     {
         Ok(response) => response,
         Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),

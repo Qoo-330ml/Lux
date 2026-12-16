@@ -432,8 +432,8 @@ impl NotificationsRepo<'_> {
         self.db
             .query(
                 "UPDATE notification_deliveries
-             SET status = 'PENDING', next_attempt_at = unixepoch(), claimed_until = NULL,
-                 last_error = NULL, updated_at = unixepoch()
+             SET status = 'PENDING', attempt_count = 0, next_attempt_at = unixepoch(),
+                 claimed_until = NULL, last_error = NULL, updated_at = unixepoch()
              WHERE id = ? AND status IN ('FAILED', 'DELIVERED')",
             )
             .bind(id)

@@ -806,7 +806,7 @@ async fn strip_client_request_id(mut request: Request<Body>, next: Next) -> Resp
 /// scripts. `'wasm-unsafe-eval'` is ignored by browsers without it (Safari before 16.4), which
 /// then refuses WebAssembly; those clients fall back to the non-HEVC path.
 const CONTENT_SECURITY_POLICY: &str = "default-src 'self'; \
-     img-src 'self' data: blob: https://www.themoviedb.org; \
+     img-src 'self' data: blob: https://www.themoviedb.org https://www.bing.com https://image.tmdb.org; \
      media-src 'self' blob: https:; \
      script-src 'self' 'wasm-unsafe-eval'; \
      style-src 'self' 'unsafe-inline'; \

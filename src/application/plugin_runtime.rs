@@ -58,6 +58,11 @@ const PLUGIN_STDERR_TRUNCATED_SUFFIX: &str = " ...(truncated)";
 const PLUGIN_SHUTDOWN_GRACE_PERIOD: Duration = Duration::from_millis(500);
 /// Post-response grace period for a plugin process to exit cleanly after answering `plugin.shutdown`.
 const PLUGIN_SHUTDOWN_EXIT_WAIT: Duration = Duration::from_millis(150);
+/// Maximum number of recently timed-out request IDs remembered so late responses do not kill a
+/// shared healthy plugin process.
+const MAX_TIMED_OUT_REQUEST_IDS: usize = 64;
+/// Plugin type identifier for IP geolocation lookup plugins (no config file access needed).
+const PLUGIN_TYPE_IP_LOCATION: &str = "ip_location";
 /// Timeout for optional lifecycle probes (`plugin.hello` / `plugin.health`).
 const PLUGIN_LIFECYCLE_PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 /// Maximum concurrent Plugin -> Host RPC calls per plugin process (prevents host saturation/deadlock).
@@ -445,7 +450,11 @@ impl PluginSupervisor {
         let call_timeout = timeout.unwrap_or(self.call_timeout);
         let result = process.call(method, params, call_timeout).await;
         if let Err(error) = &result {
-            if is_process_failure(error) {
+            let should_recycle = match error {
+                PluginRuntimeError::Timeout => process.is_terminated(),
+                other => is_process_failure(other),
+            };
+            if should_recycle {
                 let should_stop = {
                     let mut processes = self.processes.lock().await;
                     if processes
@@ -727,7 +736,11 @@ impl PluginSupervisor {
             Ok(value) => Ok(Some(value)),
             Err(error) if is_unsupported_method_error(&error) => Ok(None),
             Err(error) => {
-                if is_process_failure(&error) {
+                let should_recycle = match &error {
+                    PluginRuntimeError::Timeout => process.is_terminated(),
+                    other => is_process_failure(other),
+                };
+                if should_recycle {
                     let should_stop = {
                         let mut processes = self.processes.lock().await;
                         if processes
@@ -809,7 +822,12 @@ impl PluginSupervisor {
         plugin: &DiscoveredPlugin,
         allow_config_access: bool,
     ) -> PluginConfigAccess {
-        if !allow_config_access {
+        if !allow_config_access
+            || matches!(
+                plugin.manifest.plugin_type.as_str(),
+                PLUGIN_TYPE_NOTIFICATION | PLUGIN_TYPE_DATA_MIGRATION | PLUGIN_TYPE_IP_LOCATION
+            )
+        {
             return PluginConfigAccess::None;
         }
         let Some(config_dir) = self.config_dir.as_ref() else {
@@ -883,6 +901,7 @@ struct PluginProcess {
     child: Mutex<Child>,
     stdin: Mutex<BufWriter<ChildStdin>>,
     pending: Mutex<HashMap<String, oneshot::Sender<Result<serde_json::Value, PluginRuntimeError>>>>,
+    timed_out_ids: Mutex<VecDeque<String>>,
     inflight: Semaphore,
     host_rpc_handler: Option<Arc<dyn HostRpcHandler>>,
     host_rpc_inflight: Arc<Semaphore>,
@@ -978,7 +997,14 @@ impl PluginProcess {
             Ok(Ok(result)) => result,
             Ok(Err(_)) => Err(PluginRuntimeError::Exited),
             Err(_) => {
-                self.pending.lock().await.remove(&request_id);
+                let removed = self.pending.lock().await.remove(&request_id).is_some();
+                if removed {
+                    let mut timed_out = self.timed_out_ids.lock().await;
+                    if timed_out.len() >= MAX_TIMED_OUT_REQUEST_IDS {
+                        timed_out.pop_front();
+                    }
+                    timed_out.push_back(request_id);
+                }
                 // Recycle the plugin only when no other caller depends on it: one slow request
                 // must not fail the concurrent ones sharing this process.
                 if should_recycle_after_timeout(self.inflight.available_permits()) {
@@ -1031,6 +1057,18 @@ impl PluginProcess {
             match message {
                 PluginWireMessage::Response(response) => {
                     let Some(sender) = process.pending.lock().await.remove(&response.id) else {
+                        let was_timed_out = {
+                            let mut timed_out = process.timed_out_ids.lock().await;
+                            if let Some(pos) = timed_out.iter().position(|id| id == &response.id) {
+                                timed_out.remove(pos);
+                                true
+                            } else {
+                                false
+                            }
+                        };
+                        if was_timed_out {
+                            continue;
+                        }
                         process
                             .fail_pending("plugin response ID has no pending request".to_owned())
                             .await;
@@ -1278,6 +1316,60 @@ fn configure_plugin_proxy_env(
     }
 }
 
+/// OS/runtime environment variables safe to forward to isolated plugin child processes.
+const PLUGIN_SAFE_BASE_ENV_KEYS: [&str; 24] = [
+    "PATH",
+    "HOME",
+    "TMPDIR",
+    "TEMP",
+    "TMP",
+    "USER",
+    "LANG",
+    "LC_ALL",
+    "LC_CTYPE",
+    "TZ",
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
+    "REQUESTS_CA_BUNDLE",
+    "CURL_CA_BUNDLE",
+    "RUST_LOG",
+    "RUST_BACKTRACE",
+    "NO_PROXY",
+    "no_proxy",
+    "DYLD_LIBRARY_PATH",
+    "LD_LIBRARY_PATH",
+    "SYSTEMROOT",
+    "COMSPEC",
+    "WINDIR",
+    "LUX_TRUSTED_PROXY_CIDRS",
+];
+
+fn plugin_type_extra_env_keys(plugin_type: &str) -> &'static [&'static str] {
+    match plugin_type {
+        PLUGIN_TYPE_NOTIFICATION => &[
+            "LUX_NOTIFIER_EMAIL_TIMEOUT_SECONDS",
+            "LUX_NOTIFIER_EMAIL_TEST_PLAINTEXT",
+        ],
+        "media_probe" => &[
+            "LUX_FFPROBE_BINARY",
+            "LUX_FFMPEG_BINARY",
+            "FFPROBE_PATH",
+            "FFMPEG_PATH",
+        ],
+        "metadata" | "login_background" => &[
+            "LUX_TMDB_API_KEY",
+            "LUX_TMDB_READ_ACCESS_TOKEN",
+            "LUX_TMDB_BASE_URL",
+            "LUX_DOUBAN_API_KEY",
+            "LUX_DOUBAN_API_SECRET",
+            "LUX_DOUBAN_REQUEST_INTERVAL_MS",
+            "LUX_DOUBAN_API_BASE_URL",
+            "LUX_DOUBAN_SUGGEST_BASE_URL",
+        ],
+        _ => &[],
+    }
+}
+
 fn spawn_process(
     plugin: &DiscoveredPlugin,
     config_access: PluginConfigAccess,
@@ -1289,6 +1381,22 @@ fn spawn_process(
     let entrypoint = absolute_runtime_path(&plugin.entrypoint).map_err(PluginRuntimeError::Io)?;
     let root_path = absolute_runtime_path(&plugin.root_path).map_err(PluginRuntimeError::Io)?;
     let mut command = Command::new(entrypoint);
+    command.env_clear();
+    for key in PLUGIN_SAFE_BASE_ENV_KEYS
+        .iter()
+        .chain(plugin_type_extra_env_keys(&plugin.manifest.plugin_type))
+    {
+        if let Some(value) = std::env::var_os(key) {
+            command.env(key, value);
+        }
+    }
+    if !bypass_proxy {
+        for key in &PLUGIN_PROXY_ENV_KEYS[1..] {
+            if let Some(value) = std::env::var_os(key) {
+                command.env(key, value);
+            }
+        }
+    }
     command
         .current_dir(root_path)
         .env("LUX_PLUGIN_ID", &plugin.manifest.id)
@@ -1332,6 +1440,7 @@ fn spawn_process(
         child: Mutex::new(child),
         stdin: Mutex::new(BufWriter::new(stdin)),
         pending: Mutex::new(HashMap::new()),
+        timed_out_ids: Mutex::new(VecDeque::new()),
         inflight: Semaphore::new(MAX_PLUGIN_INFLIGHT),
         host_rpc_handler,
         host_rpc_inflight: Arc::new(Semaphore::new(MAX_HOST_RPC_INFLIGHT)),

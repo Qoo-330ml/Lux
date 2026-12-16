@@ -7,13 +7,15 @@ use std::{
 
 use crate::{
     application::{plugin_protocol::IpLocationRpcResult, plugins::PluginService},
-    network::is_public_address,
+    network::{canonical_ip, is_public_address},
 };
 
 pub const SUCCESS_CACHE_TTL: Duration = Duration::from_secs(24 * 60 * 60);
 const FAILURE_CACHE_TTL: Duration = Duration::from_secs(5 * 60);
-const MAX_CACHE_ENTRIES: usize = 256;
+const MAX_CACHE_ENTRIES: usize = 512;
 const MAX_IN_FLIGHT: usize = 8;
+const CIRCUIT_BREAKER_THRESHOLD: u32 = 5;
+const CIRCUIT_BREAKER_COOLDOWN: Duration = Duration::from_secs(30);
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct IpLocation {
@@ -67,11 +69,39 @@ struct CacheState {
     entries: HashMap<IpAddr, CacheEntry>,
     in_flight_ips: HashSet<IpAddr>,
     in_flight: usize,
+    consecutive_failures: u32,
+    circuit_open_until: Option<Instant>,
 }
 
 struct CacheEntry {
     value: Option<IpLocation>,
+    inserted_at: Instant,
     expires_at: Instant,
+}
+
+struct InFlightGuard {
+    cache: Arc<Mutex<CacheState>>,
+    ip: IpAddr,
+    armed: bool,
+}
+
+impl InFlightGuard {
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        if let Ok(mut state) = self.cache.lock()
+            && state.in_flight_ips.remove(&self.ip)
+        {
+            state.in_flight = state.in_flight.saturating_sub(1);
+        }
+    }
 }
 
 impl IpLocationService {
@@ -83,7 +113,7 @@ impl IpLocationService {
     }
 
     pub fn cached_or_schedule(&self, raw_ip: &str) -> Option<IpLocation> {
-        let ip = raw_ip.trim().parse::<IpAddr>().ok()?;
+        let ip = canonical_ip(raw_ip.trim().parse::<IpAddr>().ok()?);
         if !is_public_address(ip) {
             return None;
         }
@@ -97,6 +127,9 @@ impl IpLocationService {
                 }
             }
             state.entries.remove(&ip);
+            if state.circuit_open_until.is_some_and(|until| until > now) {
+                return None;
+            }
             if state.in_flight_ips.contains(&ip) || state.in_flight >= MAX_IN_FLIGHT {
                 false
             } else {
@@ -109,8 +142,14 @@ impl IpLocationService {
         if should_schedule {
             let worker = self.clone();
             tokio::spawn(async move {
+                let mut guard = InFlightGuard {
+                    cache: Arc::clone(&worker.cache),
+                    ip,
+                    armed: true,
+                };
                 let result = worker.lookup(ip).await;
                 worker.store_result(ip, result);
+                guard.disarm();
             });
         }
         None
@@ -126,8 +165,9 @@ impl IpLocationService {
     }
 
     fn store_result(&self, ip: IpAddr, result: Result<IpLocation, IpLocationError>) {
+        let now = Instant::now();
         let value = result.ok();
-        let expires_at = Instant::now()
+        let expires_at = now
             + if value.is_some() {
                 SUCCESS_CACHE_TTL
             } else {
@@ -136,19 +176,39 @@ impl IpLocationService {
         let Ok(mut state) = self.cache.lock() else {
             return;
         };
-        state.in_flight_ips.remove(&ip);
-        state.in_flight = state.in_flight.saturating_sub(1);
+        if state.in_flight_ips.remove(&ip) {
+            state.in_flight = state.in_flight.saturating_sub(1);
+        }
+        if value.is_some() {
+            state.consecutive_failures = 0;
+            state.circuit_open_until = None;
+        } else {
+            state.consecutive_failures = state.consecutive_failures.saturating_add(1);
+            if state.consecutive_failures >= CIRCUIT_BREAKER_THRESHOLD {
+                state.circuit_open_until = Some(now + CIRCUIT_BREAKER_COOLDOWN);
+                state.consecutive_failures = 0;
+            }
+        }
         if state.entries.len() >= MAX_CACHE_ENTRIES && !state.entries.contains_key(&ip) {
-            if let Some(oldest) = state
-                .entries
-                .iter()
-                .min_by_key(|(_, entry)| entry.expires_at)
-                .map(|(oldest_ip, _)| *oldest_ip)
+            state.entries.retain(|_, entry| entry.expires_at > now);
+            if state.entries.len() >= MAX_CACHE_ENTRIES
+                && let Some(oldest) = state
+                    .entries
+                    .iter()
+                    .min_by_key(|(_, entry)| entry.inserted_at)
+                    .map(|(oldest_ip, _)| *oldest_ip)
             {
                 state.entries.remove(&oldest);
             }
         }
-        state.entries.insert(ip, CacheEntry { value, expires_at });
+        state.entries.insert(
+            ip,
+            CacheEntry {
+                value,
+                inserted_at: now,
+                expires_at,
+            },
+        );
     }
 
     #[cfg(test)]

@@ -243,7 +243,10 @@ impl WebhookHttpClients {
 
 fn webhook_client_builder() -> ClientBuilder {
     Client::builder()
+        .no_proxy()
+        .connect_timeout(Duration::from_secs(5))
         .timeout(DELIVERY_TIMEOUT)
+        .pool_idle_timeout(Duration::from_secs(60))
         .redirect(Policy::none())
 }
 
@@ -283,7 +286,7 @@ async fn run_webhook_delivery_worker(
             }
             Err(error) => {
                 tracing::error!(%error, "webhook delivery worker iteration failed");
-                DELIVERY_POLL_INTERVAL
+                DELIVERY_RETRY_INTERVAL
             }
         };
         if super::background_loop::wait_for_wake_or_shutdown(
@@ -478,6 +481,7 @@ impl WebhookService {
         {
             return Err(WebhookError::NotFound);
         }
+        self.delivery_notify.notify_one();
         Ok(())
     }
 
@@ -579,6 +583,11 @@ impl WebhookService {
             .transpose()?;
         if next_provider_id == BUILTIN_WEBHOOK_PROVIDER_ID && validated_url.is_none() {
             validate_destination(&current.url, next_allow_private_network)?;
+        } else if next_provider_id != BUILTIN_WEBHOOK_PROVIDER_ID
+            && validated_url.is_none()
+            && !current.url.trim().is_empty()
+        {
+            validate_optional_provider_url(&current.url, next_allow_private_network)?;
         }
         let normalized_event_types = event_types.map(normalize_event_types).transpose()?;
         let event_types_json = normalized_event_types
@@ -704,14 +713,6 @@ impl WebhookService {
         occurred_at: i64,
         data: Value,
     ) -> Result<Option<String>, WebhookError> {
-        if let Some(plugins) = self.plugins.as_ref() {
-            plugins.dispatch_event_async(
-                event_type.as_str(),
-                uuid::Uuid::now_v7().to_string(),
-                occurred_at,
-                data.clone(),
-            );
-        }
         let destinations = self
             .database
             .notifications()
@@ -744,17 +745,34 @@ impl WebhookService {
                 .or_default()
                 .push(destination.id);
         }
+        let destination_groups_was_empty = destination_groups.is_empty();
         let mut first_event_id = None;
+        let mut any_inserted = false;
         for ((payload_format, external), destination_ids) in destination_groups {
             let event_id = uuid::Uuid::now_v7().to_string();
             let payload = if external {
-                external_event_payload(
+                let with_emby = external_event_payload(
                     &self.server_id,
                     &event_id,
                     event_type,
                     occurred_at,
                     data.clone(),
-                )?
+                )?;
+                let encoded_len = serde_json::to_vec(&with_emby)
+                    .map(|bytes| bytes.len())
+                    .unwrap_or(usize::MAX);
+                if encoded_len > MAX_EVENT_PAYLOAD_BYTES {
+                    build_event_payload_for_format(
+                        &self.server_id,
+                        &event_id,
+                        event_type,
+                        occurred_at,
+                        WebhookPayloadFormat::Lux,
+                        data.clone(),
+                    )?
+                } else {
+                    with_emby
+                }
             } else {
                 build_event_payload_for_format(
                     &self.server_id,
@@ -795,11 +813,24 @@ impl WebhookService {
                 )
                 .await?;
             if inserted {
+                any_inserted = true;
                 // Wake the delivery worker now instead of waiting for the idle fallback.
                 self.delivery_notify.notify_one();
                 if first_event_id.is_none() {
                     first_event_id = Some(event_id);
                 }
+            }
+        }
+        if any_inserted || destination_groups_was_empty {
+            if let Some(plugins) = self.plugins.as_ref() {
+                plugins.dispatch_event_async(
+                    event_type.as_str(),
+                    first_event_id
+                        .clone()
+                        .unwrap_or_else(|| uuid::Uuid::now_v7().to_string()),
+                    occurred_at,
+                    data,
+                );
             }
         }
         Ok(first_event_id)
@@ -812,29 +843,42 @@ impl WebhookService {
             .find_notification_destination(id)
             .await?
             .ok_or(WebhookError::NotFound)?;
-        let secret = self
-            .read_secrets()
-            .await?
-            .remove(id)
-            .ok_or(WebhookError::SecretUnavailable)?;
+        let secret = self.read_secrets().await?.remove(id);
+        let is_builtin = destination.provider_plugin_id == BUILTIN_WEBHOOK_PROVIDER_ID;
+        let requires_secret = is_builtin
+            || self
+                .provider_declares_secret(&destination.provider_plugin_id)
+                .await?;
+        if requires_secret && secret.is_none() {
+            return Err(WebhookError::SecretUnavailable);
+        }
         let event_id = uuid::Uuid::now_v7().to_string();
-        let payload_format = if destination.provider_plugin_id == BUILTIN_WEBHOOK_PROVIDER_ID {
-            WebhookPayloadFormat::from_wire_name(&destination.payload_format)
-                .ok_or_else(|| WebhookError::Invalid("unknown webhook payload format".to_owned()))?
+        let payload = if is_builtin {
+            let payload_format = WebhookPayloadFormat::from_wire_name(&destination.payload_format)
+                .ok_or_else(|| {
+                    WebhookError::Invalid("unknown webhook payload format".to_owned())
+                })?;
+            build_event_payload_for_format(
+                &self.server_id,
+                &event_id,
+                WebhookEventType::JobFailed,
+                unix_now(),
+                payload_format,
+                json!({"test": true}),
+            )?
         } else {
-            WebhookPayloadFormat::Lux
+            external_event_payload(
+                &self.server_id,
+                &event_id,
+                WebhookEventType::JobFailed,
+                unix_now(),
+                json!({"test": true}),
+            )?
         };
-        let payload = build_event_payload_for_format(
-            &self.server_id,
-            &event_id,
-            WebhookEventType::JobFailed,
-            unix_now(),
-            payload_format,
-            json!({"test": true}),
-        )?;
         let payload = serde_json::to_vec(&payload)
             .map_err(|error| WebhookError::Serialization(error.to_string()))?;
-        if destination.provider_plugin_id == BUILTIN_WEBHOOK_PROVIDER_ID {
+        if is_builtin {
+            let secret = secret.ok_or(WebhookError::SecretUnavailable)?;
             self.send_http(
                 &destination.url,
                 destination.allow_private_network,
@@ -852,7 +896,7 @@ impl WebhookService {
                 &destination.provider_config_json,
                 &String::from_utf8(payload)
                     .map_err(|error| WebhookError::Serialization(error.to_string()))?,
-                Some(&secret),
+                secret.as_ref(),
             )
             .await
         }
@@ -927,8 +971,15 @@ impl WebhookService {
             return Ok(0);
         }
         let secrets = Arc::new(self.read_secrets().await?);
-        let mut claimed = Vec::with_capacity(deliveries.len());
-        for delivery in deliveries {
+        let mut pending = deliveries.into_iter();
+        let mut processed = 0usize;
+        let mut workers = JoinSet::new();
+        // Claim lazily only when a worker slot is free so slow deliveries never let queued
+        // deliveries' leases expire before they even start.
+        while workers.len() < DELIVERY_CONCURRENCY {
+            let Some(mut delivery) = pending.next() else {
+                break;
+            };
             if !self
                 .database
                 .notifications()
@@ -937,15 +988,8 @@ impl WebhookService {
             {
                 continue;
             }
-            claimed.push(delivery);
-        }
-        let processed = claimed.len();
-        let mut pending = claimed.into_iter();
-        let mut workers = JoinSet::new();
-        for _ in 0..DELIVERY_CONCURRENCY {
-            let Some(delivery) = pending.next() else {
-                break;
-            };
+            delivery.attempt_count = delivery.attempt_count.saturating_add(1);
+            processed += 1;
             let service = self.clone();
             let secrets = Arc::clone(&secrets);
             workers.spawn(async move { service.process_delivery(delivery, secrets).await });
@@ -963,7 +1007,20 @@ impl WebhookService {
                 }
                 Err(_) => {}
             }
-            if let Some(delivery) = pending.next() {
+            while workers.len() < DELIVERY_CONCURRENCY {
+                let Some(mut delivery) = pending.next() else {
+                    break;
+                };
+                if !self
+                    .database
+                    .notifications()
+                    .claim_notification_delivery(&delivery.id, DELIVERY_LEASE_SECONDS)
+                    .await?
+                {
+                    continue;
+                }
+                delivery.attempt_count = delivery.attempt_count.saturating_add(1);
+                processed += 1;
                 let service = self.clone();
                 let secrets = Arc::clone(&secrets);
                 workers.spawn(async move { service.process_delivery(delivery, secrets).await });
@@ -1076,7 +1133,15 @@ impl WebhookService {
         let plugins = self.plugins.as_ref().ok_or_else(|| {
             WebhookError::Plugin("notification plugin service is unavailable".to_owned())
         })?;
-        let event = plugin_event_from_payload(payload_json)?;
+        let mut event = plugin_event_from_payload(payload_json)?;
+        // Only the Emby-compatible webhook plugin consumes `data.emby` (which carries Emby-format
+        // fields such as `Item.Path` and `MediaStreams`). Strip it before sending to text/channel
+        // notifier plugins so local paths, client endpoints, and bloated stream arrays never leak.
+        if provider_plugin_id != "org.lux.webhook"
+            && let Some(data) = event.get_mut("data").and_then(Value::as_object_mut)
+        {
+            data.remove("emby");
+        }
         let config: Value = serde_json::from_str(provider_config_json)
             .map_err(|error| WebhookError::Serialization(error.to_string()))?;
         let request = NotificationSendRpcRequest {
@@ -1095,7 +1160,16 @@ impl WebhookService {
             .await
             .map_err(|error| WebhookError::Plugin(error.to_string()))?;
         match result.status {
-            NotificationSendStatus::Delivered => Ok(200),
+            NotificationSendStatus::Delivered => {
+                if let Some(request_id) = result.provider_request_id.as_deref() {
+                    tracing::debug!(
+                        provider_plugin_id,
+                        provider_request_id = request_id,
+                        "notification delivered by plugin"
+                    );
+                }
+                Ok(200)
+            }
             NotificationSendStatus::Retryable => Err(WebhookError::PluginRetryable {
                 message: result
                     .error_code
@@ -1125,7 +1199,7 @@ impl WebhookService {
         let target = resolve_webhook_address(&url, allow_private_network).await?;
         let client = self.client_for_target(&target)?;
         let timestamp = unix_now().to_string();
-        let response = client
+        let mut response = client
             .post(url)
             .header("Content-Type", "application/json")
             .header("X-Lux-Event-Id", event_id)
@@ -1140,18 +1214,27 @@ impl WebhookService {
             .await
             .map_err(|_| WebhookError::RequestSetup("network request failed".to_owned()))?;
         let status = response.status();
+        let retry_after_seconds = parse_retry_after(
+            response
+                .headers()
+                .get("Retry-After")
+                .and_then(|value| value.to_str().ok()),
+            SystemTime::now(),
+        );
+        // Drain a small response body so HTTP/1.1 keep-alive connections can return to the pool.
+        let mut drained = 0usize;
+        while drained < 4096 {
+            match response.chunk().await {
+                Ok(Some(chunk)) => drained = drained.saturating_add(chunk.len()),
+                Ok(None) | Err(_) => break,
+            }
+        }
         if status.is_success() {
             return Ok(status.as_u16());
         }
         Err(WebhookError::HttpResponse {
             status,
-            retry_after_seconds: parse_retry_after(
-                response
-                    .headers()
-                    .get("Retry-After")
-                    .and_then(|value| value.to_str().ok()),
-                SystemTime::now(),
-            ),
+            retry_after_seconds,
         })
     }
 
@@ -1224,14 +1307,42 @@ impl WebhookService {
         let Some(change) = change else {
             return write.await;
         };
-        match &change {
-            SecretChange::Set(secret) => self.set_secret(id, Some(secret)).await?,
-            SecretChange::Clear => self.set_secret(id, None).await?,
-        }
+        let (written_secret, actual_previous) = {
+            let _guard = self.secret_lock.lock().await;
+            let mut secrets = read_secret_map(&self.secret_path()).await?;
+            let actual_previous = secrets.get(id).cloned();
+            let written = match &change {
+                SecretChange::Set(secret) => {
+                    secrets.insert(id.to_owned(), secret.clone());
+                    Some(secret.clone())
+                }
+                SecretChange::Clear => {
+                    secrets.remove(id);
+                    None
+                }
+            };
+            write_secret_map(&self.secret_path(), &secrets).await?;
+            (written, actual_previous.or(previous_secret))
+        };
         match write.await {
             Ok(()) => Ok(()),
             Err(error) => {
-                let _ = self.set_secret(id, previous_secret.as_deref()).await;
+                // Compare-and-swap rollback: only restore `actual_previous` if no concurrent
+                // secret rotation overwrote our entry while the DB transaction was running.
+                let _guard = self.secret_lock.lock().await;
+                if let Ok(mut secrets) = read_secret_map(&self.secret_path()).await
+                    && secrets.get(id).cloned() == written_secret
+                {
+                    match actual_previous {
+                        Some(prev) => {
+                            secrets.insert(id.to_owned(), prev);
+                        }
+                        None => {
+                            secrets.remove(id);
+                        }
+                    }
+                    let _ = write_secret_map(&self.secret_path(), &secrets).await;
+                }
                 Err(error)
             }
         }
@@ -1506,13 +1617,39 @@ fn hmac_sha256(key: &[u8], message: &[u8]) -> [u8; 32] {
 pub(crate) fn is_dangerous_address(address: IpAddr) -> bool {
     match canonical_ip(address) {
         IpAddr::V4(value) => {
+            let [first, second, third, _] = value.octets();
             value.is_unspecified()
                 || value.is_link_local()
                 || value.is_multicast()
                 || ipv4_is_this_network(value)
+                // Alibaba Cloud metadata service (inside 100.64/10 CGNAT).
+                || value.octets() == [100, 100, 100, 200]
+                // Documentation, 6to4 relay anycast, 240/4 reserved & limited broadcast.
+                || matches!(
+                    (first, second, third),
+                    (192, 0, 2) | (192, 88, 99) | (198, 51, 100) | (203, 0, 113)
+                )
+                || first >= 240
         }
         IpAddr::V6(value) => {
-            value.is_unspecified() || value.is_multicast() || value.is_unicast_link_local()
+            let segments = value.segments();
+            let is_tunnel = segments[0] == 0x2002
+                || (segments[0] == 0x2001 && segments[1] == 0)
+                || (segments[0] == 0x0064 && segments[1] == 0xff9b);
+            let is_documentation = (segments[0] == 0x2001 && segments[1] == 0x0db8)
+                || (segments[0] & 0xfff0) == 0x3ff0;
+            let is_discard =
+                segments[0] == 0x0100 && segments[1] == 0 && segments[2] == 0 && segments[3] == 0;
+            let is_deprecated_site_local = (segments[0] & 0xffc0) == 0xfec0;
+            let is_aws_imds_v6 = segments == [0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254];
+            value.is_unspecified()
+                || value.is_multicast()
+                || value.is_unicast_link_local()
+                || is_tunnel
+                || is_documentation
+                || is_discard
+                || is_deprecated_site_local
+                || is_aws_imds_v6
         }
     }
 }
@@ -2204,7 +2341,7 @@ fn validate_provider_config_values(
     }
     for field in fields {
         match object.get(&field.key) {
-            None => {
+            None | Some(Value::Null) => {
                 if field.required {
                     return Err(WebhookError::Invalid(format!(
                         "notification provider config field is required: {}",
@@ -2341,11 +2478,14 @@ async fn write_secret_map(
     let contents = serde_json::to_vec_pretty(secrets)
         .map_err(|error| WebhookError::Serialization(error.to_string()))?;
     let path = path.to_owned();
-    let temporary = path.with_file_name(format!(".{WEBHOOK_SECRET_FILE}.tmp"));
+    let temporary = path.with_file_name(format!(
+        ".{WEBHOOK_SECRET_FILE}.{}.tmp",
+        uuid::Uuid::now_v7()
+    ));
     tokio::task::spawn_blocking(move || {
         use std::{fs::OpenOptions, io::Write};
         let mut options = OpenOptions::new();
-        options.write(true).create(true).truncate(true);
+        options.write(true).create_new(true);
         #[cfg(unix)]
         std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
         let mut file = options.open(&temporary)?;
@@ -2354,9 +2494,23 @@ async fn write_secret_map(
             &temporary,
             std::os::unix::fs::PermissionsExt::from_mode(0o600),
         )?;
-        file.write_all(&contents)?;
-        file.sync_all()?;
-        std::fs::rename(temporary, path)
+        let write_result = file.write_all(&contents).and_then(|()| file.sync_all());
+        if let Err(error) = write_result {
+            let _ = std::fs::remove_file(&temporary);
+            return Err(error);
+        }
+        drop(file);
+        if let Err(error) = std::fs::rename(&temporary, &path) {
+            let _ = std::fs::remove_file(&temporary);
+            return Err(error);
+        }
+        #[cfg(unix)]
+        if let Some(parent) = path.parent()
+            && let Ok(dir) = std::fs::File::open(parent)
+        {
+            let _ = dir.sync_all();
+        }
+        Ok(())
     })
     .await
     .map_err(|error| WebhookError::Io(io::Error::other(error.to_string())))?
@@ -2408,12 +2562,18 @@ fn parse_retry_after(value: Option<&str>, now: SystemTime) -> Option<i64> {
 }
 
 fn public_error_message(error: &WebhookError) -> String {
-    let message = error.to_string();
-    if message.len() <= 512 {
-        message
-    } else {
-        message.chars().take(512).collect()
-    }
+    error
+        .to_string()
+        .chars()
+        .map(|character| {
+            if character.is_control() {
+                ' '
+            } else {
+                character
+            }
+        })
+        .take(512)
+        .collect()
 }
 
 #[cfg(test)]

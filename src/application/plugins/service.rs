@@ -138,7 +138,8 @@ impl PluginService {
         }
     }
 
-    /// Stops the login-background refresh loop and waits for its current pass.
+    /// Stops the login-background refresh loop and gracefully shuts down all running plugin
+    /// processes so shutdown / online restart never leaves orphan child processes mid-request.
     pub(crate) async fn shutdown(&self) {
         let worker = self
             .login_background_refresh_worker
@@ -148,6 +149,7 @@ impl PluginService {
         if let Some(worker) = worker {
             worker.shutdown().await;
         }
+        self.supervisor.stop_all().await;
     }
 
     pub(crate) fn request_login_background_refresh(&self) {
@@ -202,12 +204,20 @@ impl PluginService {
         Ok(Some(result))
     }
 
-    pub async fn selected_custom_login_background_asset(
+    async fn clear_login_background_cache(&self, plugin_id: &str) {
+        let _ = self
+            .database
+            .delete_login_background_plugin_cache(plugin_id)
+            .await;
+        self.login_background_refresh_failures
+            .lock()
+            .await
+            .remove(plugin_id);
+    }
+
+    pub async fn selected_custom_login_background_asset_id(
         &self,
-    ) -> Result<
-        Option<crate::application::login_background_assets::LoadedLoginBackgroundAsset>,
-        PluginServiceError,
-    > {
+    ) -> Result<Option<String>, PluginServiceError> {
         let plugin_id = crate::application::plugin_protocol::UNIFIED_LOGIN_BACKGROUND_PLUGIN_ID;
         let source = format!("PLUGIN:{plugin_id}");
         if self.database.login_background_source().await?.as_deref() != Some(source.as_str()) {
@@ -233,13 +243,35 @@ impl PluginService {
         {
             return Ok(None);
         }
-        let Some(asset_id) = values.get("customImage").and_then(Value::as_str) else {
-            return Ok(None);
-        };
+        Ok(values
+            .get("customImage")
+            .and_then(Value::as_str)
+            .map(str::to_owned))
+    }
+
+    pub async fn load_custom_login_background_asset(
+        &self,
+        asset_id: &str,
+    ) -> Result<
+        Option<crate::application::login_background_assets::LoadedLoginBackgroundAsset>,
+        PluginServiceError,
+    > {
         LoginBackgroundAssetStore::new(self.config_dir.clone())
             .load(asset_id)
             .await
             .map_err(login_background_asset_plugin_error)
+    }
+
+    pub async fn selected_custom_login_background_asset(
+        &self,
+    ) -> Result<
+        Option<crate::application::login_background_assets::LoadedLoginBackgroundAsset>,
+        PluginServiceError,
+    > {
+        let Some(asset_id) = self.selected_custom_login_background_asset_id().await? else {
+            return Ok(None);
+        };
+        self.load_custom_login_background_asset(&asset_id).await
     }
 
     pub async fn login_background_source_status(&self, source: &str) -> String {
@@ -621,6 +653,9 @@ impl PluginService {
             .await
             .map_err(PluginServiceError::ConfigIo)?;
         self.database.delete_all_plugin_kv(&plugin_id).await?;
+        if is_login_background_plugin(plugin) {
+            self.clear_login_background_cache(&plugin_id).await;
+        }
         self.database.uninstall_plugin(&plugin_id).await?;
         self.invalidate_scraper_client_cache();
         if is_media_probe_plugin(plugin) {
@@ -840,6 +875,12 @@ impl PluginService {
         if !enabled {
             self.supervisor.stop(&plugin_id).await;
             self.provider_cache.clear_provider(&plugin_id).await;
+            if catalog
+                .get(&plugin_id)
+                .is_some_and(is_login_background_plugin)
+            {
+                self.clear_login_background_cache(&plugin_id).await;
+            }
         } else if catalog
             .get(&plugin_id)
             .is_some_and(is_login_background_plugin)
@@ -1516,16 +1557,21 @@ impl PluginService {
         &self,
         ip: IpAddr,
     ) -> Result<IpLocationRpcResult, PluginServiceError> {
+        let ip = crate::network::canonical_ip(ip);
         if !is_public_address(ip) {
             return Err(PluginServiceError::Unavailable("ip_location".to_owned()));
         }
         let query_ip = ip.to_string();
-        let other_plugins = self.installed_other_ip_location_plugins().await?;
-        let plugin_ids = if other_plugins.is_empty() {
-            vec![IP138_PLUGIN_ID.to_owned()]
-        } else {
-            other_plugins
-        };
+        let mut plugin_ids = self.installed_other_ip_location_plugins().await?;
+        if plugin_ids.is_empty()
+            && self
+                .database
+                .plugin_installation_status(IP138_PLUGIN_ID)
+                .await?
+                != Some(false)
+        {
+            plugin_ids.push(IP138_PLUGIN_ID.to_owned());
+        }
         let catalog = self.catalog_snapshot().await;
         for plugin_id in plugin_ids {
             let Some(plugin) = catalog.get(&plugin_id) else {
@@ -1536,7 +1582,7 @@ impl PluginService {
             }
             let value = match self
                 .supervisor
-                .call(
+                .call_without_config_access(
                     &plugin_id,
                     "ip.location",
                     serde_json::to_value(IpLocationRpcRequest {
@@ -1547,7 +1593,14 @@ impl PluginService {
                 .await
             {
                 Ok(value) => value,
-                Err(_) => continue,
+                Err(error) => {
+                    tracing::debug!(
+                        plugin_id = %plugin_id,
+                        %error,
+                        "ip location lookup failed in plugin"
+                    );
+                    continue;
+                }
             };
             if serde_json::to_vec(&value)
                 .ok()
@@ -2177,6 +2230,7 @@ impl PluginService {
         }
         self.write_plugin_config(&plugin_id, &values).await?;
         if is_login_background_plugin(plugin) {
+            self.clear_login_background_cache(&plugin_id).await;
             self.request_login_background_refresh();
         }
         if is_media_probe_plugin(plugin) {
@@ -2254,6 +2308,7 @@ impl PluginService {
         }
         self.supervisor.stop(&plugin_id).await;
         self.provider_cache.clear_provider(&plugin_id).await;
+        self.clear_login_background_cache(&plugin_id).await;
         self.request_login_background_refresh();
         if let Err(error) = assets.prune_except(&uploaded.asset_id).await {
             return Err(PluginServiceError::ImageAsset(error));

@@ -415,16 +415,55 @@ pub(crate) fn webhook_error_response(headers: &HeaderMap, error: WebhookError) -
             "Webhook 目标或投递记录不存在",
         )
         .into_response(),
+        WebhookError::PluginFailed(code) => {
+            tracing::warn!(%code, "webhook notification rejected by provider plugin");
+            api_error(
+                headers,
+                StatusCode::BAD_GATEWAY,
+                lux::ApiErrorCode::PluginUnavailable,
+                &format!("通知渠道拒绝了该请求（{code}）"),
+            )
+            .into_response()
+        }
+        WebhookError::PluginRetryable { message, .. } => {
+            tracing::warn!(%message, "webhook notification temporarily failed in provider plugin");
+            api_error(
+                headers,
+                StatusCode::BAD_GATEWAY,
+                lux::ApiErrorCode::PluginUnavailable,
+                &format!("通知渠道暂时不可用（{message}）"),
+            )
+            .into_response()
+        }
+        WebhookError::HttpResponse { status, .. } => {
+            tracing::warn!(
+                status = status.as_u16(),
+                "webhook target returned non-2xx HTTP status"
+            );
+            api_error(
+                headers,
+                StatusCode::BAD_GATEWAY,
+                lux::ApiErrorCode::PluginUnavailable,
+                &format!("通知目标返回 HTTP {}", status.as_u16()),
+            )
+            .into_response()
+        }
+        WebhookError::Plugin(message) => {
+            tracing::warn!(%message, "webhook provider plugin unavailable");
+            api_error(
+                headers,
+                StatusCode::SERVICE_UNAVAILABLE,
+                lux::ApiErrorCode::PluginUnavailable,
+                "通知插件暂时不可用",
+            )
+            .into_response()
+        }
         WebhookError::Storage(_)
         | WebhookError::Io(_)
         | WebhookError::Serialization(_)
-        | WebhookError::HttpResponse { .. }
-        | WebhookError::PluginRetryable { .. }
-        | WebhookError::PluginFailed(_)
-        | WebhookError::Plugin(_)
         | WebhookError::SecretUnavailable
         | WebhookError::RequestSetup(_) => {
-            tracing::warn!("webhook operation failed");
+            tracing::warn!(%error, "webhook operation failed");
             api_error(
                 headers,
                 StatusCode::SERVICE_UNAVAILABLE,

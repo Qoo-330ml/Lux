@@ -71,7 +71,10 @@ export function LoginPage() {
   const heroItem = backgroundFailed ? undefined : pluginHeroItem;
   const singlePosterItem = backgroundFailed ? undefined : pluginSinglePosterItem;
   const singleImageItem = backgroundFailed ? undefined : pluginSingleImageItem;
-  const tmdbSource = background?.source === "PLUGIN:org.lux.tmdb-trending-background";
+  const tmdbSource = background?.source === "PLUGIN:org.lux.tmdb-trending-background"
+    || (background?.source === "PLUGIN:org.lux.login-background"
+      && (pluginBackground?.sourceName?.includes("TMDb")
+        || pluginItems.some((item) => item.imageUrl.startsWith("https://image.tmdb.org/"))));
   const showStaticPosterWall = background !== undefined || loginBackground.isError;
   const markBackgroundFailed = () => setFailedBackgroundKey(backgroundKey);
   const posterColumns = posterImages.reduce<Array<Array<{ image: string; index: number }>>>(

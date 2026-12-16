@@ -495,10 +495,17 @@ fn normalize_ip_location_result(
     mut result: IpLocationRpcResult,
     query_ip: IpAddr,
 ) -> Option<IpLocationRpcResult> {
-    if result.ip.trim().parse::<IpAddr>().ok() != Some(query_ip) {
+    let canonical_query = crate::network::canonical_ip(query_ip);
+    let echoed_ip = result
+        .ip
+        .trim()
+        .parse::<IpAddr>()
+        .ok()
+        .map(crate::network::canonical_ip);
+    if echoed_ip != Some(canonical_query) {
         return None;
     }
-    result.ip = query_ip.to_string();
+    result.ip = canonical_query.to_string();
     result.country = normalize_ip_location_field(result.country);
     result.province = normalize_ip_location_field(result.province);
     result.city = normalize_ip_location_field(result.city);
@@ -507,6 +514,15 @@ fn normalize_ip_location_result(
     result.isp = normalize_ip_location_field(result.isp);
     result.latitude = normalize_ip_location_field(result.latitude);
     result.longitude = normalize_ip_location_field(result.longitude);
+    if result.country.is_none()
+        && result.province.is_none()
+        && result.city.is_none()
+        && result.district.is_none()
+        && result.street.is_none()
+        && result.isp.is_none()
+    {
+        return None;
+    }
     Some(result)
 }
 

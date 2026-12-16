@@ -159,6 +159,44 @@ async fn batching_preserves_hiofd_priority_over_other_installed_providers()
 }
 
 #[cfg(unix)]
+#[tokio::test]
+async fn explicitly_disabled_ip138_is_not_called() -> Result<(), Box<dyn std::error::Error>> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let root = tempdir()?;
+    let config_dir = root.path().join("config");
+    let qoo_dir = config_dir.join("plugins/org.lux.qoo-ip138");
+    write_fake_plugin(
+        &qoo_dir,
+        "org.lux.qoo-ip138",
+        r#"{"ip":"8.8.8.8","country":"美国"}"#,
+    )?;
+    fs::set_permissions(
+        qoo_dir.join("binaries/plugin"),
+        fs::Permissions::from_mode(0o700),
+    )?;
+
+    let config = Config {
+        http_addr: "127.0.0.1:8097".parse()?,
+        config_dir: config_dir.clone(),
+    };
+    let database = Database::connect(&config).await?;
+    let plugins = PluginService::new(database, config_dir);
+    plugins.install("org.lux.qoo-ip138").await?;
+    plugins.set_enabled("org.lux.qoo-ip138", false).await?;
+
+    let error = plugins
+        .lookup_ip_location("8.8.8.8".parse::<IpAddr>()?)
+        .await
+        .expect_err("explicitly disabled ip138 must not be called");
+    assert!(matches!(
+        error,
+        PluginServiceError::Unavailable(plugin_id) if plugin_id == "ip_location"
+    ));
+    Ok(())
+}
+
+#[cfg(unix)]
 fn write_fake_plugin(
     root: &std::path::Path,
     plugin_id: &str,

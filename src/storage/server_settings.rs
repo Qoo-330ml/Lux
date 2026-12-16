@@ -258,4 +258,16 @@ impl Database {
         .await
         .map_err(self.sqlx_err())
     }
+
+    pub(crate) async fn delete_login_background_plugin_cache(
+        &self,
+        plugin_id: &str,
+    ) -> Result<(), StorageError> {
+        self.query("DELETE FROM login_background_plugin_cache WHERE plugin_id = ?")
+            .bind(plugin_id)
+            .execute(&self.pool)
+            .await
+            .map(|_| ())
+            .map_err(self.sqlx_err())
+    }
 }

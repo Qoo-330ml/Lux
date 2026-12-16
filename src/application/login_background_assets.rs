@@ -172,7 +172,8 @@ impl LoginBackgroundAssetStore {
                 continue;
             };
             let is_asset = is_hex_digest(name);
-            let is_temporary = name.starts_with(".upload-") && name.ends_with(".tmp");
+            let is_temporary = (name.starts_with(".upload-") || name.starts_with(".lux-"))
+                && name.ends_with(".tmp");
             if name == keep_digest || (!is_asset && !is_temporary) {
                 continue;
             }
