@@ -2,13 +2,22 @@
 //! the bounded worker pool that turns a stored source into a sidecar track.
 
 use std::{
+    collections::HashSet,
     fmt,
     path::{Path, PathBuf},
+    sync::Arc,
+    time::Duration,
 };
 
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use serde::Serialize;
-use tokio::{fs, task::JoinSet};
+use time::OffsetDateTime;
+use tokio::{
+    fs,
+    sync::{Mutex, Semaphore},
+    task::JoinSet,
+    time::Instant,
+};
 use uuid::Uuid;
 
 use super::{
@@ -33,8 +42,67 @@ use crate::{
 pub const DEFAULT_DANMAKU_CONCURRENCY: i64 = 2;
 pub(super) const MAX_CONCURRENCY: i64 = 64;
 const MAX_EFFECTIVE_CONCURRENCY: usize = 4;
+pub(super) const MAX_GLOBAL_DANMAKU_PLUGIN_CONCURRENCY: usize = 4;
+const NO_MATCH_COOLDOWN_SECONDS: i64 = 7 * 24 * 60 * 60;
+const UPSTREAM_BACKOFF_FAILURE_THRESHOLD: u32 = 3;
+const UPSTREAM_BACKOFF_BASE: Duration = Duration::from_secs(2);
+const UPSTREAM_BACKOFF_MAX: Duration = Duration::from_secs(30);
 const WORK_PAGE_SIZE: i64 = 100;
 const DANMAKU_CANCEL_CHECK_INTERVAL: usize = 8;
+
+pub(super) struct DanmakuUpstreamBackoff {
+    consecutive_failures: u32,
+    cooldown_until: Option<Instant>,
+    base_delay: Duration,
+    max_delay: Duration,
+}
+
+impl DanmakuUpstreamBackoff {
+    pub(super) fn new() -> Self {
+        Self::with_delays(UPSTREAM_BACKOFF_BASE, UPSTREAM_BACKOFF_MAX)
+    }
+
+    fn with_delays(base_delay: Duration, max_delay: Duration) -> Self {
+        Self {
+            consecutive_failures: 0,
+            cooldown_until: None,
+            base_delay,
+            max_delay,
+        }
+    }
+
+    fn pending_wait(&mut self, now: Instant) -> Option<Duration> {
+        let until = self.cooldown_until?;
+        if now >= until {
+            self.cooldown_until = None;
+            return None;
+        }
+        Some(until.saturating_duration_since(now))
+    }
+
+    fn record_success(&mut self) {
+        self.consecutive_failures = 0;
+        self.cooldown_until = None;
+    }
+
+    fn record_runtime_failure(&mut self, now: Instant) -> Option<Duration> {
+        self.consecutive_failures = self.consecutive_failures.saturating_add(1);
+        if self.consecutive_failures < UPSTREAM_BACKOFF_FAILURE_THRESHOLD {
+            return None;
+        }
+        let shift = (self.consecutive_failures - UPSTREAM_BACKOFF_FAILURE_THRESHOLD).min(4);
+        let multiplier = 1_u32.checked_shl(shift).unwrap_or(16);
+        let delay = self
+            .base_delay
+            .saturating_mul(multiplier)
+            .min(self.max_delay);
+        let until = now + delay;
+        if self.cooldown_until.is_none_or(|existing| until > existing) {
+            self.cooldown_until = Some(until);
+        }
+        Some(delay)
+    }
+}
 
 impl DanmakuService {
     pub async fn create_job(
@@ -340,6 +408,20 @@ impl DanmakuService {
             if items.is_empty() {
                 break;
             }
+            let recent_no_match = if !manual_job && !job.overwrite && job.total_count > 1 {
+                let source_ids = items
+                    .iter()
+                    .map(|item| item.media_source_id.clone())
+                    .collect::<Vec<_>>();
+                let cutoff = OffsetDateTime::now_utc()
+                    .unix_timestamp()
+                    .saturating_sub(NO_MATCH_COOLDOWN_SECONDS);
+                self.database
+                    .list_recently_no_match_danmaku_sources(&job.id, &source_ids, cutoff)
+                    .await?
+            } else {
+                HashSet::new()
+            };
             for item in items {
                 if danmaku_cancel_check_due(items_since_cancel_check) {
                     if self
@@ -356,6 +438,7 @@ impl DanmakuService {
                     self.finish_worker(&job.id, workers.join_next().await, &mut progress)
                         .await?;
                 }
+                let in_no_match_cooldown = recent_no_match.contains(&item.media_source_id);
                 let source = match (item.root_path, item.relative_path) {
                     (Some(root_path), Some(relative_path)) => Some(StoredDanmakuSource {
                         source_id: item.media_source_id,
@@ -381,6 +464,8 @@ impl DanmakuService {
                 let database = self.database.clone();
                 let plugins = plugins.clone();
                 let settings = settings.clone();
+                let plugin_concurrency = self.plugin_concurrency.clone();
+                let upstream_backoff = self.upstream_backoff.clone();
                 let overwrite = job.overwrite;
                 workers.spawn(async move {
                     if !database.claim_danmaku_match_item(&item.id).await? {
@@ -402,7 +487,14 @@ impl DanmakuService {
                         }
                         None => {
                             process_danmaku_source_with_plugin(
-                                source, plugins, settings, overwrite, item.id,
+                                source,
+                                plugins,
+                                settings,
+                                overwrite,
+                                item.id,
+                                in_no_match_cooldown,
+                                plugin_concurrency,
+                                upstream_backoff,
                             )
                             .await
                         }
@@ -871,12 +963,16 @@ async fn write_worker_sidecar(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn process_danmaku_source_with_plugin(
     source: StoredDanmakuSource,
     plugins: PluginService,
     settings: DanmakuSettings,
     overwrite: bool,
     item_id: String,
+    in_no_match_cooldown: bool,
+    plugin_concurrency: Arc<Semaphore>,
+    upstream_backoff: Arc<Mutex<DanmakuUpstreamBackoff>>,
 ) -> WorkerResult {
     let identity = TrackIdentity {
         provider: None,
@@ -892,6 +988,19 @@ async fn process_danmaku_source_with_plugin(
     {
         return result;
     }
+    if in_no_match_cooldown {
+        return WorkerResult {
+            item_id,
+            status: "SKIPPED",
+            success: false,
+            skipped: true,
+            provider_anime_id: None,
+            provider_episode_id: None,
+            error_code: Some("NO_MATCH_COOLDOWN"),
+            error_message: Some("recently returned no match; skipped during cooldown"),
+            track: None,
+        };
+    }
     let Some(file_name) = prepared
         .media_path
         .file_name()
@@ -903,19 +1012,36 @@ async fn process_danmaku_source_with_plugin(
     let Some((primary, alternate)) = candidates.split_first() else {
         return WorkerResult::failed(item_id, "NO_MATCH", "no danmaku match title candidate");
     };
+    if let Some(delay) = upstream_backoff.lock().await.pending_wait(Instant::now()) {
+        tokio::time::sleep(delay).await;
+    }
+    let Ok(_permit) = plugin_concurrency.acquire_owned().await else {
+        return WorkerResult::failed(
+            item_id,
+            "PLUGIN_RUNTIME_ERROR",
+            "danmaku plugin request failed",
+        );
+    };
     let matched = match plugins
         .match_danmaku_with_candidates(primary, alternate)
         .await
     {
-        Ok(value) => value,
+        Ok(value) => {
+            upstream_backoff.lock().await.record_success();
+            value
+        }
         Err(error) => {
-            return WorkerResult::failed(
-                item_id,
-                danmaku_plugin_error_code(&error),
-                "danmaku plugin request failed",
-            );
+            let code = danmaku_plugin_error_code(&error);
+            if code == "PLUGIN_RUNTIME_ERROR" {
+                upstream_backoff
+                    .lock()
+                    .await
+                    .record_runtime_failure(Instant::now());
+            }
+            return WorkerResult::failed(item_id, code, "danmaku plugin request failed");
         }
     };
+    drop(_permit);
     if matched.status == DanmakuMatchStatus::NoMatch {
         return WorkerResult::failed(item_id, "NO_MATCH", "danmaku plugin returned no match");
     }
@@ -1016,7 +1142,13 @@ async fn process_manual_danmaku_source(
 
 #[cfg(test)]
 mod tests {
-    use super::{danmaku_cancel_check_count, effective_danmaku_concurrency};
+    use std::time::Duration;
+
+    use tokio::time::Instant;
+
+    use super::{
+        DanmakuUpstreamBackoff, danmaku_cancel_check_count, effective_danmaku_concurrency,
+    };
     use crate::application::{libraries::LibraryService, plugins::DANMAKU_PLUGIN_ID};
     use crate::{config::Config, library::LibraryKind, storage::Database};
 
@@ -1035,6 +1167,38 @@ mod tests {
         assert_eq!(danmaku_cancel_check_count(8), 1);
         assert_eq!(danmaku_cancel_check_count(9), 2);
         assert_eq!(danmaku_cancel_check_count(100), 13);
+    }
+
+    #[test]
+    fn upstream_backoff_triggers_after_consecutive_failures_and_resets_on_success() {
+        let mut backoff =
+            DanmakuUpstreamBackoff::with_delays(Duration::from_secs(2), Duration::from_secs(10));
+        let now = Instant::now();
+        assert_eq!(backoff.record_runtime_failure(now), None);
+        assert_eq!(backoff.record_runtime_failure(now), None);
+        assert_eq!(backoff.pending_wait(now), None);
+
+        assert_eq!(
+            backoff.record_runtime_failure(now),
+            Some(Duration::from_secs(2))
+        );
+        assert_eq!(backoff.pending_wait(now), Some(Duration::from_secs(2)));
+        assert_eq!(
+            backoff.record_runtime_failure(now),
+            Some(Duration::from_secs(4))
+        );
+        assert_eq!(
+            backoff.record_runtime_failure(now),
+            Some(Duration::from_secs(8))
+        );
+        assert_eq!(
+            backoff.record_runtime_failure(now),
+            Some(Duration::from_secs(10))
+        );
+
+        backoff.record_success();
+        assert_eq!(backoff.pending_wait(now), None);
+        assert_eq!(backoff.record_runtime_failure(now), None);
     }
 
     #[tokio::test]

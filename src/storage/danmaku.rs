@@ -731,6 +731,37 @@ impl Database {
         .map_err(self.sqlx_err())
     }
 
+    pub(crate) async fn list_recently_no_match_danmaku_sources(
+        &self,
+        job_id: &str,
+        media_source_ids: &[String],
+        min_updated_at: i64,
+    ) -> Result<HashSet<String>, StorageError> {
+        if media_source_ids.is_empty() {
+            return Ok(HashSet::new());
+        }
+        let placeholders = sql_placeholders(media_source_ids.len());
+        let query = format!(
+            "SELECT DISTINCT media_source_id
+             FROM danmaku_match_job_items
+             WHERE job_id <> ?
+               AND status = 'FAILED'
+               AND error_code = 'NO_MATCH'
+               AND updated_at >= ?
+               AND media_source_id IN ({placeholders})"
+        );
+        let mut statement = self.query_scalar::<String>(sqlx::AssertSqlSafe(query));
+        statement = statement.bind(job_id).bind(min_updated_at);
+        for source_id in media_source_ids {
+            statement = statement.bind(source_id);
+        }
+        statement
+            .fetch_all(&self.pool)
+            .await
+            .map(|rows| rows.into_iter().collect())
+            .map_err(self.sqlx_err())
+    }
+
     pub(crate) async fn claim_danmaku_match_item(&self, id: &str) -> Result<bool, StorageError> {
         self.query(
             "UPDATE danmaku_match_job_items
