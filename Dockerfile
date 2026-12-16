@@ -41,6 +41,13 @@ COPY logo.svg ./logo.svg
 COPY web ./web
 COPY --from=web-builder /src/web/dist ./web/dist
 
+# Cargo fingerprints compare source mtimes. The placeholder files written in the
+# dependency layer above are newer than the files copied from the build
+# context, so a workspace crate would keep its empty placeholder build and the
+# real crate would fail to resolve its modules. Touch the real sources so every
+# workspace crate is rebuilt against them.
+RUN find crates src -type f -name '*.rs' -exec touch {} +
+
 RUN cargo build --release --locked --bin luxd
 
 # Local builds use the `lux-runtime` bake target here. Published builds replace
