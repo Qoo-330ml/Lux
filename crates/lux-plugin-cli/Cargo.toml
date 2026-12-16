@@ -1,0 +1,20 @@
+[package]
+name = "lux-plugin-cli"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+description = "Developer CLI for validating, testing, and exporting schemas for Lux plugins"
+license-file = "../../LICENSE"
+
+[[bin]]
+name = "lux-plugin"
+path = "src/main.rs"
+
+[dependencies]
+lux-plugin-protocol = { path = "../lux-plugin-protocol" }
+serde_json = "1"
+sha2 = "0.10"
+zip = { version = "6.0.0", default-features = false, features = ["deflate"] }
+
+[dev-dependencies]
+tempfile = "3"

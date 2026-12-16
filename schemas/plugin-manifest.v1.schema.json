@@ -1,0 +1,417 @@
+{
+  "$id": "https://lux.dev/schemas/plugin-manifest.v1.schema.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "Manifest contract validated by Lux host runtime and lux-plugin CLI.",
+  "properties": {
+    "aliases": {
+      "default": [],
+      "items": {
+        "maxLength": 128,
+        "minLength": 1,
+        "type": "string"
+      },
+      "type": "array"
+    },
+    "apiVersion": {
+      "const": 1,
+      "description": "Integer protocol version (must be numeric 1, not string \"1\").",
+      "type": "integer"
+    },
+    "capabilities": {
+      "default": [],
+      "items": {
+        "minLength": 1,
+        "type": "string"
+      },
+      "type": "array"
+    },
+    "category": {
+      "enum": [
+        "SCRAPER",
+        "MEDIA",
+        "NETWORK",
+        "NOTIFICATION",
+        "MIGRATION",
+        "UTILITY"
+      ],
+      "type": "string"
+    },
+    "configFields": {
+      "default": [],
+      "items": {
+        "additionalProperties": false,
+        "properties": {
+          "defaultValue": {},
+          "description": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "key": {
+            "minLength": 1,
+            "type": "string"
+          },
+          "label": {
+            "minLength": 1,
+            "type": "string"
+          },
+          "maximum": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "minimum": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "multiple": {
+            "default": false,
+            "type": "boolean"
+          },
+          "options": {
+            "default": [],
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "label": {
+                  "type": "string"
+                },
+                "value": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "value",
+                "label"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "optionsSource": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "required": {
+            "default": false,
+            "type": "boolean"
+          },
+          "sensitive": {
+            "default": false,
+            "type": "boolean"
+          },
+          "type": {
+            "enum": [
+              "text",
+              "password",
+              "number",
+              "boolean",
+              "select",
+              "multiselect",
+              "image",
+              "textarea"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "key",
+          "label",
+          "type"
+        ],
+        "type": "object"
+      },
+      "type": "array"
+    },
+    "description": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "embyRoutes": {
+      "default": [],
+      "items": {
+        "additionalProperties": false,
+        "properties": {
+          "method": {
+            "enum": [
+              "GET",
+              "POST",
+              "PUT",
+              "PATCH",
+              "DELETE",
+              "HEAD"
+            ],
+            "type": "string"
+          },
+          "path": {
+            "maxLength": 256,
+            "minLength": 1,
+            "type": "string"
+          },
+          "rpcMethod": {
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "method",
+          "path",
+          "rpcMethod"
+        ],
+        "type": "object"
+      },
+      "type": "array"
+    },
+    "files": {
+      "default": [],
+      "items": {
+        "additionalProperties": false,
+        "properties": {
+          "path": {
+            "minLength": 1,
+            "type": "string"
+          },
+          "sha256": {
+            "pattern": "^[0-9a-fA-F]{64}$",
+            "type": "string"
+          }
+        },
+        "required": [
+          "path",
+          "sha256"
+        ],
+        "type": "object"
+      },
+      "type": "array"
+    },
+    "formatVersion": {
+      "const": 1,
+      "type": "integer"
+    },
+    "id": {
+      "description": "Reverse-domain unique plugin identifier, e.g. org.example.my-plugin.",
+      "maxLength": 128,
+      "minLength": 1,
+      "type": "string"
+    },
+    "name": {
+      "maxLength": 256,
+      "minLength": 1,
+      "type": "string"
+    },
+    "permissions": {
+      "additionalProperties": false,
+      "properties": {
+        "filesystem": {
+          "default": [],
+          "items": {
+            "maxLength": 64,
+            "type": "string"
+          },
+          "maxItems": 16,
+          "type": "array"
+        },
+        "imageHosts": {
+          "default": [],
+          "items": {
+            "maxLength": 253,
+            "type": "string"
+          },
+          "maxItems": 32,
+          "type": "array"
+        },
+        "network": {
+          "default": [],
+          "items": {
+            "maxLength": 255,
+            "type": "string"
+          },
+          "maxItems": 32,
+          "type": "array"
+        }
+      },
+      "type": "object"
+    },
+    "providerKey": {
+      "maxLength": 64,
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "runtime": {
+      "additionalProperties": false,
+      "properties": {
+        "entrypoint": {
+          "description": "Relative path to the executable inside the plugin package.",
+          "minLength": 1,
+          "type": "string"
+        },
+        "kind": {
+          "enum": [
+            "process"
+          ],
+          "type": "string"
+        }
+      },
+      "required": [
+        "kind",
+        "entrypoint"
+      ],
+      "type": "object"
+    },
+    "scheduledTasks": {
+      "default": [],
+      "items": {
+        "additionalProperties": false,
+        "properties": {
+          "defaultSchedule": {
+            "maxLength": 128,
+            "minLength": 9,
+            "type": "string"
+          },
+          "description": {
+            "maxLength": 1024,
+            "minLength": 1,
+            "type": "string"
+          },
+          "name": {
+            "maxLength": 256,
+            "minLength": 1,
+            "type": "string"
+          },
+          "ownerConfigKey": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "ownerType": {
+            "enum": [
+              "GLOBAL",
+              "LIBRARY"
+            ],
+            "type": "string"
+          },
+          "requiredConfigKeys": {
+            "default": [],
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "resourceLimit": {
+            "default": {},
+            "type": "object"
+          },
+          "scheduleConfigKey": {
+            "minLength": 1,
+            "type": "string"
+          },
+          "taskType": {
+            "maxLength": 128,
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "taskType",
+          "ownerType",
+          "name",
+          "description",
+          "scheduleConfigKey",
+          "defaultSchedule"
+        ],
+        "type": "object"
+      },
+      "type": "array"
+    },
+    "signature": {
+      "additionalProperties": false,
+      "properties": {
+        "algorithm": {
+          "const": "ed25519",
+          "type": "string"
+        },
+        "keyId": {
+          "maxLength": 128,
+          "minLength": 1,
+          "type": "string"
+        },
+        "value": {
+          "maxLength": 4096,
+          "minLength": 1,
+          "type": "string"
+        }
+      },
+      "required": [
+        "algorithm",
+        "keyId",
+        "value"
+      ],
+      "type": [
+        "object",
+        "null"
+      ]
+    },
+    "supportedItemTypes": {
+      "default": [],
+      "items": {
+        "minLength": 1,
+        "type": "string"
+      },
+      "type": "array"
+    },
+    "supportedMediaSourceKinds": {
+      "default": [],
+      "items": {
+        "enum": [
+          "LOCAL_FILE",
+          "STRM_URL"
+        ],
+        "type": "string"
+      },
+      "type": "array"
+    },
+    "type": {
+      "enum": [
+        "metadata",
+        "media_probe",
+        "ip_location",
+        "strm_resolver",
+        "chapter_detector",
+        "notification",
+        "data_migration",
+        "danmaku",
+        "login_background"
+      ],
+      "type": "string"
+    },
+    "version": {
+      "description": "SemVer version string, e.g. 0.1.0.",
+      "maxLength": 64,
+      "minLength": 1,
+      "type": "string"
+    }
+  },
+  "required": [
+    "formatVersion",
+    "id",
+    "name",
+    "version",
+    "apiVersion",
+    "runtime",
+    "type"
+  ],
+  "title": "Lux Plugin Manifest (v1)",
+  "type": "object"
+}

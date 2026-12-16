@@ -534,3 +534,127 @@ async fn captures_plugin_stderr_into_recent_logs_buffer() -> Result<(), Box<dyn 
     supervisor.stop_all().await;
     Ok(())
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn lifecycle_hello_health_and_graceful_shutdown_round_trip()
+-> Result<(), Box<dyn std::error::Error>> {
+    use luxd::application::plugin_protocol::PluginHealthStatus;
+    use luxd::application::plugin_runtime::PluginSupervisor;
+    use std::os::unix::fs::PermissionsExt;
+
+    let root = tempdir()?;
+    let marker = root.path().join("shutdown-marker.txt");
+    let plugin = root.path().join("example");
+    fs::create_dir_all(plugin.join("binaries"))?;
+    let entrypoint = plugin.join("binaries/plugin");
+    let script = format!(
+        "#!/bin/sh\n\
+         while IFS= read -r line; do\n\
+           id=$(printf '%s' \"$line\" | sed -n 's/.*\"id\":\"\\([^\"]*\\)\".*/\\1/p')\n\
+           method=$(printf '%s' \"$line\" | sed -n 's/.*\"method\":\"\\([^\"]*\\)\".*/\\1/p')\n\
+           case \"$method\" in\n\
+             plugin.hello)\n\
+               printf '{{\"id\":\"%s\",\"result\":{{\"id\":\"org.lux.example\",\"version\":\"0.1.0\",\"apiVersion\":1,\"capabilities\":[\"metadata.search\"]}}}}\\n' \"$id\" ;;\n\
+             plugin.health)\n\
+               printf '{{\"id\":\"%s\",\"result\":{{\"status\":\"ok\",\"message\":\"ready\"}}}}\\n' \"$id\" ;;\n\
+             plugin.shutdown)\n\
+               printf 'clean' > '{}'\n\
+               printf '{{\"id\":\"%s\",\"result\":{{\"ok\":true}}}}\\n' \"$id\"\n\
+               exit 0 ;;\n\
+             *)\n\
+               printf '{{\"id\":\"%s\",\"error\":{{\"code\":\"METHOD_NOT_FOUND\",\"message\":\"unknown\"}}}}\\n' \"$id\" ;;\n\
+           esac\n\
+         done\n",
+        marker.display()
+    );
+    fs::write(&entrypoint, script)?;
+    fs::set_permissions(&entrypoint, fs::Permissions::from_mode(0o700))?;
+    write_manifest(&plugin, "binaries/plugin");
+    write_trusted_keys(root.path());
+
+    let catalog = PluginCatalog::discover(root.path());
+    let supervisor = PluginSupervisor::new(catalog).with_config_dir(root.path().join("config"));
+
+    let report = supervisor.inspect_health("org.lux.example").await?;
+    assert!(report.running);
+    assert!(report.last_error.is_none());
+    assert!(report.hello_supported);
+    assert_eq!(
+        report.hello.as_ref().and_then(|h| h.id.as_deref()),
+        Some("org.lux.example")
+    );
+    assert!(report.health_supported);
+    assert_eq!(
+        report.health.as_ref().map(|h| h.status),
+        Some(PluginHealthStatus::Ok)
+    );
+    assert_eq!(
+        report.health.as_ref().and_then(|h| h.message.as_deref()),
+        Some("ready")
+    );
+
+    supervisor.stop("org.lux.example").await;
+    assert_eq!(fs::read_to_string(&marker)?, "clean");
+    assert!(!supervisor.status("org.lux.example").await.running);
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn legacy_v1_plugin_without_lifecycle_methods_degrades_cleanly()
+-> Result<(), Box<dyn std::error::Error>> {
+    use luxd::application::plugin_runtime::PluginSupervisor;
+    use std::os::unix::fs::PermissionsExt;
+
+    let root = tempdir()?;
+    let plugin = root.path().join("example");
+    fs::create_dir_all(plugin.join("binaries"))?;
+    let entrypoint = plugin.join("binaries/plugin");
+    fs::write(
+        &entrypoint,
+        b"#!/bin/sh\nwhile IFS= read -r line; do id=$(printf '%s' \"$line\" | sed -n 's/.*\"id\":\"\\([^\"]*\\)\".*/\\1/p'); printf '{\"id\":\"%s\",\"error\":{\"code\":\"METHOD_NOT_FOUND\",\"message\":\"unsupported\"}}\\n' \"$id\"; done\n",
+    )?;
+    fs::set_permissions(&entrypoint, fs::Permissions::from_mode(0o700))?;
+    write_manifest(&plugin, "binaries/plugin");
+    write_trusted_keys(root.path());
+
+    let catalog = PluginCatalog::discover(root.path());
+    let supervisor = PluginSupervisor::new(catalog).with_config_dir(root.path().join("config"));
+
+    let report = supervisor.inspect_health("org.lux.example").await?;
+    assert!(report.running);
+    assert!(report.last_error.is_none());
+    assert!(!report.hello_supported);
+    assert!(report.hello.is_none());
+    assert!(!report.health_supported);
+    assert!(report.health.is_none());
+
+    supervisor.stop_all().await;
+    Ok(())
+}
+
+#[test]
+fn committed_plugin_json_schemas_match_protocol_crate() -> Result<(), Box<dyn std::error::Error>> {
+    use luxd::application::plugin_protocol::schema::{
+        MANIFEST_SCHEMA_FILENAME, RPC_SCHEMA_FILENAME, manifest_v1_schema, rpc_v1_schema,
+    };
+
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("schemas");
+    let manifest_disk: serde_json::Value =
+        serde_json::from_slice(&fs::read(root.join(MANIFEST_SCHEMA_FILENAME))?)?;
+    let rpc_disk: serde_json::Value =
+        serde_json::from_slice(&fs::read(root.join(RPC_SCHEMA_FILENAME))?)?;
+
+    assert_eq!(
+        manifest_disk,
+        manifest_v1_schema(),
+        "schemas/{MANIFEST_SCHEMA_FILENAME} drifted from lux-plugin-protocol; run `cargo run -p lux-plugin-cli -- schema --out-dir schemas`"
+    );
+    assert_eq!(
+        rpc_disk,
+        rpc_v1_schema(),
+        "schemas/{RPC_SCHEMA_FILENAME} drifted from lux-plugin-protocol; run `cargo run -p lux-plugin-cli -- schema --out-dir schemas`"
+    );
+    Ok(())
+}

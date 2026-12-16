@@ -207,9 +207,9 @@ metadata 插件还应声明稳定的 `providerKey`，并可声明用于旧配置
 `pluginId` 只表示安装/运行时实现身份，不能代替 provider namespace。provider ID 是不透明字符串，不能
 要求所有 provider 都使用数字 ID。Lux 主程序只实现 metadata RPC v1，不编译上游 provider 的 HTTP client。
 
-metadata 与 `login_background` 插件启动时只通过 `LUX_PLUGIN_CONFIG_PATH` 获得自己的配置文件路径；该进程不会收到
-`LUX_CONFIG_DIR`。缺少专属配置文件时，插件应使用自身默认值。`LUX_CONFIG_DIR` 只适用于仍有明确兼容
-需求的非 metadata、非登录背景插件，不能被这两类插件依赖。
+所有需要读取配置的插件（除 `notification` 外）启动时统一只通过 `LUX_PLUGIN_CONFIG_PATH` 获得自己的专属配置文件绝对路径，进程不再收到 `LUX_CONFIG_DIR`。`notification` 插件凭据由 RPC 参数下发，两者均不注入。缺少专属配置文件时，插件应使用自身默认值。
+
+协议类型单一事实源位于 workspace 子 crate `crates/lux-plugin-protocol`，对应的 Draft 2020-12 JSON Schema 位于 `schemas/plugin-manifest.v1.schema.json` 与 `schemas/plugin-rpc.v1.schema.json`。本地开发可使用 `cargo run -p lux-plugin-cli -- validate|dev|conformance|schema` 执行离线校验、mock 宿主单步调用与协议一致性检查。
 
 `type` 当前允许 `metadata`、`media_probe`、`ip_location`、`strm_resolver`、`chapter_detector`、
 `notification`、`data_migration`、`danmaku` 和 `login_background`。`danmaku`、`media_probe`、`data_migration`
@@ -279,8 +279,8 @@ Actions 在 `ubuntu-24.04` 与 `ubuntu-24.04-arm` runner 上分别构建。Relea
 
 方法：
 
-- `plugin.hello`：协商协议、返回 manifest 摘要和运行状态。
-- `plugin.health`：返回插件是否可用，不返回凭据。
+- `plugin.hello`：可选生命周期握手，返回插件 ID / 版本 / `apiVersion` / 能力摘要；未实现时返回 `METHOD_NOT_FOUND` / `PLUGIN_UNSUPPORTED_METHOD` 会被宿主平滑降级，不记为故障。
+- `plugin.health`：可选健康检查，返回 `{"status": "ok"|"degraded"|"error", "message"?: ...}`（同时向后兼容 `{"available": true, "configured": true}`），不返回凭据；管理员可通过 `GET /api/v1/admin/plugins/{plugin_id}/health` 探测。
 - `metadata.search`：返回 Emby 风格 `RemoteSearchResult` 列表。
 - `metadata.get`：返回 `MetadataResult<T>`。
 - `metadata.images`：返回 `RemoteImageInfo` 列表。
@@ -337,7 +337,7 @@ Actions 在 `ubuntu-24.04` 与 `ubuntu-24.04-arm` runner 上分别构建。Relea
 - `login_background.get`：使用空对象参数获取登录页背景数据；不得接收媒体库 ID、媒体标题、路径、URL、用户数据或任务对象。
 - 迁移插件必须声明 `type: "data_migration"`、`category: "MIGRATION"` 和 `capabilities: ["migration.emby"]`。
   宿主负责迁移任务、映射、导入、幂等、恢复和历史事件落库；插件不能访问 Lux 数据库、媒体目录或任务对象。
-- `plugin.shutdown`：请求插件优雅退出。
+- `plugin.shutdown`：正常停用、重启、卸载或服务关闭时由宿主发送（500ms 宽限窗口）；插件可返回 `{"ok": true}`（兼容 `{"accepted": true}`）并优雅退出，未实现或超时则宿主降级强制终止进程。
 
 配置字段支持 text、textarea、password、select、toggle、number 和 `login_background` 专用的 `image`；select 可通过 multiple: true 声明多选，选项使用
 `{ "value": "...", "label": "..." }`。`number` 可以声明 `minimum`、`maximum` 和

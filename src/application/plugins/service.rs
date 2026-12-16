@@ -943,6 +943,32 @@ impl PluginService {
         Ok((plugin_id, logs))
     }
 
+    pub async fn plugin_health(
+        &self,
+        plugin_id: &str,
+    ) -> Result<PluginHealthReport, PluginServiceError> {
+        let catalog = self.catalog_snapshot().await;
+        let plugin_id = self.canonical_plugin_id(plugin_id, &catalog);
+        self.ensure_known_plugin(&plugin_id, &catalog)?;
+        let (installed, enabled) = self.plugin_state(&plugin_id).await?;
+        if !installed || !enabled {
+            let status = self.supervisor.status(&plugin_id).await;
+            return Ok(PluginHealthReport {
+                plugin_id,
+                running: status.running,
+                last_error: status.last_error,
+                hello_supported: false,
+                hello: None,
+                health_supported: false,
+                health: None,
+            });
+        }
+        self.supervisor
+            .inspect_health(&plugin_id)
+            .await
+            .map_err(PluginServiceError::Runtime)
+    }
+
     pub async fn is_media_probe_plugin(&self, plugin_id: &str) -> bool {
         let catalog = self.catalog_snapshot().await;
         let plugin_id = self.canonical_plugin_id(plugin_id, &catalog);

@@ -11,20 +11,23 @@ use std::{
     time::Duration,
 };
 
+use serde::Serialize;
 use sha2::{Digest, Sha256};
 use tokio::{
     io::{AsyncBufRead, AsyncBufReadExt, AsyncWriteExt, BufReader, BufWriter},
     process::{Child, ChildStderr, ChildStdin, ChildStdout, Command},
     sync::{Mutex, RwLock, Semaphore, oneshot},
-    time::{Instant, timeout_at},
+    task::JoinSet,
+    time::{Instant, timeout, timeout_at},
 };
 use tracing::warn;
 use uuid::Uuid;
 use zip::ZipArchive;
 
 use super::plugin_protocol::{
-    PLUGIN_TYPE_LOGIN_BACKGROUND, PluginManifest, PluginManifestError, PluginRequest,
-    PluginResponse,
+    PLUGIN_HEALTH_METHOD, PLUGIN_HELLO_METHOD, PLUGIN_SHUTDOWN_METHOD, PLUGIN_TYPE_NOTIFICATION,
+    PluginHealthRpcResult, PluginHelloRpcResult, PluginManifest, PluginManifestError,
+    PluginRequest, PluginResponse,
 };
 
 const MAX_PLUGIN_ARCHIVE_BYTES: u64 = 128 * 1024 * 1024;
@@ -46,6 +49,12 @@ pub const MAX_PLUGIN_STDERR_LINES: usize = 200;
 /// Maximum byte length stored for a single plugin stderr line before truncation.
 const MAX_PLUGIN_STDERR_LINE_BYTES: usize = 8 * 1024;
 const PLUGIN_STDERR_TRUNCATED_SUFFIX: &str = " ...(truncated)";
+/// Grace period for `plugin.shutdown` before force-killing a plugin process.
+const PLUGIN_SHUTDOWN_GRACE_PERIOD: Duration = Duration::from_millis(500);
+/// Post-response grace period for a plugin process to exit cleanly after answering `plugin.shutdown`.
+const PLUGIN_SHUTDOWN_EXIT_WAIT: Duration = Duration::from_millis(150);
+/// Timeout for optional lifecycle probes (`plugin.hello` / `plugin.health`).
+const PLUGIN_LIFECYCLE_PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct PluginLogEntry {
@@ -58,7 +67,6 @@ type PluginStderrLogStore = Arc<Mutex<HashMap<String, VecDeque<PluginLogEntry>>>
 
 #[derive(Clone, Debug)]
 enum PluginConfigAccess {
-    Shared(PathBuf),
     Dedicated(PathBuf),
     None,
 }
@@ -484,16 +492,175 @@ impl PluginSupervisor {
 
     pub async fn stop_all(&self) {
         let processes = std::mem::take(&mut *self.processes.lock().await);
+        let mut join_set = JoinSet::new();
         for process in processes.into_values() {
-            process.stop().await;
+            join_set.spawn(async move {
+                process.stop_gracefully().await;
+            });
         }
+        while join_set.join_next().await.is_some() {}
     }
 
     pub async fn stop(&self, plugin_id: &str) {
         let Some(process) = self.processes.lock().await.remove(plugin_id) else {
             return;
         };
-        process.stop().await;
+        process.stop_gracefully().await;
+    }
+
+    /// Probes optional `plugin.hello` on a plugin process. Returns `Ok(None)` when a v1 plugin
+    /// does not implement `plugin.hello`.
+    pub async fn probe_hello(
+        &self,
+        plugin_id: &str,
+    ) -> Result<Option<PluginHelloRpcResult>, PluginRuntimeError> {
+        let Some(value) = self
+            .call_optional_lifecycle(plugin_id, PLUGIN_HELLO_METHOD)
+            .await?
+        else {
+            return Ok(None);
+        };
+        serde_json::from_value(value)
+            .map(Some)
+            .map_err(|error| PluginRuntimeError::Protocol(format!("invalid plugin.hello: {error}")))
+    }
+
+    /// Probes optional `plugin.health` on a plugin process. Returns `Ok(None)` when a v1 plugin
+    /// does not implement `plugin.health`.
+    pub async fn probe_health(
+        &self,
+        plugin_id: &str,
+    ) -> Result<Option<PluginHealthRpcResult>, PluginRuntimeError> {
+        let Some(value) = self
+            .call_optional_lifecycle(plugin_id, PLUGIN_HEALTH_METHOD)
+            .await?
+        else {
+            return Ok(None);
+        };
+        PluginHealthRpcResult::from_rpc_value(value)
+            .map(Some)
+            .map_err(|error| {
+                PluginRuntimeError::Protocol(format!("invalid plugin.health: {error}"))
+            })
+    }
+
+    /// Inspects runtime status and probes optional `plugin.hello` / `plugin.health` methods.
+    pub async fn inspect_health(
+        &self,
+        plugin_id: &str,
+    ) -> Result<PluginHealthReport, PluginRuntimeError> {
+        let hello = match self.probe_hello(plugin_id).await {
+            Ok(hello) => hello,
+            Err(error) => {
+                let status = self.status(plugin_id).await;
+                return Ok(PluginHealthReport {
+                    plugin_id: plugin_id.to_owned(),
+                    running: status.running,
+                    last_error: status.last_error.or_else(|| Some(error.to_string())),
+                    hello_supported: false,
+                    hello: None,
+                    health_supported: false,
+                    health: None,
+                });
+            }
+        };
+        let health = match self.probe_health(plugin_id).await {
+            Ok(health) => health,
+            Err(error) => {
+                let status = self.status(plugin_id).await;
+                return Ok(PluginHealthReport {
+                    plugin_id: plugin_id.to_owned(),
+                    running: status.running,
+                    last_error: status.last_error.or_else(|| Some(error.to_string())),
+                    hello_supported: hello.is_some(),
+                    hello,
+                    health_supported: false,
+                    health: None,
+                });
+            }
+        };
+        let status = self.status(plugin_id).await;
+        Ok(PluginHealthReport {
+            plugin_id: plugin_id.to_owned(),
+            running: status.running,
+            last_error: status.last_error,
+            hello_supported: hello.is_some(),
+            hello,
+            health_supported: health.is_some(),
+            health,
+        })
+    }
+
+    async fn call_optional_lifecycle(
+        &self,
+        plugin_id: &str,
+        method: &str,
+    ) -> Result<Option<serde_json::Value>, PluginRuntimeError> {
+        let plugin = self
+            .catalog
+            .read()
+            .await
+            .get(plugin_id)
+            .cloned()
+            .ok_or_else(|| PluginRuntimeError::UnknownPlugin(plugin_id.to_owned()))?;
+        let allow_config_access = plugin.manifest.plugin_type != PLUGIN_TYPE_NOTIFICATION;
+        let process = {
+            let mut processes = self.processes.lock().await;
+            if let Some(process) = processes.get(plugin_id).cloned()
+                && !process.is_terminated()
+            {
+                process
+            } else {
+                processes.remove(plugin_id);
+                let process = match spawn_process(
+                    &plugin,
+                    self.config_access(&plugin, allow_config_access),
+                    self.proxy_url_for(plugin_id),
+                    self.bypasses_proxy(plugin_id),
+                    Arc::clone(&self.stderr_logs),
+                ) {
+                    Ok(process) => process,
+                    Err(error) => {
+                        self.record_error(plugin_id, &error).await;
+                        return Err(error);
+                    }
+                };
+                processes.insert(plugin_id.to_owned(), process.clone());
+                process
+            }
+        };
+        let result = process
+            .call(
+                method,
+                serde_json::json!({}),
+                PLUGIN_LIFECYCLE_PROBE_TIMEOUT,
+            )
+            .await;
+        match result {
+            Ok(value) => Ok(Some(value)),
+            Err(error) if is_unsupported_method_error(&error) => Ok(None),
+            Err(error) => {
+                if is_process_failure(&error) {
+                    let should_stop = {
+                        let mut processes = self.processes.lock().await;
+                        if processes
+                            .get(plugin_id)
+                            .is_some_and(|current| Arc::ptr_eq(current, &process))
+                        {
+                            processes.remove(plugin_id);
+                            true
+                        } else {
+                            false
+                        }
+                    };
+                    if should_stop {
+                        process.stop().await;
+                    }
+                }
+                self.record_error(plugin_id, &error).await;
+                Err(error)
+            }
+        }
     }
 
     /// Returns up to `limit` most recent stderr lines captured for `plugin_id`, oldest first.
@@ -529,18 +696,11 @@ impl PluginSupervisor {
         let Some(config_dir) = self.config_dir.as_ref() else {
             return PluginConfigAccess::None;
         };
-        if matches!(
-            plugin.manifest.plugin_type.as_str(),
-            "metadata" | PLUGIN_TYPE_LOGIN_BACKGROUND
-        ) {
-            PluginConfigAccess::Dedicated(
-                config_dir
-                    .join("plugin-config")
-                    .join(format!("{}.json", plugin.manifest.id)),
-            )
-        } else {
-            PluginConfigAccess::Shared(config_dir.clone())
-        }
+        PluginConfigAccess::Dedicated(
+            config_dir
+                .join("plugin-config")
+                .join(format!("{}.json", plugin.manifest.id)),
+        )
     }
 }
 
@@ -555,10 +715,42 @@ fn is_process_failure(error: &PluginRuntimeError) -> bool {
     )
 }
 
+fn is_unsupported_method_error(error: &PluginRuntimeError) -> bool {
+    match error {
+        PluginRuntimeError::Plugin { code, .. } => {
+            let normalized = code.trim().to_ascii_uppercase();
+            matches!(
+                normalized.as_str(),
+                "METHOD_NOT_FOUND"
+                    | "UNKNOWN_METHOD"
+                    | "UNSUPPORTED_METHOD"
+                    | "PLUGIN_UNSUPPORTED_METHOD"
+                    | "NOT_IMPLEMENTED"
+                    | "UNSUPPORTED"
+            )
+        }
+        _ => false,
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct PluginRuntimeStatus {
     pub running: bool,
     pub last_error: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginHealthReport {
+    pub plugin_id: String,
+    pub running: bool,
+    pub last_error: Option<String>,
+    pub hello_supported: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hello: Option<PluginHelloRpcResult>,
+    pub health_supported: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub health: Option<PluginHealthRpcResult>,
 }
 
 /// A timed-out request may recycle the plugin only when nothing else is using it.
@@ -740,6 +932,31 @@ impl PluginProcess {
         self.kill_child().await;
     }
 
+    async fn stop_gracefully(self: &Arc<Self>) {
+        if !self.is_terminated() {
+            let shutdown_result = self
+                .call(
+                    PLUGIN_SHUTDOWN_METHOD,
+                    serde_json::json!({}),
+                    PLUGIN_SHUTDOWN_GRACE_PERIOD,
+                )
+                .await;
+            self.terminated.store(true, Ordering::Release);
+            if shutdown_result.is_ok() {
+                let mut child = self.child.lock().await;
+                if timeout(PLUGIN_SHUTDOWN_EXIT_WAIT, child.wait())
+                    .await
+                    .is_ok()
+                {
+                    drop(child);
+                    self.fail_pending("plugin process stopped".to_owned()).await;
+                    return;
+                }
+            }
+        }
+        self.stop().await;
+    }
+
     fn is_terminated(&self) -> bool {
         self.terminated.load(Ordering::Acquire)
     }
@@ -822,12 +1039,6 @@ fn spawn_process(
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
     match config_access {
-        PluginConfigAccess::Shared(config_dir) => {
-            command.env_remove("LUX_PLUGIN_CONFIG_PATH").env(
-                "LUX_CONFIG_DIR",
-                absolute_runtime_path(&config_dir).map_err(PluginRuntimeError::Io)?,
-            );
-        }
         PluginConfigAccess::Dedicated(config_path) => {
             command.env_remove("LUX_CONFIG_DIR").env(
                 "LUX_PLUGIN_CONFIG_PATH",
@@ -1389,6 +1600,41 @@ mod tests {
                 if path == config_dir
                     .path()
                     .join("plugin-config/org.lux.login-background-test.json")
+        ));
+
+        let danmaku_manifest = PluginManifest::from_value(json!({
+            "formatVersion": 1,
+            "id": "org.example.danmaku",
+            "name": "Example Danmaku",
+            "version": "1.0.0",
+            "apiVersion": 1,
+            "runtime": {"kind": "process", "entrypoint": "binaries/plugin"},
+            "type": "danmaku",
+            "category": "MEDIA",
+            "capabilities": ["danmaku.match"],
+            "permissions": {"network": [], "filesystem": []},
+            "files": []
+        }))
+        .expect("danmaku manifest validates");
+        let danmaku_plugin = DiscoveredPlugin {
+            manifest: danmaku_manifest,
+            source_path: config_dir.path().join("plugins/org.example.danmaku"),
+            root_path: config_dir.path().join("plugins/org.example.danmaku"),
+            entrypoint: config_dir
+                .path()
+                .join("plugins/org.example.danmaku/binaries/plugin"),
+            is_archive: false,
+        };
+        assert!(matches!(
+            supervisor.config_access(&danmaku_plugin, true),
+            PluginConfigAccess::Dedicated(path)
+                if path == config_dir
+                    .path()
+                    .join("plugin-config/org.example.danmaku.json")
+        ));
+        assert!(matches!(
+            supervisor.config_access(&danmaku_plugin, false),
+            PluginConfigAccess::None
         ));
     }
 

@@ -1,0 +1,155 @@
+{
+  "$defs": {
+    "healthResult": {
+      "anyOf": [
+        {
+          "required": [
+            "status"
+          ]
+        },
+        {
+          "required": [
+            "available"
+          ]
+        }
+      ],
+      "properties": {
+        "available": {
+          "type": "boolean"
+        },
+        "configured": {
+          "type": "boolean"
+        },
+        "details": {},
+        "message": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "status": {
+          "enum": [
+            "ok",
+            "degraded",
+            "error"
+          ],
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
+    "helloResult": {
+      "properties": {
+        "apiVersion": {
+          "minimum": 1,
+          "type": "integer"
+        },
+        "capabilities": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "id": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        },
+        "version": {
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
+    "lifecycleMethods": {
+      "description": "Standard optional v1 lifecycle methods probed/invoked by the host.",
+      "enum": [
+        "plugin.hello",
+        "plugin.health",
+        "plugin.shutdown"
+      ]
+    },
+    "request": {
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "minLength": 1,
+          "type": "string"
+        },
+        "method": {
+          "minLength": 1,
+          "type": "string"
+        },
+        "params": {}
+      },
+      "required": [
+        "id",
+        "method",
+        "params"
+      ],
+      "type": "object"
+    },
+    "response": {
+      "additionalProperties": false,
+      "oneOf": [
+        {
+          "required": [
+            "result"
+          ]
+        },
+        {
+          "required": [
+            "error"
+          ]
+        }
+      ],
+      "properties": {
+        "error": {
+          "$ref": "#/$defs/rpcError"
+        },
+        "id": {
+          "minLength": 1,
+          "type": "string"
+        },
+        "result": {}
+      },
+      "required": [
+        "id"
+      ],
+      "type": "object"
+    },
+    "rpcError": {
+      "additionalProperties": false,
+      "properties": {
+        "code": {
+          "minLength": 1,
+          "type": "string"
+        },
+        "message": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "code",
+        "message"
+      ],
+      "type": "object"
+    },
+    "shutdownResult": {
+      "properties": {
+        "accepted": {
+          "type": "boolean"
+        },
+        "ok": {
+          "type": "boolean"
+        }
+      },
+      "type": "object"
+    }
+  },
+  "$id": "https://lux.dev/schemas/plugin-rpc.v1.schema.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "Line-delimited JSON request/response envelope exchanged over stdin/stdout (max 4 MiB per response line; logs must go to stderr).",
+  "title": "Lux Plugin Stdio RPC Protocol (v1)"
+}

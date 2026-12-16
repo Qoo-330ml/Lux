@@ -23,8 +23,8 @@ use crate::{
     application::{
         plugin_protocol::{
             CHAPTER_FINGERPRINT_POINT_DURATION_TICKS, CHAPTER_FINGERPRINT_SAMPLE_RATE,
-            ChapterDetectMarkerType, ChapterDetectRpcMarker, ChapterDetectRpcRequest,
-            ChapterFingerprintRpcEpisode, ChapterLookupRpcEpisode, ChapterLookupRpcRequest,
+            ChapterDetectRpcMarker, ChapterDetectRpcRequest, ChapterFingerprintRpcEpisode,
+            ChapterLookupRpcEpisode, ChapterLookupRpcRequest,
         },
         plugin_runtime::PluginRuntimeError,
         plugins::{PluginService, PluginServiceError},
@@ -1525,24 +1525,6 @@ impl From<crate::storage::StorageError> for ChapterDetectionError {
 impl From<PluginServiceError> for ChapterDetectionError {
     fn from(error: PluginServiceError) -> Self {
         Self::Plugin(error)
-    }
-}
-
-impl ChapterDetectMarkerType {
-    fn name(self) -> &'static str {
-        match self {
-            Self::IntroStart => "INTRO_START",
-            Self::IntroEnd => "INTRO_END",
-            Self::CreditsStart => "CREDITS_START",
-        }
-    }
-
-    fn index(self) -> i64 {
-        match self {
-            Self::IntroStart => 0,
-            Self::IntroEnd => 1,
-            Self::CreditsStart => 2,
-        }
     }
 }
 

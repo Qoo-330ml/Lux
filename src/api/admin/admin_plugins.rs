@@ -50,6 +50,10 @@ pub(super) fn api_routes() -> Router<ReadyAppState> {
             get(admin_plugin_logs),
         )
         .route(
+            "/api/v1/admin/plugins/{plugin_id}/health",
+            get(admin_plugin_health),
+        )
+        .route(
             "/api/v1/admin/plugin-store",
             get(admin_plugin_store).put(admin_update_plugin_store),
         )
@@ -718,6 +722,20 @@ pub(crate) async fn admin_plugin_logs(
             })),
         )
             .into_response(),
+        Err(error) => plugin_error(&headers, error),
+    }
+}
+
+pub(crate) async fn admin_plugin_health(
+    headers: HeaderMap,
+    Path(plugin_id): Path<String>,
+    State(state): State<ReadyAppState>,
+) -> Response {
+    if let Err(response) = require_admin(&headers, &state, false).await {
+        return *response;
+    }
+    match state.plugins().plugin_health(&plugin_id).await {
+        Ok(report) => (StatusCode::OK, Json(report)).into_response(),
         Err(error) => plugin_error(&headers, error),
     }
 }

@@ -368,8 +368,7 @@ PLUGIN_INTERNAL_ERROR      插件内部错误
 
 - 每次调用默认超时为 30 秒（`DEFAULT_PLUGIN_CALL_TIMEOUT`）。超时后宿主会终止插件进程并在下次调用时重新启动。
 - 插件进程由宿主按需启动，不需要保持常驻；但在两次调用之间保持进程存活可以减少启动开销。
-- 宿主停止插件时直接终止进程，**不会发送 `plugin.shutdown` 请求**（见第 9 节）。插件应该可以被安全地杀死，
-  不能依赖退出前的清理动作保证数据一致。
+- 正常停止、重启或关闭服务时，宿主会先向插件发送 `plugin.shutdown`（500ms 宽限期）以支持优雅退出；若插件未实现或超时，宿主再强制终止进程。插件仍应保持崩溃安全。
 
 ---
 
@@ -468,10 +467,16 @@ PLUGIN_INTERNAL_ERROR      插件内部错误
 - 插件收到方法、路径、原始 query、已脱敏的非认证头和有界 Base64 请求体，返回状态码、受限头和有界 Base64 响应体。
 - 认证头、Cookie、完整 URL 和 Lux 内部身份**不会**传给插件。
 
-### 6.12 其他方法
+### 6.12 生命周期与本地调测工具
 
-- `plugin.hello`、`plugin.health`、`plugin.shutdown`：SDK 文档中有描述，但**当前宿主不会发送它们**（见第 9 节）。
-  插件可以实现它们以便将来兼容，但不能依赖它们的调用。
+- `plugin.hello`、`plugin.health`、`plugin.shutdown`：均为可选 v1 生命周期方法。
+  - 管理员可通过 `GET /api/v1/admin/plugins/{plugin_id}/health` 探测 `plugin.hello` 与 `plugin.health`；未实现（返回 `METHOD_NOT_FOUND` / `PLUGIN_UNSUPPORTED_METHOD`）的老插件会被平稳标为未支持，不触发报错。
+  - 停止/卸载/停用或服务关闭时，宿主会先发送 `plugin.shutdown` 给 500ms 优雅退出窗口，再回退强杀。
+- 本地开发工具链（`lux-plugin` CLI）：
+  - `cargo run -p lux-plugin-cli -- validate ./my-plugin`：使用与宿主一致的规则离线校验 manifest、入口与文件 SHA-256。
+  - `cargo run -p lux-plugin-cli -- dev ./my-plugin --method ip.location --params '{"ip":"1.1.1.1"}'`：内置 mock 宿主单步调测并实时打印 `stderr`。
+  - `cargo run -p lux-plugin-cli -- conformance ./my-plugin`：运行协议与生命周期一致性检查。
+  - `cargo run -p lux-plugin-cli -- schema --out-dir ./schemas`：导出 Draft 2020-12 JSON Schema 供 IDE 校验。
 
 ---
 
@@ -483,15 +488,14 @@ PLUGIN_INTERNAL_ERROR      插件内部错误
 |---|---|
 | `LUX_PLUGIN_ID` | 插件 ID |
 | `LUX_PLUGIN_PROTOCOL_VERSION` | 清单中的 `apiVersion` |
-| `LUX_PLUGIN_CONFIG_PATH` | 本插件专属的配置文件绝对路径（当前 v1 中 `metadata` 与 `login_background` 插件只拿到这个） |
-| `LUX_CONFIG_DIR` | 过渡兼容：共享配置目录，当前 v1 中非 `metadata`、非 `login_background` 插件会收到该变量（不含 `LUX_PLUGIN_CONFIG_PATH`），配置文件位于 `$LUX_CONFIG_DIR/plugin-config/$LUX_PLUGIN_ID.json`；计划在后续版本统一收敛为 `LUX_PLUGIN_CONFIG_PATH` |
+| `LUX_PLUGIN_CONFIG_PATH` | 本插件专属的配置文件绝对路径（除 `notification` 外所有插件统一仅收到该变量；不再暴露 `LUX_CONFIG_DIR`） |
 | `LUX_PROXY_URL` 与 `HTTP_PROXY`、`HTTPS_PROXY`、`ALL_PROXY` | 管理员配置了网络代理时注入；被绕过的插件不注入 |
 
 插件的工作目录是插件包的根目录。
 
 ### 7.1 配置文件
 
-- 专属配置文件（`$LUX_PLUGIN_CONFIG_PATH` 或过渡期 `$LUX_CONFIG_DIR/plugin-config/$LUX_PLUGIN_ID.json`）是 JSON 对象，键为 `configFields` 中声明的 `key`。
+- 专属配置文件（`$LUX_PLUGIN_CONFIG_PATH`）是 JSON 对象，键为 `configFields` 中声明的 `key`。如需兼容旧版 Lux 宿主，可在 `LUX_PLUGIN_CONFIG_PATH` 未设置时回退读取 `$LUX_CONFIG_DIR/plugin-config/$LUX_PLUGIN_ID.json`。
 - 文件可能不存在（尚未保存配置）。插件应使用自己的默认值，不能因此崩溃。
 - 敏感字段也会写入该文件，因此插件不能把它们打印到 stderr 或写到其他位置。
 - 配置由管理员通过 Lux 管理页面修改。插件不应自行修改该文件。
@@ -545,8 +549,7 @@ zip -r ../org.example.ip-demo-0.1.0.zip manifest.json bin/
 
 以下内容是开发时最容易踩的坑，也标注了文档与代码不一致的地方：
 
-1. **`plugin.hello`、`plugin.health`、`plugin.shutdown` 当前不会被宿主调用。** SDK 文档中仍描述它们，但运行时只发送业务方法，
-   停止插件时直接终止进程。不要依赖这些方法做初始化或优雅退出。
+1. **生命周期方法与崩溃安全**：宿主现已支持 `plugin.hello`、`plugin.health` 探测与 `plugin.shutdown` 优雅退出，但当单次请求超时或异常发生时宿主仍会直接终止进程，因此插件不得依赖 `plugin.shutdown` 保证持久化一致性。
 2. **插件目录的生效时机**：SDK 文档约定插件目录只在 Lux 启动时扫描，而商店安装路径另有即时生效的说明。升级插件后，
    请以部署环境的实际行为为准，并在测试时重启 Lux。
 3. **少量历史特例仍仅适用于官方 ID。** `danmaku`、`media_probe`、`data_migration` 和 `chapter_detector` 均已改为按 `capabilities` 发现，第三方插件使用自己的 ID（不要使用 `org.lux.*`）即可正常调度；但 `login_background` 的宿主托管 `type: "image"` 上传字段及默认代理绕过列表目前仍属于第一方兼容保留项。

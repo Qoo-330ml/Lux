@@ -56,7 +56,8 @@ use crate::{
             is_valid_login_background_asset_id,
         },
         plugin_runtime::{
-            DiscoveredPlugin, PluginCatalog, PluginLogEntry, PluginRuntimeError, PluginSupervisor,
+            DiscoveredPlugin, PluginCatalog, PluginHealthReport, PluginLogEntry,
+            PluginRuntimeError, PluginSupervisor,
         },
         plugin_store::{
             PluginStore, PluginStoreEntry, PluginStoreError, PluginStoreIndex, is_newer_version,

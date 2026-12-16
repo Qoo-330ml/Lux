@@ -2,7 +2,7 @@
 
 ## 状态
 
-已接受 / Accepted（Phase 0 已落地，进入 Phase 1）
+已接受 / Accepted（Phase 0 与 Phase 1 已落地，待推进 Phase 2）
 
 ## 背景
 
