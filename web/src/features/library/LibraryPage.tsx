@@ -1,18 +1,23 @@
 import { keepPreviousData, useInfiniteQuery, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { ArrowDownWideNarrow, ArrowLeft, ArrowUpNarrowWide, ListChecks } from "lucide-react";
 import { Link, useParams, useSearchParams } from "react-router-dom";
 import { useCallback, useEffect, useRef, useState } from "react";
-import { LuxSelect } from "../../components/ui";
+import { BrowsePageHeader } from "../../components/layout/BrowsePageHeader";
+import { LuxButton, LuxSelect } from "../../components/ui";
 import { api, type LibrarySortBy, type LibrarySortOrder } from "../../lib/api/client";
 import { queryKeys } from "../../lib/api/query-keys";
 import { GLOBAL_COLLECTION_LIBRARY_ID } from "../../lib/api/types";
 import type { Library } from "../../lib/api/types";
 import { MediaCard, mediaTitle } from "../home/media";
 import { LibraryGrid } from "./LibraryGrid";
-import { LuxButton, LuxTextField } from "../../components/ui";
+import {
+  LibraryActiveFilterChips,
+  LibraryFilterPopover,
+  collectActiveLibraryFilterChips,
+  type ActiveFilterChip,
+} from "./LibraryFilterPopover";
 import {
   EMPTY_LIBRARY_FILTERS,
-  LIBRARY_FILTER_YEAR_MAX,
-  LIBRARY_FILTER_YEAR_MIN,
   clearLibraryFilterParams,
   isLibraryFilterYear,
   libraryFilterQueryKey,
@@ -132,14 +137,15 @@ function getStorage(): Storage | null {
 function LibraryPageLoadingState({ libraryName }: { libraryName?: string }) {
   return (
     <section className="lux-page lux-page-narrow lux-library-page-loading" aria-busy="true">
-      <div className="lux-page-heading">
-        <span className="lux-skeleton-line lux-library-page-skeleton-title" aria-hidden="true" />
-        {libraryName ? <p>{libraryName} · 正在加载首屏内容…</p> : <p>正在加载媒体库…</p>}
-      </div>
-      <div className="lux-library-sort-toolbar" aria-hidden="true">
-        <span className="lux-skeleton-line lux-library-page-skeleton-control" />
-        <span className="lux-skeleton-line lux-library-page-skeleton-control" />
-        <span className="lux-skeleton-line lux-library-page-skeleton-control" />
+      <div className="lux-page-heading lux-browse-header">
+        <div className="lux-browse-title-group">
+          <span className="lux-skeleton-line lux-library-page-skeleton-title" aria-hidden="true" />
+          <span className="lux-browse-meta">{libraryName ? `${libraryName} · 正在加载…` : "正在加载媒体库…"}</span>
+        </div>
+        <div className="lux-browse-controls" aria-hidden="true">
+          <span className="lux-skeleton-line lux-library-page-skeleton-control" />
+          <span className="lux-skeleton-line lux-library-page-skeleton-control" />
+        </div>
       </div>
       <div className="lux-poster-grid" aria-hidden="true">
         {Array.from({ length: 12 }, (_, index) => <span className="lux-library-page-skeleton-card" key={index} />)}
@@ -307,8 +313,6 @@ export function LibraryPage({ serverName }: { serverName?: string | null } = {})
 
   const loadedItems = pages.data?.pages.flatMap((page) => page.items ?? []) ?? [];
   const total = pages.data?.pages[0]?.total;
-  const loadedCountLabel = (unit: string) =>
-    total != null ? `${total} ${unit}` : `已加载 ${loadedItems.length} ${unit}`;
   const sortOptions = [
     { value: "Name", label: "标题" },
     { value: "DateCreated", label: "最近添加" },
@@ -317,30 +321,10 @@ export function LibraryPage({ serverName }: { serverName?: string | null } = {})
   ] as const;
   const ascendingLabel = sortBy === "Name" ? "A → Z" : sortBy === "CommunityRating" ? "从低到高" : "从旧到新";
   const descendingLabel = sortBy === "Name" ? "Z → A" : sortBy === "CommunityRating" ? "从高到低" : "从新到旧";
-  const orderOptions = [
-    { value: "Ascending", label: ascendingLabel },
-    { value: "Descending", label: descendingLabel },
-  ] as const;
-  const metadataOptions = [
-    { value: "ALL", label: "全部内容" },
-    { value: "PENDING", label: "待确认" },
-  ] as const;
-  const typeOptions = [
-    { value: "ALL", label: "全部类型" },
-    { value: "MOVIE", label: "电影" },
-    { value: "SERIES", label: "剧集" },
-  ] as const;
-  const playedOptions = [
-    { value: "ALL", label: "全部" },
-    { value: "UNPLAYED", label: "未看" },
-    { value: "PLAYED", label: "已看" },
-  ] as const;
-  const playedValue = filters.played === true ? "PLAYED" : filters.played === false ? "UNPLAYED" : "ALL";
-  const favoriteOptions = [
-    { value: "ALL", label: "全部" },
-    { value: "ONLY", label: "仅收藏" },
-  ] as const;
-  const favoriteValue = filters.favoriteOnly ? "ONLY" : "ALL";
+  const sortOrderLabel = sortOrder === "Ascending" ? ascendingLabel : descendingLabel;
+  const activeFilterChips = showFilters
+    ? collectActiveLibraryFilterChips(filters, metadataStatus)
+    : collectActiveLibraryFilterChips(EMPTY_LIBRARY_FILTERS, metadataStatus);
   const selectedItems = loadedItems.filter((item) => selectedIds.has(item.id));
   const canMergeSelectedItems = selectedItems.length >= 2 && selectedItems.length === selectedIds.size;
   const allSelectedPending = selectedIds.size > 0
@@ -363,8 +347,8 @@ export function LibraryPage({ serverName }: { serverName?: string | null } = {})
     updateSortPreference({ sortBy: nextSortBy, sortOrder: defaultSortOrderFor(nextSortBy) });
   }
 
-  function changeSortOrder(value: string) {
-    const nextSortOrder = value as LibrarySortOrder;
+  function toggleSortOrder() {
+    const nextSortOrder: LibrarySortOrder = sortOrder === "Ascending" ? "Descending" : "Ascending";
     updateSortPreference({ sortBy, sortOrder: nextSortOrder });
   }
 
@@ -402,9 +386,32 @@ export function LibraryPage({ serverName }: { serverName?: string | null } = {})
     setSearchParams(setLibraryFilterParam(searchParams, "year", nextYear));
   }
 
+  function selectYearPreset(year: string) {
+    setYearDraft(year);
+    setSearchParams(setLibraryFilterParam(searchParams, "year", year || undefined));
+  }
+
   function clearLibraryFilters() {
     setYearDraft("");
-    setSearchParams(clearLibraryFilterParams(searchParams));
+    const next = clearLibraryFilterParams(searchParams);
+    next.delete("metadataStatus");
+    setSearchParams(next);
+  }
+
+  function removeFilterChip(key: ActiveFilterChip["key"]) {
+    if (key === "type") changeTypeFilter("ALL");
+    else if (key === "year") selectYearPreset("");
+    else if (key === "played") changePlayedFilter("ALL");
+    else if (key === "favorite") changeFavoriteFilter("ALL");
+    else if (key === "metadata") changeMetadataStatus("ALL");
+  }
+
+  function toggleSelectionMode() {
+    setSelectionMode((value) => !value);
+    setSelectedIds(new Set());
+    setConfirmNotice(undefined);
+    setMergeOpen(false);
+    setMergePrimaryId(undefined);
   }
 
   function folderHref(item: { id: string; title?: string | null; name?: string | null }) {
@@ -422,67 +429,150 @@ export function LibraryPage({ serverName }: { serverName?: string | null } = {})
     setSearchParams(next);
   }
 
+  const headerMeta = isGlobalCollectionLibrary
+    ? "按默认上映顺序"
+    : isHomeVideos && folderPath.length > 0
+      ? folderPath.at(-1)?.title
+      : undefined;
+  const showSelectionBar = !isGlobalCollectionLibrary
+    && (selectionMode || Boolean(confirmNotice) || Boolean(confirmMetadata.error));
+
   return (
     <section className="lux-page lux-page-narrow">
-      {isHomeVideos && folderPath.length ? <LuxButton tone="secondary" type="button" aria-label="返回上一级" onClick={goToParentFolder}>返回上一级</LuxButton> : null}
-      <div className="lux-page-heading">
-        <h1>{library?.name || "媒体库"}</h1>
-        <p>{metadataStatus ? loadedCountLabel("项待确认内容") : isGlobalCollectionLibrary ? `${loadedCountLabel("个系列")} · 按默认上映顺序` : isHomeVideos ? `${folderPath.at(-1)?.title ?? "根目录"} · ${loadedCountLabel("项内容")}` : loadedCountLabel("项内容")}</p>
-      </div>
-      {!isGlobalCollectionLibrary ? <div className="lux-library-selection-toolbar" aria-label="媒体库批量操作">
-        <LuxButton tone="secondary"
-          type="button"
-          aria-label={selectionMode ? "退出媒体库多选" : "开启媒体库多选"}
-          aria-pressed={selectionMode}
-          onClick={() => {
-            setSelectionMode((value) => !value);
-            setSelectedIds(new Set());
-            setConfirmNotice(undefined);
-            setMergeOpen(false);
-            setMergePrimaryId(undefined);
-          }}
-        >
-          {selectionMode ? "退出多选" : "多选"}
-        </LuxButton>
-        {selectionMode && selectedIds.size > 0 ? <span>{`已选 ${selectedIds.size} 项`}</span> : null}
-        {canMergeSelectedItems ? <LuxButton tone="primary" type="button" data-action="merge-items" disabled={mergeItems.isPending} onClick={() => { mergeItems.reset(); setMergePrimaryId(selectedItems[0]?.id); setMergeOpen(true); }}>{mergeItems.isPending ? "合并中…" : "合并为其他版本"}</LuxButton> : null}
-        {allSelectedPending ? <LuxButton tone="primary" type="button" data-action="batch-confirm-metadata" disabled={confirmMetadata.isPending} onClick={() => confirmMetadata.mutate()}>{confirmMetadata.isPending ? "确认中…" : "批量确认"}</LuxButton> : null}
-        {confirmNotice ? <span className="lux-muted-copy" role="status">{confirmNotice}</span> : null}
-        {confirmMetadata.error ? <span className="lux-error-copy" role="alert">{confirmMetadata.error.message}</span> : null}
-      </div> : null}
-      {!isGlobalCollectionLibrary ? <div className="lux-library-sort-toolbar" aria-label="媒体库排序">
-        <div className="lux-library-sort-control"><span>元数据</span><LuxSelect value={metadataStatus ?? "ALL"} options={metadataOptions} onChange={changeMetadataStatus} aria-label="元数据状态" /></div>
-        <div className="lux-library-sort-control"><span>排序</span><LuxSelect value={sortBy} options={sortOptions} onChange={changeSortBy} aria-label="排序方式" /></div>
-        <div className="lux-library-sort-control"><span>顺序</span><LuxSelect value={sortOrder} options={orderOptions} onChange={changeSortOrder} aria-label="排序顺序" /></div>
-      </div> : null}
-      {showFilters ? <div className="lux-library-filter-toolbar" aria-label="媒体库筛选">
-        {filterTypes.length > 1 ? <div className="lux-library-sort-control"><span>类型</span><LuxSelect value={filters.itemType ?? "ALL"} options={typeOptions} onChange={changeTypeFilter} aria-label="媒体类型" /></div> : null}
-        <div className="lux-library-sort-control">
-          <span>年份</span>
-          <LuxTextField
-            className="lux-library-filter-year"
-            type="number"
-            inputMode="numeric"
-            min={LIBRARY_FILTER_YEAR_MIN}
-            max={LIBRARY_FILTER_YEAR_MAX}
-            step={1}
-            placeholder="全部"
-            aria-label="年份"
-            value={yearDraft}
-            onChange={(event) => setYearDraft(event.target.value)}
-            onBlur={commitYearFilter}
-            onKeyDown={(event) => {
-              if (event.key !== "Enter") return;
-              event.preventDefault();
-              commitYearFilter();
-            }}
-          />
-        </div>
-        <div className="lux-library-sort-control"><span>观看</span><LuxSelect value={playedValue} options={playedOptions} onChange={changePlayedFilter} aria-label="观看状态" /></div>
-        <div className="lux-library-sort-control"><span>收藏</span><LuxSelect value={favoriteValue} options={favoriteOptions} onChange={changeFavoriteFilter} aria-label="收藏筛选" /></div>
-        {filtersActive ? <LuxButton tone="secondary" type="button" data-action="clear-library-filters" onClick={clearLibraryFilters}>清除筛选</LuxButton> : null}
-      </div> : null}
-      {pages.isPlaceholderData && pages.isFetching ? <p className="lux-muted-copy" role="status">正在更新列表…</p> : null}
+      <BrowsePageHeader
+        title={library?.name || "媒体库"}
+        meta={headerMeta}
+        leading={isHomeVideos && folderPath.length ? (
+          <button
+            type="button"
+            className="lux-browse-pill lux-browse-back-pill"
+            aria-label="返回上一级"
+            onClick={goToParentFolder}
+          >
+            <ArrowLeft size={15} aria-hidden="true" />
+            <span>上一级</span>
+          </button>
+        ) : null}
+        actions={!isGlobalCollectionLibrary ? (
+          <>
+            <div className="lux-sort-combo" aria-label="媒体库排序">
+              <LuxSelect
+                className="lux-sort-combo-select"
+                value={sortBy}
+                options={sortOptions}
+                onChange={changeSortBy}
+                aria-label="排序方式"
+              />
+              <span className="lux-sort-combo-divider" aria-hidden="true" />
+              <button
+                type="button"
+                className="lux-sort-dir-btn"
+                aria-label="排序顺序"
+                title={`当前：${sortOrderLabel}，点击切换顺序`}
+                data-value={sortOrder}
+                onClick={toggleSortOrder}
+              >
+                {sortOrder === "Descending"
+                  ? <ArrowDownWideNarrow size={15} aria-hidden="true" />
+                  : <ArrowUpNarrowWide size={15} aria-hidden="true" />}
+                <span className="lux-sr-only">{sortOrderLabel}</span>
+              </button>
+            </div>
+            {showFilters ? (
+              <LibraryFilterPopover
+                showTypeFilter={filterTypes.length > 1}
+                filters={filters}
+                metadataStatus={metadataStatus}
+                yearDraft={yearDraft}
+                onYearDraftChange={setYearDraft}
+                onCommitYear={commitYearFilter}
+                onSelectYearPreset={selectYearPreset}
+                onChangeType={changeTypeFilter}
+                onChangePlayed={changePlayedFilter}
+                onChangeFavorite={changeFavoriteFilter}
+                onChangeMetadataStatus={changeMetadataStatus}
+                onClearAll={clearLibraryFilters}
+              />
+            ) : (
+              <button
+                type="button"
+                className={`lux-browse-pill${metadataStatus === "PENDING" ? " is-active" : ""}`}
+                aria-label="元数据状态"
+                aria-pressed={metadataStatus === "PENDING"}
+                onClick={() => changeMetadataStatus(metadataStatus === "PENDING" ? "ALL" : "PENDING")}
+              >
+                <span>待确认</span>
+              </button>
+            )}
+            <button
+              type="button"
+              className={`lux-browse-pill${selectionMode ? " is-active" : ""}`}
+              aria-label={selectionMode ? "退出媒体库多选" : "开启媒体库多选"}
+              aria-pressed={selectionMode}
+              onClick={toggleSelectionMode}
+            >
+              <ListChecks size={15} aria-hidden="true" />
+              <span>{selectionMode ? "退出多选" : "多选"}</span>
+            </button>
+          </>
+        ) : undefined}
+      >
+        <LibraryActiveFilterChips
+          chips={activeFilterChips}
+          onRemove={removeFilterChip}
+          onClearAll={clearLibraryFilters}
+        />
+        {showSelectionBar ? (
+          <div className="lux-library-selection-toolbar" aria-label="媒体库批量操作">
+            <div className="lux-library-selection-status">
+              {selectionMode ? (
+                <>
+                  <span>多选模式</span>
+                  <strong>{selectedIds.size > 0 ? `已选 ${selectedIds.size} 项` : "点击海报勾选条目"}</strong>
+                </>
+              ) : null}
+              {confirmNotice ? <span className="lux-muted-copy" role="status">{confirmNotice}</span> : null}
+              {confirmMetadata.error ? <span className="lux-error-copy" role="alert">{confirmMetadata.error.message}</span> : null}
+            </div>
+            {selectionMode ? (
+              <div className="lux-library-selection-actions">
+                {canMergeSelectedItems ? (
+                  <LuxButton
+                    tone="primary"
+                    size="compact"
+                    type="button"
+                    data-action="merge-items"
+                    disabled={mergeItems.isPending}
+                    onClick={() => {
+                      mergeItems.reset();
+                      setMergePrimaryId(selectedItems[0]?.id);
+                      setMergeOpen(true);
+                    }}
+                  >
+                    {mergeItems.isPending ? "合并中…" : "合并为其他版本"}
+                  </LuxButton>
+                ) : null}
+                {allSelectedPending ? (
+                  <LuxButton
+                    tone="primary"
+                    size="compact"
+                    type="button"
+                    data-action="batch-confirm-metadata"
+                    disabled={confirmMetadata.isPending}
+                    onClick={() => confirmMetadata.mutate()}
+                  >
+                    {confirmMetadata.isPending ? "确认中…" : "批量确认"}
+                  </LuxButton>
+                ) : null}
+                <LuxButton tone="secondary" size="compact" type="button" onClick={toggleSelectionMode}>
+                  退出多选
+                </LuxButton>
+              </div>
+            ) : null}
+          </div>
+        ) : null}
+      </BrowsePageHeader>
+      {pages.isPlaceholderData && pages.isFetching ? <p className="lux-muted-copy lux-browse-updating" role="status">正在更新列表…</p> : null}
       <LibraryGrid
         key={JSON.stringify([libraryQueryKey, parentId])}
         items={loadedItems}

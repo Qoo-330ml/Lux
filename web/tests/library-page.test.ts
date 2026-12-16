@@ -227,8 +227,9 @@ describe("LibraryPage infinite scroll", () => {
     });
     expect(api.libraries).toHaveBeenCalled();
     await act(async () => {
-      await vi.waitFor(() => expect(container?.textContent).toContain("0 项内容"));
+      await vi.waitFor(() => expect(container?.textContent).toContain("这个媒体库还没有内容"));
     });
+    expect(container.querySelector(".lux-browse-header")?.textContent).not.toContain("已加载");
     expect(container.textContent).not.toContain("扫描中出现的电影");
     expect(FakeWebSocket.instances).toHaveLength(1);
     expect(lastSocket().url).toBe("ws://localhost:3000/api/v1/ws");
@@ -659,7 +660,7 @@ describe("LibraryPage infinite scroll", () => {
       }));
     });
     expect(container.querySelector("[role='combobox'][aria-label='排序方式']")?.textContent).toContain("最近添加");
-    expect(container.querySelector("[role='combobox'][aria-label='排序顺序']")?.textContent).toContain("从新到旧");
+    expect(container.querySelector("button[aria-label='排序顺序']")?.textContent).toContain("从新到旧");
     // Merely arriving from the latest rail must not overwrite the user's saved default for "My Libraries".
     expect(JSON.parse(localStorage.getItem("lux.library.sort:library-1") ?? "null")).toEqual({
       sortBy: "PremiereDate",
@@ -690,15 +691,10 @@ describe("LibraryPage infinite scroll", () => {
       sortOrder: "Descending",
     });
 
-    const sortOrder = container.querySelector<HTMLButtonElement>("[role='combobox'][aria-label='排序顺序']");
+    const sortOrder = container.querySelector<HTMLButtonElement>("button[aria-label='排序顺序']");
     await act(async () => {
-      if (!sortOrder) throw new Error("sort order selector was not rendered");
+      if (!sortOrder) throw new Error("sort order toggle button was not rendered");
       sortOrder.click();
-    });
-    await act(async () => {
-      const ascOption = document.querySelector<HTMLButtonElement>("[role='option'][data-value='Ascending']");
-      if (!ascOption) throw new Error("ascending sort option was not rendered");
-      ascOption.click();
     });
     await act(async () => {
       await vi.waitFor(() => expect(libraryItems).toHaveBeenLastCalledWith("library-1", 1, "MOVIE,SERIES", {
@@ -708,7 +704,7 @@ describe("LibraryPage infinite scroll", () => {
         sortOrder: "Ascending",
       }));
     });
-    expect(container.querySelector("[role='combobox'][aria-label='排序顺序']")?.textContent).toContain("从低到高");
+    expect(container.querySelector("button[aria-label='排序顺序']")?.textContent).toContain("从低到高");
   });
 
   it("ignores invalid URL sort params and falls back to the saved preference", async () => {

@@ -76,13 +76,18 @@ describe("LibraryPage filters", () => {
     });
   }
 
-  async function chooseSelectOption(triggerLabel: string, optionValue: string) {
-    const trigger = container?.querySelector<HTMLButtonElement>(`[role='combobox'][aria-label='${triggerLabel}']`);
-    expect(trigger, `${triggerLabel} selector`).toBeTruthy();
+  async function openFilterPopover() {
+    if (container?.querySelector(".lux-library-filter-toolbar")) return;
+    const trigger = container?.querySelector<HTMLButtonElement>("button[data-action='toggle-library-filters']");
+    expect(trigger, "filter popover trigger").toBeTruthy();
     await act(async () => trigger?.click());
-    const option = document.querySelector<HTMLButtonElement>(`[role='option'][data-value='${optionValue}']`);
-    expect(option, `${triggerLabel}=${optionValue} option`).toBeTruthy();
-    await act(async () => option?.click());
+  }
+
+  async function chooseFilterChip(group: "type" | "played" | "favorite" | "metadata" | "year", optionValue: string) {
+    await openFilterPopover();
+    const chip = container?.querySelector<HTMLButtonElement>(`button[data-filter-group='${group}'][data-value='${optionValue}']`);
+    expect(chip, `${group}=${optionValue} chip`).toBeTruthy();
+    await act(async () => chip?.click());
   }
 
   function stubIntersectionObserver() {
@@ -125,7 +130,11 @@ describe("LibraryPage filters", () => {
     });
     // 只有在库记录就绪后才发一次请求，不会先用未校验的 type 试探。
     expect(libraryItems).toHaveBeenCalledTimes(1);
-    expect(container?.querySelector<HTMLButtonElement>("[role='combobox'][aria-label='媒体类型']")?.textContent).toContain("电影");
+    expect(container?.querySelector(".lux-browse-header")?.textContent).not.toContain("已加载");
+    expect(container?.querySelector(".lux-active-filters")?.textContent).toContain("电影");
+    expect(container?.querySelector(".lux-active-filters")?.textContent).toContain("2024 年");
+    expect(container?.querySelector(".lux-active-filters")?.textContent).toContain("未看");
+    expect(container?.querySelector(".lux-active-filters")?.textContent).toContain("仅收藏");
   });
 
   it("only shows a type filter for libraries that mix movies and series", async () => {
@@ -141,11 +150,12 @@ describe("LibraryPage filters", () => {
 
     await renderLibraryPage("/libraries/library-1");
     await waitForCards(1);
+    await openFilterPopover();
 
-    expect(container?.querySelector("[role='combobox'][aria-label='媒体类型']")).toBeNull();
+    expect(container?.querySelector("[role='group'][aria-label='媒体类型']")).toBeNull();
     expect(container?.querySelector("input[aria-label='年份']")).not.toBeNull();
-    expect(container?.querySelector("[role='combobox'][aria-label='观看状态']")).not.toBeNull();
-    expect(container?.querySelector("[role='combobox'][aria-label='收藏筛选']")).not.toBeNull();
+    expect(container?.querySelector("[role='group'][aria-label='观看状态']")).not.toBeNull();
+    expect(container?.querySelector("button[aria-label='收藏筛选']")).not.toBeNull();
   });
 
   it("writes the selected type and watch state into the URL and refetches from the first page", async () => {
@@ -174,7 +184,7 @@ describe("LibraryPage filters", () => {
       count: false,
     });
 
-    await chooseSelectOption("媒体类型", "SERIES");
+    await chooseFilterChip("type", "SERIES");
     await waitForCards(1);
 
     expect(locationSearch()).toContain("type=SERIES");
@@ -185,7 +195,7 @@ describe("LibraryPage filters", () => {
       count: false,
     });
 
-    await chooseSelectOption("观看状态", "UNPLAYED");
+    await chooseFilterChip("played", "UNPLAYED");
     await waitForCards(1);
 
     expect(locationSearch()).toContain("status=unplayed");
@@ -212,6 +222,7 @@ describe("LibraryPage filters", () => {
 
     await renderLibraryPage("/libraries/library-1");
     await waitForCards(1);
+    await openFilterPopover();
 
     const yearInput = container?.querySelector<HTMLInputElement>("input[aria-label='年份']");
     expect(yearInput).toBeTruthy();
@@ -248,6 +259,7 @@ describe("LibraryPage filters", () => {
 
     await renderLibraryPage("/libraries/library-1");
     await waitForCards(1);
+    await openFilterPopover();
 
     const yearInput = container?.querySelector<HTMLInputElement>("input[aria-label='年份']");
     expect(yearInput).toBeTruthy();
@@ -285,6 +297,7 @@ describe("LibraryPage filters", () => {
     await renderLibraryPage("/libraries/library-1?year=2024");
     await waitForCards(1);
     expect(libraryItems).toHaveBeenCalledTimes(1);
+    await openFilterPopover();
 
     const yearInput = container?.querySelector<HTMLInputElement>("input[aria-label='年份']");
     expect(yearInput?.value).toBe("2024");
@@ -321,8 +334,9 @@ describe("LibraryPage filters", () => {
       fields: "card",
       count: false,
     });
-    expect(container?.querySelector<HTMLInputElement>("input[aria-label='年份']")?.value).toBe("");
     expect(container?.querySelector("button[data-action='clear-library-filters']")).toBeNull();
+    await openFilterPopover();
+    expect(container?.querySelector<HTMLInputElement>("input[aria-label='年份']")?.value).toBe("");
   });
 
   it("keeps the filter toolbar and the year draft mounted while the filtered page loads", async () => {
@@ -346,6 +360,7 @@ describe("LibraryPage filters", () => {
 
     await renderLibraryPage("/libraries/library-1");
     await waitForCards(1);
+    await openFilterPopover();
 
     const yearInput = container?.querySelector<HTMLInputElement>("input[aria-label='年份']");
     expect(yearInput).toBeTruthy();
@@ -356,7 +371,7 @@ describe("LibraryPage filters", () => {
     expect(yearInput?.value).toBe("1999");
 
     // 筛选切换会换掉查询键，但新结果还在路上：工具条和年份草稿不能被卸载。
-    await chooseSelectOption("观看状态", "UNPLAYED");
+    await chooseFilterChip("played", "UNPLAYED");
 
     expect(calls).toBe(2);
     expect(container?.querySelector(".lux-library-filter-toolbar")).not.toBeNull();
@@ -424,6 +439,7 @@ describe("LibraryPage filters", () => {
     await renderLibraryPage("/libraries/home-videos?year=2024&status=played&favorite=1");
     await waitForCards(1);
 
+    expect(container?.querySelector("button[data-action='toggle-library-filters']")).toBeNull();
     expect(container?.querySelector(".lux-library-filter-toolbar")).toBeNull();
     expect(libraryItems).toHaveBeenCalledWith("home-videos", 1, undefined, {
       sortBy: "Name",
@@ -526,5 +542,41 @@ describe("LibraryPage filters", () => {
     await act(async () => {
       await vi.waitFor(() => expect(container?.textContent).toContain("没有符合筛选条件的内容"));
     });
+  });
+
+  it("removes a single active filter chip and closes the filter popover on Escape", async () => {
+    vi.spyOn(api, "libraries").mockResolvedValue({
+      libraries: [{ id: "library-1", name: "影视合集", kind: "MIXED" }],
+    });
+    const libraryItems = vi.spyOn(api, "libraryItems").mockResolvedValue({
+      items: [{ id: "movie-1", title: "示例电影", itemType: "MOVIE" }],
+      page: 1,
+      pageSize: 24,
+      total: 1,
+    });
+
+    await renderLibraryPage("/libraries/library-1?type=SERIES&favorite=1");
+    await waitForCards(1);
+
+    await openFilterPopover();
+    expect(container?.querySelector(".lux-library-filter-toolbar")).not.toBeNull();
+    await act(async () => {
+      document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+    });
+    expect(container?.querySelector(".lux-library-filter-toolbar")).toBeNull();
+
+    const removeFav = container?.querySelector<HTMLButtonElement>("button[data-remove-filter='favorite']");
+    expect(removeFav).toBeTruthy();
+    await act(async () => removeFav?.click());
+
+    await act(async () => {
+      await vi.waitFor(() => expect(libraryItems).toHaveBeenLastCalledWith("library-1", 1, "SERIES", {
+        sortBy: "Name",
+        sortOrder: "Ascending",
+        fields: "card",
+        count: false,
+      }));
+    });
+    expect(locationSearch()).toBe("?type=SERIES");
   });
 });

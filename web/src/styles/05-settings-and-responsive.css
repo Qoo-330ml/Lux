@@ -95,17 +95,20 @@
   .lux-section { margin-top: 38px; }
   :root { --lux-header-height: calc(74px + max(0px, calc(env(safe-area-inset-top) - 14px))); --lux-page-top: calc(98px + max(0px, calc(env(safe-area-inset-top) - 14px))); }
   .lux-page { width: 92%; }
-  .lux-page-heading { margin-bottom: 28px; }
-  .lux-page-heading h1 { font-size: 2.1rem; }
-  .lux-library-sort-toolbar { align-items: stretch; flex-direction: column; margin-top: -12px; }
-  .lux-library-filter-toolbar { align-items: stretch; flex-direction: column; gap: 8px; margin-top: -20px; }
-  .lux-library-filter-toolbar > .lux-button { min-height: var(--lux-button-height-touch); }
-  .lux-library-sort-control { justify-content: space-between; }
-  .lux-library-sort-control .lux-select { min-width: min(220px, 62vw); }
-  .lux-library-sort-control .lux-library-filter-year { width: min(220px, 62vw); min-height: var(--lux-button-height-touch); }
-  .lux-library-selection-toolbar { align-items: stretch; flex-wrap: wrap; gap: 8px; }
-  .lux-library-selection-toolbar > .lux-button { flex: 1 1 120px; min-width: 0; min-height: var(--lux-button-height-touch); }
-  .lux-library-selection-toolbar > span { flex: 1 1 100%; min-width: 0; overflow-wrap: anywhere; }
+  .lux-page-heading { margin-bottom: 20px; }
+  .lux-page-heading h1 { font-size: 2rem; }
+  .lux-browse-head-wrap { margin-bottom: 18px; }
+  .lux-browse-header { align-items: flex-start; gap: 10px; }
+  .lux-browse-controls { width: 100%; gap: 8px; }
+  .lux-sort-combo, .lux-browse-pill { min-height: var(--lux-button-height-touch); }
+  .lux-sort-combo-select .lux-select-trigger, .lux-sort-dir-btn { min-height: calc(var(--lux-button-height-touch) - 2px); height: calc(var(--lux-button-height-touch) - 2px); }
+  .lux-filter-anchor { position: static; }
+  .lux-library-filter-toolbar { left: 0; right: 0; width: 100%; padding: 16px; }
+  .lux-filter-chip { min-height: var(--lux-button-height-touch); }
+  .lux-library-filter-year { width: min(160px, 48vw); min-height: var(--lux-button-height-touch); }
+  .lux-library-selection-toolbar { align-items: stretch; flex-wrap: wrap; gap: 8px; padding: 12px; }
+  .lux-library-selection-actions { width: 100%; }
+  .lux-library-selection-actions > .lux-button { flex: 1 1 120px; min-width: 0; min-height: var(--lux-button-height-touch); }
   .lux-poster-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 25px 12px; }
   .lux-library-grid { grid-template-columns: 1fr; }
   .lux-search-panel { border-radius: 14px; flex-wrap: wrap; padding: 12px; }
