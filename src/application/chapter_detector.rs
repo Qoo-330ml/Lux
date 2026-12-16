@@ -525,10 +525,12 @@ impl ChapterDetectionService {
                     .push(item);
             }
             for (season_id, mut season_items) in by_season {
-                if let Some(context) = season_contexts.get(&season_id).cloned() {
+                if !remote_lookup && let Some(context) = season_contexts.get(&season_id).cloned() {
                     season_items.insert(0, context);
                 }
-                let next_context = season_items.last().cloned();
+                let next_context = (!remote_lookup)
+                    .then(|| season_items.last().cloned())
+                    .flatten();
                 for (start, end) in chapter_batch_ranges_with_limit(
                     season_items.len(),
                     if remote_lookup {
@@ -887,18 +889,11 @@ impl ChapterDetectionService {
             .saturating_mul(10_000_000)
             .min(duration_ticks);
         let credits_start_ticks = duration_ticks.saturating_sub(credits_window_ticks);
-        let intro = match self
-            .run_ffmpeg_fingerprint(&path, 0, intro_window_ticks)
-            .await
-        {
-            Ok(bytes) => bytes,
-            Err(error) => return SourceOutcome::failed_for_item(item, &error.to_string()),
-        };
-        let credits = match self
-            .run_ffmpeg_fingerprint(&path, credits_start_ticks, credits_window_ticks)
-            .await
-        {
-            Ok(bytes) => bytes,
+        let (intro, credits) = match tokio::try_join!(
+            self.run_ffmpeg_fingerprint(&path, 0, intro_window_ticks),
+            self.run_ffmpeg_fingerprint(&path, credits_start_ticks, credits_window_ticks),
+        ) {
+            Ok(pair) => pair,
             Err(error) => return SourceOutcome::failed_for_item(item, &error.to_string()),
         };
         SourceOutcome {
@@ -1481,18 +1476,21 @@ fn remote_lookup_episode(
 ) -> Option<ChapterLookupRpcEpisode> {
     let item_ids = provider_ids(item.provider_ids_json.as_deref());
     let series_ids = provider_ids(item.series_provider_ids_json.as_deref());
-    let tmdb_id = item_ids
+    // Online chapter sources (e.g. TheIntroDB) look up episodes by the parent series ID plus
+    // season/episode numbers, so prefer series_ids over episode-level provider_ids.
+    let tmdb_id = series_ids
         .tmdb
-        .or(series_ids.tmdb)
+        .or(item_ids.tmdb)
         .and_then(|value| value.parse::<i64>().ok())
         .filter(|value| (1..=2_000_000_000).contains(value));
-    let tvdb_id = item_ids
+    let tvdb_id = series_ids
         .tvdb
-        .or(series_ids.tvdb)
+        .or(item_ids.tvdb)
         .and_then(|value| value.parse::<i64>().ok())
         .filter(|value| (1..=2_000_000_000).contains(value));
-    let imdb_id = item_ids.imdb.or(series_ids.imdb).filter(|value| {
-        value.len() <= 32
+    let imdb_id = series_ids.imdb.or(item_ids.imdb).filter(|value| {
+        value.len() > 2
+            && value.len() <= 32
             && value.starts_with("tt")
             && value[2..]
                 .chars()
@@ -1876,6 +1874,30 @@ mod tests {
             provider_ids(Some(r#"{"tmdb":123}"#)).tmdb.as_deref(),
             Some("123")
         );
+    }
+
+    #[test]
+    fn remote_lookup_prefers_series_ids_over_episode_ids_and_rejects_bare_tt() {
+        let item = StoredChapterDetectionItem {
+            source_id: "source".to_owned(),
+            season_id: "season".to_owned(),
+            source_fingerprint: Some(vec![1]),
+            input_fingerprint: vec![1],
+            is_context: false,
+            intro_fingerprint: None,
+            credits_fingerprint: None,
+            duration_ticks: Some(1_800_000_000),
+            root_path: "/media".to_owned(),
+            relative_path: "episode.mkv".to_owned(),
+            provider_ids_json: Some(r#"{"Tmdb":"999999","Imdb":"tt"}"#.to_owned()),
+            series_provider_ids_json: Some(r#"{"Tmdb":"1396","Tvdb":"81189"}"#.to_owned()),
+            season_number: Some(1),
+            episode_number: Some(2),
+        };
+        let request = remote_lookup_episode(&item, "key".to_owned()).expect("lookup episode");
+        assert_eq!(request.tmdb_id, Some(1396));
+        assert_eq!(request.tvdb_id, Some(81189));
+        assert_eq!(request.imdb_id, None);
     }
 
     fn context_candidate(source_id: &str, season_id: &str) -> EligibleChapterDetectionSource {
