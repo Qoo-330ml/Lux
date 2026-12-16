@@ -465,6 +465,47 @@ impl Database {
         }))
     }
 
+    pub(crate) async fn plugin_host_media_source_for_item(
+        &self,
+        item_id: &str,
+        media_source_id: Option<&str>,
+    ) -> Result<Option<StoredPluginHostMediaSource>, StorageError> {
+        let Some(media_source_id) = media_source_id
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        else {
+            return self.plugin_host_primary_media_source(item_id).await;
+        };
+        let row: Option<PluginHostMediaSourceRow> = self
+            .query_as(
+                "SELECT ms.id AS source_id, ms.item_id,
+                        lr.canonical_path AS root_path, fe.relative_path
+                 FROM media_sources ms
+                 JOIN media_items mi ON mi.id = ms.item_id
+                 JOIN libraries l ON l.id = mi.library_id AND l.is_enabled = 1
+                 JOIN filesystem_entries fe ON fe.id = ms.filesystem_entry_id
+                 JOIN library_roots lr ON lr.id = fe.library_root_id
+                 WHERE mi.id = ?
+                   AND ms.id = ?
+                   AND mi.removed_at IS NULL
+                   AND mi.merged_into_item_id IS NULL
+                   AND fe.is_missing = 0
+                   AND ms.source_kind IN ('LOCAL_FILE', 'STRM_URL')
+                 LIMIT 1",
+            )
+            .bind(item_id)
+            .bind(media_source_id)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(self.sqlx_err())?;
+        Ok(row.map(|row| StoredPluginHostMediaSource {
+            source_id: row.source_id,
+            item_id: row.item_id,
+            root_path: row.root_path,
+            relative_path: row.relative_path,
+        }))
+    }
+
     pub(crate) async fn plugin_host_user_and_item_exist(
         &self,
         user_id: &str,

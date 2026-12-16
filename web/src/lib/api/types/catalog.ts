@@ -270,3 +270,45 @@ export type AdminMetadataCandidate = {
   expiresAt?: string | null;
   fieldDiffs: Array<{ field: string; current?: unknown; candidate?: unknown; provenance?: unknown }>;
 };
+
+export type ItemSubtitlePluginSummary = {
+  id: string;
+  name: string;
+  version: string;
+  description?: string | null;
+};
+
+export type ItemSubtitlePluginsResponse = {
+  plugins: ItemSubtitlePluginSummary[];
+};
+
+export type ItemSubtitleSearchCandidate = {
+  id: string;
+  title: string;
+  language: string;
+  format: string;
+  hearingImpaired?: boolean;
+  forced?: boolean;
+  score?: number | null;
+  downloads?: number | null;
+  provider?: string | null;
+  release?: string | null;
+};
+
+export type ItemSubtitleSearchResponse = {
+  pluginId: string;
+  candidates: ItemSubtitleSearchCandidate[];
+};
+
+export type ItemSubtitleDownloadResponse = {
+  pluginId: string;
+  itemId: string;
+  sourceId: string;
+  streamIndex: number;
+  language: string;
+  format: string;
+  bytes: number;
+  title?: string | null;
+  isDefault: boolean;
+  isForced: boolean;
+};

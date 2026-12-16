@@ -620,115 +620,34 @@ impl PluginHostApiHandler {
         params: Value,
     ) -> Result<Value, PluginRpcError> {
         let request: HostSidecarWriteSubtitleRequest = parse_params(params)?;
-        let item_id = validate_id("itemId", &request.item_id)?;
-        let language = normalize_subtitle_language(&request.language)?;
-        let format = normalize_subtitle_format(&request.format)?;
-        if request.content.is_empty()
-            || request.content.len() > MAX_SUBTITLE_BYTES
-            || request.content.as_bytes().contains(&0)
-        {
-            return Err(rpc_error(
-                "INVALID_PARAMS",
-                format!(
-                    "subtitle content must be non-empty UTF-8 within {MAX_SUBTITLE_BYTES} bytes"
-                ),
-            ));
-        }
-        let title = request
-            .title
-            .as_deref()
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-            .map(|value| {
-                if value.chars().count() > 128 || value.chars().any(char::is_control) {
-                    Err(rpc_error("INVALID_PARAMS", "subtitle title is invalid"))
-                } else {
-                    Ok(value.to_owned())
-                }
-            })
-            .transpose()?;
-
-        let source = self
-            .database
-            .plugin_host_primary_media_source(item_id)
-            .await
-            .map_err(|_| rpc_error("HOST_STORAGE_ERROR", "failed to resolve media source"))?
-            .ok_or_else(|| {
-                rpc_error("HOST_NOT_FOUND", "media item has no writable media source")
-            })?;
-
-        let (sidecar_abs, sidecar_rel) = resolve_safe_subtitle_sidecar_path(
-            &source.root_path,
-            &source.relative_path,
-            &language,
-            &format,
-            request.forced,
-        )
-        .await?;
-
-        let bytes = request.content.as_bytes();
-        write_file_atomically(
-            &sidecar_abs,
-            bytes,
-            AtomicWriteOptions {
-                temp_suffix: "subtitle.tmp",
-                reject_symlink_target: true,
+        let written = write_item_subtitle_sidecar(
+            &self.database,
+            SubtitleSidecarWriteInput {
+                item_id: &request.item_id,
+                media_source_id: None,
+                language: &request.language,
+                format: &request.format,
+                content: &request.content,
+                title: request.title.as_deref(),
+                is_default: request.default,
+                is_forced: request.forced,
                 overwrite: request.overwrite,
-                private_mode_0600: false,
-                require_parent_and_name: true,
             },
         )
         .await
-        .map_err(|error| match error {
-            AtomicWriteError::AlreadyExists(_) => rpc_error(
-                "HOST_CONFLICT",
-                "subtitle sidecar already exists (set overwrite=true to replace)",
-            ),
-            AtomicWriteError::SymlinkTarget(_) => {
-                rpc_error("HOST_UNSAFE_PATH", "subtitle target cannot be a symlink")
-            }
-            AtomicWriteError::InvalidPath(_) => {
-                rpc_error("HOST_UNSAFE_PATH", "subtitle sidecar path is invalid")
-            }
-            AtomicWriteError::Io { .. } => {
-                rpc_error("HOST_IO_ERROR", "failed to write subtitle sidecar")
-            }
-        })?;
-
-        let codec = subtitle_codec_for_format(&format);
-        let stream_index = self
-            .database
-            .plugin_host_upsert_external_subtitle(
-                &source.source_id,
-                &sidecar_rel,
-                codec,
-                Some(&language),
-                title.as_deref(),
-                request.default,
-                request.forced,
-            )
-            .await
-            .map_err(|_| rpc_error("HOST_STORAGE_ERROR", "failed to index subtitle sidecar"))?;
+        .map_err(SubtitleSidecarWriteError::into_rpc_error)?;
 
         info!(
             plugin_id = %plugin_id,
-            item_id = %item_id,
-            media_source_id = %source.source_id,
-            language = %language,
-            format = %format,
-            bytes = bytes.len(),
-            stream_index,
+            item_id = %written.item_id,
+            media_source_id = %written.media_source_id,
+            language = %written.language,
+            format = %written.format,
+            bytes = written.bytes,
+            stream_index = written.stream_index,
             "plugin wrote external subtitle via host.sidecar.writeSubtitle"
         );
-        to_result_value(HostSidecarWriteSubtitleResult {
-            ok: true,
-            item_id: item_id.to_owned(),
-            media_source_id: source.source_id,
-            language,
-            format,
-            bytes: bytes.len(),
-            stream_index,
-        })
+        to_result_value(written)
     }
 
     async fn sidecar_write_danmaku(
@@ -1219,6 +1138,149 @@ fn rpc_error(code: impl Into<String>, message: impl Into<String>) -> PluginRpcEr
         code: code.into(),
         message: message.into(),
     }
+}
+
+pub(crate) struct SubtitleSidecarWriteInput<'a> {
+    pub(crate) item_id: &'a str,
+    pub(crate) media_source_id: Option<&'a str>,
+    pub(crate) language: &'a str,
+    pub(crate) format: &'a str,
+    pub(crate) content: &'a str,
+    pub(crate) title: Option<&'a str>,
+    pub(crate) is_default: bool,
+    pub(crate) is_forced: bool,
+    pub(crate) overwrite: bool,
+}
+
+#[derive(Debug)]
+pub(crate) enum SubtitleSidecarWriteError {
+    InvalidParams(String),
+    NotFound(&'static str),
+    Conflict(&'static str),
+    UnsafePath(String),
+    Io(String),
+    Storage(&'static str),
+}
+
+impl SubtitleSidecarWriteError {
+    pub(crate) fn into_rpc_error(self) -> PluginRpcError {
+        match self {
+            Self::InvalidParams(message) => rpc_error("INVALID_PARAMS", message),
+            Self::NotFound(message) => rpc_error("HOST_NOT_FOUND", message),
+            Self::Conflict(message) => rpc_error("HOST_CONFLICT", message),
+            Self::UnsafePath(message) => rpc_error("HOST_UNSAFE_PATH", message),
+            Self::Io(message) => rpc_error("HOST_IO_ERROR", message),
+            Self::Storage(message) => rpc_error("HOST_STORAGE_ERROR", message),
+        }
+    }
+}
+
+pub(crate) async fn write_item_subtitle_sidecar(
+    database: &Database,
+    input: SubtitleSidecarWriteInput<'_>,
+) -> Result<HostSidecarWriteSubtitleResult, SubtitleSidecarWriteError> {
+    let item_id = validate_id("itemId", input.item_id)
+        .map_err(|err| SubtitleSidecarWriteError::InvalidParams(err.message))?;
+    let language = normalize_subtitle_language(input.language)
+        .map_err(|err| SubtitleSidecarWriteError::InvalidParams(err.message))?;
+    let format = normalize_subtitle_format(input.format)
+        .map_err(|err| SubtitleSidecarWriteError::InvalidParams(err.message))?;
+    if input.content.is_empty()
+        || input.content.len() > MAX_SUBTITLE_BYTES
+        || input.content.as_bytes().contains(&0)
+    {
+        return Err(SubtitleSidecarWriteError::InvalidParams(format!(
+            "subtitle content must be non-empty UTF-8 within {MAX_SUBTITLE_BYTES} bytes"
+        )));
+    }
+    let title = input
+        .title
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(|value| {
+            if value.chars().count() > 128 || value.chars().any(char::is_control) {
+                Err(SubtitleSidecarWriteError::InvalidParams(
+                    "subtitle title is invalid".to_owned(),
+                ))
+            } else {
+                Ok(value.to_owned())
+            }
+        })
+        .transpose()?;
+
+    let source = database
+        .plugin_host_media_source_for_item(item_id, input.media_source_id)
+        .await
+        .map_err(|_| SubtitleSidecarWriteError::Storage("failed to resolve media source"))?
+        .ok_or(SubtitleSidecarWriteError::NotFound(
+            "media item has no writable media source",
+        ))?;
+
+    let (sidecar_abs, sidecar_rel) = resolve_safe_subtitle_sidecar_path(
+        &source.root_path,
+        &source.relative_path,
+        &language,
+        &format,
+        input.is_forced,
+    )
+    .await
+    .map_err(|err| match err.code.as_str() {
+        "HOST_IO_ERROR" => SubtitleSidecarWriteError::Io(err.message),
+        "INVALID_PARAMS" => SubtitleSidecarWriteError::InvalidParams(err.message),
+        _ => SubtitleSidecarWriteError::UnsafePath(err.message),
+    })?;
+
+    let bytes = input.content.as_bytes();
+    write_file_atomically(
+        &sidecar_abs,
+        bytes,
+        AtomicWriteOptions {
+            temp_suffix: "subtitle.tmp",
+            reject_symlink_target: true,
+            overwrite: input.overwrite,
+            private_mode_0600: false,
+            require_parent_and_name: true,
+        },
+    )
+    .await
+    .map_err(|error| match error {
+        AtomicWriteError::AlreadyExists(_) => SubtitleSidecarWriteError::Conflict(
+            "subtitle sidecar already exists (set overwrite=true to replace)",
+        ),
+        AtomicWriteError::SymlinkTarget(_) => {
+            SubtitleSidecarWriteError::UnsafePath("subtitle target cannot be a symlink".to_owned())
+        }
+        AtomicWriteError::InvalidPath(_) => {
+            SubtitleSidecarWriteError::UnsafePath("subtitle sidecar path is invalid".to_owned())
+        }
+        AtomicWriteError::Io { .. } => {
+            SubtitleSidecarWriteError::Io("failed to write subtitle sidecar".to_owned())
+        }
+    })?;
+
+    let codec = subtitle_codec_for_format(&format);
+    let stream_index = database
+        .plugin_host_upsert_external_subtitle(
+            &source.source_id,
+            &sidecar_rel,
+            codec,
+            Some(&language),
+            title.as_deref(),
+            input.is_default,
+            input.is_forced,
+        )
+        .await
+        .map_err(|_| SubtitleSidecarWriteError::Storage("failed to index subtitle sidecar"))?;
+
+    Ok(HostSidecarWriteSubtitleResult {
+        ok: true,
+        item_id: item_id.to_owned(),
+        media_source_id: source.source_id,
+        language,
+        format,
+        bytes: bytes.len(),
+        stream_index,
+    })
 }
 
 /// Recursively strips sensitive keys before dispatching host events to external plugins.

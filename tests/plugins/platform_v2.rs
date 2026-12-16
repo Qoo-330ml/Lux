@@ -917,3 +917,213 @@ async fn v2_subtitle_slot_and_phase3_writeback_host_apis_end_to_end()
         .await?;
     Ok(())
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn v2_admin_subtitle_plugin_search_and_download_http_end_to_end()
+-> Result<(), Box<dyn std::error::Error>> {
+    let temp = tempfile::tempdir()?;
+    let config_dir = temp.path().join("config");
+    let media_root = temp.path().join("media");
+    tokio::fs::create_dir_all(&media_root).await?;
+    tokio::fs::write(media_root.join("Interstellar.2014.mkv"), b"dummy-video").await?;
+    seed_v2_subtitle_writeback_plugin(&config_dir).await?;
+
+    let config = Config {
+        http_addr: "127.0.0.1:8097".parse()?,
+        config_dir: config_dir.clone(),
+    };
+    let database = Database::connect(&config).await?;
+    let libraries = LibraryService::new(database.clone());
+    let library = libraries
+        .create_library("Movies", LibraryKind::Movie, false)
+        .await?;
+    libraries
+        .add_root(
+            library.id,
+            media_root.to_str().ok_or("non-utf8 media root")?,
+        )
+        .await?;
+    LibraryScanner::new(database.clone())
+        .scan_movie_library(library.id)
+        .await?;
+    let (base_url, server) = start_server(config).await?;
+    let client = reqwest::Client::new();
+    let (cookie, csrf) = setup_and_login_admin(&client, &base_url).await?;
+
+    let items_res = client
+        .get(format!("{base_url}/api/v1/libraries/{}/items", library.id))
+        .header(COOKIE, &cookie)
+        .send()
+        .await?;
+    assert_eq!(items_res.status(), 200);
+    let items_body: serde_json::Value = items_res.json().await?;
+    let item_id = items_body["items"][0]["id"]
+        .as_str()
+        .expect("scanned movie item id")
+        .to_owned();
+
+    // Before enabling any subtitle plugin, listing returns empty and search returns 409.
+    let empty_plugins: serde_json::Value = client
+        .get(format!(
+            "{base_url}/api/v1/admin/items/{item_id}/subtitles/plugins"
+        ))
+        .header(COOKIE, &cookie)
+        .send()
+        .await?
+        .json()
+        .await?;
+    assert_eq!(empty_plugins["plugins"].as_array().map(Vec::len), Some(0));
+
+    let no_plugin_search = client
+        .post(format!(
+            "{base_url}/api/v1/admin/items/{item_id}/subtitles/search"
+        ))
+        .header(COOKIE, &cookie)
+        .header("x-csrf-token", &csrf)
+        .json(&json!({ "query": "Interstellar", "languages": ["zh-CN"] }))
+        .send()
+        .await?;
+    assert_eq!(no_plugin_search.status(), 409);
+
+    // Install and enable the subtitle plugin with explicit Host API permission approval.
+    let install_res = client
+        .post(format!(
+            "{base_url}/api/v1/admin/plugins/org.example.subtitle-sync/install"
+        ))
+        .header(COOKIE, &cookie)
+        .header("x-csrf-token", &csrf)
+        .send()
+        .await?;
+    assert_eq!(install_res.status(), 201);
+
+    let enable_res = client
+        .patch(format!(
+            "{base_url}/api/v1/admin/plugins/org.example.subtitle-sync/enabled"
+        ))
+        .header(COOKIE, &cookie)
+        .header("x-csrf-token", &csrf)
+        .json(&json!({
+            "enabled": true,
+            "approveHostApi": [
+                "catalog.read",
+                "playback.read",
+                "playback.write",
+                "sidecar.subtitle.write",
+                "sidecar.danmaku.write",
+                "metadata.chapters.write",
+                "metadata.ratings.write"
+            ]
+        }))
+        .send()
+        .await?;
+    assert_eq!(enable_res.status(), 200);
+
+    // 1. Discover enabled subtitle plugins via HTTP API.
+    let list_res = client
+        .get(format!(
+            "{base_url}/api/v1/admin/items/{item_id}/subtitles/plugins"
+        ))
+        .header(COOKIE, &cookie)
+        .send()
+        .await?;
+    assert_eq!(list_res.status(), 200);
+    let list_body: serde_json::Value = list_res.json().await?;
+    assert_eq!(list_body["plugins"][0]["id"], "org.example.subtitle-sync");
+
+    // 2. Search subtitles via HTTP API (omitting pluginId auto-selects enabled subtitle plugin).
+    let search_res = client
+        .post(format!(
+            "{base_url}/api/v1/admin/items/{item_id}/subtitles/search"
+        ))
+        .header(COOKIE, &cookie)
+        .header("x-csrf-token", &csrf)
+        .json(&json!({
+            "query": "Interstellar",
+            "languages": ["zh-CN"]
+        }))
+        .send()
+        .await?;
+    assert_eq!(search_res.status(), 200);
+    let search_body: serde_json::Value = search_res.json().await?;
+    assert_eq!(search_body["pluginId"], "org.example.subtitle-sync");
+    assert_eq!(search_body["candidates"][0]["id"], "cand-zh-1");
+
+    // 3. Download and save subtitle sidecar atomically + index into media_streams.
+    let download_res = client
+        .post(format!(
+            "{base_url}/api/v1/admin/items/{item_id}/subtitles/download"
+        ))
+        .header(COOKIE, &cookie)
+        .header("x-csrf-token", &csrf)
+        .json(&json!({
+            "pluginId": "org.example.subtitle-sync",
+            "candidateId": "cand-zh-1",
+            "language": "zh-CN",
+            "format": "srt",
+            "title": "简体中文"
+        }))
+        .send()
+        .await?;
+    assert_eq!(download_res.status(), 200);
+    let download_body: serde_json::Value = download_res.json().await?;
+    assert_eq!(download_body["language"], "zh-cn");
+    assert_eq!(download_body["format"], "srt");
+    assert!(download_body["streamIndex"].as_i64().is_some());
+    let sidecar_path = media_root.join("Interstellar.2014.zh-cn.srt");
+    assert!(sidecar_path.exists());
+    let sidecar_text = tokio::fs::read_to_string(&sidecar_path).await?;
+    assert!(sidecar_text.contains("你好 Lux 字幕插件"));
+
+    // 4. Duplicate download without overwrite returns 409 Conflict; with overwrite succeeds.
+    let conflict_res = client
+        .post(format!(
+            "{base_url}/api/v1/admin/items/{item_id}/subtitles/download"
+        ))
+        .header(COOKIE, &cookie)
+        .header("x-csrf-token", &csrf)
+        .json(&json!({
+            "candidateId": "cand-zh-1",
+            "overwrite": false
+        }))
+        .send()
+        .await?;
+    assert_eq!(conflict_res.status(), 409);
+
+    let overwrite_res = client
+        .post(format!(
+            "{base_url}/api/v1/admin/items/{item_id}/subtitles/download"
+        ))
+        .header(COOKIE, &cookie)
+        .header("x-csrf-token", &csrf)
+        .json(&json!({
+            "candidateId": "cand-zh-1",
+            "overwrite": true
+        }))
+        .send()
+        .await?;
+    assert_eq!(overwrite_res.status(), 200);
+
+    // 5. Item detail now exposes the indexed external subtitle track.
+    let item_detail: serde_json::Value = client
+        .get(format!("{base_url}/api/v1/items/{item_id}"))
+        .header(COOKIE, &cookie)
+        .send()
+        .await?
+        .json()
+        .await?;
+    let streams = item_detail["mediaSources"][0]["streams"]
+        .as_array()
+        .expect("media source streams");
+    assert!(
+        streams.iter().any(|stream| {
+            stream["type"] == "SUBTITLE"
+                && stream["isExternal"] == true
+                && stream["language"] == "zh-cn"
+        }),
+        "downloaded sidecar subtitle should be indexed in item detail streams: {streams:?}"
+    );
+
+    server.abort();
+    Ok(())
+}

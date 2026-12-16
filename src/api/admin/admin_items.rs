@@ -7,6 +7,18 @@ pub(super) fn api_routes() -> Router<ReadyAppState> {
             post(admin_start_item_scan),
         )
         .route(
+            "/api/v1/admin/items/{item_id}/subtitles/plugins",
+            get(admin_list_item_subtitle_plugins),
+        )
+        .route(
+            "/api/v1/admin/items/{item_id}/subtitles/search",
+            post(admin_search_item_subtitles),
+        )
+        .route(
+            "/api/v1/admin/items/{item_id}/subtitles/download",
+            post(admin_download_item_subtitle),
+        )
+        .route(
             "/api/v1/admin/items/{item_id}/subtitles/{stream_index}",
             patch(admin_update_item_subtitle),
         )
@@ -490,6 +502,431 @@ pub(crate) async fn admin_unmerge_items(
         "restoredItemIds": result.restored_item_ids,
         "restoredSourceCount": result.restored_source_count,
         "userStateRestored": false,
+    }))
+    .into_response()
+}
+
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct AdminSubtitleSearchRequest {
+    #[serde(default)]
+    pub(crate) plugin_id: Option<String>,
+    #[serde(default)]
+    pub(crate) query: Option<String>,
+    #[serde(default)]
+    pub(crate) languages: Vec<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct AdminSubtitleDownloadRequest {
+    #[serde(default)]
+    pub(crate) plugin_id: Option<String>,
+    pub(crate) candidate_id: String,
+    #[serde(default)]
+    pub(crate) source_id: Option<String>,
+    #[serde(default)]
+    pub(crate) language: Option<String>,
+    #[serde(default)]
+    pub(crate) format: Option<String>,
+    #[serde(default)]
+    pub(crate) title: Option<String>,
+    #[serde(default)]
+    pub(crate) is_default: bool,
+    #[serde(default)]
+    pub(crate) is_forced: Option<bool>,
+    #[serde(default)]
+    pub(crate) overwrite: bool,
+}
+
+fn parse_provider_ids_map(raw: Option<&str>) -> std::collections::BTreeMap<String, String> {
+    let Some(raw) = raw.map(str::trim).filter(|value| !value.is_empty()) else {
+        return std::collections::BTreeMap::new();
+    };
+    let Ok(serde_json::Value::Object(map)) = serde_json::from_str::<serde_json::Value>(raw) else {
+        return std::collections::BTreeMap::new();
+    };
+    let mut provider_ids = std::collections::BTreeMap::new();
+    for (key, value) in map {
+        let key = key.trim();
+        let Some(val) = value.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        if !key.is_empty() && key.len() <= 64 && val.len() <= 128 {
+            provider_ids.insert(key.to_owned(), val.to_owned());
+        }
+    }
+    provider_ids
+}
+
+fn subtitle_plugin_error_response(headers: &HeaderMap, error: PluginServiceError) -> Response {
+    match error {
+        PluginServiceError::UnknownPlugin(_) => api_error(
+            headers,
+            StatusCode::NOT_FOUND,
+            lux::ApiErrorCode::NotFound,
+            "字幕插件不存在",
+        )
+        .into_response(),
+        PluginServiceError::Unavailable(_) | PluginServiceError::Unsupported(_) => api_error(
+            headers,
+            StatusCode::CONFLICT,
+            lux::ApiErrorCode::InvalidRequest,
+            "没有已启用的字幕插件，请先在插件管理中安装并启用字幕插件",
+        )
+        .into_response(),
+        PluginServiceError::InvalidRequest(message) => api_error(
+            headers,
+            StatusCode::BAD_REQUEST,
+            lux::ApiErrorCode::InvalidRequest,
+            message,
+        )
+        .into_response(),
+        PluginServiceError::InvalidConfig => api_error(
+            headers,
+            StatusCode::BAD_REQUEST,
+            lux::ApiErrorCode::InvalidRequest,
+            "字幕插件配置或请求参数无效",
+        )
+        .into_response(),
+        PluginServiceError::InvalidResponse => api_error(
+            headers,
+            StatusCode::BAD_GATEWAY,
+            lux::ApiErrorCode::PluginUnavailable,
+            "字幕插件返回了无效结果",
+        )
+        .into_response(),
+        PluginServiceError::Runtime(_) => api_error(
+            headers,
+            StatusCode::BAD_GATEWAY,
+            lux::ApiErrorCode::PluginUnavailable,
+            "调用字幕插件失败，请查看插件日志或稍后重试",
+        )
+        .into_response(),
+        _ => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+    }
+}
+
+pub(crate) async fn admin_list_item_subtitle_plugins(
+    headers: HeaderMap,
+    Path(item_id): Path<String>,
+    State(state): State<ReadyAppState>,
+) -> Response {
+    if let Err(response) = require_admin(&headers, &state, false).await {
+        return *response;
+    }
+    if item_id.parse::<crate::domain::ids::ItemId>().is_err() {
+        return api_error(
+            &headers,
+            StatusCode::BAD_REQUEST,
+            lux::ApiErrorCode::InvalidRequest,
+            "媒体条目 ID 无效",
+        )
+        .into_response();
+    }
+    let plugins = match state.plugins().list_subtitle_plugins().await {
+        Ok(plugins) => plugins,
+        Err(error) => return subtitle_plugin_error_response(&headers, error),
+    };
+    let items = plugins
+        .into_iter()
+        .map(|plugin| {
+            json!({
+                "id": plugin.id,
+                "name": plugin.name,
+                "version": plugin.version,
+                "description": plugin.description,
+            })
+        })
+        .collect::<Vec<_>>();
+    Json(json!({ "plugins": items })).into_response()
+}
+
+pub(crate) async fn admin_search_item_subtitles(
+    headers: HeaderMap,
+    Path(item_id): Path<String>,
+    State(state): State<ReadyAppState>,
+    Json(request): Json<AdminSubtitleSearchRequest>,
+) -> Response {
+    if let Err(response) = require_admin(&headers, &state, true).await {
+        return *response;
+    }
+    if item_id.parse::<crate::domain::ids::ItemId>().is_err() {
+        return api_error(
+            &headers,
+            StatusCode::BAD_REQUEST,
+            lux::ApiErrorCode::InvalidRequest,
+            "媒体条目 ID 无效",
+        )
+        .into_response();
+    }
+    if request
+        .query
+        .as_deref()
+        .is_some_and(|value| value.chars().count() > 256)
+        || request.languages.len() > 8
+        || request
+            .languages
+            .iter()
+            .any(|lang| lang.trim().chars().count() > 16)
+    {
+        return api_error(
+            &headers,
+            StatusCode::BAD_REQUEST,
+            lux::ApiErrorCode::InvalidRequest,
+            "字幕搜索参数无效",
+        )
+        .into_response();
+    }
+    let item = match state.database().plugin_host_get_item(&item_id).await {
+        Ok(Some(item)) => item,
+        Ok(None) => {
+            return api_error(
+                &headers,
+                StatusCode::NOT_FOUND,
+                lux::ApiErrorCode::NotFound,
+                "媒体条目不存在",
+            )
+            .into_response();
+        }
+        Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+    };
+    let plugin_id = match state
+        .plugins()
+        .resolve_subtitle_plugin_id(request.plugin_id.as_deref())
+        .await
+    {
+        Ok(plugin_id) => plugin_id,
+        Err(error) => return subtitle_plugin_error_response(&headers, error),
+    };
+    let title = request
+        .query
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| item.title.clone());
+    let languages = request
+        .languages
+        .into_iter()
+        .map(|lang| lang.trim().to_owned())
+        .filter(|lang| !lang.is_empty())
+        .collect::<Vec<_>>();
+    let rpc_request = crate::application::plugin_protocol::SubtitleSearchRpcRequest {
+        item_id: item.id,
+        item_type: item.item_type,
+        title,
+        original_title: item.original_title,
+        year: item.production_year,
+        season_number: item.season_number,
+        episode_number: item.episode_number,
+        languages,
+        provider_ids: parse_provider_ids_map(item.provider_ids_json.as_deref()),
+        duration_seconds: item
+            .runtime_ticks
+            .filter(|&ticks| ticks > 0)
+            .map(|ticks| ticks / 10_000_000),
+    };
+    let result = match state
+        .plugins()
+        .search_subtitles(&plugin_id, rpc_request)
+        .await
+    {
+        Ok(result) => result,
+        Err(error) => return subtitle_plugin_error_response(&headers, error),
+    };
+    Json(json!({
+        "pluginId": plugin_id,
+        "candidates": result.candidates,
+    }))
+    .into_response()
+}
+
+pub(crate) async fn admin_download_item_subtitle(
+    headers: HeaderMap,
+    Path(item_id): Path<String>,
+    State(state): State<ReadyAppState>,
+    Json(request): Json<AdminSubtitleDownloadRequest>,
+) -> Response {
+    if let Err(response) = require_admin(&headers, &state, true).await {
+        return *response;
+    }
+    if item_id.parse::<crate::domain::ids::ItemId>().is_err()
+        || request.candidate_id.trim().is_empty()
+        || request.candidate_id.chars().count() > 256
+        || request
+            .source_id
+            .as_deref()
+            .is_some_and(|value| value.chars().count() > 128)
+        || request
+            .title
+            .as_deref()
+            .is_some_and(|value| value.chars().count() > 128)
+        || request
+            .language
+            .as_deref()
+            .is_some_and(|value| value.chars().count() > 16)
+    {
+        return api_error(
+            &headers,
+            StatusCode::BAD_REQUEST,
+            lux::ApiErrorCode::InvalidRequest,
+            "字幕下载参数无效",
+        )
+        .into_response();
+    }
+    match state.database().plugin_host_get_item(&item_id).await {
+        Ok(Some(_)) => {}
+        Ok(None) => {
+            return api_error(
+                &headers,
+                StatusCode::NOT_FOUND,
+                lux::ApiErrorCode::NotFound,
+                "媒体条目不存在",
+            )
+            .into_response();
+        }
+        Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+    }
+    let plugin_id = match state
+        .plugins()
+        .resolve_subtitle_plugin_id(request.plugin_id.as_deref())
+        .await
+    {
+        Ok(plugin_id) => plugin_id,
+        Err(error) => return subtitle_plugin_error_response(&headers, error),
+    };
+    let downloaded = match state
+        .plugins()
+        .download_subtitle(
+            &plugin_id,
+            crate::application::plugin_protocol::SubtitleDownloadRpcRequest {
+                candidate_id: request.candidate_id.trim().to_owned(),
+                language: request
+                    .language
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+                    .map(str::to_owned),
+                format: request
+                    .format
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+                    .map(str::to_owned),
+            },
+        )
+        .await
+    {
+        Ok(downloaded) => downloaded,
+        Err(error) => return subtitle_plugin_error_response(&headers, error),
+    };
+
+    let title = request
+        .title
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .or_else(|| {
+            downloaded
+                .title
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+        });
+    let is_forced = request.is_forced.unwrap_or(downloaded.forced);
+    let written = match crate::application::plugins::host_api::write_item_subtitle_sidecar(
+        state.database(),
+        crate::application::plugins::host_api::SubtitleSidecarWriteInput {
+            item_id: &item_id,
+            media_source_id: request.source_id.as_deref(),
+            language: &downloaded.language,
+            format: &downloaded.format,
+            content: &downloaded.content,
+            title,
+            is_default: request.is_default,
+            is_forced,
+            overwrite: request.overwrite,
+        },
+    )
+    .await
+    {
+        Ok(written) => written,
+        Err(crate::application::plugins::host_api::SubtitleSidecarWriteError::InvalidParams(
+            message,
+        )) => {
+            return api_error(
+                &headers,
+                StatusCode::BAD_REQUEST,
+                lux::ApiErrorCode::InvalidRequest,
+                &message,
+            )
+            .into_response();
+        }
+        Err(crate::application::plugins::host_api::SubtitleSidecarWriteError::NotFound(_)) => {
+            return api_error(
+                &headers,
+                StatusCode::NOT_FOUND,
+                lux::ApiErrorCode::NotFound,
+                "未找到可写入外挂字幕的媒体文件版本",
+            )
+            .into_response();
+        }
+        Err(crate::application::plugins::host_api::SubtitleSidecarWriteError::Conflict(_)) => {
+            return api_error(
+                &headers,
+                StatusCode::CONFLICT,
+                lux::ApiErrorCode::InvalidRequest,
+                "同语言外挂字幕文件已存在，请勾选覆盖已有文件后重试",
+            )
+            .into_response();
+        }
+        Err(crate::application::plugins::host_api::SubtitleSidecarWriteError::UnsafePath(_)) => {
+            return api_error(
+                &headers,
+                StatusCode::FORBIDDEN,
+                lux::ApiErrorCode::PermissionDenied,
+                "字幕旁车写入路径超出媒体库允许范围",
+            )
+            .into_response();
+        }
+        Err(
+            crate::application::plugins::host_api::SubtitleSidecarWriteError::Io(_)
+            | crate::application::plugins::host_api::SubtitleSidecarWriteError::Storage(_),
+        ) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+    };
+
+    record_audit_event(
+        &state,
+        &headers,
+        "SUBTITLE_DOWNLOADED",
+        Some("media_stream"),
+        Some(&format!(
+            "{}:{}",
+            written.media_source_id, written.stream_index
+        )),
+        &json!({
+            "itemId": item_id,
+            "pluginId": plugin_id,
+            "language": written.language,
+            "format": written.format,
+            "bytes": written.bytes,
+        })
+        .to_string(),
+    )
+    .await;
+
+    Json(json!({
+        "pluginId": plugin_id,
+        "itemId": written.item_id,
+        "sourceId": written.media_source_id,
+        "streamIndex": written.stream_index,
+        "language": written.language,
+        "format": written.format,
+        "bytes": written.bytes,
+        "title": title,
+        "isDefault": request.is_default,
+        "isForced": is_forced,
     }))
     .into_response()
 }

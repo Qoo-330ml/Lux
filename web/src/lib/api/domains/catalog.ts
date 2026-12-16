@@ -11,6 +11,9 @@ import type {
   ItemMetadata,
   ItemImagesResponse,
   ItemImageSelectResponse,
+  ItemSubtitleDownloadResponse,
+  ItemSubtitlePluginsResponse,
+  ItemSubtitleSearchResponse,
   ImageSearchResponse,
   MetadataFieldName,
   PageResponse,
@@ -274,6 +277,52 @@ export class CatalogApiClient extends AuthApiClient {
       method: "PATCH",
       body: JSON.stringify(input),
     });
+  }
+
+  itemSubtitlePlugins(itemId: string) {
+    return this.request<ItemSubtitlePluginsResponse>(
+      `/api/v1/admin/items/${encodeURIComponent(itemId)}/subtitles/plugins`,
+    );
+  }
+
+  searchItemSubtitles(
+    itemId: string,
+    input: {
+      pluginId?: string;
+      query?: string;
+      languages?: string[];
+    } = {},
+  ) {
+    return this.request<ItemSubtitleSearchResponse>(
+      `/api/v1/admin/items/${encodeURIComponent(itemId)}/subtitles/search`,
+      {
+        method: "POST",
+        body: JSON.stringify(input),
+      },
+    );
+  }
+
+  downloadItemSubtitle(
+    itemId: string,
+    input: {
+      pluginId?: string;
+      candidateId: string;
+      sourceId?: string;
+      language?: string;
+      format?: string;
+      title?: string;
+      isDefault?: boolean;
+      isForced?: boolean;
+      overwrite?: boolean;
+    },
+  ) {
+    return this.request<ItemSubtitleDownloadResponse>(
+      `/api/v1/admin/items/${encodeURIComponent(itemId)}/subtitles/download`,
+      {
+        method: "POST",
+        body: JSON.stringify(input),
+      },
+    );
   }
 
   deleteItem(itemId: string, sourceId?: string) {

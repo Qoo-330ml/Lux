@@ -1838,6 +1838,22 @@ impl PluginService {
         Ok(views)
     }
 
+    pub async fn resolve_subtitle_plugin_id(
+        &self,
+        plugin_id: Option<&str>,
+    ) -> Result<String, PluginServiceError> {
+        if let Some(plugin_id) = plugin_id.map(str::trim).filter(|value| !value.is_empty()) {
+            let plugin = self.require_enabled_subtitle_plugin(plugin_id).await?;
+            return Ok(plugin.manifest.id);
+        }
+        let plugins = self.list_subtitle_plugins().await?;
+        plugins
+            .into_iter()
+            .next()
+            .map(|plugin| plugin.id)
+            .ok_or_else(|| PluginServiceError::Unavailable("no enabled subtitle plugin".to_owned()))
+    }
+
     pub async fn search_subtitles(
         &self,
         plugin_id: &str,

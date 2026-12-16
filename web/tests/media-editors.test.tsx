@@ -274,4 +274,118 @@ describe("media editors", () => {
     expect(state).toContain("返回了海报");
     expect(state).toContain("换一个提供徽标的刮削器");
   });
+
+  it("searches and downloads online subtitles via enabled subtitle plugins in MediaSubtitleEditor", async () => {
+    const listPlugins = vi.spyOn(api, "itemSubtitlePlugins").mockResolvedValue({
+      plugins: [
+        { id: "org.example.subtitle-sync", name: "示例字幕源", version: "1.0.0", description: "测试字幕源" },
+      ],
+    });
+    const searchSubtitles = vi.spyOn(api, "searchItemSubtitles").mockResolvedValue({
+      pluginId: "org.example.subtitle-sync",
+      candidates: [
+        {
+          id: "cand-zh-1",
+          title: "星际穿越.2014.简体中文",
+          language: "zh-CN",
+          format: "srt",
+          score: 0.96,
+          provider: "ExampleSubs",
+        },
+      ],
+    });
+    const downloadSubtitle = vi.spyOn(api, "downloadItemSubtitle").mockResolvedValue({
+      pluginId: "org.example.subtitle-sync",
+      itemId: "item-1",
+      sourceId: "source-1",
+      streamIndex: 3,
+      language: "zh-cn",
+      format: "srt",
+      bytes: 64,
+      title: "星际穿越.2014.简体中文",
+      isDefault: false,
+      isForced: false,
+    });
+    const onSaved = vi.fn();
+
+    container = document.createElement("div");
+    document.body.append(container);
+    root = createRoot(container);
+
+    await act(async () => {
+      root.render(
+        <MediaSubtitleEditor
+          item={{
+            id: "item-1",
+            title: "星际穿越",
+            mediaSources: [{ id: "source-1", isDefault: true, streams: [] }],
+          }}
+          onClose={() => undefined}
+          onSaved={onSaved}
+        />,
+      );
+    });
+
+    const searchTab = [...container.querySelectorAll<HTMLButtonElement>('[role="tab"]')]
+      .find((button) => button.textContent?.includes("在线搜索字幕"));
+    await act(async () => searchTab?.click());
+    await act(async () => await Promise.resolve());
+
+    expect(listPlugins).toHaveBeenCalledWith("item-1");
+    expect(container.textContent).toContain("示例字幕源");
+
+    await act(async () => {
+      container.querySelector<HTMLFormElement>("#subtitle-search-form")?.requestSubmit();
+    });
+    await act(async () => await Promise.resolve());
+
+    expect(searchSubtitles).toHaveBeenCalledWith("item-1", {
+      pluginId: "org.example.subtitle-sync",
+      query: "星际穿越",
+      languages: ["zh-CN", "en"],
+    });
+    expect(container.textContent).toContain("星际穿越.2014.简体中文");
+
+    const downloadButton = [...container.querySelectorAll<HTMLButtonElement>("button")]
+      .find((button) => button.textContent?.includes("下载并保存"));
+    await act(async () => downloadButton?.click());
+    await act(async () => await Promise.resolve());
+
+    expect(downloadSubtitle).toHaveBeenCalledWith("item-1", {
+      pluginId: "org.example.subtitle-sync",
+      candidateId: "cand-zh-1",
+      sourceId: "source-1",
+      language: "zh-CN",
+      format: "srt",
+      title: "星际穿越.2014.简体中文",
+      isForced: undefined,
+      overwrite: false,
+    });
+    expect(onSaved).toHaveBeenCalledTimes(1);
+    expect(container.textContent).toContain("已保存外挂字幕（zh-cn · SRT）");
+  });
+
+  it("explains how to enable a subtitle plugin when none is active", async () => {
+    vi.spyOn(api, "itemSubtitlePlugins").mockResolvedValue({ plugins: [] });
+
+    container = document.createElement("div");
+    document.body.append(container);
+    root = createRoot(container);
+
+    await act(async () => {
+      root.render(
+        <MediaSubtitleEditor
+          item={{ id: "item-1", title: "示例电影", mediaSources: [] }}
+          onClose={() => undefined}
+        />,
+      );
+    });
+
+    const searchTab = [...container.querySelectorAll<HTMLButtonElement>('[role="tab"]')]
+      .find((button) => button.textContent?.includes("在线搜索字幕"));
+    await act(async () => searchTab?.click());
+    await act(async () => await Promise.resolve());
+
+    expect(container.textContent).toContain("当前没有已启用的字幕插件");
+  });
 });
