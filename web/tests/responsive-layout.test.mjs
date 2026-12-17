@@ -99,11 +99,11 @@ test("the fixed header softens scrolling content behind its gradient", () => {
   assert.match(veil, /-webkit-backdrop-filter:\s*blur\(18px\)/);
 });
 
-test("the header blur fades below the toolbar instead of ending on a hard edge", () => {
+test("the header blur fades within the header-to-page gutter without blurring initial content", () => {
   const fade = rule(".lux-header::before");
 
   assert.match(fade, /inset:\s*0\s+0\s+auto/);
-  assert.match(fade, /height:\s*calc\(100%\s*\+\s*clamp\(40px,\s*4vw,\s*64px\)\)/);
+  assert.match(fade, /height:\s*calc\(100%\s*\+\s*24px\)/);
   assert.match(fade, /backdrop-filter:\s*blur\(18px\)/);
   assert.match(fade, /mask-image:\s*linear-gradient\(/);
   assert.match(fade, /pointer-events:\s*none/);
@@ -131,12 +131,15 @@ test("mobile task activity popover stays inside the viewport and wraps its conte
   assert.match(actionRule, /flex-wrap:\s*wrap/);
 });
 
-test("mobile person details use the same horizontal page gutter", () => {
+test("person details reserve top page clearance below the fixed header on desktop and mobile", () => {
+  const basePersonRule = rule(".lux-person-detail-page");
   const mobileStyles = mediaStyles("@media (max-width: 700px)");
   const personRule = mobileStyles.match(/\.lux-person-detail-page\s*\{([^}]*)\}/)?.[1] ?? "";
 
+  assert.match(basePersonRule, /padding:\s*var\(--lux-page-top\)\s+0\s+84px/);
   assert.match(personRule, /width:\s*92%/);
   assert.match(personRule, /box-sizing:\s*border-box/);
+  assert.doesNotMatch(personRule, /padding-top:\s*0/);
 });
 
 test("touch media cards expose their action controls", () => {
