@@ -678,12 +678,14 @@ impl ScheduledTaskService {
             .create_configured_jobs()
             .await
             .map_err(ScheduledTaskError::Danmaku)?;
-        for job in &jobs {
+        let job_ids: Vec<String> = jobs.iter().map(|job| job.id.clone()).collect();
+        if !job_ids.is_empty() {
             let worker = service.clone();
-            let job_id = job.id.clone();
             tokio::spawn(async move {
-                if let Err(error) = worker.run(&job_id).await {
-                    tracing::error!(%error, job_id = %job_id, "scheduled danmaku match stopped");
+                for job_id in job_ids {
+                    if let Err(error) = worker.run(&job_id).await {
+                        tracing::error!(%error, job_id = %job_id, "scheduled danmaku match stopped");
+                    }
                 }
             });
         }

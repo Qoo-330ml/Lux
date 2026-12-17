@@ -230,6 +230,13 @@ impl ScraperProvider {
         }
     }
 
+    pub fn supports_item_type(&self, item_type: &str) -> bool {
+        match self {
+            Self::Adapter(_) => true,
+            Self::Generic(client) => client.supports_item_type(item_type),
+        }
+    }
+
     pub(crate) fn with_resource_metrics(self, resources: ResourceMetrics) -> Self {
         match self {
             Self::Adapter(adapter) => {
@@ -1309,6 +1316,7 @@ pub struct ScraperPluginClient {
     plugin_id: String,
     provider_key: String,
     aliases: Vec<String>,
+    supported_item_types: Vec<String>,
     capability_cache: Arc<OnceCell<Option<Vec<String>>>>,
     response_cache: ProviderResponseCache,
     resources: Option<ResourceMetrics>,
@@ -1332,10 +1340,30 @@ impl ScraperPluginClient {
             plugin_id: plugin_id.into(),
             provider_key: provider_key.into(),
             aliases,
+            supported_item_types: Vec::new(),
             capability_cache,
             response_cache,
             resources: None,
         }
+    }
+
+    pub(crate) fn with_supported_item_types(mut self, supported_item_types: Vec<String>) -> Self {
+        self.supported_item_types = supported_item_types;
+        self
+    }
+
+    pub fn supported_item_types(&self) -> &[String] {
+        &self.supported_item_types
+    }
+
+    pub fn supports_item_type(&self, item_type: &str) -> bool {
+        if self.supported_item_types.is_empty() {
+            return true;
+        }
+        let item_type = item_type.trim();
+        self.supported_item_types
+            .iter()
+            .any(|supported| supported.eq_ignore_ascii_case(item_type))
     }
 
     pub fn plugin_id(&self) -> &str {
@@ -1460,9 +1488,12 @@ impl ScraperPluginClient {
                 }
                 CacheLookup::Negative => {
                     self.record_metadata_call(method, true, started);
-                    return Err(ScraperError::Provider(
-                        "cached scraper result was not found".to_owned(),
-                    ));
+                    return Err(ScraperError::Plugin(PluginServiceError::Runtime(
+                        crate::application::plugin_runtime::PluginRuntimeError::Plugin {
+                            code: "PLUGIN_PROVIDER_NOT_FOUND".to_owned(),
+                            message: "cached scraper result was not found".to_owned(),
+                        },
+                    )));
                 }
                 CacheLookup::Wait(waiter) => waiter.await,
                 CacheLookup::Owner(owner) => break owner,
@@ -1579,6 +1610,12 @@ pub struct ResolvedScraper {
     pub scraper_id: String,
     pub role: LibraryScraperRole,
     pub provider: ScraperProvider,
+}
+
+impl ResolvedScraper {
+    pub fn supports_item_type(&self, item_type: &str) -> bool {
+        self.provider.supports_item_type(item_type)
+    }
 }
 
 impl ScraperResolver {

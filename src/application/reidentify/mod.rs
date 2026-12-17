@@ -1113,6 +1113,25 @@ fn recoverable_scraper_attempt(error: &MetadataReidentifyError) -> bool {
     )
 }
 
+/// True when a backup/supplemental scraper reported a normal "not found" miss (for example
+/// `PLUGIN_PROVIDER_NOT_FOUND` or `NoCandidate`) rather than an outage or protocol error.
+fn is_provider_not_found_attempt(error: &MetadataReidentifyError) -> bool {
+    match error {
+        MetadataReidentifyError::NoCandidate => true,
+        MetadataReidentifyError::Scraper(error)
+        | MetadataReidentifyError::Candidate(MetadataCandidateError::Scraper(error)) => {
+            ScraperFailureCause::from_error(error) == ScraperFailureCause::UpstreamNotFound
+        }
+        MetadataReidentifyError::Candidate(MetadataCandidateError::ScraperFailed(failures)) => {
+            !failures.is_empty()
+                && failures
+                    .iter()
+                    .all(|failure| failure.cause == ScraperFailureCause::UpstreamNotFound)
+        }
+        _ => false,
+    }
+}
+
 fn unix_now() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)

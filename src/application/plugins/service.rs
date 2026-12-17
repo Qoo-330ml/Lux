@@ -54,7 +54,7 @@ impl PluginService {
             .with_network_proxy_url(proxy_url.clone())
             .with_proxy_bypass(proxy_bypass)
             .with_host_rpc_handler(host_api_handler);
-        let danmaku_call_timeout = supervisor.call_timeout();
+        let danmaku_call_timeout = Duration::from_secs(60).max(supervisor.call_timeout());
         let store = PluginStore::new(config_dir.clone(), proxy_url).ok();
         Self {
             database,
@@ -1855,7 +1855,7 @@ impl PluginService {
         params: Value,
     ) -> Result<Value, PluginServiceError> {
         self.supervisor
-            .call_isolated_with_timeout(plugin_id, method, params, self.danmaku_call_timeout)
+            .call_with_timeout(plugin_id, method, params, self.danmaku_call_timeout)
             .await
             .map_err(|error| {
                 if error.is_oversized_response() {
@@ -3151,9 +3151,10 @@ impl PluginService {
         }
         let params =
             serde_json::to_value(&request).map_err(|_| PluginServiceError::InvalidResponse)?;
+        let timeout = Duration::from_secs(60).max(self.supervisor.call_timeout());
         let value = self
             .supervisor
-            .call_isolated(plugin_id, CHAPTER_LOOKUP_METHOD, params)
+            .call_with_timeout(plugin_id, CHAPTER_LOOKUP_METHOD, params, timeout)
             .await
             .map_err(PluginServiceError::Runtime)?;
         let result: ChapterLookupRpcResult =
@@ -3187,6 +3188,10 @@ impl PluginService {
             .get(&plugin_id)
             .map(|plugin| plugin.manifest.aliases.clone())
             .unwrap_or_default();
+        let supported_item_types = catalog
+            .get(&plugin_id)
+            .map(|plugin| plugin.manifest.supported_item_types.clone())
+            .unwrap_or_default();
         Ok(
             crate::application::scraper::ScraperPluginClient::new_with_provider_key_and_capabilities(
                 self.clone(),
@@ -3195,7 +3200,8 @@ impl PluginService {
                 aliases,
                 capabilities,
                 self.provider_cache(),
-            ),
+            )
+            .with_supported_item_types(supported_item_types),
         )
     }
 

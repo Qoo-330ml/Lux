@@ -424,28 +424,34 @@ impl MetadataCandidateService {
                     crate::application::scraper::ScraperItemType::Movie
                         | crate::application::scraper::ScraperItemType::Series
                 ) {
-                if let Ok(bundle) = scraper
+                match scraper
                     .bundle_generic(ScraperGetRequest::new(item_type, provider_id, "zh-CN"))
                     .await
                 {
-                    let meta = bundle.metadata.clone();
-                    (Some(bundle), Some(meta))
-                } else if plan.needs_metadata || plan == MetadataRequestPlan::full() {
-                    (
-                        None,
-                        Some(
-                            scraper
-                                .get_generic(ScraperGetRequest::new(
-                                    item_type,
-                                    provider_id,
-                                    "zh-CN",
-                                ))
-                                .await
-                                .map_err(MetadataCandidateError::Scraper)?,
-                        ),
-                    )
-                } else {
-                    (None, None)
+                    Ok(bundle) => {
+                        let meta = bundle.metadata.clone();
+                        (Some(bundle), Some(meta))
+                    }
+                    Err(error) if is_bundle_unsupported_error(&error) => {
+                        if plan.needs_metadata || plan == MetadataRequestPlan::full() {
+                            (
+                                None,
+                                Some(
+                                    scraper
+                                        .get_generic(ScraperGetRequest::new(
+                                            item_type,
+                                            provider_id,
+                                            "zh-CN",
+                                        ))
+                                        .await
+                                        .map_err(MetadataCandidateError::Scraper)?,
+                                ),
+                            )
+                        } else {
+                            (None, None)
+                        }
+                    }
+                    Err(error) => return Err(MetadataCandidateError::Scraper(error)),
                 }
             } else if plan.needs_metadata || plan == MetadataRequestPlan::full() {
                 (
@@ -1197,7 +1203,7 @@ impl MetadataCandidateService {
         }
         let expires_at = candidate_expiry();
         let mut stored_candidates = Vec::with_capacity(parents.len());
-        let mut last_error = None;
+        let mut last_error: Option<ScraperError> = None;
         for parent in parents {
             let request = match item_type {
                 ScraperItemType::Season => {
@@ -1216,7 +1222,7 @@ impl MetadataCandidateService {
                 match scraper.get_generic(request).await {
                     Ok(metadata) => metadata,
                     Err(error) => {
-                        last_error = Some(error.to_string());
+                        last_error = Some(error);
                         continue;
                     }
                 }
@@ -1324,8 +1330,8 @@ impl MetadataCandidateService {
             ));
         }
         if stored_candidates.is_empty() {
-            return Err(MetadataCandidateError::Scraper(ScraperError::Provider(
-                last_error.unwrap_or_else(|| "scraper returned no child metadata".to_owned()),
+            return Err(MetadataCandidateError::Scraper(last_error.unwrap_or_else(
+                || ScraperError::Provider("scraper returned no child metadata".to_owned()),
             )));
         }
         self.store_candidates(item_id, current, stored_candidates)
@@ -1720,6 +1726,16 @@ pub(super) fn candidate_expiry() -> Option<i64> {
 
 pub(super) fn current_unix_timestamp() -> i64 {
     crate::clock::unix_timestamp()
+}
+
+fn is_bundle_unsupported_error(error: &ScraperError) -> bool {
+    match error {
+        ScraperError::UnsupportedCapability(_) => true,
+        ScraperError::Plugin(crate::application::plugins::PluginServiceError::Runtime(
+            crate::application::plugin_runtime::PluginRuntimeError::Plugin { code, .. },
+        )) => code.eq_ignore_ascii_case("PLUGIN_UNSUPPORTED_METHOD"),
+        _ => false,
+    }
 }
 
 pub(super) fn capability_error_is_permanent(error: &ScraperError) -> bool {

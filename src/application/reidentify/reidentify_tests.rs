@@ -251,8 +251,24 @@ mod tests {
             &self,
             _request: ScraperGetRequest,
         ) -> ScraperFuture<'_, Result<ScraperMetadataBundle, ScraperError>> {
+            let prior_bundle_calls = self
+                .calls
+                .lock()
+                .expect("role scraper call list should not be poisoned")
+                .iter()
+                .filter(|call| call.as_str() == format!("{}:bundle", self.provider_key))
+                .count();
             self.record("bundle");
-            Box::pin(std::future::ready(Ok(self.bundle_response())))
+            if self.fail_get {
+                return Box::pin(std::future::ready(Err(ScraperError::Provider(
+                    "test metadata request failed".to_owned(),
+                ))));
+            }
+            let mut bundle = self.bundle_response();
+            if prior_bundle_calls > 0 {
+                bundle.metadata.genres = vec![format!("{} supplemental genre", self.provider_key)];
+            }
+            Box::pin(std::future::ready(Ok(bundle)))
         }
 
         fn images(
@@ -1390,8 +1406,10 @@ mod tests {
             .expect("role scraper call list should not be poisoned")
             .clone();
         assert!(
-            calls.iter().any(|call| call == "primary:get"),
-            "expected direct get call, got {calls:?}"
+            calls
+                .iter()
+                .any(|call| call == "primary:bundle" || call == "primary:get"),
+            "expected direct bundle/get call, got {calls:?}"
         );
         assert!(
             !calls.iter().any(|call| call == "primary:search"),
@@ -1884,8 +1902,16 @@ mod tests {
             .lock()
             .expect("role scraper call list should not be poisoned")
             .clone();
-        assert!(calls.iter().any(|call| call == "both:bundle"));
-        assert!(calls.iter().any(|call| call == "both:get"));
+        assert!(
+            calls
+                .iter()
+                .filter(|call| call.as_str() == "both:bundle")
+                .count()
+                >= 2
+                || (calls.iter().any(|call| call == "both:bundle")
+                    && calls.iter().any(|call| call == "both:get")),
+            "expected both backup and supplemental fetches, got {calls:?}"
+        );
         Ok(())
     }
 
@@ -3145,6 +3171,87 @@ mod tests {
             .await?
             .ok_or("root series should remain readable")?;
         assert_eq!(series_updated.identification_status, "ONLINE_CONFIRMED");
+        database.close().await;
+        Ok(())
+    }
+
+    #[test]
+    fn provider_not_found_errors_are_classified_as_normal_misses() {
+        let not_found_scraper =
+            ScraperError::Plugin(crate::application::plugins::PluginServiceError::Runtime(
+                crate::application::plugin_runtime::PluginRuntimeError::Plugin {
+                    code: "PLUGIN_PROVIDER_NOT_FOUND".to_owned(),
+                    message: "not found".to_owned(),
+                },
+            ));
+        assert!(super::is_provider_not_found_attempt(
+            &super::MetadataReidentifyError::Scraper(not_found_scraper)
+        ));
+        let candidate_not_found = super::MetadataReidentifyError::Candidate(
+            crate::application::candidates::MetadataCandidateError::Scraper(ScraperError::Plugin(
+                crate::application::plugins::PluginServiceError::Runtime(
+                    crate::application::plugin_runtime::PluginRuntimeError::Plugin {
+                        code: "PLUGIN_PROVIDER_NOT_FOUND".to_owned(),
+                        message: "cached scraper result was not found".to_owned(),
+                    },
+                ),
+            )),
+        );
+        assert!(super::is_provider_not_found_attempt(&candidate_not_found));
+        assert!(super::is_provider_not_found_attempt(
+            &super::MetadataReidentifyError::NoCandidate
+        ));
+
+        let real_error = super::MetadataReidentifyError::Scraper(ScraperError::Provider(
+            "upstream 502".to_owned(),
+        ));
+        assert!(!super::is_provider_not_found_attempt(&real_error));
+    }
+
+    #[tokio::test]
+    async fn scraper_client_filters_by_declared_supported_item_types() -> Result<(), Box<dyn Error>>
+    {
+        let dir = tempfile::tempdir()?;
+        let config_dir = dir.path().join("config");
+        let database = Database::connect(&Config {
+            http_addr: "127.0.0.1:8097".parse()?,
+            config_dir: config_dir.clone(),
+        })
+        .await?;
+        let plugins = crate::application::plugins::PluginService::new(database.clone(), config_dir);
+        let douban_client = crate::application::scraper::ScraperPluginClient::new_with_provider_key_and_capabilities(
+            plugins.clone(),
+            "org.lux.douban",
+            "douban",
+            vec!["douban".to_owned()],
+            None,
+            plugins.provider_cache(),
+        )
+        .with_supported_item_types(vec![
+            "Movie".to_owned(),
+            "Series".to_owned(),
+            "Season".to_owned(),
+        ]);
+        let resolved = super::ResolvedScraper {
+            scraper_id: "org.lux.douban".to_owned(),
+            role: LibraryScraperRole::Both,
+            provider: super::ScraperProvider::from_scraper(douban_client),
+        };
+        assert!(resolved.supports_item_type("MOVIE"));
+        assert!(resolved.supports_item_type("SERIES"));
+        assert!(resolved.supports_item_type("SEASON"));
+        assert!(!resolved.supports_item_type("EPISODE"));
+
+        // Unspecified supportedItemTypes stays permissive for backward compatibility.
+        let unrestricted = crate::application::scraper::ScraperPluginClient::new_with_provider_key_and_capabilities(
+            plugins.clone(),
+            "org.lux.custom",
+            "custom",
+            Vec::new(),
+            None,
+            plugins.provider_cache(),
+        );
+        assert!(unrestricted.supports_item_type("EPISODE"));
         database.close().await;
         Ok(())
     }

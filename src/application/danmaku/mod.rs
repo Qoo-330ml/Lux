@@ -56,6 +56,7 @@ pub struct DanmakuService {
     resources: ResourceMetrics,
     validation_cache: Arc<sidecar::DanmakuValidationCache>,
     plugin_concurrency: Arc<tokio::sync::Semaphore>,
+    sweep_job_concurrency: Arc<tokio::sync::Semaphore>,
     upstream_backoff: Arc<tokio::sync::Mutex<job::DanmakuUpstreamBackoff>>,
 }
 
@@ -68,6 +69,9 @@ impl DanmakuService {
             validation_cache: Arc::new(sidecar::DanmakuValidationCache::default()),
             plugin_concurrency: Arc::new(tokio::sync::Semaphore::new(
                 job::MAX_GLOBAL_DANMAKU_PLUGIN_CONCURRENCY,
+            )),
+            sweep_job_concurrency: Arc::new(tokio::sync::Semaphore::new(
+                job::MAX_CONCURRENT_DANMAKU_SWEEP_JOBS,
             )),
             upstream_backoff: Arc::new(tokio::sync::Mutex::new(job::DanmakuUpstreamBackoff::new())),
         }

@@ -1521,6 +1521,9 @@ impl MetadataReidentifyService {
             || request_plan.is_none_or(|plan| !metadata_request_plan_is_complete(plan));
         if should_refresh_primary {
             for scraper in scrapers.iter().filter(|scraper| {
+                if !scraper.supports_item_type(&item.item_type) {
+                    return false;
+                }
                 if already_confirmed {
                     scraper.role == crate::library::LibraryScraperRole::Primary
                 } else {
@@ -1610,11 +1613,12 @@ impl MetadataReidentifyService {
                 // invalidates the snapshot and forces the next backup to re-read.
                 let mut reusable_snapshot: Option<crate::storage::StoredMediaMetadata> = None;
                 for scraper in scrapers.iter().filter(|scraper| {
-                    matches!(
-                        scraper.role,
-                        crate::library::LibraryScraperRole::Backup
-                            | crate::library::LibraryScraperRole::Both
-                    )
+                    scraper.supports_item_type(&item.item_type)
+                        && matches!(
+                            scraper.role,
+                            crate::library::LibraryScraperRole::Backup
+                                | crate::library::LibraryScraperRole::Both
+                        )
                 }) {
                     let current = match reusable_snapshot.take() {
                         Some(current) => current,
@@ -1661,11 +1665,12 @@ impl MetadataReidentifyService {
                             },
                         )
                         .await;
-                    let row_untouched = matches!(
-                        outcome,
-                        Err(MetadataReidentifyError::NoCandidate)
-                            | Err(MetadataReidentifyError::LowConfidence)
-                    );
+                    let row_untouched =
+                        matches!(
+                            outcome,
+                            Err(MetadataReidentifyError::NoCandidate)
+                                | Err(MetadataReidentifyError::LowConfidence)
+                        ) || outcome.as_ref().is_err_and(is_provider_not_found_attempt);
                     if row_untouched {
                         reusable_snapshot = Some(current);
                     }
@@ -1680,6 +1685,15 @@ impl MetadataReidentifyService {
                             } else {
                                 RefreshItemOutcome::SkippedInactive(0)
                             });
+                        }
+                        Err(error) if is_provider_not_found_attempt(&error) => {
+                            tracing::debug!(
+                                job_id,
+                                item_id,
+                                scraper_id = %scraper.scraper_id,
+                                scraper_role = scraper.role.as_str(),
+                                "backup scraper reported item not found; skipping"
+                            );
                         }
                         Err(error) if recoverable_scraper_attempt(&error) => {
                             log_metadata_scraper_attempt_issue(
@@ -1701,11 +1715,12 @@ impl MetadataReidentifyService {
                 }
             }
             for scraper in scrapers.iter().filter(|scraper| {
-                matches!(
-                    scraper.role,
-                    crate::library::LibraryScraperRole::Supplement
-                        | crate::library::LibraryScraperRole::Both
-                )
+                scraper.supports_item_type(&item.item_type)
+                    && matches!(
+                        scraper.role,
+                        crate::library::LibraryScraperRole::Supplement
+                            | crate::library::LibraryScraperRole::Both
+                    )
             }) {
                 let supplemental_plan = if let Some(selection) = self.selection.as_ref() {
                     Some(
@@ -1741,6 +1756,15 @@ impl MetadataReidentifyService {
                         | RefreshItemOutcome::NeedsReview(count),
                     ) => candidate_count = candidate_count.saturating_add(count),
                     Ok(RefreshItemOutcome::SkippedInactive(_)) => {}
+                    Err(error) if is_provider_not_found_attempt(&error) => {
+                        tracing::debug!(
+                            job_id,
+                            item_id,
+                            scraper_id = %scraper.scraper_id,
+                            scraper_role = scraper.role.as_str(),
+                            "supplemental scraper reported item not found; skipping"
+                        );
+                    }
                     Err(error) if recoverable_scraper_attempt(&error) => {
                         log_metadata_scraper_attempt_issue(
                             job_id,

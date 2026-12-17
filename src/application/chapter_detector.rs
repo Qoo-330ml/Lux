@@ -40,7 +40,7 @@ use crate::{
 pub const DEFAULT_CHAPTER_DETECTOR_PLUGIN_ID: &str = "org.lux.intro-outro-detector";
 const SOURCE_PAGE_SIZE: i64 = 500;
 const MAX_EPISODES_PER_RPC: usize = 64;
-const MAX_REMOTE_EPISODES_PER_RPC: usize = 24;
+const MAX_REMOTE_EPISODES_PER_RPC: usize = 6;
 const MAX_CONCURRENCY: i64 = 16;
 const MIN_WINDOW_SECONDS: i64 = 15;
 const MAX_INTRO_WINDOW_SECONDS: i64 = 300;
@@ -1858,6 +1858,16 @@ mod tests {
     fn online_batches_are_bounded_for_rate_limited_requests() {
         let ranges = chapter_batch_ranges_with_limit(49, 24);
         assert_eq!(ranges, vec![(0, 24), (23, 47), (46, 49)]);
+        assert!(
+            super::MAX_REMOTE_EPISODES_PER_RPC <= 6,
+            "remote chapter lookups must use small batches to avoid host RPC timeouts"
+        );
+        let remote_ranges = chapter_batch_ranges_with_limit(16, super::MAX_REMOTE_EPISODES_PER_RPC);
+        assert!(
+            remote_ranges
+                .iter()
+                .all(|(start, end)| end - start <= super::MAX_REMOTE_EPISODES_PER_RPC)
+        );
     }
 
     #[test]

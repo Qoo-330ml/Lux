@@ -43,6 +43,8 @@ pub const DEFAULT_DANMAKU_CONCURRENCY: i64 = 2;
 pub(super) const MAX_CONCURRENCY: i64 = 64;
 const MAX_EFFECTIVE_CONCURRENCY: usize = 4;
 pub(super) const MAX_GLOBAL_DANMAKU_PLUGIN_CONCURRENCY: usize = 4;
+pub(super) const MAX_CONCURRENT_DANMAKU_SWEEP_JOBS: usize = 2;
+const SWEEP_SLOT_CANCEL_POLL_INTERVAL: Duration = Duration::from_millis(250);
 const NO_MATCH_COOLDOWN_SECONDS: i64 = 7 * 24 * 60 * 60;
 const UPSTREAM_BACKOFF_FAILURE_THRESHOLD: u32 = 3;
 const UPSTREAM_BACKOFF_BASE: Duration = Duration::from_secs(2);
@@ -388,6 +390,25 @@ impl DanmakuService {
                 .await?;
             return Ok(());
         }
+        // Bound concurrent library-wide sweeps so scheduled multi-library runs do not thrash one
+        // upstream danmaku API or SQLite simultaneously. Manual single-item matches bypass this
+        // gate so administrator-triggered fetches stay immediate.
+        let _sweep_permit = if manual_job {
+            None
+        } else {
+            match self.acquire_sweep_permit(&job.id).await? {
+                Some(permit) => Some(permit),
+                None => {
+                    self.database
+                        .cancel_pending_danmaku_match_items(&job.id)
+                        .await?;
+                    self.database
+                        .finish_danmaku_match_job(&job.id, "CANCELLED", None)
+                        .await?;
+                    return Ok(());
+                }
+            }
+        };
         self.database
             .reset_running_danmaku_match_items(&job.id)
             .await?;
@@ -596,6 +617,31 @@ impl DanmakuService {
             self.flush_danmaku_progress(job_id, progress).await?;
         }
         Ok(())
+    }
+
+    async fn acquire_sweep_permit(
+        &self,
+        job_id: &str,
+    ) -> Result<Option<tokio::sync::OwnedSemaphorePermit>, DanmakuServiceError> {
+        loop {
+            if self
+                .database
+                .danmaku_match_job_cancel_requested(job_id)
+                .await?
+            {
+                return Ok(None);
+            }
+            match tokio::time::timeout(
+                SWEEP_SLOT_CANCEL_POLL_INTERVAL,
+                self.sweep_job_concurrency.clone().acquire_owned(),
+            )
+            .await
+            {
+                Ok(Ok(permit)) => return Ok(Some(permit)),
+                Ok(Err(_)) => return Err(DanmakuServiceError::WorkerFailed),
+                Err(_) => continue,
+            }
+        }
     }
 
     async fn flush_danmaku_progress(
@@ -1012,15 +1058,24 @@ async fn process_danmaku_source_with_plugin(
     let Some((primary, alternate)) = candidates.split_first() else {
         return WorkerResult::failed(item_id, "NO_MATCH", "no danmaku match title candidate");
     };
-    if let Some(delay) = upstream_backoff.lock().await.pending_wait(Instant::now()) {
-        tokio::time::sleep(delay).await;
-    }
-    let Ok(_permit) = plugin_concurrency.acquire_owned().await else {
-        return WorkerResult::failed(
-            item_id,
-            "PLUGIN_RUNTIME_ERROR",
-            "danmaku plugin request failed",
-        );
+    let _permit = loop {
+        if let Some(delay) = upstream_backoff.lock().await.pending_wait(Instant::now()) {
+            tokio::time::sleep(delay).await;
+            continue;
+        }
+        let Ok(permit) = plugin_concurrency.clone().acquire_owned().await else {
+            return WorkerResult::failed(
+                item_id,
+                "PLUGIN_RUNTIME_ERROR",
+                "danmaku plugin request failed",
+            );
+        };
+        if let Some(delay) = upstream_backoff.lock().await.pending_wait(Instant::now()) {
+            drop(permit);
+            tokio::time::sleep(delay).await;
+            continue;
+        }
+        break permit;
     };
     let matched = match plugins
         .match_danmaku_with_candidates(primary, alternate)
@@ -1272,7 +1327,9 @@ mod tests {
         database.reset_query_count();
         let jobs = service.create_configured_jobs().await?;
         assert_eq!(jobs.len(), 2);
-        assert_eq!(database.query_count(), 19);
+        // 3 queries for `danmaku_settings` (capability lookup + `list_libraries`), 3 for
+        // `has_available_danmaku` (reused across libraries), and 7 per library.
+        assert_eq!(database.query_count(), 20);
         Ok(())
     }
 }
