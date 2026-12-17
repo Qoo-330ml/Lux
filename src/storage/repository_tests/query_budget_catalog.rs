@@ -1717,6 +1717,422 @@ fn catalog_filter_where_clause_matches_genres_and_studios_through_facets() {
     assert_eq!(texts, ["library", "drama", "sci-fi", "a24"]);
 }
 
+#[test]
+fn catalog_filter_where_clause_person_id_uses_uncorrelated_index_lookup_set() {
+    let library_ids = vec!["library".to_owned()];
+    let item_types = vec!["MOVIE".to_owned(), "SERIES".to_owned()];
+    let none: Vec<String> = Vec::new();
+    let years: Vec<i64> = Vec::new();
+    let filter = CatalogFilterQuery {
+        library_ids: &library_ids,
+        user_id: "user",
+        item_types: &item_types,
+        excluded_item_types: &none,
+        item_ids: None,
+        person_id: Some("lux-000639"),
+        media_source_ids: None,
+        provider_id_equals: None,
+        years: &years,
+        genre_keys: &none,
+        studio_keys: &none,
+        is_played: None,
+        is_favorite: None,
+        is_resumable: None,
+        min_date_last_saved: None,
+        metadata_pending: false,
+        parent_id_scope: None,
+        content_restrictions: None,
+        sort_by: CatalogSort::PremiereDate,
+        descending: true,
+        offset: 0,
+        limit: 24,
+        include_total: true,
+    };
+    let (where_clause, binds) = catalog_filter_where_clause(&filter);
+    assert!(
+        where_clause.contains("AND mi.id IN ("),
+        "person_id filter must use an uncorrelated mi.id IN (...) set: {where_clause}"
+    );
+    assert!(
+        !where_clause.contains("LEFT JOIN person_identities"),
+        "person_id filter must not LEFT JOIN person_identities with cross-table OR: {where_clause}"
+    );
+    assert_eq!(
+        where_clause.matches('?').count(),
+        binds.len(),
+        "placeholder count must match bound values"
+    );
+}
+
+#[tokio::test]
+async fn person_id_catalog_query_plan_and_semantics_cover_identities_legacy_and_series_rollup() {
+    let temp_dir = tempfile::tempdir().expect("temporary directory");
+    let config = Config {
+        http_addr: "127.0.0.1:8097".parse().expect("test address"),
+        config_dir: temp_dir.path().join("config"),
+    };
+    let database = Database::connect(&config).await.expect("database");
+    let libraries = LibraryService::new(database.clone());
+    let movie_library = libraries
+        .create_library("Movies", LibraryKind::Movie, false)
+        .await
+        .expect("movie library");
+    let series_library = libraries
+        .create_library("Series", LibraryKind::Series, false)
+        .await
+        .expect("series library");
+    let movie_library_id = movie_library.id.to_string();
+    let series_library_id = series_library.id.to_string();
+
+    for (id, library_id, item_type, parent_id, series_id, title, has_source, removed_at) in [
+        (
+            "movie-direct-id",
+            &movie_library_id,
+            "MOVIE",
+            None,
+            None,
+            "Movie Direct",
+            1,
+            None,
+        ),
+        (
+            "movie-lux-id",
+            &movie_library_id,
+            "MOVIE",
+            None,
+            None,
+            "Movie Lux",
+            1,
+            None,
+        ),
+        (
+            "movie-identity",
+            &movie_library_id,
+            "MOVIE",
+            None,
+            None,
+            "Movie Identity",
+            1,
+            None,
+        ),
+        (
+            "movie-legacy",
+            &movie_library_id,
+            "MOVIE",
+            None,
+            None,
+            "Movie Legacy",
+            1,
+            None,
+        ),
+        (
+            "movie-unavailable",
+            &movie_library_id,
+            "MOVIE",
+            None,
+            None,
+            "Movie Unavailable",
+            0,
+            None,
+        ),
+        (
+            "movie-removed",
+            &movie_library_id,
+            "MOVIE",
+            None,
+            None,
+            "Movie Removed",
+            1,
+            Some("2026-01-01T00:00:00Z"),
+        ),
+        (
+            "movie-other",
+            &movie_library_id,
+            "MOVIE",
+            None,
+            None,
+            "Movie Other",
+            1,
+            None,
+        ),
+        (
+            "series-direct",
+            &series_library_id,
+            "SERIES",
+            None,
+            None,
+            "Series Direct",
+            0,
+            None,
+        ),
+        (
+            "season-direct",
+            &series_library_id,
+            "SEASON",
+            Some("series-direct"),
+            Some("series-direct"),
+            "Season 1",
+            0,
+            None,
+        ),
+        (
+            "episode-direct",
+            &series_library_id,
+            "EPISODE",
+            Some("season-direct"),
+            Some("series-direct"),
+            "Episode 1",
+            1,
+            None,
+        ),
+        (
+            "series-via-parent",
+            &series_library_id,
+            "SERIES",
+            None,
+            None,
+            "Series Via Parent",
+            0,
+            None,
+        ),
+        (
+            "season-via-parent",
+            &series_library_id,
+            "SEASON",
+            Some("series-via-parent"),
+            Some("series-via-parent"),
+            "Season 1",
+            0,
+            None,
+        ),
+        (
+            "episode-via-parent",
+            &series_library_id,
+            "EPISODE",
+            Some("season-via-parent"),
+            None,
+            "Episode Parent",
+            1,
+            None,
+        ),
+        (
+            "episode-via-parent-visible-sibling",
+            &series_library_id,
+            "EPISODE",
+            Some("season-via-parent"),
+            Some("series-via-parent"),
+            "Episode Sibling",
+            1,
+            None,
+        ),
+    ] {
+        sqlx::query(
+            "INSERT INTO media_items (
+                id, library_id, item_type, parent_id, series_id, title, sort_title,
+                identification_status, has_available_source, removed_at
+             ) VALUES (?, ?, ?, ?, ?, ?, ?, 'LOCAL_CONFIRMED', ?, ?)",
+        )
+        .bind(id)
+        .bind(library_id)
+        .bind(item_type)
+        .bind(parent_id)
+        .bind(series_id)
+        .bind(title)
+        .bind(title.to_lowercase())
+        .bind(has_source)
+        .bind(removed_at)
+        .execute(database.pool())
+        .await
+        .expect("insert media item");
+    }
+
+    let make_credit =
+        |person_id: &str, lux_person_id: Option<&str>, provider: &str| NewPersonCredit {
+            person_id: person_id.to_owned(),
+            lux_person_id: lux_person_id.map(str::to_owned),
+            person_type: "Actor".to_owned(),
+            person_name: "Target Actor".to_owned(),
+            provider: provider.to_owned(),
+            role: "Lead".to_owned(),
+            sort_order: 0,
+            biography: None,
+            birthday: None,
+            deathday: None,
+            known_for_department: None,
+            place_of_birth: None,
+            provider_ids: BTreeMap::new(),
+            genres: Vec::new(),
+            tags: Vec::new(),
+            production_locations: Vec::new(),
+            premiere_date: None,
+            production_year: None,
+            taglines: Vec::new(),
+        };
+
+    // 1. Direct person_id match
+    database
+        .replace_person_credits(
+            "movie-direct-id",
+            &[make_credit("target-person", None, "tmdb")],
+        )
+        .await
+        .expect("direct credit");
+    // 2. lux_person_id match
+    database
+        .replace_person_credits(
+            "movie-lux-id",
+            &[make_credit("tmdb-9001", Some("target-person"), "tmdb")],
+        )
+        .await
+        .expect("lux credit");
+    // 3. person_identities match (provider/provider_id -> target-person)
+    database
+        .replace_person_credits(
+            "movie-identity",
+            &[make_credit("douban-777", None, "douban")],
+        )
+        .await
+        .expect("identity credit");
+    sqlx::query(
+        "INSERT INTO people (
+            id, display_name, directory_name, normalized_name, created_at, updated_at
+         ) VALUES ('target-person', 'Target Actor', 'target-actor', 'target actor',
+                   '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+    )
+    .execute(database.pool())
+    .await
+    .expect("canonical person");
+    sqlx::query(
+        "INSERT INTO person_identities (
+            person_id, provider, provider_id, match_method, confidence,
+            evidence_json, created_at, updated_at
+         ) VALUES ('target-person', 'douban', 'douban-777', 'MANUAL_CONFIRM', 1.0,
+                   '{}', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+    )
+    .execute(database.pool())
+    .await
+    .expect("person identity");
+    // 4. Legacy person_credits row
+    sqlx::query(
+        "INSERT INTO person_credits (item_id, person_id, person_type, person_name, provider, role)
+         VALUES ('movie-legacy', 'target-person', 'Actor', 'Target Actor', 'tmdb', 'Cameo')",
+    )
+    .execute(database.pool())
+    .await
+    .expect("legacy credit");
+    // 5. Series rolled up via episode.series_id
+    database
+        .replace_person_credits(
+            "episode-direct",
+            &[make_credit("target-person", None, "tmdb")],
+        )
+        .await
+        .expect("episode direct credit");
+    // 6. Series rolled up via episode.parent_id -> season.series_id (episode.series_id IS NULL)
+    database
+        .replace_person_credits(
+            "episode-via-parent",
+            &[make_credit("target-person", None, "tmdb")],
+        )
+        .await
+        .expect("episode parent credit");
+    // 7. Unavailable / removed / unrelated items must not match
+    database
+        .replace_person_credits(
+            "movie-unavailable",
+            &[make_credit("target-person", None, "tmdb")],
+        )
+        .await
+        .expect("unavailable credit");
+    database
+        .replace_person_credits(
+            "movie-removed",
+            &[make_credit("target-person", None, "tmdb")],
+        )
+        .await
+        .expect("removed credit");
+    database
+        .replace_person_credits("movie-other", &[make_credit("someone-else", None, "tmdb")])
+        .await
+        .expect("other credit");
+
+    let library_ids = vec![movie_library_id, series_library_id];
+    let item_types = vec!["MOVIE".to_owned(), "SERIES".to_owned()];
+    let none: Vec<String> = Vec::new();
+    let years: Vec<i64> = Vec::new();
+    let filter = CatalogFilterQuery {
+        library_ids: &library_ids,
+        user_id: "user",
+        item_types: &item_types,
+        excluded_item_types: &none,
+        item_ids: None,
+        person_id: Some("target-person"),
+        media_source_ids: None,
+        provider_id_equals: None,
+        years: &years,
+        genre_keys: &none,
+        studio_keys: &none,
+        is_played: None,
+        is_favorite: None,
+        is_resumable: None,
+        min_date_last_saved: None,
+        metadata_pending: false,
+        parent_id_scope: None,
+        content_restrictions: None,
+        sort_by: CatalogSort::PremiereDate,
+        descending: true,
+        offset: 0,
+        limit: 24,
+        include_total: true,
+    };
+
+    let plan = database
+        .explain_filtered_catalog_rows(&filter, CatalogRowProjection::Summary)
+        .await
+        .expect("explain person catalog query");
+    assert!(
+        plan.iter().all(|detail| {
+            !detail.contains("SCAN person_credit_actors")
+                && !detail.contains("SCAN person_identities")
+        }),
+        "person_id catalog query must not full-scan person tables: {plan:?}"
+    );
+    assert!(
+        plan.iter()
+            .any(|detail| detail.contains("idx_person_credit_actors_person_id")),
+        "expected person_id index lookup in query plan: {plan:?}"
+    );
+    assert!(
+        plan.iter()
+            .any(|detail| detail.contains("idx_person_identities_person")),
+        "expected person_identities index lookup in query plan: {plan:?}"
+    );
+
+    let (rows, total) = database
+        .list_filtered_catalog_rows(&filter)
+        .await
+        .expect("filtered catalog rows for person");
+    let matched_ids = rows
+        .into_iter()
+        .map(|row| row.item_id)
+        .collect::<std::collections::BTreeSet<_>>();
+    let expected_ids = [
+        "movie-direct-id",
+        "movie-lux-id",
+        "movie-identity",
+        "movie-legacy",
+        "series-direct",
+        "series-via-parent",
+    ]
+    .into_iter()
+    .map(str::to_owned)
+    .collect::<std::collections::BTreeSet<_>>();
+    assert_eq!(total, expected_ids.len() as i64);
+    assert_eq!(matched_ids, expected_ids);
+
+    database.close().await;
+}
+
 #[tokio::test]
 async fn recommendation_query_uses_materialized_stats_and_image_indexes() {
     let temp_dir = tempfile::tempdir().expect("temporary directory");
