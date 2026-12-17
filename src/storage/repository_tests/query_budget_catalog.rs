@@ -2134,6 +2134,245 @@ async fn person_id_catalog_query_plan_and_semantics_cover_identities_legacy_and_
 }
 
 #[tokio::test]
+async fn find_person_credits_for_libraries_uses_indexes_and_resolves_identity_lux_id() {
+    let temp_dir = tempfile::tempdir().expect("temporary directory");
+    let config = Config {
+        http_addr: "127.0.0.1:8097".parse().expect("test address"),
+        config_dir: temp_dir.path().join("config"),
+    };
+    let database = Database::connect(&config).await.expect("database");
+    let libraries = LibraryService::new(database.clone());
+    let allowed_library = libraries
+        .create_library("Allowed Movies", LibraryKind::Movie, false)
+        .await
+        .expect("allowed library");
+    let blocked_library = libraries
+        .create_library("Blocked Movies", LibraryKind::Movie, false)
+        .await
+        .expect("blocked library");
+    let allowed_id = allowed_library.id.to_string();
+    let blocked_id = blocked_library.id.to_string();
+
+    for (id, library_id, title, removed_at) in [
+        ("movie-identity-only", &allowed_id, "Identity Only", None),
+        ("movie-lux-backfilled", &allowed_id, "Lux Backfilled", None),
+        ("movie-legacy-only", &allowed_id, "Legacy Only", None),
+        ("movie-local-only", &allowed_id, "Local Only", None),
+        (
+            "movie-removed",
+            &allowed_id,
+            "Removed Movie",
+            Some("2026-01-02T00:00:00Z"),
+        ),
+        ("movie-blocked", &blocked_id, "Blocked Movie", None),
+    ] {
+        sqlx::query(
+            "INSERT INTO media_items (
+                id, library_id, item_type, title, sort_title,
+                identification_status, has_available_source, removed_at
+             ) VALUES (?, ?, 'MOVIE', ?, ?, 'LOCAL_CONFIRMED', 1, ?)",
+        )
+        .bind(id)
+        .bind(library_id)
+        .bind(title)
+        .bind(title.to_lowercase())
+        .bind(removed_at)
+        .execute(database.pool())
+        .await
+        .expect("insert media item");
+    }
+
+    let make_credit = |person_id: &str,
+                       lux_person_id: Option<&str>,
+                       provider: &str,
+                       person_name: &str| NewPersonCredit {
+        person_id: person_id.to_owned(),
+        lux_person_id: lux_person_id.map(str::to_owned),
+        person_type: "Actor".to_owned(),
+        person_name: person_name.to_owned(),
+        provider: provider.to_owned(),
+        role: "Lead".to_owned(),
+        sort_order: 0,
+        biography: None,
+        birthday: None,
+        deathday: None,
+        known_for_department: None,
+        place_of_birth: None,
+        provider_ids: BTreeMap::new(),
+        genres: Vec::new(),
+        tags: Vec::new(),
+        production_locations: Vec::new(),
+        premiere_date: None,
+        production_year: None,
+        taglines: Vec::new(),
+    };
+
+    // Unbackfilled normalized credit linked via person_identities only (lux_person_id = NULL)
+    database
+        .replace_person_credits(
+            "movie-identity-only",
+            &[make_credit("tmdb-2140103", None, "tmdb", "Actor One")],
+        )
+        .await
+        .expect("identity-only credit");
+    // Backfilled normalized credit for the same canonical person via another provider
+    database
+        .replace_person_credits(
+            "movie-lux-backfilled",
+            &[make_credit(
+                "douban-1354078",
+                Some("lux-canonical-01"),
+                "douban",
+                "Actor One",
+            )],
+        )
+        .await
+        .expect("backfilled credit");
+    // Local-only actor with no person_identities entry must keep lux_person_id = None
+    database
+        .replace_person_credits(
+            "movie-local-only",
+            &[make_credit("local-actor-01", None, "", "Local Actor")],
+        )
+        .await
+        .expect("local credit");
+    // Removed and blocked-library credits must not match
+    database
+        .replace_person_credits(
+            "movie-removed",
+            &[make_credit("removed-only", None, "tmdb", "Removed Actor")],
+        )
+        .await
+        .expect("removed credit");
+    database
+        .replace_person_credits(
+            "movie-blocked",
+            &[make_credit("blocked-only", None, "tmdb", "Blocked Actor")],
+        )
+        .await
+        .expect("blocked credit");
+
+    sqlx::query(
+        "INSERT INTO people (
+            id, display_name, directory_name, normalized_name, created_at, updated_at
+         ) VALUES ('lux-canonical-01', 'Actor One', 'actor-one', 'actor one',
+                   '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z'),
+                  ('lux-legacy-02', 'Legacy Actor', 'legacy-actor', 'legacy actor',
+                   '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+    )
+    .execute(database.pool())
+    .await
+    .expect("canonical people");
+    sqlx::query(
+        "INSERT INTO person_identities (
+            person_id, provider, provider_id, match_method, confidence,
+            evidence_json, created_at, updated_at
+         ) VALUES ('lux-canonical-01', 'tmdb', 'tmdb-2140103', 'MANUAL_CONFIRM', 1.0,
+                   '{}', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z'),
+                  ('lux-legacy-02', 'tmdb', 'legacy-555', 'MANUAL_CONFIRM', 1.0,
+                   '{}', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+    )
+    .execute(database.pool())
+    .await
+    .expect("person identities");
+    // Legacy person_credits row with lux_person_id = NULL but mapped in person_identities
+    sqlx::query(
+        "INSERT INTO person_credits (item_id, person_id, person_type, person_name, provider, role)
+         VALUES ('movie-legacy-only', 'legacy-555', 'Actor', 'Legacy Actor', 'tmdb', 'Guest')",
+    )
+    .execute(database.pool())
+    .await
+    .expect("legacy credit");
+
+    let allowed = vec![allowed_id];
+    let plan = database
+        .explain_find_person_credits_for_libraries(&allowed, "Actor", "tmdb-2140103")
+        .await
+        .expect("explain find_person_credits_for_libraries");
+    assert!(
+        plan.iter().all(|detail| {
+            !detail.contains("SCAN person_credit_actors")
+                && !detail.contains("SCAN person_identities")
+        }),
+        "find_person_credits_for_libraries must not full-scan person tables: {plan:?}"
+    );
+    assert!(
+        plan.iter()
+            .any(|detail| detail.contains("idx_person_credit_actors_person_id")),
+        "expected person_id index lookup in query plan: {plan:?}"
+    );
+    assert!(
+        plan.iter()
+            .any(|detail| detail.contains("idx_person_credit_actors_lux_person")),
+        "expected lux_person_id index lookup in query plan: {plan:?}"
+    );
+    assert!(
+        plan.iter()
+            .any(|detail| detail.contains("idx_person_identities_person")),
+        "expected person_identities index lookup in query plan: {plan:?}"
+    );
+
+    // Provider ID lookup on an unbackfilled actor must resolve lux_person_id from person_identities
+    let by_provider = database
+        .find_person_credits_for_libraries(&allowed, "Actor", "tmdb-2140103")
+        .await
+        .expect("lookup by provider id");
+    assert_eq!(by_provider.len(), 1);
+    assert_eq!(by_provider[0].person_id, "tmdb-2140103");
+    assert_eq!(
+        by_provider[0].lux_person_id.as_deref(),
+        Some("lux-canonical-01")
+    );
+
+    // Canonical lux_person_id lookup must group both backfilled and identity-only credits into one row
+    let by_canonical = database
+        .find_person_credits_for_libraries(&allowed, "Actor", "lux-canonical-01")
+        .await
+        .expect("lookup by canonical id");
+    assert_eq!(by_canonical.len(), 1);
+    assert_eq!(
+        by_canonical[0].lux_person_id.as_deref(),
+        Some("lux-canonical-01")
+    );
+    assert_eq!(by_canonical[0].item_id, "movie-identity-only");
+
+    // Legacy person_credits lookup via canonical identity must also resolve lux_person_id
+    let by_legacy = database
+        .find_person_credits_for_libraries(&allowed, "Actor", "lux-legacy-02")
+        .await
+        .expect("lookup legacy by canonical id");
+    assert_eq!(by_legacy.len(), 1);
+    assert_eq!(by_legacy[0].person_id, "legacy-555");
+    assert_eq!(by_legacy[0].lux_person_id.as_deref(), Some("lux-legacy-02"));
+
+    // Local-only actor keeps lux_person_id = None
+    let by_local = database
+        .find_person_credits_for_libraries(&allowed, "Actor", "local-actor-01")
+        .await
+        .expect("lookup local actor");
+    assert_eq!(by_local.len(), 1);
+    assert_eq!(by_local[0].lux_person_id, None);
+
+    // Removed items and blocked libraries stay excluded
+    assert!(
+        database
+            .find_person_credits_for_libraries(&allowed, "Actor", "removed-only")
+            .await
+            .expect("removed lookup")
+            .is_empty()
+    );
+    assert!(
+        database
+            .find_person_credits_for_libraries(&allowed, "Actor", "blocked-only")
+            .await
+            .expect("blocked lookup")
+            .is_empty()
+    );
+
+    database.close().await;
+}
+
+#[tokio::test]
 async fn recommendation_query_uses_materialized_stats_and_image_indexes() {
     let temp_dir = tempfile::tempdir().expect("temporary directory");
     let config = Config {

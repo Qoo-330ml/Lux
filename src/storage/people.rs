@@ -3567,16 +3567,12 @@ impl Database {
         Ok((rows, total))
     }
 
-    pub(crate) async fn find_person_credits_for_libraries(
-        &self,
-        library_ids: &[String],
-        person_type: &str,
-        person_id: &str,
-    ) -> Result<Vec<StoredPersonCredit>, StorageError> {
-        if library_ids.is_empty() {
-            return Ok(Vec::new());
-        }
-        let placeholders = sql_placeholders(library_ids.len());
+    fn find_person_credits_for_libraries_sql(library_count: usize) -> String {
+        let placeholders = sql_placeholders(library_count);
+        let normalized_lux_person_id =
+            "COALESCE(NULLIF(pca.lux_person_id, ''), NULLIF(pi.person_id, ''))";
+        let legacy_lux_person_id =
+            "COALESCE(NULLIF(pc.lux_person_id, ''), NULLIF(pi.person_id, ''))";
         let normalized_person_group = "COALESCE(
             NULLIF(pca.lux_person_id, ''),
             NULLIF(pi.person_id, ''),
@@ -3587,7 +3583,9 @@ impl Database {
             NULLIF(pi.person_id, ''),
             pc.provider || ':' || pc.person_id
         )";
-        let query = format!(
+        // Resolve each identity key through its own index instead of a
+        // cross-table LEFT JOIN + OR predicate that forces a full actor/identity scan.
+        format!(
             "SELECT MIN(matched.item_id) AS item_id,
                     MIN(matched.person_id) AS person_id,
                     MIN(matched.lux_person_id) AS lux_person_id,
@@ -3610,7 +3608,7 @@ impl Database {
              FROM (
                  SELECT pci.item_id,
                         pca.person_id,
-                        pca.lux_person_id,
+                        {normalized_lux_person_id} AS lux_person_id,
                         pca.provider,
                         pca.person_name,
                         pcl.role,
@@ -3628,7 +3626,26 @@ impl Database {
                         pca.production_year,
                         COALESCE(pca.taglines_json, '[]') AS taglines_json,
                         {normalized_person_group} AS person_group
-                 FROM person_credit_actors pca
+                 FROM (
+                     SELECT actor_seq
+                     FROM person_credit_actors
+                     WHERE person_type = ?
+                       AND person_id = ?
+                     UNION
+                     SELECT actor_seq
+                     FROM person_credit_actors
+                     WHERE person_type = ?
+                       AND lux_person_id = ?
+                     UNION
+                     SELECT pca_id.actor_seq
+                     FROM person_identities pi_id
+                     JOIN person_credit_actors pca_id
+                       ON pca_id.person_type = ?
+                      AND pca_id.provider = pi_id.provider
+                      AND pca_id.person_id = pi_id.provider_id
+                     WHERE pi_id.person_id = ?
+                 ) matched_actors
+                 JOIN person_credit_actors pca ON pca.actor_seq = matched_actors.actor_seq
                  JOIN person_credit_links pcl ON pcl.actor_seq = pca.actor_seq
                  JOIN person_credit_items pci ON pci.item_seq = pcl.item_seq
                  JOIN media_items mi ON mi.id = pci.item_id
@@ -3637,16 +3654,10 @@ impl Database {
                   AND pi.provider_id = pca.person_id
                  WHERE mi.library_id IN ({placeholders})
                    AND mi.removed_at IS NULL
-                   AND pca.person_type = ?
-                   AND (
-                       pca.person_id = ?
-                       OR pca.lux_person_id = ?
-                       OR pi.person_id = ?
-                   )
                  UNION ALL
                  SELECT pc.item_id,
                         pc.person_id,
-                        pc.lux_person_id,
+                        {legacy_lux_person_id} AS lux_person_id,
                         pc.provider,
                         pc.person_name,
                         pc.role,
@@ -3664,35 +3675,63 @@ impl Database {
                         pc.production_year,
                         pc.taglines_json,
                         {legacy_person_group} AS person_group
-                 FROM person_credits pc
+                 FROM (
+                     SELECT item_id, person_type, provider, person_id, role
+                     FROM person_credits
+                     WHERE person_type = ?
+                       AND person_id = ?
+                     UNION
+                     SELECT item_id, person_type, provider, person_id, role
+                     FROM person_credits
+                     WHERE person_type = ?
+                       AND lux_person_id = ?
+                     UNION
+                     SELECT pc_id.item_id, pc_id.person_type, pc_id.provider, pc_id.person_id, pc_id.role
+                     FROM person_identities pi_id
+                     JOIN person_credits pc_id
+                       ON pc_id.person_type = ?
+                      AND pc_id.provider = pi_id.provider
+                      AND pc_id.person_id = pi_id.provider_id
+                     WHERE pi_id.person_id = ?
+                 ) matched_legacy
+                 JOIN person_credits pc
+                   ON pc.item_id = matched_legacy.item_id
+                  AND pc.person_type = matched_legacy.person_type
+                  AND pc.provider = matched_legacy.provider
+                  AND pc.person_id = matched_legacy.person_id
+                  AND pc.role = matched_legacy.role
                  JOIN media_items mi ON mi.id = pc.item_id
                  LEFT JOIN person_identities pi
                    ON pi.provider = pc.provider
                   AND pi.provider_id = pc.person_id
                  WHERE mi.library_id IN ({placeholders})
                    AND mi.removed_at IS NULL
-                   AND pc.person_type = ?
-                   AND (
-                       pc.person_id = ?
-                       OR pc.lux_person_id = ?
-                       OR pi.person_id = ?
-                   )
              ) matched
              GROUP BY matched.person_group
              ORDER BY CASE WHEN MIN(matched.provider) = '' THEN 1 ELSE 0 END,
                       MIN(matched.provider) ASC,
                       MIN(matched.person_id) ASC"
-        );
+        )
+    }
+
+    pub(crate) async fn find_person_credits_for_libraries(
+        &self,
+        library_ids: &[String],
+        person_type: &str,
+        person_id: &str,
+    ) -> Result<Vec<StoredPersonCredit>, StorageError> {
+        if library_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let query = Self::find_person_credits_for_libraries_sql(library_ids.len());
         let mut statement = self.query(sqlx::AssertSqlSafe(query));
         for _ in 0..2 {
+            for _ in 0..3 {
+                statement = statement.bind(person_type).bind(person_id);
+            }
             for library_id in library_ids {
                 statement = statement.bind(library_id);
             }
-            statement = statement
-                .bind(person_type)
-                .bind(person_id)
-                .bind(person_id)
-                .bind(person_id);
         }
         let rows = statement
             .fetch_all(&self.pool)
@@ -3703,6 +3742,35 @@ impl Database {
             .collect::<Result<Vec<_>, _>>()
             .map_err(self.sqlx_err())?;
         Ok(rows)
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn explain_find_person_credits_for_libraries(
+        &self,
+        library_ids: &[String],
+        person_type: &str,
+        person_id: &str,
+    ) -> Result<Vec<String>, StorageError> {
+        let explain = format!(
+            "EXPLAIN QUERY PLAN {}",
+            Self::find_person_credits_for_libraries_sql(library_ids.len())
+        );
+        let mut statement = self.query(sqlx::AssertSqlSafe(explain));
+        for _ in 0..2 {
+            for _ in 0..3 {
+                statement = statement.bind(person_type).bind(person_id);
+            }
+            for library_id in library_ids {
+                statement = statement.bind(library_id);
+            }
+        }
+        let rows = statement
+            .fetch_all(&self.pool)
+            .await
+            .map_err(self.sqlx_err())?;
+        rows.into_iter()
+            .map(|row| row.try_get::<String, _>("detail").map_err(self.sqlx_err()))
+            .collect()
     }
 
     pub(crate) async fn find_person_credits_for_libraries_by_name(
