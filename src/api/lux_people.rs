@@ -508,6 +508,10 @@ async fn lux_get_person_image_inner(
         .header("Content-Type", image.content_type)
         .header("Content-Length", image.content_length)
         .header("Cache-Control", "private, max-age=3600")
-        .body(Body::from_stream(tokio_util::io::ReaderStream::new(file)))
+        .body(crate::api::buffered_reader_body(
+            file,
+            image.content_length,
+            crate::api::ASSET_STREAM_BUFFER_BYTES,
+        ))
         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }

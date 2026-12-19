@@ -1627,7 +1627,11 @@ pub(in super::super) async fn lux_web_playback_hls(
             let _ = service.stop(&session_id, &session.user_id).await;
             return StatusCode::NOT_FOUND.into_response();
         };
-        Body::from_stream(tokio_util::io::ReaderStream::new(file))
+        crate::api::buffered_reader_body(
+            file,
+            metadata.len(),
+            crate::api::MEDIA_STREAM_BUFFER_BYTES,
+        )
     };
     Response::builder()
         .status(StatusCode::OK)

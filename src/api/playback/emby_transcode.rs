@@ -667,7 +667,11 @@ async fn serve_emby_transcoding_asset(
         let Ok(file) = fs::File::open(path).await else {
             return StatusCode::NOT_FOUND.into_response();
         };
-        Body::from_stream(tokio_util::io::ReaderStream::new(file))
+        crate::api::buffered_reader_body(
+            file,
+            metadata.len(),
+            crate::api::MEDIA_STREAM_BUFFER_BYTES,
+        )
     };
     let response = Response::builder()
         .status(StatusCode::OK)

@@ -846,7 +846,11 @@ pub(in super::super) async fn lux_library_cover(
         let Ok(file) = tokio::fs::File::open(&cover.path).await else {
             return StatusCode::NOT_FOUND.into_response();
         };
-        Body::from_stream(tokio_util::io::ReaderStream::new(file))
+        crate::api::buffered_reader_body(
+            file,
+            cover.content_length,
+            crate::api::ASSET_STREAM_BUFFER_BYTES,
+        )
     };
     Response::builder()
         .status(StatusCode::OK)

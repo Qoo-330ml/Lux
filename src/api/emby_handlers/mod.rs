@@ -383,9 +383,11 @@ pub(super) async fn emby_danmaku_raw(
             .header("Content-Type", "application/xml; charset=utf-8")
             .header("Content-Length", stream.content_length)
             .header("Cache-Control", "private, no-cache")
-            .body(Body::from_stream(tokio_util::io::ReaderStream::new(
+            .body(crate::api::buffered_reader_body(
                 tokio::io::AsyncReadExt::take(stream.file, stream.content_length),
-            )))
+                stream.content_length,
+                crate::api::ASSET_STREAM_BUFFER_BYTES,
+            ))
             .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response()),
         Ok(None) => StatusCode::NOT_FOUND.into_response(),
         Err(_) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
