@@ -1,0 +1,685 @@
+use super::*;
+
+pub(in crate::storage::repository) fn catalog_filter_where_clause<'a>(
+    filter: &CatalogFilterQuery<'a>,
+) -> (String, Vec<CatalogBind<'a>>) {
+    let library_ids = filter.library_ids;
+    let user_id = filter.user_id;
+    let item_types = filter.item_types;
+    let item_ids = filter.item_ids;
+    let person_id = filter.person_id;
+    let media_source_ids = filter.media_source_ids;
+    let provider_id_equals = filter.provider_id_equals;
+    let excluded_item_types = filter.excluded_item_types;
+    let years = filter.years;
+    let genre_keys = filter.genre_keys;
+    let studio_keys = filter.studio_keys;
+    let is_played = filter.is_played;
+    let is_favorite = filter.is_favorite;
+    let is_resumable = filter.is_resumable;
+    let min_date_last_saved = filter.min_date_last_saved;
+    let metadata_pending = filter.metadata_pending;
+    let mut where_clause = format!(
+        "WHERE mi.removed_at IS NULL
+         AND mi.library_id IN ({})",
+        sql_placeholders(library_ids.len())
+    );
+    let mut binds = library_ids
+        .iter()
+        .map(|library_id| CatalogBind::Text(library_id.as_str()))
+        .collect::<Vec<_>>();
+    match filter.parent_id_scope {
+        Some(Some(parent_id)) => {
+            where_clause.push_str(
+                " AND mi.parent_id = ?
+                  AND EXISTS (
+                      SELECT 1 FROM media_items parent
+                      WHERE parent.id = ?
+                        AND parent.library_id = mi.library_id
+                        AND parent.item_type = 'FOLDER'
+                        AND parent.removed_at IS NULL
+                        AND parent.merged_into_item_id IS NULL
+                  )",
+            );
+            binds.push(CatalogBind::Text(parent_id));
+            binds.push(CatalogBind::Text(parent_id));
+        }
+        Some(None) => {
+            where_clause.push_str(" AND (mi.parent_id IS NULL OR mi.parent_id = mi.library_id)")
+        }
+        None => {}
+    }
+    if item_types.is_empty() {
+        where_clause.push_str(" AND mi.item_type <> 'FOLDER'");
+    }
+    if filter.parent_id_scope.is_some() {
+        where_clause.push_str(CATALOG_FOLDER_BROWSE_VISIBLE_PREDICATE);
+    } else {
+        where_clause.push_str(CATALOG_VISIBLE_PREDICATE);
+    }
+    append_content_restriction_predicate(
+        &mut where_clause,
+        &mut binds,
+        filter.content_restrictions,
+    );
+    let mut id_predicates = Vec::new();
+    if let Some(item_ids) = item_ids
+        && !item_ids.is_empty()
+    {
+        id_predicates.push(format!("mi.id IN ({})", sql_placeholders(item_ids.len())));
+        binds.extend(
+            item_ids
+                .iter()
+                .map(|item_id| CatalogBind::Text(item_id.as_str())),
+        );
+    }
+    if let Some(media_source_ids) = media_source_ids
+        && !media_source_ids.is_empty()
+    {
+        id_predicates.push(format!(
+            "EXISTS (SELECT 1 FROM media_sources ms_filter
+                     WHERE ms_filter.item_id = mi.id AND ms_filter.id IN ({}))",
+            sql_placeholders(media_source_ids.len())
+        ));
+        binds.extend(
+            media_source_ids
+                .iter()
+                .map(|media_source_id| CatalogBind::Text(media_source_id.as_str())),
+        );
+    }
+    if item_ids.is_some() || media_source_ids.is_some() {
+        if id_predicates.is_empty() {
+            where_clause.push_str(" AND 1 = 0");
+        } else {
+            where_clause.push_str(&format!(" AND ({})", id_predicates.join(" OR ")));
+        }
+    }
+    if let Some(provider_id_equals) = provider_id_equals {
+        if provider_id_equals.is_empty() {
+            where_clause.push_str(" AND 1 = 0");
+        } else {
+            let predicates = std::iter::repeat_n(
+                "(provider_filter.provider = ? AND provider_filter.provider_id = ?)",
+                provider_id_equals.len(),
+            )
+            .collect::<Vec<_>>()
+            .join(" OR ");
+            where_clause.push_str(&format!(
+                " AND EXISTS (
+                     SELECT 1
+                     FROM media_item_provider_ids provider_filter
+                     WHERE provider_filter.media_item_id = mi.id
+                       AND ({predicates})
+                 )"
+            ));
+            for (provider, provider_id) in provider_id_equals {
+                binds.push(CatalogBind::Text(provider.as_str()));
+                binds.push(CatalogBind::Text(provider_id.as_str()));
+            }
+        }
+    }
+    if let Some(person_id) = person_id {
+        where_clause.push_str(
+            " AND mi.id IN (
+                 WITH matched_credit_items AS (
+                     SELECT credit_item.id, credit_item.series_id, credit_item.parent_id
+                     FROM (
+                         SELECT item_filter.item_id
+                         FROM (
+                             SELECT actor_seq
+                             FROM person_credit_actors
+                             WHERE person_type = ?
+                               AND person_id = ?
+                             UNION
+                             SELECT actor_seq
+                             FROM person_credit_actors
+                             WHERE person_type = ?
+                               AND lux_person_id = ?
+                             UNION
+                             SELECT actor_filter.actor_seq
+                             FROM person_identities identity_filter
+                             JOIN person_credit_actors actor_filter
+                               ON actor_filter.person_type = ?
+                              AND actor_filter.provider = identity_filter.provider
+                              AND actor_filter.person_id = identity_filter.provider_id
+                             WHERE identity_filter.person_id = ?
+                         ) matched_actors
+                         JOIN person_credit_links link_filter
+                           ON link_filter.actor_seq = matched_actors.actor_seq
+                         JOIN person_credit_items item_filter
+                           ON item_filter.item_seq = link_filter.item_seq
+                         UNION
+                         SELECT item_id
+                         FROM person_credits
+                         WHERE person_type = ?
+                           AND person_id = ?
+                         UNION
+                         SELECT item_id
+                         FROM person_credits
+                         WHERE person_type = ?
+                           AND lux_person_id = ?
+                         UNION
+                         SELECT person_filter.item_id
+                         FROM person_identities identity_filter
+                         JOIN person_credits person_filter
+                           ON person_filter.person_type = ?
+                          AND person_filter.provider = identity_filter.provider
+                          AND person_filter.person_id = identity_filter.provider_id
+                         WHERE identity_filter.person_id = ?
+                     ) matched_item_ids
+                     JOIN media_items credit_item ON credit_item.id = matched_item_ids.item_id
+                     WHERE credit_item.removed_at IS NULL
+                       AND (
+                           credit_item.has_available_source = 1
+                           OR (
+                               credit_item.item_type IN ('SERIES', 'SEASON', 'BOX_SET', 'FOLDER')
+                               AND EXISTS (
+                                   SELECT 1
+                                   FROM media_items visible_credit_child
+                                   WHERE visible_credit_child.removed_at IS NULL
+                                     AND visible_credit_child.has_available_source = 1
+                                     AND (
+                                         visible_credit_child.parent_id = credit_item.id
+                                         OR visible_credit_child.series_id = credit_item.id
+                                     )
+                               )
+                           )
+                       )
+                 ), matched_credit_parents AS (
+                     SELECT credit_parent.series_id, credit_parent.parent_id
+                     FROM (
+                         SELECT DISTINCT parent_id
+                         FROM matched_credit_items
+                         WHERE parent_id IS NOT NULL
+                     ) distinct_parents
+                     JOIN media_items credit_parent ON credit_parent.id = distinct_parents.parent_id
+                 )
+                 SELECT id FROM matched_credit_items
+                 UNION
+                 SELECT series_id FROM matched_credit_items WHERE series_id IS NOT NULL
+                 UNION
+                 SELECT series_id FROM matched_credit_parents WHERE series_id IS NOT NULL
+                 UNION
+                 SELECT parent_id FROM matched_credit_parents WHERE parent_id IS NOT NULL
+             )",
+        );
+        for _ in 0..6 {
+            binds.push(CatalogBind::Text("Actor"));
+            binds.push(CatalogBind::Text(person_id));
+        }
+    }
+    if !item_types.is_empty() {
+        where_clause.push_str(&format!(
+            " AND mi.item_type IN ({})",
+            sql_placeholders(item_types.len())
+        ));
+        binds.extend(
+            item_types
+                .iter()
+                .map(|item_type| CatalogBind::Text(item_type.as_str())),
+        );
+    }
+    if !excluded_item_types.is_empty() {
+        where_clause.push_str(&format!(
+            " AND mi.item_type NOT IN ({})",
+            sql_placeholders(excluded_item_types.len())
+        ));
+        binds.extend(
+            excluded_item_types
+                .iter()
+                .map(|item_type| CatalogBind::Text(item_type.as_str())),
+        );
+    }
+    if !years.is_empty() {
+        where_clause.push_str(&format!(
+            " AND mi.production_year IN ({})",
+            sql_placeholders(years.len())
+        ));
+        binds.extend(years.iter().copied().map(CatalogBind::Integer));
+    }
+    for (kind, keys) in [("GENRE", genre_keys), ("STUDIO", studio_keys)] {
+        if keys.is_empty() {
+            continue;
+        }
+        where_clause.push_str(&format!(
+            " AND EXISTS (
+                SELECT 1 FROM media_item_facets facet_filter
+                WHERE facet_filter.item_id = mi.id
+                  AND facet_filter.kind = '{kind}'
+                  AND facet_filter.name_key IN ({})
+            )",
+            sql_placeholders(keys.len())
+        ));
+        binds.extend(keys.iter().map(|key| CatalogBind::Text(key.as_str())));
+    }
+    if let Some(is_played) = is_played {
+        where_clause.push_str(
+            " AND COALESCE(
+                (SELECT state_filter.is_played
+                 FROM user_item_state state_filter
+                 WHERE state_filter.user_id = ? AND state_filter.item_id = mi.id),
+                0
+            ) = ?",
+        );
+        binds.push(CatalogBind::Text(user_id));
+        binds.push(CatalogBind::Integer(i64::from(is_played)));
+    }
+    if let Some(is_favorite) = is_favorite {
+        if is_favorite {
+            where_clause.push_str(
+                " AND mi.id IN (
+                    SELECT state_filter.item_id
+                    FROM user_item_state state_filter
+                    WHERE state_filter.user_id = ? AND state_filter.is_favorite = ?
+                )",
+            );
+        } else {
+            where_clause.push_str(
+                " AND COALESCE(
+                    (SELECT state_filter.is_favorite
+                     FROM user_item_state state_filter
+                     WHERE state_filter.user_id = ? AND state_filter.item_id = mi.id),
+                    0
+                ) = ?",
+            );
+        }
+        binds.push(CatalogBind::Text(user_id));
+        binds.push(CatalogBind::Integer(i64::from(is_favorite)));
+    }
+    if let Some(resume) = is_resumable {
+        // Same decision as `Items/Resume`, expressed as a correlated existence check so the list
+        // keeps its one-row-per-item projection and its filtered `TotalRecordCount`.
+        where_clause.push_str(&format!(
+            " AND EXISTS (
+                SELECT 1
+                FROM user_item_state resumable_state
+                WHERE resumable_state.user_id = ?
+                  AND resumable_state.item_id = mi.id
+                  AND {}
+                  AND {}
+            )",
+            resumable_state_predicate("resumable_state"),
+            resumable_progress_predicate(
+                "resumable_state.position_ticks",
+                resume_runtime_ticks_sql()
+            ),
+        ));
+        binds.push(CatalogBind::Text(user_id));
+        binds.push(CatalogBind::Integer(resume.minimum_ticks));
+        binds.push(CatalogBind::Integer(resume.played_percent));
+    }
+    if metadata_pending {
+        where_clause.push_str(
+            " AND EXISTS (
+                SELECT 1 FROM metadata_candidates pending_metadata
+                WHERE pending_metadata.item_id = mi.id
+                  AND pending_metadata.status = 'PENDING'
+            )",
+        );
+    }
+    if let Some(min_date_last_saved) = min_date_last_saved {
+        where_clause.push_str(" AND mi.updated_at >= ?");
+        binds.push(CatalogBind::Integer(min_date_last_saved));
+    }
+    (where_clause, binds)
+}
+
+pub(in crate::storage::repository) fn content_rating_order_expression(
+    rating_system: &str,
+) -> Option<&'static str> {
+    match rating_system {
+        "MPA" => Some(
+            "CASE restriction_index.certification_code
+                 WHEN 'G' THEN 0 WHEN 'PG' THEN 1 WHEN 'PG-13' THEN 2
+                 WHEN 'R' THEN 3 WHEN 'NC-17' THEN 4 ELSE NULL END",
+        ),
+        "TVPG" => Some(
+            "CASE restriction_index.certification_code
+                 WHEN 'TV-Y' THEN 0 WHEN 'TV-G' THEN 1 WHEN 'TV-Y7' THEN 2
+                 WHEN 'TV-PG' THEN 3 WHEN 'TV-14' THEN 4 WHEN 'TV-MA' THEN 5
+                 ELSE NULL END",
+        ),
+        "BBFC" => Some(
+            "CASE restriction_index.certification_code
+                 WHEN 'U' THEN 0 WHEN 'PG' THEN 1 WHEN '12' THEN 2
+                 WHEN '12A' THEN 2 WHEN '15' THEN 3 WHEN '18' THEN 4
+                 WHEN 'R18' THEN 5 ELSE NULL END",
+        ),
+        _ => None,
+    }
+}
+
+pub(in crate::storage::repository) fn content_rating_order(
+    rating_system: &str,
+    rating: &str,
+) -> Option<i64> {
+    let levels: &[&str] = match rating_system {
+        "MPA" => &["G", "PG", "PG-13", "R", "NC-17"],
+        "TVPG" => &["TV-Y", "TV-G", "TV-Y7", "TV-PG", "TV-14", "TV-MA"],
+        "BBFC" => &["U", "PG", "12", "12A", "15", "18", "R18"],
+        _ => return None,
+    };
+    if rating_system == "BBFC" && rating.eq_ignore_ascii_case("12A") {
+        return Some(2);
+    }
+    levels
+        .iter()
+        .position(|level| level.eq_ignore_ascii_case(rating))
+        .map(|order| order as i64)
+}
+
+pub(in crate::storage::repository) fn append_content_restriction_predicate<'a>(
+    where_clause: &mut String,
+    binds: &mut Vec<CatalogBind<'a>>,
+    restrictions: Option<&'a UserContentRestrictions>,
+) {
+    append_content_restriction_predicate_for_item_alias(where_clause, binds, restrictions, "mi");
+}
+
+pub(in crate::storage::repository) fn append_content_restriction_predicate_for_item_alias<'a>(
+    where_clause: &mut String,
+    binds: &mut Vec<CatalogBind<'a>>,
+    restrictions: Option<&'a UserContentRestrictions>,
+    item_alias: &str,
+) {
+    let Some(restrictions) = restrictions else {
+        return;
+    };
+    let policy = ContentRestrictionPolicy {
+        rating_system: &restrictions.rating_system,
+        maximum_rating: restrictions.maximum_rating.as_deref(),
+        allow_unrated: restrictions.allow_unrated,
+        allowed_tags: &restrictions.allowed_tags,
+        blocked_tags: &restrictions.blocked_tags,
+    };
+    if !content_restriction_policy_is_valid(&policy) {
+        where_clause.push_str(" AND 1 = 0");
+        return;
+    }
+    if !content_restriction_policy_is_restrictive(&policy) {
+        return;
+    }
+
+    let mut violations = vec!["restriction_index.item_id IS NULL".to_owned()];
+    if restrictions.maximum_rating.is_some() || !restrictions.allow_unrated {
+        let Some(rating_order_expression) =
+            content_rating_order_expression(&restrictions.rating_system)
+        else {
+            where_clause.push_str(" AND 1 = 0");
+            return;
+        };
+        if let Some(maximum_rating) = restrictions.maximum_rating.as_deref() {
+            let Some(maximum_order) =
+                content_rating_order(&restrictions.rating_system, maximum_rating)
+            else {
+                where_clause.push_str(" AND 1 = 0");
+                return;
+            };
+            let unrated_disallowed = !restrictions.allow_unrated;
+            violations.push(format!(
+                "(({rating_order_expression}) IS NOT NULL
+                    AND ({rating_order_expression}) > {maximum_order})
+                 OR (({rating_order_expression}) IS NULL AND {unrated_disallowed})"
+            ));
+        } else {
+            violations.push(format!("({rating_order_expression}) IS NULL"));
+        }
+    }
+
+    if !restrictions.blocked_tags.is_empty() {
+        let placeholders = sql_placeholders(restrictions.blocked_tags.len());
+        violations.push(format!(
+            "EXISTS (
+                SELECT 1 FROM media_content_restriction_tags blocked_tag
+                WHERE blocked_tag.item_id = restriction_item.id
+                  AND blocked_tag.tag IN ({placeholders})
+            )"
+        ));
+        binds.extend(
+            restrictions
+                .blocked_tags
+                .iter()
+                .map(|tag| CatalogBind::Text(tag)),
+        );
+    }
+    if !restrictions.allowed_tags.is_empty() {
+        let placeholders = sql_placeholders(restrictions.allowed_tags.len());
+        violations.push(format!(
+            "NOT EXISTS (
+                SELECT 1 FROM media_content_restriction_tags allowed_tag
+                WHERE allowed_tag.item_id = restriction_item.id
+                  AND allowed_tag.tag IN ({placeholders})
+            )"
+        ));
+        binds.extend(
+            restrictions
+                .allowed_tags
+                .iter()
+                .map(|tag| CatalogBind::Text(tag)),
+        );
+    }
+
+    where_clause.push_str(&format!(
+        " AND NOT EXISTS (
+             SELECT 1
+             FROM media_items restriction_item
+             LEFT JOIN media_content_restriction_index restriction_index
+               ON restriction_index.item_id = restriction_item.id
+             WHERE restriction_item.id IN ({item_alias}.id, {item_alias}.parent_id, {item_alias}.series_id)
+               AND restriction_item.item_type IN ('MOVIE', 'SERIES', 'SEASON', 'EPISODE', 'VIDEO')
+               AND (",
+    ));
+    where_clause.push_str(&violations.join(" OR "));
+    where_clause.push_str("))");
+}
+
+pub(crate) fn movie_parent_folder_identity(
+    library_root_id: &str,
+    relative_path: &str,
+) -> Option<String> {
+    let directory = relative_path
+        .rsplit_once('/')
+        .map(|(directory, _)| directory)
+        .or_else(|| {
+            relative_path
+                .rsplit_once('\\')
+                .map(|(directory, _)| directory)
+        })
+        .unwrap_or_default();
+    let mut directory_key = String::new();
+    for component in directory.split(['/', '\\']) {
+        if component.is_empty() || component == "." {
+            continue;
+        }
+        if !directory_key.is_empty() {
+            directory_key.push('/');
+        }
+        directory_key.push_str(component);
+    }
+    (!directory_key.is_empty()).then(|| format!("folder:{library_root_id}:{directory_key}"))
+}
+
+pub(in crate::storage::repository) const CATALOG_VISIBLE_PREDICATE: &str =
+    " AND mi.merged_into_item_id IS NULL
+ AND (
+    mi.has_available_source = 1
+    OR (
+        mi.item_type IN ('SERIES', 'SEASON', 'BOX_SET', 'FOLDER')
+        AND EXISTS (
+            SELECT 1
+            FROM media_items visible_child
+            WHERE visible_child.removed_at IS NULL
+              AND visible_child.merged_into_item_id IS NULL
+              AND visible_child.has_available_source = 1
+              AND (visible_child.parent_id = mi.id OR visible_child.series_id = mi.id)
+        )
+        OR EXISTS (
+            SELECT 1
+            FROM collection_items visible_collection_item
+            JOIN collections visible_collection
+              ON visible_collection.id = visible_collection_item.collection_id
+            JOIN media_items visible_child
+              ON visible_child.id = visible_collection_item.item_id
+            WHERE visible_collection.item_id = mi.id
+              AND visible_child.removed_at IS NULL
+              AND visible_child.merged_into_item_id IS NULL
+              AND visible_child.has_available_source = 1
+        )
+    )
+)";
+
+pub(in crate::storage::repository) const CATALOG_FOLDER_BROWSE_VISIBLE_PREDICATE: &str =
+    " AND mi.merged_into_item_id IS NULL
+ AND (
+    (mi.item_type = 'VIDEO' AND mi.has_available_source = 1)
+    OR (
+        mi.item_type = 'FOLDER'
+        AND EXISTS (
+            WITH RECURSIVE folder_descendants(id) AS (
+                SELECT child.id
+                FROM media_items child
+                WHERE child.parent_id = mi.id
+                  AND child.item_type = 'FOLDER'
+                  AND child.removed_at IS NULL
+                  AND child.merged_into_item_id IS NULL
+                UNION
+                SELECT child.id
+                FROM media_items child
+                JOIN folder_descendants parent ON child.parent_id = parent.id
+                WHERE child.item_type = 'FOLDER'
+                  AND child.removed_at IS NULL
+                  AND child.merged_into_item_id IS NULL
+            )
+            SELECT 1
+            FROM media_items visible_descendant
+            WHERE (visible_descendant.parent_id = mi.id
+                   OR visible_descendant.parent_id IN (SELECT id FROM folder_descendants))
+              AND visible_descendant.item_type = 'VIDEO'
+              AND visible_descendant.removed_at IS NULL
+              AND visible_descendant.merged_into_item_id IS NULL
+              AND visible_descendant.has_available_source = 1
+        )
+    )
+)";
+
+pub(in crate::storage::repository) fn resume_runtime_ticks_sql() -> &'static str {
+    "COALESCE(
+        NULLIF(mi.runtime_ticks, 0),
+        (
+            SELECT ms_default.duration_ticks
+            FROM media_sources ms_default
+            JOIN filesystem_entries fe_default
+              ON fe_default.id = ms_default.filesystem_entry_id
+             AND fe_default.is_missing = 0
+            WHERE ms_default.item_id = mi.id
+              AND ms_default.is_default = 1
+              AND ms_default.duration_ticks > 0
+            ORDER BY ms_default.id
+            LIMIT 1
+        ),
+        (
+            SELECT ms_first.duration_ticks
+            FROM media_sources ms_first
+            JOIN filesystem_entries fe_first
+              ON fe_first.id = ms_first.filesystem_entry_id
+             AND fe_first.is_missing = 0
+            WHERE ms_first.item_id = mi.id
+              AND ms_first.duration_ticks > 0
+            ORDER BY ms_first.id
+            LIMIT 1
+        )
+    )"
+}
+
+/// The user-state half of the continue-watching decision.
+///
+/// Shared by the `Items/Resume` queries and the `Filters=IsResumable` catalog filter so both only
+/// accept rows of the same unpaused, unhidden and started-yet-unfinished state. Binds one value:
+/// the minimum progress ticks.
+pub(in crate::storage::repository) fn resumable_state_predicate(state_alias: &str) -> String {
+    format!(
+        "{state_alias}.is_played = 0 AND {state_alias}.hide_from_resume = 0 AND {state_alias}.position_ticks >= ?"
+    )
+}
+
+/// The progress half of the continue-watching decision: the item has a known runtime and has not
+/// reached the configured watched percentage. Binds one value: the played percentage.
+pub(in crate::storage::repository) fn resumable_progress_predicate(
+    position_expression: &str,
+    runtime_expression: &str,
+) -> String {
+    format!("{runtime_expression} > 0 AND {position_expression} * 100 < {runtime_expression} * ?")
+}
+
+#[derive(Clone, Copy)]
+pub(in crate::storage::repository) enum CatalogBind<'a> {
+    Text(&'a str),
+    Integer(i64),
+    Real(f64),
+}
+
+pub(in crate::storage::repository) trait BindCatalogValue<'q>:
+    Sized
+{
+    fn bind_catalog_value(self, bind: CatalogBind<'q>) -> Self;
+}
+
+impl<'q> BindCatalogValue<'q> for sqlx::query::Query<'q, Any, sqlx::any::AnyArguments> {
+    fn bind_catalog_value(self, bind: CatalogBind<'q>) -> Self {
+        match bind {
+            CatalogBind::Text(value) => self.bind(value),
+            CatalogBind::Integer(value) => self.bind(value),
+            CatalogBind::Real(value) => self.bind(value),
+        }
+    }
+}
+
+impl<'q, O> BindCatalogValue<'q> for sqlx::query::QueryAs<'q, Any, O, sqlx::any::AnyArguments> {
+    fn bind_catalog_value(self, bind: CatalogBind<'q>) -> Self {
+        match bind {
+            CatalogBind::Text(value) => self.bind(value),
+            CatalogBind::Integer(value) => self.bind(value),
+            CatalogBind::Real(value) => self.bind(value),
+        }
+    }
+}
+
+impl<'q, O> BindCatalogValue<'q> for sqlx::query::QueryScalar<'q, Any, O, sqlx::any::AnyArguments> {
+    fn bind_catalog_value(self, bind: CatalogBind<'q>) -> Self {
+        match bind {
+            CatalogBind::Text(value) => self.bind(value),
+            CatalogBind::Integer(value) => self.bind(value),
+            CatalogBind::Real(value) => self.bind(value),
+        }
+    }
+}
+
+pub(in crate::storage::repository) fn bind_catalog_values<'q, Q, B, I>(
+    mut statement: Q,
+    binds: I,
+) -> Q
+where
+    Q: BindCatalogValue<'q>,
+    B: std::borrow::Borrow<CatalogBind<'q>>,
+    I: IntoIterator<Item = B>,
+{
+    for bind in binds {
+        statement = statement.bind_catalog_value(*bind.borrow());
+    }
+    statement
+}
+
+/// Formats `count` positional SQL placeholders separated by `", "` (e.g. `"?, ?, ?"`).
+pub(in crate::storage) fn sql_placeholders(count: usize) -> String {
+    if count == 0 {
+        return String::new();
+    }
+    let mut out = String::with_capacity(count * 3 - 2);
+    for index in 0..count {
+        if index > 0 {
+            out.push_str(", ");
+        }
+        out.push('?');
+    }
+    out
+}
