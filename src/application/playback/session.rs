@@ -535,4 +535,5 @@ mod tests;
 pub(crate) use cleanup_and_policy::TranscodingOutcome;
 use cleanup_and_policy::*;
 pub use signer::{ResourceSigner, unix_timestamp};
+#[cfg(test)]
 use signer::{emby_direct_stream_resource, emby_direct_stream_resource_v2};

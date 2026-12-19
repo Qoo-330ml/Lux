@@ -104,7 +104,7 @@ pub(in super::super) fn emby_catalog_item_json_with_state_and_aspect_ratio(
     let series_id = item
         .series_id
         .as_deref()
-        .or_else(|| (item.item_type == "SEASON").then(|| item.parent_id.as_deref())?)
+        .or_else(|| (item.item_type == "SEASON").then_some(item.parent_id.as_deref())?)
         .map(emby_public_id);
     let season_name = if item.item_type == "SEASON" {
         Some(item.title.clone())
