@@ -37,9 +37,11 @@ const MAX_EVENT_SCAN_BYTES: u64 = 16 * 1024 * 1024;
 /// installation cannot lose older records from those pages. The audit list stops early once a page
 /// is complete and no older day can outrank it, so its common case only touches the newest segments.
 /// The job-event list never stops early because its response carries an exact `total`: even its
-/// first page reads the whole retained volume (up to this ceiling) while holding the log manager
-/// lock. Both reads are streamed with the byte prefilter and a page-sized buffer, so memory stays
-/// bounded even when the disk read grows with the retained volume.
+/// first page reads the whole retained volume (up to this ceiling). Reads snapshot and open their
+/// bounded file handles under a brief lock, then release the log manager mutex before streaming
+/// disk/ZIP data so writers never stall behind a large scan. Both reads are streamed with the byte
+/// prefilter and a page-sized buffer, so memory stays bounded even when the disk read grows with
+/// the retained volume.
 ///
 /// The job-event `total` is exact within the steady-state retention (at most `MAX_LOG_ARCHIVES`
 /// archives plus the daily files). Log migration defers archive pruning
@@ -402,12 +404,9 @@ impl LogStore {
         let event_code = event_code.map(str::to_owned);
         let manager = Arc::clone(&self.manager);
         tokio::task::spawn_blocking(move || {
-            let _manager = manager
-                .lock()
-                .map_err(|_| io::Error::other("日志 writer 状态不可用"))?;
-            read_scan_job_events(
-                &log_dir,
-                &archive_dir,
+            let sources = snapshot_log_sources(&manager, &log_dir, &archive_dir)?;
+            read_scan_job_events_from_sources(
+                sources,
                 &job_id,
                 level.as_deref(),
                 event_code.as_deref(),
@@ -451,10 +450,8 @@ impl LogStore {
         let archive_dir = archive_dir(&self.config_dir);
         let manager = Arc::clone(&self.manager);
         tokio::task::spawn_blocking(move || {
-            let _manager = manager
-                .lock()
-                .map_err(|_| io::Error::other("日志 writer 状态不可用"))?;
-            read_audit_events(&log_dir, &archive_dir, offset, limit, None)
+            let sources = snapshot_log_sources(&manager, &log_dir, &archive_dir)?;
+            read_audit_events_from_sources(sources, offset, limit, None)
         })
         .await
         .map_err(|error| io::Error::other(format!("审计日志读取任务失败: {error}")))?
@@ -466,10 +463,8 @@ impl LogStore {
         let archive_dir = archive_dir(&self.config_dir);
         let manager = Arc::clone(&self.manager);
         tokio::task::spawn_blocking(move || {
-            let _manager = manager
-                .lock()
-                .map_err(|_| io::Error::other("日志 writer 状态不可用"))?;
-            read_activity_events(&log_dir, &archive_dir, limit)
+            let sources = snapshot_log_sources(&manager, &log_dir, &archive_dir)?;
+            read_activity_events_from_sources(sources, limit)
         })
         .await
         .map_err(|error| io::Error::other(format!("近期活动日志读取任务失败: {error}")))?
@@ -876,19 +871,96 @@ fn collect_log_sources(log_dir: &Path, archive_dir: &Path) -> io::Result<Vec<Log
     Ok(sources)
 }
 
+struct OpenedLogSource {
+    date: Option<Date>,
+    kind: LogSourceKind,
+    /// Open handle for sources within `MAX_EVENT_SCAN_FILES`; entries beyond the ceiling stay
+    /// `None` so callers preserve exact group-boundary and truncation metadata without opening
+    /// unbounded file descriptors.
+    file: Option<fs::File>,
+    /// Point-in-time byte length for daily files captured while holding the writer lock so
+    /// concurrent appends after lock release cannot expose partial tails or shift the snapshot.
+    snapshot_len: Option<u64>,
+}
+
+fn open_log_sources_from_dirs(
+    log_dir: &Path,
+    archive_dir: &Path,
+) -> io::Result<Vec<OpenedLogSource>> {
+    let sources = collect_log_sources(log_dir, archive_dir)?;
+    let mut opened = Vec::with_capacity(sources.len());
+    for (index, source) in sources.into_iter().enumerate() {
+        if index < MAX_EVENT_SCAN_FILES {
+            let file = fs::File::open(&source.path)?;
+            let snapshot_len = match source.kind {
+                LogSourceKind::Daily => Some(file.metadata()?.len()),
+                LogSourceKind::Archive => None,
+            };
+            opened.push(OpenedLogSource {
+                date: source.date,
+                kind: source.kind,
+                file: Some(file),
+                snapshot_len,
+            });
+        } else {
+            opened.push(OpenedLogSource {
+                date: source.date,
+                kind: source.kind,
+                file: None,
+                snapshot_len: None,
+            });
+        }
+    }
+    Ok(opened)
+}
+
+/// Flushes the active log file and opens a point-in-time snapshot of up to `MAX_EVENT_SCAN_FILES`
+/// log handles while holding `manager`, then releases the lock immediately so heavy disk/ZIP reads
+/// never block concurrent `tracing` or event writes.
+fn snapshot_log_sources(
+    manager: &SharedLogManager,
+    log_dir: &Path,
+    archive_dir: &Path,
+) -> io::Result<Vec<OpenedLogSource>> {
+    let mut guard = manager
+        .lock()
+        .map_err(|_| io::Error::other("日志 writer 状态不可用"))?;
+    if let Some(active) = guard
+        .as_mut()
+        .and_then(|instance| instance.active_file.as_mut())
+    {
+        active.flush()?;
+    }
+    let opened = open_log_sources_from_dirs(log_dir, archive_dir)?;
+    drop(guard);
+    Ok(opened)
+}
+
 /// Streams every candidate log source newest day first while the byte and file ceilings allow it.
 ///
 /// Returns `true` when the scan stopped before visiting every source because a ceiling was reached.
+#[cfg(test)]
 fn scan_log_records<F>(
     log_dir: &Path,
     archive_dir: &Path,
+    max_bytes: u64,
+    on_item: F,
+) -> io::Result<bool>
+where
+    F: FnMut(ScanItem<'_>) -> io::Result<ScanControl>,
+{
+    let sources = open_log_sources_from_dirs(log_dir, archive_dir)?;
+    scan_opened_log_records(sources, max_bytes, on_item)
+}
+
+fn scan_opened_log_records<F>(
+    mut sources: Vec<OpenedLogSource>,
     max_bytes: u64,
     mut on_item: F,
 ) -> io::Result<bool>
 where
     F: FnMut(ScanItem<'_>) -> io::Result<ScanControl>,
 {
-    let sources = collect_log_sources(log_dir, archive_dir)?;
     let mut remaining_bytes = max_bytes;
     let mut opened_files = 0_usize;
     let mut index = 0_usize;
@@ -899,12 +971,14 @@ where
             group_end += 1;
         }
         let next = sources.get(group_end).map(|source| source.date);
-        for source in &sources[index..group_end] {
+        for source in &mut sources[index..group_end] {
             if opened_files >= MAX_EVENT_SCAN_FILES || remaining_bytes == 0 {
                 return Ok(true);
             }
             opened_files = opened_files.saturating_add(1);
-            if read_log_source(source, &mut remaining_bytes, &mut on_item)? == ScanControl::Stop {
+            if read_opened_log_source(source, &mut remaining_bytes, &mut on_item)?
+                == ScanControl::Stop
+            {
                 return Ok(true);
             }
         }
@@ -916,17 +990,21 @@ where
     Ok(false)
 }
 
-fn read_log_source<F>(
-    source: &LogSource,
+fn read_opened_log_source<F>(
+    source: &mut OpenedLogSource,
     remaining_bytes: &mut u64,
     on_item: &mut F,
 ) -> io::Result<ScanControl>
 where
     F: FnMut(ScanItem<'_>) -> io::Result<ScanControl>,
 {
-    let file = fs::File::open(&source.path)?;
+    let Some(file) = source.file.take() else {
+        return Ok(ScanControl::Stop);
+    };
     match source.kind {
-        LogSourceKind::Daily => read_daily_log_file(file, remaining_bytes, on_item),
+        LogSourceKind::Daily => {
+            read_daily_log_file_bounded(file, source.snapshot_len, remaining_bytes, on_item)
+        }
         LogSourceKind::Archive => {
             let mut archive = ZipArchive::new(file).map_err(zip_io_error)?;
             for index in 0..archive.len() {
@@ -951,24 +1029,46 @@ where
 
 /// Reads one daily file. When the remaining budget cannot cover the whole file only its tail is
 /// read, because append-only JSONL keeps the newest records there.
+#[cfg(test)]
 fn read_daily_log_file<F>(
-    mut file: fs::File,
+    file: fs::File,
     remaining_bytes: &mut u64,
     on_item: &mut F,
 ) -> io::Result<ScanControl>
 where
     F: FnMut(ScanItem<'_>) -> io::Result<ScanControl>,
 {
-    let length = file.metadata()?.len();
+    read_daily_log_file_bounded(file, None, remaining_bytes, on_item)
+}
+
+fn read_daily_log_file_bounded<F>(
+    mut file: fs::File,
+    snapshot_len: Option<u64>,
+    remaining_bytes: &mut u64,
+    on_item: &mut F,
+) -> io::Result<ScanControl>
+where
+    F: FnMut(ScanItem<'_>) -> io::Result<ScanControl>,
+{
+    let length = match snapshot_len {
+        Some(len) => len,
+        None => file.metadata()?.len(),
+    };
     if length <= *remaining_bytes {
-        let mut reader = io::BufReader::new(file);
+        let mut reader = io::BufReader::new(file.take(length));
         return scan_jsonl(&mut reader, remaining_bytes, on_item);
     }
     // One byte before the budget window is kept so a record starting exactly at the cut survives
     // (only the previous record's newline is then discarded by `scan_segment_tail`).
     let skip = length.saturating_sub(remaining_bytes.saturating_add(1));
     file.seek(SeekFrom::Start(skip))?;
-    scan_segment_tail(io::BufReader::new(file), skip > 0, remaining_bytes, on_item)
+    let bounded_len = length.saturating_sub(skip);
+    scan_segment_tail(
+        io::BufReader::new(file.take(bounded_len)),
+        skip > 0,
+        remaining_bytes,
+        on_item,
+    )
 }
 
 /// Reads one archive member, which is a segment of the same append-only JSONL as a daily file.
@@ -1187,9 +1287,25 @@ fn parse_scan_job_event(
     })
 }
 
+#[cfg(test)]
 fn read_scan_job_events(
     log_dir: &Path,
     archive_dir: &Path,
+    job_id: &str,
+    level: Option<&str>,
+    event_code: Option<&str>,
+    offset: i64,
+    limit: i64,
+) -> io::Result<(i64, Vec<ScanJobLogEvent>)> {
+    if bounded_page_window(offset, limit).is_none() {
+        return Ok((0, Vec::new()));
+    }
+    let sources = open_log_sources_from_dirs(log_dir, archive_dir)?;
+    read_scan_job_events_from_sources(sources, job_id, level, event_code, offset, limit)
+}
+
+fn read_scan_job_events_from_sources(
+    sources: Vec<OpenedLogSource>,
     job_id: &str,
     level: Option<&str>,
     event_code: Option<&str>,
@@ -1203,7 +1319,7 @@ fn read_scan_job_events(
     };
     let mut collector = PageCollector::new(offset, limit);
     let job_id_bytes = job_id.as_bytes();
-    scan_log_records(log_dir, archive_dir, MAX_RETAINED_SCAN_BYTES, |item| {
+    scan_opened_log_records(sources, MAX_RETAINED_SCAN_BYTES, |item| {
         if let ScanItem::Line(line) = item
             && contains_bytes(line, b"scan_job_event")
             && contains_bytes(line, job_id_bytes)
@@ -1362,9 +1478,23 @@ fn parse_audit_event(line: &[u8], event_types: Option<&[&str]>) -> Option<AuditL
     })
 }
 
+#[cfg(test)]
 fn read_audit_events(
     log_dir: &Path,
     archive_dir: &Path,
+    offset: i64,
+    limit: i64,
+    event_types: Option<&[&str]>,
+) -> io::Result<(i64, Vec<AuditLogEvent>)> {
+    if bounded_page_window(offset, limit).is_none() {
+        return Ok((0, Vec::new()));
+    }
+    let sources = open_log_sources_from_dirs(log_dir, archive_dir)?;
+    read_audit_events_from_sources(sources, offset, limit, event_types)
+}
+
+fn read_audit_events_from_sources(
+    sources: Vec<OpenedLogSource>,
     offset: i64,
     limit: i64,
     event_types: Option<&[&str]>,
@@ -1379,50 +1509,56 @@ fn read_audit_events(
     // The audit page is opened on demand, never polled, so it must not silently miss older records
     // just because the newest segments are full of other records: use the full-retention ceiling.
     // The date-based early stop below keeps the common case to the newest segment(s).
-    scan_log_records(
-        log_dir,
-        archive_dir,
-        MAX_RETAINED_SCAN_BYTES,
-        |item| match item {
-            ScanItem::Line(line) => {
-                if contains_bytes(line, b"admin_audit_event")
-                    && let Some(event) = parse_audit_event(line, event_types)
-                {
-                    collector.push(event);
-                }
-                Ok(ScanControl::Continue)
+    scan_opened_log_records(sources, MAX_RETAINED_SCAN_BYTES, |item| match item {
+        ScanItem::Line(line) => {
+            if contains_bytes(line, b"admin_audit_event")
+                && let Some(event) = parse_audit_event(line, event_types)
+            {
+                collector.push(event);
             }
-            ScanItem::GroupCompleted { completed, next } => {
-                if completed.is_none() {
-                    // A name without a day cannot be ordered, so keep scanning instead of stopping.
-                    return Ok(ScanControl::Continue);
-                }
-                collector.flush();
-                // Only settle once the remaining days provably cannot outrank this window; a
-                // migrated record with an old `createdAt` in a newer file would reorder it.
-                let page_is_ordered =
-                    floor_dominates_older_days(collector.floor_created_at(), next);
-                if page_is_ordered {
-                    collector.settle();
-                }
-                let page_is_final = page_is_ordered && collector.is_page_complete();
-                Ok(if page_is_final {
-                    ScanControl::Stop
-                } else {
-                    ScanControl::Continue
-                })
+            Ok(ScanControl::Continue)
+        }
+        ScanItem::GroupCompleted { completed, next } => {
+            if completed.is_none() {
+                // A name without a day cannot be ordered, so keep scanning instead of stopping.
+                return Ok(ScanControl::Continue);
             }
-        },
-    )?;
+            collector.flush();
+            // Only settle once the remaining days provably cannot outrank this window; a
+            // migrated record with an old `createdAt` in a newer file would reorder it.
+            let page_is_ordered = floor_dominates_older_days(collector.floor_created_at(), next);
+            if page_is_ordered {
+                collector.settle();
+            }
+            let page_is_final = page_is_ordered && collector.is_page_complete();
+            Ok(if page_is_final {
+                ScanControl::Stop
+            } else {
+                ScanControl::Continue
+            })
+        }
+    })?;
     // Exact while the scan reached every source, a lower bound once it was cut or stopped early.
     // Every current caller of this path discards the total (see `admin_list_audit`).
     let total = i64::try_from(collector.distinct_total()).unwrap_or(i64::MAX);
     Ok((total, collector.into_page()))
 }
 
+#[cfg(test)]
 fn read_activity_events(
     log_dir: &Path,
     archive_dir: &Path,
+    limit: i64,
+) -> io::Result<Vec<AuditLogEvent>> {
+    if bounded_page_window(0, limit).is_none() {
+        return Ok(Vec::new());
+    }
+    let sources = open_log_sources_from_dirs(log_dir, archive_dir)?;
+    read_activity_events_from_sources(sources, limit)
+}
+
+fn read_activity_events_from_sources(
+    sources: Vec<OpenedLogSource>,
     limit: i64,
 ) -> io::Result<Vec<AuditLogEvent>> {
     if bounded_page_window(0, limit).is_none() {
@@ -1437,43 +1573,38 @@ fn read_activity_events(
     // reading older segments, and the truncation flag returned by `scan_log_records` is ignored.
     // The dashboard no longer calls this: it reads the SQLite activity index
     // (`Database::list_activity_events`), so this reader is kept only for log-file tooling.
-    scan_log_records(
-        log_dir,
-        archive_dir,
-        MAX_EVENT_SCAN_BYTES,
-        |item| match item {
-            ScanItem::Line(line) => {
-                if contains_bytes(line, b"admin_audit_event")
-                    && let Some(event) = parse_audit_event(line, Some(&ACTIVITY_EVENT_TYPES))
-                {
-                    if event.event_type == "AUTH_LOGIN" {
-                        login_events.push(event);
-                    } else {
-                        playback_events.push(event);
-                    }
-                }
-                Ok(ScanControl::Continue)
-            }
-            ScanItem::GroupCompleted { completed, next } => {
-                if completed.is_none() {
-                    return Ok(ScanControl::Continue);
-                }
-                login_events.flush();
-                playback_events.flush();
-                let category_is_final = |collector: &PageCollector<AuditLogEvent>| {
-                    collector.is_page_complete()
-                        && floor_dominates_older_days(collector.floor_created_at(), next)
-                };
-                let page_is_final =
-                    category_is_final(&login_events) && category_is_final(&playback_events);
-                Ok(if page_is_final {
-                    ScanControl::Stop
+    scan_opened_log_records(sources, MAX_EVENT_SCAN_BYTES, |item| match item {
+        ScanItem::Line(line) => {
+            if contains_bytes(line, b"admin_audit_event")
+                && let Some(event) = parse_audit_event(line, Some(&ACTIVITY_EVENT_TYPES))
+            {
+                if event.event_type == "AUTH_LOGIN" {
+                    login_events.push(event);
                 } else {
-                    ScanControl::Continue
-                })
+                    playback_events.push(event);
+                }
             }
-        },
-    )?;
+            Ok(ScanControl::Continue)
+        }
+        ScanItem::GroupCompleted { completed, next } => {
+            if completed.is_none() {
+                return Ok(ScanControl::Continue);
+            }
+            login_events.flush();
+            playback_events.flush();
+            let category_is_final = |collector: &PageCollector<AuditLogEvent>| {
+                collector.is_page_complete()
+                    && floor_dominates_older_days(collector.floor_created_at(), next)
+            };
+            let page_is_final =
+                category_is_final(&login_events) && category_is_final(&playback_events);
+            Ok(if page_is_final {
+                ScanControl::Stop
+            } else {
+                ScanControl::Continue
+            })
+        }
+    })?;
     let mut events = login_events.into_page();
     events.extend(playback_events.into_page());
     sort_audit_events(&mut events);
@@ -1940,19 +2071,33 @@ pub async fn export_logs(
     let config_dir = config_dir.to_path_buf();
     let manager = Arc::clone(&store.manager);
     tokio::task::spawn_blocking(move || {
-        let _manager = manager
-            .lock()
-            .map_err(|_| LogExportError::Worker("日志 writer 状态不可用".to_owned()))?;
-        export_logs_blocking(&config_dir, range)
+        let snapshot = snapshot_export_sources(&manager, &config_dir, range)?;
+        export_log_snapshot(range, snapshot)
     })
     .await
     .map_err(|error| LogExportError::Worker(error.to_string()))?
 }
 
-fn export_logs_blocking(
+struct DayExportSnapshot {
+    date: Date,
+    archives: Vec<fs::File>,
+    active: Option<(fs::File, u64)>,
+}
+
+fn snapshot_export_sources(
+    manager: &SharedLogManager,
     config_dir: &Path,
     range: LogDateRange,
-) -> Result<LogExport, LogExportError> {
+) -> Result<Vec<DayExportSnapshot>, LogExportError> {
+    let mut guard = manager
+        .lock()
+        .map_err(|_| LogExportError::Worker("日志 writer 状态不可用".to_owned()))?;
+    if let Some(active) = guard
+        .as_mut()
+        .and_then(|instance| instance.active_file.as_mut())
+    {
+        active.flush().map_err(LogExportError::Io)?;
+    }
     let directory = log_dir(config_dir);
     let archive_directory = archive_dir(config_dir);
     let mut archives_by_prefix = BTreeMap::<String, Vec<(String, PathBuf)>>::new();
@@ -1982,6 +2127,44 @@ fn export_logs_blocking(
         paths.sort_by(|left, right| left.0.cmp(&right.0));
     }
 
+    let mut days = Vec::new();
+    for date in range.dates() {
+        let date_prefix = format!("lux.{}", format_log_date(date));
+        let mut archives = Vec::new();
+        if let Some(archive_list) = archives_by_prefix.get(&date_prefix) {
+            for (_, archive_path) in archive_list {
+                archives.push(fs::File::open(archive_path).map_err(LogExportError::Io)?);
+            }
+        }
+        let active_path = directory.join(log_file_name(date));
+        let active = match fs::File::open(&active_path) {
+            Ok(file) => {
+                let metadata = file.metadata().map_err(LogExportError::Io)?;
+                if metadata.is_file() {
+                    Some((file, metadata.len()))
+                } else {
+                    None
+                }
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+            Err(error) => return Err(LogExportError::Io(error)),
+        };
+        if !archives.is_empty() || active.is_some() {
+            days.push(DayExportSnapshot {
+                date,
+                archives,
+                active,
+            });
+        }
+    }
+    drop(guard);
+    Ok(days)
+}
+
+fn export_log_snapshot(
+    range: LogDateRange,
+    days: Vec<DayExportSnapshot>,
+) -> Result<LogExport, LogExportError> {
     let mut total_bytes = 0_u64;
     let mut line_buf = Vec::with_capacity(8 * 1024);
     let mut saw_any_source = false;
@@ -1989,15 +2172,15 @@ fn export_logs_blocking(
     if range.from == range.to {
         let mut contents = Vec::new();
         let mut daily_bytes = 0_u64;
-        saw_any_source |= stream_day_logs_into(
-            &directory,
-            &archives_by_prefix,
-            range.from,
-            &mut contents,
-            &mut line_buf,
-            &mut daily_bytes,
-            &mut total_bytes,
-        )?;
+        if let Some(day) = days.into_iter().next() {
+            saw_any_source |= stream_day_snapshot_into_vec(
+                day,
+                &mut contents,
+                &mut line_buf,
+                &mut daily_bytes,
+                &mut total_bytes,
+            )?;
+        }
         if !saw_any_source {
             return Err(LogExportError::NoLogs);
         }
@@ -2009,64 +2192,48 @@ fn export_logs_blocking(
 
     let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
     let options = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
-    for date in range.dates() {
-        let date_prefix = format!("lux.{}", format_log_date(date));
-        let daily_name = log_file_name(date);
-        let active_path = directory.join(&daily_name);
-        let has_active = match fs::metadata(&active_path) {
-            Ok(metadata) => metadata.is_file(),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => false,
-            Err(error) => return Err(LogExportError::Io(error)),
-        };
-        let has_archives = archives_by_prefix
-            .get(&date_prefix)
-            .is_some_and(|list| !list.is_empty());
-        if !has_active && !has_archives {
-            continue;
-        }
+    for day in days {
+        let date_prefix = format!("lux.{}", format_log_date(day.date));
+        let daily_name = log_file_name(day.date);
         let mut day_started = false;
         let mut daily_bytes = 0_u64;
-        if let Some(archive_list) = archives_by_prefix.get(&date_prefix) {
-            for (_, archive_path) in archive_list {
-                let archive_file = fs::File::open(archive_path).map_err(LogExportError::Io)?;
-                let mut archive = ZipArchive::new(archive_file)
+        for archive_file in day.archives {
+            let mut archive = ZipArchive::new(archive_file)
+                .map_err(|error| LogExportError::Archive(error.to_string()))?;
+            let mut member_names = Vec::new();
+            for index in 0..archive.len() {
+                let member = archive
+                    .by_index(index)
                     .map_err(|error| LogExportError::Archive(error.to_string()))?;
-                let mut member_names = Vec::new();
-                for index in 0..archive.len() {
-                    let member = archive
-                        .by_index(index)
-                        .map_err(|error| LogExportError::Archive(error.to_string()))?;
-                    let member_name = member.name().to_owned();
-                    if member_name.starts_with(&format!("{date_prefix}.part-"))
-                        && member_name.ends_with(".log")
-                    {
-                        member_names.push(member_name);
-                    }
-                }
-                member_names.sort();
-                for member_name in member_names {
-                    if !day_started {
-                        writer
-                            .start_file(&daily_name, options)
-                            .map_err(|error| LogExportError::Archive(error.to_string()))?;
-                        day_started = true;
-                        saw_any_source = true;
-                    }
-                    let member = archive
-                        .by_name(&member_name)
-                        .map_err(|error| LogExportError::Archive(error.to_string()))?;
-                    stream_redacted_jsonl_to_zip(
-                        member,
-                        &mut writer,
-                        &mut line_buf,
-                        &mut daily_bytes,
-                        &mut total_bytes,
-                    )?;
+                let member_name = member.name().to_owned();
+                if member_name.starts_with(&format!("{date_prefix}.part-"))
+                    && member_name.ends_with(".log")
+                {
+                    member_names.push(member_name);
                 }
             }
+            member_names.sort();
+            for member_name in member_names {
+                if !day_started {
+                    writer
+                        .start_file(&daily_name, options)
+                        .map_err(|error| LogExportError::Archive(error.to_string()))?;
+                    day_started = true;
+                    saw_any_source = true;
+                }
+                let member = archive
+                    .by_name(&member_name)
+                    .map_err(|error| LogExportError::Archive(error.to_string()))?;
+                stream_redacted_jsonl_to_zip(
+                    member,
+                    &mut writer,
+                    &mut line_buf,
+                    &mut daily_bytes,
+                    &mut total_bytes,
+                )?;
+            }
         }
-        if has_active {
-            let active_file = fs::File::open(&active_path).map_err(LogExportError::Io)?;
+        if let Some((active_file, snapshot_len)) = day.active {
             if !day_started {
                 writer
                     .start_file(&daily_name, options)
@@ -2074,7 +2241,7 @@ fn export_logs_blocking(
                 saw_any_source = true;
             }
             stream_redacted_jsonl_to_zip(
-                active_file,
+                active_file.take(snapshot_len),
                 &mut writer,
                 &mut line_buf,
                 &mut daily_bytes,
@@ -2097,52 +2264,48 @@ fn export_logs_blocking(
     Ok(LogExport::Archive { contents, filename })
 }
 
-fn stream_day_logs_into(
-    directory: &Path,
-    archives_by_prefix: &BTreeMap<String, Vec<(String, PathBuf)>>,
-    date: Date,
+fn stream_day_snapshot_into_vec(
+    day: DayExportSnapshot,
     output: &mut Vec<u8>,
     line_buf: &mut Vec<u8>,
     daily_bytes: &mut u64,
     total_bytes: &mut u64,
 ) -> Result<bool, LogExportError> {
-    let date_prefix = format!("lux.{}", format_log_date(date));
+    let date_prefix = format!("lux.{}", format_log_date(day.date));
     let mut saw_any = false;
-    if let Some(archive_list) = archives_by_prefix.get(&date_prefix) {
-        for (_, archive_path) in archive_list {
-            let archive_file = fs::File::open(archive_path).map_err(LogExportError::Io)?;
-            let mut archive = ZipArchive::new(archive_file)
+    for archive_file in day.archives {
+        let mut archive = ZipArchive::new(archive_file)
+            .map_err(|error| LogExportError::Archive(error.to_string()))?;
+        let mut member_names = Vec::new();
+        for index in 0..archive.len() {
+            let member = archive
+                .by_index(index)
                 .map_err(|error| LogExportError::Archive(error.to_string()))?;
-            let mut member_names = Vec::new();
-            for index in 0..archive.len() {
-                let member = archive
-                    .by_index(index)
-                    .map_err(|error| LogExportError::Archive(error.to_string()))?;
-                let member_name = member.name().to_owned();
-                if member_name.starts_with(&format!("{date_prefix}.part-"))
-                    && member_name.ends_with(".log")
-                {
-                    member_names.push(member_name);
-                }
+            let member_name = member.name().to_owned();
+            if member_name.starts_with(&format!("{date_prefix}.part-"))
+                && member_name.ends_with(".log")
+            {
+                member_names.push(member_name);
             }
-            member_names.sort();
-            for member_name in member_names {
-                saw_any = true;
-                let member = archive
-                    .by_name(&member_name)
-                    .map_err(|error| LogExportError::Archive(error.to_string()))?;
-                stream_redacted_jsonl_to_vec(member, output, line_buf, daily_bytes, total_bytes)?;
-            }
+        }
+        member_names.sort();
+        for member_name in member_names {
+            saw_any = true;
+            let member = archive
+                .by_name(&member_name)
+                .map_err(|error| LogExportError::Archive(error.to_string()))?;
+            stream_redacted_jsonl_to_vec(member, output, line_buf, daily_bytes, total_bytes)?;
         }
     }
-    let daily_name = log_file_name(date);
-    match fs::File::open(directory.join(&daily_name)) {
-        Ok(file) => {
-            saw_any = true;
-            stream_redacted_jsonl_to_vec(file, output, line_buf, daily_bytes, total_bytes)?;
-        }
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-        Err(error) => return Err(LogExportError::Io(error)),
+    if let Some((active_file, snapshot_len)) = day.active {
+        saw_any = true;
+        stream_redacted_jsonl_to_vec(
+            active_file.take(snapshot_len),
+            output,
+            line_buf,
+            daily_bytes,
+            total_bytes,
+        )?;
     }
     Ok(saw_any)
 }
@@ -2341,9 +2504,11 @@ mod tests {
         AuditLogEvent, LOG_SEGMENT_BYTES, LogDateRange, LogExport, LogExportError, LogManager,
         LogStore, MAX_EVENT_SCAN_BYTES, MAX_EVENT_SCAN_FILES, MAX_LOG_ARCHIVES,
         MAX_LOG_PAGE_WINDOW, MAX_RETAINED_SCAN_BYTES, NewAuditLogEvent, ScanControl, ScanItem,
-        ScanJobLogEvent, archive_dir, export_logs, log_dir, log_file_name, log_segment_file_name,
-        parse_date, read_activity_events, read_archive_member, read_audit_events,
-        read_daily_log_file, read_scan_job_events, sort_audit_events, verify_archive,
+        ScanJobLogEvent, archive_dir, export_log_snapshot, export_logs, log_dir, log_file_name,
+        log_segment_file_name, parse_date, read_activity_events, read_archive_member,
+        read_audit_events, read_daily_log_file, read_scan_job_events,
+        read_scan_job_events_from_sources, snapshot_export_sources, snapshot_log_sources,
+        sort_audit_events, verify_archive,
     };
     use serde_json::Value;
     use time::{Date, Month, OffsetDateTime};
@@ -3737,6 +3902,98 @@ mod tests {
             scan_archive_tail_lines(config_dir, date, 1, almost_whole)?,
             records
         );
+        Ok(())
+    }
+
+    #[test]
+    fn snapshot_log_sources_releases_lock_and_survives_rotation_and_pruning() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let active_date = OffsetDateTime::now_utc().date();
+        let store = LogStore::new_with_limits_for_test(dir.path(), active_date, 256, 1)?;
+        let mut writer = store.writer();
+        let first_event = serde_json::json!({
+            "recordType": "scan_job_event",
+            "id": "evt-before-snapshot",
+            "jobId": "job-lock-free",
+            "level": "INFO",
+            "eventCode": "SCAN_STARTED",
+            "message": "before snapshot",
+            "details": {},
+            "createdAt": 1_760_000_001_i64
+        });
+        writeln!(writer, "{first_event}")?;
+        writer.flush()?;
+
+        let snapshot = snapshot_log_sources(
+            &store.manager,
+            &log_dir(dir.path()),
+            &archive_dir(dir.path()),
+        )?;
+
+        // The snapshot must have released the manager lock before any scanning begins.
+        assert!(
+            store.manager.try_lock().is_ok(),
+            "snapshot_log_sources must not hold the log manager lock after returning"
+        );
+
+        // Concurrent writes that trigger multiple rotations and archive pruning must succeed
+        // immediately and must neither corrupt nor leak into the already-taken snapshot.
+        for index in 0..8 {
+            let later_event = serde_json::json!({
+                "recordType": "scan_job_event",
+                "id": format!("evt-after-snapshot-{index}"),
+                "jobId": "job-lock-free",
+                "level": "INFO",
+                "eventCode": "SCAN_PROGRESS",
+                "message": "after snapshot padding to force rotation and archive pruning",
+                "details": { "index": index },
+                "createdAt": 1_760_000_100_i64 + index
+            });
+            writeln!(writer, "{later_event}")?;
+        }
+        writer.flush()?;
+
+        let (total, events) =
+            read_scan_job_events_from_sources(snapshot, "job-lock-free", None, None, 0, 20)?;
+        assert_eq!(total, 1);
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].id, "evt-before-snapshot");
+        Ok(())
+    }
+
+    #[test]
+    fn snapshot_export_sources_releases_lock_and_survives_rotation() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let active_date = OffsetDateTime::now_utc().date();
+        let store = LogStore::new_with_limits_for_test(dir.path(), active_date, 256, 1)?;
+        let mut writer = store.writer();
+        writeln!(writer, "{{\"msg\":\"before-export-snapshot\"}}")?;
+        writer.flush()?;
+
+        let range = LogDateRange::new(active_date, active_date).expect("valid date range");
+        let snapshot = snapshot_export_sources(&store.manager, dir.path(), range)
+            .expect("export snapshot succeeds");
+
+        assert!(
+            store.manager.try_lock().is_ok(),
+            "snapshot_export_sources must release the log manager lock immediately"
+        );
+
+        for index in 0..6 {
+            writeln!(
+                writer,
+                "{{\"msg\":\"after-export-snapshot-{index}-padding-for-rotation-and-pruning\"}}"
+            )?;
+        }
+        writer.flush()?;
+
+        let exported = export_log_snapshot(range, snapshot).expect("lock-free export succeeds");
+        let LogExport::Daily { contents, .. } = exported else {
+            panic!("single-day export should return Daily variant");
+        };
+        let text = String::from_utf8(contents).expect("utf-8 log export");
+        assert!(text.contains("before-export-snapshot"));
+        assert!(!text.contains("after-export-snapshot"));
         Ok(())
     }
 }
