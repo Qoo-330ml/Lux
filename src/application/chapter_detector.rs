@@ -1854,10 +1854,12 @@ mod tests {
     fn online_batches_are_bounded_for_rate_limited_requests() {
         let ranges = chapter_batch_ranges_with_limit(49, 24);
         assert_eq!(ranges, vec![(0, 24), (23, 47), (46, 49)]);
-        assert!(
-            super::MAX_REMOTE_EPISODES_PER_RPC <= 6,
-            "remote chapter lookups must use small batches to avoid host RPC timeouts"
-        );
+        const {
+            assert!(
+                super::MAX_REMOTE_EPISODES_PER_RPC <= 6,
+                "remote chapter lookups must use small batches to avoid host RPC timeouts"
+            );
+        }
         let remote_ranges = chapter_batch_ranges_with_limit(16, super::MAX_REMOTE_EPISODES_PER_RPC);
         assert!(
             remote_ranges

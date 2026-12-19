@@ -2210,10 +2210,12 @@ done
 
     #[test]
     fn next_migration_cursor_uses_first_selected_filter_for_next_user() {
-        let mut scope = MigrationScope::default();
-        scope.item_state = true;
-        scope.person_favorites = false;
-        scope.item_state_filters = Some(vec![MigrationUserStateFilter::Favorite]);
+        let scope = MigrationScope {
+            item_state: true,
+            person_favorites: false,
+            item_state_filters: Some(vec![MigrationUserStateFilter::Favorite]),
+            ..Default::default()
+        };
         let cursor = next_migration_cursor(
             &["u1".to_owned(), "u2".to_owned()],
             0,
