@@ -816,7 +816,7 @@ pub struct MediaProbeService {
     process_hard_cap: Result<Option<usize>, String>,
     /// One gate per media source: two clients opening the same unprobed item at once must run a
     /// single ffprobe, and the second one reads whatever the first stored.
-    playback_probe_gates: Arc<AsyncMutex<HashMap<String, Arc<AsyncMutex<()>>>>>,
+    playback_probe_gates: crate::application::keyed_lock::KeyedAsyncLocks<String>,
 }
 
 /// Outcome of the probe PlaybackInfo runs for a local source that has no media information yet.
@@ -901,7 +901,7 @@ impl MediaProbeService {
             nfo_writer: None,
             resources: ResourceMetrics::new(),
             process_hard_cap,
-            playback_probe_gates: Arc::new(AsyncMutex::new(HashMap::new())),
+            playback_probe_gates: crate::application::keyed_lock::KeyedAsyncLocks::new(),
         }
     }
 
@@ -926,15 +926,9 @@ impl MediaProbeService {
         item_id: &str,
         source_id: &str,
     ) -> Result<PlaybackProbeOutcome, ProbeServiceError> {
-        let gate = self.playback_probe_gate(source_id).await;
-        let outcome = {
-            let _guard = gate.lock().await;
-            self.probe_source_for_playback_locked(item_id, source_id)
-                .await
-        };
-        drop(gate);
-        self.prune_playback_probe_gate(source_id).await;
-        outcome
+        let _guard = self.playback_probe_gates.acquire(source_id).await;
+        self.probe_source_for_playback_locked(item_id, source_id)
+            .await
     }
 
     async fn probe_source_for_playback_locked(
@@ -1026,25 +1020,6 @@ impl MediaProbeService {
                 }
                 _ = tokio::time::sleep(PROBE_ADMISSION_TICK) => {}
             }
-        }
-    }
-
-    async fn playback_probe_gate(&self, source_id: &str) -> Arc<AsyncMutex<()>> {
-        let mut gates = self.playback_probe_gates.lock().await;
-        gates
-            .entry(source_id.to_owned())
-            .or_insert_with(|| Arc::new(AsyncMutex::new(())))
-            .clone()
-    }
-
-    async fn prune_playback_probe_gate(&self, source_id: &str) {
-        let mut gates = self.playback_probe_gates.lock().await;
-        // Another request still holding the gate keeps the entry alive; the last one drops it.
-        if gates
-            .get(source_id)
-            .is_some_and(|gate| Arc::strong_count(gate) == 1)
-        {
-            gates.remove(source_id);
         }
     }
 

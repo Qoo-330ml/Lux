@@ -1,4 +1,4 @@
-use std::{collections::HashMap, fmt, net::IpAddr, sync::Arc, time::Duration};
+use std::{fmt, net::IpAddr, sync::Arc, time::Duration};
 
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use hmac::{Hmac, Mac};
@@ -293,9 +293,6 @@ fn notify_web_playback_sessions_changed(service: &WebPlaybackSessionService) {
     service.cleanup.wake.notify_one();
 }
 
-/// Upper bound for the per-source start locks kept in memory.
-const MAX_SESSION_START_LOCKS: usize = 4096;
-
 /// Serializes HLS starts that can replace one another.
 ///
 /// Starting a session stops any other active session of the same user, item, and media source,
@@ -303,22 +300,12 @@ const MAX_SESSION_START_LOCKS: usize = 4096;
 /// start lock serialized every HLS start on the server behind database work and an ffmpeg spawn.
 #[derive(Clone, Default)]
 struct SessionStartLocks {
-    locks: Arc<tokio::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
+    locks: crate::application::keyed_lock::KeyedAsyncLocks<String>,
 }
 
 impl SessionStartLocks {
     async fn lock(&self, key: &str) -> tokio::sync::OwnedMutexGuard<()> {
-        let lock = {
-            let mut locks = self.locks.lock().await;
-            if locks.len() >= MAX_SESSION_START_LOCKS && !locks.contains_key(key) {
-                locks.retain(|_, lock| Arc::strong_count(lock) > 1);
-            }
-            locks
-                .entry(key.to_owned())
-                .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
-                .clone()
-        };
-        lock.lock_owned().await
+        self.locks.acquire(key).await
     }
 }
 

@@ -8,6 +8,7 @@ use std::{
 };
 
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+use hmac::{Hmac, Mac};
 use rand_core::{OsRng, RngCore};
 use reqwest::{Client, ClientBuilder, StatusCode, redirect::Policy};
 use serde::Serialize;
@@ -1580,34 +1581,21 @@ pub fn canonical_signature(secret: &str, timestamp: &str, body: &[u8]) -> String
     encoded
 }
 
+type HmacSha256 = Hmac<Sha256>;
+
 fn hmac_sha256(key: &[u8], message: &[u8]) -> [u8; 32] {
-    const BLOCK_SIZE: usize = 64;
-    let mut normalized_key = [0_u8; BLOCK_SIZE];
-    if key.len() > BLOCK_SIZE {
-        normalized_key[..32].copy_from_slice(&Sha256::digest(key));
-    } else {
-        normalized_key[..key.len()].copy_from_slice(key);
-    }
-
-    let mut inner_pad = [0x36_u8; BLOCK_SIZE];
-    let mut outer_pad = [0x5c_u8; BLOCK_SIZE];
-    for index in 0..BLOCK_SIZE {
-        inner_pad[index] ^= normalized_key[index];
-        outer_pad[index] ^= normalized_key[index];
-    }
-
-    let mut inner = Sha256::new();
-    inner.update(inner_pad);
-    inner.update(message);
-    let inner_digest = inner.finalize();
-
-    let mut outer = Sha256::new();
-    outer.update(outer_pad);
-    outer.update(inner_digest);
-    let digest = outer.finalize();
-    let mut output = [0_u8; 32];
-    output.copy_from_slice(&digest);
-    output
+    let mut mac = match HmacSha256::new_from_slice(key) {
+        Ok(mac) => mac,
+        Err(_) => {
+            // `Hmac<Sha256>` accepts keys of any length; this branch cannot trigger at runtime
+            // and keeps production code free of `unwrap`/`expect`/`panic`.
+            let mut block = [0_u8; 64];
+            block[..32].copy_from_slice(&Sha256::digest(key));
+            HmacSha256::new(&block.into())
+        }
+    };
+    mac.update(message);
+    mac.finalize().into_bytes().into()
 }
 
 /// Whether an address must never be a webhook destination, even when the administrator approved the

@@ -153,7 +153,7 @@ pub struct ChapterDetectionService {
     ffmpeg_binary: PathBuf,
     ffmpeg_timeout: Duration,
     remote_rate_limits: Arc<tokio::sync::RwLock<HashMap<String, i64>>>,
-    remote_lookup_locks: Arc<tokio::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
+    remote_lookup_locks: crate::application::keyed_lock::KeyedAsyncLocks<String>,
 }
 
 impl ChapterDetectionService {
@@ -164,7 +164,7 @@ impl ChapterDetectionService {
             ffmpeg_binary: crate::config::ffmpeg_executable_path(),
             ffmpeg_timeout: FFMPEG_TIMEOUT,
             remote_rate_limits: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
-            remote_lookup_locks: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+            remote_lookup_locks: crate::application::keyed_lock::KeyedAsyncLocks::new(),
         }
     }
 
@@ -196,11 +196,7 @@ impl ChapterDetectionService {
     }
 
     async fn remote_lookup_lock(&self, plugin_id: &str) -> Arc<tokio::sync::Mutex<()>> {
-        let mut locks = self.remote_lookup_locks.lock().await;
-        locks
-            .entry(plugin_id.to_owned())
-            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
-            .clone()
+        self.remote_lookup_locks.lock_for(plugin_id).await
     }
 
     pub fn with_ffmpeg(mut self, binary: impl Into<PathBuf>, timeout: Duration) -> Self {
