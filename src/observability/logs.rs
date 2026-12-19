@@ -939,20 +939,6 @@ fn snapshot_log_sources(
 /// Streams every candidate log source newest day first while the byte and file ceilings allow it.
 ///
 /// Returns `true` when the scan stopped before visiting every source because a ceiling was reached.
-#[cfg(test)]
-fn scan_log_records<F>(
-    log_dir: &Path,
-    archive_dir: &Path,
-    max_bytes: u64,
-    on_item: F,
-) -> io::Result<bool>
-where
-    F: FnMut(ScanItem<'_>) -> io::Result<ScanControl>,
-{
-    let sources = open_log_sources_from_dirs(log_dir, archive_dir)?;
-    scan_opened_log_records(sources, max_bytes, on_item)
-}
-
 fn scan_opened_log_records<F>(
     mut sources: Vec<OpenedLogSource>,
     max_bytes: u64,
