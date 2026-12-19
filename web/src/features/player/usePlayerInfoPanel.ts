@@ -14,6 +14,8 @@ import {
 
 type Ref<T> = { current: T };
 
+const EMPTY_INFO_GROUPS: PlayerInfoGroup[] = [];
+
 export type PlayerInfoPanel = {
   infoGroups: PlayerInfoGroup[];
 };
@@ -108,7 +110,7 @@ export function usePlayerInfoPanel({
         paused: !playing,
       },
     })
-    : [];
+    : EMPTY_INFO_GROUPS;
 
   return { infoGroups };
 }

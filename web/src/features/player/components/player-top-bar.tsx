@@ -1,5 +1,5 @@
 import { Airplay, ArrowLeft, PictureInPicture2 } from "lucide-react";
-import { useState } from "react";
+import { memo, useState } from "react";
 
 type PlayerTopBarProps = {
   title: string;
@@ -14,7 +14,7 @@ type PlayerTopBarProps = {
   onTogglePictureInPicture?: () => void;
 };
 
-export function PlayerTopBar({
+export const PlayerTopBar = memo(function PlayerTopBar({
   title,
   logoUrl = null,
   subtitle,
@@ -71,4 +71,4 @@ export function PlayerTopBar({
       ) : null}
     </div>
   );
-}
+});
