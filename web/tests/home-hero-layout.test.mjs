@@ -5,11 +5,12 @@ import { stylesheet as allStyles } from "./style-source.mjs";
 
 const stylesheet = allStyles;
 const homePageSource = readFileSync(new URL("../src/features/home/HomePage.tsx", import.meta.url), "utf8");
+const heroCarouselSource = readFileSync(new URL("../src/features/home/HeroCarousel.tsx", import.meta.url), "utf8");
 
 test("hero carousel derives its slide index from the list instead of remounting", () => {
   assert.doesNotMatch(homePageSource, /<HeroCarousel key=/);
-  assert.match(homePageSource, /const \[slideKeyState, setSlideKeyState\] = useState\(slideKey\)/);
-  assert.match(homePageSource, /if \(slideKeyState !== slideKey\) \{[\s\S]*?setActiveIndex\(0\);/);
+  assert.match(heroCarouselSource, /const \[slideKeyState, setSlideKeyState\] = useState\(slideKey\)/);
+  assert.match(heroCarouselSource, /if \(slideKeyState !== slideKey\) \{[\s\S]*?setActiveIndex\(0\);/);
 });
 
 test("hero carousel centers copy, dots, and hover arrows over a full-bleed tinted backdrop", () => {

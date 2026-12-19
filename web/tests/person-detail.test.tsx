@@ -295,8 +295,9 @@ describe("person detail", () => {
     expect(container?.querySelector("dialog.lux-person-dossier-dialog")?.hasAttribute("open")).toBe(true);
   });
 
-  it("renders a person detail skeleton while loading", async () => {
+  it("renders a person detail skeleton while loading and starts fetching works in parallel", async () => {
     vi.spyOn(api, "person").mockReturnValue(new Promise(() => {}));
+    const personItems = vi.spyOn(api, "personItems").mockReturnValue(new Promise(() => {}));
     root = createRoot(container!);
     const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
 
@@ -313,5 +314,6 @@ describe("person detail", () => {
     });
 
     expect(container?.querySelector(".lux-person-skeleton[aria-busy='true']")).not.toBeNull();
+    expect(personItems).toHaveBeenCalledWith("person-loading", 1);
   });
 });

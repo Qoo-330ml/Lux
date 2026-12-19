@@ -1,42 +1,40 @@
 import "./detail.css";
-import { ArrowLeft, Heart, LayoutGrid, ListTree, Star, UserRound, X } from "lucide-react";
-import { Fragment, type FormEvent, useEffect, useMemo, useRef, useState } from "react";
+import { ArrowLeft, Heart, LayoutGrid, ListTree, Star, UserRound } from "lucide-react";
+import { type FormEvent, useEffect, useMemo, useRef, useState } from "react";
 import { useNavigate, useParams } from "react-router-dom";
 import { useInfiniteQuery, useQuery, useQueryClient } from "@tanstack/react-query";
 import { api } from "../../lib/api/client";
 import { queryKeys } from "../../lib/api/query-keys";
-import type { LuxUser, MediaItem, PersonDetail } from "../../lib/api/types";
+import type { LuxUser, PersonDetail } from "../../lib/api/types";
 import { MediaCard, mediaTypeLabel } from "../home/media";
-import { LuxButton, LuxTextField, LuxTextarea } from "../../components/ui";
+import { LuxButton, LuxTextField } from "../../components/ui";
+import {
+  PersonDossierDialog,
+  PersonLoadingSkeleton,
+  PersonWorksSkeleton,
+  RichText,
+} from "./PersonDossierDialog";
+import {
+  draftFromPerson,
+  parseLines,
+  parseProviderIds,
+  PersonEditor,
+  type PersonDraft,
+} from "./PersonEditor";
+import {
+  buildBiographyText,
+  collectTypeCounts,
+  computeWorksAverageRating,
+  computeWorksSummary,
+  departmentLabel,
+  groupWorksByYear,
+  shouldClampBiography,
+  sortWorks,
+  type PersonWorksSort,
+  type PersonWorksView,
+} from "./person-works";
 
 type PersonDetailPageProps = { user?: LuxUser };
-
-type PersonDraft = {
-  name: string;
-  biography: string;
-  birthday: string;
-  deathday: string;
-  knownForDepartment: string;
-  placeOfBirth: string;
-  providerIds: string;
-  genres: string;
-  tags: string;
-  productionLocations: string;
-  premiereDate: string;
-  productionYear: string;
-  taglines: string;
-};
-
-type YearGroup = {
-  key: string;
-  label: string;
-  items: MediaItem[];
-};
-
-type PersonWorksView = "grid" | "timeline";
-type PersonWorksSort = "year" | "rating";
-
-const BIO_CLAMP_THRESHOLD = 110;
 
 export function PersonDetailPage({ user }: PersonDetailPageProps) {
   const { personId = "" } = useParams();
@@ -52,7 +50,7 @@ export function PersonDetailPage({ user }: PersonDetailPageProps) {
     queryFn: ({ pageParam }) => api.personItems(personId, pageParam),
     initialPageParam: 1,
     maxPages: 5,
-    enabled: Boolean(personId && person.data),
+    enabled: Boolean(personId),
     getNextPageParam: (lastPage) => {
       const page = lastPage.page ?? 1;
       const pageSize = lastPage.pageSize ?? 24;
@@ -80,33 +78,6 @@ export function PersonDetailPage({ user }: PersonDetailPageProps) {
     setWorksView("grid");
     setWorksSort("year");
   }, [personId]);
-
-  useEffect(() => {
-    const dialog = dossierDialogRef.current;
-    if (!dialog || "closedBy" in HTMLDialogElement.prototype) return;
-    let pressedOutside = false;
-    const outside = (event: PointerEvent) => {
-      const rect = dialog.getBoundingClientRect();
-      return (
-        event.clientX < rect.left
-        || event.clientX > rect.right
-        || event.clientY < rect.top
-        || event.clientY > rect.bottom
-      );
-    };
-    const onDown = (event: PointerEvent) => {
-      pressedOutside = outside(event);
-    };
-    const onUp = (event: PointerEvent) => {
-      if (pressedOutside && outside(event)) dialog.close();
-    };
-    dialog.addEventListener("pointerdown", onDown);
-    dialog.addEventListener("pointerup", onUp);
-    return () => {
-      dialog.removeEventListener("pointerdown", onDown);
-      dialog.removeEventListener("pointerup", onUp);
-    };
-  }, [person.data]);
 
   const workItems = useMemo(
     () => works.data?.pages.flatMap((page) => page.items ?? []) ?? [],
@@ -482,293 +453,16 @@ export function PersonDetailPage({ user }: PersonDetailPageProps) {
         ) : null}
       </section>
 
-      <dialog
-        ref={dossierDialogRef}
-        className="lux-person-dossier-dialog"
-        {...({ closedby: "any" } as Record<string, string>)}
-        aria-labelledby="person-dossier-title"
-      >
-        <div className="lux-person-dossier-head">
-          <div>
-            <h2 id="person-dossier-title">{detail.name} · 完整档案</h2>
-            <p className="lux-person-dossier-sub">资料来源与详细元数据</p>
-          </div>
-          <form method="dialog">
-            <button type="submit" className="lux-person-dossier-close" aria-label="关闭弹窗" autoFocus>
-              <X size={17} />
-            </button>
-          </form>
-        </div>
-        <div className="lux-person-dossier-body">
-          <dl className="lux-person-facts">
-            {detail.birthday ? <div><dt>出生日期</dt><dd>{detail.birthday}</dd></div> : null}
-            {detail.deathday ? <div><dt>去世日期</dt><dd>{detail.deathday}</dd></div> : null}
-            {detail.knownForDepartment ? <div><dt>职业领域</dt><dd>{detail.knownForDepartment}</dd></div> : null}
-            {detail.placeOfBirth ? <div><dt>出生地</dt><dd>{detail.placeOfBirth}</dd></div> : null}
-            {detail.premiereDate ? <div><dt>首次记录日期</dt><dd>{detail.premiereDate}</dd></div> : null}
-            {detail.productionYear ? <div><dt>年份</dt><dd>{detail.productionYear}</dd></div> : null}
-            {locations.length > 0 ? <div><dt>地区</dt><dd>{locations.join("、")}</dd></div> : null}
-          </dl>
-          {providerIds.length > 0 ? (
-            <section className="lux-person-metadata-group" aria-labelledby="person-provider-heading">
-              <h3 id="person-provider-heading">资料来源</h3>
-              <dl className="lux-person-metadata-list">
-                {providerIds.map(([provider, id]) => <div key={`${provider}-${id}`}><dt>{provider}</dt><dd>{id}</dd></div>)}
-              </dl>
-            </section>
-          ) : null}
-          {genres.length > 0 ? <MetadataGroup heading="类型" values={genres} /> : null}
-          {tags.length > 0 ? <MetadataGroup heading="标签" values={tags} /> : null}
-          {taglines.length > 0 ? <MetadataGroup heading="标语" values={taglines} /> : null}
-          <section className="lux-person-dossier-bio" aria-label="完整简介">
-            <h3>简介</h3>
-            <RichText text={biographyText} />
-          </section>
-        </div>
-      </dialog>
+      <PersonDossierDialog
+        dialogRef={dossierDialogRef}
+        detail={detail}
+        locations={locations}
+        providerIds={providerIds}
+        genres={genres}
+        tags={tags}
+        taglines={taglines}
+        biographyText={biographyText}
+      />
     </article>
-  );
-}
-
-function PersonLoadingSkeleton() {
-  return (
-    <article className="lux-person-detail-page lux-person-skeleton" aria-busy="true" aria-label="正在加载人物详情">
-      <div className="lux-detail-skel lux-detail-skel-pill" />
-      <div className="lux-person-hero">
-        <div className="lux-detail-skel lux-person-skel-portrait" />
-        <div className="lux-detail-skel-copy">
-          <div className="lux-detail-skel lux-detail-skel-title" />
-          <div className="lux-detail-skel lux-detail-skel-meta" />
-          <div className="lux-detail-skel lux-detail-skel-overview" />
-        </div>
-      </div>
-      <div className="lux-person-works">
-        <div className="lux-detail-skel lux-detail-skel-heading" />
-        <PersonWorksSkeleton />
-      </div>
-    </article>
-  );
-}
-
-function PersonWorksSkeleton() {
-  return (
-    <div className="lux-poster-grid lux-person-works-grid lux-person-works-skeleton" aria-busy="true" aria-label="正在加载参演作品">
-      {Array.from({ length: 6 }, (_, index) => (
-        <div key={index} className="lux-detail-skel-card">
-          <div className="lux-detail-skel lux-detail-skel-card-art" />
-          <div className="lux-detail-skel lux-detail-skel-card-line" />
-          <div className="lux-detail-skel lux-detail-skel-card-sub" />
-        </div>
-      ))}
-    </div>
-  );
-}
-
-function departmentLabel(department: string): string {
-  const normalized = department.trim().toLowerCase();
-  if (normalized === "acting") return "演员";
-  if (normalized === "directing") return "导演";
-  if (normalized === "writing") return "编剧";
-  if (normalized === "production") return "制片";
-  return department;
-}
-
-function resolveWorkYear(item: MediaItem): number | undefined {
-  if (item.productionYear != null && Number.isInteger(item.productionYear) && item.productionYear >= 1800 && item.productionYear <= 2999) {
-    return item.productionYear;
-  }
-  const match = item.premiereDate?.match(/^(\d{4})\b/);
-  if (!match) return undefined;
-  const year = Number(match[1]);
-  return Number.isInteger(year) && year >= 1800 && year <= 2999 ? year : undefined;
-}
-
-function sortWorks(items: MediaItem[], sort: PersonWorksSort): MediaItem[] {
-  return items
-    .map((item, index) => ({ item, index, year: resolveWorkYear(item), rating: item.rating ?? -1 }))
-    .sort((left, right) => {
-      if (sort === "rating") {
-        if (right.rating !== left.rating) return right.rating - left.rating;
-        const leftYear = left.year ?? -1;
-        const rightYear = right.year ?? -1;
-        if (rightYear !== leftYear) return rightYear - leftYear;
-        return left.index - right.index;
-      }
-      const leftYear = left.year ?? -1;
-      const rightYear = right.year ?? -1;
-      if (rightYear !== leftYear) return rightYear - leftYear;
-      if (right.rating !== left.rating) return right.rating - left.rating;
-      return left.index - right.index;
-    })
-    .map((entry) => entry.item);
-}
-
-function groupWorksByYear(items: MediaItem[]): YearGroup[] {
-  const byYear = new Map<number, MediaItem[]>();
-  const unknown: MediaItem[] = [];
-  for (const item of items) {
-    const year = resolveWorkYear(item);
-    if (year == null) {
-      unknown.push(item);
-      continue;
-    }
-    const bucket = byYear.get(year);
-    if (bucket) {
-      bucket.push(item);
-    } else {
-      byYear.set(year, [item]);
-    }
-  }
-  const groups: YearGroup[] = Array.from(byYear.entries())
-    .sort(([left], [right]) => right - left)
-    .map(([year, groupItems]) => ({
-      key: String(year),
-      label: `${year}年`,
-      items: groupItems,
-    }));
-  if (unknown.length > 0) {
-    groups.push({ key: "unknown", label: "年份未知", items: unknown });
-  }
-  return groups;
-}
-
-function computeWorksSummary(items: MediaItem[], total: number): { yearSpan?: string; total: number } {
-  const years = items.map(resolveWorkYear).filter((year): year is number => year != null);
-  if (years.length === 0) return { total };
-  const minYear = Math.min(...years);
-  const maxYear = Math.max(...years);
-  return {
-    yearSpan: minYear === maxYear ? `${minYear}年` : `${minYear}年–${maxYear}年`,
-    total,
-  };
-}
-
-function computeWorksAverageRating(items: MediaItem[]): string | undefined {
-  const ratings = items
-    .map((item) => item.rating)
-    .filter((rating): rating is number => typeof rating === "number" && Number.isFinite(rating) && rating > 0);
-  if (ratings.length === 0) return undefined;
-  return (ratings.reduce((sum, value) => sum + value, 0) / ratings.length).toFixed(1);
-}
-
-function collectTypeCounts(items: MediaItem[]): Array<[string, number]> {
-  const counts = new Map<string, number>();
-  for (const item of items) {
-    const key = item.itemType || "OTHER";
-    counts.set(key, (counts.get(key) ?? 0) + 1);
-  }
-  return Array.from(counts.entries());
-}
-
-function buildBiographyText(detail: PersonDetail): string {
-  if (detail.biography?.trim()) return detail.biography;
-  const parts: string[] = [];
-  if (detail.birthday && detail.placeOfBirth) {
-    parts.push(`${detail.birthday}出生于${detail.placeOfBirth}`);
-  } else if (detail.birthday) {
-    parts.push(`生于 ${detail.birthday}`);
-  } else if (detail.placeOfBirth) {
-    parts.push(`出生于${detail.placeOfBirth}`);
-  }
-  if (detail.knownForDepartment) {
-    parts.push(`主要从事 ${detail.knownForDepartment} 工作`);
-  }
-  return parts.length > 0 ? `${detail.name}，${parts.join("，")}。` : "暂无简介。";
-}
-
-function shouldClampBiography(text: string): boolean {
-  if (text.length > BIO_CLAMP_THRESHOLD) return true;
-  return /<br\s*\/?>|\n/i.test(text);
-}
-
-function PersonEditor({
-  draft,
-  setDraft,
-  onSubmit,
-  error,
-}: {
-  draft: PersonDraft;
-  setDraft: (draft: PersonDraft) => void;
-  onSubmit: (event: FormEvent<HTMLFormElement>) => void;
-  error?: string;
-}) {
-  const field = (key: keyof PersonDraft, label: string, multiline = false) => (
-    <label className="lux-person-editor-field" htmlFor={`person-${key}`}>
-      <span>{label}</span>
-      {multiline ? <LuxTextarea id={`person-${key}`} value={draft[key]} rows={3} onChange={(event) => setDraft({ ...draft, [key]: event.target.value })} /> : <LuxTextField id={`person-${key}`} value={draft[key]} onChange={(event) => setDraft({ ...draft, [key]: event.target.value })} />}
-    </label>
-  );
-  return (
-    <form id="person-editor" className="lux-person-editor" onSubmit={onSubmit}>
-      {field("biography", "简介", true)}
-      <div className="lux-person-editor-grid">
-        {field("birthday", "出生日期")}
-        {field("deathday", "去世日期")}
-        {field("knownForDepartment", "职业领域")}
-        {field("placeOfBirth", "出生地")}
-        {field("premiereDate", "首次记录日期")}
-        {field("productionYear", "年份")}
-      </div>
-      <p className="lux-person-editor-help">列表字段每行填写一项；外部 ID 使用 provider=id 格式。</p>
-      {field("providerIds", "外部 ID", true)}
-      {field("genres", "类型", true)}
-      {field("tags", "标签", true)}
-      {field("productionLocations", "地区", true)}
-      {field("taglines", "标语", true)}
-      {error ? <p className="lux-error-copy" role="alert">{error}</p> : null}
-    </form>
-  );
-}
-
-function draftFromPerson(person: PersonDetail): PersonDraft {
-  return {
-    name: person.name,
-    biography: person.biography ?? "",
-    birthday: person.birthday ?? "",
-    deathday: person.deathday ?? "",
-    knownForDepartment: person.knownForDepartment ?? "",
-    placeOfBirth: person.placeOfBirth ?? "",
-    providerIds: Object.entries(person.providerIds ?? {}).map(([provider, id]) => `${provider}=${id}`).join("\n"),
-    genres: (person.genres ?? []).join("\n"),
-    tags: (person.tags ?? []).join("\n"),
-    productionLocations: (person.productionLocations ?? []).join("\n"),
-    premiereDate: person.premiereDate ?? "",
-    productionYear: person.productionYear ? String(person.productionYear) : "",
-    taglines: (person.taglines ?? []).join("\n"),
-  };
-}
-
-function parseLines(value: string): string[] {
-  return value.split(/\r?\n/).map((item) => item.trim()).filter(Boolean);
-}
-
-function parseProviderIds(value: string): Record<string, string> {
-  return Object.fromEntries(parseLines(value).flatMap((line) => {
-    const separator = line.indexOf("=");
-    if (separator <= 0) return [];
-    const provider = line.slice(0, separator).trim();
-    const id = line.slice(separator + 1).trim();
-    return provider && id ? [[provider, id]] : [];
-  }));
-}
-
-function MetadataGroup({ heading, values }: { heading: string; values: string[] }) {
-  return (
-    <section className="lux-person-metadata-group" aria-label={heading}>
-      <h3>{heading}</h3>
-      <ul className="lux-person-metadata-values">
-        {values.map((value, index) => <li key={`${value}-${index}`}>{value}</li>)}
-      </ul>
-    </section>
-  );
-}
-
-function RichText({ text, clamped = false }: { text: string; clamped?: boolean }) {
-  const normalized = text.replace(/&lt;br\s*\/?&gt;/gi, "<br>");
-  const lines = normalized.split(/<br\s*\/?>/gi);
-  return (
-    <p className={clamped ? "is-clamped" : undefined}>
-      {lines.map((line, index) => <Fragment key={`${line}-${index}`}>{index > 0 ? <br /> : null}{line}</Fragment>)}
-    </p>
   );
 }
