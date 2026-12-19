@@ -4,7 +4,7 @@ pub(in super::super) struct EmbyItemJsonOptions<'a> {
     pub(super) nfo: Option<&'a LocalNfoDetails>,
     pub(super) can_download: bool,
     pub(super) can_delete: bool,
-    pub(super) fields: Option<&'a str>,
+    pub(super) field_set: EmbyFieldSet,
     pub(super) primary_image_aspect_ratio: Option<f64>,
     pub(super) include_top_level_media_streams: bool,
     pub(super) unplayed_item_count: Option<i64>,
@@ -20,11 +20,12 @@ pub(in super::super) fn emby_catalog_item_json_with_state_and_aspect_ratio(
         nfo,
         can_download,
         can_delete,
-        fields,
+        field_set,
         primary_image_aspect_ratio,
         include_top_level_media_streams,
         unplayed_item_count,
     } = options;
+    let public_item_id = emby_public_id(&item.id);
     let default_source = item
         .media_sources
         .iter()
@@ -40,32 +41,32 @@ pub(in super::super) fn emby_catalog_item_json_with_state_and_aspect_ratio(
     });
     let mut image_tags = serde_json::Map::new();
     if let Some(tag) = item.poster_image_tag.as_ref() {
-        image_tags.insert("Primary".to_owned(), json!(tag));
+        image_tags.insert("Primary".to_owned(), Value::String(tag.clone()));
     } else if item.item_type == "EPISODE"
         && let Some(tag) = item.thumb_image_tag.as_ref()
     {
         // Filmly requests episode thumbnails through the standard Primary
         // image tag. A local Kodi-style `-thumb` image is the episode's
         // primary artwork when no dedicated poster exists.
-        image_tags.insert("Primary".to_owned(), json!(tag));
+        image_tags.insert("Primary".to_owned(), Value::String(tag.clone()));
     }
     if let Some(tag) = item.logo_image_tag.as_ref() {
-        image_tags.insert("Logo".to_owned(), json!(tag));
+        image_tags.insert("Logo".to_owned(), Value::String(tag.clone()));
     }
     if let Some(tag) = item.thumb_image_tag.as_ref() {
-        image_tags.insert("Thumb".to_owned(), json!(tag));
+        image_tags.insert("Thumb".to_owned(), Value::String(tag.clone()));
     }
     if let Some(tag) = item.banner_image_tag.as_ref() {
-        image_tags.insert("Banner".to_owned(), json!(tag));
+        image_tags.insert("Banner".to_owned(), Value::String(tag.clone()));
     }
     if let Some(tag) = item.disc_image_tag.as_ref() {
-        image_tags.insert("Disc".to_owned(), json!(tag));
+        image_tags.insert("Disc".to_owned(), Value::String(tag.clone()));
     }
     if let Some(tag) = item.art_image_tag.as_ref() {
-        image_tags.insert("Art".to_owned(), json!(tag));
+        image_tags.insert("Art".to_owned(), Value::String(tag.clone()));
     }
     if let Some(tag) = item.wallpaper_image_tag.as_ref() {
-        image_tags.insert("Wallpaper".to_owned(), json!(tag));
+        image_tags.insert("Wallpaper".to_owned(), Value::String(tag.clone()));
     }
     if let Some(tag) = item
         .fanart_image_tags
@@ -76,7 +77,7 @@ pub(in super::super) fn emby_catalog_item_json_with_state_and_aspect_ratio(
         // full list in `BackdropImageTags`. Filmly derives its backdrop tag
         // from `ImageTags["Backdrop"]`, so an item without this key renders no
         // background even though `BackdropImageTags` is populated.
-        image_tags.insert("Backdrop".to_owned(), json!(tag));
+        image_tags.insert("Backdrop".to_owned(), Value::String(tag.clone()));
     }
     let parent_id = emby_public_id(item.parent_id.as_deref().unwrap_or(&item.library_id));
     let child_count = match item.item_type.as_str() {
@@ -102,19 +103,21 @@ pub(in super::super) fn emby_catalog_item_json_with_state_and_aspect_ratio(
     // Filmly uses the season's SeriesId to construct the subsequent Episodes URL.
     let series_id = item
         .series_id
-        .clone()
-        .or_else(|| (item.item_type == "SEASON").then(|| item.parent_id.clone())?);
-    let series_id = series_id.map(|value| emby_public_id(&value));
-    let season_name = (item.item_type == "SEASON").then(|| item.title.clone());
-    let episode_season_name = (item.item_type == "EPISODE")
-        .then_some(item.season_number)
-        .flatten()
-        .map(|number| format!("Season {number:02}"));
+        .as_deref()
+        .or_else(|| (item.item_type == "SEASON").then(|| item.parent_id.as_deref())?)
+        .map(emby_public_id);
+    let season_name = if item.item_type == "SEASON" {
+        Some(item.title.clone())
+    } else if item.item_type == "EPISODE" {
+        item.season_number
+            .map(|number| format!("Season {number:02}"))
+    } else {
+        None
+    };
     let is_folder = matches!(
         item.item_type.as_str(),
         "SERIES" | "SEASON" | "BOX_SET" | "FOLDER"
     );
-    let field_set = EmbyFieldSet::parse(fields);
     // Emby advertises sync capability on item details for playable media and
     // series containers. The list projection intentionally keeps the legacy
     // compact capability shape used by existing clients.
@@ -125,118 +128,140 @@ pub(in super::super) fn emby_catalog_item_json_with_state_and_aspect_ratio(
     let mut user_data = serde_json::Map::from_iter([
         (
             "PlaybackPositionTicks".to_owned(),
-            json!(
+            Value::from(
                 user_state
                     .map(|state| state.position_ticks)
-                    .unwrap_or_default()
+                    .unwrap_or_default(),
             ),
         ),
         (
             "PlayCount".to_owned(),
-            json!(user_state.map(|state| state.play_count).unwrap_or_default()),
+            Value::from(user_state.map(|state| state.play_count).unwrap_or_default()),
         ),
         (
             "IsFavorite".to_owned(),
-            json!(user_state.map(|state| state.is_favorite).unwrap_or(false)),
+            Value::Bool(user_state.map(|state| state.is_favorite).unwrap_or(false)),
         ),
         (
             "Played".to_owned(),
-            json!(user_state.map(|state| state.is_played).unwrap_or(false)),
+            Value::Bool(user_state.map(|state| state.is_played).unwrap_or(false)),
         ),
         (
             "HideFromResume".to_owned(),
-            json!(
+            Value::Bool(
                 user_state
                     .map(|state| state.hide_from_resume)
-                    .unwrap_or(false)
+                    .unwrap_or(false),
             ),
         ),
     ]);
     if let Some(played_percentage) = played_percentage {
-        user_data.insert("PlayedPercentage".to_owned(), json!(played_percentage));
+        user_data.insert(
+            "PlayedPercentage".to_owned(),
+            Value::from(played_percentage),
+        );
     }
     if let Some(last_played_at) = user_state.and_then(|state| state.last_played_at)
         && let Some(last_played_date) = emby_timestamp(last_played_at)
     {
-        user_data.insert("LastPlayedDate".to_owned(), json!(last_played_date));
+        user_data.insert("LastPlayedDate".to_owned(), Value::String(last_played_date));
     }
     if let Some(unplayed_item_count) = unplayed_item_count
         && matches!(item.item_type.as_str(), "SERIES" | "SEASON")
     {
-        user_data.insert("UnplayedItemCount".to_owned(), json!(unplayed_item_count));
+        user_data.insert(
+            "UnplayedItemCount".to_owned(),
+            Value::from(unplayed_item_count),
+        );
     }
 
+    let backdrop_image_tags = if item.fanart_image_tags.is_empty() {
+        match item.fanart_image_tag.as_ref() {
+            Some(tag) => Value::Array(vec![Value::String(tag.clone())]),
+            None => Value::Array(Vec::new()),
+        }
+    } else {
+        Value::Array(
+            item.fanart_image_tags
+                .iter()
+                .cloned()
+                .map(Value::String)
+                .collect(),
+        )
+    };
     let mut object = serde_json::Map::from_iter([
-        ("Name".to_owned(), json!(item.title)),
-        ("Id".to_owned(), json!(emby_public_id(&item.id))),
-        ("ServerId".to_owned(), json!(server_id)),
-        ("Type".to_owned(), json!(emby_item_type(&item.item_type))),
+        ("Name".to_owned(), Value::String(item.title.clone())),
+        ("Id".to_owned(), Value::String(public_item_id.clone())),
+        ("ServerId".to_owned(), Value::String(server_id.to_owned())),
         (
-            "IsFolder".to_owned(),
-            json!(matches!(
-                item.item_type.as_str(),
-                "SERIES" | "SEASON" | "BOX_SET" | "FOLDER"
-            )),
+            "Type".to_owned(),
+            Value::String(emby_item_type(&item.item_type).to_owned()),
         ),
-        ("ParentId".to_owned(), json!(parent_id)),
+        ("IsFolder".to_owned(), Value::Bool(is_folder)),
+        ("ParentId".to_owned(), Value::String(parent_id)),
         ("ImageTags".to_owned(), Value::Object(image_tags)),
-        (
-            "BackdropImageTags".to_owned(),
-            if item.fanart_image_tags.is_empty() {
-                item.fanart_image_tag
-                    .as_ref()
-                    .map(|tag| json!([tag]))
-                    .unwrap_or_else(|| json!([]))
-            } else {
-                json!(item.fanart_image_tags)
-            },
-        ),
+        ("BackdropImageTags".to_owned(), backdrop_image_tags),
         ("UserData".to_owned(), Value::Object(user_data)),
     ]);
     // Emby reports a media type only for playable items; folders, series and box sets leave it
     // null so clients do not treat them as videos.
     if let Some(media_type) = emby_media_type(&item.item_type) {
-        object.insert("MediaType".to_owned(), json!(media_type));
+        object.insert("MediaType".to_owned(), Value::String(media_type.to_owned()));
     }
 
-    if fields.is_none() {
+    if field_set.is_all() {
         object.extend([
-            ("SortName".to_owned(), json!(item.sort_title)),
-            ("ForcedSortName".to_owned(), json!(item.sort_title)),
+            (
+                "SortName".to_owned(),
+                Value::String(item.sort_title.clone()),
+            ),
+            (
+                "ForcedSortName".to_owned(),
+                Value::String(item.sort_title.clone()),
+            ),
             (
                 "OriginalTitle".to_owned(),
-                json!(item.original_title.clone().unwrap_or_default()),
+                Value::String(item.original_title.clone().unwrap_or_default()),
             ),
-            ("SupportsSync".to_owned(), json!(supports_sync)),
-            ("CanDelete".to_owned(), json!(can_delete)),
-            ("LockData".to_owned(), json!(false)),
-            ("LockedFields".to_owned(), json!([])),
-            ("ExternalUrls".to_owned(), json!([])),
-            ("RemoteTrailers".to_owned(), json!([])),
-            ("Taglines".to_owned(), json!([])),
-            ("Genres".to_owned(), json!([])),
-            ("GenreItems".to_owned(), json!([])),
-            ("Studios".to_owned(), json!([])),
-            ("TagItems".to_owned(), json!([])),
-            ("LocalTrailerCount".to_owned(), json!(0)),
-            ("Etag".to_owned(), json!(emby_item_etag(&item.id))),
+            ("SupportsSync".to_owned(), Value::Bool(supports_sync)),
+            ("CanDelete".to_owned(), Value::Bool(can_delete)),
+            ("LockData".to_owned(), Value::Bool(false)),
+            ("LockedFields".to_owned(), Value::Array(Vec::new())),
+            ("ExternalUrls".to_owned(), Value::Array(Vec::new())),
+            ("RemoteTrailers".to_owned(), Value::Array(Vec::new())),
+            ("Taglines".to_owned(), Value::Array(Vec::new())),
+            ("Genres".to_owned(), Value::Array(Vec::new())),
+            ("GenreItems".to_owned(), Value::Array(Vec::new())),
+            ("Studios".to_owned(), Value::Array(Vec::new())),
+            ("TagItems".to_owned(), Value::Array(Vec::new())),
+            ("LocalTrailerCount".to_owned(), Value::from(0)),
+            ("Etag".to_owned(), Value::String(emby_item_etag(&item.id))),
             (
                 "DisplayPreferencesId".to_owned(),
-                json!(emby_public_id(&item.id)),
+                Value::String(public_item_id.clone()),
             ),
             (
                 "PresentationUniqueKey".to_owned(),
-                json!(emby_public_id(&item.id)),
+                Value::String(public_item_id.clone()),
             ),
             (
                 "ParentBackdropImageTags".to_owned(),
-                json!(item.series_fanart_image_tags),
+                Value::Array(
+                    item.series_fanart_image_tags
+                        .iter()
+                        .cloned()
+                        .map(Value::String)
+                        .collect(),
+                ),
             ),
             (
                 "ProviderIds".to_owned(),
                 json!(emby_provider_ids(&item.provider_ids)),
             ),
-            ("CanDownload".to_owned(), json!(can_download && !is_folder)),
+            (
+                "CanDownload".to_owned(),
+                Value::Bool(can_download && !is_folder),
+            ),
         ]);
         // Emby always emits the item's creation/modification timestamps and a
         // filesystem path on detail DTOs. Lux ids are UUIDv7, so the embedded
@@ -244,37 +269,37 @@ pub(in super::super) fn emby_catalog_item_json_with_state_and_aspect_ratio(
         // placeholder unless the authorized Emby STRM projection can supply
         // the indexed `.strm` file path.
         if let Some(created) = emby_timestamp(item.added_at) {
-            object.insert("DateCreated".to_owned(), json!(created));
+            object.insert("DateCreated".to_owned(), Value::String(created));
         }
         if let Some(saved) = emby_timestamp(item.updated_at) {
-            object.insert("DateLastSaved".to_owned(), json!(saved.clone()));
-            object.insert("DateModified".to_owned(), json!(saved));
+            object.insert("DateLastSaved".to_owned(), Value::String(saved.clone()));
+            object.insert("DateModified".to_owned(), Value::String(saved));
         }
         object.insert(
             "Path".to_owned(),
-            json!(emby_safe_path(item, default_source)),
+            Value::String(emby_safe_path(item, default_source)),
         );
         if matches!(item.item_type.as_str(), "MOVIE" | "SERIES") {
-            object.insert("OfficialRating".to_owned(), json!(""));
+            object.insert("OfficialRating".to_owned(), Value::String(String::new()));
         }
         if item.item_type == "SERIES" {
             object.extend([
-                ("AirDays".to_owned(), json!([])),
-                ("DisplayOrder".to_owned(), json!("Aired")),
+                ("AirDays".to_owned(), Value::Array(Vec::new())),
+                ("DisplayOrder".to_owned(), Value::String("Aired".to_owned())),
             ]);
             emby_insert_optional(&mut object, "Status", item.status.clone().map(Value::from));
         }
         if let Some(file_name) = emby_file_name(item, default_source) {
-            object.insert("FileName".to_owned(), json!(file_name));
+            object.insert("FileName".to_owned(), Value::String(file_name));
         }
         if !is_folder {
             emby_insert_optional(
                 &mut object,
                 "PartCount",
                 default_source.map(|source| {
-                    json!(crate::application::catalog::catalog_source_part_count(
+                    Value::from(crate::application::catalog::catalog_source_part_count(
                         &item.media_sources,
-                        source
+                        source,
                     ))
                 }),
             );
@@ -282,8 +307,8 @@ pub(in super::super) fn emby_catalog_item_json_with_state_and_aspect_ratio(
                 &mut object,
                 "Container",
                 default_source
-                    .and_then(|source| source.container.clone())
-                    .map(|value| Value::from(emby_container_name(&value))),
+                    .and_then(|source| source.container.as_deref())
+                    .map(|value| Value::String(emby_container_name(value).to_owned())),
             );
             emby_insert_optional(
                 &mut object,
@@ -300,63 +325,51 @@ pub(in super::super) fn emby_catalog_item_json_with_state_and_aspect_ratio(
                     .map(Value::from),
             );
             if let Some(width) = emby_video_stream_dimension(default_source, "Width") {
-                object.insert("Width".to_owned(), json!(width));
+                object.insert("Width".to_owned(), Value::from(width));
             }
             if let Some(height) = emby_video_stream_dimension(default_source, "Height") {
-                object.insert("Height".to_owned(), json!(height));
+                object.insert("Height".to_owned(), Value::from(height));
             }
         }
         emby_insert_optional(
             &mut object,
             "CollectionType",
-            (item.item_type == "BOX_SET").then(|| json!("movies")),
+            (item.item_type == "BOX_SET").then(|| Value::String("movies".to_owned())),
         );
         emby_insert_optional(
             &mut object,
             "PrimaryImageItemId",
             item.poster_image_tag
                 .as_ref()
-                .map(|_| json!(emby_public_id(&item.id))),
+                .map(|_| Value::String(public_item_id)),
         );
         emby_insert_optional(
             &mut object,
             "SeriesId",
-            series_id.as_ref().map(|value| json!(value)),
+            series_id.as_ref().map(|value| Value::String(value.clone())),
         );
         emby_insert_optional(
             &mut object,
             "SeriesName",
-            item.series_name.clone().map(Value::from),
+            item.series_name.clone().map(Value::String),
         );
         emby_insert_optional(
             &mut object,
             "SeriesPrimaryImageTag",
-            item.series_primary_image_tag.clone().map(Value::from),
+            item.series_primary_image_tag.clone().map(Value::String),
         );
-        let episode_season_name = (item.item_type == "EPISODE")
-            .then_some(item.season_number)
-            .flatten()
-            .map(|number| format!("Season {number:02}"));
-        emby_insert_optional(
-            &mut object,
-            "SeasonName",
-            season_name.or(episode_season_name).map(Value::from),
-        );
+        emby_insert_optional(&mut object, "SeasonName", season_name.map(Value::String));
         emby_insert_optional(
             &mut object,
             "ParentLogoItemId",
-            series_id.as_ref().map(|value| json!(value)),
+            series_id.as_ref().map(|value| Value::String(value.clone())),
         );
         emby_insert_optional(
             &mut object,
             "ParentBackdropItemId",
-            series_id.as_ref().map(|value| json!(value)),
+            series_id.as_ref().map(|value| Value::String(value.clone())),
         );
-        emby_insert_optional(
-            &mut object,
-            "SeasonId",
-            season_id.as_ref().map(|value| json!(value)),
-        );
+        emby_insert_optional(&mut object, "SeasonId", season_id.map(Value::String));
         emby_insert_optional(&mut object, "IndexNumber", index_number.map(Value::from));
         emby_insert_optional(
             &mut object,
@@ -378,7 +391,7 @@ pub(in super::super) fn emby_catalog_item_json_with_state_and_aspect_ratio(
         emby_insert_optional(
             &mut object,
             "Overview",
-            item.overview.clone().map(Value::from),
+            item.overview.clone().map(Value::String),
         );
         emby_insert_optional(&mut object, "RunTimeTicks", runtime_ticks.map(Value::from));
         emby_insert_optional(&mut object, "ChildCount", child_count.map(Value::from));
@@ -391,130 +404,120 @@ pub(in super::super) fn emby_catalog_item_json_with_state_and_aspect_ratio(
             emby_insert_optional(
                 &mut object,
                 "ParentLogoImageTag",
-                item.series_logo_image_tag.clone().map(Value::from),
+                item.series_logo_image_tag.clone().map(Value::String),
             );
             emby_insert_optional(
                 &mut object,
                 "ParentThumbImageTag",
-                item.series_thumb_image_tag.clone().map(Value::from),
+                item.series_thumb_image_tag.clone().map(Value::String),
             );
             emby_insert_optional(
                 &mut object,
                 "ParentThumbItemId",
-                series_id.as_ref().map(|value| json!(value)),
+                series_id.map(Value::String),
             );
         }
         if let Some(aspect_ratio) = primary_image_aspect_ratio {
-            object.insert("PrimaryImageAspectRatio".to_owned(), json!(aspect_ratio));
+            object.insert(
+                "PrimaryImageAspectRatio".to_owned(),
+                Value::from(aspect_ratio),
+            );
         }
     } else {
         if matches!(item.item_type.as_str(), "SEASON" | "EPISODE") {
             emby_insert_optional(
                 &mut object,
                 "SeriesId",
-                series_id.as_ref().map(|value| json!(value)),
+                series_id.as_ref().map(|value| Value::String(value.clone())),
             );
             emby_insert_optional(
                 &mut object,
                 "SeriesName",
-                item.series_name.clone().map(|value| json!(value)),
+                item.series_name.clone().map(Value::String),
             );
             emby_insert_optional(
                 &mut object,
                 "SeriesPrimaryImageTag",
-                item.series_primary_image_tag
-                    .clone()
-                    .map(|value| json!(value)),
+                item.series_primary_image_tag.clone().map(Value::String),
             );
-            emby_insert_optional(
-                &mut object,
-                "SeasonName",
-                season_name
-                    .clone()
-                    .or_else(|| episode_season_name.clone())
-                    .map(|value| json!(value)),
-            );
+            emby_insert_optional(&mut object, "SeasonName", season_name.map(Value::String));
             emby_insert_optional(
                 &mut object,
                 "ParentLogoItemId",
-                series_id.clone().map(|value| json!(value)),
+                series_id.as_ref().map(|value| Value::String(value.clone())),
             );
             emby_insert_optional(
                 &mut object,
                 "ParentBackdropItemId",
-                series_id.clone().map(|value| json!(value)),
+                series_id.as_ref().map(|value| Value::String(value.clone())),
             );
             object.insert(
                 "ParentBackdropImageTags".to_owned(),
-                json!(item.series_fanart_image_tags),
+                Value::Array(
+                    item.series_fanart_image_tags
+                        .iter()
+                        .cloned()
+                        .map(Value::String)
+                        .collect(),
+                ),
             );
-            emby_insert_optional(
-                &mut object,
-                "IndexNumber",
-                index_number.map(|value| json!(value)),
-            );
-            emby_insert_optional(
-                &mut object,
-                "ChildCount",
-                child_count.map(|value| json!(value)),
-            );
+            emby_insert_optional(&mut object, "IndexNumber", index_number.map(Value::from));
+            emby_insert_optional(&mut object, "ChildCount", child_count.map(Value::from));
             if item.item_type == "EPISODE" {
-                emby_insert_optional(
-                    &mut object,
-                    "SeasonId",
-                    season_id.clone().map(|value| json!(value)),
-                );
+                emby_insert_optional(&mut object, "SeasonId", season_id.map(Value::String));
                 emby_insert_optional(
                     &mut object,
                     "ParentIndexNumber",
-                    item.season_number.map(|value| json!(value)),
+                    item.season_number.map(Value::from),
                 );
-                emby_insert_optional(
-                    &mut object,
-                    "Index",
-                    item.episode_number.map(|value| json!(value)),
-                );
+                emby_insert_optional(&mut object, "Index", item.episode_number.map(Value::from));
             }
         }
         if field_set.includes(EmbyField::BasicSyncInfo) {
-            object.insert("SupportsSync".to_owned(), json!(supports_sync));
+            object.insert("SupportsSync".to_owned(), Value::Bool(supports_sync));
         }
-        if field_set.includes(EmbyField::DateModified)
-            && let Some(modified) = emby_timestamp(item.updated_at)
-        {
-            object.insert("DateModified".to_owned(), json!(modified));
+        let want_date_modified = field_set.includes(EmbyField::DateModified);
+        let want_date_created = field_set.includes(EmbyField::DateCreated);
+        let want_date_last_saved = field_set.includes(EmbyField::DateLastSaved);
+        let updated_timestamp = (want_date_modified || want_date_last_saved)
+            .then(|| emby_timestamp(item.updated_at))
+            .flatten();
+        if want_date_modified && let Some(modified) = updated_timestamp.as_ref() {
+            object.insert("DateModified".to_owned(), Value::String(modified.clone()));
         }
-        if (field_set.includes(EmbyField::DateCreated)
-            || field_set.includes(EmbyField::DateLastSaved))
+        if (want_date_created || want_date_last_saved)
             && let Some(created) = emby_timestamp(item.added_at)
         {
-            if field_set.includes(EmbyField::DateCreated) {
-                object.insert("DateCreated".to_owned(), json!(created.clone()));
+            if want_date_created {
+                object.insert("DateCreated".to_owned(), Value::String(created.clone()));
             }
-            if field_set.includes(EmbyField::DateLastSaved) {
+            if want_date_last_saved {
                 object.insert(
                     "DateLastSaved".to_owned(),
-                    json!(emby_timestamp(item.updated_at).unwrap_or(created)),
+                    Value::String(updated_timestamp.unwrap_or(created)),
                 );
             }
         }
         if field_set.includes(EmbyField::Path) {
             object.insert(
                 "Path".to_owned(),
-                json!(emby_safe_path(item, default_source)),
+                Value::String(emby_safe_path(item, default_source)),
             );
         }
         if field_set.includes(EmbyField::CanDownload) {
-            object.insert("CanDownload".to_owned(), json!(can_download && !is_folder));
+            object.insert(
+                "CanDownload".to_owned(),
+                Value::Bool(can_download && !is_folder),
+            );
         }
         if field_set.includes(EmbyField::CanDelete) {
-            object.insert("CanDelete".to_owned(), json!(can_delete));
+            object.insert("CanDelete".to_owned(), Value::Bool(can_delete));
         }
         if field_set.includes(EmbyField::Overview) {
             emby_insert_optional(
                 &mut object,
                 "Overview",
-                item.overview.clone().map(Value::from),
+                item.overview.clone().map(Value::String),
             );
         }
         if field_set.includes(EmbyField::PremiereDate)
@@ -536,47 +539,35 @@ pub(in super::super) fn emby_catalog_item_json_with_state_and_aspect_ratio(
             // Catalog pages do not load the potentially large people snapshot;
             // preserve Emby's non-null collection contract for clients that
             // map this field eagerly. Full item details add the populated list.
-            object.insert("People".to_owned(), json!([]));
+            object.insert("People".to_owned(), Value::Array(Vec::new()));
         }
         if field_set.includes(EmbyField::Genres) {
-            object.insert("Genres".to_owned(), json!([]));
-            object.insert("GenreItems".to_owned(), json!([]));
+            object.insert("Genres".to_owned(), Value::Array(Vec::new()));
+            object.insert("GenreItems".to_owned(), Value::Array(Vec::new()));
         } else if field_set.includes(EmbyField::GenreItems) {
-            object.insert("GenreItems".to_owned(), json!([]));
+            object.insert("GenreItems".to_owned(), Value::Array(Vec::new()));
         }
         if field_set.includes(EmbyField::ProductionYear) {
             emby_insert_optional(
                 &mut object,
                 "ProductionYear",
-                item.production_year.map(|value| json!(value)),
+                item.production_year.map(Value::from),
             );
         }
         if field_set.includes(EmbyField::CommunityRating) {
-            emby_insert_optional(
-                &mut object,
-                "CommunityRating",
-                item.rating.map(|value| json!(value)),
-            );
+            emby_insert_optional(&mut object, "CommunityRating", item.rating.map(Value::from));
         }
         if field_set.includes(EmbyField::RunTimeTicks) {
-            emby_insert_optional(
-                &mut object,
-                "RunTimeTicks",
-                runtime_ticks.map(|value| json!(value)),
-            );
+            emby_insert_optional(&mut object, "RunTimeTicks", runtime_ticks.map(Value::from));
         }
         if field_set.includes(EmbyField::ChildCount) {
-            emby_insert_optional(
-                &mut object,
-                "ChildCount",
-                child_count.map(|value| json!(value)),
-            );
+            emby_insert_optional(&mut object, "ChildCount", child_count.map(Value::from));
         }
         if field_set.includes(EmbyField::RecursiveItemCount) {
             emby_insert_optional(
                 &mut object,
                 "RecursiveItemCount",
-                recursive_item_count.map(|value| json!(value)),
+                recursive_item_count.map(Value::from),
             );
         }
         if field_set.includes(EmbyField::Container) || field_set.includes(EmbyField::MediaSources) {
@@ -584,8 +575,8 @@ pub(in super::super) fn emby_catalog_item_json_with_state_and_aspect_ratio(
                 &mut object,
                 "Container",
                 default_source
-                    .and_then(|source| source.container.clone())
-                    .map(|value| json!(emby_container_name(&value))),
+                    .and_then(|source| source.container.as_deref())
+                    .map(|value| Value::String(emby_container_name(value).to_owned())),
             );
         }
         if field_set.includes(EmbyField::Size) {
@@ -594,7 +585,7 @@ pub(in super::super) fn emby_catalog_item_json_with_state_and_aspect_ratio(
                 "Size",
                 default_source
                     .and_then(|source| source.size)
-                    .map(|value| json!(value)),
+                    .map(Value::from),
             );
         }
         if field_set.includes(EmbyField::Bitrate) || field_set.includes(EmbyField::MediaSources) {
@@ -603,31 +594,31 @@ pub(in super::super) fn emby_catalog_item_json_with_state_and_aspect_ratio(
                 "Bitrate",
                 default_source
                     .and_then(|source| source.bitrate)
-                    .map(|value| json!(value)),
+                    .map(Value::from),
             );
         }
         if item.item_type == "EPISODE" {
             emby_insert_optional(
                 &mut object,
                 "ParentLogoImageTag",
-                item.series_logo_image_tag.clone().map(Value::from),
+                item.series_logo_image_tag.clone().map(Value::String),
             );
             emby_insert_optional(
                 &mut object,
                 "ParentThumbImageTag",
-                item.series_thumb_image_tag.clone().map(Value::from),
+                item.series_thumb_image_tag.clone().map(Value::String),
             );
             emby_insert_optional(
                 &mut object,
                 "ParentThumbItemId",
-                series_id.as_ref().map(|value| json!(value)),
+                series_id.map(Value::String),
             );
         }
         if field_set.includes(EmbyField::PrimaryImageAspectRatio) {
             emby_insert_optional(
                 &mut object,
                 "PrimaryImageAspectRatio",
-                primary_image_aspect_ratio.map(|value| json!(value)),
+                primary_image_aspect_ratio.map(Value::from),
             );
         }
     }
@@ -853,14 +844,36 @@ pub(in super::super) fn emby_insert_optional(
     }
 }
 
+/// Lowercase hex encoder using a single pre-sized allocation instead of
+/// per-byte `format!("{byte:02x}")` heap allocations on hot Emby DTO paths.
+pub(super) fn encode_lower_hex(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &byte in bytes {
+        out.push(HEX[(byte >> 4) as usize] as char);
+        out.push(HEX[(byte & 0x0f) as usize] as char);
+    }
+    out
+}
+
+/// Encodes `"{prefix}-{lower_hex(bytes)}"` in a single allocation.
+pub(super) fn encode_lower_hex_with_prefix(prefix: &str, bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(prefix.len() + 1 + bytes.len() * 2);
+    out.push_str(prefix);
+    out.push('-');
+    for &byte in bytes {
+        out.push(HEX[(byte >> 4) as usize] as char);
+        out.push(HEX[(byte & 0x0f) as usize] as char);
+    }
+    out
+}
+
 /// Stable, server-local identifier that mirrors Emby's per-item Etag. Emby uses
 /// a content hash; Lux derives one from the item id so it stays stable across
 /// requests without leaking library paths.
 pub(in super::super) fn emby_item_etag(item_id: &str) -> String {
-    Sha256::digest(item_id.as_bytes())
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect()
+    encode_lower_hex(&Sha256::digest(item_id.as_bytes()))
 }
 
 /// Emby serializes timestamps as UTC with seven fractional digits, e.g.
@@ -1103,6 +1116,9 @@ pub(in super::super) fn emby_datetime(value: Option<&str>) -> Option<Value> {
 pub(in super::super) fn emby_provider_ids(
     provider_ids: &BTreeMap<String, String>,
 ) -> BTreeMap<String, String> {
+    if provider_ids.is_empty() {
+        return BTreeMap::new();
+    }
     crate::application::metadata::normalize_provider_ids(provider_ids)
         .into_iter()
         .map(|(name, value)| {
@@ -1502,7 +1518,10 @@ pub(super) fn emby_media_type(item_type: &str) -> Option<&'static str> {
 
 #[cfg(test)]
 mod tests {
-    use super::emby_provider_ids;
+    use super::{
+        emby_item_etag, emby_provider_ids, encode_lower_hex, encode_lower_hex_with_prefix,
+    };
+    use sha2::{Digest, Sha256};
     use std::collections::BTreeMap;
 
     #[test]
@@ -1522,5 +1541,20 @@ mod tests {
                 ("Tvdb".to_owned(), "362356".to_owned()),
             ])
         );
+        assert!(emby_provider_ids(&BTreeMap::new()).is_empty());
+    }
+
+    #[test]
+    fn lower_hex_encoders_match_sha256_etag_and_prefixed_ids() {
+        assert_eq!(encode_lower_hex(&[0x00, 0x0a, 0xfe, 0x9b]), "000afe9b");
+        assert_eq!(
+            encode_lower_hex_with_prefix("genre", b"sci-fi"),
+            "genre-7363692d6669"
+        );
+        let expected_etag = Sha256::digest(b"item-42")
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>();
+        assert_eq!(emby_item_etag("item-42"), expected_etag);
     }
 }

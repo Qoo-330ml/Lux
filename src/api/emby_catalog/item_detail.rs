@@ -639,7 +639,7 @@ pub(in super::super) async fn emby_item_response(
                     nfo: None,
                     can_download,
                     can_delete,
-                    fields: response_fields.as_deref(),
+                    field_set: EmbyFieldSet::parse(response_fields.as_deref()),
                     primary_image_aspect_ratio: None,
                     include_top_level_media_streams: true,
                     unplayed_item_count,
@@ -669,7 +669,7 @@ pub(in super::super) async fn emby_item_response(
                 return StatusCode::SERVICE_UNAVAILABLE.into_response();
             }
             let user_id = principal.user_id_string();
-            let (nfo, user_state, aspect_ratio, actors) = tokio::join!(
+            let (nfo, user_state, aspect_ratio, actors, unplayed_item_count) = tokio::join!(
                 async {
                     if work_plan.read_nfo {
                         read_local_nfo_details(state, &item.id).await
@@ -704,18 +704,13 @@ pub(in super::super) async fn emby_item_response(
                         }
                     }
                 },
+                emby_unplayed_episode_count(catalog, &user_id, &item),
             );
             let user_state = match user_state {
                 Ok(state) => state,
                 Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
             };
-            let unplayed_item_count = match emby_unplayed_episode_count(
-                catalog,
-                &principal.user_id_string(),
-                &item,
-            )
-            .await
-            {
+            let unplayed_item_count = match unplayed_item_count {
                 Ok(count) => count,
                 Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
             };
@@ -727,7 +722,7 @@ pub(in super::super) async fn emby_item_response(
                     nfo: nfo.as_ref(),
                     can_download,
                     can_delete,
-                    fields: response_fields.as_deref(),
+                    field_set: EmbyFieldSet::parse(response_fields.as_deref()),
                     primary_image_aspect_ratio: aspect_ratio,
                     include_top_level_media_streams: true,
                     unplayed_item_count,
@@ -908,11 +903,18 @@ pub(in super::super) fn emby_person_json_with_fields(
     server_id: &str,
     fields: Option<&str>,
 ) -> Value {
+    emby_person_json_with_field_set(actor, server_id, EmbyFieldSet::parse(fields))
+}
+
+pub(super) fn emby_person_json_with_field_set(
+    actor: crate::application::people::ActorView,
+    server_id: &str,
+    field_set: EmbyFieldSet,
+) -> Value {
     let image_tag = actor
         .image_url
         .as_ref()
         .map(|_| emby_person_image_tag(&actor.id));
-    let field_set = EmbyFieldSet::parse(fields);
     let image_tags = image_tag
         .clone()
         .map(|tag| json!({"Primary": tag}))
@@ -1002,12 +1004,7 @@ pub(in super::super) fn emby_stable_named_id(kind: &str, name: &str) -> String {
     digest.update(kind.as_bytes());
     digest.update(b":");
     digest.update(name.as_bytes());
-    let suffix = digest
-        .finalize()
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect::<String>();
-    format!("{kind}-{suffix}")
+    encode_lower_hex_with_prefix(kind, &digest.finalize())
 }
 
 pub(in super::super) fn emby_nfo_crew_json(nfo: &LocalNfoDetails) -> Vec<Value> {
@@ -1091,18 +1088,16 @@ pub(in super::super) fn is_lightweight_media_source_lookup_fields(fields: &str) 
         .map(str::trim)
         .filter(|field| !field.is_empty())
     {
-        match field.to_ascii_lowercase().as_str() {
-            "mediasources" => has_media_sources = true,
-            "path" => {}
-            _ => return false,
+        if field.eq_ignore_ascii_case("mediasources") {
+            has_media_sources = true;
+        } else if field.eq_ignore_ascii_case("path") {
+        } else {
+            return false;
         }
     }
     has_media_sources
 }
 
 pub(in super::super) fn emby_person_image_tag(person_id: &str) -> String {
-    Sha256::digest(person_id.as_bytes())
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect()
+    encode_lower_hex(&Sha256::digest(person_id.as_bytes()))
 }

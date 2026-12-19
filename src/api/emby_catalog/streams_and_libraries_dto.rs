@@ -82,19 +82,20 @@ pub(super) fn emby_media_source_stream_json(
     source: &crate::application::catalog::CatalogSource,
     stream: &crate::application::catalog::CatalogStream,
 ) -> Value {
+    let stream_type = emby_stream_type(&stream.stream_type);
     let mut value = emby_media_stream_json(stream);
-    if emby_stream_type(&stream.stream_type) == "Subtitle" {
+    if stream_type == "Subtitle" {
         emby_insert_subtitle_delivery(&mut value, item_id, source, stream);
     }
-    let quality_label = source
+    if stream_type != "Video" {
+        return value;
+    }
+    let Some(quality_label) = source
         .quality_label
         .as_deref()
         .map(str::trim)
-        .filter(|value| !value.is_empty());
-    if emby_stream_type(&stream.stream_type) != "Video" {
-        return value;
-    }
-    let Some(quality_label) = quality_label else {
+        .filter(|value| !value.is_empty())
+    else {
         return value;
     };
 
@@ -107,13 +108,21 @@ pub(super) fn emby_media_source_stream_json(
     } else if emby_title_has_resolution(current_title) {
         // The probed frame size already produced a resolution; the filename label can disagree
         // with the real file, so do not stack a second one.
-    } else if !current_title
-        .to_ascii_lowercase()
-        .contains(&quality_label.to_ascii_lowercase())
-    {
+    } else if !contains_ascii_case_insensitive(current_title, quality_label) {
         value["DisplayTitle"] = Value::String(format!("{quality_label} {current_title}"));
     }
     value
+}
+
+fn contains_ascii_case_insensitive(haystack: &str, needle: &str) -> bool {
+    let needle_bytes = needle.as_bytes();
+    if needle_bytes.is_empty() {
+        return true;
+    }
+    haystack
+        .as_bytes()
+        .windows(needle_bytes.len())
+        .any(|window| window.eq_ignore_ascii_case(needle_bytes))
 }
 
 /// True when a display title already starts with a resolution token such as `1080p`.

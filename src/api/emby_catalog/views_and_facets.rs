@@ -368,12 +368,11 @@ pub(in super::super) async fn emby_persons(
         Err(PeopleError::Storage(_)) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
         Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
     };
+    let field_set = EmbyFieldSet::parse(query.auth.fields.as_deref());
     Json(json!({
         "Items": actors
             .into_iter()
-            .map(|actor| {
-                emby_person_json_with_fields(actor, &state.server_id, query.auth.fields.as_deref())
-            })
+            .map(|actor| emby_person_json_with_field_set(actor, &state.server_id, field_set))
             .collect::<Vec<_>>(),
         "TotalRecordCount": total,
     }))
@@ -415,11 +414,7 @@ fn emby_facet_id(kind: Option<MediaFacetKind>, name_key: &str) -> String {
         Some(MediaFacetKind::Tag) => "tag",
         None => "year",
     };
-    let hex = name_key
-        .bytes()
-        .map(|byte| format!("{byte:02x}"))
-        .collect::<String>();
-    format!("{prefix}-{hex}")
+    encode_lower_hex_with_prefix(prefix, name_key.as_bytes())
 }
 
 async fn emby_facets(

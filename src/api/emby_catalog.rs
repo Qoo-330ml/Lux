@@ -34,8 +34,10 @@ pub(super) use query::*;
 pub(super) use streams_and_libraries_dto::*;
 pub(super) use views_and_facets::*;
 
+use item_detail::emby_person_json_with_field_set;
 #[cfg(test)]
 use item_dto::emby_media_type;
+use item_dto::{encode_lower_hex, encode_lower_hex_with_prefix};
 use listing::{emby_apply_strm_item_paths, emby_unplayed_episode_count};
 use query::emby_catalog_items_page_params;
 #[cfg(test)]

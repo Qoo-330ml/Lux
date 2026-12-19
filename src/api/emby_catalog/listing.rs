@@ -687,7 +687,7 @@ pub(in super::super) async fn emby_catalog_items_for_user_with_preferred_source(
                 nfo: nfo.as_ref(),
                 can_download,
                 can_delete,
-                fields,
+                field_set,
                 primary_image_aspect_ratio: None,
                 // List responses project the top-level MediaStreams only when the caller names it
                 // explicitly: an absent Fields parameter keeps the compact default response. The
@@ -1183,7 +1183,7 @@ pub(in super::super) async fn emby_single_id_lookup_response(
             nfo: nfo.as_ref(),
             can_download,
             can_delete,
-            fields: query.fields.as_deref(),
+            field_set,
             primary_image_aspect_ratio: None,
             include_top_level_media_streams: field_set.explicitly_includes(EmbyField::MediaStreams),
             unplayed_item_count,
