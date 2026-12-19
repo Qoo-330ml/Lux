@@ -4,8 +4,11 @@ use super::*;
 mod tests {
     use std::{
         collections::BTreeMap,
+        sync::atomic::{AtomicU64, AtomicUsize},
         time::{Duration, Instant},
     };
+
+    use tokio::sync::Mutex;
 
     use crate::{
         application::access::AccessPrincipal,
@@ -13,10 +16,11 @@ mod tests {
     };
 
     use super::{
-        CatalogItem, CatalogSource, MAX_LIBRARY_PAGE_REFRESH_ENTRIES, SearchFlightHandle,
-        SearchFlightKey, SearchFlightRegistry, arrange_source_parts, belongs_to_default_version,
-        catalog_source_file_name, catalog_source_part_count, reorder_catalog_items,
-        take_recent_entries,
+        CatalogFilter, CatalogItem, CatalogItemProjection, CatalogSource, LibraryPageCacheEntry,
+        LibraryPageCacheKey, LibraryPageRequest, MAX_LIBRARY_PAGE_REFRESH_ENTRIES,
+        SearchFlightHandle, SearchFlightKey, SearchFlightRegistry, arrange_source_parts,
+        belongs_to_default_version, catalog_source_file_name, catalog_source_part_count,
+        reorder_catalog_items, take_recent_entries,
     };
 
     fn catalog_source(id: &str, edition: Option<&str>, is_default: bool) -> CatalogSource {
@@ -319,8 +323,7 @@ mod tests {
         let registry = SearchFlightRegistry::new();
         let key = SearchFlightKey {
             include_total: true,
-            user_id: "user-1".to_owned(),
-            is_admin: false,
+            scoped_user_id: None,
             library_ids: Some(vec!["library-1".to_owned()]),
             parent_item_id: None,
             query: "query".to_owned(),
@@ -341,6 +344,157 @@ mod tests {
             .await
             .expect("a failed search flight must wake waiters");
         assert!(result.is_none());
+    }
+
+    #[test]
+    fn library_page_cache_key_shares_unrestricted_pages_and_isolates_user_scoped_requests() {
+        use crate::application::access::AccessPrincipal;
+        use crate::domain::ids::UserId;
+        use crate::storage::UserContentRestrictions;
+
+        let admin_id = UserId::new();
+        let user_a_id = UserId::new();
+        let user_b_id = UserId::new();
+        let make_request =
+            |user: UserId,
+             is_admin: bool,
+             filter: CatalogFilter,
+             content_restrictions: Option<UserContentRestrictions>| {
+                LibraryPageRequest {
+                    principal: AccessPrincipal::new(user, is_admin),
+                    library_id: "lib-1".to_owned(),
+                    filter,
+                    parent_scope: None,
+                    offset: 0,
+                    limit: 50,
+                    content_restrictions,
+                    projection: CatalogItemProjection::Card,
+                }
+            };
+
+        let admin_unrestricted = LibraryPageCacheKey::from_request(&make_request(
+            admin_id,
+            true,
+            CatalogFilter::default(),
+            None,
+        ));
+        let user_unrestricted = LibraryPageCacheKey::from_request(&make_request(
+            user_a_id,
+            false,
+            CatalogFilter::default(),
+            None,
+        ));
+        assert_eq!(admin_unrestricted, user_unrestricted);
+        assert_eq!(admin_unrestricted.scoped_user_id, None);
+
+        let played_a = LibraryPageCacheKey::from_request(&make_request(
+            user_a_id,
+            false,
+            CatalogFilter {
+                is_played: Some(true),
+                ..CatalogFilter::default()
+            },
+            None,
+        ));
+        let played_b = LibraryPageCacheKey::from_request(&make_request(
+            user_b_id,
+            false,
+            CatalogFilter {
+                is_played: Some(true),
+                ..CatalogFilter::default()
+            },
+            None,
+        ));
+        assert_ne!(played_a, played_b);
+        assert_eq!(
+            played_a.scoped_user_id.as_deref(),
+            Some(user_a_id.to_string().as_str())
+        );
+
+        let fav_a = LibraryPageCacheKey::from_request(&make_request(
+            user_a_id,
+            false,
+            CatalogFilter {
+                is_favorite: Some(true),
+                ..CatalogFilter::default()
+            },
+            None,
+        ));
+        assert_eq!(
+            fav_a.scoped_user_id.as_deref(),
+            Some(user_a_id.to_string().as_str())
+        );
+
+        let resumable_a = LibraryPageCacheKey::from_request(&make_request(
+            user_a_id,
+            false,
+            CatalogFilter {
+                is_resumable: true,
+                ..CatalogFilter::default()
+            },
+            None,
+        ));
+        assert_eq!(
+            resumable_a.scoped_user_id.as_deref(),
+            Some(user_a_id.to_string().as_str())
+        );
+
+        let make_restrictions = || UserContentRestrictions {
+            rating_system: "US".to_owned(),
+            maximum_rating: Some("PG-13".to_owned()),
+            allow_unrated: false,
+            allowed_tags: Vec::new(),
+            blocked_tags: Vec::new(),
+            version: 7,
+            updated_at: 1_760_000_000,
+        };
+        let restricted_a = LibraryPageCacheKey::from_request(&make_request(
+            user_a_id,
+            false,
+            CatalogFilter::default(),
+            Some(make_restrictions()),
+        ));
+        let restricted_b = LibraryPageCacheKey::from_request(&make_request(
+            user_b_id,
+            false,
+            CatalogFilter::default(),
+            Some(make_restrictions()),
+        ));
+        assert_ne!(restricted_a, restricted_b);
+        assert_eq!(
+            restricted_a.scoped_user_id.as_deref(),
+            Some(user_a_id.to_string().as_str())
+        );
+        assert_eq!(
+            restricted_b.scoped_user_id.as_deref(),
+            Some(user_b_id.to_string().as_str())
+        );
+    }
+
+    #[test]
+    fn library_page_cache_entry_touch_is_lock_free_and_monotonic() {
+        use crate::application::access::AccessPrincipal;
+        use crate::domain::ids::UserId;
+
+        let entry = LibraryPageCacheEntry {
+            request: LibraryPageRequest {
+                principal: AccessPrincipal::new(UserId::new(), false),
+                library_id: "lib-1".to_owned(),
+                filter: CatalogFilter::default(),
+                parent_scope: None,
+                offset: 0,
+                limit: 20,
+                content_restrictions: None,
+                projection: CatalogItemProjection::Card,
+            },
+            value: Mutex::new(None),
+            compute_lock: Mutex::new(()),
+            last_accessed_ns: AtomicU64::new(10),
+            estimated_bytes: AtomicUsize::new(0),
+        };
+        assert_eq!(entry.last_accessed_ns(), 10);
+        entry.touch(42);
+        assert_eq!(entry.last_accessed_ns(), 42);
     }
 
     #[tokio::test]

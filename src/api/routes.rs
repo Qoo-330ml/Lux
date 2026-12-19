@@ -464,16 +464,13 @@ fn apply_common_layers(router: Router, core: &CoreState, slots: RequestSlots) ->
             move |request: Request<Body>, next: Next| {
                 let request_metrics = request_metrics.clone();
                 async move {
-                    let method = request.method().as_str().to_owned();
-                    let route = request.extensions().get::<MatchedPath>().map_or_else(
-                        || "unmatched".to_owned(),
-                        |matched| matched.as_str().to_owned(),
-                    );
+                    let method = request.method().clone();
+                    let matched = request.extensions().get::<MatchedPath>().cloned();
                     let started = Instant::now();
                     let response = next.run(request).await;
                     request_metrics.record(
-                        &method,
-                        &route,
+                        method.as_str(),
+                        matched.as_ref().map_or("unmatched", MatchedPath::as_str),
                         response.status().as_u16(),
                         started.elapsed(),
                     );
@@ -628,8 +625,20 @@ fn is_media_detail_document_navigation(request: &Request<Body>) -> bool {
         })
 }
 
+fn is_non_emby_fast_path(path: &str) -> bool {
+    path == "/"
+        || path.starts_with("/api/")
+        || path.starts_with("/assets/")
+        || path.starts_with("/health/")
+        || path == "/health"
+        || path == "/logo.svg"
+}
+
 fn normalize_emby_request_path(uri: &mut axum::http::Uri, path_patterns: &EmbyRoutePatterns) {
     let path = uri.path();
+    if is_non_emby_fast_path(path) {
+        return;
+    }
     let emby_prefix = path
         .get(..5)
         .filter(|prefix| prefix.eq_ignore_ascii_case("/emby"))
@@ -1657,5 +1666,23 @@ mod tests {
             "/videos/item-1/src-1/STREAM.mkv".parse().expect("uri");
         super::normalize_emby_request_path(&mut stream_uri, &patterns);
         assert_eq!(stream_uri.to_string(), "/Videos/item-1/src-1/stream.mkv");
+
+        // Lux API, static asset, and health paths short-circuit before Emby pattern matching and
+        // remain completely untouched.
+        for path in [
+            "/",
+            "/health",
+            "/health/live",
+            "/logo.svg",
+            "/api/v1/items/item-1?fields=Overview",
+            "/assets/index-abc123.js",
+        ] {
+            let mut non_emby_uri: axum::http::Uri = path.parse().expect("uri");
+            assert!(super::is_non_emby_fast_path(non_emby_uri.path()));
+            super::normalize_emby_request_path(&mut non_emby_uri, &patterns);
+            assert_eq!(non_emby_uri.to_string(), path);
+        }
+        assert!(!super::is_non_emby_fast_path("/emby/Users/Me"));
+        assert!(!super::is_non_emby_fast_path("/Users/Me"));
     }
 }

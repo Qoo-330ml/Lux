@@ -44,7 +44,7 @@ impl CatalogService {
             search_flights,
             recommendation_compute_lock: Arc::new(Mutex::new(())),
             read_model_mode: ReadModelMode::Off,
-            read_model_ready: Arc::new(AtomicBool::new(false)),
+            read_model_ready,
         }
     }
 

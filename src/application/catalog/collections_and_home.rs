@@ -1592,10 +1592,16 @@ impl CatalogService {
                 .user_content_restrictions(&principal.user_id_string())
                 .await?
         };
+        let canonical_library_ids = library_ids.as_ref().map(|ids| {
+            let mut sorted = ids.clone();
+            sorted.sort();
+            sorted
+        });
         let key = SearchFlightKey {
-            user_id: principal.user_id_string(),
-            is_admin: principal.is_admin,
-            library_ids: library_ids.clone(),
+            scoped_user_id: content_restrictions
+                .as_ref()
+                .map(|_| principal.user_id_string()),
+            library_ids: canonical_library_ids,
             parent_item_id: parent_item_id.clone(),
             query: query.to_owned(),
             like_query: like_query.to_owned(),

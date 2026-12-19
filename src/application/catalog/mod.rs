@@ -188,8 +188,9 @@ pub(crate) fn clamped_tags_page_limit(limit: i64) -> i64 {
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 struct SearchFlightKey {
-    user_id: String,
-    is_admin: bool,
+    /// Only populated when user-specific content restrictions apply; unrestricted searches with the
+    /// same effective library set coalesce across users.
+    scoped_user_id: Option<String>,
     library_ids: Option<Vec<String>>,
     parent_item_id: Option<String>,
     query: String,
@@ -294,8 +295,10 @@ impl SearchFlight {
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 struct LibraryPageCacheKey {
-    user_id: String,
-    is_admin: bool,
+    /// Only populated when the page depends on user state (`is_played`, `is_favorite`,
+    /// `is_resumable`) or per-user content restrictions. Unrestricted pages are already gated by
+    /// `can_view_library` before cache lookup, so authorized users share one cached `Arc<CatalogPage>`.
+    scoped_user_id: Option<String>,
     library_id: String,
     filter: CatalogFilter,
     parent_scope: Option<CatalogParentScope>,
@@ -305,6 +308,28 @@ struct LibraryPageCacheKey {
     /// Cached pages differ by DTO projection: a card page is cached without stream rows, so it
     /// must never be served to a full-projection request.
     projection: CatalogItemProjection,
+}
+
+impl LibraryPageCacheKey {
+    fn from_request(request: &LibraryPageRequest) -> Self {
+        let is_user_scoped = request.filter.is_played.is_some()
+            || request.filter.is_favorite.is_some()
+            || request.filter.is_resumable
+            || request.content_restrictions.is_some();
+        Self {
+            scoped_user_id: is_user_scoped.then(|| request.principal.user_id_string()),
+            library_id: request.library_id.clone(),
+            filter: request.filter.clone(),
+            parent_scope: request.parent_scope.clone(),
+            offset: request.offset,
+            limit: request.limit,
+            content_restriction_version: request
+                .content_restrictions
+                .as_ref()
+                .map(|restrictions| restrictions.version),
+            projection: request.projection,
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -329,27 +354,23 @@ struct LibraryPageCacheEntry {
     request: LibraryPageRequest,
     value: Mutex<Option<CachedLibraryPage>>,
     compute_lock: Mutex<()>,
-    last_accessed_at: std::sync::Mutex<Instant>,
+    /// Monotonic nanoseconds elapsed since `LibraryPageCache::created_at` at last access.
+    last_accessed_ns: AtomicU64,
     estimated_bytes: AtomicUsize,
 }
 
 impl LibraryPageCacheEntry {
-    fn touch(&self) {
-        *self
-            .last_accessed_at
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Instant::now();
+    fn touch(&self, now_ns: u64) {
+        self.last_accessed_ns.store(now_ns, Ordering::Relaxed);
     }
 
-    fn last_accessed(&self) -> Instant {
-        *self
-            .last_accessed_at
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    fn last_accessed_ns(&self) -> u64 {
+        self.last_accessed_ns.load(Ordering::Relaxed)
     }
 }
 
 struct LibraryPageCache {
+    created_at: Instant,
     generation: AtomicU64,
     entries: Mutex<HashMap<LibraryPageCacheKey, Arc<LibraryPageCacheEntry>>>,
     total_bytes: AtomicUsize,
@@ -378,6 +399,7 @@ impl LibraryPageCache {
     ) -> Arc<Self> {
         let (refresh_tx, mut refresh_rx) = mpsc::channel(1);
         let cache = Arc::new(Self {
+            created_at: Instant::now(),
             generation: AtomicU64::new(0),
             entries: Mutex::new(HashMap::new()),
             total_bytes: AtomicUsize::new(0),
@@ -457,6 +479,10 @@ impl LibraryPageCache {
         }
     }
 
+    fn now_offset_ns(&self) -> u64 {
+        u64::try_from(self.created_at.elapsed().as_nanos()).unwrap_or(u64::MAX)
+    }
+
     fn evict_one_lru(
         &self,
         entries: &mut HashMap<LibraryPageCacheKey, Arc<LibraryPageCacheEntry>>,
@@ -467,7 +493,7 @@ impl LibraryPageCache {
             .filter(|(candidate_key, _)| {
                 protect.is_none_or(|protected| *candidate_key != protected)
             })
-            .min_by_key(|(_, candidate)| candidate.last_accessed())
+            .min_by_key(|(_, candidate)| candidate.last_accessed_ns())
             .map(|(candidate_key, _)| candidate_key.clone());
         let Some(victim_key) = victim else {
             return false;
@@ -520,6 +546,7 @@ impl LibraryPageCache {
                 && self.evict_one_lru(&mut entries, None)
             {}
         }
+        let now_ns = self.now_offset_ns();
         entries
             .entry(key)
             .or_insert_with(|| {
@@ -527,7 +554,7 @@ impl LibraryPageCache {
                     request,
                     value: Mutex::new(None),
                     compute_lock: Mutex::new(()),
-                    last_accessed_at: std::sync::Mutex::new(Instant::now()),
+                    last_accessed_ns: AtomicU64::new(now_ns),
                     estimated_bytes: AtomicUsize::new(0),
                 })
             })
@@ -553,22 +580,9 @@ impl LibraryPageCache {
         service: &CatalogService,
         request: LibraryPageRequest,
     ) -> Result<Arc<CatalogPage>, CatalogError> {
-        let key = LibraryPageCacheKey {
-            user_id: request.principal.user_id_string(),
-            is_admin: request.principal.is_admin,
-            library_id: request.library_id.clone(),
-            filter: request.filter.clone(),
-            parent_scope: request.parent_scope.clone(),
-            offset: request.offset,
-            limit: request.limit,
-            content_restriction_version: request
-                .content_restrictions
-                .as_ref()
-                .map(|restrictions| restrictions.version),
-            projection: request.projection,
-        };
+        let key = LibraryPageCacheKey::from_request(&request);
         let entry = self.entry(key.clone(), request).await;
-        entry.touch();
+        entry.touch(self.now_offset_ns());
         let generation = self.generation.load(Ordering::Acquire);
         {
             let cached = entry.value.lock().await;
@@ -625,11 +639,13 @@ impl LibraryPageCache {
             .map(|(key, entry)| (key.clone(), entry.clone()))
             .collect::<Vec<_>>();
         let generation = self.generation.load(Ordering::Acquire);
+        let now_ns = self.now_offset_ns();
+        let active_window_ns = u64::try_from(active_warm_window.as_nanos()).unwrap_or(u64::MAX);
         let mut recently_accessed = Vec::new();
         for (key, entry) in entries {
-            let accessed_at = entry.last_accessed();
-            if accessed_at.elapsed() <= active_warm_window {
-                recently_accessed.push((accessed_at, (key, entry)));
+            let accessed_ns = entry.last_accessed_ns();
+            if now_ns.saturating_sub(accessed_ns) <= active_window_ns {
+                recently_accessed.push((accessed_ns, (key, entry)));
             } else if let Ok(_compute_guard) = entry.compute_lock.try_lock() {
                 let mut cached = entry.value.lock().await;
                 if cached.as_ref().is_some_and(|snapshot| {
@@ -784,7 +800,7 @@ fn estimate_catalog_page_bytes(page: &CatalogPage) -> usize {
     bytes
 }
 
-fn take_recent_entries<T>(mut entries: Vec<(Instant, T)>, limit: usize) -> Vec<T> {
+fn take_recent_entries<K: Ord, T>(mut entries: Vec<(K, T)>, limit: usize) -> Vec<T> {
     entries.sort_unstable_by(|(left, _), (right, _)| right.cmp(left));
     entries
         .into_iter()
