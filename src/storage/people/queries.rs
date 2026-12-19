@@ -1,0 +1,878 @@
+use super::*;
+
+impl Database {
+    /// One page of item ids credited to a person, ordered by item id.
+    ///
+    /// Callers page with `after_item_id` (exclusive) so a prolific actor never turns into one
+    /// unbounded result set.
+    pub(crate) async fn list_person_credit_item_ids(
+        &self,
+        library_ids: &[String],
+        person_type: &str,
+        person_id: &str,
+        after_item_id: Option<&str>,
+        limit: i64,
+    ) -> Result<Vec<String>, StorageError> {
+        if library_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let placeholders = sql_placeholders(library_ids.len());
+        // Resolve each identity key through its own index instead of one
+        // cross-column OR that forces the planner to scan all credits.
+        let query = format!(
+            "SELECT candidate.item_id
+             FROM (
+                 SELECT pci.item_id
+                 FROM person_credit_actors pca
+                 JOIN person_credit_links pcl ON pcl.actor_seq = pca.actor_seq
+                 JOIN person_credit_items pci ON pci.item_seq = pcl.item_seq
+                 WHERE pca.person_type = ? AND pca.person_id = ?
+                 UNION
+                 SELECT pci.item_id
+                 FROM person_credit_actors pca
+                 JOIN person_credit_links pcl ON pcl.actor_seq = pca.actor_seq
+                 JOIN person_credit_items pci ON pci.item_seq = pcl.item_seq
+                 WHERE pca.person_type = ? AND pca.lux_person_id = ?
+                 UNION
+                 SELECT pci.item_id
+                 FROM person_identities pi
+                 JOIN person_credit_actors pca
+                   ON pca.provider = pi.provider
+                  AND pca.person_id = pi.provider_id
+                 JOIN person_credit_links pcl ON pcl.actor_seq = pca.actor_seq
+                 JOIN person_credit_items pci ON pci.item_seq = pcl.item_seq
+                 WHERE pca.person_type = ? AND pi.person_id = ?
+                 UNION
+                 SELECT pc.item_id
+                 FROM person_credits pc
+                 WHERE pc.person_type = ? AND pc.person_id = ?
+                 UNION
+                 SELECT pc.item_id
+                 FROM person_credits pc
+                 WHERE pc.person_type = ? AND pc.lux_person_id = ?
+                 UNION
+                 SELECT pc.item_id
+                 FROM person_credits pc
+                 JOIN person_identities pi
+                   ON pi.provider = pc.provider
+                  AND pi.provider_id = pc.person_id
+                 WHERE pc.person_type = ? AND pi.person_id = ?
+             ) candidate
+             JOIN media_items mi ON mi.id = candidate.item_id
+             WHERE mi.library_id IN ({placeholders})
+               AND mi.removed_at IS NULL
+               AND candidate.item_id > ?
+             ORDER BY candidate.item_id
+             LIMIT ?"
+        );
+        let mut statement = self.query(sqlx::AssertSqlSafe(query));
+        for _ in 0..6 {
+            statement = statement.bind(person_type).bind(person_id);
+        }
+        for library_id in library_ids {
+            statement = statement.bind(library_id);
+        }
+        let rows = statement
+            .bind(after_item_id.unwrap_or(""))
+            .bind(limit.clamp(1, 1000))
+            .fetch_all(&self.pool)
+            .await
+            .map_err(self.sqlx_err())?;
+        Ok(rows.into_iter().map(|row| row.get("item_id")).collect())
+    }
+
+    pub(crate) async fn list_person_credits_for_library(
+        &self,
+        library_id: &str,
+        person_type: &str,
+        options: PersonListOptions,
+    ) -> Result<(Vec<StoredPersonCredit>, i64), StorageError> {
+        self.list_person_credits_for_libraries(&[library_id.to_owned()], person_type, options)
+            .await
+    }
+
+    pub(crate) async fn list_person_credits_for_libraries(
+        &self,
+        library_ids: &[String],
+        person_type: &str,
+        options: PersonListOptions,
+    ) -> Result<(Vec<StoredPersonCredit>, i64), StorageError> {
+        if library_ids.is_empty() {
+            return Ok((Vec::new(), 0));
+        }
+        let placeholders = sql_placeholders(library_ids.len());
+        let normalized_person_group = "COALESCE(
+            NULLIF(pca.lux_person_id, ''),
+            NULLIF(pi.person_id, ''),
+            pca.provider || ':' || pca.person_id
+        )";
+        let legacy_person_group = "COALESCE(
+            NULLIF(pc.lux_person_id, ''),
+            NULLIF(pi.person_id, ''),
+            pc.provider || ':' || pc.person_id
+        )";
+        let person_sort_order = person_sort_order(options.sort_by, options.descending);
+        let recursive_clause = if options.recursive {
+            String::new()
+        } else {
+            format!(" AND (mi.parent_id IS NULL OR mi.parent_id IN ({placeholders}))")
+        };
+        let count_query = format!(
+            "SELECT COUNT(*) FROM (
+                 SELECT person_group
+                 FROM (
+                     SELECT {normalized_person_group} AS person_group
+                     FROM person_credit_links pcl
+                     JOIN person_credit_items pci ON pci.item_seq = pcl.item_seq
+                     JOIN person_credit_actors pca ON pca.actor_seq = pcl.actor_seq
+                     JOIN media_items mi ON mi.id = pci.item_id
+                     LEFT JOIN person_identities pi
+                       ON pi.provider = pca.provider
+                      AND pi.provider_id = pca.person_id
+                     WHERE mi.library_id IN ({placeholders})
+                       AND mi.removed_at IS NULL
+                       {recursive_clause}
+                       AND pca.person_type = ?
+                     UNION ALL
+                     SELECT {legacy_person_group} AS person_group
+                     FROM person_credits pc
+                     JOIN media_items mi ON mi.id = pc.item_id
+                     LEFT JOIN person_identities pi
+                       ON pi.provider = pc.provider
+                      AND pi.provider_id = pc.person_id
+                     WHERE mi.library_id IN ({placeholders})
+                       AND mi.removed_at IS NULL
+                       {recursive_clause}
+                       AND pc.person_type = ?
+                 ) grouped_people
+                 GROUP BY person_group
+             ) distinct_people"
+        );
+        let mut count_statement = self.query_scalar::<i64>(sqlx::AssertSqlSafe(count_query));
+        for _ in 0..2 {
+            for library_id in library_ids {
+                count_statement = count_statement.bind(library_id);
+            }
+            if !options.recursive {
+                for library_id in library_ids {
+                    count_statement = count_statement.bind(library_id);
+                }
+            }
+            count_statement = count_statement.bind(person_type);
+        }
+        let total: i64 = count_statement
+            .fetch_one(&self.pool)
+            .await
+            .map_err(self.sqlx_err())?;
+        let list_query = format!(
+            "WITH eligible_person_credits AS (
+                 SELECT pci.item_id,
+                        pca.person_type,
+                        pca.provider,
+                        pca.person_id,
+                        pcl.role,
+                        mi.added_at,
+                        pca.actor_seq,
+                        {normalized_person_group} AS person_group
+                 FROM person_credit_links pcl
+                 JOIN person_credit_items pci ON pci.item_seq = pcl.item_seq
+                 JOIN person_credit_actors pca ON pca.actor_seq = pcl.actor_seq
+                 JOIN media_items mi ON mi.id = pci.item_id
+                 LEFT JOIN person_identities pi
+                   ON pi.provider = pca.provider
+                  AND pi.provider_id = pca.person_id
+                 WHERE mi.library_id IN ({placeholders})
+                   AND mi.removed_at IS NULL
+                   {recursive_clause}
+                   AND pca.person_type = ?
+                 UNION ALL
+                 SELECT pc.item_id,
+                        pc.person_type,
+                        pc.provider,
+                        pc.person_id,
+                        pc.role,
+                        mi.added_at,
+                        NULL AS actor_seq,
+                        {legacy_person_group} AS person_group
+                 FROM person_credits pc
+                 JOIN media_items mi ON mi.id = pc.item_id
+                 LEFT JOIN person_identities pi
+                   ON pi.provider = pc.provider
+                  AND pi.provider_id = pc.person_id
+                 WHERE mi.library_id IN ({placeholders})
+                   AND mi.removed_at IS NULL
+                   {recursive_clause}
+                   AND pc.person_type = ?
+             ), ranked_person_credits AS (
+                 SELECT eligible_person_credits.*,
+                        ROW_NUMBER() OVER (
+                            PARTITION BY person_group
+                            ORDER BY item_id ASC,
+                                     provider ASC,
+                                     person_id ASC,
+                                     role ASC
+                        ) AS representative_rank,
+                        MIN(added_at) OVER (PARTITION BY person_group) AS date_created
+                 FROM eligible_person_credits
+             )
+             SELECT representative.item_id,
+                    representative.person_id,
+                    representative.lux_person_id,
+                    representative.provider,
+                    representative.person_name,
+                    representative.role,
+                    representative.date_created,
+                    representative.biography,
+                    representative.birthday,
+                    representative.deathday,
+                    representative.known_for_department,
+                    representative.place_of_birth,
+                    representative.provider_ids_json,
+                    representative.genres_json,
+                    representative.tags_json,
+                    representative.production_locations_json,
+                    representative.premiere_date,
+                    representative.production_year,
+                    representative.taglines_json
+             FROM (
+                 SELECT ranked.item_id,
+                        ranked.person_id,
+                        COALESCE(pca.lux_person_id, pc.lux_person_id) AS lux_person_id,
+                        ranked.provider,
+                        COALESCE(pca.person_name, pc.person_name) AS person_name,
+                        ranked.role,
+                        ranked.date_created,
+                        COALESCE(pca.biography, pc.biography) AS biography,
+                        COALESCE(pca.birthday, pc.birthday) AS birthday,
+                        COALESCE(pca.deathday, pc.deathday) AS deathday,
+                        COALESCE(pca.known_for_department, pc.known_for_department) AS known_for_department,
+                        COALESCE(pca.place_of_birth, pc.place_of_birth) AS place_of_birth,
+                        COALESCE(pca.provider_ids_json, pc.provider_ids_json, '{{}}') AS provider_ids_json,
+                        COALESCE(pca.genres_json, pc.genres_json, '[]') AS genres_json,
+                        COALESCE(pca.tags_json, pc.tags_json, '[]') AS tags_json,
+                        COALESCE(pca.production_locations_json, pc.production_locations_json, '[]') AS production_locations_json,
+                        COALESCE(pca.premiere_date, pc.premiere_date) AS premiere_date,
+                        COALESCE(pca.production_year, pc.production_year) AS production_year,
+                        COALESCE(pca.taglines_json, pc.taglines_json, '[]') AS taglines_json
+                 FROM ranked_person_credits ranked
+                 LEFT JOIN person_credit_actors pca
+                   ON pca.actor_seq = ranked.actor_seq
+                 LEFT JOIN person_credits pc
+                   ON ranked.actor_seq IS NULL
+                  AND pc.item_id = ranked.item_id
+                  AND pc.person_type = ranked.person_type
+                  AND pc.provider = ranked.provider
+                  AND pc.person_id = ranked.person_id
+                  AND pc.role = ranked.role
+                 WHERE ranked.representative_rank = 1
+             ) AS representative
+             ORDER BY {person_sort_order}
+             LIMIT ? OFFSET ?"
+        );
+        let mut list_statement = self.query(sqlx::AssertSqlSafe(list_query));
+        for _ in 0..2 {
+            for library_id in library_ids {
+                list_statement = list_statement.bind(library_id);
+            }
+            if !options.recursive {
+                for library_id in library_ids {
+                    list_statement = list_statement.bind(library_id);
+                }
+            }
+            list_statement = list_statement.bind(person_type);
+        }
+        let rows = list_statement
+            .bind(options.limit)
+            .bind(options.offset)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(self.sqlx_err())?
+            .into_iter()
+            .map(stored_person_credit)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(self.sqlx_err())?;
+        Ok((rows, total))
+    }
+
+    pub(crate) async fn search_person_credits_for_libraries(
+        &self,
+        library_ids: &[String],
+        person_type: &str,
+        query: &str,
+        offset: i64,
+        limit: i64,
+    ) -> Result<(Vec<StoredPersonCredit>, i64), StorageError> {
+        if library_ids.is_empty() {
+            return Ok((Vec::new(), 0));
+        }
+        let placeholders = sql_placeholders(library_ids.len());
+        let escaped = query
+            .replace('\\', "\\\\")
+            .replace('%', "\\%")
+            .replace('_', "\\_");
+        let like_query = format!("%{escaped}%");
+        let normalized_person_group = "COALESCE(
+            NULLIF(pca.lux_person_id, ''),
+            NULLIF(pi.person_id, ''),
+            pca.provider || ':' || pca.person_id
+        )";
+        let legacy_person_group = "COALESCE(
+            NULLIF(pc.lux_person_id, ''),
+            NULLIF(pi.person_id, ''),
+            pc.provider || ':' || pc.person_id
+        )";
+        let count_query = format!(
+            "SELECT COUNT(*) FROM (
+                 SELECT person_group
+                 FROM (
+                     SELECT {normalized_person_group} AS person_group
+                     FROM person_credit_actors pca
+                     JOIN person_credit_links pcl ON pcl.actor_seq = pca.actor_seq
+                     JOIN person_credit_items pci ON pci.item_seq = pcl.item_seq
+                     JOIN media_items mi ON mi.id = pci.item_id
+                     JOIN libraries l ON l.id = mi.library_id AND l.is_enabled = 1
+                     LEFT JOIN person_identities pi
+                       ON pi.provider = pca.provider
+                      AND pi.provider_id = pca.person_id
+                     WHERE mi.library_id IN ({placeholders})
+                       AND mi.removed_at IS NULL
+                       {CATALOG_VISIBLE_PREDICATE}
+                       AND pca.person_type = ?
+                       AND pca.person_name LIKE ? ESCAPE '\\'
+                     UNION ALL
+                     SELECT {legacy_person_group} AS person_group
+                     FROM person_credits pc
+                     JOIN media_items mi ON mi.id = pc.item_id
+                     JOIN libraries l ON l.id = mi.library_id AND l.is_enabled = 1
+                     LEFT JOIN person_identities pi
+                       ON pi.provider = pc.provider
+                      AND pi.provider_id = pc.person_id
+                     WHERE mi.library_id IN ({placeholders})
+                       AND mi.removed_at IS NULL
+                       {CATALOG_VISIBLE_PREDICATE}
+                       AND pc.person_type = ?
+                       AND pc.person_name LIKE ? ESCAPE '\\'
+                 ) grouped_people
+                 GROUP BY person_group
+             ) distinct_people"
+        );
+        let mut count_statement = self.query_scalar::<i64>(sqlx::AssertSqlSafe(count_query));
+        for _ in 0..2 {
+            for library_id in library_ids {
+                count_statement = count_statement.bind(library_id);
+            }
+            count_statement = count_statement.bind(person_type).bind(&like_query);
+        }
+        let total = count_statement
+            .fetch_one(&self.pool)
+            .await
+            .map_err(self.sqlx_err())?;
+        let list_query = format!(
+            "WITH eligible_person_credits AS (
+                 SELECT pci.item_id,
+                        pca.person_type,
+                        pca.provider,
+                        pca.person_id,
+                        pcl.role,
+                        mi.added_at,
+                        pca.actor_seq,
+                        {normalized_person_group} AS person_group
+                 FROM person_credit_actors pca
+                 JOIN person_credit_links pcl ON pcl.actor_seq = pca.actor_seq
+                 JOIN person_credit_items pci ON pci.item_seq = pcl.item_seq
+                 JOIN media_items mi ON mi.id = pci.item_id
+                 JOIN libraries l ON l.id = mi.library_id AND l.is_enabled = 1
+                 LEFT JOIN person_identities pi
+                   ON pi.provider = pca.provider
+                  AND pi.provider_id = pca.person_id
+                 WHERE mi.library_id IN ({placeholders})
+                   AND mi.removed_at IS NULL
+                   {CATALOG_VISIBLE_PREDICATE}
+                   AND pca.person_type = ?
+                   AND pca.person_name LIKE ? ESCAPE '\\'
+                 UNION ALL
+                 SELECT pc.item_id,
+                        pc.person_type,
+                        pc.provider,
+                        pc.person_id,
+                        pc.role,
+                        mi.added_at,
+                        NULL AS actor_seq,
+                        {legacy_person_group} AS person_group
+                 FROM person_credits pc
+                 JOIN media_items mi ON mi.id = pc.item_id
+                 JOIN libraries l ON l.id = mi.library_id AND l.is_enabled = 1
+                 LEFT JOIN person_identities pi
+                   ON pi.provider = pc.provider
+                  AND pi.provider_id = pc.person_id
+                 WHERE mi.library_id IN ({placeholders})
+                   AND mi.removed_at IS NULL
+                   {CATALOG_VISIBLE_PREDICATE}
+                   AND pc.person_type = ?
+                   AND pc.person_name LIKE ? ESCAPE '\\'
+             ), ranked_person_credits AS (
+                 SELECT eligible_person_credits.*,
+                        ROW_NUMBER() OVER (
+                            PARTITION BY person_group
+                            ORDER BY item_id ASC,
+                                     provider ASC,
+                                     person_id ASC,
+                                     role ASC
+                        ) AS representative_rank,
+                        MIN(added_at) OVER (PARTITION BY person_group) AS date_created
+                 FROM eligible_person_credits
+             )
+             SELECT representative.item_id,
+                    representative.person_id,
+                    representative.lux_person_id,
+                    representative.provider,
+                    representative.person_name,
+                    representative.role,
+                    representative.date_created,
+                    representative.biography,
+                    representative.birthday,
+                    representative.deathday,
+                    representative.known_for_department,
+                    representative.place_of_birth,
+                    representative.provider_ids_json,
+                    representative.genres_json,
+                    representative.tags_json,
+                    representative.production_locations_json,
+                    representative.premiere_date,
+                    representative.production_year,
+                    representative.taglines_json
+             FROM (
+                 SELECT ranked.item_id,
+                        ranked.person_id,
+                        COALESCE(pca.lux_person_id, pc.lux_person_id) AS lux_person_id,
+                        ranked.provider,
+                        COALESCE(pca.person_name, pc.person_name) AS person_name,
+                        ranked.role,
+                        ranked.date_created,
+                        COALESCE(pca.biography, pc.biography) AS biography,
+                        COALESCE(pca.birthday, pc.birthday) AS birthday,
+                        COALESCE(pca.deathday, pc.deathday) AS deathday,
+                        COALESCE(pca.known_for_department, pc.known_for_department) AS known_for_department,
+                        COALESCE(pca.place_of_birth, pc.place_of_birth) AS place_of_birth,
+                        COALESCE(pca.provider_ids_json, pc.provider_ids_json, '{{}}') AS provider_ids_json,
+                        COALESCE(pca.genres_json, pc.genres_json, '[]') AS genres_json,
+                        COALESCE(pca.tags_json, pc.tags_json, '[]') AS tags_json,
+                        COALESCE(pca.production_locations_json, pc.production_locations_json, '[]') AS production_locations_json,
+                        COALESCE(pca.premiere_date, pc.premiere_date) AS premiere_date,
+                        COALESCE(pca.production_year, pc.production_year) AS production_year,
+                        COALESCE(pca.taglines_json, pc.taglines_json, '[]') AS taglines_json
+                 FROM ranked_person_credits ranked
+                 LEFT JOIN person_credit_actors pca
+                   ON pca.actor_seq = ranked.actor_seq
+                 LEFT JOIN person_credits pc
+                   ON ranked.actor_seq IS NULL
+                  AND pc.item_id = ranked.item_id
+                  AND pc.person_type = ranked.person_type
+                  AND pc.provider = ranked.provider
+                  AND pc.person_id = ranked.person_id
+                  AND pc.role = ranked.role
+                 WHERE ranked.representative_rank = 1
+             ) AS representative
+             ORDER BY CASE WHEN LOWER(representative.person_name) = LOWER(?) THEN 0 ELSE 1 END,
+                      LOWER(representative.person_name) ASC,
+                      representative.provider ASC,
+                      representative.person_id ASC
+             LIMIT ? OFFSET ?"
+        );
+        let mut statement = self.query(sqlx::AssertSqlSafe(list_query));
+        for _ in 0..2 {
+            for library_id in library_ids {
+                statement = statement.bind(library_id);
+            }
+            statement = statement.bind(person_type).bind(&like_query);
+        }
+        let rows = statement
+            .bind(query.trim())
+            .bind(limit.clamp(1, MAX_BACKGROUND_PAGE_SIZE))
+            .bind(offset.max(0))
+            .fetch_all(&self.pool)
+            .await
+            .map_err(self.sqlx_err())?
+            .into_iter()
+            .map(stored_person_credit)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(self.sqlx_err())?;
+        Ok((rows, total))
+    }
+
+    fn find_person_credits_for_libraries_sql(library_count: usize) -> String {
+        let placeholders = sql_placeholders(library_count);
+        let normalized_lux_person_id =
+            "COALESCE(NULLIF(pca.lux_person_id, ''), NULLIF(pi.person_id, ''))";
+        let legacy_lux_person_id =
+            "COALESCE(NULLIF(pc.lux_person_id, ''), NULLIF(pi.person_id, ''))";
+        let normalized_person_group = "COALESCE(
+            NULLIF(pca.lux_person_id, ''),
+            NULLIF(pi.person_id, ''),
+            pca.provider || ':' || pca.person_id
+        )";
+        let legacy_person_group = "COALESCE(
+            NULLIF(pc.lux_person_id, ''),
+            NULLIF(pi.person_id, ''),
+            pc.provider || ':' || pc.person_id
+        )";
+        // Resolve each identity key through its own index instead of a
+        // cross-table LEFT JOIN + OR predicate that forces a full actor/identity scan.
+        format!(
+            "SELECT MIN(matched.item_id) AS item_id,
+                    MIN(matched.person_id) AS person_id,
+                    MIN(matched.lux_person_id) AS lux_person_id,
+                    MIN(matched.provider) AS provider,
+                    MIN(matched.person_name) AS person_name,
+                    MIN(matched.role) AS role,
+                    MIN(matched.added_at) AS date_created,
+                    MIN(matched.biography) AS biography,
+                    MIN(matched.birthday) AS birthday,
+                    MIN(matched.deathday) AS deathday,
+                    MIN(matched.known_for_department) AS known_for_department,
+                    MIN(matched.place_of_birth) AS place_of_birth,
+                    MIN(matched.provider_ids_json) AS provider_ids_json,
+                    MIN(matched.genres_json) AS genres_json,
+                    MIN(matched.tags_json) AS tags_json,
+                    MIN(matched.production_locations_json) AS production_locations_json,
+                    MIN(matched.premiere_date) AS premiere_date,
+                    MIN(matched.production_year) AS production_year,
+                    MIN(matched.taglines_json) AS taglines_json
+             FROM (
+                 SELECT pci.item_id,
+                        pca.person_id,
+                        {normalized_lux_person_id} AS lux_person_id,
+                        pca.provider,
+                        pca.person_name,
+                        pcl.role,
+                        mi.added_at,
+                        pca.biography,
+                        pca.birthday,
+                        pca.deathday,
+                        pca.known_for_department,
+                        pca.place_of_birth,
+                        COALESCE(pca.provider_ids_json, '{{}}') AS provider_ids_json,
+                        COALESCE(pca.genres_json, '[]') AS genres_json,
+                        COALESCE(pca.tags_json, '[]') AS tags_json,
+                        COALESCE(pca.production_locations_json, '[]') AS production_locations_json,
+                        pca.premiere_date,
+                        pca.production_year,
+                        COALESCE(pca.taglines_json, '[]') AS taglines_json,
+                        {normalized_person_group} AS person_group
+                 FROM (
+                     SELECT actor_seq
+                     FROM person_credit_actors
+                     WHERE person_type = ?
+                       AND person_id = ?
+                     UNION
+                     SELECT actor_seq
+                     FROM person_credit_actors
+                     WHERE person_type = ?
+                       AND lux_person_id = ?
+                     UNION
+                     SELECT pca_id.actor_seq
+                     FROM person_identities pi_id
+                     JOIN person_credit_actors pca_id
+                       ON pca_id.person_type = ?
+                      AND pca_id.provider = pi_id.provider
+                      AND pca_id.person_id = pi_id.provider_id
+                     WHERE pi_id.person_id = ?
+                 ) matched_actors
+                 JOIN person_credit_actors pca ON pca.actor_seq = matched_actors.actor_seq
+                 JOIN person_credit_links pcl ON pcl.actor_seq = pca.actor_seq
+                 JOIN person_credit_items pci ON pci.item_seq = pcl.item_seq
+                 JOIN media_items mi ON mi.id = pci.item_id
+                 LEFT JOIN person_identities pi
+                   ON pi.provider = pca.provider
+                  AND pi.provider_id = pca.person_id
+                 WHERE mi.library_id IN ({placeholders})
+                   AND mi.removed_at IS NULL
+                 UNION ALL
+                 SELECT pc.item_id,
+                        pc.person_id,
+                        {legacy_lux_person_id} AS lux_person_id,
+                        pc.provider,
+                        pc.person_name,
+                        pc.role,
+                        mi.added_at,
+                        pc.biography,
+                        pc.birthday,
+                        pc.deathday,
+                        pc.known_for_department,
+                        pc.place_of_birth,
+                        pc.provider_ids_json,
+                        pc.genres_json,
+                        pc.tags_json,
+                        pc.production_locations_json,
+                        pc.premiere_date,
+                        pc.production_year,
+                        pc.taglines_json,
+                        {legacy_person_group} AS person_group
+                 FROM (
+                     SELECT item_id, person_type, provider, person_id, role
+                     FROM person_credits
+                     WHERE person_type = ?
+                       AND person_id = ?
+                     UNION
+                     SELECT item_id, person_type, provider, person_id, role
+                     FROM person_credits
+                     WHERE person_type = ?
+                       AND lux_person_id = ?
+                     UNION
+                     SELECT pc_id.item_id, pc_id.person_type, pc_id.provider, pc_id.person_id, pc_id.role
+                     FROM person_identities pi_id
+                     JOIN person_credits pc_id
+                       ON pc_id.person_type = ?
+                      AND pc_id.provider = pi_id.provider
+                      AND pc_id.person_id = pi_id.provider_id
+                     WHERE pi_id.person_id = ?
+                 ) matched_legacy
+                 JOIN person_credits pc
+                   ON pc.item_id = matched_legacy.item_id
+                  AND pc.person_type = matched_legacy.person_type
+                  AND pc.provider = matched_legacy.provider
+                  AND pc.person_id = matched_legacy.person_id
+                  AND pc.role = matched_legacy.role
+                 JOIN media_items mi ON mi.id = pc.item_id
+                 LEFT JOIN person_identities pi
+                   ON pi.provider = pc.provider
+                  AND pi.provider_id = pc.person_id
+                 WHERE mi.library_id IN ({placeholders})
+                   AND mi.removed_at IS NULL
+             ) matched
+             GROUP BY matched.person_group
+             ORDER BY CASE WHEN MIN(matched.provider) = '' THEN 1 ELSE 0 END,
+                      MIN(matched.provider) ASC,
+                      MIN(matched.person_id) ASC"
+        )
+    }
+
+    pub(crate) async fn find_person_credits_for_libraries(
+        &self,
+        library_ids: &[String],
+        person_type: &str,
+        person_id: &str,
+    ) -> Result<Vec<StoredPersonCredit>, StorageError> {
+        if library_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let query = Self::find_person_credits_for_libraries_sql(library_ids.len());
+        let mut statement = self.query(sqlx::AssertSqlSafe(query));
+        for _ in 0..2 {
+            for _ in 0..3 {
+                statement = statement.bind(person_type).bind(person_id);
+            }
+            for library_id in library_ids {
+                statement = statement.bind(library_id);
+            }
+        }
+        let rows = statement
+            .fetch_all(&self.pool)
+            .await
+            .map_err(self.sqlx_err())?
+            .into_iter()
+            .map(stored_person_credit)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(self.sqlx_err())?;
+        Ok(rows)
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn explain_find_person_credits_for_libraries(
+        &self,
+        library_ids: &[String],
+        person_type: &str,
+        person_id: &str,
+    ) -> Result<Vec<String>, StorageError> {
+        let explain = format!(
+            "EXPLAIN QUERY PLAN {}",
+            Self::find_person_credits_for_libraries_sql(library_ids.len())
+        );
+        let mut statement = self.query(sqlx::AssertSqlSafe(explain));
+        for _ in 0..2 {
+            for _ in 0..3 {
+                statement = statement.bind(person_type).bind(person_id);
+            }
+            for library_id in library_ids {
+                statement = statement.bind(library_id);
+            }
+        }
+        let rows = statement
+            .fetch_all(&self.pool)
+            .await
+            .map_err(self.sqlx_err())?;
+        rows.into_iter()
+            .map(|row| row.try_get::<String, _>("detail").map_err(self.sqlx_err()))
+            .collect()
+    }
+
+    pub(crate) async fn find_person_credits_for_libraries_by_name(
+        &self,
+        library_ids: &[String],
+        person_type: &str,
+        person_name: &str,
+    ) -> Result<Vec<StoredPersonCredit>, StorageError> {
+        if library_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let placeholders = sql_placeholders(library_ids.len());
+        let normalized_person_group = "COALESCE(
+            NULLIF(pca.lux_person_id, ''),
+            NULLIF(pi.person_id, ''),
+            pca.provider || ':' || pca.person_id
+        )";
+        let legacy_person_group = "COALESCE(
+            NULLIF(pc.lux_person_id, ''),
+            NULLIF(pi.person_id, ''),
+            pc.provider || ':' || pc.person_id
+        )";
+        let query = format!(
+            "SELECT MIN(matched.item_id) AS item_id,
+                    MIN(matched.person_id) AS person_id,
+                    MIN(matched.lux_person_id) AS lux_person_id,
+                    MIN(matched.provider) AS provider,
+                    MIN(matched.person_name) AS person_name,
+                    MIN(matched.role) AS role,
+                    MIN(matched.added_at) AS date_created,
+                    MIN(matched.biography) AS biography,
+                    MIN(matched.birthday) AS birthday,
+                    MIN(matched.deathday) AS deathday,
+                    MIN(matched.known_for_department) AS known_for_department,
+                    MIN(matched.place_of_birth) AS place_of_birth,
+                    MIN(matched.provider_ids_json) AS provider_ids_json,
+                    MIN(matched.genres_json) AS genres_json,
+                    MIN(matched.tags_json) AS tags_json,
+                    MIN(matched.production_locations_json) AS production_locations_json,
+                    MIN(matched.premiere_date) AS premiere_date,
+                    MIN(matched.production_year) AS production_year,
+                    MIN(matched.taglines_json) AS taglines_json
+             FROM (
+                 SELECT pci.item_id,
+                        pca.person_id,
+                        pca.lux_person_id,
+                        pca.provider,
+                        pca.person_name,
+                        pcl.role,
+                        mi.added_at,
+                        pca.biography,
+                        pca.birthday,
+                        pca.deathday,
+                        pca.known_for_department,
+                        pca.place_of_birth,
+                        COALESCE(pca.provider_ids_json, '{{}}') AS provider_ids_json,
+                        COALESCE(pca.genres_json, '[]') AS genres_json,
+                        COALESCE(pca.tags_json, '[]') AS tags_json,
+                        COALESCE(pca.production_locations_json, '[]') AS production_locations_json,
+                        pca.premiere_date,
+                        pca.production_year,
+                        COALESCE(pca.taglines_json, '[]') AS taglines_json,
+                        {normalized_person_group} AS person_group
+                 FROM person_credit_actors pca
+                 JOIN person_credit_links pcl ON pcl.actor_seq = pca.actor_seq
+                 JOIN person_credit_items pci ON pci.item_seq = pcl.item_seq
+                 JOIN media_items mi ON mi.id = pci.item_id
+                 LEFT JOIN person_identities pi
+                   ON pi.provider = pca.provider
+                  AND pi.provider_id = pca.person_id
+                 WHERE mi.library_id IN ({placeholders})
+                   AND mi.removed_at IS NULL
+                   AND pca.person_type = ?
+                   AND pca.person_name = ?
+                 UNION ALL
+                 SELECT pc.item_id,
+                        pc.person_id,
+                        pc.lux_person_id,
+                        pc.provider,
+                        pc.person_name,
+                        pc.role,
+                        mi.added_at,
+                        pc.biography,
+                        pc.birthday,
+                        pc.deathday,
+                        pc.known_for_department,
+                        pc.place_of_birth,
+                        pc.provider_ids_json,
+                        pc.genres_json,
+                        pc.tags_json,
+                        pc.production_locations_json,
+                        pc.premiere_date,
+                        pc.production_year,
+                        pc.taglines_json,
+                        {legacy_person_group} AS person_group
+                 FROM person_credits pc
+                 JOIN media_items mi ON mi.id = pc.item_id
+                 LEFT JOIN person_identities pi
+                   ON pi.provider = pc.provider
+                  AND pi.provider_id = pc.person_id
+                 WHERE mi.library_id IN ({placeholders})
+                   AND mi.removed_at IS NULL
+                   AND pc.person_type = ?
+                   AND pc.person_name = ?
+             ) matched
+             GROUP BY matched.person_group
+             ORDER BY CASE WHEN MIN(matched.provider) = '' THEN 1 ELSE 0 END,
+                      MIN(matched.provider) ASC,
+                      MIN(matched.person_id) ASC"
+        );
+        let mut statement = self.query(sqlx::AssertSqlSafe(query));
+        for _ in 0..2 {
+            for library_id in library_ids {
+                statement = statement.bind(library_id);
+            }
+            statement = statement.bind(person_type).bind(person_name);
+        }
+        let rows = statement
+            .fetch_all(&self.pool)
+            .await
+            .map_err(self.sqlx_err())?
+            .into_iter()
+            .map(stored_person_credit)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(self.sqlx_err())?;
+        Ok(rows)
+    }
+
+    pub(crate) async fn list_person_index_item_ids(
+        &self,
+        library_id: &str,
+        after_id: Option<&str>,
+        limit: i64,
+    ) -> Result<Vec<String>, StorageError> {
+        let sql = if after_id.is_some() {
+            "SELECT id FROM media_items
+             WHERE library_id = ? AND removed_at IS NULL
+               AND item_type IN ('MOVIE', 'SERIES', 'SEASON', 'EPISODE')
+               AND id > ?
+             ORDER BY id LIMIT ?"
+        } else {
+            "SELECT id FROM media_items
+             WHERE library_id = ? AND removed_at IS NULL
+               AND item_type IN ('MOVIE', 'SERIES', 'SEASON', 'EPISODE')
+             ORDER BY id LIMIT ?"
+        };
+        let mut query = self.query_scalar::<String>(sql).bind(library_id);
+        if let Some(after_id) = after_id {
+            query = query.bind(after_id);
+        }
+        query
+            .bind(limit)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(self.sqlx_err())
+    }
+
+    pub(crate) async fn count_person_index_items(
+        &self,
+        library_id: &str,
+    ) -> Result<i64, StorageError> {
+        self.query_scalar(
+            "SELECT COUNT(*) FROM media_items
+             WHERE library_id = ? AND removed_at IS NULL
+               AND item_type IN ('MOVIE', 'SERIES', 'SEASON', 'EPISODE')",
+        )
+        .bind(library_id)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(self.sqlx_err())
+    }
+}
