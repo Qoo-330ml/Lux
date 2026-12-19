@@ -1,4 +1,4 @@
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useQuery } from "@tanstack/react-query";
 import { Plus, RotateCcw, Search, Trash2 } from "lucide-react";
 import { FormEvent, useEffect, useRef, useState } from "react";
 import { Link, useSearchParams } from "react-router-dom";
@@ -13,9 +13,11 @@ import { AdminUserRegistrationsPanel } from "./AdminUserRegistrationsPanel";
 import { CreateUserDrawer, type CreateUserFormState } from "./users/CreateUserDrawer";
 import { UserBatchResultsPanel, type BatchPresetResultState, type BatchStatusResultState } from "./users/UserBatchResultsPanel";
 import { accessTags, ActiveUserRow, avatarInitial, UserMenu, UserStatusBadge } from "./users/UserRowAndMenu";
+import { UserSelectionBar } from "./users/UserSelectionBar";
+import { useAdminUsersActions } from "./users/useAdminUsersActions";
 import { UsersWorkspace, type UsersViewKey } from "./users/UsersWorkspace";
 import { formatRelativeTime, formatTimestamp } from "./users/format";
-import { LuxButton, LuxSelectField, LuxTextField, useLuxConfirm, luxButtonClass } from "../../components/ui";
+import { LuxButton, LuxSelectField, LuxTextField, luxButtonClass } from "../../components/ui";
 
 const VIEW_LABELS: Record<UsersViewKey, string> = {
   users: "全部用户",
@@ -25,8 +27,6 @@ const VIEW_LABELS: Record<UsersViewKey, string> = {
 };
 
 export function AdminUsersPage() {
-  const confirm = useLuxConfirm();
-  const queryClient = useQueryClient();
   const [searchParams, setSearchParams] = useSearchParams();
   const requestedView = searchParams.get("view");
   const view: UsersViewKey = requestedView === "pending" || requestedView === "invitations" || requestedView === "deleted" ? requestedView : "users";
@@ -114,79 +114,42 @@ export function AdminUsersPage() {
   const totalPages = Math.max(1, Math.ceil(totalCount / pageSize));
   const selectedOnCurrentPage = items.filter((user) => selectedUserIds.includes(user.id));
   const allCurrentPageSelected = items.length > 0 && selectedOnCurrentPage.length === items.length;
+  const presets = permissionPresets.data?.presets ?? [];
 
-  const invalidateUsers = () => queryClient.invalidateQueries({ queryKey: queryKeys.adminUsers });
-  const create = useMutation({
-    mutationFn: () => api.createAdminUser(form),
-    onSuccess: () => {
-      setForm({ username: "", displayName: "", password: "", isAdmin: false });
-      setFormError("");
-      setCreateOpen(false);
-      createButtonRef.current?.focus();
-      void invalidateUsers();
-    },
-    onError: (error) => setFormError(error.message),
+  const {
+    invalidateUsers,
+    create,
+    restoreUser,
+    applyBatchPreset,
+    updateBatchStatus,
+    batchActionPending,
+    actionsDisabled,
+    confirmBatchPreset,
+    confirmBatchUserStatus,
+    confirmDisable,
+    confirmEnable,
+    confirmDelete,
+    confirmPurge,
+    confirmRestore,
+  } = useAdminUsersActions({
+    form,
+    setForm,
+    setFormError,
+    setCreateOpen,
+    createButtonRef,
+    setOpenMenuId,
+    setActionError,
+    setSelectedUserIds,
+    setBatchResults,
+    setBatchError,
+    setBatchStatusResults,
+    setBatchStatusError,
+    selectedOnCurrentPage,
+    batchPresetId,
+    presets,
+    deletionGraceDays,
+    anyCopyDialogOpen,
   });
-  const disableUser = useMutation({
-    mutationFn: (userId: string) => api.disableAdminUser(userId),
-    onSuccess: () => { setOpenMenuId(null); void invalidateUsers(); },
-    onError: (error) => setActionError(`禁用失败：${error.message}`),
-  });
-  const enableUser = useMutation({
-    mutationFn: (userId: string) => api.updateAdminUser(userId, { isDisabled: false }),
-    onSuccess: () => { setOpenMenuId(null); void invalidateUsers(); },
-    onError: (error) => setActionError(`启用失败：${error.message}`),
-  });
-  const deleteUser = useMutation({
-    mutationFn: (userId: string) => api.deleteAdminUser(userId),
-    onSuccess: () => { setOpenMenuId(null); void invalidateUsers(); },
-    onError: (error) => setActionError(`删除失败：${error.message}`),
-  });
-  const restoreUser = useMutation({
-    mutationFn: (userId: string) => api.restoreAdminUser(userId),
-    onSuccess: () => { setOpenMenuId(null); void invalidateUsers(); },
-    onError: (error) => setActionError(`恢复失败：${error.message}`),
-  });
-  const purgeUser = useMutation({
-    mutationFn: (userId: string) => api.purgeAdminUser(userId),
-    onSuccess: () => { setOpenMenuId(null); void invalidateUsers(); },
-    onError: (error) => setActionError(`彻底删除失败：${error.message}`),
-  });
-  const applyBatchPreset = useMutation({
-    mutationFn: ({ userIds, presetId }: { userIds: string[]; presetId: string; presetName: string; userNames: Record<string, string> }) => api.applyAdminUserPermissionPresetBatch(userIds, presetId),
-    onSuccess: (response, variables) => {
-      setBatchResults({
-        presetName: variables.presetName,
-        results: response.results.map((result) => ({
-          ...result,
-          userName: variables.userNames[result.userId] ?? result.userId,
-        })),
-      });
-      setBatchError("");
-      setSelectedUserIds([]);
-      void invalidateUsers();
-    },
-    onError: (error) => setBatchError(error.message),
-  });
-  const updateBatchStatus = useMutation({
-    mutationFn: ({ userIds, isDisabled }: { userIds: string[]; isDisabled: boolean; userNames: Record<string, string> }) => api.updateAdminUserStatusBatch(userIds, isDisabled),
-    onSuccess: (response, variables) => {
-      setBatchStatusResults({
-        isDisabled: variables.isDisabled,
-        results: response.results.map((result) => ({
-          ...result,
-          userName: variables.userNames[result.userId] ?? result.userId,
-        })),
-      });
-      setBatchStatusError("");
-      setSelectedUserIds([]);
-      void invalidateUsers();
-    },
-    onError: (error) => setBatchStatusError(error.message),
-  });
-  const batchActionPending = applyBatchPreset.isPending || updateBatchStatus.isPending;
-  const rowActionPending = disableUser.isPending || enableUser.isPending || deleteUser.isPending || restoreUser.isPending || purgeUser.isPending;
-  const actionsDisabled = batchActionPending || anyCopyDialogOpen || rowActionPending;
 
   if ((view === "users" || view === "deleted") && users.error && !users.data) return <AdminUserState label={users.error.message || "用户数据加载失败"} error />;
   if ((view === "users" || view === "deleted") && users.isPending) return <AdminUserState label="正在读取用户列表…" />;
@@ -233,83 +196,6 @@ export function AdminUsersPage() {
     setBatchStatusError("");
     setBatchResults(null);
     setBatchStatusResults(null);
-  }
-
-  async function confirmBatchPreset() {
-    const preset = permissionPresets.data?.presets.find((candidate) => candidate.id === batchPresetId);
-    const targets = selectedOnCurrentPage;
-    if (!preset || targets.length === 0 || applyBatchPreset.isPending || anyCopyDialogOpen) return;
-    const names = targets.map((user) => user.displayName || user.usernameNormalized).join("、");
-    if (!(await confirm(`仅对当前页已选的 ${targets.length} 个用户应用角色预设“${preset.name}”吗？\n${names}`))) return;
-    setBatchResults(null);
-    setBatchError("");
-    setBatchStatusResults(null);
-    setBatchStatusError("");
-    applyBatchPreset.mutate({
-      userIds: targets.map((user) => user.id),
-      presetId: preset.id,
-      presetName: preset.name,
-      userNames: Object.fromEntries(targets.map((user) => [user.id, user.displayName || user.usernameNormalized])),
-    });
-  }
-
-  async function confirmBatchUserStatus(isDisabled: boolean) {
-    const targets = selectedOnCurrentPage;
-    if (targets.length === 0 || batchActionPending || anyCopyDialogOpen) return;
-    const names = targets.map((user) => user.displayName || user.usernameNormalized).join("、");
-    const action = isDisabled ? "禁用" : "启用";
-    const effect = isDisabled
-      ? "禁用会撤销登录凭证并停止服务端控制的播放；已交给外部播放器的 STRM 链接无法强制中断。"
-      : "启用后，用户需要重新登录；已撤销的旧登录不会恢复。";
-    if (!(await confirm(`仅对当前页已选的 ${targets.length} 个用户${action}账号吗？\n${names}\n${effect}`))) return;
-    setBatchStatusResults(null);
-    setBatchStatusError("");
-    setBatchResults(null);
-    setBatchError("");
-    updateBatchStatus.mutate({
-      userIds: targets.map((user) => user.id),
-      isDisabled,
-      userNames: Object.fromEntries(targets.map((user) => [user.id, user.displayName || user.usernameNormalized])),
-    });
-  }
-
-  async function confirmDisable(user: AdminUser) {
-    const displayName = user.displayName || user.usernameNormalized;
-    if (actionsDisabled || user.isDisabled) return;
-    if (!(await confirm(`确定要禁用账户“${displayName}”吗？账户数据会保留，但用户将无法登录。`))) return;
-    setActionError("");
-    disableUser.mutate(user.id);
-  }
-
-  async function confirmEnable(user: AdminUser) {
-    const displayName = user.displayName || user.usernameNormalized;
-    if (actionsDisabled || !user.isDisabled) return;
-    if (!(await confirm(`确定要启用账户“${displayName}”吗？账户将恢复登录。`))) return;
-    setActionError("");
-    enableUser.mutate(user.id);
-  }
-
-  async function confirmDelete(user: AdminUser) {
-    const displayName = user.displayName || user.usernameNormalized;
-    const retention = deletionGraceDays === undefined ? "按服务器当前配置的期限保留" : `保留 ${deletionGraceDays} 天`;
-    if (actionsDisabled) return;
-    if (!(await confirm(`确定将账户“${displayName}”移入回收站吗？账号会${retention}，你可以在期限内恢复。`))) return;
-    setActionError("");
-    deleteUser.mutate(user.id);
-  }
-
-  async function confirmPurge(user: AdminUser) {
-    const displayName = user.displayName || user.usernameNormalized;
-    if (actionsDisabled) return;
-    if (!(await confirm(`彻底删除“${displayName}”将永久移除账号、头像、权限设置、偏好、播放记录和设备关联，无法恢复。媒体文件不会删除。确定继续吗？`))) return;
-    setActionError("");
-    purgeUser.mutate(user.id);
-  }
-
-  function confirmRestore(user: AdminUser) {
-    if (actionsDisabled) return;
-    setActionError("");
-    restoreUser.mutate(user.id);
   }
 
   function openPermissionCopy(user: AdminUser) {
@@ -542,27 +428,27 @@ export function AdminUsersPage() {
               }}
             />
             {view === "users" && selectedOnCurrentPage.length > 0 ? (
-              <section className="lux-users-selection" role="region" aria-label="批量操作" aria-labelledby="lux-users-batch-title">
-                <strong id="lux-users-batch-title" ref={batchPanelHeadingRef} tabIndex={-1}>当前页已选 {selectedOnCurrentPage.length} 人</strong>
-                <span className="lux-users-selection-hint">仅对当前页勾选的用户操作，换页或筛选后清空</span>
-                <div className="lux-users-selection-divider" aria-hidden="true" />
-                <LuxButton tone="secondary" size="compact" type="button" aria-label="批量启用用户" onClick={() => confirmBatchUserStatus(false)} disabled={batchActionPending || anyCopyDialogOpen}>{updateBatchStatus.isPending && updateBatchStatus.variables?.isDisabled === false ? "启用中…" : "批量启用"}</LuxButton>
-                <LuxButton tone="secondary" size="compact" type="button" aria-label="批量禁用用户" onClick={() => confirmBatchUserStatus(true)} disabled={batchActionPending || anyCopyDialogOpen}>{updateBatchStatus.isPending && updateBatchStatus.variables?.isDisabled === true ? "禁用中…" : "批量禁用"}</LuxButton>
-                <LuxButton tone="secondary" size="compact" type="button" aria-label="复制偏好" onClick={() => setCopyDialogOpen(true)} disabled={batchActionPending || anyCopyDialogOpen}>复制偏好</LuxButton>
-                <LuxButton tone="secondary" size="compact" ref={permissionCopyButtonRef} type="button" aria-label="复制权限" onClick={() => setPermissionCopyDialogOpen(true)} disabled={batchActionPending || anyCopyDialogOpen}>复制权限</LuxButton>
-                <label>角色预设
-                  <LuxSelectField aria-label="批量角色预设" value={batchPresetId} onChange={(event) => setBatchPresetId(event.target.value)} disabled={permissionPresets.isPending || batchActionPending || anyCopyDialogOpen}>
-                    <option value="">选择角色预设</option>
-                    {(permissionPresets.data?.presets ?? []).map((preset) => <option key={preset.id} value={preset.id}>{preset.name}</option>)}
-                  </LuxSelectField>
-                </label>
-                <LuxButton tone="primary" size="compact" type="button" aria-label="批量应用角色预设" onClick={confirmBatchPreset} disabled={!batchPresetId || !permissionPresets.data?.presets.some((preset) => preset.id === batchPresetId) || batchActionPending || anyCopyDialogOpen}>{applyBatchPreset.isPending ? "应用中…" : "应用预设"}</LuxButton>
-                <span className="lux-users-selection-spacer" />
-                <LuxButton tone="secondary" size="compact" type="button" onClick={() => setSelectedUserIds([])}>清除选择</LuxButton>
-                {permissionPresets.error ? <p className="lux-error-copy" role="alert" style={{ flexBasis: "100%" }}>角色预设加载失败：{permissionPresets.error.message}</p> : null}
-                {batchError ? <p className="lux-error-copy" role="alert" style={{ flexBasis: "100%" }}>批量应用失败：{batchError}</p> : null}
-                {batchStatusError ? <p className="lux-error-copy" role="alert" style={{ flexBasis: "100%" }}>批量状态更新失败：{batchStatusError}</p> : null}
-              </section>
+              <UserSelectionBar
+                selectedCount={selectedOnCurrentPage.length}
+                batchPanelHeadingRef={batchPanelHeadingRef}
+                permissionCopyButtonRef={permissionCopyButtonRef}
+                batchActionPending={batchActionPending}
+                anyCopyDialogOpen={anyCopyDialogOpen}
+                updatingStatusTo={updateBatchStatus.isPending ? updateBatchStatus.variables?.isDisabled : undefined}
+                applyingPreset={applyBatchPreset.isPending}
+                presetsPending={permissionPresets.isPending}
+                presetsErrorMessage={permissionPresets.error?.message}
+                presets={presets}
+                batchPresetId={batchPresetId}
+                batchError={batchError}
+                batchStatusError={batchStatusError}
+                onChangeBatchPresetId={setBatchPresetId}
+                onConfirmBatchStatus={confirmBatchUserStatus}
+                onOpenCopyPreference={() => setCopyDialogOpen(true)}
+                onOpenCopyPermission={() => setPermissionCopyDialogOpen(true)}
+                onConfirmBatchPreset={confirmBatchPreset}
+                onClearSelection={() => setSelectedUserIds([])}
+              />
             ) : null}
           </>
         )}

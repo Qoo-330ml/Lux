@@ -95,7 +95,11 @@ describe("admin user invitations", () => {
 
     await act(async () => {
       await vi.waitFor(() => expect(container.querySelector('form[aria-label="创建邀请"]')).toBeTruthy());
-      await vi.waitFor(() => expect(luxCombobox(container, "邀请角色预设")).not.toBeNull());
+      await vi.waitFor(() => {
+        const trigger = luxCombobox(container, "邀请角色预设") as HTMLButtonElement | null;
+        expect(trigger).not.toBeNull();
+        expect(trigger?.disabled).toBe(false);
+      });
     });
 
     await chooseLuxOptionByValue(container, "邀请角色预设", preset.id);
