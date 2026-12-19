@@ -7,8 +7,7 @@ import { LuxButton, LuxSelect } from "../../components/ui";
 import { api, type LibrarySortBy, type LibrarySortOrder } from "../../lib/api/client";
 import { queryKeys } from "../../lib/api/query-keys";
 import { GLOBAL_COLLECTION_LIBRARY_ID } from "../../lib/api/types";
-import type { Library } from "../../lib/api/types";
-import { MediaCard, mediaTitle } from "../home/media";
+import { MediaCard } from "../home/media";
 import { LibraryGrid } from "./LibraryGrid";
 import {
   LibraryActiveFilterChips,
@@ -27,112 +26,23 @@ import {
   readLibraryFilters,
   setLibraryFilterParam,
 } from "./libraryFilters";
+import {
+  LIBRARY_SORT_OPTIONS,
+  defaultSortOrderFor,
+  formatLibrarySortOrderLabel,
+  homeVideoFolderPath,
+  libraryItemTypeFilter,
+  readLibrarySortFromSearchParams,
+  readLibrarySortPreference,
+  saveLibrarySortPreference,
+  type LibrarySortPreference,
+} from "./librarySort";
+import { LibraryMergeDialog } from "./LibraryMergeDialog";
+import { LibrarySelectionToolbar } from "./LibrarySelectionToolbar";
 
-const LIBRARY_SORT_STORAGE_KEY = "lux.library.sort";
+export { libraryItemTypeFilter };
+
 const DEFAULT_BROWSER_TITLE = "Lux Server - Lux";
-
-type LibrarySortPreference = {
-  sortBy: LibrarySortBy;
-  sortOrder: LibrarySortOrder;
-};
-
-const DEFAULT_LIBRARY_SORT_PREFERENCE: LibrarySortPreference = {
-  sortBy: "Name",
-  sortOrder: "Ascending",
-};
-
-type HomeVideoFolderPathEntry = { id: string; title: string };
-
-function homeVideoFolderPath(value: string | null): HomeVideoFolderPathEntry[] {
-  if (!value) return [];
-  try {
-    const parsed: unknown = JSON.parse(value);
-    if (!Array.isArray(parsed)) return [];
-    return parsed.filter((entry): entry is HomeVideoFolderPathEntry => Boolean(
-        entry
-        && typeof entry === "object"
-        && "id" in entry
-        && typeof entry.id === "string"
-        && entry.id
-        && "title" in entry
-        && typeof entry.title === "string",
-      ));
-  } catch {
-    return [];
-  }
-}
-
-export function libraryItemTypeFilter(kind?: Library["kind"]) {
-  if (kind === "SERIES") return "SERIES";
-  if (kind === "MOVIE") return "MOVIE";
-  if (kind === "MIXED") return "MOVIE,SERIES";
-  return undefined;
-}
-
-function readLibrarySortPreference(libraryId: string): LibrarySortPreference {
-  const storage = getStorage();
-  if (!storage) return DEFAULT_LIBRARY_SORT_PREFERENCE;
-
-  try {
-    const stored = JSON.parse(storage.getItem(librarySortStorageKey(libraryId)) ?? "null") as Partial<LibrarySortPreference> | null;
-    return {
-      sortBy: isLibrarySortBy(stored?.sortBy) ? stored.sortBy : DEFAULT_LIBRARY_SORT_PREFERENCE.sortBy,
-      sortOrder: isLibrarySortOrder(stored?.sortOrder) ? stored.sortOrder : DEFAULT_LIBRARY_SORT_PREFERENCE.sortOrder,
-    };
-  } catch {
-    return DEFAULT_LIBRARY_SORT_PREFERENCE;
-  }
-}
-
-function saveLibrarySortPreference(libraryId: string, preference: LibrarySortPreference): void {
-  const storage = getStorage();
-  if (!storage) return;
-
-  try {
-    storage.setItem(librarySortStorageKey(libraryId), JSON.stringify(preference));
-  } catch {
-    // Sort preferences are best-effort when browser storage is unavailable or full.
-  }
-}
-
-function librarySortStorageKey(libraryId: string): string {
-  return `${LIBRARY_SORT_STORAGE_KEY}:${encodeURIComponent(libraryId)}`;
-}
-
-function isLibrarySortBy(value: unknown): value is LibrarySortBy {
-  return value === "Name" || value === "DateCreated" || value === "PremiereDate" || value === "CommunityRating";
-}
-
-function isLibrarySortOrder(value: unknown): value is LibrarySortOrder {
-  return value === "Ascending" || value === "Descending";
-}
-
-function defaultSortOrderFor(sortBy: LibrarySortBy): LibrarySortOrder {
-  return sortBy === "Name" ? "Ascending" : "Descending";
-}
-
-function readLibrarySortFromSearchParams(params: URLSearchParams): Partial<LibrarySortPreference> {
-  const rawSortBy = params.get("sortBy");
-  const rawSortOrder = params.get("sortOrder");
-  const sortBy = isLibrarySortBy(rawSortBy) ? rawSortBy : undefined;
-  const sortOrder = isLibrarySortOrder(rawSortOrder) ? rawSortOrder : undefined;
-  if (sortBy) {
-    return {
-      sortBy,
-      sortOrder: sortOrder ?? defaultSortOrderFor(sortBy),
-    };
-  }
-  return sortOrder ? { sortOrder } : {};
-}
-
-function getStorage(): Storage | null {
-  if (typeof window === "undefined") return null;
-  try {
-    return window.localStorage;
-  } catch {
-    return null;
-  }
-}
 
 function LibraryPageLoadingState({ libraryName }: { libraryName?: string }) {
   return (
@@ -179,7 +89,6 @@ export function LibraryPage({ serverName }: { serverName?: string | null } = {})
   const [confirmNotice, setConfirmNotice] = useState<string>();
   const [mergeOpen, setMergeOpen] = useState(false);
   const [mergePrimaryId, setMergePrimaryId] = useState<string>();
-  const mergeCloseButtonRef = useRef<HTMLButtonElement | null>(null);
   const savedSortPreference = sortState.libraryId === libraryId ? sortState.preference : readLibrarySortPreference(libraryId);
   const urlSortPreference = isGlobalCollectionLibrary ? {} : readLibrarySortFromSearchParams(searchParams);
   const sortPreference: LibrarySortPreference = {
@@ -253,10 +162,6 @@ export function LibraryPage({ serverName }: { serverName?: string | null } = {})
   }, [filters.year]);
 
   useEffect(() => {
-    if (mergeOpen) mergeCloseButtonRef.current?.focus();
-  }, [mergeOpen]);
-
-  useEffect(() => {
     if (typeof document === "undefined") return;
 
     const libraryName = library?.name.trim();
@@ -313,15 +218,7 @@ export function LibraryPage({ serverName }: { serverName?: string | null } = {})
 
   const loadedItems = pages.data?.pages.flatMap((page) => page.items ?? []) ?? [];
   const total = pages.data?.pages[0]?.total;
-  const sortOptions = [
-    { value: "Name", label: "标题" },
-    { value: "DateCreated", label: "最近添加" },
-    { value: "PremiereDate", label: "发行日期" },
-    { value: "CommunityRating", label: "评分" },
-  ] as const;
-  const ascendingLabel = sortBy === "Name" ? "A → Z" : sortBy === "CommunityRating" ? "从低到高" : "从旧到新";
-  const descendingLabel = sortBy === "Name" ? "Z → A" : sortBy === "CommunityRating" ? "从高到低" : "从新到旧";
-  const sortOrderLabel = sortOrder === "Ascending" ? ascendingLabel : descendingLabel;
+  const sortOrderLabel = formatLibrarySortOrderLabel(sortBy, sortOrder);
   const activeFilterChips = showFilters
     ? collectActiveLibraryFilterChips(filters, metadataStatus)
     : collectActiveLibraryFilterChips(EMPTY_LIBRARY_FILTERS, metadataStatus);
@@ -459,7 +356,7 @@ export function LibraryPage({ serverName }: { serverName?: string | null } = {})
               <LuxSelect
                 className="lux-sort-combo-select"
                 value={sortBy}
-                options={sortOptions}
+                options={LIBRARY_SORT_OPTIONS}
                 onChange={changeSortBy}
                 aria-label="排序方式"
               />
@@ -523,53 +420,23 @@ export function LibraryPage({ serverName }: { serverName?: string | null } = {})
           onClearAll={clearLibraryFilters}
         />
         {showSelectionBar ? (
-          <div className="lux-library-selection-toolbar" aria-label="媒体库批量操作">
-            <div className="lux-library-selection-status">
-              {selectionMode ? (
-                <>
-                  <span>多选模式</span>
-                  <strong>{selectedIds.size > 0 ? `已选 ${selectedIds.size} 项` : "点击海报勾选条目"}</strong>
-                </>
-              ) : null}
-              {confirmNotice ? <span className="lux-muted-copy" role="status">{confirmNotice}</span> : null}
-              {confirmMetadata.error ? <span className="lux-error-copy" role="alert">{confirmMetadata.error.message}</span> : null}
-            </div>
-            {selectionMode ? (
-              <div className="lux-library-selection-actions">
-                {canMergeSelectedItems ? (
-                  <LuxButton
-                    tone="primary"
-                    size="compact"
-                    type="button"
-                    data-action="merge-items"
-                    disabled={mergeItems.isPending}
-                    onClick={() => {
-                      mergeItems.reset();
-                      setMergePrimaryId(selectedItems[0]?.id);
-                      setMergeOpen(true);
-                    }}
-                  >
-                    {mergeItems.isPending ? "合并中…" : "合并为其他版本"}
-                  </LuxButton>
-                ) : null}
-                {allSelectedPending ? (
-                  <LuxButton
-                    tone="primary"
-                    size="compact"
-                    type="button"
-                    data-action="batch-confirm-metadata"
-                    disabled={confirmMetadata.isPending}
-                    onClick={() => confirmMetadata.mutate()}
-                  >
-                    {confirmMetadata.isPending ? "确认中…" : "批量确认"}
-                  </LuxButton>
-                ) : null}
-                <LuxButton tone="secondary" size="compact" type="button" onClick={toggleSelectionMode}>
-                  退出多选
-                </LuxButton>
-              </div>
-            ) : null}
-          </div>
+          <LibrarySelectionToolbar
+            selectionMode={selectionMode}
+            selectedCount={selectedIds.size}
+            confirmNotice={confirmNotice}
+            confirmErrorMessage={confirmMetadata.error?.message}
+            canMergeSelectedItems={canMergeSelectedItems}
+            allSelectedPending={allSelectedPending}
+            mergePending={mergeItems.isPending}
+            confirmPending={confirmMetadata.isPending}
+            onOpenMerge={() => {
+              mergeItems.reset();
+              setMergePrimaryId(selectedItems[0]?.id);
+              setMergeOpen(true);
+            }}
+            onConfirmMetadata={() => confirmMetadata.mutate()}
+            onExitSelectionMode={toggleSelectionMode}
+          />
         ) : null}
       </BrowsePageHeader>
       {pages.isPlaceholderData && pages.isFetching ? <p className="lux-muted-copy lux-browse-updating" role="status">正在更新列表…</p> : null}
@@ -592,50 +459,18 @@ export function LibraryPage({ serverName }: { serverName?: string | null } = {})
         )}
       />
       {mergeOpen ? (
-        <div className="lux-library-dialog-backdrop" role="presentation">
-          <section
-            className="lux-library-dialog"
-            role="dialog"
-            aria-modal="true"
-            aria-labelledby="lux-merge-items-title"
-            onKeyDown={(event) => {
-              if (event.key === "Escape") {
-                setMergeOpen(false);
-                mergeItems.reset();
-              }
-            }}
-          >
-            <div className="lux-library-dialog-header">
-              <div><span className="lux-eyebrow">媒体库操作</span><h2 id="lux-merge-items-title">选择主条目</h2></div>
-              <button ref={mergeCloseButtonRef} className="lux-library-dialog-close" type="button" aria-label="关闭合并对话框" onClick={() => { setMergeOpen(false); mergeItems.reset(); }}>×</button>
-            </div>
-            <div className="lux-library-dialog-scroll">
-              <p className="lux-muted-copy">主条目会保留为目录入口，其余条目将作为它的其他版本。媒体文件不会被删除。</p>
-              <div className="lux-library-dialog-section">
-                <div className="lux-library-dialog-root-list">
-                  {selectedItems.map((item) => (
-                    <label className="lux-library-dialog-root-row" key={item.id}>
-                      <span>{mediaTitle(item)}</span>
-                      <input
-                        type="radio"
-                        name="merge-primary-item"
-                        value={item.id}
-                        aria-label={`将 ${mediaTitle(item)} 设为主条目`}
-                        checked={mergePrimaryId === item.id}
-                        onChange={() => setMergePrimaryId(item.id)}
-                      />
-                    </label>
-                  ))}
-                </div>
-              </div>
-              {mergeItems.error ? <p className="lux-error-copy" role="alert">合并失败：{mergeItems.error.message}</p> : null}
-              <div className="lux-library-dialog-actions">
-                <LuxButton tone="secondary" type="button" onClick={() => { setMergeOpen(false); mergeItems.reset(); }}>取消</LuxButton>
-                <LuxButton tone="primary" type="button" data-action="confirm-merge-items" disabled={!mergePrimaryId || mergeItems.isPending} onClick={() => mergeItems.mutate()}>{mergeItems.isPending ? "合并中…" : "确认合并"}</LuxButton>
-              </div>
-            </div>
-          </section>
-        </div>
+        <LibraryMergeDialog
+          items={selectedItems}
+          primaryId={mergePrimaryId}
+          pending={mergeItems.isPending}
+          errorMessage={mergeItems.error?.message}
+          onSelectPrimary={setMergePrimaryId}
+          onClose={() => {
+            setMergeOpen(false);
+            mergeItems.reset();
+          }}
+          onConfirm={() => mergeItems.mutate()}
+        />
       ) : null}
       {!loadedItems.length ? <div className="lux-empty-card"><span>{isGlobalCollectionLibrary ? "当前没有可见的合集。" : isHomeVideos && folderPath.length ? "此文件夹没有可浏览内容。" : filtersActive ? "没有符合筛选条件的内容。" : "这个媒体库还没有内容。"}</span>{!(isHomeVideos && folderPath.length) ? <Link to="/libraries">返回媒体库</Link> : null}</div> : null}
       <div ref={loadMoreRef} aria-hidden="true" />
