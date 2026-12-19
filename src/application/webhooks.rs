@@ -182,10 +182,9 @@ mod tests;
 mod validation;
 
 use delivery::WebhookHttpClients;
-use payloads::{
-    build_event_payload, build_event_payload_for_format, external_event_payload,
-    plugin_event_from_payload,
-};
+#[cfg(test)]
+use payloads::build_event_payload;
+use payloads::{build_event_payload_for_format, external_event_payload, plugin_event_from_payload};
 use validation::{
     WebhookTarget, delivery_view, destination_view, event_types_from_json, generate_secret,
     is_retryable_http_status, normalize_event_types, normalize_or_generate_secret,

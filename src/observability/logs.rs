@@ -608,11 +608,11 @@ pub use export::{
     LogDateRange, LogExport, LogExportError, archive_dir, export_logs, log_dir, log_file_name,
 };
 use export::{
-    add_days, format_log_date, log_segment_file_name, parse_daily_log_name, verify_archive,
-    zip_io_error,
+    add_days, format_log_date, log_segment_file_name, parse_daily_log_name, parse_date,
+    verify_archive, zip_io_error,
 };
 #[cfg(test)]
-use export::{export_log_snapshot, parse_date, redact_jsonl_bytes, snapshot_export_sources};
+use export::{export_log_snapshot, redact_jsonl_bytes, snapshot_export_sources};
 #[cfg(test)]
 use reader::{
     ScanControl, ScanItem, read_activity_events, read_archive_member, read_audit_events,
