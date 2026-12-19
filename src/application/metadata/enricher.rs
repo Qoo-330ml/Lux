@@ -6,10 +6,8 @@ mod nfo_item;
 mod scan_batches;
 
 pub(super) use local_images::{
-    LocalImageReadError, PreparedItemImageBatch, PreparedLocalImage, collect_local_image_task,
     local_nfo_defaults_missing, local_nfo_premiere_date, next_local_image_index,
-    prepare_local_image, prepare_local_image_batch_item, prepare_local_images,
-    prepare_scan_local_movie_image_batch_item,
+    prepare_local_image, prepare_scan_local_movie_image_batch_item,
 };
 
 impl MetadataEnricher {
