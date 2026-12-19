@@ -384,25 +384,22 @@ for request_line in sys.stdin:
         .await?;
     assert_eq!(selected.status(), reqwest::StatusCode::OK);
 
-    tokio::time::timeout(Duration::from_secs(10), async {
+    let body: Value = tokio::time::timeout(Duration::from_secs(10), async {
         loop {
-            if tokio::fs::try_exists(&call_count_path)
+            if let Ok(response) = client
+                .get(format!("{base_url}/api/v1/auth/login-background"))
+                .send()
                 .await
-                .unwrap_or(false)
+                && response.status() == reqwest::StatusCode::OK
+                && let Ok(body) = response.json::<Value>().await
+                && body["source"] == format!("PLUGIN:{plugin_id}")
             {
-                break;
+                return body;
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     })
     .await?;
-
-    let background = client
-        .get(format!("{base_url}/api/v1/auth/login-background"))
-        .send()
-        .await?;
-    assert_eq!(background.status(), reqwest::StatusCode::OK);
-    let body: Value = background.json().await?;
     assert_eq!(body["source"], format!("PLUGIN:{plugin_id}"));
     assert_eq!(body["contentKind"], "HERO_IMAGE");
     assert_eq!(body["sourceName"], "Dedicated config");
@@ -845,6 +842,18 @@ for request_line in sys.stdin:
     assert_eq!(second_upload.status(), reqwest::StatusCode::OK);
     let second_body: Value = second_upload.json().await?;
     assert_ne!(second_body["assetId"], first_asset_id);
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if let Ok(response) = client.get(&login_background_url).send().await
+                && let Ok(body) = response.json::<Value>().await
+                && body["items"][0]["imageUrl"] == "/api/v1/auth/login-background/custom-image"
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await?;
     let after_replace = client.get(&custom_image_url).send().await?;
     assert_eq!(after_replace.status(), reqwest::StatusCode::OK);
     assert_ne!(after_replace.headers()["etag"], first_etag);
