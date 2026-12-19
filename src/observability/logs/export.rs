@@ -1,0 +1,528 @@
+use super::*;
+
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub struct LogDateRange {
+    pub from: Date,
+    pub to: Date,
+}
+
+impl LogDateRange {
+    pub fn from_query(from: Option<&str>, to: Option<&str>) -> Result<Self, LogExportError> {
+        let today = OffsetDateTime::now_utc().date();
+        let to = to.map(parse_date).transpose()?.unwrap_or(today);
+        let from = from
+            .map(parse_date)
+            .transpose()?
+            .unwrap_or_else(|| subtract_days(to, DEFAULT_EXPORT_DAYS - 1));
+        Self::new(from, to)
+    }
+
+    pub fn new(from: Date, to: Date) -> Result<Self, LogExportError> {
+        if from > to {
+            return Err(LogExportError::DateRangeReversed);
+        }
+        let days = (to - from).whole_days().saturating_add(1);
+        if days > MAX_EXPORT_DAYS {
+            return Err(LogExportError::DateRangeTooLarge);
+        }
+        Ok(Self { from, to })
+    }
+
+    pub(super) fn dates(self) -> impl Iterator<Item = Date> {
+        let days = (self.to - self.from).whole_days();
+        (0..=days).map(move |offset| add_days(self.from, offset))
+    }
+}
+
+#[derive(Debug)]
+pub enum LogExport {
+    Daily { contents: Vec<u8>, filename: String },
+    Archive { contents: Vec<u8>, filename: String },
+}
+
+#[derive(Debug)]
+pub enum LogExportError {
+    InvalidDate,
+    DateRangeReversed,
+    DateRangeTooLarge,
+    ExportTooLarge,
+    NoLogs,
+    Io(io::Error),
+    Archive(String),
+    Worker(String),
+}
+
+impl fmt::Display for LogExportError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidDate => formatter.write_str("日志日期必须使用 YYYY-MM-DD 格式"),
+            Self::DateRangeReversed => formatter.write_str("日志起止日期无效"),
+            Self::DateRangeTooLarge => formatter.write_str("日志导出范围最多为 31 天"),
+            Self::ExportTooLarge => formatter.write_str("日志导出文件过大，请缩小日期范围"),
+            Self::NoLogs => formatter.write_str("所选日期没有可导出的日志"),
+            Self::Io(_) | Self::Archive(_) | Self::Worker(_) => {
+                formatter.write_str("日志文件暂时无法导出")
+            }
+        }
+    }
+}
+
+impl std::error::Error for LogExportError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Io(error) => Some(error),
+            Self::InvalidDate
+            | Self::DateRangeReversed
+            | Self::DateRangeTooLarge
+            | Self::ExportTooLarge
+            | Self::NoLogs
+            | Self::Archive(_)
+            | Self::Worker(_) => None,
+        }
+    }
+}
+
+pub fn log_dir(config_dir: &Path) -> PathBuf {
+    config_dir.join(LOG_DIRECTORY)
+}
+
+pub fn archive_dir(config_dir: &Path) -> PathBuf {
+    log_dir(config_dir).join(LOG_ARCHIVE_DIRECTORY)
+}
+
+pub fn log_file_name(date: Date) -> String {
+    format!(
+        "lux.{:04}-{:02}-{:02}.log",
+        date.year(),
+        u8::from(date.month()),
+        date.day()
+    )
+}
+
+pub async fn export_logs(
+    config_dir: &Path,
+    range: LogDateRange,
+) -> Result<LogExport, LogExportError> {
+    let store = LogStore::new(config_dir);
+    store.initialize().await.map_err(LogExportError::Io)?;
+    let config_dir = config_dir.to_path_buf();
+    let manager = Arc::clone(&store.manager);
+    tokio::task::spawn_blocking(move || {
+        let snapshot = snapshot_export_sources(&manager, &config_dir, range)?;
+        export_log_snapshot(range, snapshot)
+    })
+    .await
+    .map_err(|error| LogExportError::Worker(error.to_string()))?
+}
+
+pub(super) struct DayExportSnapshot {
+    pub(super) date: Date,
+    pub(super) archives: Vec<fs::File>,
+    pub(super) active: Option<(fs::File, u64)>,
+}
+
+pub(super) fn snapshot_export_sources(
+    manager: &SharedLogManager,
+    config_dir: &Path,
+    range: LogDateRange,
+) -> Result<Vec<DayExportSnapshot>, LogExportError> {
+    let mut guard = manager
+        .lock()
+        .map_err(|_| LogExportError::Worker("日志 writer 状态不可用".to_owned()))?;
+    if let Some(active) = guard
+        .as_mut()
+        .and_then(|instance| instance.active_file.as_mut())
+    {
+        active.flush().map_err(LogExportError::Io)?;
+    }
+    let directory = log_dir(config_dir);
+    let archive_directory = archive_dir(config_dir);
+    let mut archives_by_prefix = BTreeMap::<String, Vec<(String, PathBuf)>>::new();
+    match fs::read_dir(&archive_directory) {
+        Ok(entries) => {
+            for entry in entries {
+                let entry = entry.map_err(LogExportError::Io)?;
+                let path = entry.path();
+                let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+                    continue;
+                };
+                if let Some((prefix, _)) = name
+                    .strip_suffix(".log.zip")
+                    .and_then(|stem| stem.split_once(".part-"))
+                {
+                    archives_by_prefix
+                        .entry(prefix.to_owned())
+                        .or_default()
+                        .push((name.to_owned(), path));
+                }
+            }
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(LogExportError::Io(error)),
+    }
+    for paths in archives_by_prefix.values_mut() {
+        paths.sort_by(|left, right| left.0.cmp(&right.0));
+    }
+
+    let mut days = Vec::new();
+    for date in range.dates() {
+        let date_prefix = format!("lux.{}", format_log_date(date));
+        let mut archives = Vec::new();
+        if let Some(archive_list) = archives_by_prefix.get(&date_prefix) {
+            for (_, archive_path) in archive_list {
+                archives.push(fs::File::open(archive_path).map_err(LogExportError::Io)?);
+            }
+        }
+        let active_path = directory.join(log_file_name(date));
+        let active = match fs::File::open(&active_path) {
+            Ok(file) => {
+                let metadata = file.metadata().map_err(LogExportError::Io)?;
+                if metadata.is_file() {
+                    Some((file, metadata.len()))
+                } else {
+                    None
+                }
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+            Err(error) => return Err(LogExportError::Io(error)),
+        };
+        if !archives.is_empty() || active.is_some() {
+            days.push(DayExportSnapshot {
+                date,
+                archives,
+                active,
+            });
+        }
+    }
+    drop(guard);
+    Ok(days)
+}
+
+pub(super) fn export_log_snapshot(
+    range: LogDateRange,
+    days: Vec<DayExportSnapshot>,
+) -> Result<LogExport, LogExportError> {
+    let mut total_bytes = 0_u64;
+    let mut line_buf = Vec::with_capacity(8 * 1024);
+    let mut saw_any_source = false;
+
+    if range.from == range.to {
+        let mut contents = Vec::new();
+        let mut daily_bytes = 0_u64;
+        if let Some(day) = days.into_iter().next() {
+            saw_any_source |= stream_day_snapshot_into_vec(
+                day,
+                &mut contents,
+                &mut line_buf,
+                &mut daily_bytes,
+                &mut total_bytes,
+            )?;
+        }
+        if !saw_any_source {
+            return Err(LogExportError::NoLogs);
+        }
+        return Ok(LogExport::Daily {
+            contents,
+            filename: log_file_name(range.from),
+        });
+    }
+
+    let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
+    let options = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+    for day in days {
+        let date_prefix = format!("lux.{}", format_log_date(day.date));
+        let daily_name = log_file_name(day.date);
+        let mut day_started = false;
+        let mut daily_bytes = 0_u64;
+        for archive_file in day.archives {
+            let mut archive = ZipArchive::new(archive_file)
+                .map_err(|error| LogExportError::Archive(error.to_string()))?;
+            let mut member_names = Vec::new();
+            for index in 0..archive.len() {
+                let member = archive
+                    .by_index(index)
+                    .map_err(|error| LogExportError::Archive(error.to_string()))?;
+                let member_name = member.name().to_owned();
+                if member_name.starts_with(&format!("{date_prefix}.part-"))
+                    && member_name.ends_with(".log")
+                {
+                    member_names.push(member_name);
+                }
+            }
+            member_names.sort();
+            for member_name in member_names {
+                if !day_started {
+                    writer
+                        .start_file(&daily_name, options)
+                        .map_err(|error| LogExportError::Archive(error.to_string()))?;
+                    day_started = true;
+                    saw_any_source = true;
+                }
+                let member = archive
+                    .by_name(&member_name)
+                    .map_err(|error| LogExportError::Archive(error.to_string()))?;
+                stream_redacted_jsonl_to_zip(
+                    member,
+                    &mut writer,
+                    &mut line_buf,
+                    &mut daily_bytes,
+                    &mut total_bytes,
+                )?;
+            }
+        }
+        if let Some((active_file, snapshot_len)) = day.active {
+            if !day_started {
+                writer
+                    .start_file(&daily_name, options)
+                    .map_err(|error| LogExportError::Archive(error.to_string()))?;
+                saw_any_source = true;
+            }
+            stream_redacted_jsonl_to_zip(
+                active_file.take(snapshot_len),
+                &mut writer,
+                &mut line_buf,
+                &mut daily_bytes,
+                &mut total_bytes,
+            )?;
+        }
+    }
+    if !saw_any_source {
+        return Err(LogExportError::NoLogs);
+    }
+    let contents = writer
+        .finish()
+        .map(|cursor| cursor.into_inner())
+        .map_err(|error| LogExportError::Archive(error.to_string()))?;
+    let filename = format!(
+        "lux-logs-{}-{}.zip",
+        compact_date(range.from),
+        compact_date(range.to)
+    );
+    Ok(LogExport::Archive { contents, filename })
+}
+
+pub(super) fn stream_day_snapshot_into_vec(
+    day: DayExportSnapshot,
+    output: &mut Vec<u8>,
+    line_buf: &mut Vec<u8>,
+    daily_bytes: &mut u64,
+    total_bytes: &mut u64,
+) -> Result<bool, LogExportError> {
+    let date_prefix = format!("lux.{}", format_log_date(day.date));
+    let mut saw_any = false;
+    for archive_file in day.archives {
+        let mut archive = ZipArchive::new(archive_file)
+            .map_err(|error| LogExportError::Archive(error.to_string()))?;
+        let mut member_names = Vec::new();
+        for index in 0..archive.len() {
+            let member = archive
+                .by_index(index)
+                .map_err(|error| LogExportError::Archive(error.to_string()))?;
+            let member_name = member.name().to_owned();
+            if member_name.starts_with(&format!("{date_prefix}.part-"))
+                && member_name.ends_with(".log")
+            {
+                member_names.push(member_name);
+            }
+        }
+        member_names.sort();
+        for member_name in member_names {
+            saw_any = true;
+            let member = archive
+                .by_name(&member_name)
+                .map_err(|error| LogExportError::Archive(error.to_string()))?;
+            stream_redacted_jsonl_to_vec(member, output, line_buf, daily_bytes, total_bytes)?;
+        }
+    }
+    if let Some((active_file, snapshot_len)) = day.active {
+        saw_any = true;
+        stream_redacted_jsonl_to_vec(
+            active_file.take(snapshot_len),
+            output,
+            line_buf,
+            daily_bytes,
+            total_bytes,
+        )?;
+    }
+    Ok(saw_any)
+}
+
+pub(super) fn stream_redacted_jsonl_to_vec<R: Read>(
+    reader: R,
+    output: &mut Vec<u8>,
+    line_buf: &mut Vec<u8>,
+    daily_bytes: &mut u64,
+    total_bytes: &mut u64,
+) -> Result<(), LogExportError> {
+    let remaining_cap = MAX_DAILY_LOG_BYTES
+        .saturating_sub(*daily_bytes)
+        .min(MAX_EXPORT_BYTES.saturating_sub(*total_bytes))
+        .saturating_add(1);
+    let mut buffered = io::BufReader::new(reader.take(remaining_cap));
+    loop {
+        line_buf.clear();
+        let read_len =
+            io::BufRead::read_until(&mut buffered, b'\n', line_buf).map_err(LogExportError::Io)?;
+        if read_len == 0 {
+            break;
+        }
+        let chunk_size = u64::try_from(read_len).unwrap_or(u64::MAX);
+        *daily_bytes = daily_bytes.saturating_add(chunk_size);
+        *total_bytes = total_bytes.saturating_add(chunk_size);
+        if *daily_bytes > MAX_DAILY_LOG_BYTES || *total_bytes > MAX_EXPORT_BYTES {
+            return Err(LogExportError::ExportTooLarge);
+        }
+        write_redacted_line(line_buf, output).map_err(LogExportError::Io)?;
+    }
+    Ok(())
+}
+
+pub(super) fn stream_redacted_jsonl_to_zip<R: Read, W: Write + Seek>(
+    reader: R,
+    writer: &mut ZipWriter<W>,
+    line_buf: &mut Vec<u8>,
+    daily_bytes: &mut u64,
+    total_bytes: &mut u64,
+) -> Result<(), LogExportError> {
+    let remaining_cap = MAX_DAILY_LOG_BYTES
+        .saturating_sub(*daily_bytes)
+        .min(MAX_EXPORT_BYTES.saturating_sub(*total_bytes))
+        .saturating_add(1);
+    let mut buffered = io::BufReader::new(reader.take(remaining_cap));
+    loop {
+        line_buf.clear();
+        let read_len =
+            io::BufRead::read_until(&mut buffered, b'\n', line_buf).map_err(LogExportError::Io)?;
+        if read_len == 0 {
+            break;
+        }
+        let chunk_size = u64::try_from(read_len).unwrap_or(u64::MAX);
+        *daily_bytes = daily_bytes.saturating_add(chunk_size);
+        *total_bytes = total_bytes.saturating_add(chunk_size);
+        if *daily_bytes > MAX_DAILY_LOG_BYTES || *total_bytes > MAX_EXPORT_BYTES {
+            return Err(LogExportError::ExportTooLarge);
+        }
+        write_redacted_line(line_buf, writer)
+            .map_err(|error| LogExportError::Archive(error.to_string()))?;
+    }
+    Ok(())
+}
+
+pub(super) fn write_redacted_line<W: Write>(chunk: &[u8], out: &mut W) -> io::Result<()> {
+    let line = chunk.strip_suffix(b"\n").unwrap_or(chunk);
+    match serde_json::from_slice::<Value>(line) {
+        Ok(value) => match serde_json::to_vec(&redact_sensitive_log_values(value)) {
+            Ok(encoded) => {
+                out.write_all(&encoded)?;
+                out.write_all(b"\n")
+            }
+            Err(_) => out.write_all(chunk),
+        },
+        Err(_) => out.write_all(chunk),
+    }
+}
+
+#[cfg(test)]
+pub(super) fn redact_jsonl_bytes(bytes: &[u8]) -> Vec<u8> {
+    let mut output = Vec::with_capacity(bytes.len());
+    let mut line_buf = Vec::new();
+    let mut daily_bytes = 0_u64;
+    let mut total_bytes = 0_u64;
+    stream_redacted_jsonl_to_vec(
+        Cursor::new(bytes),
+        &mut output,
+        &mut line_buf,
+        &mut daily_bytes,
+        &mut total_bytes,
+    )
+    .expect("test slice fits export limit");
+    output
+}
+
+pub(super) fn log_segment_file_name(date: Date, sequence: u64) -> String {
+    format!("lux.{}.part-{sequence:06}.log", format_log_date(date))
+}
+
+pub(super) fn format_log_date(date: Date) -> String {
+    format!(
+        "{:04}-{:02}-{:02}",
+        date.year(),
+        u8::from(date.month()),
+        date.day()
+    )
+}
+
+pub(super) fn parse_daily_log_name(name: &str) -> Option<Date> {
+    name.strip_prefix("lux.")?
+        .strip_suffix(".log")
+        .and_then(|date| parse_date(date).ok())
+}
+
+pub(super) fn verify_archive(path: &Path, member_name: &str) -> io::Result<()> {
+    let file = fs::File::open(path)?;
+    let mut archive = ZipArchive::new(file).map_err(zip_io_error)?;
+    let mut member = archive.by_name(member_name).map_err(zip_io_error)?;
+    io::copy(&mut member, &mut io::sink())?;
+    Ok(())
+}
+
+pub(super) fn zip_io_error(error: zip::result::ZipError) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, error)
+}
+
+pub(super) fn parse_date(value: &str) -> Result<Date, LogExportError> {
+    let bytes = value.as_bytes();
+    if bytes.len() != 10 || bytes[4] != b'-' || bytes[7] != b'-' {
+        return Err(LogExportError::InvalidDate);
+    }
+    let year = parse_number(&bytes[0..4])
+        .and_then(|value| i32::try_from(value).ok())
+        .ok_or(LogExportError::InvalidDate)?;
+    let month = parse_number(&bytes[5..7])
+        .and_then(|value| u8::try_from(value).ok())
+        .and_then(|value| Month::try_from(value).ok())
+        .ok_or(LogExportError::InvalidDate)?;
+    let day = parse_number(&bytes[8..10])
+        .and_then(|value| u8::try_from(value).ok())
+        .ok_or(LogExportError::InvalidDate)?;
+    Date::from_calendar_date(year, month, day).map_err(|_| LogExportError::InvalidDate)
+}
+
+pub(super) fn parse_number(bytes: &[u8]) -> Option<u32> {
+    bytes.iter().try_fold(0_u32, |value, byte| {
+        byte.is_ascii_digit().then_some(
+            value
+                .saturating_mul(10)
+                .saturating_add(u32::from(byte - b'0')),
+        )
+    })
+}
+
+pub(super) fn add_days(date: Date, days: i64) -> Date {
+    let mut current = date;
+    for _ in 0..days {
+        if let Some(next) = current.next_day() {
+            current = next;
+        }
+    }
+    current
+}
+
+pub(super) fn subtract_days(date: Date, days: i64) -> Date {
+    let mut current = date;
+    for _ in 0..days {
+        if let Some(previous) = current.previous_day() {
+            current = previous;
+        }
+    }
+    current
+}
+
+pub(super) fn compact_date(date: Date) -> String {
+    format!(
+        "{:04}{:02}{:02}",
+        date.year(),
+        u8::from(date.month()),
+        date.day()
+    )
+}
