@@ -4,36 +4,11 @@ import {
   NativeVideoEngine,
   PLAYBACK_PERFORMANCE_EVENT,
   type PlaybackEngine,
-  type PlaybackPerformance,
 } from "./playback-engine";
-import {
-  DIRECT_CANDIDATE_TIMEOUT_MS,
-  rememberCandidate,
-  type DirectCandidate,
-} from "./direct-candidates";
-import {
-  clientDecodeRequiresServerFallback,
-  resolveClientDecode,
-} from "./playback-selection";
-import {
-  CLIENT_FIRST_SEGMENT_TIMEOUT_MS,
-  DIRECT_FIRST_FRAME_TIMEOUT_MS,
-  NATIVE_SILENT_POLL_MS,
-  evaluateClientDecodeWatchdog,
-  evaluateDirectPlayWatchdog,
-  evaluateNativeSilentFailure,
-  markClientDecodeFirstSegment,
-  recordClientDecodeSpeedSample,
-  sampleNativeSilentPlayback,
-  startClientDecodeWatchdog,
-  startNativeSilentPlaybackClock,
-  type ClientDecodeWatchdog,
-} from "./client-decode-watchdog";
-import {
-  clientDecodeFallbackDiagnostic,
-  playbackFallbackDiagnostic,
-  type ClientDecodeFallbackReason,
-  type PlaybackFallbackOptions,
+import type { DirectCandidate } from "./direct-candidates";
+import type {
+  ClientDecodeFallbackReason,
+  PlaybackFallbackOptions,
 } from "./client-decode-fallback";
 import { LegacyPlaybackEngineAdapter } from "./core/legacy-engine-adapter";
 import { LuxPlayerRuntime } from "./core/player-runtime";
@@ -45,46 +20,11 @@ import {
   settleAutoStartPlaybackAfterFailure,
 } from "./player-autostart";
 import { TICKS_PER_SECOND, useClientEngine } from "./player-page-helpers";
+import { resolvePlaybackEngine } from "./playback-runtime-engine";
+import { createPlaybackWatchdogController } from "./playback-runtime-watchdogs";
 import type { PlaybackReporting } from "./usePlaybackReporting";
 
 export const TIMELINE_UI_UPDATE_INTERVAL_MS = 100;
-
-/** Engine failures arrive as `Error` or as the runtime's `{ code, message }` error payload. */
-function playbackFailureDetail(cause: unknown) {
-  if (cause instanceof Error) return cause.message;
-  if (cause && typeof cause === "object" && typeof (cause as { message?: unknown }).message === "string") {
-    return (cause as { message: string }).message;
-  }
-  return typeof cause === "string" ? cause : undefined;
-}
-
-/** Chromium's count of decoded audio bytes; `undefined` when the browser does not expose it. */
-function nativeAudioDecodedBytes(element: HTMLVideoElement) {
-  const value = (element as HTMLVideoElement & { webkitAudioDecodedByteCount?: unknown })
-    .webkitAudioDecodedByteCount;
-  return typeof value === "number" ? value : undefined;
-}
-
-/**
- * Safari's audio track list length; `undefined` when it cannot be used as a silence signal.
- *
- * Chromium reports the truthful decoded-byte counter above, so its track list is ignored, and an
- * element that has not reached `HAVE_CURRENT_DATA` is still buffering rather than decoding silence.
- */
-function nativeAudioTrackCount(element: HTMLVideoElement) {
-  if (typeof nativeAudioDecodedBytes(element) === "number") return undefined;
-  if (element.readyState < 2) return undefined;
-  const length = (element as HTMLVideoElement & { audioTracks?: { length?: unknown } })
-    .audioTracks?.length;
-  return typeof length === "number" ? length : undefined;
-}
-
-const HEVC_RUNTIME_ASSETS = {
-  workerUrl: "/hevc/transcode-worker.js",
-  wasmUrl: "/hevc/hevc-decode.js",
-  wasmModuleUrl: "/hevc/hevc-decode-module.js",
-  wasmBinaryUrl: "/hevc/hevc-decode.wasm",
-};
 
 export type PlaybackEngineHandoff = {
   playbackKey: string;
@@ -255,6 +195,7 @@ export function usePlaybackRuntime({
     let activeEngine: PlaybackEngine = initialEngine;
     let performanceElement: HTMLVideoElement | null = null;
     let cancelled = false;
+
     const timelineScheduler = createPlaybackTimelineScheduler(
       (snapshot) => {
         if (!isDraggingScrubberRef.current) setCurrentTime(snapshot.currentTime);
@@ -265,11 +206,11 @@ export function usePlaybackRuntime({
       undefined,
       { minIntervalMs: TIMELINE_UI_UPDATE_INTERVAL_MS },
     );
-    const syncSnapshot = (snapshot: {
-      currentTime: number;
-      duration: number | null;
-      bufferedEnd?: number;
-    }, immediate = false) => {
+
+    const syncSnapshot = (
+      snapshot: { currentTime: number; duration: number | null; bufferedEnd?: number },
+      immediate = false,
+    ) => {
       const ranges = activeEngine.element.buffered;
       const next = {
         currentTime: snapshot.currentTime,
@@ -282,6 +223,7 @@ export function usePlaybackRuntime({
       bufferedEndRef.current = next.bufferedEnd;
       timelineScheduler.schedule(next, immediate);
     };
+
     const restoreEngineHandoff = async () => {
       const handoff = playbackEngineHandoffRef.current;
       if (
@@ -303,6 +245,21 @@ export function usePlaybackRuntime({
         activeEngine.pause();
       }
     };
+
+    const watchdogs = createPlaybackWatchdogController({
+      initialEngine,
+      getActiveEngine: () => activeEngine,
+      isCancelled: () => cancelled,
+      playbackPlan,
+      source,
+      candidate,
+      hasNextCandidate,
+      remoteHttpSource,
+      autoStartGate: autoStartGateRef.current,
+      requestServerFallback,
+      setFallbackSpeedX,
+    });
+
     const removeRuntimeSubscription = runtime.subscribeEvents((event) => {
       if (cancelled) return;
       switch (event.type) {
@@ -367,7 +324,7 @@ export function usePlaybackRuntime({
           if (playbackPlan?.type === "DIRECT") {
             // Both engines land here: a native media error, and a client engine that reported a
             // failed MSE append or remux worker error after playback started.
-            void requestDirectFallback(
+            void watchdogs.requestDirectFallback(
               event.error,
               useClientEngine(activeEngine) ? "unviable" : undefined,
             ).catch(() => undefined);
@@ -381,211 +338,38 @@ export function usePlaybackRuntime({
           break;
       }
     });
-    const handlePerformance = (event: Event) => {
-      if (cancelled) return;
-      const performance = (event as CustomEvent<PlaybackPerformance | null>).detail;
-      setFallbackSpeedX(performance && !performance.realtime ? performance.speedX : null);
-      if (clientWatchdog === null || !performance) return;
-      clientWatchdog = recordClientDecodeSpeedSample(clientWatchdog, performance.speedX);
-      const verdict = evaluateClientDecodeWatchdog(clientWatchdog, Date.now());
-      // `slow` keeps the existing “客户端解码速度低于实时” banner above; only a clearly-too-slow
-      // measurement (or a missing first segment) is worth an automatic server fallback.
-      if (verdict.action === "fallback") {
-        requestClientDecodeFallback(verdict.reason, `speedX ${performance.speedX.toFixed(2)}`);
-      }
-    };
+
     const handleDurationChange = () => {
       if (!cancelled) syncSnapshot(activeEngine.snapshot(), true);
     };
     initialEngine.element.addEventListener("durationchange", handleDurationChange);
-    // Only the native element can stall on an unreachable entry; the client engines read the origin
-    // themselves and report their own failures.
-    const ladderKind = playbackPlan?.type === "DIRECT" ? candidate?.kind : undefined;
-    let metadataLoaded = false;
-    // The silent-failure clock only counts playback after metadata, so a slow first byte cannot look
-    // like a source the element fails to decode.
-    let silentClock = startNativeSilentPlaybackClock();
-    const handleLoadedMetadata = () => {
-      metadataLoaded = true;
-      silentClock = startNativeSilentPlaybackClock();
-      if (!cancelled && ladderKind && activeEngine.kind === "native") rememberCandidate(ladderKind);
-    };
-    initialEngine.element.addEventListener("loadedmetadata", handleLoadedMetadata);
-    const candidateTimeout = ladderKind && hasNextCandidate
-      ? window.setTimeout(() => {
-        if (!cancelled && !metadataLoaded && activeEngine.kind === "native") {
-          void requestServerFallback("candidate timed out");
-        }
-      }, DIRECT_CANDIDATE_TIMEOUT_MS)
-      : undefined;
-    // The client engines await browser-owned steps with no timeout of their own (module Worker
-    // readiness, the first remuxed segment, MSE `updateend`). Without a watchdog a Safari/Edge stall
-    // stays on “正在准备客户端解码…” forever instead of reaching server transcoding.
-    let clientWatchdog: ClientDecodeWatchdog | null = null;
-    let firstSegmentTimeout: number | undefined;
-    let fallbackRequested = false;
-    /**
-     * The watchdogs fire while the viewer is already watching, so the degraded session must start on
-     * its own instead of landing on a paused surface. The one-shot gate keeps the request only when
-     * the same episode really reloads (see `settleAutoStartPlaybackAfterFailure`).
-     */
-    const requestAutoStartForFallback = (element: HTMLVideoElement) => {
-      if (element.paused || element.ended) return;
-      autoStartGateRef.current.request();
-    };
-    /**
-     * One server-side retry per load. Any engine failure on a `DIRECT` plan (native media error,
-     * client MSE append rejection, remux worker error, first-segment timeout) asks the server for a
-     * transcoding session; only a refused fallback ends in the engine-failure screen.
-     */
-    const requestDirectFallback = async (
-      cause: unknown,
-      reason?: ClientDecodeFallbackReason,
-      detail?: string,
-      options?: PlaybackFallbackOptions,
-    ) => {
-      if (cancelled || fallbackRequested) return false;
-      fallbackRequested = true;
-      window.clearTimeout(firstSegmentTimeout);
-      window.clearTimeout(nativeStallTimeout);
-      const message = detail ?? playbackFailureDetail(cause);
-      // Web Inspector has no other trace of this decision; the copy never carries media URLs. Remote
-      // `.strm` sources only rotate Direct Play candidates, so they must not claim a transcode.
-      if (!remoteHttpSource) {
-        console.warn(reason
-          ? clientDecodeFallbackDiagnostic(reason, message)
-          : playbackFallbackDiagnostic(message));
-      }
-      requestAutoStartForFallback(activeEngine.element);
-      const reloadPending = await requestServerFallback(cause, reason, options);
-      if (!cancelled) settleAutoStartPlaybackAfterFailure(autoStartGateRef.current, reloadPending);
-      return reloadPending;
-    };
-    const requestClientDecodeFallback = (
-      reason: ClientDecodeFallbackReason,
-      detail?: string,
-      options?: PlaybackFallbackOptions,
-    ) => {
-      void requestDirectFallback(new Error(`client decode fallback: ${reason}`), reason, detail, options)
-        .catch(() => undefined);
-    };
-    const startClientWatchdog = () => {
-      clientWatchdog = startClientDecodeWatchdog(Date.now());
-      firstSegmentTimeout = window.setTimeout(() => {
-        if (cancelled || clientWatchdog === null) return;
-        const verdict = evaluateClientDecodeWatchdog(clientWatchdog, Date.now());
-        if (verdict.action === "fallback") requestClientDecodeFallback(verdict.reason);
-      }, CLIENT_FIRST_SEGMENT_TIMEOUT_MS);
-    };
-    const markFirstPlayableSegment = () => {
-      if (clientWatchdog === null) return;
-      clientWatchdog = markClientDecodeFirstSegment(clientWatchdog, Date.now());
-      window.clearTimeout(firstSegmentTimeout);
-    };
-    // A native Direct Play element that never reaches HAVE_CURRENT_DATA is stuck too: Chromium opens
-    // Matroska whose video codec it cannot decode without firing `error` or `loadedmetadata`. Remote
-    // `.strm` sources are exempt: they have no server transcoding to fall back to, so a slow download
-    // must keep buffering instead of turning into a failure.
-    const nativeWatchdog = playbackPlan?.type === "DIRECT" && !hasNextCandidate && !remoteHttpSource
-      ? startClientDecodeWatchdog(Date.now())
-      : null;
-    const nativeStallTimeout = nativeWatchdog === null
-      ? undefined
-      : window.setTimeout(() => {
-        if (cancelled || fallbackRequested || activeEngine.kind !== "native") return;
-        if (initialEngine.element.readyState >= 2) return;
-        if (!evaluateDirectPlayWatchdog(nativeWatchdog, Date.now())) return;
-        fallbackRequested = true;
-        console.warn(clientDecodeFallbackDiagnostic("stalled", "direct play produced no frame"));
-        requestAutoStartForFallback(initialEngine.element);
-        void requestServerFallback(new Error("direct play produced no frame"), "stalled")
-          .then((reloadPending) => {
-            if (!cancelled) settleAutoStartPlaybackAfterFailure(autoStartGateRef.current, reloadPending);
-          })
-          .catch(() => undefined);
-      }, DIRECT_FIRST_FRAME_TIMEOUT_MS);
-    // Native playback can fail *silently*: a Chromium element opens a Matroska whose video codec it
-    // cannot decode and plays only the audio track (`currentTime` advances, `readyState` reaches 4,
-    // `videoWidth` stays 0), and an Edge without the Dolby extension claims AC-3 while decoding no
-    // audio frame. Neither fires `error`, so without this poll the viewer keeps a silent black
-    // surface and the session never asks for server transcoding.
-    const hasVideoStream = (source?.streams ?? [])
-      .some((stream) => (stream.type ?? "").toUpperCase() === "VIDEO");
-    const hasAudioStream = (source?.streams ?? [])
-      .some((stream) => (stream.type ?? "").toUpperCase() === "AUDIO");
-    const silentWatchdogInterval = playbackPlan?.type === "DIRECT" && !remoteHttpSource
-      ? window.setInterval(() => {
-        if (cancelled || fallbackRequested || activeEngine.kind !== "native" || !metadataLoaded) return;
-        const element = initialEngine.element;
-        silentClock = sampleNativeSilentPlayback(silentClock, {
-          nowMs: Date.now(),
-          currentTime: element.currentTime,
-          paused: element.paused,
-          seeking: element.seeking,
-        });
-        const failure = evaluateNativeSilentFailure({
-          hasVideoStream,
-          hasAudioStream,
-          playedMs: silentClock.playedMs,
-          videoWidth: element.videoWidth,
-          audioDecodedBytes: nativeAudioDecodedBytes(element),
-          audioTrackCount: nativeAudioTrackCount(element),
-        });
-        if (failure === "silent-video") {
-          requestClientDecodeFallback(failure, "native element produced no video frame");
-        } else if (failure === "silent-audio") {
-          // The element decoded no audio at all, so the retry must re-encode the audio track even
-          // when the browser claims to support its codec.
-          requestClientDecodeFallback(failure, "native element decoded no audio", {
-            forceAudioTranscode: true,
-          });
-        }
-      }, NATIVE_SILENT_POLL_MS)
-      : undefined;
+
     const load = async () => {
       try {
         setClientEngineActive(false);
-        if (playbackPlan?.type === "SERVER_HLS") {
-          initialEngine.destroy();
-          const { HlsVideoEngine } = await import("./hls-playback-engine");
-          if (cancelled) return;
-          activeEngine = new HlsVideoEngine(initialEngine.element);
-          engineRef.current = activeEngine;
-        } else {
-          const decision = await resolveClientDecode(source, initialEngine.element);
-          if (cancelled) return;
-          if (decision.engine !== null) {
+        const resolved = await resolvePlaybackEngine({
+          playbackPlan,
+          source,
+          initialEngine,
+          isCancelled: () => cancelled,
+          onClientEngineLoading: () => {
             setFallbackLoading(true);
             setClientEngineActive(true);
-            initialEngine.destroy();
-            if (decision.engine === "client-mkv") {
-              const { ClientMkvEngine } = await import("./mkv-playback-engine");
-              if (cancelled) return;
-              const inputCodec = source?.streams?.find((stream) => (stream.type ?? "").toUpperCase() === "VIDEO")?.codec ?? "";
-              activeEngine = new ClientMkvEngine(initialEngine.element, HEVC_RUNTIME_ASSETS, inputCodec);
-            } else {
-              const { ClientHevcEngine } = await import("./hevc-playback-engine");
-              if (cancelled) return;
-              activeEngine = new ClientHevcEngine(initialEngine.element, HEVC_RUNTIME_ASSETS);
-            }
-            engineRef.current = activeEngine;
-            performanceElement = activeEngine.element;
-            performanceElement.addEventListener(PLAYBACK_PERFORMANCE_EVENT, handlePerformance);
-            startClientWatchdog();
-          } else if (clientDecodeRequiresServerFallback(decision) && playbackPlan?.type === "DIRECT") {
-            // The browser cannot decode what the server planned to send, so ask the server for a
-            // transcoding session instead of waiting for an element that will never play.
-            fallbackRequested = true;
-            window.clearTimeout(nativeStallTimeout);
-            console.warn(clientDecodeFallbackDiagnostic("unviable", decision.rejected));
-            const reloadPending = await requestServerFallback(
-              new Error(`client decode unavailable: ${decision.rejected}`),
-              "unviable",
-            );
-            if (!cancelled) settleAutoStartPlaybackAfterFailure(autoStartGateRef.current, reloadPending);
-            return;
-          }
+          },
+        });
+        if (resolved.status === "cancelled") return;
+        if (resolved.status === "server-fallback") {
+          await watchdogs.requestUnviableClientFallback(resolved.rejected);
+          return;
         }
+        activeEngine = resolved.engine;
+        engineRef.current = activeEngine;
+        if (resolved.isClientEngine) {
+          performanceElement = activeEngine.element;
+          performanceElement.addEventListener(PLAYBACK_PERFORMANCE_EVENT, watchdogs.handlePerformance);
+          watchdogs.startClientWatchdog();
+        }
+
         if (cancelled) return;
         const engineSource = useClientEngine(activeEngine)
           ? clientMkvSourceUrl ?? streamUrl
@@ -601,7 +385,7 @@ export function usePlaybackRuntime({
             poster,
           },
         );
-        if (!cancelled) markFirstPlayableSegment();
+        if (!cancelled) watchdogs.markFirstPlayableSegment();
         if (!cancelled) await restoreEngineHandoff();
         if (!cancelled && autoStartGateRef.current.peek()) {
           // The viewer's one-shot request is finished once playback started or once
@@ -612,25 +396,26 @@ export function usePlaybackRuntime({
           await attemptAutoStartPlayback(() => runtime.play());
           autoStartGateRef.current.consume();
         }
-        if (!cancelled && activeEngine.performance)
-          handlePerformance(
+        if (!cancelled && activeEngine.performance) {
+          watchdogs.handlePerformance(
             new CustomEvent(PLAYBACK_PERFORMANCE_EVENT, {
               detail: activeEngine.performance,
             }),
           );
+        }
       } catch (cause) {
         // A rejected engine (MSE append failure, `isTypeSupported` rejection, worker error) on a
         // Direct Play plan is retried once server-side instead of stopping on the engine-failure
         // screen. `requestDirectFallback` is idempotent, so a prior ERROR event or watchdog cannot
         // double-request; the fallback itself settles the one-shot auto start.
         if (playbackPlan?.type === "DIRECT") {
-          await requestDirectFallback(
+          await watchdogs.requestDirectFallback(
             cause,
             useClientEngine(activeEngine) ? "unviable" : undefined,
           );
         } else if (!cancelled) {
           settleAutoStartPlaybackAfterFailure(autoStartGateRef.current, false);
-          if (!fallbackRequested) {
+          if (!watchdogs.hasRequestedFallback()) {
             setFailedStreamUrl(streamUrl);
             setPlaybackFailure(classifyPlayerEngineFailure(cause));
           }
@@ -639,14 +424,12 @@ export function usePlaybackRuntime({
         if (!cancelled) setFallbackLoading(false);
       }
     };
+
     void load();
+
     return () => {
       cancelled = true;
-      window.clearTimeout(candidateTimeout);
-      window.clearTimeout(firstSegmentTimeout);
-      window.clearTimeout(nativeStallTimeout);
-      window.clearInterval(silentWatchdogInterval);
-      initialEngine.element.removeEventListener("loadedmetadata", handleLoadedMetadata);
+      watchdogs.dispose();
       if ((remoteHttpSource || candidates.length > 1) && source?.id) {
         const video = activeEngine.element;
         const currentTime = Number.isFinite(video.currentTime)
@@ -666,7 +449,7 @@ export function usePlaybackRuntime({
       }
       timelineScheduler.dispose();
       initialEngine.element.removeEventListener("durationchange", handleDurationChange);
-      performanceElement?.removeEventListener(PLAYBACK_PERFORMANCE_EVENT, handlePerformance);
+      performanceElement?.removeEventListener(PLAYBACK_PERFORMANCE_EVENT, watchdogs.handlePerformance);
       removeRuntimeSubscription();
       runtime.destroy();
       if (runtimeRef.current === runtime) runtimeRef.current = null;
