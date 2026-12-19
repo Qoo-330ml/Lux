@@ -3893,14 +3893,18 @@ async fn fill_missing_does_not_repeat_an_explicitly_empty_image_result()
             .as_slice(),
         ["/3/movie/1/images"]
     );
-    let unavailable_images: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM metadata_image_attempts
-         WHERE item_id = ? AND status = 'UNAVAILABLE' AND error_code = 'NO_IMAGE'",
+    let unavailable_image_types: Vec<String> = sqlx::query_scalar(
+        "SELECT image_type FROM metadata_image_attempts
+         WHERE item_id = ? AND status = 'UNAVAILABLE' AND error_code = 'NO_IMAGE'
+         ORDER BY image_type ASC",
     )
     .bind(&fixture.item_id)
-    .fetch_one(fixture.database.pool())
+    .fetch_all(fixture.database.pool())
     .await?;
-    assert!(unavailable_images >= 8);
+    assert_eq!(
+        unavailable_image_types,
+        vec!["FANART", "LOGO", "POSTER", "THUMB"]
+    );
 
     tmdb_server.abort();
     Ok(())
