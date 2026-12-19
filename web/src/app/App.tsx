@@ -1,6 +1,6 @@
 import { useQuery, useQueryClient, type UseQueryResult } from "@tanstack/react-query";
 import { Route, Routes, Navigate, useLocation, useParams } from "react-router-dom";
-import { Component, lazy, Suspense, useEffect, useRef } from "react";
+import { Component, lazy, Suspense, useEffect, useMemo, useRef } from "react";
 import type { ReactNode } from "react";
 import { api, ApiError } from "../lib/api/client";
 import { clearUserCaches } from "../lib/api/session";
@@ -114,6 +114,11 @@ function SessionRoutes({ me }: { me: UseQueryResult<Awaited<ReturnType<typeof ap
   const queryClient = useQueryClient();
   const unauthorized = me.error instanceof ApiError && me.error.status === 401;
   const clearedForRevocation = useRef(false);
+  const imageVariantsEnabled = me.data?.imageVariantsEnabled === true;
+  const imageVariantsValue = useMemo(
+    () => ({ enabled: imageVariantsEnabled }),
+    [imageVariantsEnabled],
+  );
   // A 401 does not only arrive from the realtime channel: `refetchOnReconnect` (the tab was
   // offline while the session was revoked) and the explicit `me` invalidations in the admin pages
   // reach the same state. Whichever path got here, the previous account's cached pages must go, or
@@ -147,11 +152,7 @@ function SessionRoutes({ me }: { me: UseQueryResult<Awaited<ReturnType<typeof ap
   }
 
   return (
-    <ImageVariantsContext.Provider
-      value={{
-        enabled: me.data.imageVariantsEnabled === true,
-      }}
-    >
+    <ImageVariantsContext.Provider value={imageVariantsValue}>
       <AuthenticatedRoutes user={me.data.user} serverName={me.data.serverName} />
     </ImageVariantsContext.Provider>
   );

@@ -9,7 +9,7 @@ import {
   X,
 } from "lucide-react";
 import { useQueryClient } from "@tanstack/react-query";
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { NavLink, Outlet, useLocation, useNavigate } from "react-router-dom";
 import { prefetchAdminPage } from "../../features/admin/admin-navigation";
 import { api } from "../../lib/api/client";
@@ -81,9 +81,14 @@ export function LuxShell({ user, serverName }: LuxShellProps) {
     };
   }, [isDetail, serverName]);
 
+  const avatarContextValue = useMemo(
+    () => ({ avatarUrl, setAvatarUrl }),
+    [avatarUrl],
+  );
+
   return (
     <RealtimeConnectionContext.Provider value={realtimeConnectionState}>
-    <AvatarContext.Provider value={{ avatarUrl, setAvatarUrl }}>
+    <AvatarContext.Provider value={avatarContextValue}>
       <div className={isHome ? "lux-app is-home-route" : "lux-app"}>
         <header className="lux-header">
           <div className="lux-header-left">

@@ -1,4 +1,4 @@
-import { createContext, lazy, memo, useContext, useState, type ReactNode } from "react";
+import { createContext, lazy, memo, useContext, useMemo, useRef, useState, type ReactNode } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { ArrowLeft, Check, Heart, Play, Radio } from "lucide-react";
 import { Link, useNavigate } from "react-router-dom";
@@ -187,30 +187,65 @@ export function MediaDetailActions({ item, pendingReview, children }: {
     }
   }
 
-  const value: ActionContextValue = {
+  const handlersRef = useRef({
+    refreshMetadata,
+    scanLibrary,
+    setMetadataLock,
+    confirmMetadata,
+    updatePlaybackFlag,
+  });
+  handlersRef.current = {
+    refreshMetadata,
+    scanLibrary,
+    setMetadataLock,
+    confirmMetadata,
+    updatePlaybackFlag,
+  };
+
+  const favorite = Boolean(playback.data?.isFavorite);
+  const played = Boolean(playback.data?.isPlayed);
+  const pending = pendingPlaybackAction !== undefined;
+  const sourceId = source?.id;
+
+  const value = useMemo<ActionContextValue>(() => ({
     item,
-    sourceId: source?.id,
+    sourceId,
     watchHref,
     pendingReview,
     nextPendingItem,
-    favorite: Boolean(playback.data?.isFavorite),
-    played: Boolean(playback.data?.isPlayed),
-    pending: pendingPlaybackAction !== undefined,
+    favorite,
+    played,
+    pending,
     confirmingMetadata,
     error,
     notice,
     setNotice,
     setEditor,
     openDelete: () => setDeleteOpen(true),
-    refreshMetadata: () => void refreshMetadata(),
+    refreshMetadata: () => void handlersRef.current.refreshMetadata(),
     metadataRefreshMode,
-    scanLibrary: () => void scanLibrary(),
-    setMetadataLock: (locked) => void setMetadataLock(locked),
-    confirmMetadata: () => void confirmMetadata(),
-    updatePlaybackFlag: (kind) => void updatePlaybackFlag(kind),
+    scanLibrary: () => void handlersRef.current.scanLibrary(),
+    setMetadataLock: (locked) => void handlersRef.current.setMetadataLock(locked),
+    confirmMetadata: () => void handlersRef.current.confirmMetadata(),
+    updatePlaybackFlag: (kind) => void handlersRef.current.updatePlaybackFlag(kind),
     showMergeSourcesAction,
     activeMergeCount,
-  };
+  }), [
+    item,
+    sourceId,
+    watchHref,
+    pendingReview,
+    nextPendingItem,
+    favorite,
+    played,
+    pending,
+    confirmingMetadata,
+    error,
+    notice,
+    metadataRefreshMode,
+    showMergeSourcesAction,
+    activeMergeCount,
+  ]);
 
   function closeEditor() {
     setEditor(undefined);

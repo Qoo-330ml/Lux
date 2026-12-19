@@ -136,20 +136,35 @@ export function usePlayerPlatform(options: PlayerPlatformOptions) {
       if (typeof MediaMetadata === "function") {
         mediaSession.metadata = new MediaMetadata({ title: options.title, artist: options.artist });
       }
+    } catch {
+      // Media Session is optional; it must not affect Lux playback when a
+      // browser rejects metadata.
+    }
+  }, [options.artist, options.enabled, options.title]);
+
+  useEffect(() => {
+    if (!options.enabled) return;
+    const mediaSession = currentMediaSession();
+    if (!mediaSession) return;
+    try {
       mediaSession.playbackState = options.playing ? "playing" : "paused";
+    } catch {
+      // Media Session is optional; it must not affect Lux playback when a
+      // browser rejects playbackState.
+    }
+  }, [options.enabled, options.playing]);
+
+  useEffect(() => {
+    if (!options.enabled) return;
+    const mediaSession = currentMediaSession();
+    if (!mediaSession) return;
+    try {
       const position = boundedPosition(options.currentTime, options.duration);
       if (position) mediaSession.setPositionState?.(position);
     } catch {
       // Media Session is optional; it must not affect Lux playback when a
-      // browser rejects metadata or position state.
+      // browser rejects position state.
     }
-  }, [
-    options.artist,
-    options.currentTime,
-    options.duration,
-    options.enabled,
-    options.playing,
-    options.title,
-  ]);
+  }, [options.currentTime, options.duration, options.enabled]);
 
 }

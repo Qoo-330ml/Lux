@@ -153,4 +153,44 @@ describe("LuxPlayer platform integration", () => {
     expect(actions.get("play")).toBeNull();
     expect(actions.get("seekto")).toBeNull();
   });
+
+  it("does not recreate MediaMetadata or rewrite playbackState on currentTime ticks", () => {
+    mediaSessionDescriptor = Object.getOwnPropertyDescriptor(navigator, "mediaSession");
+    mediaMetadataDescriptor = Object.getOwnPropertyDescriptor(globalThis, "MediaMetadata");
+    let playbackStateWrites = 0;
+    let playbackStateValue = "none";
+    const mediaSession = {
+      metadata: null as unknown,
+      get playbackState() {
+        return playbackStateValue;
+      },
+      set playbackState(next: string) {
+        playbackStateWrites += 1;
+        playbackStateValue = next;
+      },
+      setActionHandler: vi.fn(),
+      setPositionState: vi.fn(),
+    };
+    const metadataCtor = vi.fn();
+    class SpyMediaMetadata {
+      constructor(readonly init: { title?: string; artist?: string }) {
+        metadataCtor(init);
+      }
+    }
+    Object.defineProperty(navigator, "mediaSession", { configurable: true, value: mediaSession });
+    Object.defineProperty(globalThis, "MediaMetadata", { configurable: true, value: SpyMediaMetadata });
+
+    renderPlatform({ playing: true, currentTime: 30, duration: 120 });
+    act(() => root?.render(createElement(PlatformHarness, { playing: true, currentTime: 31, duration: 120 })));
+    act(() => root?.render(createElement(PlatformHarness, { playing: true, currentTime: 32, duration: 120 })));
+
+    expect(metadataCtor).toHaveBeenCalledTimes(1);
+    expect(playbackStateWrites).toBe(1);
+    expect(mediaSession.setPositionState).toHaveBeenCalledTimes(3);
+
+    act(() => root?.render(createElement(PlatformHarness, { playing: false, currentTime: 32, duration: 120 })));
+    expect(metadataCtor).toHaveBeenCalledTimes(1);
+    expect(playbackStateWrites).toBe(2);
+    expect(mediaSession.playbackState).toBe("paused");
+  });
 });
