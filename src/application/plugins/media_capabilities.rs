@@ -415,6 +415,23 @@ impl PluginService {
         Ok(parsed)
     }
 
+    pub(crate) async fn get_plugin_host_item(
+        &self,
+        item_id: &str,
+    ) -> Result<Option<crate::storage::StoredPluginHostItem>, StorageError> {
+        self.database.plugin_host_get_item(item_id).await
+    }
+
+    pub(crate) async fn write_item_subtitle_sidecar(
+        &self,
+        input: host_api::SubtitleSidecarWriteInput<'_>,
+    ) -> Result<
+        crate::application::plugin_protocol::HostSidecarWriteSubtitleResult,
+        host_api::SubtitleSidecarWriteError,
+    > {
+        host_api::write_item_subtitle_sidecar(&self.database, input).await
+    }
+
     async fn require_enabled_subtitle_plugin(
         &self,
         plugin_id: &str,

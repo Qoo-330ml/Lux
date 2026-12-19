@@ -678,7 +678,7 @@ pub(crate) async fn admin_search_item_subtitles(
         )
         .into_response();
     }
-    let item = match state.database().plugin_host_get_item(&item_id).await {
+    let item = match state.plugins().get_plugin_host_item(&item_id).await {
         Ok(Some(item)) => item,
         Ok(None) => {
             return api_error(
@@ -775,7 +775,7 @@ pub(crate) async fn admin_download_item_subtitle(
         )
         .into_response();
     }
-    match state.database().plugin_host_get_item(&item_id).await {
+    match state.plugins().get_plugin_host_item(&item_id).await {
         Ok(Some(_)) => {}
         Ok(None) => {
             return api_error(
@@ -835,21 +835,22 @@ pub(crate) async fn admin_download_item_subtitle(
                 .filter(|value| !value.is_empty())
         });
     let is_forced = request.is_forced.unwrap_or(downloaded.forced);
-    let written = match crate::application::plugins::host_api::write_item_subtitle_sidecar(
-        state.database(),
-        crate::application::plugins::host_api::SubtitleSidecarWriteInput {
-            item_id: &item_id,
-            media_source_id: request.source_id.as_deref(),
-            language: &downloaded.language,
-            format: &downloaded.format,
-            content: &downloaded.content,
-            title,
-            is_default: request.is_default,
-            is_forced,
-            overwrite: request.overwrite,
-        },
-    )
-    .await
+    let written = match state
+        .plugins()
+        .write_item_subtitle_sidecar(
+            crate::application::plugins::host_api::SubtitleSidecarWriteInput {
+                item_id: &item_id,
+                media_source_id: request.source_id.as_deref(),
+                language: &downloaded.language,
+                format: &downloaded.format,
+                content: &downloaded.content,
+                title,
+                is_default: request.is_default,
+                is_forced,
+                overwrite: request.overwrite,
+            },
+        )
+        .await
     {
         Ok(written) => written,
         Err(crate::application::plugins::host_api::SubtitleSidecarWriteError::InvalidParams(
