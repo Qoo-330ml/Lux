@@ -1,3 +1,4 @@
+import "../../user-management.css";
 import { useSearchParams } from "react-router-dom";
 import { AdminUserGlobalAccessRulesPanel } from "../../AdminUserGlobalAccessRulesPanel";
 import { UsersWorkspace, type PolicySectionKey } from "../../users/UsersWorkspace";

@@ -55,6 +55,10 @@ describe("public user registration", () => {
       );
     });
     await act(async () => new Promise((resolve) => setTimeout(resolve, 0)));
+    for (let attempt = 0; attempt < 20 && container.textContent?.includes("正在打开页面"); attempt += 1) {
+      await act(async () => new Promise((resolve) => setTimeout(resolve, 5)));
+    }
+    await act(async () => new Promise((resolve) => setTimeout(resolve, 0)));
   }
 
   async function fill(id: string, value: string) {

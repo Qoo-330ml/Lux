@@ -57,3 +57,21 @@ test("admin child pages suspend inside the admin content area", () => {
   assert.match(adminLayoutSource, /role="status" aria-busy="true" aria-label="正在加载管理页面"/);
   assert.match(stylesSource, /\.lux-admin-page-skeleton\s*\{/);
 });
+
+test("auth flows, split admin user pages, remote MKV caption reader, and wasm precompression are optimized", async () => {
+  assert.match(appSource, /lazy\(\(\) => import\("\.\.\/features\/auth\/LoginPage"\)\.then/);
+  assert.match(appSource, /lazy\(\(\) => import\("\.\.\/features\/auth\/SetupPage"\)\.then/);
+  assert.match(appSource, /lazy\(\(\) => import\("\.\.\/features\/auth\/RegisterPage"\)\.then/);
+  assert.match(appSource, /lazy\(\(\) => import\("\.\.\/features\/auth\/AcceptInvitationPage"\)\.then/);
+  assert.match(appSource, /lazy\(\(\) => import\("\.\.\/features\/admin\/user-management\/detail\/AdminUserDetailPage"\)\.then/);
+  assert.match(appSource, /lazy\(\(\) => import\("\.\.\/features\/admin\/user-management\/settings\/AdminUserSettingsPage"\)\.then/);
+
+  const captionReaderPath = resolve(dirname(fileURLToPath(import.meta.url)), "../src/features/player/useRuntimeCaptionReader.ts");
+  const captionReaderSource = await readFile(captionReaderPath, "utf8");
+  assert.doesNotMatch(captionReaderSource, /^import\s+\{\s*RemoteMkvCaptionReader\s*\}\s+from/m);
+  assert.match(captionReaderSource, /import\("\.\/remote-mkv-caption-reader"\)/);
+
+  const buildWebPath = resolve(dirname(fileURLToPath(import.meta.url)), "../scripts/build-web.mjs");
+  const buildWebSource = await readFile(buildWebPath, "utf8");
+  assert.match(buildWebSource, /"\.wasm"/);
+});

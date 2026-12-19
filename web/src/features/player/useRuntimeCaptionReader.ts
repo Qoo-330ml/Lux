@@ -1,6 +1,6 @@
 import { useEffect, useRef } from "react";
 import type { PlayerCaptionOption } from "./components/player-captions";
-import { RemoteMkvCaptionReader } from "./remote-mkv-caption-reader";
+import type { RemoteMkvCaptionReader } from "./remote-mkv-caption-reader";
 import type { RuntimeCaptionCueInput } from "./useCaptionSelection";
 
 type VideoRef = { current: HTMLVideoElement | null };
@@ -54,43 +54,52 @@ export function useRuntimeCaptionReader({
     }
     let active = true;
     const selection = selectedCaptionOption;
-    const reader = new RemoteMkvCaptionReader({
-      source: clientMkvSourceUrl,
-      selection: {
-        id: selection.id,
-        name: selection.name,
-        language: selection.language,
-        format: selection.format,
-        ordinal: selection.embeddedOrdinal,
-      },
-      currentTime: () => videoRef.current?.currentTime ?? currentTimeRef.current,
-      onReady: () => {
-        if (active) onStatusChange(null);
-      },
-      onCue: (cue) => {
+    let reader: RemoteMkvCaptionReader | null = null;
+    void import("./remote-mkv-caption-reader")
+      .then(({ RemoteMkvCaptionReader: Reader }) => {
         if (!active) return;
-        onCue({
-          trackId: selection.id,
-          startMs: cue.start * 1000,
-          endMs: cue.end * 1000,
-          text: cue.text,
-          layer: cue.layer,
-          alignment: cue.alignment,
-          position: cue.position,
-          style: cue.style,
-          runs: cue.runs,
+        const instance = new Reader({
+          source: clientMkvSourceUrl,
+          selection: {
+            id: selection.id,
+            name: selection.name,
+            language: selection.language,
+            format: selection.format,
+            ordinal: selection.embeddedOrdinal,
+          },
+          currentTime: () => videoRef.current?.currentTime ?? currentTimeRef.current,
+          onReady: () => {
+            if (active) onStatusChange(null);
+          },
+          onCue: (cue) => {
+            if (!active) return;
+            onCue({
+              trackId: selection.id,
+              startMs: cue.start * 1000,
+              endMs: cue.end * 1000,
+              text: cue.text,
+              layer: cue.layer,
+              alignment: cue.alignment,
+              position: cue.position,
+              style: cue.style,
+              runs: cue.runs,
+            });
+          },
+          onError: () => {
+            if (active) onStatusChange("远程字幕不可用：上游不支持 CORS/Range 或媒体索引不可用");
+          },
         });
-      },
-      onError: () => {
+        reader = instance;
+        readerRef.current = instance;
+        void instance.start();
+      })
+      .catch(() => {
         if (active) onStatusChange("远程字幕不可用：上游不支持 CORS/Range 或媒体索引不可用");
-      },
-    });
-    readerRef.current = reader;
-    void reader.start();
+      });
     return () => {
       active = false;
-      reader.destroy();
-      if (readerRef.current === reader) readerRef.current = null;
+      reader?.destroy();
+      if (reader && readerRef.current === reader) readerRef.current = null;
       clearCues();
     };
   }, [

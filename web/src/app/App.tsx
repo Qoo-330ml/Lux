@@ -8,10 +8,6 @@ import { queryKeys } from "../lib/api/query-keys";
 import type { LuxUser } from "../lib/api/types";
 import { LuxShell } from "../components/layout/LuxShell";
 import { attachTouchCardHoverTracking } from "./touch-card-hover";
-import { LoginPage } from "../features/auth/LoginPage";
-import { AcceptInvitationPage } from "../features/auth/AcceptInvitationPage";
-import { RegisterPage } from "../features/auth/RegisterPage";
-import { SetupPage } from "../features/auth/SetupPage";
 import { HomePage } from "../features/home/HomePage";
 import { ImageVariantsContext } from "../lib/media/image-variants";
 import {
@@ -29,6 +25,10 @@ import {
 } from "../features/admin/admin-navigation";
 import { LuxButton } from "../components/ui";
 
+const LoginPage = lazy(() => import("../features/auth/LoginPage").then(({ LoginPage }) => ({ default: LoginPage })));
+const AcceptInvitationPage = lazy(() => import("../features/auth/AcceptInvitationPage").then(({ AcceptInvitationPage }) => ({ default: AcceptInvitationPage })));
+const RegisterPage = lazy(() => import("../features/auth/RegisterPage").then(({ RegisterPage }) => ({ default: RegisterPage })));
+const SetupPage = lazy(() => import("../features/auth/SetupPage").then(({ SetupPage }) => ({ default: SetupPage })));
 const LibrariesPage = lazy(() => import("../features/library/LibrariesPage").then(({ LibrariesPage }) => ({ default: LibrariesPage })));
 const LibraryPage = lazy(() => import("../features/library/LibraryPage").then(({ LibraryPage }) => ({ default: LibraryPage })));
 const SearchPage = lazy(() => import("../features/search/SearchPage").then(({ SearchPage }) => ({ default: SearchPage })));
@@ -49,17 +49,25 @@ const AdminOperationsPage = lazy(loadAdminOperationsPage);
 const AdminSettingsPage = lazy(loadAdminSettingsPage);
 const AdminTranscodingPage = lazy(loadAdminTranscodingPage);
 const AdminChangelogPage = lazy(loadAdminChangelogPage);
-const AdminUserDetailPage = lazy(() => import("../features/admin/AdminUserManagementPage").then(({ AdminUserDetailPage }) => ({ default: AdminUserDetailPage })));
-const AdminUserSettingsPage = lazy(() => import("../features/admin/AdminUserManagementPage").then(({ AdminUserSettingsPage }) => ({ default: AdminUserSettingsPage })));
+const AdminUserDetailPage = lazy(() => import("../features/admin/user-management/detail/AdminUserDetailPage").then(({ AdminUserDetailPage }) => ({ default: AdminUserDetailPage })));
+const AdminUserSettingsPage = lazy(() => import("../features/admin/user-management/settings/AdminUserSettingsPage").then(({ AdminUserSettingsPage }) => ({ default: AdminUserSettingsPage })));
 
 export function App() {
   const location = useLocation();
   const pathname = location.pathname.replace(/\/+$/, "");
   if (pathname.endsWith("/register/invitation")) {
-    return <AcceptInvitationPage />;
+    return (
+      <Suspense fallback={<LoadingScreen label="正在打开页面" />}>
+        <AcceptInvitationPage />
+      </Suspense>
+    );
   }
   if (pathname.endsWith("/register") || pathname.endsWith("/register/verify-email")) {
-    return <RegisterPage />;
+    return (
+      <Suspense fallback={<LoadingScreen label="正在打开页面" />}>
+        <RegisterPage />
+      </Suspense>
+    );
   }
   return <ServerApp />;
 }
@@ -90,7 +98,13 @@ function ServerApp() {
 
   if (setup.isPending) return <LoadingScreen label="正在启动 Lux" />;
   if (setup.error) return <ErrorScreen error={setup.error} />;
-  if (!setup.data.initialized) return <SetupPage />;
+  if (!setup.data.initialized) {
+    return (
+      <Suspense fallback={<LoadingScreen label="正在启动 Lux" />}>
+        <SetupPage />
+      </Suspense>
+    );
+  }
 
   return <SessionRoutes me={me} />;
 }
@@ -124,9 +138,11 @@ function SessionRoutes({ me }: { me: UseQueryResult<Awaited<ReturnType<typeof ap
   // cached session stays in `data`. That 401 means "no session", so it lands on the login page.
   if (!me.data || unauthorized) {
     return (
-      <Routes location={location}>
-        <Route path="*" element={<LoginPage />} />
-      </Routes>
+      <Suspense fallback={<LoadingScreen label="正在恢复会话" />}>
+        <Routes location={location}>
+          <Route path="*" element={<LoginPage />} />
+        </Routes>
+      </Suspense>
     );
   }
 
