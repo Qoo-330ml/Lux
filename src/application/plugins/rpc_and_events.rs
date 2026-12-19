@@ -1,0 +1,630 @@
+use super::*;
+
+impl PluginService {
+    pub async fn call(
+        &self,
+        plugin_id: &str,
+        method: &str,
+        params: Value,
+    ) -> Result<Value, PluginServiceError> {
+        let catalog = self.catalog_snapshot().await;
+        let plugin_id = self.canonical_plugin_id(plugin_id, &catalog);
+        self.ensure_known_plugin(&plugin_id, &catalog)?;
+        self.supervisor
+            .call(&plugin_id, method, params)
+            .await
+            .map_err(PluginServiceError::Runtime)
+    }
+
+    /// Calls a plugin with a request-sized deadline instead of the background default.
+    pub async fn call_with_timeout(
+        &self,
+        plugin_id: &str,
+        method: &str,
+        params: Value,
+        timeout: std::time::Duration,
+    ) -> Result<Value, PluginServiceError> {
+        let catalog = self.catalog_snapshot().await;
+        let plugin_id = self.canonical_plugin_id(plugin_id, &catalog);
+        self.ensure_known_plugin(&plugin_id, &catalog)?;
+        self.supervisor
+            .call_with_timeout(&plugin_id, method, params, timeout)
+            .await
+            .map_err(PluginServiceError::Runtime)
+    }
+
+    pub async fn emby_route_target(
+        &self,
+        method: &str,
+        path: &str,
+    ) -> Result<Option<PluginEmbyRouteTarget>, PluginServiceError> {
+        let catalog = self.catalog_snapshot().await;
+        let mut target = None;
+        for plugin in &catalog.plugins {
+            for route in &plugin.manifest.emby_routes {
+                if route.method != method || route.path != path {
+                    continue;
+                }
+                let (installed, enabled) = self.plugin_state(&plugin.manifest.id).await?;
+                if !installed || !enabled {
+                    continue;
+                }
+                let candidate = PluginEmbyRouteTarget {
+                    plugin_id: plugin.manifest.id.clone(),
+                    rpc_method: route.rpc_method.clone(),
+                    capabilities: plugin.manifest.capabilities.clone(),
+                };
+                if target.is_some() {
+                    return Err(PluginServiceError::InvalidConfig);
+                }
+                target = Some(candidate);
+            }
+        }
+        Ok(target)
+    }
+
+    pub async fn call_emby_route(
+        &self,
+        target: &PluginEmbyRouteTarget,
+        request: PluginEmbyRouteRequest,
+    ) -> Result<PluginEmbyRouteResponse, PluginServiceError> {
+        let value = self
+            .call_with_timeout(
+                &target.plugin_id,
+                &target.rpc_method,
+                serde_json::to_value(request).map_err(|_| PluginServiceError::InvalidResponse)?,
+                EMBY_ROUTE_REQUEST_TIMEOUT,
+            )
+            .await?;
+        let response: PluginEmbyRouteResponse =
+            serde_json::from_value(value).map_err(|_| PluginServiceError::InvalidResponse)?;
+        if !(100..=599).contains(&response.status_code)
+            || response.headers.len() > 16
+            || response
+                .headers
+                .iter()
+                .any(|(key, value)| key.len() > 128 || value.len() > 4096)
+        {
+            return Err(PluginServiceError::InvalidResponse);
+        }
+        let body = BASE64
+            .decode(&response.body_base64)
+            .map_err(|_| PluginServiceError::InvalidResponse)?;
+        if body.len() > 256 * 1024 {
+            return Err(PluginServiceError::InvalidResponse);
+        }
+        Ok(response)
+    }
+
+    pub async fn call_notification(
+        &self,
+        plugin_id: &str,
+        params: Value,
+    ) -> Result<NotificationSendRpcResult, PluginServiceError> {
+        let catalog = self.catalog_snapshot().await;
+        let plugin_id = self.canonical_plugin_id(plugin_id, &catalog);
+        let plugin = catalog
+            .get(&plugin_id)
+            .ok_or_else(|| PluginServiceError::UnknownPlugin(plugin_id.clone()))?;
+        if !is_notification_plugin(plugin) {
+            return Err(PluginServiceError::Unavailable(plugin_id));
+        }
+        let (installed, enabled) = self.plugin_state(&plugin_id).await?;
+        if !installed || !enabled {
+            return Err(PluginServiceError::Unavailable(plugin_id));
+        }
+        let value = self
+            .supervisor
+            .call_without_config_access(&plugin_id, NOTIFICATION_SEND_METHOD, params)
+            .await
+            .map_err(PluginServiceError::Runtime)?;
+        if serde_json::to_vec(&value)
+            .ok()
+            .is_none_or(|bytes| bytes.len() > 256 * 1024)
+        {
+            return Err(PluginServiceError::InvalidResponse);
+        }
+        serde_json::from_value(value).map_err(|_| PluginServiceError::InvalidResponse)
+    }
+
+    pub async fn recent_logs(
+        &self,
+        plugin_id: &str,
+        limit: usize,
+    ) -> Result<(String, Vec<PluginLogEntry>), PluginServiceError> {
+        let catalog = self.catalog_snapshot().await;
+        let plugin_id = self.canonical_plugin_id(plugin_id, &catalog);
+        self.ensure_known_plugin(&plugin_id, &catalog)?;
+        let logs = self.supervisor.recent_logs(&plugin_id, limit).await;
+        Ok((plugin_id, logs))
+    }
+
+    pub async fn plugin_health(
+        &self,
+        plugin_id: &str,
+    ) -> Result<PluginHealthReport, PluginServiceError> {
+        let catalog = self.catalog_snapshot().await;
+        let plugin_id = self.canonical_plugin_id(plugin_id, &catalog);
+        self.ensure_known_plugin(&plugin_id, &catalog)?;
+        let (installed, enabled) = self.plugin_state(&plugin_id).await?;
+        if !installed || !enabled {
+            let status = self.supervisor.status(&plugin_id).await;
+            return Ok(PluginHealthReport {
+                plugin_id,
+                running: status.running,
+                last_error: status.last_error,
+                hello_supported: false,
+                hello: None,
+                health_supported: false,
+                health: None,
+            });
+        }
+        self.supervisor
+            .inspect_health(&plugin_id)
+            .await
+            .map_err(PluginServiceError::Runtime)
+    }
+
+    pub async fn is_media_probe_plugin(&self, plugin_id: &str) -> bool {
+        let catalog = self.catalog_snapshot().await;
+        let plugin_id = self.canonical_plugin_id(plugin_id, &catalog);
+        catalog.get(&plugin_id).is_some_and(is_media_probe_plugin)
+    }
+
+    /// Notifies a live v2 plugin supporting `plugin.config_changed`; falls back to restarting the
+    /// plugin process for v1 plugins or plugins without hot config reload.
+    pub async fn reload_or_restart(&self, plugin_id: &str) {
+        let catalog = self.catalog_snapshot().await;
+        let plugin_id = self.canonical_plugin_id(plugin_id, &catalog);
+        let revision = self.scraper_client_revision();
+        if self
+            .supervisor
+            .notify_config_changed(&plugin_id, revision)
+            .await
+        {
+            self.provider_cache.clear_provider(&plugin_id).await;
+            return;
+        }
+        self.restart(&plugin_id).await;
+    }
+
+    /// Dispatches a Lux domain event asynchronously to all installed & enabled v2 plugins that
+    /// declare `events.subscribe` and include `event_type` in `subscribedEvents`.
+    ///
+    /// Delivery never blocks the caller (playback / scan hot paths); transient errors retry with
+    /// bounded exponential backoff and short timeouts.
+    pub fn dispatch_event_async(
+        &self,
+        event_type: &'static str,
+        event_id: String,
+        occurred_at: i64,
+        payload: Value,
+    ) {
+        if tokio::runtime::Handle::try_current().is_err() {
+            return;
+        }
+        let service = self.clone();
+        tokio::spawn(async move {
+            let _ = service
+                .dispatch_event_now(event_type, &event_id, occurred_at, payload)
+                .await;
+        });
+    }
+
+    /// Awaits event delivery to all matching enabled v2 plugins. Returns the number of plugins
+    /// that successfully acknowledged `event.dispatch`.
+    pub async fn dispatch_event_now(
+        &self,
+        event_type: &str,
+        event_id: &str,
+        occurred_at: i64,
+        payload: Value,
+    ) -> usize {
+        let catalog = self.catalog_snapshot().await;
+        let subscribed_ids = catalog
+            .plugins
+            .iter()
+            .filter(|plugin| {
+                plugin.manifest.api_version >= PLUGIN_API_VERSION_V2
+                    && plugin
+                        .manifest
+                        .capabilities
+                        .iter()
+                        .any(|cap| cap == EVENTS_SUBSCRIBE_CAPABILITY)
+                    && plugin
+                        .manifest
+                        .subscribed_events
+                        .iter()
+                        .any(|ev| ev == event_type)
+            })
+            .map(|plugin| plugin.manifest.id.clone())
+            .collect::<Vec<_>>();
+        if subscribed_ids.is_empty() {
+            return 0;
+        }
+        let statuses = match self
+            .database
+            .list_plugin_installation_statuses_by_ids(&subscribed_ids)
+            .await
+        {
+            Ok(statuses) => statuses,
+            Err(_) => return 0,
+        };
+        let sanitized_payload = host_api::sanitize_event_payload(payload);
+        let request_params = match serde_json::to_value(EventDispatchRpcRequest {
+            event_id: event_id.to_owned(),
+            event_type: event_type.to_owned(),
+            occurred_at,
+            payload: sanitized_payload,
+        }) {
+            Ok(params) => params,
+            Err(_) => return 0,
+        };
+        let mut delivered = 0usize;
+        for plugin_id in subscribed_ids {
+            if statuses.get(&plugin_id).copied() != Some(true) {
+                continue;
+            }
+            let Ok(_permit) = Arc::clone(&self.event_dispatch_semaphore).try_acquire_owned() else {
+                tracing::warn!(
+                    plugin_id = %plugin_id,
+                    event_type = %event_type,
+                    "dropping plugin event dispatch because concurrency queue is full"
+                );
+                continue;
+            };
+            let mut ok = false;
+            for attempt in 0..3u32 {
+                match self
+                    .supervisor
+                    .call_with_timeout(
+                        &plugin_id,
+                        EVENT_DISPATCH_METHOD,
+                        request_params.clone(),
+                        Duration::from_secs(5),
+                    )
+                    .await
+                {
+                    Ok(_) => {
+                        ok = true;
+                        break;
+                    }
+                    Err(error) => {
+                        if attempt < 2 {
+                            let backoff_ms = 200u64 << attempt;
+                            tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
+                        } else {
+                            tracing::warn!(
+                                plugin_id = %plugin_id,
+                                event_type = %event_type,
+                                %error,
+                                "v2 plugin event.dispatch failed after retries"
+                            );
+                        }
+                    }
+                }
+            }
+            if ok {
+                delivered += 1;
+            }
+        }
+        delivered
+    }
+
+    /// Starts one generic v2 plugin scheduled task (`PLUGIN_TASK:<slug>`) asynchronously via
+    /// `task.run` and tracks active concurrency and progress reports.
+    pub async fn start_plugin_task(
+        &self,
+        plugin_id: &str,
+        task_type: &str,
+        owner_type: &str,
+        owner_id: &str,
+        trigger: &str,
+    ) -> Result<PluginTaskRunHandle, PluginTaskStartError> {
+        if !is_plugin_custom_task_type(task_type) {
+            return Err(PluginTaskStartError::Unsupported);
+        }
+        let catalog = self.catalog_snapshot().await;
+        let plugin_id = self.canonical_plugin_id(plugin_id, &catalog);
+        let Some(plugin) = catalog.get(&plugin_id) else {
+            return Err(PluginTaskStartError::Unavailable);
+        };
+        if plugin.manifest.api_version < PLUGIN_API_VERSION_V2
+            || !plugin
+                .manifest
+                .capabilities
+                .iter()
+                .any(|cap| cap == TASKS_RUN_CAPABILITY)
+            || !plugin
+                .manifest
+                .scheduled_tasks
+                .iter()
+                .any(|task| task.task_type == task_type && task.owner_type == owner_type)
+        {
+            return Err(PluginTaskStartError::Unsupported);
+        }
+        let (installed, enabled) =
+            self.plugin_state(&plugin_id)
+                .await
+                .map_err(|error| match error {
+                    PluginServiceError::Storage(storage) => PluginTaskStartError::Storage(storage),
+                    _ => PluginTaskStartError::Unavailable,
+                })?;
+        if !installed || !enabled {
+            return Err(PluginTaskStartError::Unavailable);
+        }
+        let run_id = Uuid::now_v7().to_string();
+        if !self
+            .task_tracker
+            .try_start(&plugin_id, task_type, owner_id, &run_id)
+            .await
+        {
+            return Err(PluginTaskStartError::AlreadyActive);
+        }
+        let library_ids = if owner_type == "LIBRARY" {
+            vec![owner_id.to_owned()]
+        } else {
+            Vec::new()
+        };
+        let params = serde_json::to_value(TaskRunRpcRequest {
+            run_id: run_id.clone(),
+            task_type: task_type.to_owned(),
+            owner_type: owner_type.to_owned(),
+            owner_id: owner_id.to_owned(),
+            library_ids,
+            trigger: trigger.to_owned(),
+        })
+        .unwrap_or_else(|_| json!({}));
+
+        let supervisor = self.supervisor.clone();
+        let tracker = self.task_tracker.clone();
+        let bg_plugin_id = plugin_id.clone();
+        let bg_task_type = task_type.to_owned();
+        let bg_owner_id = owner_id.to_owned();
+        let bg_run_id = run_id.clone();
+        tokio::spawn(async move {
+            let result = supervisor
+                .call_with_timeout(
+                    &bg_plugin_id,
+                    TASK_RUN_METHOD,
+                    params,
+                    Duration::from_secs(300),
+                )
+                .await;
+            tracker
+                .finish(&bg_plugin_id, &bg_task_type, &bg_owner_id, &bg_run_id)
+                .await;
+            if let Err(error) = result {
+                tracing::warn!(
+                    plugin_id = %bg_plugin_id,
+                    task_type = %bg_task_type,
+                    run_id = %bg_run_id,
+                    %error,
+                    "v2 plugin task.run failed"
+                );
+            }
+        });
+        Ok(PluginTaskRunHandle {
+            run_id,
+            plugin_id,
+            task_type: task_type.to_owned(),
+            owner_id: owner_id.to_owned(),
+        })
+    }
+
+    pub async fn cancel_plugin_task(
+        &self,
+        plugin_id: &str,
+        run_id: &str,
+    ) -> Result<bool, PluginServiceError> {
+        let params = serde_json::to_value(TaskCancelRpcRequest {
+            run_id: run_id.to_owned(),
+        })
+        .map_err(|_| PluginServiceError::InvalidRequest("invalid task cancel params"))?;
+        let value = self
+            .call_with_timeout(
+                plugin_id,
+                TASK_CANCEL_METHOD,
+                params,
+                Duration::from_secs(5),
+            )
+            .await?;
+        let result: TaskCancelRpcResult =
+            serde_json::from_value(value).unwrap_or(TaskCancelRpcResult { cancelled: true });
+        Ok(result.cancelled)
+    }
+
+    pub async fn plugin_task_progress(&self, run_id: &str) -> Option<PluginTaskProgressSnapshot> {
+        self.task_tracker.snapshot(run_id).await
+    }
+
+    pub(super) async fn resolve_capability_candidate<F>(
+        &self,
+        catalog: &PluginCatalog,
+        preferred_id: &str,
+        predicate: F,
+    ) -> Result<Option<(DiscoveredPlugin, bool, bool)>, PluginServiceError>
+    where
+        F: Fn(&DiscoveredPlugin) -> bool,
+    {
+        let candidates = catalog
+            .plugins
+            .iter()
+            .filter(|plugin| predicate(plugin))
+            .collect::<Vec<_>>();
+        if candidates.is_empty() {
+            return Ok(None);
+        }
+        let candidate_ids = candidates
+            .iter()
+            .map(|plugin| plugin.manifest.id.clone())
+            .collect::<Vec<_>>();
+        let statuses = self
+            .database
+            .list_plugin_installation_statuses_by_ids(&candidate_ids)
+            .await?;
+
+        let select_from_tier =
+            |want_installed: bool, want_enabled: bool| -> Option<DiscoveredPlugin> {
+                let mut first_match: Option<&DiscoveredPlugin> = None;
+                for plugin in &candidates {
+                    let status = statuses.get(&plugin.manifest.id).copied();
+                    let installed = status.is_some();
+                    let enabled = status == Some(true);
+                    if installed == want_installed && enabled == want_enabled {
+                        if plugin.manifest.id == preferred_id {
+                            return Some((*plugin).clone());
+                        }
+                        if first_match.is_none() {
+                            first_match = Some(*plugin);
+                        }
+                    }
+                }
+                first_match.cloned()
+            };
+
+        if let Some(plugin) = select_from_tier(true, true) {
+            return Ok(Some((plugin, true, true)));
+        }
+        if let Some(plugin) = select_from_tier(true, false) {
+            return Ok(Some((plugin, true, false)));
+        }
+        if let Some(plugin) = select_from_tier(false, false) {
+            return Ok(Some((plugin, false, false)));
+        }
+        Ok(None)
+    }
+
+    pub(super) async fn resolve_danmaku_manual_match_candidate(
+        &self,
+        catalog: &PluginCatalog,
+    ) -> Result<Option<(DiscoveredPlugin, bool, bool)>, PluginServiceError> {
+        if let Some((plugin, installed, enabled)) = self
+            .resolve_capability_candidate(catalog, DANMAKU_PLUGIN_ID, |plugin| {
+                is_danmaku_plugin(plugin) && declares_danmaku_manual_match(&plugin.manifest)
+            })
+            .await?
+            && installed
+            && enabled
+        {
+            return Ok(Some((plugin, installed, enabled)));
+        }
+        self.resolve_capability_candidate(catalog, DANMAKU_PLUGIN_ID, is_danmaku_plugin)
+            .await
+    }
+
+    pub async fn active_data_migration_config_values(
+        &self,
+    ) -> Result<Map<String, Value>, PluginServiceError> {
+        let catalog = self.catalog_snapshot().await;
+        let (plugin, _, _) = self
+            .resolve_capability_candidate(
+                &catalog,
+                EMBY_MIGRATION_PLUGIN_ID,
+                is_data_migration_plugin,
+            )
+            .await?
+            .ok_or_else(|| {
+                PluginServiceError::UnknownPlugin(EMBY_MIGRATION_PLUGIN_ID.to_owned())
+            })?;
+        self.plugin_config_values(&plugin.manifest.id).await
+    }
+
+    pub async fn call_migration(
+        &self,
+        method: &str,
+        params: Value,
+    ) -> Result<Value, PluginServiceError> {
+        let catalog = self.catalog_snapshot().await;
+        let (plugin, installed, enabled) = self
+            .resolve_capability_candidate(
+                &catalog,
+                EMBY_MIGRATION_PLUGIN_ID,
+                is_data_migration_plugin,
+            )
+            .await?
+            .ok_or_else(|| {
+                PluginServiceError::UnknownPlugin(EMBY_MIGRATION_PLUGIN_ID.to_owned())
+            })?;
+        let plugin_id = &plugin.manifest.id;
+        if !installed || !enabled {
+            return Err(PluginServiceError::Unavailable(plugin_id.clone()));
+        }
+        let value = self
+            .supervisor
+            .call_without_config_access(plugin_id, method, params)
+            .await
+            .map_err(PluginServiceError::Runtime)?;
+        if serde_json::to_vec(&value)
+            .ok()
+            .is_none_or(|bytes| bytes.len() > 4 * 1024 * 1024)
+        {
+            return Err(PluginServiceError::InvalidResponse);
+        }
+        Ok(value)
+    }
+
+    /// Whether a notification provider declares a per-destination credential.
+    ///
+    /// A provider that declares the `secret` config field receives the target credential from the
+    /// administrator; the host stores it as the destination secret instead of inventing a value.
+    pub async fn notification_provider_declares_secret(
+        &self,
+        plugin_id: &str,
+    ) -> Result<bool, PluginServiceError> {
+        let catalog = self.catalog_snapshot().await;
+        let plugin_id = self.canonical_plugin_id(plugin_id, &catalog);
+        let plugin = catalog
+            .get(&plugin_id)
+            .ok_or_else(|| PluginServiceError::UnknownPlugin(plugin_id.clone()))?;
+        if !is_notification_plugin(plugin) {
+            return Err(PluginServiceError::Unavailable(plugin_id));
+        }
+        Ok(plugin.manifest.secret_config_field().is_some())
+    }
+
+    /// The per-destination config fields a notification provider declares.
+    ///
+    /// A notification plugin's `configFields` describe one destination instead of the plugin
+    /// installation. The `secret` field is excluded: the host stores that credential as the target
+    /// secret and never forwards it through the non-secret provider config.
+    pub async fn notification_provider_config_fields(
+        &self,
+        plugin_id: &str,
+    ) -> Result<Vec<PluginConfigField>, PluginServiceError> {
+        let catalog = self.catalog_snapshot().await;
+        let plugin_id = self.canonical_plugin_id(plugin_id, &catalog);
+        let plugin = catalog
+            .get(&plugin_id)
+            .ok_or_else(|| PluginServiceError::UnknownPlugin(plugin_id.clone()))?;
+        if !is_notification_plugin(plugin) {
+            return Err(PluginServiceError::Unavailable(plugin_id));
+        }
+        Ok(plugin
+            .manifest
+            .config_fields
+            .iter()
+            .filter(|field| field.key != SECRET_CONFIG_FIELD_KEY)
+            .cloned()
+            .collect())
+    }
+
+    pub async fn validate_notification_provider(
+        &self,
+        plugin_id: &str,
+    ) -> Result<(), PluginServiceError> {
+        let catalog = self.catalog_snapshot().await;
+        let plugin_id = self.canonical_plugin_id(plugin_id, &catalog);
+        let plugin = catalog
+            .get(&plugin_id)
+            .ok_or_else(|| PluginServiceError::UnknownPlugin(plugin_id.clone()))?;
+        if !is_notification_plugin(plugin) {
+            return Err(PluginServiceError::Unavailable(plugin_id));
+        }
+        let (installed, enabled) = self.plugin_state(&plugin_id).await?;
+        if !installed || !enabled {
+            return Err(PluginServiceError::Unavailable(plugin_id));
+        }
+        Ok(())
+    }
+}

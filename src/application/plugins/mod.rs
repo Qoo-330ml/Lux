@@ -840,8 +840,23 @@ impl From<StorageError> for PluginServiceError {
 
 pub mod host_api;
 pub use host_api::PluginTaskProgressSnapshot;
+mod catalog_and_install;
+mod login_background;
+mod media_capabilities;
+mod rpc_and_events;
 mod service;
+mod settings_and_config;
+#[allow(unused_imports)]
+use catalog_and_install::*;
+#[allow(unused_imports)]
+use login_background::*;
+#[allow(unused_imports)]
+use media_capabilities::*;
+#[allow(unused_imports)]
+use rpc_and_events::*;
 #[allow(unused_imports)]
 use service::*;
+#[allow(unused_imports)]
+use settings_and_config::*;
 #[cfg(test)]
 mod plugins_tests;
