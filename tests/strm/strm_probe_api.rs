@@ -228,7 +228,30 @@ async fn only_authorized_strm_media_get_triggers_playback_probe()
     let config_dir = temp_dir.path().join("config");
     let plugin_root = config_dir.join("plugins/org.lux.strm-media-info");
     tokio::fs::create_dir_all(plugin_root.join("binaries")).await?;
-    fs::write(plugin_root.join("binaries/plugin"), b"placeholder")?;
+    let plugin_binary = plugin_root.join("binaries/plugin");
+    let requests_log = plugin_root.join("binaries/requests.log");
+    let plugin_script = r#"#!/bin/sh
+while IFS= read -r line; do
+  printf '%s\n' "$line" >> "$(dirname "$0")/requests.log"
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
+  method=$(printf '%s' "$line" | sed -n 's/.*"method":"\([^"]*\)".*/\1/p')
+  case "$method" in
+    plugin.hello) printf '{"id":"%s","result":{"id":"org.lux.strm-media-info","name":"strm媒体信息提取","apiVersion":1,"capabilities":["media.probe"],"supportedItemTypes":[]}}\n' "$id" ;;
+    plugin.health) printf '{"id":"%s","result":{"available":true,"configured":true}}\n' "$id" ;;
+    media.probe) printf '{"id":"%s","result":{"container":"matroska","sourceSize":1234,"durationTicks":125000000,"bitrate":500000,"streams":[{"streamIndex":0,"streamType":"VIDEO","codec":"hevc","isDefault":false,"isForced":false,"details":{}},{"streamIndex":1,"streamType":"AUDIO","codec":"aac","language":"eng","isDefault":false,"isForced":false,"details":{}}]}}\n' "$id" ;;
+    plugin.shutdown) printf '{"id":"%s","result":{"accepted":true}}\n' "$id" ;;
+    *) printf '{"id":"%s","error":{"code":"PLUGIN_INVALID_REQUEST","message":"unsupported method"}}\n' "$id" ;;
+  esac
+done
+"#;
+    fs::write(&plugin_binary, plugin_script)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut permissions = fs::metadata(&plugin_binary)?.permissions();
+        permissions.set_mode(0o755);
+        fs::set_permissions(&plugin_binary, permissions)?;
+    }
     tokio::fs::write(
         plugin_root.join("manifest.json"),
         serde_json::to_vec_pretty(&json!({
@@ -427,39 +450,41 @@ async fn only_authorized_strm_media_get_triggers_playback_probe()
         .send()
         .await?;
     assert_eq!(stream.status(), reqwest::StatusCode::FOUND);
-    let mut target_source = None;
-    for _ in 0..100 {
-        target_source = sqlx::query_as::<_, (Option<String>, Option<String>)>(
-            "SELECT target_source_id, target_user_agent FROM strm_probe_jobs
+    let mut finished_job = None;
+    for _ in 0..250 {
+        let job = sqlx::query_as::<_, (String, Option<String>, Option<String>)>(
+            "SELECT status, target_source_id, target_user_agent FROM strm_probe_jobs
              ORDER BY created_at DESC LIMIT 1",
         )
         .fetch_optional(database.pool())
         .await?;
-        if target_source.is_some() {
+        if let Some((status, target_source, target_user_agent)) = job
+            && matches!(status.as_str(), "COMPLETED" | "FAILED")
+        {
+            finished_job = Some((status, target_source, target_user_agent));
             break;
         }
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     }
-    let (target_source, target_user_agent) =
-        target_source.ok_or("media GET did not enqueue a playback probe")?;
+    let (status, target_source, target_user_agent) =
+        finished_job.ok_or("media GET did not finish a playback probe")?;
+    assert_eq!(status, "COMPLETED");
     assert_eq!(target_source.as_deref(), Some(source_id.as_str()));
     assert_eq!(
-        target_user_agent.as_deref(),
-        Some(client_user_agent),
+        target_user_agent, None,
+        "target_user_agent must be cleared once the playback probe finishes"
+    );
+    let probe_requests = tokio::fs::read_to_string(&requests_log).await?;
+    let probe_ua = probe_requests
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .find(|request| request["method"] == "media.probe")
+        .and_then(|request| request["params"]["userAgent"].as_str().map(str::to_owned))
+        .ok_or("media.probe request did not carry a user agent")?;
+    assert_eq!(
+        probe_ua, client_user_agent,
         "the media GET's exact User-Agent must reach the probe job"
     );
-
-    for _ in 0..100 {
-        let active_jobs = sqlx::query_scalar::<_, i64>(
-            "SELECT COUNT(*) FROM strm_probe_jobs WHERE status IN ('PENDING', 'RUNNING')",
-        )
-        .fetch_one(database.pool())
-        .await?;
-        if active_jobs == 0 {
-            break;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-    }
 
     let denied_stream = client
         .get(format!("{base_url}{blocked_direct_url}"))

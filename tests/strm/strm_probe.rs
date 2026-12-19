@@ -1172,10 +1172,9 @@ async fn playback_probe_ignores_the_plugin_library_selection()
         )
         .bind(&played_source_id)
         .fetch_one(database.pool())
-        .await?
-        .as_deref(),
-        Some(client_user_agent),
-        "the played client's User-Agent must be stored byte for byte"
+        .await?,
+        None,
+        "target_user_agent must be cleared once the playback probe finishes"
     );
     let probe_requests = tokio::fs::read_to_string(binary_dir.join("requests.log")).await?;
     let probe_ua = probe_requests
