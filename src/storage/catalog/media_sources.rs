@@ -1443,17 +1443,19 @@ impl Database {
         .execute(&mut **transaction)
         .await
         .map_err(self.sqlx_err())?;
-        let includes_external_streams = update.streams.iter().any(|stream| stream.is_external);
-        if includes_external_streams {
+        let preserve_external_streams = update.preserve_external_streams
+            && !update.streams.iter().any(|stream| stream.is_external);
+        if !preserve_external_streams {
             self.query("DELETE FROM media_streams WHERE media_source_id = ?")
                 .bind(update.source_id)
                 .execute(&mut **transaction)
                 .await
                 .map_err(self.sqlx_err())?;
         } else {
-            // Preserve sidecar/external subtitle rows when a remote STRM probe only
-            // supplies embedded streams, and shift existing external indexes past the
-            // new embedded stream range to avoid duplicate stream_index collisions.
+            // Preserve sidecar/external subtitle rows when a remote STRM probe or
+            // mediainfo.json import only supplies embedded streams, and shift existing
+            // external indexes past the new embedded stream range without triggering
+            // UNIQUE(media_source_id, stream_index) collisions.
             self.query("DELETE FROM media_streams WHERE media_source_id = ? AND is_external = 0")
                 .bind(update.source_id)
                 .execute(&mut **transaction)
@@ -1465,9 +1467,9 @@ impl Database {
                 .map(|stream| stream.stream_index)
                 .max()
                 .unwrap_or(-1);
-            let existing_external_ids: Vec<String> = self
-                .query_scalar(
-                    "SELECT id FROM media_streams
+            let existing_external: Vec<(String, i64)> = self
+                .query_as(
+                    "SELECT id, stream_index FROM media_streams
                      WHERE media_source_id = ? AND is_external = 1
                      ORDER BY stream_index ASC, id ASC",
                 )
@@ -1475,14 +1477,35 @@ impl Database {
                 .fetch_all(&mut **transaction)
                 .await
                 .map_err(self.sqlx_err())?;
-            for (offset, external_id) in existing_external_ids.into_iter().enumerate() {
-                let next_index = max_embedded_index.saturating_add(1 + offset as i64);
-                self.query("UPDATE media_streams SET stream_index = ? WHERE id = ?")
-                    .bind(next_index)
-                    .bind(external_id)
-                    .execute(&mut **transaction)
-                    .await
-                    .map_err(self.sqlx_err())?;
+            let planned_moves: Vec<(String, i64, i64)> = existing_external
+                .into_iter()
+                .enumerate()
+                .map(|(offset, (external_id, current_index))| {
+                    let next_index = max_embedded_index.saturating_add(1 + offset as i64);
+                    (external_id, current_index, next_index)
+                })
+                .collect();
+            // Two-phase monotonic reindexing: move upward targets in reverse order first,
+            // then downward targets in forward order, skipping already-aligned rows.
+            for (external_id, current_index, next_index) in planned_moves.iter().rev() {
+                if next_index > current_index {
+                    self.query("UPDATE media_streams SET stream_index = ? WHERE id = ?")
+                        .bind(*next_index)
+                        .bind(external_id.as_str())
+                        .execute(&mut **transaction)
+                        .await
+                        .map_err(self.sqlx_err())?;
+                }
+            }
+            for (external_id, current_index, next_index) in &planned_moves {
+                if next_index < current_index {
+                    self.query("UPDATE media_streams SET stream_index = ? WHERE id = ?")
+                        .bind(*next_index)
+                        .bind(external_id.as_str())
+                        .execute(&mut **transaction)
+                        .await
+                        .map_err(self.sqlx_err())?;
+                }
             }
         }
         for batch in update.streams.chunks(MEDIA_STREAM_INSERT_BATCH_SIZE) {

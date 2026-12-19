@@ -1114,6 +1114,7 @@ impl StrmProbeService {
                     bitrate: result.media.bitrate,
                     streams: &streams,
                     chapters: &[],
+                    preserve_external_streams: true,
                 })
                 .await?;
             let sidecar_result = if job.write_sidecars {

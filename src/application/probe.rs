@@ -1071,6 +1071,7 @@ impl MediaProbeService {
                 bitrate: result.bitrate,
                 streams: &streams,
                 chapters,
+                preserve_external_streams: true,
             })
             .await?;
         Ok(())
@@ -1462,6 +1463,7 @@ impl MediaProbeService {
                         bitrate: result.bitrate,
                         streams: &streams,
                         chapters: &[],
+                        preserve_external_streams: false,
                     })
                     .await?;
                 if let Some(nfo_writer) = &self.nfo_writer

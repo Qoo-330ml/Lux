@@ -949,6 +949,7 @@ impl ScanJobService {
                             bitrate: result.bitrate,
                             streams: &streams,
                             chapters: &chapters,
+                            preserve_external_streams: true,
                         })
                         .collect::<Vec<_>>();
                     if cancellation.load(Ordering::Acquire) {

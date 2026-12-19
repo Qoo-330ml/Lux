@@ -4428,10 +4428,13 @@ async fn media_probe_streams_are_replaced_in_bounded_batches() {
             bitrate: Some(789),
             streams: &streams,
             chapters: &[],
+            preserve_external_streams: false,
         })
         .await
         .expect("save probe result");
-    assert_eq!(database.query_count(), 6);
+    // 1 UPDATE media_sources + 1 DELETE media_streams + 3 batched INSERTs (205 / 75);
+    // empty chapters intentionally preserves existing rows without issuing a chapter DELETE.
+    assert_eq!(database.query_count(), 5);
 
     let stored_indices: Vec<i64> = sqlx::query_scalar(
         "SELECT stream_index FROM media_streams
@@ -4495,6 +4498,7 @@ async fn media_probe_streams_are_replaced_in_bounded_batches() {
                 bitrate: Some(300),
                 streams: &invalid_streams,
                 chapters: &[],
+                preserve_external_streams: false,
             })
             .await
             .is_err()
@@ -4541,10 +4545,12 @@ async fn media_probe_streams_are_replaced_in_bounded_batches() {
             bitrate: None,
             streams: &[],
             chapters: &[],
+            preserve_external_streams: false,
         })
         .await
         .expect("save probe result with no streams");
-    assert_eq!(database.query_count(), 3);
+    // 1 UPDATE media_sources + 1 DELETE media_streams (empty chapters preserves existing rows).
+    assert_eq!(database.query_count(), 2);
     let empty_count: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM media_streams WHERE media_source_id = 'probe-batch-source'",
     )
@@ -4552,6 +4558,158 @@ async fn media_probe_streams_are_replaced_in_bounded_batches() {
     .await
     .expect("empty stream count");
     assert_eq!(empty_count, 0);
+    database.close().await;
+}
+
+#[tokio::test]
+async fn save_media_probe_preserves_and_reindexes_external_subtitles_without_collision() {
+    use crate::storage::{MediaProbeUpdate, MediaStreamUpdate, test_database};
+
+    let (_temp, database) = test_database().await.expect("test database");
+    sqlx::query(
+        "INSERT INTO libraries (id, name, kind)
+         VALUES ('strm-preserve-lib', 'STRM Preserve', 'MOVIE')",
+    )
+    .execute(database.pool())
+    .await
+    .expect("insert library");
+    sqlx::query(
+        "INSERT INTO media_items (
+             id, library_id, item_type, title, sort_title, identification_status
+         ) VALUES (
+             'strm-preserve-item', 'strm-preserve-lib', 'MOVIE',
+             'STRM Movie', 'strm movie', 'LOCAL_CONFIRMED'
+         )",
+    )
+    .execute(database.pool())
+    .await
+    .expect("insert item");
+    sqlx::query(
+        "INSERT INTO media_sources (id, item_id, source_kind, container, probe_status)
+         VALUES ('strm-preserve-source', 'strm-preserve-item', 'STRM_URL', 'strm', 'PENDING')",
+    )
+    .execute(database.pool())
+    .await
+    .expect("insert source");
+
+    // Seed two external subtitles at indexes 2 and 3 (matching an earlier 2-track probe).
+    sqlx::query(
+        "INSERT INTO media_streams (
+             id, media_source_id, stream_index, stream_type, codec, language, external_path, is_external
+         ) VALUES
+             ('ext-1', 'strm-preserve-source', 2, 'SUBTITLE', 'srt', 'zh', 'movie.zh.srt', 1),
+             ('ext-2', 'strm-preserve-source', 3, 'SUBTITLE', 'srt', 'en', 'movie.en.srt', 1)",
+    )
+    .execute(database.pool())
+    .await
+    .expect("seed external subtitles");
+
+    // Re-probe returns 3 embedded streams (0, 1, 2): external indexes [2, 3] must shift up to [3, 4]
+    // without colliding on UNIQUE(media_source_id, stream_index).
+    let embedded_three = [
+        MediaStreamUpdate {
+            stream_index: 0,
+            stream_type: "VIDEO",
+            codec: Some("hevc"),
+            language: None,
+            title: None,
+            details_json: None,
+            external_path: None,
+            is_external: false,
+            is_default: true,
+            is_forced: false,
+        },
+        MediaStreamUpdate {
+            stream_index: 1,
+            stream_type: "AUDIO",
+            codec: Some("aac"),
+            language: Some("eng"),
+            title: None,
+            details_json: None,
+            external_path: None,
+            is_external: false,
+            is_default: true,
+            is_forced: false,
+        },
+        MediaStreamUpdate {
+            stream_index: 2,
+            stream_type: "SUBTITLE",
+            codec: Some("ass"),
+            language: Some("jpn"),
+            title: None,
+            details_json: None,
+            external_path: None,
+            is_external: false,
+            is_default: false,
+            is_forced: false,
+        },
+    ];
+    database
+        .save_media_probe(MediaProbeUpdate {
+            source_id: "strm-preserve-source",
+            container: Some("mkv"),
+            source_size: Some(1024),
+            duration_ticks: Some(10_000_000),
+            bitrate: Some(2_000_000),
+            streams: &embedded_three,
+            chapters: &[],
+            preserve_external_streams: true,
+        })
+        .await
+        .expect("shift external subtitles upward without collision");
+
+    let stored: Vec<(i64, i64, Option<String>)> = sqlx::query_as(
+        "SELECT stream_index, is_external, external_path
+         FROM media_streams
+         WHERE media_source_id = 'strm-preserve-source'
+         ORDER BY stream_index ASC",
+    )
+    .fetch_all(database.pool())
+    .await
+    .expect("read reindexed streams");
+    assert_eq!(
+        stored,
+        vec![
+            (0, 0, None),
+            (1, 0, None),
+            (2, 0, None),
+            (3, 1, Some("movie.zh.srt".to_owned())),
+            (4, 1, Some("movie.en.srt".to_owned())),
+        ]
+    );
+
+    // Re-probe with fewer embedded streams (only index 0): external subtitles shift down [3, 4] -> [1, 2].
+    database
+        .save_media_probe(MediaProbeUpdate {
+            source_id: "strm-preserve-source",
+            container: Some("mkv"),
+            source_size: Some(1024),
+            duration_ticks: Some(10_000_000),
+            bitrate: Some(2_000_000),
+            streams: &embedded_three[..1],
+            chapters: &[],
+            preserve_external_streams: true,
+        })
+        .await
+        .expect("shift external subtitles downward without collision");
+    let shifted_down: Vec<(i64, i64, Option<String>)> = sqlx::query_as(
+        "SELECT stream_index, is_external, external_path
+         FROM media_streams
+         WHERE media_source_id = 'strm-preserve-source'
+         ORDER BY stream_index ASC",
+    )
+    .fetch_all(database.pool())
+    .await
+    .expect("read downward-shifted streams");
+    assert_eq!(
+        shifted_down,
+        vec![
+            (0, 0, None),
+            (1, 1, Some("movie.zh.srt".to_owned())),
+            (2, 1, Some("movie.en.srt".to_owned())),
+        ]
+    );
+
     database.close().await;
 }
 

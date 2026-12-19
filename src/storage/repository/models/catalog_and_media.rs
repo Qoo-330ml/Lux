@@ -878,6 +878,7 @@ pub(crate) struct MediaProbeUpdate<'a> {
     pub(crate) bitrate: Option<i64>,
     pub(crate) streams: &'a [MediaStreamUpdate<'a>],
     pub(crate) chapters: &'a [MediaInfoChapterUpdate],
+    pub(crate) preserve_external_streams: bool,
 }
 
 pub(crate) struct MediaStreamUpdate<'a> {

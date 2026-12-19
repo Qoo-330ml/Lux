@@ -1277,8 +1277,8 @@ async fn progressive_scan_metadata_dispatch_is_atomic_and_deduplicated() {
     assert_eq!(incremental_enabled.scheduled_job_ids.len(), 1);
     assert_eq!(
         database.query_count(),
-        7,
-        "completeness confirmation and schedulable-item lookup should share one page query"
+        8,
+        "completeness confirmation, legacy+snapshot missing lookup, and fill-missing enqueue should stay bounded"
     );
 
     let replay_fingerprint = b"replay-without-new-result";
