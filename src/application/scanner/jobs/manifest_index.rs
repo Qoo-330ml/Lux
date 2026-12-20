@@ -1416,21 +1416,51 @@ impl ScanJobService {
             .await;
         let completed_job = self.database.find_scan_job(&job.id).await?;
         if let Some(completed_job) = completed_job.as_ref() {
-            let removed_count = self
+            let delta_counts = self
                 .database
-                .count_applied_scan_manifest_removals(manifest_id)
+                .summarize_applied_scan_manifest_deltas(manifest_id)
                 .await?;
-            if removed_count > 0 {
+            if delta_counts.removed > 0 {
+                let since = completed_job
+                    .started_at
+                    .unwrap_or(completed_job.created_at)
+                    .saturating_sub(1);
+                let sample_titles = if self.webhooks.is_some() {
+                    self.database
+                        .list_recent_library_removed_titles(&completed_job.library_id, since, 10)
+                        .await
+                        .unwrap_or_default()
+                } else {
+                    Vec::new()
+                };
+                let mut extra = json!({
+                    "removedCount": delta_counts.removed,
+                    "removedSource": "SCAN",
+                });
+                if !sample_titles.is_empty()
+                    && let Some(object) = extra.as_object_mut()
+                {
+                    object.insert("sampleTitles".to_owned(), json!(sample_titles));
+                }
                 self.publish_webhook_event_with_data(
                     completed_job,
                     WebhookEventType::MediaRemoved,
                     None,
-                    json!({ "removedCount": removed_count }),
+                    extra,
                 )
                 .await;
             }
-            self.publish_webhook_event(completed_job, WebhookEventType::ScanCompleted, None)
-                .await;
+            self.publish_webhook_event_with_data(
+                completed_job,
+                WebhookEventType::ScanCompleted,
+                None,
+                json!({
+                    "addedCount": delta_counts.added,
+                    "updatedCount": delta_counts.updated,
+                    "removedCount": delta_counts.removed,
+                }),
+            )
+            .await;
         }
         self.clear_cancellation_flag(&job.id);
         if let Some(home) = &self.home {

@@ -786,4 +786,53 @@ impl Database {
         .await
         .map_err(self.sqlx_err())
     }
+
+    pub(crate) async fn summarize_metadata_reidentify_job_failures(
+        &self,
+        job_id: &str,
+        sample_limit: i64,
+    ) -> Result<(i64, Vec<String>), StorageError> {
+        let failed_count: i64 = self
+            .query_scalar(
+                "SELECT COUNT(*) FROM metadata_reidentify_job_items
+                 WHERE job_id = ? AND status = 'FAILED'",
+            )
+            .bind(job_id)
+            .fetch_one(&self.pool)
+            .await
+            .map_err(self.sqlx_err())?;
+        if failed_count <= 0 {
+            return Ok((0, Vec::new()));
+        }
+        let rows = self
+            .query(
+                "SELECT mi.title, mi.production_year
+                 FROM metadata_reidentify_job_items ji
+                 JOIN media_items mi ON mi.id = ji.item_id
+                 WHERE ji.job_id = ? AND ji.status = 'FAILED'
+                 ORDER BY ji.updated_at DESC, ji.item_id DESC
+                 LIMIT ?",
+            )
+            .bind(job_id)
+            .bind(sample_limit.clamp(1, 10))
+            .fetch_all(&self.pool)
+            .await
+            .map_err(self.sqlx_err())?;
+        let samples = rows
+            .into_iter()
+            .filter_map(|row| {
+                let title: String = row.get("title");
+                let title = title.trim();
+                if title.is_empty() {
+                    return None;
+                }
+                let year: Option<i64> = row.get("production_year");
+                match year.filter(|year| *year > 0) {
+                    Some(year) => Some(format!("{title}（{year}）")),
+                    None => Some(title.to_owned()),
+                }
+            })
+            .collect();
+        Ok((failed_count, samples))
+    }
 }

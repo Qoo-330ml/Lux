@@ -147,7 +147,9 @@ RFC 3339 UTC，小数部分 7 位，例如 `2026-11-02T08:17:51.7612127Z`。Lux 
 
 已补充 `Item.MediaStreams` 与 `PlaybackInfo.MediaSource`：流详情复用 Emby API 的流 DTO，媒体源提供 `Container`、`Size`、`Bitrate`、`RunTimeTicks`、`Path`，不包含外部地址或签名 URL。
 
-未完成：`Session.Id`，暂停/继续/进度文案，媒体库与扫描、系统事件文案。
+已补充（2026-12-20）：`Session.Id`、`Session.DeviceId`、`PlaybackInfo.PlayedToCompletion`、`playback.unpause`（暂停恢复播放）、`system.webhooktest`（测试通知）、`Severity` 错误级别映射（扫描/任务失败为 `Error`）、媒体库新增/移除 Emby 文案与清单摘要，以及剧集播放的 `Item.SeriesName`/`SeasonName`/`IndexNumber`/`ParentIndexNumber`/`Container`/`Size`/`Bitrate`/`CommunityRating`。
+
+未完成：`TranscodingInfo`（依赖转码状态字段细化）。
 
 ## 文案来源（服务端资源，2026-11-02 核对）
 

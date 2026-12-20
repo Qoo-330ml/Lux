@@ -275,14 +275,23 @@ fn playback_display_fields_are_whitelisted_without_exposing_paths() {
             "itemTitle": "第二集",
             "seriesTitle": "示例剧集",
             "seasonNumber": 2,
+            "episodeNumber": 5,
             "seriesSeasonCount": 2,
+            "libraryName": "剧集库",
             "userName": "alice",
-            "positionTicks": 4_000,
-            "durationTicks": 10_000,
+            "positionTicks": 10_800_000_000_i64,
+            "durationTicks": 27_000_000_000_i64,
             "container": "mkv",
+            "videoResolution": "4K",
+            "videoCodec": "HEVC",
+            "videoRange": "HDR10",
+            "audioCodec": "EAC3",
+            "audioChannels": "5.1",
+            "subtitleSummary": "简体中文 (ASS)",
             "size": 7_690_000_000_i64,
             "bitrate": 4_980_000_i64,
             "playMethod": "DirectStream",
+            "playedToCompletion": false,
             "overview": "Amid nerves, crushes and big reveals.",
             "remoteIp": "122.96.10.20",
             "resumed": true,
@@ -294,7 +303,9 @@ fn playback_display_fields_are_whitelisted_without_exposing_paths() {
     assert_eq!(payload["itemTitle"], "第二集");
     assert_eq!(payload["seriesTitle"], "示例剧集");
     assert_eq!(payload["seasonNumber"], 2);
+    assert_eq!(payload["episodeNumber"], 5);
     assert_eq!(payload["seriesSeasonCount"], 2);
+    assert_eq!(payload["libraryName"], "剧集库");
     assert_eq!(payload["userName"], "alice");
     assert_eq!(payload["container"], "mkv");
     assert_eq!(payload["size"], 7_690_000_000_i64);
@@ -304,10 +315,13 @@ fn playback_display_fields_are_whitelisted_without_exposing_paths() {
     assert_eq!(payload["remoteIp"], "122.96.10.20");
     assert_eq!(payload["resumed"], true);
     assert_eq!(payload["source"], "lux");
-    assert_eq!(payload["title"], "alice停止播放 示例剧集 · 第2季 · 第二集");
+    assert_eq!(
+        payload["title"],
+        "alice停止播放 示例剧集 · 第2季 第5集 · 第二集"
+    );
     assert_eq!(
         payload["content"],
-        "●●●●●●●●○○○○○○○○○○○○40.00%\nMKV · 直接串流\n大小：7.69GB · 4.98Mbps\nIP：122.96.10.20\n简介：Amid nerves, crushes and big reveals."
+        "●●●●○○○○○○ 40.0% · 18:00 / 45:00\nMKV · 直接串流 · 4K HEVC HDR10 · EAC3 5.1\n字幕：简体中文 (ASS)\n大小：7.69GB · 4.98Mbps\n媒体库：剧集库\nIP：122.96.10.20\n简介：Amid nerves, crushes and big reveals."
     );
     assert_eq!(payload["body"], payload["content"]);
     assert_eq!(payload["timestamp"], "2023-11-14T22:13:20Z");
@@ -316,7 +330,44 @@ fn playback_display_fields_are_whitelisted_without_exposing_paths() {
 }
 
 #[test]
-fn scan_display_fields_include_human_readable_summary_and_duration() {
+fn playback_started_includes_media_specs_ip_and_overview() {
+    let payload = build_event_payload(
+        "server-1",
+        "event-playback-start-rich",
+        WebhookEventType::PlaybackStarted,
+        1_700_000_000,
+        json!({
+            "itemId": "item-1",
+            "itemTitle": "盗梦空间",
+            "productionYear": 2010,
+            "libraryName": "电影库",
+            "userName": "alice",
+            "positionTicks": 0,
+            "durationTicks": 88_800_000_000_i64,
+            "container": "mkv",
+            "videoResolution": "4K",
+            "videoCodec": "HEVC",
+            "audioCodec": "TRUEHD",
+            "audioChannels": "7.1",
+            "size": 52_400_000_000_i64,
+            "bitrate": 48_000_000_i64,
+            "playMethod": "DirectPlay",
+            "client": "Infuse",
+            "deviceName": "Apple TV",
+            "remoteIp": "192.0.2.10",
+            "overview": "梦中梦的盗窃行动。"
+        }),
+    )
+    .expect("playback start payload should be accepted");
+    assert_eq!(payload["title"], "alice开始播放 盗梦空间（2010）");
+    assert_eq!(
+        payload["content"],
+        "○○○○○○○○○○ 0.0% · 00:00 / 2:28:00\nMKV · 直接播放 · 4K HEVC · TRUEHD 7.1\n大小：52.4GB · 48Mbps\n媒体库：电影库\n设备：Infuse · Apple TV\nIP：192.0.2.10\n简介：梦中梦的盗窃行动。"
+    );
+}
+
+#[test]
+fn scan_display_fields_include_human_readable_summary_changes_and_duration() {
     let payload = build_event_payload(
         "server-1",
         "event-scan-display",
@@ -329,6 +380,9 @@ fn scan_display_fields_include_human_readable_summary_and_duration() {
             "status": "COMPLETED",
             "processedCount": 12_480,
             "totalCount": 12_480,
+            "addedCount": 12,
+            "updatedCount": 3,
+            "removedCount": 1,
             "durationSeconds": 3_661,
         }),
     )
@@ -336,7 +390,7 @@ fn scan_display_fields_include_human_readable_summary_and_duration() {
     assert_eq!(payload["title"], "电影库扫描完成");
     assert_eq!(
         payload["content"],
-        "扫描已完成\n媒体库：电影库\n任务：全量校验\n处理：12,480 / 12,480 项\n状态：已完成\n总耗时：1小时1分1秒"
+        "扫描已完成\n媒体库：电影库\n任务：全量校验\n处理：12,480 / 12,480 项\n变更：新增 12 · 更新 3 · 移除 1\n状态：已完成\n总耗时：1小时1分1秒"
     );
     assert_eq!(payload["body"], payload["content"]);
     assert_eq!(payload["libraryName"], "电影库");
@@ -344,7 +398,7 @@ fn scan_display_fields_include_human_readable_summary_and_duration() {
 }
 
 #[test]
-fn media_added_display_fields_include_scan_context() {
+fn media_added_display_fields_include_sample_titles_and_scan_context() {
     let payload = build_event_payload(
         "server-1",
         "event-media-added-display",
@@ -355,22 +409,23 @@ fn media_added_display_fields_include_scan_context() {
             "jobType": "RECONCILE_LIBRARY",
             "status": "COMPLETED",
             "addedCount": 3,
+            "sampleTitles": ["盗梦空间（2010）", "星际穿越（2014）"],
             "processedCount": 12_480,
             "totalCount": 12_480,
             "durationSeconds": 3_661,
         }),
     )
     .expect("media added payload should be accepted");
-    assert_eq!(payload["title"], "电影库新增媒体");
+    assert_eq!(payload["title"], "电影库新增 3 个媒体");
     assert_eq!(
         payload["content"],
-        "新增媒体：3 个\n媒体库：电影库\n任务：全量校验\n处理：12,480 / 12,480 项\n状态：已完成\n总耗时：1小时1分1秒"
+        "新增媒体：3 个\n新增清单：\n· 盗梦空间（2010）\n· 星际穿越（2014）\n· … 等共 3 项\n媒体库：电影库\n任务：全量校验\n处理：12,480 / 12,480 项\n状态：已完成\n总耗时：1小时1分1秒"
     );
     assert_eq!(payload["body"], payload["content"]);
 }
 
 #[test]
-fn media_removed_display_fields_identify_item_and_file_count() {
+fn media_removed_display_fields_identify_item_source_and_file_count() {
     let payload = build_event_payload(
         "server-1",
         "event-media-removed-display",
@@ -379,22 +434,25 @@ fn media_removed_display_fields_identify_item_and_file_count() {
         json!({
             "itemId": "item-1",
             "itemTitle": "示例电影",
+            "itemType": "MOVIE",
+            "productionYear": 2024,
             "libraryName": "电影库",
+            "removedSource": "MANUAL",
             "removedCount": 1,
             "deletedFileCount": 3,
         }),
     )
     .expect("media removed payload should be accepted");
-    assert_eq!(payload["title"], "示例电影已移除");
+    assert_eq!(payload["title"], "示例电影（2024）已移除");
     assert_eq!(
         payload["content"],
-        "媒体已移除\n媒体库：电影库\n移除媒体：1 个\n删除文件：3 个"
+        "媒体已移除（手动删除）\n媒体库：电影库\n类型：电影\n移除媒体：1 个\n删除文件：3 个"
     );
     assert_eq!(payload["body"], payload["content"]);
 }
 
 #[test]
-fn metadata_updated_display_fields_include_item_and_refresh_mode() {
+fn metadata_updated_display_fields_include_match_details_and_overview() {
     let payload = build_event_payload(
         "server-1",
         "event-metadata-updated-display",
@@ -403,6 +461,12 @@ fn metadata_updated_display_fields_include_item_and_refresh_mode() {
         json!({
             "itemId": "item-1",
             "itemTitle": "示例电影",
+            "itemType": "MOVIE",
+            "productionYear": 2024,
+            "rating": 8.4,
+            "identificationStatus": "IDENTIFIED",
+            "providerSummary": "TMDb 27205 · IMDb tt1375666",
+            "overview": "一部关于梦境与潜意识的科幻影片。",
             "libraryName": "电影库",
             "mode": "FILL_MISSING",
             "status": "COMPLETED",
@@ -410,16 +474,16 @@ fn metadata_updated_display_fields_include_item_and_refresh_mode() {
         }),
     )
     .expect("metadata updated payload should be accepted");
-    assert_eq!(payload["title"], "示例电影元数据已更新");
+    assert_eq!(payload["title"], "示例电影（2024）元数据已更新");
     assert_eq!(
         payload["content"],
-        "元数据已更新\n媒体库：电影库\n模式：补全缺失\n状态：已完成\n候选：1 个"
+        "元数据已更新\n媒体库：电影库\n媒体：电影 · 2024 · 评分 8.4\n匹配：已识别 · TMDb 27205 · IMDb tt1375666\n模式：补全缺失\n状态：已完成\n候选：1 个\n简介：一部关于梦境与潜意识的科幻影片。"
     );
     assert_eq!(payload["body"], payload["content"]);
 }
 
 #[test]
-fn job_failed_display_fields_translate_task_error_and_progress() {
+fn job_failed_display_fields_translate_task_error_progress_and_samples() {
     let payload = build_event_payload(
         "server-1",
         "event-job-failed-display",
@@ -432,6 +496,8 @@ fn job_failed_display_fields_translate_task_error_and_progress() {
             "status": "FAILED",
             "processedCount": 8,
             "totalCount": 12,
+            "failedCount": 4,
+            "failedSamples": ["电影A", "电影B"],
             "durationSeconds": 125,
             "errorCode": "ITEM_FAILED",
         }),
@@ -440,7 +506,7 @@ fn job_failed_display_fields_translate_task_error_and_progress() {
     assert_eq!(payload["title"], "电影库元数据刷新失败");
     assert_eq!(
         payload["content"],
-        "任务执行失败\n媒体库：电影库\n任务：元数据刷新\n模式：刷新全部\n处理：8 / 12 项\n状态：失败\n总耗时：2分5秒\n错误：媒体项目处理失败（ITEM_FAILED）"
+        "任务执行失败\n媒体库：电影库\n任务：元数据刷新\n模式：刷新全部\n处理：8 / 12 项\n失败：4 项\n失败条目：\n· 电影A\n· 电影B\n状态：失败\n总耗时：2分5秒\n错误：媒体项目处理失败（ITEM_FAILED）"
     );
     assert_eq!(payload["body"], payload["content"]);
 }
@@ -464,8 +530,8 @@ fn job_test_notification_has_a_meaningful_display() {
 }
 
 #[test]
-fn playback_remote_ip_is_only_allowed_for_stop_events() {
-    let payload = build_event_payload(
+fn playback_remote_ip_is_allowed_for_playback_events_and_blocked_for_non_playback() {
+    let playback = build_event_payload(
         "server-1",
         "event-playback-start",
         WebhookEventType::PlaybackStarted,
@@ -473,7 +539,17 @@ fn playback_remote_ip_is_only_allowed_for_stop_events() {
         json!({"itemId": "item-1", "remoteIp": "122.96.10.20"}),
     )
     .expect("playback payload should be accepted");
-    assert!(payload.get("remoteIp").is_none());
+    assert_eq!(playback["remoteIp"], "122.96.10.20");
+
+    let non_playback = build_event_payload(
+        "server-1",
+        "event-scan",
+        WebhookEventType::ScanCompleted,
+        1_700_000_000,
+        json!({"libraryId": "library-1", "remoteIp": "122.96.10.20"}),
+    )
+    .expect("scan payload should be accepted");
+    assert!(non_playback.get("remoteIp").is_none());
 }
 
 #[test]
@@ -739,10 +815,14 @@ fn emby_playback_stop_title_follows_emby_wording() {
             "itemType": "EPISODE",
             "itemName": "第一集",
             "seriesTitle": "示例剧",
+            "seasonNumber": 2,
+            "episodeNumber": 3,
             "userName": "alice",
             "serverName": "Lux 服务器",
             "playSessionId": "session-1",
-            "positionTicks": 42,
+            "deviceId": "dev-1",
+            "positionTicks": 9_500,
+            "durationTicks": 10_000,
             "deviceName": "Chrome",
             "remoteIp": "192.0.2.10"
         }),
@@ -751,6 +831,83 @@ fn emby_playback_stop_title_follows_emby_wording() {
     assert_eq!(payload["Event"], "playback.stop");
     assert_eq!(payload["Title"], "Chrome 上 alice 已停止播放 第一集");
     assert_eq!(payload["Item"]["Type"], "Episode");
+    assert_eq!(payload["Item"]["SeriesName"], "示例剧");
+    assert_eq!(payload["Item"]["SeasonName"], "Season 2");
+    assert_eq!(payload["Item"]["IndexNumber"], 3);
+    assert_eq!(payload["Item"]["ParentIndexNumber"], 2);
+    assert_eq!(payload["Session"]["Id"], "session-1");
+    assert_eq!(payload["Session"]["DeviceId"], "dev-1");
+    assert_eq!(payload["PlaybackInfo"]["PlayedToCompletion"], true);
+}
+
+#[test]
+fn emby_playback_unpause_test_and_library_events_match_emby_contract() {
+    let unpause = build_event_payload_for_format(
+        "server-1",
+        "event-emby-unpause",
+        WebhookEventType::PlaybackStarted,
+        1_700_000_000,
+        WebhookPayloadFormat::Emby,
+        json!({
+            "itemId": "item-1",
+            "itemTitle": "示例电影",
+            "userName": "alice",
+            "deviceName": "Chrome",
+            "resumed": true,
+            "playSessionId": "session-1",
+        }),
+    )
+    .expect("Emby unpause payload should be accepted");
+    assert_eq!(unpause["Event"], "playback.unpause");
+    assert_eq!(unpause["Title"], "Chrome 上 alice 已恢复播放 示例电影");
+    assert!(unpause["Description"].is_null());
+
+    let test_event = build_event_payload_for_format(
+        "server-1",
+        "event-emby-test",
+        WebhookEventType::JobFailed,
+        1_700_000_000,
+        WebhookPayloadFormat::Emby,
+        json!({"test": true}),
+    )
+    .expect("Emby test payload should be accepted");
+    assert_eq!(test_event["Event"], "system.webhooktest");
+    assert_eq!(test_event["Title"], "Test Notification");
+    assert_eq!(test_event["Description"], "Test Notification Description");
+    assert_eq!(test_event["Severity"], "Info");
+
+    let added = build_event_payload_for_format(
+        "server-1",
+        "event-emby-added",
+        WebhookEventType::MediaAdded,
+        1_700_000_000,
+        WebhookPayloadFormat::Emby,
+        json!({
+            "serverName": "Lux 主服",
+            "libraryName": "电影库",
+            "addedCount": 2,
+            "sampleTitles": ["盗梦空间（2010）", "星际穿越（2014）"],
+        }),
+    )
+    .expect("Emby media added payload should be accepted");
+    assert_eq!(added["Event"], "library.new");
+    assert_eq!(added["Title"], "Lux 主服 上已添加了 2 项到 电影库");
+    assert!(
+        added["Description"]
+            .as_str()
+            .is_some_and(|text| text.contains("盗梦空间（2010）"))
+    );
+
+    let failed = build_event_payload_for_format(
+        "server-1",
+        "event-emby-failed",
+        WebhookEventType::ScanFailed,
+        1_700_000_000,
+        WebhookPayloadFormat::Emby,
+        json!({"libraryName": "电影库", "errorCode": "SCAN_IO"}),
+    )
+    .expect("Emby scan failed payload should be accepted");
+    assert_eq!(failed["Severity"], "Error");
 }
 
 #[test]
@@ -771,7 +928,7 @@ fn external_provider_receives_an_envelope_with_data_separated() {
     assert_eq!(envelope["data"]["libraryId"], "library-1");
     assert_eq!(envelope["data"]["addedCount"], 2);
     assert_eq!(envelope["data"]["source"], "lux");
-    assert_eq!(envelope["data"]["title"], "新增媒体");
+    assert_eq!(envelope["data"]["title"], "新增 2 个媒体");
     assert_eq!(
         envelope["data"]["content"],
         "新增媒体：2 个\n媒体库：library-1"

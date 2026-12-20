@@ -564,6 +564,15 @@ pub(in super::super) async fn handle_emby_playback_event(
                 .await;
             }
             if let Some(event_type) = webhook_event {
+                let played_to_completion =
+                    (event_type == WebhookEventType::PlaybackStopped).then(|| {
+                        effects.is_played_changed
+                            || duration_ticks.is_some_and(|duration| {
+                                duration > 0
+                                    && request.position_ticks.saturating_mul(10)
+                                        >= duration.saturating_mul(9)
+                            })
+                    });
                 publish_playback_webhook(
                     &state,
                     event_type,
@@ -571,6 +580,7 @@ pub(in super::super) async fn handle_emby_playback_event(
                     &internal_item_id,
                     media_source_id.as_deref(),
                     &play_session_id,
+                    Some(device_id.as_str()),
                     state_name,
                     request.position_ticks,
                     duration_ticks,
@@ -584,6 +594,7 @@ pub(in super::super) async fn handle_emby_playback_event(
                     request.play_method.as_deref(),
                     activity_remote_ip,
                     resumed,
+                    played_to_completion,
                 )
                 .await;
             }
@@ -749,14 +760,23 @@ struct PlaybackNotificationContext {
     item_title: Option<String>,
     series_title: Option<String>,
     season_number: Option<i64>,
+    episode_number: Option<i64>,
     series_season_count: Option<i64>,
+    library_name: Option<String>,
     container: Option<String>,
+    video_resolution: Option<String>,
+    video_codec: Option<String>,
+    video_range: Option<String>,
+    audio_codec: Option<String>,
+    audio_channels: Option<String>,
+    subtitle_summary: Option<String>,
     size: Option<i64>,
     bitrate: Option<i64>,
     overview: Option<String>,
     play_method: Option<String>,
     item_type: Option<String>,
     production_year: Option<i64>,
+    rating: Option<f64>,
     runtime_ticks: Option<i64>,
     provider_ids: Option<serde_json::Map<String, Value>>,
     item_path: Option<String>,
@@ -809,6 +829,15 @@ async fn playback_notification_context(
         })
         .flatten()
         .and_then(|title| bounded_playback_text(Some(title)));
+    let library_name = match item.library_id.parse::<crate::domain::ids::LibraryId>() {
+        Ok(library_id) => state
+            .libraries()
+            .get_library(library_id)
+            .await
+            .ok()
+            .and_then(|library| bounded_playback_text(Some(&library.name))),
+        Err(_) => None,
+    };
     let location = match source {
         Some(source) => state
             .database()
@@ -821,14 +850,26 @@ async fn playback_notification_context(
     let (item_path, file_name) = location
         .map(|(root, relative_path)| local_item_path(&root, &relative_path))
         .unwrap_or((None, None));
+    let (video_resolution, video_codec, video_range, audio_codec, audio_channels, subtitle_summary) =
+        source
+            .map(extract_playback_stream_specs)
+            .unwrap_or_default();
     PlaybackNotificationContext {
         item_title: bounded_playback_text(Some(&item.title)),
         series_title,
         season_number: item.season_number.filter(|number| *number >= 0),
+        episode_number: item.episode_number.filter(|number| *number > 0),
         series_season_count: series
             .and_then(|series| series.season_count)
             .filter(|count| *count > 0),
+        library_name,
         container: source.and_then(|source| bounded_playback_text(source.container.as_deref())),
+        video_resolution,
+        video_codec,
+        video_range,
+        audio_codec,
+        audio_channels,
+        subtitle_summary,
         size: source.and_then(|source| source.size.filter(|value| *value >= 0)),
         bitrate: source.and_then(|source| source.bitrate.filter(|value| *value >= 0)),
         overview: bounded_playback_overview(item.overview.as_deref()),
@@ -838,6 +879,9 @@ async fn playback_notification_context(
         media_source: source.map(|source| playback_media_source_json(item_id, source)),
         item_type: bounded_playback_text(Some(&item.item_type)),
         production_year: item.production_year.filter(|value| *value > 0),
+        rating: item
+            .rating
+            .filter(|value| value.is_finite() && *value > 0.0),
         runtime_ticks: item.runtime_ticks.filter(|value| *value >= 0),
         provider_ids: (!item.provider_ids.is_empty()).then(|| {
             item.provider_ids
@@ -845,6 +889,236 @@ async fn playback_notification_context(
                 .map(|(key, value)| (key.clone(), json!(value)))
                 .collect()
         }),
+    }
+}
+
+type PlaybackStreamSpecs = (
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+);
+
+fn extract_playback_stream_specs(
+    source: &crate::application::catalog::CatalogSource,
+) -> PlaybackStreamSpecs {
+    let video = source
+        .streams
+        .iter()
+        .find(|stream| stream.stream_type.eq_ignore_ascii_case("video"));
+    let audio = source
+        .streams
+        .iter()
+        .find(|stream| stream.stream_type.eq_ignore_ascii_case("audio") && stream.is_default)
+        .or_else(|| {
+            source
+                .streams
+                .iter()
+                .find(|stream| stream.stream_type.eq_ignore_ascii_case("audio"))
+        });
+    let subtitle = source.streams.iter().find(|stream| {
+        stream.stream_type.eq_ignore_ascii_case("subtitle")
+            && (stream.is_default || stream.is_forced)
+    });
+
+    let video_resolution = video
+        .and_then(format_video_resolution)
+        .or_else(|| bounded_playback_text(source.quality_label.as_deref()));
+    let video_codec = video
+        .and_then(|stream| stream.codec.as_deref())
+        .and_then(normalize_video_codec);
+    let video_range = video.and_then(format_video_range);
+    let audio_codec = audio
+        .and_then(|stream| stream.codec.as_deref())
+        .and_then(normalize_audio_codec);
+    let audio_channels = audio.and_then(format_audio_channels);
+    let subtitle_summary = subtitle.and_then(format_subtitle_summary);
+
+    (
+        video_resolution,
+        video_codec,
+        video_range,
+        audio_codec,
+        audio_channels,
+        subtitle_summary,
+    )
+}
+
+fn stream_detail_i64(
+    stream: &crate::application::catalog::CatalogStream,
+    keys: &[&str],
+) -> Option<i64> {
+    keys.iter().find_map(|key| {
+        stream.details.get(*key).and_then(|value| {
+            value
+                .as_i64()
+                .or_else(|| value.as_str().and_then(|text| text.trim().parse().ok()))
+        })
+    })
+}
+
+fn stream_detail_str<'a>(
+    stream: &'a crate::application::catalog::CatalogStream,
+    keys: &[&str],
+) -> Option<&'a str> {
+    keys.iter().find_map(|key| {
+        stream
+            .details
+            .get(*key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+    })
+}
+
+fn format_video_resolution(stream: &crate::application::catalog::CatalogStream) -> Option<String> {
+    let width = stream_detail_i64(stream, &["Width", "width"]).unwrap_or(0);
+    let height = stream_detail_i64(stream, &["Height", "height"]).unwrap_or(0);
+    if height <= 0 && width <= 0 {
+        return None;
+    }
+    let label = if height >= 2100 || width >= 3800 {
+        "4K".to_owned()
+    } else if height >= 1400 || width >= 2500 {
+        "1440P".to_owned()
+    } else if height >= 1000 || width >= 1900 {
+        "1080P".to_owned()
+    } else if height >= 700 || width >= 1200 {
+        "720P".to_owned()
+    } else if height >= 460 {
+        "480P".to_owned()
+    } else if height > 0 {
+        format!("{height}P")
+    } else {
+        format!("{width}px")
+    };
+    Some(label)
+}
+
+fn normalize_video_codec(codec: &str) -> Option<String> {
+    let trimmed = codec.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let label = match trimmed.to_ascii_lowercase().as_str() {
+        "hevc" | "h265" | "h.265" => "HEVC".to_owned(),
+        "h264" | "h.264" | "avc" => "H.264".to_owned(),
+        "av1" => "AV1".to_owned(),
+        "vp9" => "VP9".to_owned(),
+        "mpeg2video" => "MPEG2".to_owned(),
+        _ => trimmed.to_ascii_uppercase(),
+    };
+    Some(label)
+}
+
+fn format_video_range(stream: &crate::application::catalog::CatalogStream) -> Option<String> {
+    let raw = stream_detail_str(
+        stream,
+        &[
+            "VideoRangeType",
+            "videoRangeType",
+            "ExtendedVideoType",
+            "VideoRange",
+            "videoRange",
+        ],
+    )?;
+    let lower = raw.to_ascii_lowercase();
+    if lower == "sdr" || lower == "none" || lower == "unknown" {
+        return None;
+    }
+    if lower.contains("dovi") || lower.contains("dolby") {
+        if lower.contains("hdr10") {
+            return Some("DV/HDR10".to_owned());
+        }
+        return Some("Dolby Vision".to_owned());
+    }
+    if lower.contains("hdr10+") || lower.contains("hdr10plus") {
+        return Some("HDR10+".to_owned());
+    }
+    if lower.contains("hdr10") {
+        return Some("HDR10".to_owned());
+    }
+    if lower.contains("hlg") {
+        return Some("HLG".to_owned());
+    }
+    if lower.contains("hdr") {
+        return Some("HDR".to_owned());
+    }
+    None
+}
+
+fn normalize_audio_codec(codec: &str) -> Option<String> {
+    let trimmed = codec.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let label = match trimmed.to_ascii_lowercase().as_str() {
+        "eac3" | "ec-3" | "e-ac-3" => "EAC3".to_owned(),
+        "ac3" | "ac-3" => "AC3".to_owned(),
+        "truehd" => "TrueHD".to_owned(),
+        "dts" | "dca" => "DTS".to_owned(),
+        "aac" => "AAC".to_owned(),
+        "flac" => "FLAC".to_owned(),
+        "opus" => "Opus".to_owned(),
+        "mp3" => "MP3".to_owned(),
+        _ => trimmed.to_ascii_uppercase(),
+    };
+    Some(label)
+}
+
+fn format_audio_channels(stream: &crate::application::catalog::CatalogStream) -> Option<String> {
+    if let Some(layout) = stream_detail_str(stream, &["ChannelLayout", "channelLayout"]) {
+        let normalized = match layout.to_ascii_lowercase().as_str() {
+            "stereo" => "2.0".to_owned(),
+            "mono" => "1.0".to_owned(),
+            other => other.trim_end_matches("(side)").trim().to_owned(),
+        };
+        if !normalized.is_empty() {
+            return Some(normalized);
+        }
+    }
+    let channels = stream_detail_i64(stream, &["Channels", "channels"])?;
+    match channels {
+        8 => Some("7.1".to_owned()),
+        6 => Some("5.1".to_owned()),
+        2 => Some("2.0".to_owned()),
+        1 => Some("1.0".to_owned()),
+        n if n > 0 => Some(format!("{n}ch")),
+        _ => None,
+    }
+}
+
+fn format_subtitle_summary(stream: &crate::application::catalog::CatalogStream) -> Option<String> {
+    let label = stream
+        .title
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .or_else(|| {
+            stream
+                .language
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+        });
+    let codec = stream
+        .codec
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(|value| match value.to_ascii_lowercase().as_str() {
+            "subrip" => "SRT".to_owned(),
+            "hdmv_pgs_subtitle" => "PGS".to_owned(),
+            "webvtt" => "VTT".to_owned(),
+            _ => value.to_ascii_uppercase(),
+        });
+    match (label, codec) {
+        (Some(label), Some(codec)) => bounded_playback_text(Some(&format!("{label} ({codec})"))),
+        (Some(label), None) => bounded_playback_text(Some(label)),
+        (None, Some(codec)) => Some(codec),
+        (None, None) => None,
     }
 }
 
@@ -902,8 +1176,11 @@ fn default_play_method(source_kind: &str) -> &'static str {
 }
 
 fn bounded_playback_overview(value: Option<&str>) -> Option<String> {
-    let value = value?.trim();
-    (!value.is_empty() && value.chars().count() <= 512).then(|| value.to_owned())
+    let trimmed = value?.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    Some(crate::application::notification_template::bounded_display_text(trimmed))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -914,6 +1191,7 @@ pub(in super::super) async fn publish_playback_webhook(
     item_id: &str,
     media_source_id: Option<&str>,
     play_session_id: &str,
+    device_id: Option<&str>,
     state_name: &str,
     position_ticks: i64,
     duration_ticks: Option<i64>,
@@ -927,6 +1205,7 @@ pub(in super::super) async fn publish_playback_webhook(
     requested_play_method: Option<&str>,
     remote_ip: Option<&str>,
     resumed: bool,
+    played_to_completion: Option<bool>,
 ) {
     let Some(webhooks) = state.webhooks() else {
         return;
@@ -952,40 +1231,91 @@ pub(in super::super) async fn publish_playback_webhook(
         requested_play_method,
     )
     .await;
-    let data = json!({
-        "itemId": emby_public_id(item_id),
-        "itemType": context.item_type,
-        "productionYear": context.production_year,
-        "runtimeTicks": context.runtime_ticks,
-        "providerIds": context.provider_ids,
-        "itemPath": context.item_path,
-        "fileName": context.file_name,
-        "mediaSource": context.media_source,
-        "itemTitle": context.item_title,
-        "seriesTitle": context.series_title,
-        "seasonNumber": context.season_number,
-        "seriesSeasonCount": context.series_season_count,
-        "userId": user_id,
-        "userName": bounded_playback_text(Some(user_name)),
-        "serverName": server_name,
-        "mediaSourceId": media_source_id,
-        "playSessionId": play_session_id,
-        "state": state_name,
-        "positionTicks": position_ticks,
-        "durationTicks": duration_ticks,
-        "isPaused": is_paused,
-        "container": context.container,
-        "size": context.size,
-        "bitrate": context.bitrate,
-        "overview": context.overview,
-        "playMethod": context.play_method,
-        "remoteIp": remote_ip.map(str::to_owned),
-        "resumed": resumed,
-        "client": bounded_playback_text(client),
-        "deviceName": bounded_playback_text(device_name),
-        "deviceType": bounded_playback_text(device_type),
-        "clientVersion": bounded_playback_text(client_version),
+    let item_name_parent = context.season_number.map(|number| {
+        if number == 0 {
+            "Specials".to_owned()
+        } else {
+            format!("Season {number}")
+        }
     });
+    let mut data_map = serde_json::Map::new();
+    data_map.insert("itemId".to_owned(), json!(emby_public_id(item_id)));
+    data_map.insert("itemType".to_owned(), json!(context.item_type));
+    data_map.insert("itemName".to_owned(), json!(context.item_title));
+    data_map.insert("itemNameParent".to_owned(), json!(item_name_parent));
+    data_map.insert(
+        "itemNameGrandparent".to_owned(),
+        json!(context.series_title),
+    );
+    data_map.insert("indexNumber".to_owned(), json!(context.episode_number));
+    data_map.insert("parentIndexNumber".to_owned(), json!(context.season_number));
+    data_map.insert("productionYear".to_owned(), json!(context.production_year));
+    data_map.insert("rating".to_owned(), json!(context.rating));
+    data_map.insert("runtimeTicks".to_owned(), json!(context.runtime_ticks));
+    data_map.insert("providerIds".to_owned(), json!(context.provider_ids));
+    data_map.insert("itemPath".to_owned(), json!(context.item_path));
+    data_map.insert("fileName".to_owned(), json!(context.file_name));
+    data_map.insert("mediaSource".to_owned(), json!(context.media_source));
+    data_map.insert("itemTitle".to_owned(), json!(context.item_title));
+    data_map.insert("seriesTitle".to_owned(), json!(context.series_title));
+    data_map.insert("seasonNumber".to_owned(), json!(context.season_number));
+    data_map.insert("episodeNumber".to_owned(), json!(context.episode_number));
+    data_map.insert(
+        "seriesSeasonCount".to_owned(),
+        json!(context.series_season_count),
+    );
+    data_map.insert("libraryName".to_owned(), json!(context.library_name));
+    data_map.insert("userId".to_owned(), json!(user_id));
+    data_map.insert(
+        "userName".to_owned(),
+        json!(bounded_playback_text(Some(user_name))),
+    );
+    data_map.insert("serverName".to_owned(), json!(server_name));
+    data_map.insert("mediaSourceId".to_owned(), json!(media_source_id));
+    data_map.insert("playSessionId".to_owned(), json!(play_session_id));
+    data_map.insert("sessionId".to_owned(), json!(play_session_id));
+    data_map.insert(
+        "deviceId".to_owned(),
+        json!(bounded_playback_text(device_id)),
+    );
+    data_map.insert("state".to_owned(), json!(state_name));
+    data_map.insert("positionTicks".to_owned(), json!(position_ticks));
+    data_map.insert("durationTicks".to_owned(), json!(duration_ticks));
+    data_map.insert("isPaused".to_owned(), json!(is_paused));
+    data_map.insert("playedToCompletion".to_owned(), json!(played_to_completion));
+    data_map.insert("container".to_owned(), json!(context.container));
+    data_map.insert(
+        "videoResolution".to_owned(),
+        json!(context.video_resolution),
+    );
+    data_map.insert("videoCodec".to_owned(), json!(context.video_codec));
+    data_map.insert("videoRange".to_owned(), json!(context.video_range));
+    data_map.insert("audioCodec".to_owned(), json!(context.audio_codec));
+    data_map.insert("audioChannels".to_owned(), json!(context.audio_channels));
+    data_map.insert(
+        "subtitleSummary".to_owned(),
+        json!(context.subtitle_summary),
+    );
+    data_map.insert("size".to_owned(), json!(context.size));
+    data_map.insert("bitrate".to_owned(), json!(context.bitrate));
+    data_map.insert("overview".to_owned(), json!(context.overview));
+    data_map.insert("playMethod".to_owned(), json!(context.play_method));
+    data_map.insert("remoteIp".to_owned(), json!(remote_ip.map(str::to_owned)));
+    data_map.insert("resumed".to_owned(), json!(resumed));
+    data_map.insert("client".to_owned(), json!(bounded_playback_text(client)));
+    data_map.insert(
+        "deviceName".to_owned(),
+        json!(bounded_playback_text(device_name)),
+    );
+    data_map.insert(
+        "deviceType".to_owned(),
+        json!(bounded_playback_text(device_type)),
+    );
+    data_map.insert(
+        "clientVersion".to_owned(),
+        json!(bounded_playback_text(client_version)),
+    );
+    let data = Value::Object(data_map);
     if let Err(error) = webhooks
         .publish(event_type, &dedupe_key, occurred_at, data)
         .await
@@ -1402,4 +1732,94 @@ fn session_runtime_ticks(
     catalog_runtime
         .or_else(|| session.duration_ticks.filter(|ticks| *ticks > 0))
         .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod notification_context_tests {
+    use std::collections::BTreeMap;
+
+    use serde_json::json;
+
+    use super::{bounded_playback_overview, extract_playback_stream_specs};
+    use crate::application::catalog::{CatalogSource, CatalogStream};
+
+    #[test]
+    fn bounded_playback_overview_truncates_long_text_instead_of_dropping_it() {
+        let long = "简介".repeat(320);
+        let truncated = bounded_playback_overview(Some(&long)).expect("truncated overview");
+        assert!(truncated.ends_with('…'));
+        assert_eq!(truncated.chars().count(), 512);
+        assert_eq!(bounded_playback_overview(Some("   ")), None);
+    }
+
+    #[test]
+    fn extract_playback_stream_specs_reads_video_audio_and_default_subtitle() {
+        let mut video_details = BTreeMap::new();
+        video_details.insert("Width".to_owned(), json!(3840));
+        video_details.insert("Height".to_owned(), json!(2160));
+        video_details.insert("VideoRangeType".to_owned(), json!("DOVIWithHDR10"));
+
+        let mut audio_details = BTreeMap::new();
+        audio_details.insert("Channels".to_owned(), json!(8));
+
+        let source = CatalogSource {
+            id: "src-1".to_owned(),
+            source_kind: "LOCAL_FILE".to_owned(),
+            file_name: Some("movie.mkv".to_owned()),
+            container: Some("mkv".to_owned()),
+            size: Some(12_345_678),
+            external_url: None,
+            edition_name: None,
+            quality_label: Some("1080p".to_owned()),
+            bitrate: Some(25_000_000),
+            duration_ticks: Some(72_000_000_000),
+            is_default: true,
+            probe_status: "READY".to_owned(),
+            streams: vec![
+                CatalogStream {
+                    index: 0,
+                    stream_type: "Video".to_owned(),
+                    codec: Some("hevc".to_owned()),
+                    language: None,
+                    title: None,
+                    is_external: false,
+                    is_default: true,
+                    is_forced: false,
+                    details: video_details,
+                },
+                CatalogStream {
+                    index: 1,
+                    stream_type: "Audio".to_owned(),
+                    codec: Some("truehd".to_owned()),
+                    language: Some("eng".to_owned()),
+                    title: None,
+                    is_external: false,
+                    is_default: true,
+                    is_forced: false,
+                    details: audio_details,
+                },
+                CatalogStream {
+                    index: 2,
+                    stream_type: "Subtitle".to_owned(),
+                    codec: Some("subrip".to_owned()),
+                    language: Some("chi".to_owned()),
+                    title: Some("简中".to_owned()),
+                    is_external: true,
+                    is_default: true,
+                    is_forced: false,
+                    details: BTreeMap::new(),
+                },
+            ],
+            chapters: Vec::new(),
+        };
+
+        let (resolution, video_codec, video_range, audio_codec, audio_channels, subtitle) =
+            extract_playback_stream_specs(&source);
+        assert_eq!(resolution.as_deref(), Some("4K"));
+        assert_eq!(video_codec.as_deref(), Some("HEVC"));
+        assert_eq!(video_range.as_deref(), Some("DV/HDR10"));
+        assert_eq!(audio_codec.as_deref(), Some("TrueHD"));
+        assert_eq!(audio_channels.as_deref(), Some("7.1"));
+        assert_eq!(subtitle.as_deref(), Some("简中 (SRT)"));
+    }
 }

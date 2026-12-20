@@ -68,14 +68,13 @@ impl MediaDeleteService {
         if sources.is_empty() {
             return Err(MediaDeleteError::ItemNotFound);
         }
-        let (item_title, library_name) = if self.webhooks.is_some() {
-            let item_title = self
+        let (item_metadata, library_name, server_name) = if self.webhooks.is_some() {
+            let item_metadata = self
                 .database
                 .find_media_item_metadata(item_id)
                 .await
                 .ok()
-                .flatten()
-                .map(|item| bounded_display_text(&item.title));
+                .flatten();
             let library_name = match self
                 .database
                 .find_item_library_id(item_id)
@@ -92,9 +91,16 @@ impl MediaDeleteService {
                     .map(|library| bounded_display_text(&library.name)),
                 None => None,
             };
-            (item_title, library_name)
+            let server_name = self
+                .database
+                .server_name()
+                .await
+                .ok()
+                .flatten()
+                .filter(|name| !name.trim().is_empty());
+            (item_metadata, library_name, server_name)
         } else {
-            (None, None)
+            (None, None, None)
         };
 
         let mut paths = Vec::new();
@@ -258,6 +264,37 @@ impl MediaDeleteService {
             deleted_file_count: paths.len(),
         };
         if let Some(webhooks) = self.webhooks.as_ref() {
+            let item_title = item_metadata
+                .as_ref()
+                .map(|item| bounded_display_text(&item.title));
+            let item_type = item_metadata.as_ref().map(|item| item.item_type.as_str());
+            let production_year = item_metadata
+                .as_ref()
+                .and_then(|item| item.production_year)
+                .filter(|year| *year > 0);
+            let series_title = item_metadata
+                .as_ref()
+                .and_then(|item| item.series_title.as_deref())
+                .map(bounded_display_text)
+                .filter(|value| !value.is_empty());
+            let season_number = item_metadata
+                .as_ref()
+                .and_then(|item| item.season_number)
+                .filter(|number| *number >= 0);
+            let episode_number = item_metadata
+                .as_ref()
+                .and_then(|item| item.episode_number)
+                .filter(|number| *number > 0);
+            let overview = item_metadata
+                .as_ref()
+                .and_then(|item| item.overview.as_deref())
+                .map(bounded_display_text)
+                .filter(|value| !value.is_empty());
+            let provider_ids = item_metadata
+                .as_ref()
+                .and_then(|item| item.provider_ids_json.as_deref())
+                .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok())
+                .filter(|value| value.is_object());
             for source in &sources {
                 let dedupe_key = format!("media-removed:{}:{}", source.item_id, source.source_id);
                 if let Err(_error) = webhooks
@@ -269,7 +306,16 @@ impl MediaDeleteService {
                             "itemId": source.item_id.as_str(),
                             "sourceId": source.source_id.as_str(),
                             "itemTitle": item_title.as_deref(),
+                            "itemType": item_type,
+                            "productionYear": production_year,
+                            "seriesTitle": series_title.as_deref(),
+                            "seasonNumber": season_number,
+                            "episodeNumber": episode_number,
+                            "overview": overview.as_deref(),
+                            "providerIds": provider_ids,
                             "libraryName": library_name.as_deref(),
+                            "serverName": server_name.as_deref(),
+                            "removedSource": "MANUAL",
                             "removedCount": 1,
                             "deletedFileCount": report.deleted_file_count,
                         }),

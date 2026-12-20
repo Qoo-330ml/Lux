@@ -170,18 +170,22 @@ async fn playback_webhooks_and_home_events_follow_emby_progress()
     assert_eq!(started["itemTitle"], "Second Night");
     assert_eq!(started["seriesTitle"], "Playback Hook Show");
     assert_eq!(started["seasonNumber"], 2);
+    assert_eq!(started["episodeNumber"], 1);
     assert_eq!(started["seriesSeasonCount"], 2);
+    assert_eq!(started["libraryName"], "Shows");
     assert_eq!(started["userName"], "Admin");
     assert_eq!(started["playMethod"], "DirectPlay");
     assert_eq!(started["resumed"], false);
     assert_eq!(started["source"], "lux");
     assert_eq!(
         started["title"],
-        "Admin开始播放 Playback Hook Show · 第2季 · Second Night"
+        "Admin开始播放 Playback Hook Show · 第2季 第1集 · Second Night"
     );
     assert_eq!(started["body"], started["content"]);
     assert!(started["content"].as_str().is_some_and(|value| {
-        value.contains("直接播放") && value.contains("设备：PlaybackHookTest · Mac")
+        value.contains("直接播放")
+            && value.contains("媒体库：Shows")
+            && value.contains("设备：PlaybackHookTest · Mac")
     }));
     assert!(started.get("userId").is_none());
 

@@ -217,13 +217,23 @@ impl ScanJobService {
 
     async fn publish_media_added_event(&self, job: &StoredScanJob, added_count: usize) {
         if added_count > 0 {
-            self.publish_webhook_event_with_data(
-                job,
-                WebhookEventType::MediaAdded,
-                None,
-                json!({ "addedCount": added_count }),
-            )
-            .await;
+            let since = job.started_at.unwrap_or(job.created_at).saturating_sub(1);
+            let sample_titles = if self.webhooks.is_some() {
+                self.database
+                    .list_recent_library_added_titles(&job.library_id, since, 10)
+                    .await
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            let mut extra = json!({ "addedCount": added_count });
+            if !sample_titles.is_empty()
+                && let Some(object) = extra.as_object_mut()
+            {
+                object.insert("sampleTitles".to_owned(), json!(sample_titles));
+            }
+            self.publish_webhook_event_with_data(job, WebhookEventType::MediaAdded, None, extra)
+                .await;
         }
     }
 
@@ -250,6 +260,13 @@ impl ScanJobService {
             .ok()
             .flatten()
             .map(|library| library.name);
+        let server_name = self
+            .database
+            .server_name()
+            .await
+            .ok()
+            .flatten()
+            .filter(|name| !name.trim().is_empty());
         let duration_seconds = job
             .started_at
             .map(|started_at| occurred_at.saturating_sub(started_at));
@@ -257,6 +274,7 @@ impl ScanJobService {
             "jobId": job.id,
             "libraryId": job.library_id,
             "libraryName": library_name,
+            "serverName": server_name,
             "jobType": job.job_type,
             "status": job.status,
             "processedCount": job.processed_count,

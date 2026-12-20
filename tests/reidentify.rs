@@ -1154,13 +1154,16 @@ async fn fill_missing_skips_complete_movie_without_scraper_request()
     .await?;
     let metadata_payload = serde_json::from_str::<serde_json::Value>(&metadata_payload)?;
     assert_eq!(metadata_payload["itemTitle"], "Complete Movie");
+    assert_eq!(metadata_payload["itemType"], "MOVIE");
+    assert_eq!(metadata_payload["productionYear"], 2024);
     assert_eq!(metadata_payload["libraryName"], "Movies");
-    assert_eq!(metadata_payload["title"], "Complete Movie元数据已更新");
-    assert!(
-        metadata_payload["content"]
-            .as_str()
-            .is_some_and(|content| content.contains("模式：补全缺失"))
+    assert_eq!(
+        metadata_payload["title"],
+        "Complete Movie（2024）元数据已更新"
     );
+    assert!(metadata_payload["content"].as_str().is_some_and(|content| {
+        content.contains("模式：补全缺失") && content.contains("媒体：电影 · 2024")
+    }));
 
     tmdb_server.abort();
     Ok(())

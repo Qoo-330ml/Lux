@@ -1203,16 +1203,42 @@ impl ScanJobService {
         let completed_job = self.database.find_scan_job(&job.id).await?;
         if let Some(completed_job) = completed_job.as_ref() {
             if removed_count > 0 {
+                let since = completed_job
+                    .started_at
+                    .unwrap_or(completed_job.created_at)
+                    .saturating_sub(1);
+                let sample_titles = if self.webhooks.is_some() {
+                    self.database
+                        .list_recent_library_removed_titles(&completed_job.library_id, since, 10)
+                        .await
+                        .unwrap_or_default()
+                } else {
+                    Vec::new()
+                };
+                let mut extra = json!({
+                    "removedCount": removed_count,
+                    "removedSource": "SCAN",
+                });
+                if !sample_titles.is_empty()
+                    && let Some(object) = extra.as_object_mut()
+                {
+                    object.insert("sampleTitles".to_owned(), json!(sample_titles));
+                }
                 self.publish_webhook_event_with_data(
                     completed_job,
                     WebhookEventType::MediaRemoved,
                     None,
-                    json!({ "removedCount": removed_count }),
+                    extra,
                 )
                 .await;
             }
-            self.publish_webhook_event(completed_job, WebhookEventType::ScanCompleted, None)
-                .await;
+            self.publish_webhook_event_with_data(
+                completed_job,
+                WebhookEventType::ScanCompleted,
+                None,
+                json!({ "removedCount": removed_count }),
+            )
+            .await;
         }
         self.notify_identity_merge();
         Ok(ScanBatchReport {

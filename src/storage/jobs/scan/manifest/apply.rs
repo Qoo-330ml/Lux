@@ -11,7 +11,43 @@ mod deltas;
 #[path = "apply/finalize.rs"]
 mod finalize;
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) struct AppliedScanManifestDeltaCounts {
+    pub(crate) added: i64,
+    pub(crate) updated: i64,
+    pub(crate) removed: i64,
+}
+
 impl Database {
+    pub(crate) async fn summarize_applied_scan_manifest_deltas(
+        &self,
+        manifest_id: &str,
+    ) -> Result<AppliedScanManifestDeltaCounts, StorageError> {
+        let rows = self
+            .query(
+                "SELECT delta_kind, COUNT(*) AS delta_count
+                 FROM scan_manifest_deltas
+                 WHERE manifest_id = ? AND state = 'APPLIED'
+                 GROUP BY delta_kind",
+            )
+            .bind(manifest_id)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(self.sqlx_err())?;
+        let mut counts = AppliedScanManifestDeltaCounts::default();
+        for row in rows {
+            let kind: String = row.get("delta_kind");
+            let count: i64 = row.get("delta_count");
+            match kind.as_str() {
+                "ADD" | "REAPPEARED" => counts.added = counts.added.saturating_add(count),
+                "CHANGE" => counts.updated = counts.updated.saturating_add(count),
+                "REMOVE" => counts.removed = counts.removed.saturating_add(count),
+                _ => {}
+            }
+        }
+        Ok(counts)
+    }
+
     pub(crate) async fn list_pending_scan_manifest_deltas(
         &self,
         manifest_id: &str,
@@ -56,20 +92,6 @@ impl Database {
                 })
                 .collect()
         })
-        .map_err(self.sqlx_err())
-    }
-
-    pub(crate) async fn count_applied_scan_manifest_removals(
-        &self,
-        manifest_id: &str,
-    ) -> Result<i64, StorageError> {
-        self.query_scalar(
-            "SELECT COUNT(*) FROM scan_manifest_deltas
-             WHERE manifest_id = ? AND delta_kind = 'REMOVE' AND state = 'APPLIED'",
-        )
-        .bind(manifest_id)
-        .fetch_one(&self.pool)
-        .await
         .map_err(self.sqlx_err())
     }
 

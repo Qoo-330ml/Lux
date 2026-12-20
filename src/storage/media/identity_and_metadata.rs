@@ -606,4 +606,147 @@ impl Database {
         })
         .map_err(self.sqlx_err())
     }
+
+    pub(crate) async fn list_recent_library_added_titles(
+        &self,
+        library_id: &str,
+        since_unix: i64,
+        limit: i64,
+    ) -> Result<Vec<String>, StorageError> {
+        let rows = self
+            .query(
+                "SELECT mi.item_type, mi.title, mi.production_year,
+                        series.title AS series_title, mi.season_number, mi.episode_number
+                 FROM media_items mi
+                 LEFT JOIN media_items series ON series.id = mi.series_id
+                 WHERE mi.library_id = ?
+                   AND mi.removed_at IS NULL
+                   AND mi.merged_into_item_id IS NULL
+                   AND mi.item_type IN ('MOVIE', 'EPISODE')
+                   AND mi.added_at >= ?
+                 ORDER BY mi.added_at DESC, mi.id DESC
+                 LIMIT ?",
+            )
+            .bind(library_id)
+            .bind(since_unix)
+            .bind(limit.clamp(1, 10))
+            .fetch_all(&self.pool)
+            .await
+            .map_err(self.sqlx_err())?;
+        Ok(rows
+            .into_iter()
+            .filter_map(|row| {
+                let item_type: String = row.get("item_type");
+                let title: String = row.get("title");
+                let production_year: Option<i64> = row.get("production_year");
+                let series_title: Option<String> = row.get("series_title");
+                let season_number: Option<i64> = row.get("season_number");
+                let episode_number: Option<i64> = row.get("episode_number");
+                format_notification_media_label(
+                    &item_type,
+                    &title,
+                    production_year,
+                    series_title.as_deref(),
+                    season_number,
+                    episode_number,
+                )
+            })
+            .collect())
+    }
+
+    pub(crate) async fn list_recent_library_removed_titles(
+        &self,
+        library_id: &str,
+        since_unix: i64,
+        limit: i64,
+    ) -> Result<Vec<String>, StorageError> {
+        let rows = self
+            .query(
+                "SELECT mi.item_type, mi.title, mi.production_year,
+                        series.title AS series_title, mi.season_number, mi.episode_number
+                 FROM media_items mi
+                 LEFT JOIN media_items series ON series.id = mi.series_id
+                 WHERE mi.library_id = ?
+                   AND mi.removed_at IS NOT NULL
+                   AND mi.removed_at >= ?
+                   AND mi.item_type IN ('MOVIE', 'EPISODE')
+                 ORDER BY mi.removed_at DESC, mi.id DESC
+                 LIMIT ?",
+            )
+            .bind(library_id)
+            .bind(since_unix)
+            .bind(limit.clamp(1, 10))
+            .fetch_all(&self.pool)
+            .await
+            .map_err(self.sqlx_err())?;
+        Ok(rows
+            .into_iter()
+            .filter_map(|row| {
+                let item_type: String = row.get("item_type");
+                let title: String = row.get("title");
+                let production_year: Option<i64> = row.get("production_year");
+                let series_title: Option<String> = row.get("series_title");
+                let season_number: Option<i64> = row.get("season_number");
+                let episode_number: Option<i64> = row.get("episode_number");
+                format_notification_media_label(
+                    &item_type,
+                    &title,
+                    production_year,
+                    series_title.as_deref(),
+                    season_number,
+                    episode_number,
+                )
+            })
+            .collect())
+    }
+}
+
+fn format_notification_media_label(
+    item_type: &str,
+    title: &str,
+    production_year: Option<i64>,
+    series_title: Option<&str>,
+    season_number: Option<i64>,
+    episode_number: Option<i64>,
+) -> Option<String> {
+    let title = title.trim();
+    if title.is_empty() {
+        return None;
+    }
+    if item_type == "EPISODE"
+        && let Some(series) = series_title
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+    {
+        let season = season_number.filter(|n| *n >= 0).map(|n| {
+            if n == 0 {
+                "特别篇".to_owned()
+            } else {
+                format!("第{n}季")
+            }
+        });
+        let episode = episode_number
+            .filter(|n| *n > 0)
+            .map(|n| format!("第{n}集"));
+        let position = match (season, episode.as_deref()) {
+            (Some(s), Some(e)) => Some(format!("{s} {e}")),
+            (Some(s), None) => Some(s),
+            (None, Some(e)) => Some(e.to_owned()),
+            (None, None) => None,
+        };
+        let ep_title = (episode.as_deref() != Some(title)).then_some(title.to_owned());
+        let parts = [Some(series.to_owned()), position, ep_title]
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>();
+        return Some(parts.join(" · "));
+    }
+    if let Some(year) = production_year.filter(|year| *year > 0) {
+        let ascii_suffix = format!("({year})");
+        let fullwidth_suffix = format!("（{year}）");
+        if !title.ends_with(&ascii_suffix) && !title.ends_with(&fullwidth_suffix) {
+            return Some(format!("{title}（{year}）"));
+        }
+    }
+    Some(title.to_owned())
 }

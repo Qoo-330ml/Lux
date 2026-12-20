@@ -976,28 +976,44 @@ impl MetadataReidentifyService {
             return;
         }
         if status == "FAILED" {
-            let library_name = if self.webhooks.is_some() {
-                self.notification_library_name_for_id(job.library_id.as_deref())
+            let (library_name, failed_count, failed_samples) = if self.webhooks.is_some() {
+                let library_name = self
+                    .notification_library_name_for_id(job.library_id.as_deref())
+                    .await;
+                let (failed_count, failed_samples) = self
+                    .database
+                    .summarize_metadata_reidentify_job_failures(job_id, 5)
                     .await
+                    .unwrap_or_default();
+                (library_name, failed_count, failed_samples)
             } else {
-                None
+                (None, 0, Vec::new())
             };
+            let mut payload = json!({
+                "jobId": job_id,
+                "jobType": "METADATA_REIDENTIFY",
+                "libraryName": library_name,
+                "mode": job.mode,
+                "status": status,
+                "totalCount": job.total_count,
+                "processedCount": job.processed_count,
+                "durationSeconds": job
+                    .started_at
+                    .map(|started_at| unix_now().saturating_sub(started_at)),
+                "errorCode": error,
+            });
+            if let Some(object) = payload.as_object_mut() {
+                if failed_count > 0 {
+                    object.insert("failedCount".to_owned(), json!(failed_count));
+                }
+                if !failed_samples.is_empty() {
+                    object.insert("failedSamples".to_owned(), json!(failed_samples));
+                }
+            }
             self.publish_webhook(
                 WebhookEventType::JobFailed,
                 &format!("job-failed:{job_id}"),
-                json!({
-                    "jobId": job_id,
-                    "jobType": "METADATA_REIDENTIFY",
-                    "libraryName": library_name,
-                    "mode": job.mode,
-                    "status": status,
-                    "totalCount": job.total_count,
-                    "processedCount": job.processed_count,
-                    "durationSeconds": job
-                        .started_at
-                        .map(|started_at| unix_now().saturating_sub(started_at)),
-                    "errorCode": error,
-                }),
+                payload,
             )
             .await;
         }
@@ -1182,15 +1198,63 @@ impl MetadataReidentifyService {
                 }
                 self.publish_job_progress(job_id);
                 if emit_webhook && !matches!(mode, MetadataRefreshMode::Reidentify) {
-                    let (item_title, library_name) = if self.webhooks.is_some() {
+                    let (item_title, library_name, metadata) = if self.webhooks.is_some() {
                         let library_name = match job_library_name {
                             Some(library_name) => library_name,
                             None => self.notification_library_name_for_item(item_id).await,
                         };
-                        (item_title, library_name)
+                        let metadata = self
+                            .database
+                            .find_media_item_metadata(item_id)
+                            .await
+                            .ok()
+                            .flatten();
+                        let resolved_title = metadata
+                            .as_ref()
+                            .map(|item| bounded_display_text(&item.title))
+                            .filter(|value| !value.is_empty())
+                            .or(item_title);
+                        (resolved_title, library_name, metadata)
                     } else {
-                        (None, None)
+                        (None, None, None)
                     };
+                    let item_type = metadata.as_ref().map(|item| item.item_type.as_str());
+                    let production_year = metadata
+                        .as_ref()
+                        .and_then(|item| item.production_year)
+                        .filter(|year| *year > 0);
+                    let series_title = metadata
+                        .as_ref()
+                        .and_then(|item| item.series_title.as_deref())
+                        .map(bounded_display_text)
+                        .filter(|value| !value.is_empty());
+                    let season_number = metadata
+                        .as_ref()
+                        .and_then(|item| item.season_number)
+                        .filter(|number| *number >= 0);
+                    let episode_number = metadata
+                        .as_ref()
+                        .and_then(|item| item.episode_number)
+                        .filter(|number| *number > 0);
+                    let rating = metadata
+                        .as_ref()
+                        .and_then(|item| item.rating)
+                        .filter(|value| value.is_finite() && *value > 0.0);
+                    let identification_status = metadata
+                        .as_ref()
+                        .map(|item| item.identification_status.as_str());
+                    let overview = metadata
+                        .as_ref()
+                        .and_then(|item| item.overview.as_deref())
+                        .map(bounded_display_text)
+                        .filter(|value| !value.is_empty());
+                    let provider_ids = metadata
+                        .as_ref()
+                        .and_then(|item| item.provider_ids_json.as_deref())
+                        .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok())
+                        .filter(|value| value.is_object());
+                    let provider_summary =
+                        provider_ids.as_ref().and_then(format_provider_ids_summary);
                     self.publish_webhook(
                         WebhookEventType::MetadataUpdated,
                         &format!("metadata-updated:{job_id}:{item_id}"),
@@ -1198,6 +1262,16 @@ impl MetadataReidentifyService {
                             "jobId": job_id,
                             "itemId": item_id,
                             "itemTitle": item_title,
+                            "itemType": item_type,
+                            "productionYear": production_year,
+                            "seriesTitle": series_title,
+                            "seasonNumber": season_number,
+                            "episodeNumber": episode_number,
+                            "rating": rating,
+                            "identificationStatus": identification_status,
+                            "providerSummary": provider_summary,
+                            "providerIds": provider_ids,
+                            "overview": overview,
                             "libraryName": library_name,
                             "mode": mode.as_str(),
                             "status": "COMPLETED",
@@ -2221,5 +2295,64 @@ impl MetadataReidentifyService {
         self.database
             .list_active_metadata_reidentify_job_ids()
             .await
+    }
+}
+
+fn format_provider_ids_summary(provider_ids: &serde_json::Value) -> Option<String> {
+    let map = provider_ids.as_object()?;
+    let mut ordered = Vec::new();
+    let preferred = [
+        ("tmdb", "TMDb"),
+        ("imdb", "IMDb"),
+        ("tvdb", "TVDb"),
+        ("bangumi", "Bangumi"),
+        ("douban", "豆瓣"),
+    ];
+    for (needle, label) in preferred {
+        if let Some((_, value)) = map.iter().find(|(key, _)| key.eq_ignore_ascii_case(needle))
+            && let Some(id) = value
+                .as_str()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+        {
+            ordered.push(format!("{label} {id}"));
+        }
+    }
+    if ordered.is_empty() {
+        for (key, value) in map {
+            if let Some(id) = value
+                .as_str()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+            {
+                ordered.push(format!("{} {id}", bounded_display_text(key)));
+            }
+            if ordered.len() >= 3 {
+                break;
+            }
+        }
+    }
+    (!ordered.is_empty()).then(|| ordered.into_iter().take(3).collect::<Vec<_>>().join(" · "))
+}
+
+#[cfg(test)]
+mod notification_helper_tests {
+    use serde_json::json;
+
+    use super::format_provider_ids_summary;
+
+    #[test]
+    fn format_provider_ids_summary_prefers_standard_ids_in_order() {
+        let value = json!({
+            "Imdb": "tt1375666",
+            "tmdb": "27205",
+            "Tvdb": "999",
+            "Douban": "3541415",
+        });
+        assert_eq!(
+            format_provider_ids_summary(&value).as_deref(),
+            Some("TMDb 27205 · IMDb tt1375666 · TVDb 999")
+        );
+        assert_eq!(format_provider_ids_summary(&json!({})), None);
     }
 }

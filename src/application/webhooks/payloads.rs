@@ -86,8 +86,13 @@ pub(super) fn build_event_payload_for_format(
             .and_then(Value::as_str)
             .filter(|value| !value.is_empty())
     };
+    let is_resumed = event_type == WebhookEventType::PlaybackStarted
+        && lux_payload.get("resumed").and_then(Value::as_bool) == Some(true);
+    let is_test = event_type == WebhookEventType::JobFailed
+        && lux_payload.get("test").and_then(Value::as_bool) == Some(true);
     let item_id = text("itemId");
     let play_session_id = text("playSessionId");
+    let session_id = text("sessionId").or(play_session_id);
     let server_name = text("serverName")
         .or_else(|| text("libraryName"))
         .unwrap_or(server_id);
@@ -97,12 +102,24 @@ pub(super) fn build_event_payload_for_format(
     let media_source = lux_payload
         .get("mediaSource")
         .filter(|value| value.is_object());
+    let emby_event = if is_resumed {
+        "playback.unpause"
+    } else if is_test {
+        "system.webhooktest"
+    } else {
+        emby_event_name(event_type)
+    };
+    let severity = match event_type {
+        WebhookEventType::ScanFailed => "Error",
+        WebhookEventType::JobFailed if !is_test => "Error",
+        _ => "Info",
+    };
     let mut payload = json!({
-        "Event": emby_event_name(event_type),
+        "Event": emby_event,
         "EventId": event_id,
         "Timestamp": occurred_at,
         "Date": emby_date(occurred_at),
-        "Severity": "Info",
+        "Severity": severity,
         "Server": { "Id": server_id, "Name": server_name, "Version": env!("CARGO_PKG_VERSION") },
         "ServerID": server_id,
         "ServerName": server_name,
@@ -112,6 +129,9 @@ pub(super) fn build_event_payload_for_format(
             .unwrap_or_else(|| occurred_at.to_string()),
     });
     payload["Title"] = match (event_type, user_name, device_name, item_name) {
+        (WebhookEventType::PlaybackStarted, Some(user), Some(device), Some(item)) if is_resumed => {
+            json!(format!("{device} 上 {user} 已恢复播放 {item}"))
+        }
         (WebhookEventType::PlaybackStarted, Some(user), Some(device), Some(item)) => {
             json!(format!("{user} 在 {device} 上开始播放 {item}"))
         }
@@ -121,12 +141,39 @@ pub(super) fn build_event_payload_for_format(
         (WebhookEventType::PlaybackStopped, Some(user), Some(device), Some(item)) => {
             json!(format!("{device} 上 {user} 已停止播放 {item}"))
         }
+        (WebhookEventType::JobFailed, _, _, _) if is_test => json!("Test Notification"),
+        (WebhookEventType::MediaAdded, _, _, _) => {
+            match (
+                lux_payload.get("addedCount").and_then(Value::as_i64),
+                text("libraryName"),
+            ) {
+                (Some(count), Some(library)) if count > 0 => {
+                    json!(format!("{server_name} 上已添加了 {count} 项到 {library}"))
+                }
+                _ => json!(text("title")),
+            }
+        }
+        (WebhookEventType::MediaRemoved, _, _, None) => {
+            match (
+                lux_payload.get("removedCount").and_then(Value::as_i64),
+                text("libraryName"),
+            ) {
+                (Some(count), Some(library)) if count > 0 => {
+                    json!(format!(
+                        "{server_name} 上已移除了 {library} 中的 {count} 项"
+                    ))
+                }
+                _ => json!(text("title")),
+            }
+        }
         _ => json!(text("title")),
     };
-    // Emby sends a null description for pause and an empty one for start and stop.
+    // Emby sends a null description for pause/unpause and an empty one for start and stop.
     payload["Description"] = match event_type {
         WebhookEventType::PlaybackPaused => Value::Null,
+        WebhookEventType::PlaybackStarted if is_resumed => Value::Null,
         event_type if event_type.is_playback() => json!(""),
+        WebhookEventType::JobFailed if is_test => json!("Test Notification Description"),
         _ => json!(text("content").unwrap_or("")),
     };
     if let Some(item_id) = item_id {
@@ -157,12 +204,17 @@ pub(super) fn build_event_payload_for_format(
         }
     }
     if let Some(item) = payload.get_mut("Item").and_then(Value::as_object_mut) {
-        item.insert(
-            "Type".to_owned(),
-            json!(text("itemType").map(emby_item_type).unwrap_or_default()),
-        );
+        let emby_type = text("itemType").map(emby_item_type).unwrap_or_default();
+        item.insert("Type".to_owned(), json!(emby_type));
         item.insert("Name".to_owned(), json!(item_name));
-        item.insert("MediaType".to_owned(), json!("Video"));
+        item.insert(
+            "MediaType".to_owned(),
+            json!(if emby_type == "Audio" {
+                "Audio"
+            } else {
+                "Video"
+            }),
+        );
         item.insert("Overview".to_owned(), json!(text("overview")));
         item.insert(
             "ProductionYear".to_owned(),
@@ -170,7 +222,11 @@ pub(super) fn build_event_payload_for_format(
         );
         item.insert(
             "RunTimeTicks".to_owned(),
-            json!(lux_payload.get("runtimeTicks")),
+            json!(
+                lux_payload
+                    .get("runtimeTicks")
+                    .or_else(|| lux_payload.get("durationTicks"))
+            ),
         );
         item.insert(
             "ProviderIds".to_owned(),
@@ -182,21 +238,82 @@ pub(super) fn build_event_payload_for_format(
             json!(media_source.and_then(|source| source.get("MediaStreams"))),
         );
         item.insert("FileName".to_owned(), json!(text("fileName")));
+        if let Some(series_name) = text("seriesTitle").or_else(|| text("itemNameGrandparent")) {
+            item.insert("SeriesName".to_owned(), json!(series_name));
+        }
+        if let Some(season_name) = text("itemNameParent").map(str::to_owned).or_else(|| {
+            lux_payload
+                .get("seasonNumber")
+                .and_then(Value::as_i64)
+                .filter(|number| *number >= 0)
+                .map(|number| {
+                    if number == 0 {
+                        "Specials".to_owned()
+                    } else {
+                        format!("Season {number}")
+                    }
+                })
+        }) {
+            item.insert("SeasonName".to_owned(), json!(season_name));
+        }
+        if !item.contains_key("IndexNumber")
+            && let Some(episode_number) = lux_payload.get("episodeNumber")
+        {
+            item.insert("IndexNumber".to_owned(), episode_number.clone());
+        }
+        if !item.contains_key("ParentIndexNumber")
+            && let Some(season_number) = lux_payload.get("seasonNumber")
+        {
+            item.insert("ParentIndexNumber".to_owned(), season_number.clone());
+        }
+        if let Some(container) = text("container") {
+            item.insert("Container".to_owned(), json!(container));
+        }
+        if let Some(size) = lux_payload.get("size") {
+            item.insert("Size".to_owned(), size.clone());
+        }
+        if let Some(bitrate) = lux_payload.get("bitrate") {
+            item.insert("Bitrate".to_owned(), bitrate.clone());
+        }
+        if let Some(rating) = lux_payload.get("rating") {
+            item.insert("CommunityRating".to_owned(), rating.clone());
+        }
     }
     if let Some(play_session_id) = play_session_id {
         payload["PlaySessionId"] = json!(play_session_id);
     }
     payload["User"] = json!({ "Name": user_name, "Id": text("userId") });
     payload["Session"] = json!({
+        "Id": session_id,
+        "DeviceId": text("deviceId"),
         "Client": text("client"),
         "DeviceName": device_name,
         "ApplicationVersion": text("clientVersion"),
         "RemoteEndPoint": text("remoteIp"),
     });
-    payload["PlaybackInfo"] = json!({
+    let mut playback_info = json!({
         "PositionTicks": lux_payload.get("positionTicks"),
         "PlaySessionId": play_session_id,
     });
+    if event_type == WebhookEventType::PlaybackStopped {
+        let played_to_completion = lux_payload
+            .get("playedToCompletion")
+            .and_then(Value::as_bool)
+            .unwrap_or_else(|| {
+                let position = lux_payload
+                    .get("positionTicks")
+                    .and_then(Value::as_i64)
+                    .unwrap_or(0);
+                let duration = lux_payload
+                    .get("durationTicks")
+                    .or_else(|| lux_payload.get("runtimeTicks"))
+                    .and_then(Value::as_i64)
+                    .unwrap_or(0);
+                duration > 0 && position.saturating_mul(10) >= duration.saturating_mul(9)
+            });
+        playback_info["PlayedToCompletion"] = json!(played_to_completion);
+    }
+    payload["PlaybackInfo"] = playback_info;
     if let Some(media_source) = media_source {
         let mut media_source = media_source.clone();
         if let Some(object) = media_source.as_object_mut() {
@@ -297,8 +414,8 @@ pub(super) fn emby_event_name(event_type: WebhookEventType) -> &'static str {
 
 pub(super) fn event_field_allowed(event_type: WebhookEventType, key: &str) -> bool {
     match key {
-        "jobId" | "libraryId" | "libraryName" | "jobType" | "status" | "processedCount"
-        | "totalCount" | "durationSeconds" | "errorCode" => matches!(
+        "jobId" | "libraryId" | "jobType" | "status" | "processedCount" | "totalCount"
+        | "durationSeconds" | "errorCode" => matches!(
             event_type,
             WebhookEventType::MediaAdded
                 | WebhookEventType::MediaRemoved
@@ -307,18 +424,37 @@ pub(super) fn event_field_allowed(event_type: WebhookEventType, key: &str) -> bo
                 | WebhookEventType::MetadataUpdated
                 | WebhookEventType::JobFailed
         ),
-        "addedCount" => matches!(event_type, WebhookEventType::MediaAdded),
-        "removedCount" => matches!(event_type, WebhookEventType::MediaRemoved),
-        "sourceId" | "deletedFileCount" => {
+        "libraryName" => true,
+        "addedCount" => matches!(
+            event_type,
+            WebhookEventType::MediaAdded | WebhookEventType::ScanCompleted
+        ),
+        "updatedCount" => matches!(event_type, WebhookEventType::ScanCompleted),
+        "removedCount" => matches!(
+            event_type,
+            WebhookEventType::MediaRemoved | WebhookEventType::ScanCompleted
+        ),
+        "sampleTitles" => matches!(
+            event_type,
+            WebhookEventType::MediaAdded | WebhookEventType::MediaRemoved
+        ),
+        "removedSource" | "sourceId" | "deletedFileCount" => {
             matches!(event_type, WebhookEventType::MediaRemoved)
         }
+        "failedCount" | "issueCount" | "failedSamples" | "errorMessage" => matches!(
+            event_type,
+            WebhookEventType::ScanCompleted
+                | WebhookEventType::ScanFailed
+                | WebhookEventType::JobFailed
+        ),
         "itemId"
         | "itemType"
         | "itemName"
         | "itemNameParent"
         | "itemNameGrandparent"
         | "indexNumber"
-        | "parentIndexNumber" => matches!(
+        | "parentIndexNumber"
+        | "productionYear" => matches!(
             event_type,
             WebhookEventType::MediaAdded
                 | WebhookEventType::MediaRemoved
@@ -334,6 +470,9 @@ pub(super) fn event_field_allowed(event_type: WebhookEventType, key: &str) -> bo
                 WebhookEventType::MetadataUpdated | WebhookEventType::JobFailed
             )
         }
+        "rating" | "providerSummary" | "identificationStatus" => {
+            matches!(event_type, WebhookEventType::MetadataUpdated)
+        }
         "test" => matches!(event_type, WebhookEventType::JobFailed),
         "itemTitle" => matches!(
             event_type,
@@ -344,23 +483,34 @@ pub(super) fn event_field_allowed(event_type: WebhookEventType, key: &str) -> bo
                 | WebhookEventType::PlaybackProgress
                 | WebhookEventType::PlaybackStopped
         ),
-        "userName" | "container" | "size" | "bitrate" | "overview" | "playMethod" | "resumed"
+        "overview" => matches!(
+            event_type,
+            WebhookEventType::MetadataUpdated
+                | WebhookEventType::PlaybackStarted
+                | WebhookEventType::PlaybackPaused
+                | WebhookEventType::PlaybackProgress
+                | WebhookEventType::PlaybackStopped
+        ),
+        "seriesTitle" | "seasonNumber" | "episodeNumber" | "seriesSeasonCount" => matches!(
+            event_type,
+            WebhookEventType::MediaRemoved
+                | WebhookEventType::MetadataUpdated
+                | WebhookEventType::PlaybackStarted
+                | WebhookEventType::PlaybackPaused
+                | WebhookEventType::PlaybackProgress
+                | WebhookEventType::PlaybackStopped
+        ),
+        "userName" | "container" | "size" | "bitrate" | "playMethod" | "resumed"
         | "mediaSourceId" | "playSessionId" | "state" | "positionTicks" | "durationTicks"
-        | "isPaused" | "client" | "deviceName" | "deviceType" | "clientVersion" => matches!(
+        | "isPaused" | "client" | "deviceName" | "deviceType" | "clientVersion"
+        | "videoResolution" | "videoCodec" | "videoRange" | "audioCodec" | "audioChannels"
+        | "subtitleSummary" | "playedToCompletion" | "remoteIp" => matches!(
             event_type,
             WebhookEventType::PlaybackStarted
                 | WebhookEventType::PlaybackPaused
                 | WebhookEventType::PlaybackProgress
                 | WebhookEventType::PlaybackStopped
         ),
-        "seriesTitle" | "seasonNumber" | "seriesSeasonCount" => matches!(
-            event_type,
-            WebhookEventType::PlaybackStarted
-                | WebhookEventType::PlaybackPaused
-                | WebhookEventType::PlaybackProgress
-                | WebhookEventType::PlaybackStopped
-        ),
-        "remoteIp" => matches!(event_type, WebhookEventType::PlaybackStopped),
         _ => false,
     }
 }

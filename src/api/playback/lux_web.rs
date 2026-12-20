@@ -1840,6 +1840,14 @@ pub(in super::super) async fn lux_web_playback_event(
             .await;
         }
         if let Some(event_type) = webhook_event {
+            let played_to_completion =
+                (event_type == WebhookEventType::PlaybackStopped).then(|| {
+                    request.duration_ticks.is_some_and(|duration| {
+                        duration > 0
+                            && request.position_ticks.saturating_mul(10)
+                                >= duration.saturating_mul(9)
+                    })
+                });
             publish_playback_webhook(
                 &state,
                 event_type,
@@ -1847,6 +1855,7 @@ pub(in super::super) async fn lux_web_playback_event(
                 &session.item_id,
                 session.media_source_id.as_deref(),
                 &session.play_session_id,
+                Some(identity.device_id.as_str()),
                 request.state.as_str(),
                 request.position_ticks,
                 request.duration_ticks,
@@ -1860,6 +1869,7 @@ pub(in super::super) async fn lux_web_playback_event(
                 web_playback_notification_method(&session),
                 activity_remote_ip,
                 resumed,
+                played_to_completion,
             )
             .await;
         }
@@ -2160,6 +2170,14 @@ pub(in super::super) async fn lux_post_progress(
                 .await;
             }
             if let Some(event_type) = webhook_event {
+                let played_to_completion =
+                    (event_type == WebhookEventType::PlaybackStopped).then(|| {
+                        request.duration_ticks.is_some_and(|duration| {
+                            duration > 0
+                                && request.position_ticks.saturating_mul(10)
+                                    >= duration.saturating_mul(9)
+                        })
+                    });
                 publish_playback_webhook(
                     &state,
                     event_type,
@@ -2167,6 +2185,7 @@ pub(in super::super) async fn lux_post_progress(
                     &item_id,
                     None,
                     &play_session_id,
+                    Some(identity.device_id.as_str()),
                     playback_state.as_str(),
                     request.position_ticks,
                     request.duration_ticks,
@@ -2180,6 +2199,7 @@ pub(in super::super) async fn lux_post_progress(
                     request.play_method.as_deref(),
                     activity_remote_ip,
                     resumed,
+                    played_to_completion,
                 )
                 .await;
             }
