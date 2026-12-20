@@ -747,7 +747,13 @@ fn validate_chapter_lookup_result(
     request: &ChapterLookupRpcRequest,
     result: &ChapterLookupRpcResult,
 ) -> Result<(), PluginServiceError> {
-    if result.markers.len() > request.episodes.len().saturating_mul(3) {
+    if result.markers.len() > request.episodes.len().saturating_mul(3)
+        || result.failed_keys.len() > request.episodes.len()
+        || result.unprocessed_keys.len() > request.episodes.len()
+        || result
+            .rate_limited_retry_after_seconds
+            .is_some_and(|seconds| seconds <= 0)
+    {
         return Err(PluginServiceError::InvalidResponse);
     }
     let episodes = request
@@ -756,6 +762,7 @@ fn validate_chapter_lookup_result(
         .map(|episode| (episode.key.as_str(), episode))
         .collect::<std::collections::HashMap<_, _>>();
     let mut marker_keys = HashSet::new();
+    let mut matched_episode_keys = HashSet::new();
     for marker in &result.markers {
         let Some(episode) = episodes.get(marker.key.as_str()) else {
             return Err(PluginServiceError::InvalidResponse);
@@ -771,6 +778,26 @@ fn validate_chapter_lookup_result(
             || episode
                 .duration_ticks
                 .is_some_and(|duration| marker.start_position_ticks > duration)
+        {
+            return Err(PluginServiceError::InvalidResponse);
+        }
+        matched_episode_keys.insert(marker.key.as_str());
+    }
+    let mut failed_keys = HashSet::new();
+    for key in &result.failed_keys {
+        if !episodes.contains_key(key.as_str())
+            || matched_episode_keys.contains(key.as_str())
+            || !failed_keys.insert(key.as_str())
+        {
+            return Err(PluginServiceError::InvalidResponse);
+        }
+    }
+    let mut unprocessed_keys = HashSet::new();
+    for key in &result.unprocessed_keys {
+        if !episodes.contains_key(key.as_str())
+            || matched_episode_keys.contains(key.as_str())
+            || failed_keys.contains(key.as_str())
+            || !unprocessed_keys.insert(key.as_str())
         {
             return Err(PluginServiceError::InvalidResponse);
         }

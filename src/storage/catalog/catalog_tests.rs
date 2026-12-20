@@ -3308,7 +3308,7 @@ mod chapter_detection_row_decoding_tests {
         assert_eq!(state.intro_fingerprint.as_deref(), Some(&b"\x03"[..]));
 
         let items = database
-            .list_pending_chapter_detection_items("cd-job", 10, &["LOCAL_FILE".to_owned()])
+            .list_pending_chapter_detection_items("cd-job", 10, &["LOCAL_FILE".to_owned()], false)
             .await?;
         assert_eq!(items.len(), 1);
         let item = &items[0];

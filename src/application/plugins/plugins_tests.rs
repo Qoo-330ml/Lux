@@ -937,4 +937,93 @@ done
         assert_eq!(mig["serverName"], "CustomServer");
         Ok(())
     }
+
+    #[test]
+    fn validate_chapter_lookup_result_checks_partial_outcome_invariants() {
+        use crate::application::{
+            plugin_protocol::{
+                ChapterDetectMarkerType, ChapterDetectRpcMarker, ChapterLookupRpcEpisode,
+                ChapterLookupRpcRequest, ChapterLookupRpcResult,
+            },
+            plugins::{PluginServiceError, validate_chapter_lookup_result},
+        };
+
+        let request = ChapterLookupRpcRequest {
+            episodes: vec![
+                ChapterLookupRpcEpisode {
+                    key: "ep1".to_owned(),
+                    tmdb_id: Some(1),
+                    tvdb_id: None,
+                    imdb_id: None,
+                    season_number: 1,
+                    episode_number: 1,
+                    duration_ticks: Some(1_800_000_000),
+                },
+                ChapterLookupRpcEpisode {
+                    key: "ep2".to_owned(),
+                    tmdb_id: Some(1),
+                    tvdb_id: None,
+                    imdb_id: None,
+                    season_number: 1,
+                    episode_number: 2,
+                    duration_ticks: Some(1_800_000_000),
+                },
+                ChapterLookupRpcEpisode {
+                    key: "ep3".to_owned(),
+                    tmdb_id: Some(1),
+                    tvdb_id: None,
+                    imdb_id: None,
+                    season_number: 1,
+                    episode_number: 3,
+                    duration_ticks: Some(1_800_000_000),
+                },
+            ],
+        };
+
+        let valid = ChapterLookupRpcResult {
+            markers: vec![ChapterDetectRpcMarker {
+                key: "ep1".to_owned(),
+                marker_type: ChapterDetectMarkerType::IntroStart,
+                start_position_ticks: 100_000_000,
+                confidence: 0.9,
+                name: None,
+            }],
+            failed_keys: vec!["ep2".to_owned()],
+            unprocessed_keys: vec!["ep3".to_owned()],
+            rate_limited_retry_after_seconds: Some(600),
+        };
+        assert!(validate_chapter_lookup_result(&request, &valid).is_ok());
+
+        // Overlapping failed_keys with markers is invalid.
+        let mut bad_overlap_marker = valid.clone();
+        bad_overlap_marker.failed_keys = vec!["ep1".to_owned()];
+        assert!(matches!(
+            validate_chapter_lookup_result(&request, &bad_overlap_marker),
+            Err(PluginServiceError::InvalidResponse)
+        ));
+
+        // Overlapping unprocessed_keys with failed_keys is invalid.
+        let mut bad_overlap_failed = valid.clone();
+        bad_overlap_failed.unprocessed_keys = vec!["ep2".to_owned()];
+        assert!(matches!(
+            validate_chapter_lookup_result(&request, &bad_overlap_failed),
+            Err(PluginServiceError::InvalidResponse)
+        ));
+
+        // Unknown episode key is invalid.
+        let mut bad_unknown = valid.clone();
+        bad_unknown.unprocessed_keys = vec!["ep999".to_owned()];
+        assert!(matches!(
+            validate_chapter_lookup_result(&request, &bad_unknown),
+            Err(PluginServiceError::InvalidResponse)
+        ));
+
+        // Non-positive rate_limited_retry_after_seconds is invalid.
+        let mut bad_retry = valid;
+        bad_retry.rate_limited_retry_after_seconds = Some(0);
+        assert!(matches!(
+            validate_chapter_lookup_result(&request, &bad_retry),
+            Err(PluginServiceError::InvalidResponse)
+        ));
+    }
 }

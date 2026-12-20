@@ -2731,11 +2731,17 @@ pub struct ChapterLookupRpcEpisode {
     pub duration_ticks: Option<i64>,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ChapterLookupRpcResult {
     #[serde(default)]
     pub markers: Vec<ChapterDetectRpcMarker>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub failed_keys: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unprocessed_keys: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rate_limited_retry_after_seconds: Option<i64>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]

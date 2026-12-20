@@ -52,13 +52,16 @@ const JOB_ERROR: &str = "one or more chapter detection sources failed";
 const NO_FINGERPRINT: &[u8] = &[];
 const LOCAL_MIN_EPISODES_PER_SEASON: usize = 3;
 const REMOTE_MIN_EPISODES_PER_SEASON: usize = 1;
-const FOUND_REFRESH_INTERVAL_SECONDS: i64 = 30 * 24 * 60 * 60;
+const FOUND_REFRESH_INTERVAL_SECONDS: i64 = 180 * 24 * 60 * 60;
 const NOT_FOUND_RETRY_INTERVAL_SECONDS: i64 = 7 * 24 * 60 * 60;
 const FAILED_RETRY_INTERVAL_SECONDS: i64 = 24 * 60 * 60;
 const CHAPTER_LOOKUP_RATE_LIMITED_CODE: &str = "CHAPTER_LOOKUP_RATE_LIMITED";
 const MIN_REMOTE_RATE_LIMIT_SECONDS: i64 = 60;
 const DEFAULT_REMOTE_RATE_LIMIT_SECONDS: i64 = 60 * 60;
 const MAX_REMOTE_RATE_LIMIT_SECONDS: i64 = 7 * 24 * 60 * 60;
+const RATE_LIMIT_KV_PREFIX: &str = "_host.chapter_rate_limit:";
+const RATE_LIMIT_KV_KEY: &str = "until";
+const RATE_LIMIT_KV_MAX_BYTES: usize = 256;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ChapterDetectionOptions {
@@ -170,15 +173,40 @@ impl ChapterDetectionService {
 
     async fn active_remote_rate_limit(&self, plugin_id: &str) -> Option<i64> {
         let now = OffsetDateTime::now_utc().unix_timestamp();
-        let until = {
+        let cached = {
             let limits = self.remote_rate_limits.read().await;
             limits.get(plugin_id).copied()
-        }?;
-        if until <= now {
+        };
+        if let Some(until) = cached {
+            if until > now {
+                return Some((until - now).max(1));
+            }
             self.remote_rate_limits.write().await.remove(plugin_id);
+            let _ = self
+                .database
+                .plugin_kv_delete(&rate_limit_kv_namespace(plugin_id), RATE_LIMIT_KV_KEY)
+                .await;
             return None;
         }
-        Some((until - now).max(1))
+        let persisted = self
+            .database
+            .plugin_kv_get(&rate_limit_kv_namespace(plugin_id), RATE_LIMIT_KV_KEY)
+            .await
+            .ok()
+            .flatten()
+            .and_then(|entry| entry.value_json.trim().parse::<i64>().ok())?;
+        if persisted <= now {
+            let _ = self
+                .database
+                .plugin_kv_delete(&rate_limit_kv_namespace(plugin_id), RATE_LIMIT_KV_KEY)
+                .await;
+            return None;
+        }
+        self.remote_rate_limits
+            .write()
+            .await
+            .insert(plugin_id.to_owned(), persisted);
+        Some((persisted - now).max(1))
     }
 
     async fn record_remote_rate_limit(&self, plugin_id: &str, retry_after_secs: i64) -> i64 {
@@ -187,11 +215,23 @@ impl ChapterDetectionService {
         let until = OffsetDateTime::now_utc()
             .unix_timestamp()
             .saturating_add(clamped);
-        let mut limits = self.remote_rate_limits.write().await;
-        let entry = limits.entry(plugin_id.to_owned()).or_insert(until);
-        if until > *entry {
-            *entry = until;
-        }
+        let stored_until = {
+            let mut limits = self.remote_rate_limits.write().await;
+            let entry = limits.entry(plugin_id.to_owned()).or_insert(until);
+            if until > *entry {
+                *entry = until;
+            }
+            *entry
+        };
+        let _ = self
+            .database
+            .plugin_kv_set(
+                &rate_limit_kv_namespace(plugin_id),
+                RATE_LIMIT_KV_KEY,
+                &stored_until.to_string(),
+                RATE_LIMIT_KV_MAX_BYTES,
+            )
+            .await;
         clamped
     }
 
@@ -559,17 +599,22 @@ impl ChapterDetectionService {
                     &job.id,
                     SOURCE_PAGE_SIZE,
                     &supported_media_source_kinds,
+                    remote_lookup,
                 )
                 .await?;
             if pending.is_empty() {
                 break;
             }
-            let mut by_season = HashMap::<String, Vec<StoredChapterDetectionItem>>::new();
+            let mut by_season = Vec::<(String, Vec<StoredChapterDetectionItem>)>::new();
+            let mut season_indices = HashMap::<String, usize>::new();
             for item in pending {
-                by_season
-                    .entry(item.season_id.clone())
-                    .or_default()
-                    .push(item);
+                if let Some(&index) = season_indices.get(&item.season_id) {
+                    by_season[index].1.push(item);
+                } else {
+                    let index = by_season.len();
+                    season_indices.insert(item.season_id.clone(), index);
+                    by_season.push((item.season_id.clone(), vec![item]));
+                }
             }
             for (season_id, mut season_items) in by_season {
                 if !remote_lookup && let Some(context) = season_contexts.get(&season_id).cloned() {
@@ -578,14 +623,12 @@ impl ChapterDetectionService {
                 let next_context = (!remote_lookup)
                     .then(|| season_items.last().cloned())
                     .flatten();
-                for (start, end) in chapter_batch_ranges_with_limit(
-                    season_items.len(),
-                    if remote_lookup {
-                        MAX_REMOTE_EPISODES_PER_RPC
-                    } else {
-                        MAX_EPISODES_PER_RPC
-                    },
-                ) {
+                let batch_ranges = if remote_lookup {
+                    chapter_remote_batch_ranges(season_items.len(), MAX_REMOTE_EPISODES_PER_RPC)
+                } else {
+                    chapter_batch_ranges_with_limit(season_items.len(), MAX_EPISODES_PER_RPC)
+                };
+                for (start, end) in batch_ranges {
                     let items = &season_items[start..end];
                     if self
                         .database
@@ -611,10 +654,6 @@ impl ChapterDetectionService {
                         )
                         .await?;
                     failed |= season_failed;
-                    if let Some(message) = batch_rate_limit {
-                        rate_limit_error = Some(message);
-                        break;
-                    }
                     let mut updates = Vec::with_capacity(outcomes.len());
                     let mut batch_cursor = None;
                     for outcome in outcomes {
@@ -650,6 +689,10 @@ impl ChapterDetectionService {
                                 processed,
                             )
                             .await?;
+                    }
+                    if let Some(message) = batch_rate_limit {
+                        rate_limit_error = Some(message);
+                        break;
                     }
                 }
                 if cancelled || rate_limit_error.is_some() {
@@ -860,6 +903,25 @@ impl ChapterDetectionService {
             }
         };
         drop(_guard);
+        let batch_rate_limit =
+            if let Some(retry_after_secs) = result.rate_limited_retry_after_seconds {
+                let cooldown = self
+                    .record_remote_rate_limit(&job.plugin_id, retry_after_secs)
+                    .await;
+                Some(format_rate_limit_job_error(cooldown))
+            } else {
+                None
+            };
+        let failed_keys = result
+            .failed_keys
+            .iter()
+            .map(String::as_str)
+            .collect::<HashSet<_>>();
+        let unprocessed_keys = result
+            .unprocessed_keys
+            .iter()
+            .map(String::as_str)
+            .collect::<HashSet<_>>();
         let mut markers_by_key = HashMap::<String, Vec<ChapterDetectRpcMarker>>::new();
         for marker in result.markers {
             markers_by_key
@@ -870,6 +932,16 @@ impl ChapterDetectionService {
         let mut season_failed = false;
         for outcome in &mut outcomes {
             if !outcome.fingerprint_available {
+                continue;
+            }
+            if unprocessed_keys.contains(outcome.rpc_episode.key.as_str()) {
+                outcome.skipped = true;
+                continue;
+            }
+            if failed_keys.contains(outcome.rpc_episode.key.as_str()) {
+                outcome.failed = true;
+                outcome.error = Some("remote chapter lookup failed".to_owned());
+                season_failed = true;
                 continue;
             }
             let markers = markers_by_key
@@ -887,7 +959,7 @@ impl ChapterDetectionService {
                 }
             }
         }
-        Ok((outcomes, season_failed, None))
+        Ok((outcomes, season_failed, batch_rate_limit))
     }
 
     async fn fingerprint_item(
@@ -1556,6 +1628,10 @@ fn format_rate_limit_job_error(retry_after_secs: i64) -> String {
     format!("remote chapter source rate limited; retry after {retry_after_secs}s")
 }
 
+fn rate_limit_kv_namespace(plugin_id: &str) -> String {
+    format!("{RATE_LIMIT_KV_PREFIX}{plugin_id}")
+}
+
 fn remote_lookup_episode(
     item: &StoredChapterDetectionItem,
     key: String,
@@ -1659,9 +1735,19 @@ fn chapter_source_state_matches(
 ) -> bool {
     chapter_input_fingerprint(source, remote_lookup, options)
         .is_some_and(|fingerprint| fingerprint == state_fingerprint)
+        || (remote_lookup
+            && legacy_remote_chapter_input_fingerprint(source, options)
+                .is_some_and(|fingerprint| fingerprint == state_fingerprint))
         || (!remote_lookup
             && legacy_chapter_input_fingerprint(source, options)
                 .is_some_and(|fingerprint| fingerprint == state_fingerprint))
+}
+
+fn legacy_remote_chapter_input_fingerprint(
+    source: &crate::storage::StoredChapterDetectionSource,
+    options: ChapterDetectionOptions,
+) -> Option<Vec<u8>> {
+    chapter_input_fingerprint_inner(source, true, options, None, true)
 }
 
 fn legacy_chapter_input_fingerprint(
@@ -1689,6 +1775,22 @@ fn chapter_input_fingerprint_with_local_source(
     remote_lookup: bool,
     options: ChapterDetectionOptions,
     local_source_fingerprint: Option<&[u8]>,
+) -> Option<Vec<u8>> {
+    chapter_input_fingerprint_inner(
+        source,
+        remote_lookup,
+        options,
+        local_source_fingerprint,
+        false,
+    )
+}
+
+fn chapter_input_fingerprint_inner(
+    source: &crate::storage::StoredChapterDetectionSource,
+    remote_lookup: bool,
+    options: ChapterDetectionOptions,
+    local_source_fingerprint: Option<&[u8]>,
+    include_remote_windows: bool,
 ) -> Option<Vec<u8>> {
     let mut input = Vec::new();
     if remote_lookup {
@@ -1738,21 +1840,41 @@ fn chapter_input_fingerprint_with_local_source(
                 .to_string()
                 .as_bytes(),
         );
+        if include_remote_windows {
+            input.extend_from_slice(b"\0chapter-v1\0");
+            input.extend_from_slice(options.intro_window_seconds.to_string().as_bytes());
+            input.push(0);
+            input.extend_from_slice(options.credits_window_seconds.to_string().as_bytes());
+        } else {
+            input.extend_from_slice(b"\0chapter-remote-v2");
+        }
     } else {
         let fingerprint = local_source_fingerprint.filter(|value| !value.is_empty())?;
         input.extend_from_slice(b"local\0");
         input.extend_from_slice(fingerprint);
+        input.extend_from_slice(b"\0chapter-v1\0");
+        input.extend_from_slice(options.intro_window_seconds.to_string().as_bytes());
+        input.push(0);
+        input.extend_from_slice(options.credits_window_seconds.to_string().as_bytes());
     }
-    input.extend_from_slice(b"\0chapter-v1\0");
-    input.extend_from_slice(options.intro_window_seconds.to_string().as_bytes());
-    input.push(0);
-    input.extend_from_slice(options.credits_window_seconds.to_string().as_bytes());
     Some(Sha256::digest(input).to_vec())
 }
 
 #[cfg(test)]
 fn chapter_batch_ranges(item_count: usize) -> Vec<(usize, usize)> {
     chapter_batch_ranges_with_limit(item_count, MAX_EPISODES_PER_RPC)
+}
+
+fn chapter_remote_batch_ranges(item_count: usize, batch_size: usize) -> Vec<(usize, usize)> {
+    let step = batch_size.max(1);
+    let mut ranges = Vec::new();
+    let mut start = 0;
+    while start < item_count {
+        let end = start.saturating_add(step).min(item_count);
+        ranges.push((start, end));
+        start = end;
+    }
+    ranges
 }
 
 fn chapter_batch_ranges_with_limit(item_count: usize, batch_size: usize) -> Vec<(usize, usize)> {
@@ -1805,7 +1927,8 @@ mod tests {
         ChapterDetectionOptions, EligibleChapterDetectionSource, FingerprintError,
         PluginRuntimeError, PluginServiceError, StoredChapterDetectionItem,
         append_context_candidates, canonicalize_raw_fingerprint, chapter_batch_ranges,
-        chapter_batch_ranges_with_limit, chapter_input_fingerprint, chapter_source_state_matches,
+        chapter_batch_ranges_with_limit, chapter_input_fingerprint, chapter_remote_batch_ranges,
+        chapter_source_state_matches, legacy_remote_chapter_input_fingerprint,
         minimum_episode_count, provider_ids, remote_lookup_episode,
         remote_rate_limit_retry_after_seconds, should_refresh_source,
     };
@@ -1860,7 +1983,8 @@ mod tests {
                 "remote chapter lookups must use small batches to avoid host RPC timeouts"
             );
         }
-        let remote_ranges = chapter_batch_ranges_with_limit(16, super::MAX_REMOTE_EPISODES_PER_RPC);
+        let remote_ranges = chapter_remote_batch_ranges(16, super::MAX_REMOTE_EPISODES_PER_RPC);
+        assert_eq!(remote_ranges, vec![(0, 6), (6, 12), (12, 16)]);
         assert!(
             remote_ranges
                 .iter()
@@ -1869,11 +1993,67 @@ mod tests {
     }
 
     #[test]
+    fn remote_input_fingerprint_ignores_local_windows_and_matches_legacy_v1() {
+        let source = crate::storage::StoredChapterDetectionSource {
+            source_id: "source".to_owned(),
+            item_id: "episode".to_owned(),
+            season_id: "season".to_owned(),
+            fingerprint: None,
+            relative_path: "Show/S01E01.strm".to_owned(),
+            size: 0,
+            modified_at: 100,
+            device: None,
+            inode: None,
+            duration_ticks: Some(1_800_000_000),
+            provider_ids_json: None,
+            series_provider_ids_json: Some(r#"{"Tmdb":"1396","Imdb":"tt0903747"}"#.to_owned()),
+            season_number: Some(1),
+            episode_number: Some(1),
+            state: None,
+        };
+        let default_opts = ChapterDetectionOptions::default();
+        let altered_window_opts = ChapterDetectionOptions {
+            intro_window_seconds: 240,
+            credits_window_seconds: 300,
+            ..default_opts
+        };
+        let fp_default =
+            chapter_input_fingerprint(&source, true, default_opts).expect("remote fp default");
+        let fp_altered =
+            chapter_input_fingerprint(&source, true, altered_window_opts).expect("remote fp alt");
+        assert_eq!(
+            fp_default, fp_altered,
+            "remote fingerprint should not depend on local ffmpeg window seconds"
+        );
+        let legacy_fp = legacy_remote_chapter_input_fingerprint(&source, default_opts)
+            .expect("legacy remote fp");
+        assert_ne!(legacy_fp, fp_default);
+        assert!(chapter_source_state_matches(
+            &source,
+            true,
+            default_opts,
+            &legacy_fp
+        ));
+    }
+
+    #[test]
     fn refresh_policy_uses_different_episode_gates_and_skips_fresh_results() {
         assert_eq!(minimum_episode_count(false), 3);
         assert_eq!(minimum_episode_count(true), 1);
         assert!(should_refresh_source(None, None, 100, false));
         assert!(!should_refresh_source(Some("FOUND"), Some(100), 200, false));
+        assert!(!should_refresh_source(
+            Some("FOUND"),
+            Some(100),
+            30 * 24 * 60 * 60 + 100,
+            false
+        ));
+        assert!(should_refresh_source(
+            Some("FOUND"),
+            Some(100),
+            180 * 24 * 60 * 60 + 100,
+            false
+        ));
         assert!(should_refresh_source(
             Some("NOT_FOUND"),
             Some(100),

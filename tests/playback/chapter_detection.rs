@@ -368,3 +368,397 @@ done
     assert_eq!(forced_job.total_count, 2);
     Ok(())
 }
+
+#[tokio::test]
+async fn remote_lookup_honors_per_episode_outcomes_and_persists_rate_limit()
+-> Result<(), Box<dyn std::error::Error>> {
+    let temp_dir = tempfile::tempdir()?;
+    let config_dir = temp_dir.path().join("config");
+    let plugin_dir = config_dir.join(format!("plugins/{STRM_ONLY_CHAPTER_SOURCE_ID}"));
+    tokio::fs::create_dir_all(plugin_dir.join("binaries")).await?;
+    let call_log = temp_dir.path().join("calls.log");
+    let plugin = plugin_dir.join("binaries/plugin");
+    fs::write(
+        &plugin,
+        format!(
+            r#"#!/bin/sh
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
+  case "$line" in
+    *chapters.lookup*)
+      printf 'lookup\n' >> "{}"
+      keys=$(printf '%s' "$line" | grep -o '"key":"[^"]*"' | sed 's/"key":"//;s/"$//')
+      k1=$(printf '%s\n' "$keys" | sed -n '1p')
+      k2=$(printf '%s\n' "$keys" | sed -n '2p')
+      k3=$(printf '%s\n' "$keys" | sed -n '3p')
+      printf '{{"id":"%s","result":{{"markers":[{{"key":"%s","markerType":"INTRO_START","startPositionTicks":100000000,"confidence":1.0}}],"failedKeys":["%s"],"unprocessedKeys":["%s"],"rateLimitedRetryAfterSeconds":3600}}}}\n' "$id" "$k1" "$k2" "$k3"
+      ;;
+    *)
+      printf '{{"id":"%s","result":{{"available":true,"configured":true}}}}\n' "$id"
+      ;;
+  esac
+done
+"#,
+            call_log.display()
+        ),
+    )?;
+    fs::set_permissions(&plugin, fs::Permissions::from_mode(0o700))?;
+    tokio::fs::write(
+        plugin_dir.join("manifest.json"),
+        serde_json::to_vec_pretty(&json!({
+            "formatVersion": 1,
+            "id": STRM_ONLY_CHAPTER_SOURCE_ID,
+            "name": "Partial outcome chapter source",
+            "version": "1.0.0",
+            "apiVersion": 1,
+            "runtime": {"kind": "process", "entrypoint": "binaries/plugin"},
+            "type": "chapter_detector",
+            "category": "MEDIA",
+            "supportedMediaSourceKinds": ["STRM_URL"],
+            "supportedItemTypes": ["Episode"],
+            "capabilities": ["chapters.lookup"],
+            "permissions": {"network": ["api.theintrodb.org"], "filesystem": []},
+            "files": []
+        }))?,
+    )
+    .await?;
+
+    let config = Config {
+        http_addr: "127.0.0.1:8099".parse()?,
+        config_dir: config_dir.clone(),
+    };
+    let database = Database::connect(&config).await?;
+    let libraries = LibraryService::new(database.clone());
+    let library = libraries
+        .create_library("Partial shows", LibraryKind::Series, false)
+        .await?;
+    let media_root = temp_dir.path().join("Partial shows");
+    let season_root = media_root.join("Example Show").join("Season 01");
+    tokio::fs::create_dir_all(&season_root).await?;
+    for episode in 1..=4 {
+        tokio::fs::write(
+            season_root.join(format!("Example.Show.S01E0{episode}.strm")),
+            format!("https://media.example/episode-{episode}.mkv"),
+        )
+        .await?;
+    }
+    libraries
+        .add_root(library.id, media_root.to_str().ok_or("non-utf8 root")?)
+        .await?;
+    LibraryScanner::new(database.clone())
+        .scan_series_library(library.id)
+        .await?;
+    sqlx::query("UPDATE media_sources SET duration_ticks = 1800000000, probe_status = 'READY'")
+        .execute(database.pool())
+        .await?;
+    sqlx::query(
+        "UPDATE media_items SET provider_ids_json = '{\"Tmdb\":\"123\",\"Imdb\":\"tt1234567\"}' WHERE item_type = 'SERIES'",
+    )
+    .execute(database.pool())
+    .await?;
+
+    let plugins = PluginService::new(database.clone(), config_dir);
+    plugins.install(STRM_ONLY_CHAPTER_SOURCE_ID).await?;
+    libraries
+        .update_settings(
+            library.id,
+            LibrarySettingsPatch {
+                chapter_source_id: Some(Some(STRM_ONLY_CHAPTER_SOURCE_ID.to_owned())),
+                ..Default::default()
+            },
+        )
+        .await?;
+
+    let service = ChapterDetectionService::new(database.clone(), plugins.clone());
+    let job = service
+        .create_library_job(
+            library.id,
+            STRM_ONLY_CHAPTER_SOURCE_ID,
+            ChapterDetectionOptions::default(),
+        )
+        .await?;
+    assert_eq!(job.total_count, 4);
+    service.run(&job.id).await?;
+
+    let finished = service.get(&job.id).await?;
+    assert_eq!(finished.status, "FAILED");
+    assert!(
+        finished
+            .error
+            .as_deref()
+            .is_some_and(|message| message.contains("rate limited"))
+    );
+
+    let counts: Vec<(String, i64)> = sqlx::query_as(
+        "SELECT status, COUNT(*) FROM chapter_detection_source_states
+         WHERE plugin_id = ? GROUP BY status ORDER BY status",
+    )
+    .bind(STRM_ONLY_CHAPTER_SOURCE_ID)
+    .fetch_all(database.pool())
+    .await?;
+    // ep1 = FOUND, ep2 = FAILED, ep3 = untouched (unprocessed), ep4 = NOT_FOUND
+    assert_eq!(
+        counts,
+        vec![
+            ("FAILED".to_owned(), 1),
+            ("FOUND".to_owned(), 1),
+            ("NOT_FOUND".to_owned(), 1),
+        ]
+    );
+    let marker_count: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM media_chapters WHERE provider_id = ?")
+            .bind(STRM_ONLY_CHAPTER_SOURCE_ID)
+            .fetch_one(database.pool())
+            .await?;
+    assert_eq!(marker_count, 1);
+
+    // A freshly instantiated ChapterDetectionService (simulating server restart) must read the
+    // persisted rate limit from plugin_kv and avoid invoking the plugin again.
+    let restarted = ChapterDetectionService::new(database.clone(), plugins);
+    let second_job = restarted
+        .create_library_job(
+            library.id,
+            STRM_ONLY_CHAPTER_SOURCE_ID,
+            ChapterDetectionOptions::default(),
+        )
+        .await?;
+    // Only the untouched ep3 should be eligible right now.
+    assert_eq!(second_job.total_count, 1);
+    restarted.run(&second_job.id).await?;
+    let second_finished = restarted.get(&second_job.id).await?;
+    assert_eq!(second_finished.status, "FAILED");
+    assert!(
+        second_finished
+            .error
+            .as_deref()
+            .is_some_and(|message| message.contains("rate limited"))
+    );
+    let calls = fs::read_to_string(&call_log)?;
+    assert_eq!(
+        calls.lines().count(),
+        1,
+        "persisted cooldown should prevent a second RPC after restart"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn remote_backoff_preserves_last_success_and_doubles_not_found_and_prioritizes_new()
+-> Result<(), Box<dyn std::error::Error>> {
+    let temp_dir = tempfile::tempdir()?;
+    let config_dir = temp_dir.path().join("config");
+    let plugin_dir = config_dir.join(format!("plugins/{STRM_ONLY_CHAPTER_SOURCE_ID}"));
+    tokio::fs::create_dir_all(plugin_dir.join("binaries")).await?;
+    let order_log = temp_dir.path().join("order.log");
+    let plugin = plugin_dir.join("binaries/plugin");
+    fs::write(
+        &plugin,
+        format!(
+            r#"#!/bin/sh
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
+  case "$line" in
+    *chapters.lookup*)
+      tmdb=$(printf '%s' "$line" | sed -n 's/.*"tmdbId":\([0-9]*\).*/\1/p')
+      printf '%s\n' "$tmdb" >> "{}"
+      printf '{{"id":"%s","result":{{"markers":[]}}}}\n' "$id"
+      ;;
+    *)
+      printf '{{"id":"%s","result":{{"available":true,"configured":true}}}}\n' "$id"
+      ;;
+  esac
+done
+"#,
+            order_log.display()
+        ),
+    )?;
+    fs::set_permissions(&plugin, fs::Permissions::from_mode(0o700))?;
+    tokio::fs::write(
+        plugin_dir.join("manifest.json"),
+        serde_json::to_vec_pretty(&json!({
+            "formatVersion": 1,
+            "id": STRM_ONLY_CHAPTER_SOURCE_ID,
+            "name": "Not-found backoff chapter source",
+            "version": "1.0.0",
+            "apiVersion": 1,
+            "runtime": {"kind": "process", "entrypoint": "binaries/plugin"},
+            "type": "chapter_detector",
+            "category": "MEDIA",
+            "supportedMediaSourceKinds": ["STRM_URL"],
+            "supportedItemTypes": ["Episode"],
+            "capabilities": ["chapters.lookup"],
+            "permissions": {"network": ["api.theintrodb.org"], "filesystem": []},
+            "files": []
+        }))?,
+    )
+    .await?;
+
+    let config = Config {
+        http_addr: "127.0.0.1:8100".parse()?,
+        config_dir: config_dir.clone(),
+    };
+    let database = Database::connect(&config).await?;
+    let libraries = LibraryService::new(database.clone());
+    let library = libraries
+        .create_library("Backoff shows", LibraryKind::Series, false)
+        .await?;
+    let media_root = temp_dir.path().join("Backoff shows");
+    let season_root = media_root.join("Example Show").join("Season 01");
+    tokio::fs::create_dir_all(&season_root).await?;
+    for episode in 1..=2 {
+        tokio::fs::write(
+            season_root.join(format!("Example.Show.S01E0{episode}.strm")),
+            format!("https://media.example/episode-{episode}.mkv"),
+        )
+        .await?;
+    }
+    libraries
+        .add_root(library.id, media_root.to_str().ok_or("non-utf8 root")?)
+        .await?;
+    LibraryScanner::new(database.clone())
+        .scan_series_library(library.id)
+        .await?;
+    sqlx::query("UPDATE media_sources SET duration_ticks = 1800000000, probe_status = 'READY'")
+        .execute(database.pool())
+        .await?;
+    sqlx::query(
+        "UPDATE media_items SET provider_ids_json = '{\"Tmdb\":\"123\"}' WHERE item_type = 'SERIES'",
+    )
+    .execute(database.pool())
+    .await?;
+
+    let plugins = PluginService::new(database.clone(), config_dir);
+    plugins.install(STRM_ONLY_CHAPTER_SOURCE_ID).await?;
+    libraries
+        .update_settings(
+            library.id,
+            LibrarySettingsPatch {
+                chapter_source_id: Some(Some(STRM_ONLY_CHAPTER_SOURCE_ID.to_owned())),
+                ..Default::default()
+            },
+        )
+        .await?;
+
+    let service = ChapterDetectionService::new(database.clone(), plugins);
+    let first = service
+        .create_library_job(
+            library.id,
+            STRM_ONLY_CHAPTER_SOURCE_ID,
+            ChapterDetectionOptions::default(),
+        )
+        .await?;
+    service.run(&first.id).await?;
+
+    let (checked_1, retry_1): (i64, i64) = sqlx::query_as(
+        "SELECT last_checked_at, next_retry_at FROM chapter_detection_source_states
+         WHERE plugin_id = ? LIMIT 1",
+    )
+    .bind(STRM_ONLY_CHAPTER_SOURCE_ID)
+    .fetch_one(database.pool())
+    .await?;
+    assert_eq!(retry_1 - checked_1, 7 * 24 * 60 * 60);
+
+    // Force a second NOT_FOUND pass and verify exponential backoff doubles to 14 days.
+    let second = service
+        .create_library_job(
+            library.id,
+            STRM_ONLY_CHAPTER_SOURCE_ID,
+            ChapterDetectionOptions {
+                force_refresh: true,
+                ..ChapterDetectionOptions::default()
+            },
+        )
+        .await?;
+    service.run(&second.id).await?;
+
+    let (checked_2, retry_2): (i64, i64) = sqlx::query_as(
+        "SELECT last_checked_at, next_retry_at FROM chapter_detection_source_states
+         WHERE plugin_id = ? LIMIT 1",
+    )
+    .bind(STRM_ONLY_CHAPTER_SOURCE_ID)
+    .fetch_one(database.pool())
+    .await?;
+    assert_eq!(retry_2 - checked_2, 14 * 24 * 60 * 60);
+
+    // Seed last_success_at on one row and ensure a subsequent NOT_FOUND preserves it.
+    let source_id: String = sqlx::query_scalar(
+        "SELECT source_id FROM chapter_detection_source_states WHERE plugin_id = ? LIMIT 1",
+    )
+    .bind(STRM_ONLY_CHAPTER_SOURCE_ID)
+    .fetch_one(database.pool())
+    .await?;
+    sqlx::query(
+        "UPDATE chapter_detection_source_states SET last_success_at = 1700000000 WHERE source_id = ?",
+    )
+    .bind(&source_id)
+    .execute(database.pool())
+    .await?;
+
+    let third = service
+        .create_library_job(
+            library.id,
+            STRM_ONLY_CHAPTER_SOURCE_ID,
+            ChapterDetectionOptions {
+                force_refresh: true,
+                ..ChapterDetectionOptions::default()
+            },
+        )
+        .await?;
+    service.run(&third.id).await?;
+
+    let preserved_success: Option<i64> = sqlx::query_scalar(
+        "SELECT last_success_at FROM chapter_detection_source_states
+         WHERE source_id = ? AND plugin_id = ?",
+    )
+    .bind(&source_id)
+    .bind(STRM_ONLY_CHAPTER_SOURCE_ID)
+    .fetch_one(database.pool())
+    .await?;
+    assert_eq!(preserved_success, Some(1_700_000_000));
+
+    // Add a brand-new show (NULL detection state) and run with force_refresh so both the old
+    // NOT_FOUND show (tmdb=123) and the never-checked show (tmdb=999) are eligible.
+    let new_season_root = media_root.join("Brand New Show").join("Season 01");
+    tokio::fs::create_dir_all(&new_season_root).await?;
+    tokio::fs::write(
+        new_season_root.join("Brand.New.Show.S01E01.strm"),
+        "https://media.example/new-ep1.mkv",
+    )
+    .await?;
+    LibraryScanner::new(database.clone())
+        .scan_series_library(library.id)
+        .await?;
+    sqlx::query("UPDATE media_sources SET duration_ticks = 1800000000, probe_status = 'READY'")
+        .execute(database.pool())
+        .await?;
+    sqlx::query(
+        "UPDATE media_items SET provider_ids_json = '{\"Tmdb\":\"999\"}'
+         WHERE item_type = 'SERIES' AND title = 'Brand New Show'",
+    )
+    .execute(database.pool())
+    .await?;
+    fs::write(&order_log, "")?;
+
+    let fourth = service
+        .create_library_job(
+            library.id,
+            STRM_ONLY_CHAPTER_SOURCE_ID,
+            ChapterDetectionOptions {
+                force_refresh: true,
+                ..ChapterDetectionOptions::default()
+            },
+        )
+        .await?;
+    service.run(&fourth.id).await?;
+
+    let dispatched: Vec<String> = fs::read_to_string(&order_log)?
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(
+        dispatched,
+        vec!["999".to_owned(), "123".to_owned()],
+        "never-checked (NULL) seasons must be dispatched before NOT_FOUND retries"
+    );
+    Ok(())
+}

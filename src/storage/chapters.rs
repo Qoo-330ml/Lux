@@ -436,7 +436,10 @@ impl Database {
                     input_fingerprint = excluded.input_fingerprint,
                     status = excluded.status,
                     last_checked_at = excluded.last_checked_at,
-                    last_success_at = excluded.last_success_at,
+                    last_success_at = COALESCE(
+                        excluded.last_success_at,
+                        chapter_detection_source_states.last_success_at
+                    ),
                     next_retry_at = CASE
                         WHEN excluded.status = 'FAILED'
                          AND chapter_detection_source_states.status = 'FAILED'
@@ -453,6 +456,24 @@ impl Database {
                                   - chapter_detection_source_states.last_checked_at) * 2
                                  < 86400
                             THEN 86400
+                            ELSE (chapter_detection_source_states.next_retry_at
+                                  - chapter_detection_source_states.last_checked_at) * 2
+                        END
+                        WHEN excluded.status = 'NOT_FOUND'
+                         AND chapter_detection_source_states.status = 'NOT_FOUND'
+                         AND chapter_detection_source_states.last_checked_at IS NOT NULL
+                         AND chapter_detection_source_states.next_retry_at IS NOT NULL
+                         AND chapter_detection_source_states.next_retry_at
+                             > chapter_detection_source_states.last_checked_at
+                        THEN excluded.last_checked_at + CASE
+                            WHEN (chapter_detection_source_states.next_retry_at
+                                  - chapter_detection_source_states.last_checked_at) * 2
+                                 > 7776000
+                            THEN 7776000
+                            WHEN (chapter_detection_source_states.next_retry_at
+                                  - chapter_detection_source_states.last_checked_at) * 2
+                                 < 604800
+                            THEN 604800
                             ELSE (chapter_detection_source_states.next_retry_at
                                   - chapter_detection_source_states.last_checked_at) * 2
                         END
@@ -641,11 +662,22 @@ impl Database {
         job_id: &str,
         limit: i64,
         supported_media_source_kinds: &[String],
+        prioritize_remote: bool,
     ) -> Result<Vec<StoredChapterDetectionItem>, StorageError> {
         let source_kind_placeholders = if supported_media_source_kinds.is_empty() {
             "NULL".to_owned()
         } else {
             sql_placeholders(supported_media_source_kinds.len())
+        };
+        let order_by = if prioritize_remote {
+            "CASE
+                WHEN states.status IS NULL THEN 0
+                WHEN states.status = 'FAILED' THEN 1
+                WHEN states.status = 'NOT_FOUND' THEN 2
+                ELSE 3
+             END, item.added_at DESC, cdi.season_id, cdi.source_id"
+        } else {
+            "cdi.season_id, cdi.source_id"
         };
         let query = format!(
             "SELECT cdi.source_id, cdi.season_id,
@@ -668,7 +700,7 @@ impl Database {
                ON states.source_id = cdi.source_id AND states.plugin_id = job.plugin_id
              WHERE cdi.job_id = ? AND cdi.status = 'PENDING'
                AND ms.source_kind IN ({source_kind_placeholders})
-             ORDER BY cdi.season_id, cdi.source_id
+             ORDER BY {order_by}
              LIMIT ?"
         );
         let mut query = self
