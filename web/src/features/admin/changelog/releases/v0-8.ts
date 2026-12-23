@@ -2,6 +2,27 @@ import type { ChangelogRelease } from "../types";
 
 export const changelogReleases08: ChangelogRelease[] = [
   {
+    version: "0.8.1",
+    date: "2026-12-24",
+    sections: [
+      { kind: "added", items: [
+        "✨ feat(notifications): 丰富通知模板、事件负载与 Emby Webhook 兼容 — 扩展播放、扫描、重新识别与删除等事件的通知上下文，补齐 Emby Webhook 兼容字段。",
+        "✨ feat(chapters): 优化远程片头/片尾查找调度与限流退避 — 队列按未查询/失败/未命中/已命中与最新入库优先，FOUND 刷新延至 180 天、NOT_FOUND 7–90 天指数退避，并在 plugin_kv 持久化限流冷却与部分批次结果。",
+      ] },
+      { kind: "changed", items: [
+        "⚡ perf(backend): 服务端热路径与查询优化 — 无锁 LRU、Emby 目录预解析字段与并行计数、高吞吐流式读取缓冲、日志扫描前释锁，以及人物相关目录查询走索引路径。",
+        "⚡ perf(web): 包体瘦身与播放/详情页性能提升 — 延迟加载远程 MKV 字幕读取器与认证流、预压缩 WASM、移除未引用静态资源，将 MediaSession 从 10Hz 播放时钟剥离并并行拉取人物作品。",
+        "♻️ refactor(backend,web): 持续模块化拆分 — 后端拆解存储、插件、播放、扫描、元数据、Webhook 与日志等大文件，Web 端拆分播放器、媒体库、用户管理、人物详情与首页（无对外契约变更）。",
+      ] },
+      { kind: "fixed", items: [
+        "🐛 fix(playback): 修正重看旧集时的继续观看更新（按最近播放排序、重看重置已播并保留播放次数、二刷看完自动推进下一集），并补齐代理候选的直连票据注册与撤销。",
+        "🐛 fix(plugins): 全面加固弹幕、章节、刮削、通知、登录背景、IP 归属、Emby 迁移与 STRM 探测宿主链路 — 统一 SSRF/no-proxy 校验与常驻运行时超时控制，豆瓣图片补 Referer/User-Agent，Emby 迁移修权限边界与断点恢复，STRM 探测支持 #EXTM3U/file:// 并修正外挂字幕保留范围。",
+        "🐛 fix(web): 人物详情页预留顶部栏安全间距并收紧顶部模糊遮罩。",
+        "🐛 fix(docker): 拷贝真实源码后刷新文件时间戳，修复多阶段构建沿用占位 workspace crate 导致编译失败的问题。",
+      ] },
+    ],
+  },
+  {
     version: "0.8.0",
     date: "2026-12-16",
     sections: [

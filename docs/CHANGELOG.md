@@ -8,6 +8,53 @@ Lux 的版本变更记录，从 `0.1.0` 开始按版本倒序排列。
 >
 > 发版时两处都要改：本文档，以及应用内「设置 → 更新日志」页面使用的内置列表：新版本条目追加到 `web/src/features/admin/changelog/releases/` 下对应大版本的文件（如 `v0-7.ts`）；新大版本需新增文件，并在 `releases/index.ts` 中按倒序插入（该页面不读取本文件）。
 
+## [0.8.1] - 2026-12-24
+
+0.8.1 聚焦于通知模板与 Emby Webhook 兼容增强、远程章节查找调度优化、播放继续观看修复与各插件宿主链路全面加固，并完成一轮前后端性能优化与大文件模块化拆分（无数据库迁移）。
+
+### ✨ feat
+
+* **notifications:** 丰富通知模板、事件负载与 Emby Webhook 兼容
+
+  扩展播放会话、扫描入库/对账、重新识别与条目删除等事件的通知上下文与模板渲染能力，并补齐 Emby Webhook 兼容字段与负载文档。
+
+* **chapters:** 优化远程片头/片尾查找调度、单集结果记录与持久化限流退避
+
+  - 扩展 `ChapterLookupRpcResult`（`failedKeys`、`unprocessedKeys`、`rateLimitedRetryAfterSeconds`）及宿主校验；队列按 `NULL > FAILED > NOT_FOUND > FOUND` 与最新入库时间优先调度，移除单集批次重叠。
+  - `FOUND` 刷新周期延至 180 天，`NOT_FOUND` 按 7–90 天指数退避并保留 `last_success_at`；远程插件限流冷却持久化到 `plugin_kv`，中断前先应用已完成的部分批次结果。
+
+### ⚡ perf
+
+* **backend:** 服务端热路径与人物查询优化
+
+  目录与路由改用无锁 LRU、共享缓存键与零分配指标；Emby 目录预解析字段集、零分配十六进制编码并并行查询详情计数；API `ReaderStream` 使用有界高吞吐缓冲；日志扫描与导出前释放管理器锁；`find_person_credits_for_libraries` 与 `person_id` 目录过滤改走索引路径。
+
+* **web:** 包体瘦身与播放/详情页性能提升
+
+  延迟加载远程 MKV 字幕读取器与认证流、拆分管理端用户页分包、预压缩 WASM 并移除 11 个未引用静态资源；将 `MediaSession` 更新从 10Hz 播放时钟剥离、记忆化根/详情上下文，并并行拉取人物详情作品列表。
+
+### 🐛 fix
+
+* **playback:** 修正重看旧集时的「继续观看」与代理直连票据管理
+
+  重看已播分集超过续播阈值时重置 `is_played` 并保留 `play_count`，剧集续播候选优先按 `last_played_at` 排序，二刷及以上播完自动推进到下一集；同时为代理候选正确注册与撤销直连票据。
+
+* **plugins:** 全面加固插件宿主链路
+
+  - 共享运行时与网络统一 IPv4-mapped/6to4/Teredo/NAT64 SSRF 校验、no-proxy 传输、4 MiB RPC 行限额与优雅停机。
+  - 弹幕与章节改走常驻运行时（≥60s 超时）并控制并发与单批 6 集；刮削透传 `supportedItemTypes`、保留 `PLUGIN_PROVIDER_NOT_FOUND` 负缓存、下载豆瓣图片携带 `Referer`/`User-Agent` 并修正评分同步低置信度处理。
+  - 通知链路加固 Webhook SSRF/重试/密钥持久化；登录背景与 IP 归属放行 Bing/TMDb CSP、`If-None-Match` 缓存短路并补防击穿与熔断；Emby 迁移修复权限边界、分集匹配上下文、游标与断点恢复；STRM 探测支持 `#EXTM3U`/`file://`、常驻并发进程与 429/5xx 冷却，并修正 `save_media_probe` 外挂字幕保留范围。
+
+* **web:** 人物详情页预留顶部栏安全间距并收紧顶部模糊遮罩。
+
+* **docker:** 拷贝真实源码后刷新 `src`/`crates` 文件时间戳，避免多阶段构建的 Cargo 缓存沿用占位 `lux-plugin-protocol` 导致编译失败。
+
+### ♻️ refactor
+
+* **backend,web:** 持续模块化拆分（无对外契约变更）
+
+  后端拆解存储、插件、播放、扫描、元数据、Webhook 与日志等 11 个大文件并统一 HMAC/按 key 异步锁与管理端字幕落盘入口；Web 端拆分 `PlayerPage`、`usePlaybackRuntime`、`LibraryPage`、`AdminUsersPage`、`PersonDetailPage` 与 `HomePage`。
+
 ## [0.8.0] - 2026-12-16
 
 0.8.0 的主题是插件平台 v2（ADR-055）：协议抽成独立的 `lux-plugin-protocol` crate，配上 `lux-plugin` 本地 CLI，宿主补齐生命周期、
