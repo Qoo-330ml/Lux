@@ -33,6 +33,8 @@ struct PlaySessionPointerRow {
     last_play_session_id: String,
     /// `is_played` as stored before this event flips it, so the flip is reported exactly once.
     is_played: i64,
+    /// Persisted `position_ticks` after applying the upsert.
+    position_ticks: i64,
 }
 
 /// Row of the container-wide played aggregation read by
@@ -749,7 +751,7 @@ impl Database {
                          AND user_item_state.hide_from_resume = 0
                     THEN 0 ELSE 1 END
              WHERE {same_session} OR {newer_session}
-             RETURNING last_play_session_id, is_played"
+             RETURNING last_play_session_id, is_played, position_ticks"
         );
         let persisted_session = self
             .query_as::<PlaySessionPointerRow>(sqlx::AssertSqlSafe(user_item_state_query))
@@ -767,21 +769,73 @@ impl Database {
         let already_played = persisted_session
             .as_ref()
             .is_some_and(|row| row.is_played != 0);
-        let is_played_changed = auto_played && event_session_is_current && !already_played;
+        let persisted_position_ticks = persisted_session
+            .as_ref()
+            .map(|row| row.position_ticks)
+            .unwrap_or(0);
+        let previous_reached_played = event.duration_ticks.is_some_and(|duration_ticks| {
+            event
+                .previous_position_ticks
+                .is_some_and(|previous_position_ticks| {
+                    playback_reached_played_threshold(
+                        previous_position_ticks,
+                        duration_ticks,
+                        event.played_percent,
+                    )
+                })
+        });
+        let persisted_reached_played = event.duration_ticks.is_some_and(|duration_ticks| {
+            playback_reached_played_threshold(
+                persisted_position_ticks,
+                duration_ticks,
+                event.played_percent,
+            )
+        });
+        let mut is_played_changed = auto_played && event_session_is_current && !already_played;
+        let rewatch_completed =
+            auto_played && event_session_is_current && already_played && !previous_reached_played;
         if auto_played && event_session_is_current {
+            let bump_rewatch_count = database_flag(rewatch_completed);
             self.query(
                 "UPDATE user_item_state
                  SET is_played = 1,
-                     play_count = CASE WHEN is_played = 0 THEN play_count + 1 ELSE play_count END,
+                     play_count = CASE
+                         WHEN is_played = 0 OR ? = 1 THEN play_count + 1 ELSE play_count END,
                      last_played_at = unixepoch(),
-                     version = version + CASE WHEN is_played = 0 THEN 1 ELSE 0 END
+                     version = version + CASE WHEN is_played = 0 OR ? = 1 THEN 1 ELSE 0 END
                  WHERE user_id = ? AND item_id = ?",
             )
+            .bind(bump_rewatch_count)
+            .bind(bump_rewatch_count)
             .bind(event.user_id)
             .bind(event.item_id)
             .execute(&mut *transaction)
             .await
             .map_err(self.sqlx_err())?;
+        } else if event_session_is_current
+            && already_played
+            && !persisted_reached_played
+            && persisted_position_ticks > 0
+        {
+            // A new rewatch session has progressed past the resume threshold without reaching
+            // completion yet: clear `is_played` while preserving `play_count` so continue-watching
+            // and episode resume track the active rewatch instead of staying stuck on a later episode.
+            let minimum_ticks = self.resume_minimum_ticks_in(&mut transaction).await?;
+            if persisted_position_ticks >= minimum_ticks {
+                self.query(
+                    "UPDATE user_item_state
+                     SET is_played = 0,
+                         last_played_at = unixepoch(),
+                         version = version + 1
+                     WHERE user_id = ? AND item_id = ? AND is_played = 1",
+                )
+                .bind(event.user_id)
+                .bind(event.item_id)
+                .execute(&mut *transaction)
+                .await
+                .map_err(self.sqlx_err())?;
+                is_played_changed = true;
+            }
         }
         // A plain progress tick leaves the derived pointer and the played container states alone;
         // only a start, pause, stop, played flip, or a position that crosses the resume threshold
@@ -801,7 +855,7 @@ impl Database {
             _ => false,
         };
         let mut container_scope = None;
-        if state_changed || is_played_changed || crossed_resume_threshold {
+        if state_changed || is_played_changed || rewatch_completed || crossed_resume_threshold {
             container_scope = self
                 .refresh_user_series_next_for_item_in(
                     &mut transaction,

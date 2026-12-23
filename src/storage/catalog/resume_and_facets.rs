@@ -32,7 +32,8 @@ impl Database {
         let resume_state = resumable_state_predicate("us");
         let resume_progress =
             resumable_progress_predicate("position_ticks", "resume_runtime_ticks");
-        let resume_rank = Self::resume_rank_expression(latest_episode_per_series);
+        let resume_rank =
+            Self::resume_rank_expression(latest_episode_per_series, include_next_unplayed_episode);
         let (next_episode_ctes, ranking_ctes) = Self::resume_next_episode_query_parts(
             include_next_unplayed_episode,
             &library_placeholders,
@@ -178,7 +179,8 @@ impl Database {
         let resume_state = resumable_state_predicate("us");
         let resume_progress =
             resumable_progress_predicate("position_ticks", "resume_runtime_ticks");
-        let resume_rank = Self::resume_rank_expression(latest_episode_per_series);
+        let resume_rank =
+            Self::resume_rank_expression(latest_episode_per_series, include_next_unplayed_episode);
         let (next_episode_ctes, ranking_ctes) = Self::resume_next_episode_query_parts(
             include_next_unplayed_episode,
             &library_placeholders,
@@ -256,7 +258,7 @@ impl Database {
         let next_episode_ctes = format!(
             ", completed_episodes_ranked AS (
                  SELECT mi.series_id, mi.season_number, mi.episode_number,
-                        us.last_played_at,
+                        us.last_played_at, us.play_count,
                         ROW_NUMBER() OVER (
                             PARTITION BY mi.series_id
                             ORDER BY us.last_played_at DESC NULLS LAST,
@@ -273,14 +275,20 @@ impl Database {
                    AND us.is_played = 1{CATALOG_VISIBLE_PREDICATE}
              ),
              latest_completed_episode AS (
-                 SELECT series_id, season_number, episode_number, last_played_at
+                 SELECT series_id, season_number, episode_number, last_played_at, play_count
                  FROM completed_episodes_ranked
                  WHERE played_rank = 1
              ),
              next_episodes_ranked AS (
                  SELECT mi.id, mi.item_type, mi.series_id, mi.season_number,
                         mi.episode_number, mi.sort_title,
-                        COALESCE(us.last_played_at, completed.last_played_at) AS last_played_at,
+                        CASE
+                            WHEN completed.last_played_at IS NOT NULL
+                             AND (us.last_played_at IS NULL
+                                  OR completed.last_played_at > us.last_played_at)
+                            THEN completed.last_played_at
+                            ELSE COALESCE(us.last_played_at, completed.last_played_at)
+                        END AS last_played_at,
                         ROW_NUMBER() OVER (
                             PARTITION BY mi.series_id
                             ORDER BY mi.season_number ASC, mi.episode_number ASC,
@@ -298,7 +306,14 @@ impl Database {
                    AND mi.season_number IS NOT NULL AND mi.episode_number IS NOT NULL
                    AND mi.has_available_source = 1 AND mi.removed_at IS NULL
                    AND mi.library_id IN ({library_placeholders})
-                   AND COALESCE(us.is_played, 0) = 0
+                   AND (
+                       COALESCE(us.is_played, 0) = 0
+                       OR (
+                           completed.play_count >= 2
+                           AND (us.last_played_at IS NULL
+                                OR us.last_played_at < completed.last_played_at)
+                       )
+                   )
                    AND COALESCE(us.hide_from_resume, 0) = 0{CATALOG_VISIBLE_PREDICATE}{content_restriction_predicate}
              ),
              next_episode AS (
@@ -320,7 +335,7 @@ impl Database {
              ),
              deduplicated AS (
                  SELECT id, item_type, series_id, season_number, episode_number,
-                        sort_title, last_played_at,
+                        sort_title, last_played_at, candidate_priority,
                         ROW_NUMBER() OVER (
                             PARTITION BY id ORDER BY candidate_priority
                         ) AS candidate_rank
@@ -336,15 +351,29 @@ impl Database {
         (next_episode_ctes, ranking_ctes)
     }
 
-    fn resume_rank_expression(latest_episode_per_series: bool) -> &'static str {
+    fn resume_rank_expression(
+        latest_episode_per_series: bool,
+        has_candidate_priority: bool,
+    ) -> &'static str {
         if latest_episode_per_series {
-            "ROW_NUMBER() OVER (
-                 PARTITION BY CASE WHEN item_type = 'EPISODE'
-                                   THEN COALESCE(series_id, id) ELSE id END
-                 ORDER BY season_number DESC NULLS LAST,
-                          episode_number DESC NULLS LAST,
-                          last_played_at DESC NULLS LAST, sort_title, id
-             )"
+            if has_candidate_priority {
+                "ROW_NUMBER() OVER (
+                     PARTITION BY CASE WHEN item_type = 'EPISODE'
+                                       THEN COALESCE(series_id, id) ELSE id END
+                     ORDER BY last_played_at DESC NULLS LAST,
+                              candidate_priority ASC,
+                              season_number DESC NULLS LAST,
+                              episode_number DESC NULLS LAST, sort_title, id
+                 )"
+            } else {
+                "ROW_NUMBER() OVER (
+                     PARTITION BY CASE WHEN item_type = 'EPISODE'
+                                       THEN COALESCE(series_id, id) ELSE id END
+                     ORDER BY last_played_at DESC NULLS LAST,
+                              season_number DESC NULLS LAST,
+                              episode_number DESC NULLS LAST, sort_title, id
+                 )"
+            }
         } else {
             "1"
         }

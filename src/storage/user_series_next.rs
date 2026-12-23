@@ -185,7 +185,12 @@ impl Database {
             );
             branches.push(format!(
                 "SELECT usn.next_item_id AS item_id, mi.sort_title,
-                        COALESCE(us.last_played_at, usn.last_played_at, usn.updated_at) AS resume_at
+                        CASE
+                            WHEN usn.last_played_at IS NOT NULL
+                             AND (us.last_played_at IS NULL OR usn.last_played_at > us.last_played_at)
+                            THEN usn.last_played_at
+                            ELSE COALESCE(us.last_played_at, usn.updated_at)
+                        END AS resume_at
                  FROM user_series_next usn
                  JOIN media_items mi ON mi.id = usn.next_item_id
                  JOIN libraries l ON l.id = mi.library_id AND l.is_enabled = 1
@@ -195,7 +200,13 @@ impl Database {
                    AND mi.item_type IN ({item_type_placeholders})
                    AND mi.removed_at IS NULL
                    AND mi.library_id IN ({library_placeholders}){restriction}{CATALOG_VISIBLE_PREDICATE}
-                   AND COALESCE(us.is_played, 0) = 0
+                   AND (
+                       COALESCE(us.is_played, 0) = 0
+                       OR (
+                           usn.last_played_at IS NOT NULL
+                           AND (us.last_played_at IS NULL OR us.last_played_at < usn.last_played_at)
+                       )
+                   )
                    AND COALESCE(us.hide_from_resume, 0) = 0"
             ));
             binds.push(CatalogBind::Text(query.user_id));
@@ -312,7 +323,7 @@ impl Database {
                  ),
                  completed AS (
                      SELECT us.user_id, mi.series_id, mi.season_number, mi.episode_number,
-                            mi.id, us.last_played_at,
+                            mi.id, us.last_played_at, us.play_count,
                             ROW_NUMBER() OVER (
                                 PARTITION BY us.user_id, mi.series_id
                                 ORDER BY us.last_played_at DESC NULLS LAST,
@@ -329,13 +340,20 @@ impl Database {
                        AND us.is_played = 1
                  ),
                  latest_completed AS (
-                     SELECT user_id, series_id, season_number, episode_number, last_played_at
+                     SELECT user_id, series_id, season_number, episode_number,
+                            last_played_at, play_count
                      FROM completed WHERE played_rank = 1
                  ),
                  next_episodes_ranked AS (
                      SELECT latest.user_id, latest.series_id, mi.id, mi.season_number,
                             mi.episode_number,
-                            COALESCE(us.last_played_at, latest.last_played_at) AS last_played_at,
+                            CASE
+                                WHEN latest.last_played_at IS NOT NULL
+                                 AND (us.last_played_at IS NULL
+                                      OR latest.last_played_at > us.last_played_at)
+                                THEN latest.last_played_at
+                                ELSE COALESCE(us.last_played_at, latest.last_played_at)
+                            END AS last_played_at,
                             ROW_NUMBER() OVER (
                                 PARTITION BY latest.user_id, latest.series_id
                                 ORDER BY mi.season_number, mi.episode_number,
@@ -352,7 +370,14 @@ impl Database {
                        ON us.item_id = mi.id AND us.user_id = latest.user_id
                      WHERE mi.has_available_source = 1
                        AND mi.removed_at IS NULL
-                       AND COALESCE(us.is_played, 0) = 0
+                       AND (
+                           COALESCE(us.is_played, 0) = 0
+                           OR (
+                               latest.play_count >= 2
+                               AND (us.last_played_at IS NULL
+                                    OR us.last_played_at < latest.last_played_at)
+                           )
+                       )
                        AND COALESCE(us.hide_from_resume, 0) = 0
                  ),
                  candidates AS (
@@ -368,9 +393,9 @@ impl Database {
                      SELECT user_id, series_id, id, position_ticks, last_played_at,
                             ROW_NUMBER() OVER (
                                 PARTITION BY user_id, series_id
-                                ORDER BY season_number DESC, episode_number DESC,
-                                         candidate_priority,
-                                         last_played_at DESC NULLS LAST, id DESC
+                                ORDER BY last_played_at DESC NULLS LAST,
+                                         candidate_priority ASC,
+                                         season_number DESC, episode_number DESC, id DESC
                             ) AS resume_rank
                      FROM candidates
                  )",
@@ -472,6 +497,19 @@ impl Database {
         Ok(Some(scope))
     }
 
+    /// Resolves the configured minimum resume ticks inside an open transaction.
+    pub(crate) async fn resume_minimum_ticks_in(
+        &self,
+        transaction: &mut sqlx::Transaction<'_, Any>,
+    ) -> Result<i64, StorageError> {
+        self.query_scalar::<i64>(sqlx::AssertSqlSafe(format!(
+            "SELECT ({RESUME_MINIMUM_TICKS_SQL})"
+        )))
+        .fetch_one(&mut **transaction)
+        .await
+        .map_err(self.sqlx_err())
+    }
+
     /// Resolves the resume threshold that decides whether an episode is in progress.
     ///
     /// `None` means the item is not an episode and has no resume pointer. The value comes from the
@@ -539,6 +577,7 @@ impl Database {
              ),
              completed AS (
                  SELECT mi.season_number, mi.episode_number, mi.id, us.last_played_at,
+                        us.play_count,
                         ROW_NUMBER() OVER (
                             ORDER BY us.last_played_at DESC NULLS LAST,
                                      mi.season_number DESC, mi.episode_number DESC, mi.id DESC
@@ -553,12 +592,18 @@ impl Database {
                    AND us.is_played = 1
              ),
              latest_completed AS (
-                 SELECT season_number, episode_number, last_played_at
+                 SELECT season_number, episode_number, last_played_at, play_count
                  FROM completed WHERE played_rank = 1
              ),
              next_episodes_ranked AS (
                  SELECT mi.id, mi.season_number, mi.episode_number,
-                        COALESCE(us.last_played_at, latest.last_played_at) AS last_played_at,
+                        CASE
+                            WHEN latest.last_played_at IS NOT NULL
+                             AND (us.last_played_at IS NULL
+                                  OR latest.last_played_at > us.last_played_at)
+                            THEN latest.last_played_at
+                            ELSE COALESCE(us.last_played_at, latest.last_played_at)
+                        END AS last_played_at,
                         ROW_NUMBER() OVER (
                             ORDER BY mi.season_number, mi.episode_number, mi.sort_title, mi.id
                         ) AS next_rank
@@ -572,7 +617,14 @@ impl Database {
                  LEFT JOIN user_item_state us ON us.item_id = mi.id AND us.user_id = ?
                  WHERE mi.has_available_source = 1
                    AND mi.removed_at IS NULL
-                   AND COALESCE(us.is_played, 0) = 0
+                   AND (
+                       COALESCE(us.is_played, 0) = 0
+                       OR (
+                           latest.play_count >= 2
+                           AND (us.last_played_at IS NULL
+                                OR us.last_played_at < latest.last_played_at)
+                       )
+                   )
                    AND COALESCE(us.hide_from_resume, 0) = 0
              ),
              candidates AS (
@@ -587,9 +639,9 @@ impl Database {
              resume AS (
                  SELECT id, position_ticks, last_played_at,
                         ROW_NUMBER() OVER (
-                            ORDER BY season_number DESC, episode_number DESC,
-                                     candidate_priority,
-                                     last_played_at DESC NULLS LAST, id DESC
+                            ORDER BY last_played_at DESC NULLS LAST,
+                                     candidate_priority ASC,
+                                     season_number DESC, episode_number DESC, id DESC
                         ) AS resume_rank
                  FROM candidates
              )

@@ -1233,7 +1233,7 @@ async fn emby_resume_keeps_only_latest_eligible_episode_per_series()
         let body = response.json::<Value>().await?;
         assert_eq!(body["TotalRecordCount"], 1);
         assert_eq!(body["Items"].as_array().map(Vec::len), Some(1));
-        assert_eq!(body["Items"][0]["Id"], emby_public_id(&episode_ids[2]));
+        assert_eq!(body["Items"][0]["Id"], emby_public_id(&episode_ids[1]));
     }
 
     server.abort();

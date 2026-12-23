@@ -1644,12 +1644,15 @@ mod tests {
         let items = &snapshot.continue_watching.items;
         assert_eq!(snapshot.continue_watching.total, 4);
         assert_eq!(items.len(), 4);
-        assert!(items.iter().any(|item| item.id == item_ids[2]));
+        // Most recently played in-progress episode (S02E01, last_played_at=400) wins over an older
+        // higher-numbered episode (S02E04, last_played_at=200) so rewatching an earlier episode
+        // updates continue watching instead of staying stuck on the latest episode.
+        assert!(items.iter().any(|item| item.id == item_ids[1]));
         assert!(items.iter().any(|item| item.id == item_ids[3]));
         assert!(items.iter().any(|item| item.id == item_ids[4]));
         assert!(items.iter().any(|item| item.id == item_ids[5]));
         assert!(!items.iter().any(|item| item.id == item_ids[0]));
-        assert!(!items.iter().any(|item| item.id == item_ids[1]));
+        assert!(!items.iter().any(|item| item.id == item_ids[2]));
 
         let emby_resume = CatalogService::new(database, access)
             .list_continue_watching(principal, &user_id, 0, 10)
@@ -1657,12 +1660,12 @@ mod tests {
             .expect("Emby resume items");
         assert_eq!(emby_resume.total, 4);
         assert_eq!(emby_resume.items.len(), 4);
-        assert!(emby_resume.items.iter().any(|item| item.id == item_ids[2]));
+        assert!(emby_resume.items.iter().any(|item| item.id == item_ids[1]));
         assert!(emby_resume.items.iter().any(|item| item.id == item_ids[3]));
         assert!(emby_resume.items.iter().any(|item| item.id == item_ids[4]));
         assert!(emby_resume.items.iter().any(|item| item.id == item_ids[5]));
         assert!(!emby_resume.items.iter().any(|item| item.id == item_ids[0]));
-        assert!(!emby_resume.items.iter().any(|item| item.id == item_ids[1]));
+        assert!(!emby_resume.items.iter().any(|item| item.id == item_ids[2]));
     }
 
     #[tokio::test]

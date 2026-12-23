@@ -4414,6 +4414,209 @@ async fn user_series_next_rebuild_keeps_the_in_progress_episode()
 }
 
 #[tokio::test]
+async fn rewatching_episode_one_updates_resume_pointer_and_advances_to_episode_two()
+-> Result<(), Box<dyn std::error::Error>> {
+    use crate::auth::users::UserStore;
+    use crate::storage::{NewPlaybackEvent, ResumeItemsQuery, ResumePointerQuery, test_database};
+
+    let (_temp, database) = test_database().await?;
+    let admin = UserStore::new(database.clone())?
+        .create_initial_admin("Rewatch", "Rewatch", "correct horse battery staple")
+        .await?;
+    let user_id = admin.id.to_string();
+    let library_id = "rewatch-lib".to_owned();
+    sqlx::query("INSERT INTO libraries (id, name, kind) VALUES ('rewatch-lib', 'R', 'SERIES')")
+        .execute(database.pool())
+        .await?;
+    sqlx::query(
+        "INSERT INTO media_items (
+             id, library_id, item_type, title, sort_title, identification_status,
+             has_available_source
+         ) VALUES ('rewatch-series', 'rewatch-lib', 'SERIES', 'Series', 'series',
+                   'LOCAL_CONFIRMED', 1)",
+    )
+    .execute(database.pool())
+    .await?;
+    let runtime_ticks = 36_000_000_000_i64; // 60 minutes
+    for episode in 1..=5 {
+        sqlx::query(
+            "INSERT INTO media_items (
+                 id, library_id, item_type, title, sort_title, identification_status,
+                 has_available_source, series_id, season_number, episode_number, runtime_ticks
+             ) VALUES (?, 'rewatch-lib', 'EPISODE', ?, ?, 'LOCAL_CONFIRMED', 1,
+                       'rewatch-series', 1, ?, ?)",
+        )
+        .bind(format!("rewatch-ep-{episode}"))
+        .bind(format!("Episode {episode}"))
+        .bind(format!("episode {episode}"))
+        .bind(episode)
+        .bind(runtime_ticks)
+        .execute(database.pool())
+        .await?;
+    }
+    // User watched E1..E4 completely and started E5 mid-way.
+    for (episode, last_played_at) in [(1, 100_i64), (2, 200), (3, 300), (4, 400)] {
+        sqlx::query(
+            "INSERT INTO user_item_state (
+                 user_id, item_id, position_ticks, is_played, play_count, last_played_at
+             ) VALUES (?, ?, ?, 1, 1, ?)",
+        )
+        .bind(&user_id)
+        .bind(format!("rewatch-ep-{episode}"))
+        .bind(runtime_ticks)
+        .bind(last_played_at)
+        .execute(database.pool())
+        .await?;
+    }
+    sqlx::query(
+        "INSERT INTO user_item_state (
+             user_id, item_id, position_ticks, is_played, play_count, last_played_at
+         ) VALUES (?, 'rewatch-ep-5', 6000000000, 0, 0, 500)",
+    )
+    .bind(&user_id)
+    .execute(database.pool())
+    .await?;
+    database.rebuild_user_series_next().await?;
+    assert_eq!(
+        database.list_user_series_next(&user_id, 0, 10).await?[0].next_item_id,
+        "rewatch-ep-5"
+    );
+
+    // 1. Rewatch E1 past the minimum resume threshold (120s default -> 300s) and stop.
+    let rewatch_pos = 3_000_000_000_i64;
+    database
+        .record_playback_event(NewPlaybackEvent {
+            user_id: &user_id,
+            item_id: "rewatch-ep-1",
+            media_source_id: None,
+            play_session_id: "rewatch-s1",
+            device_id: "dev",
+            client: Some("test"),
+            device_name: Some("test"),
+            client_version: None,
+            device_type: Some("test"),
+            remote_ip: None,
+            state: "PLAYING",
+            position_ticks: 0,
+            duration_ticks: Some(runtime_ticks),
+            played_percent: 95,
+            is_paused: false,
+            previous_state: None,
+            previous_position_ticks: None,
+            renew_admission: false,
+        })
+        .await?;
+    let mid = database
+        .record_playback_event(NewPlaybackEvent {
+            user_id: &user_id,
+            item_id: "rewatch-ep-1",
+            media_source_id: None,
+            play_session_id: "rewatch-s1",
+            device_id: "dev",
+            client: Some("test"),
+            device_name: Some("test"),
+            client_version: None,
+            device_type: Some("test"),
+            remote_ip: None,
+            state: "STOPPED",
+            position_ticks: rewatch_pos,
+            duration_ticks: Some(runtime_ticks),
+            played_percent: 95,
+            is_paused: true,
+            previous_state: Some("PLAYING"),
+            previous_position_ticks: Some(0),
+            renew_admission: false,
+        })
+        .await?;
+    assert!(
+        mid.is_played_changed,
+        "rewatching past the resume threshold clears is_played"
+    );
+    let (ep1_played, ep1_count, ep1_pos): (i64, i64, i64) = sqlx::query_as(
+        "SELECT is_played, play_count, position_ticks FROM user_item_state
+         WHERE user_id = ? AND item_id = 'rewatch-ep-1'",
+    )
+    .bind(&user_id)
+    .fetch_one(database.pool())
+    .await?;
+    assert_eq!((ep1_played, ep1_count, ep1_pos), (0, 1, rewatch_pos));
+
+    let pointer_query = ResumePointerQuery {
+        user_id: &user_id,
+        library_ids: std::slice::from_ref(&library_id),
+        item_types: &["EPISODE"],
+        content_restrictions: None,
+        played_percent: 95,
+        minimum_ticks: 1_200_000_000,
+        offset: 0,
+        limit: 10,
+    };
+    let (pointer_ids, pointer_total) = database.list_resume_pointer_ids(&pointer_query).await?;
+    assert_eq!(pointer_total, 1);
+    assert_eq!(pointer_ids, vec!["rewatch-ep-1".to_owned()]);
+
+    let authoritative_query = ResumeItemsQuery {
+        user_id: &user_id,
+        library_ids: std::slice::from_ref(&library_id),
+        item_types: &["EPISODE"],
+        content_restrictions: None,
+        played_percent: 95,
+        minimum_ticks: 1_200_000_000,
+        offset: 0,
+        limit: 10,
+    };
+    let (auth_rows, auth_total) = database
+        .list_home_resume_items_with_total(&authoritative_query, true)
+        .await?;
+    assert_eq!(auth_total, 1);
+    assert_eq!(auth_rows[0].item_id, "rewatch-ep-1");
+
+    // 2. Finish rewatching E1: continue-watching must advance to E2 (not jump back to E5).
+    let finished = database
+        .record_playback_event(NewPlaybackEvent {
+            user_id: &user_id,
+            item_id: "rewatch-ep-1",
+            media_source_id: None,
+            play_session_id: "rewatch-s2",
+            device_id: "dev",
+            client: Some("test"),
+            device_name: Some("test"),
+            client_version: None,
+            device_type: Some("test"),
+            remote_ip: None,
+            state: "STOPPED",
+            position_ticks: runtime_ticks,
+            duration_ticks: Some(runtime_ticks),
+            played_percent: 95,
+            is_paused: true,
+            previous_state: Some("PLAYING"),
+            previous_position_ticks: Some(rewatch_pos),
+            renew_admission: false,
+        })
+        .await?;
+    assert!(finished.is_played_changed);
+    let (ep1_played, ep1_count): (i64, i64) = sqlx::query_as(
+        "SELECT is_played, play_count FROM user_item_state
+         WHERE user_id = ? AND item_id = 'rewatch-ep-1'",
+    )
+    .bind(&user_id)
+    .fetch_one(database.pool())
+    .await?;
+    assert_eq!((ep1_played, ep1_count), (1, 2));
+
+    let (pointer_ids, pointer_total) = database.list_resume_pointer_ids(&pointer_query).await?;
+    assert_eq!(pointer_total, 1);
+    assert_eq!(pointer_ids, vec!["rewatch-ep-2".to_owned()]);
+
+    let (auth_rows, auth_total) = database
+        .list_home_resume_items_with_total(&authoritative_query, true)
+        .await?;
+    assert_eq!(auth_total, 1);
+    assert_eq!(auth_rows[0].item_id, "rewatch-ep-2");
+    Ok(())
+}
+
+#[tokio::test]
 async fn user_invitation_storage_creates_mail_atomically_and_rejects_duplicate_email()
 -> Result<(), Box<dyn std::error::Error>> {
     let temp_dir = tempfile::tempdir()?;
