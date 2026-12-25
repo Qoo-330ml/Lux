@@ -216,7 +216,7 @@
 }
 
 .lux-switch-input:checked + .lux-switch-track {
-  background: var(--lux-status-success);
+  background: var(--lux-accent);
 }
 
 .lux-switch-input:checked + .lux-switch-track .lux-switch-thumb {
@@ -479,8 +479,8 @@ html[data-lux-theme="light"] .lux-dialog-backdrop {
 .lux-admin-pagination > div { display: flex; gap: 8px; }
 .lux-admin-input-with-suffix { display: flex; align-items: center; max-width: 250px; border: 0; border-radius: 10px; background: var(--lux-bg-pill); transition: box-shadow .16s ease, background .16s ease; }
 .lux-admin-input-with-suffix:focus-within { box-shadow: 0 0 0 2px color-mix(in srgb, var(--lux-accent) 44%, transparent); }
-.lux-admin-input-with-suffix input { width: 100%; min-height: 40px; padding: 0 var(--lux-control-padding-x); border: 0; outline: 0; color: var(--lux-text); background: transparent; }
-.lux-admin-input-with-suffix em { padding-right: 12px; color: var(--lux-subtle); font-size: .74rem; font-style: normal; }
+.lux-admin-input-with-suffix input { flex: 1 1 auto; min-width: 0; width: 100%; min-height: 40px; padding: 0 var(--lux-control-padding-x); border: 0; outline: 0; color: var(--lux-text); background: transparent; }
+.lux-admin-input-with-suffix em { flex: 0 0 auto; padding-right: 12px; color: var(--lux-subtle); font-size: .74rem; font-style: normal; white-space: nowrap; }
 
 @media (max-width: 560px) {
   .lux-admin-pagination { align-items: stretch; flex-direction: column; }

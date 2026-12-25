@@ -15,21 +15,26 @@
 .lux-admin-page .lux-admin-library-card,
 .lux-admin-page .lux-library-strategy-card,
 .lux-admin-page .lux-admin-plugin-card,
-.lux-admin-page .lux-notification-destination,
-.lux-admin-page .lux-operations-summary,
+.lux-admin-page .lux-notification-stats,
+.lux-admin-page .lux-notification-destination-list,
+.lux-admin-page .lux-operations-stat,
+.lux-admin-page .lux-operations-runs-note,
+.lux-admin-page .lux-operations-empty,
 .lux-admin-page .lux-runs-table-wrap,
 .lux-admin-page .lux-runs-detail-panel,
 .lux-admin-page .lux-registered-task-row,
 .lux-admin-page .lux-registered-plan-row,
 .lux-admin-page .lux-log-export-panel,
-.lux-admin-page .lux-admin-log-list,
-.lux-admin-page .lux-tc-card,
-.lux-admin-page .lux-tc-panel,
-.lux-admin-page .lux-tc-hero,
+.lux-admin-page .lux-tc-session,
+.lux-admin-page .lux-tc-empty,
+.lux-admin-page .lux-tc-history,
+.lux-admin-page .lux-tc-group,
 .lux-admin-page .lux-users-card,
 .lux-admin-page .lux-users-table-card,
 .lux-admin-page .lux-users-card-item,
-.lux-admin-page .lux-users-detail,
+.lux-admin-page .lux-users-detail-body .lux-admin-panel,
+.lux-admin-page .lux-users-policy-body .lux-admin-panel,
+.lux-admin-page .lux-users-pane .lux-admin-panel,
 .lux-admin-page .lux-admin-user-registration-card,
 .lux-admin-page .lux-admin-user-preferences-group,
 .lux-admin-page .lux-admin-user-profile-panel,
@@ -55,21 +60,26 @@ html[data-lux-theme="light"] .lux-admin-page .lux-admin-dashboard-empty,
 html[data-lux-theme="light"] .lux-admin-page .lux-admin-library-card,
 html[data-lux-theme="light"] .lux-admin-page .lux-library-strategy-card,
 html[data-lux-theme="light"] .lux-admin-page .lux-admin-plugin-card,
-html[data-lux-theme="light"] .lux-admin-page .lux-notification-destination,
-html[data-lux-theme="light"] .lux-admin-page .lux-operations-summary,
+html[data-lux-theme="light"] .lux-admin-page .lux-notification-stats,
+html[data-lux-theme="light"] .lux-admin-page .lux-notification-destination-list,
+html[data-lux-theme="light"] .lux-admin-page .lux-operations-stat,
+html[data-lux-theme="light"] .lux-admin-page .lux-operations-runs-note,
+html[data-lux-theme="light"] .lux-admin-page .lux-operations-empty,
 html[data-lux-theme="light"] .lux-admin-page .lux-runs-table-wrap,
 html[data-lux-theme="light"] .lux-admin-page .lux-runs-detail-panel,
 html[data-lux-theme="light"] .lux-admin-page .lux-registered-task-row,
 html[data-lux-theme="light"] .lux-admin-page .lux-registered-plan-row,
 html[data-lux-theme="light"] .lux-admin-page .lux-log-export-panel,
-html[data-lux-theme="light"] .lux-admin-page .lux-admin-log-list,
-html[data-lux-theme="light"] .lux-admin-page .lux-tc-card,
-html[data-lux-theme="light"] .lux-admin-page .lux-tc-panel,
-html[data-lux-theme="light"] .lux-admin-page .lux-tc-hero,
+html[data-lux-theme="light"] .lux-admin-page .lux-tc-session,
+html[data-lux-theme="light"] .lux-admin-page .lux-tc-empty,
+html[data-lux-theme="light"] .lux-admin-page .lux-tc-history,
+html[data-lux-theme="light"] .lux-admin-page .lux-tc-group,
 html[data-lux-theme="light"] .lux-admin-page .lux-users-card,
 html[data-lux-theme="light"] .lux-admin-page .lux-users-table-card,
 html[data-lux-theme="light"] .lux-admin-page .lux-users-card-item,
-html[data-lux-theme="light"] .lux-admin-page .lux-users-detail,
+html[data-lux-theme="light"] .lux-admin-page .lux-users-detail-body .lux-admin-panel,
+html[data-lux-theme="light"] .lux-admin-page .lux-users-policy-body .lux-admin-panel,
+html[data-lux-theme="light"] .lux-admin-page .lux-users-pane .lux-admin-panel,
 html[data-lux-theme="light"] .lux-admin-page .lux-admin-user-registration-card,
 html[data-lux-theme="light"] .lux-admin-page .lux-admin-user-preferences-group,
 html[data-lux-theme="light"] .lux-admin-page .lux-admin-user-profile-panel,
@@ -84,8 +94,46 @@ html[data-lux-theme="light"] .lux-admin-page .lux-changelog-section {
   box-shadow: 0 1px 2px rgba(0, 0, 0, .04);
 }
 
+/* Transparent layout wrappers that share .lux-admin-panel must stay borderless and unboxed */
+.lux-admin-page .lux-admin-panel.lux-operations-section,
+.lux-admin-page .lux-admin-panel.lux-notifications-panel,
+html[data-lux-theme="light"] .lux-admin-page .lux-admin-panel.lux-operations-section,
+html[data-lux-theme="light"] .lux-admin-page .lux-admin-panel.lux-notifications-panel {
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
+}
+
+.lux-admin-page .lux-operations-stat + .lux-operations-stat {
+  border-left: 0;
+}
+
+/* Joined console surface: log toolbar + log list form a single grouped card */
+.lux-admin-page .lux-operations-log-toolbar {
+  border: 0;
+  border-bottom: 1px solid var(--lux-hairline);
+  border-radius: 14px 14px 0 0;
+  background: var(--lux-canvas-card);
+  box-shadow: none;
+}
+
+.lux-admin-page .lux-admin-log-list {
+  border: 0;
+  border-radius: 0 0 14px 14px;
+  background: var(--lux-canvas-card);
+  box-shadow: none;
+}
+
+html[data-lux-theme="light"] .lux-admin-page .lux-operations-log-toolbar,
+html[data-lux-theme="light"] .lux-admin-page .lux-admin-log-list {
+  box-shadow: 0 1px 2px rgba(0, 0, 0, .04);
+}
+
 /* Segmented tracks, search inputs & filter capsules: borderless Apple pill fills */
 .lux-admin-page .lux-admin-plugin-tabs,
+.lux-admin-page .lux-operations-tabs,
 .lux-admin-page .lux-notification-search,
 .lux-admin-page .lux-users-search {
   border: 0;
@@ -108,7 +156,10 @@ html[data-lux-theme="light"] .lux-admin-page .lux-changelog-section {
 .lux-admin-page .lux-admin-filter-select,
 .lux-admin-page .lux-admin-password-row input,
 .lux-admin-page .lux-admin-settings-form > label > input[type="url"],
-.lux-admin-page .lux-admin-settings-form select {
+.lux-admin-page .lux-admin-settings-form select,
+.lux-admin-page .lux-tc-field select,
+.lux-admin-page .lux-tc-field input[type="text"],
+.lux-admin-page .lux-log-export-controls input {
   border: 0;
   border-radius: 10px;
   background: var(--lux-bg-pill);
@@ -123,7 +174,10 @@ html[data-lux-theme="light"] .lux-admin-page .lux-changelog-section {
 .lux-admin-page .lux-admin-filter-select:focus,
 .lux-admin-page .lux-admin-password-row input:focus,
 .lux-admin-page .lux-admin-settings-form > label > input[type="url"]:focus,
-.lux-admin-page .lux-admin-settings-form select:focus {
+.lux-admin-page .lux-admin-settings-form select:focus,
+.lux-admin-page .lux-tc-field select:focus,
+.lux-admin-page .lux-tc-field input[type="text"]:focus,
+.lux-admin-page .lux-log-export-controls input:focus {
   box-shadow: 0 0 0 2px color-mix(in srgb, var(--lux-accent) 42%, transparent);
 }
 
