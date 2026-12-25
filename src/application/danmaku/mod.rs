@@ -40,7 +40,8 @@ pub use xml::{
 pub(crate) use sidecar::{fingerprint, read_danmaku_sidecar_from_root};
 
 use crate::{
-    application::plugins::PluginService, observability::resources::ResourceMetrics,
+    application::{job_runner::CancelRegistry, plugins::PluginService},
+    observability::resources::ResourceMetrics,
     storage::Database,
 };
 use std::sync::Arc;
@@ -58,6 +59,7 @@ pub struct DanmakuService {
     plugin_concurrency: Arc<tokio::sync::Semaphore>,
     sweep_job_concurrency: Arc<tokio::sync::Semaphore>,
     upstream_backoff: Arc<tokio::sync::Mutex<job::DanmakuUpstreamBackoff>>,
+    cancellations: CancelRegistry,
 }
 
 impl DanmakuService {
@@ -74,6 +76,7 @@ impl DanmakuService {
                 job::MAX_CONCURRENT_DANMAKU_SWEEP_JOBS,
             )),
             upstream_backoff: Arc::new(tokio::sync::Mutex::new(job::DanmakuUpstreamBackoff::new())),
+            cancellations: CancelRegistry::new(),
         }
     }
 

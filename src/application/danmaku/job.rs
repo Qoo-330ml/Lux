@@ -14,7 +14,6 @@ use time::OffsetDateTime;
 use tokio::{
     fs,
     sync::{Mutex, Semaphore},
-    task::JoinSet,
     time::Instant,
 };
 use uuid::Uuid;
@@ -28,6 +27,7 @@ use super::{
 };
 use crate::{
     application::{
+        job_runner::{BoundedTaskPool, CancelToken, ProgressThrottle, run_supervised_result},
         plugin_protocol::DanmakuMatchStatus,
         plugins::{DanmakuSettings, PluginService, PluginServiceError},
     },
@@ -233,7 +233,28 @@ impl DanmakuService {
         if !matches!(job.status.as_str(), "PENDING" | "RUNNING") {
             return Ok(());
         }
-        self.run_claimed(job).await
+        let cancel_guard = self.cancellations.register(job.id.clone());
+        let cancel_token = cancel_guard.token();
+        let worker = self.clone();
+        let panic_database = self.database.clone();
+        let panic_job_id = job.id.clone();
+        let supervised_job_id = job.id.clone();
+        let result = run_supervised_result(
+            "danmaku_match",
+            &supervised_job_id,
+            async move { worker.run_claimed(job, cancel_token).await },
+            move |_reason| async move {
+                let _ = panic_database
+                    .finish_danmaku_match_job(&panic_job_id, "FAILED", Some("WORKER_PANICKED"))
+                    .await;
+            },
+        )
+        .await;
+        drop(cancel_guard);
+        match result {
+            Ok(outcome) => outcome,
+            Err(_) => Err(DanmakuServiceError::WorkerFailed),
+        }
     }
 
     pub async fn active_job_ids(&self) -> Result<Vec<String>, DanmakuServiceError> {
@@ -275,6 +296,7 @@ impl DanmakuService {
         self.database
             .request_danmaku_match_job_cancel(job_id)
             .await?;
+        self.cancellations.cancel(job_id);
         Ok(())
     }
 
@@ -363,7 +385,11 @@ impl DanmakuService {
         self.get(&job_id).await
     }
 
-    async fn run_claimed(&self, job: StoredDanmakuMatchJob) -> Result<(), DanmakuServiceError> {
+    async fn run_claimed(
+        &self,
+        job: StoredDanmakuMatchJob,
+        cancel_token: CancelToken,
+    ) -> Result<(), DanmakuServiceError> {
         let Some(plugins) = self.plugins.clone() else {
             self.database
                 .finish_danmaku_match_job(&job.id, "FAILED", Some("PLUGIN_NOT_CONFIGURED"))
@@ -395,7 +421,7 @@ impl DanmakuService {
         let _sweep_permit = if manual_job {
             None
         } else {
-            match self.acquire_sweep_permit(&job.id).await? {
+            match self.acquire_sweep_permit(&job.id, &cancel_token).await? {
                 Some(permit) => Some(permit),
                 None => {
                     self.database
@@ -415,9 +441,10 @@ impl DanmakuService {
             .resources
             .background_concurrency(effective_danmaku_concurrency(job.concurrency))
             .await;
-        let mut workers: JoinSet<Result<Option<WorkerResult>, StorageError>> = JoinSet::new();
+        let mut workers: BoundedTaskPool<Result<Option<WorkerResult>, StorageError>> =
+            BoundedTaskPool::new(concurrency);
         let mut cancelled = false;
-        let mut items_since_cancel_check = DANMAKU_CANCEL_CHECK_INTERVAL;
+        let mut cancel_check = ProgressThrottle::count_only_due(DANMAKU_CANCEL_CHECK_INTERVAL);
         let mut progress = DanmakuProgressBatch::default();
 
         loop {
@@ -443,7 +470,11 @@ impl DanmakuService {
                 HashSet::new()
             };
             for item in items {
-                if danmaku_cancel_check_due(items_since_cancel_check) {
+                if cancel_token.is_cancelled() {
+                    cancelled = true;
+                    break;
+                }
+                if cancel_check.should_flush() {
                     if self
                         .database
                         .danmaku_match_job_cancel_requested(&job.id)
@@ -452,11 +483,10 @@ impl DanmakuService {
                         cancelled = true;
                         break;
                     }
-                    items_since_cancel_check = 0;
+                    cancel_check.mark_flushed();
                 }
-                while workers.len() >= concurrency {
-                    self.finish_worker(&job.id, workers.join_next().await, &mut progress)
-                        .await?;
+                while let Some(result) = workers.wait_for_slot().await {
+                    self.finish_worker(&job.id, result, &mut progress).await?;
                 }
                 let in_no_match_cooldown = recent_no_match.contains(&item.media_source_id);
                 let source = match (item.root_path, item.relative_path) {
@@ -521,11 +551,10 @@ impl DanmakuService {
                     };
                     Ok(Some(result))
                 });
-                items_since_cancel_check = items_since_cancel_check.saturating_add(1);
+                cancel_check.record();
             }
-            while !workers.is_empty() {
-                self.finish_worker(&job.id, workers.join_next().await, &mut progress)
-                    .await?;
+            while let Some(result) = workers.join_next().await {
+                self.finish_worker(&job.id, result, &mut progress).await?;
             }
             self.flush_danmaku_progress(&job.id, &mut progress).await?;
             if cancelled {
@@ -534,6 +563,7 @@ impl DanmakuService {
         }
         self.flush_danmaku_progress(&job.id, &mut progress).await?;
         if cancelled
+            || cancel_token.is_cancelled()
             || self
                 .database
                 .danmaku_match_job_cancel_requested(&job.id)
@@ -567,12 +597,9 @@ impl DanmakuService {
     async fn finish_worker(
         &self,
         job_id: &str,
-        result: Option<Result<Result<Option<WorkerResult>, StorageError>, tokio::task::JoinError>>,
+        result: Result<Result<Option<WorkerResult>, StorageError>, tokio::task::JoinError>,
         progress: &mut DanmakuProgressBatch,
     ) -> Result<(), DanmakuServiceError> {
-        let Some(result) = result else {
-            return Ok(());
-        };
         let result = match result {
             Ok(Ok(Some(result))) => result,
             Ok(Ok(None)) => return Ok(()),
@@ -612,7 +639,7 @@ impl DanmakuService {
             result.skipped,
             !result.success && !result.skipped,
         );
-        if progress.total() >= DANMAKU_PROGRESS_FLUSH_BATCH {
+        if progress.should_flush() {
             self.flush_danmaku_progress(job_id, progress).await?;
         }
         Ok(())
@@ -621,12 +648,14 @@ impl DanmakuService {
     async fn acquire_sweep_permit(
         &self,
         job_id: &str,
+        cancel_token: &CancelToken,
     ) -> Result<Option<tokio::sync::OwnedSemaphorePermit>, DanmakuServiceError> {
         loop {
-            if self
-                .database
-                .danmaku_match_job_cancel_requested(job_id)
-                .await?
+            if cancel_token.is_cancelled()
+                || self
+                    .database
+                    .danmaku_match_job_cancel_requested(job_id)
+                    .await?
             {
                 return Ok(None);
             }
@@ -648,29 +677,35 @@ impl DanmakuService {
         job_id: &str,
         progress: &mut DanmakuProgressBatch,
     ) -> Result<(), DanmakuServiceError> {
-        if progress.total() == 0 {
+        if !progress.has_pending() {
             return Ok(());
         }
-        let batch = std::mem::take(progress);
+        let (success, skipped, failed) = progress.take_counts();
         self.database
-            .increment_danmaku_match_progress_batch(
-                job_id,
-                batch.success,
-                batch.skipped,
-                batch.failed,
-            )
+            .increment_danmaku_match_progress_batch(job_id, success, skipped, failed)
             .await?;
         Ok(())
     }
 }
 
-const DANMAKU_PROGRESS_FLUSH_BATCH: i64 = 16;
+const DANMAKU_PROGRESS_FLUSH_BATCH: usize = 16;
 
-#[derive(Default)]
 struct DanmakuProgressBatch {
     success: i64,
     skipped: i64,
     failed: i64,
+    throttle: ProgressThrottle,
+}
+
+impl Default for DanmakuProgressBatch {
+    fn default() -> Self {
+        Self {
+            success: 0,
+            skipped: 0,
+            failed: 0,
+            throttle: ProgressThrottle::count_only(DANMAKU_PROGRESS_FLUSH_BATCH),
+        }
+    }
 }
 
 impl DanmakuProgressBatch {
@@ -678,12 +713,24 @@ impl DanmakuProgressBatch {
         self.success = self.success.saturating_add(i64::from(success));
         self.skipped = self.skipped.saturating_add(i64::from(skipped));
         self.failed = self.failed.saturating_add(i64::from(failed));
+        self.throttle.record();
     }
 
-    fn total(&self) -> i64 {
-        self.success
-            .saturating_add(self.skipped)
-            .saturating_add(self.failed)
+    fn has_pending(&self) -> bool {
+        self.throttle.has_pending()
+    }
+
+    fn should_flush(&self) -> bool {
+        self.throttle.should_flush()
+    }
+
+    fn take_counts(&mut self) -> (i64, i64, i64) {
+        let counts = (self.success, self.skipped, self.failed);
+        self.success = 0;
+        self.skipped = 0;
+        self.failed = 0;
+        self.throttle.mark_flushed();
+        counts
     }
 }
 
@@ -798,13 +845,18 @@ fn effective_danmaku_concurrency(configured: i64) -> usize {
         .clamp(1, MAX_EFFECTIVE_CONCURRENCY)
 }
 
-fn danmaku_cancel_check_due(items_since_last_check: usize) -> bool {
-    items_since_last_check >= DANMAKU_CANCEL_CHECK_INTERVAL
-}
-
 #[cfg(test)]
 fn danmaku_cancel_check_count(item_count: usize) -> usize {
-    item_count.div_ceil(DANMAKU_CANCEL_CHECK_INTERVAL)
+    let mut throttle = ProgressThrottle::count_only_due(DANMAKU_CANCEL_CHECK_INTERVAL);
+    let mut checks = 0;
+    for _ in 0..item_count {
+        if throttle.should_flush() {
+            checks += 1;
+            throttle.mark_flushed();
+        }
+        throttle.record();
+    }
+    checks
 }
 
 struct TrackWrite {

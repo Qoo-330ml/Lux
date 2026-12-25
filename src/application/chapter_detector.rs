@@ -13,13 +13,13 @@ use tokio::{
     fs,
     io::{AsyncRead, AsyncReadExt},
     process::Command,
-    task::JoinSet,
     time::timeout,
 };
 use uuid::Uuid;
 
 use crate::{
     application::{
+        job_runner::{CancelRegistry, CancelToken, run_bounded_stream, run_supervised_result},
         plugin_protocol::{
             CHAPTER_FINGERPRINT_POINT_DURATION_TICKS, CHAPTER_FINGERPRINT_SAMPLE_RATE,
             ChapterDetectRpcMarker, ChapterDetectRpcRequest, ChapterFingerprintRpcEpisode,
@@ -156,6 +156,7 @@ pub struct ChapterDetectionService {
     ffmpeg_timeout: Duration,
     remote_rate_limits: Arc<tokio::sync::RwLock<HashMap<String, i64>>>,
     remote_lookup_locks: crate::application::keyed_lock::KeyedAsyncLocks<String>,
+    cancellations: CancelRegistry,
 }
 
 impl ChapterDetectionService {
@@ -167,6 +168,7 @@ impl ChapterDetectionService {
             ffmpeg_timeout: FFMPEG_TIMEOUT,
             remote_rate_limits: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
             remote_lookup_locks: crate::application::keyed_lock::KeyedAsyncLocks::new(),
+            cancellations: CancelRegistry::new(),
         }
     }
 
@@ -507,6 +509,7 @@ impl ChapterDetectionService {
         self.database
             .request_chapter_detection_job_cancel(job_id)
             .await?;
+        self.cancellations.cancel(job_id);
         Ok(())
     }
 
@@ -553,12 +556,38 @@ impl ChapterDetectionService {
                 .requeue_running_chapter_detection_items(job_id)
                 .await?;
         }
-        self.run_claimed(job).await
+        let cancel_guard = self.cancellations.register(job.id.clone());
+        let cancel_token = cancel_guard.token();
+        let worker = self.clone();
+        let panic_database = self.database.clone();
+        let panic_job_id = job.id.clone();
+        let supervised_job_id = job.id.clone();
+        let result = run_supervised_result(
+            "chapter_detection",
+            &supervised_job_id,
+            async move { worker.run_claimed(job, cancel_token).await },
+            move |_reason| async move {
+                let _ = panic_database
+                    .finish_chapter_detection_job(
+                        &panic_job_id,
+                        "FAILED",
+                        Some("chapter detection worker panicked"),
+                    )
+                    .await;
+            },
+        )
+        .await;
+        drop(cancel_guard);
+        match result {
+            Ok(outcome) => outcome,
+            Err(_) => Err(ChapterDetectionError::WorkerFailed),
+        }
     }
 
     async fn run_claimed(
         &self,
         job: StoredChapterDetectionJob,
+        cancel_token: CancelToken,
     ) -> Result<(), ChapterDetectionError> {
         let concurrency = usize::try_from(job.concurrency)
             .unwrap_or(1)
@@ -578,10 +607,11 @@ impl ChapterDetectionService {
         let mut processed_source_ids = HashSet::new();
         let mut season_contexts = HashMap::<String, StoredChapterDetectionItem>::new();
         loop {
-            if self
-                .database
-                .chapter_detection_job_cancel_requested(&job.id)
-                .await?
+            if cancel_token.is_cancelled()
+                || self
+                    .database
+                    .chapter_detection_job_cancel_requested(&job.id)
+                    .await?
             {
                 cancelled = true;
                 break;
@@ -629,10 +659,11 @@ impl ChapterDetectionService {
                 };
                 for (start, end) in batch_ranges {
                     let items = &season_items[start..end];
-                    if self
-                        .database
-                        .chapter_detection_job_cancel_requested(&job.id)
-                        .await?
+                    if cancel_token.is_cancelled()
+                        || self
+                            .database
+                            .chapter_detection_job_cancel_requested(&job.id)
+                            .await?
                     {
                         cancelled = true;
                         break;
@@ -650,8 +681,13 @@ impl ChapterDetectionService {
                             concurrency,
                             remote_lookup,
                             &processed_source_ids,
+                            &cancel_token,
                         )
                         .await?;
+                    if cancel_token.is_cancelled() {
+                        cancelled = true;
+                        break;
+                    }
                     failed |= season_failed;
                     let mut updates = Vec::with_capacity(outcomes.len());
                     let mut batch_cursor = None;
@@ -705,10 +741,11 @@ impl ChapterDetectionService {
                 break;
             }
         }
-        if self
-            .database
-            .chapter_detection_job_cancel_requested(&job.id)
-            .await?
+        if cancel_token.is_cancelled()
+            || self
+                .database
+                .chapter_detection_job_cancel_requested(&job.id)
+                .await?
         {
             cancelled = true;
         }
@@ -734,6 +771,7 @@ impl ChapterDetectionService {
         concurrency: usize,
         remote_lookup: bool,
         protected_source_ids: &HashSet<String>,
+        cancel_token: &CancelToken,
     ) -> Result<(Vec<SourceOutcome>, bool, Option<String>), ChapterDetectionError> {
         if remote_lookup {
             return self
@@ -747,30 +785,16 @@ impl ChapterDetectionService {
                 None,
             ));
         }
-        let semaphore = Arc::new(tokio::sync::Semaphore::new(concurrency));
-        let mut pending = JoinSet::new();
         let job_template = job.clone();
-        for item in items {
+        let mut outcomes = run_bounded_stream(items, concurrency, Some(cancel_token), |item| {
             let service = self.clone();
-            let semaphore = semaphore.clone();
             let detector_job = job_template.clone();
-            let source_id = item.source_id.clone();
-            let input_fingerprint = item.input_fingerprint.clone();
-            pending.spawn(async move {
-                let permit = semaphore.acquire_owned().await;
-                match permit {
-                    Ok(_permit) => service.fingerprint_item(item, &detector_job).await,
-                    Err(_) => SourceOutcome::failed_with_input(
-                        &source_id,
-                        &input_fingerprint,
-                        "fingerprint worker stopped",
-                    ),
-                }
-            });
-        }
-        let mut outcomes = Vec::new();
-        while let Some(result) = pending.join_next().await {
-            outcomes.push(result.map_err(|_| ChapterDetectionError::WorkerFailed)?);
+            async move { service.fingerprint_item(item, &detector_job).await }
+        })
+        .await
+        .map_err(|_| ChapterDetectionError::WorkerFailed)?;
+        if cancel_token.is_cancelled() {
+            return Ok((Vec::new(), false, None));
         }
         let successful = outcomes
             .iter()

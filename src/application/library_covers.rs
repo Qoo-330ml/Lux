@@ -21,7 +21,10 @@ use tokio::{fs, sync::Semaphore};
 use uuid::Uuid;
 
 use crate::{
-    application::images::{ImageWriteError, write_image_atomically},
+    application::{
+        images::{ImageWriteError, write_image_atomically},
+        job_runner::{run_supervised_result, spawn_supervised_job},
+    },
     domain::ids::LibraryId,
     library::LibraryKind,
     storage::{Database, StorageError, StoredLibraryCoverJob},
@@ -162,25 +165,47 @@ impl LibraryCoverService {
             .await
             .map_err(ManualLibraryCoverDispatchError::Job)?;
         let worker = self.clone();
-        let job_id = job.id.clone();
-        tokio::spawn(async move {
-            match worker.run_job(&job_id).await {
-                Ok(AutoLibraryCoverResult::Generated) => {
-                    tracing::info!(job_id = %job_id, "manual automatic library cover generation completed");
+        let run_job_id = job.id.clone();
+        let panic_database = self.database.clone();
+        let panic_job_id = job.id.clone();
+        spawn_supervised_job(
+            "library_cover",
+            job.id.clone(),
+            None,
+            move |_cancel| async move {
+                match worker.run_job(&run_job_id).await {
+                    Ok(AutoLibraryCoverResult::Generated) => {
+                        tracing::info!(
+                            job_id = %run_job_id,
+                            "manual automatic library cover generation completed"
+                        );
+                    }
+                    Ok(
+                        AutoLibraryCoverResult::ExistingCover
+                        | AutoLibraryCoverResult::BelowThreshold
+                        | AutoLibraryCoverResult::TaskNotRegistered
+                        | AutoLibraryCoverResult::AlreadyHandled,
+                    ) => {
+                        tracing::info!(
+                            job_id = %run_job_id,
+                            "manual automatic library cover generation skipped"
+                        );
+                    }
+                    Err(error) => {
+                        tracing::warn!(
+                            job_id = %run_job_id,
+                            %error,
+                            "manual automatic library cover generation failed"
+                        );
+                    }
                 }
-                Ok(
-                    AutoLibraryCoverResult::ExistingCover
-                    | AutoLibraryCoverResult::BelowThreshold
-                    | AutoLibraryCoverResult::TaskNotRegistered
-                    | AutoLibraryCoverResult::AlreadyHandled,
-                ) => {
-                    tracing::info!(job_id = %job_id, "manual automatic library cover generation skipped");
-                }
-                Err(error) => {
-                    tracing::warn!(job_id = %job_id, %error, "manual automatic library cover generation failed");
-                }
-            }
-        });
+            },
+            move |_reason| async move {
+                let _ = panic_database
+                    .finish_library_cover_job(&panic_job_id, "FAILED", Some("COVER_RENDER_FAILED"))
+                    .await;
+            },
+        );
         Ok(job)
     }
 
@@ -252,7 +277,24 @@ impl LibraryCoverService {
         if !matches!(job.status.as_str(), "PENDING" | "RUNNING") {
             return Ok(AutoLibraryCoverResult::AlreadyHandled);
         }
-        let result = self.run_generation(&job, prefetched_poster_paths).await;
+        let worker = self.clone();
+        let panic_database = self.database.clone();
+        let panic_job_id = job_id.to_owned();
+        let result = match run_supervised_result(
+            "library_cover",
+            job_id,
+            async move { worker.run_generation(&job, prefetched_poster_paths).await },
+            move |_reason| async move {
+                let _ = panic_database
+                    .finish_library_cover_job(&panic_job_id, "FAILED", Some("COVER_RENDER_FAILED"))
+                    .await;
+            },
+        )
+        .await
+        {
+            Ok(result) => result,
+            Err(_) => return Err(LibraryCoverError::RenderPanicked),
+        };
         match result {
             Ok(value) => {
                 self.database

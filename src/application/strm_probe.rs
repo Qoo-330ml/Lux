@@ -13,7 +13,6 @@ use sha2::{Digest, Sha256};
 use tokio::{
     fs,
     sync::{Mutex, Semaphore},
-    task::JoinSet,
 };
 use uuid::Uuid;
 
@@ -23,6 +22,10 @@ use crate::{
         images::{
             acquire_image_write_lock, canonical_thumbnail_path, first_available_thumbnail_path,
             read_image_dimensions_from_bytes, write_image_atomically,
+        },
+        job_runner::{
+            BoundedTaskPool, CancelRegistry, CancelToken, ProgressThrottle, run_supervised_job,
+            run_supervised_result, spawn_supervised_job,
         },
         plugin_runtime::PluginRuntimeError,
         plugins::{
@@ -105,6 +108,7 @@ pub struct StrmProbeService {
     /// Serializes playback-triggered probes so a burst of plays adds at most one extra plugin
     /// process to whatever bulk job is running.
     playback_probe_slot: Arc<Semaphore>,
+    cancellations: CancelRegistry,
     resources: ResourceMetrics,
 }
 
@@ -121,6 +125,7 @@ impl StrmProbeService {
             playback_probe_cooldowns: Arc::new(StdMutex::new(HashMap::new())),
             host_cooldowns: Arc::new(StdMutex::new(HashMap::new())),
             playback_probe_slot: Arc::new(Semaphore::new(1)),
+            cancellations: CancelRegistry::new(),
             resources: ResourceMetrics::new(),
         }
     }
@@ -324,28 +329,54 @@ impl StrmProbeService {
             .filter(|value| crate::application::plugins::valid_media_probe_user_agent(value))
             .map(str::to_owned);
         runtime.spawn(async move {
-            let result = async {
-                // Playback is the strongest interest signal, so this probe does not queue behind a
-                // bulk job. One slot keeps a burst of plays to at most one extra plugin process
-                // next to whatever scheduled or incremental job is running.
-                let Ok(_slot) = service.playback_probe_slot.clone().acquire_owned().await else {
-                    return Ok(());
-                };
-                if let Some(job_id) = service
-                    .enqueue_playback_probe(&item_id, &source_id, user_agent.as_deref())
-                    .await?
-                {
-                    service.run(&job_id).await?;
-                }
-                Ok::<(), StrmProbeError>(())
-            }
+            let run_service = service.clone();
+            let run_item_id = item_id.clone();
+            let run_source_id = source_id.clone();
+            let panic_source_id = source_id.clone();
+            run_supervised_job(
+                "strm_playback_probe",
+                &source_id,
+                async move {
+                    let result = async {
+                        // Playback is the strongest interest signal, so this probe does not queue
+                        // behind a bulk job. One slot keeps a burst of plays to at most one extra
+                        // plugin process next to whatever scheduled or incremental job is running.
+                        let Ok(_slot) = run_service
+                            .playback_probe_slot
+                            .clone()
+                            .acquire_owned()
+                            .await
+                        else {
+                            return Ok(());
+                        };
+                        if let Some(job_id) = run_service
+                            .enqueue_playback_probe(
+                                &run_item_id,
+                                &run_source_id,
+                                user_agent.as_deref(),
+                            )
+                            .await?
+                        {
+                            run_service.run(&job_id).await?;
+                        }
+                        Ok::<(), StrmProbeError>(())
+                    }
+                    .await;
+                    if result.is_err() {
+                        tracing::debug!(
+                            event = "playback_strm_probe_not_completed",
+                            "playback-triggered STRM metadata probe did not complete"
+                        );
+                    }
+                },
+                move |_reason| async move {
+                    tracing::error!(
+                        source_id = %panic_source_id,
+                        "playback-triggered STRM metadata probe panicked"
+                    );
+                },
+            )
             .await;
-            if result.is_err() {
-                tracing::debug!(
-                    event = "playback_strm_probe_not_completed",
-                    "playback-triggered STRM metadata probe did not complete"
-                );
-            }
             if let Ok(mut pending_sources) = service.playback_probe_sources.lock() {
                 pending_sources.remove(&source_id);
             }
@@ -498,6 +529,7 @@ impl StrmProbeService {
     pub async fn cancel_active_jobs(&self) -> Result<(), StrmProbeError> {
         for job_id in self.database.list_active_strm_probe_job_ids().await? {
             self.database.request_strm_probe_job_cancel(&job_id).await?;
+            self.cancellations.cancel(&job_id);
         }
         Ok(())
     }
@@ -516,15 +548,32 @@ impl StrmProbeService {
                             .store(false, Ordering::Release);
                         for job in jobs {
                             let worker = service.clone();
-                            tokio::spawn(async move {
-                                if let Err(error) = worker.run(&job.id).await {
-                                    tracing::error!(
-                                        job_id = %job.id,
-                                        %error,
-                                        "configured STRM probe job stopped"
-                                    );
-                                }
-                            });
+                            let run_job_id = job.id.clone();
+                            let panic_database = service.database.clone();
+                            let panic_job_id = job.id.clone();
+                            spawn_supervised_job(
+                                "strm_probe",
+                                job.id,
+                                None,
+                                move |_cancel| async move {
+                                    if let Err(error) = worker.run(&run_job_id).await {
+                                        tracing::error!(
+                                            job_id = %run_job_id,
+                                            %error,
+                                            "configured STRM probe job stopped"
+                                        );
+                                    }
+                                },
+                                move |_reason| async move {
+                                    let _ = panic_database
+                                        .finish_strm_probe_job(
+                                            &panic_job_id,
+                                            "FAILED",
+                                            Some("STRM probe worker panicked"),
+                                        )
+                                        .await;
+                                },
+                            );
                         }
                         return;
                     }
@@ -557,9 +606,34 @@ impl StrmProbeService {
             return Ok(());
         }
         let operation_id = job.operation_id.clone();
-        let result = self.run_claimed(job).await;
+        let cancel_guard = self.cancellations.register(job.id.clone());
+        let cancel_token = cancel_guard.token();
+        let worker = self.clone();
+        let panic_database = self.database.clone();
+        let panic_job_id = job.id.clone();
+        let supervised_job_id = job.id.clone();
+        let result = run_supervised_result(
+            "strm_probe",
+            &supervised_job_id,
+            async move { worker.run_claimed(job, cancel_token).await },
+            move |_reason| async move {
+                let _ = panic_database
+                    .finish_strm_probe_job(
+                        &panic_job_id,
+                        "FAILED",
+                        Some("STRM probe worker panicked"),
+                    )
+                    .await;
+            },
+        )
+        .await;
+        drop(cancel_guard);
         let cleanup_result = self.cleanup_operation(&operation_id).await;
-        match (result, cleanup_result) {
+        let run_result = match result {
+            Ok(outcome) => outcome,
+            Err(_) => Err(StrmProbeError::WorkerFailed),
+        };
+        match (run_result, cleanup_result) {
             (Err(error), _) => Err(error),
             (Ok(()), Err(error)) => Err(error),
             (Ok(()), Ok(())) => Ok(()),
@@ -598,6 +672,7 @@ impl StrmProbeService {
             return Err(StrmProbeError::JobNotFound);
         }
         self.database.request_strm_probe_job_cancel(job_id).await?;
+        self.cancellations.cancel(job_id);
         Ok(())
     }
 
@@ -672,7 +747,11 @@ impl StrmProbeService {
         }
     }
 
-    async fn run_claimed(&self, job: StoredStrmProbeJob) -> Result<(), StrmProbeError> {
+    async fn run_claimed(
+        &self,
+        job: StoredStrmProbeJob,
+        cancel_token: CancelToken,
+    ) -> Result<(), StrmProbeError> {
         let library = self
             .database
             .find_library(&job.library_id)
@@ -698,7 +777,7 @@ impl StrmProbeService {
         let operation_semaphore = self
             .operation_semaphore(&job.operation_id, concurrency)
             .await;
-        let mut pending: JoinSet<SourceOutcome> = JoinSet::new();
+        let mut pending: BoundedTaskPool<SourceOutcome> = BoundedTaskPool::new(concurrency);
         // A restarted RUNNING job re-enumerates sources. READY sources can be
         // skipped by probe_source, while failed/incomplete sources are retried;
         // restarting the counter keeps progress bounded by total_count.
@@ -744,6 +823,10 @@ impl StrmProbeService {
             };
             after_source_id = Some(last_source_id);
             for source in sources {
+                if cancel_token.is_cancelled() {
+                    cancelled = true;
+                    break;
+                }
                 progress.note_source_started();
                 let now = Instant::now();
                 if progress.should_check_cancel(now) {
@@ -757,18 +840,16 @@ impl StrmProbeService {
                         break;
                     }
                 }
-                while pending.len() >= concurrency {
-                    if let Some(result) = pending.join_next().await {
-                        let outcome = result.map_err(|_| StrmProbeError::WorkerFailed)?;
-                        self.finish_probe_outcome(
-                            &job,
-                            outcome,
-                            &mut failed,
-                            &mut processed,
-                            &mut progress,
-                        )
-                        .await?;
-                    }
+                while let Some(result) = pending.wait_for_slot().await {
+                    let outcome = result.map_err(|_| StrmProbeError::WorkerFailed)?;
+                    self.finish_probe_outcome(
+                        &job,
+                        outcome,
+                        &mut failed,
+                        &mut processed,
+                        &mut progress,
+                    )
+                    .await?;
                 }
                 let service = self.clone();
                 let semaphore = operation_semaphore.clone();
@@ -799,10 +880,11 @@ impl StrmProbeService {
             self.flush_probe_progress(&job, processed, &mut progress)
                 .await?;
         }
-        if self
-            .database
-            .strm_probe_job_cancel_requested(&job.id)
-            .await?
+        if cancel_token.is_cancelled()
+            || self
+                .database
+                .strm_probe_job_cancel_requested(&job.id)
+                .await?
         {
             cancelled = true;
         }
@@ -1347,55 +1429,55 @@ fn is_permanent_probe_error(error: &PluginServiceError) -> bool {
 }
 
 struct ProbeProgress {
-    sources_since_cancel_check: usize,
-    completions_since_progress: usize,
-    last_cancel_check: Instant,
-    last_progress_update: Instant,
+    cancel_check: ProgressThrottle,
+    progress_flush: ProgressThrottle,
     latest_cursor: Option<String>,
 }
 
 impl ProbeProgress {
     fn new(now: Instant) -> Self {
         Self {
-            sources_since_cancel_check: CANCEL_CHECK_EVERY,
-            completions_since_progress: 0,
-            last_cancel_check: now,
-            last_progress_update: now,
+            cancel_check: ProgressThrottle::new_due_at(
+                CANCEL_CHECK_EVERY,
+                PROGRESS_UPDATE_INTERVAL,
+                now,
+            ),
+            progress_flush: ProgressThrottle::new_at(
+                PROGRESS_UPDATE_EVERY,
+                PROGRESS_UPDATE_INTERVAL,
+                now,
+            ),
             latest_cursor: None,
         }
     }
 
     fn note_source_started(&mut self) {
-        self.sources_since_cancel_check += 1;
+        self.cancel_check.record();
     }
 
     fn should_check_cancel(&self, now: Instant) -> bool {
-        self.sources_since_cancel_check >= CANCEL_CHECK_EVERY
-            || now.duration_since(self.last_cancel_check) >= PROGRESS_UPDATE_INTERVAL
+        self.cancel_check.should_flush_at(now)
     }
 
     fn mark_cancel_checked(&mut self, now: Instant) {
-        self.sources_since_cancel_check = 0;
-        self.last_cancel_check = now;
+        self.cancel_check.mark_flushed_at(now);
     }
 
     fn record_completion(&mut self, cursor: String) {
-        self.completions_since_progress += 1;
+        self.progress_flush.record();
         self.latest_cursor = Some(cursor);
     }
 
     fn should_flush_progress(&self, now: Instant) -> bool {
-        self.completions_since_progress >= PROGRESS_UPDATE_EVERY
-            || now.duration_since(self.last_progress_update) >= PROGRESS_UPDATE_INTERVAL
+        self.progress_flush.should_flush_at(now)
     }
 
     fn mark_progress_updated(&mut self, now: Instant) {
-        self.completions_since_progress = 0;
-        self.last_progress_update = now;
+        self.progress_flush.mark_flushed_at(now);
     }
 
     fn has_pending_progress(&self) -> bool {
-        self.completions_since_progress > 0
+        self.progress_flush.has_pending()
     }
 }
 

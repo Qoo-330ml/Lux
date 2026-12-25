@@ -21,6 +21,7 @@ use crate::{
         MigrationUserData, MigrationUserPage, MigrationUserStateFilter, StoredItemState,
         requested_fields_for_state_filters,
     },
+    application::job_runner::{CancelRegistry, run_supervised_job},
     application::plugin_runtime::PluginRuntimeError,
     application::plugins::PluginServiceError,
     auth::users::{UserRecord, UserStore, UserStoreError, UserUpdate},
@@ -80,6 +81,7 @@ pub struct EmbyMigrationService {
     plugin: EmbyMigrationPluginClient,
     config_dir: PathBuf,
     execution: Arc<MigrationExecutionGate>,
+    cancellations: CancelRegistry,
 }
 
 #[derive(Debug)]

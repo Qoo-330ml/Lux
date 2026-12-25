@@ -11,6 +11,7 @@ impl EmbyMigrationService {
             plugin: EmbyMigrationPluginClient::new(plugins),
             config_dir,
             execution: Arc::new(MigrationExecutionGate::default()),
+            cancellations: CancelRegistry::new(),
         }
     }
 
@@ -229,7 +230,11 @@ impl EmbyMigrationService {
     }
 
     pub async fn cancel_job(&self, job_id: &str) -> Result<bool, EmbyMigrationServiceError> {
-        Ok(self.database.request_emby_migration_cancel(job_id).await?)
+        let requested = self.database.request_emby_migration_cancel(job_id).await?;
+        if requested {
+            self.cancellations.cancel(job_id);
+        }
+        Ok(requested)
     }
 
     pub async fn resume_job(&self, job_id: &str) -> Result<bool, EmbyMigrationServiceError> {
@@ -344,35 +349,59 @@ impl EmbyMigrationService {
             if !self.execution.claim(&job_id).await {
                 return;
             }
-            let _runner_guard = self.execution.runner.lock().await;
-            let result = self.run(&job_id).await;
-            drop(_runner_guard);
-            if let Err(error) = result {
-                let error_message = error.to_string();
-                let phase = match self.database.find_emby_migration_job(&job_id).await {
-                    Ok(Some(job)) => job.phase,
-                    Ok(None) => "UNKNOWN".to_owned(),
-                    Err(status_error) => {
-                        tracing::error!(
-                            job_id = %job_id,
-                            error = %status_error,
-                            "could not read Emby migration phase after job failure"
-                        );
-                        "UNKNOWN".to_owned()
+            let cancel_guard = self.cancellations.register(job_id.clone());
+            let run_service = self.clone();
+            let run_job_id = job_id.clone();
+            let panic_service = self.clone();
+            let panic_job_id = job_id.clone();
+            run_supervised_job(
+                "emby_migration",
+                &job_id,
+                async move {
+                    let _runner_guard = run_service.execution.runner.lock().await;
+                    let result = run_service.run(&run_job_id).await;
+                    drop(_runner_guard);
+                    if let Err(error) = result {
+                        let error_message = error.to_string();
+                        run_service
+                            .record_spawned_failure(&run_job_id, &error_message)
+                            .await;
+                        tracing::error!(job_id = %run_job_id, %error, "Emby migration job stopped");
                     }
-                };
-                if let Err(status_error) = self.fail_job(&job_id, &phase, &error_message).await {
-                    tracing::error!(
-                        job_id = %job_id,
-                        phase = %phase,
-                        error = %status_error,
-                        "could not mark failed Emby migration job"
-                    );
-                }
-                tracing::error!(job_id = %job_id, %error, "Emby migration job stopped");
-            }
+                },
+                move |_reason| async move {
+                    panic_service
+                        .record_spawned_failure(&panic_job_id, "Emby migration worker panicked")
+                        .await;
+                },
+            )
+            .await;
+            drop(cancel_guard);
             self.execution.release(&job_id).await;
         });
+    }
+
+    async fn record_spawned_failure(&self, job_id: &str, error_message: &str) {
+        let phase = match self.database.find_emby_migration_job(job_id).await {
+            Ok(Some(job)) => job.phase,
+            Ok(None) => "UNKNOWN".to_owned(),
+            Err(status_error) => {
+                tracing::error!(
+                    job_id,
+                    error = %status_error,
+                    "could not read Emby migration phase after job failure"
+                );
+                "UNKNOWN".to_owned()
+            }
+        };
+        if let Err(status_error) = self.fail_job(job_id, &phase, error_message).await {
+            tracing::error!(
+                job_id,
+                phase = %phase,
+                error = %status_error,
+                "could not mark failed Emby migration job"
+            );
+        }
     }
 
     pub(super) async fn write_secret(
@@ -1989,6 +2018,9 @@ impl EmbyMigrationService {
         &self,
         job_id: &str,
     ) -> Result<bool, EmbyMigrationServiceError> {
+        if self.cancellations.is_cancelled(job_id) {
+            return Ok(true);
+        }
         Ok(self
             .database
             .emby_migration_cancel_requested(job_id)

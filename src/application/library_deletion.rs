@@ -5,6 +5,7 @@ use tokio::sync::Semaphore;
 use crate::{
     application::{
         home::HomeService,
+        job_runner::spawn_supervised_job,
         plugins::PluginService,
         scanner::{ScanJobError, ScanJobService},
     },
@@ -109,16 +110,31 @@ impl LibraryDeletionService {
 
     pub(crate) fn spawn_worker(&self, job_id: &str) {
         let service = self.clone();
-        let job_id = job_id.to_owned();
+        let run_job_id = job_id.to_owned();
+        let panic_database = self.database.clone();
+        let panic_job_id = job_id.to_owned();
         let workers = LIBRARY_DELETION_WORKERS
             .get_or_init(|| Semaphore::new(MAX_CONCURRENT_LIBRARY_DELETIONS));
-        tokio::spawn(async move {
-            let Ok(_permit) = workers.acquire().await else {
-                tracing::error!(job_id, "library deletion worker semaphore was closed");
-                return;
-            };
-            service.run_worker(&job_id).await;
-        });
+        spawn_supervised_job(
+            "library_deletion",
+            job_id.to_owned(),
+            None,
+            move |_cancel| async move {
+                let Ok(_permit) = workers.acquire().await else {
+                    tracing::error!(
+                        job_id = %run_job_id,
+                        "library deletion worker semaphore was closed"
+                    );
+                    return;
+                };
+                service.run_worker(&run_job_id).await;
+            },
+            move |_reason| async move {
+                let _ = panic_database
+                    .fail_library_deletion_job(&panic_job_id, "WORKER_PANICKED")
+                    .await;
+            },
+        );
     }
 
     async fn run_worker(&self, job_id: &str) {
