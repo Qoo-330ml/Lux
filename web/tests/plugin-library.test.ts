@@ -340,8 +340,9 @@ describe("AdminPluginsPage plugin cards", () => {
     const tabletRules = pluginLibraryCss.match(/@media \(max-width: 1440px\)\s*\{([\s\S]*?)\n\}/)?.[1] ?? "";
     const mobileRules = pluginLibraryCss.match(/@media \(max-width: 640px\)\s*\{([\s\S]*?)\n\}/)?.[1] ?? "";
 
-    expect(tabletRules).toMatch(/\.lux-admin-plugin-grid > \.lux-admin-plugin-card:nth-child\(even\)[\s\S]*?\{[^}]*padding-left:\s*12px;/s);
-    expect(mobileRules).toMatch(/\.lux-admin-plugin-grid > \.lux-admin-plugin-card:nth-child\(even\)[\s\S]*?\{[^}]*padding-left:\s*4px;/s);
+    expect(tabletRules).toMatch(/\.lux-admin-plugin-grid\s*\{[^}]*grid-template-columns:\s*1fr;/s);
+    expect(mobileRules).toMatch(/\.lux-admin-plugin-card\s*\{[^}]*padding:\s*16px;/s);
+    expect(pluginLibraryCss).not.toMatch(/\.lux-admin-plugin-card:nth-child\(even\)/);
   });
 
   it("opens configuration in a separate dialog card", async () => {
