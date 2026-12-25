@@ -3,7 +3,7 @@
 .lux-history-groups {
   display: flex;
   flex-direction: column;
-  gap: 32px;
+  gap: 36px;
 }
 
 .lux-history-group {
@@ -14,16 +14,16 @@
   display: flex;
   align-items: center;
   gap: 10px;
-  margin-bottom: 14px;
+  margin-bottom: 16px;
 }
 
 .lux-history-day-title {
   margin: 0;
   color: var(--lux-text);
   font-family: var(--lux-editorial-font-family);
-  font-size: 1.08rem;
-  font-weight: 650;
-  letter-spacing: -.015em;
+  font-size: 1.24rem;
+  font-weight: 720;
+  letter-spacing: -.025em;
   white-space: nowrap;
 }
 
@@ -50,7 +50,7 @@
 .lux-history-grid {
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(168px, 1fr));
-  gap: 28px 18px;
+  gap: 32px 20px;
   margin: 0;
   padding: 0;
   list-style: none;
@@ -67,15 +67,15 @@
   position: relative;
   aspect-ratio: 2 / 3;
   overflow: hidden;
-  border-radius: var(--lux-radius-md);
-  background: #1b1b20;
-  box-shadow: 0 10px 26px rgba(0, 0, 0, .26), inset 0 0 0 1px var(--lux-hairline);
+  border-radius: 14px;
+  background: #141416;
+  box-shadow: var(--lux-poster-shadow), inset 0 0 0 1px var(--lux-poster-ring);
   transition: transform .26s var(--lux-ease), box-shadow .26s var(--lux-ease);
 }
 
 .lux-history-card:hover .lux-history-poster-shell {
-  transform: translateY(-2px);
-  box-shadow: 0 14px 30px rgba(0, 0, 0, .34);
+  transform: translateY(-3px);
+  box-shadow: var(--lux-poster-shadow-hover), inset 0 0 0 1px var(--lux-line);
 }
 
 .lux-history-art {
@@ -374,12 +374,12 @@
 
 /* Light theme refinements */
 html[data-lux-theme="light"] .lux-history-poster-shell {
-  background: #e7e6e3;
-  box-shadow: 0 8px 22px rgba(24, 24, 30, .11);
+  background: #eef0f4;
+  box-shadow: var(--lux-poster-shadow), inset 0 0 0 1px var(--lux-poster-ring);
 }
 
 html[data-lux-theme="light"] .lux-history-card:hover .lux-history-poster-shell {
-  box-shadow: 0 12px 28px rgba(24, 24, 30, .16);
+  box-shadow: var(--lux-poster-shadow-hover), inset 0 0 0 1px var(--lux-line);
 }
 
 html[data-lux-theme="light"] .lux-history-progress span {

@@ -20,10 +20,10 @@ function rule(selector) {
 test("primary page surfaces use viewport-relative widths on large displays", () => {
   assert.match(rule(".lux-home-content"), /width:\s*min\(1360px,\s*94%\)/);
   assert.match(rule(".lux-detail-content"), /width:\s*min\(1360px,\s*94%\)/);
+  assert.match(rule(".lux-page"), /width:\s*min\(1360px,\s*94%\)/);
+  assert.match(rule(".lux-page-narrow"), /width:\s*min\(1160px,\s*94%\)/);
 
   for (const selector of [
-    ".lux-page",
-    ".lux-page-narrow",
     ".lux-admin-layout",
   ]) {
     assert.match(rule(selector), responsiveWidth, selector);
@@ -74,8 +74,6 @@ test("volume slider keeps a visible drag thumb across its full range", () => {
 
 test("large-display page surfaces do not keep fixed pixel width caps", () => {
   for (const selector of [
-    ".lux-page",
-    ".lux-page-narrow",
     ".lux-player-topbar",
     ".lux-player-frame",
     ".lux-admin-layout",

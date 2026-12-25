@@ -1,8 +1,8 @@
 /* Search workbench: fixed search bar, recent chips, library shortcuts, filter strip & results */
 
 .lux-search-workbench-bar {
-  max-width: 720px;
-  margin-bottom: 24px;
+  max-width: 780px;
+  margin-bottom: 28px;
 }
 
 .lux-search-panel {
@@ -10,23 +10,23 @@
   align-items: center;
   gap: 10px;
   width: 100%;
-  padding: 6px 6px 6px 18px;
+  padding: 7px 7px 7px 20px;
   border: 1px solid var(--lux-glass-border);
   border-radius: 999px;
   color: var(--lux-muted);
   background: var(--lux-glass-surface);
-  backdrop-filter: blur(18px) saturate(150%);
-  -webkit-backdrop-filter: blur(18px) saturate(150%);
-  box-shadow: 0 10px 30px rgba(0, 0, 0, .24);
+  backdrop-filter: blur(24px) saturate(180%);
+  -webkit-backdrop-filter: blur(24px) saturate(180%);
+  box-shadow: var(--lux-shadow-floating);
   transition: border-color .2s ease, box-shadow .2s ease, background .2s ease;
 }
 
 .lux-search-panel:focus-within {
-  border-color: color-mix(in srgb, var(--lux-accent) 60%, var(--lux-line));
-  background: var(--lux-surface-strong);
+  border-color: color-mix(in srgb, var(--lux-accent) 62%, var(--lux-line));
+  background: var(--lux-glass-surface-strong);
   box-shadow:
-    0 0 0 4px color-mix(in srgb, var(--lux-accent) 14%, transparent),
-    0 12px 32px rgba(0, 0, 0, .32);
+    0 0 0 4px color-mix(in srgb, var(--lux-accent) 16%, transparent),
+    var(--lux-shadow-floating);
 }
 
 .lux-search-panel-icon {
@@ -158,18 +158,20 @@
   display: inline-flex;
   align-items: center;
   gap: 4px;
-  min-height: 34px;
-  padding: 0 7px 0 13px;
-  border: 1px solid var(--lux-line-soft);
+  min-height: 36px;
+  padding: 0 8px 0 14px;
+  border: 1px solid var(--lux-glass-border);
   border-radius: 999px;
   color: var(--lux-text);
-  background: var(--lux-surface);
+  background: var(--lux-glass-surface);
+  backdrop-filter: blur(16px) saturate(160%);
+  -webkit-backdrop-filter: blur(16px) saturate(160%);
   transition: border-color .16s ease, background .16s ease, transform .16s var(--lux-ease);
 }
 
 .lux-search-recent-chip:hover {
   border-color: var(--lux-line);
-  background: var(--lux-surface-strong);
+  background: var(--lux-glass-surface-strong);
   transform: translateY(-1px);
 }
 
@@ -204,8 +206,8 @@
 
 .lux-search-quick-libs {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(200px, 1fr));
-  gap: 12px;
+  grid-template-columns: repeat(auto-fill, minmax(216px, 1fr));
+  gap: 14px;
 }
 
 .lux-search-quick-lib {
@@ -214,19 +216,22 @@
   justify-content: space-between;
   gap: 12px;
   min-width: 0;
-  padding: 13px 15px;
-  border: 1px solid var(--lux-line-soft);
-  border-radius: 12px;
+  padding: 15px 17px;
+  border: 1px solid var(--lux-glass-border);
+  border-radius: var(--lux-radius-lg);
   color: var(--lux-text);
-  background: var(--lux-surface);
+  background: var(--lux-glass-surface);
+  backdrop-filter: blur(18px) saturate(160%);
+  -webkit-backdrop-filter: blur(18px) saturate(160%);
   text-decoration: none;
-  transition: border-color .16s ease, background .16s ease, transform .18s var(--lux-ease);
+  transition: border-color .16s ease, background .16s ease, transform .18s var(--lux-ease), box-shadow .18s ease;
 }
 
 .lux-search-quick-lib:hover {
   border-color: var(--lux-line);
-  background: var(--lux-surface-strong);
-  transform: translateY(-1px);
+  background: var(--lux-glass-surface-strong);
+  box-shadow: var(--lux-poster-shadow);
+  transform: translateY(-2px);
 }
 
 .lux-search-quick-lib-copy {
@@ -277,28 +282,32 @@
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  min-height: 33px;
-  padding: 0 13px;
-  border: 1px solid var(--lux-hairline);
+  min-height: 35px;
+  padding: 0 15px;
+  border: 1px solid var(--lux-glass-border);
   border-radius: 999px;
   color: var(--lux-muted);
-  background: var(--lux-surface);
+  background: var(--lux-glass-surface);
+  backdrop-filter: blur(16px) saturate(160%);
+  -webkit-backdrop-filter: blur(16px) saturate(160%);
   font-size: .8rem;
-  font-weight: 500;
+  font-weight: 540;
   cursor: pointer;
-  transition: border-color .15s ease, background .15s ease, color .15s ease;
+  transition: border-color .15s ease, background .15s ease, color .15s ease, box-shadow .15s ease;
 }
 
 .lux-search-filter-pill:hover {
   border-color: var(--lux-line);
   color: var(--lux-text);
+  background: var(--lux-glass-surface-strong);
 }
 
 .lux-search-filter-pill.is-active {
-  border-color: var(--lux-accent);
+  border-color: transparent;
   color: var(--lux-accent-foreground);
   background: var(--lux-accent);
-  font-weight: 600;
+  box-shadow: 0 4px 14px color-mix(in srgb, var(--lux-accent) 26%, transparent);
+  font-weight: 620;
 }
 
 .lux-search-filter-count {
@@ -327,9 +336,9 @@
   margin: 0;
   color: var(--lux-text);
   font-family: var(--lux-editorial-font-family);
-  font-size: 1.08rem;
-  font-weight: 650;
-  letter-spacing: -.015em;
+  font-size: 1.24rem;
+  font-weight: 720;
+  letter-spacing: -.025em;
   white-space: nowrap;
 }
 
@@ -356,27 +365,30 @@
 /* People result cards */
 .lux-person-search-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
-  gap: 12px;
+  grid-template-columns: repeat(auto-fill, minmax(232px, 1fr));
+  gap: 14px;
 }
 
 .lux-person-search-card {
   display: flex;
   align-items: center;
-  gap: 13px;
+  gap: 14px;
   min-width: 0;
-  padding: 11px 13px;
-  border: 1px solid var(--lux-line-soft);
-  border-radius: 14px;
+  padding: 13px 15px;
+  border: 1px solid var(--lux-glass-border);
+  border-radius: var(--lux-radius-lg);
   color: var(--lux-text);
-  background: var(--lux-surface);
+  background: var(--lux-glass-surface);
+  backdrop-filter: blur(18px) saturate(160%);
+  -webkit-backdrop-filter: blur(18px) saturate(160%);
   text-decoration: none;
-  transition: border-color .18s ease, background .18s ease, transform .18s var(--lux-ease);
+  transition: border-color .18s ease, background .18s ease, transform .18s var(--lux-ease), box-shadow .18s ease;
 }
 
 .lux-person-search-card:hover {
   border-color: color-mix(in srgb, var(--lux-accent) 46%, var(--lux-line));
-  background: var(--lux-surface-strong);
+  background: var(--lux-glass-surface-strong);
+  box-shadow: var(--lux-poster-shadow);
   transform: translateY(-2px);
 }
 
@@ -388,14 +400,15 @@
 .lux-person-search-avatar {
   display: grid;
   place-items: center;
-  flex: 0 0 52px;
-  width: 52px;
-  height: 52px;
+  flex: 0 0 56px;
+  width: 56px;
+  height: 56px;
   overflow: hidden;
-  border: 1px solid var(--lux-line-soft);
+  border: 1px solid var(--lux-poster-ring);
   border-radius: 50%;
   color: var(--lux-subtle);
   background: var(--lux-surface-tint-strong);
+  box-shadow: var(--lux-poster-shadow);
 }
 
 .lux-person-search-avatar img {
@@ -431,11 +444,13 @@
 /* No-match empty panel */
 .lux-search-empty-panel {
   max-width: 520px;
-  margin: 34px auto 0;
-  padding: 32px 24px;
-  border: 1px dashed var(--lux-line);
-  border-radius: 18px;
-  background: var(--lux-surface-tint);
+  margin: 36px auto 0;
+  padding: 40px 28px;
+  border: 1px solid var(--lux-glass-border);
+  border-radius: var(--lux-radius-xl);
+  background: var(--lux-glass-surface);
+  backdrop-filter: blur(20px) saturate(160%);
+  -webkit-backdrop-filter: blur(20px) saturate(160%);
   text-align: center;
 }
 

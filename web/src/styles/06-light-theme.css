@@ -15,7 +15,7 @@ html[data-lux-theme="light"] .lux-sort-combo-select .lux-select-trigger:hover:no
 html[data-lux-theme="light"] .lux-sort-combo-select .lux-select-trigger[aria-expanded="true"],
 html[data-lux-theme="light"] .lux-sort-combo-select .lux-select-trigger:focus-visible { border-color: transparent; box-shadow: none; }
 
-html[data-lux-theme="light"] .lux-library-filter-toolbar { background: #fff; box-shadow: var(--lux-shadow-floating); }
+html[data-lux-theme="light"] .lux-library-filter-toolbar { border-color: var(--lux-glass-border); background: var(--lux-glass-surface-strong); box-shadow: var(--lux-shadow-floating); }
 
 html[data-lux-theme="light"] .lux-select-chevron { color: var(--lux-subtle); }
 
