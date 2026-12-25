@@ -219,7 +219,7 @@ impl Database {
                     migration_library_filter_sql(library_chunk),
                 );
                 let mut query =
-                    self.query_as::<MigrationMediaIdentityRow>(sqlx::AssertSqlSafe(sql));
+                    self.query_as::<StoredMigrationMediaIdentity>(sqlx::AssertSqlSafe(sql));
                 for lookup in chunk {
                     query = query
                         .bind(&lookup.item_type)
@@ -232,12 +232,11 @@ impl Database {
                         query = query.bind(library_id);
                     }
                 }
-                for row in query
+                for identity in query
                     .fetch_all(self.pool())
                     .await
                     .map_err(self.sqlx_err())?
                 {
-                    let identity = StoredMigrationMediaIdentity::from(row);
                     if seen_ids.insert(identity.id.clone()) {
                         identities.push(identity);
                     }
@@ -365,7 +364,7 @@ impl Database {
         offset: i64,
         limit: i64,
     ) -> Result<Vec<StoredEmbyMigrationItemMatch>, StorageError> {
-        self.query_as::<EmbyMigrationItemMatchRow>(
+        self.query_as::<StoredEmbyMigrationItemMatch>(
             "SELECT job_id, emby_item_id, emby_item_type, lux_item_id,
                     match_method, confidence, status, detail_json
              FROM emby_migration_item_matches
@@ -378,11 +377,6 @@ impl Database {
         .bind(offset)
         .fetch_all(self.pool())
         .await
-        .map(|rows| {
-            rows.into_iter()
-                .map(StoredEmbyMigrationItemMatch::from)
-                .collect()
-        })
         .map_err(self.sqlx_err())
     }
 
@@ -435,7 +429,7 @@ impl Database {
         offset: i64,
         limit: i64,
     ) -> Result<Vec<StoredEmbyMigrationPersonFavorite>, StorageError> {
-        self.query_as::<EmbyMigrationPersonFavoriteRow>(
+        self.query_as::<StoredEmbyMigrationPersonFavorite>(
             "SELECT job_id, emby_user_id, emby_person_id, emby_person_name,
                     lux_user_id, lux_person_id, provider_ids_json, match_method,
                     confidence, status, state_hash, detail_json, error
@@ -449,11 +443,6 @@ impl Database {
         .bind(offset)
         .fetch_all(self.pool())
         .await
-        .map(|rows| {
-            rows.into_iter()
-                .map(StoredEmbyMigrationPersonFavorite::from)
-                .collect()
-        })
         .map_err(self.sqlx_err())
     }
 }

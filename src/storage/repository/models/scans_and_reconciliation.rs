@@ -31,7 +31,7 @@ pub(crate) struct StoredScanJobRetryState {
     pub(crate) has_active_job: bool,
 }
 
-#[allow(dead_code)] // Storage tests exercise the single-batch enqueue contract.
+#[cfg(test)]
 #[derive(Clone, Copy)]
 pub(crate) struct NewScanLocalMetadataBatch<'a> {
     pub(crate) id: &'a str,
@@ -42,7 +42,7 @@ pub(crate) struct NewScanLocalMetadataBatch<'a> {
 }
 
 #[allow(dead_code)] // The active worker reads a subset; tests inspect the complete stored row.
-#[derive(Debug)]
+#[derive(Debug, sqlx::FromRow)]
 pub(crate) struct StoredScanLocalMetadataBatch {
     pub(crate) id: String,
     pub(crate) job_id: String,
@@ -87,7 +87,6 @@ pub(crate) struct NewScanManifest<'a> {
 }
 
 #[derive(Clone, Copy, Debug)]
-#[allow(dead_code)] // LUX-267 supplies computed reconciliation deltas through this boundary.
 pub(crate) struct NewScanManifestDelta<'a> {
     pub(crate) id: &'a str,
     pub(crate) library_root_id: &'a str,
@@ -381,8 +380,6 @@ pub(crate) struct StoredScanJobPath {
     pub(crate) library_root_id: String,
     pub(crate) relative_path: String,
     pub(crate) change_kind: String,
-    // The file-change worker consumes this only in LUX-539; normal scan paths have no revision.
-    #[allow(dead_code)]
     pub(crate) file_change_revision: Option<i64>,
 }
 
@@ -412,7 +409,7 @@ pub(crate) struct ChapterDetectionOutcomeUpdate {
     pub(crate) source_state: Option<ChapterDetectionSourceStateUpdate>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, sqlx::FromRow)]
 pub(crate) struct StoredReconciliationScanEntry {
     pub(crate) library_root_id: String,
     pub(crate) relative_path: String,
@@ -540,46 +537,10 @@ pub(crate) fn stored_scan_job(row: sqlx::any::AnyRow) -> Result<StoredScanJob, s
     })
 }
 
-/// Row of the local-metadata batch projections that decode into
-/// [`StoredScanLocalMetadataBatch`].
-#[derive(Debug, sqlx::FromRow)]
-pub(crate) struct StoredScanLocalMetadataBatchRow {
-    pub(crate) id: String,
-    pub(crate) job_id: String,
-    pub(crate) library_root_id: String,
-    pub(crate) batch_sequence: i64,
-    pub(crate) source_refs_json: String,
-    pub(crate) non_retryable_item_ids_json: String,
-    pub(crate) source_count: i64,
-    pub(crate) images_completed_at: Option<i64>,
-    pub(crate) status: String,
-    pub(crate) attempts: i64,
-    pub(crate) next_attempt_at: Option<i64>,
-    pub(crate) error: Option<String>,
-    pub(crate) created_at: i64,
-    pub(crate) updated_at: i64,
-}
-
 pub(crate) fn stored_scan_local_metadata_batch(
     row: sqlx::any::AnyRow,
 ) -> Result<StoredScanLocalMetadataBatch, sqlx::Error> {
-    let row = StoredScanLocalMetadataBatchRow::from_row(&row)?;
-    Ok(StoredScanLocalMetadataBatch {
-        id: row.id,
-        job_id: row.job_id,
-        library_root_id: row.library_root_id,
-        batch_sequence: row.batch_sequence,
-        source_refs_json: row.source_refs_json,
-        non_retryable_item_ids_json: row.non_retryable_item_ids_json,
-        source_count: row.source_count,
-        images_completed_at: row.images_completed_at,
-        status: row.status,
-        attempts: row.attempts,
-        next_attempt_at: row.next_attempt_at,
-        error: row.error,
-        created_at: row.created_at,
-        updated_at: row.updated_at,
-    })
+    StoredScanLocalMetadataBatch::from_row(&row)
 }
 
 /// Row of the pending scan-job path projections that decode into [`StoredScanJobPath`].
@@ -605,22 +566,10 @@ pub(crate) fn stored_scan_job_path(
     })
 }
 
-/// Row of the pending reconciliation-entry projections that decode into
-/// [`StoredReconciliationScanEntry`].
-#[derive(Debug, sqlx::FromRow)]
-pub(crate) struct StoredReconciliationScanEntryRow {
-    pub(crate) library_root_id: String,
-    pub(crate) relative_path: String,
-}
-
 pub(crate) fn stored_reconciliation_scan_entry(
     row: sqlx::any::AnyRow,
 ) -> Result<StoredReconciliationScanEntry, sqlx::Error> {
-    let row = StoredReconciliationScanEntryRow::from_row(&row)?;
-    Ok(StoredReconciliationScanEntry {
-        library_root_id: row.library_root_id,
-        relative_path: row.relative_path,
-    })
+    StoredReconciliationScanEntry::from_row(&row)
 }
 
 /// Row of the STRM probe job projections that decode into [`StoredStrmProbeJob`].
@@ -812,8 +761,9 @@ pub(crate) struct StoredScanFingerprintMigrationCursor {
     pub(crate) completed_at: Option<i64>,
 }
 
-#[derive(Debug)]
+#[derive(Debug, sqlx::FromRow)]
 pub(crate) struct StoredItemSourceLocator {
+    #[sqlx(rename = "canonical_path")]
     pub(crate) root_path: String,
     pub(crate) relative_path: String,
     pub(crate) fingerprint: Option<Vec<u8>>,
@@ -879,7 +829,7 @@ pub(crate) fn stored_filesystem_entry(
     })
 }
 
-#[derive(Debug)]
+#[derive(Debug, sqlx::FromRow)]
 pub(crate) struct StoredMediaItem {
     pub(crate) id: String,
 }
@@ -915,7 +865,7 @@ pub(crate) struct NewPersonCredit {
     pub(crate) taglines: Vec<String>,
 }
 
-#[derive(Debug)]
+#[derive(Debug, sqlx::FromRow)]
 pub(crate) struct StoredCanonicalPerson {
     pub(crate) id: String,
 }
@@ -935,15 +885,8 @@ pub(crate) struct StoredCanonicalPersonMatch {
     pub(crate) birthdays: Vec<String>,
 }
 
-/// Row of the canonical-person projections that decode into [`StoredCanonicalPerson`].
-#[derive(Debug, sqlx::FromRow)]
-pub(crate) struct StoredCanonicalPersonRow {
-    pub(crate) id: String,
-}
-
 pub(crate) fn stored_canonical_person(
     row: sqlx::any::AnyRow,
 ) -> Result<StoredCanonicalPerson, sqlx::Error> {
-    let row = StoredCanonicalPersonRow::from_row(&row)?;
-    Ok(StoredCanonicalPerson { id: row.id })
+    StoredCanonicalPerson::from_row(&row)
 }

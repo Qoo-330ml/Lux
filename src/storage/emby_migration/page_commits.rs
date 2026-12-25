@@ -493,7 +493,7 @@ impl Database {
         offset: i64,
         limit: i64,
     ) -> Result<Vec<StoredEmbyMigrationImportRecord>, StorageError> {
-        self.query_as::<EmbyMigrationImportRecordRow>(
+        self.query_as::<StoredEmbyMigrationImportRecord>(
             "SELECT job_id, emby_user_id, emby_item_id, lux_user_id, lux_item_id,
                     state_hash, status, error
              FROM emby_migration_import_records
@@ -506,11 +506,6 @@ impl Database {
         .bind(offset)
         .fetch_all(self.pool())
         .await
-        .map(|rows| {
-            rows.into_iter()
-                .map(StoredEmbyMigrationImportRecord::from)
-                .collect()
-        })
         .map_err(self.sqlx_err())
     }
 
@@ -739,7 +734,7 @@ impl Database {
         offset: i64,
         limit: i64,
     ) -> Result<Vec<StoredPlaybackHistoryEvent>, StorageError> {
-        self.query_as::<PlaybackHistoryEventRow>(
+        self.query_as::<StoredPlaybackHistoryEvent>(
             "SELECT id, user_id, item_id, event_type, position_ticks, duration_ticks,
                     occurred_at, source, source_event_key
              FROM playback_history_events
@@ -752,11 +747,6 @@ impl Database {
         .bind(offset)
         .fetch_all(self.pool())
         .await
-        .map(|rows| {
-            rows.into_iter()
-                .map(StoredPlaybackHistoryEvent::from)
-                .collect()
-        })
         .map_err(self.sqlx_err())
     }
 

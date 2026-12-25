@@ -190,7 +190,7 @@ impl Database {
         &self,
         item_id: &str,
     ) -> Result<Option<StoredThumbnailSource>, StorageError> {
-        self.query_as::<ThumbnailSourceRow>(
+        self.query_as::<StoredThumbnailSource>(
             "SELECT ms.item_id, mi.item_type, lr.canonical_path AS root_path, fe.relative_path,
                     l.media_strategy_json AS library_media_strategy_json, l.scraper_id
              FROM media_sources ms
@@ -206,7 +206,6 @@ impl Database {
         .bind(item_id)
         .fetch_optional(&self.pool)
         .await
-        .map(|row| row.map(StoredThumbnailSource::from))
         .map_err(self.sqlx_err())
     }
 
@@ -462,7 +461,7 @@ impl Database {
             }
         }
         let stats = self
-            .query_as::<DashboardStatsRow>(
+            .query_as::<DashboardStats>(
                 "SELECT
                     COUNT(CASE WHEN mi.item_type = 'MOVIE' THEN 1 END) AS movie_count,
                     COUNT(CASE WHEN mi.item_type = 'SERIES' THEN 1 END) AS series_count,
@@ -473,7 +472,6 @@ impl Database {
             )
             .fetch_one(&self.pool)
             .await
-            .map(DashboardStats::from)
             .map_err(self.sqlx_err())?;
         *self.dashboard_stats_cache.lock().await = Some(CachedDashboardStats {
             computed_at: now,

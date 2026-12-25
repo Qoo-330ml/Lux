@@ -45,144 +45,6 @@ struct PlayedParentStateRow {
     is_played: i64,
 }
 
-/// Row of [`Database::find_web_playback_access_context`].
-#[derive(Debug, sqlx::FromRow)]
-struct WebPlaybackAccessContextRow {
-    user_id: String,
-    authorization_device_id: Option<String>,
-    authorization_client_name: Option<String>,
-}
-
-impl From<WebPlaybackAccessContextRow> for StoredWebPlaybackAccessContext {
-    fn from(row: WebPlaybackAccessContextRow) -> Self {
-        Self {
-            user_id: row.user_id,
-            device_id: row.authorization_device_id,
-            client_name: row.authorization_client_name,
-        }
-    }
-}
-
-/// Row of [`Database::find_emby_direct_playback_ticket`].
-#[derive(Debug, sqlx::FromRow)]
-struct EmbyDirectPlaybackTicketRow {
-    user_id: String,
-    play_session_id: String,
-    authorization_device_id: Option<String>,
-    authorization_client_name: Option<String>,
-    expires_at: i64,
-    revoked_at: Option<i64>,
-    created_at: i64,
-}
-
-impl From<EmbyDirectPlaybackTicketRow> for StoredEmbyDirectPlaybackTicket {
-    fn from(row: EmbyDirectPlaybackTicketRow) -> Self {
-        Self {
-            user_id: row.user_id,
-            play_session_id: row.play_session_id,
-            authorization_device_id: row.authorization_device_id,
-            authorization_client_name: row.authorization_client_name,
-            expires_at: row.expires_at,
-            revoked_at: row.revoked_at,
-            created_at: row.created_at,
-        }
-    }
-}
-
-/// Row of [`Database::transcoding_history_page`]; the two name columns come from `LEFT JOIN`s and
-/// stay optional.
-#[derive(Debug, sqlx::FromRow)]
-struct TranscodingHistoryRow {
-    id: String,
-    session_id: String,
-    user_id: String,
-    user_name: Option<String>,
-    item_id: String,
-    item_title: Option<String>,
-    item_type: Option<String>,
-    media_source_id: Option<String>,
-    tier: i64,
-    outcome: String,
-    started_at: i64,
-    finished_at: i64,
-    wall_seconds: i64,
-    encoded_seconds: Option<i64>,
-    average_speed: Option<f64>,
-    last_fps: Option<f64>,
-    output_bytes: Option<i64>,
-    failure_reason: Option<String>,
-}
-
-impl From<TranscodingHistoryRow> for StoredTranscodingHistory {
-    fn from(row: TranscodingHistoryRow) -> Self {
-        Self {
-            id: row.id,
-            session_id: row.session_id,
-            user_id: row.user_id,
-            user_name: row.user_name,
-            item_id: row.item_id,
-            item_title: row.item_title,
-            item_type: row.item_type,
-            media_source_id: row.media_source_id,
-            tier: row.tier,
-            outcome: row.outcome,
-            started_at: row.started_at,
-            finished_at: row.finished_at,
-            wall_seconds: row.wall_seconds,
-            encoded_seconds: row.encoded_seconds,
-            average_speed: row.average_speed,
-            last_fps: row.last_fps,
-            output_bytes: row.output_bytes,
-            failure_reason: row.failure_reason,
-        }
-    }
-}
-
-/// Row of [`Database::active_server_transcoding_sessions`]; the two name columns come from
-/// `LEFT JOIN`s and stay optional.
-#[derive(Debug, sqlx::FromRow)]
-struct TranscodingSessionRow {
-    session_id: String,
-    play_session_id: String,
-    user_id: String,
-    user_name: Option<String>,
-    item_id: String,
-    item_title: Option<String>,
-    item_type: Option<String>,
-    tier: i64,
-    state: String,
-    expires_at: i64,
-    created_at: i64,
-    updated_at: i64,
-    video_codec: Option<String>,
-    audio_codec: Option<String>,
-    audio_bitrate: Option<i64>,
-    transcoding_container: Option<String>,
-}
-
-impl From<TranscodingSessionRow> for StoredTranscodingSessionRow {
-    fn from(row: TranscodingSessionRow) -> Self {
-        Self {
-            session_id: row.session_id,
-            play_session_id: row.play_session_id,
-            user_id: row.user_id,
-            user_name: row.user_name,
-            item_id: row.item_id,
-            item_title: row.item_title,
-            item_type: row.item_type,
-            tier: row.tier,
-            state: row.state,
-            expires_at: row.expires_at,
-            created_at: row.created_at,
-            updated_at: row.updated_at,
-            video_codec: row.video_codec,
-            audio_codec: row.audio_codec,
-            audio_bitrate: row.audio_bitrate,
-            transcoding_container: row.transcoding_container,
-        }
-    }
-}
-
 impl Database {
     pub(crate) async fn list_current_user_playback_sessions(
         &self,
@@ -1305,7 +1167,7 @@ impl Database {
         &self,
         session_id: &str,
     ) -> Result<Option<StoredWebPlaybackAccessContext>, StorageError> {
-        self.query_as::<WebPlaybackAccessContextRow>(
+        self.query_as::<StoredWebPlaybackAccessContext>(
             "SELECT user_id, authorization_device_id, authorization_client_name
              FROM web_playback_sessions
              WHERE id = ? AND state = 'ACTIVE'",
@@ -1313,7 +1175,6 @@ impl Database {
         .bind(session_id)
         .fetch_optional(&self.pool)
         .await
-        .map(|row| row.map(StoredWebPlaybackAccessContext::from))
         .map_err(self.sqlx_err())
     }
 
@@ -1368,7 +1229,7 @@ impl Database {
         user_id: &str,
         play_session_id: &str,
     ) -> Result<Option<StoredEmbyDirectPlaybackTicket>, StorageError> {
-        self.query_as::<EmbyDirectPlaybackTicketRow>(
+        self.query_as::<StoredEmbyDirectPlaybackTicket>(
             "SELECT user_id, play_session_id, authorization_device_id,
                     authorization_client_name, expires_at, revoked_at, created_at
              FROM emby_direct_playback_tickets
@@ -1378,7 +1239,6 @@ impl Database {
         .bind(play_session_id)
         .fetch_optional(&self.pool)
         .await
-        .map(|row| row.map(StoredEmbyDirectPlaybackTicket::from))
         .map_err(self.sqlx_err())
     }
 
@@ -1514,7 +1374,7 @@ impl Database {
             .await
             .map_err(self.sqlx_err())?;
         let rows = self
-            .query_as::<TranscodingHistoryRow>(
+            .query_as::<StoredTranscodingHistory>(
                 "SELECT h.id, h.session_id, h.user_id, u.display_name AS user_name,
                         h.item_id, mi.title AS item_title, mi.item_type, h.media_source_id,
                         h.tier, h.outcome, h.started_at, h.finished_at, h.wall_seconds,
@@ -1531,12 +1391,7 @@ impl Database {
             .fetch_all(&self.pool)
             .await
             .map_err(self.sqlx_err())?;
-        Ok((
-            rows.into_iter()
-                .map(StoredTranscodingHistory::from)
-                .collect(),
-            total,
-        ))
+        Ok((rows, total))
     }
 
     /// Active server-side transcoding sessions for the admin progress list, newest first.
@@ -1544,7 +1399,7 @@ impl Database {
         &self,
         limit: i64,
     ) -> Result<Vec<StoredTranscodingSessionRow>, StorageError> {
-        self.query_as::<TranscodingSessionRow>(
+        self.query_as::<StoredTranscodingSessionRow>(
             "SELECT w.id AS session_id, w.play_session_id, w.user_id,
                     u.display_name AS user_name,
                     w.item_id, mi.title AS item_title, mi.item_type, w.tier, w.state,
@@ -1560,11 +1415,6 @@ impl Database {
         .bind(limit.clamp(1, 100))
         .fetch_all(&self.pool)
         .await
-        .map(|rows| {
-            rows.into_iter()
-                .map(StoredTranscodingSessionRow::from)
-                .collect()
-        })
         .map_err(self.sqlx_err())
     }
 
@@ -1951,6 +1801,7 @@ impl Database {
     }
 }
 
+#[derive(Debug, sqlx::FromRow)]
 pub(crate) struct StoredTranscodingSessionRow {
     pub(crate) session_id: String,
     pub(crate) play_session_id: String,
@@ -1992,6 +1843,7 @@ pub(crate) struct NewTranscodingHistory<'a> {
     pub(crate) now: i64,
 }
 
+#[derive(Debug, sqlx::FromRow)]
 pub(crate) struct StoredTranscodingHistory {
     pub(crate) id: String,
     pub(crate) session_id: String,
@@ -2293,13 +2145,13 @@ mod tests {
             .fetch_one(database.pool())
             .await?;
         let error =
-            TranscodingHistoryRow::from_row(&row).expect_err("missing columns must not panic");
+            StoredTranscodingHistory::from_row(&row).expect_err("missing columns must not panic");
         assert!(
             matches!(error, sqlx::Error::ColumnNotFound(_)),
             "unexpected decode error: {error}"
         );
-        let error =
-            TranscodingSessionRow::from_row(&row).expect_err("missing columns must not panic");
+        let error = StoredTranscodingSessionRow::from_row(&row)
+            .expect_err("missing columns must not panic");
         assert!(
             matches!(error, sqlx::Error::ColumnNotFound(_)),
             "unexpected decode error: {error}"

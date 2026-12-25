@@ -1,100 +1,5 @@
 use super::*;
 
-/// Row of `find_danmaku_source_for_item` and `find_registered_danmaku_source_for_item`: the media
-/// source a danmaku track would be written for, with the owning item and its series titles.
-#[derive(Debug, sqlx::FromRow)]
-struct DanmakuSourceRow {
-    source_id: String,
-    root_path: String,
-    relative_path: String,
-    item_type: Option<String>,
-    season_number: Option<i64>,
-    episode_number: Option<i64>,
-    title: Option<String>,
-    original_title: Option<String>,
-    series_title: Option<String>,
-    series_original_title: Option<String>,
-}
-
-impl From<DanmakuSourceRow> for StoredDanmakuSource {
-    fn from(row: DanmakuSourceRow) -> Self {
-        Self {
-            source_id: row.source_id,
-            root_path: row.root_path,
-            relative_path: row.relative_path,
-            item_type: row.item_type,
-            season_number: row.season_number,
-            episode_number: row.episode_number,
-            title: row.title,
-            original_title: row.original_title,
-            series_title: row.series_title,
-            series_original_title: row.series_original_title,
-        }
-    }
-}
-
-/// Row of `list_pending_danmaku_match_items`: one queued job item plus whatever the source lookup
-/// still knows about it. Every source column is `Option` because the item may already be detached.
-#[derive(Debug, sqlx::FromRow)]
-struct DanmakuMatchItemRow {
-    id: String,
-    media_source_id: String,
-    provider_anime_id: Option<String>,
-    provider_episode_id: Option<String>,
-    provider: Option<String>,
-    root_path: Option<String>,
-    relative_path: Option<String>,
-    item_type: Option<String>,
-    season_number: Option<i64>,
-    episode_number: Option<i64>,
-    title: Option<String>,
-    original_title: Option<String>,
-    series_title: Option<String>,
-    series_original_title: Option<String>,
-}
-
-impl From<DanmakuMatchItemRow> for StoredDanmakuMatchItem {
-    fn from(row: DanmakuMatchItemRow) -> Self {
-        Self {
-            id: row.id,
-            media_source_id: row.media_source_id,
-            provider_anime_id: row.provider_anime_id,
-            provider_episode_id: row.provider_episode_id,
-            provider: row.provider,
-            root_path: row.root_path,
-            relative_path: row.relative_path,
-            item_type: row.item_type,
-            season_number: row.season_number,
-            episode_number: row.episode_number,
-            title: row.title,
-            original_title: row.original_title,
-            series_title: row.series_title,
-            series_original_title: row.series_original_title,
-        }
-    }
-}
-
-/// Row of `find_tracked_danmaku_source_for_item`: a registered track plus the media-root paths the
-/// delete endpoint canonicalises before removing the file.
-#[derive(Debug, sqlx::FromRow)]
-struct TrackedDanmakuSourceRow {
-    source_id: String,
-    root_path: String,
-    relative_path: String,
-    provider: Option<String>,
-}
-
-impl From<TrackedDanmakuSourceRow> for StoredTrackedDanmakuSource {
-    fn from(row: TrackedDanmakuSourceRow) -> Self {
-        Self {
-            source_id: row.source_id,
-            root_path: row.root_path,
-            relative_path: row.relative_path,
-            provider: row.provider,
-        }
-    }
-}
-
 impl Database {
     pub(crate) async fn find_danmaku_source_for_item(
         &self,
@@ -103,7 +8,7 @@ impl Database {
     ) -> Result<Option<StoredDanmakuSource>, StorageError> {
         let row = match source_id {
             Some(source_id) => {
-                self.query_as::<DanmakuSourceRow>(
+                self.query_as::<StoredDanmakuSource>(
                     "SELECT ms.id AS source_id, ms.item_id,
                             mi.item_type, mi.season_number, mi.episode_number,
                             mi.title, mi.original_title,
@@ -126,7 +31,7 @@ impl Database {
                 .await
             }
             None => {
-                self.query_as::<DanmakuSourceRow>(
+                self.query_as::<StoredDanmakuSource>(
                     "SELECT ms.id AS source_id, ms.item_id,
                             mi.item_type, mi.season_number, mi.episode_number,
                             mi.title, mi.original_title,
@@ -149,7 +54,7 @@ impl Database {
             }
         }
         .map_err(self.sqlx_err())?;
-        Ok(row.map(StoredDanmakuSource::from))
+        Ok(row)
     }
 
     pub(crate) async fn find_registered_danmaku_source_for_item(
@@ -159,7 +64,7 @@ impl Database {
     ) -> Result<Option<StoredDanmakuSource>, StorageError> {
         let row = match source_id {
             Some(source_id) => {
-                self.query_as::<DanmakuSourceRow>(
+                self.query_as::<StoredDanmakuSource>(
                     "SELECT ms.id AS source_id, ms.item_id,
                             mi.item_type, mi.season_number, mi.episode_number,
                             mi.title, mi.original_title,
@@ -183,7 +88,7 @@ impl Database {
                 .await
             }
             None => {
-                self.query_as::<DanmakuSourceRow>(
+                self.query_as::<StoredDanmakuSource>(
                     "SELECT ms.id AS source_id, ms.item_id,
                             mi.item_type, mi.season_number, mi.episode_number,
                             mi.title, mi.original_title,
@@ -207,7 +112,7 @@ impl Database {
             }
         }
         .map_err(self.sqlx_err())?;
-        Ok(row.map(StoredDanmakuSource::from))
+        Ok(row)
     }
 
     pub(crate) async fn upsert_danmaku_track(
@@ -485,7 +390,7 @@ impl Database {
     ) -> Result<Option<StoredTrackedDanmakuSource>, StorageError> {
         let row = match source_id {
             Some(source_id) => {
-                self.query_as::<TrackedDanmakuSourceRow>(
+                self.query_as::<StoredTrackedDanmakuSource>(
                     "SELECT ms.id AS source_id, lr.canonical_path AS root_path,
                             fe.relative_path, dt.provider
                      FROM media_sources ms
@@ -503,7 +408,7 @@ impl Database {
                 .await
             }
             None => {
-                self.query_as::<TrackedDanmakuSourceRow>(
+                self.query_as::<StoredTrackedDanmakuSource>(
                     "SELECT ms.id AS source_id, lr.canonical_path AS root_path,
                             fe.relative_path, dt.provider
                      FROM media_sources ms
@@ -521,7 +426,7 @@ impl Database {
             }
         }
         .map_err(self.sqlx_err())?;
-        Ok(row.map(StoredTrackedDanmakuSource::from))
+        Ok(row)
     }
 
     /// Lists every item of a danmaku job, whatever its status, for the retry projection.
@@ -529,7 +434,7 @@ impl Database {
         &self,
         job_id: &str,
     ) -> Result<Vec<StoredDanmakuMatchItem>, StorageError> {
-        self.query_as::<DanmakuMatchItemRow>(
+        self.query_as::<StoredDanmakuMatchItem>(
             "SELECT ji.id, ji.media_source_id,
                     ji.provider_anime_id, ji.provider_episode_id, ji.provider,
                     mi.item_type, mi.season_number, mi.episode_number,
@@ -554,7 +459,6 @@ impl Database {
         .bind(MAX_BACKGROUND_PAGE_SIZE)
         .fetch_all(&self.pool)
         .await
-        .map(|rows| rows.into_iter().map(StoredDanmakuMatchItem::from).collect())
         .map_err(self.sqlx_err())
     }
 
@@ -702,7 +606,7 @@ impl Database {
         job_id: &str,
         limit: i64,
     ) -> Result<Vec<StoredDanmakuMatchItem>, StorageError> {
-        self.query_as::<DanmakuMatchItemRow>(
+        self.query_as::<StoredDanmakuMatchItem>(
             "SELECT ji.id, ji.media_source_id,
                     ji.provider_anime_id, ji.provider_episode_id, ji.provider,
                     mi.item_type, mi.season_number, mi.episode_number,
@@ -727,7 +631,6 @@ impl Database {
         .bind(limit.clamp(1, MAX_BACKGROUND_PAGE_SIZE))
         .fetch_all(&self.pool)
         .await
-        .map(|rows| rows.into_iter().map(StoredDanmakuMatchItem::from).collect())
         .map_err(self.sqlx_err())
     }
 

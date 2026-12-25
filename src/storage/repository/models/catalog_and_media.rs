@@ -96,7 +96,7 @@ pub(crate) enum CatalogSort {
     Rating,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, sqlx::FromRow)]
 pub(crate) struct StoredMediaSourcePath {
     pub(crate) source_id: String,
     pub(crate) item_id: String,
@@ -127,7 +127,7 @@ pub(crate) struct StoredRatingsSyncItem {
     pub(crate) parent_id: Option<String>,
 }
 
-#[derive(Debug)]
+#[derive(Debug, sqlx::FromRow)]
 pub(crate) struct StoredItemScanPath {
     pub(crate) library_id: String,
     pub(crate) library_root_id: String,
@@ -173,7 +173,7 @@ pub(crate) struct StoredVideoDimensions {
     pub(crate) height: Option<i64>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, sqlx::FromRow)]
 pub(crate) struct StoredDanmakuSource {
     pub(crate) source_id: String,
     pub(crate) root_path: String,
@@ -203,7 +203,7 @@ pub(crate) struct NewDanmakuTrack<'a> {
 ///
 /// Unlike [`StoredDanmakuSource`] this joins `danmaku_tracks` without requiring a `READY` row, so an
 /// administrator can also remove a registration whose file already disappeared.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, sqlx::FromRow)]
 pub(crate) struct StoredTrackedDanmakuSource {
     pub(crate) source_id: String,
     pub(crate) root_path: String,
@@ -247,7 +247,7 @@ pub(crate) struct StoredDanmakuMatchJob {
     pub(crate) finished_at: Option<i64>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, sqlx::FromRow)]
 pub(crate) struct StoredDanmakuMatchItem {
     pub(crate) id: String,
     pub(crate) media_source_id: String,
@@ -275,7 +275,7 @@ pub(crate) struct NewDanmakuMatchJob<'a> {
     pub(crate) concurrency: i64,
 }
 
-#[derive(Debug)]
+#[derive(Debug, sqlx::FromRow)]
 pub(crate) struct StoredThumbnailSource {
     pub(crate) item_id: String,
     pub(crate) item_type: String,
@@ -399,13 +399,13 @@ pub(crate) fn first_provider_id(
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, sqlx::FromRow)]
 pub(crate) struct StoredMediaItemKind {
     pub(crate) item_type: String,
     pub(crate) season_number: Option<i64>,
 }
 
-#[derive(Debug)]
+#[derive(Debug, sqlx::FromRow)]
 pub(crate) struct StoredSeriesMetadataSource {
     pub(crate) series_id: String,
     pub(crate) season_id: String,
@@ -616,7 +616,7 @@ pub(crate) struct StoredWebSessionSummary {
     pub(crate) is_current: bool,
 }
 
-#[derive(Debug)]
+#[derive(Debug, sqlx::FromRow)]
 pub(crate) struct StoredDownloadSource {
     pub(crate) source_kind: String,
     pub(crate) root_path: String,

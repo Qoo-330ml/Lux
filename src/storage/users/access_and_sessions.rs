@@ -483,7 +483,7 @@ impl Database {
              LIMIT ? OFFSET ?"
         );
         let mut page_query = self
-            .query_as::<UserActivityEventRow>(sqlx::AssertSqlSafe(page_sql))
+            .query_as::<StoredUserActivityEvent>(sqlx::AssertSqlSafe(page_sql))
             .bind(query.user_id);
         if let Some(event_type) = event_type {
             page_query = page_query.bind(event_type);
@@ -494,16 +494,12 @@ impl Database {
         if let Some(to_at) = query.to_at {
             page_query = page_query.bind(to_at);
         }
-        let rows = page_query
+        let events = page_query
             .bind(query.limit.clamp(1, 100))
             .bind(query.offset.max(0))
             .fetch_all(&self.pool)
             .await
             .map_err(self.sqlx_err())?;
-        let events = rows
-            .into_iter()
-            .map(UserActivityEventRow::into_event)
-            .collect();
         Ok((events, total_count))
     }
 
@@ -551,14 +547,14 @@ impl Database {
         let window_start =
             current_unix_timestamp().saturating_sub(DASHBOARD_ACTIVITY_WINDOW_SECONDS);
         let login_rows = self
-            .query_as::<UserActivityEventRow>(sqlx::AssertSqlSafe(ACTIVITY_FEED_LOGIN_SQL))
+            .query_as::<StoredUserActivityEvent>(sqlx::AssertSqlSafe(ACTIVITY_FEED_LOGIN_SQL))
             .bind(window_start)
             .bind(category_limit)
             .fetch_all(&self.pool)
             .await
             .map_err(self.sqlx_err())?;
         let playback_rows = self
-            .query_as::<UserActivityEventRow>(sqlx::AssertSqlSafe(ACTIVITY_FEED_PLAYBACK_SQL))
+            .query_as::<StoredUserActivityEvent>(sqlx::AssertSqlSafe(ACTIVITY_FEED_PLAYBACK_SQL))
             .bind(window_start)
             .bind(category_limit)
             .fetch_all(&self.pool)
@@ -770,7 +766,7 @@ impl Database {
         &self,
         token_hash: &[u8],
     ) -> Result<Option<StoredAccessTokenDevice>, StorageError> {
-        self.query_as::<AccessTokenDeviceRow>(
+        self.query_as::<StoredAccessTokenDevice>(
             "SELECT device_id, client_name, device_name, client_version
              FROM access_tokens
              WHERE token_hash = ? AND revoked_at IS NULL
@@ -779,7 +775,6 @@ impl Database {
         .bind(token_hash)
         .fetch_optional(&self.pool)
         .await
-        .map(|row| row.map(AccessTokenDeviceRow::into_device))
         .map_err(self.sqlx_err())
     }
 
@@ -801,7 +796,7 @@ impl Database {
             .await
             .map_err(self.sqlx_err())?;
         let sessions = self
-            .query_as::<EmbyLoginSessionRow>(
+            .query_as::<StoredEmbyLoginSessionSummary>(
                 "SELECT id, device_id, device_name, device_type, client_name, client_version,
                         created_at, updated_at, last_seen_at
                  FROM access_tokens
@@ -815,10 +810,6 @@ impl Database {
             .fetch_all(&self.pool)
             .await
             .map_err(self.sqlx_err())?;
-        let sessions = sessions
-            .into_iter()
-            .map(EmbyLoginSessionRow::into_summary)
-            .collect();
         Ok((sessions, total_count))
     }
 

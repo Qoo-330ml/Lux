@@ -137,7 +137,7 @@ impl Database {
         limit: i64,
         offset: i64,
     ) -> Result<Vec<StoredMediaSourcePath>, StorageError> {
-        self.query_as::<MediaSourcePathRow>(
+        self.query_as::<StoredMediaSourcePath>(
             "SELECT ms.id AS source_id, ms.item_id, ms.probe_status,
                     lr.canonical_path AS root_path, fe.relative_path
              FROM media_sources ms
@@ -154,7 +154,6 @@ impl Database {
         .bind(offset.max(0))
         .fetch_all(&self.pool)
         .await
-        .map(|rows| rows.into_iter().map(StoredMediaSourcePath::from).collect())
         .map_err(self.sqlx_err())
     }
 
@@ -162,7 +161,7 @@ impl Database {
         &self,
         absolute_path: &str,
     ) -> Result<Option<StoredMediaSourcePath>, StorageError> {
-        self.query_as::<MediaSourcePathRow>(
+        self.query_as::<StoredMediaSourcePath>(
             "SELECT ms.id AS source_id, ms.item_id, ms.probe_status,
                     lr.canonical_path AS root_path, fe.relative_path
              FROM media_sources ms
@@ -185,7 +184,7 @@ impl Database {
                     "multiple STRM sources match the absolute path".to_owned(),
                 ));
             }
-            Ok(rows.into_iter().next().map(StoredMediaSourcePath::from))
+            Ok(rows.into_iter().next())
         })
     }
 
@@ -193,7 +192,7 @@ impl Database {
         &self,
         external_path: &str,
     ) -> Result<Option<StoredMediaSourcePath>, StorageError> {
-        self.query_as::<MediaSourcePathRow>(
+        self.query_as::<StoredMediaSourcePath>(
             "SELECT ms.id AS source_id, ms.item_id, ms.probe_status,
                     lr.canonical_path AS root_path, fe.relative_path
              FROM media_sources ms
@@ -216,7 +215,7 @@ impl Database {
                     "multiple STRM sources match the external path suffix".to_owned(),
                 ));
             }
-            Ok(rows.into_iter().next().map(StoredMediaSourcePath::from))
+            Ok(rows.into_iter().next())
         })
     }
 
@@ -224,7 +223,7 @@ impl Database {
         &self,
         id: &str,
     ) -> Result<Option<StoredMediaSourcePath>, StorageError> {
-        self.query_as::<MediaSourcePathRow>(
+        self.query_as::<StoredMediaSourcePath>(
             "SELECT ms.id AS source_id, ms.item_id, ms.probe_status,
                     lr.canonical_path AS root_path, fe.relative_path
              FROM media_sources ms
@@ -248,7 +247,7 @@ impl Database {
                     "multiple STRM sources match the Emby id".to_owned(),
                 ));
             }
-            Ok(rows.into_iter().next().map(StoredMediaSourcePath::from))
+            Ok(rows.into_iter().next())
         })
     }
 
@@ -258,7 +257,7 @@ impl Database {
         limit: i64,
         offset: i64,
     ) -> Result<Vec<StoredMediaSourcePath>, StorageError> {
-        self.query_as::<MediaSourcePathRow>(
+        self.query_as::<StoredMediaSourcePath>(
             "SELECT ms.id AS source_id, ms.item_id, ms.probe_status,
                     lr.canonical_path AS root_path, fe.relative_path
              FROM media_sources ms
@@ -276,7 +275,6 @@ impl Database {
         .bind(offset.max(0))
         .fetch_all(&self.pool)
         .await
-        .map(|rows| rows.into_iter().map(StoredMediaSourcePath::from).collect())
         .map_err(self.sqlx_err())
     }
 
@@ -284,7 +282,7 @@ impl Database {
         &self,
         scan_job_id: &str,
     ) -> Result<Vec<StoredMediaSourcePath>, StorageError> {
-        self.query_as::<MediaSourcePathRow>(sqlx::AssertSqlSafe(
+        self.query_as::<StoredMediaSourcePath>(sqlx::AssertSqlSafe(
             "SELECT ms.id AS source_id, ms.item_id, ms.probe_status,
                     lr.canonical_path AS root_path, fe.relative_path
              FROM media_sources ms
@@ -302,7 +300,6 @@ impl Database {
         .bind(scan_job_id)
         .fetch_all(&self.pool)
         .await
-        .map(|rows| rows.into_iter().map(StoredMediaSourcePath::from).collect())
         .map_err(self.sqlx_err())
     }
 
@@ -310,7 +307,7 @@ impl Database {
         &self,
         scan_job_id: &str,
     ) -> Result<Vec<StoredMediaSourcePath>, StorageError> {
-        self.query_as::<MediaSourcePathRow>(sqlx::AssertSqlSafe(
+        self.query_as::<StoredMediaSourcePath>(sqlx::AssertSqlSafe(
             "SELECT ms.id AS source_id, ms.item_id, ms.probe_status,
                     lr.canonical_path AS root_path, fe.relative_path
              FROM media_sources ms
@@ -328,7 +325,6 @@ impl Database {
         .bind(scan_job_id)
         .fetch_all(&self.pool)
         .await
-        .map(|rows| rows.into_iter().map(StoredMediaSourcePath::from).collect())
         .map_err(self.sqlx_err())
     }
 
@@ -338,7 +334,7 @@ impl Database {
         limit: i64,
         offset: i64,
     ) -> Result<Vec<StoredThumbnailSource>, StorageError> {
-        self.query_as::<ThumbnailSourceRow>(
+        self.query_as::<StoredThumbnailSource>(
             "SELECT ms.item_id, mi.item_type, lr.canonical_path AS root_path, fe.relative_path,
                     l.media_strategy_json AS library_media_strategy_json, l.scraper_id
              FROM media_sources ms
@@ -356,7 +352,6 @@ impl Database {
         .bind(offset.max(0))
         .fetch_all(&self.pool)
         .await
-        .map(|rows| rows.into_iter().map(StoredThumbnailSource::from).collect())
         .map_err(self.sqlx_err())
     }
 
@@ -366,7 +361,7 @@ impl Database {
         limit: i64,
         offset: i64,
     ) -> Result<Vec<StoredThumbnailSource>, StorageError> {
-        self.query_as::<ThumbnailSourceRow>(sqlx::AssertSqlSafe(
+        self.query_as::<StoredThumbnailSource>(sqlx::AssertSqlSafe(
             "SELECT ms.item_id, mi.item_type, lr.canonical_path AS root_path, fe.relative_path,
                     l.media_strategy_json AS library_media_strategy_json, l.scraper_id
              FROM media_sources ms
@@ -387,7 +382,6 @@ impl Database {
         .bind(offset.max(0))
         .fetch_all(&self.pool)
         .await
-        .map(|rows| rows.into_iter().map(StoredThumbnailSource::from).collect())
         .map_err(self.sqlx_err())
     }
 
@@ -397,7 +391,7 @@ impl Database {
         limit: i64,
         offset: i64,
     ) -> Result<Vec<StoredThumbnailSource>, StorageError> {
-        self.query_as::<ThumbnailSourceRow>(
+        self.query_as::<StoredThumbnailSource>(
             "SELECT t.item_id, mi.item_type, lr.canonical_path AS root_path, fe.relative_path,
                     l.media_strategy_json AS library_media_strategy_json, l.scraper_id
              FROM scan_job_targets t
@@ -426,7 +420,6 @@ impl Database {
         .bind(offset.max(0))
         .fetch_all(&self.pool)
         .await
-        .map(|rows| rows.into_iter().map(StoredThumbnailSource::from).collect())
         .map_err(self.sqlx_err())
     }
 
@@ -769,7 +762,7 @@ impl Database {
         &self,
         item_id: &str,
     ) -> Result<Option<StoredDownloadSource>, StorageError> {
-        self.query_as::<DownloadSourceRow>(
+        self.query_as::<StoredDownloadSource>(
             "SELECT ms.source_kind,
                     lr.canonical_path AS root_path, fe.relative_path
              FROM media_sources ms
@@ -783,7 +776,6 @@ impl Database {
         .bind(item_id)
         .fetch_optional(&self.pool)
         .await
-        .map(|row| row.map(StoredDownloadSource::from))
         .map_err(self.sqlx_err())
     }
 
@@ -791,7 +783,7 @@ impl Database {
         &self,
         item_id: &str,
     ) -> Result<Option<StoredMediaSourcePath>, StorageError> {
-        self.query_as::<MediaSourcePathRow>(
+        self.query_as::<StoredMediaSourcePath>(
             "SELECT ms.id AS source_id, ms.item_id, ms.probe_status,
                     lr.canonical_path AS root_path, fe.relative_path
              FROM media_sources ms
@@ -805,7 +797,6 @@ impl Database {
         .bind(item_id)
         .fetch_optional(&self.pool)
         .await
-        .map(|row| row.map(StoredMediaSourcePath::from))
         .map_err(self.sqlx_err())
     }
 
@@ -986,7 +977,7 @@ impl Database {
                    AND ms.id IN ({placeholders})
                  ORDER BY ms.item_id, ms.is_default DESC, ms.id"
             );
-            let mut statement = self.query_as::<MediaSourcePathRow>(sqlx::AssertSqlSafe(query));
+            let mut statement = self.query_as::<StoredMediaSourcePath>(sqlx::AssertSqlSafe(query));
             for source_id in source_ids {
                 statement = statement.bind(source_id);
             }
@@ -994,9 +985,7 @@ impl Database {
                 statement
                     .fetch_all(&self.pool)
                     .await
-                    .map_err(self.sqlx_err())?
-                    .into_iter()
-                    .map(StoredMediaSourcePath::from),
+                    .map_err(self.sqlx_err())?,
             );
         }
         Ok(paths)
@@ -1171,7 +1160,7 @@ impl Database {
         item_id: &str,
         source_id: &str,
     ) -> Result<Option<StoredDownloadSource>, StorageError> {
-        self.query_as::<DownloadSourceRow>(
+        self.query_as::<StoredDownloadSource>(
             "SELECT ms.source_kind,
                     lr.canonical_path AS root_path, fe.relative_path
              FROM media_sources ms
@@ -1186,7 +1175,6 @@ impl Database {
         .bind(item_id)
         .fetch_optional(&self.pool)
         .await
-        .map(|row| row.map(StoredDownloadSource::from))
         .map_err(self.sqlx_err())
     }
 
@@ -1194,7 +1182,7 @@ impl Database {
         &self,
         item_id: &str,
     ) -> Result<Vec<StoredMediaSourcePath>, StorageError> {
-        self.query_as::<MediaSourcePathRow>(
+        self.query_as::<StoredMediaSourcePath>(
             "WITH RECURSIVE descendants(id) AS (
                  SELECT id FROM media_items WHERE id = ?
                  UNION ALL
@@ -1214,7 +1202,6 @@ impl Database {
         .bind(item_id)
         .fetch_all(&self.pool)
         .await
-        .map(|rows| rows.into_iter().map(StoredMediaSourcePath::from).collect())
         .map_err(self.sqlx_err())
     }
 
@@ -1223,7 +1210,7 @@ impl Database {
         item_id: &str,
         source_id: &str,
     ) -> Result<Option<StoredMediaSourcePath>, StorageError> {
-        self.query_as::<MediaSourcePathRow>(
+        self.query_as::<StoredMediaSourcePath>(
             "SELECT ms.id AS source_id, ms.item_id, ms.probe_status,
                     lr.canonical_path AS root_path, fe.relative_path
              FROM media_sources ms
@@ -1238,7 +1225,6 @@ impl Database {
         .bind(item_id)
         .fetch_optional(&self.pool)
         .await
-        .map(|row| row.map(StoredMediaSourcePath::from))
         .map_err(self.sqlx_err())
     }
 
@@ -1246,13 +1232,12 @@ impl Database {
         &self,
         item_id: &str,
     ) -> Result<Option<StoredMediaItemKind>, StorageError> {
-        self.query_as::<MediaItemKindRow>(
+        self.query_as::<StoredMediaItemKind>(
             "SELECT item_type, season_number FROM media_items WHERE id = ?",
         )
         .bind(item_id)
         .fetch_optional(&self.pool)
         .await
-        .map(|row| row.map(StoredMediaItemKind::from))
         .map_err(self.sqlx_err())
     }
 
@@ -1274,7 +1259,7 @@ impl Database {
         &self,
         item_id: &str,
     ) -> Result<Option<StoredMediaSourcePath>, StorageError> {
-        self.query_as::<MediaSourcePathRow>(
+        self.query_as::<StoredMediaSourcePath>(
             "SELECT ms.id AS source_id, episode.id AS item_id, ms.probe_status,
                     lr.canonical_path AS root_path, fe.relative_path
              FROM media_items episode
@@ -1290,7 +1275,6 @@ impl Database {
         .bind(item_id)
         .fetch_optional(&self.pool)
         .await
-        .map(|row| row.map(StoredMediaSourcePath::from))
         .map_err(self.sqlx_err())
     }
 
@@ -1579,7 +1563,7 @@ impl Database {
         limit: i64,
         offset: i64,
     ) -> Result<Vec<StoredSeriesMetadataSource>, StorageError> {
-        self.query_as::<SeriesMetadataSourceRow>(
+        self.query_as::<StoredSeriesMetadataSource>(
             "SELECT series.id AS series_id, season.id AS season_id,
                     episode.id AS episode_id, season.season_number,
                     lr.canonical_path AS root_path, fe.relative_path
@@ -1603,11 +1587,6 @@ impl Database {
         .bind(offset.max(0))
         .fetch_all(&self.pool)
         .await
-        .map(|rows| {
-            rows.into_iter()
-                .map(StoredSeriesMetadataSource::from)
-                .collect()
-        })
         .map_err(self.sqlx_err())
     }
 
@@ -1615,7 +1594,7 @@ impl Database {
         &self,
         scan_job_id: &str,
     ) -> Result<Vec<StoredSeriesMetadataSource>, StorageError> {
-        self.query_as::<SeriesMetadataSourceRow>(sqlx::AssertSqlSafe(
+        self.query_as::<StoredSeriesMetadataSource>(sqlx::AssertSqlSafe(
             "SELECT series.id AS series_id, season.id AS season_id,
                     episode.id AS episode_id, season.season_number,
                     lr.canonical_path AS root_path, fe.relative_path
@@ -1638,11 +1617,6 @@ impl Database {
         .bind(scan_job_id)
         .fetch_all(&self.pool)
         .await
-        .map(|rows| {
-            rows.into_iter()
-                .map(StoredSeriesMetadataSource::from)
-                .collect()
-        })
         .map_err(self.sqlx_err())
     }
 

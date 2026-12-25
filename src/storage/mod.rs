@@ -123,28 +123,16 @@ pub(crate) enum UserRegistrationStatus {
     Expired,
 }
 
-impl UserRegistrationStatus {
-    pub(crate) fn as_str(self) -> &'static str {
-        match self {
-            Self::PendingEmail => "PENDING_EMAIL",
-            Self::PendingApproval => "PENDING_APPROVAL",
-            Self::Approved => "APPROVED",
-            Self::Rejected => "REJECTED",
-            Self::Expired => "EXPIRED",
-        }
-    }
-
-    pub(crate) fn parse(value: &str) -> Result<Self, StorageError> {
-        match value {
-            "PENDING_EMAIL" => Ok(Self::PendingEmail),
-            "PENDING_APPROVAL" => Ok(Self::PendingApproval),
-            "APPROVED" => Ok(Self::Approved),
-            "REJECTED" => Ok(Self::Rejected),
-            "EXPIRED" => Ok(Self::Expired),
-            _ => Err(StorageError::Serialization(
-                "unknown user registration status".to_owned(),
-            )),
-        }
+impl_str_enum! {
+    pub(crate) enum UserRegistrationStatus,
+    err = StorageError,
+    unknown = StorageError::Serialization("unknown user registration status".to_owned()),
+    {
+        PendingEmail => "PENDING_EMAIL",
+        PendingApproval => "PENDING_APPROVAL",
+        Approved => "APPROVED",
+        Rejected => "REJECTED",
+        Expired => "EXPIRED",
     }
 }
 
@@ -910,27 +898,26 @@ pub(crate) use repository::{
     FilesystemEntryUpdate, ItemImageAttemptCommit, ItemImageBatchInsert, ItemImageInsert,
     ItemImageMetadata, LibraryDeletionBatch, LibrarySettingsUpdate, LocalNfoDefaultsRepair,
     MANIFEST_POSTPROCESSING_TARGET_PAGE_SIZE, MailChallengeKind, MailDeliveryErrorCode,
-    MailOutboxPage, MailOutboxStatus, MailOutboxTemplateKind, MaintenanceCandidate,
-    MaintenanceReport, ManifestDeltaBatchCommit, ManifestDeltaBatchCommitResult,
-    ManifestDiscoveryCommitResult, ManifestExistingFileUpdate,
-    ManifestPostprocessingTargetBatchResult, ManifestPostprocessingTargetPage,
-    MediaInfoChapterUpdate, MediaItemNfoMetadataUpdate, MediaMergeOrigin, MediaMetadataUpdate,
-    MediaProbeUpdate, MediaStreamUpdate, MetadataCapabilityResult, MetadataCapabilityWrite,
-    MetadataImageAttemptUpdate, MetadataImageUnavailable, MigrationMediaIdentityLookup,
-    MigrationPersonIdentityLookup, NewAccessToken, NewAuditEvent, NewChapterDetectionJob,
-    NewChapterDetectionJobItem, NewCollection, NewDanmakuMatchJob, NewDanmakuSingleItemJob,
-    NewDanmakuTrack, NewEmbyDirectPlaybackTicket, NewEmbyMigrationJob, NewEpisodeFile,
-    NewFilesystemEntry, NewHierarchyItem, NewLibrary, NewLibraryRoot, NewMailChallenge,
-    NewMailOutboxMessage, NewMediaChapterMarker, NewMediaItem, NewMediaSource,
-    NewMetadataCandidate, NewMovieFile, NewNotificationDestination, NewNotificationEvent,
-    NewPersonCredit, NewPlaybackAccessToken, NewPlaybackEvent, NewScanLocalMetadataBatch,
-    NewScanManifest, NewScanManifestDelta, NewScanManifestDiscoveryChunk, NewScanManifestEntry,
-    NewScanManifestFilesystemEntry, NewScanManifestIndexedFile, NewScanManifestPositiveIndex,
-    NewScanManifestRoot, NewScanManifestSeenFilesystemEntry, NewScanManifestSidecarEntry,
-    NewScanManifestUnresolvedFile, NewStoredUser, NewStrmProbeJob, NewTranscodingHistory,
-    NewUserAccessBlacklistRule, NewUserAccountPreferences, NewUserActivityEvent,
-    NewUserContentRestrictions, NewUserDeviceObservation, NewUserInvitation, NewWebPlaybackEvent,
-    NewWebPlaybackSession, OutboxStream, PLAYBACK_SESSION_STALE_AFTER_SECONDS,
+    MailOutboxStatus, MailOutboxTemplateKind, MaintenanceCandidate, MaintenanceReport,
+    ManifestDeltaBatchCommit, ManifestDeltaBatchCommitResult, ManifestDiscoveryCommitResult,
+    ManifestExistingFileUpdate, ManifestPostprocessingTargetBatchResult,
+    ManifestPostprocessingTargetPage, MediaInfoChapterUpdate, MediaItemNfoMetadataUpdate,
+    MediaMergeOrigin, MediaMetadataUpdate, MediaProbeUpdate, MediaStreamUpdate,
+    MetadataCapabilityResult, MetadataCapabilityWrite, MetadataImageAttemptUpdate,
+    MetadataImageUnavailable, MigrationMediaIdentityLookup, MigrationPersonIdentityLookup,
+    NewAccessToken, NewAuditEvent, NewChapterDetectionJob, NewChapterDetectionJobItem,
+    NewCollection, NewDanmakuMatchJob, NewDanmakuSingleItemJob, NewDanmakuTrack,
+    NewEmbyDirectPlaybackTicket, NewEmbyMigrationJob, NewEpisodeFile, NewFilesystemEntry,
+    NewHierarchyItem, NewLibrary, NewLibraryRoot, NewMailChallenge, NewMailOutboxMessage,
+    NewMediaChapterMarker, NewMediaItem, NewMediaSource, NewMetadataCandidate, NewMovieFile,
+    NewNotificationDestination, NewNotificationEvent, NewPersonCredit, NewPlaybackAccessToken,
+    NewPlaybackEvent, NewScanManifest, NewScanManifestDelta, NewScanManifestDiscoveryChunk,
+    NewScanManifestEntry, NewScanManifestFilesystemEntry, NewScanManifestIndexedFile,
+    NewScanManifestPositiveIndex, NewScanManifestRoot, NewScanManifestSeenFilesystemEntry,
+    NewScanManifestSidecarEntry, NewScanManifestUnresolvedFile, NewStoredUser, NewStrmProbeJob,
+    NewTranscodingHistory, NewUserAccessBlacklistRule, NewUserAccountPreferences,
+    NewUserActivityEvent, NewUserContentRestrictions, NewUserDeviceObservation, NewUserInvitation,
+    NewWebPlaybackEvent, NewWebPlaybackSession, OutboxStream, PLAYBACK_SESSION_STALE_AFTER_SECONDS,
     PersonMatchCandidateRestore, PlaybackEventEffects, PluginKvSetOutcome, ReadModelPageQuery,
     ReadModelSort, RecentByLibraryReadModelQuery, RecentReadModelQuery, ReconciliationBatchCommit,
     ReconciliationBatchCommitResult, ResumeItemsQuery, ResumePointerQuery, ResumeThresholds,
@@ -989,6 +976,10 @@ pub(crate) use repository::{
     is_lite_manifest_discovery, movie_parent_folder_identity, playback_reached_played_threshold,
     recommendation_batch_key_at,
 };
+
+#[cfg(test)]
+#[allow(unused_imports)]
+pub(crate) use repository::{MailOutboxPage, NewScanLocalMetadataBatch};
 
 /// Opens a throwaway SQLite database for unit tests.
 #[cfg(test)]

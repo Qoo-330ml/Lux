@@ -88,7 +88,6 @@ pub(crate) struct NewWebPlaybackSession<'a> {
     pub(crate) now: i64,
 }
 
-#[allow(dead_code)] // LUX-775 creates context before returning a signed direct ticket.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct NewEmbyDirectPlaybackTicket<'a> {
     pub(crate) user_id: &'a str,
@@ -99,8 +98,7 @@ pub(crate) struct NewEmbyDirectPlaybackTicket<'a> {
     pub(crate) created_at: i64,
 }
 
-#[allow(dead_code)] // LUX-776 enforces blacklist rules using this stored context.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, sqlx::FromRow)]
 pub(crate) struct StoredEmbyDirectPlaybackTicket {
     pub(crate) user_id: String,
     pub(crate) play_session_id: String,
@@ -122,10 +120,12 @@ pub(crate) struct NewWebPlaybackEvent<'a> {
     pub(crate) now: i64,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, sqlx::FromRow)]
 pub(crate) struct StoredWebPlaybackAccessContext {
     pub(crate) user_id: String,
+    #[sqlx(rename = "authorization_device_id")]
     pub(crate) device_id: Option<String>,
+    #[sqlx(rename = "authorization_client_name")]
     pub(crate) client_name: Option<String>,
 }
 
@@ -341,7 +341,7 @@ pub(crate) struct StoredSubtitleStream {
     pub(crate) is_forced: bool,
 }
 
-#[derive(Debug)]
+#[derive(Debug, sqlx::FromRow)]
 pub(crate) struct StoredItemImageCandidate {
     pub(crate) id: String,
     pub(crate) image_type: String,
@@ -395,7 +395,7 @@ pub(crate) struct MetadataImageAttemptUpdate<'a> {
     pub(crate) now: i64,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, sqlx::FromRow)]
 pub(crate) struct StoredItemImage {
     pub(crate) id: String,
     pub(crate) item_id: String,
@@ -408,7 +408,7 @@ pub(crate) struct StoredItemImage {
     pub(crate) root_path: Option<String>,
 }
 
-#[derive(Debug)]
+#[derive(Debug, sqlx::FromRow)]
 pub(crate) struct StoredItemImagePathConflict {
     pub(crate) id: String,
     pub(crate) item_id: String,
@@ -423,38 +423,13 @@ pub(crate) struct StoredCatalogImageTag {
     pub(crate) image_index: i64,
 }
 
-#[derive(Debug)]
+#[derive(Debug, sqlx::FromRow)]
 pub(crate) struct StoredLibraryPoster {
     pub(crate) item_id: String,
     pub(crate) local_path: String,
     pub(crate) root_path: String,
 }
 
-/// Row of every [`StoredItemImage`] projection; `root_path` comes from the joined library root.
-#[derive(Debug, sqlx::FromRow)]
-pub(crate) struct StoredItemImageRow {
-    pub(crate) id: String,
-    pub(crate) item_id: String,
-    pub(crate) image_type: String,
-    pub(crate) image_index: i64,
-    pub(crate) local_path: String,
-    pub(crate) file_size: Option<i64>,
-    pub(crate) content_tag: Option<String>,
-    pub(crate) source: String,
-    pub(crate) root_path: Option<String>,
-}
-
 pub(crate) fn stored_item_image(row: sqlx::any::AnyRow) -> Result<StoredItemImage, sqlx::Error> {
-    let row = StoredItemImageRow::from_row(&row)?;
-    Ok(StoredItemImage {
-        id: row.id,
-        item_id: row.item_id,
-        image_type: row.image_type,
-        image_index: row.image_index,
-        local_path: row.local_path,
-        file_size: row.file_size,
-        content_tag: row.content_tag,
-        source: row.source,
-        root_path: row.root_path,
-    })
+    StoredItemImage::from_row(&row)
 }

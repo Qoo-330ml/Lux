@@ -27,11 +27,9 @@ pub(crate) use models::{
     StoredMigrationPersonIdentity, StoredPlaybackHistoryEvent,
 };
 use models::{
-    EmbyMigrationImportRecordRow, EmbyMigrationItemMatchRow, EmbyMigrationJobRow,
-    EmbyMigrationPersonFavoriteRow, EmbyMigrationSourceRow, EmbyMigrationUserBindingRow,
-    EmbyMigrationUserLinkRow, MigrationMediaIdentityProviderRow, MigrationMediaIdentityRow,
+    EmbyMigrationJobRow, EmbyMigrationUserBindingRow, MigrationMediaIdentityProviderRow,
     MigrationMediaIdentityTitleRow, MigrationPersonIdentityNameRow,
-    MigrationPersonIdentityProviderRow, PlaybackHistoryEventRow,
+    MigrationPersonIdentityProviderRow,
 };
 #[cfg(test)]
 pub(crate) use models::{NewEmbyMigrationPersonFavorite, NewImportedUserItemState};
@@ -72,14 +70,13 @@ impl Database {
         &self,
         source_base_url: &str,
     ) -> Result<Option<StoredEmbyMigrationSource>, StorageError> {
-        self.query_as::<EmbyMigrationSourceRow>(
+        self.query_as::<StoredEmbyMigrationSource>(
             "SELECT source_base_url, secret_ref, source_label, history_capability
              FROM emby_migration_sources WHERE source_base_url = ?",
         )
         .bind(source_base_url)
         .fetch_optional(self.pool())
         .await
-        .map(|row| row.map(StoredEmbyMigrationSource::from))
         .map_err(self.sqlx_err())
     }
 
@@ -459,7 +456,7 @@ impl Database {
         offset: i64,
         limit: i64,
     ) -> Result<Vec<StoredEmbyMigrationUserLink>, StorageError> {
-        self.query_as::<EmbyMigrationUserLinkRow>(
+        self.query_as::<StoredEmbyMigrationUserLink>(
             "SELECT job_id, emby_user_id, emby_username, lux_user_id, status, error
              FROM emby_migration_user_links
              WHERE job_id = ?
@@ -471,11 +468,6 @@ impl Database {
         .bind(offset)
         .fetch_all(self.pool())
         .await
-        .map(|rows| {
-            rows.into_iter()
-                .map(StoredEmbyMigrationUserLink::from)
-                .collect()
-        })
         .map_err(self.sqlx_err())
     }
 }

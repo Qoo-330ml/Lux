@@ -1,6 +1,6 @@
 use super::super::*;
 
-#[derive(Debug)]
+#[derive(Debug, sqlx::FromRow)]
 pub(crate) struct StoredPersonMatchCandidate {
     pub(crate) id: String,
     pub(crate) item_id: String,
@@ -31,42 +31,10 @@ pub(crate) struct PersonMatchCandidateRestore<'a> {
     pub(crate) updated_at: i64,
 }
 
-/// Row of the person-match candidate projections that decode into
-/// [`StoredPersonMatchCandidate`].
-#[derive(Debug, sqlx::FromRow)]
-pub(crate) struct StoredPersonMatchCandidateRow {
-    pub(crate) id: String,
-    pub(crate) item_id: String,
-    pub(crate) provider: String,
-    pub(crate) provider_id: String,
-    pub(crate) candidate_person_ids_json: String,
-    pub(crate) status: String,
-    pub(crate) score: Option<f64>,
-    pub(crate) evidence_json: String,
-    pub(crate) target_person_id: Option<String>,
-    pub(crate) previous_person_id: Option<String>,
-    pub(crate) created_at: i64,
-    pub(crate) updated_at: i64,
-}
-
 pub(crate) fn stored_person_match_candidate(
     row: sqlx::any::AnyRow,
 ) -> Result<StoredPersonMatchCandidate, sqlx::Error> {
-    let row = StoredPersonMatchCandidateRow::from_row(&row)?;
-    Ok(StoredPersonMatchCandidate {
-        id: row.id,
-        item_id: row.item_id,
-        provider: row.provider,
-        provider_id: row.provider_id,
-        candidate_person_ids_json: row.candidate_person_ids_json,
-        status: row.status,
-        score: row.score,
-        evidence_json: row.evidence_json,
-        target_person_id: row.target_person_id,
-        previous_person_id: row.previous_person_id,
-        created_at: row.created_at,
-        updated_at: row.updated_at,
-    })
+    StoredPersonMatchCandidate::from_row(&row)
 }
 
 #[derive(Debug)]
@@ -222,7 +190,7 @@ pub(crate) struct StoredGlobalCollection {
     pub(crate) poster_image_tag: Option<String>,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, sqlx::FromRow)]
 pub(crate) struct StoredGlobalCollectionSource {
     pub(crate) work_item_id: String,
     pub(crate) source_item_id: String,
@@ -288,7 +256,7 @@ pub(crate) struct StoredMediaMetadata {
     pub(crate) episode_number: Option<i64>,
 }
 
-#[derive(Debug)]
+#[derive(Debug, sqlx::FromRow)]
 pub(crate) struct StoredMetadataCandidate {
     pub(crate) id: String,
     pub(crate) item_id: String,
@@ -400,7 +368,7 @@ pub(crate) struct StoredMetadataReidentifyJob {
     pub(crate) pending_count: Option<i64>,
 }
 
-#[derive(Debug)]
+#[derive(Debug, sqlx::FromRow)]
 pub(crate) struct StoredMetadataReidentifyItem {
     pub(crate) job_id: String,
     pub(crate) item_id: String,
@@ -463,61 +431,16 @@ pub(crate) fn stored_metadata_reidentify_job(
     })
 }
 
-/// Row of every [`StoredMetadataReidentifyItem`] projection.
-#[derive(Debug, sqlx::FromRow)]
-pub(crate) struct StoredMetadataReidentifyItemRow {
-    pub(crate) job_id: String,
-    pub(crate) item_id: String,
-    pub(crate) status: String,
-    pub(crate) candidate_count: i64,
-    pub(crate) error: Option<String>,
-    pub(crate) updated_at: i64,
-}
-
 pub(crate) fn stored_metadata_reidentify_item(
     row: sqlx::any::AnyRow,
 ) -> Result<StoredMetadataReidentifyItem, sqlx::Error> {
-    let row = StoredMetadataReidentifyItemRow::from_row(&row)?;
-    Ok(StoredMetadataReidentifyItem {
-        job_id: row.job_id,
-        item_id: row.item_id,
-        status: row.status,
-        candidate_count: row.candidate_count,
-        error: row.error,
-        updated_at: row.updated_at,
-    })
-}
-
-/// Row of every [`StoredMetadataCandidate`] projection; `item_title` comes from the joined
-/// `media_items.title`.
-#[derive(Debug, sqlx::FromRow)]
-pub(crate) struct StoredMetadataCandidateRow {
-    pub(crate) id: String,
-    pub(crate) item_id: String,
-    pub(crate) provider: String,
-    pub(crate) provider_id: String,
-    pub(crate) candidate_json: String,
-    pub(crate) score: f64,
-    pub(crate) status: String,
-    pub(crate) expires_at: Option<i64>,
-    pub(crate) item_title: String,
+    StoredMetadataReidentifyItem::from_row(&row)
 }
 
 pub(crate) fn stored_metadata_candidate(
     row: sqlx::any::AnyRow,
 ) -> Result<StoredMetadataCandidate, sqlx::Error> {
-    let row = StoredMetadataCandidateRow::from_row(&row)?;
-    Ok(StoredMetadataCandidate {
-        id: row.id,
-        item_id: row.item_id,
-        provider: row.provider,
-        provider_id: row.provider_id,
-        candidate_json: row.candidate_json,
-        score: row.score,
-        status: row.status,
-        expires_at: row.expires_at,
-        item_title: row.item_title,
-    })
+    StoredMetadataCandidate::from_row(&row)
 }
 
 /// Row of every [`StoredItemMetadataCompleteness`] projection.
@@ -554,15 +477,8 @@ pub(crate) fn stored_item_metadata_completeness(
     })
 }
 
-/// Row of every [`StoredMediaItem`] projection.
-#[derive(Debug, sqlx::FromRow)]
-pub(crate) struct StoredMediaItemRow {
-    pub(crate) id: String,
-}
-
 pub(crate) fn stored_media_item(row: sqlx::any::AnyRow) -> Result<StoredMediaItem, sqlx::Error> {
-    let row = StoredMediaItemRow::from_row(&row)?;
-    Ok(StoredMediaItem { id: row.id })
+    StoredMediaItem::from_row(&row)
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -627,8 +543,9 @@ pub(crate) struct StoredCatalogDetail {
     pub(crate) episode_count: i64,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, sqlx::FromRow)]
 pub(crate) struct StoredMediaChapter {
+    #[sqlx(rename = "media_source_id")]
     pub(crate) source_id: String,
     pub(crate) start_position_ticks: i64,
     pub(crate) name: Option<String>,

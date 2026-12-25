@@ -1,34 +1,22 @@
 use super::super::*;
 
-// LUX-783 constructs these templates in the delivery worker.
-#[allow(dead_code)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum MailOutboxTemplateKind {
     Invitation,
     EmailVerification,
 }
 
-#[allow(dead_code)]
-impl MailOutboxTemplateKind {
-    pub(crate) fn as_str(self) -> &'static str {
-        match self {
-            Self::Invitation => "INVITATION",
-            Self::EmailVerification => "EMAIL_VERIFICATION",
-        }
-    }
-
-    pub(crate) fn parse(value: &str) -> Result<Self, StorageError> {
-        match value {
-            "INVITATION" => Ok(Self::Invitation),
-            "EMAIL_VERIFICATION" => Ok(Self::EmailVerification),
-            _ => Err(StorageError::Serialization(
-                "unknown mail template kind".to_owned(),
-            )),
-        }
+impl_str_enum! {
+    pub(crate) enum MailOutboxTemplateKind,
+    err = StorageError,
+    unknown = StorageError::Serialization("unknown mail template kind".to_owned()),
+    {
+        Invitation => "INVITATION",
+        EmailVerification => "EMAIL_VERIFICATION",
     }
 }
 
-// LUX-783 and LUX-784 consume these states in delivery and queue administration.
+// `as_str` is currently only exercised by the test-only outbox listing helper.
 #[allow(dead_code)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum MailOutboxStatus {
@@ -39,34 +27,20 @@ pub(crate) enum MailOutboxStatus {
     Failed,
 }
 
-#[allow(dead_code)]
-impl MailOutboxStatus {
-    pub(crate) fn as_str(self) -> &'static str {
-        match self {
-            Self::Pending => "PENDING",
-            Self::Sending => "SENDING",
-            Self::RetryWait => "RETRY_WAIT",
-            Self::Sent => "SENT",
-            Self::Failed => "FAILED",
-        }
-    }
-
-    pub(crate) fn parse(value: &str) -> Result<Self, StorageError> {
-        match value {
-            "PENDING" => Ok(Self::Pending),
-            "SENDING" => Ok(Self::Sending),
-            "RETRY_WAIT" => Ok(Self::RetryWait),
-            "SENT" => Ok(Self::Sent),
-            "FAILED" => Ok(Self::Failed),
-            _ => Err(StorageError::Serialization(
-                "unknown mail outbox status".to_owned(),
-            )),
-        }
+impl_str_enum! {
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) enum MailOutboxStatus,
+    err = StorageError,
+    unknown = StorageError::Serialization("unknown mail outbox status".to_owned()),
+    {
+        Pending => "PENDING",
+        Sending => "SENDING",
+        RetryWait => "RETRY_WAIT",
+        Sent => "SENT",
+        Failed => "FAILED",
     }
 }
 
-// LUX-783 maps transport failures to these fixed, non-sensitive values.
-#[allow(dead_code)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum MailDeliveryErrorCode {
     SmtpUnavailable,
@@ -75,27 +49,15 @@ pub(crate) enum MailDeliveryErrorCode {
     ReferenceMissing,
 }
 
-#[allow(dead_code)]
-impl MailDeliveryErrorCode {
-    pub(crate) fn as_str(self) -> &'static str {
-        match self {
-            Self::SmtpUnavailable => "SMTP_UNAVAILABLE",
-            Self::SettingsMissing => "SETTINGS_UNAVAILABLE",
-            Self::TemplateMissing => "TEMPLATE_UNAVAILABLE",
-            Self::ReferenceMissing => "REFERENCE_UNAVAILABLE",
-        }
-    }
-
-    pub(crate) fn parse(value: &str) -> Result<Self, StorageError> {
-        match value {
-            "SMTP_UNAVAILABLE" => Ok(Self::SmtpUnavailable),
-            "SETTINGS_UNAVAILABLE" => Ok(Self::SettingsMissing),
-            "TEMPLATE_UNAVAILABLE" => Ok(Self::TemplateMissing),
-            "REFERENCE_UNAVAILABLE" => Ok(Self::ReferenceMissing),
-            _ => Err(StorageError::Serialization(
-                "unknown mail delivery error code".to_owned(),
-            )),
-        }
+impl_str_enum! {
+    pub(crate) enum MailDeliveryErrorCode,
+    err = StorageError,
+    unknown = StorageError::Serialization("unknown mail delivery error code".to_owned()),
+    {
+        SmtpUnavailable => "SMTP_UNAVAILABLE",
+        SettingsMissing => "SETTINGS_UNAVAILABLE",
+        TemplateMissing => "TEMPLATE_UNAVAILABLE",
+        ReferenceMissing => "REFERENCE_UNAVAILABLE",
     }
 }
 
@@ -125,15 +87,13 @@ pub(crate) struct StoredMailOutboxMessage {
     pub(crate) updated_at: i64,
 }
 
-// LUX-784 maps this bounded page to the admin queue API.
-#[allow(dead_code)]
+#[cfg(test)]
 pub(crate) struct MailOutboxPage {
     pub(crate) messages: Vec<StoredMailOutboxMessage>,
     pub(crate) total_count: i64,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-#[allow(dead_code)] // LUX-789 consumes these states in the invitation API.
 pub(crate) enum UserInvitationStatus {
     Pending,
     Accepted,
@@ -141,27 +101,15 @@ pub(crate) enum UserInvitationStatus {
     Expired,
 }
 
-impl UserInvitationStatus {
-    pub(crate) fn as_str(self) -> &'static str {
-        match self {
-            Self::Pending => "PENDING",
-            Self::Accepted => "ACCEPTED",
-            Self::Revoked => "REVOKED",
-            Self::Expired => "EXPIRED",
-        }
-    }
-
-    #[allow(dead_code)] // LUX-789 parses persisted states in the invitation API.
-    pub(crate) fn parse(value: &str) -> Result<Self, StorageError> {
-        match value {
-            "PENDING" => Ok(Self::Pending),
-            "ACCEPTED" => Ok(Self::Accepted),
-            "REVOKED" => Ok(Self::Revoked),
-            "EXPIRED" => Ok(Self::Expired),
-            _ => Err(StorageError::Serialization(
-                "unknown user invitation status".to_owned(),
-            )),
-        }
+impl_str_enum! {
+    pub(crate) enum UserInvitationStatus,
+    err = StorageError,
+    unknown = StorageError::Serialization("unknown user invitation status".to_owned()),
+    {
+        Pending => "PENDING",
+        Accepted => "ACCEPTED",
+        Revoked => "REVOKED",
+        Expired => "EXPIRED",
     }
 }
 
@@ -211,38 +159,25 @@ pub(crate) struct StoredUserInvitation {
     pub(crate) updated_at: i64,
 }
 
-#[allow(dead_code)] // LUX-789 returns this page from the invitation API.
 pub(crate) struct UserInvitationPage {
     pub(crate) entries: Vec<StoredUserInvitation>,
     pub(crate) page_size: i64,
     pub(crate) total_count: i64,
 }
 
-// LUX-784 uses this type to rebuild a stable, non-persisted mail link token.
-#[allow(dead_code)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum MailChallengeKind {
     Invitation,
     EmailVerification,
 }
 
-#[allow(dead_code)]
-impl MailChallengeKind {
-    pub(crate) fn as_str(self) -> &'static str {
-        match self {
-            Self::Invitation => "INVITATION",
-            Self::EmailVerification => "EMAIL_VERIFICATION",
-        }
-    }
-
-    pub(crate) fn parse(value: &str) -> Result<Self, StorageError> {
-        match value {
-            "INVITATION" => Ok(Self::Invitation),
-            "EMAIL_VERIFICATION" => Ok(Self::EmailVerification),
-            _ => Err(StorageError::Serialization(
-                "unknown mail challenge kind".to_owned(),
-            )),
-        }
+impl_str_enum! {
+    pub(crate) enum MailChallengeKind,
+    err = StorageError,
+    unknown = StorageError::Serialization("unknown mail challenge kind".to_owned()),
+    {
+        Invitation => "INVITATION",
+        EmailVerification => "EMAIL_VERIFICATION",
     }
 }
 
@@ -256,7 +191,6 @@ pub(crate) struct NewMailChallenge<'a> {
 }
 
 // The digest is internal storage state and must never be mapped into an API DTO.
-#[allow(dead_code)]
 pub(crate) struct StoredMailChallenge {
     pub(crate) id: String,
     pub(crate) kind: MailChallengeKind,
@@ -269,7 +203,6 @@ pub(crate) struct StoredMailChallenge {
     pub(crate) created_at: i64,
 }
 
-#[allow(dead_code)]
 #[derive(sqlx::FromRow)]
 pub(crate) struct MailChallengeRecord {
     pub(crate) id: String,
@@ -306,7 +239,6 @@ impl TryFrom<MailChallengeRecord> for StoredMailChallenge {
     }
 }
 
-#[allow(dead_code)]
 #[derive(sqlx::FromRow)]
 pub(crate) struct MailOutboxRecord {
     pub(crate) id: String,
@@ -325,7 +257,6 @@ pub(crate) struct MailOutboxRecord {
 }
 
 #[derive(sqlx::FromRow)]
-#[allow(dead_code)] // LUX-789 consumes this record in the invitation API.
 pub(crate) struct UserInvitationRecord {
     pub(crate) id: String,
     pub(crate) recipient_email: String,

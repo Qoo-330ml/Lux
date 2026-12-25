@@ -1,6 +1,6 @@
 use super::super::*;
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, sqlx::FromRow)]
 pub(crate) struct DashboardStats {
     pub(crate) movie_count: i64,
     pub(crate) series_count: i64,
@@ -52,8 +52,6 @@ pub(crate) struct NewStoredUser<'a> {
     pub(crate) email: Option<&'a str>,
 }
 
-// LUX-654 consumes this versioned contract in the account settings API.
-#[allow(dead_code)]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct UserAccountPreferences {
     pub(crate) theme: String,
@@ -69,7 +67,6 @@ pub(crate) struct UserAccountPreferences {
     pub(crate) updated_at: i64,
 }
 
-#[allow(dead_code)]
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct NewUserAccountPreferences<'a> {
     pub(crate) theme: &'a str,
@@ -83,7 +80,6 @@ pub(crate) struct NewUserAccountPreferences<'a> {
     pub(crate) played_percent: Option<i64>,
 }
 
-#[allow(dead_code)]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum UserAccountPreferencesCasResult {
     Updated(UserAccountPreferences),
@@ -91,7 +87,6 @@ pub(crate) enum UserAccountPreferencesCasResult {
     UserUnavailable,
 }
 
-#[allow(dead_code)]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct UserContentRestrictions {
     pub(crate) rating_system: String,
@@ -110,7 +105,6 @@ pub(crate) struct UserAccessSnapshot {
     pub(crate) restrictions: Option<UserContentRestrictions>,
 }
 
-#[allow(dead_code)]
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct NewUserContentRestrictions<'a> {
     pub(crate) rating_system: &'a str,
@@ -120,7 +114,6 @@ pub(crate) struct NewUserContentRestrictions<'a> {
     pub(crate) blocked_tags: &'a [String],
 }
 
-#[allow(dead_code)]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum UserContentRestrictionsCasResult {
     Updated(UserContentRestrictions),
@@ -164,9 +157,7 @@ pub(crate) struct StoredAdminUserListItem {
     pub(crate) current_playback_count: i64,
 }
 
-// LUX-648 exposes this stored source in administrator user projections.
-#[allow(dead_code)]
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, sqlx::FromRow)]
 pub(crate) struct StoredUserPermissionPresetSource {
     pub(crate) preset_id: String,
     pub(crate) preset_name: String,
@@ -174,7 +165,7 @@ pub(crate) struct StoredUserPermissionPresetSource {
     pub(crate) applied_at: i64,
 }
 
-#[derive(Debug)]
+#[derive(Debug, sqlx::FromRow)]
 pub(crate) struct StoredAccessTokenDevice {
     pub(crate) device_id: String,
     pub(crate) client_name: String,
@@ -191,7 +182,7 @@ pub(crate) struct StoredRouteTokenPrincipal {
     pub(crate) device: StoredAccessTokenDevice,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, sqlx::FromRow)]
 pub(crate) struct StoredEmbyLoginSessionSummary {
     pub(crate) id: String,
     pub(crate) device_id: String,
@@ -298,27 +289,10 @@ pub(crate) fn stored_admin_user_list_item(
     })
 }
 
-/// Row of the administrator permission-preset source projection.
-#[derive(Debug, sqlx::FromRow)]
-pub(crate) struct StoredUserPermissionPresetSourceRow {
-    pub(crate) preset_id: String,
-    pub(crate) preset_name: String,
-    pub(crate) preset_version: i64,
-    pub(crate) applied_at: i64,
-}
-
-// LUX-648 uses this mapping when building administrator user projections.
-#[allow(dead_code)]
 pub(crate) fn stored_user_permission_preset_source(
     row: sqlx::any::AnyRow,
 ) -> Result<StoredUserPermissionPresetSource, sqlx::Error> {
-    let row = StoredUserPermissionPresetSourceRow::from_row(&row)?;
-    Ok(StoredUserPermissionPresetSource {
-        preset_id: row.preset_id,
-        preset_name: row.preset_name,
-        preset_version: row.preset_version,
-        applied_at: row.applied_at,
-    })
+    StoredUserPermissionPresetSource::from_row(&row)
 }
 
 pub(crate) struct UpdateUser<'a> {
@@ -340,8 +314,6 @@ pub(crate) struct NewAuditEvent<'a> {
     pub(crate) metadata_json: &'a str,
 }
 
-// LUX-721 wires this persistence contract into the activity event recorder.
-#[allow(dead_code)]
 pub(crate) struct NewUserActivityEvent<'a> {
     pub(crate) user_id: &'a str,
     pub(crate) actor_user_id: Option<&'a str>,
@@ -351,8 +323,6 @@ pub(crate) struct NewUserActivityEvent<'a> {
     pub(crate) metadata_json: &'a str,
 }
 
-// LUX-742 and LUX-743 connect this device observation contract to successful authentication.
-#[allow(dead_code)]
 pub(crate) struct NewUserDeviceObservation<'a> {
     pub(crate) user_id: &'a str,
     pub(crate) device_id: &'a str,
@@ -364,15 +334,12 @@ pub(crate) struct NewUserDeviceObservation<'a> {
     pub(crate) seen_at: i64,
 }
 
-// LUX-745 connects this bounded device page to the administrator user API.
-#[allow(dead_code)]
 pub(crate) struct UserDevicePageQuery<'a> {
     pub(crate) user_id: &'a str,
     pub(crate) offset: i64,
     pub(crate) limit: i64,
 }
 
-#[allow(dead_code)]
 #[derive(Debug)]
 pub(crate) struct StoredUserDevice {
     pub(crate) device_id: String,
@@ -386,35 +353,29 @@ pub(crate) struct StoredUserDevice {
     pub(crate) last_remote_ip: Option<String>,
 }
 
-// LUX-755 exposes scope-safe persistence for device, client, and IP rules.
-#[allow(dead_code)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum UserAccessBlacklistRuleScope<'a> {
     Global,
     User(&'a str),
 }
 
-#[allow(dead_code)]
 pub(crate) struct UserAccessBlacklistRulePageQuery<'a> {
     pub(crate) scope: UserAccessBlacklistRuleScope<'a>,
     pub(crate) offset: i64,
     pub(crate) limit: i64,
 }
 
-#[allow(dead_code)]
 pub(crate) struct UserAccessBlacklistRuleMatchQuery<'a> {
     pub(crate) user_id: &'a str,
     pub(crate) device_id: Option<&'a str>,
     pub(crate) client_name: Option<&'a str>,
 }
 
-#[allow(dead_code)]
 pub(crate) struct UserAccessBlacklistIpRuleQuery<'a> {
     pub(crate) user_id: &'a str,
     pub(crate) limit: i64,
 }
 
-#[allow(dead_code)]
 pub(crate) struct NewUserAccessBlacklistRule<'a> {
     pub(crate) id: &'a str,
     pub(crate) user_id: Option<&'a str>,
@@ -425,7 +386,6 @@ pub(crate) struct NewUserAccessBlacklistRule<'a> {
     pub(crate) created_at: i64,
 }
 
-#[allow(dead_code)]
 #[derive(Debug)]
 pub(crate) struct StoredUserAccessBlacklistRule {
     pub(crate) id: String,
@@ -438,8 +398,6 @@ pub(crate) struct StoredUserAccessBlacklistRule {
     pub(crate) updated_at: i64,
 }
 
-// LUX-723 consumes this bounded query contract in the administrator activity API.
-#[allow(dead_code)]
 pub(crate) struct UserActivityEventQuery<'a> {
     pub(crate) user_id: &'a str,
     pub(crate) event_type: Option<&'a str>,
@@ -449,8 +407,7 @@ pub(crate) struct UserActivityEventQuery<'a> {
     pub(crate) limit: i64,
 }
 
-#[allow(dead_code)]
-#[derive(Debug)]
+#[derive(Debug, sqlx::FromRow)]
 pub(crate) struct StoredUserActivityEvent {
     pub(crate) id: String,
     pub(crate) user_id: String,
@@ -521,7 +478,7 @@ pub(crate) struct StoredLibraryDeletionJob {
     pub(crate) finished_at: Option<i64>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, sqlx::FromRow)]
 pub(crate) struct StoredLibraryScraper {
     pub(crate) scraper_id: String,
     pub(crate) position: i64,

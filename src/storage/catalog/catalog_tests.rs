@@ -2939,7 +2939,8 @@ mod thumbnail_row_decoding_tests {
             .await?;
         let errors = [
             ThumbnailScraperRetryRow::from_row(&row).expect_err("retry columns must not decode"),
-            ThumbnailSourceRow::from_row(&row).expect_err("thumbnail source columns must decode"),
+            StoredThumbnailSource::from_row(&row)
+                .expect_err("thumbnail source columns must decode"),
         ];
         for error in errors {
             assert!(
@@ -3023,7 +3024,7 @@ mod catalog_count_row_decoding_tests {
             LibraryCatalogCountRow::from_row(&row).expect_err("count columns must not decode"),
             CatalogItemTypeCountRow::from_row(&row)
                 .expect_err("item count columns must not decode"),
-            DashboardStatsRow::from_row(&row).expect_err("dashboard columns must not decode"),
+            DashboardStats::from_row(&row).expect_err("dashboard columns must not decode"),
         ];
         for error in errors {
             assert!(
@@ -3114,7 +3115,7 @@ mod media_chapter_row_decoding_tests {
             .fetch_one(database.pool())
             .await?;
         let errors = [
-            MediaChapterRow::from_row(&row).expect_err("marker columns must not decode"),
+            StoredMediaChapter::from_row(&row).expect_err("marker columns must not decode"),
             MediaInfoChapterRow::from_row(&row)
                 .expect_err("probed chapter columns must not decode"),
         ];
@@ -3195,7 +3196,7 @@ mod series_metadata_source_row_decoding_tests {
         let row = sqlx::query("SELECT 1 AS other")
             .fetch_one(database.pool())
             .await?;
-        let error = SeriesMetadataSourceRow::from_row(&row)
+        let error = StoredSeriesMetadataSource::from_row(&row)
             .expect_err("series metadata columns must not decode");
         assert!(
             matches!(error, sqlx::Error::ColumnNotFound(_)),
@@ -3355,7 +3356,7 @@ mod chapter_detection_row_decoding_tests {
 /// Decoding tests for the global collection card, source and member projections.
 #[cfg(test)]
 mod global_collection_row_decoding_tests {
-    use super::super::global_collections::{GlobalCollectionCardRow, GlobalCollectionSourceRow};
+    use super::super::global_collections::GlobalCollectionCardRow;
     use super::*;
 
     async fn insert_global_collection_fixture(
@@ -3465,7 +3466,8 @@ mod global_collection_row_decoding_tests {
             .await?;
         let errors = [
             GlobalCollectionCardRow::from_row(&row).expect_err("card columns must not decode"),
-            GlobalCollectionSourceRow::from_row(&row).expect_err("source columns must not decode"),
+            StoredGlobalCollectionSource::from_row(&row)
+                .expect_err("source columns must not decode"),
         ];
         for error in errors {
             assert!(
@@ -3617,9 +3619,7 @@ mod content_restriction_classification_row_decoding_tests {
 /// lookup.
 #[cfg(test)]
 mod item_image_row_decoding_tests {
-    use super::super::item_images::{
-        CatalogImageTagRow, ItemImageCandidateRow, ItemImagePathConflictRow, LibraryPosterRow,
-    };
+    use super::super::item_images::CatalogImageTagRow;
     use super::*;
 
     async fn insert_image_fixture(database: &Database) -> Result<(), Box<dyn std::error::Error>> {
@@ -3737,10 +3737,13 @@ mod item_image_row_decoding_tests {
             .fetch_one(database.pool())
             .await?;
         let errors = [
-            ItemImageCandidateRow::from_row(&row).expect_err("candidate columns must not decode"),
-            ItemImagePathConflictRow::from_row(&row).expect_err("conflict columns must not decode"),
+            StoredItemImageCandidate::from_row(&row)
+                .expect_err("candidate columns must not decode"),
+            StoredItemImagePathConflict::from_row(&row)
+                .expect_err("conflict columns must not decode"),
             CatalogImageTagRow::from_row(&row).expect_err("image tag columns must not decode"),
-            LibraryPosterRow::from_row(&row).expect_err("library poster columns must not decode"),
+            StoredLibraryPoster::from_row(&row)
+                .expect_err("library poster columns must not decode"),
         ];
         for error in errors {
             assert!(

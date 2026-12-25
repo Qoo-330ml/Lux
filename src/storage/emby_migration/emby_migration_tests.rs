@@ -2214,7 +2214,7 @@ async fn migration_row_decoding_reports_missing_columns_as_errors()
     ));
 
     let error = database
-        .query_as::<EmbyMigrationSourceRow>("SELECT 1 AS other")
+        .query_as::<StoredEmbyMigrationSource>("SELECT 1 AS other")
         .fetch_one(database.pool())
         .await
         .map_err(database.sqlx_err());

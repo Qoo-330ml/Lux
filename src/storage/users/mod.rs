@@ -209,34 +209,6 @@ pub(super) const ACTIVITY_FEED_PLAYBACK_SQL: &str = "SELECT id, user_id, actor_u
      ORDER BY occurred_at DESC, id DESC
      LIMIT ?";
 
-/// Typed projection of one `user_activity_events` row.
-#[derive(sqlx::FromRow)]
-struct UserActivityEventRow {
-    id: String,
-    user_id: String,
-    actor_user_id: Option<String>,
-    event_type: String,
-    target_type: Option<String>,
-    target_id: Option<String>,
-    metadata_json: String,
-    occurred_at: i64,
-}
-
-impl UserActivityEventRow {
-    fn into_event(self) -> StoredUserActivityEvent {
-        StoredUserActivityEvent {
-            id: self.id,
-            user_id: self.user_id,
-            actor_user_id: self.actor_user_id,
-            event_type: self.event_type,
-            target_type: self.target_type,
-            target_id: self.target_id,
-            metadata_json: self.metadata_json,
-            occurred_at: self.occurred_at,
-        }
-    }
-}
-
 /// Typed projection of `user_emby_configuration`.
 #[derive(sqlx::FromRow)]
 struct UserEmbyConfigurationRow {
@@ -338,58 +310,6 @@ struct UserAccessBlacklistRuleValueRow {
 struct AccessBlacklistRulePresenceRow {
     has_device_rules: i64,
     has_client_rules: i64,
-}
-
-/// Typed projection of the device metadata stored on an access token.
-///
-/// The token hash is deliberately not part of the projection, so this type carries no secret.
-#[derive(sqlx::FromRow)]
-struct AccessTokenDeviceRow {
-    device_id: String,
-    client_name: String,
-    device_name: String,
-    client_version: String,
-}
-
-impl AccessTokenDeviceRow {
-    fn into_device(self) -> StoredAccessTokenDevice {
-        StoredAccessTokenDevice {
-            device_id: self.device_id,
-            client_name: self.client_name,
-            device_name: self.device_name,
-            client_version: self.client_version,
-        }
-    }
-}
-
-/// Typed projection of one active Emby login session (`access_tokens` row).
-#[derive(sqlx::FromRow)]
-struct EmbyLoginSessionRow {
-    id: String,
-    device_id: String,
-    device_name: String,
-    device_type: Option<String>,
-    client_name: String,
-    client_version: String,
-    created_at: i64,
-    updated_at: i64,
-    last_seen_at: Option<i64>,
-}
-
-impl EmbyLoginSessionRow {
-    fn into_summary(self) -> StoredEmbyLoginSessionSummary {
-        StoredEmbyLoginSessionSummary {
-            id: self.id,
-            device_id: self.device_id,
-            device_name: self.device_name,
-            device_type: self.device_type,
-            client_name: self.client_name,
-            client_version: self.client_version,
-            created_at: self.created_at,
-            updated_at: self.updated_at,
-            last_seen_at: self.last_seen_at,
-        }
-    }
 }
 
 /// Typed projection of the permission groups copied between accounts.

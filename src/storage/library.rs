@@ -9,24 +9,6 @@ struct PersonIndexItemStateRow {
     relation_checksum: Option<String>,
 }
 
-/// Row shared by `list_library_scrapers`: one configured scraper of a library.
-#[derive(Debug, sqlx::FromRow)]
-struct LibraryScraperRow {
-    scraper_id: String,
-    position: i64,
-    role: String,
-}
-
-impl From<LibraryScraperRow> for StoredLibraryScraper {
-    fn from(row: LibraryScraperRow) -> Self {
-        Self {
-            scraper_id: row.scraper_id,
-            position: row.position,
-            role: row.role,
-        }
-    }
-}
-
 /// Row of `list_library_scrapers_by_library_ids`: the same projection keyed by library.
 #[derive(Debug, sqlx::FromRow)]
 struct LibraryScraperByLibraryRow {
@@ -265,7 +247,7 @@ impl Database {
         &self,
         library_id: &str,
     ) -> Result<Vec<StoredLibraryScraper>, StorageError> {
-        self.query_as::<LibraryScraperRow>(
+        self.query_as::<StoredLibraryScraper>(
             "SELECT scraper_id, position, role
              FROM library_scrapers
              WHERE library_id = ?
@@ -274,7 +256,6 @@ impl Database {
         .bind(library_id)
         .fetch_all(&self.pool)
         .await
-        .map(|rows| rows.into_iter().map(StoredLibraryScraper::from).collect())
         .map_err(self.sqlx_err())
     }
 

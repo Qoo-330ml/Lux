@@ -268,24 +268,6 @@ pub(super) struct ItemMediaStrategySettingsByIdRow {
     pub(super) global_strategy: Option<String>,
 }
 
-/// Row of `find_item_scan_source_path`.
-#[derive(sqlx::FromRow)]
-pub(super) struct ItemScanPathRow {
-    pub(super) library_id: String,
-    pub(super) library_root_id: String,
-    pub(super) relative_path: String,
-}
-
-impl From<ItemScanPathRow> for StoredItemScanPath {
-    fn from(row: ItemScanPathRow) -> Self {
-        Self {
-            library_id: row.library_id,
-            library_root_id: row.library_root_id,
-            relative_path: row.relative_path,
-        }
-    }
-}
-
 /// Row of `find_folder_scan_path`: a folder item's library and folder identity key.
 #[derive(sqlx::FromRow)]
 pub(super) struct FolderIdentityKeyRow {
@@ -311,37 +293,6 @@ pub(super) struct ItemScraperConfigurationRow {
     pub(super) selected_scraper_id: Option<String>,
     pub(super) position: Option<i64>,
     pub(super) role: Option<String>,
-}
-
-/// Row shared by `find_item_source_locator`, `find_item_by_source_locator` and
-/// `find_items_by_source_fingerprint`: all three select the same source-locator projection.
-#[derive(sqlx::FromRow)]
-pub(super) struct ItemSourceLocatorRow {
-    pub(super) canonical_path: String,
-    pub(super) relative_path: String,
-    pub(super) fingerprint: Option<Vec<u8>>,
-    pub(super) size: i64,
-    pub(super) modified_at: i64,
-    pub(super) device: Option<i64>,
-    pub(super) inode: Option<i64>,
-    pub(super) title: String,
-    pub(super) production_year: Option<i32>,
-}
-
-impl From<ItemSourceLocatorRow> for StoredItemSourceLocator {
-    fn from(row: ItemSourceLocatorRow) -> Self {
-        Self {
-            root_path: row.canonical_path,
-            relative_path: row.relative_path,
-            fingerprint: row.fingerprint,
-            size: row.size,
-            modified_at: row.modified_at,
-            device: row.device,
-            inode: row.inode,
-            title: row.title,
-            production_year: row.production_year,
-        }
-    }
 }
 
 /// Row of the manifest write batches that only read back the claimed row's `id`.

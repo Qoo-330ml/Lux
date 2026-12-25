@@ -22,7 +22,7 @@ impl MediaMergeOrigin {
     }
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, sqlx::FromRow)]
 pub(crate) struct StoredMediaMergeRecord {
     pub(crate) id: String,
     pub(crate) library_id: String,
@@ -30,6 +30,7 @@ pub(crate) struct StoredMediaMergeRecord {
     pub(crate) primary_item_id: String,
     pub(crate) merged_item_id: String,
     pub(crate) merged_item_title: String,
+    #[sqlx(rename = "source")]
     pub(crate) origin: String,
     pub(crate) merged_at: i64,
     pub(crate) undone_at: Option<i64>,
@@ -60,7 +61,7 @@ pub(crate) struct StoredIdentityMergeCandidateKey {
     pub(crate) production_year: Option<i64>,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, sqlx::FromRow)]
 pub(crate) struct StoredIdentityMergeCandidateItem {
     pub(crate) id: String,
     pub(crate) added_at: i64,
@@ -116,41 +117,6 @@ struct MergeSourceStateRestoreRow {
     source_id: String,
     item_id: String,
     is_default: i64,
-}
-
-/// Row of `list_media_merge_records_for_item`.
-///
-/// The column is spelled `source` in the table; [`StoredMediaMergeRecord`] exposes it as
-/// `origin`, so the conversion lives in one place.
-#[derive(Debug, sqlx::FromRow)]
-struct MediaMergeRecordRow {
-    id: String,
-    library_id: String,
-    item_type: String,
-    primary_item_id: String,
-    merged_item_id: String,
-    merged_item_title: String,
-    source: String,
-    merged_at: i64,
-    undone_at: Option<i64>,
-    source_count: i64,
-}
-
-impl From<MediaMergeRecordRow> for StoredMediaMergeRecord {
-    fn from(row: MediaMergeRecordRow) -> Self {
-        Self {
-            id: row.id,
-            library_id: row.library_id,
-            item_type: row.item_type,
-            primary_item_id: row.primary_item_id,
-            merged_item_id: row.merged_item_id,
-            merged_item_title: row.merged_item_title,
-            origin: row.source,
-            merged_at: row.merged_at,
-            undone_at: row.undone_at,
-            source_count: row.source_count,
-        }
-    }
 }
 
 /// Row of the merge-record lookup at the start of `unmerge_media_items`.
@@ -217,28 +183,6 @@ impl From<TitleIdentityMergeKeyRow> for StoredIdentityMergeCandidateKey {
             provider_id: None,
             sort_title: row.sort_title,
             production_year: row.production_year,
-        }
-    }
-}
-
-/// Row of the candidate-group readers, which share one projection.
-#[derive(Debug, sqlx::FromRow)]
-struct IdentityGroupItemRow {
-    id: String,
-    added_at: i64,
-    source_count: i64,
-    default_source_count: i64,
-    edition_source_count: i64,
-}
-
-impl From<IdentityGroupItemRow> for StoredIdentityMergeCandidateItem {
-    fn from(row: IdentityGroupItemRow) -> Self {
-        Self {
-            id: row.id,
-            added_at: row.added_at,
-            source_count: row.source_count,
-            default_source_count: row.default_source_count,
-            edition_source_count: row.edition_source_count,
         }
     }
 }
@@ -413,7 +357,7 @@ impl Database {
         limit: i64,
     ) -> Result<Vec<StoredMediaMergeRecord>, StorageError> {
         let limit = limit.clamp(1, MAX_IDENTITY_MERGE_KEY_PAGE_SIZE);
-        self.query_as::<MediaMergeRecordRow>(
+        self.query_as::<StoredMediaMergeRecord>(
             "SELECT record.id, record.library_id, record.item_type,
                     record.primary_item_id, record.merged_item_id,
                     merged_item.title AS merged_item_title, record.source,
@@ -431,7 +375,6 @@ impl Database {
         .bind(offset.max(0))
         .fetch_all(&self.pool)
         .await
-        .map(|rows| rows.into_iter().map(StoredMediaMergeRecord::from).collect())
         .map_err(self.sqlx_err())
     }
 
@@ -769,7 +712,7 @@ impl Database {
         else {
             return Ok(Vec::new());
         };
-        self.query_as::<IdentityGroupItemRow>(sqlx::AssertSqlSafe(format!(
+        self.query_as::<StoredIdentityMergeCandidateItem>(sqlx::AssertSqlSafe(format!(
             "SELECT mi.id AS id, mi.added_at AS added_at,
                     (SELECT COUNT(*) FROM media_sources source
                      WHERE source.item_id = mi.id) AS source_count,
@@ -794,7 +737,6 @@ impl Database {
         .bind(MAX_IDENTITY_MERGE_GROUP_ITEMS)
         .fetch_all(&self.pool)
         .await
-        .map(stored_identity_group_items)
         .map_err(self.sqlx_err())
     }
 
@@ -847,7 +789,7 @@ impl Database {
         else {
             return Ok(Vec::new());
         };
-        self.query_as::<IdentityGroupItemRow>(sqlx::AssertSqlSafe(format!(
+        self.query_as::<StoredIdentityMergeCandidateItem>(sqlx::AssertSqlSafe(format!(
             "SELECT mi.id AS id, mi.added_at AS added_at,
                     (SELECT COUNT(*) FROM media_sources source
                      WHERE source.item_id = mi.id) AS source_count,
@@ -875,7 +817,6 @@ impl Database {
         .bind(MAX_IDENTITY_MERGE_GROUP_ITEMS)
         .fetch_all(&self.pool)
         .await
-        .map(stored_identity_group_items)
         .map_err(self.sqlx_err())
     }
 }
@@ -913,14 +854,6 @@ const EDITION_SOURCE_COUNT_SQL: &str =
               '特别版'
           )
     ) END";
-
-fn stored_identity_group_items(
-    rows: Vec<IdentityGroupItemRow>,
-) -> Vec<StoredIdentityMergeCandidateItem> {
-    rows.into_iter()
-        .map(StoredIdentityMergeCandidateItem::from)
-        .collect()
-}
 
 #[cfg(test)]
 mod tests {
@@ -1686,7 +1619,7 @@ mod tests {
             .fetch_one(database.pool())
             .await?;
         let error =
-            MediaMergeRecordRow::from_row(&row).expect_err("missing columns must not panic");
+            StoredMediaMergeRecord::from_row(&row).expect_err("missing columns must not panic");
         assert!(
             matches!(error, sqlx::Error::ColumnNotFound(_)),
             "unexpected decode error: {error}"

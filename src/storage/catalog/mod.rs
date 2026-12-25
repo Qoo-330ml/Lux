@@ -220,41 +220,18 @@ impl From<CatalogListRow> for StoredCatalogRow {
     }
 }
 
-/// Row of every `StoredMediaSourcePath` select: one media source with the library root and the
-/// root-relative file path it resolves to.
-#[derive(Debug, sqlx::FromRow)]
-struct MediaSourcePathRow {
-    source_id: String,
-    item_id: String,
-    probe_status: String,
-    root_path: String,
-    relative_path: String,
-}
-
-impl From<MediaSourcePathRow> for StoredMediaSourcePath {
-    fn from(row: MediaSourcePathRow) -> Self {
-        Self {
-            source_id: row.source_id,
-            item_id: row.item_id,
-            probe_status: row.probe_status,
-            root_path: row.root_path,
-            relative_path: row.relative_path,
-        }
-    }
-}
-
 /// Row of `list_container_strm_episode_source_paths`: one `SERIES` or `SEASON` container id paired
 /// with its representative `STRM_URL` episode source path.
 #[derive(Debug, sqlx::FromRow)]
 struct ContainerMediaSourcePathRow {
     container_id: String,
     #[sqlx(flatten)]
-    source: MediaSourcePathRow,
+    source: StoredMediaSourcePath,
 }
 
 impl ContainerMediaSourcePathRow {
     fn into_keyed_path(self) -> (String, StoredMediaSourcePath) {
-        (self.container_id, StoredMediaSourcePath::from(self.source))
+        (self.container_id, self.source)
     }
 }
 
@@ -321,25 +298,6 @@ struct MovieNfoWritebackRow {
     source: WritebackSourceRow,
 }
 
-/// Row of `find_download_source` and `find_download_source_by_id`: the kind and path of the source
-/// a download request should read.
-#[derive(Debug, sqlx::FromRow)]
-struct DownloadSourceRow {
-    source_kind: String,
-    root_path: String,
-    relative_path: String,
-}
-
-impl From<DownloadSourceRow> for StoredDownloadSource {
-    fn from(row: DownloadSourceRow) -> Self {
-        Self {
-            source_kind: row.source_kind,
-            root_path: row.root_path,
-            relative_path: row.relative_path,
-        }
-    }
-}
-
 /// Row of `find_authorized_playback_source`: the playable source of one item after the per-user
 /// library access filter.
 #[derive(Debug, sqlx::FromRow)]
@@ -395,22 +353,6 @@ fn stream_detail_integer(details_json: Option<&str>, field: &str) -> Option<i64>
         .filter(|value| *value > 0)
 }
 
-/// Row of `find_media_item_kind`: the item kind plus the season number only seasons carry.
-#[derive(Debug, sqlx::FromRow)]
-struct MediaItemKindRow {
-    item_type: String,
-    season_number: Option<i64>,
-}
-
-impl From<MediaItemKindRow> for StoredMediaItemKind {
-    fn from(row: MediaItemKindRow) -> Self {
-        Self {
-            item_type: row.item_type,
-            season_number: row.season_number,
-        }
-    }
-}
-
 /// Row of `find_thumbnail_scraper_retry` and `claim_due_thumbnail_scraper_retries`: the retry
 /// state of one item. `attempt_count` stays the stored integer and is bounded in
 /// [`StoredThumbnailScraperRetry::from`].
@@ -431,31 +373,6 @@ impl From<ThumbnailScraperRetryRow> for StoredThumbnailScraperRetry {
             attempt_count: u32::try_from(row.attempt_count.max(0)).unwrap_or(u32::MAX),
             first_attempt_at: row.first_attempt_at,
             next_retry_at: row.next_retry_at,
-        }
-    }
-}
-
-/// Row of the three thumbnail-source pages and of `find_local_thumbnail_source`: the preferred
-/// local file of an item plus the library strategy and scraper the thumbnail worker needs.
-#[derive(Debug, sqlx::FromRow)]
-struct ThumbnailSourceRow {
-    item_id: String,
-    item_type: String,
-    root_path: String,
-    relative_path: String,
-    library_media_strategy_json: Option<String>,
-    scraper_id: Option<String>,
-}
-
-impl From<ThumbnailSourceRow> for StoredThumbnailSource {
-    fn from(row: ThumbnailSourceRow) -> Self {
-        Self {
-            item_id: row.item_id,
-            item_type: row.item_type,
-            root_path: row.root_path,
-            relative_path: row.relative_path,
-            library_media_strategy_json: row.library_media_strategy_json,
-            scraper_id: row.scraper_id,
         }
     }
 }
@@ -498,54 +415,6 @@ impl From<StrmMediaSourceRow> for StoredStrmMediaSource {
 struct StrmSourceCountRow {
     id: String,
     total_count: i64,
-}
-
-/// Row of `list_series_metadata_sources_page` and its incremental-scan twin: one episode source
-/// with the series/season identity and the file path the metadata worker needs.
-#[derive(Debug, sqlx::FromRow)]
-struct SeriesMetadataSourceRow {
-    series_id: String,
-    season_id: String,
-    episode_id: String,
-    season_number: Option<i64>,
-    root_path: String,
-    relative_path: String,
-}
-
-impl From<SeriesMetadataSourceRow> for StoredSeriesMetadataSource {
-    fn from(row: SeriesMetadataSourceRow) -> Self {
-        Self {
-            series_id: row.series_id,
-            season_id: row.season_id,
-            episode_id: row.episode_id,
-            season_number: row.season_number,
-            root_path: row.root_path,
-            relative_path: row.relative_path,
-        }
-    }
-}
-
-/// Row of the `media_chapters` half of `list_media_chapters_by_source_ids`: the detected intro
-/// and credits markers of one source.
-#[derive(Debug, sqlx::FromRow)]
-struct MediaChapterRow {
-    media_source_id: String,
-    start_position_ticks: i64,
-    name: Option<String>,
-    marker_type: String,
-    chapter_index: i64,
-}
-
-impl From<MediaChapterRow> for StoredMediaChapter {
-    fn from(row: MediaChapterRow) -> Self {
-        Self {
-            source_id: row.media_source_id,
-            start_position_ticks: row.start_position_ticks,
-            name: row.name,
-            marker_type: row.marker_type,
-            chapter_index: row.chapter_index,
-        }
-    }
 }
 
 /// Row of the `media_info_chapters` half of `list_media_chapters_by_source_ids`: the probed
@@ -599,24 +468,6 @@ impl From<CatalogItemTypeCountRow> for StoredCatalogItemCounts {
             episode_count: row.episode_count,
             box_set_count: row.box_set_count,
             item_count: row.item_count,
-        }
-    }
-}
-
-/// Row of `dashboard_stats`: the three dashboard counters.
-#[derive(Debug, sqlx::FromRow)]
-struct DashboardStatsRow {
-    movie_count: i64,
-    series_count: i64,
-    user_count: i64,
-}
-
-impl From<DashboardStatsRow> for DashboardStats {
-    fn from(row: DashboardStatsRow) -> Self {
-        Self {
-            movie_count: row.movie_count,
-            series_count: row.series_count,
-            user_count: row.user_count,
         }
     }
 }

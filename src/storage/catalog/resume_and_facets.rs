@@ -1493,7 +1493,7 @@ impl Database {
                           END,
                           chapter_index, mc.id"
             );
-            let mut statement = self.query_as::<MediaChapterRow>(sqlx::AssertSqlSafe(query));
+            let mut statement = self.query_as::<StoredMediaChapter>(sqlx::AssertSqlSafe(query));
             for source_id in source_ids {
                 statement = statement.bind(source_id);
             }
@@ -1501,11 +1501,11 @@ impl Database {
                 .fetch_all(&self.pool)
                 .await
                 .map_err(self.sqlx_err())?;
-            for row in rows {
+            for chapter in rows {
                 chapters
-                    .entry(row.media_source_id.clone())
+                    .entry(chapter.source_id.clone())
                     .or_default()
-                    .push(StoredMediaChapter::from(row));
+                    .push(chapter);
             }
         }
         for source_ids in source_ids.chunks(500) {

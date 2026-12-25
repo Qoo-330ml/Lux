@@ -871,11 +871,11 @@ mod stored_row_decoding_tests {
 
         let errors = [
             StoredScanJobRow::from_row(&row).expect_err("scan job columns must not decode"),
-            StoredScanLocalMetadataBatchRow::from_row(&row)
+            StoredScanLocalMetadataBatch::from_row(&row)
                 .expect_err("local metadata batch columns must not decode"),
             StoredScanJobPathRow::from_row(&row)
                 .expect_err("scan job path columns must not decode"),
-            StoredReconciliationScanEntryRow::from_row(&row)
+            StoredReconciliationScanEntry::from_row(&row)
                 .expect_err("reconciliation entry columns must not decode"),
             StoredStrmProbeJobRow::from_row(&row)
                 .expect_err("STRM probe job columns must not decode"),
@@ -884,9 +884,9 @@ mod stored_row_decoding_tests {
             StoredLibraryRootRow::from_row(&row).expect_err("library root columns must not decode"),
             StoredFilesystemEntryRow::from_row(&row)
                 .expect_err("filesystem entry columns must not decode"),
-            StoredCanonicalPersonRow::from_row(&row)
+            StoredCanonicalPerson::from_row(&row)
                 .expect_err("canonical person columns must not decode"),
-            StoredPersonMatchCandidateRow::from_row(&row)
+            StoredPersonMatchCandidate::from_row(&row)
                 .expect_err("person match candidate columns must not decode"),
             StoredPersonCreditRow::from_row(&row)
                 .expect_err("person credit columns must not decode"),
@@ -894,18 +894,18 @@ mod stored_row_decoding_tests {
                 .expect_err("person index rebuild job columns must not decode"),
             StoredMetadataReidentifyJobRow::from_row(&row)
                 .expect_err("metadata reidentify job columns must not decode"),
-            StoredMetadataReidentifyItemRow::from_row(&row)
+            StoredMetadataReidentifyItem::from_row(&row)
                 .expect_err("metadata reidentify item columns must not decode"),
-            StoredMetadataCandidateRow::from_row(&row)
+            StoredMetadataCandidate::from_row(&row)
                 .expect_err("metadata candidate columns must not decode"),
             StoredItemMetadataCompletenessRow::from_row(&row)
                 .expect_err("item metadata completeness columns must not decode"),
-            StoredMediaItemRow::from_row(&row).expect_err("media item columns must not decode"),
+            StoredMediaItem::from_row(&row).expect_err("media item columns must not decode"),
             StoredWebPlaybackSessionRow::from_row(&row)
                 .expect_err("web playback session columns must not decode"),
             StoredPlaybackSessionRow::from_row(&row)
                 .expect_err("playback session columns must not decode"),
-            StoredItemImageRow::from_row(&row).expect_err("item image columns must not decode"),
+            StoredItemImage::from_row(&row).expect_err("item image columns must not decode"),
             StoredDanmakuMatchJobRow::from_row(&row)
                 .expect_err("danmaku match job columns must not decode"),
             StoredLibraryCoverJobRow::from_row(&row)

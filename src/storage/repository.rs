@@ -77,8 +77,6 @@ mod emby_migration;
 #[path = "jobs.rs"]
 mod jobs;
 pub(crate) use jobs::StoredScanLocalMetadataBackfillPage;
-// This internal contract is consumed by the immediately following LUX-534 API task.
-#[allow(dead_code)]
 #[path = "pipeline_activity.rs"]
 mod pipeline_activity;
 pub(crate) use pipeline_activity::{
@@ -1099,8 +1097,6 @@ impl Database {
         transaction.map_err(self.sqlx_err())
     }
 
-    // LUX-620 consumes this transaction helper through the admission methods in `sessions`.
-    #[allow(dead_code)]
     pub(crate) async fn begin_playback_admission_transaction(
         &self,
     ) -> Result<sqlx::Transaction<'_, Any>, StorageError> {

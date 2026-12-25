@@ -34,43 +34,6 @@ impl From<GlobalCollectionCardRow> for StoredGlobalCollection {
     }
 }
 
-/// Row of `list_global_collection_sources_for_works_with_restrictions`: one playable source of a
-/// collection work, with the user's preferred source and the poster lookup.
-#[derive(Debug, sqlx::FromRow)]
-pub(super) struct GlobalCollectionSourceRow {
-    work_item_id: String,
-    source_item_id: String,
-    library_id: String,
-    library_name: String,
-    title: String,
-    media_source_id: Option<String>,
-    edition_name: Option<String>,
-    quality_label: Option<String>,
-    container: Option<String>,
-    preferred_source_item_id: Option<String>,
-    preferred_media_source_id: Option<String>,
-    poster_image_tag: Option<String>,
-}
-
-impl From<GlobalCollectionSourceRow> for StoredGlobalCollectionSource {
-    fn from(row: GlobalCollectionSourceRow) -> Self {
-        Self {
-            work_item_id: row.work_item_id,
-            source_item_id: row.source_item_id,
-            library_id: row.library_id,
-            library_name: row.library_name,
-            title: row.title,
-            media_source_id: row.media_source_id,
-            edition_name: row.edition_name,
-            quality_label: row.quality_label,
-            container: row.container,
-            preferred_source_item_id: row.preferred_source_item_id,
-            preferred_media_source_id: row.preferred_media_source_id,
-            poster_image_tag: row.poster_image_tag,
-        }
-    }
-}
-
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct PendingGlobalCollectionSync {
     pub(crate) collection_provider: String,
@@ -499,18 +462,14 @@ impl Database {
                       media_source.is_default DESC, media_source.id"
         );
         let mut rows = self
-            .query_as::<GlobalCollectionSourceRow>(sqlx::AssertSqlSafe(query))
+            .query_as::<StoredGlobalCollectionSource>(sqlx::AssertSqlSafe(query))
             .bind(user_id);
         for work_item_id in work_item_ids {
             rows = rows.bind(work_item_id);
         }
         rows = rows.bind(database_flag(is_admin)).bind(user_id);
         rows = bind_catalog_values(rows, content_restriction_binds.iter().copied());
-        let rows = rows.fetch_all(&self.pool).await.map_err(self.sqlx_err())?;
-        Ok(rows
-            .into_iter()
-            .map(StoredGlobalCollectionSource::from)
-            .collect())
+        rows.fetch_all(&self.pool).await.map_err(self.sqlx_err())
     }
 
     #[cfg(test)]

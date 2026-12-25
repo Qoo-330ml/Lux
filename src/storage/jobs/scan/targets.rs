@@ -92,54 +92,6 @@ struct PendingLocalMetadataItemRow {
     item_id: String,
 }
 
-/// Row shared by `list_scan_job_target_sources_page`, `list_scan_job_target_movie_items_page` and
-/// `list_scan_job_target_home_video_items_page`: all three select the same preferred-source
-/// projection.
-#[derive(sqlx::FromRow)]
-struct MediaSourcePathRow {
-    source_id: String,
-    item_id: String,
-    probe_status: String,
-    root_path: String,
-    relative_path: String,
-}
-
-impl From<MediaSourcePathRow> for StoredMediaSourcePath {
-    fn from(row: MediaSourcePathRow) -> Self {
-        Self {
-            source_id: row.source_id,
-            item_id: row.item_id,
-            probe_status: row.probe_status,
-            root_path: row.root_path,
-            relative_path: row.relative_path,
-        }
-    }
-}
-
-/// Row of `list_scan_job_target_series_items_page`.
-#[derive(sqlx::FromRow)]
-struct SeriesMetadataSourceRow {
-    series_id: String,
-    season_id: String,
-    episode_id: String,
-    season_number: Option<i64>,
-    root_path: String,
-    relative_path: String,
-}
-
-impl From<SeriesMetadataSourceRow> for StoredSeriesMetadataSource {
-    fn from(row: SeriesMetadataSourceRow) -> Self {
-        Self {
-            series_id: row.series_id,
-            season_id: row.season_id,
-            episode_id: row.episode_id,
-            season_number: row.season_number,
-            root_path: row.root_path,
-            relative_path: row.relative_path,
-        }
-    }
-}
-
 /// Row of `load_scan_job_metadata_page`: the job lifecycle columns are optional because the job
 /// row is joined, while the source columns are `COALESCE`d to empty strings and `target_kind`
 /// selects the shape of each row.
@@ -767,7 +719,7 @@ impl Database {
         limit: i64,
         offset: i64,
     ) -> Result<Vec<StoredMediaSourcePath>, StorageError> {
-        self.query_as::<MediaSourcePathRow>(
+        self.query_as::<StoredMediaSourcePath>(
             "SELECT ms.id AS source_id, ms.item_id, ms.probe_status,
                     lr.canonical_path AS root_path, fe.relative_path
              FROM scan_job_targets t
@@ -785,7 +737,6 @@ impl Database {
         .bind(offset.max(0))
         .fetch_all(&self.pool)
         .await
-        .map(|rows| rows.into_iter().map(StoredMediaSourcePath::from).collect())
         .map_err(self.sqlx_err())
     }
 
@@ -972,7 +923,7 @@ impl Database {
         limit: i64,
         offset: i64,
     ) -> Result<Vec<StoredMediaSourcePath>, StorageError> {
-        self.query_as::<MediaSourcePathRow>(
+        self.query_as::<StoredMediaSourcePath>(
             "SELECT ms.id AS source_id, ms.item_id, ms.probe_status,
                     lr.canonical_path AS root_path, fe.relative_path
              FROM scan_job_targets t
@@ -1000,7 +951,6 @@ impl Database {
         .bind(offset.max(0))
         .fetch_all(&self.pool)
         .await
-        .map(|rows| rows.into_iter().map(StoredMediaSourcePath::from).collect())
         .map_err(self.sqlx_err())
     }
 
@@ -1010,7 +960,7 @@ impl Database {
         limit: i64,
         offset: i64,
     ) -> Result<Vec<StoredMediaSourcePath>, StorageError> {
-        self.query_as::<MediaSourcePathRow>(
+        self.query_as::<StoredMediaSourcePath>(
             "SELECT ms.id AS source_id, ms.item_id, ms.probe_status,
                     lr.canonical_path AS root_path, fe.relative_path
              FROM scan_job_targets t
@@ -1038,7 +988,6 @@ impl Database {
         .bind(offset.max(0))
         .fetch_all(&self.pool)
         .await
-        .map(|rows| rows.into_iter().map(StoredMediaSourcePath::from).collect())
         .map_err(self.sqlx_err())
     }
 
@@ -1048,7 +997,7 @@ impl Database {
         limit: i64,
         offset: i64,
     ) -> Result<Vec<StoredSeriesMetadataSource>, StorageError> {
-        self.query_as::<SeriesMetadataSourceRow>(
+        self.query_as::<StoredSeriesMetadataSource>(
             "SELECT series.id AS series_id, season.id AS season_id,
                     episode.id AS episode_id, season.season_number,
                     lr.canonical_path AS root_path, fe.relative_path
@@ -1081,11 +1030,6 @@ impl Database {
         .bind(offset.max(0))
         .fetch_all(&self.pool)
         .await
-        .map(|rows| {
-            rows.into_iter()
-                .map(StoredSeriesMetadataSource::from)
-                .collect()
-        })
         .map_err(self.sqlx_err())
     }
 

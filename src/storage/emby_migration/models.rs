@@ -64,7 +64,7 @@ pub(crate) struct EmbyMigrationItemPageBatch<'a> {
     pub progress: EmbyMigrationJobProgress<'a>,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, sqlx::FromRow)]
 pub(crate) struct StoredEmbyMigrationUserLink {
     pub job_id: String,
     pub emby_user_id: String,
@@ -74,7 +74,7 @@ pub(crate) struct StoredEmbyMigrationUserLink {
     pub error: Option<String>,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, sqlx::FromRow)]
 pub(crate) struct StoredEmbyMigrationSource {
     pub source_base_url: String,
     pub secret_ref: String,
@@ -92,7 +92,7 @@ pub(crate) struct StoredEmbyMigrationUserBinding {
     pub password_pending: bool,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, sqlx::FromRow)]
 pub(crate) struct StoredPlaybackHistoryEvent {
     pub id: String,
     pub user_id: String,
@@ -105,7 +105,7 @@ pub(crate) struct StoredPlaybackHistoryEvent {
     pub source_event_key: String,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, sqlx::FromRow)]
 pub(crate) struct StoredEmbyMigrationItemMatch {
     pub job_id: String,
     pub emby_item_id: String,
@@ -117,7 +117,7 @@ pub(crate) struct StoredEmbyMigrationItemMatch {
     pub detail_json: String,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, sqlx::FromRow)]
 pub(crate) struct StoredEmbyMigrationPersonFavorite {
     pub job_id: String,
     pub emby_user_id: String,
@@ -151,7 +151,7 @@ pub(crate) struct NewEmbyMigrationPersonFavorite<'a> {
     pub error: Option<&'a str>,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, sqlx::FromRow)]
 pub(crate) struct StoredEmbyMigrationImportRecord {
     pub job_id: String,
     pub emby_user_id: String,
@@ -273,7 +273,7 @@ pub(crate) struct EmbyMigrationPersonFavoriteStateBatch {
     pub person_id: String,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, sqlx::FromRow)]
 pub(crate) struct StoredMigrationMediaIdentity {
     pub id: String,
     pub library_id: String,
@@ -317,26 +317,6 @@ pub(crate) struct StoredMigrationPersonIdentity {
     pub provider_id: Option<String>,
 }
 
-/// Row of `find_emby_migration_source`.
-#[derive(sqlx::FromRow)]
-pub(super) struct EmbyMigrationSourceRow {
-    source_base_url: String,
-    secret_ref: String,
-    source_label: String,
-    history_capability: String,
-}
-
-impl From<EmbyMigrationSourceRow> for StoredEmbyMigrationSource {
-    fn from(row: EmbyMigrationSourceRow) -> Self {
-        Self {
-            source_base_url: row.source_base_url,
-            secret_ref: row.secret_ref,
-            source_label: row.source_label,
-            history_capability: row.history_capability,
-        }
-    }
-}
-
 /// Row of `find_emby_migration_user_binding_by_username`.
 #[derive(sqlx::FromRow)]
 pub(super) struct EmbyMigrationUserBindingRow {
@@ -357,30 +337,6 @@ impl From<EmbyMigrationUserBindingRow> for StoredEmbyMigrationUserBinding {
             emby_user_id: row.emby_user_id,
             emby_username: row.emby_username,
             password_pending: row.password_pending != 0,
-        }
-    }
-}
-
-/// Row of `list_emby_migration_user_links`.
-#[derive(sqlx::FromRow)]
-pub(super) struct EmbyMigrationUserLinkRow {
-    job_id: String,
-    emby_user_id: String,
-    emby_username: String,
-    lux_user_id: Option<String>,
-    status: String,
-    error: Option<String>,
-}
-
-impl From<EmbyMigrationUserLinkRow> for StoredEmbyMigrationUserLink {
-    fn from(row: EmbyMigrationUserLinkRow) -> Self {
-        Self {
-            job_id: row.job_id,
-            emby_user_id: row.emby_user_id,
-            emby_username: row.emby_username,
-            lux_user_id: row.lux_user_id,
-            status: row.status,
-            error: row.error,
         }
     }
 }
@@ -435,37 +391,6 @@ impl From<EmbyMigrationJobRow> for StoredEmbyMigrationJob {
             failed_count: row.failed_count,
             cancel_requested: row.cancel_requested != 0,
             error: row.error,
-        }
-    }
-}
-
-/// Shared media-item identity columns of the candidate queries in
-/// `list_migration_media_identity_candidates_filtered`.
-#[derive(sqlx::FromRow)]
-pub(super) struct MigrationMediaIdentityRow {
-    id: String,
-    item_type: String,
-    title: String,
-    production_year: Option<i64>,
-    provider_ids_json: Option<String>,
-    series_id: Option<String>,
-    season_number: Option<i64>,
-    episode_number: Option<i64>,
-    library_id: String,
-}
-
-impl From<MigrationMediaIdentityRow> for StoredMigrationMediaIdentity {
-    fn from(row: MigrationMediaIdentityRow) -> Self {
-        Self {
-            id: row.id,
-            library_id: row.library_id,
-            item_type: row.item_type,
-            title: row.title,
-            production_year: row.production_year,
-            provider_ids_json: row.provider_ids_json,
-            series_id: row.series_id,
-            season_number: row.season_number,
-            episode_number: row.episode_number,
         }
     }
 }
@@ -585,100 +510,6 @@ impl From<MigrationPersonIdentityNameRow> for StoredMigrationPersonIdentity {
     }
 }
 
-/// Row of `list_emby_migration_item_matches`.
-#[derive(sqlx::FromRow)]
-pub(super) struct EmbyMigrationItemMatchRow {
-    job_id: String,
-    emby_item_id: String,
-    emby_item_type: String,
-    lux_item_id: Option<String>,
-    match_method: String,
-    confidence: Option<i64>,
-    status: String,
-    detail_json: String,
-}
-
-impl From<EmbyMigrationItemMatchRow> for StoredEmbyMigrationItemMatch {
-    fn from(row: EmbyMigrationItemMatchRow) -> Self {
-        Self {
-            job_id: row.job_id,
-            emby_item_id: row.emby_item_id,
-            emby_item_type: row.emby_item_type,
-            lux_item_id: row.lux_item_id,
-            match_method: row.match_method,
-            confidence: row.confidence,
-            status: row.status,
-            detail_json: row.detail_json,
-        }
-    }
-}
-
-/// Row of `list_emby_migration_person_favorites`.
-#[derive(sqlx::FromRow)]
-pub(super) struct EmbyMigrationPersonFavoriteRow {
-    job_id: String,
-    emby_user_id: String,
-    emby_person_id: String,
-    emby_person_name: String,
-    lux_user_id: Option<String>,
-    lux_person_id: Option<String>,
-    provider_ids_json: String,
-    match_method: String,
-    confidence: Option<i64>,
-    status: String,
-    state_hash: String,
-    detail_json: String,
-    error: Option<String>,
-}
-
-impl From<EmbyMigrationPersonFavoriteRow> for StoredEmbyMigrationPersonFavorite {
-    fn from(row: EmbyMigrationPersonFavoriteRow) -> Self {
-        Self {
-            job_id: row.job_id,
-            emby_user_id: row.emby_user_id,
-            emby_person_id: row.emby_person_id,
-            emby_person_name: row.emby_person_name,
-            lux_user_id: row.lux_user_id,
-            lux_person_id: row.lux_person_id,
-            provider_ids_json: row.provider_ids_json,
-            match_method: row.match_method,
-            confidence: row.confidence,
-            status: row.status,
-            state_hash: row.state_hash,
-            detail_json: row.detail_json,
-            error: row.error,
-        }
-    }
-}
-
-/// Row of `list_emby_migration_import_records`.
-#[derive(sqlx::FromRow)]
-pub(super) struct EmbyMigrationImportRecordRow {
-    job_id: String,
-    emby_user_id: String,
-    emby_item_id: String,
-    lux_user_id: String,
-    lux_item_id: String,
-    state_hash: String,
-    status: String,
-    error: Option<String>,
-}
-
-impl From<EmbyMigrationImportRecordRow> for StoredEmbyMigrationImportRecord {
-    fn from(row: EmbyMigrationImportRecordRow) -> Self {
-        Self {
-            job_id: row.job_id,
-            emby_user_id: row.emby_user_id,
-            emby_item_id: row.emby_item_id,
-            lux_user_id: row.lux_user_id,
-            lux_item_id: row.lux_item_id,
-            state_hash: row.state_hash,
-            status: row.status,
-            error: row.error,
-        }
-    }
-}
-
 /// Row of `find_user_item_state_for_migration`; the three `0`/`1` columns keep
 /// their integer type so the boolean conversion stays where it was.
 #[cfg(test)]
@@ -704,36 +535,6 @@ impl From<MigrationUserItemStateRow> for StoredUserItemState {
             play_count: row.play_count,
             last_played_at: row.last_played_at,
             version: row.version,
-        }
-    }
-}
-
-/// Row of `list_playback_history_events`.
-#[derive(sqlx::FromRow)]
-pub(super) struct PlaybackHistoryEventRow {
-    id: String,
-    user_id: String,
-    item_id: String,
-    event_type: String,
-    position_ticks: i64,
-    duration_ticks: Option<i64>,
-    occurred_at: i64,
-    source: String,
-    source_event_key: String,
-}
-
-impl From<PlaybackHistoryEventRow> for StoredPlaybackHistoryEvent {
-    fn from(row: PlaybackHistoryEventRow) -> Self {
-        Self {
-            id: row.id,
-            user_id: row.user_id,
-            item_id: row.item_id,
-            event_type: row.event_type,
-            position_ticks: row.position_ticks,
-            duration_ticks: row.duration_ticks,
-            occurred_at: row.occurred_at,
-            source: row.source,
-            source_event_key: row.source_event_key,
         }
     }
 }

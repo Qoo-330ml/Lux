@@ -96,7 +96,7 @@ impl Database {
         &self,
         item_id: &str,
     ) -> Result<Option<StoredItemScanPath>, StorageError> {
-        self.query_as::<ItemScanPathRow>(
+        self.query_as::<StoredItemScanPath>(
             "SELECT source_item.library_id, fe.library_root_id, fe.relative_path
              FROM media_items source_item
              JOIN media_sources ms ON ms.item_id = source_item.id
@@ -121,7 +121,6 @@ impl Database {
         .bind(item_id)
         .fetch_optional(&self.pool)
         .await
-        .map(|row| row.map(StoredItemScanPath::from))
         .map_err(self.sqlx_err())
     }
 
@@ -269,7 +268,7 @@ impl Database {
         &self,
         item_id: &str,
     ) -> Result<Option<StoredItemSourceLocator>, StorageError> {
-        self.query_as::<ItemSourceLocatorRow>(
+        self.query_as::<StoredItemSourceLocator>(
             "SELECT lr.canonical_path, fe.relative_path,
                     fe.fingerprint, fe.size, fe.modified_at, fe.device, fe.inode,
                     mi.title, mi.production_year
@@ -284,7 +283,6 @@ impl Database {
         .bind(item_id)
         .fetch_optional(&self.pool)
         .await
-        .map(|row| row.map(StoredItemSourceLocator::from))
         .map_err(self.sqlx_err())
     }
 
@@ -293,7 +291,7 @@ impl Database {
         root_path: &str,
         relative_path: &str,
     ) -> Result<Option<StoredItemSourceLocator>, StorageError> {
-        self.query_as::<ItemSourceLocatorRow>(
+        self.query_as::<StoredItemSourceLocator>(
             "SELECT lr.canonical_path, fe.relative_path,
                     fe.fingerprint, fe.size, fe.modified_at, fe.device, fe.inode,
                     mi.title, mi.production_year
@@ -310,7 +308,6 @@ impl Database {
         .bind(relative_path)
         .fetch_optional(&self.pool)
         .await
-        .map(|row| row.map(StoredItemSourceLocator::from))
         .map_err(self.sqlx_err())
     }
 
@@ -320,7 +317,7 @@ impl Database {
         legacy_size: Option<i64>,
         legacy_modified_at: Option<i64>,
     ) -> Result<Vec<StoredItemSourceLocator>, StorageError> {
-        self.query_as::<ItemSourceLocatorRow>(
+        self.query_as::<StoredItemSourceLocator>(
             "SELECT lr.canonical_path, fe.relative_path,
                     fe.fingerprint, fe.size, fe.modified_at, fe.device, fe.inode,
                     mi.title, mi.production_year
@@ -341,11 +338,6 @@ impl Database {
         .bind(legacy_modified_at)
         .fetch_all(&self.pool)
         .await
-        .map(|rows| {
-            rows.into_iter()
-                .map(StoredItemSourceLocator::from)
-                .collect()
-        })
         .map_err(self.sqlx_err())
     }
 

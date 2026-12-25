@@ -1,6 +1,6 @@
 use super::*;
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, sqlx::FromRow)]
 pub(crate) struct StoredPluginKvEntry {
     pub(crate) key: String,
     pub(crate) value_json: String,
@@ -8,7 +8,7 @@ pub(crate) struct StoredPluginKvEntry {
     pub(crate) updated_at: i64,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, sqlx::FromRow)]
 pub(crate) struct StoredPluginKvMeta {
     pub(crate) key: String,
     pub(crate) value_bytes: i64,
@@ -21,7 +21,7 @@ pub(crate) enum PluginKvSetOutcome {
     QuotaExceeded,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, sqlx::FromRow)]
 pub(crate) struct StoredPluginHostItem {
     pub(crate) id: String,
     pub(crate) library_id: String,
@@ -39,74 +39,12 @@ pub(crate) struct StoredPluginHostItem {
     pub(crate) added_at: i64,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, sqlx::FromRow)]
 pub(crate) struct StoredPluginHostMediaSource {
     pub(crate) source_id: String,
     pub(crate) item_id: String,
     pub(crate) root_path: String,
     pub(crate) relative_path: String,
-}
-
-#[derive(sqlx::FromRow)]
-struct PluginHostMediaSourceRow {
-    source_id: String,
-    item_id: String,
-    root_path: String,
-    relative_path: String,
-}
-
-#[derive(FromRow)]
-struct PluginKvEntryRow {
-    key: String,
-    value_json: String,
-    value_bytes: i64,
-    updated_at: i64,
-}
-
-#[derive(FromRow)]
-struct PluginKvMetaRow {
-    key: String,
-    value_bytes: i64,
-    updated_at: i64,
-}
-
-#[derive(FromRow)]
-struct PluginHostItemRow {
-    id: String,
-    library_id: String,
-    item_type: String,
-    title: String,
-    original_title: Option<String>,
-    production_year: Option<i64>,
-    parent_id: Option<String>,
-    series_id: Option<String>,
-    season_number: Option<i64>,
-    episode_number: Option<i64>,
-    runtime_ticks: Option<i64>,
-    rating: Option<f64>,
-    provider_ids_json: Option<String>,
-    added_at: i64,
-}
-
-impl From<PluginHostItemRow> for StoredPluginHostItem {
-    fn from(row: PluginHostItemRow) -> Self {
-        Self {
-            id: row.id,
-            library_id: row.library_id,
-            item_type: row.item_type,
-            title: row.title,
-            original_title: row.original_title,
-            production_year: row.production_year,
-            parent_id: row.parent_id,
-            series_id: row.series_id,
-            season_number: row.season_number,
-            episode_number: row.episode_number,
-            runtime_ticks: row.runtime_ticks,
-            rating: row.rating,
-            provider_ids_json: row.provider_ids_json,
-            added_at: row.added_at,
-        }
-    }
 }
 
 fn parse_granted_host_api_json(raw: &str) -> Vec<String> {
@@ -180,23 +118,16 @@ impl Database {
         plugin_id: &str,
         key: &str,
     ) -> Result<Option<StoredPluginKvEntry>, StorageError> {
-        let row: Option<PluginKvEntryRow> = self
-            .query_as(
-                "SELECT key, value_json, value_bytes, updated_at
+        self.query_as::<StoredPluginKvEntry>(
+            "SELECT key, value_json, value_bytes, updated_at
                  FROM plugin_kv
                  WHERE plugin_id = ? AND key = ?",
-            )
-            .bind(plugin_id)
-            .bind(key)
-            .fetch_optional(&self.pool)
-            .await
-            .map_err(self.sqlx_err())?;
-        Ok(row.map(|row| StoredPluginKvEntry {
-            key: row.key,
-            value_json: row.value_json,
-            value_bytes: row.value_bytes,
-            updated_at: row.updated_at,
-        }))
+        )
+        .bind(plugin_id)
+        .bind(key)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(self.sqlx_err())
     }
 
     pub(crate) async fn plugin_kv_set(
@@ -297,7 +228,7 @@ impl Database {
         sql.push_str(" ORDER BY key ASC LIMIT ?");
 
         let mut query = self
-            .query_as::<PluginKvMetaRow>(sqlx::AssertSqlSafe(sql))
+            .query_as::<StoredPluginKvMeta>(sqlx::AssertSqlSafe(sql))
             .bind(plugin_id);
         if let Some(pattern) = escaped_prefix {
             query = query.bind(pattern);
@@ -305,29 +236,21 @@ impl Database {
         if let Some(cursor) = cursor {
             query = query.bind(cursor);
         }
-        let mut rows = query
+        let mut entries = query
             .bind(fetch_limit)
             .fetch_all(&self.pool)
             .await
             .map_err(self.sqlx_err())?;
 
-        let has_more = rows.len() > limit;
+        let has_more = entries.len() > limit;
         if has_more {
-            rows.truncate(limit);
+            entries.truncate(limit);
         }
         let next_cursor = if has_more {
-            rows.last().map(|row| row.key.clone())
+            entries.last().map(|row| row.key.clone())
         } else {
             None
         };
-        let entries = rows
-            .into_iter()
-            .map(|row| StoredPluginKvMeta {
-                key: row.key,
-                value_bytes: row.value_bytes,
-                updated_at: row.updated_at,
-            })
-            .collect();
         Ok((entries, next_cursor))
     }
 
@@ -338,9 +261,8 @@ impl Database {
         &self,
         item_id: &str,
     ) -> Result<Option<StoredPluginHostItem>, StorageError> {
-        let row: Option<PluginHostItemRow> = self
-            .query_as(
-                "SELECT mi.id, mi.library_id, mi.item_type, mi.title, mi.original_title,
+        self.query_as::<StoredPluginHostItem>(
+            "SELECT mi.id, mi.library_id, mi.item_type, mi.title, mi.original_title,
                         mi.production_year, mi.parent_id, mi.series_id, mi.season_number,
                         mi.episode_number, mi.runtime_ticks, mi.rating, mi.provider_ids_json,
                         mi.added_at
@@ -349,12 +271,11 @@ impl Database {
                  WHERE mi.id = ?
                    AND mi.removed_at IS NULL
                    AND mi.merged_into_item_id IS NULL",
-            )
-            .bind(item_id)
-            .fetch_optional(&self.pool)
-            .await
-            .map_err(self.sqlx_err())?;
-        Ok(row.map(Into::into))
+        )
+        .bind(item_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(self.sqlx_err())
     }
 
     /// Projected read-only media item listing for Host API (`catalog.read`).
@@ -409,7 +330,7 @@ impl Database {
              ORDER BY mi.added_at DESC, mi.id ASC
              LIMIT ? OFFSET ?"
         );
-        let mut list_query = self.query_as::<PluginHostItemRow>(sqlx::AssertSqlSafe(list_sql));
+        let mut list_query = self.query_as::<StoredPluginHostItem>(sqlx::AssertSqlSafe(list_sql));
         if let Some(library_id) = library_id {
             list_query = list_query.bind(library_id);
         }
@@ -419,14 +340,14 @@ impl Database {
         if let Some(parent_id) = parent_id {
             list_query = list_query.bind(parent_id);
         }
-        let rows = list_query
+        let items = list_query
             .bind(limit)
             .bind(offset)
             .fetch_all(&self.pool)
             .await
             .map_err(self.sqlx_err())?;
 
-        Ok((rows.into_iter().map(Into::into).collect(), total))
+        Ok((items, total))
     }
 
     /// Resolves the primary non-missing media source of an active item for host-controlled sidecar
@@ -436,9 +357,8 @@ impl Database {
         &self,
         item_id: &str,
     ) -> Result<Option<StoredPluginHostMediaSource>, StorageError> {
-        let row: Option<PluginHostMediaSourceRow> = self
-            .query_as(
-                "SELECT ms.id AS source_id, ms.item_id,
+        self.query_as::<StoredPluginHostMediaSource>(
+            "SELECT ms.id AS source_id, ms.item_id,
                         lr.canonical_path AS root_path, fe.relative_path
                  FROM media_sources ms
                  JOIN media_items mi ON mi.id = ms.item_id
@@ -452,17 +372,11 @@ impl Database {
                    AND ms.source_kind IN ('LOCAL_FILE', 'STRM_URL')
                  ORDER BY ms.is_default DESC, ms.id ASC
                  LIMIT 1",
-            )
-            .bind(item_id)
-            .fetch_optional(&self.pool)
-            .await
-            .map_err(self.sqlx_err())?;
-        Ok(row.map(|row| StoredPluginHostMediaSource {
-            source_id: row.source_id,
-            item_id: row.item_id,
-            root_path: row.root_path,
-            relative_path: row.relative_path,
-        }))
+        )
+        .bind(item_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(self.sqlx_err())
     }
 
     pub(crate) async fn plugin_host_media_source_for_item(
@@ -476,9 +390,8 @@ impl Database {
         else {
             return self.plugin_host_primary_media_source(item_id).await;
         };
-        let row: Option<PluginHostMediaSourceRow> = self
-            .query_as(
-                "SELECT ms.id AS source_id, ms.item_id,
+        self.query_as::<StoredPluginHostMediaSource>(
+            "SELECT ms.id AS source_id, ms.item_id,
                         lr.canonical_path AS root_path, fe.relative_path
                  FROM media_sources ms
                  JOIN media_items mi ON mi.id = ms.item_id
@@ -492,18 +405,12 @@ impl Database {
                    AND fe.is_missing = 0
                    AND ms.source_kind IN ('LOCAL_FILE', 'STRM_URL')
                  LIMIT 1",
-            )
-            .bind(item_id)
-            .bind(media_source_id)
-            .fetch_optional(&self.pool)
-            .await
-            .map_err(self.sqlx_err())?;
-        Ok(row.map(|row| StoredPluginHostMediaSource {
-            source_id: row.source_id,
-            item_id: row.item_id,
-            root_path: row.root_path,
-            relative_path: row.relative_path,
-        }))
+        )
+        .bind(item_id)
+        .bind(media_source_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(self.sqlx_err())
     }
 
     pub(crate) async fn plugin_host_user_and_item_exist(

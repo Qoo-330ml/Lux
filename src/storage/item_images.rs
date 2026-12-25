@@ -1,52 +1,5 @@
 use super::*;
 
-/// Row of `list_item_image_candidates`: one stored image plus the library root it resolves under.
-#[derive(Debug, sqlx::FromRow)]
-pub(super) struct ItemImageCandidateRow {
-    id: String,
-    image_type: String,
-    local_path: String,
-    root_path: String,
-    content_tag: Option<String>,
-    width: Option<i64>,
-    height: Option<i64>,
-}
-
-impl From<ItemImageCandidateRow> for StoredItemImageCandidate {
-    fn from(row: ItemImageCandidateRow) -> Self {
-        Self {
-            id: row.id,
-            image_type: row.image_type,
-            local_path: row.local_path,
-            root_path: row.root_path,
-            content_tag: row.content_tag,
-            width: row.width,
-            height: row.height,
-        }
-    }
-}
-
-/// Row of `list_item_image_path_conflicts`: one image whose local path is shared with an image of
-/// the other FANART/THUMB type on the same item.
-#[derive(Debug, sqlx::FromRow)]
-pub(super) struct ItemImagePathConflictRow {
-    id: String,
-    item_id: String,
-    image_type: String,
-    local_path: String,
-}
-
-impl From<ItemImagePathConflictRow> for StoredItemImagePathConflict {
-    fn from(row: ItemImagePathConflictRow) -> Self {
-        Self {
-            id: row.id,
-            item_id: row.item_id,
-            image_type: row.image_type,
-            local_path: row.local_path,
-        }
-    }
-}
-
 /// Row of `list_catalog_image_tags_by_ids`: one image tag of a catalog item.
 #[derive(Debug, sqlx::FromRow)]
 pub(super) struct CatalogImageTagRow {
@@ -62,24 +15,6 @@ impl From<CatalogImageTagRow> for StoredCatalogImageTag {
             id: row.id,
             image_type: row.image_type,
             image_index: row.image_index,
-        }
-    }
-}
-
-/// Row of `list_random_library_poster_paths`: one random poster of a library.
-#[derive(Debug, sqlx::FromRow)]
-pub(super) struct LibraryPosterRow {
-    item_id: String,
-    local_path: String,
-    root_path: String,
-}
-
-impl From<LibraryPosterRow> for StoredLibraryPoster {
-    fn from(row: LibraryPosterRow) -> Self {
-        Self {
-            item_id: row.item_id,
-            local_path: row.local_path,
-            root_path: row.root_path,
         }
     }
 }
@@ -586,7 +521,7 @@ impl Database {
         image_type: &str,
         image_index: i64,
     ) -> Result<Vec<StoredItemImageCandidate>, StorageError> {
-        self.query_as::<ItemImageCandidateRow>(
+        self.query_as::<StoredItemImageCandidate>(
             "SELECT ii.id, ii.image_type, ii.local_path, lr.canonical_path AS root_path,
                     ii.content_tag, ii.width, ii.height
              FROM item_images ii
@@ -601,11 +536,6 @@ impl Database {
         .bind(image_index)
         .fetch_all(&self.pool)
         .await
-        .map(|rows| {
-            rows.into_iter()
-                .map(StoredItemImageCandidate::from)
-                .collect()
-        })
         .map_err(self.sqlx_err())
     }
 
@@ -716,7 +646,7 @@ impl Database {
     pub(crate) async fn list_item_image_path_conflicts(
         &self,
     ) -> Result<Vec<StoredItemImagePathConflict>, StorageError> {
-        self.query_as::<ItemImagePathConflictRow>(
+        self.query_as::<StoredItemImagePathConflict>(
             "SELECT ii.id, ii.item_id, ii.image_type, ii.local_path
              FROM item_images ii
              JOIN media_items mi ON mi.id = ii.item_id
@@ -734,11 +664,6 @@ impl Database {
         )
         .fetch_all(&self.pool)
         .await
-        .map(|rows| {
-            rows.into_iter()
-                .map(StoredItemImagePathConflict::from)
-                .collect()
-        })
         .map_err(self.sqlx_err())
     }
 
@@ -886,7 +811,7 @@ impl Database {
         library_id: &str,
         limit: i64,
     ) -> Result<Vec<StoredLibraryPoster>, StorageError> {
-        self.query_as::<LibraryPosterRow>(
+        self.query_as::<StoredLibraryPoster>(
             "SELECT ii.item_id, ii.local_path, lr.canonical_path AS root_path
              FROM item_images ii
              JOIN media_items mi ON mi.id = ii.item_id
@@ -903,7 +828,6 @@ impl Database {
         .bind(limit)
         .fetch_all(&self.pool)
         .await
-        .map(|rows| rows.into_iter().map(StoredLibraryPoster::from).collect())
         .map_err(self.sqlx_err())
     }
 
