@@ -10,7 +10,7 @@ function rule(selector) {
 }
 
 test("shared control padding is used by form controls across pages", () => {
-  assert.match(stylesheet, /--lux-control-padding-x:\s*12px/);
+  assert.match(stylesheet, /--lux-control-padding-x:\s*13px/);
 
   for (const selector of [
     ".lux-select-trigger",
@@ -38,9 +38,9 @@ test("shared control padding is used by form controls across pages", () => {
 });
 
 test("same-page cards, buttons, and dialogs share their padding tokens", () => {
-  assert.match(stylesheet, /--lux-button-padding-x:\s*16px/);
-  assert.match(stylesheet, /--lux-card-copy-padding:\s*10px\s+0\s+0/);
-  assert.match(stylesheet, /--lux-card-rail-padding:\s*16px\s+0\s+8px/);
+  assert.match(stylesheet, /--lux-button-padding-x:\s*18px/);
+  assert.match(stylesheet, /--lux-card-copy-padding:\s*10px\s+2px\s+0/);
+  assert.match(stylesheet, /--lux-card-rail-padding:\s*16px\s+0\s+10px/);
   assert.match(stylesheet, /--lux-panel-padding:\s*20px/);
   assert.match(stylesheet, /--lux-dialog-header-padding:\s*20px\s+24px\s+16px/);
   assert.match(stylesheet, /--lux-dialog-content-padding:\s*20px\s+24px\s+24px/);

@@ -39,7 +39,8 @@ test("detail ratings stay upper-right while home and library card ratings move u
   assert.match(ratingRule, /right:\s*9px/);
   assert.match(cardRatingRule, /left:\s*9px/);
   assert.match(cardRatingRule, /right:\s*auto/);
-  assert.match(ratingRule, /background:\s*#01b4e4/);
+  assert.match(ratingRule, /background:\s*rgba\(14,14,18,\.68\)/);
+  assert.match(ratingRule, /backdrop-filter:\s*blur\(14px\)/);
 });
 
 test("series cards render the episode count in the poster upper-right corner", () => {
@@ -51,16 +52,16 @@ test("series cards render the episode count in the poster upper-right corner", (
   assert.match(episodeCountRule, /right:\s*9px/);
 });
 
-test("homepage library cards use a compact adaptive grid", () => {
+test("homepage library cards use an editorial adaptive grid", () => {
   const libraryRailRule = stylesheet.match(/\.lux-library-rail\s*\{([^}]*)\}/)?.[1] ?? "";
 
   assert.match(libraryRailRule, /display:\s*grid/);
-  assert.match(libraryRailRule, /grid-template-columns:\s*repeat\(auto-fill,\s*minmax\(min\(235px,\s*100%\),\s*1fr\)\)/);
+  assert.match(libraryRailRule, /grid-template-columns:\s*repeat\(auto-fill,\s*minmax\(min\(248px,\s*100%\),\s*1fr\)\)/);
   assert.match(libraryRailRule, /width:\s*100%/);
   assert.match(libraryRailRule, /min-width:\s*0/);
 
   const continueCardRule = stylesheet.match(/\.lux-continue-card\s*\{([^}]*)\}/)?.[1] ?? "";
-  assert.match(continueCardRule, /flex:\s*0 0 280px/);
+  assert.match(continueCardRule, /flex:\s*0 0 304px/);
   assert.match(mediaSource, /className="lux-continue-card"/);
 });
 
@@ -75,7 +76,7 @@ test("homepage library cards stay compact in one horizontal row with shared scro
   assert.match(mobileLibraryRule, /width:\s*max-content/);
   assert.match(mobileLibraryRule, /min-width:\s*100%/);
   assert.match(mobileLibraryCardRule, /flex:\s*0 0 min\(180px,\s*56vw\)/);
-  assert.match(libraryCardRule, /flex:\s*0 0 235px/);
+  assert.match(libraryCardRule, /flex:\s*0 0 248px/);
 });
 
 test("continue-watching titles shrink before the remaining-time label", () => {

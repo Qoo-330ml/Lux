@@ -10,7 +10,7 @@ test("primary page headings stay within the compact type scale", () => {
   assert.match(styles, /\.lux-page-heading h1 \{[^}]*font-size: clamp\(1\.75rem, 3vw, 2\.6rem\)/);
   assert.match(styles, /\.lux-admin-page-heading h1 \{[^}]*font-size: clamp\(1\.75rem, 3vw, 2\.6rem\)/);
   assert.match(styles, /\.lux-account-page-heading h1 \{[^}]*font-size: clamp\(1\.75rem, 3vw, 2\.6rem\)/);
-  assert.match(styles, /\.lux-auth-card h1 \{[^}]*font-size: 1\.8rem/);
+  assert.match(styles, /\.lux-auth-card h1 \{[^}]*font-size: 1\.82rem/);
   assert.match(styles, /\.lux-detail-title-row h1 \{[^}]*font-size: 26px/);
 });
 

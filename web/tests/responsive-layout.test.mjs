@@ -18,8 +18,9 @@ function rule(selector) {
 }
 
 test("primary page surfaces use viewport-relative widths on large displays", () => {
+  assert.match(rule(".lux-home-content"), /width:\s*min\(1360px,\s*94%\)/);
+
   for (const selector of [
-    ".lux-home-content",
     ".lux-page",
     ".lux-page-narrow",
     ".lux-detail-content",
@@ -73,7 +74,6 @@ test("volume slider keeps a visible drag thumb across its full range", () => {
 
 test("large-display page surfaces do not keep fixed pixel width caps", () => {
   for (const selector of [
-    ".lux-home-content",
     ".lux-page",
     ".lux-page-narrow",
     ".lux-detail-content",
@@ -103,7 +103,7 @@ test("the header blur fades within the header-to-page gutter without blurring in
   const fade = rule(".lux-header::before");
 
   assert.match(fade, /inset:\s*0\s+0\s+auto/);
-  assert.match(fade, /height:\s*calc\(100%\s*\+\s*24px\)/);
+  assert.match(fade, /height:\s*calc\(100%\s*\+\s*26px\)/);
   assert.match(fade, /backdrop-filter:\s*blur\(18px\)/);
   assert.match(fade, /mask-image:\s*linear-gradient\(/);
   assert.match(fade, /pointer-events:\s*none/);

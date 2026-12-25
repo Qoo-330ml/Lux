@@ -1,4 +1,4 @@
-import { Database, MessageSquareText, MoreHorizontal, Play, ScanLine, ScanSearch, X } from "lucide-react";
+import { ChevronRight, Database, MessageSquareText, MoreHorizontal, Play, ScanLine, ScanSearch, X } from "lucide-react";
 import { createPortal } from "react-dom";
 import { Link } from "react-router-dom";
 import { memo, useCallback, useMemo, useRef, useState, type MouseEvent, type ReactNode } from "react";
@@ -236,7 +236,17 @@ export function MediaRail({ title, items, landscape = false, linkTo }: { title: 
   if (!items.length) return null;
   return (
     <section className="lux-section" aria-label={title}>
-      <div className="lux-section-heading"><h2>{linkTo ? <Link className="lux-section-title-link" to={linkTo}>{title}</Link> : title}</h2><span>{items.length} 项</span></div>
+      <div className="lux-section-heading">
+        <h2>
+          {linkTo ? (
+            <Link className="lux-section-title-link" to={linkTo}>
+              <span>{title}</span>
+              <ChevronRight size={19} className="lux-section-title-chevron" aria-hidden="true" />
+            </Link>
+          ) : title}
+        </h2>
+        <span className="lux-section-meta-pill">{items.length} 项</span>
+      </div>
       <HorizontalScrollRail className="lux-home-rail" ariaLabel={title}>
         <div className={landscape ? "lux-media-rail lux-media-rail-landscape" : "lux-media-rail"}>
           {items.map((item) => <MediaCard item={item} landscape={landscape} key={item.id} />)}
@@ -430,7 +440,11 @@ export function LibraryCard({
       <Link className="lux-library-card-copy-link" to={`/libraries/${library.id}`} onMouseEnter={isSystemCollection ? undefined : onPrefetch} onFocus={isSystemCollection ? undefined : onPrefetch}>
         <span className="lux-library-card-copy">
           <strong>{library.name}</strong>
-          {isGallery && subtitle ? <small className="lux-library-card-subtitle">{subtitle}</small> : null}
+          {isGallery && subtitle ? (
+            <small className="lux-library-card-subtitle">{subtitle}</small>
+          ) : !isGallery ? (
+            <small className="lux-library-card-kind-meta">{kindBadgeLabel}</small>
+          ) : null}
         </span>
       </Link>
       {actionNotice ? <p className="lux-library-card-action-feedback" role="status">{actionNotice}</p> : null}

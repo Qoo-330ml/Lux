@@ -61,9 +61,11 @@
 
 @keyframes lux-spin { to { transform: rotate(360deg); } }
 
-.lux-empty-card { display: flex; flex: 1 1 100%; align-items: center; justify-content: space-between; min-height: 92px; padding: 17px 20px; border: 1px dashed var(--lux-line); border-radius: 14px; color: var(--lux-muted); background: rgba(255,255,255,.025); font-size: .88rem; }
+.lux-empty-card { display: flex; flex: 1 1 100%; align-items: center; justify-content: space-between; min-height: 96px; padding: 20px 24px; border: 1px solid var(--lux-hairline); border-radius: var(--lux-radius-lg); color: var(--lux-muted); background: var(--lux-surface-tint); font-size: .88rem; }
 
-.lux-empty-card a { color: #fff; text-decoration: underline; text-underline-offset: 3px; }
+.lux-empty-card a { color: var(--lux-accent); font-weight: 600; text-decoration: none; }
+
+.lux-empty-card a:hover { text-decoration: underline; text-underline-offset: 3px; }
 
 .lux-page { width: 92%; min-height: 100vh; min-height: 100dvh; margin: 0 auto; padding: var(--lux-page-top) 0 90px; }
 
@@ -186,19 +188,19 @@
 
 .lux-horizontal-scroll-viewport::-webkit-scrollbar { display: none; }
 
-.lux-horizontal-scroll-arrow { position: absolute; z-index: 2; top: 50%; display: grid; place-items: center; width: 48px; height: 48px; padding: 0; border: 1px solid rgba(255,255,255,.18); border-radius: 999px; color: #fff; background: rgba(12,14,18,.82); box-shadow: 0 8px 24px rgba(0,0,0,.42), inset 0 1px 0 rgba(255,255,255,.14); cursor: pointer; transform: translateY(-50%); transition: background-color .18s ease, box-shadow .18s ease, transform .18s ease; backdrop-filter: blur(5px); }
+.lux-horizontal-scroll-arrow { position: absolute; z-index: 4; top: 44%; display: grid; place-items: center; width: 42px; height: 42px; padding: 0; border: 1px solid var(--lux-glass-border); border-radius: 999px; color: var(--lux-text); background: var(--lux-glass-surface-strong); box-shadow: 0 10px 26px rgba(0,0,0,.22), inset 0 1px 0 rgba(255,255,255,.16); cursor: pointer; transform: translateY(-50%); transition: background-color .18s ease, box-shadow .18s ease, transform .18s var(--lux-ease), border-color .18s ease; backdrop-filter: blur(22px) saturate(180%); -webkit-backdrop-filter: blur(22px) saturate(180%); }
 
-.lux-horizontal-scroll-arrow svg { width: 24px; height: 24px; }
+.lux-horizontal-scroll-arrow svg { width: 20px; height: 20px; }
 
-.lux-horizontal-scroll-arrow:hover { background: rgba(12,14,18,.94); box-shadow: 0 10px 28px rgba(0,0,0,.5), inset 0 1px 0 rgba(255,255,255,.18); transform: translateY(-50%) scale(1.04); }
+.lux-horizontal-scroll-arrow:hover { border-color: var(--lux-line); box-shadow: 0 12px 30px rgba(0,0,0,.28), inset 0 1px 0 rgba(255,255,255,.22); transform: translateY(-50%) scale(1.06); }
 
-.lux-horizontal-scroll-arrow:active { transform: translateY(-50%) scale(.98); }
+.lux-horizontal-scroll-arrow:active { transform: translateY(-50%) scale(.95); }
 
-.lux-horizontal-scroll-arrow:focus-visible { outline: 2px solid #fff; outline-offset: 2px; }
+.lux-horizontal-scroll-arrow:focus-visible { outline: 2px solid var(--lux-focus-ring); outline-offset: 2px; }
 
-.lux-horizontal-scroll-arrow.is-left { left: 8px; }
+.lux-horizontal-scroll-arrow.is-left { left: 10px; }
 
-.lux-horizontal-scroll-arrow.is-right { right: 8px; }
+.lux-horizontal-scroll-arrow.is-right { right: 10px; }
 
 @media (max-width: 700px) {
   
@@ -366,29 +368,29 @@
 
 @keyframes lux-spin { to { transform: rotate(360deg); } }
 
-.lux-auth-screen { position: relative; display: grid; place-items: center; min-height: 100vh; min-height: 100dvh; overflow: hidden; padding: 24px; background: #050506; }
+.lux-auth-screen { position: relative; display: grid; place-items: center; min-height: 100vh; min-height: 100dvh; overflow: hidden; padding: 28px; background: var(--lux-bg); color: var(--lux-text); }
 
 /* 登录页左右分割：左侧视觉区与右侧登录面板始终按同一比例分配宽度，
    任何桌面分辨率下比例都不变（旧的固定 500px 面板会让左侧占比随屏幕变宽而增大）。 */
-.lux-auth-screen.lux-auth-split-layout { --lux-auth-split-visual: 62%; --lux-auth-split-panel: 38%; display: flex; flex-direction: row; min-height: 100vh; min-height: 100dvh; width: 100vw; overflow: hidden; padding: 0; background: #090a0f; position: relative; }
+.lux-auth-screen.lux-auth-split-layout { --lux-auth-split-visual: 62%; --lux-auth-split-panel: 38%; display: flex; flex-direction: row; min-height: 100vh; min-height: 100dvh; width: 100vw; overflow: hidden; padding: 0; background: #000000; position: relative; }
 
-.lux-auth-brand-badge { position: absolute; top: 36px; left: 42px; z-index: 25; display: flex; align-items: center; gap: 12px; user-select: none; pointer-events: auto; }
+.lux-auth-brand-badge { position: absolute; top: 32px; left: 36px; z-index: 25; display: inline-flex; align-items: center; gap: 11px; padding: 8px 16px 8px 10px; border: 1px solid rgba(255,255,255,.16); border-radius: 999px; background: rgba(14,14,18,.44); backdrop-filter: blur(22px) saturate(180%); -webkit-backdrop-filter: blur(22px) saturate(180%); box-shadow: 0 10px 30px rgba(0,0,0,.28); user-select: none; pointer-events: auto; }
 
-.lux-auth-brand-icon { width: 36px; height: 36px; object-fit: contain; filter: drop-shadow(0 4px 16px rgba(0,0,0,.5)); }
+.lux-auth-brand-icon { width: 32px; height: 32px; object-fit: contain; filter: drop-shadow(0 4px 12px rgba(0,0,0,.42)); }
 
-.lux-auth-brand-text { font-size: 26px; font-weight: 800; letter-spacing: -.03em; color: #fff; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif; text-shadow: 0 2px 12px rgba(0,0,0,.6); }
+.lux-auth-brand-text { font-size: 21px; font-weight: 760; letter-spacing: -.032em; color: #fff; font-family: var(--lux-media-title-font-family); text-shadow: 0 2px 10px rgba(0,0,0,.45); }
 
-.lux-auth-visual { flex: 0 0 var(--lux-auth-split-visual, 62%); width: var(--lux-auth-split-visual, 62%); min-width: 0; position: relative; overflow: hidden; min-height: 100vh; min-height: 100dvh; display: flex; align-items: center; justify-content: center; background: #090a0f; }
+.lux-auth-visual { flex: 0 0 var(--lux-auth-split-visual, 62%); width: var(--lux-auth-split-visual, 62%); min-width: 0; position: relative; overflow: hidden; min-height: 100vh; min-height: 100dvh; display: flex; align-items: center; justify-content: center; background: #000000; }
 
 /* 背景图必须绝对定位铺满视觉区：留在文档流里时 height:100% 相对不确定高度会退化成 auto，
    图片按原始比例渲染，视口变高或左栏变窄时上下会露出黑边。 */
 .lux-auth-poster-wall { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; object-position: left center; pointer-events: none; user-select: none; }
 
-.lux-auth-poster-waterfall { position: absolute; top: -14%; right: -4%; bottom: -14%; left: 20%; display: grid; grid-template-columns: repeat(5, minmax(0, var(--lux-auth-poster-column-width, 26%))); column-gap: 12px; row-gap: 12px; justify-content: start; overflow: hidden; padding: 0 20px; box-sizing: border-box; transform: rotate(9deg); transform-origin: left center; background: #11102b; }
+.lux-auth-poster-waterfall { position: absolute; top: -14%; right: -4%; bottom: -14%; left: 20%; display: grid; grid-template-columns: repeat(5, minmax(0, var(--lux-auth-poster-column-width, 26%))); column-gap: 14px; row-gap: 14px; justify-content: start; overflow: hidden; padding: 0 20px; box-sizing: border-box; transform: rotate(9deg); transform-origin: left center; background: #09090d; }
 
-.lux-auth-poster-waterfall::before { position: absolute; inset: 0; z-index: 10; background: linear-gradient(90deg, rgba(8,9,15,.82) 0%, rgba(8,9,15,.34) 28%, rgba(8,9,15,.04) 66%, transparent 100%), linear-gradient(0deg, rgba(8,9,15,.78), transparent 27%, rgba(8,9,15,.18)); content: ""; pointer-events: none; }
+.lux-auth-poster-waterfall::before { position: absolute; inset: 0; z-index: 10; background: linear-gradient(90deg, rgba(0,0,0,.84) 0%, rgba(0,0,0,.32) 30%, rgba(0,0,0,.04) 68%, transparent 100%), linear-gradient(0deg, rgba(0,0,0,.78), transparent 27%, rgba(0,0,0,.2)); content: ""; pointer-events: none; }
 
-.lux-auth-poster-waterfall-column { display: flex; min-width: 0; align-items: flex-end; flex-direction: column; gap: 12px; }
+.lux-auth-poster-waterfall-column { display: flex; min-width: 0; align-items: flex-end; flex-direction: column; gap: 14px; }
 
 .lux-auth-poster-waterfall-column:nth-child(2) { margin-top: -15%; }
 
@@ -398,32 +400,32 @@
 
 .lux-auth-poster-waterfall-column:nth-child(5) { margin-top: -60%; }
 
-.lux-auth-poster-waterfall img { display: block; width: 100%; height: auto; flex: 0 0 auto; border: 1px solid rgba(255,255,255,.16); border-radius: 14px; object-fit: cover; opacity: .94; box-shadow: 0 18px 32px rgba(0,0,0,.38); filter: saturate(.96) contrast(1.04); }
+.lux-auth-poster-waterfall img { display: block; width: 100%; height: auto; flex: 0 0 auto; border: 1px solid rgba(255,255,255,.14); border-radius: 16px; object-fit: cover; opacity: .94; box-shadow: 0 18px 36px rgba(0,0,0,.44); filter: saturate(.96) contrast(1.04); }
 
-.lux-auth-visual-fade { position: absolute; top: 0; bottom: 0; right: 0; width: 140px; background: linear-gradient(to right, transparent, #090a0f); pointer-events: none; }
+.lux-auth-visual-fade { position: absolute; top: 0; bottom: 0; right: 0; width: 190px; background: linear-gradient(to right, transparent, #000000); pointer-events: none; }
 
 .lux-auth-hero-image { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; object-position: center; }
 
 /* 单幅海报：同一张图模糊铺满视觉区（不留黑边），原始比例海报居中叠在上面（不裁切）。 */
-.lux-auth-single-poster-backdrop { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; object-position: center; filter: blur(28px) brightness(.55) saturate(1.05); transform: scale(1.08); pointer-events: none; user-select: none; }
+.lux-auth-single-poster-backdrop { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; object-position: center; filter: blur(32px) brightness(.52) saturate(1.12); transform: scale(1.08); pointer-events: none; user-select: none; }
 
-.lux-auth-single-poster { position: absolute; top: 50%; left: 50%; width: auto; height: auto; max-width: min(76%, 560px); max-height: 82vh; transform: translate(-50%, -50%); border-radius: 8px; object-position: center; box-shadow: 0 30px 80px rgba(0,0,0,.55); pointer-events: none; user-select: none; }
+.lux-auth-single-poster { position: absolute; top: 50%; left: 50%; width: auto; height: auto; max-width: min(76%, 560px); max-height: 82vh; transform: translate(-50%, -50%); border-radius: 16px; object-position: center; box-shadow: 0 32px 84px rgba(0,0,0,.62), 0 0 0 1px rgba(255,255,255,.12); pointer-events: none; user-select: none; }
 
 .lux-auth-single-image { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; object-position: center; pointer-events: none; user-select: none; }
 
-.lux-auth-hero-shade { position: absolute; inset: 0; background: linear-gradient(90deg, rgba(8,9,15,.42), transparent 62%), linear-gradient(0deg, rgba(8,9,15,.48), transparent 34%); pointer-events: none; }
+.lux-auth-hero-shade { position: absolute; inset: 0; background: linear-gradient(90deg, rgba(0,0,0,.44), transparent 62%), linear-gradient(0deg, rgba(0,0,0,.5), transparent 34%); pointer-events: none; }
 
-.lux-auth-background-credit { position: absolute; z-index: 15; left: 24px; bottom: 58px; display: grid; gap: 3px; max-width: min(54%, 480px); color: rgba(255,255,255,.82); font-size: .72rem; line-height: 1.45; text-shadow: 0 1px 8px rgba(0,0,0,.9); }
+.lux-auth-background-credit { position: absolute; z-index: 15; left: 28px; bottom: 58px; display: grid; gap: 3px; max-width: min(54%, 480px); color: rgba(255,255,255,.82); font-size: .72rem; line-height: 1.45; text-shadow: 0 1px 8px rgba(0,0,0,.9); }
 
 .lux-auth-background-credit span + span { color: rgba(255,255,255,.68); }
 
-.lux-auth-background-credit a { width: fit-content; color: rgba(255,255,255,.76); text-decoration: underline; text-decoration-color: rgba(255,255,255,.42); text-underline-offset: 2px; }
+.lux-auth-background-credit a { width: fit-content; color: rgba(255,255,255,.78); text-decoration: underline; text-decoration-color: rgba(255,255,255,.42); text-underline-offset: 2px; }
 
 .lux-auth-background-credit a:hover { color: #fff; }
 
 .lux-auth-background-credit a:focus-visible { outline: 2px solid #fff; outline-offset: 3px; }
 
-.lux-auth-credits { position: absolute; z-index: 20; left: 24px; bottom: 18px; color: rgba(255,255,255,.78); font-size: .72rem; }
+.lux-auth-credits { position: absolute; z-index: 20; left: 28px; bottom: 18px; color: rgba(255,255,255,.78); font-size: .72rem; }
 
 .lux-auth-credits summary { width: fit-content; cursor: pointer; text-underline-offset: 3px; }
 
@@ -431,7 +433,7 @@
 
 .lux-auth-credits summary:focus-visible { outline: 2px solid #fff; outline-offset: 4px; }
 
-.lux-auth-credits-panel { position: absolute; bottom: calc(100% + 10px); left: 0; width: min(320px, calc(100vw - 48px)); padding: 14px; border: 1px solid rgba(255,255,255,.16); border-radius: 10px; color: rgba(255,255,255,.8); background: rgba(12,13,20,.94); box-shadow: 0 12px 36px rgba(0,0,0,.38); line-height: 1.5; }
+.lux-auth-credits-panel { position: absolute; bottom: calc(100% + 10px); left: 0; width: min(320px, calc(100vw - 48px)); padding: 14px 16px; border: 1px solid rgba(255,255,255,.16); border-radius: 14px; color: rgba(255,255,255,.84); background: rgba(20,20,24,.92); backdrop-filter: blur(22px); -webkit-backdrop-filter: blur(22px); box-shadow: 0 16px 40px rgba(0,0,0,.46); line-height: 1.5; }
 
 .lux-auth-credits-panel a { display: inline-flex; align-items: center; gap: 9px; color: #fff; text-decoration: none; }
 
@@ -439,97 +441,101 @@
 
 .lux-auth-credits-panel p { margin: 8px 0 0; font-size: .68rem; }
 
-.lux-auth-panel { flex: 0 0 var(--lux-auth-split-panel, 38%); width: var(--lux-auth-split-panel, 38%); min-width: 0; min-height: 100vh; display: flex; align-items: center; justify-content: center; padding: 40px clamp(24px, 3vw, 48px); background: #090a0f; z-index: 10; position: relative; }
+.lux-auth-panel { flex: 0 0 var(--lux-auth-split-panel, 38%); width: var(--lux-auth-split-panel, 38%); min-width: 0; min-height: 100vh; display: flex; align-items: center; justify-content: center; padding: 40px clamp(24px, 3vw, 48px); background: radial-gradient(circle at 50% 0%, color-mix(in srgb, var(--lux-accent) 12%, transparent), transparent 55%), #000000; z-index: 10; position: relative; }
 
-.lux-auth-split-layout .lux-auth-card { position: relative; width: min(100%, 390px); padding: 36px 32px; border: 1px solid rgba(255,255,255,.08); border-radius: 24px; background: rgba(21, 21, 27, .95); box-shadow: 0 24px 60px rgba(0,0,0,.7); backdrop-filter: blur(24px); }
+.lux-auth-split-layout .lux-auth-card { position: relative; width: min(100%, 408px); padding: 38px 34px; border: 1px solid rgba(255,255,255,.12); border-radius: 28px; background: rgba(24, 24, 28, .86); box-shadow: 0 28px 72px rgba(0,0,0,.72), inset 0 1px 0 rgba(255,255,255,.1); backdrop-filter: blur(30px) saturate(180%); -webkit-backdrop-filter: blur(30px) saturate(180%); }
 
-.lux-auth-header { margin-bottom: 24px; }
+.lux-auth-header { margin-bottom: 26px; }
 
-.lux-auth-eyebrow { font-size: 11px; font-weight: 600; letter-spacing: 0.08em; text-transform: uppercase; color: #fff; font-family: monospace, sans-serif; display: block; }
+.lux-auth-eyebrow { font-size: 11px; font-weight: 650; letter-spacing: 0.12em; text-transform: uppercase; color: var(--lux-accent); font-family: var(--lux-media-title-font-family); display: block; }
 
-.lux-auth-title { font-size: 26px; font-weight: 700; letter-spacing: -.02em; color: #fff; margin: 6px 0 4px; }
+.lux-auth-title { font-size: 28px; font-weight: 760; letter-spacing: -.03em; color: #f5f5f7; margin: 8px 0 6px; line-height: 1.15; }
 
-.lux-auth-desc { font-size: 12px; color: #7f8490; margin: 0; font-weight: 400; }
+.lux-auth-desc { font-size: 13.5px; color: rgba(235, 235, 245, .64); margin: 0; font-weight: 450; line-height: 1.5; }
 
-.lux-auth-field { display: flex; flex-direction: column; gap: 6px; }
+.lux-auth-field { display: flex; flex-direction: column; gap: 7px; }
 
-.lux-auth-field label { font-size: 12px; font-weight: 500; color: #b3b7c1; }
+.lux-auth-field label { font-size: 12.5px; font-weight: 580; color: rgba(235, 235, 245, .76); }
 
-.lux-auth-field input { width: 100%; height: 44px; padding: 0 14px; border-radius: 11px; font-size: 13px; background: rgba(255,255,255,.04); border: 1px solid rgba(255,255,255,.1); color: #fff; transition: border-color .15s ease, box-shadow .15s ease; outline: 0; box-sizing: border-box; }
+.lux-auth-field input { width: 100%; height: 46px; padding: 0 15px; border-radius: 13px; font-size: 14px; background: rgba(118,118,128,.18); border: 1px solid rgba(255,255,255,.12); color: #f5f5f7; transition: border-color .16s ease, box-shadow .16s ease, background .16s ease; outline: 0; box-sizing: border-box; }
 
-.lux-auth-field input:focus { border-color: var(--lux-accent); box-shadow: 0 0 16px color-mix(in srgb, var(--lux-accent) 45%, transparent); }
+.lux-auth-field input:focus { border-color: var(--lux-accent); background: rgba(118,118,128,.24); box-shadow: 0 0 0 3px color-mix(in srgb, var(--lux-accent) 24%, transparent); }
 
 .lux-auth-password-wrapper { position: relative; width: 100%; }
 
-.lux-auth-password-wrapper input { padding-right: 42px; }
+.lux-auth-password-wrapper input { padding-right: 44px; }
 
-.lux-auth-password-toggle { position: absolute; right: 10px; top: 50%; transform: translateY(-50%); background: transparent; border: 0; padding: 4px; color: #7f8490; cursor: pointer; display: flex; align-items: center; justify-content: center; border-radius: 4px; transition: color .15s ease; }
+.lux-auth-password-toggle { position: absolute; right: 10px; top: 50%; transform: translateY(-50%); background: transparent; border: 0; padding: 6px; color: rgba(235,235,245,.52); cursor: pointer; display: flex; align-items: center; justify-content: center; border-radius: 8px; transition: color .15s ease, background .15s ease; }
 
-.lux-auth-password-toggle:hover { color: #fff; }
+.lux-auth-password-toggle:hover { color: #fff; background: rgba(255,255,255,.08); }
 
 .lux-eye-icon { width: 18px; height: 18px; }
 
-.lux-auth-submit-btn { width: 100%; height: 46px; border-radius: 13px; background: #fff; color: #090a0f; font-size: 13px; font-weight: 600; border: 0; cursor: pointer; display: flex; align-items: center; justify-content: center; gap: 6px; box-shadow: 0 0 24px rgba(255,255,255,.12), 0 8px 20px rgba(0,0,0,.4); transition: all .2s cubic-bezier(0.16, 1, 0.3, 1); margin-top: 10px; }
+.lux-auth-submit-btn { width: 100%; height: 48px; border-radius: 999px; background: #f5f5f7; color: #111216; font-size: 14.5px; font-weight: 660; letter-spacing: -.01em; border: 0; cursor: pointer; display: flex; align-items: center; justify-content: center; gap: 6px; box-shadow: 0 10px 28px rgba(0,0,0,.38); transition: transform .18s var(--lux-ease), opacity .18s ease, box-shadow .18s ease; margin-top: 8px; }
 
-.lux-auth-submit-btn:hover:not(:disabled) { filter: brightness(.92); box-shadow: 0 0 30px rgba(255,255,255,.2), 0 10px 24px rgba(0,0,0,.5); transform: translateY(-1px); }
+.lux-auth-submit-btn:hover:not(:disabled) { opacity: .92; box-shadow: 0 14px 34px rgba(0,0,0,.48); transform: translateY(-1px); }
 
-.lux-auth-submit-btn:active:not(:disabled) { transform: translateY(0); filter: brightness(.95); }
+.lux-auth-submit-btn:active:not(:disabled) { transform: scale(.98); }
 
-.lux-auth-submit-btn:disabled { opacity: .6; cursor: not-allowed; }
+.lux-auth-submit-btn:disabled { opacity: .56; cursor: not-allowed; }
 
 @media (max-width: 1024px) {
-  .lux-auth-screen { min-height: 100dvh; align-items: start; overflow-y: auto; padding-top: max(24px, env(safe-area-inset-top)); padding-right: max(24px, env(safe-area-inset-right)); padding-bottom: max(24px, env(safe-area-inset-bottom)); padding-left: max(24px, env(safe-area-inset-left)); }
+  .lux-auth-screen { min-height: 100dvh; align-items: center; overflow-y: auto; padding-top: max(24px, env(safe-area-inset-top)); padding-right: max(24px, env(safe-area-inset-right)); padding-bottom: max(24px, env(safe-area-inset-bottom)); padding-left: max(24px, env(safe-area-inset-left)); }
   .lux-auth-screen.lux-auth-split-layout { --lux-auth-split-visual: 100%; --lux-auth-split-panel: 100%; min-height: 100dvh; overflow-x: hidden; overflow-y: auto; padding: 0; }
-  .lux-auth-brand-badge { top: max(24px, env(safe-area-inset-top)); left: max(24px, env(safe-area-inset-left)); }
-  .lux-auth-credits { top: max(24px, env(safe-area-inset-top)); right: max(24px, env(safe-area-inset-right)); bottom: auto; left: auto; }
+  .lux-auth-brand-badge { top: max(22px, env(safe-area-inset-top)); left: max(20px, env(safe-area-inset-left)); }
+  .lux-auth-credits { top: max(24px, env(safe-area-inset-top)); right: max(20px, env(safe-area-inset-right)); bottom: auto; left: auto; }
   .lux-auth-credits-panel { top: calc(100% + 10px); right: 0; bottom: auto; left: auto; }
   .lux-auth-visual { display: none; }
-  .lux-auth-panel { flex: 1; width: 100%; min-height: 100dvh; padding: max(24px, env(safe-area-inset-top)) max(24px, env(safe-area-inset-right)) max(24px, env(safe-area-inset-bottom)) max(24px, env(safe-area-inset-left)); }
+  .lux-auth-panel { flex: 1; width: 100%; min-height: 100dvh; padding: max(84px, env(safe-area-inset-top)) max(20px, env(safe-area-inset-right)) max(28px, env(safe-area-inset-bottom)) max(20px, env(safe-area-inset-left)); }
 }
 
-.lux-auth-backdrop { position: absolute; inset: 0; background: radial-gradient(circle at 50% 20%, rgba(93, 55, 89, .24), transparent 40%), linear-gradient(120deg, #15151a, #050506 60%); opacity: .75; }
+.lux-auth-backdrop { position: absolute; inset: 0; background: radial-gradient(ellipse 68% 48% at 50% 10%, color-mix(in srgb, var(--lux-accent) 18%, transparent), transparent 62%), radial-gradient(circle at 80% 85%, rgba(92, 62, 138, .14), transparent 52%), var(--lux-bg); }
 
-.lux-auth-card { position: relative; width: min(100%, 430px); padding: 44px; border: 1px solid var(--lux-line); border-radius: 18px; background: rgba(14,14,17,.78); box-shadow: 0 28px 90px rgba(0,0,0,.54); backdrop-filter: blur(20px); }
+.lux-auth-card { position: relative; width: min(100%, 448px); padding: 40px 36px; border: 1px solid var(--lux-glass-border); border-radius: 28px; background: var(--lux-glass-surface-strong); box-shadow: var(--lux-shadow-dialog), inset 0 1px 0 rgba(255,255,255,.1); backdrop-filter: blur(28px) saturate(180%); -webkit-backdrop-filter: blur(28px) saturate(180%); color: var(--lux-text); }
 
-.lux-auth-card-animated { animation: lux-auth-card-in .35s ease both; }
+.lux-auth-card-animated { animation: lux-auth-card-in .35s var(--lux-ease) both; }
 
-@keyframes lux-auth-card-in { from { opacity: 0; transform: translateY(16px); } to { opacity: 1; transform: translateY(0); } }
+@keyframes lux-auth-card-in { from { opacity: 0; transform: translateY(14px) scale(.99); } to { opacity: 1; transform: translateY(0) scale(1); } }
 
-.lux-setup-card { width: min(100%, 530px); }
+.lux-setup-card { width: min(100%, 548px); }
 
-.lux-setup-database-options { display: grid; gap: 12px; border: 0; padding: 0; margin: 20px 0 0; }
+.lux-setup-database-options { display: grid; gap: 10px; border: 0; padding: 0; margin: 22px 0 0; }
 
-.lux-setup-database-options legend { font-weight: 700; margin-bottom: 4px; }
+.lux-setup-database-options legend { font-size: .82rem; font-weight: 660; color: var(--lux-muted); margin-bottom: 6px; }
 
-.lux-setup-database-options label { display: grid; grid-template-columns: auto 1fr; gap: 7px 10px; align-items: start; padding: 12px; border: 1px solid var(--lux-border); border-radius: 10px; cursor: pointer; }
+.lux-setup-database-options label { display: grid; grid-template-columns: auto 1fr; gap: 6px 11px; align-items: start; padding: 14px 16px; border: 1px solid var(--lux-hairline); border-radius: 14px; background: var(--lux-surface-tint); cursor: pointer; transition: border-color .16s ease, background .16s ease; }
 
-.lux-setup-database-options small { grid-column: 2; color: var(--lux-text-muted); }
+.lux-setup-database-options label:hover { border-color: var(--lux-line); background: var(--lux-surface-tint-strong); }
+
+.lux-setup-database-options label:has(input:checked) { border-color: color-mix(in srgb, var(--lux-accent) 55%, var(--lux-line)); background: color-mix(in srgb, var(--lux-accent) 10%, var(--lux-surface-tint)); }
+
+.lux-setup-database-options small { grid-column: 2; color: var(--lux-subtle); font-size: .76rem; line-height: 1.45; }
 
 .lux-setup-postgres-fields { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 
-.lux-setup-database-actions { display: flex; gap: 10px; margin-top: 20px; }
+.lux-setup-database-actions { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 22px; }
 
-.lux-success-copy { color: #9dd9b4; }
+.lux-success-copy { color: var(--lux-status-success); }
 
-.lux-auth-brand { display: flex; align-items: center; gap: 10px; margin-bottom: 44px; font-size: 1.16rem; }
+.lux-auth-brand { display: inline-flex; align-items: center; gap: 10px; margin-bottom: 30px; font-size: 1.15rem; font-weight: 720; letter-spacing: -.03em; color: var(--lux-text); }
 
-.lux-auth-card h1 { margin: 13px 0 8px; font-size: 1.8rem; letter-spacing: -.055em; }
+.lux-auth-card h1 { margin: 10px 0 8px; color: var(--lux-text); font-size: 1.82rem; font-weight: 740; letter-spacing: -.034em; line-height: 1.16; }
 
-.lux-auth-card > p { margin: 0; color: var(--lux-muted); line-height: 1.6; }
+.lux-auth-card > p { margin: 0; color: var(--lux-muted); font-size: .88rem; line-height: 1.6; }
 
-.lux-auth-form { display: grid; gap: 17px; margin-top: 28px; }
+.lux-auth-form { display: grid; gap: 16px; margin-top: 26px; }
 
-.lux-auth-form label { display: grid; gap: 8px; color: var(--lux-muted); font-size: .78rem; }
+.lux-auth-form label { display: grid; gap: 7px; color: var(--lux-muted); font-size: .8rem; font-weight: 560; }
 
-.lux-auth-form input:not([type="checkbox"]):not([type="radio"]) { width: 100%; min-height: 46px; padding: 0 var(--lux-control-padding-x); border: 1px solid var(--lux-line-soft); border-radius: 9px; outline: 0; color: #fff; background: rgba(255,255,255,.05); }
+.lux-auth-form input:not([type="checkbox"]):not([type="radio"]) { width: 100%; min-height: 46px; padding: 0 var(--lux-control-padding-x); border: 1px solid var(--lux-hairline); border-radius: 13px; outline: 0; color: var(--lux-text); background: var(--lux-input-bg); font-size: .88rem; transition: border-color .16s ease, box-shadow .16s ease, background .16s ease; }
 
-.lux-auth-form input:not([type="checkbox"]):not([type="radio"]):focus { border-color: rgba(255,255,255,.5); box-shadow: 0 0 0 3px rgba(255,255,255,.08); }
+.lux-auth-form input:not([type="checkbox"]):not([type="radio"]):focus { border-color: color-mix(in srgb, var(--lux-accent) 62%, var(--lux-line)); box-shadow: 0 0 0 3px color-mix(in srgb, var(--lux-accent) 18%, transparent); }
 
-.lux-auth-form details { border-top: 1px solid var(--lux-line-soft); padding-top: 14px; color: var(--lux-muted); font-size: .78rem; }
+.lux-auth-form details { border-top: 1px solid var(--lux-hairline); padding-top: 14px; color: var(--lux-muted); font-size: .8rem; }
 
-.lux-auth-form summary { cursor: pointer; }
+.lux-auth-form summary { cursor: pointer; font-weight: 560; }
 
-.lux-setup-optional { display: grid; gap: 15px; padding-top: 15px; }
+.lux-setup-optional { display: grid; gap: 14px; padding-top: 14px; }
 
 .lux-skeleton-page { min-height: 100vh; min-height: 100dvh; }
 

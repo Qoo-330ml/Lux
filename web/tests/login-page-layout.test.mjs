@@ -72,12 +72,12 @@ test("login poster waterfall keeps the requested scale, inset, and stagger", () 
   assert.match(waterfallRule, /left:\s*20%/);
   assert.match(waterfallRule, /right:\s*-4%/);
   assert.match(waterfallRule, /grid-template-columns:\s*repeat\(5,\s*minmax\(0,\s*var\(--lux-auth-poster-column-width,\s*26%\)\)\)/);
-  assert.match(waterfallRule, /column-gap:\s*12px/);
-  assert.match(waterfallRule, /row-gap:\s*12px/);
+  assert.match(waterfallRule, /column-gap:\s*14px/);
+  assert.match(waterfallRule, /row-gap:\s*14px/);
   assert.match(waterfallRule, /justify-content:\s*start/);
   assert.match(waterfallRule, /transform:\s*rotate\(9deg\)/);
   assert.match(waterfallRule, /transform-origin:\s*left center/);
-  assert.match(stylesheet, /\.lux-auth-poster-waterfall-column\s*\{[^}]*align-items:\s*flex-end[^}]*gap:\s*12px/);
+  assert.match(stylesheet, /\.lux-auth-poster-waterfall-column\s*\{[^}]*align-items:\s*flex-end[^}]*gap:\s*14px/);
   assert.match(middleColumnRule, /margin-top:\s*-15%/);
   assert.match(thirdColumnRule, /margin-top:\s*-30%/);
   assert.match(fourthColumnRule, /margin-top:\s*-45%/);

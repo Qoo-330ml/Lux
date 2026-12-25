@@ -83,6 +83,6 @@ test("hero slide copy and backdrops use CSS animations with reduced-motion suppo
 test("login panel entrance uses the same reduced-motion-safe CSS path", () => {
   const authCardRule = stylesheet.match(/\.lux-auth-card-animated\s*\{([^}]*)\}/)?.[1] ?? "";
 
-  assert.match(authCardRule, /animation:\s*lux-auth-card-in\s*\.35s\s*ease\s*both/);
-  assert.match(stylesheet, /@keyframes lux-auth-card-in\s*\{\s*from\s*\{[^}]*opacity:\s*0[^}]*translateY\(16px\)[^}]*\}\s*to\s*\{[^}]*opacity:\s*1[^}]*translateY\(0\)/);
+  assert.match(authCardRule, /animation:\s*lux-auth-card-in\s*\.35s\s*var\(--lux-ease\)\s*both/);
+  assert.match(stylesheet, /@keyframes lux-auth-card-in\s*\{\s*from\s*\{[^}]*opacity:\s*0[^}]*translateY\(14px\)[^}]*\}\s*to\s*\{[^}]*opacity:\s*1[^}]*translateY\(0\)/);
 });

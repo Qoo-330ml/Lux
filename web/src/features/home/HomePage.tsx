@@ -1,3 +1,4 @@
+import { ChevronRight } from "lucide-react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link } from "react-router-dom";
 import { useCallback, useEffect, useMemo, useState, type CSSProperties } from "react";
@@ -218,7 +219,15 @@ export function HomePage({ user }: { user: LuxUser }) {
       <div className="lux-home-content">
         {accountSettings.showMediaLibraries ? (
           <section className="lux-section lux-library-section" aria-label="我的媒体库">
-            <div className="lux-section-heading"><h2>我的媒体库</h2><span>{librariesQuery.data ? `${libraries.length} 个库` : ""}</span></div>
+            <div className="lux-section-heading">
+              <h2>
+                <Link className="lux-section-title-link" to="/libraries">
+                  <span>我的媒体库</span>
+                  <ChevronRight size={19} className="lux-section-title-chevron" aria-hidden="true" />
+                </Link>
+              </h2>
+              <span className="lux-section-meta-pill">{librariesQuery.data ? `${libraries.length} 个库` : ""}</span>
+            </div>
             <HorizontalScrollRail className="lux-home-rail" ariaLabel="我的媒体库">
               <div className="lux-library-rail">
                 {librariesQuery.isPending && !librariesQuery.data ? <div className="lux-skeleton-row" /> : null}

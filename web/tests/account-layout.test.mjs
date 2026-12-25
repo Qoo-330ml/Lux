@@ -52,7 +52,7 @@ test("account settings uses one compact height for action buttons", () => {
   const avatarUploadRule = accountStyles.match(/\.lux-account-avatar-actions \.lux-upload-button\s*\{([^}]*)\}/)?.[1] ?? "";
 
   assert.match(compactButtonRule, /min-height:\s*var\(--lux-button-height-compact\)/);
-  assert.match(compactButtonRule, /font-size:\s*\.72rem/);
+  assert.match(compactButtonRule, /font-size:\s*\.76rem/);
   assert.match(uploadRule, /min-height:\s*var\(--lux-button-height-compact\)/);
   assert.match(avatarUploadRule, /margin-top:\s*0/);
   assert.doesNotMatch(accountStyles, /\.lux-account-page \.lux-button\s*\{/);

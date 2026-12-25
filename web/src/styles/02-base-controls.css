@@ -181,11 +181,11 @@ button:disabled { cursor: not-allowed; opacity: 0.55; }
 
 .lux-sidebar-admin-heading small { margin-top: 2px; color: var(--lux-subtle); font-size: .7rem; }
 
-.lux-header { position: fixed; z-index: 20; top: 0; right: 0; left: var(--lux-sidebar-width); display: flex; align-items: center; justify-content: space-between; gap: 18px; min-height: var(--lux-header-height); padding: 12px 28px; background: transparent; border-bottom: 1px solid transparent; transition: background .22s ease, border-color .22s ease; }
+.lux-header { position: fixed; z-index: 20; top: 0; right: 0; left: var(--lux-sidebar-width); display: flex; align-items: center; justify-content: space-between; gap: 18px; min-height: var(--lux-header-height); padding: 10px 30px; background: transparent; border-bottom: 1px solid transparent; transition: background .22s ease, border-color .22s ease, backdrop-filter .22s ease; }
 
-.lux-header::before { position: absolute; z-index: 0; inset: 0 0 auto; height: calc(100% + 24px); pointer-events: none; background: linear-gradient(180deg, rgba(5,5,6,.88) 0%, rgba(5,5,6,.62) 30%, rgba(5,5,6,.3) 52%, rgba(5,5,6,.16) 72%, rgba(5,5,6,0) 100%); backdrop-filter: blur(18px); -webkit-backdrop-filter: blur(18px); mask-image: linear-gradient(180deg, #000 0%, #000 58%, rgba(0,0,0,.64) 76%, transparent 100%); -webkit-mask-image: linear-gradient(180deg, #000 0%, #000 58%, rgba(0,0,0,.64) 76%, transparent 100%); content: ""; }
+.lux-header::before { position: absolute; z-index: 0; inset: 0 0 auto; height: calc(100% + 26px); pointer-events: none; background: linear-gradient(180deg, rgba(0,0,0,.78) 0%, rgba(0,0,0,.46) 36%, rgba(0,0,0,.18) 64%, rgba(0,0,0,0) 100%); backdrop-filter: blur(18px); -webkit-backdrop-filter: blur(18px); mask-image: linear-gradient(180deg, #000 0%, #000 54%, rgba(0,0,0,.58) 76%, transparent 100%); -webkit-mask-image: linear-gradient(180deg, #000 0%, #000 54%, rgba(0,0,0,.58) 76%, transparent 100%); content: ""; }
 
-.lux-header.is-scrolled { border-bottom-color: var(--lux-hairline); background: var(--lux-glass-surface); backdrop-filter: blur(22px) saturate(170%); -webkit-backdrop-filter: blur(22px) saturate(170%); }
+.lux-header.is-scrolled { border-bottom-color: var(--lux-hairline); background: var(--lux-glass-surface); backdrop-filter: blur(26px) saturate(185%); -webkit-backdrop-filter: blur(26px) saturate(185%); }
 
 .lux-header.is-scrolled::before { opacity: 0; }
 
@@ -193,27 +193,29 @@ button:disabled { cursor: not-allowed; opacity: 0.55; }
 
 .lux-header-left, .lux-header-actions, .lux-brand { display: flex; align-items: center; }
 
-.lux-header-left, .lux-header-actions { gap: 11px; }
+.lux-header-left, .lux-header-actions { gap: 10px; }
 
 .lux-header-mobile-brand { display: none; align-items: center; }
 
-.lux-mobile-back-link { display: inline-flex; align-items: center; gap: 7px; min-height: 38px; padding: 0 12px 0 8px; border: 1px solid var(--lux-glass-border); border-radius: 999px; color: var(--lux-text); background: var(--lux-glass-surface); backdrop-filter: blur(16px); -webkit-backdrop-filter: blur(16px); font-size: .82rem; font-weight: 550; }
+.lux-mobile-back-link { display: inline-flex; align-items: center; gap: 7px; min-height: 36px; padding: 0 13px 0 9px; border: 1px solid var(--lux-glass-border); border-radius: 999px; color: var(--lux-text); background: var(--lux-glass-surface-strong); backdrop-filter: blur(20px) saturate(180%); -webkit-backdrop-filter: blur(20px) saturate(180%); font-size: .82rem; font-weight: 580; }
 
 .lux-brand { gap: 9px; margin-left: 0; }
 
-.lux-brand-logo { display: block; width: 30px; height: 30px; flex: 0 0 auto; object-fit: contain; filter: drop-shadow(0 4px 10px rgba(0,0,0,.24)); }
+.lux-brand-logo { display: block; width: 30px; height: 30px; flex: 0 0 auto; object-fit: contain; filter: drop-shadow(0 4px 10px rgba(0,0,0,.22)); }
 
-.lux-brand-name { font-size: 1.08rem; font-weight: 700; letter-spacing: -.035em; }
+.lux-brand-name { font-size: 1.08rem; font-weight: 720; letter-spacing: -.032em; }
 
-.lux-icon-button, .lux-user-button { display: inline-grid; place-items: center; min-width: 44px; height: 44px; border: 1px solid var(--lux-line); border-radius: 50%; color: var(--lux-text); background: rgba(5, 5, 6, .34); box-shadow: 0 6px 20px rgba(0,0,0,.18); backdrop-filter: blur(14px); -webkit-backdrop-filter: blur(14px); transition: background .2s ease, border-color .2s ease, transform .2s var(--lux-ease); }
+.lux-icon-button, .lux-user-button { display: inline-grid; place-items: center; min-width: 40px; height: 40px; border: 1px solid var(--lux-glass-border); border-radius: 50%; color: var(--lux-text); background: var(--lux-glass-surface); box-shadow: 0 4px 16px rgba(0,0,0,.14); backdrop-filter: blur(18px) saturate(170%); -webkit-backdrop-filter: blur(18px) saturate(170%); transition: background .18s ease, border-color .18s ease, transform .18s var(--lux-ease); }
 
-.lux-icon-button:hover, .lux-user-button:hover { border-color: rgba(255,255,255,.36); background: rgba(255,255,255,.12); transform: translateY(-1px); }
+.lux-icon-button:hover, .lux-user-button:hover { border-color: var(--lux-line); background: var(--lux-glass-surface-strong); transform: translateY(-1px); }
+
+.lux-icon-button:active, .lux-user-button:active { transform: scale(.94); }
 
 .lux-back-button { margin-right: 2px; }
 
 .lux-user-button { padding: 2px; }
 
-.lux-avatar { display: inline-grid; place-items: center; width: 38px; height: 38px; border-radius: 50%; color: #fff; background: linear-gradient(145deg, #707074, #28282d); font-size: .88rem; font-weight: 650; }
+.lux-avatar { display: inline-grid; place-items: center; width: 34px; height: 34px; border-radius: 50%; color: #fff; background: linear-gradient(145deg, #636366, #2c2c2e); font-size: .84rem; font-weight: 650; }
 
 .lux-avatar img { display: block; width: 100%; height: 100%; border-radius: inherit; object-fit: cover; }
 

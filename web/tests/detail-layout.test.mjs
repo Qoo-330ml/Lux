@@ -161,20 +161,20 @@ test("shared horizontal rails hide native scrollbars while preserving horizontal
   assert.match(webkitScrollbarRule, /display:\s*none/);
 });
 
-test("shared horizontal scroll arrows are larger controls with a visible shadow", () => {
+test("shared horizontal scroll arrows use theme-adaptive liquid-glass circles", () => {
   const stylesheet = allStyles;
   const arrowRule = stylesheet.match(/\.lux-horizontal-scroll-arrow\s*\{([^}]*)\}/)?.[1] ?? "";
   const hoverRule = stylesheet.match(/\.lux-horizontal-scroll-arrow:hover\s*\{([^}]*)\}/)?.[1] ?? "";
   const arrowIconRule = stylesheet.match(/\.lux-horizontal-scroll-arrow\s+svg\s*\{([^}]*)\}/)?.[1] ?? "";
 
-  assert.match(arrowRule, /width:\s*48px/);
-  assert.match(arrowRule, /height:\s*48px/);
-  assert.match(arrowRule, /background:\s*rgba\(12,14,18,\.82\)/);
-  assert.match(arrowRule, /box-shadow:\s*0 8px 24px rgba\(0,0,0,\.42\)/);
-  assert.match(arrowRule, /backdrop-filter:\s*blur\(5px\)/);
-  assert.match(arrowIconRule, /width:\s*24px/);
-  assert.match(arrowIconRule, /height:\s*24px/);
-  assert.match(hoverRule, /background:\s*rgba\(12,14,18,\.94\)/);
+  assert.match(arrowRule, /width:\s*42px/);
+  assert.match(arrowRule, /height:\s*42px/);
+  assert.match(arrowRule, /background:\s*var\(--lux-glass-surface-strong\)/);
+  assert.match(arrowRule, /box-shadow:\s*0 10px 26px rgba\(0,0,0,\.22\)/);
+  assert.match(arrowRule, /backdrop-filter:\s*blur\(22px\)/);
+  assert.match(arrowIconRule, /width:\s*20px/);
+  assert.match(arrowIconRule, /height:\s*20px/);
+  assert.match(hoverRule, /scale\(1\.06\)/);
 });
 
 test("media cast has no separator line", () => {

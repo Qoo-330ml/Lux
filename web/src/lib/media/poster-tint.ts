@@ -21,8 +21,8 @@ export interface PosterTintBlend {
   dragging: boolean;
 }
 
-const DARK_BG: LuxRgb = { r: 5 / 255, g: 5 / 255, b: 6 / 255 };
-const LIGHT_BG: LuxRgb = { r: 244 / 255, g: 243 / 255, b: 241 / 255 };
+const DARK_BG: LuxRgb = { r: 0, g: 0, b: 0 };
+const LIGHT_BG: LuxRgb = { r: 1, g: 1, b: 1 };
 const SAMPLE_SIDE = 32;
 const HUE_BUCKETS = 12;
 const DARK_FLOOR = 0.06;

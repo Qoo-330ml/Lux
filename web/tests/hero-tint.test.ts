@@ -79,26 +79,26 @@ describe("sampleVividTintFromPixels", () => {
 describe("resolveHeroTintPalette", () => {
   it("falls back to the plain theme background when no tint is sampled", () => {
     const dark = resolveHeroTintPalette(undefined, "dark");
-    expect(rgbToHex(dark.top)).toBe("#050506");
-    expect(rgbToHex(dark.bottom)).toBe("#050506");
-    expect(rgbToHex(dark.glow)).toBe("#050506");
+    expect(rgbToHex(dark.top)).toBe("#000000");
+    expect(rgbToHex(dark.bottom)).toBe("#000000");
+    expect(rgbToHex(dark.glow)).toBe("#000000");
 
     const light = resolveHeroTintPalette(undefined, "light");
-    expect(rgbToHex(light.top)).toBe("#f4f3f1");
-    expect(rgbToHex(light.bottom)).toBe("#f4f3f1");
-    expect(rgbToHex(light.glow)).toBe("#f4f3f1");
+    expect(rgbToHex(light.top)).toBe("#ffffff");
+    expect(rgbToHex(light.bottom)).toBe("#ffffff");
+    expect(rgbToHex(light.glow)).toBe("#ffffff");
   });
 
   it("clamps bright tints in dark mode and lifts dark tints in light mode for readable text", () => {
     const brightYellow: LuxRgb = { r: 1, g: 0.96, b: 0.2 };
     const darkPalette = resolveHeroTintPalette(brightYellow, "dark");
-    // 50% of clamped (luma <= 0.6) mixed with #050506 stays comfortably dark for white copy
+    // 50% of clamped (luma <= 0.6) mixed with #000000 stays comfortably dark for white copy
     expect(luma(darkPalette.top)).toBeLessThanOrEqual(0.32);
     expect(luma(darkPalette.bottom)).toBeLessThan(luma(darkPalette.top));
 
     const deepNavy: LuxRgb = { r: 0.04, g: 0.08, b: 0.2 };
     const lightPalette = resolveHeroTintPalette(deepNavy, "light");
-    // Lifted to >= 0.5 luma before 34% mix into #f4f3f1 -> stays light for dark copy
+    // Lifted to >= 0.5 luma before 34% mix into #ffffff -> stays light for dark copy
     expect(luma(lightPalette.top)).toBeGreaterThanOrEqual(0.78);
     expect(luma(lightPalette.bottom)).toBeGreaterThan(luma(lightPalette.top));
   });

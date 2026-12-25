@@ -52,7 +52,8 @@ function composedBadgeBackground(rule: string) {
 
 describe("light theme contrast", () => {
   it("keeps home content text readable on the light tinted background", () => {
-    expect(lightThemeRootRule()).toContain("--lux-hero-tint-top: #f4f3f1");
+    expect(lightThemeRootRule()).toContain("--lux-hero-tint-top: #ffffff");
+    expect(lightThemeRootRule()).toContain("--lux-bg: #ffffff");
     expect(lightThemeRule(".lux-home-content")).toContain("background: transparent");
     expect(lightThemeRule(".lux-section-heading h2")).toContain("color: var(--lux-text)");
     expect(lightThemeRule(".lux-library-card strong")).toContain("color: var(--lux-text)");
@@ -65,8 +66,8 @@ describe("light theme contrast", () => {
     expect(lightThemeRule(".lux-hero-overlay")).not.toContain("rgba(0,0,0");
     expect(lightThemeRule(".lux-hero-title")).toContain("color: var(--lux-text)");
     expect(lightThemeRule(".lux-hero-copy p")).toContain("color: var(--lux-muted)");
-    expect(lightThemeRule(".lux-app.is-home-route .lux-header::before")).toContain("rgba(244,243,241");
-    expect(lightThemeRule(".lux-header::before")).toContain("rgba(244,243,241");
+    expect(lightThemeRule(".lux-app.is-home-route .lux-header::before")).toContain("rgba(255,255,255");
+    expect(lightThemeRule(".lux-header::before")).toContain("rgba(255,255,255");
   });
 
   it("uses light surfaces and dark text throughout the admin dashboard", () => {
@@ -144,7 +145,8 @@ describe("light theme contrast", () => {
     for (const token of ["--lux-status-danger", "--lux-status-success", "--lux-status-warning", "--lux-status-active", "--lux-status-info"]) {
       const color = lightStatusColor(token);
       expect(color, `${token} should be defined in the light theme`).toMatch(/^#[\da-f]{6}$/i);
-      expect(contrastRatio(color, "#f4f3f1"), `${token} should meet 4.5:1 on the light surface`).toBeGreaterThanOrEqual(4.5);
+      expect(contrastRatio(color, "#ffffff"), `${token} should meet 4.5:1 on pure white editorial canvas`).toBeGreaterThanOrEqual(4.5);
+      expect(contrastRatio(color, "#f2f2f7"), `${token} should meet 4.5:1 on grouped light surface`).toBeGreaterThanOrEqual(4.5);
     }
     expect(lightThemeRule(".lux-error-copy")).toContain("color: var(--lux-status-danger)");
     expect(lightThemeRule(".lux-success-copy")).toContain("color: var(--lux-status-success)");
@@ -163,8 +165,8 @@ describe("light theme contrast", () => {
   });
 
   it("keeps dialog copy, plugin controls, and admin statuses theme-aware", () => {
-    expect(cssRule(":root")).toContain("--lux-status-success: #9bdcb3");
-    expect(cssRule(":root")).toContain("--lux-status-danger: #f3a6a6");
+    expect(cssRule(":root")).toContain("--lux-status-success: #30d158");
+    expect(cssRule(":root")).toContain("--lux-status-danger: #ff6961");
     expect(cssRule(":root")).toContain("--lux-danger: var(--lux-status-danger)");
     expect(cssRule(":root")).toContain("--lux-success: var(--lux-status-success)");
 
@@ -231,7 +233,7 @@ describe("light theme contrast", () => {
 
   it("uses dark focus rings on light surfaces while retaining the player ring", () => {
     expect(cssRule(":root")).toContain("--lux-focus-ring: #fff");
-    expect(lightThemeRootRule()).toContain("--lux-focus-ring: #25252a");
+    expect(lightThemeRootRule()).toContain("--lux-focus-ring: #1d1d1f");
     expect(cssRule(":focus-visible")).toContain("outline: 2px solid var(--lux-focus-ring)");
     expect(lightThemeRule(".lux-library-strategy-toggle input:focus-visible + span + i")).toContain("outline: 2px solid var(--lux-focus-ring)");
     expect(lightThemeRule(".lux-thumbnail-scraping-mode input:focus-visible + span")).toContain("outline: 2px solid var(--lux-focus-ring)");
