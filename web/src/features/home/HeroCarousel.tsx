@@ -279,7 +279,7 @@ export const HeroCarousel = memo(function HeroCarousel({
 
     const now = event.timeStamp || Date.now();
     const dt = now - tracker.lastTime;
-    if (dt > 0) {
+    if (dt >= 8) {
       tracker.velocity = (event.clientX - tracker.lastX) / dt;
       tracker.lastX = event.clientX;
       tracker.lastTime = now;
@@ -303,8 +303,10 @@ export const HeroCarousel = memo(function HeroCarousel({
 
     const deltaX = event.clientX - tracker.startX;
     const deltaY = event.clientY - tracker.startY;
+    const now = event.timeStamp || Date.now();
+    const effectiveVelocity = now - tracker.lastTime > 100 ? 0 : tracker.velocity;
     const isHorizontal = tracker.lock === "horizontal" || shouldLockHorizontalDrag(deltaX, deltaY) === "horizontal";
-    const committed = isHorizontal && shouldCommitSeamSwipe(deltaX, tracker.width, tracker.velocity);
+    const committed = isHorizontal && shouldCommitSeamSwipe(deltaX, tracker.width, effectiveVelocity);
     setDragSeam(null);
 
     if (committed) {

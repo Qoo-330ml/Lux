@@ -216,12 +216,16 @@ describe("HeroCarousel seam-wipe interaction", () => {
       dispatchPointer(hero, "pointerup", { clientX: 405, clientY: 280 });
     });
 
-    // Small horizontal nudge below threshold snaps back to slide 1
+    // Small horizontal nudge below threshold enters drag mode and snaps back to slide 1
     act(() => {
       dispatchPointer(hero, "pointerdown", { clientX: 400, clientY: 200 });
-      dispatchPointer(hero, "pointermove", { clientX: 374, clientY: 202 });
-      dispatchPointer(hero, "pointerup", { clientX: 374, clientY: 202 });
+      dispatchPointer(hero, "pointermove", { clientX: 384, clientY: 202 });
     });
+    expect(hero.classList.contains("is-dragging")).toBe(true);
+    act(() => {
+      dispatchPointer(hero, "pointerup", { clientX: 384, clientY: 202 });
+    });
+    expect(hero.classList.contains("is-dragging")).toBe(false);
     expect(hero.querySelector(".lux-hero-title")?.textContent).toContain("沙丘");
   });
 
