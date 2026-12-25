@@ -8,9 +8,9 @@
 .lux-notification-section { display: grid; gap: 10px; min-width: 0; padding: 0 0 16px; border: 0; border-bottom: 1px solid var(--lux-line-soft); }
 .lux-notification-section legend { margin-bottom: 2px; color: var(--lux-text); font-size: .86rem; font-weight: 600; }
 .lux-notification-form label, .lux-notification-edit-form label { display: grid; gap: 7px; color: var(--lux-muted); font-size: .74rem; }
-.lux-notification-form input:not([type="checkbox"]):not([type="radio"]), .lux-notification-form select, .lux-notification-form textarea, .lux-notification-edit-form input:not([type="checkbox"]):not([type="radio"]), .lux-notification-edit-form select, .lux-notification-edit-form textarea { min-width: 0; min-height: 42px; padding: 0 var(--lux-control-padding-x); border: 1px solid var(--lux-hairline); border-radius: 11px; outline: 0; color: var(--lux-text); background: var(--lux-input-bg); transition: border-color .16s ease, box-shadow .16s ease; }
-.lux-notification-form textarea, .lux-notification-edit-form textarea { min-height: 180px; padding-block: 10px; resize: vertical; font: inherit; line-height: 1.45; }
-.lux-notification-form input:not([type="checkbox"]):not([type="radio"]):focus, .lux-notification-form select:focus, .lux-notification-form textarea:focus, .lux-notification-edit-form input:not([type="checkbox"]):not([type="radio"]):focus, .lux-notification-edit-form select:focus, .lux-notification-edit-form textarea:focus { border-color: var(--lux-accent); box-shadow: 0 0 0 3px color-mix(in srgb, var(--lux-accent) 18%, transparent); }
+.lux-notification-form input:not([type="checkbox"]):not([type="radio"]), .lux-notification-form select, .lux-notification-form textarea, .lux-notification-edit-form input:not([type="checkbox"]):not([type="radio"]), .lux-notification-edit-form select, .lux-notification-edit-form textarea { min-width: 0; min-height: 40px; padding: 0 var(--lux-control-padding-x); border: 0; border-radius: 10px; outline: 0; color: var(--lux-text); background: var(--lux-bg-pill); font-size: .82rem; transition: background .16s ease, box-shadow .16s ease; }
+.lux-notification-form textarea, .lux-notification-edit-form textarea { min-height: 160px; padding-block: 10px; resize: vertical; font: inherit; line-height: 1.45; }
+.lux-notification-form input:not([type="checkbox"]):not([type="radio"]):focus, .lux-notification-form select:focus, .lux-notification-form textarea:focus, .lux-notification-edit-form input:not([type="checkbox"]):not([type="radio"]):focus, .lux-notification-edit-form select:focus, .lux-notification-edit-form textarea:focus { background: var(--lux-canvas-card); box-shadow: 0 0 0 2px color-mix(in srgb, var(--lux-accent) 44%, transparent); }
 .lux-notification-form > button { justify-self: start; }
 .lux-notification-events { min-width: 0; padding: 0; border: 0; }
 .lux-notification-events legend { margin-bottom: 9px; color: var(--lux-muted); font-size: .74rem; }
@@ -296,11 +296,11 @@
 /* 状态页与弹窗 */
 .lux-admin-state { display: grid; place-items: center; gap: 10px; min-height: 240px; color: var(--lux-muted); text-align: center; }
 .lux-admin-state p { margin: 0; }
-.lux-notification-secret-backdrop { position: fixed; z-index: 20; inset: 0; display: grid; place-items: center; padding: max(20px, env(safe-area-inset-top)) max(20px, env(safe-area-inset-right)) max(20px, env(safe-area-inset-bottom)) max(20px, env(safe-area-inset-left)); overflow-y: auto; background: rgba(0,0,0,.62); }
+.lux-notification-secret-backdrop { position: fixed; z-index: 80; inset: 0; display: grid; place-items: center; padding: max(20px, env(safe-area-inset-top)) max(20px, env(safe-area-inset-right)) max(20px, env(safe-area-inset-bottom)) max(20px, env(safe-area-inset-left)); overflow-y: auto; background: rgba(0,0,0,.62); }
 .lux-notification-secret { width: min(560px, 100%); max-height: calc(100vh - 40px); max-height: calc(100dvh - env(safe-area-inset-top) - env(safe-area-inset-bottom) - 40px); overflow-y: auto; padding: 24px; border: 1px solid var(--lux-glass-border); border-radius: var(--lux-radius-xl); background: var(--lux-canvas-card); box-shadow: 0 24px 64px rgba(0,0,0,.38); }
 .lux-notification-secret code { display: block; overflow-wrap: anywhere; padding: 14px; border: 1px solid var(--lux-hairline); border-radius: 11px; color: var(--lux-text); background: var(--lux-surface-tint); font-size: .82rem; }
 .lux-notification-secret-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 16px; }
-.lux-notification-dialog-backdrop { position: fixed; z-index: 20; inset: 0; display: grid; place-items: center; padding: max(24px, env(safe-area-inset-top)) max(24px, env(safe-area-inset-right)) max(24px, env(safe-area-inset-bottom)) max(24px, env(safe-area-inset-left)); background: rgba(0, 0, 0, .62); backdrop-filter: blur(12px); -webkit-backdrop-filter: blur(12px); }
+.lux-notification-dialog-backdrop { position: fixed; z-index: 80; inset: 0; display: grid; place-items: center; padding: max(24px, env(safe-area-inset-top)) max(24px, env(safe-area-inset-right)) max(24px, env(safe-area-inset-bottom)) max(24px, env(safe-area-inset-left)); background: rgba(0, 0, 0, .62); backdrop-filter: blur(12px); -webkit-backdrop-filter: blur(12px); }
 .lux-notification-dialog { width: min(100%, 760px); max-height: calc(100vh - 48px); max-height: calc(100dvh - env(safe-area-inset-top) - env(safe-area-inset-bottom) - 48px); overflow-y: auto; padding: 26px; border: 1px solid var(--lux-glass-border); border-radius: var(--lux-radius-xl); color: var(--lux-text); background: var(--lux-canvas-card); box-shadow: 0 28px 80px rgba(0, 0, 0, .46); }
 .lux-notification-dialog-heading { display: flex; align-items: flex-start; justify-content: space-between; gap: 18px; margin-bottom: 24px; }
 .lux-notification-dialog-heading h2 { margin: 9px 0 0; color: var(--lux-text); font-size: 1.25rem; }
@@ -342,6 +342,8 @@
 }
 
 @media (max-width: 720px) {
+  .lux-notifications-heading { flex-direction: row; flex-wrap: nowrap; align-items: flex-start; justify-content: space-between; }
+  .lux-notifications-heading > .lux-admin-panel-icon { flex: 0 0 auto; margin-top: 6px; }
   .lux-notification-stats { grid-template-columns: 1fr; }
   .lux-notification-stat + .lux-notification-stat { border-left: 0; border-top: 1px solid var(--lux-line-soft); }
   .lux-notification-target-grid, .lux-notification-config-grid { grid-template-columns: 1fr; }
@@ -355,8 +357,8 @@
 }
 
 /* 浅色主题适配 */
-html[data-lux-theme="light"] .lux-notification-form input:not([type="checkbox"]):not([type="radio"]), html[data-lux-theme="light"] .lux-notification-edit-form input:not([type="checkbox"]):not([type="radio"]) { color: var(--lux-text); background: var(--lux-input-bg); }
-html[data-lux-theme="light"] .lux-notification-form select, html[data-lux-theme="light"] .lux-notification-form textarea, html[data-lux-theme="light"] .lux-notification-edit-form select, html[data-lux-theme="light"] .lux-notification-edit-form textarea { color: var(--lux-text); background: var(--lux-input-bg); }
+html[data-lux-theme="light"] .lux-notification-form input:not([type="checkbox"]):not([type="radio"]), html[data-lux-theme="light"] .lux-notification-edit-form input:not([type="checkbox"]):not([type="radio"]) { color: var(--lux-text); background: var(--lux-bg-pill); }
+html[data-lux-theme="light"] .lux-notification-form select, html[data-lux-theme="light"] .lux-notification-form textarea, html[data-lux-theme="light"] .lux-notification-edit-form select, html[data-lux-theme="light"] .lux-notification-edit-form textarea { color: var(--lux-text); background: var(--lux-bg-pill); }
 html[data-lux-theme="light"] .lux-notification-stats,
 html[data-lux-theme="light"] .lux-notification-destination-list { background: var(--lux-canvas-card); box-shadow: 0 2px 10px rgba(0, 0, 0, .045), 0 1px 2px rgba(0, 0, 0, .025); }
 html[data-lux-theme="light"] .lux-notification-destination:hover { background: var(--lux-surface-hover); }

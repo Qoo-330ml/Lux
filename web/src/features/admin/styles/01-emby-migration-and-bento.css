@@ -427,7 +427,7 @@
 
 .lux-library-settings-form label, .lux-library-dialog-form label { display: grid; gap: 7px; color: var(--lux-muted); font-size: .75rem; }
 
-.lux-library-dialog-form { display: grid; gap: 16px; padding: 0 24px 24px; }
+.lux-library-dialog-form { display: grid; gap: 16px; padding: 18px 24px 24px; }
 
 .lux-library-create-dialog > .lux-library-dialog-form { min-height: 0; overflow-y: auto; }
 
@@ -473,9 +473,9 @@ html[data-lux-theme="light"] .lux-library-toolbar-button { border-color: var(--l
 
 html[data-lux-theme="light"] .lux-library-toolbar-button:hover { border-color: var(--lux-line); color: var(--lux-text); background: var(--lux-surface-hover); }
 
-html[data-lux-theme="light"][data-lux-accent="silver"] .lux-library-toolbar-button.is-primary { border-color: transparent; color: var(--lux-accent-foreground); background: var(--lux-accent); }
+html[data-lux-theme="light"] .lux-library-toolbar-button.is-primary { border-color: transparent; color: var(--lux-accent-foreground); background: var(--lux-accent); box-shadow: 0 6px 18px color-mix(in srgb, var(--lux-accent) 24%, transparent); }
 
-html[data-lux-theme="light"][data-lux-accent="silver"] .lux-library-toolbar-button.is-primary:hover { background: color-mix(in srgb, var(--lux-accent) 86%, #fff); }
+html[data-lux-theme="light"] .lux-library-toolbar-button.is-primary:hover { border-color: transparent; color: var(--lux-accent-foreground); background: color-mix(in srgb, var(--lux-accent) 88%, #000); }
 
 html[data-lux-theme="light"] .lux-library-strategy-heading h2,
 html[data-lux-theme="light"] .lux-library-strategy-callout strong,

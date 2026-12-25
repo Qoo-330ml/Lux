@@ -109,6 +109,10 @@ html[data-lux-theme="light"] .lux-tc-savebar { box-shadow: 0 10px 30px rgba(0, 0
 @keyframes lux-tc-pulse { 50% { opacity: .3; } }
 @media (prefers-reduced-motion: reduce) { .lux-tc-session-state.is-live i { animation: none; } }
 
+@media (max-width: 900px) {
+  .lux-tc-savebar { bottom: calc(86px + env(safe-area-inset-bottom, 0px)); z-index: 25; }
+}
+
 @media (max-width: 640px) {
   .lux-tc-poster { width: 60px; }
   .lux-tc-tabs { gap: 18px; }

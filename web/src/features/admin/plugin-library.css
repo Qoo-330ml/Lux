@@ -401,7 +401,7 @@
 
 .lux-admin-plugin-dialog-backdrop {
   position: fixed;
-  z-index: 20;
+  z-index: 80;
   inset: 0;
   display: grid;
   place-items: center;

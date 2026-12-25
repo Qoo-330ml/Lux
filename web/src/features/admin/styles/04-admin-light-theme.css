@@ -141,20 +141,20 @@ html[data-lux-theme="light"] .lux-admin-password-row input,
 html[data-lux-theme="light"] .lux-admin-filter-select,
 html[data-lux-theme="light"] .lux-admin-input-with-suffix,
 html[data-lux-theme="light"] .lux-admin-settings-form > label > input[type="url"],
-html[data-lux-theme="light"] .lux-admin-settings-form select { color: var(--lux-text); background: rgba(28,28,34,.035); }
+html[data-lux-theme="light"] .lux-admin-settings-form select { color: var(--lux-text); background: var(--lux-bg-pill); }
 
 html[data-lux-theme="light"] .lux-admin-form input:focus,
 html[data-lux-theme="light"] .lux-admin-form select:focus,
 html[data-lux-theme="light"] .lux-admin-schedule-field input:focus,
-html[data-lux-theme="light"] .lux-admin-root-form input:focus { border-color: rgba(28,28,34,.38); box-shadow: 0 0 0 3px rgba(28,28,34,.06); }
+html[data-lux-theme="light"] .lux-admin-root-form input:focus { background: var(--lux-canvas-card); box-shadow: 0 0 0 2px color-mix(in srgb, var(--lux-accent) 44%, transparent); }
 
 html[data-lux-theme="light"] .lux-admin-form select,
-html[data-lux-theme="light"] .lux-admin-scraper-field select { color: var(--lux-text); background: rgba(28,28,34,.035); }
+html[data-lux-theme="light"] .lux-admin-scraper-field select { color: var(--lux-text); background: var(--lux-bg-pill); }
 
 html[data-lux-theme="light"] .lux-admin-library-page { --lux-library-page-bg: transparent; --lux-library-card-bg: var(--lux-canvas-card); --lux-library-text: var(--lux-text); --lux-library-muted: var(--lux-muted); color-scheme: light; }
 
 html[data-lux-theme="light"] .lux-admin-library-page .lux-library-dialog input,
-html[data-lux-theme="light"] .lux-admin-library-page .lux-library-dialog select { color: var(--lux-text); background: rgba(28,28,34,.035); }
+html[data-lux-theme="light"] .lux-admin-library-page .lux-library-dialog select { color: var(--lux-text); background: var(--lux-bg-pill); }
 
 @media (max-width: 1024px) {
   .lux-bento-card-hero { grid-column: span 6; }

@@ -556,9 +556,11 @@
 
 .lux-library-dialog-section-heading { display: flex; align-items: center; justify-content: space-between; gap: 14px; }
 
-.lux-library-dialog-section-heading h3 { margin: 0; }
+.lux-library-dialog-section-heading h3 { margin: 0 0 2px; font-size: .92rem; font-weight: 660; }
 
-.lux-library-dialog-section-heading > span { color: #88888f; font-size: .71rem; }
+.lux-library-dialog-section-heading span { color: var(--lux-subtle); font-size: .74rem; line-height: 1.4; }
+
+.lux-library-create-root-help { margin: 8px 0 0; color: var(--lux-subtle); font-size: .74rem; line-height: 1.5; }
 
 .lux-library-dialog-icon { display: grid; place-items: center; width: 32px; height: 32px; padding: 0; border: 0; border-radius: 50%; color: var(--lux-muted); background: transparent; }
 

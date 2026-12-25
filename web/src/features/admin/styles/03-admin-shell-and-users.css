@@ -601,9 +601,9 @@ html[data-lux-theme="light"] .lux-admin-job-details { background: rgba(28,28,34,
 
 .lux-admin-library-copy small { margin-top: 6px; color: var(--lux-subtle); font-size: .7rem; }
 
-.lux-admin-library-page .lux-library-dialog input:not([type="checkbox"]):not([type="radio"]), .lux-admin-library-page .lux-library-dialog select { min-height: 40px; padding: 0 var(--lux-control-padding-x); border: 1px solid var(--lux-line-soft); border-radius: 8px; outline: 0; color: var(--lux-text); background: rgba(255,255,255,.05); }
+.lux-admin-library-page .lux-library-dialog input:not([type="checkbox"]):not([type="radio"]), .lux-admin-library-page .lux-library-dialog select { min-height: 40px; padding: 0 var(--lux-control-padding-x); border: 0; border-radius: 10px; outline: 0; color: var(--lux-text); background: var(--lux-bg-pill); font-size: .82rem; transition: background .16s ease, box-shadow .16s ease; }
 
-.lux-admin-library-page .lux-library-dialog input:not([type="checkbox"]):not([type="radio"]):focus, .lux-admin-library-page .lux-library-dialog select:focus { border-color: rgba(255,255,255,.46); box-shadow: 0 0 0 3px rgba(255,255,255,.08); }
+.lux-admin-library-page .lux-library-dialog input:not([type="checkbox"]):not([type="radio"]):focus, .lux-admin-library-page .lux-library-dialog select:focus { background: var(--lux-canvas-card); box-shadow: 0 0 0 2px color-mix(in srgb, var(--lux-accent) 44%, transparent); }
 
 .lux-library-settings-form .lux-admin-toggle { display: flex; color: var(--lux-muted); }
 
