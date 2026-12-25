@@ -93,12 +93,14 @@ export function AvatarEditorSection({
 
   return (
     <div className="lux-account-profile-editor">
-      <div className="lux-settings-avatar lux-settings-avatar-large">
-        {displayedAvatarUrl ? <img src={displayedAvatarUrl} alt={`${displayName} 的头像`} onError={onAvatarImageFailed} /> : <UserRound size={27} />}
-      </div>
-      <div>
-        <strong>头像</strong>
-        <p>使用 JPG、PNG 或 WebP 图片，可调整圆形头像中的取景位置和大小。</p>
+      <div className="lux-account-profile-editor-main">
+        <div className="lux-settings-avatar lux-settings-avatar-large">
+          {displayedAvatarUrl ? <img src={displayedAvatarUrl} alt={`${displayName} 的头像`} onError={onAvatarImageFailed} /> : <UserRound size={27} />}
+        </div>
+        <div className="lux-account-profile-editor-copy">
+          <strong>头像</strong>
+          <p>支持 JPG、PNG 或 WebP 图片，可自由缩放并调整圆形取景位置。</p>
+        </div>
         <div className="lux-account-avatar-actions">
           <label className="lux-upload-button">
             <span>{displayedAvatarUrl ? "更换头像" : "选择头像"}</span>
@@ -111,7 +113,9 @@ export function AvatarEditorSection({
               }}
             />
           </label>
-          <LuxButton tone="secondary" size="compact"
+          <LuxButton
+            tone={pendingAvatarFile && pendingAvatarUrl ? "primary" : "secondary"}
+            size="compact"
             type="button"
             onClick={saveAvatar}
             disabled={!pendingAvatarFile || !pendingAvatarUrl || avatarReading || avatarPreparing || avatarUpload.isPending}
@@ -119,70 +123,70 @@ export function AvatarEditorSection({
             {avatarUpload.isPending ? "保存中…" : avatarPreparing ? "裁切中…" : avatarReading ? "读取中…" : "保存头像"}
           </LuxButton>
         </div>
-        {pendingAvatarUrl ? (
-          <div className="lux-account-avatar-cropper">
-            <div className="lux-avatar-crop-preview" role="img" aria-label="头像裁切预览">
-              <img
-                src={pendingAvatarUrl}
-                alt=""
-                onLoad={(event) => setPendingAvatarDimensions({
-                  width: event.currentTarget.naturalWidth,
-                  height: event.currentTarget.naturalHeight,
-                })}
-                style={cropPreviewStyle}
-              />
-            </div>
-            <div className="lux-avatar-crop-controls">
-              <label>
-                <span>缩放 <output>{avatarCrop.zoom.toFixed(2)}×</output></span>
-                <input
-                  type="range"
-                  aria-label="头像缩放"
-                  min="1"
-                  max="3"
-                  step="0.05"
-                  value={avatarCrop.zoom}
-                  onChange={(event) => setAvatarCrop((current) => ({ ...current, zoom: Number(event.target.value) }))}
-                />
-              </label>
-              <label>
-                <span>水平位置</span>
-                <input
-                  type="range"
-                  aria-label="头像水平位置"
-                  min="-1"
-                  max="1"
-                  step="0.01"
-                  value={avatarCrop.horizontal}
-                  onChange={(event) => setAvatarCrop((current) => ({ ...current, horizontal: Number(event.target.value) }))}
-                />
-              </label>
-              <label>
-                <span>垂直位置</span>
-                <input
-                  type="range"
-                  aria-label="头像垂直位置"
-                  min="-1"
-                  max="1"
-                  step="0.01"
-                  value={avatarCrop.vertical}
-                  onChange={(event) => setAvatarCrop((current) => ({ ...current, vertical: Number(event.target.value) }))}
-                />
-              </label>
-              <button
-                className="lux-avatar-crop-reset"
-                type="button"
-                aria-label="重置头像裁切"
-                onClick={() => setAvatarCrop(DEFAULT_AVATAR_CROP)}
-              >
-                重置
-              </button>
-              <small>保存后会生成透明边缘的圆形头像。</small>
-            </div>
-          </div>
-        ) : null}
-        {avatarNotice ? <p className="lux-account-notice" role="status">{avatarNotice}</p> : null}
       </div>
+      {pendingAvatarUrl ? (
+        <div className="lux-account-avatar-cropper">
+          <div className="lux-avatar-crop-preview" role="img" aria-label="头像裁切预览">
+            <img
+              src={pendingAvatarUrl}
+              alt=""
+              onLoad={(event) => setPendingAvatarDimensions({
+                width: event.currentTarget.naturalWidth,
+                height: event.currentTarget.naturalHeight,
+              })}
+              style={cropPreviewStyle}
+            />
+          </div>
+          <div className="lux-avatar-crop-controls">
+            <label>
+              <span>缩放 <output>{avatarCrop.zoom.toFixed(2)}×</output></span>
+              <input
+                type="range"
+                aria-label="头像缩放"
+                min="1"
+                max="3"
+                step="0.05"
+                value={avatarCrop.zoom}
+                onChange={(event) => setAvatarCrop((current) => ({ ...current, zoom: Number(event.target.value) }))}
+              />
+            </label>
+            <label>
+              <span>水平位置</span>
+              <input
+                type="range"
+                aria-label="头像水平位置"
+                min="-1"
+                max="1"
+                step="0.01"
+                value={avatarCrop.horizontal}
+                onChange={(event) => setAvatarCrop((current) => ({ ...current, horizontal: Number(event.target.value) }))}
+              />
+            </label>
+            <label>
+              <span>垂直位置</span>
+              <input
+                type="range"
+                aria-label="头像垂直位置"
+                min="-1"
+                max="1"
+                step="0.01"
+                value={avatarCrop.vertical}
+                onChange={(event) => setAvatarCrop((current) => ({ ...current, vertical: Number(event.target.value) }))}
+              />
+            </label>
+            <button
+              className="lux-avatar-crop-reset"
+              type="button"
+              aria-label="重置头像裁切"
+              onClick={() => setAvatarCrop(DEFAULT_AVATAR_CROP)}
+            >
+              重置
+            </button>
+            <small>保存后会生成透明边缘的圆形头像。</small>
+          </div>
+        </div>
+      ) : null}
+      {avatarNotice ? <p className="lux-account-notice" role="status">{avatarNotice}</p> : null}
     </div>
   );
 }

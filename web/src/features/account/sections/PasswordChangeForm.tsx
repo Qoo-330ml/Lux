@@ -38,14 +38,22 @@ export function PasswordChangeForm({ usernameNormalized }: { usernameNormalized:
   return (
     <form className="lux-password-panel" onSubmit={submitPasswordChange}>
       <LuxTextField className="lux-visually-hidden" type="text" value={usernameNormalized} readOnly autoComplete="username" tabIndex={-1} aria-hidden="true" />
-      <div className="lux-setting-block-heading"><div><strong>修改密码</strong><p>使用一个没有在其他服务重复使用的新密码。</p></div><ShieldCheck size={18} aria-hidden="true" /></div>
+      <div className="lux-setting-block-heading">
+        <div>
+          <strong>修改密码</strong>
+          <p>使用一个没有在其他服务重复使用的新密码。</p>
+        </div>
+        <span className="lux-password-badge" aria-hidden="true"><ShieldCheck size={15} />账户安全</span>
+      </div>
       <div className="lux-setting-form-grid lux-password-grid">
         <label className="lux-setting-field"><span>当前密码</span><LuxTextField type="password" value={currentPassword} onChange={(event) => setCurrentPassword(event.target.value)} autoComplete="current-password" placeholder="输入当前密码" required /></label>
         <label className="lux-setting-field"><span>新密码</span><LuxTextField type="password" value={newPassword} onChange={(event) => setNewPassword(event.target.value)} autoComplete="new-password" placeholder="输入新密码" required /></label>
         <label className="lux-setting-field"><span>确认新密码</span><LuxTextField type="password" value={confirmPassword} onChange={(event) => setConfirmPassword(event.target.value)} autoComplete="new-password" placeholder="再次输入新密码" required /></label>
       </div>
-      <LuxButton tone="secondary" size="compact" type="submit" disabled={changePassword.isPending}>{changePassword.isPending ? "保存中…" : "修改密码"}</LuxButton>
-      {passwordNotice ? <p className="lux-account-notice" role="status">{passwordNotice}</p> : null}
+      <div className="lux-password-footer">
+        {passwordNotice ? <p className="lux-account-notice" role="status">{passwordNotice}</p> : <span />}
+        <LuxButton tone="secondary" size="compact" type="submit" disabled={changePassword.isPending}>{changePassword.isPending ? "保存中…" : "修改密码"}</LuxButton>
+      </div>
     </form>
   );
 }

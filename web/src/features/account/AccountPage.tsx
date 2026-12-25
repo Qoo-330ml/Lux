@@ -61,7 +61,36 @@ export function AccountPage({ user }: { user: LuxUser }) {
     kind: "pending" | "success" | "error";
     message: string;
   } | null>(null);
+  const [activeSection, setActiveSection] = useState<"appearance" | "home-layout" | "playback" | "account">("appearance");
   const emailVerificationHandled = useRef(false);
+
+  useEffect(() => {
+    if (typeof window === "undefined" || typeof IntersectionObserver === "undefined") return;
+    const sectionIds: Array<"appearance" | "home-layout" | "playback" | "account"> = [
+      "appearance",
+      "home-layout",
+      "playback",
+      "account",
+    ];
+    const elements = sectionIds
+      .map((id) => document.getElementById(id))
+      .filter((element): element is HTMLElement => Boolean(element));
+    if (!elements.length) return;
+
+    const observer = new IntersectionObserver(
+      (entries) => {
+        const visible = entries
+          .filter((entry) => entry.isIntersecting)
+          .sort((a, b) => a.boundingClientRect.top - b.boundingClientRect.top)[0];
+        if (visible?.target.id) {
+          setActiveSection(visible.target.id as "appearance" | "home-layout" | "playback" | "account");
+        }
+      },
+      { rootMargin: "-96px 0px -60% 0px", threshold: 0 },
+    );
+    elements.forEach((element) => observer.observe(element));
+    return () => observer.disconnect();
+  }, []);
 
   useEffect(() => {
     if (playbackSettings.data) setPlayedPercent(String(playbackSettings.data.playedPercent));
@@ -268,23 +297,53 @@ export function AccountPage({ user }: { user: LuxUser }) {
             <div className="lux-settings-avatar" aria-hidden="true">
               {displayedAvatarUrl ? <img src={displayedAvatarUrl} alt="" onError={() => setAvatarImageFailed(true)} /> : initials}
             </div>
-            <div>
-              <strong>{displayName}</strong>
-              <span>{user.usernameNormalized}</span>
+            <div className="lux-account-profile-meta">
+              <div className="lux-account-profile-title">
+                <strong>{displayName}</strong>
+                <span className="lux-account-role-pill">{user.canManageServer ? "管理员" : "成员"}</span>
+              </div>
+              <span className="lux-account-profile-handle">@{user.usernameNormalized}</span>
             </div>
-            <LuxButton tone="secondary" size="compact" className="lux-account-logout-button"
+            <LuxButton
+              tone="secondary"
+              size="compact"
+              className="lux-account-logout-button"
               type="button"
               onClick={() => logout.mutate()}
               disabled={logout.isPending}
             >
-              <LogOut size={15} />{logout.isPending ? "正在退出…" : "退出登录"}
+              <LogOut size={14} />{logout.isPending ? "正在退出…" : "退出登录"}
             </LuxButton>
           </div>
           <nav className="lux-account-settings-nav">
-            <a href="#appearance"><Palette size={16} />外观</a>
-            <a href="#home-layout"><Monitor size={16} />首页排版</a>
-            <a href="#playback"><PlayCircle size={16} />播放</a>
-            <a href="#account"><UserRound size={16} />账户</a>
+            <a
+              href="#appearance"
+              className={activeSection === "appearance" ? "is-active" : undefined}
+              onClick={() => setActiveSection("appearance")}
+            >
+              <Palette size={15} /><span>外观</span>
+            </a>
+            <a
+              href="#home-layout"
+              className={activeSection === "home-layout" ? "is-active" : undefined}
+              onClick={() => setActiveSection("home-layout")}
+            >
+              <Monitor size={15} /><span>首页排版</span>
+            </a>
+            <a
+              href="#playback"
+              className={activeSection === "playback" ? "is-active" : undefined}
+              onClick={() => setActiveSection("playback")}
+            >
+              <PlayCircle size={15} /><span>播放</span>
+            </a>
+            <a
+              href="#account"
+              className={activeSection === "account" ? "is-active" : undefined}
+              onClick={() => setActiveSection("account")}
+            >
+              <UserRound size={15} /><span>账户</span>
+            </a>
           </nav>
         </aside>
 
@@ -463,21 +522,28 @@ export function AccountPage({ user }: { user: LuxUser }) {
               }}
             />
             <div className="lux-setting-divider" />
-            <form className="lux-setting-form-grid lux-account-form-grid" onSubmit={(event) => { event.preventDefault(); setProfileNotice(null); saveProfile.mutate(); }}>
-              <label className="lux-setting-field"><span>显示名称</span><LuxTextField value={profileName} onChange={(event) => setProfileName(event.target.value)} /></label>
-              <label className="lux-setting-field"><span>账号</span><LuxTextField value={user.usernameNormalized} readOnly /></label>
-              <label className="lux-setting-field"><span>邮箱</span><LuxTextField type="email" value={profileEmail} onChange={(event) => setProfileEmail(event.target.value)} autoComplete="email" placeholder="可选" /></label>
-              <div className="lux-setting-field lux-account-profile-save">
-                <span>邮箱状态</span>
-                <small>{emailStatus}</small>
-                {pendingEmail ? <LuxButton tone="secondary" size="compact" type="button" aria-label="重新发送邮箱验证邮件" onClick={() => { setEmailVerificationNotice(null); resendEmailVerification.mutate(); }} disabled={resendEmailVerification.isPending}>{resendEmailVerification.isPending ? "正在发送…" : "重新发送验证邮件"}</LuxButton> : null}
-                <LuxButton tone="secondary" size="compact" type="submit" disabled={saveProfile.isPending || accountProfile.isPending}>{saveProfile.isPending ? "保存中…" : "保存资料"}</LuxButton>
+            <form className="lux-account-form-grid lux-account-profile-form" onSubmit={(event) => { event.preventDefault(); setProfileNotice(null); saveProfile.mutate(); }}>
+              <div className="lux-setting-form-grid lux-account-fields-grid">
+                <label className="lux-setting-field"><span>显示名称</span><LuxTextField value={profileName} onChange={(event) => setProfileName(event.target.value)} /></label>
+                <label className="lux-setting-field"><span>账号</span><LuxTextField value={user.usernameNormalized} readOnly /></label>
+                <label className="lux-setting-field lux-account-email-field"><span>邮箱</span><LuxTextField type="email" value={profileEmail} onChange={(event) => setProfileEmail(event.target.value)} autoComplete="email" placeholder="可选" /></label>
+              </div>
+              <div className="lux-account-profile-save">
+                <div className="lux-account-email-status">
+                  <span className={accountProfile.data?.user.emailVerifiedAt ? "lux-account-status-dot is-verified" : "lux-account-status-dot"} aria-hidden="true" />
+                  <small>{emailStatus}</small>
+                </div>
+                <div className="lux-account-profile-save-actions">
+                  {pendingEmail ? <LuxButton tone="secondary" size="compact" type="button" aria-label="重新发送邮箱验证邮件" onClick={() => { setEmailVerificationNotice(null); resendEmailVerification.mutate(); }} disabled={resendEmailVerification.isPending}>{resendEmailVerification.isPending ? "正在发送…" : "重新发送验证邮件"}</LuxButton> : null}
+                  <LuxButton tone="primary" size="compact" type="submit" disabled={saveProfile.isPending || accountProfile.isPending}>{saveProfile.isPending ? "保存中…" : "保存资料"}</LuxButton>
+                </div>
               </div>
             </form>
             {accountProfile.error ? <p className="lux-error-copy" role="alert">账户资料读取失败：{accountProfile.error.message}</p> : null}
             {profileNotice ? <p className={saveProfile.error ? "lux-error-copy" : "lux-account-notice"} role={saveProfile.error ? "alert" : "status"}>{profileNotice}</p> : null}
             {emailVerificationNotice ? <p className={emailVerificationNotice.kind === "error" ? "lux-error-copy" : "lux-account-notice"} role={emailVerificationNotice.kind === "error" ? "alert" : "status"}>{emailVerificationNotice.message}</p> : null}
             {resendEmailVerification.isPending ? <p className="lux-account-notice" role="status">正在发送验证邮件…</p> : null}
+            <div className="lux-setting-divider" />
             <PasswordChangeForm usernameNormalized={user.usernameNormalized} />
           </SettingsSection>
 

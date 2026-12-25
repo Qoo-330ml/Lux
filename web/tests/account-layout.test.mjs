@@ -1,22 +1,22 @@
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
 import test from "node:test";
 import { stylesheet as allStyles } from "./style-source.mjs";
 
 const stylesheet = allStyles;
-const accountStyles = stylesheet.slice(stylesheet.indexOf("/* Account settings */"));
+const accountStyles = stylesheet.slice(stylesheet.indexOf("/* Account settings"));
 
-test("account settings uses the prototype editorial layout with a compact left sidebar", () => {
-  const pageRule = stylesheet.match(/\.lux-account-page-heading\s*\{([^}]*)\}/)?.[1] ?? "";
-  const settingsGridRule = stylesheet.match(/\.lux-account-settings-grid\s*\{([^}]*)\}/)?.[1] ?? "";
-  const sidebarRule = stylesheet.match(/\.lux-account-settings-sidebar\s*\{([^}]*)\}/)?.[1] ?? "";
+test("account settings uses single-column Apple Settings layout without nested sidebar", () => {
+  const pageRule = accountStyles.match(/\.lux-account-page\s*\{([^}]*)\}/)?.[1] ?? "";
+  const headingRule = accountStyles.match(/\.lux-account-page-heading\s*\{([^}]*)\}/)?.[1] ?? "";
+  const settingsGridRule = accountStyles.match(/\.lux-account-settings-grid\s*\{([^}]*)\}/)?.[1] ?? "";
+  const sidebarRule = accountStyles.match(/\.lux-account-settings-sidebar\s*\{([^}]*)\}/)?.[1] ?? "";
 
-  assert.match(pageRule, /border-bottom:\s*1px solid var\(--lux-hairline\)/);
-  assert.match(settingsGridRule, /grid-template-columns:\s*208px\s+minmax\(0,\s*1fr\)/);
+  assert.match(pageRule, /max-width:\s*920px/);
+  assert.match(headingRule, /border-bottom:\s*1px solid var\(--lux-hairline\)/);
+  assert.match(settingsGridRule, /grid-template-columns:\s*minmax\(0,\s*1fr\)/);
   assert.match(settingsGridRule, /transform:\s*none/);
   assert.match(sidebarRule, /transform:\s*none/);
-  assert.doesNotMatch(settingsGridRule, /minmax\(0,\s*760px\)/);
-  assert.doesNotMatch(settingsGridRule, /justify-content:\s*center/);
+  assert.doesNotMatch(settingsGridRule, /208px/);
 });
 
 test("account settings sections use Apple Settings Inset Grouped rounded cards", () => {
@@ -30,18 +30,16 @@ test("account settings sections use Apple Settings Inset Grouped rounded cards",
   assert.match(accountStyles, /html\[data-lux-theme="light"\]\s+\.lux-account-settings-section[\s\S]*?\{[^}]*box-shadow:/);
 });
 
-test("account settings keeps the sidebar left and sync status aligned across the page surface", () => {
-  const pageRule = accountStyles.match(/\.lux-account-page\s*\{([^}]*)\}/)?.[1] ?? "";
+test("account settings keeps editorial heading scale and sticky segmented pill nav", () => {
   const headingRule = accountStyles.match(/\.lux-account-page-heading\s*\{([^}]*)\}/)?.[1] ?? "";
   const headingTitleRule = accountStyles.match(/\.lux-account-page-heading h1\s*\{([^}]*)\}/)?.[1] ?? "";
-  const sidebarRule = accountStyles.match(/\.lux-account-settings-sidebar\s*\{([^}]*)\}/)?.[1] ?? "";
+  const navRule = accountStyles.match(/\.lux-account-settings-nav\s*\{([^}]*)\}/)?.[1] ?? "";
   const mobileSidebarRule = accountStyles.match(/@media \(max-width: 900px\) \{[\s\S]*?\.lux-account-settings-sidebar\s*\{([^}]*)\}/)?.[1] ?? "";
   const mobileGridRule = accountStyles.match(/@media \(max-width: 900px\) \{\s*\.lux-account-settings-grid\s*\{([^}]*)\}/)?.[1] ?? "";
 
-  assert.match(pageRule, /--lux-account-settings-gap:\s*28px/);
   assert.match(headingRule, /margin-right:\s*0/);
   assert.match(headingTitleRule, /font-size:\s*clamp\(1\.85rem,\s*2\.8vw,\s*2\.125rem\)/);
-  assert.match(sidebarRule, /transform:\s*none/);
+  assert.match(navRule, /border-radius:\s*999px/);
   assert.match(mobileGridRule, /transform:\s*none/);
   assert.match(mobileSidebarRule, /transform:\s*none/);
 });

@@ -6,16 +6,24 @@ export function SettingsSection({
   id,
   icon,
   title,
+  description,
   children,
 }: {
   id: string;
   icon: ReactNode;
   title: string;
+  description?: string;
   children: ReactNode;
 }) {
   return (
     <section id={id} className="lux-account-settings-section">
-      <div className="lux-account-settings-section-heading"><span className="lux-account-section-icon">{icon}</span><h2>{title}</h2></div>
+      <div className="lux-account-settings-section-heading">
+        <span className="lux-account-section-icon" aria-hidden="true">{icon}</span>
+        <div>
+          <h2>{title}</h2>
+          {description ? <p>{description}</p> : null}
+        </div>
+      </div>
       <div className="lux-account-settings-section-body">{children}</div>
     </section>
   );
@@ -57,10 +65,18 @@ export function AccentOption({
   onSelect: () => void;
 }) {
   return (
-    <button className={`lux-accent-option is-${color}${selected ? " is-selected" : ""}`} type="button" aria-label={`选择强调色 ${label}`} aria-pressed={selected} disabled={disabled} onClick={onSelect}>
-      <span className="lux-accent-swatch" aria-hidden="true" />
+    <button
+      className={`lux-accent-option is-${color}${selected ? " is-selected" : ""}`}
+      type="button"
+      aria-label={`选择强调色 ${label}`}
+      aria-pressed={selected}
+      disabled={disabled}
+      onClick={onSelect}
+    >
+      <span className="lux-accent-swatch" aria-hidden="true">
+        {selected ? <Check size={10} strokeWidth={3} aria-hidden="true" /> : null}
+      </span>
       <span>{label}</span>
-      {selected ? <Check size={12} aria-hidden="true" /> : null}
     </button>
   );
 }
