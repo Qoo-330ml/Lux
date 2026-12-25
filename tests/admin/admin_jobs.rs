@@ -2,6 +2,7 @@
 //! streams. Moved here from `admin_events.rs` when LUX-897 deleted that module's
 //! SSE cases; the assertions are unchanged.
 
+use crate::test_http::cookie_value;
 use luxd::{
     api::{AppState, app_with_state},
     application::{libraries::LibraryService, setup::SetupService},
@@ -10,22 +11,9 @@ use luxd::{
     library::LibraryKind,
     storage::Database,
 };
-use reqwest::header::{COOKIE, SET_COOKIE};
+use reqwest::header::COOKIE;
 use serde_json::json;
 use tokio::net::TcpListener;
-
-fn cookie_value(headers: &reqwest::header::HeaderMap, name: &str) -> String {
-    headers
-        .get_all(SET_COOKIE)
-        .iter()
-        .filter_map(|value| value.to_str().ok())
-        .find_map(|value| {
-            let (pair, _) = value.split_once(';')?;
-            let (cookie_name, cookie_value) = pair.split_once('=')?;
-            (cookie_name == name).then(|| cookie_value.to_owned())
-        })
-        .expect("expected cookie")
-}
 
 #[tokio::test]
 async fn admin_scan_job_endpoints_expose_media_progress_without_changing_file_counts()

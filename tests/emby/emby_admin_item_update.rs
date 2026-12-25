@@ -7,6 +7,7 @@
 //! `GET /Sessions` and `POST /Sessions/{Id}/Playing/Stop` follow the same capability, so a
 //! manager-only user sees and stops every session while a plain user sees only their own.
 
+use crate::test_http::emby_public_id;
 use luxd::{
     api::{AppState, app_with_state},
     application::{libraries::LibraryService, scanner::LibraryScanner, setup::SetupService},
@@ -48,12 +49,6 @@ struct Fixture {
     series_directory: PathBuf,
     _server: AbortOnDrop,
     _temp: tempfile::TempDir,
-}
-
-fn emby_public_id(id: &str) -> String {
-    uuid::Uuid::parse_str(id)
-        .map(|uuid| uuid.as_u128().to_string())
-        .unwrap_or_else(|_| id.to_owned())
 }
 
 fn test_client() -> reqwest::Client {

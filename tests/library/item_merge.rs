@@ -1,3 +1,4 @@
+use crate::test_http::cookie_value;
 use std::time::Duration;
 
 use luxd::{
@@ -8,26 +9,10 @@ use luxd::{
     library::LibraryKind,
     storage::Database,
 };
-use reqwest::{
-    StatusCode,
-    header::{COOKIE, SET_COOKIE},
-};
+use reqwest::{StatusCode, header::COOKIE};
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
 use uuid::Uuid;
-
-fn cookie_value(headers: &reqwest::header::HeaderMap, name: &str) -> String {
-    headers
-        .get_all(SET_COOKIE)
-        .iter()
-        .filter_map(|value| value.to_str().ok())
-        .find_map(|value| {
-            let (pair, _) = value.split_once(';')?;
-            let (cookie_name, cookie_value) = pair.split_once('=')?;
-            (cookie_name == name).then(|| cookie_value.to_owned())
-        })
-        .expect("expected cookie")
-}
 
 #[derive(Default)]
 struct ItemHierarchy<'a> {

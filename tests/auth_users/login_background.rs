@@ -1,3 +1,4 @@
+use crate::test_http::{cookie_value, emby_public_id};
 use image::{DynamicImage, ImageFormat, Rgba};
 use luxd::{
     api::{AppState, app_with_state},
@@ -11,7 +12,7 @@ use luxd::{
     library::LibraryKind,
     storage::Database,
 };
-use reqwest::header::{COOKIE, SET_COOKIE};
+use reqwest::header::COOKIE;
 use serde_json::{Value, json};
 use std::{
     collections::BTreeSet,
@@ -20,26 +21,6 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use tokio::net::TcpListener;
-use uuid::Uuid;
-
-fn emby_public_id(id: &str) -> String {
-    Uuid::parse_str(id)
-        .map(|uuid| uuid.as_u128().to_string())
-        .unwrap_or_else(|_| id.to_owned())
-}
-
-fn cookie_value(headers: &reqwest::header::HeaderMap, name: &str) -> String {
-    headers
-        .get_all(SET_COOKIE)
-        .iter()
-        .filter_map(|value| value.to_str().ok())
-        .find_map(|value| {
-            let (pair, _) = value.split_once(';')?;
-            let (cookie_name, cookie_value) = pair.split_once('=')?;
-            (cookie_name == name).then(|| cookie_value.to_owned())
-        })
-        .expect("expected cookie")
-}
 
 #[test]
 fn login_background_plugin_source_requires_a_valid_plugin_id() {

@@ -1,3 +1,4 @@
+use crate::test_http::{cookie_value, emby_public_id};
 use luxd::{
     api::{AppState, app_with_state},
     application::{
@@ -28,12 +29,6 @@ const PNG_1X1: &[u8] = &[
     0x05, 0x00, 0x01, 0x0d, 0x0a, 0x2d, 0xb4, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae,
     0x42, 0x60, 0x82,
 ];
-
-fn emby_public_id(id: &str) -> String {
-    uuid::Uuid::parse_str(id)
-        .map(|uuid| uuid.as_u128().to_string())
-        .unwrap_or_else(|_| id.to_owned())
-}
 
 /// "Recently added" must follow the newest available episode of a series: an episode added to an
 /// older show moves that show back to the top of the library page in the Lux list and in Emby.
@@ -2901,19 +2896,6 @@ async fn library_grid_card_page_keeps_the_full_page_streams()
 
     database.close().await;
     Ok(())
-}
-
-fn cookie_value(headers: &reqwest::header::HeaderMap, name: &str) -> String {
-    headers
-        .get_all(SET_COOKIE)
-        .iter()
-        .filter_map(|value| value.to_str().ok())
-        .find_map(|value| {
-            let (pair, _) = value.split_once(';')?;
-            let (cookie_name, cookie_value) = pair.split_once('=')?;
-            (cookie_name == name).then(|| cookie_value.to_owned())
-        })
-        .expect("expected cookie")
 }
 
 #[tokio::test]

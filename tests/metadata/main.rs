@@ -1,3 +1,6 @@
+#[path = "../common/http.rs"]
+mod test_http;
+
 #[path = "../common/mod.rs"]
 mod common;
 mod identification;

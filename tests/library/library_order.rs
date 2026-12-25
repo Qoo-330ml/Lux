@@ -1,3 +1,4 @@
+use crate::test_http::{cookie_value, emby_public_id};
 use luxd::{
     api::{AppState, app_with_state},
     application::{libraries::LibraryService, setup::SetupService},
@@ -6,28 +7,9 @@ use luxd::{
     library::LibraryKind,
     storage::Database,
 };
-use reqwest::header::{AUTHORIZATION, COOKIE, SET_COOKIE};
+use reqwest::header::{AUTHORIZATION, COOKIE};
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
-
-fn emby_public_id(id: &str) -> String {
-    uuid::Uuid::parse_str(id)
-        .map(|uuid| uuid.as_u128().to_string())
-        .unwrap_or_else(|_| id.to_owned())
-}
-
-fn cookie_value(headers: &reqwest::header::HeaderMap, name: &str) -> String {
-    headers
-        .get_all(SET_COOKIE)
-        .iter()
-        .filter_map(|value| value.to_str().ok())
-        .find_map(|value| {
-            let (pair, _) = value.split_once(';')?;
-            let (cookie_name, cookie_value) = pair.split_once('=')?;
-            (cookie_name == name).then(|| cookie_value.to_owned())
-        })
-        .expect("expected cookie")
-}
 
 #[tokio::test]
 async fn library_order_is_persisted_and_used_by_web_and_emby_views()

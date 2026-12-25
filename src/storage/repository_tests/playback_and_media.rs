@@ -1,49 +1,10 @@
 #![allow(unused_imports)]
 use super::super::*;
 use super::*;
-use crate::domain::content_restrictions::ContentRestrictionIndexProjection;
-use crate::{
-    application::{
-        access::MediaAccessService,
-        candidates::MetadataCandidateService,
-        catalog::CatalogService,
-        libraries::LibraryService,
-        metadata::MetadataEnricher,
-        scanner::{LibraryScanner, ScanJobService},
-        setup::SetupService,
-    },
-    config::{Config, DatabaseBackend, DatabaseConfiguration, PostgresConnection},
-    library::LibraryKind,
-    storage::{
-        ApplyUserPermissionPreset, CONTENT_RESTRICTION_INDEX_BATCH_LIMIT, ItemImageBatchInsert,
-        ItemImageInsert, LocalNfoDefaultsRepair, MediaContentRestrictionIndexCandidate,
-        MetadataAutoMatchPolicy, MetadataCapabilityResult, MetadataImageUnavailable,
-        NewEmbyDirectPlaybackTicket, NewFilesystemEntry, NewInvitationUserAccount,
-        NewItemMetadataCompletenessCheck, NewItemMetadataCompletenessResult, NewMailChallenge,
-        NewMailOutboxMessage, NewMediaChapterMarker, NewMetadataCandidate,
-        NewNotificationDestination, NewNotificationEvent, NewStoredUserPermissions,
-        NewUserAccessBlacklistRule, NewUserActivityEvent, NewUserContentRestrictions,
-        NewUserDeviceObservation, NewUserInvitation, NewUserRegistrationRequest,
-        PlaybackAdmissionDecision, PlaybackAdmissionDenialReason, StoredUserActivityEvent,
-        UserAccessBlacklistRuleMatchQuery, UserAccessBlacklistRulePageQuery,
-        UserAccessBlacklistRuleScope, UserActivityEventQuery, UserContentRestrictionsCasResult,
-        UserDevicePageQuery, UserEmailChangeCreateResult, UserEmailChangeVerifyResult,
-        UserInvitationAcceptResult, UserInvitationCreateResult, UserInvitationResendResult,
-        UserInvitationStatus, UserPermissionCopyGroups, UserPermissionCopyResult,
-        UserPlaybackPolicy, UserRegistrationApproveResult, UserRegistrationCreateResult,
-        UserRegistrationRejectResult, UserRegistrationResendResult, UserRegistrationStatus,
-        UserRegistrationVerifyResult,
-    },
-};
 
 #[tokio::test]
 async fn catalog_recommendations_do_not_repeat_across_seven_batches_and_cap_recent_playback() {
-    let temp_dir = tempfile::tempdir().expect("temporary directory");
-    let config = Config {
-        http_addr: "127.0.0.1:8097".parse().expect("test address"),
-        config_dir: temp_dir.path().join("config"),
-    };
-    let database = Database::connect(&config).await.expect("database");
+    let (_temp_dir, database) = open_test_db_expect().await;
     let user = SetupService::new(database.clone())
         .expect("setup service")
         .complete("Admin", "Admin", "correct password")
@@ -60,11 +21,12 @@ async fn catalog_recommendations_do_not_repeat_across_seven_batches_and_cap_rece
     let library_id = library.id.to_string();
     let user_id = user.id.to_string();
 
-    sqlx::query(
-        "INSERT INTO users (id, username_normalized, display_name, password_hash)
-         VALUES ('other-viewer', 'other-viewer', 'Other Viewer', 'test')",
+    seed_user(
+        database.pool(),
+        "other-viewer",
+        "other-viewer",
+        "Other Viewer",
     )
-    .execute(database.pool())
     .await
     .expect("other viewer");
 
@@ -72,22 +34,13 @@ async fn catalog_recommendations_do_not_repeat_across_seven_batches_and_cap_rece
         let item_id = format!("pool-item-{index:02}");
         let item_type = if index % 2 == 0 { "MOVIE" } else { "SERIES" };
         let rating = 9.5 - (index as f64 * 0.05);
-        sqlx::query(
-            "INSERT INTO media_items (
-                    id, library_id, item_type, title, sort_title,
-                    identification_status, added_at, has_available_source, rating
-                 ) VALUES (?, ?, ?, ?, ?, 'LOCAL_CONFIRMED', ?, 1, ?)",
-        )
-        .bind(&item_id)
-        .bind(&library_id)
-        .bind(item_type)
-        .bind(&item_id)
-        .bind(&item_id)
-        .bind(now - 10 * 86_400)
-        .bind(rating)
-        .execute(database.pool())
-        .await
-        .expect("pool media item");
+        ItemSeed::new(&item_id, &library_id, item_type, &item_id)
+            .available()
+            .added_at(now - 10 * 86_400)
+            .rating(rating)
+            .insert(database.pool())
+            .await
+            .expect("pool media item");
 
         if index < 10 {
             sqlx::query(
@@ -148,12 +101,7 @@ async fn catalog_recommendations_do_not_repeat_across_seven_batches_and_cap_rece
 
 #[tokio::test]
 async fn recommended_catalog_rows_limit_recent_playback_items_and_remove_old_state_bonuses() {
-    let temp_dir = tempfile::tempdir().expect("temporary directory");
-    let config = Config {
-        http_addr: "127.0.0.1:8097".parse().expect("test address"),
-        config_dir: temp_dir.path().join("config"),
-    };
-    let database = Database::connect(&config).await.expect("database");
+    let (temp_dir, database) = open_test_db_expect().await;
     let user = SetupService::new(database.clone())
         .expect("setup service")
         .complete("Admin", "Admin", "correct password")
@@ -297,12 +245,7 @@ async fn recommended_catalog_rows_limit_recent_playback_items_and_remove_old_sta
 
 #[tokio::test]
 async fn recommended_catalog_rows_do_not_grant_recent_playback_freshness_to_played_items() {
-    let temp_dir = tempfile::tempdir().expect("temporary directory");
-    let config = Config {
-        http_addr: "127.0.0.1:8097".parse().expect("test address"),
-        config_dir: temp_dir.path().join("config"),
-    };
-    let database = Database::connect(&config).await.expect("database");
+    let (_temp_dir, database) = open_test_db_expect().await;
     let user = SetupService::new(database.clone())
         .expect("setup service")
         .complete("Admin", "Admin", "correct password")
@@ -370,12 +313,7 @@ async fn recommended_catalog_rows_do_not_grant_recent_playback_freshness_to_play
 
 #[tokio::test]
 async fn recommended_catalog_rows_cap_engagement_scores_and_expire_old_playback() {
-    let temp_dir = tempfile::tempdir().expect("temporary directory");
-    let config = Config {
-        http_addr: "127.0.0.1:8097".parse().expect("test address"),
-        config_dir: temp_dir.path().join("config"),
-    };
-    let database = Database::connect(&config).await.expect("database");
+    let (_temp_dir, database) = open_test_db_expect().await;
     let user = SetupService::new(database.clone())
         .expect("setup service")
         .complete("Admin", "Admin", "correct password")
@@ -402,33 +340,22 @@ async fn recommended_catalog_rows_cap_engagement_scores_and_expire_old_playback(
     ];
 
     for item_id in item_ids {
-        sqlx::query(
-            "INSERT INTO media_items (
-                    id, library_id, item_type, title, sort_title,
-                    identification_status, added_at, has_available_source
-                 ) VALUES (?, ?, 'MOVIE', ?, ?, 'LOCAL_CONFIRMED', ?, 1)",
-        )
-        .bind(item_id)
-        .bind(&library_id)
-        .bind(item_id)
-        .bind(item_id)
-        .bind(now - 15 * 86_400)
-        .execute(database.pool())
-        .await
-        .expect("media item");
+        ItemSeed::movie(item_id, &library_id, item_id)
+            .available()
+            .added_at(now - 15 * 86_400)
+            .insert(database.pool())
+            .await
+            .expect("media item");
     }
 
     for index in 0..60 {
         let playback_user_id = format!("recommendation-user-{index}");
-        sqlx::query(
-            "INSERT INTO users (
-                    id, username_normalized, display_name, password_hash
-                 ) VALUES (?, ?, ?, 'test')",
+        seed_user(
+            database.pool(),
+            &playback_user_id,
+            &playback_user_id,
+            &playback_user_id,
         )
-        .bind(&playback_user_id)
-        .bind(&playback_user_id)
-        .bind(&playback_user_id)
-        .execute(database.pool())
         .await
         .expect("playback user");
 
@@ -506,12 +433,7 @@ async fn recommended_catalog_rows_cap_engagement_scores_and_expire_old_playback(
 
 #[tokio::test]
 async fn catalog_tie_breakers_use_displayed_title_when_sort_key_is_stale() {
-    let temp_dir = tempfile::tempdir().expect("temporary directory");
-    let config = Config {
-        http_addr: "127.0.0.1:8097".parse().expect("test address"),
-        config_dir: temp_dir.path().join("config"),
-    };
-    let database = Database::connect(&config).await.expect("database");
+    let (_temp_dir, database) = open_test_db_expect().await;
     let libraries = LibraryService::new(database.clone());
     let library = libraries
         .create_library("Movies", LibraryKind::Movie, false)
@@ -582,12 +504,7 @@ async fn catalog_tie_breakers_use_displayed_title_when_sort_key_is_stale() {
 
 #[tokio::test]
 async fn subtitle_stream_query_is_source_scoped_and_paginated() {
-    let temp_dir = tempfile::tempdir().expect("temporary directory");
-    let config = Config {
-        http_addr: "127.0.0.1:8097".parse().expect("test address"),
-        config_dir: temp_dir.path().join("config"),
-    };
-    let database = Database::connect(&config).await.expect("database");
+    let (temp_dir, database) = open_test_db_expect().await;
     let libraries = LibraryService::new(database.clone());
     let library = libraries
         .create_library("Movies", LibraryKind::Movie, false)
@@ -742,9 +659,7 @@ async fn catalog_items_rebuild_can_resume_from_the_materialized_prefix()
     use crate::storage::test_database;
 
     let (_temp, database) = test_database().await?;
-    sqlx::query("INSERT INTO libraries (id, name, kind) VALUES ('resume-lib', 'Resume', 'MOVIE')")
-        .execute(database.pool())
-        .await?;
+    seed_library(database.pool(), "resume-lib", "Resume", "MOVIE").await?;
     for index in 0..5 {
         sqlx::query(
             "INSERT INTO media_items (
@@ -794,32 +709,20 @@ async fn marking_episodes_played_refreshes_the_next_pointer()
         .create_initial_admin("Pointer", "Pointer", "correct horse battery staple")
         .await?;
     let user_id = admin.id.to_string();
-    sqlx::query("INSERT INTO libraries (id, name, kind) VALUES ('pointer-lib', 'P', 'SERIES')")
-        .execute(database.pool())
+    seed_library(database.pool(), "pointer-lib", "P", "SERIES").await?;
+    ItemSeed::new("pointer-series", "pointer-lib", "SERIES", "Series")
+        .available()
+        .insert(database.pool())
         .await?;
-    sqlx::query(
-        "INSERT INTO media_items (
-             id, library_id, item_type, title, sort_title, identification_status,
-             has_available_source
-         ) VALUES ('pointer-series', 'pointer-lib', 'SERIES', 'Series', 'series',
-                   'LOCAL_CONFIRMED', 1)",
-    )
-    .execute(database.pool())
-    .await?;
     for episode in 1..=3 {
-        sqlx::query(
-            "INSERT INTO media_items (
-                 id, library_id, item_type, title, sort_title, identification_status,
-                 has_available_source, series_id, season_number, episode_number
-             ) VALUES (?, 'pointer-lib', 'EPISODE', ?, ?, 'LOCAL_CONFIRMED', 1,
-                       'pointer-series', 1, ?)",
-        )
-        .bind(format!("pointer-episode-{episode}"))
-        .bind(format!("Episode {episode}"))
-        .bind(format!("episode {episode}"))
-        .bind(episode)
-        .execute(database.pool())
-        .await?;
+        let id = format!("pointer-episode-{episode}");
+        let title = format!("Episode {episode}");
+        ItemSeed::new(&id, "pointer-lib", "EPISODE", &title)
+            .available()
+            .series("pointer-series")
+            .episode_numbers(1, episode)
+            .insert(database.pool())
+            .await?;
     }
 
     database
@@ -1025,12 +928,7 @@ async fn continue_watching_read_model_matches_the_legacy_query()
 #[tokio::test]
 async fn emby_direct_playback_ticket_storage_scopes_and_revokes_context()
 -> Result<(), Box<dyn std::error::Error>> {
-    let temp_dir = tempfile::tempdir()?;
-    let database = Database::connect(&Config {
-        http_addr: "127.0.0.1:8097".parse()?,
-        config_dir: temp_dir.path().join("config"),
-    })
-    .await?;
+    let (_temp_dir, database) = open_test_db().await?;
     let user = SetupService::new(database.clone())?
         .complete(
             "Direct Ticket Storage",
@@ -1173,12 +1071,7 @@ async fn emby_direct_playback_ticket_storage_scopes_and_revokes_context()
 #[tokio::test]
 async fn library_strm_source_counts_ignore_removed_items() -> Result<(), Box<dyn std::error::Error>>
 {
-    let temp = tempfile::tempdir()?;
-    let config = Config {
-        http_addr: "127.0.0.1:8097".parse()?,
-        config_dir: temp.path().join("config"),
-    };
-    let database = Database::connect(&config).await?;
+    let (_temp, database) = open_test_db().await?;
     let libraries = crate::application::libraries::LibraryService::new(database.clone());
     let library = libraries
         .create_library("Movies", LibraryKind::Movie, false)
@@ -1198,39 +1091,31 @@ async fn library_strm_source_counts_ignore_removed_items() -> Result<(), Box<dyn
     .await?;
     for (suffix, removed) in [("kept", false), ("removed", true)] {
         let entry_id = format!("entry-{suffix}");
-        sqlx::query(
-            "INSERT INTO filesystem_entries (
-                id, library_root_id, relative_path, entry_kind, size, modified_at,
-                last_seen_generation
-            ) VALUES (?, ?, ?, 'FILE', 1, 1, 'gen')",
+        seed_fs_entry(
+            database.pool(),
+            &entry_id,
+            &root_id,
+            &format!("{suffix}.strm"),
+            1,
+            1,
+            "gen",
         )
-        .bind(&entry_id)
-        .bind(&root_id)
-        .bind(format!("{suffix}.strm"))
-        .execute(database.pool())
         .await?;
         let item_id = format!("item-{suffix}");
-        sqlx::query(
-            "INSERT INTO media_items (
-                id, library_id, item_type, title, sort_title, identification_status, removed_at
-            ) VALUES (?, ?, 'MOVIE', ?, ?, 'LOCAL_CONFIRMED', ?)",
+        let title = format!("Item {suffix}");
+        ItemSeed::movie(&item_id, &library_id, &title)
+            .sort_title(&title)
+            .removed_at(removed.then_some(1))
+            .insert(database.pool())
+            .await?;
+        seed_media_source(
+            database.pool(),
+            &format!("source-{suffix}"),
+            &item_id,
+            "STRM_URL",
+            Some(&entry_id),
+            true,
         )
-        .bind(&item_id)
-        .bind(&library_id)
-        .bind(format!("Item {suffix}"))
-        .bind(format!("Item {suffix}"))
-        .bind(removed.then_some(1_i64))
-        .execute(database.pool())
-        .await?;
-        sqlx::query(
-            "INSERT INTO media_sources (
-                id, item_id, source_kind, filesystem_entry_id, is_default
-            ) VALUES (?, ?, 'STRM_URL', ?, 1)",
-        )
-        .bind(format!("source-{suffix}"))
-        .bind(&item_id)
-        .bind(&entry_id)
-        .execute(database.pool())
         .await?;
     }
 
@@ -1250,12 +1135,7 @@ async fn progress_items_page_over_items_not_joined_source_rows()
 -> Result<(), Box<dyn std::error::Error>> {
     use std::collections::BTreeSet;
 
-    let temp = tempfile::tempdir()?;
-    let database = Database::connect(&Config {
-        http_addr: "127.0.0.1:8097".parse()?,
-        config_dir: temp.path().join("config"),
-    })
-    .await?;
+    let (_temp, database) = open_test_db().await?;
     let user = SetupService::new(database.clone())?
         .complete("Admin", "Admin", "password")
         .await?;
@@ -1279,18 +1159,12 @@ async fn progress_items_page_over_items_not_joined_source_rows()
         (3, 100, 1_700_000_100),
     ] {
         let item_id = format!("progress-item-{index}");
-        sqlx::query(
-            "INSERT INTO media_items (
-                id, library_id, item_type, title, sort_title, identification_status,
-                has_available_source
-            ) VALUES (?, ?, 'MOVIE', ?, ?, 'LOCAL_CONFIRMED', 1)",
-        )
-        .bind(&item_id)
-        .bind(&library_id)
-        .bind(format!("Progress {index}"))
-        .bind(format!("Progress {index}"))
-        .execute(database.pool())
-        .await?;
+        let title = format!("Progress {index}");
+        ItemSeed::movie(&item_id, &library_id, &title)
+            .sort_title(&title)
+            .available()
+            .insert(database.pool())
+            .await?;
         sqlx::query(
             "INSERT INTO user_item_state (user_id, item_id, position_ticks, is_played, last_played_at)
              VALUES (?, ?, ?, 0, ?)",
@@ -1305,24 +1179,24 @@ async fn progress_items_page_over_items_not_joined_source_rows()
     // Two playable sources on the most recent item: joined pagination would consume two slots.
     for (suffix, path) in [("a", "p1-a.mkv"), ("b", "p1-b.mkv")] {
         let entry_id = format!("entry-progress-{suffix}");
-        sqlx::query(
-            "INSERT INTO filesystem_entries (
-                id, library_root_id, relative_path, entry_kind, size, modified_at,
-                last_seen_generation
-            ) VALUES (?, 'root-progress', ?, 'FILE', 1, 1, 'gen')",
+        seed_fs_entry(
+            database.pool(),
+            &entry_id,
+            "root-progress",
+            path,
+            1,
+            1,
+            "gen",
         )
-        .bind(&entry_id)
-        .bind(path)
-        .execute(database.pool())
         .await?;
-        sqlx::query(
-            "INSERT INTO media_sources (
-                id, item_id, source_kind, filesystem_entry_id, is_default
-            ) VALUES (?, 'progress-item-1', 'LOCAL_FILE', ?, 0)",
+        seed_media_source(
+            database.pool(),
+            &format!("source-progress-{suffix}"),
+            "progress-item-1",
+            "LOCAL_FILE",
+            Some(&entry_id),
+            false,
         )
-        .bind(format!("source-progress-{suffix}"))
-        .bind(&entry_id)
-        .execute(database.pool())
         .await?;
     }
 
@@ -1513,12 +1387,7 @@ async fn playback_event_renews_the_admission_in_its_own_transaction()
 
 #[tokio::test]
 async fn media_source_local_location_resolves_nested_files_and_strm_files() {
-    let temp_dir = tempfile::tempdir().expect("temporary directory");
-    let config = Config {
-        http_addr: "127.0.0.1:8097".parse().expect("test address"),
-        config_dir: temp_dir.path().join("config"),
-    };
-    let database = Database::connect(&config).await.expect("database");
+    let (temp_dir, database) = open_test_db_expect().await;
     let libraries = LibraryService::new(database.clone());
     let library = libraries
         .create_library("Movies", LibraryKind::Movie, false)

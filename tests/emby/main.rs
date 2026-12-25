@@ -1,3 +1,6 @@
+#[path = "../common/http.rs"]
+mod test_http;
+
 mod discovery;
 mod download_api;
 mod emby_admin_item_update;

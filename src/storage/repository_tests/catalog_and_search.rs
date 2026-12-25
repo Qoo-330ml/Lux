@@ -1,67 +1,21 @@
 #![allow(unused_imports)]
 use super::super::*;
 use super::*;
-use crate::domain::content_restrictions::ContentRestrictionIndexProjection;
-use crate::{
-    application::{
-        access::MediaAccessService,
-        candidates::MetadataCandidateService,
-        catalog::CatalogService,
-        libraries::LibraryService,
-        metadata::MetadataEnricher,
-        scanner::{LibraryScanner, ScanJobService},
-        setup::SetupService,
-    },
-    config::{Config, DatabaseBackend, DatabaseConfiguration, PostgresConnection},
-    library::LibraryKind,
-    storage::{
-        ApplyUserPermissionPreset, CONTENT_RESTRICTION_INDEX_BATCH_LIMIT, ItemImageBatchInsert,
-        ItemImageInsert, LocalNfoDefaultsRepair, MediaContentRestrictionIndexCandidate,
-        MetadataAutoMatchPolicy, MetadataCapabilityResult, MetadataImageUnavailable,
-        NewEmbyDirectPlaybackTicket, NewFilesystemEntry, NewInvitationUserAccount,
-        NewItemMetadataCompletenessCheck, NewItemMetadataCompletenessResult, NewMailChallenge,
-        NewMailOutboxMessage, NewMediaChapterMarker, NewMetadataCandidate,
-        NewNotificationDestination, NewNotificationEvent, NewStoredUserPermissions,
-        NewUserAccessBlacklistRule, NewUserActivityEvent, NewUserContentRestrictions,
-        NewUserDeviceObservation, NewUserInvitation, NewUserRegistrationRequest,
-        PlaybackAdmissionDecision, PlaybackAdmissionDenialReason, StoredUserActivityEvent,
-        UserAccessBlacklistRuleMatchQuery, UserAccessBlacklistRulePageQuery,
-        UserAccessBlacklistRuleScope, UserActivityEventQuery, UserContentRestrictionsCasResult,
-        UserDevicePageQuery, UserEmailChangeCreateResult, UserEmailChangeVerifyResult,
-        UserInvitationAcceptResult, UserInvitationCreateResult, UserInvitationResendResult,
-        UserInvitationStatus, UserPermissionCopyGroups, UserPermissionCopyResult,
-        UserPlaybackPolicy, UserRegistrationApproveResult, UserRegistrationCreateResult,
-        UserRegistrationRejectResult, UserRegistrationResendResult, UserRegistrationStatus,
-        UserRegistrationVerifyResult,
-    },
-};
 
 #[tokio::test]
 async fn sqlite_media_search_rowid_map_tracks_fts_rows_and_aliases() {
-    let temp_dir = tempfile::tempdir().expect("temporary directory");
-    let config = Config {
-        http_addr: "127.0.0.1:8097".parse().expect("test address"),
-        config_dir: temp_dir.path().join("config"),
-    };
-    let database = Database::connect(&config).await.expect("database");
+    let (_temp_dir, database) = open_test_db_expect().await;
     let library = LibraryService::new(database.clone())
         .create_library("Movies", LibraryKind::Movie, false)
         .await
         .expect("library");
+    let library_id = library.id.to_string();
     for item_id in ["fts-first", "fts-second"] {
-        sqlx::query(
-            "INSERT INTO media_items (
-                    id, library_id, item_type, title, sort_title,
-                    identification_status, has_available_source
-                 ) VALUES (?, ?, 'MOVIE', ?, ?, 'LOCAL_CONFIRMED', 1)",
-        )
-        .bind(item_id)
-        .bind(library.id.to_string())
-        .bind(item_id)
-        .bind(item_id)
-        .execute(database.pool())
-        .await
-        .expect("media item");
+        ItemSeed::movie(item_id, &library_id, item_id)
+            .available()
+            .insert(database.pool())
+            .await
+            .expect("media item");
     }
     drain_search_index(&database).await;
     let original_rowid: i64 =
@@ -192,12 +146,7 @@ async fn sqlite_media_search_rowid_map_tracks_fts_rows_and_aliases() {
 
 #[tokio::test]
 async fn search_reindex_queue_defers_fts_writes_until_drained() {
-    let temp_dir = tempfile::tempdir().expect("temporary directory");
-    let config = Config {
-        http_addr: "127.0.0.1:8097".parse().expect("test address"),
-        config_dir: temp_dir.path().join("config"),
-    };
-    let database = Database::connect(&config).await.expect("database");
+    let (_temp_dir, database) = open_test_db_expect().await;
     let library = LibraryService::new(database.clone())
         .create_library("Movies", LibraryKind::Movie, false)
         .await
@@ -300,12 +249,7 @@ async fn search_reindex_queue_defers_fts_writes_until_drained() {
 
 #[tokio::test]
 async fn search_reindex_detects_a_queue_gap_and_reindexes_everything() {
-    let temp_dir = tempfile::tempdir().expect("temporary directory");
-    let config = Config {
-        http_addr: "127.0.0.1:8097".parse().expect("test address"),
-        config_dir: temp_dir.path().join("config"),
-    };
-    let database = Database::connect(&config).await.expect("database");
+    let (_temp_dir, database) = open_test_db_expect().await;
     let library = LibraryService::new(database.clone())
         .create_library("Movies", LibraryKind::Movie, false)
         .await
@@ -480,12 +424,7 @@ async fn postgres_query_statistics_extension_is_skipped_when_not_preloaded()
 
 #[tokio::test]
 async fn recommendation_daily_batch_is_stable_until_the_next_batch() {
-    let temp_dir = tempfile::tempdir().expect("temporary directory");
-    let config = Config {
-        http_addr: "127.0.0.1:8097".parse().expect("test address"),
-        config_dir: temp_dir.path().join("config"),
-    };
-    let database = Database::connect(&config).await.expect("database");
+    let (_temp_dir, database) = open_test_db_expect().await;
     let user = SetupService::new(database.clone())
         .expect("setup service")
         .complete("Admin", "Admin", "correct password")
@@ -566,12 +505,7 @@ async fn recommendation_daily_batch_is_stable_until_the_next_batch() {
 
 #[tokio::test]
 async fn listing_recommendations_does_not_refresh_global_stats_synchronously() {
-    let temp_dir = tempfile::tempdir().expect("temporary directory");
-    let config = Config {
-        http_addr: "127.0.0.1:8097".parse().expect("test address"),
-        config_dir: temp_dir.path().join("config"),
-    };
-    let database = Database::connect(&config).await.expect("database");
+    let (_temp_dir, database) = open_test_db_expect().await;
     let user = SetupService::new(database.clone())
         .expect("setup service")
         .complete("Admin", "Admin", "correct password")
@@ -620,12 +554,7 @@ async fn listing_recommendations_does_not_refresh_global_stats_synchronously() {
 
 #[tokio::test]
 async fn cancelled_recommendation_listing_still_saves_the_daily_batch() {
-    let temp_dir = tempfile::tempdir().expect("temporary directory");
-    let config = Config {
-        http_addr: "127.0.0.1:8097".parse().expect("test address"),
-        config_dir: temp_dir.path().join("config"),
-    };
-    let database = Database::connect(&config).await.expect("database");
+    let (_temp_dir, database) = open_test_db_expect().await;
     let user = SetupService::new(database.clone())
         .expect("setup service")
         .complete("Admin", "Admin", "correct password")
@@ -688,12 +617,7 @@ async fn cancelled_recommendation_listing_still_saves_the_daily_batch() {
 #[tokio::test]
 async fn notification_history_retention_prunes_old_delivered_rows()
 -> Result<(), Box<dyn std::error::Error>> {
-    let temp_dir = tempfile::tempdir()?;
-    let database = Database::connect(&Config {
-        http_addr: "127.0.0.1:8097".parse()?,
-        config_dir: temp_dir.path().join("config"),
-    })
-    .await?;
+    let (_temp_dir, database) = open_test_db().await?;
     database
         .notifications()
         .create_notification_destination(NewNotificationDestination {
@@ -775,12 +699,7 @@ async fn notification_history_retention_prunes_old_delivered_rows()
 #[tokio::test]
 async fn changed_fill_request_is_not_deduplicated_by_recent_provider_deferral()
 -> Result<(), Box<dyn std::error::Error>> {
-    let temp_dir = tempfile::tempdir()?;
-    let config = Config {
-        http_addr: "127.0.0.1:8097".parse()?,
-        config_dir: temp_dir.path().join("config"),
-    };
-    let database = Database::connect(&config).await?;
+    let (_temp_dir, database) = open_test_db().await?;
     let library = LibraryService::new(database.clone())
         .create_library("Deferred snapshot", LibraryKind::Movie, false)
         .await?;
@@ -1140,12 +1059,7 @@ async fn postgres_changed_fill_request_consumes_obsolete_provider_failure()
 #[tokio::test]
 async fn automatic_fill_missing_provider_retry_backoff_is_capped_and_snapshot_scoped()
 -> Result<(), Box<dyn std::error::Error>> {
-    let temp_dir = tempfile::tempdir()?;
-    let config = Config {
-        http_addr: "127.0.0.1:8097".parse()?,
-        config_dir: temp_dir.path().join("config"),
-    };
-    let database = Database::connect(&config).await?;
+    let (_temp_dir, database) = open_test_db().await?;
     let library = LibraryService::new(database.clone())
         .create_library("Fill backoff", LibraryKind::Movie, false)
         .await?;
@@ -1375,12 +1289,7 @@ async fn automatic_fill_missing_provider_retry_backoff_is_capped_and_snapshot_sc
 #[tokio::test]
 async fn automatic_fill_missing_retry_backoff_is_consumed_after_a_successful_retry()
 -> Result<(), Box<dyn std::error::Error>> {
-    let temp_dir = tempfile::tempdir()?;
-    let config = Config {
-        http_addr: "127.0.0.1:8097".parse()?,
-        config_dir: temp_dir.path().join("config"),
-    };
-    let database = Database::connect(&config).await?;
+    let (_temp_dir, database) = open_test_db().await?;
     let library = LibraryService::new(database.clone())
         .create_library("Retry consumption", LibraryKind::Movie, false)
         .await?;
@@ -1539,12 +1448,7 @@ async fn automatic_fill_missing_retry_backoff_is_consumed_after_a_successful_ret
 #[tokio::test]
 async fn automatic_fill_missing_retry_backoff_excludes_manual_modes_and_cancelled_failures()
 -> Result<(), Box<dyn std::error::Error>> {
-    let temp_dir = tempfile::tempdir()?;
-    let config = Config {
-        http_addr: "127.0.0.1:8097".parse()?,
-        config_dir: temp_dir.path().join("config"),
-    };
-    let database = Database::connect(&config).await?;
+    let (_temp_dir, database) = open_test_db().await?;
     let library = LibraryService::new(database.clone())
         .create_library("Fill backoff scope", LibraryKind::Movie, false)
         .await?;
@@ -1781,12 +1685,7 @@ async fn marking_seen_visible_media_does_not_rewrite_item_state() {
 
 #[tokio::test]
 async fn system_collection_library_is_excluded_from_regular_library_workflows() {
-    let temp_dir = tempfile::tempdir().expect("temporary directory");
-    let config = Config {
-        http_addr: "127.0.0.1:8097".parse().expect("test address"),
-        config_dir: temp_dir.path().join("config"),
-    };
-    let database = Database::connect(&config).await.expect("database");
+    let (_temp_dir, database) = open_test_db_expect().await;
     let library = LibraryService::new(database.clone())
         .create_library("Movies", LibraryKind::Movie, false)
         .await
@@ -1825,12 +1724,7 @@ async fn system_collection_library_is_excluded_from_regular_library_workflows() 
 
 #[tokio::test]
 async fn recent_catalog_rows_include_visible_unavailable_series() {
-    let temp_dir = tempfile::tempdir().expect("temporary directory");
-    let config = Config {
-        http_addr: "127.0.0.1:8097".parse().expect("test address"),
-        config_dir: temp_dir.path().join("config"),
-    };
-    let database = Database::connect(&config).await.expect("database");
+    let (_temp_dir, database) = open_test_db_expect().await;
     let library = LibraryService::new(database.clone())
         .create_library("Series", LibraryKind::Series, false)
         .await
@@ -1895,12 +1789,7 @@ async fn recent_catalog_rows_include_visible_unavailable_series() {
 
 #[tokio::test]
 async fn recent_catalog_rows_promote_series_when_a_new_episode_is_added() {
-    let temp_dir = tempfile::tempdir().expect("temporary directory");
-    let config = Config {
-        http_addr: "127.0.0.1:8097".parse().expect("test address"),
-        config_dir: temp_dir.path().join("config"),
-    };
-    let database = Database::connect(&config).await.expect("database");
+    let (_temp_dir, database) = open_test_db_expect().await;
     let library = LibraryService::new(database.clone())
         .create_library("Series", LibraryKind::Series, false)
         .await
@@ -1966,12 +1855,7 @@ async fn recent_catalog_rows_promote_series_when_a_new_episode_is_added() {
 
 #[tokio::test]
 async fn recommended_catalog_rows_stop_awarding_freshness_after_seven_days() {
-    let temp_dir = tempfile::tempdir().expect("temporary directory");
-    let config = Config {
-        http_addr: "127.0.0.1:8097".parse().expect("test address"),
-        config_dir: temp_dir.path().join("config"),
-    };
-    let database = Database::connect(&config).await.expect("database");
+    let (_temp_dir, database) = open_test_db_expect().await;
     let user = SetupService::new(database.clone())
         .expect("setup service")
         .complete("Admin", "Admin", "correct password")
@@ -2029,12 +1913,7 @@ async fn recommended_catalog_rows_stop_awarding_freshness_after_seven_days() {
 #[tokio::test]
 async fn recommended_catalog_rows_boost_current_and_previous_year_releases_including_ongoing_series()
  {
-    let temp_dir = tempfile::tempdir().expect("temporary directory");
-    let config = Config {
-        http_addr: "127.0.0.1:8097".parse().expect("test address"),
-        config_dir: temp_dir.path().join("config"),
-    };
-    let database = Database::connect(&config).await.expect("database");
+    let (_temp_dir, database) = open_test_db_expect().await;
     let user = SetupService::new(database.clone())
         .expect("setup service")
         .complete("Admin", "Admin", "correct password")
@@ -2179,13 +2058,7 @@ async fn catalog_sort_expression_indexes_cover_default_sorting()
 -> Result<(), Box<dyn std::error::Error>> {
     use crate::config::Config;
 
-    let temp_dir = tempfile::tempdir().expect("temporary directory");
-    let database = Database::connect(&Config {
-        http_addr: "127.0.0.1:8097".parse().expect("test address"),
-        config_dir: temp_dir.path().join("config"),
-    })
-    .await
-    .expect("database");
+    let (_temp_dir, database) = open_test_db_expect().await;
     let library_ids: Vec<String> = (0..3)
         .map(|index| format!("index-plan-library-{index}"))
         .collect();
@@ -2354,12 +2227,7 @@ async fn catalog_sort_expression_indexes_cover_default_sorting()
 
 #[tokio::test]
 async fn catalog_filter_parent_scope_applies_before_pagination() {
-    let temp_dir = tempfile::tempdir().expect("temporary directory");
-    let config = Config {
-        http_addr: "127.0.0.1:8097".parse().expect("test address"),
-        config_dir: temp_dir.path().join("config"),
-    };
-    let database = Database::connect(&config).await.expect("database");
+    let (_temp_dir, database) = open_test_db_expect().await;
     let library = LibraryService::new(database.clone())
         .create_library("Home videos", LibraryKind::HomeVideos, false)
         .await
@@ -2457,12 +2325,7 @@ async fn catalog_filter_parent_scope_applies_before_pagination() {
 
 #[tokio::test]
 async fn catalog_premiere_date_sort_falls_back_to_production_year() {
-    let temp_dir = tempfile::tempdir().expect("temporary directory");
-    let config = Config {
-        http_addr: "127.0.0.1:8097".parse().expect("test address"),
-        config_dir: temp_dir.path().join("config"),
-    };
-    let database = Database::connect(&config).await.expect("database");
+    let (_temp_dir, database) = open_test_db_expect().await;
     let libraries = LibraryService::new(database.clone());
     let library = libraries
         .create_library("Movies", LibraryKind::Movie, false)
@@ -2528,12 +2391,7 @@ async fn catalog_premiere_date_sort_falls_back_to_production_year() {
 
 #[tokio::test]
 async fn media_source_library_page_respects_limit_and_offset() {
-    let temp_dir = tempfile::tempdir().expect("temporary directory");
-    let config = Config {
-        http_addr: "127.0.0.1:8097".parse().expect("test address"),
-        config_dir: temp_dir.path().join("config"),
-    };
-    let database = Database::connect(&config).await.expect("database");
+    let (temp_dir, database) = open_test_db_expect().await;
     let libraries = LibraryService::new(database.clone());
     let library = libraries
         .create_library("Movies", LibraryKind::Movie, false)
@@ -2647,12 +2505,7 @@ async fn media_source_library_page_respects_limit_and_offset() {
 #[tokio::test]
 async fn account_preferences_use_compare_and_swap_versions()
 -> Result<(), Box<dyn std::error::Error>> {
-    let temp_dir = tempfile::tempdir()?;
-    let database = Database::connect(&Config {
-        http_addr: "127.0.0.1:8097".parse()?,
-        config_dir: temp_dir.path().join("config"),
-    })
-    .await?;
+    let (_temp_dir, database) = open_test_db().await?;
     database
         .insert_user(
             "preferences-cas-user",
@@ -2926,9 +2779,7 @@ async fn catalog_read_model_shadow_matches_the_legacy_default_list()
     use crate::storage::test_database;
 
     let (_temp, database) = test_database().await?;
-    sqlx::query("INSERT INTO libraries (id, name, kind) VALUES ('shadow-lib', 'Shadow', 'MOVIE')")
-        .execute(database.pool())
-        .await?;
+    seed_library(database.pool(), "shadow-lib", "Shadow", "MOVIE").await?;
     for (id, sort_title, added_at, available) in [
         ("shadow-a", "alpha", 1, 1),
         ("shadow-b", "beta", 2, 0),
@@ -3118,9 +2969,7 @@ async fn catalog_read_model_library_page_preserves_page_order_and_matches_author
     };
 
     let (_temp, database) = test_database().await?;
-    sqlx::query("INSERT INTO libraries (id, name, kind) VALUES ('rm-sort-lib', 'Movies', 'MOVIE')")
-        .execute(database.pool())
-        .await?;
+    seed_library(database.pool(), "rm-sort-lib", "Movies", "MOVIE").await?;
 
     struct Fixture {
         id: &'static str,
@@ -3359,9 +3208,7 @@ async fn catalog_read_model_library_page_keeps_series_without_their_own_source()
     use crate::storage::test_database;
 
     let (_temp, database) = test_database().await?;
-    sqlx::query("INSERT INTO libraries (id, name, kind) VALUES ('tv-lib', 'TV', 'SERIES')")
-        .execute(database.pool())
-        .await?;
+    seed_library(database.pool(), "tv-lib", "TV", "SERIES").await?;
     // A series and a season never own a media source; they are visible because a child does.
     for (id, item_type, parent_id, series_id, has_source) in [
         ("tv-series", "SERIES", None, None, 0_i64),
@@ -3606,9 +3453,7 @@ async fn catalog_read_model_single_item_rows_match_the_legacy_join()
     use crate::storage::test_database;
 
     let (_temp, database) = test_database().await?;
-    sqlx::query("INSERT INTO libraries (id, name, kind) VALUES ('detail-lib', 'Detail', 'MOVIE')")
-        .execute(database.pool())
-        .await?;
+    seed_library(database.pool(), "detail-lib", "Detail", "MOVIE").await?;
     sqlx::query(
         "INSERT INTO media_items (
              id, library_id, item_type, title, sort_title, identification_status,
@@ -4348,12 +4193,7 @@ async fn postgres_merges_movie_items_and_moves_every_source_to_the_primary()
 #[tokio::test]
 async fn trusted_proxy_cidrs_setting_reads_and_replaces_raw_json()
 -> Result<(), Box<dyn std::error::Error>> {
-    let temp_dir = tempfile::tempdir()?;
-    let database = Database::connect(&Config {
-        http_addr: "127.0.0.1:8097".parse()?,
-        config_dir: temp_dir.path().join("config"),
-    })
-    .await?;
+    let (_temp_dir, database) = open_test_db().await?;
 
     assert_eq!(database.trusted_proxy_cidrs_json().await?, None);
     database
@@ -4375,12 +4215,7 @@ async fn trusted_proxy_cidrs_setting_reads_and_replaces_raw_json()
 
 #[tokio::test]
 async fn media_items_are_normalized_to_one_default_source() {
-    let temp_dir = tempfile::tempdir().expect("temporary directory");
-    let config = Config {
-        http_addr: "127.0.0.1:8097".parse().expect("test address"),
-        config_dir: temp_dir.path().join("config"),
-    };
-    let database = Database::connect(&config).await.expect("database");
+    let (_temp_dir, database) = open_test_db_expect().await;
     assert_media_source_defaults_are_normalized(&database)
         .await
         .expect("default normalization");
@@ -4455,12 +4290,7 @@ async fn postgres_media_items_are_normalized_to_one_default_source()
 async fn sqlite_incremental_auto_vacuum_stays_opt_in() -> Result<(), Box<dyn std::error::Error>> {
     use crate::config::Config;
 
-    let temp = tempfile::tempdir()?;
-    let database = Database::connect(&Config {
-        http_addr: "127.0.0.1:8097".parse()?,
-        config_dir: temp.path().join("config"),
-    })
-    .await?;
+    let (_temp, database) = open_test_db().await?;
 
     let auto_vacuum: i64 = sqlx::query_scalar("PRAGMA auto_vacuum")
         .fetch_one(database.pool())
@@ -4508,12 +4338,7 @@ async fn sqlite_catalog_constraints_are_repaired_and_the_repair_is_idempotent()
             .await
     }
 
-    let temp = tempfile::tempdir()?;
-    let database = Database::connect(&Config {
-        http_addr: "127.0.0.1:8097".parse()?,
-        config_dir: temp.path().join("config"),
-    })
-    .await?;
+    let (_temp, database) = open_test_db().await?;
 
     // A database built from the migrations alone must end up with the modern constraints.
     let libraries = table_schema(database.pool(), "libraries").await?;
@@ -4550,12 +4375,7 @@ async fn successful_write_probes_are_cached_so_health_checks_do_not_write()
 -> Result<(), Box<dyn std::error::Error>> {
     use crate::config::Config;
 
-    let temp = tempfile::tempdir()?;
-    let database = Database::connect(&Config {
-        http_addr: "127.0.0.1:8097".parse()?,
-        config_dir: temp.path().join("config"),
-    })
-    .await?;
+    let (_temp, database) = open_test_db().await?;
 
     database.probe_write().await?;
     let first: String =
@@ -4577,12 +4397,7 @@ async fn successful_write_probes_are_cached_so_health_checks_do_not_write()
 #[tokio::test]
 async fn search_pages_past_the_end_still_report_the_real_total()
 -> Result<(), Box<dyn std::error::Error>> {
-    let temp = tempfile::tempdir()?;
-    let database = Database::connect(&Config {
-        http_addr: "127.0.0.1:8097".parse()?,
-        config_dir: temp.path().join("config"),
-    })
-    .await?;
+    let (_temp, database) = open_test_db().await?;
     let libraries = crate::application::libraries::LibraryService::new(database.clone());
     let library = libraries
         .create_library("Movies", LibraryKind::Movie, false)
@@ -4796,12 +4611,7 @@ async fn catalog_children_page_over_items_not_joined_source_rows()
 -> Result<(), Box<dyn std::error::Error>> {
     use std::collections::BTreeSet;
 
-    let temp = tempfile::tempdir()?;
-    let database = Database::connect(&Config {
-        http_addr: "127.0.0.1:8097".parse()?,
-        config_dir: temp.path().join("config"),
-    })
-    .await?;
+    let (_temp, database) = open_test_db().await?;
     let libraries = crate::application::libraries::LibraryService::new(database.clone());
     let library = libraries
         .create_library("Shows", LibraryKind::Series, false)
@@ -4905,12 +4715,7 @@ async fn media_item_child_delete_list_covers_every_cascade_edge()
     use crate::config::Config;
     use sqlx::Row;
 
-    let temp = tempfile::tempdir()?;
-    let database = Database::connect(&Config {
-        http_addr: "127.0.0.1:8097".parse()?,
-        config_dir: temp.path().join("config"),
-    })
-    .await?;
+    let (_temp, database) = open_test_db().await?;
 
     let tables: Vec<String> = sqlx::query_scalar(
         "SELECT name FROM sqlite_master
@@ -4955,12 +4760,7 @@ async fn media_item_batch_removes_every_child_table_row() -> Result<(), Box<dyn 
 {
     use crate::config::Config;
 
-    let temp = tempfile::tempdir()?;
-    let database = Database::connect(&Config {
-        http_addr: "127.0.0.1:8097".parse()?,
-        config_dir: temp.path().join("config"),
-    })
-    .await?;
+    let (_temp, database) = open_test_db().await?;
 
     for statement in [
         "INSERT INTO libraries (id, name, kind) VALUES ('lib-batch', 'Batch', 'SERIES')",
@@ -5166,12 +4966,7 @@ async fn postgres_tag_facet_list_keeps_the_byte_order_smallest_spelling()
 
 #[tokio::test]
 async fn recommended_catalog_rows_use_catalog_recent_added_at_for_updated_series() {
-    let temp_dir = tempfile::tempdir().expect("temporary directory");
-    let config = Config {
-        http_addr: "127.0.0.1:8097".parse().expect("test address"),
-        config_dir: temp_dir.path().join("config"),
-    };
-    let database = Database::connect(&config).await.expect("database");
+    let (_temp_dir, database) = open_test_db_expect().await;
     let user = SetupService::new(database.clone())
         .expect("setup service")
         .complete("Admin", "Admin", "correct password")
@@ -5243,12 +5038,7 @@ async fn recommended_catalog_rows_use_catalog_recent_added_at_for_updated_series
 
 #[tokio::test]
 async fn recommendation_candidate_pool_balances_movies_series_and_marks_recent_arrivals() {
-    let temp_dir = tempfile::tempdir().expect("temporary directory");
-    let config = Config {
-        http_addr: "127.0.0.1:8097".parse().expect("test address"),
-        config_dir: temp_dir.path().join("config"),
-    };
-    let database = Database::connect(&config).await.expect("database");
+    let (_temp_dir, database) = open_test_db_expect().await;
     let user = SetupService::new(database.clone())
         .expect("setup service")
         .complete("Admin", "Admin", "correct password")
@@ -5367,9 +5157,7 @@ async fn catalog_items_visibility_partial_indexes_cover_split_count_queries()
     use crate::storage::{ReadModelPageQuery, ReadModelSort, test_database};
 
     let (_temp, database) = test_database().await?;
-    sqlx::query("INSERT INTO libraries (id, name, kind) VALUES ('idx-lib', 'Index Lib', 'SERIES')")
-        .execute(database.pool())
-        .await?;
+    seed_library(database.pool(), "idx-lib", "Index Lib", "SERIES").await?;
     for (id, item_type, has_source, parent_id, series_id) in [
         ("idx-movie", "MOVIE", 1_i64, None, None),
         ("idx-series-visible", "SERIES", 0, None, None),

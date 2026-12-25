@@ -5,6 +5,7 @@
 //! so a single server proves the library ACL, the content restriction and the `name_key`
 //! de-duplication of the storage projection through the HTTP layer.
 
+use crate::test_http::cookie_value;
 use luxd::{
     api::{AppState, app_with_state},
     application::{libraries::LibraryService, setup::SetupService},
@@ -13,7 +14,7 @@ use luxd::{
     library::LibraryKind,
     storage::Database,
 };
-use reqwest::header::{COOKIE, SET_COOKIE};
+use reqwest::header::COOKIE;
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
 
@@ -65,19 +66,6 @@ async fn insert_tag_item(
     .execute(database.pool())
     .await?;
     Ok(())
-}
-
-fn cookie_value(headers: &reqwest::header::HeaderMap, name: &str) -> String {
-    headers
-        .get_all(SET_COOKIE)
-        .iter()
-        .filter_map(|value| value.to_str().ok())
-        .find_map(|value| {
-            let (pair, _) = value.split_once(';')?;
-            let (cookie_name, cookie_value) = pair.split_once('=')?;
-            (cookie_name == name).then(|| cookie_value.to_owned())
-        })
-        .expect("expected cookie")
 }
 
 fn session_cookies(headers: &reqwest::header::HeaderMap) -> String {

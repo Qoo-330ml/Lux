@@ -1,40 +1,6 @@
 #![allow(unused_imports)]
 use super::super::*;
 use super::*;
-use crate::domain::content_restrictions::ContentRestrictionIndexProjection;
-use crate::{
-    application::{
-        access::MediaAccessService,
-        candidates::MetadataCandidateService,
-        catalog::CatalogService,
-        libraries::LibraryService,
-        metadata::MetadataEnricher,
-        scanner::{LibraryScanner, ScanJobService},
-        setup::SetupService,
-    },
-    config::{Config, DatabaseBackend, DatabaseConfiguration, PostgresConnection},
-    library::LibraryKind,
-    storage::{
-        ApplyUserPermissionPreset, CONTENT_RESTRICTION_INDEX_BATCH_LIMIT, ItemImageBatchInsert,
-        ItemImageInsert, LocalNfoDefaultsRepair, MediaContentRestrictionIndexCandidate,
-        MetadataAutoMatchPolicy, MetadataCapabilityResult, MetadataImageUnavailable,
-        NewEmbyDirectPlaybackTicket, NewFilesystemEntry, NewInvitationUserAccount,
-        NewItemMetadataCompletenessCheck, NewItemMetadataCompletenessResult, NewMailChallenge,
-        NewMailOutboxMessage, NewMediaChapterMarker, NewMetadataCandidate,
-        NewNotificationDestination, NewNotificationEvent, NewStoredUserPermissions,
-        NewUserAccessBlacklistRule, NewUserActivityEvent, NewUserContentRestrictions,
-        NewUserDeviceObservation, NewUserInvitation, NewUserRegistrationRequest,
-        PlaybackAdmissionDecision, PlaybackAdmissionDenialReason, StoredUserActivityEvent,
-        UserAccessBlacklistRuleMatchQuery, UserAccessBlacklistRulePageQuery,
-        UserAccessBlacklistRuleScope, UserActivityEventQuery, UserContentRestrictionsCasResult,
-        UserDevicePageQuery, UserEmailChangeCreateResult, UserEmailChangeVerifyResult,
-        UserInvitationAcceptResult, UserInvitationCreateResult, UserInvitationResendResult,
-        UserInvitationStatus, UserPermissionCopyGroups, UserPermissionCopyResult,
-        UserPlaybackPolicy, UserRegistrationApproveResult, UserRegistrationCreateResult,
-        UserRegistrationRejectResult, UserRegistrationResendResult, UserRegistrationStatus,
-        UserRegistrationVerifyResult,
-    },
-};
 
 #[tokio::test]
 #[ignore = "requires a local PostgreSQL instance"]

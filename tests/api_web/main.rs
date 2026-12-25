@@ -1,3 +1,6 @@
+#[path = "../common/http.rs"]
+mod test_http;
+
 mod acl;
 mod api_error_contract;
 mod domain;

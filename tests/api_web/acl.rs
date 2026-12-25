@@ -1,3 +1,4 @@
+use crate::test_http::{cookie_pair, cookie_value};
 use luxd::{
     api::{AppState, app_with_state},
     application::{
@@ -9,7 +10,7 @@ use luxd::{
     library::LibraryKind,
     storage::Database,
 };
-use reqwest::header::{AUTHORIZATION, COOKIE, SET_COOKIE};
+use reqwest::header::{AUTHORIZATION, COOKIE};
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
 
@@ -544,25 +545,4 @@ async fn create_fixture(
     .fetch_one(database.pool())
     .await?;
     Ok(item)
-}
-
-fn cookie_pair(headers: &reqwest::header::HeaderMap) -> String {
-    format!(
-        "lux_session={}; lux_csrf={}",
-        cookie_value(headers, "lux_session"),
-        cookie_value(headers, "lux_csrf")
-    )
-}
-
-fn cookie_value(headers: &reqwest::header::HeaderMap, name: &str) -> String {
-    headers
-        .get_all(SET_COOKIE)
-        .iter()
-        .filter_map(|value| value.to_str().ok())
-        .find_map(|value| {
-            let (pair, _) = value.split_once(';')?;
-            let (cookie_name, cookie_value) = pair.split_once('=')?;
-            (cookie_name == name).then(|| cookie_value.to_owned())
-        })
-        .expect("expected cookie")
 }

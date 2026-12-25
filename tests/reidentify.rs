@@ -1889,7 +1889,12 @@ async fn fill_missing_dispatcher_serializes_jobs_for_one_library()
                     .fetch_one(database.pool())
                     .await
                     .expect("next same-library job status query should succeed");
-            if second_status == "CANCELLED" && third_status == "RUNNING" {
+            if second_status == "CANCELLED"
+                && matches!(
+                    third_status.as_str(),
+                    "RUNNING" | "COMPLETED" | "COMPLETED_WITH_ISSUES"
+                )
+            {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(5)).await;

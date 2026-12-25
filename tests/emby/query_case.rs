@@ -9,6 +9,7 @@
 //! 这些用例把「camelCase 写法与 PascalCase 写法等价」固定成 Emby 适配层的合同。覆盖的是客户端
 //! 实际会发的 camelCase 拼写，不是任意大小写。
 
+use crate::test_http::emby_public_id;
 use luxd::{
     api::{AppState, app_with_state},
     application::{libraries::LibraryService, setup::SetupService},
@@ -34,13 +35,6 @@ struct TestServer {
     database: Database,
     _temp_dir: tempfile::TempDir,
     _server: tokio::task::JoinHandle<Result<(), std::io::Error>>,
-}
-
-/// Emby 的条目 id 是 UUID 的十进制写法；测试里的自造 id 直接透传。
-fn emby_public_id(id: &str) -> String {
-    uuid::Uuid::parse_str(id)
-        .map(|uuid| uuid.as_u128().to_string())
-        .unwrap_or_else(|_| id.to_owned())
 }
 
 async fn emby_login(

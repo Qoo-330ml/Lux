@@ -1,3 +1,4 @@
+use crate::test_http::cookie_value;
 use axum::{
     Router, body::Bytes, extract::State, http::HeaderMap, response::IntoResponse, routing::post,
 };
@@ -12,7 +13,7 @@ use luxd::{
     config::Config,
     storage::Database,
 };
-use reqwest::header::{COOKIE, SET_COOKIE};
+use reqwest::header::COOKIE;
 use serde_json::{Value, json};
 use tokio::{net::TcpListener, sync::mpsc};
 
@@ -20,19 +21,6 @@ use tokio::{net::TcpListener, sync::mpsc};
 struct ReceivedWebhook {
     body: Bytes,
     signature: Option<String>,
-}
-
-fn cookie_value(headers: &reqwest::header::HeaderMap, name: &str) -> String {
-    headers
-        .get_all(SET_COOKIE)
-        .iter()
-        .filter_map(|value| value.to_str().ok())
-        .find_map(|value| {
-            let (pair, _) = value.split_once(';')?;
-            let (cookie_name, cookie_value) = pair.split_once('=')?;
-            (cookie_name == name).then(|| cookie_value.to_owned())
-        })
-        .expect("expected cookie")
 }
 
 #[tokio::test]

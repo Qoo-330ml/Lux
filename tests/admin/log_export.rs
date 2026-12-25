@@ -1,3 +1,4 @@
+use crate::test_http::cookie_value;
 use std::{
     io::{Cursor, Read, Write},
     time::Duration,
@@ -11,23 +12,10 @@ use luxd::{
     observability::logs::{LogDateRange, LogExport, export_logs},
     storage::Database,
 };
-use reqwest::header::{COOKIE, SET_COOKIE};
+use reqwest::header::COOKIE;
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
 use zip::ZipArchive;
-
-fn cookie_value(headers: &reqwest::header::HeaderMap, name: &str) -> String {
-    headers
-        .get_all(SET_COOKIE)
-        .iter()
-        .filter_map(|value| value.to_str().ok())
-        .find_map(|value| {
-            let (pair, _) = value.split_once(';')?;
-            let (cookie_name, cookie_value) = pair.split_once('=')?;
-            (cookie_name == name).then(|| cookie_value.to_owned())
-        })
-        .expect("expected cookie")
-}
 
 #[tokio::test]
 async fn admin_can_export_selected_daily_logs_but_viewer_cannot()

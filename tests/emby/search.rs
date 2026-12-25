@@ -1,3 +1,4 @@
+use crate::test_http::emby_public_id;
 use luxd::{
     api::{AppState, app_with_state},
     application::{libraries::LibraryService, scanner::LibraryScanner, setup::SetupService},
@@ -9,12 +10,6 @@ use luxd::{
 use reqwest::header::AUTHORIZATION;
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
-
-fn emby_public_id(id: &str) -> String {
-    uuid::Uuid::parse_str(id)
-        .map(|uuid| uuid.as_u128().to_string())
-        .unwrap_or_else(|_| id.to_owned())
-}
 
 #[tokio::test]
 async fn fts_search_matches_chinese_titles_and_aliases_with_acl()

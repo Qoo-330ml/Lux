@@ -9,6 +9,7 @@
 //!    回退到整部剧的集列表，而不是把页面清空（VidHub 兼容，`src/api/emby_catalog.rs`
 //!    的 `Err(CatalogError::LibraryNotFound) if season_id.is_some()` 分支）。
 
+use crate::test_http::emby_public_id;
 use luxd::{
     api::{AppState, app_with_state},
     application::{libraries::LibraryService, setup::SetupService},
@@ -34,12 +35,6 @@ struct TestServer {
     database: Database,
     _temp_dir: tempfile::TempDir,
     _server: tokio::task::JoinHandle<Result<(), std::io::Error>>,
-}
-
-fn emby_public_id(id: &str) -> String {
-    uuid::Uuid::parse_str(id)
-        .map(|uuid| uuid.as_u128().to_string())
-        .unwrap_or_else(|_| id.to_owned())
 }
 
 async fn emby_login(

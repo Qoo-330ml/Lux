@@ -1,3 +1,4 @@
+use crate::test_http::emby_public_id;
 use std::{fs, os::unix::fs::PermissionsExt, path::Path, time::Duration};
 
 use luxd::{
@@ -18,12 +19,6 @@ use serde_json::{Value, json};
 use tokio::net::TcpListener;
 
 const GLOBAL_COLLECTION_LIBRARY_ID: &str = "00000000-0000-7000-8000-000000000538";
-
-fn emby_public_id(id: &str) -> String {
-    uuid::Uuid::parse_str(id)
-        .map(|uuid| uuid.as_u128().to_string())
-        .unwrap_or_else(|_| id.to_owned())
-}
 
 #[tokio::test]
 async fn global_collection_playback_uses_visible_original_copy_for_video_and_subtitles()

@@ -1,3 +1,4 @@
+use crate::test_http::emby_public_id;
 use std::time::Duration;
 
 use luxd::{
@@ -15,12 +16,6 @@ use luxd::{
 use reqwest::header::{AUTHORIZATION, COOKIE, SET_COOKIE};
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
-
-fn emby_public_id(id: &str) -> String {
-    uuid::Uuid::parse_str(id)
-        .map(|uuid| uuid.as_u128().to_string())
-        .unwrap_or_else(|_| id.to_owned())
-}
 
 #[tokio::test]
 async fn resume_thresholds_and_favorite_played_endpoints_share_user_state()

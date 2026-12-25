@@ -1,3 +1,4 @@
+use crate::test_http::emby_public_id;
 use std::time::Duration;
 
 use luxd::{
@@ -14,12 +15,6 @@ use luxd::{
 use reqwest::header::{AUTHORIZATION, COOKIE};
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
-
-fn emby_public_id(id: &str) -> String {
-    uuid::Uuid::parse_str(id)
-        .map(|uuid| uuid.as_u128().to_string())
-        .unwrap_or_else(|_| id.to_owned())
-}
 
 #[tokio::test]
 async fn emby_series_seasons_episodes_and_next_up_return_hierarchy_and_user_state()

@@ -1,50 +1,11 @@
 #![allow(unused_imports)]
 use super::super::*;
 use super::*;
-use crate::domain::content_restrictions::ContentRestrictionIndexProjection;
-use crate::{
-    application::{
-        access::MediaAccessService,
-        candidates::MetadataCandidateService,
-        catalog::CatalogService,
-        libraries::LibraryService,
-        metadata::MetadataEnricher,
-        scanner::{LibraryScanner, ScanJobService},
-        setup::SetupService,
-    },
-    config::{Config, DatabaseBackend, DatabaseConfiguration, PostgresConnection},
-    library::LibraryKind,
-    storage::{
-        ApplyUserPermissionPreset, CONTENT_RESTRICTION_INDEX_BATCH_LIMIT, ItemImageBatchInsert,
-        ItemImageInsert, LocalNfoDefaultsRepair, MediaContentRestrictionIndexCandidate,
-        MetadataAutoMatchPolicy, MetadataCapabilityResult, MetadataImageUnavailable,
-        NewEmbyDirectPlaybackTicket, NewFilesystemEntry, NewInvitationUserAccount,
-        NewItemMetadataCompletenessCheck, NewItemMetadataCompletenessResult, NewMailChallenge,
-        NewMailOutboxMessage, NewMediaChapterMarker, NewMetadataCandidate,
-        NewNotificationDestination, NewNotificationEvent, NewStoredUserPermissions,
-        NewUserAccessBlacklistRule, NewUserActivityEvent, NewUserContentRestrictions,
-        NewUserDeviceObservation, NewUserInvitation, NewUserRegistrationRequest,
-        PlaybackAdmissionDecision, PlaybackAdmissionDenialReason, StoredUserActivityEvent,
-        UserAccessBlacklistRuleMatchQuery, UserAccessBlacklistRulePageQuery,
-        UserAccessBlacklistRuleScope, UserActivityEventQuery, UserContentRestrictionsCasResult,
-        UserDevicePageQuery, UserEmailChangeCreateResult, UserEmailChangeVerifyResult,
-        UserInvitationAcceptResult, UserInvitationCreateResult, UserInvitationResendResult,
-        UserInvitationStatus, UserPermissionCopyGroups, UserPermissionCopyResult,
-        UserPlaybackPolicy, UserRegistrationApproveResult, UserRegistrationCreateResult,
-        UserRegistrationRejectResult, UserRegistrationResendResult, UserRegistrationStatus,
-        UserRegistrationVerifyResult,
-    },
-};
 
 #[tokio::test]
 async fn retrying_failed_scan_probe_keeps_unconfigured_strm_status()
 -> Result<(), Box<dyn std::error::Error>> {
-    let temp_dir = tempfile::tempdir()?;
-    let database = Database::connect(&Config {
-        http_addr: "127.0.0.1:8097".parse()?,
-        config_dir: temp_dir.path().join("config"),
-    })
-    .await?;
+    let (temp_dir, database) = open_test_db().await?;
     let library = LibraryService::new(database.clone())
         .create_library("Movies", LibraryKind::Movie, false)
         .await?;
@@ -1840,12 +1801,7 @@ async fn progressive_scan_metadata_completeness_batches_are_atomic_and_versioned
 
 #[tokio::test]
 async fn pending_nfo_collection_reconciliation_query_can_use_the_pending_index() {
-    let temp_dir = tempfile::tempdir().expect("temporary directory");
-    let config = Config {
-        http_addr: "127.0.0.1:8097".parse().expect("test address"),
-        config_dir: temp_dir.path().join("config"),
-    };
-    let database = Database::connect(&config).await.expect("database");
+    let (_temp_dir, database) = open_test_db_expect().await;
     let plan = sqlx::query(
         "EXPLAIN QUERY PLAN
          SELECT item.id
@@ -1877,12 +1833,7 @@ async fn pending_nfo_collection_reconciliation_query_can_use_the_pending_index()
 
 #[tokio::test]
 async fn pending_nfo_collection_reconciliation_query_runs_on_both_shapes() {
-    let temp_dir = tempfile::tempdir().expect("temporary directory");
-    let config = Config {
-        http_addr: "127.0.0.1:8097".parse().expect("test address"),
-        config_dir: temp_dir.path().join("config"),
-    };
-    let database = Database::connect(&config).await.expect("database");
+    let (_temp_dir, database) = open_test_db_expect().await;
     let rows = database
         .list_pending_movie_nfo_collection_reference_reconciliations(32)
         .await
@@ -1895,12 +1846,7 @@ async fn pending_nfo_collection_reconciliation_query_runs_on_both_shapes() {
 
 #[tokio::test]
 async fn person_credits_migration_creates_the_index_table() {
-    let temp_dir = tempfile::tempdir().expect("temporary directory");
-    let config = Config {
-        http_addr: "127.0.0.1:8097".parse().expect("test address"),
-        config_dir: temp_dir.path().join("config"),
-    };
-    let database = Database::connect(&config).await.expect("database");
+    let (_temp_dir, database) = open_test_db_expect().await;
     let table_count: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM sqlite_master
              WHERE type = 'table' AND name = 'person_credits'",
@@ -2070,12 +2016,7 @@ async fn person_credits_migration_creates_the_index_table() {
 
 #[tokio::test]
 async fn canonical_people_migration_creates_recoverable_identity_tables() {
-    let temp_dir = tempfile::tempdir().expect("temporary directory");
-    let config = Config {
-        http_addr: "127.0.0.1:8097".parse().expect("test address"),
-        config_dir: temp_dir.path().join("config"),
-    };
-    let database = Database::connect(&config).await.expect("database");
+    let (_temp_dir, database) = open_test_db_expect().await;
     for table in ["people", "person_identities", "person_id_sequence"] {
         let table_count: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?",
@@ -2090,12 +2031,7 @@ async fn canonical_people_migration_creates_recoverable_identity_tables() {
 
 #[tokio::test]
 async fn restoring_a_manifest_rejects_a_provider_identity_owned_by_another_person() {
-    let temp_dir = tempfile::tempdir().expect("temporary directory");
-    let config = Config {
-        http_addr: "127.0.0.1:8097".parse().expect("test address"),
-        config_dir: temp_dir.path().join("config"),
-    };
-    let database = Database::connect(&config).await.expect("database");
+    let (_temp_dir, database) = open_test_db_expect().await;
     database
         .resolve_or_create_canonical_person(
             "华晨宇",
@@ -2144,12 +2080,7 @@ async fn restoring_a_manifest_rejects_a_provider_identity_owned_by_another_perso
 
 #[tokio::test]
 async fn manifest_movie_materialization_accepts_borrowed_records_and_reuses_item() {
-    let temp_dir = tempfile::tempdir().expect("temporary directory");
-    let config = Config {
-        http_addr: "127.0.0.1:8097".parse().expect("test address"),
-        config_dir: temp_dir.path().join("config"),
-    };
-    let database = Database::connect(&config).await.expect("database");
+    let (temp_dir, database) = open_test_db_expect().await;
     let libraries = LibraryService::new(database.clone());
     let library = libraries
         .create_library("Movies", LibraryKind::Movie, false)
@@ -2261,12 +2192,7 @@ async fn manifest_movie_materialization_accepts_borrowed_records_and_reuses_item
 
 #[tokio::test]
 async fn manifest_episode_materialization_accepts_borrowed_records_and_builds_hierarchy() {
-    let temp_dir = tempfile::tempdir().expect("temporary directory");
-    let config = Config {
-        http_addr: "127.0.0.1:8097".parse().expect("test address"),
-        config_dir: temp_dir.path().join("config"),
-    };
-    let database = Database::connect(&config).await.expect("database");
+    let (temp_dir, database) = open_test_db_expect().await;
     let libraries = LibraryService::new(database.clone());
     let library = libraries
         .create_library("Shows", LibraryKind::Series, false)
@@ -2372,12 +2298,7 @@ async fn manifest_episode_materialization_accepts_borrowed_records_and_builds_hi
 
 #[tokio::test]
 async fn chapter_detection_job_creation_is_atomic_per_library() {
-    let temp_dir = tempfile::tempdir().expect("temporary directory");
-    let config = Config {
-        http_addr: "127.0.0.1:8097".parse().expect("test address"),
-        config_dir: temp_dir.path().join("config"),
-    };
-    let database = Database::connect(&config).await.expect("database");
+    let (_temp_dir, database) = open_test_db_expect().await;
     let library = LibraryService::new(database.clone())
         .create_library("Shows", LibraryKind::Series, false)
         .await
@@ -2412,12 +2333,7 @@ async fn chapter_detection_job_creation_is_atomic_per_library() {
 
 #[tokio::test]
 async fn scan_job_status_counts_are_aggregated_in_storage() {
-    let temp_dir = tempfile::tempdir().expect("temporary directory");
-    let config = Config {
-        http_addr: "127.0.0.1:8097".parse().expect("test address"),
-        config_dir: temp_dir.path().join("config"),
-    };
-    let database = Database::connect(&config).await.expect("database");
+    let (_temp_dir, database) = open_test_db_expect().await;
     let library = LibraryService::new(database.clone())
         .create_library("Scan jobs", LibraryKind::Movie, false)
         .await
@@ -2456,12 +2372,7 @@ async fn scan_job_status_counts_are_aggregated_in_storage() {
 
 #[tokio::test]
 async fn scan_job_media_progress_is_loaded_from_job_queries() {
-    let temp_dir = tempfile::tempdir().expect("temporary directory");
-    let config = Config {
-        http_addr: "127.0.0.1:8097".parse().expect("test address"),
-        config_dir: temp_dir.path().join("config"),
-    };
-    let database = Database::connect(&config).await.expect("database");
+    let (_temp_dir, database) = open_test_db_expect().await;
     let library = LibraryService::new(database.clone())
         .create_library("Scan media progress", LibraryKind::Movie, false)
         .await
@@ -2519,12 +2430,7 @@ async fn scan_job_media_progress_is_loaded_from_job_queries() {
 
 #[tokio::test]
 async fn reconciliation_discovery_chunk_commits_entries_progress_and_completion() {
-    let temp_dir = tempfile::tempdir().expect("temporary directory");
-    let config = Config {
-        http_addr: "127.0.0.1:8097".parse().expect("test address"),
-        config_dir: temp_dir.path().join("config"),
-    };
-    let database = Database::connect(&config).await.expect("database");
+    let (temp_dir, database) = open_test_db_expect().await;
     let libraries = LibraryService::new(database.clone());
     let library = libraries
         .create_library("Discovery commit", LibraryKind::Movie, false)
@@ -2609,12 +2515,7 @@ async fn reconciliation_discovery_chunk_commits_entries_progress_and_completion(
 
 #[tokio::test]
 async fn marking_an_unchanged_scan_stage_does_not_touch_the_row() {
-    let temp_dir = tempfile::tempdir().expect("temporary directory");
-    let config = Config {
-        http_addr: "127.0.0.1:8097".parse().expect("test address"),
-        config_dir: temp_dir.path().join("config"),
-    };
-    let database = Database::connect(&config).await.expect("database");
+    let (_temp_dir, database) = open_test_db_expect().await;
     let library = LibraryService::new(database.clone())
         .create_library("Scan stage", LibraryKind::Movie, false)
         .await
@@ -3432,12 +3333,7 @@ async fn catalog_outbox_and_availability_triggers_skip_unrelated_or_noop_writes(
 #[tokio::test]
 async fn emby_direct_playback_ticket_migration_creates_revocable_context_table()
 -> Result<(), Box<dyn std::error::Error>> {
-    let temp_dir = tempfile::tempdir()?;
-    let database = Database::connect(&Config {
-        http_addr: "127.0.0.1:8097".parse()?,
-        config_dir: temp_dir.path().join("config"),
-    })
-    .await?;
+    let (_temp_dir, database) = open_test_db().await?;
     let table_count: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM sqlite_master
          WHERE type = 'table' AND name = 'emby_direct_playback_tickets'",
@@ -3544,12 +3440,7 @@ async fn emby_direct_playback_ticket_migration_creates_revocable_context_table()
 
 #[tokio::test]
 async fn database_lifecycle_cleanup_is_one_time_and_preserves_retry_state() {
-    let temp_dir = tempfile::tempdir().expect("temporary directory");
-    let config = Config {
-        http_addr: "127.0.0.1:8097".parse().expect("test address"),
-        config_dir: temp_dir.path().join("config"),
-    };
-    let database = Database::connect(&config).await.expect("database");
+    let (temp_dir, database) = open_test_db_expect().await;
     let libraries = LibraryService::new(database.clone());
     let library = libraries
         .create_library("Cleanup", LibraryKind::Movie, false)
@@ -3937,12 +3828,7 @@ async fn fill_missing_job_creation_coalesces_active_items() -> Result<(), Box<dy
 #[tokio::test]
 async fn automatic_and_explicit_fill_missing_jobs_keep_dispatch_sources_separate()
 -> Result<(), Box<dyn std::error::Error>> {
-    let temp_dir = tempfile::tempdir()?;
-    let config = Config {
-        http_addr: "127.0.0.1:8097".parse()?,
-        config_dir: temp_dir.path().join("config"),
-    };
-    let database = Database::connect(&config).await?;
+    let (_temp_dir, database) = open_test_db().await?;
     let library = LibraryService::new(database.clone())
         .create_library("Dispatch source separation", LibraryKind::Movie, false)
         .await?;
@@ -4388,12 +4274,7 @@ async fn postgres_automatic_and_explicit_fill_missing_jobs_keep_dispatch_sources
 #[tokio::test]
 async fn fill_missing_job_creation_reuses_later_queued_capacity()
 -> Result<(), Box<dyn std::error::Error>> {
-    let temp_dir = tempfile::tempdir()?;
-    let config = Config {
-        http_addr: "127.0.0.1:8097".parse()?,
-        config_dir: temp_dir.path().join("config"),
-    };
-    let database = Database::connect(&config).await?;
+    let (_temp_dir, database) = open_test_db().await?;
     let library = LibraryService::new(database.clone())
         .create_library("Fill missing queued capacity", LibraryKind::Movie, false)
         .await?;
@@ -4502,12 +4383,7 @@ async fn fill_missing_job_creation_reuses_later_queued_capacity()
 #[tokio::test]
 async fn legacy_fill_missing_job_keeps_empty_request_snapshot_defaults()
 -> Result<(), Box<dyn std::error::Error>> {
-    let temp_dir = tempfile::tempdir()?;
-    let config = Config {
-        http_addr: "127.0.0.1:8097".parse()?,
-        config_dir: temp_dir.path().join("config"),
-    };
-    let database = Database::connect(&config).await?;
+    let (_temp_dir, database) = open_test_db().await?;
     let library = LibraryService::new(database.clone())
         .create_library("Snapshot migration", LibraryKind::Movie, false)
         .await?;
@@ -4543,12 +4419,7 @@ async fn legacy_fill_missing_job_keeps_empty_request_snapshot_defaults()
 
 #[tokio::test]
 async fn person_manifest_restore_pending_skips_unchanged_state_updates() {
-    let temp_dir = tempfile::tempdir().expect("temporary directory");
-    let config = Config {
-        http_addr: "127.0.0.1:8097".parse().expect("test address"),
-        config_dir: temp_dir.path().join("config"),
-    };
-    let database = Database::connect(&config).await.expect("database");
+    let (_temp_dir, database) = open_test_db_expect().await;
     database
         .mark_person_manifest_restore_pending(3)
         .await
@@ -4606,12 +4477,7 @@ async fn person_manifest_restore_pending_skips_unchanged_state_updates() {
 
 #[tokio::test]
 async fn incremental_scan_scope_selects_only_sources_under_the_scanned_paths() {
-    let temp_dir = tempfile::tempdir().expect("temporary directory");
-    let config = Config {
-        http_addr: "127.0.0.1:8097".parse().expect("test address"),
-        config_dir: temp_dir.path().join("config"),
-    };
-    let database = Database::connect(&config).await.expect("database");
+    let (temp_dir, database) = open_test_db_expect().await;
     assert_incremental_scan_scope(&database, temp_dir.path()).await;
 }
 
@@ -4679,12 +4545,7 @@ async fn postgres_incremental_scan_scope_selects_only_sources_under_the_scanned_
 
 #[tokio::test]
 async fn terminal_local_metadata_batches_are_cleaned_after_the_scan_finishes() {
-    let temp_dir = tempfile::tempdir().expect("temporary directory");
-    let config = Config {
-        http_addr: "127.0.0.1:8097".parse().expect("test address"),
-        config_dir: temp_dir.path().join("config"),
-    };
-    let database = Database::connect(&config).await.expect("database");
+    let (_temp_dir, database) = open_test_db_expect().await;
     assert_terminal_local_metadata_batches_are_cleaned(&database)
         .await
         .expect("batch cleanup");
@@ -4757,12 +4618,7 @@ async fn postgres_terminal_local_metadata_batches_are_cleaned_after_the_scan_fin
 
 #[tokio::test]
 async fn expired_soft_deleted_media_items_are_purged_in_batches() {
-    let temp_dir = tempfile::tempdir().expect("temporary directory");
-    let config = Config {
-        http_addr: "127.0.0.1:8097".parse().expect("test address"),
-        config_dir: temp_dir.path().join("config"),
-    };
-    let database = Database::connect(&config).await.expect("database");
+    let (_temp_dir, database) = open_test_db_expect().await;
     assert_removed_media_item_purge(&database)
         .await
         .expect("removed item purge");
@@ -4836,12 +4692,7 @@ async fn postgres_expired_soft_deleted_media_items_are_purged_in_batches()
 #[tokio::test]
 async fn manifest_discovery_presence_templates_preserve_path_and_generation_results()
 -> Result<(), Box<dyn std::error::Error>> {
-    let temp_dir = tempfile::tempdir()?;
-    let config = Config {
-        http_addr: "127.0.0.1:8097".parse()?,
-        config_dir: temp_dir.path().join("config"),
-    };
-    let database = Database::connect(&config).await?;
+    let (_temp_dir, database) = open_test_db().await?;
     database
         .query(
             "INSERT INTO libraries (id, name, kind) VALUES ('presence-lib', 'Presence', 'MOVIE')",
@@ -5176,12 +5027,7 @@ async fn library_deletion_open_filter_lists_only_unfinished_jobs()
 -> Result<(), Box<dyn std::error::Error>> {
     use crate::config::Config;
 
-    let temp = tempfile::tempdir()?;
-    let database = Database::connect(&Config {
-        http_addr: "127.0.0.1:8097".parse()?,
-        config_dir: temp.path().join("config"),
-    })
-    .await?;
+    let (_temp, database) = open_test_db().await?;
 
     for (id, library_id, name, status, created_at) in [
         ("job-open-pending", "lib-pending", "Pending", "PENDING", 3),

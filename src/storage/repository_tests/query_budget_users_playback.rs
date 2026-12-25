@@ -1,49 +1,10 @@
 #![allow(unused_imports)]
 use super::super::*;
 use super::*;
-use crate::domain::content_restrictions::ContentRestrictionIndexProjection;
-use crate::{
-    application::{
-        access::MediaAccessService,
-        candidates::MetadataCandidateService,
-        catalog::CatalogService,
-        libraries::LibraryService,
-        metadata::MetadataEnricher,
-        scanner::{LibraryScanner, ScanJobService},
-        setup::SetupService,
-    },
-    config::{Config, DatabaseBackend, DatabaseConfiguration, PostgresConnection},
-    library::LibraryKind,
-    storage::{
-        ApplyUserPermissionPreset, CONTENT_RESTRICTION_INDEX_BATCH_LIMIT, ItemImageBatchInsert,
-        ItemImageInsert, LocalNfoDefaultsRepair, MediaContentRestrictionIndexCandidate,
-        MetadataAutoMatchPolicy, MetadataCapabilityResult, MetadataImageUnavailable,
-        NewEmbyDirectPlaybackTicket, NewFilesystemEntry, NewInvitationUserAccount,
-        NewItemMetadataCompletenessCheck, NewItemMetadataCompletenessResult, NewMailChallenge,
-        NewMailOutboxMessage, NewMediaChapterMarker, NewMetadataCandidate,
-        NewNotificationDestination, NewNotificationEvent, NewStoredUserPermissions,
-        NewUserAccessBlacklistRule, NewUserActivityEvent, NewUserContentRestrictions,
-        NewUserDeviceObservation, NewUserInvitation, NewUserRegistrationRequest,
-        PlaybackAdmissionDecision, PlaybackAdmissionDenialReason, StoredUserActivityEvent,
-        UserAccessBlacklistRuleMatchQuery, UserAccessBlacklistRulePageQuery,
-        UserAccessBlacklistRuleScope, UserActivityEventQuery, UserContentRestrictionsCasResult,
-        UserDevicePageQuery, UserEmailChangeCreateResult, UserEmailChangeVerifyResult,
-        UserInvitationAcceptResult, UserInvitationCreateResult, UserInvitationResendResult,
-        UserInvitationStatus, UserPermissionCopyGroups, UserPermissionCopyResult,
-        UserPlaybackPolicy, UserRegistrationApproveResult, UserRegistrationCreateResult,
-        UserRegistrationRejectResult, UserRegistrationResendResult, UserRegistrationStatus,
-        UserRegistrationVerifyResult,
-    },
-};
 
 #[tokio::test]
 async fn played_container_state_sync_batches_parent_queries_and_preserves_state() {
-    let temp_dir = tempfile::tempdir().expect("temporary directory");
-    let config = Config {
-        http_addr: "127.0.0.1:8097".parse().expect("test address"),
-        config_dir: temp_dir.path().join("config"),
-    };
-    let database = Database::connect(&config).await.expect("database");
+    let (_temp_dir, database) = open_test_db_expect().await;
     let admin = SetupService::new(database.clone())
         .expect("setup service")
         .complete("Admin", "Admin", "correct password")
@@ -55,23 +16,31 @@ async fn played_container_state_sync_batches_parent_queries_and_preserves_state(
         .expect("library");
     let library_id = library.id.to_string();
     let user_id = admin.id.to_string();
-    sqlx::query(
-        "INSERT INTO media_items (
-             id, library_id, item_type, parent_id, series_id, season_number, episode_number,
-             title, sort_title, identification_status, has_available_source
-         ) VALUES
-            ('played-parent-series', ?, 'SERIES', NULL, NULL, NULL, NULL, 'Series', 'series', 'LOCAL_CONFIRMED', 1),
-            ('played-parent-season', ?, 'SEASON', 'played-parent-series', 'played-parent-series', 1, NULL, 'Season', 'season', 'LOCAL_CONFIRMED', 1),
-            ('played-episode-1', ?, 'EPISODE', 'played-parent-season', 'played-parent-series', 1, 1, 'Episode 1', 'episode 1', 'LOCAL_CONFIRMED', 1),
-            ('played-episode-2', ?, 'EPISODE', 'played-parent-season', 'played-parent-series', 1, 2, 'Episode 2', 'episode 2', 'LOCAL_CONFIRMED', 1)",
-    )
-    .bind(&library_id)
-    .bind(&library_id)
-    .bind(&library_id)
-    .bind(&library_id)
-    .execute(database.pool())
-    .await
-    .expect("media hierarchy");
+    ItemSeed::new("played-parent-series", &library_id, "SERIES", "Series")
+        .available()
+        .insert(database.pool())
+        .await
+        .expect("series");
+    ItemSeed::new("played-parent-season", &library_id, "SEASON", "Season")
+        .parent("played-parent-series")
+        .series("played-parent-series")
+        .season(1)
+        .available()
+        .insert(database.pool())
+        .await
+        .expect("season");
+    for episode in 1..=2 {
+        let id = format!("played-episode-{episode}");
+        let title = format!("Episode {episode}");
+        ItemSeed::new(&id, &library_id, "EPISODE", &title)
+            .parent("played-parent-season")
+            .series("played-parent-series")
+            .episode_numbers(1, episode)
+            .available()
+            .insert(database.pool())
+            .await
+            .expect("episode");
+    }
     sqlx::query(
         "INSERT INTO user_item_state (user_id, item_id, is_played, play_count)
          VALUES (?, 'played-episode-1', 1, 1), (?, 'played-episode-2', 1, 1)",
@@ -158,12 +127,7 @@ async fn played_container_state_sync_batches_parent_queries_and_preserves_state(
 
 #[tokio::test]
 async fn home_resume_page_returns_items_and_total_with_one_query() {
-    let temp_dir = tempfile::tempdir().expect("temporary directory");
-    let config = Config {
-        http_addr: "127.0.0.1:8097".parse().expect("test address"),
-        config_dir: temp_dir.path().join("config"),
-    };
-    let database = Database::connect(&config).await.expect("database");
+    let (_temp_dir, database) = open_test_db_expect().await;
     let admin = SetupService::new(database.clone())
         .expect("setup service")
         .complete("Admin", "Admin", "correct password")
@@ -249,12 +213,7 @@ async fn home_resume_page_returns_items_and_total_with_one_query() {
 
 #[tokio::test]
 async fn home_resume_settings_are_read_with_one_query() {
-    let temp_dir = tempfile::tempdir().expect("temporary directory");
-    let config = Config {
-        http_addr: "127.0.0.1:8097".parse().expect("test address"),
-        config_dir: temp_dir.path().join("config"),
-    };
-    let database = Database::connect(&config).await.expect("database");
+    let (_temp_dir, database) = open_test_db_expect().await;
     let admin = SetupService::new(database.clone())
         .expect("setup service")
         .complete("Admin", "Admin", "correct password")
@@ -287,12 +246,7 @@ async fn home_resume_settings_are_read_with_one_query() {
 async fn user_library_order_is_replaced_in_bounded_batches() {
     const LIBRARY_COUNT: usize = 205;
 
-    let temp_dir = tempfile::tempdir().expect("temporary directory");
-    let config = Config {
-        http_addr: "127.0.0.1:8097".parse().expect("test address"),
-        config_dir: temp_dir.path().join("config"),
-    };
-    let database = Database::connect(&config).await.expect("database");
+    let (_temp_dir, database) = open_test_db_expect().await;
     let user_id = "library-order-batch-user";
     database
         .insert_user(
@@ -373,12 +327,7 @@ async fn user_library_order_is_replaced_in_bounded_batches() {
 
 #[tokio::test]
 async fn favorite_catalog_filter_uses_favorite_state_index() {
-    let temp_dir = tempfile::tempdir().expect("temporary directory");
-    let config = Config {
-        http_addr: "127.0.0.1:8097".parse().expect("test address"),
-        config_dir: temp_dir.path().join("config"),
-    };
-    let database = Database::connect(&config).await.expect("database");
+    let (_temp_dir, database) = open_test_db_expect().await;
     let library_ids = vec!["library".to_owned()];
     let empty_item_types = Vec::new();
     let empty_excluded_item_types = Vec::new();
@@ -441,12 +390,7 @@ async fn favorite_catalog_filter_uses_favorite_state_index() {
 #[tokio::test]
 async fn user_permission_copy_snapshots_read_bounded_complete_snapshots()
 -> Result<(), Box<dyn std::error::Error>> {
-    let temp_dir = tempfile::tempdir()?;
-    let database = Database::connect(&Config {
-        http_addr: "127.0.0.1:8097".parse()?,
-        config_dir: temp_dir.path().join("config"),
-    })
-    .await?;
+    let (_temp_dir, database) = open_test_db().await?;
     for (id, username) in [
         ("permission-copy-source", "permission-copy-source"),
         ("permission-copy-target", "permission-copy-target"),
@@ -580,12 +524,7 @@ async fn user_permission_copy_snapshots_read_bounded_complete_snapshots()
 #[tokio::test]
 async fn user_permission_preset_source_reads_support_single_and_batch_queries()
 -> Result<(), Box<dyn std::error::Error>> {
-    let temp_dir = tempfile::tempdir()?;
-    let database = Database::connect(&Config {
-        http_addr: "127.0.0.1:8097".parse()?,
-        config_dir: temp_dir.path().join("config"),
-    })
-    .await?;
+    let (_temp_dir, database) = open_test_db().await?;
     for user_id in [
         "preset-source-first",
         "preset-source-second",
@@ -670,12 +609,7 @@ async fn user_permission_preset_source_reads_support_single_and_batch_queries()
 #[tokio::test]
 async fn playback_admission_freshness_check_reads_and_never_writes()
 -> Result<(), Box<dyn std::error::Error>> {
-    let temp_dir = tempfile::tempdir()?;
-    let database = Database::connect(&Config {
-        http_addr: "127.0.0.1:8097".parse()?,
-        config_dir: temp_dir.path().join("config"),
-    })
-    .await?;
+    let (_temp_dir, database) = open_test_db().await?;
     let user_id = "asset-freshness-user";
     database
         .insert_user(user_id, user_id, "Asset Freshness", "test", false, true)
@@ -806,12 +740,7 @@ async fn playback_admission_freshness_check_reads_and_never_writes()
 
 #[tokio::test]
 async fn expired_web_playback_sessions_are_stopped_in_a_bounded_batch() {
-    let temp_dir = tempfile::tempdir().expect("temporary directory");
-    let config = Config {
-        http_addr: "127.0.0.1:8097".parse().expect("test address"),
-        config_dir: temp_dir.path().join("config"),
-    };
-    let database = Database::connect(&config).await.expect("database");
+    let (_temp_dir, database) = open_test_db_expect().await;
     let setup = SetupService::new(database.clone()).expect("setup service");
     setup
         .complete("Admin", "Admin", "correct password")
@@ -900,12 +829,7 @@ async fn expired_web_playback_sessions_are_stopped_in_a_bounded_batch() {
 
 #[tokio::test]
 async fn inactive_server_hls_sessions_are_stopped_in_a_bounded_batch() {
-    let temp_dir = tempfile::tempdir().expect("temporary directory");
-    let config = Config {
-        http_addr: "127.0.0.1:8097".parse().expect("test address"),
-        config_dir: temp_dir.path().join("config"),
-    };
-    let database = Database::connect(&config).await.expect("database");
+    let (_temp_dir, database) = open_test_db_expect().await;
     let setup = SetupService::new(database.clone()).expect("setup service");
     setup
         .complete("Admin", "Admin", "correct password")
@@ -1034,12 +958,7 @@ async fn inactive_server_hls_sessions_are_stopped_in_a_bounded_batch() {
 
 #[tokio::test]
 async fn web_playback_cleanup_updates_each_kind_in_one_statement() {
-    let temp_dir = tempfile::tempdir().expect("temporary directory");
-    let config = Config {
-        http_addr: "127.0.0.1:8097".parse().expect("test address"),
-        config_dir: temp_dir.path().join("config"),
-    };
-    let database = Database::connect(&config).await.expect("database");
+    let (_temp_dir, database) = open_test_db_expect().await;
     let setup = SetupService::new(database.clone()).expect("setup service");
     setup
         .complete("Admin", "Admin", "correct password")
@@ -1114,12 +1033,7 @@ async fn web_playback_cleanup_updates_each_kind_in_one_statement() {
 
 #[tokio::test]
 async fn user_batch_reads_match_single_user_reads() {
-    let temp_dir = tempfile::tempdir().expect("temporary directory");
-    let config = Config {
-        http_addr: "127.0.0.1:8097".parse().expect("test address"),
-        config_dir: temp_dir.path().join("config"),
-    };
-    let database = Database::connect(&config).await.expect("database");
+    let (_temp_dir, database) = open_test_db_expect().await;
     let user_ids = ["batch-user-1", "batch-user-2", "batch-user-3"];
     for user_id in user_ids {
         database
@@ -1214,12 +1128,7 @@ async fn user_batch_reads_match_single_user_reads() {
 
 #[tokio::test]
 async fn batched_accessible_library_ids_match_single_user_queries() {
-    let temp_dir = tempfile::tempdir().expect("temporary directory");
-    let config = Config {
-        http_addr: "127.0.0.1:8097".parse().expect("test address"),
-        config_dir: temp_dir.path().join("config"),
-    };
-    let database = Database::connect(&config).await.expect("database");
+    let (_temp_dir, database) = open_test_db_expect().await;
     let users = [
         ("accessible-admin", true, "SELECTED"),
         ("accessible-all", false, "ALL"),

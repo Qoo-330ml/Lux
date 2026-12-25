@@ -1,3 +1,4 @@
+use crate::test_http::emby_public_id;
 use std::os::unix::fs::{PermissionsExt, symlink};
 
 use luxd::{
@@ -15,12 +16,6 @@ use tokio::net::TcpListener;
 
 #[path = "playback_strm_probe.rs"]
 mod playback_strm_probe;
-
-fn emby_public_id(id: &str) -> String {
-    uuid::Uuid::parse_str(id)
-        .map(|uuid| uuid.as_u128().to_string())
-        .unwrap_or_else(|_| id.to_owned())
-}
 
 #[tokio::test]
 async fn local_file_stream_supports_full_head_range_acl_and_path_safety()

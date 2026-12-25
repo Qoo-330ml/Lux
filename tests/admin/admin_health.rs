@@ -1,3 +1,4 @@
+use crate::test_http::cookie_value;
 use std::{ffi::OsStr, fs, path::Path, time::Duration};
 
 use luxd::{
@@ -8,7 +9,7 @@ use luxd::{
     library::LibraryKind,
     storage::Database,
 };
-use reqwest::header::{COOKIE, SET_COOKIE};
+use reqwest::header::COOKIE;
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
 
@@ -31,19 +32,6 @@ fn latest_migration_version() -> Result<i64, Box<dyn std::error::Error>> {
         latest_version = Some(latest_version.map_or(version, |current: i64| current.max(version)));
     }
     latest_version.ok_or_else(|| "no migrations found".into())
-}
-
-fn cookie_value(headers: &reqwest::header::HeaderMap, name: &str) -> String {
-    headers
-        .get_all(SET_COOKIE)
-        .iter()
-        .filter_map(|value| value.to_str().ok())
-        .find_map(|value| {
-            let (pair, _) = value.split_once(';')?;
-            let (cookie_name, cookie_value) = pair.split_once('=')?;
-            (cookie_name == name).then(|| cookie_value.to_owned())
-        })
-        .expect("expected cookie")
 }
 
 #[tokio::test]

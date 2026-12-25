@@ -1,3 +1,6 @@
+#[path = "../common/http.rs"]
+mod test_http;
+
 mod account_preferences_migration;
 mod auth;
 mod login_background;

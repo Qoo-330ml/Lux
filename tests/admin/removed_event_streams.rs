@@ -7,6 +7,7 @@
 //! A `401` would mean the old route still exists behind an auth check; a `200`
 //! would mean a second realtime transport is still running.
 
+use crate::test_http::cookie_value;
 use luxd::{
     api::{AppState, app_with_state},
     application::setup::SetupService,
@@ -14,24 +15,11 @@ use luxd::{
     config::Config,
     storage::Database,
 };
-use reqwest::header::{COOKIE, SET_COOKIE};
+use reqwest::header::COOKIE;
 use serde_json::json;
 use tokio::net::TcpListener;
 
 const RETIRED_EVENT_STREAM_PATHS: [&str; 2] = ["/api/v1/events", "/api/v1/admin/events"];
-
-fn cookie_value(headers: &reqwest::header::HeaderMap, name: &str) -> String {
-    headers
-        .get_all(SET_COOKIE)
-        .iter()
-        .filter_map(|value| value.to_str().ok())
-        .find_map(|value| {
-            let (pair, _) = value.split_once(';')?;
-            let (cookie_name, cookie_value) = pair.split_once('=')?;
-            (cookie_name == name).then(|| cookie_value.to_owned())
-        })
-        .expect("expected cookie")
-}
 
 async fn spawn_app() -> Result<(String, reqwest::Client), Box<dyn std::error::Error>> {
     let temp_dir = tempfile::tempdir()?;

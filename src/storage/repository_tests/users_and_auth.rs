@@ -1,50 +1,11 @@
 #![allow(unused_imports)]
 use super::super::*;
 use super::*;
-use crate::domain::content_restrictions::ContentRestrictionIndexProjection;
-use crate::{
-    application::{
-        access::MediaAccessService,
-        candidates::MetadataCandidateService,
-        catalog::CatalogService,
-        libraries::LibraryService,
-        metadata::MetadataEnricher,
-        scanner::{LibraryScanner, ScanJobService},
-        setup::SetupService,
-    },
-    config::{Config, DatabaseBackend, DatabaseConfiguration, PostgresConnection},
-    library::LibraryKind,
-    storage::{
-        ApplyUserPermissionPreset, CONTENT_RESTRICTION_INDEX_BATCH_LIMIT, ItemImageBatchInsert,
-        ItemImageInsert, LocalNfoDefaultsRepair, MediaContentRestrictionIndexCandidate,
-        MetadataAutoMatchPolicy, MetadataCapabilityResult, MetadataImageUnavailable,
-        NewEmbyDirectPlaybackTicket, NewFilesystemEntry, NewInvitationUserAccount,
-        NewItemMetadataCompletenessCheck, NewItemMetadataCompletenessResult, NewMailChallenge,
-        NewMailOutboxMessage, NewMediaChapterMarker, NewMetadataCandidate,
-        NewNotificationDestination, NewNotificationEvent, NewStoredUserPermissions,
-        NewUserAccessBlacklistRule, NewUserActivityEvent, NewUserContentRestrictions,
-        NewUserDeviceObservation, NewUserInvitation, NewUserRegistrationRequest,
-        PlaybackAdmissionDecision, PlaybackAdmissionDenialReason, StoredUserActivityEvent,
-        UserAccessBlacklistRuleMatchQuery, UserAccessBlacklistRulePageQuery,
-        UserAccessBlacklistRuleScope, UserActivityEventQuery, UserContentRestrictionsCasResult,
-        UserDevicePageQuery, UserEmailChangeCreateResult, UserEmailChangeVerifyResult,
-        UserInvitationAcceptResult, UserInvitationCreateResult, UserInvitationResendResult,
-        UserInvitationStatus, UserPermissionCopyGroups, UserPermissionCopyResult,
-        UserPlaybackPolicy, UserRegistrationApproveResult, UserRegistrationCreateResult,
-        UserRegistrationRejectResult, UserRegistrationResendResult, UserRegistrationStatus,
-        UserRegistrationVerifyResult,
-    },
-};
 
 #[tokio::test]
 async fn web_session_device_association_is_optional_and_only_read_from_active_sessions()
 -> Result<(), Box<dyn std::error::Error>> {
-    let temp = tempfile::tempdir()?;
-    let database = Database::connect(&Config {
-        http_addr: "127.0.0.1:8097".parse()?,
-        config_dir: temp.path().join("config"),
-    })
-    .await?;
+    let (_temp, database) = open_test_db().await?;
     let user = SetupService::new(database.clone())?
         .complete("Session Device", "Session Device", "password")
         .await?;
@@ -108,26 +69,13 @@ async fn web_session_device_association_is_optional_and_only_read_from_active_se
 #[tokio::test]
 async fn user_access_blacklist_rules_are_scoped_stable_and_bounded()
 -> Result<(), Box<dyn std::error::Error>> {
-    let temp = tempfile::tempdir()?;
-    let database = Database::connect(&Config {
-        http_addr: "127.0.0.1:8097".parse()?,
-        config_dir: temp.path().join("config"),
-    })
-    .await?;
+    let (_temp, database) = open_test_db().await?;
     for (user_id, username) in [
         ("blacklist-user-a", "blacklist-user-a"),
         ("blacklist-user-b", "blacklist-user-b"),
         ("blacklist-creator", "blacklist-creator"),
     ] {
-        sqlx::query(
-            "INSERT INTO users (id, username_normalized, display_name, password_hash)
-             VALUES (?, ?, ?, 'test-hash')",
-        )
-        .bind(user_id)
-        .bind(username)
-        .bind(username)
-        .execute(database.pool())
-        .await?;
+        seed_user(database.pool(), user_id, username, username).await?;
     }
 
     for (id, user_id, rule_type, match_value, created_at) in [
@@ -301,12 +249,7 @@ async fn user_access_blacklist_rules_are_scoped_stable_and_bounded()
 #[tokio::test]
 async fn user_access_blacklist_matching_is_scoped_enabled_and_type_specific()
 -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    let temp = tempfile::tempdir()?;
-    let database = Database::connect(&Config {
-        http_addr: "127.0.0.1:8097".parse()?,
-        config_dir: temp.path().join("config"),
-    })
-    .await?;
+    let (_temp, database) = open_test_db().await?;
     assert_user_access_blacklist_matching_contract(&database).await
 }
 
@@ -394,12 +337,7 @@ async fn postgres_user_access_blacklist_queries_and_web_login_are_portable()
 #[tokio::test]
 async fn user_access_ip_blacklist_rules_are_bounded_enabled_and_scoped()
 -> Result<(), Box<dyn std::error::Error>> {
-    let temp = tempfile::tempdir()?;
-    let database = Database::connect(&Config {
-        http_addr: "127.0.0.1:8097".parse()?,
-        config_dir: temp.path().join("config"),
-    })
-    .await?;
+    let (_temp, database) = open_test_db().await?;
     for (user_id, username) in [
         ("ip-rules-a", "ip-rules-a"),
         ("ip-rules-b", "ip-rules-b"),
@@ -505,12 +443,7 @@ async fn user_access_ip_blacklist_rules_are_bounded_enabled_and_scoped()
 
 #[tokio::test]
 async fn recommendation_stats_are_refreshed_once_per_batch_and_deduplicate_users() {
-    let temp_dir = tempfile::tempdir().expect("temporary directory");
-    let config = Config {
-        http_addr: "127.0.0.1:8097".parse().expect("test address"),
-        config_dir: temp_dir.path().join("config"),
-    };
-    let database = Database::connect(&config).await.expect("database");
+    let (_temp_dir, database) = open_test_db_expect().await;
     let admin = SetupService::new(database.clone())
         .expect("setup service")
         .complete("Admin", "Admin", "correct password")
@@ -635,12 +568,7 @@ async fn recommendation_stats_are_refreshed_once_per_batch_and_deduplicate_users
 #[tokio::test]
 async fn resume_items_apply_content_restrictions_before_ranking()
 -> Result<(), Box<dyn std::error::Error>> {
-    let temp = tempfile::tempdir()?;
-    let database = Database::connect(&Config {
-        http_addr: "127.0.0.1:8097".parse()?,
-        config_dir: temp.path().join("config"),
-    })
-    .await?;
+    let (_temp, database) = open_test_db().await?;
     let admin = SetupService::new(database.clone())?
         .complete("Resume Admin", "resume-admin", "test password")
         .await?;
@@ -731,12 +659,7 @@ async fn content_restrictions_filter_catalog_rows_before_pagination()
 -> Result<(), Box<dyn std::error::Error>> {
     use crate::storage::UserContentRestrictions;
 
-    let temp_dir = tempfile::tempdir()?;
-    let database = Database::connect(&Config {
-        http_addr: "127.0.0.1:8097".parse()?,
-        config_dir: temp_dir.path().join("config"),
-    })
-    .await?;
+    let (_temp_dir, database) = open_test_db().await?;
     let library = LibraryService::new(database.clone())
         .create_library("Content restriction filter", LibraryKind::Movie, false)
         .await?;
@@ -923,12 +846,7 @@ async fn content_restrictions_filter_catalog_rows_before_pagination()
 #[tokio::test]
 async fn configured_user_deletion_grace_period_sets_purge_deadline()
 -> Result<(), Box<dyn std::error::Error>> {
-    let temp_dir = tempfile::tempdir()?;
-    let database = Database::connect(&Config {
-        http_addr: "127.0.0.1:8097".parse()?,
-        config_dir: temp_dir.path().join("config"),
-    })
-    .await?;
+    let (_temp_dir, database) = open_test_db().await?;
 
     for user_id in [
         "default-retention-user",
@@ -998,12 +916,7 @@ async fn configured_user_deletion_grace_period_sets_purge_deadline()
 #[tokio::test]
 async fn disable_and_soft_delete_user_revoke_credentials_and_stop_playback_sessions()
 -> Result<(), Box<dyn std::error::Error>> {
-    let temp_dir = tempfile::tempdir()?;
-    let database = Database::connect(&Config {
-        http_addr: "127.0.0.1:8097".parse()?,
-        config_dir: temp_dir.path().join("config"),
-    })
-    .await?;
+    let (_temp_dir, database) = open_test_db().await?;
     let library = LibraryService::new(database.clone())
         .create_library("User deletion", LibraryKind::Movie, false)
         .await?;
@@ -1242,12 +1155,7 @@ async fn disable_and_soft_delete_user_revoke_credentials_and_stop_playback_sessi
 #[tokio::test]
 async fn restore_deleted_user_restores_disabled_state_without_credentials()
 -> Result<(), Box<dyn std::error::Error>> {
-    let temp_dir = tempfile::tempdir()?;
-    let database = Database::connect(&Config {
-        http_addr: "127.0.0.1:8097".parse()?,
-        config_dir: temp_dir.path().join("config"),
-    })
-    .await?;
+    let (_temp_dir, database) = open_test_db().await?;
     for (user_id, is_disabled) in [("restore-enabled", 0_i64), ("restore-disabled", 1_i64)] {
         sqlx::query(
             "INSERT INTO users (
@@ -1322,12 +1230,7 @@ async fn restore_deleted_user_restores_disabled_state_without_credentials()
 #[tokio::test]
 async fn user_deletion_protects_last_manager_and_only_purges_deleted_users()
 -> Result<(), Box<dyn std::error::Error>> {
-    let temp_dir = tempfile::tempdir()?;
-    let database = Database::connect(&Config {
-        http_addr: "127.0.0.1:8097".parse()?,
-        config_dir: temp_dir.path().join("config"),
-    })
-    .await?;
+    let (_temp_dir, database) = open_test_db().await?;
     for user_id in ["purge-manager-one", "purge-manager-two"] {
         sqlx::query(
             "INSERT INTO users (
@@ -1400,12 +1303,7 @@ async fn user_deletion_protects_last_manager_and_only_purges_deleted_users()
 #[tokio::test]
 async fn user_playback_policy_migration_defaults_keep_existing_playback_compatible()
 -> Result<(), Box<dyn std::error::Error>> {
-    let temp_dir = tempfile::tempdir()?;
-    let database = Database::connect(&Config {
-        http_addr: "127.0.0.1:8097".parse()?,
-        config_dir: temp_dir.path().join("config"),
-    })
-    .await?;
+    let (_temp_dir, database) = open_test_db().await?;
 
     sqlx::query(
         "INSERT INTO users (id, username_normalized, display_name, password_hash)
@@ -1467,12 +1365,7 @@ async fn user_playback_policy_migration_defaults_keep_existing_playback_compatib
 #[tokio::test]
 async fn user_playback_admission_migration_creates_constrained_ledger()
 -> Result<(), Box<dyn std::error::Error>> {
-    let temp_dir = tempfile::tempdir()?;
-    let database = Database::connect(&Config {
-        http_addr: "127.0.0.1:8097".parse()?,
-        config_dir: temp_dir.path().join("config"),
-    })
-    .await?;
+    let (_temp_dir, database) = open_test_db().await?;
     let table_exists: i64 = sqlx::query_scalar(
         "SELECT EXISTS (
              SELECT 1 FROM sqlite_master
@@ -1656,12 +1549,7 @@ async fn user_library_access_mode_migration_preserves_legacy_semantics()
 #[tokio::test]
 async fn user_content_restrictions_storage_uses_atomic_versioned_tag_replacement()
 -> Result<(), Box<dyn std::error::Error>> {
-    let temp_dir = tempfile::tempdir()?;
-    let database = Database::connect(&Config {
-        http_addr: "127.0.0.1:8097".parse()?,
-        config_dir: temp_dir.path().join("config"),
-    })
-    .await?;
+    let (_temp_dir, database) = open_test_db().await?;
     database
         .insert_user(
             "content-policy-cas-user",
@@ -1904,12 +1792,7 @@ async fn user_content_restrictions_storage_uses_atomic_versioned_tag_replacement
 #[tokio::test]
 async fn user_permission_copy_applies_selected_groups_with_snapshot_checks()
 -> Result<(), Box<dyn std::error::Error>> {
-    let temp_dir = tempfile::tempdir()?;
-    let database = Database::connect(&Config {
-        http_addr: "127.0.0.1:8097".parse()?,
-        config_dir: temp_dir.path().join("config"),
-    })
-    .await?;
+    let (_temp_dir, database) = open_test_db().await?;
     for id in [
         "permission-write-source",
         "permission-write-target",
@@ -2220,12 +2103,7 @@ async fn user_permission_copy_applies_selected_groups_with_snapshot_checks()
 #[tokio::test]
 async fn user_permission_copy_rolls_back_all_selected_groups_on_content_write_failure()
 -> Result<(), Box<dyn std::error::Error>> {
-    let temp_dir = tempfile::tempdir()?;
-    let database = Database::connect(&Config {
-        http_addr: "127.0.0.1:8097".parse()?,
-        config_dir: temp_dir.path().join("config"),
-    })
-    .await?;
+    let (_temp_dir, database) = open_test_db().await?;
     for id in ["permission-rollback-source", "permission-rollback-target"] {
         database
             .insert_user(id, id, id, "test", false, true)
@@ -2351,12 +2229,7 @@ async fn user_permission_copy_rolls_back_all_selected_groups_on_content_write_fa
 #[tokio::test]
 async fn media_content_restriction_index_storage_uses_bounded_snapshot_writes()
 -> Result<(), Box<dyn std::error::Error>> {
-    let temp_dir = tempfile::tempdir()?;
-    let database = Database::connect(&Config {
-        http_addr: "127.0.0.1:8097".parse()?,
-        config_dir: temp_dir.path().join("config"),
-    })
-    .await?;
+    let (_temp_dir, database) = open_test_db().await?;
     assert_media_content_restriction_index_storage(&database).await
 }
 
@@ -2418,12 +2291,7 @@ async fn postgres_media_content_restriction_index_storage_uses_bounded_snapshot_
 #[tokio::test]
 async fn user_library_access_modes_are_enforced_by_storage_queries()
 -> Result<(), Box<dyn std::error::Error>> {
-    let temp_dir = tempfile::tempdir()?;
-    let database = Database::connect(&Config {
-        http_addr: "127.0.0.1:8097".parse()?,
-        config_dir: temp_dir.path().join("config"),
-    })
-    .await?;
+    let (_temp_dir, database) = open_test_db().await?;
     let libraries = LibraryService::new(database.clone());
     let first_library = libraries
         .create_library("Access Mode One", LibraryKind::Movie, false)
@@ -2540,12 +2408,7 @@ async fn user_library_access_modes_are_enforced_by_storage_queries()
 #[tokio::test]
 async fn new_user_permission_snapshot_is_inserted_with_selected_library_access()
 -> Result<(), Box<dyn std::error::Error>> {
-    let temp_dir = tempfile::tempdir()?;
-    let database = Database::connect(&Config {
-        http_addr: "127.0.0.1:8097".parse()?,
-        config_dir: temp_dir.path().join("config"),
-    })
-    .await?;
+    let (_temp_dir, database) = open_test_db().await?;
     let library = LibraryService::new(database.clone())
         .create_library("Default snapshot", LibraryKind::Movie, false)
         .await?;
@@ -2595,12 +2458,7 @@ async fn new_user_permission_snapshot_is_inserted_with_selected_library_access()
 #[tokio::test]
 async fn new_user_permission_snapshot_rolls_back_user_when_library_grant_fails()
 -> Result<(), Box<dyn std::error::Error>> {
-    let temp_dir = tempfile::tempdir()?;
-    let database = Database::connect(&Config {
-        http_addr: "127.0.0.1:8097".parse()?,
-        config_dir: temp_dir.path().join("config"),
-    })
-    .await?;
+    let (_temp_dir, database) = open_test_db().await?;
     let library = LibraryService::new(database.clone())
         .create_library("Failing default snapshot", LibraryKind::Movie, false)
         .await?;
@@ -2647,12 +2505,7 @@ async fn new_user_permission_snapshot_rolls_back_user_when_library_grant_fails()
 #[tokio::test]
 async fn apply_user_permission_preset_replaces_snapshot_and_source()
 -> Result<(), Box<dyn std::error::Error>> {
-    let temp_dir = tempfile::tempdir()?;
-    let database = Database::connect(&Config {
-        http_addr: "127.0.0.1:8097".parse()?,
-        config_dir: temp_dir.path().join("config"),
-    })
-    .await?;
+    let (_temp_dir, database) = open_test_db().await?;
     let libraries = LibraryService::new(database.clone());
     let first_library = libraries
         .create_library("Preset source first", LibraryKind::Movie, false)
@@ -2840,12 +2693,7 @@ async fn apply_user_permission_preset_replaces_snapshot_and_source()
 #[tokio::test]
 async fn apply_user_permission_preset_protects_last_manager_and_ignores_deleted_users()
 -> Result<(), Box<dyn std::error::Error>> {
-    let temp_dir = tempfile::tempdir()?;
-    let database = Database::connect(&Config {
-        http_addr: "127.0.0.1:8097".parse()?,
-        config_dir: temp_dir.path().join("config"),
-    })
-    .await?;
+    let (_temp_dir, database) = open_test_db().await?;
     database
         .insert_user(
             "only-manager",
@@ -2940,12 +2788,7 @@ async fn apply_user_permission_preset_protects_last_manager_and_ignores_deleted_
 #[tokio::test]
 async fn apply_user_permission_preset_rolls_back_when_library_write_fails()
 -> Result<(), Box<dyn std::error::Error>> {
-    let temp_dir = tempfile::tempdir()?;
-    let database = Database::connect(&Config {
-        http_addr: "127.0.0.1:8097".parse()?,
-        config_dir: temp_dir.path().join("config"),
-    })
-    .await?;
+    let (_temp_dir, database) = open_test_db().await?;
     let library = LibraryService::new(database.clone())
         .create_library("Preset rollback", LibraryKind::Movie, false)
         .await?;
@@ -3011,12 +2854,7 @@ async fn apply_user_permission_preset_rolls_back_when_library_write_fails()
 #[tokio::test]
 async fn playback_admission_serializes_quota_and_reuses_releases_sessions()
 -> Result<(), Box<dyn std::error::Error>> {
-    let temp_dir = tempfile::tempdir()?;
-    let database = Database::connect(&Config {
-        http_addr: "127.0.0.1:8097".parse()?,
-        config_dir: temp_dir.path().join("config"),
-    })
-    .await?;
+    let (_temp_dir, database) = open_test_db().await?;
     let user_id = "playback-admission-user";
     database
         .insert_user(user_id, user_id, "Playback Admission", "test", false, true)
@@ -3157,12 +2995,7 @@ async fn playback_admission_serializes_quota_and_reuses_releases_sessions()
 #[tokio::test]
 async fn user_management_concurrency_storage_contract_is_atomic()
 -> Result<(), Box<dyn std::error::Error>> {
-    let temp = tempfile::tempdir()?;
-    let database = Database::connect(&Config {
-        http_addr: "127.0.0.1:8097".parse()?,
-        config_dir: temp.path().join("config"),
-    })
-    .await?;
+    let (_temp, database) = open_test_db().await?;
     exercise_user_management_concurrency_storage_contract(&database).await
 }
 
@@ -3237,12 +3070,7 @@ async fn postgres_user_management_concurrency_storage_contract_is_atomic()
 #[tokio::test]
 async fn playback_admission_counts_legacy_sessions_and_reclaims_stale_reservations()
 -> Result<(), Box<dyn std::error::Error>> {
-    let temp_dir = tempfile::tempdir()?;
-    let database = Database::connect(&Config {
-        http_addr: "127.0.0.1:8097".parse()?,
-        config_dir: temp_dir.path().join("config"),
-    })
-    .await?;
+    let (_temp_dir, database) = open_test_db().await?;
     let user_id = "legacy-playback-admission-user";
     database
         .insert_user(
@@ -3369,12 +3197,7 @@ async fn playback_admission_counts_legacy_sessions_and_reclaims_stale_reservatio
 #[tokio::test]
 async fn new_user_playback_policy_defaults_to_two_and_updates()
 -> Result<(), Box<dyn std::error::Error>> {
-    let temp_dir = tempfile::tempdir()?;
-    let database = Database::connect(&Config {
-        http_addr: "127.0.0.1:8097".parse()?,
-        config_dir: temp_dir.path().join("config"),
-    })
-    .await?;
+    let (_temp_dir, database) = open_test_db().await?;
 
     assert!(
         database
@@ -3461,12 +3284,7 @@ async fn new_user_playback_policy_defaults_to_two_and_updates()
 #[tokio::test]
 async fn filesystem_entry_inode_match_requires_the_same_device()
 -> Result<(), Box<dyn std::error::Error>> {
-    let temp_dir = tempfile::tempdir()?;
-    let config = Config {
-        http_addr: "127.0.0.1:8097".parse()?,
-        config_dir: temp_dir.path().join("config"),
-    };
-    let database = Database::connect(&config).await?;
+    let (temp_dir, database) = open_test_db().await?;
     let libraries = LibraryService::new(database.clone());
     let library = libraries
         .create_library("Device scoped inode lookup", LibraryKind::Movie, false)
@@ -3524,12 +3342,7 @@ async fn scan_fingerprint_migration_replaces_legacy_token_and_persists_cursor()
 -> Result<(), Box<dyn std::error::Error>> {
     use std::os::unix::fs::MetadataExt;
 
-    let temp_dir = tempfile::tempdir()?;
-    let config = Config {
-        http_addr: "127.0.0.1:8097".parse()?,
-        config_dir: temp_dir.path().join("config"),
-    };
-    let database = Database::connect(&config).await?;
+    let (temp_dir, database) = open_test_db().await?;
     let libraries = LibraryService::new(database.clone());
     let library = libraries
         .create_library("Fingerprint migration", LibraryKind::Movie, false)
@@ -3684,12 +3497,7 @@ async fn scan_fingerprint_migration_replaces_legacy_token_and_persists_cursor()
 
 #[tokio::test]
 async fn person_index_rebuild_tasks_are_token_guarded_and_requeueable() {
-    let temp_dir = tempfile::tempdir().expect("temporary directory");
-    let config = Config {
-        http_addr: "127.0.0.1:8097".parse().expect("test address"),
-        config_dir: temp_dir.path().join("config"),
-    };
-    let database = Database::connect(&config).await.expect("database");
+    let (_temp_dir, database) = open_test_db_expect().await;
     let library = LibraryService::new(database.clone())
         .create_library("People", LibraryKind::Movie, false)
         .await
@@ -4162,9 +3970,7 @@ async fn user_series_next_round_trips_and_orders_by_recent_update()
         .create_initial_admin("Next", "Next", "correct horse battery staple")
         .await?;
     let user_id = admin.id.to_string();
-    sqlx::query("INSERT INTO libraries (id, name, kind) VALUES ('next-lib', 'Next', 'SERIES')")
-        .execute(database.pool())
-        .await?;
+    seed_library(database.pool(), "next-lib", "Next", "SERIES").await?;
     for id in [
         "next-series-a",
         "next-series-b",
@@ -4276,9 +4082,7 @@ async fn user_series_next_rebuild_picks_the_next_unplayed_episode()
         .create_initial_admin("Rebuild", "Rebuild", "correct horse battery staple")
         .await?;
     let user_id = admin.id.to_string();
-    sqlx::query("INSERT INTO libraries (id, name, kind) VALUES ('rebuild-lib', 'R', 'SERIES')")
-        .execute(database.pool())
-        .await?;
+    seed_library(database.pool(), "rebuild-lib", "R", "SERIES").await?;
     sqlx::query(
         "INSERT INTO media_items (
              id, library_id, item_type, title, sort_title, identification_status,
@@ -4353,32 +4157,24 @@ async fn user_series_next_rebuild_keeps_the_in_progress_episode()
         .create_initial_admin("Progress", "Progress", "correct horse battery staple")
         .await?;
     let user_id = admin.id.to_string();
-    sqlx::query("INSERT INTO libraries (id, name, kind) VALUES ('progress-lib', 'P', 'SERIES')")
-        .execute(database.pool())
-        .await?;
-    for (id, item_type, episode) in [
-        ("progress-series", "SERIES", None),
-        ("progress-ep1", "EPISODE", Some(1)),
-        ("progress-ep2", "EPISODE", Some(2)),
-    ] {
-        sqlx::query(
-            "INSERT INTO media_items (
-                 id, library_id, item_type, title, sort_title, identification_status,
-                 has_available_source, series_id, season_number, episode_number, runtime_ticks
-             ) VALUES (?, 'progress-lib', ?, ?, ?, 'LOCAL_CONFIRMED', 1,
-                       CASE WHEN ? = 'EPISODE' THEN 'progress-series' ELSE NULL END,
-                       CASE WHEN ? = 'EPISODE' THEN 1 ELSE NULL END, ?, ?)",
-        )
-        .bind(id)
-        .bind(item_type)
-        .bind(id)
-        .bind(id)
-        .bind(item_type)
-        .bind(item_type)
-        .bind(episode)
-        .bind(episode.map(|_| 7_200_000_000_i64))
-        .execute(database.pool())
-        .await?;
+    seed_library(database.pool(), "progress-lib", "P", "SERIES").await?;
+    ItemSeed::new(
+        "progress-series",
+        "progress-lib",
+        "SERIES",
+        "progress-series",
+    )
+    .available()
+    .insert(database.pool())
+    .await?;
+    for (id, episode) in [("progress-ep1", 1), ("progress-ep2", 2)] {
+        ItemSeed::new(id, "progress-lib", "EPISODE", id)
+            .available()
+            .series("progress-series")
+            .episode_numbers(1, episode)
+            .runtime_ticks(7_200_000_000)
+            .insert(database.pool())
+            .await?;
     }
     sqlx::query(
         "INSERT INTO user_item_state (
@@ -4425,34 +4221,22 @@ async fn rewatching_episode_one_updates_resume_pointer_and_advances_to_episode_t
         .await?;
     let user_id = admin.id.to_string();
     let library_id = "rewatch-lib".to_owned();
-    sqlx::query("INSERT INTO libraries (id, name, kind) VALUES ('rewatch-lib', 'R', 'SERIES')")
-        .execute(database.pool())
+    seed_library(database.pool(), "rewatch-lib", "R", "SERIES").await?;
+    ItemSeed::new("rewatch-series", "rewatch-lib", "SERIES", "Series")
+        .available()
+        .insert(database.pool())
         .await?;
-    sqlx::query(
-        "INSERT INTO media_items (
-             id, library_id, item_type, title, sort_title, identification_status,
-             has_available_source
-         ) VALUES ('rewatch-series', 'rewatch-lib', 'SERIES', 'Series', 'series',
-                   'LOCAL_CONFIRMED', 1)",
-    )
-    .execute(database.pool())
-    .await?;
     let runtime_ticks = 36_000_000_000_i64; // 60 minutes
     for episode in 1..=5 {
-        sqlx::query(
-            "INSERT INTO media_items (
-                 id, library_id, item_type, title, sort_title, identification_status,
-                 has_available_source, series_id, season_number, episode_number, runtime_ticks
-             ) VALUES (?, 'rewatch-lib', 'EPISODE', ?, ?, 'LOCAL_CONFIRMED', 1,
-                       'rewatch-series', 1, ?, ?)",
-        )
-        .bind(format!("rewatch-ep-{episode}"))
-        .bind(format!("Episode {episode}"))
-        .bind(format!("episode {episode}"))
-        .bind(episode)
-        .bind(runtime_ticks)
-        .execute(database.pool())
-        .await?;
+        let id = format!("rewatch-ep-{episode}");
+        let title = format!("Episode {episode}");
+        ItemSeed::new(&id, "rewatch-lib", "EPISODE", &title)
+            .available()
+            .series("rewatch-series")
+            .episode_numbers(1, episode)
+            .runtime_ticks(runtime_ticks)
+            .insert(database.pool())
+            .await?;
     }
     // User watched E1..E4 completely and started E5 mid-way.
     for (episode, last_played_at) in [(1, 100_i64), (2, 200), (3, 300), (4, 400)] {
@@ -4619,12 +4403,7 @@ async fn rewatching_episode_one_updates_resume_pointer_and_advances_to_episode_t
 #[tokio::test]
 async fn user_invitation_storage_creates_mail_atomically_and_rejects_duplicate_email()
 -> Result<(), Box<dyn std::error::Error>> {
-    let temp_dir = tempfile::tempdir()?;
-    let database = Database::connect(&Config {
-        http_addr: "127.0.0.1:8097".parse()?,
-        config_dir: temp_dir.path().join("config"),
-    })
-    .await?;
+    let (_temp_dir, database) = open_test_db().await?;
     let now = 1_000;
     let first_hash = [1_u8; 32];
     let (invitation, challenge, outbox) = invitation_storage_bundle(
@@ -4693,12 +4472,7 @@ async fn user_invitation_storage_creates_mail_atomically_and_rejects_duplicate_e
 #[tokio::test]
 async fn user_invitation_storage_requeues_valid_challenge_idempotently()
 -> Result<(), Box<dyn std::error::Error>> {
-    let temp_dir = tempfile::tempdir()?;
-    let database = Database::connect(&Config {
-        http_addr: "127.0.0.1:8097".parse()?,
-        config_dir: temp_dir.path().join("config"),
-    })
-    .await?;
+    let (_temp_dir, database) = open_test_db().await?;
     let token_hash = [16_u8; 32];
     let (invitation, challenge, outbox) = invitation_storage_bundle(
         "resend-active-invitation",
@@ -4771,12 +4545,7 @@ async fn user_invitation_storage_requeues_valid_challenge_idempotently()
 #[tokio::test]
 async fn user_invitation_storage_does_not_resend_inactive_challenges()
 -> Result<(), Box<dyn std::error::Error>> {
-    let temp_dir = tempfile::tempdir()?;
-    let database = Database::connect(&Config {
-        http_addr: "127.0.0.1:8097".parse()?,
-        config_dir: temp_dir.path().join("config"),
-    })
-    .await?;
+    let (_temp_dir, database) = open_test_db().await?;
     for (id, email, challenge_id, mail_key, expires_at, byte) in [
         (
             "resend-expired-invitation",
@@ -4915,12 +4684,7 @@ async fn user_invitation_storage_does_not_resend_inactive_challenges()
 #[tokio::test]
 async fn user_invitation_storage_accepts_once_and_creates_verified_user_atomically()
 -> Result<(), Box<dyn std::error::Error>> {
-    let temp_dir = tempfile::tempdir()?;
-    let database = Database::connect(&Config {
-        http_addr: "127.0.0.1:8097".parse()?,
-        config_dir: temp_dir.path().join("config"),
-    })
-    .await?;
+    let (_temp_dir, database) = open_test_db().await?;
     let token_hash = [31_u8; 32];
     let (invitation, challenge, outbox) = invitation_storage_bundle(
         "accept-invitation",
@@ -5046,12 +4810,7 @@ async fn user_invitation_storage_accepts_once_and_creates_verified_user_atomical
 #[tokio::test]
 async fn user_invitation_storage_rejects_inactive_challenges_and_username_conflicts_atomically()
 -> Result<(), Box<dyn std::error::Error>> {
-    let temp_dir = tempfile::tempdir()?;
-    let database = Database::connect(&Config {
-        http_addr: "127.0.0.1:8097".parse()?,
-        config_dir: temp_dir.path().join("config"),
-    })
-    .await?;
+    let (_temp_dir, database) = open_test_db().await?;
 
     for (id, email, challenge_id, mail_key, expires_at, byte) in [
         (
@@ -5404,12 +5163,7 @@ async fn user_invitation_storage_rejects_inactive_challenges_and_username_confli
 #[tokio::test]
 async fn user_invitation_storage_enforces_rolling_email_mail_limit()
 -> Result<(), Box<dyn std::error::Error>> {
-    let temp_dir = tempfile::tempdir()?;
-    let database = Database::connect(&Config {
-        http_addr: "127.0.0.1:8097".parse()?,
-        config_dir: temp_dir.path().join("config"),
-    })
-    .await?;
+    let (_temp_dir, database) = open_test_db().await?;
     let token_hash = [25_u8; 32];
     let (invitation, challenge, outbox) = invitation_storage_bundle(
         "rate-limit-resend-invitation",
@@ -5499,12 +5253,7 @@ async fn user_invitation_storage_enforces_rolling_email_mail_limit()
 #[tokio::test]
 async fn user_invitation_creation_enforces_rolling_email_mail_limit_atomically()
 -> Result<(), Box<dyn std::error::Error>> {
-    let temp_dir = tempfile::tempdir()?;
-    let database = Database::connect(&Config {
-        http_addr: "127.0.0.1:8097".parse()?,
-        config_dir: temp_dir.path().join("config"),
-    })
-    .await?;
+    let (_temp_dir, database) = open_test_db().await?;
     for index in 0..=5 {
         let invitation_id = format!("rate-create-invitation-{index}");
         let challenge_id = format!("rate-create-challenge-{index}");
@@ -5579,12 +5328,7 @@ async fn user_invitation_creation_enforces_rolling_email_mail_limit_atomically()
 #[tokio::test]
 async fn user_invitation_storage_expires_replaced_rows_and_paginates_revokeable_rows()
 -> Result<(), Box<dyn std::error::Error>> {
-    let temp_dir = tempfile::tempdir()?;
-    let database = Database::connect(&Config {
-        http_addr: "127.0.0.1:8097".parse()?,
-        config_dir: temp_dir.path().join("config"),
-    })
-    .await?;
+    let (_temp_dir, database) = open_test_db().await?;
     let first_hash = [3_u8; 32];
     let (invitation, challenge, outbox) = invitation_storage_bundle(
         "invitation-expired",
@@ -5657,12 +5401,7 @@ async fn user_invitation_storage_expires_replaced_rows_and_paginates_revokeable_
 #[tokio::test]
 async fn user_invitation_storage_rolls_back_when_mail_enqueue_fails()
 -> Result<(), Box<dyn std::error::Error>> {
-    let temp_dir = tempfile::tempdir()?;
-    let database = Database::connect(&Config {
-        http_addr: "127.0.0.1:8097".parse()?,
-        config_dir: temp_dir.path().join("config"),
-    })
-    .await?;
+    let (_temp_dir, database) = open_test_db().await?;
     let token_hash = [5_u8; 32];
     let (first_invitation, first_challenge, first_outbox) = invitation_storage_bundle(
         "invitation-existing",
@@ -6438,12 +6177,7 @@ async fn postgres_user_invitation_storage_covers_lifecycle_and_atomicity()
 #[tokio::test]
 async fn user_current_playback_sessions_are_filtered_and_paginated()
 -> Result<(), Box<dyn std::error::Error>> {
-    let temp_dir = tempfile::tempdir()?;
-    let database = Database::connect(&Config {
-        http_addr: "127.0.0.1:8097".parse()?,
-        config_dir: temp_dir.path().join("config"),
-    })
-    .await?;
+    let (_temp_dir, database) = open_test_db().await?;
     let setup = SetupService::new(database.clone())?;
     setup.complete("Admin", "Admin", "correct password").await?;
     let admin_id: String = sqlx::query_scalar("SELECT id FROM users LIMIT 1")
@@ -6540,12 +6274,7 @@ async fn user_current_playback_sessions_are_filtered_and_paginated()
 #[tokio::test]
 async fn web_playback_access_context_is_scoped_to_active_session()
 -> Result<(), Box<dyn std::error::Error>> {
-    let temp_dir = tempfile::tempdir()?;
-    let database = Database::connect(&Config {
-        http_addr: "127.0.0.1:8097".parse()?,
-        config_dir: temp_dir.path().join("config"),
-    })
-    .await?;
+    let (_temp_dir, database) = open_test_db().await?;
     let user = SetupService::new(database.clone())?
         .complete("Playback Context", "Playback Context", "context password")
         .await?;
@@ -6646,12 +6375,7 @@ async fn web_playback_access_context_is_scoped_to_active_session()
 
 #[tokio::test]
 async fn user_updates_wait_for_a_concurrent_sqlite_writer() {
-    let temp_dir = tempfile::tempdir().expect("temporary directory");
-    let config = Config {
-        http_addr: "127.0.0.1:8097".parse().expect("test address"),
-        config_dir: temp_dir.path().join("config"),
-    };
-    let database = Database::connect(&config).await.expect("database");
+    let (_temp_dir, database) = open_test_db_expect().await;
     let user_id = Uuid::now_v7().to_string();
     database
         .insert_initial_user(&user_id, "admin", "Admin", "hash")
@@ -6701,12 +6425,7 @@ async fn user_updates_wait_for_a_concurrent_sqlite_writer() {
 #[allow(clippy::type_complexity)]
 async fn user_activity_index_insert_redacts_metadata_and_keeps_independent_subjects()
 -> Result<(), Box<dyn std::error::Error>> {
-    let temp_dir = tempfile::tempdir()?;
-    let database = Database::connect(&Config {
-        http_addr: "127.0.0.1:8097".parse()?,
-        config_dir: temp_dir.path().join("config"),
-    })
-    .await?;
+    let (_temp_dir, database) = open_test_db().await?;
 
     let first_id = database
         .insert_user_activity_event(NewUserActivityEvent {
@@ -6778,12 +6497,7 @@ async fn user_activity_index_insert_redacts_metadata_and_keeps_independent_subje
 #[allow(clippy::type_complexity)]
 async fn user_device_observations_merge_monotonically_and_are_user_scoped()
 -> Result<(), Box<dyn std::error::Error>> {
-    let temp = tempfile::tempdir()?;
-    let database = Database::connect(&Config {
-        http_addr: "127.0.0.1:8097".parse()?,
-        config_dir: temp.path().join("config"),
-    })
-    .await?;
+    let (_temp, database) = open_test_db().await?;
     for (user_id, normalized) in [
         ("device-observation-owner", "device-observation-owner"),
         ("device-observation-other", "device-observation-other"),
@@ -6896,12 +6610,7 @@ async fn user_device_observations_merge_monotonically_and_are_user_scoped()
 #[tokio::test]
 async fn user_device_listing_is_scoped_stable_and_bounded() -> Result<(), Box<dyn std::error::Error>>
 {
-    let temp = tempfile::tempdir()?;
-    let database = Database::connect(&Config {
-        http_addr: "127.0.0.1:8097".parse()?,
-        config_dir: temp.path().join("config"),
-    })
-    .await?;
+    let (_temp, database) = open_test_db().await?;
     for (user_id, normalized) in [
         ("device-list-owner", "device-list-owner"),
         ("device-list-other", "device-list-other"),
@@ -7062,12 +6771,7 @@ async fn user_device_listing_is_scoped_stable_and_bounded() -> Result<(), Box<dy
 #[tokio::test]
 async fn user_activity_index_query_filters_and_pages_in_stable_order()
 -> Result<(), Box<dyn std::error::Error>> {
-    let temp_dir = tempfile::tempdir()?;
-    let database = Database::connect(&Config {
-        http_addr: "127.0.0.1:8097".parse()?,
-        config_dir: temp_dir.path().join("config"),
-    })
-    .await?;
+    let (_temp_dir, database) = open_test_db().await?;
     for (id, user_id, event_type, occurred_at) in [
         ("login-10", "timeline-user", "AUTH_LOGIN", 10_i64),
         ("pause-20", "timeline-user", "PLAYBACK_PAUSED", 20),
@@ -7178,12 +6882,7 @@ async fn user_activity_index_query_filters_and_pages_in_stable_order()
 #[tokio::test]
 async fn user_activity_index_retention_deletes_old_events_in_bounded_batches()
 -> Result<(), Box<dyn std::error::Error>> {
-    let temp_dir = tempfile::tempdir()?;
-    let database = Database::connect(&Config {
-        http_addr: "127.0.0.1:8097".parse()?,
-        config_dir: temp_dir.path().join("config"),
-    })
-    .await?;
+    let (_temp_dir, database) = open_test_db().await?;
     for (id, occurred_at) in [
         ("retention-old-a", 10_i64),
         ("retention-old-b", 10),
@@ -7246,12 +6945,7 @@ async fn list_activity_events_uses_the_activity_index_quota_and_order()
         ACTIVITY_FEED_LOGIN_SQL, ACTIVITY_FEED_PLAYBACK_SQL, DASHBOARD_ACTIVITY_WINDOW_SECONDS,
     };
 
-    let temp_dir = tempfile::tempdir()?;
-    let database = Database::connect(&Config {
-        http_addr: "127.0.0.1:8097".parse()?,
-        config_dir: temp_dir.path().join("config"),
-    })
-    .await?;
+    let (_temp_dir, database) = open_test_db().await?;
     let now = crate::clock::unix_timestamp();
     for (id, event_type, occurred_at) in [
         ("login-old", "AUTH_LOGIN", now - 70),
@@ -7356,12 +7050,7 @@ async fn list_activity_events_only_reads_events_inside_the_dashboard_window()
 -> Result<(), Box<dyn std::error::Error>> {
     use super::super::users::DASHBOARD_ACTIVITY_WINDOW_SECONDS;
 
-    let temp_dir = tempfile::tempdir()?;
-    let database = Database::connect(&Config {
-        http_addr: "127.0.0.1:8097".parse()?,
-        config_dir: temp_dir.path().join("config"),
-    })
-    .await?;
+    let (_temp_dir, database) = open_test_db().await?;
     let now = crate::clock::unix_timestamp();
     let inside = now - 60;
     // The feed reads the clock again when it queries, so keep every row a minute away from the
@@ -7407,15 +7096,12 @@ async fn list_activity_events_only_reads_events_inside_the_dashboard_window()
 #[tokio::test]
 async fn list_activity_events_joins_names_and_ignores_log_only_events()
 -> Result<(), Box<dyn std::error::Error>> {
-    let temp_dir = tempfile::tempdir()?;
-    let config = Config {
-        http_addr: "127.0.0.1:8097".parse()?,
-        config_dir: temp_dir.path().join("config"),
-    };
-    let database = Database::connect(&config).await?;
-    sqlx::query("INSERT INTO libraries (id, name, kind) VALUES ('feed-library', 'Feed', 'MOVIE')")
-        .execute(database.pool())
-        .await?;
+    let TestDb {
+        temp_dir: _temp_dir,
+        config,
+        database,
+    } = TestDb::open().await?;
+    seed_library(database.pool(), "feed-library", "Feed", "MOVIE").await?;
     sqlx::query(
         "INSERT INTO media_items (
              id, library_id, item_type, title, sort_title,
@@ -7586,12 +7272,7 @@ async fn list_activity_events_joins_names_and_ignores_log_only_events()
 #[tokio::test]
 async fn user_activity_retention_setting_defaults_validates_and_recovers_invalid_values()
 -> Result<(), Box<dyn std::error::Error>> {
-    let temp_dir = tempfile::tempdir()?;
-    let database = Database::connect(&Config {
-        http_addr: "127.0.0.1:8097".parse()?,
-        config_dir: temp_dir.path().join("config"),
-    })
-    .await?;
+    let (_temp_dir, database) = open_test_db().await?;
 
     assert_eq!(database.user_activity_retention_days().await?, 7);
     database.set_user_activity_retention_days(60).await?;
@@ -7626,12 +7307,7 @@ async fn user_activity_retention_setting_defaults_validates_and_recovers_invalid
 #[tokio::test]
 async fn admin_emby_login_session_page_is_bounded_and_excludes_revoked_tokens()
 -> Result<(), Box<dyn std::error::Error>> {
-    let temp_dir = tempfile::tempdir()?;
-    let database = Database::connect(&Config {
-        http_addr: "127.0.0.1:8097".parse()?,
-        config_dir: temp_dir.path().join("config"),
-    })
-    .await?;
+    let (_temp_dir, database) = open_test_db().await?;
     for user_id in ["emby-page-user", "emby-page-other"] {
         sqlx::query(
             "INSERT INTO users (id, username_normalized, display_name, password_hash)
@@ -7740,12 +7416,7 @@ async fn admin_emby_login_session_page_is_bounded_and_excludes_revoked_tokens()
 #[tokio::test]
 async fn admin_emby_login_session_revocation_is_scoped_and_idempotent()
 -> Result<(), Box<dyn std::error::Error>> {
-    let temp_dir = tempfile::tempdir()?;
-    let database = Database::connect(&Config {
-        http_addr: "127.0.0.1:8097".parse()?,
-        config_dir: temp_dir.path().join("config"),
-    })
-    .await?;
+    let (_temp_dir, database) = open_test_db().await?;
     for user_id in ["emby-revoke-user", "emby-revoke-other"] {
         sqlx::query(
             "INSERT INTO users (id, username_normalized, display_name, password_hash)
@@ -7855,12 +7526,7 @@ async fn library_pipeline_activity_counts_persisted_background_stages()
 -> Result<(), Box<dyn std::error::Error>> {
     use crate::storage::StoredPipelineStageKind;
 
-    let temp_dir = tempfile::tempdir()?;
-    let config = Config {
-        http_addr: "127.0.0.1:8097".parse()?,
-        config_dir: temp_dir.path().join("config"),
-    };
-    let database = Database::connect(&config).await?;
+    let (temp_dir, database) = open_test_db().await?;
     let libraries = LibraryService::new(database.clone());
     let library = libraries
         .create_library("Pipeline", LibraryKind::Movie, false)
@@ -8287,12 +7953,7 @@ async fn postgres_library_pipeline_activity_uses_the_shared_aggregate_query()
 #[tokio::test]
 async fn registration_mode_defaults_validates_and_uses_versioned_updates()
 -> Result<(), Box<dyn std::error::Error>> {
-    let temp = tempfile::tempdir()?;
-    let database = Database::connect(&Config {
-        http_addr: "127.0.0.1:8097".parse()?,
-        config_dir: temp.path().join("config"),
-    })
-    .await?;
+    let (_temp, database) = open_test_db().await?;
     assert_registration_mode_contract(&database).await
 }
 
@@ -8355,12 +8016,7 @@ async fn postgres_registration_mode_contract() -> Result<(), Box<dyn std::error:
 #[tokio::test]
 async fn user_registration_storage_contract_is_atomic_and_bounded()
 -> Result<(), Box<dyn std::error::Error>> {
-    let temp = tempfile::tempdir()?;
-    let database = Database::connect(&Config {
-        http_addr: "127.0.0.1:8097".parse()?,
-        config_dir: temp.path().join("config"),
-    })
-    .await?;
+    let (_temp, database) = open_test_db().await?;
     exercise_user_registration_storage(&database).await
 }
 
@@ -8435,12 +8091,7 @@ async fn postgres_user_registration_storage_contract_is_atomic_and_bounded()
 async fn user_email_change_storage_contract_is_atomic() -> Result<(), Box<dyn std::error::Error>> {
     use crate::config::Config;
 
-    let temp = tempfile::tempdir()?;
-    let database = Database::connect(&Config {
-        http_addr: "127.0.0.1:8097".parse()?,
-        config_dir: temp.path().join("config"),
-    })
-    .await?;
+    let (_temp, database) = open_test_db().await?;
     exercise_user_email_change_storage_contract(&database).await
 }
 
@@ -8513,12 +8164,7 @@ async fn postgres_user_email_change_storage_contract_is_atomic()
 
 #[tokio::test]
 async fn emby_access_tokens_expire_and_renew_on_touch() -> Result<(), Box<dyn std::error::Error>> {
-    let temp = tempfile::tempdir()?;
-    let database = Database::connect(&Config {
-        http_addr: "127.0.0.1:8097".parse()?,
-        config_dir: temp.path().join("config"),
-    })
-    .await?;
+    let (_temp, database) = open_test_db().await?;
     let user = SetupService::new(database.clone())?
         .complete("Admin", "Admin", "password")
         .await?;
@@ -8582,12 +8228,7 @@ async fn emby_access_tokens_expire_and_renew_on_touch() -> Result<(), Box<dyn st
 #[tokio::test]
 async fn user_access_snapshots_match_the_single_user_reads()
 -> Result<(), Box<dyn std::error::Error>> {
-    let temp = tempfile::tempdir()?;
-    let database = Database::connect(&Config {
-        http_addr: "127.0.0.1:8097".parse()?,
-        config_dir: temp.path().join("config"),
-    })
-    .await?;
+    let (_temp, database) = open_test_db().await?;
     let user = SetupService::new(database.clone())?
         .complete("Admin", "Admin", "password")
         .await?;

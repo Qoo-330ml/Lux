@@ -1,3 +1,4 @@
+use crate::test_http::emby_public_id;
 use std::time::Duration;
 
 use crate::common::{TestScraper, TestScraperConfig};
@@ -18,12 +19,6 @@ use luxd::{
 use reqwest::header::{AUTHORIZATION, COOKIE};
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
-
-fn emby_public_id(id: &str) -> String {
-    uuid::Uuid::parse_str(id)
-        .map(|uuid| uuid.as_u128().to_string())
-        .unwrap_or_else(|_| id.to_owned())
-}
 
 const GLOBAL_COLLECTION_LIBRARY_ID: &str = "00000000-0000-7000-8000-000000000538";
 

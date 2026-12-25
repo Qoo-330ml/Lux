@@ -1,3 +1,4 @@
+use crate::test_http::cookie_value_opt as cookie_value;
 use std::{net::SocketAddr, time::Duration};
 
 use luxd::{
@@ -7,22 +8,10 @@ use luxd::{
     config::Config,
     storage::Database,
 };
-use reqwest::header::{COOKIE, SET_COOKIE};
+use reqwest::header::COOKIE;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tokio::net::TcpListener;
-
-fn cookie_value(headers: &reqwest::header::HeaderMap, name: &str) -> Option<String> {
-    headers
-        .get_all(SET_COOKIE)
-        .iter()
-        .filter_map(|value| value.to_str().ok())
-        .find_map(|value| {
-            let (pair, _) = value.split_once(';')?;
-            let (cookie_name, cookie_value) = pair.split_once('=')?;
-            (cookie_name == name).then(|| cookie_value.to_owned())
-        })
-}
 
 #[tokio::test]
 async fn admin_invitation_api_enforces_auth_csrf_and_redacts_sensitive_fields()

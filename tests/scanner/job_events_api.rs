@@ -1,3 +1,4 @@
+use crate::test_http::cookie_value;
 use std::time::Duration;
 
 use luxd::{
@@ -9,7 +10,7 @@ use luxd::{
     observability::logs::LogStore,
     storage::Database,
 };
-use reqwest::header::{COOKIE, SET_COOKIE};
+use reqwest::header::COOKIE;
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
 
@@ -28,19 +29,6 @@ async fn start_server(
         format!("http://{address}"),
         tokio::spawn(async move { axum::serve(listener, app).await }),
     ))
-}
-
-fn cookie_value(headers: &reqwest::header::HeaderMap, name: &str) -> String {
-    headers
-        .get_all(SET_COOKIE)
-        .iter()
-        .filter_map(|value| value.to_str().ok())
-        .find_map(|value| {
-            let (pair, _) = value.split_once(';')?;
-            let (cookie_name, cookie_value) = pair.split_once('=')?;
-            (cookie_name == name).then(|| cookie_value.to_owned())
-        })
-        .expect("expected cookie")
 }
 
 #[tokio::test]

@@ -1,3 +1,4 @@
+use crate::test_http::cookie_value;
 use std::{io::Cursor, time::Duration};
 
 use image::{DynamicImage, ImageFormat};
@@ -79,19 +80,6 @@ fn test_client() -> reqwest::Client {
         .no_proxy()
         .build()
         .expect("test client")
-}
-
-fn cookie_value(headers: &reqwest::header::HeaderMap, name: &str) -> String {
-    headers
-        .get_all(SET_COOKIE)
-        .iter()
-        .filter_map(|value| value.to_str().ok())
-        .find_map(|value| {
-            let (pair, _) = value.split_once(';')?;
-            let (cookie_name, cookie_value) = pair.split_once('=')?;
-            (cookie_name == name).then(|| cookie_value.to_owned())
-        })
-        .expect("expected cookie in test response")
 }
 
 #[tokio::test]

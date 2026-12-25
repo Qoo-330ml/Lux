@@ -5,6 +5,7 @@
 //! returned the full list. These regressions pin the filter semantics on both `/emby`-prefixed and
 //! root paths, including per-user scoping, pagination/totals and the combination rules.
 
+use crate::test_http::emby_public_id;
 use luxd::{
     api::{AppState, app_with_state},
     application::{libraries::LibraryService, setup::SetupService},
@@ -31,12 +32,6 @@ struct TestServer {
     database: Database,
     _temp_dir: tempfile::TempDir,
     _server: tokio::task::JoinHandle<Result<(), std::io::Error>>,
-}
-
-fn emby_public_id(id: &str) -> String {
-    uuid::Uuid::parse_str(id)
-        .map(|uuid| uuid.as_u128().to_string())
-        .unwrap_or_else(|_| id.to_owned())
 }
 
 async fn emby_login(

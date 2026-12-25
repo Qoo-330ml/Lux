@@ -1,5 +1,6 @@
 #![cfg(unix)]
 
+use crate::test_http::{cookie_pair, cookie_value};
 use std::{fs, os::unix::fs::PermissionsExt};
 
 use luxd::{
@@ -9,7 +10,7 @@ use luxd::{
     config::Config,
     storage::Database,
 };
-use reqwest::header::{COOKIE, SET_COOKIE};
+use reqwest::header::COOKIE;
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
 
@@ -356,25 +357,4 @@ async fn chapter_detection_http_api_enforces_admin_csrf_and_persists_jobs()
     assert_eq!(task_count, 2);
     server.abort();
     Ok(())
-}
-
-fn cookie_value(headers: &reqwest::header::HeaderMap, name: &str) -> String {
-    headers
-        .get_all(SET_COOKIE)
-        .iter()
-        .filter_map(|value| value.to_str().ok())
-        .find_map(|value| {
-            let (pair, _) = value.split_once(';')?;
-            let (cookie_name, cookie_value) = pair.split_once('=')?;
-            (cookie_name == name).then(|| cookie_value.to_owned())
-        })
-        .expect("login should set cookie")
-}
-
-fn cookie_pair(headers: &reqwest::header::HeaderMap) -> String {
-    format!(
-        "lux_session={}; lux_csrf={}",
-        cookie_value(headers, "lux_session"),
-        cookie_value(headers, "lux_csrf")
-    )
 }

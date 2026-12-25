@@ -1,7 +1,7 @@
 #![allow(unused_imports, dead_code)]
 use super::*;
-use crate::domain::content_restrictions::ContentRestrictionIndexProjection;
-use crate::{
+pub(super) use crate::domain::content_restrictions::ContentRestrictionIndexProjection;
+pub(super) use crate::{
     application::{
         access::MediaAccessService,
         candidates::MetadataCandidateService,
@@ -36,6 +36,7 @@ use crate::{
 };
 
 mod catalog_and_search;
+mod fixtures;
 mod jobs_and_outbox;
 mod metadata_and_nfo;
 mod playback_and_media;
@@ -44,6 +45,8 @@ mod query_budget_jobs;
 mod query_budget_users_playback;
 mod sql_cache_and_config;
 mod users_and_auth;
+
+pub(super) use fixtures::*;
 
 /// Episode runtime used by the playback-progress fixtures below: long enough that a mid-episode
 /// position stays under the default resume thresholds.

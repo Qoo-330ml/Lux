@@ -1,3 +1,4 @@
+use crate::test_http::{cookie_value_opt as cookie_value, emby_public_id};
 use axum::{Router, body::Bytes, extract::State, response::IntoResponse, routing::post};
 use luxd::{
     api::{AppState, app_with_state},
@@ -15,7 +16,7 @@ use luxd::{
     observability::logs::LogStore,
     storage::Database,
 };
-use reqwest::header::{COOKIE, SET_COOKIE};
+use reqwest::header::COOKIE;
 use serde_json::{Value, json};
 use std::os::unix::fs::PermissionsExt;
 use tokio::{
@@ -23,24 +24,6 @@ use tokio::{
     net::TcpListener,
     sync::mpsc,
 };
-
-fn emby_public_id(id: &str) -> String {
-    uuid::Uuid::parse_str(id)
-        .map(|uuid| uuid.as_u128().to_string())
-        .unwrap_or_else(|_| id.to_owned())
-}
-
-fn cookie_value(headers: &reqwest::header::HeaderMap, name: &str) -> Option<String> {
-    headers
-        .get_all(SET_COOKIE)
-        .iter()
-        .filter_map(|value| value.to_str().ok())
-        .find_map(|value| {
-            let (pair, _) = value.split_once(';')?;
-            let (cookie_name, cookie_value) = pair.split_once('=')?;
-            (cookie_name == name).then(|| cookie_value.to_owned())
-        })
-}
 
 async fn active_admission_count(
     database: &Database,
