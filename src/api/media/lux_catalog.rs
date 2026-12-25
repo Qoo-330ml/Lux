@@ -52,29 +52,17 @@ pub(in super::super) struct LuxSearchQuery {
 }
 
 pub(in super::super) async fn lux_search(
-    headers: HeaderMap,
+    WebUser(user): WebUser,
     Query(query): Query<LuxSearchQuery>,
     State(state): State<ReadyAppState>,
-) -> Response {
-    let user = match require_web_user(&headers, &state).await {
-        Ok(user) => user,
-        Err(response) => return *response,
-    };
-    let Some(raw_query) = query.q.as_deref() else {
-        return StatusCode::BAD_REQUEST.into_response();
-    };
-    let Some(search_query) = normalize_search_query(raw_query) else {
-        return StatusCode::BAD_REQUEST.into_response();
-    };
-    let Some(like_query) = normalize_search_like_query(raw_query) else {
-        return StatusCode::BAD_REQUEST.into_response();
-    };
-    let (offset, limit) = match page_params(query.page, query.page_size) {
-        Ok(params) => params,
-        Err(_) => return StatusCode::BAD_REQUEST.into_response(),
-    };
+) -> JsonResult {
+    let raw_query = query.q.as_deref().ok_or(StatusCode::BAD_REQUEST)?;
+    let search_query = normalize_search_query(raw_query).ok_or(StatusCode::BAD_REQUEST)?;
+    let like_query = normalize_search_like_query(raw_query).ok_or(StatusCode::BAD_REQUEST)?;
+    let (offset, limit) =
+        page_params(query.page, query.page_size).map_err(|_| StatusCode::BAD_REQUEST)?;
     let catalog = state.catalog();
-    match catalog
+    let page = catalog
         .search_items_with_types_and_total(
             AccessPrincipal::new(user.id, user.is_admin),
             &search_query,
@@ -88,46 +76,35 @@ pub(in super::super) async fn lux_search(
             query.count.unwrap_or(true),
         )
         .await
-    {
-        Ok(page) => {
-            match lux_catalog_page_json_for_user(catalog, &user.id.to_string(), &page).await {
-                Ok(body) => Json(body).into_response(),
-                Err(_) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
-            }
-        }
-        Err(CatalogError::Storage(_)) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
-        Err(CatalogError::LibraryNotFound | CatalogError::AccessDenied) => {
-            StatusCode::FORBIDDEN.into_response()
-        }
-    }
+        .map_err(|error| match error {
+            CatalogError::Storage(_) => StatusCode::SERVICE_UNAVAILABLE,
+            CatalogError::LibraryNotFound | CatalogError::AccessDenied => StatusCode::FORBIDDEN,
+        })?;
+    let body = lux_catalog_page_json_for_user(catalog, &user.id.to_string(), &page)
+        .await
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    Ok(Json(body))
 }
 
 pub(in super::super) async fn lux_home(
-    headers: HeaderMap,
+    WebUser(user): WebUser,
     State(state): State<ReadyAppState>,
-) -> Response {
-    let user = match require_web_user(&headers, &state).await {
-        Ok(user) => user,
-        Err(response) => return *response,
-    };
+) -> JsonResult {
     let home = state.home();
     let catalog = state.catalog();
     let access = state.access();
     let principal = AccessPrincipal::new(user.id, user.is_admin);
     let user_id = user.id.to_string();
-    let accessible_library_ids = match access.accessible_library_ids(principal).await {
-        Ok(ids) => ids,
-        Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
-    };
-    let snapshot = match home
+    let accessible_library_ids = access
+        .accessible_library_ids(principal)
+        .await
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    let snapshot = home
         .snapshot(principal, accessible_library_ids.clone())
         .await
-    {
-        Ok(value) => value,
-        Err(HomeError::Catalog(_) | HomeError::Libraries(_)) => {
-            return StatusCode::SERVICE_UNAVAILABLE.into_response();
-        }
-    };
+        .map_err(|error| match error {
+            HomeError::Catalog(_) | HomeError::Libraries(_) => StatusCode::SERVICE_UNAVAILABLE,
+        })?;
     let accessible_library_ids = accessible_library_ids.into_iter().collect::<HashSet<_>>();
     let latest_groups = snapshot
         .latest_groups
@@ -148,10 +125,9 @@ pub(in super::super) async fn lux_home(
         .chain(latest_items.iter())
         .cloned()
         .collect::<Vec<_>>();
-    let user_values = match lux_catalog_item_values_by_id(catalog, &user_id, &all_items).await {
-        Ok(values) => values,
-        Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
-    };
+    let user_values = lux_catalog_item_values_by_id(catalog, &user_id, &all_items)
+        .await
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
     let continue_watching_items =
         lux_catalog_items_from_values(&snapshot.continue_watching.items, &user_values);
     let recently_added_items =
@@ -182,40 +158,35 @@ pub(in super::super) async fn lux_home(
                 .unwrap_or_default(),
         }));
     }
-    Json(json!({
+    Ok(Json(json!({
         "continueWatching": continue_watching_items,
         "continueWatchingTotal": snapshot.continue_watching.total,
         "recentlyAdded": recently_added_items,
         "recentlyAddedTotal": snapshot.recently_added.total,
         "recommended": recommended_items,
         "libraries": visible,
-    }))
-    .into_response()
+    })))
 }
 
 pub(in super::super) async fn lux_home_carousel(
-    headers: HeaderMap,
+    WebUser(user): WebUser,
     State(state): State<ReadyAppState>,
-) -> Response {
-    let user = match require_web_user(&headers, &state).await {
-        Ok(user) => user,
-        Err(response) => return *response,
-    };
+) -> JsonResult {
     let home = state.home();
     let catalog = state.catalog();
     let access = state.access();
     let principal = AccessPrincipal::new(user.id, user.is_admin);
     let user_id = user.id.to_string();
-    let library_ids = match access.accessible_library_ids(principal).await {
-        Ok(ids) => ids,
-        Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
-    };
-    let recommended = match home.carousel(principal, library_ids).await {
-        Ok(items) => items,
-        Err(HomeError::Catalog(_) | HomeError::Libraries(_)) => {
-            return StatusCode::SERVICE_UNAVAILABLE.into_response();
-        }
-    };
+    let library_ids = access
+        .accessible_library_ids(principal)
+        .await
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    let recommended = home
+        .carousel(principal, library_ids)
+        .await
+        .map_err(|error| match error {
+            HomeError::Catalog(_) | HomeError::Libraries(_) => StatusCode::SERVICE_UNAVAILABLE,
+        })?;
     let item_ids = recommended
         .iter()
         .map(|item| item.id.clone())
@@ -224,10 +195,7 @@ pub(in super::super) async fn lux_home_carousel(
         lux_catalog_items_json_for_user(catalog, &user_id, &recommended),
         state.local_nfo().read_items(&item_ids),
     );
-    let mut items = match items_result {
-        Ok(items) => items,
-        Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
-    };
+    let mut items = items_result.map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
     let nfo_by_id = match nfo_result {
         Ok(nfo_by_id) => nfo_by_id,
         Err(error) => {
@@ -249,60 +217,43 @@ pub(in super::super) async fn lux_home_carousel(
             object.insert("genres".to_owned(), json!(genres));
         }
     }
-    Json(json!({ "recommended": items })).into_response()
+    Ok(Json(json!({ "recommended": items })))
 }
 
 pub(in super::super) async fn lux_list_home_library_latest(
+    WebUser(user): WebUser,
     headers: HeaderMap,
     raw_query: RawQuery,
     State(state): State<ReadyAppState>,
-) -> Response {
-    let user = match require_web_user(&headers, &state).await {
-        Ok(user) => user,
-        Err(response) => return *response,
-    };
+) -> JsonResult {
     let mut requested_library_ids = Vec::new();
     if let Some(query) = raw_query.0 {
         for (name, value) in url::form_urlencoded::parse(query.as_bytes()) {
             if name == "libraryId" {
                 if requested_library_ids.len() == MAX_HOME_LATEST_LIBRARY_IDS {
-                    return api_error(
+                    return Err(ApiError::bad_request(
                         &headers,
-                        StatusCode::BAD_REQUEST,
-                        lux::ApiErrorCode::InvalidRequest,
                         "媒体库 ID 数量必须为 1 到 100",
-                    )
-                    .into_response();
+                    ));
                 }
                 requested_library_ids.push(value.into_owned());
             }
         }
     }
     if requested_library_ids.is_empty() {
-        return api_error(
+        return Err(ApiError::bad_request(
             &headers,
-            StatusCode::BAD_REQUEST,
-            lux::ApiErrorCode::InvalidRequest,
             "媒体库 ID 数量必须为 1 到 100",
-        )
-        .into_response();
+        ));
     }
 
     let mut library_ids = Vec::with_capacity(requested_library_ids.len());
     let mut unique_library_ids = HashSet::with_capacity(requested_library_ids.len());
     for raw_id in requested_library_ids {
-        let library_id = match raw_id.parse::<crate::domain::ids::LibraryId>() {
-            Ok(id) => id.to_string(),
-            Err(_) => {
-                return api_error(
-                    &headers,
-                    StatusCode::BAD_REQUEST,
-                    lux::ApiErrorCode::InvalidRequest,
-                    "媒体库 ID 无效",
-                )
-                .into_response();
-            }
-        };
+        let library_id = raw_id
+            .parse::<crate::domain::ids::LibraryId>()
+            .map_err(|_| ApiError::bad_request(&headers, "媒体库 ID 无效"))?
+            .to_string();
         if unique_library_ids.insert(library_id.clone()) {
             library_ids.push(library_id);
         }
@@ -311,10 +262,12 @@ pub(in super::super) async fn lux_list_home_library_latest(
     let access = state.access();
     let catalog = state.catalog();
     let principal = AccessPrincipal::new(user.id, user.is_admin);
-    let accessible_library_ids = match access.accessible_library_ids(principal).await {
-        Ok(ids) => ids.into_iter().collect::<HashSet<_>>(),
-        Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
-    };
+    let accessible_library_ids = access
+        .accessible_library_ids(principal)
+        .await
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
+        .into_iter()
+        .collect::<HashSet<_>>();
     let regular_library_ids = library_ids
         .iter()
         .filter(|library_id| *library_id != crate::storage::GLOBAL_COLLECTION_LIBRARY_ID)
@@ -324,31 +277,26 @@ pub(in super::super) async fn lux_list_home_library_latest(
         .iter()
         .any(|library_id| !accessible_library_ids.contains(library_id))
     {
-        return StatusCode::FORBIDDEN.into_response();
+        return Err(StatusCode::FORBIDDEN.into());
     }
-    let content_restrictions = match catalog.content_restrictions_for_principal(principal).await {
-        Ok(restrictions) => restrictions,
-        Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
-    };
+    let content_restrictions = catalog
+        .content_restrictions_for_principal(principal)
+        .await
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
 
     let mut latest_items = Vec::new();
     if !regular_library_ids.is_empty() {
-        let latest_groups = match catalog
+        let latest_groups = catalog
             .list_recently_added_by_library_ids(
                 &regular_library_ids,
                 content_restrictions.as_ref(),
                 HOME_LATEST_ITEMS_PER_LIBRARY,
             )
             .await
-        {
-            Ok(groups) => groups,
-            Err(CatalogError::Storage(_)) => {
-                return StatusCode::SERVICE_UNAVAILABLE.into_response();
-            }
-            Err(CatalogError::LibraryNotFound | CatalogError::AccessDenied) => {
-                return StatusCode::FORBIDDEN.into_response();
-            }
-        };
+            .map_err(|error| match error {
+                CatalogError::Storage(_) => StatusCode::SERVICE_UNAVAILABLE,
+                CatalogError::LibraryNotFound | CatalogError::AccessDenied => StatusCode::FORBIDDEN,
+            })?;
         latest_items.extend(latest_groups.into_iter().flat_map(|(library_id, items)| {
             items
                 .into_iter()
@@ -361,20 +309,15 @@ pub(in super::super) async fn lux_list_home_library_latest(
         .iter()
         .any(|library_id| library_id == crate::storage::GLOBAL_COLLECTION_LIBRARY_ID)
     {
-        let collection_page = match catalog
+        let collection_page = catalog
             .list_recent_global_collection_cards(principal, 0, HOME_LATEST_ITEMS_PER_LIBRARY)
             .await
-        {
-            Ok(page) => page,
-            Err(CatalogError::Storage(_)) => {
-                return StatusCode::SERVICE_UNAVAILABLE.into_response();
-            }
-            Err(CatalogError::LibraryNotFound | CatalogError::AccessDenied) => {
-                return StatusCode::FORBIDDEN.into_response();
-            }
-        };
+            .map_err(|error| match error {
+                CatalogError::Storage(_) => StatusCode::SERVICE_UNAVAILABLE,
+                CatalogError::LibraryNotFound | CatalogError::AccessDenied => StatusCode::FORBIDDEN,
+            })?;
         if collection_page.total == 0 {
-            return StatusCode::FORBIDDEN.into_response();
+            return Err(StatusCode::FORBIDDEN.into());
         }
         for card in collection_page.cards {
             collection_card_fields.insert(
@@ -392,26 +335,16 @@ pub(in super::super) async fn lux_list_home_library_latest(
         .iter()
         .map(|(_, item)| item.clone())
         .collect::<Vec<_>>();
-    let item_values = match lux_catalog_items_json_for_user(
-        catalog,
-        &user.id.to_string(),
-        &catalog_items,
-    )
-    .await
-    {
-        Ok(values) => values,
-        Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
-    };
+    let item_values =
+        lux_catalog_items_json_for_user(catalog, &user.id.to_string(), &catalog_items)
+            .await
+            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
     let mut values_by_library = HashMap::<String, Vec<Value>>::new();
     for ((library_id, item), mut value) in latest_items.into_iter().zip(item_values) {
-        if library_id == crate::storage::GLOBAL_COLLECTION_LIBRARY_ID {
-            if let Some((member_count, poster_item_id)) = collection_card_fields.get(&item.id) {
-                add_global_collection_card_fields(
-                    &mut value,
-                    *member_count,
-                    poster_item_id.as_deref(),
-                );
-            }
+        if library_id == crate::storage::GLOBAL_COLLECTION_LIBRARY_ID
+            && let Some((member_count, poster_item_id)) = collection_card_fields.get(&item.id)
+        {
+            add_global_collection_card_fields(&mut value, *member_count, poster_item_id.as_deref());
         }
         values_by_library.entry(library_id).or_default().push(value);
     }
@@ -424,35 +357,22 @@ pub(in super::super) async fn lux_list_home_library_latest(
             })
         })
         .collect::<Vec<_>>();
-    Json(json!({ "libraries": libraries })).into_response()
+    Ok(Json(json!({ "libraries": libraries })))
 }
 
 pub(in super::super) async fn lux_list_continue_watching(
+    WebUser(user): WebUser,
     headers: HeaderMap,
     Query(query): Query<LuxPageQuery>,
     State(state): State<ReadyAppState>,
-) -> Response {
-    let user = match require_web_user(&headers, &state).await {
-        Ok(user) => user,
-        Err(response) => return *response,
-    };
-    let (offset, limit) = match page_params(
+) -> JsonResult {
+    let (offset, limit) = page_params(
         Some(query.page.unwrap_or(1)),
         Some(query.page_size.unwrap_or(10)),
-    ) {
-        Ok(params) => params,
-        Err(message) => {
-            return api_error(
-                &headers,
-                StatusCode::BAD_REQUEST,
-                lux::ApiErrorCode::InvalidRequest,
-                message,
-            )
-            .into_response();
-        }
-    };
+    )
+    .api_err(&headers)?;
     let catalog = state.catalog();
-    match catalog
+    let page = catalog
         .list_home_continue_watching(
             AccessPrincipal::new(user.id, user.is_admin),
             &user.id.to_string(),
@@ -460,46 +380,29 @@ pub(in super::super) async fn lux_list_continue_watching(
             limit,
         )
         .await
-    {
-        Ok(page) => {
-            match lux_catalog_page_json_for_user(catalog, &user.id.to_string(), &page).await {
-                Ok(body) => Json(body).into_response(),
-                Err(_) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
-            }
-        }
-        Err(CatalogError::Storage(_)) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
-        Err(CatalogError::LibraryNotFound | CatalogError::AccessDenied) => {
-            StatusCode::FORBIDDEN.into_response()
-        }
-    }
+        .map_err(|error| match error {
+            CatalogError::Storage(_) => StatusCode::SERVICE_UNAVAILABLE,
+            CatalogError::LibraryNotFound | CatalogError::AccessDenied => StatusCode::FORBIDDEN,
+        })?;
+    let body = lux_catalog_page_json_for_user(catalog, &user.id.to_string(), &page)
+        .await
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    Ok(Json(body))
 }
 
 pub(in super::super) async fn lux_list_watch_history(
+    WebUser(user): WebUser,
     headers: HeaderMap,
     Query(query): Query<LuxPageQuery>,
     State(state): State<ReadyAppState>,
-) -> Response {
-    let user = match require_web_user(&headers, &state).await {
-        Ok(user) => user,
-        Err(response) => return *response,
-    };
-    let (offset, limit) = match page_params(
+) -> JsonResult {
+    let (offset, limit) = page_params(
         Some(query.page.unwrap_or(1)),
         Some(query.page_size.unwrap_or(24)),
-    ) {
-        Ok(params) => params,
-        Err(message) => {
-            return api_error(
-                &headers,
-                StatusCode::BAD_REQUEST,
-                lux::ApiErrorCode::InvalidRequest,
-                message,
-            )
-            .into_response();
-        }
-    };
+    )
+    .api_err(&headers)?;
     let catalog = state.catalog();
-    match catalog
+    let page = catalog
         .list_watch_history(
             AccessPrincipal::new(user.id, user.is_admin),
             &user.id.to_string(),
@@ -507,88 +410,66 @@ pub(in super::super) async fn lux_list_watch_history(
             limit,
         )
         .await
-    {
-        Ok(page) => {
-            match lux_catalog_page_json_for_user(catalog, &user.id.to_string(), &page).await {
-                Ok(body) => Json(body).into_response(),
-                Err(_) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
-            }
-        }
-        Err(CatalogError::Storage(_)) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
-        Err(CatalogError::LibraryNotFound | CatalogError::AccessDenied) => {
-            StatusCode::FORBIDDEN.into_response()
-        }
-    }
+        .map_err(|error| match error {
+            CatalogError::Storage(_) => StatusCode::SERVICE_UNAVAILABLE,
+            CatalogError::LibraryNotFound | CatalogError::AccessDenied => StatusCode::FORBIDDEN,
+        })?;
+    let body = lux_catalog_page_json_for_user(catalog, &user.id.to_string(), &page)
+        .await
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    Ok(Json(body))
 }
 
 pub(in super::super) async fn lux_list_library_latest(
+    WebUser(user): WebUser,
     headers: HeaderMap,
     Path(library_id): Path<String>,
     State(state): State<ReadyAppState>,
-) -> Response {
-    let user = match require_web_user(&headers, &state).await {
-        Ok(user) => user,
-        Err(response) => return *response,
-    };
-    let library_id = match library_id.parse::<crate::domain::ids::LibraryId>() {
-        Ok(id) => id.to_string(),
-        Err(_) => {
-            return api_error(
-                &headers,
-                StatusCode::BAD_REQUEST,
-                lux::ApiErrorCode::InvalidRequest,
-                "媒体库 ID 无效",
-            )
-            .into_response();
-        }
-    };
+) -> JsonResult {
+    let library_id = library_id
+        .parse::<crate::domain::ids::LibraryId>()
+        .map_err(|_| ApiError::bad_request(&headers, "媒体库 ID 无效"))?
+        .to_string();
     let access = state.access();
     let catalog = state.catalog();
     let principal = AccessPrincipal::new(user.id, user.is_admin);
-    let accessible_library_ids = match access.accessible_library_ids(principal).await {
-        Ok(ids) => ids,
-        Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
-    };
+    let accessible_library_ids = access
+        .accessible_library_ids(principal)
+        .await
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
     if !accessible_library_ids.iter().any(|id| id == &library_id) {
-        return StatusCode::FORBIDDEN.into_response();
+        return Err(StatusCode::FORBIDDEN.into());
     }
-    let content_restrictions = match catalog.content_restrictions_for_principal(principal).await {
-        Ok(restrictions) => restrictions,
-        Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
-    };
-    match catalog
+    let content_restrictions = catalog
+        .content_restrictions_for_principal(principal)
+        .await
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    let groups = catalog
         .list_recently_added_by_library_ids(
             std::slice::from_ref(&library_id),
             content_restrictions.as_ref(),
             12,
         )
         .await
-    {
-        Ok(groups) => {
-            let items = groups
-                .into_iter()
-                .flat_map(|(_, items)| items)
-                .collect::<Vec<_>>();
-            match lux_catalog_items_json_for_user(catalog, &user.id.to_string(), &items).await {
-                Ok(items) => {
-                    let total = items.len() as i64;
-                    Json(json!({
-                        "items": items,
-                        "total": total,
-                        "page": 1,
-                        "pageSize": HOME_LATEST_ITEMS_PER_LIBRARY,
-                        "hasNext": false,
-                    }))
-                    .into_response()
-                }
-                Err(_) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
-            }
-        }
-        Err(CatalogError::Storage(_)) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
-        Err(CatalogError::LibraryNotFound | CatalogError::AccessDenied) => {
-            StatusCode::FORBIDDEN.into_response()
-        }
-    }
+        .map_err(|error| match error {
+            CatalogError::Storage(_) => StatusCode::SERVICE_UNAVAILABLE,
+            CatalogError::LibraryNotFound | CatalogError::AccessDenied => StatusCode::FORBIDDEN,
+        })?;
+    let items = groups
+        .into_iter()
+        .flat_map(|(_, items)| items)
+        .collect::<Vec<_>>();
+    let items = lux_catalog_items_json_for_user(catalog, &user.id.to_string(), &items)
+        .await
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    let total = items.len() as i64;
+    Ok(Json(json!({
+        "items": items,
+        "total": total,
+        "page": 1,
+        "pageSize": HOME_LATEST_ITEMS_PER_LIBRARY,
+        "hasNext": false,
+    })))
 }
 
 #[derive(Deserialize, Default)]
@@ -700,186 +581,136 @@ pub(in super::super) async fn emby_search_hints(
 }
 
 pub(in super::super) async fn lux_list_libraries(
+    WebUser(user): WebUser,
     headers: HeaderMap,
     State(state): State<ReadyAppState>,
-) -> Response {
-    let user = match require_web_user(&headers, &state).await {
-        Ok(user) => user,
-        Err(response) => return *response,
-    };
+) -> JsonResult {
     let libraries = state.libraries();
     let access = state.access();
     let catalog = state.catalog();
-    let show_metadata_pending = match catalog.read_media_strategy_settings().await {
-        Ok(settings) => settings.show_metadata_pending,
-        Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
-    };
+    let show_metadata_pending = catalog
+        .read_media_strategy_settings()
+        .await
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
+        .show_metadata_pending;
     let principal = AccessPrincipal::new(user.id, user.is_admin);
-    let accessible_library_ids = match access.accessible_library_ids(principal).await {
-        Ok(ids) => ids,
-        Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
-    };
-    match libraries
+    let accessible_library_ids = access
+        .accessible_library_ids(principal)
+        .await
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    let views = libraries
         .list_libraries_for_user(&user.id.to_string(), user.is_admin, &accessible_library_ids)
         .await
-    {
-        Ok(views) => {
-            let mut visible = Vec::new();
-            for view in views {
-                visible.push(json!({
-                    "id": view.library.id.to_string(),
-                    "name": view.library.name,
-                    "kind": view.library.kind.as_str(),
-                    "coverImageUrl": library_cover_url(&view.library),
-                }));
-            }
-            let collections = match catalog.list_global_collection_cards(principal, 0, 1).await {
-                Ok(collections) => collections,
-                Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
-            };
-            let mut order_scope = accessible_library_ids;
-            if collections.total > 0 {
-                order_scope.push(crate::storage::GLOBAL_COLLECTION_LIBRARY_ID.to_owned());
-                visible.push(json!({
-                    "id": crate::storage::GLOBAL_COLLECTION_LIBRARY_ID,
-                    "name": "合集",
-                    "kind": "MIXED",
-                    "coverImageUrl": null,
-                }));
-            }
-            let order = match libraries
-                .saved_library_order_for_user(&user.id.to_string(), user.is_admin, &order_scope)
-                .await
-            {
-                Ok(order) => order,
-                Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
-            };
-            let order_index = order
-                .into_iter()
-                .enumerate()
-                .map(|(index, library_id)| (library_id, index))
-                .collect::<HashMap<_, _>>();
-            visible.sort_by_key(|library| {
-                library["id"]
-                    .as_str()
-                    .and_then(|library_id| order_index.get(library_id))
-                    .copied()
-                    .unwrap_or(usize::MAX)
-            });
-            Json(json!({
-                "libraries": visible,
-                "showMetadataPending": show_metadata_pending,
-            }))
-            .into_response()
-        }
-        Err(error) => library_error(&headers, error),
+        .api_err(&headers)?;
+    let mut visible = Vec::new();
+    for view in views {
+        visible.push(json!({
+            "id": view.library.id.to_string(),
+            "name": view.library.name,
+            "kind": view.library.kind.as_str(),
+            "coverImageUrl": library_cover_url(&view.library),
+        }));
     }
+    let collections = catalog
+        .list_global_collection_cards(principal, 0, 1)
+        .await
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    let mut order_scope = accessible_library_ids;
+    if collections.total > 0 {
+        order_scope.push(crate::storage::GLOBAL_COLLECTION_LIBRARY_ID.to_owned());
+        visible.push(json!({
+            "id": crate::storage::GLOBAL_COLLECTION_LIBRARY_ID,
+            "name": "合集",
+            "kind": "MIXED",
+            "coverImageUrl": null,
+        }));
+    }
+    let order = libraries
+        .saved_library_order_for_user(&user.id.to_string(), user.is_admin, &order_scope)
+        .await
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    let order_index = order
+        .into_iter()
+        .enumerate()
+        .map(|(index, library_id)| (library_id, index))
+        .collect::<HashMap<_, _>>();
+    visible.sort_by_key(|library| {
+        library["id"]
+            .as_str()
+            .and_then(|library_id| order_index.get(library_id))
+            .copied()
+            .unwrap_or(usize::MAX)
+    });
+    Ok(Json(json!({
+        "libraries": visible,
+        "showMetadataPending": show_metadata_pending,
+    })))
 }
 
 pub(in super::super) async fn lux_library_cover(
+    WebUser(user): WebUser,
     headers: HeaderMap,
     method: Method,
     Path(library_id): Path<String>,
     State(state): State<ReadyAppState>,
-) -> Response {
-    let user = match require_web_user(&headers, &state).await {
-        Ok(user) => user,
-        Err(response) => return *response,
-    };
-    let library_id = match library_id.parse::<crate::domain::ids::LibraryId>() {
-        Ok(id) => id,
-        Err(_) => return StatusCode::NOT_FOUND.into_response(),
-    };
-    let access = state.access();
+) -> ApiResult {
+    let library_id = library_id
+        .parse::<crate::domain::ids::LibraryId>()
+        .map_err(|_| StatusCode::NOT_FOUND)?;
     let principal = AccessPrincipal::new(user.id, user.is_admin);
-    match access
+    if !state
+        .access()
         .can_view_library(principal, &library_id.to_string())
         .await
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
     {
-        Ok(true) => {}
-        Ok(false) => return StatusCode::NOT_FOUND.into_response(),
-        Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+        return Err(StatusCode::NOT_FOUND.into());
     }
-    let covers = state.library_covers();
-    let cover = match covers.resolve(library_id).await {
-        Ok(Some(cover)) => cover,
-        Ok(None) => return StatusCode::NOT_FOUND.into_response(),
-        Err(LibraryCoverError::LibraryNotFound | LibraryCoverError::InvalidPath) => {
-            return StatusCode::NOT_FOUND.into_response();
-        }
-        Err(LibraryCoverError::Storage(_)) => {
-            return StatusCode::SERVICE_UNAVAILABLE.into_response();
-        }
-        Err(
-            LibraryCoverError::Io { .. }
-            | LibraryCoverError::ImageWrite(_)
-            | LibraryCoverError::FontNotFound
-            | LibraryCoverError::Render(_)
-            | LibraryCoverError::RenderPanicked
-            | LibraryCoverError::GeneratedCoverRace
-            | LibraryCoverError::GenerationUnavailable
-            | LibraryCoverError::TaskNotRegistered
-            | LibraryCoverError::JobNotFound
-            | LibraryCoverError::AlreadyActive,
-        ) => {
-            return StatusCode::NOT_FOUND.into_response();
-        }
-        Err(
-            LibraryCoverError::UnsupportedContentType(_)
-            | LibraryCoverError::InvalidContent { .. }
-            | LibraryCoverError::TooLarge { .. },
-        ) => return StatusCode::NOT_FOUND.into_response(),
-    };
+    let cover = state
+        .library_covers()
+        .resolve(library_id)
+        .await
+        .map_err(|error| match error {
+            LibraryCoverError::Storage(_) => StatusCode::SERVICE_UNAVAILABLE,
+            _ => StatusCode::NOT_FOUND,
+        })?
+        .ok_or(StatusCode::NOT_FOUND)?;
     if if_none_match_matches(&headers, &cover.etag) {
-        return Response::builder()
+        return Ok(Response::builder()
             .status(StatusCode::NOT_MODIFIED)
             .header("ETag", &cover.etag)
             .body(Body::empty())
-            .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
+            .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response()));
     }
     let body = if method == Method::HEAD {
         Body::empty()
     } else {
-        let Ok(file) = tokio::fs::File::open(&cover.path).await else {
-            return StatusCode::NOT_FOUND.into_response();
-        };
+        let file = tokio::fs::File::open(&cover.path)
+            .await
+            .map_err(|_| StatusCode::NOT_FOUND)?;
         crate::api::buffered_reader_body(
             file,
             cover.content_length,
             crate::api::ASSET_STREAM_BUFFER_BYTES,
         )
     };
-    Response::builder()
+    Ok(Response::builder()
         .status(StatusCode::OK)
         .header("Content-Type", &cover.content_type)
         .header("Content-Length", cover.content_length)
         .header("ETag", &cover.etag)
         .header("Cache-Control", "private, max-age=3600")
         .body(body)
-        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response()))
 }
 
 pub(in super::super) async fn lux_list_favorites(
+    WebUser(user): WebUser,
     headers: HeaderMap,
     Query(query): Query<LuxPageQuery>,
     State(state): State<ReadyAppState>,
-) -> Response {
-    let user = match require_web_user(&headers, &state).await {
-        Ok(user) => user,
-        Err(response) => return *response,
-    };
-    let (offset, limit) = match lux_page_params(&query) {
-        Ok(params) => params,
-        Err(message) => {
-            return api_error(
-                &headers,
-                StatusCode::BAD_REQUEST,
-                lux::ApiErrorCode::InvalidRequest,
-                message,
-            )
-            .into_response();
-        }
-    };
+) -> JsonResult {
+    let (offset, limit) = lux_page_params(&query).api_err(&headers)?;
     let catalog = state.catalog();
     let filter = CatalogFilter {
         is_favorite: Some(true),
@@ -887,7 +718,7 @@ pub(in super::super) async fn lux_list_favorites(
         descending: true,
         ..CatalogFilter::default()
     };
-    match catalog
+    let page = catalog
         .list_all_items_filtered(
             AccessPrincipal::new(user.id, user.is_admin),
             &filter,
@@ -895,83 +726,41 @@ pub(in super::super) async fn lux_list_favorites(
             limit,
         )
         .await
-    {
-        Ok(page) => {
-            match lux_catalog_page_json_for_user(catalog, &user.id.to_string(), &page).await {
-                Ok(body) => Json(body).into_response(),
-                Err(_) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
-            }
-        }
-        Err(CatalogError::Storage(_)) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
-        Err(CatalogError::LibraryNotFound | CatalogError::AccessDenied) => {
-            StatusCode::FORBIDDEN.into_response()
-        }
-    }
+        .map_err(|error| match error {
+            CatalogError::Storage(_) => StatusCode::SERVICE_UNAVAILABLE,
+            CatalogError::LibraryNotFound | CatalogError::AccessDenied => StatusCode::FORBIDDEN,
+        })?;
+    let body = lux_catalog_page_json_for_user(catalog, &user.id.to_string(), &page)
+        .await
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    Ok(Json(body))
 }
 
 pub(in super::super) async fn lux_list_library_items(
+    WebUser(user): WebUser,
     headers: HeaderMap,
     Path(library_id): Path<String>,
     Query(query): Query<LuxPageQuery>,
     State(state): State<ReadyAppState>,
-) -> Response {
-    let user = match require_web_user(&headers, &state).await {
-        Ok(user) => user,
-        Err(response) => return *response,
-    };
+) -> JsonResult {
     let principal = AccessPrincipal::new(user.id, user.is_admin);
-    let library_id = match library_id.parse::<crate::domain::ids::LibraryId>() {
-        Ok(id) => id.to_string(),
-        Err(_) => {
-            return api_error(
-                &headers,
-                StatusCode::BAD_REQUEST,
-                lux::ApiErrorCode::InvalidRequest,
-                "媒体库 ID 无效",
-            )
-            .into_response();
-        }
-    };
-    let (offset, limit) = match lux_page_params(&query) {
-        Ok(params) => params,
-        Err(message) => {
-            return api_error(
-                &headers,
-                StatusCode::BAD_REQUEST,
-                lux::ApiErrorCode::InvalidRequest,
-                message,
-            )
-            .into_response();
-        }
-    };
+    let library_id = library_id
+        .parse::<crate::domain::ids::LibraryId>()
+        .map_err(|_| ApiError::bad_request(&headers, "媒体库 ID 无效"))?
+        .to_string();
+    let (offset, limit) = lux_page_params(&query).api_err(&headers)?;
     let projection = match query.fields.as_deref() {
         None => crate::application::catalog::CatalogItemProjection::Full,
         Some(value) if value.eq_ignore_ascii_case("card") => {
             crate::application::catalog::CatalogItemProjection::Card
         }
-        Some(_) => {
-            return api_error(
-                &headers,
-                StatusCode::BAD_REQUEST,
-                lux::ApiErrorCode::InvalidRequest,
-                "fields 参数无效",
-            )
-            .into_response();
-        }
+        Some(_) => return Err(ApiError::bad_request(&headers, "fields 参数无效")),
     };
     let catalog = state.catalog();
     let metadata_pending = match query.metadata_status.as_deref() {
         None => false,
         Some(value) if value.eq_ignore_ascii_case("PENDING") => true,
-        Some(_) => {
-            return api_error(
-                &headers,
-                StatusCode::BAD_REQUEST,
-                lux::ApiErrorCode::InvalidRequest,
-                "元数据状态无效",
-            )
-            .into_response();
-        }
+        Some(_) => return Err(ApiError::bad_request(&headers, "元数据状态无效")),
     };
     if library_id == crate::storage::GLOBAL_COLLECTION_LIBRARY_ID {
         let item_type_matches = query.item_type.as_deref().is_none_or(|item_types| {
@@ -980,55 +769,46 @@ pub(in super::super) async fn lux_list_library_items(
                 .any(|item_type| item_type.trim().eq_ignore_ascii_case("BOX_SET"))
         });
         if query.parent_id.is_some() || !item_type_matches {
-            return Json(json!({
+            return Ok(Json(json!({
                 "items": [],
                 "total": 0,
                 "page": offset / limit + 1,
                 "pageSize": limit,
-            }))
-            .into_response();
+            })));
         }
-        return match catalog
+        let page = catalog
             .list_global_collection_cards(principal, offset, limit)
             .await
-        {
-            Ok(page) => {
-                let items = page
-                    .cards
-                    .iter()
-                    .map(|card| card.item.clone())
-                    .collect::<Vec<_>>();
-                let mut values = match lux_catalog_items_json_for_user_with_projection(
-                    catalog,
-                    &user.id.to_string(),
-                    &items,
-                    projection,
-                )
-                .await
-                {
-                    Ok(values) => values,
-                    Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
-                };
-                for (value, card) in values.iter_mut().zip(&page.cards) {
-                    add_global_collection_card_fields(
-                        value,
-                        card.member_count,
-                        card.poster_item_id.as_deref(),
-                    );
-                }
-                Json(json!({
-                    "items": values,
-                    "total": page.total,
-                    "page": offset / limit + 1,
-                    "pageSize": limit,
-                }))
-                .into_response()
-            }
-            Err(CatalogError::Storage(_)) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
-            Err(CatalogError::AccessDenied | CatalogError::LibraryNotFound) => {
-                StatusCode::NOT_FOUND.into_response()
-            }
-        };
+            .map_err(|error| match error {
+                CatalogError::Storage(_) => StatusCode::SERVICE_UNAVAILABLE,
+                CatalogError::AccessDenied | CatalogError::LibraryNotFound => StatusCode::NOT_FOUND,
+            })?;
+        let items = page
+            .cards
+            .iter()
+            .map(|card| card.item.clone())
+            .collect::<Vec<_>>();
+        let mut values = lux_catalog_items_json_for_user_with_projection(
+            catalog,
+            &user.id.to_string(),
+            &items,
+            projection,
+        )
+        .await
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+        for (value, card) in values.iter_mut().zip(&page.cards) {
+            add_global_collection_card_fields(
+                value,
+                card.member_count,
+                card.poster_item_id.as_deref(),
+            );
+        }
+        return Ok(Json(json!({
+            "items": values,
+            "total": page.total,
+            "page": offset / limit + 1,
+            "pageSize": limit,
+        })));
     }
     let mut filter = catalog_filter_from_values(
         query.item_type.as_deref(),
@@ -1079,7 +859,7 @@ pub(in super::super) async fn lux_list_library_items(
             filter.item_types.push("VIDEO".to_owned());
         }
     }
-    match catalog
+    let page = catalog
         .list_library_items_in_scope_with_projection_shared(
             principal,
             &library_id,
@@ -1090,40 +870,23 @@ pub(in super::super) async fn lux_list_library_items(
             projection,
         )
         .await
-    {
-        Ok(page) => {
-            match lux_catalog_page_json_for_user_with_projection(
-                catalog,
-                &user.id.to_string(),
-                &page,
-                projection,
-            )
-            .await
-            {
-                Ok(body) => Json(body).into_response(),
-                Err(_) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
-            }
-        }
-        Err(CatalogError::LibraryNotFound) => api_error(
-            &headers,
-            StatusCode::NOT_FOUND,
-            lux::ApiErrorCode::NotFound,
-            "媒体库不存在",
-        )
-        .into_response(),
-        Err(CatalogError::AccessDenied) => api_error(
-            &headers,
-            StatusCode::FORBIDDEN,
-            lux::ApiErrorCode::PermissionDenied,
-            "没有媒体库访问权限",
-        )
-        .into_response(),
-        Err(CatalogError::Storage(_)) => api_error(
-            &headers,
-            StatusCode::SERVICE_UNAVAILABLE,
-            lux::ApiErrorCode::DatabaseUnavailable,
-            "数据库暂时不可用",
-        )
-        .into_response(),
-    }
+        .map_err(|error| match error {
+            CatalogError::LibraryNotFound => ApiError::not_found(&headers, "媒体库不存在"),
+            CatalogError::AccessDenied => ApiError::new(
+                &headers,
+                StatusCode::FORBIDDEN,
+                lux::ApiErrorCode::PermissionDenied,
+                "没有媒体库访问权限",
+            ),
+            CatalogError::Storage(_) => ApiError::service_unavailable(&headers, "数据库暂时不可用"),
+        })?;
+    let body = lux_catalog_page_json_for_user_with_projection(
+        catalog,
+        &user.id.to_string(),
+        &page,
+        projection,
+    )
+    .await
+    .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    Ok(Json(body))
 }

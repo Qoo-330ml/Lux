@@ -2,37 +2,29 @@ use super::super::users::lux_user_token_from_headers;
 use super::*;
 
 pub(in super::super) async fn lux_get_playback(
-    headers: HeaderMap,
+    WebUser(user): WebUser,
     Path(item_id): Path<String>,
     State(state): State<ReadyAppState>,
-) -> Response {
-    let user = match require_web_user(&headers, &state).await {
-        Ok(user) => user,
-        Err(response) => return *response,
-    };
-    let access = state.access();
-    match access
+) -> JsonResult {
+    if !state
+        .access()
         .can_view_item(AccessPrincipal::new(user.id, user.is_admin), &item_id)
         .await
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
     {
-        Ok(true) => {}
-        Ok(false) => return StatusCode::NOT_FOUND.into_response(),
-        Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+        return Err(StatusCode::NOT_FOUND.into());
     }
     let database = state.database();
     let user_id = user.id.to_string();
-    let user_state = match database.find_user_item_state(&user_id, &item_id).await {
-        Ok(state) => state,
-        Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
-    };
-    let active_session = match database
+    let user_state = database
+        .find_user_item_state(&user_id, &item_id)
+        .await
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    let active_session = database
         .find_active_playback_session(&user_id, &item_id)
         .await
-    {
-        Ok(session) => session,
-        Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
-    };
-    Json(json!({
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    Ok(Json(json!({
         "itemId": item_id,
         "positionTicks": user_state.as_ref().map(|value| value.position_ticks).unwrap_or_default(),
         "isPlayed": user_state.as_ref().map(|value| value.is_played).unwrap_or(false),
@@ -41,44 +33,26 @@ pub(in super::super) async fn lux_get_playback(
         "state": active_session.as_ref().map(|value| value.state.as_str()),
         "isPaused": active_session.as_ref().map(|value| value.is_paused).unwrap_or(false),
         "lastEventAt": active_session.as_ref().map(|value| value.last_event_at),
-    }))
-    .into_response()
+    })))
 }
 
 pub(in super::super) async fn lux_list_playback_history(
+    WebUser(user): WebUser,
     headers: HeaderMap,
     Query(query): Query<AdminJobsQuery>,
     State(state): State<ReadyAppState>,
-) -> Response {
-    let user = match require_web_user(&headers, &state).await {
-        Ok(user) => user,
-        Err(response) => return *response,
-    };
-    let (offset, limit) = match page_params(query.page, query.page_size) {
-        Ok(params) => params,
-        Err(message) => {
-            return api_error(
-                &headers,
-                StatusCode::BAD_REQUEST,
-                lux::ApiErrorCode::InvalidRequest,
-                message,
-            )
-            .into_response();
-        }
-    };
-    let service = state.emby_migration();
-    match service
+) -> JsonResult {
+    let (offset, limit) = page_params(query.page, query.page_size).api_err(&headers)?;
+    let events = state
+        .emby_migration()
         .list_playback_history(&user.id.to_string(), offset, limit)
         .await
-    {
-        Ok(events) => Json(json!({
-            "events": events,
-            "page": offset / limit + 1,
-            "pageSize": limit,
-        }))
-        .into_response(),
-        Err(error) => emby_migration_error(&headers, error),
-    }
+        .api_err(&headers)?;
+    Ok(Json(json!({
+        "events": events,
+        "page": offset / limit + 1,
+        "pageSize": limit,
+    })))
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -182,6 +156,12 @@ pub(in super::super) fn web_playback_error(
         ),
     };
     api_error(headers, status, code, &message).into_response()
+}
+
+impl IntoApiError for WebPlaybackSessionError {
+    fn into_api_error(self, headers: &HeaderMap) -> ApiError {
+        ApiError::from(web_playback_error(headers, self))
+    }
 }
 
 /// Verifies a signed playback resource and returns the address it was judged with.
@@ -1129,48 +1109,29 @@ async fn validate_web_audio_stream(
 }
 
 pub(in super::super) async fn lux_create_web_playback_session(
+    WebCsrfUser(user): WebCsrfUser,
     headers: HeaderMap,
     State(state): State<ReadyAppState>,
     Json(request): Json<WebPlaybackSessionRequest>,
-) -> Response {
-    let user = match require_web_user(&headers, &state).await {
-        Ok(user) => user,
-        Err(response) => return *response,
-    };
-    if let Err(response) = require_web_csrf(&headers, &state).await {
-        return *response;
-    }
-    let access = state.access();
+) -> JsonResult {
     let principal = AccessPrincipal::new(user.id, user.is_admin);
-    let source = match access
+    let source = state
+        .access()
         .authorized_playback_source(principal, &request.item_id, Some(&request.source_id))
         .await
-    {
-        Ok(Some(source)) => source,
-        Ok(None) => return StatusCode::NOT_FOUND.into_response(),
-        Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
-    };
-    let max_bitrate_bps = match web_playback_max_bitrate(&headers, request.max_bitrate) {
-        Ok(max_bitrate_bps) => max_bitrate_bps,
-        Err(error) => return error.into_response(),
-    };
-    let max_height = match web_playback_max_height(&headers, request.max_height) {
-        Ok(max_height) => max_height,
-        Err(error) => return error.into_response(),
-    };
-    let audio_stream_index = match validate_web_audio_stream(
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
+        .ok_or(StatusCode::NOT_FOUND)?;
+    let max_bitrate_bps = web_playback_max_bitrate(&headers, request.max_bitrate)?;
+    let max_height = web_playback_max_height(&headers, request.max_height)?;
+    let audio_stream_index = validate_web_audio_stream(
         &state,
         principal,
         &request.item_id,
         &request.source_id,
         request.audio_stream_index,
     )
-    .await
-    {
-        Ok(index) => index,
-        Err(response) => return *response,
-    };
-    match create_web_playback_session_json(
+    .await?;
+    let session = create_web_playback_session_json(
         &headers,
         &state,
         &user,
@@ -1181,11 +1142,8 @@ pub(in super::super) async fn lux_create_web_playback_session(
         max_bitrate_bps,
         max_height,
     )
-    .await
-    {
-        Ok(session) => Json(session).into_response(),
-        Err(response) => *response,
-    }
+    .await?;
+    Ok(Json(session))
 }
 
 #[derive(Debug, Deserialize)]
@@ -1206,17 +1164,11 @@ pub(in super::super) struct WebPlaybackBootstrapRequest {
 }
 
 pub(in super::super) async fn lux_create_web_playback_bootstrap(
+    WebCsrfUser(user): WebCsrfUser,
     headers: HeaderMap,
     State(state): State<ReadyAppState>,
     Json(request): Json<WebPlaybackBootstrapRequest>,
-) -> Response {
-    let user = match require_web_user(&headers, &state).await {
-        Ok(user) => user,
-        Err(response) => return *response,
-    };
-    if let Err(response) = require_web_csrf(&headers, &state).await {
-        return *response;
-    }
+) -> JsonResult {
     let catalog = state.catalog();
     let access = state.access();
     let database = state.database();
@@ -1229,53 +1181,33 @@ pub(in super::super) async fn lux_create_web_playback_bootstrap(
         catalog.find_item(principal, &request.item_id),
         access.authorized_playback_source(principal, &request.item_id, source_id),
     );
-    let item = match item_result {
-        Ok(Some(item)) => item,
-        Ok(None) => return StatusCode::NOT_FOUND.into_response(),
-        Err(CatalogError::Storage(_)) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
-        Err(CatalogError::LibraryNotFound | CatalogError::AccessDenied) => {
-            return StatusCode::NOT_FOUND.into_response();
-        }
-    };
-    let source = match source_result {
-        Ok(Some(source)) => source,
-        Ok(None) => return StatusCode::NOT_FOUND.into_response(),
-        Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
-    };
+    let item = item_result
+        .map_err(|error| match error {
+            CatalogError::Storage(_) => StatusCode::SERVICE_UNAVAILABLE,
+            CatalogError::LibraryNotFound | CatalogError::AccessDenied => StatusCode::NOT_FOUND,
+        })?
+        .ok_or(StatusCode::NOT_FOUND)?;
+    let source = source_result
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
+        .ok_or(StatusCode::NOT_FOUND)?;
     let user_id = user.id.to_string();
     let (detail_result, active_session_result) = tokio::join!(
         load_lux_item_detail(&state, &item, &user_id),
         database.find_active_playback_session(&user_id, &request.item_id),
     );
-    let detail = match detail_result {
-        Ok(detail) => detail,
-        Err(()) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
-    };
-    let active_session = match active_session_result {
-        Ok(session) => session,
-        Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
-    };
-    let max_bitrate_bps = match web_playback_max_bitrate(&headers, request.max_bitrate) {
-        Ok(max_bitrate_bps) => max_bitrate_bps,
-        Err(error) => return error.into_response(),
-    };
-    let max_height = match web_playback_max_height(&headers, request.max_height) {
-        Ok(max_height) => max_height,
-        Err(error) => return error.into_response(),
-    };
-    let audio_stream_index = match validate_web_audio_stream(
+    let detail = detail_result.map_err(|()| StatusCode::SERVICE_UNAVAILABLE)?;
+    let active_session = active_session_result.map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    let max_bitrate_bps = web_playback_max_bitrate(&headers, request.max_bitrate)?;
+    let max_height = web_playback_max_height(&headers, request.max_height)?;
+    let audio_stream_index = validate_web_audio_stream(
         &state,
         principal,
         &request.item_id,
         &source.source_id,
         request.audio_stream_index,
     )
-    .await
-    {
-        Ok(index) => index,
-        Err(response) => return *response,
-    };
-    let session = match create_web_playback_session_json(
+    .await?;
+    let session = create_web_playback_session_json(
         &headers,
         &state,
         &user,
@@ -1286,11 +1218,7 @@ pub(in super::super) async fn lux_create_web_playback_bootstrap(
         max_bitrate_bps,
         max_height,
     )
-    .await
-    {
-        Ok(session) => session,
-        Err(response) => return *response,
-    };
+    .await?;
     let playback = json!({
         "itemId": request.item_id,
         "positionTicks": detail.user_state.as_ref().map(|value| value.position_ticks).unwrap_or_default(),
@@ -1301,12 +1229,11 @@ pub(in super::super) async fn lux_create_web_playback_bootstrap(
         "isPaused": active_session.as_ref().map(|value| value.is_paused).unwrap_or(false),
         "lastEventAt": active_session.as_ref().map(|value| value.last_event_at),
     });
-    Json(json!({
+    Ok(Json(json!({
         "item": detail.body,
         "playback": playback,
         "session": session,
-    }))
-    .into_response()
+    })))
 }
 
 pub(in super::super) async fn lux_web_playback_direct(
@@ -1689,20 +1616,14 @@ pub(in super::super) fn client_user_agent(headers: &HeaderMap) -> Option<&str> {
 }
 
 pub(in super::super) async fn lux_web_playback_event(
+    WebCsrfUser(user): WebCsrfUser,
     headers: HeaderMap,
     Path(session_id): Path<String>,
     State(state): State<ReadyAppState>,
     Json(request): Json<WebPlaybackEventRequest>,
-) -> Response {
-    let user = match require_web_user(&headers, &state).await {
-        Ok(user) => user,
-        Err(response) => return *response,
-    };
-    if let Err(response) = require_web_csrf(&headers, &state).await {
-        return *response;
-    }
+) -> JsonResult {
     let service = state.web_playback();
-    let (claim, session) = match service
+    let (claim, session) = service
         .claim_event(WebPlaybackEvent {
             session_id: &session_id,
             user_id: &user.id.to_string(),
@@ -1713,24 +1634,16 @@ pub(in super::super) async fn lux_web_playback_event(
             duration_ticks: request.duration_ticks,
         })
         .await
-    {
-        Ok(result) => result,
-        Err(error) => return web_playback_error(&headers, error),
-    };
-    let Some(session) = session else {
-        return StatusCode::NOT_FOUND.into_response();
-    };
+        .api_err(&headers)?;
+    let session = session.ok_or(StatusCode::NOT_FOUND)?;
     if claim == WebPlaybackEventClaim::Accepted {
         let database = state.database();
         let user_id = user.id.to_string();
-        let previous_session = match state
+        let previous_session = state
             .playback_progress()
             .find_session(&user_id, &session.play_session_id)
             .await
-        {
-            Ok(session) => session,
-            Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
-        };
+            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
         let activity_event =
             playback_activity_event_type(previous_session.as_ref(), request.state.as_str());
         let resumed = playback_resumed(previous_session.as_ref(), request.state.as_str());
@@ -1750,15 +1663,12 @@ pub(in super::super) async fn lux_web_playback_event(
                 .as_ref()
                 .and_then(|session| session.remote_ip.as_deref())
         });
-        let identity = match resolve_web_playback_client_identity(&headers, &state).await {
-            Ok(identity) => identity,
-            Err(status) => return status.into_response(),
-        };
-        let played_percent = match database.user_played_percent(&user_id).await {
-            Ok(value) => value,
-            Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
-        };
-        let effects = match state
+        let identity = resolve_web_playback_client_identity(&headers, &state).await?;
+        let played_percent = database
+            .user_played_percent(&user_id)
+            .await
+            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+        let effects = state
             .playback_progress()
             .record(NewPlaybackEvent {
                 user_id: &session.user_id,
@@ -1785,18 +1695,14 @@ pub(in super::super) async fn lux_web_playback_event(
                 renew_admission: false,
             })
             .await
-        {
-            Ok(effects) => effects,
-            Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
-        };
+            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
         if effects.is_played_changed
             && let Some(scope) = effects.container_scope.as_ref()
-            && database
+        {
+            database
                 .sync_played_container_states_for_scope(&session.user_id, scope)
                 .await
-                .is_err()
-        {
-            return StatusCode::SERVICE_UNAVAILABLE.into_response();
+                .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
         }
         // A remote `.strm` may play from its own URL, so the browser never requests Lux's media
         // entry and the media-info probe would never run. Entering playback is the web equivalent
@@ -1878,24 +1784,23 @@ pub(in super::super) async fn lux_web_playback_event(
         claim,
         WebPlaybackEventClaim::Accepted | WebPlaybackEventClaim::Duplicate
     ) {
-        let admission_result = if matches!(request.state, LuxPlaybackState::Stopped) {
-            service.stop(&session.id, &session.user_id).await
+        if matches!(request.state, LuxPlaybackState::Stopped) {
+            service
+                .stop(&session.id, &session.user_id)
+                .await
+                .api_err(&headers)?;
         } else {
             service
                 .renew_playback_session_admission(&session.user_id, &session.play_session_id)
                 .await
-                .map(|_| ())
-        };
-        if let Err(error) = admission_result {
-            return web_playback_error(&headers, error);
+                .api_err(&headers)?;
         }
     }
-    Json(json!({
+    Ok(Json(json!({
         "accepted": claim == WebPlaybackEventClaim::Accepted,
         "duplicate": claim == WebPlaybackEventClaim::Duplicate,
         "stale": claim == WebPlaybackEventClaim::Stale,
-    }))
-    .into_response()
+    })))
 }
 
 fn web_playback_notification_method(
@@ -1912,24 +1817,20 @@ fn web_playback_notification_method(
 }
 
 pub(in super::super) async fn lux_web_playback_heartbeat(
+    WebCsrfUser(user): WebCsrfUser,
     headers: HeaderMap,
     Path(session_id): Path<String>,
     State(state): State<ReadyAppState>,
-) -> Response {
-    let user = match require_web_user(&headers, &state).await {
-        Ok(user) => user,
-        Err(response) => return *response,
-    };
-    if let Err(response) = require_web_csrf(&headers, &state).await {
-        return *response;
-    }
-    let service = state.web_playback();
-    match service.heartbeat(&session_id, &user.id.to_string()).await {
-        Ok(expires_at) => {
-            Json(json!({ "sessionId": session_id, "expiresAt": expires_at })).into_response()
-        }
-        Err(error) => web_playback_error(&headers, error),
-    }
+) -> JsonResult {
+    let expires_at = state
+        .web_playback()
+        .heartbeat(&session_id, &user.id.to_string())
+        .await
+        .api_err(&headers)?;
+    Ok(Json(json!({
+        "sessionId": session_id,
+        "expiresAt": expires_at,
+    })))
 }
 
 /// Read-only live statistics for the player's information panel.
@@ -1937,19 +1838,17 @@ pub(in super::super) async fn lux_web_playback_heartbeat(
 /// This is a `GET`, so it carries no CSRF token and performs no writes: it never extends the
 /// session, never starts FFmpeg and never admits a playback request.
 pub(in super::super) async fn lux_web_playback_stats(
+    WebUser(user): WebUser,
     headers: HeaderMap,
     Path(session_id): Path<String>,
     State(state): State<ReadyAppState>,
-) -> Response {
-    let user = match require_web_user(&headers, &state).await {
-        Ok(user) => user,
-        Err(response) => return *response,
-    };
-    let service = state.web_playback();
-    match service.stats(&session_id, &user.id.to_string()).await {
-        Ok(stats) => Json(web_playback_stats_json(&stats)).into_response(),
-        Err(error) => web_playback_error(&headers, error),
-    }
+) -> JsonResult {
+    let stats = state
+        .web_playback()
+        .stats(&session_id, &user.id.to_string())
+        .await
+        .api_err(&headers)?;
+    Ok(Json(web_playback_stats_json(&stats)))
 }
 
 pub(in super::super) fn web_playback_stats_json(
@@ -2001,22 +1900,17 @@ pub(in super::super) fn web_playback_stats_json(
 }
 
 pub(in super::super) async fn lux_delete_web_playback_session(
+    WebCsrfUser(user): WebCsrfUser,
     headers: HeaderMap,
     Path(session_id): Path<String>,
     State(state): State<ReadyAppState>,
-) -> Response {
-    let user = match require_web_user(&headers, &state).await {
-        Ok(user) => user,
-        Err(response) => return *response,
-    };
-    if let Err(response) = require_web_csrf(&headers, &state).await {
-        return *response;
-    }
-    let service = state.web_playback();
-    match service.stop(&session_id, &user.id.to_string()).await {
-        Ok(()) => StatusCode::NO_CONTENT.into_response(),
-        Err(error) => web_playback_error(&headers, error),
-    }
+) -> ApiResult<StatusCode> {
+    state
+        .web_playback()
+        .stop(&session_id, &user.id.to_string())
+        .await
+        .api_err(&headers)?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize)]
@@ -2050,44 +1944,34 @@ pub(in super::super) struct LuxProgressRequest {
 }
 
 pub(in super::super) async fn lux_post_progress(
+    WebCsrfUser(user): WebCsrfUser,
     headers: HeaderMap,
     Path(item_id): Path<String>,
     State(state): State<ReadyAppState>,
     Json(request): Json<LuxProgressRequest>,
-) -> Response {
-    let user = match require_web_user(&headers, &state).await {
-        Ok(user) => user,
-        Err(response) => return *response,
-    };
-    if let Err(response) = require_web_csrf(&headers, &state).await {
-        return *response;
-    }
+) -> ApiResult<StatusCode> {
     if request.position_ticks < 0 || request.duration_ticks.is_some_and(|duration| duration < 0) {
-        return StatusCode::BAD_REQUEST.into_response();
+        return Err(StatusCode::BAD_REQUEST.into());
     }
-    let access = state.access();
     // The web player posts progress every ~10 s for the same item, so this tick may reuse a recent
     // "allowed" answer instead of re-reading library access and content restrictions.
-    match access
+    if !state
+        .access()
         .can_view_item_cached(AccessPrincipal::new(user.id, user.is_admin), &item_id)
         .await
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
     {
-        Ok(true) => {}
-        Ok(false) => return StatusCode::NOT_FOUND.into_response(),
-        Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+        return Err(StatusCode::NOT_FOUND.into());
     }
     let database = state.database();
     let user_id = user.id.to_string();
     let play_session_id = format!("lux-web:{user_id}:{item_id}");
     let playback_state = request.state;
-    let previous_session = match state
+    let previous_session = state
         .playback_progress()
         .find_session(&user_id, &play_session_id)
         .await
-    {
-        Ok(session) => session,
-        Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
-    };
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
     let activity_event =
         playback_activity_event_type(previous_session.as_ref(), playback_state.as_str());
     let resumed = playback_resumed(previous_session.as_ref(), playback_state.as_str());
@@ -2107,11 +1991,12 @@ pub(in super::super) async fn lux_post_progress(
             .as_ref()
             .and_then(|session| session.remote_ip.as_deref())
     });
-    let identity = match resolve_web_playback_client_identity(&headers, &state).await {
-        Ok(identity) => identity,
-        Err(status) => return status.into_response(),
-    };
-    match state
+    let identity = resolve_web_playback_client_identity(&headers, &state).await?;
+    let played_percent = database
+        .user_played_percent(&user_id)
+        .await
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    let effects = state
         .playback_progress()
         .record(NewPlaybackEvent {
             user_id: &user_id,
@@ -2127,10 +2012,7 @@ pub(in super::super) async fn lux_post_progress(
             state: playback_state.as_str(),
             position_ticks: request.position_ticks,
             duration_ticks: request.duration_ticks,
-            played_percent: match database.user_played_percent(&user_id).await {
-                Ok(value) => value,
-                Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
-            },
+            played_percent,
             is_paused: matches!(playback_state, LuxPlaybackState::Paused),
             previous_state: previous_session
                 .as_ref()
@@ -2141,70 +2023,59 @@ pub(in super::super) async fn lux_post_progress(
             renew_admission: false,
         })
         .await
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    if effects.is_played_changed
+        && let Some(scope) = effects.container_scope.as_ref()
     {
-        Ok(effects) => {
-            if effects.is_played_changed
-                && let Some(scope) = effects.container_scope.as_ref()
-                && database
-                    .sync_played_container_states_for_scope(&user_id, scope)
-                    .await
-                    .is_err()
-            {
-                return StatusCode::SERVICE_UNAVAILABLE.into_response();
-            }
-            state.home().invalidate_user(&user_id);
-            state.user_events.publish_home_coalesced_for(&user_id).await;
-            if let Some(event_type) = activity_event {
-                record_activity_event(
-                    Some(database),
-                    &state.admin_events,
-                    &user_id,
-                    event_type,
-                    Some(&item_id),
-                    playback_activity_metadata(
-                        &identity,
-                        playback_state.as_str(),
-                        activity_remote_ip,
-                    ),
-                )
-                .await;
-            }
-            if let Some(event_type) = webhook_event {
-                let played_to_completion =
-                    (event_type == WebhookEventType::PlaybackStopped).then(|| {
-                        request.duration_ticks.is_some_and(|duration| {
-                            duration > 0
-                                && request.position_ticks.saturating_mul(10)
-                                    >= duration.saturating_mul(9)
-                        })
-                    });
-                publish_playback_webhook(
-                    &state,
-                    event_type,
-                    occurred_at,
-                    &item_id,
-                    None,
-                    &play_session_id,
-                    Some(identity.device_id.as_str()),
-                    playback_state.as_str(),
-                    request.position_ticks,
-                    request.duration_ticks,
-                    matches!(playback_state, LuxPlaybackState::Paused),
-                    Some(&identity.client),
-                    identity.device_name.as_deref(),
-                    identity.device_type.as_deref(),
-                    identity.client_version.as_deref(),
-                    &user.display_name,
-                    AccessPrincipal::new(user.id, user.is_admin),
-                    request.play_method.as_deref(),
-                    activity_remote_ip,
-                    resumed,
-                    played_to_completion,
-                )
-                .await;
-            }
-            StatusCode::NO_CONTENT.into_response()
-        }
-        Err(_) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+        database
+            .sync_played_container_states_for_scope(&user_id, scope)
+            .await
+            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
     }
+    state.home().invalidate_user(&user_id);
+    state.user_events.publish_home_coalesced_for(&user_id).await;
+    if let Some(event_type) = activity_event {
+        record_activity_event(
+            Some(database),
+            &state.admin_events,
+            &user_id,
+            event_type,
+            Some(&item_id),
+            playback_activity_metadata(&identity, playback_state.as_str(), activity_remote_ip),
+        )
+        .await;
+    }
+    if let Some(event_type) = webhook_event {
+        let played_to_completion = (event_type == WebhookEventType::PlaybackStopped).then(|| {
+            request.duration_ticks.is_some_and(|duration| {
+                duration > 0
+                    && request.position_ticks.saturating_mul(10) >= duration.saturating_mul(9)
+            })
+        });
+        publish_playback_webhook(
+            &state,
+            event_type,
+            occurred_at,
+            &item_id,
+            None,
+            &play_session_id,
+            Some(identity.device_id.as_str()),
+            playback_state.as_str(),
+            request.position_ticks,
+            request.duration_ticks,
+            matches!(playback_state, LuxPlaybackState::Paused),
+            Some(&identity.client),
+            identity.device_name.as_deref(),
+            identity.device_type.as_deref(),
+            identity.client_version.as_deref(),
+            &user.display_name,
+            AccessPrincipal::new(user.id, user.is_admin),
+            request.play_method.as_deref(),
+            activity_remote_ip,
+            resumed,
+            played_to_completion,
+        )
+        .await;
+    }
+    Ok(StatusCode::NO_CONTENT)
 }

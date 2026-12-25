@@ -1,72 +1,31 @@
 use super::*;
 
 pub(in super::super) async fn auth_me(
-    headers: HeaderMap,
+    WebPrincipal(principal): WebPrincipal,
     State(state): State<ReadyAppState>,
-) -> Response {
-    if let Some(candidate) = lux_api_key_from_headers(&headers) {
-        let service = state.admin_api_key();
-        match service.resolve_principal(&candidate).await {
-            Ok(Some(principal)) => {
-                let remote = match super::request_is_remote(&headers, &state).await {
-                    Ok(remote) => remote,
-                    Err(_) => {
-                        return api_error(
-                            &headers,
-                            StatusCode::SERVICE_UNAVAILABLE,
-                            lux::ApiErrorCode::DatabaseUnavailable,
-                            "认证暂时不可用",
-                        )
-                        .into_response();
-                    }
-                };
-                if remote && !principal.can_remote_access() {
-                    return api_error(
-                        &headers,
-                        StatusCode::FORBIDDEN,
-                        lux::ApiErrorCode::PermissionDenied,
-                        "当前主体不允许远程访问",
-                    )
-                    .into_response();
-                }
-                let server_name = current_emby_server_name(&state).await;
-                return Json(json!({
-                    "principal": {
-                        "type": "shared_admin_api_key",
-                        "permissions": {
-                            "canManageServer": principal.can_manage_server(),
-                            "canRemoteAccess": principal.can_remote_access(),
-                        },
-                    },
-                    "serverName": server_name,
-                    "imageVariantsEnabled": false,
-                }))
-                .into_response();
-            }
-            Ok(None) => {}
-            Err(_) => {
-                return api_error(
-                    &headers,
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    lux::ApiErrorCode::DatabaseUnavailable,
-                    "认证暂时不可用",
-                )
-                .into_response();
-            }
+) -> Json<Value> {
+    let server_name = current_emby_server_name(&state).await;
+    match principal {
+        crate::auth::users::AuthenticationPrincipal::SharedAdminApiKey => Json(json!({
+            "principal": {
+                "type": "shared_admin_api_key",
+                "permissions": {
+                    "canManageServer": principal.can_manage_server(),
+                    "canRemoteAccess": principal.can_remote_access(),
+                },
+            },
+            "serverName": server_name,
+            "imageVariantsEnabled": false,
+        })),
+        crate::auth::users::AuthenticationPrincipal::User(user) => {
+            let image_variants_available = state.image_variants().enabled();
+            Json(json!({
+                "user": user_json(&user),
+                "serverName": server_name,
+                "imageVariantsEnabled": image_variants_available,
+            }))
         }
     }
-    let user = match require_web_user(&headers, &state).await {
-        Ok(user) => user,
-        Err(response) => return *response,
-    };
-    let server_name = current_emby_server_name(&state).await;
-    let image_variants_available = state.image_variants().enabled();
-    Json(json!({
-        "user": user_json(&user),
-        "serverName": server_name,
-        "imageVariantsEnabled": image_variants_available,
-    }))
-    .into_response()
 }
 
 #[derive(Deserialize)]
@@ -88,69 +47,55 @@ pub(super) fn account_profile_json(
 }
 
 pub(in super::super) async fn auth_account_profile(
+    WebUser(user): WebUser,
     headers: HeaderMap,
     State(state): State<ReadyAppState>,
-) -> Response {
-    let user = match require_web_user(&headers, &state).await {
-        Ok(user) => user,
-        Err(response) => return *response,
-    };
+) -> ApiResult {
     let database = state.database();
     let users = state.user_store();
-    match users.find_admin_profile_by_id(&user.id.to_string()).await {
-        Ok(Some(profile)) => {
-            let pending_email = match pending_user_email_change(
-                database,
-                &user.id.to_string(),
-                super::playback::current_unix_timestamp(),
-            )
-            .await
-            {
-                Ok(pending) => pending.map(|pending| pending.pending_email),
-                Err(error) => return user_email_verification_error(&headers, error),
-            };
-            (
-                [("Cache-Control", "no-store")],
-                Json(account_profile_json(&profile, pending_email.as_deref())),
-            )
-                .into_response()
-        }
-        Ok(None) => StatusCode::NOT_FOUND.into_response(),
-        Err(_) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
-    }
+    let profile = users
+        .find_admin_profile_by_id(&user.id.to_string())
+        .await
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
+        .ok_or(StatusCode::NOT_FOUND)?;
+    let pending_email = pending_user_email_change(
+        database,
+        &user.id.to_string(),
+        super::playback::current_unix_timestamp(),
+    )
+    .await
+    .api_err(&headers)?
+    .map(|pending| pending.pending_email);
+    Ok((
+        [("Cache-Control", "no-store")],
+        Json(account_profile_json(&profile, pending_email.as_deref())),
+    )
+        .into_response())
 }
 
 pub(in super::super) async fn auth_update_account_profile(
+    WebCsrfUser(user): WebCsrfUser,
     headers: HeaderMap,
     State(state): State<ReadyAppState>,
     Json(request): Json<AuthProfilePatch>,
-) -> Response {
-    let user = match require_web_user(&headers, &state).await {
-        Ok(user) => user,
-        Err(response) => return *response,
-    };
-    if let Err(response) = require_web_csrf(&headers, &state).await {
-        return *response;
-    }
+) -> ApiResult {
     let database = state.database();
     let users = state.user_store();
     let user_id = user.id.to_string();
-    let current_profile = match users.find_admin_profile_by_id(&user_id).await {
-        Ok(Some(profile)) => profile,
-        Ok(None) => return StatusCode::NOT_FOUND.into_response(),
-        Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
-    };
+    let current_profile = users
+        .find_admin_profile_by_id(&user_id)
+        .await
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
+        .ok_or(StatusCode::NOT_FOUND)?;
     if let Some(email) = request.email.as_deref().map(str::trim) {
         if email.is_empty() {
-            if let Err(error) = clear_user_email_change(
+            clear_user_email_change(
                 database,
                 &user_id,
                 super::playback::current_unix_timestamp(),
             )
             .await
-            {
-                return user_email_verification_error(&headers, error);
-            }
+            .api_err(&headers)?;
         } else {
             let is_unchanged_verified_email =
                 current_profile.email.as_deref().is_some_and(|current| {
@@ -158,10 +103,11 @@ pub(in super::super) async fn auth_update_account_profile(
                         && current.eq_ignore_ascii_case(email)
                 });
             if !is_unchanged_verified_email {
-                let Some(config_dir) = state.config_dir.as_deref() else {
-                    return StatusCode::SERVICE_UNAVAILABLE.into_response();
-                };
-                if let Err(error) = request_user_email_change(
+                let config_dir = state
+                    .config_dir
+                    .as_deref()
+                    .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+                request_user_email_change(
                     database,
                     config_dir,
                     &state.keyed_rate_limiter,
@@ -170,88 +116,65 @@ pub(in super::super) async fn auth_update_account_profile(
                     super::playback::current_unix_timestamp(),
                 )
                 .await
-                {
-                    return user_email_verification_error(&headers, error);
-                }
+                .api_err(&headers)?;
             }
         }
     }
     let profile = if let Some(display_name) = request.display_name.as_deref() {
-        match users
+        users
             .update_profile(&user_id, Some(display_name), None)
             .await
-        {
-            Ok(Some(profile)) => profile,
-            Ok(None) => return StatusCode::NOT_FOUND.into_response(),
-            Err(_) => {
-                return api_error(
-                    &headers,
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    lux::ApiErrorCode::DatabaseUnavailable,
-                    "账户资料暂时无法保存",
-                )
-                .into_response();
-            }
-        }
+            .map_err(|_| ApiError::service_unavailable(&headers, "账户资料暂时无法保存"))?
+            .ok_or(StatusCode::NOT_FOUND)?
     } else {
-        match users.find_admin_profile_by_id(&user_id).await {
-            Ok(Some(profile)) => profile,
-            Ok(None) => return StatusCode::NOT_FOUND.into_response(),
-            Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
-        }
+        users
+            .find_admin_profile_by_id(&user_id)
+            .await
+            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
+            .ok_or(StatusCode::NOT_FOUND)?
     };
-    let pending_email = match pending_user_email_change(
+    let pending_email = pending_user_email_change(
         database,
         &user_id,
         super::playback::current_unix_timestamp(),
     )
     .await
-    {
-        Ok(pending) => pending.map(|pending| pending.pending_email),
-        Err(error) => return user_email_verification_error(&headers, error),
-    };
-    (
+    .api_err(&headers)?
+    .map(|pending| pending.pending_email);
+    Ok((
         [("Cache-Control", "no-store")],
         Json(account_profile_json(&profile, pending_email.as_deref())),
     )
-        .into_response()
+        .into_response())
 }
 
 pub(in super::super) async fn auth_resend_account_email_change(
+    WebCsrfUser(user): WebCsrfUser,
     headers: HeaderMap,
     State(state): State<ReadyAppState>,
-) -> Response {
-    let user = match require_web_user(&headers, &state).await {
-        Ok(user) => user,
-        Err(response) => return *response,
-    };
-    if let Err(response) = require_web_csrf(&headers, &state).await {
-        return *response;
-    }
+) -> ApiResult {
     let database = state.database();
     let user_id = user.id.to_string();
-    let pending = match pending_user_email_change(
+    let pending = pending_user_email_change(
         database,
         &user_id,
         super::playback::current_unix_timestamp(),
     )
     .await
-    {
-        Ok(pending) => pending,
-        Err(error) => return user_email_verification_error(&headers, error),
-    };
+    .api_err(&headers)?;
     let Some(pending) = pending else {
-        return (
+        return Ok((
             StatusCode::ACCEPTED,
             [("Cache-Control", "no-store")],
             Json(json!({ "accepted": true })),
         )
-            .into_response();
+            .into_response());
     };
-    let Some(config_dir) = state.config_dir.as_deref() else {
-        return StatusCode::SERVICE_UNAVAILABLE.into_response();
-    };
-    match resend_user_email_change(
+    let config_dir = state
+        .config_dir
+        .as_deref()
+        .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+    resend_user_email_change(
         database,
         config_dir,
         &state.keyed_rate_limiter,
@@ -260,15 +183,13 @@ pub(in super::super) async fn auth_resend_account_email_change(
         super::playback::current_unix_timestamp(),
     )
     .await
-    {
-        Ok(_) => (
-            StatusCode::ACCEPTED,
-            [("Cache-Control", "no-store")],
-            Json(json!({ "accepted": true })),
-        )
-            .into_response(),
-        Err(error) => user_email_verification_error(&headers, error),
-    }
+    .api_err(&headers)?;
+    Ok((
+        StatusCode::ACCEPTED,
+        [("Cache-Control", "no-store")],
+        Json(json!({ "accepted": true })),
+    )
+        .into_response())
 }
 
 #[derive(Deserialize)]
@@ -278,22 +199,17 @@ pub(in super::super) struct AuthAccountEmailVerificationRequest {
 }
 
 pub(in super::super) async fn auth_verify_account_email_change(
+    WebCsrfUser(user): WebCsrfUser,
     headers: HeaderMap,
     State(state): State<ReadyAppState>,
     Json(request): Json<AuthAccountEmailVerificationRequest>,
-) -> Response {
-    let user = match require_web_user(&headers, &state).await {
-        Ok(user) => user,
-        Err(response) => return *response,
-    };
-    if let Err(response) = require_web_csrf(&headers, &state).await {
-        return *response;
-    }
+) -> ApiResult {
     let database = state.database();
-    let Some(config_dir) = state.config_dir.as_deref() else {
-        return StatusCode::SERVICE_UNAVAILABLE.into_response();
-    };
-    match verify_user_email_change(
+    let config_dir = state
+        .config_dir
+        .as_deref()
+        .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+    verify_user_email_change(
         database,
         config_dir,
         &user.id.to_string(),
@@ -301,132 +217,99 @@ pub(in super::super) async fn auth_verify_account_email_change(
         super::playback::current_unix_timestamp(),
     )
     .await
-    {
-        Ok(()) => (
-            StatusCode::OK,
-            [("Cache-Control", "no-store")],
-            Json(json!({ "verified": true })),
-        )
-            .into_response(),
-        Err(error) => user_email_verification_error(&headers, error),
-    }
+    .api_err(&headers)?;
+    Ok((
+        StatusCode::OK,
+        [("Cache-Control", "no-store")],
+        Json(json!({ "verified": true })),
+    )
+        .into_response())
 }
 
 pub(in super::super) async fn auth_settings(
+    WebUser(user): WebUser,
     headers: HeaderMap,
     State(state): State<ReadyAppState>,
-) -> Response {
-    let user = match require_web_user(&headers, &state).await {
-        Ok(user) => user,
-        Err(response) => return *response,
-    };
+) -> JsonResult {
     let database = state.database();
     let libraries = state.libraries();
-    let preferences = match get_account_preferences(database, &user.id.to_string()).await {
-        Ok(preferences) => preferences,
-        Err(error) => return account_preferences_error(&headers, error),
-    };
-    let (use_admin_library_order, library_order_forced) = match libraries
+    let preferences = get_account_preferences(database, &user.id.to_string())
+        .await
+        .api_err(&headers)?;
+    let (use_admin_library_order, library_order_forced) = libraries
         .uses_admin_library_order(&user.id.to_string(), user.is_admin)
         .await
-    {
-        Ok(settings) => settings,
-        Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
-    };
-    Json(json!({
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    Ok(Json(json!({
         "playedPercent": preferences.played_percent,
         "preferencesVersion": preferences.version,
         "useAdminLibraryOrder": use_admin_library_order,
         "libraryOrderForced": library_order_forced,
-    }))
-    .into_response()
+    })))
 }
 
 pub(in super::super) async fn auth_account_preferences(
+    WebUser(user): WebUser,
     headers: HeaderMap,
     State(state): State<ReadyAppState>,
-) -> Response {
-    let user = match require_web_user(&headers, &state).await {
-        Ok(user) => user,
-        Err(response) => return *response,
-    };
+) -> ApiResult {
     let database = state.database();
-    let mut preferences = match get_account_preferences(database, &user.id.to_string()).await {
-        Ok(preferences) => preferences,
-        Err(error) => return account_preferences_error(&headers, error),
-    };
-    let accessible_library_ids = match library_order_access_scope(
-        &state,
-        AccessPrincipal::new(user.id, user.is_admin),
-    )
-    .await
-    {
-        Ok(ids) => ids,
-        Err(status) => return status.into_response(),
-    };
+    let mut preferences = get_account_preferences(database, &user.id.to_string())
+        .await
+        .api_err(&headers)?;
+    let accessible_library_ids =
+        library_order_access_scope(&state, AccessPrincipal::new(user.id, user.is_admin)).await?;
     preferences
         .library_order
         .retain(|library_id| accessible_library_ids.contains(library_id));
-    Json(preferences).into_response()
+    Ok(Json(preferences).into_response())
 }
 
 pub(in super::super) async fn auth_update_account_preferences(
+    WebCsrfUser(user): WebCsrfUser,
     headers: HeaderMap,
     State(state): State<ReadyAppState>,
     Json(mut request): Json<UpdateAccountPreferences>,
-) -> Response {
-    let user = match require_web_user(&headers, &state).await {
-        Ok(user) => user,
-        Err(response) => return *response,
-    };
-    if let Err(response) = require_web_csrf(&headers, &state).await {
-        return *response;
-    }
+) -> ApiResult {
     let database = state.database();
-    let accessible_library_ids = match library_order_access_scope(
-        &state,
-        AccessPrincipal::new(user.id, user.is_admin),
-    )
-    .await
-    {
-        Ok(ids) => ids,
-        Err(status) => return status.into_response(),
-    };
+    let accessible_library_ids =
+        library_order_access_scope(&state, AccessPrincipal::new(user.id, user.is_admin)).await?;
     if let Some(requested_order) = request.library_order.as_deref() {
-        let libraries = state.libraries();
-        match libraries
+        let order = state
+            .libraries()
             .normalize_library_order(requested_order, &accessible_library_ids)
             .await
-        {
-            Ok(order) => request.library_order = Some(order),
-            Err(LibraryServiceError::InvalidLibraryOrder(message)) => {
-                return api_error(
-                    &headers,
-                    StatusCode::BAD_REQUEST,
-                    lux::ApiErrorCode::InvalidRequest,
-                    &message,
-                )
-                .into_response();
-            }
-            Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
-        }
+            .map_err(|error| match error {
+                LibraryServiceError::InvalidLibraryOrder(message) => {
+                    ApiError::bad_request(&headers, &message)
+                }
+                _ => StatusCode::SERVICE_UNAVAILABLE.into(),
+            })?;
+        request.library_order = Some(order);
     }
-    match update_account_preferences(database, &user.id.to_string(), request).await {
-        Ok(mut preferences) => {
-            preferences
-                .library_order
-                .retain(|library_id| accessible_library_ids.contains(library_id));
-            {
-                let home = state.home();
-                home.invalidate_user(&user.id.to_string());
-            }
-            state
-                .user_events
-                .publish_home_coalesced_for(&user.id.to_string())
-                .await;
-            Json(preferences).into_response()
-        }
-        Err(error) => account_preferences_error(&headers, error),
+    let mut preferences = update_account_preferences(database, &user.id.to_string(), request)
+        .await
+        .api_err(&headers)?;
+    preferences
+        .library_order
+        .retain(|library_id| accessible_library_ids.contains(library_id));
+    state.home().invalidate_user(&user.id.to_string());
+    state
+        .user_events
+        .publish_home_coalesced_for(&user.id.to_string())
+        .await;
+    Ok(Json(preferences).into_response())
+}
+
+impl IntoApiError for AccountPreferencesError {
+    fn into_api_error(self, headers: &HeaderMap) -> ApiError {
+        ApiError::from(account_preferences_error(headers, self))
+    }
+}
+
+impl IntoApiError for UserEmailVerificationError {
+    fn into_api_error(self, headers: &HeaderMap) -> ApiError {
+        ApiError::from(user_email_verification_error(headers, self))
     }
 }
 
@@ -468,42 +351,32 @@ pub(in super::super) struct AuthSettingsPatch {
 }
 
 pub(in super::super) async fn auth_update_settings(
+    WebCsrfUser(user): WebCsrfUser,
     headers: HeaderMap,
     State(state): State<ReadyAppState>,
     Json(request): Json<AuthSettingsPatch>,
-) -> Response {
-    let user = match require_web_user(&headers, &state).await {
-        Ok(user) => user,
-        Err(response) => return *response,
-    };
-    if let Err(response) = require_web_csrf(&headers, &state).await {
-        return *response;
-    }
+) -> JsonResult {
     if request
         .played_percent
         .is_some_and(|played_percent| !(1..=100).contains(&played_percent))
     {
-        return api_error(
+        return Err(ApiError::bad_request(
             &headers,
-            StatusCode::BAD_REQUEST,
-            lux::ApiErrorCode::InvalidRequest,
             "自动标记已看百分比必须在 1 到 100 之间",
-        )
-        .into_response();
+        ));
     }
     let database = state.database();
-    let mut preferences = match get_account_preferences(database, &user.id.to_string()).await {
-        Ok(preferences) => preferences,
-        Err(error) => return account_preferences_error(&headers, error),
-    };
+    let mut preferences = get_account_preferences(database, &user.id.to_string())
+        .await
+        .api_err(&headers)?;
     if request
         .expected_version
         .is_some_and(|expected| expected != preferences.version)
     {
-        return account_preferences_error(&headers, AccountPreferencesError::VersionConflict);
+        return Err(AccountPreferencesError::VersionConflict.into_api_error(&headers));
     }
     if let Some(played_percent) = request.played_percent {
-        match update_account_preferences(
+        preferences = update_account_preferences(
             database,
             &user.id.to_string(),
             UpdateAccountPreferences {
@@ -520,47 +393,32 @@ pub(in super::super) async fn auth_update_settings(
             },
         )
         .await
-        {
-            Ok(updated) => {
-                preferences = updated;
-                // The auto-played threshold decides which items continue watching keeps.
-                state.home().invalidate_user(&user.id.to_string());
-            }
-            Err(error) => return account_preferences_error(&headers, error),
-        }
+        .api_err(&headers)?;
+        // The auto-played threshold decides which items continue watching keeps.
+        state.home().invalidate_user(&user.id.to_string());
     }
     if let Some(use_admin_library_order) = request.use_admin_library_order {
-        if database
+        database
             .set_user_uses_admin_library_order(&user.id.to_string(), use_admin_library_order)
             .await
-            .is_err()
-        {
-            return StatusCode::SERVICE_UNAVAILABLE.into_response();
-        }
-        {
-            let home = state.home();
-            home.invalidate_user(&user.id.to_string());
-        }
+            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+        state.home().invalidate_user(&user.id.to_string());
         state
             .user_events
             .publish_home_coalesced_for(&user.id.to_string())
             .await;
     }
-    let libraries = state.libraries();
-    let (use_admin_library_order, library_order_forced) = match libraries
+    let (use_admin_library_order, library_order_forced) = state
+        .libraries()
         .uses_admin_library_order(&user.id.to_string(), user.is_admin)
         .await
-    {
-        Ok(settings) => settings,
-        Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
-    };
-    Json(json!({
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    Ok(Json(json!({
         "playedPercent": preferences.played_percent,
         "preferencesVersion": preferences.version,
         "useAdminLibraryOrder": use_admin_library_order,
         "libraryOrderForced": library_order_forced,
-    }))
-    .into_response()
+    })))
 }
 
 #[derive(Deserialize)]
@@ -571,25 +429,13 @@ pub(in super::super) struct AuthPasswordPatch {
 }
 
 pub(in super::super) async fn auth_update_password(
+    WebCsrfUser(user): WebCsrfUser,
     headers: HeaderMap,
     State(state): State<ReadyAppState>,
     Json(request): Json<AuthPasswordPatch>,
-) -> Response {
-    let user = match require_web_user(&headers, &state).await {
-        Ok(user) => user,
-        Err(response) => return *response,
-    };
-    if let Err(response) = require_web_csrf(&headers, &state).await {
-        return *response;
-    }
+) -> ApiResult<StatusCode> {
     if request.current_password.is_empty() || request.new_password.is_empty() {
-        return api_error(
-            &headers,
-            StatusCode::BAD_REQUEST,
-            lux::ApiErrorCode::InvalidRequest,
-            "当前密码和新密码不能为空",
-        )
-        .into_response();
+        return Err(ApiError::bad_request(&headers, "当前密码和新密码不能为空"));
     }
     let auth = state.auth();
     // Keep the caller's own session or client token usable after the change; every other credential is revoked.
@@ -603,7 +449,7 @@ pub(in super::super) async fn auth_update_password(
                 None,
             )
         };
-    match auth
+    let changed = auth
         .change_password(
             &user.id,
             &request.current_password,
@@ -612,23 +458,16 @@ pub(in super::super) async fn auth_update_password(
             keep_access_token_hash.as_deref(),
         )
         .await
-    {
-        Ok(true) => StatusCode::NO_CONTENT.into_response(),
-        Ok(false) => api_error(
+        .map_err(|_| ApiError::service_unavailable(&headers, "密码修改暂时不可用"))?;
+    if !changed {
+        return Err(ApiError::new(
             &headers,
             StatusCode::UNAUTHORIZED,
             lux::ApiErrorCode::InvalidCredentials,
             "当前密码错误",
-        )
-        .into_response(),
-        Err(_) => api_error(
-            &headers,
-            StatusCode::SERVICE_UNAVAILABLE,
-            lux::ApiErrorCode::DatabaseUnavailable,
-            "密码修改暂时不可用",
-        )
-        .into_response(),
+        ));
     }
+    Ok(StatusCode::NO_CONTENT)
 }
 
 pub(super) fn user_library_order_response(
@@ -674,35 +513,29 @@ pub(super) async fn library_order_access_scope(
 }
 
 pub(in super::super) async fn auth_library_order(
+    WebUser(user): WebUser,
     headers: HeaderMap,
     State(state): State<ReadyAppState>,
-) -> Response {
-    let user = match require_web_user(&headers, &state).await {
-        Ok(user) => user,
-        Err(response) => return *response,
-    };
+) -> ApiResult {
     let libraries = state.libraries();
     let database = state.database();
-    let preferences = match get_account_preferences(database, &user.id.to_string()).await {
-        Ok(preferences) => preferences,
-        Err(error) => return account_preferences_error(&headers, error),
-    };
+    let preferences = get_account_preferences(database, &user.id.to_string())
+        .await
+        .api_err(&headers)?;
     let principal = AccessPrincipal::new(user.id, user.is_admin);
-    let accessible_library_ids = match library_order_access_scope(&state, principal).await {
-        Ok(ids) => ids,
-        Err(status) => return status.into_response(),
-    };
-    match effective_library_order(
+    let accessible_library_ids = library_order_access_scope(&state, principal).await?;
+    let library_order = effective_library_order(
         libraries,
         &user.id.to_string(),
         user.is_admin,
         &accessible_library_ids,
     )
     .await
-    {
-        Ok(library_order) => user_library_order_response(library_order, preferences.version),
-        Err(_) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
-    }
+    .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    Ok(user_library_order_response(
+        library_order,
+        preferences.version,
+    ))
 }
 
 #[derive(Deserialize)]
@@ -713,80 +546,55 @@ pub(in super::super) struct LibraryOrderPatch {
 }
 
 pub(in super::super) async fn auth_update_library_order(
+    WebCsrfUser(user): WebCsrfUser,
     headers: HeaderMap,
     State(state): State<ReadyAppState>,
     Json(request): Json<LibraryOrderPatch>,
-) -> Response {
-    let user = match require_web_user(&headers, &state).await {
-        Ok(user) => user,
-        Err(response) => return *response,
-    };
-    if let Err(response) = require_web_csrf(&headers, &state).await {
-        return *response;
-    }
+) -> ApiResult {
     if request.library_order.len() > 1024 {
-        return api_error(
-            &headers,
-            StatusCode::BAD_REQUEST,
-            lux::ApiErrorCode::InvalidRequest,
-            "媒体库排序数量超出上限",
-        )
-        .into_response();
+        return Err(ApiError::bad_request(&headers, "媒体库排序数量超出上限"));
     }
     let libraries = state.libraries();
     let database = state.database();
-    let preferences = match get_account_preferences(database, &user.id.to_string()).await {
-        Ok(preferences) => preferences,
-        Err(error) => return account_preferences_error(&headers, error),
-    };
+    let preferences = get_account_preferences(database, &user.id.to_string())
+        .await
+        .api_err(&headers)?;
     if request
         .expected_version
         .is_some_and(|expected| expected != preferences.version)
     {
-        return account_preferences_error(&headers, AccountPreferencesError::VersionConflict);
+        return Err(AccountPreferencesError::VersionConflict.into_api_error(&headers));
     }
     let principal = AccessPrincipal::new(user.id, user.is_admin);
-    let accessible_library_ids = match library_order_access_scope(&state, principal).await {
-        Ok(ids) => ids,
-        Err(status) => return status.into_response(),
-    };
-    let (use_admin_library_order, _) = match libraries
+    let accessible_library_ids = library_order_access_scope(&state, principal).await?;
+    let (use_admin_library_order, _) = libraries
         .uses_admin_library_order(&user.id.to_string(), user.is_admin)
         .await
-    {
-        Ok(settings) => settings,
-        Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
-    };
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
     if use_admin_library_order && !user.is_admin {
-        return match effective_library_order(
+        let library_order = effective_library_order(
             libraries,
             &user.id.to_string(),
             user.is_admin,
             &accessible_library_ids,
         )
         .await
-        {
-            Ok(library_order) => user_library_order_response(library_order, preferences.version),
-            Err(_) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
-        };
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+        return Ok(user_library_order_response(
+            library_order,
+            preferences.version,
+        ));
     }
-    let library_order = match libraries
+    let library_order = libraries
         .normalize_library_order(&request.library_order, &accessible_library_ids)
         .await
-    {
-        Ok(order) => order,
-        Err(LibraryServiceError::InvalidLibraryOrder(message)) => {
-            return api_error(
-                &headers,
-                StatusCode::BAD_REQUEST,
-                lux::ApiErrorCode::InvalidRequest,
-                &message,
-            )
-            .into_response();
-        }
-        Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
-    };
-    match update_account_preferences(
+        .map_err(|error| match error {
+            LibraryServiceError::InvalidLibraryOrder(message) => {
+                ApiError::bad_request(&headers, &message)
+            }
+            _ => StatusCode::SERVICE_UNAVAILABLE.into(),
+        })?;
+    let updated = update_account_preferences(
         database,
         &user.id.to_string(),
         UpdateAccountPreferences {
@@ -803,89 +611,65 @@ pub(in super::super) async fn auth_update_library_order(
         },
     )
     .await
-    {
-        Ok(updated) => {
-            let library_order = updated.library_order;
-            let preferences_version = updated.version;
-            {
-                let home = state.home();
-                home.invalidate_user(&user.id.to_string());
-            }
-            state
-                .user_events
-                .publish_home_coalesced_for(&user.id.to_string())
-                .await;
-            user_library_order_response(library_order, preferences_version)
-        }
-        Err(error) => account_preferences_error(&headers, error),
-    }
+    .api_err(&headers)?;
+    state.home().invalidate_user(&user.id.to_string());
+    state
+        .user_events
+        .publish_home_coalesced_for(&user.id.to_string())
+        .await;
+    Ok(user_library_order_response(
+        updated.library_order,
+        updated.version,
+    ))
 }
 
 pub(in super::super) async fn auth_avatar(
+    WebUser(user): WebUser,
     headers: HeaderMap,
     State(state): State<ReadyAppState>,
-) -> Response {
-    let user = match require_web_user(&headers, &state).await {
-        Ok(user) => user,
-        Err(response) => return *response,
-    };
-    let avatars = state.user_avatars();
-    match avatars.load(user.id).await {
-        Ok(Some(avatar)) => match Response::builder()
+) -> ApiResult {
+    let avatar = state.user_avatars().load(user.id).await.api_err(&headers)?;
+    let response = match avatar {
+        Some(avatar) => Response::builder()
             .status(StatusCode::OK)
             .header(CONTENT_TYPE, avatar.content_type)
             .header(CACHE_CONTROL, "private, no-cache")
             .body(Body::from(avatar.bytes))
-        {
-            Ok(response) => response,
-            Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
-        },
-        Ok(None) => match Response::builder()
+            .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response()),
+        None => Response::builder()
             .status(StatusCode::NO_CONTENT)
             .header(CACHE_CONTROL, "private, no-cache")
             .body(Body::empty())
-        {
-            Ok(response) => response,
-            Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
-        },
-        Err(error) => user_avatar_error(&headers, error),
-    }
+            .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response()),
+    };
+    Ok(response)
 }
 
 pub(in super::super) async fn auth_update_avatar(
+    WebCsrfUser(user): WebCsrfUser,
     headers: HeaderMap,
     State(state): State<ReadyAppState>,
     body: Bytes,
-) -> Response {
-    let user = match require_web_user(&headers, &state).await {
-        Ok(user) => user,
-        Err(response) => return *response,
-    };
-    if let Err(response) = require_web_csrf(&headers, &state).await {
-        return *response;
-    }
-    let avatars = state.user_avatars();
+) -> JsonResult {
     let content_type = headers
         .get(CONTENT_TYPE)
         .and_then(|value| value.to_str().ok())
         .unwrap_or_default();
-    match avatars.store(user.id, content_type, &body).await {
-        Ok(()) => Json(json!({
-            "avatarUrl": "/api/v1/auth/avatar",
-        }))
-        .into_response(),
-        Err(error) => user_avatar_error(&headers, error),
-    }
+    state
+        .user_avatars()
+        .store(user.id, content_type, &body)
+        .await
+        .api_err(&headers)?;
+    Ok(Json(json!({
+        "avatarUrl": "/api/v1/auth/avatar",
+    })))
 }
 
 pub(in super::super) async fn auth_sessions(
+    WebUser(user): WebUser,
     headers: HeaderMap,
     State(state): State<ReadyAppState>,
-) -> Response {
-    let user = match require_web_user(&headers, &state).await {
-        Ok(user) => user,
-        Err(response) => return *response,
-    };
+) -> JsonResult {
     let auth = state.auth();
     let emby_auth = state.emby_auth();
     let client_token = lux_user_token_from_headers(&headers);
@@ -894,24 +678,21 @@ pub(in super::super) async fn auth_sessions(
     } else {
         request_cookie(&headers, "lux_session").unwrap_or_default()
     };
-    let web_sessions = match auth.list_sessions(&user.id, &current_web_token).await {
-        Ok(sessions) => sessions,
-        Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
-    };
+    let web_sessions = auth
+        .list_sessions(&user.id, &current_web_token)
+        .await
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
     let current_client_session_id = match client_token.as_deref() {
-        Some(token) => match emby_auth.current_login_session_id(&user.id, token).await {
-            Ok(id) => id,
-            Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
-        },
+        Some(token) => emby_auth
+            .current_login_session_id(&user.id, token)
+            .await
+            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?,
         None => None,
     };
-    let (client_sessions, _) = match emby_auth
+    let (client_sessions, _) = emby_auth
         .list_admin_login_sessions(&user.id.to_string(), 100, 0)
         .await
-    {
-        Ok(result) => result,
-        Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
-    };
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
     let mut sessions = web_sessions
         .into_iter()
         .map(|session| {
@@ -948,141 +729,106 @@ pub(in super::super) async fn auth_sessions(
             "isCurrent": is_current,
         })
     }));
-    Json(json!({ "sessions": sessions })).into_response()
+    Ok(Json(json!({ "sessions": sessions })))
 }
 
 pub(in super::super) async fn auth_revoke_session(
+    WebCsrfUser(user): WebCsrfUser,
     headers: HeaderMap,
     Path(session_id): Path<String>,
     State(state): State<ReadyAppState>,
-) -> Response {
-    let user = match require_web_user(&headers, &state).await {
-        Ok(user) => user,
-        Err(response) => return *response,
-    };
-    if let Err(response) = require_web_csrf(&headers, &state).await {
-        return *response;
-    }
+) -> ApiResult<StatusCode> {
     let auth = state.auth();
     let emby_auth = state.emby_auth();
     if let Some(token) = lux_user_token_from_headers(&headers) {
-        let current_id = match emby_auth.current_login_session_id(&user.id, &token).await {
-            Ok(id) => id,
-            Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
-        };
+        let current_id = emby_auth
+            .current_login_session_id(&user.id, &token)
+            .await
+            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
         if current_id.as_deref() == Some(session_id.as_str()) {
-            return api_error(
+            return Err(ApiError::bad_request(
                 &headers,
-                StatusCode::BAD_REQUEST,
-                lux::ApiErrorCode::InvalidRequest,
                 "不能撤销当前会话，请使用退出登录",
-            )
-            .into_response();
+            ));
         }
     } else if let Some(session_token) = request_cookie(&headers, "lux_session") {
-        let sessions = match auth.list_sessions(&user.id, &session_token).await {
-            Ok(sessions) => sessions,
-            Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
-        };
+        let sessions = auth
+            .list_sessions(&user.id, &session_token)
+            .await
+            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
         if sessions
             .iter()
             .any(|entry| entry.id == session_id && entry.is_current)
         {
-            return api_error(
+            return Err(ApiError::bad_request(
                 &headers,
-                StatusCode::BAD_REQUEST,
-                lux::ApiErrorCode::InvalidRequest,
                 "不能撤销当前会话，请使用退出登录",
-            )
-            .into_response();
+            ));
         }
     }
-    match auth.revoke_session(&user.id, &session_id).await {
-        Ok(true) => StatusCode::NO_CONTENT.into_response(),
-        Ok(false) => match emby_auth
-            .revoke_admin_login_session(&user.id.to_string(), &session_id)
-            .await
-        {
-            Ok(true) => StatusCode::NO_CONTENT.into_response(),
-            Ok(false) => api_error(
-                &headers,
-                StatusCode::NOT_FOUND,
-                lux::ApiErrorCode::NotFound,
-                "会话不存在",
-            )
-            .into_response(),
-            Err(_) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
-        },
-        Err(_) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+    if auth
+        .revoke_session(&user.id, &session_id)
+        .await
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
+    {
+        return Ok(StatusCode::NO_CONTENT);
     }
+    if emby_auth
+        .revoke_admin_login_session(&user.id.to_string(), &session_id)
+        .await
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
+    {
+        return Ok(StatusCode::NO_CONTENT);
+    }
+    Err(ApiError::not_found(&headers, "会话不存在"))
 }
 
 pub(in super::super) async fn auth_logout(
     headers: HeaderMap,
     State(state): State<ReadyAppState>,
-) -> Response {
+) -> ApiResult {
     let auth = state.auth();
-    let Some(session_token) = request_cookie(&headers, "lux_session") else {
-        return api_error(
+    let session_token = request_cookie(&headers, "lux_session").ok_or_else(|| {
+        ApiError::new(
             &headers,
             StatusCode::UNAUTHORIZED,
             lux::ApiErrorCode::AuthenticationRequired,
             "需要登录",
         )
-        .into_response();
-    };
-    let session =
-        match resolve_web_session_for_request(&headers, &state, auth, &session_token).await {
-            Ok(Some(session)) => session,
-            Ok(None) => {
-                return api_error(
-                    &headers,
-                    StatusCode::UNAUTHORIZED,
-                    lux::ApiErrorCode::AuthenticationRequired,
-                    "需要登录",
-                )
-                .into_response();
-            }
-            Err(_) => {
-                return api_error(
-                    &headers,
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    lux::ApiErrorCode::DatabaseUnavailable,
-                    "认证暂时不可用",
-                )
-                .into_response();
-            }
-        };
-    let Some(csrf_token) = headers
+    })?;
+    let session = resolve_web_session_for_request(&headers, &state, auth, &session_token)
+        .await
+        .map_err(|_| ApiError::service_unavailable(&headers, "认证暂时不可用"))?
+        .ok_or_else(|| {
+            ApiError::new(
+                &headers,
+                StatusCode::UNAUTHORIZED,
+                lux::ApiErrorCode::AuthenticationRequired,
+                "需要登录",
+            )
+        })?;
+    let csrf_token = headers
         .get("x-csrf-token")
         .and_then(|value| value.to_str().ok())
-    else {
-        return api_error(
-            &headers,
-            StatusCode::FORBIDDEN,
-            lux::ApiErrorCode::CsrfFailed,
-            "CSRF 校验失败",
-        )
-        .into_response();
-    };
+        .ok_or_else(|| {
+            ApiError::new(
+                &headers,
+                StatusCode::FORBIDDEN,
+                lux::ApiErrorCode::CsrfFailed,
+                "CSRF 校验失败",
+            )
+        })?;
     if !auth.verify_csrf(&session, csrf_token) {
-        return api_error(
+        return Err(ApiError::new(
             &headers,
             StatusCode::FORBIDDEN,
             lux::ApiErrorCode::CsrfFailed,
             "CSRF 校验失败",
-        )
-        .into_response();
+        ));
     }
-    if auth.logout(&session_token).await.is_err() {
-        return api_error(
-            &headers,
-            StatusCode::SERVICE_UNAVAILABLE,
-            lux::ApiErrorCode::DatabaseUnavailable,
-            "退出登录暂时不可用",
-        )
-        .into_response();
-    }
+    auth.logout(&session_token)
+        .await
+        .map_err(|_| ApiError::service_unavailable(&headers, "退出登录暂时不可用"))?;
 
     let mut response_headers = HeaderMap::new();
     let secure_cookie = secure_cookie_for_request(&headers, &state.remote_access);
@@ -1092,7 +838,7 @@ pub(in super::super) async fn auth_logout(
     if let Some(cookie) = build_cookie("lux_csrf", "", false, Some(0), secure_cookie) {
         response_headers.append(SET_COOKIE, cookie);
     }
-    (StatusCode::NO_CONTENT, response_headers).into_response()
+    Ok((StatusCode::NO_CONTENT, response_headers).into_response())
 }
 
 pub(in super::super) async fn require_web_user(

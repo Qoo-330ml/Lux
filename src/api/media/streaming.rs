@@ -1,20 +1,16 @@
 use super::*;
 
 pub(in super::super) async fn lux_subtitle(
-    headers: HeaderMap,
+    WebUser(user): WebUser,
     method: Method,
     Path((item_id, stream_index)): Path<(String, String)>,
     Query(query): Query<LuxStreamQuery>,
     State(state): State<ReadyAppState>,
-) -> Response {
-    let user = match require_web_user(&headers, &state).await {
-        Ok(user) => user,
-        Err(response) => return *response,
-    };
-    let Ok(stream_index) = stream_index.parse::<i64>() else {
-        return StatusCode::BAD_REQUEST.into_response();
-    };
-    serve_subtitle(
+) -> ApiResult {
+    let stream_index = stream_index
+        .parse::<i64>()
+        .map_err(|_| StatusCode::BAD_REQUEST)?;
+    Ok(serve_subtitle(
         &state,
         AccessPrincipal::new(user.id, user.is_admin),
         &method,
@@ -22,77 +18,64 @@ pub(in super::super) async fn lux_subtitle(
         query.source_id.as_deref(),
         stream_index,
     )
-    .await
+    .await)
 }
 
 pub(in super::super) async fn lux_danmaku_info(
+    WebUser(user): WebUser,
     headers: HeaderMap,
     Path(item_id): Path<String>,
     Query(query): Query<LuxStreamQuery>,
     State(state): State<ReadyAppState>,
-) -> Response {
-    let user = match require_web_user(&headers, &state).await {
-        Ok(user) => user,
-        Err(response) => return *response,
-    };
-    if let Err(response) = ensure_lux_item_visible(&state, &headers, &user, &item_id).await {
-        return *response;
-    }
-    let service = state.danmaku();
-    match service
+) -> JsonResult<WebDanmakuInfo> {
+    ensure_lux_item_visible(&state, &headers, &user, &item_id).await?;
+    let available = state
+        .danmaku()
         .has_for_playback(
             &item_id,
             query.source_id.as_deref(),
             DanmakuSidecarScope::RegisteredTrack,
         )
         .await
-    {
-        Ok(true) => Json(danmaku_info_json(
-            query.source_id.as_deref(),
-            &lux_danmaku_raw_url(&item_id, query.source_id.as_deref()),
-        ))
-        .into_response(),
-        Ok(false) => lux_danmaku_not_found(&headers),
-        Err(_) => lux_danmaku_unavailable(&headers),
+        .map_err(|_| ApiError::from(lux_danmaku_unavailable(&headers)))?;
+    if !available {
+        return Err(ApiError::from(lux_danmaku_not_found(&headers)));
     }
+    Ok(Json(danmaku_info_json(
+        query.source_id.as_deref(),
+        &lux_danmaku_raw_url(&item_id, query.source_id.as_deref()),
+    )))
 }
 
 pub(in super::super) async fn lux_danmaku_raw(
+    WebUser(user): WebUser,
     headers: HeaderMap,
     Path(item_id): Path<String>,
     Query(query): Query<LuxStreamQuery>,
     State(state): State<ReadyAppState>,
-) -> Response {
-    let user = match require_web_user(&headers, &state).await {
-        Ok(user) => user,
-        Err(response) => return *response,
-    };
-    if let Err(response) = ensure_lux_item_visible(&state, &headers, &user, &item_id).await {
-        return *response;
-    }
-    let service = state.danmaku();
-    match service
+) -> ApiResult {
+    ensure_lux_item_visible(&state, &headers, &user, &item_id).await?;
+    let stream = state
+        .danmaku()
         .open_for_playback(
             &item_id,
             query.source_id.as_deref(),
             DanmakuSidecarScope::RegisteredTrack,
         )
         .await
-    {
-        Ok(Some(stream)) => Response::builder()
-            .status(StatusCode::OK)
-            .header("Content-Type", "application/xml; charset=utf-8")
-            .header("Content-Length", stream.content_length)
-            .header("Cache-Control", "private, no-cache")
-            .body(crate::api::buffered_reader_body(
-                tokio::io::AsyncReadExt::take(stream.file, stream.content_length),
-                stream.content_length,
-                crate::api::ASSET_STREAM_BUFFER_BYTES,
-            ))
-            .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response()),
-        Ok(None) => lux_danmaku_not_found(&headers),
-        Err(_) => lux_danmaku_unavailable(&headers),
-    }
+        .map_err(|_| ApiError::from(lux_danmaku_unavailable(&headers)))?
+        .ok_or_else(|| ApiError::from(lux_danmaku_not_found(&headers)))?;
+    Ok(Response::builder()
+        .status(StatusCode::OK)
+        .header("Content-Type", "application/xml; charset=utf-8")
+        .header("Content-Length", stream.content_length)
+        .header("Cache-Control", "private, no-cache")
+        .body(crate::api::buffered_reader_body(
+            tokio::io::AsyncReadExt::take(stream.file, stream.content_length),
+            stream.content_length,
+            crate::api::ASSET_STREAM_BUFFER_BYTES,
+        ))
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response()))
 }
 
 pub(in super::super) fn lux_danmaku_not_found(headers: &HeaderMap) -> Response {
@@ -208,16 +191,13 @@ pub(in super::super) struct LuxStreamQuery {
 }
 
 pub(in super::super) async fn lux_stream(
+    WebUser(user): WebUser,
     headers: HeaderMap,
     method: Method,
     Path(item_id): Path<String>,
     Query(query): Query<LuxStreamQuery>,
     State(state): State<ReadyAppState>,
 ) -> Response {
-    let user = match require_web_user(&headers, &state).await {
-        Ok(user) => user,
-        Err(response) => return *response,
-    };
     serve_media_file(
         &state,
         AccessPrincipal::new(user.id, user.is_admin),
@@ -231,43 +211,37 @@ pub(in super::super) async fn lux_stream(
 }
 
 pub(in super::super) async fn lux_download(
+    WebUser(user): WebUser,
     headers: HeaderMap,
     method: Method,
     Path(item_id): Path<String>,
     Query(query): Query<LuxStreamQuery>,
     State(state): State<ReadyAppState>,
-) -> Response {
-    let user = match require_web_user(&headers, &state).await {
-        Ok(user) => user,
-        Err(response) => return *response,
-    };
-    let access = state.access();
-    let source = match access
+) -> ApiResult {
+    let source = state
+        .access()
         .authorized_playback_source(
             AccessPrincipal::new(user.id, user.is_admin),
             &item_id,
             query.source_id.as_deref(),
         )
         .await
-    {
-        Ok(Some(source)) => source,
-        Ok(None) => return StatusCode::NOT_FOUND.into_response(),
-        Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
-    };
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
+        .ok_or(StatusCode::NOT_FOUND)?;
     if !user.can_download {
-        return StatusCode::FORBIDDEN.into_response();
+        return Err(StatusCode::FORBIDDEN.into());
     }
     if let Some(response) = strm_download_redirect(&state, &source).await {
-        return response;
+        return Ok(response);
     }
-    let downloads = require_service!(state.downloads);
-    let artifact = match downloads.prepare_authorized_source(&source).await {
-        Ok(artifact) => artifact,
-        Err(error) => return download_error_response(error),
-    };
+    let downloads = state.downloads().ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+    let artifact = downloads
+        .prepare_authorized_source(&source)
+        .await
+        .map_err(download_error_response)?;
     let mut response = serve_media_path(&headers, &method, artifact.path()).await;
     add_download_header_with_name(&mut response, artifact.file_name());
-    response
+    Ok(response)
 }
 
 pub(in super::super) async fn emby_subtitle_with_source(

@@ -1,23 +1,17 @@
 use super::*;
 
 pub(in super::super) async fn lux_image(
+    WebUser(user): WebUser,
     headers: HeaderMap,
     method: Method,
     Path((item_id, image_type)): Path<(String, String)>,
     Query(query): Query<LuxImageQuery>,
     State(state): State<ReadyAppState>,
-) -> Response {
-    let user = match require_web_user(&headers, &state).await {
-        Ok(user) => user,
-        Err(response) => return *response,
-    };
-    let width = match lux_image_variant_width(&state, &headers, query.w.as_deref()) {
-        Ok(width) => width,
-        Err(response) => return *response,
-    };
+) -> ApiResult {
+    let width = lux_image_variant_width(&state, &headers, query.w.as_deref())?;
     let principal = AccessPrincipal::new(user.id, user.is_admin);
     let images = state.images();
-    serve_image(
+    Ok(serve_image(
         images,
         state.image_variants(),
         principal,
@@ -33,30 +27,24 @@ pub(in super::super) async fn lux_image(
         ),
     )
     .await
-    .response
+    .response)
 }
 
 pub(in super::super) async fn lux_image_at_index(
+    WebUser(user): WebUser,
     headers: HeaderMap,
     method: Method,
     Path((item_id, image_type, image_index)): Path<(String, String, String)>,
     Query(query): Query<LuxImageQuery>,
     State(state): State<ReadyAppState>,
-) -> Response {
-    let user = match require_web_user(&headers, &state).await {
-        Ok(user) => user,
-        Err(response) => return *response,
-    };
-    let Ok(image_index) = image_index.parse::<i64>() else {
-        return StatusCode::BAD_REQUEST.into_response();
-    };
-    let width = match lux_image_variant_width(&state, &headers, query.w.as_deref()) {
-        Ok(width) => width,
-        Err(response) => return *response,
-    };
+) -> ApiResult {
+    let image_index = image_index
+        .parse::<i64>()
+        .map_err(|_| StatusCode::BAD_REQUEST)?;
+    let width = lux_image_variant_width(&state, &headers, query.w.as_deref())?;
     let principal = AccessPrincipal::new(user.id, user.is_admin);
     let images = state.images();
-    serve_image(
+    Ok(serve_image(
         images,
         state.image_variants(),
         principal,
@@ -72,14 +60,14 @@ pub(in super::super) async fn lux_image_at_index(
         ),
     )
     .await
-    .response
+    .response)
 }
 
 fn lux_image_variant_width(
     state: &ReadyAppState,
     headers: &HeaderMap,
     requested: Option<&str>,
-) -> Result<Option<u32>, Box<Response>> {
+) -> ApiResult<Option<u32>> {
     let variants = state.image_variants();
     if !variants.enabled() {
         return Ok(None);
@@ -87,27 +75,11 @@ fn lux_image_variant_width(
     let Some(requested) = requested else {
         return Ok(None);
     };
-    let Ok(width) = requested.parse::<u32>() else {
-        return Err(Box::new(
-            api_error(
-                headers,
-                StatusCode::BAD_REQUEST,
-                lux::ApiErrorCode::InvalidRequest,
-                "图片宽度无效",
-            )
-            .into_response(),
-        ));
-    };
+    let width = requested
+        .parse::<u32>()
+        .map_err(|_| ApiError::bad_request(headers, "图片宽度无效"))?;
     if !crate::application::image_variants::IMAGE_VARIANT_WIDTHS.contains(&width) {
-        return Err(Box::new(
-            api_error(
-                headers,
-                StatusCode::BAD_REQUEST,
-                lux::ApiErrorCode::InvalidRequest,
-                "图片宽度无效",
-            )
-            .into_response(),
-        ));
+        return Err(ApiError::bad_request(headers, "图片宽度无效"));
     }
     Ok(Some(width))
 }
@@ -204,83 +176,66 @@ pub(in super::super) struct ImageSearchResponse {
 }
 
 pub(in super::super) async fn lux_list_item_images(
+    WebUser(user): WebUser,
     headers: HeaderMap,
     Path(item_id): Path<String>,
     State(state): State<ReadyAppState>,
-) -> Response {
-    let user = match require_web_user(&headers, &state).await {
-        Ok(user) => user,
-        Err(response) => return *response,
-    };
+) -> JsonResult<ItemImagesResponse> {
     if item_id.parse::<crate::domain::ids::ItemId>().is_err() {
-        return StatusCode::BAD_REQUEST.into_response();
+        return Err(StatusCode::BAD_REQUEST.into());
     }
-    let access = state.access();
-    match access
+    if !state
+        .access()
         .can_view_item(AccessPrincipal::new(user.id, user.is_admin), &item_id)
         .await
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
     {
-        Ok(true) => {}
-        Ok(false) => return StatusCode::NOT_FOUND.into_response(),
-        Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+        return Err(StatusCode::NOT_FOUND.into());
     }
-    let images = require_service!(state.image_writes);
-    match images.list_item_images(&item_id).await {
-        Ok(images) => Json(ItemImagesResponse {
-            images: images
-                .iter()
-                .map(|image| item_image_json(&item_id, image))
-                .collect(),
-        })
-        .into_response(),
-        Err(error) => image_write_error(&headers, error),
-    }
+    let images = state
+        .image_writes()
+        .ok_or(StatusCode::SERVICE_UNAVAILABLE)?
+        .list_item_images(&item_id)
+        .await
+        .api_err(&headers)?;
+    Ok(Json(ItemImagesResponse {
+        images: images
+            .iter()
+            .map(|image| item_image_json(&item_id, image))
+            .collect(),
+    }))
 }
 
 pub(in super::super) async fn lux_search_item_images(
+    WebCsrfUser(user): WebCsrfUser,
     headers: HeaderMap,
     Path(item_id): Path<String>,
     State(state): State<ReadyAppState>,
     Json(request): Json<ItemImageSearchRequest>,
-) -> Response {
-    let user = match require_web_user(&headers, &state).await {
-        Ok(user) => user,
-        Err(response) => return *response,
-    };
-    if let Err(response) = require_web_csrf(&headers, &state).await {
-        return *response;
-    }
+) -> JsonResult<ImageSearchResponse> {
     // Image search fans out to the external scraper, so it is a management action: any other
     // caller could otherwise drive arbitrary outbound metadata requests from a user session.
     if !user.can_manage_server {
-        return api_error(
+        return Err(ApiError::new(
             &headers,
             StatusCode::FORBIDDEN,
             lux::ApiErrorCode::PermissionDenied,
             "需要管理员权限",
-        )
-        .into_response();
+        ));
     }
     if item_id.parse::<crate::domain::ids::ItemId>().is_err() {
-        return api_error(
-            &headers,
-            StatusCode::BAD_REQUEST,
-            lux::ApiErrorCode::InvalidRequest,
-            "媒体条目 ID 无效",
-        )
-        .into_response();
+        return Err(ApiError::bad_request(&headers, "媒体条目 ID 无效"));
     }
-    let access = state.access();
-    match access
+    if !state
+        .access()
         .can_view_item(AccessPrincipal::new(user.id, user.is_admin), &item_id)
         .await
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
     {
-        Ok(true) => {}
-        Ok(false) => return StatusCode::NOT_FOUND.into_response(),
-        Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+        return Err(StatusCode::NOT_FOUND.into());
     }
-    let candidates = state.image_candidates();
-    match candidates
+    let outcome = state
+        .image_candidates()
         .search(
             &item_id,
             &request.image_type,
@@ -288,52 +243,40 @@ pub(in super::super) async fn lux_search_item_images(
             request.source.as_deref(),
         )
         .await
-    {
-        Ok(outcome) => Json(ImageSearchResponse {
-            available_image_types: outcome.available_image_types,
-            available_languages: outcome.available_languages,
-            filtered_by_language: outcome.filtered_by_language,
-            images: outcome.images.iter().map(image_candidate_json).collect(),
-            source: outcome.source,
-        })
-        .into_response(),
-        Err(error) => image_candidate_error(&headers, error),
-    }
+        .api_err(&headers)?;
+    Ok(Json(ImageSearchResponse {
+        available_image_types: outcome.available_image_types,
+        available_languages: outcome.available_languages,
+        filtered_by_language: outcome.filtered_by_language,
+        images: outcome.images.iter().map(image_candidate_json).collect(),
+        source: outcome.source,
+    }))
 }
 
 pub(in super::super) async fn lux_select_item_image(
+    _admin: AdminCsrfUser,
     headers: HeaderMap,
     Path(item_id): Path<String>,
     State(state): State<ReadyAppState>,
     Json(request): Json<ItemImageSelectRequest>,
-) -> Response {
-    if let Err(response) = require_admin(&headers, &state, true).await {
-        return *response;
-    }
+) -> JsonResult<ItemImageSelectResponse> {
     if item_id.parse::<crate::domain::ids::ItemId>().is_err() {
-        return api_error(
-            &headers,
-            StatusCode::BAD_REQUEST,
-            lux::ApiErrorCode::InvalidRequest,
-            "媒体条目 ID 无效",
-        )
-        .into_response();
+        return Err(ApiError::bad_request(&headers, "媒体条目 ID 无效"));
     }
-    let images = require_service!(state.image_writes);
-    let report = match images
+    let images = state
+        .image_writes()
+        .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+    let report = images
         .download_item_image_from_scraper_candidate(&item_id, &request.image_type, &request.url)
         .await
-    {
-        Ok(report) => report,
-        Err(error) => return image_write_error(&headers, error),
-    };
-    let image = match images.list_item_images(&item_id).await {
-        Ok(images) => images.into_iter().find(|image| image.id == report.id),
-        Err(error) => return image_write_error(&headers, error),
-    };
-    let Some(image) = image else {
-        return StatusCode::SERVICE_UNAVAILABLE.into_response();
-    };
+        .api_err(&headers)?;
+    let image = images
+        .list_item_images(&item_id)
+        .await
+        .api_err(&headers)?
+        .into_iter()
+        .find(|image| image.id == report.id)
+        .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
     record_audit_event(
         &state,
         &headers,
@@ -343,10 +286,9 @@ pub(in super::super) async fn lux_select_item_image(
         "{}",
     )
     .await;
-    Json(ItemImageSelectResponse {
+    Ok(Json(ItemImageSelectResponse {
         image: item_image_json(&item_id, &image),
-    })
-    .into_response()
+    }))
 }
 
 pub(in super::super) async fn emby_image(

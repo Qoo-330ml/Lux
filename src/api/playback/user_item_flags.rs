@@ -182,84 +182,53 @@ pub(in super::super) struct LuxPlayedRequest {
 }
 
 pub(in super::super) async fn lux_set_favorite(
-    headers: HeaderMap,
+    WebCsrfUser(user): WebCsrfUser,
     Path(item_id): Path<String>,
     State(state): State<ReadyAppState>,
     Json(request): Json<LuxFavoriteRequest>,
-) -> Response {
-    let user = match require_web_user(&headers, &state).await {
-        Ok(user) => user,
-        Err(response) => return *response,
-    };
-    if let Err(response) = require_web_csrf(&headers, &state).await {
-        return *response;
-    }
-    match apply_user_item_flag(
+) -> ApiResult<StatusCode> {
+    apply_user_item_flag(
         &state,
         AccessPrincipal::new(user.id, user.is_admin),
         &item_id,
         UserItemFlag::Favorite(request.favorite),
     )
-    .await
-    {
-        Ok(()) => StatusCode::NO_CONTENT.into_response(),
-        Err(status) => status.into_response(),
-    }
+    .await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 pub(in super::super) async fn lux_set_played(
-    headers: HeaderMap,
+    WebCsrfUser(user): WebCsrfUser,
     Path(item_id): Path<String>,
     State(state): State<ReadyAppState>,
     Json(request): Json<LuxPlayedRequest>,
-) -> Response {
-    let user = match require_web_user(&headers, &state).await {
-        Ok(user) => user,
-        Err(response) => return *response,
-    };
-    if let Err(response) = require_web_csrf(&headers, &state).await {
-        return *response;
-    }
-    match apply_user_item_flag(
+) -> ApiResult<StatusCode> {
+    apply_user_item_flag(
         &state,
         AccessPrincipal::new(user.id, user.is_admin),
         &item_id,
         UserItemFlag::Played(request.played),
     )
-    .await
-    {
-        Ok(()) => StatusCode::NO_CONTENT.into_response(),
-        Err(status) => status.into_response(),
-    }
+    .await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 pub(in super::super) async fn lux_remove_continue_watching(
-    headers: HeaderMap,
+    WebCsrfUser(user): WebCsrfUser,
     Path(item_id): Path<String>,
     State(state): State<ReadyAppState>,
-) -> Response {
-    let user = match require_web_user(&headers, &state).await {
-        Ok(user) => user,
-        Err(response) => return *response,
-    };
-    if let Err(response) = require_web_csrf(&headers, &state).await {
-        return *response;
-    }
+) -> ApiResult<StatusCode> {
     let principal = AccessPrincipal::new(user.id, user.is_admin);
     let user_id = user.id.to_string();
-    match state
+    state
         .catalog()
         .set_resume_hidden(principal, &item_id, true)
         .await
-    {
-        Ok(_) => {
-            state.home().invalidate_user(&user_id);
-            state.user_events.publish_home_coalesced_for(&user_id).await;
-            StatusCode::NO_CONTENT.into_response()
-        }
-        Err(CatalogError::LibraryNotFound | CatalogError::AccessDenied) => {
-            StatusCode::NOT_FOUND.into_response()
-        }
-        Err(CatalogError::Storage(_)) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
-    }
+        .map_err(|error| match error {
+            CatalogError::LibraryNotFound | CatalogError::AccessDenied => StatusCode::NOT_FOUND,
+            CatalogError::Storage(_) => StatusCode::SERVICE_UNAVAILABLE,
+        })?;
+    state.home().invalidate_user(&user_id);
+    state.user_events.publish_home_coalesced_for(&user_id).await;
+    Ok(StatusCode::NO_CONTENT)
 }
