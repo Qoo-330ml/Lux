@@ -54,7 +54,7 @@ export type UserPlaybackSettingsUpdate = Partial<Pick<UserPlaybackSettings, "pla
 
 export type AccountPreferences = {
   theme: "light" | "dark";
-  accentColor: "silver" | "berry" | "ocean" | "amber" | "mint";
+  accentColor: "silver" | "podcast" | "berry" | "ocean" | "amber" | "mint";
   showMediaLibraries: boolean;
   showContinueWatching: boolean;
   audioLanguage: string;

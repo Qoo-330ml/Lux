@@ -586,7 +586,7 @@ fn validate_preferences(input: &UpdateAccountPreferences) -> Result<(), AccountP
         || !matches!(input.theme.as_str(), "light" | "dark")
         || !matches!(
             input.accent_color.as_str(),
-            "silver" | "berry" | "ocean" | "amber" | "mint"
+            "silver" | "podcast" | "berry" | "ocean" | "amber" | "mint"
         )
         || !valid_language(&input.audio_language)
         || !valid_language(&input.subtitle_language)
@@ -803,6 +803,10 @@ mod tests {
             update_account_preferences(&database, "preferences-validation-user", input).await,
             Err(AccountPreferencesError::InvalidPreferences)
         ));
+
+        let mut input = valid_update(0);
+        input.accent_color = "podcast".to_owned();
+        assert!(validate_preferences(&input).is_ok());
 
         let mut input = valid_update(0);
         input.accent_color = "ultraviolet".to_owned();

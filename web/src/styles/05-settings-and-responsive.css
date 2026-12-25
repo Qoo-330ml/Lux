@@ -333,9 +333,11 @@
 
 .lux-accent-option:hover, .lux-accent-option.is-selected { border-color: var(--lux-settings-line); color: var(--lux-text); background: rgba(255,255,255,.07); }
 
-.lux-accent-swatch { display: block; width: 13px; height: 13px; border-radius: 50%; background: var(--lux-accent); box-shadow: 0 0 0 3px rgba(255,255,255,.05); }
+.lux-accent-swatch { display: block; width: 13px; height: 13px; border-radius: 50%; background: var(--lux-accent); box-shadow: 0 0 0 3px rgba(255,255,255,.05); forced-color-adjust: none; }
 
 .lux-accent-option.is-silver .lux-accent-swatch { background: var(--lux-silver-accent); }
+
+.lux-accent-option.is-podcast .lux-accent-swatch { background: var(--lux-podcast-accent); }
 
 .lux-accent-option.is-berry .lux-accent-swatch { background: #d247bf; }
 

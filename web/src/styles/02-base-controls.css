@@ -1,6 +1,6 @@
 * { box-sizing: border-box; }
 
-html { min-width: 320px; background: var(--lux-bg); color-scheme: dark; -webkit-text-size-adjust: 100%; overscroll-behavior: none; }
+html { min-width: 320px; background: var(--lux-bg); color-scheme: dark; accent-color: var(--lux-accent); -webkit-text-size-adjust: 100%; overscroll-behavior: none; }
 
 body { min-width: 320px; min-height: 100vh; min-height: 100dvh; margin: 0; background: var(--lux-bg); overscroll-behavior: none; }
 

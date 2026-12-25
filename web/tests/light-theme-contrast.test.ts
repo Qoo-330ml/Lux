@@ -325,4 +325,33 @@ describe("light theme contrast", () => {
       );
     }
   });
+
+  it("defines dual-canvas tokens and contrast-safe podcast accent pairs in dark and light modes", () => {
+    const darkRoot = cssRule(":root");
+    const lightRoot = lightThemeRootRule();
+
+    for (const token of [
+      "--lux-canvas-editorial",
+      "--lux-canvas-grouped",
+      "--lux-canvas-card",
+      "--lux-sidebar-bg",
+      "--lux-glass-surface",
+      "--lux-hairline",
+      "--lux-podcast-accent",
+    ]) {
+      expect(darkRoot, `${token} should exist in :root`).toContain(token);
+      expect(lightRoot, `${token} should exist in light theme`).toContain(token);
+    }
+
+    const darkPodcast = darkRoot.match(/--lux-podcast-accent:\s*(#[\da-f]{6})/i)?.[1] ?? "";
+    const darkPodcastFg = darkRoot.match(/--lux-podcast-foreground:\s*(#[\da-f]{6})/i)?.[1] ?? "";
+    const lightPodcast = lightRoot.match(/--lux-podcast-accent:\s*(#[\da-f]{6})/i)?.[1] ?? "";
+
+    expect(contrastRatio(darkPodcast, "#050506")).toBeGreaterThanOrEqual(4.5);
+    expect(contrastRatio(darkPodcastFg, darkPodcast)).toBeGreaterThanOrEqual(4.5);
+    expect(contrastRatio(lightPodcast, "#ffffff")).toBeGreaterThanOrEqual(4.5);
+    expect(contrastRatio(lightPodcast, "#f4f3f1")).toBeGreaterThanOrEqual(4.5);
+    expect(contrastRatio(lightPodcast, "#f2f2f7")).toBeGreaterThanOrEqual(4.5);
+    expect(contrastRatio("#ffffff", lightPodcast)).toBeGreaterThanOrEqual(4.5);
+  });
 });

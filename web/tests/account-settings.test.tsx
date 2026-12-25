@@ -201,7 +201,7 @@ describe("account settings", () => {
     expect(readAccountSettings(user.id).accentColor).toBe("silver");
   });
 
-  it.each(["silver", "berry", "ocean", "amber", "mint"])("keeps the saved %s accent preference", (accentColor) => {
+  it.each(["silver", "podcast", "berry", "ocean", "amber", "mint"])("keeps the saved %s accent preference", (accentColor) => {
     localStorage.setItem(accountSettingsStorageKey(user.id), JSON.stringify({ accentColor }));
     expect(readAccountSettings(user.id).accentColor).toBe(accentColor);
   });

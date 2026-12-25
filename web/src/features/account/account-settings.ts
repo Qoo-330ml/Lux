@@ -1,5 +1,5 @@
 export type LuxTheme = "light" | "dark";
-export type LuxAccentColor = "silver" | "berry" | "ocean" | "amber" | "mint";
+export type LuxAccentColor = "silver" | "podcast" | "berry" | "ocean" | "amber" | "mint";
 export type LibraryMoveDirection = "up" | "down";
 
 export type AccountSettings = {
@@ -114,7 +114,12 @@ export function applyAccountAccent(accentColor: LuxAccentColor): void {
 }
 
 function isAccentColor(value: unknown): value is LuxAccentColor {
-  return value === "silver" || value === "berry" || value === "ocean" || value === "amber" || value === "mint";
+  return value === "silver"
+    || value === "podcast"
+    || value === "berry"
+    || value === "ocean"
+    || value === "amber"
+    || value === "mint";
 }
 
 function getStorage(): Storage | null {

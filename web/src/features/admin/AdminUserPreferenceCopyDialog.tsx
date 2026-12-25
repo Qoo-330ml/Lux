@@ -261,7 +261,7 @@ function themeName(value: string) {
 }
 
 function accentName(value: string) {
-  const names: Record<string, string> = { silver: "银色", berry: "莓果", ocean: "海洋", amber: "琥珀", mint: "薄荷" };
+  const names: Record<string, string> = { silver: "银色", podcast: "播客紫", berry: "莓果", ocean: "海洋", amber: "琥珀", mint: "薄荷" };
   return names[value] ?? value;
 }
 
