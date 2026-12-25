@@ -58,6 +58,7 @@ export function LuxShell({ user, serverName }: LuxShellProps) {
   const [sidebarQuery, setSidebarQuery] = useState(() => readSearchQuery(location.pathname, location.search));
 
   const isAdminRoute = adminEntryPath(location.pathname) !== null;
+  const isAccountRoute = location.pathname === "/account" || location.pathname.startsWith("/account/");
   const isDetail = location.pathname.startsWith("/libraries/")
     || location.pathname.startsWith("/items/")
     || location.pathname.startsWith("/people/");
@@ -146,6 +147,7 @@ export function LuxShell({ user, serverName }: LuxShellProps) {
     "lux-app",
     isHome ? "is-home-route" : "",
     isAdminRoute ? "is-admin-route" : "",
+    isAccountRoute ? "is-account-route" : "",
   ].filter(Boolean).join(" ");
 
   return (

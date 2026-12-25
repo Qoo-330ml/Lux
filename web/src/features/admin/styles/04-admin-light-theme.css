@@ -1,5 +1,5 @@
-/* The admin console is a normal light surface, rather than a dark island inside it. */
-html[data-lux-theme="light"] .lux-admin-layout { color: var(--lux-text); background: var(--lux-bg); }
+/* The admin console uses the Apple Settings grouped canvas with Inset Grouped cards. */
+html[data-lux-theme="light"] .lux-admin-layout { color: var(--lux-text); background: var(--lux-canvas-grouped); }
 
 html[data-lux-theme="light"] .lux-admin-sidebar { border-color: transparent; background: transparent; }
 
@@ -17,7 +17,7 @@ html[data-lux-theme="light"] .lux-admin-back:hover { color: var(--lux-text); }
 
 html[data-lux-theme="light"] .lux-admin-page-heading h1 { color: var(--lux-text); }
 
-html[data-lux-theme="light"] .lux-admin-panel { border-color: var(--lux-line-soft); background: transparent; box-shadow: none; }
+html[data-lux-theme="light"] .lux-admin-panel { border-color: var(--lux-hairline); background: var(--lux-canvas-card); box-shadow: 0 1px 3px rgba(24,24,34,.05); }
 
 html[data-lux-theme="light"] .lux-admin-panel-heading h2 { color: var(--lux-text); }
 
@@ -108,7 +108,7 @@ html[data-lux-theme="light"] .lux-admin-plugin-dialog-form input:focus { border-
 html[data-lux-theme="light"] .lux-admin-library-card,
 html[data-lux-theme="light"] .lux-admin-subpanel,
 html[data-lux-theme="light"] .lux-admin-user-row,
-html[data-lux-theme="light"] .lux-admin-log-row { background: rgba(255,255,255,.88); }
+html[data-lux-theme="light"] .lux-admin-log-row { border-color: var(--lux-hairline); background: var(--lux-canvas-card); }
 
 html[data-lux-theme="light"] .lux-admin-library-heading h2,
 html[data-lux-theme="light"] .lux-admin-subpanel-heading,
@@ -140,7 +140,7 @@ html[data-lux-theme="light"] .lux-admin-root-form input:focus { border-color: rg
 html[data-lux-theme="light"] .lux-admin-form select,
 html[data-lux-theme="light"] .lux-admin-scraper-field select { color: var(--lux-text); background: rgba(28,28,34,.035); }
 
-html[data-lux-theme="light"] .lux-admin-library-page { --lux-library-page-bg: var(--lux-bg); --lux-library-card-bg: rgba(255,255,255,.88); --lux-library-text: var(--lux-text); --lux-library-muted: var(--lux-muted); color-scheme: light; }
+html[data-lux-theme="light"] .lux-admin-library-page { --lux-library-page-bg: var(--lux-canvas-grouped); --lux-library-card-bg: var(--lux-canvas-card); --lux-library-text: var(--lux-text); --lux-library-muted: var(--lux-muted); color-scheme: light; }
 
 html[data-lux-theme="light"] .lux-admin-library-page .lux-library-dialog input,
 html[data-lux-theme="light"] .lux-admin-library-page .lux-library-dialog select { color: var(--lux-text); background: rgba(28,28,34,.035); }

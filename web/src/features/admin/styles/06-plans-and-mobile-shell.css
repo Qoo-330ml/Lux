@@ -410,7 +410,8 @@
 
 html[data-lux-theme="light"] .lux-workbench-nav,
 html[data-lux-theme="light"] .lux-workbench-detail {
-  background: rgba(255, 255, 255, .68);
+  border-color: var(--lux-hairline);
+  background: var(--lux-canvas-card);
 }
 
 html[data-lux-theme="light"] .lux-workbench-task-item:hover {
@@ -466,11 +467,12 @@ html[data-lux-theme="light"] .lux-workbench-scope-badge {
     gap: 2px;
     height: 64px;
     padding: 6px;
-    border: 1px solid var(--lux-line);
-    border-radius: 26px;
-    background: color-mix(in srgb, var(--lux-surface-strong) 84%, transparent);
-    backdrop-filter: blur(22px) saturate(1.4);
-    -webkit-backdrop-filter: blur(22px) saturate(1.4);
+    border: 1px solid var(--lux-glass-border);
+    border-radius: var(--lux-radius-pill);
+    background: var(--lux-glass-surface-strong);
+    box-shadow: 0 12px 34px rgba(0, 0, 0, .28);
+    backdrop-filter: blur(28px) saturate(190%);
+    -webkit-backdrop-filter: blur(28px) saturate(190%);
   }
   .lux-admin-tab {
     flex: 1 1 0;
@@ -481,7 +483,7 @@ html[data-lux-theme="light"] .lux-workbench-scope-badge {
     justify-content: center;
     gap: 3px;
     border: 0;
-    border-radius: 20px;
+    border-radius: var(--lux-radius-pill);
     background: transparent;
     color: var(--lux-muted);
     font: inherit;
@@ -489,7 +491,7 @@ html[data-lux-theme="light"] .lux-workbench-scope-badge {
     cursor: pointer;
     transition: color .2s ease, background .2s ease;
   }
-  .lux-admin-tab.is-active { color: var(--lux-text); background: rgba(255,255,255,.1); }
+  .lux-admin-tab.is-active { color: var(--lux-text); background: color-mix(in srgb, var(--lux-text) 11%, transparent); }
 
   .lux-admin-more-scrim { display: block; position: fixed; z-index: 41; inset: 0; background: rgba(0,0,0,.55); }
   .lux-admin-more-sheet {
@@ -500,9 +502,11 @@ html[data-lux-theme="light"] .lux-workbench-scope-badge {
     bottom: 0;
     left: 0;
     padding: 10px 16px calc(100px + env(safe-area-inset-bottom));
-    border-top: 1px solid var(--lux-line);
+    border-top: 1px solid var(--lux-glass-border);
     border-radius: 28px 28px 0 0;
-    background: var(--lux-surface-strong);
+    background: var(--lux-glass-surface-strong);
+    backdrop-filter: blur(28px) saturate(180%);
+    -webkit-backdrop-filter: blur(28px) saturate(180%);
     animation: lux-admin-sheet-in .35s var(--lux-ease);
   }
   .lux-admin-more-grab { display: block; width: 38px; height: 4px; margin: 0 auto 14px; border-radius: 9px; background: var(--lux-line); }
@@ -514,14 +518,14 @@ html[data-lux-theme="light"] .lux-workbench-scope-badge {
     align-items: center;
     gap: 8px;
     padding: 16px 4px 12px;
-    border: 1px solid var(--lux-line-soft);
-    border-radius: 16px;
+    border: 1px solid var(--lux-hairline);
+    border-radius: var(--lux-radius-lg);
     color: var(--lux-text);
-    background: rgba(255,255,255,.04);
+    background: var(--lux-canvas-card);
     font-size: .75rem;
   }
   .lux-admin-more-item svg { color: var(--lux-accent); }
-  .lux-admin-more-item.is-active { border-color: var(--lux-line); background: rgba(255,255,255,.1); }
+  .lux-admin-more-item.is-active { border-color: color-mix(in srgb, var(--lux-accent) 48%, var(--lux-hairline)); background: color-mix(in srgb, var(--lux-accent) 12%, var(--lux-canvas-card)); }
 }
 
 @keyframes lux-admin-sheet-in { from { transform: translateY(100%); } }

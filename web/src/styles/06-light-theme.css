@@ -42,6 +42,9 @@ html[data-lux-theme="light"] .lux-media-action:focus-visible { outline-color: va
 
 html[data-lux-theme="light"] body, html[data-lux-theme="light"] .lux-app { color: var(--lux-text); background: var(--lux-bg); }
 
+html[data-lux-theme="light"] .lux-app.is-admin-route,
+html[data-lux-theme="light"] .lux-app.is-account-route { background: var(--lux-canvas-grouped); }
+
 html[data-lux-theme="light"] .lux-header::before { background: linear-gradient(180deg, rgba(244,243,241,.98) 0%, rgba(244,243,241,.84) 30%, rgba(244,243,241,.52) 52%, rgba(244,243,241,.28) 72%, rgba(244,243,241,0) 100%); }
 
 html[data-lux-theme="light"] .lux-media-editor { color: var(--lux-text); background: var(--lux-surface-strong); box-shadow: 0 28px 80px rgba(30,30,38,.18); }

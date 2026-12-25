@@ -1,4 +1,4 @@
-.lux-admin-layout { display: grid; grid-template-columns: 250px minmax(0, 1fr); width: 92%; min-height: 100vh; min-height: 100dvh; margin: 0 auto; padding: var(--lux-page-top) 0 90px; background: var(--lux-bg); }
+.lux-admin-layout { display: grid; grid-template-columns: 250px minmax(0, 1fr); width: 92%; min-height: 100vh; min-height: 100dvh; margin: 0 auto; padding: var(--lux-page-top) 0 90px; background: var(--lux-canvas-grouped); }
 
 .lux-admin-sidebar { position: sticky; top: 32px; display: flex; flex-direction: column; height: max-content; padding: 0 16px 22px; border-right: 0; background: transparent; backdrop-filter: none; }
 
@@ -46,13 +46,11 @@
 
 .lux-admin-page-heading:not(:has(> .lux-button, > .lux-admin-plugin-heading-actions)) { height: 0; margin-bottom: 0; }
 
-.lux-admin-page-heading h1 { margin: 10px 0 8px; color: #fff; font-size: clamp(1.75rem, 3vw, 2.6rem); letter-spacing: -.075em; }
+.lux-admin-page-heading h1 { margin: 10px 0 8px; color: #fff; font-family: var(--lux-editorial-font-family); font-size: clamp(1.75rem, 3vw, 2.6rem); letter-spacing: -.075em; }
 
 .lux-admin-page-heading p { margin: 0; color: var(--lux-muted); }
 
-.lux-admin-panel { min-width: 0; padding: var(--lux-panel-padding); border: 0; border-radius: 0; background: transparent; }
-
-.lux-admin-panel + .lux-admin-panel { border-left: 1px solid var(--lux-line-soft); }
+.lux-admin-panel { min-width: 0; padding: var(--lux-panel-padding); border: 1px solid var(--lux-hairline); border-radius: var(--lux-radius-lg); background: var(--lux-canvas-card); }
 
 .lux-admin-panel-heading { display: flex; align-items: flex-start; justify-content: space-between; gap: 16px; margin-bottom: 23px; }
 
@@ -477,6 +475,8 @@ html[data-lux-theme="light"] .lux-admin-job-details { background: rgba(28,28,34,
 .lux-registered-task-editor > label:not(.lux-admin-toggle) { display: grid; gap: 7px; color: var(--lux-muted); font-size: .7rem; }
 
 .lux-admin-settings-panel { max-width: 760px; }
+
+.lux-admin-settings-panel + .lux-admin-settings-panel { margin-top: 16px; }
 
 .lux-admin-settings-form { display: grid; width: 100%; gap: 22px; max-width: 760px; }
 

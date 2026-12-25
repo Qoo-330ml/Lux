@@ -128,12 +128,12 @@ test("desktop dashboard lays the resource card out as three columns", () => {
   assert.doesNotMatch(stylesheet, /\.lux-bento-card-(?:cpu|mem|storage)\s*\{/);
 });
 
-test("light mode preserves the same flat admin surfaces", () => {
-  const lightAdminStyles = stylesheet.slice(stylesheet.indexOf("/* The admin console is a normal light surface"));
+test("light mode uses the grouped settings canvas with Inset Grouped admin cards", () => {
+  const lightAdminStyles = stylesheet.slice(stylesheet.indexOf("/* The admin console uses the Apple Settings grouped canvas"));
 
-  assert.match(lightAdminStyles, /html\[data-lux-theme="light"\] \.lux-admin-layout \{[^}]*background:\s*var\(--lux-bg\)/);
+  assert.match(lightAdminStyles, /html\[data-lux-theme="light"\] \.lux-admin-layout \{[^}]*background:\s*var\(--lux-canvas-grouped\)/);
   assert.match(lightAdminStyles, /html\[data-lux-theme="light"\] \.lux-admin-sidebar \{[^}]*background:\s*transparent/);
-  assert.match(lightAdminStyles, /html\[data-lux-theme="light"\] \.lux-admin-panel \{[^}]*background:\s*transparent/);
+  assert.match(lightAdminStyles, /html\[data-lux-theme="light"\] \.lux-admin-panel \{[^}]*background:\s*var\(--lux-canvas-card\)/);
   assert.match(lightAdminStyles, /html\[data-lux-theme="light"\] \.lux-admin-overview-card \{[^}]*--lux-overview-value:\s*var\(--lux-text\)/);
   // The shared bento card lives in the base stylesheet, which the admin route
   // stylesheet now overrides; assert the global light rule instead of a slice.

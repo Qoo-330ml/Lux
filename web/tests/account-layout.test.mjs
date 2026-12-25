@@ -19,16 +19,15 @@ test("account settings uses the full viewport-relative page surface on large dis
   assert.doesNotMatch(settingsGridRule, /justify-content:\s*center/);
 });
 
-test("account settings sections use separators instead of card chrome", () => {
+test("account settings sections use Apple Settings Inset Grouped rounded cards", () => {
   const contentRule = accountStyles.match(/\.lux-account-settings-content\s*\{([^}]*)\}/)?.[1] ?? "";
   const sectionRule = accountStyles.match(/\.lux-account-settings-section\s*\{([^}]*)\}/)?.[1] ?? "";
 
-  assert.match(contentRule, /gap:\s*0/);
-  assert.match(sectionRule, /border:\s*0/);
-  assert.match(sectionRule, /border-radius:\s*0/);
-  assert.match(sectionRule, /background:\s*transparent/);
-  assert.match(accountStyles, /\.lux-account-settings-section\s*\+\s*\.lux-account-settings-section\s*\{[^}]*margin-top:\s*28px[^}]*border-top:\s*1px\s+solid\s+var\(--lux-settings-line\)/);
-  assert.doesNotMatch(accountStyles, /html\[data-lux-theme="light"\]\s+\.lux-account-settings-section/);
+  assert.match(contentRule, /gap:\s*20px/);
+  assert.match(sectionRule, /border:\s*1px\s+solid\s+var\(--lux-hairline\)/);
+  assert.match(sectionRule, /border-radius:\s*var\(--lux-radius-lg\)/);
+  assert.match(sectionRule, /background:\s*var\(--lux-canvas-card\)/);
+  assert.match(accountStyles, /html\[data-lux-theme="light"\]\s+\.lux-account-settings-section\s*\{[^}]*box-shadow:/);
 });
 
 test("account settings keeps the sidebar left and sync status aligned across the page surface", () => {

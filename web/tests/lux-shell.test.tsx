@@ -345,6 +345,27 @@ describe("LuxShell user control", () => {
     expect(container.querySelector(".lux-mobile-tabbar-wrap")).toBeNull();
   });
 
+  it("marks the account route with the grouped canvas class", () => {
+    container = document.createElement("div");
+    document.body.append(container);
+    root = createRoot(container);
+
+    act(() => {
+      renderWithProviders(root,
+        <MemoryRouter initialEntries={["/account"]}>
+          <Routes>
+            <Route element={<LuxShell user={{ id: "user-1", usernameNormalized: "alice", canManageServer: false }} />}>
+              <Route path="account" element={<div>account-outlet</div>} />
+            </Route>
+          </Routes>
+        </MemoryRouter>,
+      );
+    });
+
+    expect(container.querySelector(".lux-app.is-account-route")).not.toBeNull();
+    expect(container.querySelector(".lux-app.is-admin-route")).toBeNull();
+  });
+
   it("hides the back button on the home page", () => {
     container = document.createElement("div");
     document.body.append(container);
