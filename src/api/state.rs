@@ -42,6 +42,19 @@ pub struct CoreState {
     pub(super) websocket_shutdown: WebsocketShutdown,
 }
 
+impl CoreState {
+    /// Borrows the database handle when the application is connected.
+    pub(crate) fn database(&self) -> Option<&Database> {
+        self.database.as_ref()
+    }
+
+    /// Delay the setup handler waits (off the request path) before asking for the restart.
+    pub(crate) fn setup_restart_delay(&self) -> std::time::Duration {
+        self.setup_restart_delay
+            .unwrap_or(DEFAULT_SETUP_RESTART_DELAY)
+    }
+}
+
 /// Delay between the `setup/complete` response and the restart request.
 ///
 /// The delay is not the correctness guarantee for the 201 reaching the client: `axum::serve` drains
@@ -110,13 +123,13 @@ pub struct ReadyServices {
     library_watch: LibraryWatchService,
 }
 
-/// Shared HTTP state: a single `Router` is mounted for both modes.
+/// Process-level state façade used for startup, worker lifecycle, and test construction.
 ///
-/// The router and the handler signatures stay unchanged between the setup and ready modes; the
-/// business services are only reachable through [`Self::ready`], so a handler that needs one asks
-/// for it with `require_service!`/`require_ready!` and answers the same bare `503` while the
-/// application is not ready. `core` is reachable through [`Deref`] so middleware and setup code
-/// keep reading `state.database`/`state.resources` unchanged.
+/// [`app_with_state`](crate::api::app_with_state) and
+/// [`setup_app_with_state`](crate::api::setup_app_with_state) dispatch this façade into
+/// [`ReadyAppState`], [`SetupState`], or [`CoreState`] via [`Self::into_mode`]; HTTP handlers
+/// never extract `State<AppState>` directly. `core` is reachable through [`Deref`] so helpers
+/// and tests can inspect core fields such as `database` and `resources`.
 #[derive(Clone, Default)]
 pub struct AppState {
     pub(super) core: CoreState,
@@ -162,8 +175,7 @@ macro_rules! ready_optional_service_accessor {
 ///
 /// It is only ever built from [`AppState::into_mode`], never by hand, so it always shares the one
 /// `Arc<ReadyServices>` instance with the workers, the plugins and the [`AppState`] façade the
-/// frozen tests construct (`Arc::ptr_eq`, see the design's appendix A). Handlers migrate to this
-/// type batch by batch; until then `impl FromRef<ReadyAppState> for AppState` keeps them working.
+/// frozen tests construct (`Arc::ptr_eq`, see the design's appendix A).
 #[derive(Clone)]
 pub struct ReadyAppState {
     core: CoreState,
@@ -186,16 +198,18 @@ impl ReadyAppState {
     }
 }
 
-/// The per-service accessors of the ready tree, replacing the `Option` accessors of [`AppState`].
+/// Per-service accessors of the ready tree.
 ///
-/// They are batch-0 scaffolding: each migration batch turns `require_service!(state.<field>)` into
-/// `state.<field>()` in its own files, which is why nothing calls them yet.
+/// Required services are returned as `&Service` because `ReadyServices` builds them
+/// unconditionally; the feature-optional slots keep `Option<&Service>` so their degraded
+/// responses stay byte-identical.
 impl ReadyAppState {
     pub(crate) fn database(&self) -> &Database {
         &self.database
     }
 
     /// The shared service table, for the `Arc::ptr_eq` invariant checks.
+    #[cfg(test)]
     pub(crate) fn services(&self) -> &Arc<ReadyServices> {
         &self.services
     }
@@ -206,7 +220,6 @@ impl ReadyAppState {
     }
 
     ready_service_accessor! {
-        setup -> SetupService,
         auth -> WebAuthService,
         emby_auth -> EmbyAuthService,
         admin_api_key -> AdminApiKeyService,
@@ -257,8 +270,7 @@ impl ReadyAppState {
 ///
 /// It wraps the same [`ReadyAppState`] (same database, same `Arc<ReadyServices>`) but only exposes
 /// the services the setup wizard needs, so a business handler (`State<ReadyAppState>`) cannot be
-/// mounted on the setup tree by accident. Batch 0 ships the type and its conversions; the setup
-/// tree itself is wired in the closing batch, when the setup handlers switch to `State<SetupState>`.
+/// mounted on the setup tree by accident.
 #[derive(Clone)]
 pub struct SetupState(ReadyAppState);
 
@@ -276,14 +288,9 @@ impl From<ReadyAppState> for SetupState {
     }
 }
 
-#[allow(dead_code)]
 impl SetupState {
     pub(crate) fn core(&self) -> &CoreState {
         self.0.core()
-    }
-
-    pub(crate) fn database(&self) -> &Database {
-        self.0.database()
     }
 
     pub(crate) fn setup(&self) -> &SetupService {
@@ -317,28 +324,35 @@ impl SetupState {
     }
 
     /// The shared service table, for the `Arc::ptr_eq` invariant checks.
+    #[cfg(test)]
     pub(crate) fn inner_services(&self) -> &Arc<ReadyServices> {
         self.0.services()
     }
 }
 
-/// How [`app_with_state`](crate::api::app_with_state) picks the router tree.
+/// How [`app_with_state`](crate::api::app_with_state) and
+/// [`setup_app_with_state`](crate::api::setup_app_with_state) pick the router tree.
 ///
-/// `NotReady` keeps the whole [`AppState`] rather than only its `CoreState`, so the not-ready
-/// compatibility tree can mount the very same `State<AppState>` core handlers. The enum is the
-/// dispatch point of the split; the ready tree is the only tree that mounts business routes.
+/// `Ready` carries the initialized [`ReadyAppState`] (from which [`SetupState`] is derived for
+/// the setup tree); `NotReady` carries only [`CoreState`] for the compatibility trees when no
+/// database or services were attached (`AppState::default()`).
 pub(crate) enum AppMode {
-    Ready(ReadyAppState),
-    NotReady(AppState),
+    Ready(Box<ReadyAppState>),
+    NotReady(Box<CoreState>),
 }
 
-/// The batch-0 conversions between the three states, and nothing more.
+/// Conversions between the router state types.
 ///
-/// Only the directions the split needs exist: a ready state can be viewed as the compatibility
-/// façade or as the setup state, and both trees can extract the core state. There is deliberately
-/// no `FromRef<AppState> for ReadyAppState`/`Deref<Target = AppState> for ReadyAppState`: a
-/// not-ready `AppState` cannot become a ready one, and re-exposing the `Option` accessor table on
-/// the ready type would hide the migration progress.
+/// Every state can project to [`CoreState`] for shared probe/discovery handlers, and
+/// [`ReadyAppState`] can project to [`SetupState`] so the ready tree can also mount
+/// `/api/v1/setup/*`. There is deliberately no `FromRef<AppState> for ReadyAppState`,
+/// `FromRef<ReadyAppState> for AppState`, or `Deref<Target = AppState> for ReadyAppState`.
+impl FromRef<AppState> for CoreState {
+    fn from_ref(state: &AppState) -> CoreState {
+        state.core.clone()
+    }
+}
+
 impl FromRef<ReadyAppState> for CoreState {
     fn from_ref(state: &ReadyAppState) -> CoreState {
         state.core.clone()
@@ -357,30 +371,12 @@ impl FromRef<ReadyAppState> for SetupState {
     }
 }
 
-/// Migration-period shim: the handlers that still take `State<AppState>` read the ready tree
-/// through it. It only clones `CoreState` and the `Arc`, so every service instance stays shared
-/// (`Arc::ptr_eq`), and it disappears with the last migrated handler.
-impl FromRef<ReadyAppState> for AppState {
-    fn from_ref(state: &ReadyAppState) -> AppState {
-        AppState {
-            core: state.core.clone(),
-            ready: Some(Arc::clone(&state.services)),
-        }
-    }
-}
-
-/// Read accessors for the business services.
-///
-/// They are the transitional seam of the `ReadyServices` split: the `require_service!` macro and
-/// the handler bodies that were not migrated yet keep asking `state.<field>`, but the slot lives
-/// in `ready` now. They answer `None` both for a not-ready state and for the feature-optional
-/// slots, which is exactly the pre-split `Option` semantics, so a handler keeps returning the same
-/// bare `503`. Handler-by-handler migration to `require_ready!` removes the remaining uses.
+/// Private service accessors for [`AppState`]'s startup and shutdown worker lifecycle methods.
 macro_rules! required_service_accessor {
     ($($field:ident -> $ty:ty),* $(,)?) => {
         $(
             #[doc = concat!("Reads `ReadyServices::", stringify!($field), "` when the state is ready.")]
-            pub(crate) fn $field(&self) -> Option<&$ty> {
+            fn $field(&self) -> Option<&$ty> {
                 self.ready.as_ref().map(|services| &services.$field)
             }
         )*
@@ -391,7 +387,7 @@ macro_rules! optional_service_accessor {
     ($($field:ident -> $ty:ty),* $(,)?) => {
         $(
             #[doc = concat!("Reads the feature-optional `ReadyServices::", stringify!($field), "`.")]
-            pub(crate) fn $field(&self) -> Option<&$ty> {
+            fn $field(&self) -> Option<&$ty> {
                 self.ready
                     .as_ref()
                     .and_then(|services| services.$field.as_ref())
@@ -405,23 +401,24 @@ impl AppState {
     ///
     /// The conversion is consuming and only clones the `Arc<ReadyServices>`, so the ready tree, the
     /// setup view derived from it and this façade keep observing one service table. A state without
-    /// the services (only `AppState::default()` in practice) keeps its whole self for the
+    /// the services (only `AppState::default()` in practice) keeps its [`CoreState`] for the
     /// not-ready compatibility tree.
     pub(crate) fn into_mode(self) -> AppMode {
         let database = self.core.database.clone();
         let services = self.ready.clone();
         let (Some(database), Some(services)) = (database, services) else {
-            return AppMode::NotReady(self);
+            return AppMode::NotReady(Box::new(self.core));
         };
-        AppMode::Ready(ReadyAppState {
+        AppMode::Ready(Box::new(ReadyAppState {
             core: self.core,
             database,
             services,
-        })
+        }))
     }
 
-    /// A ready view of this state for the few handlers that serve both router trees, or `None`
-    /// while the services are absent.
+    /// A ready view of this state for unit tests that build an [`AppState`] and exercise a
+    /// [`ReadyAppState`] helper directly.
+    #[cfg(test)]
     pub(crate) fn as_ready(&self) -> Option<ReadyAppState> {
         let database = self.core.database.clone()?;
         let services = self.ready.clone()?;
@@ -432,7 +429,7 @@ impl AppState {
         })
     }
 
-    /// Borrows the ready services for the `require_ready!` guard.
+    /// Borrows the ready services for the `Arc::ptr_eq` invariant tests.
     #[cfg(test)]
     pub(crate) fn ready_services(&self) -> Option<&Arc<ReadyServices>> {
         self.ready.as_ref()
@@ -449,10 +446,7 @@ impl AppState {
     }
 
     required_service_accessor! {
-        database_setup -> DatabaseSetupService,
-        setup -> SetupService,
         database_diagnostics -> DatabaseDiagnosticsService,
-        libraries -> LibraryService,
         metadata_reidentify -> MetadataReidentifyService,
         probe -> MediaProbeService,
         thumbnails -> ThumbnailService,
@@ -482,13 +476,6 @@ impl AppState {
     pub fn with_database(mut self, database: Database) -> Self {
         self.core.database = Some(database);
         self
-    }
-
-    /// Core-state accessor used by `require_service!(state.database)`.
-    ///
-    /// Every other core field is read through `Deref` because it is plain state, not a service.
-    pub(crate) fn database(&self) -> Option<&Database> {
-        self.core.database.as_ref()
     }
 
     pub async fn shutdown_background_workers(&self) {
@@ -998,13 +985,6 @@ impl AppState {
     pub fn with_setup_restart_delay(mut self, delay: std::time::Duration) -> Self {
         self.core.setup_restart_delay = Some(delay);
         self
-    }
-
-    /// Delay the setup handler waits (off the request path) before asking for the restart.
-    pub(crate) fn setup_restart_delay(&self) -> std::time::Duration {
-        self.core
-            .setup_restart_delay
-            .unwrap_or(DEFAULT_SETUP_RESTART_DELAY)
     }
 
     /// Replaces the STRM playback resolver; only valid for a ready state.

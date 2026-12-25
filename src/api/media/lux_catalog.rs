@@ -4,13 +4,10 @@ const LUX_SEARCH_ITEM_TYPES: [&str; 3] = ["MOVIE", "SERIES", "VIDEO"];
 const MAX_HOME_LATEST_LIBRARY_IDS: usize = 100;
 const HOME_LATEST_ITEMS_PER_LIBRARY: i64 = 12;
 
+// Unknown query parameters (such as the Web client's cache-busting `tag`) are intentionally
+// accepted and ignored because `deny_unknown_fields` is not set.
 #[derive(Deserialize, Default)]
 pub(in super::super) struct LuxImageQuery {
-    // Accepted and ignored: the Web client appends the stored image tag as a
-    // cache-busting query parameter, and the route always serves the current image.
-    #[allow(dead_code)]
-    #[serde(default)]
-    tag: Option<String>,
     #[serde(default)]
     pub(super) w: Option<String>,
 }

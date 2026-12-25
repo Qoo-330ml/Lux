@@ -1151,7 +1151,7 @@ mod dto_tests {
 
     #[test]
     fn emby_field_set_parses_case_insensitively_and_distinguishes_absent_from_explicit() {
-        use super::{EmbyField, EmbyFieldSet, emby_fields_include, emby_nfo_fields_requested};
+        use super::{EmbyField, EmbyFieldSet, emby_nfo_fields_requested};
 
         let all = EmbyFieldSet::parse(None);
         assert!(all.is_all());
@@ -1170,7 +1170,6 @@ mod dto_tests {
 
         assert!(emby_nfo_fields_requested(Some("Path,HomePageUrl")));
         assert!(!emby_nfo_fields_requested(Some("Path,CanDownload")));
-        assert!(emby_fields_include(Some("Foo,CustomField"), "customfield"));
     }
 }
 

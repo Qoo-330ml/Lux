@@ -404,9 +404,9 @@ pub(super) async fn current_emby_server_name(state: &CoreState) -> String {
     }
 }
 
-pub(super) async fn emby_public_system_info(State(state): State<AppState>) -> Json<Value> {
-    let startup_wizard_completed = match state.as_ready() {
-        Some(ready) => ready.setup().status().await.unwrap_or(false),
+pub(super) async fn emby_public_system_info(State(state): State<CoreState>) -> Json<Value> {
+    let startup_wizard_completed = match state.database() {
+        Some(database) => database.has_users().await.unwrap_or(false),
         None => false,
     };
     let server_name = current_emby_server_name(&state).await;

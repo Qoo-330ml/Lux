@@ -100,6 +100,8 @@ fn default_recursive_scan() -> bool {
     true
 }
 
+// Unknown fields (such as legacy `incrementalSchedule`) are intentionally accepted and ignored
+// because `deny_unknown_fields` is not set.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct UpdateLibraryRequest {
@@ -108,11 +110,6 @@ pub(crate) struct UpdateLibraryRequest {
     pub(crate) is_enabled: Option<bool>,
     pub(crate) realtime_watch_enabled: Option<bool>,
     pub(crate) realtime_metadata_auto_match_enabled: Option<bool>,
-    /// Accepted for legacy clients; realtime incremental scanning has no schedule, so this
-    /// request field is validated by the deserializer and then ignored.
-    #[allow(dead_code)]
-    #[serde(default, deserialize_with = "deserialize_optional_optional")]
-    pub(crate) incremental_schedule: Option<Option<String>>,
     #[serde(default, deserialize_with = "deserialize_optional_optional")]
     pub(crate) reconciliation_schedule: Option<Option<String>>,
     #[serde(default, deserialize_with = "deserialize_optional_optional")]

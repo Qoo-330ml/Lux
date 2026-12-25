@@ -814,20 +814,20 @@ fn default_state_dispatches_to_the_not_ready_mode() {
 async fn ready_mode_and_its_views_share_one_ready_services_instance()
 -> Result<(), Box<dyn std::error::Error>> {
     let (_temp, state) = ready_test_state().await?;
+    let facade = state.clone();
     let super::AppMode::Ready(ready) = state.into_mode() else {
         return Err("a state built by AppState::ready must dispatch to the ready tree".into());
     };
-    let setup = super::SetupState::from(ready.clone());
-    let compat: AppState = super::FromRef::from_ref(&ready);
-    let compat_services = compat.ready_services().ok_or("missing ready services")?;
+    let setup = super::SetupState::from((*ready).clone());
+    let facade_services = facade.ready_services().ok_or("missing ready services")?;
 
     assert!(std::sync::Arc::ptr_eq(
         ready.services(),
         setup.inner_services()
     ));
-    assert!(std::sync::Arc::ptr_eq(ready.services(), compat_services));
+    assert!(std::sync::Arc::ptr_eq(ready.services(), facade_services));
 
-    compat.shutdown_background_workers().await;
+    facade.shutdown_background_workers().await;
     Ok(())
 }
 

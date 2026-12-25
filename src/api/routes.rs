@@ -131,16 +131,25 @@ impl tower_http::compression::predicate::Predicate for CompressJsonResponses {
     }
 }
 
-/// Dispatches between the two router trees of the setup/ready split.
+/// Dispatches between the ready tree and the not-ready compatibility tree.
 ///
 /// The signature and the semantics of the compatibility façade stay: `tests/**` keeps calling
 /// `app()`/`app_with_state(AppState::default())` (not-ready compatibility tree) and
-/// `app_with_state(AppState::ready(..))` (ready tree). `src/main.rs` keeps calling
-/// `app_with_state(app_state)`, which is always ready, so the setup tree is not selected here yet.
+/// `app_with_state(AppState::ready(..))` (ready tree), and `src/main.rs` selects between
+/// `app_with_state` and `setup_app_with_state`.
 pub(super) fn app_with_state(state: AppState) -> Router {
     match state.into_mode() {
-        AppMode::Ready(ready) => ready_router(ready),
-        AppMode::NotReady(state) => not_ready_compat_router(state),
+        AppMode::Ready(ready) => ready_router(*ready),
+        AppMode::NotReady(core) => not_ready_compat_router(*core),
+    }
+}
+
+/// Dispatches a setup-mode state into the typed [`SetupState`] tree (or a core-only fallback
+/// when called with a state that lacks a database/services).
+pub(super) fn setup_app_with_state(state: AppState) -> Router {
+    match state.into_mode() {
+        AppMode::Ready(ready) => setup_router(SetupState::from(*ready)),
+        AppMode::NotReady(core) => not_ready_setup_router(*core),
     }
 }
 
@@ -152,7 +161,7 @@ fn ready_router(state: ReadyAppState) -> Router {
     let app = Router::new()
         .route("/logo.svg", get(web_logo))
         .merge(core_routes::<ReadyAppState>())
-        .merge(users::setup_routes())
+        .merge(users::setup_routes::<ReadyAppState>())
         .merge(users::api_routes())
         .merge(admin::api_routes())
         .merge(lux_api::api_routes())
@@ -169,23 +178,41 @@ fn ready_router(state: ReadyAppState) -> Router {
 /// The tree a server serves while no administrator exists: only what a setup wizard needs.
 ///
 /// Business routes are not registered, so they answer through the SPA fallback and the namespace
-/// middlewares like any unknown path (Lux JSON 404 envelope, bare Emby 404). The state is the same
-/// `AppState` the ready tree is built from; setup mode still builds every service (the first scan
-/// needs them), only the route table is smaller.
-pub(super) fn setup_router(state: AppState) -> Router {
-    let core = state.core.clone();
+/// middlewares like any unknown path (Lux JSON 404 envelope, bare Emby 404). Its state is
+/// [`SetupState`], which only exposes the setup wizard's services so a business handler
+/// (`State<ReadyAppState>`) cannot be mounted here by accident.
+fn setup_router(state: SetupState) -> Router {
+    let core = state.core().clone();
     let slots = RequestSlots::default();
     let (_emby_routes, emby_path_templates) = emby::api_routes();
     let app = Router::new()
         .route("/logo.svg", get(web_logo))
-        .merge(core_routes::<AppState>())
-        .merge(users::setup_routes())
+        .merge(core_routes::<SetupState>())
+        .merge(users::setup_routes::<SetupState>())
         .route("/api/v1/auth/me", get(users::setup_auth_me))
         .route("/System/Ping", get(emby_ping).post(emby_ping))
         .route("/System/Info/Public", get(emby_public_system_info))
-        .route("/Users/Public", get(emby_public_users))
+        .route("/Users/Public", get(emby_empty_public_users))
         .fallback_service(spa_service())
         .with_state(state);
+    let app = apply_common_layers(app, &core, slots);
+    case_insensitive_emby_router(app, emby_path_templates)
+}
+
+/// Core-only fallback if [`setup_app_with_state`] is ever called with a state that has neither a
+/// database nor services (e.g. `AppState::default()`).
+fn not_ready_setup_router(core: CoreState) -> Router {
+    let slots = RequestSlots::default();
+    let (_emby_routes, emby_path_templates) = emby::api_routes();
+    let app = Router::new()
+        .route("/logo.svg", get(web_logo))
+        .merge(core_routes::<CoreState>())
+        .route("/api/v1/auth/me", get(users::setup_auth_me))
+        .route("/System/Ping", get(emby_ping).post(emby_ping))
+        .route("/System/Info/Public", get(emby_public_system_info))
+        .route("/Users/Public", get(emby_empty_public_users))
+        .fallback_service(spa_service())
+        .with_state(core.clone());
     let app = apply_common_layers(app, &core, slots);
     case_insensitive_emby_router(app, emby_path_templates)
 }
@@ -198,8 +225,7 @@ pub(super) fn setup_router(state: AppState) -> Router {
 /// `docs/SETUP-READY-SPLIT-DESIGN.md` §9.2 are synthesised here; every other path falls through to
 /// the SPA fallback and the namespace middlewares exactly like before (Lux 404 envelope, bare Emby
 /// 404, HTML for client-side routes).
-fn not_ready_compat_router(state: AppState) -> Router {
-    let core = state.core.clone();
+fn not_ready_compat_router(core: CoreState) -> Router {
     let slots = RequestSlots::default();
     // The Emby path templates of the real tree: the case-insensitive wrapper normalises
     // `/items/x` to `/Items/x` before routing, exactly like the single pre-split tree did. Only the
@@ -209,13 +235,13 @@ fn not_ready_compat_router(state: AppState) -> Router {
     let app = Router::new()
         .route("/logo.svg", get(web_logo))
         // The three core probes are real handlers: they answer correctly without services.
-        .merge(core_routes::<AppState>())
+        .merge(core_routes::<CoreState>())
         // Emby's public discovery routes answer correctly without any service
-        // (`emby_ping` 200, `public/System/Info` with `StartupWizardCompleted: false`,
+        // (`emby_ping` 200, `System/Info/Public` with `StartupWizardCompleted: false`,
         // `Users/Public` an empty list), so the pre-split tree already served them unready.
         .route("/System/Ping", get(emby_ping).post(emby_ping))
         .route("/System/Info/Public", get(emby_public_system_info))
-        .route("/Users/Public", get(emby_public_users))
+        .route("/Users/Public", get(emby_empty_public_users))
         // Synthesised for the frozen tests only (§9.2 #3, #4, #5, #6).
         .route(
             "/api/v1/auth/sessions",
@@ -231,22 +257,20 @@ fn not_ready_compat_router(state: AppState) -> Router {
             get(not_ready_compat_bare_service_unavailable),
         )
         .fallback_service(spa_service())
-        .with_state(state);
+        .with_state(core.clone());
     let app = apply_common_layers(app, &core, slots);
     case_insensitive_emby_router(app, emby_path_templates)
 }
 
-/// The three routes both router trees mount: the liveness/readiness probes and the version.
+/// The three routes every router tree mounts: the liveness/readiness probes and the version.
 ///
-/// The handlers still take `State<AppState>`, so the only generic bound is `AppState: FromRef<S>`:
-/// the ready tree resolves it through the migration-period shim and the compatibility tree through
-/// `AppState` itself. When the closing batch switches these handlers to `State<CoreState>` the
-/// bound becomes `S: FromRef<CoreState>`, which is what lets the setup tree mount them too
-/// (docs/SETUP-READY-SPLIT-DESIGN.md §2.3).
+/// The handlers extract `State<CoreState>`, so `CoreState: FromRef<S>` lets `ready_router`
+/// (`ReadyAppState`), `setup_router` (`SetupState`), and the not-ready trees (`CoreState`) all
+/// mount the exact same routes.
 pub(super) fn core_routes<S>() -> Router<S>
 where
     S: Clone + Send + Sync + 'static,
-    AppState: FromRef<S>,
+    CoreState: FromRef<S>,
 {
     Router::new()
         .route("/health/live", get(users::live))
@@ -1455,12 +1479,41 @@ mod tests {
     /// The setup tree serves the wizard, the probes and the public Emby discovery, and nothing else.
     #[tokio::test]
     async fn setup_tree_serves_only_the_wizard_and_the_public_probes() {
-        let app = setup_router(AppState::default());
+        let temp = tempfile::tempdir().expect("temp dir");
+        let config = Config {
+            http_addr: "127.0.0.1:8097".parse().expect("socket addr"),
+            config_dir: temp.path().join("config"),
+        };
+        std::fs::create_dir_all(&config.config_dir).expect("config dir");
+        let database = Database::connect(&config).await.expect("connect sqlite");
+        let setup = SetupService::new(database.clone()).expect("setup service");
+        let auth = WebAuthService::new(database.clone()).expect("web auth");
+        let emby_auth = EmbyAuthService::new(database.clone()).expect("emby auth");
+        let state = AppState::ready(config, database, setup, auth, emby_auth);
+        let shutdown_state = state.clone();
+        let app = setup_app_with_state(state);
 
-        for path in ["/health/live", "/System/Ping"] {
+        for path in [
+            "/health/live",
+            "/health/ready",
+            "/api/v1/version",
+            "/api/v1/setup/status",
+            "/System/Ping",
+        ] {
             let response = send(app.clone(), test_request(Method::GET, path, &[])).await;
             assert_eq!(response.status(), StatusCode::OK, "{path}");
         }
+        let public_info = send(
+            app.clone(),
+            test_request(Method::GET, "/System/Info/Public", &[]),
+        )
+        .await;
+        assert_eq!(public_info.status(), StatusCode::OK);
+        assert_eq!(
+            json_body(public_info).await["StartupWizardCompleted"],
+            false
+        );
+
         let public_users = send(app.clone(), test_request(Method::GET, "/Users/Public", &[])).await;
         assert_eq!(public_users.status(), StatusCode::OK);
         assert_eq!(json_body(public_users).await, json!([]));
@@ -1487,6 +1540,8 @@ mod tests {
             let response = send(app.clone(), test_request(Method::GET, path, &[])).await;
             assert_eq!(response.status(), StatusCode::NOT_FOUND, "{path}");
         }
+
+        shutdown_state.shutdown_background_workers().await;
     }
 
     /// The six responses the frozen `tests/**` pin for `app()`/`AppState::default()`, byte for

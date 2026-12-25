@@ -695,16 +695,6 @@ pub(in super::super) fn emby_catalog_item_json_with_state_and_aspect_ratio(
     value
 }
 
-#[allow(dead_code)]
-pub(in super::super) fn apply_emby_nfo_details(
-    value: &mut Value,
-    item: &CatalogItem,
-    nfo: Option<&LocalNfoDetails>,
-    fields: Option<&str>,
-) {
-    apply_emby_nfo_details_with_field_set(value, item, nfo, EmbyFieldSet::parse(fields));
-}
-
 fn apply_emby_nfo_details_with_field_set(
     value: &mut Value,
     item: &CatalogItem,

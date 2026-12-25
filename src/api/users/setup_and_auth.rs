@@ -136,7 +136,7 @@ pub(in super::super) async fn login_background_custom_image(
     }
 }
 
-pub(in super::super) async fn ready(State(state): State<AppState>) -> (StatusCode, Json<Value>) {
+pub(in super::super) async fn ready(State(state): State<CoreState>) -> (StatusCode, Json<Value>) {
     let Some(database) = state.database() else {
         return (
             StatusCode::SERVICE_UNAVAILABLE,
@@ -189,7 +189,7 @@ pub(in super::super) async fn ready(State(state): State<AppState>) -> (StatusCod
     )
 }
 
-pub(in super::super) async fn version(State(state): State<AppState>) -> (StatusCode, Json<Value>) {
+pub(in super::super) async fn version(State(state): State<CoreState>) -> (StatusCode, Json<Value>) {
     let Some(database) = state.database() else {
         return (
             StatusCode::SERVICE_UNAVAILABLE,
@@ -214,16 +214,9 @@ pub(in super::super) async fn version(State(state): State<AppState>) -> (StatusC
 }
 
 pub(in super::super) async fn setup_status(
-    State(state): State<AppState>,
+    State(state): State<SetupState>,
 ) -> (StatusCode, Json<Value>) {
-    let Some(setup) = state.setup() else {
-        return (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(json!({ "status": "not_ready", "reason": "database_unavailable" })),
-        );
-    };
-
-    match setup.status().await {
+    match state.setup().status().await {
         Ok(initialized) => (StatusCode::OK, Json(json!({ "initialized": initialized }))),
         Err(_) => (
             StatusCode::SERVICE_UNAVAILABLE,
@@ -232,16 +225,8 @@ pub(in super::super) async fn setup_status(
     }
 }
 
-pub(in super::super) async fn setup_database_status(State(state): State<AppState>) -> Response {
-    let Some(database_setup) = state.database_setup() else {
-        return (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(json!({ "status": "not_ready", "reason": "database_unavailable" })),
-        )
-            .into_response();
-    };
-
-    match database_setup.status().await {
+pub(in super::super) async fn setup_database_status(State(state): State<SetupState>) -> Response {
+    match state.database_setup().status().await {
         Ok(status) => (
             StatusCode::OK,
             Json(json!({
@@ -320,22 +305,13 @@ pub(super) fn setup_remote_peer_rejected(headers: &HeaderMap) -> Response {
 
 pub(in super::super) async fn setup_database_test(
     headers: HeaderMap,
-    State(state): State<AppState>,
+    State(state): State<SetupState>,
     Json(request): Json<SetupDatabaseRequest>,
 ) -> Response {
     if !setup_endpoint_allows_peer(&headers) {
         return setup_remote_peer_rejected(&headers);
     }
-    let Some(setup) = state.setup() else {
-        return api_error(
-            &headers,
-            StatusCode::SERVICE_UNAVAILABLE,
-            lux::ApiErrorCode::DatabaseUnavailable,
-            "服务尚未就绪",
-        )
-        .into_response();
-    };
-    match setup.status().await {
+    match state.setup().status().await {
         Ok(false) => {}
         Ok(true) => {
             return api_error(
@@ -356,17 +332,8 @@ pub(in super::super) async fn setup_database_test(
             .into_response();
         }
     }
-    let Some(database_setup) = state.database_setup() else {
-        return api_error(
-            &headers,
-            StatusCode::SERVICE_UNAVAILABLE,
-            lux::ApiErrorCode::DatabaseUnavailable,
-            "服务尚未就绪",
-        )
-        .into_response();
-    };
     let configuration = request.into_configuration();
-    match database_setup.test(&configuration).await {
+    match state.database_setup().test(&configuration).await {
         Ok(()) => (
             StatusCode::OK,
             Json(json!({ "ok": true, "backend": configuration.backend() })),
@@ -378,22 +345,13 @@ pub(in super::super) async fn setup_database_test(
 
 pub(in super::super) async fn setup_database_select(
     headers: HeaderMap,
-    State(state): State<AppState>,
+    State(state): State<SetupState>,
     Json(request): Json<SetupDatabaseRequest>,
 ) -> Response {
     if !setup_endpoint_allows_peer(&headers) {
         return setup_remote_peer_rejected(&headers);
     }
-    let Some(setup) = state.setup() else {
-        return api_error(
-            &headers,
-            StatusCode::SERVICE_UNAVAILABLE,
-            lux::ApiErrorCode::DatabaseUnavailable,
-            "服务尚未就绪",
-        )
-        .into_response();
-    };
-    match setup.status().await {
+    match state.setup().status().await {
         Ok(true) => {
             return api_error(
                 &headers,
@@ -414,17 +372,8 @@ pub(in super::super) async fn setup_database_select(
             .into_response();
         }
     }
-    let Some(database_setup) = state.database_setup() else {
-        return api_error(
-            &headers,
-            StatusCode::SERVICE_UNAVAILABLE,
-            lux::ApiErrorCode::DatabaseUnavailable,
-            "服务尚未就绪",
-        )
-        .into_response();
-    };
     let configuration = request.into_configuration();
-    match database_setup.select(&configuration).await {
+    match state.database_setup().select(&configuration).await {
         Ok(result) => (
             StatusCode::OK,
             Json(json!({
@@ -440,7 +389,7 @@ pub(in super::super) async fn setup_database_select(
 
 pub(in super::super) async fn setup_database_restart(
     headers: HeaderMap,
-    State(state): State<AppState>,
+    State(state): State<SetupState>,
 ) -> Response {
     if !state.database_selection_required {
         return api_error(
@@ -452,16 +401,7 @@ pub(in super::super) async fn setup_database_restart(
         .into_response();
     }
 
-    let Some(setup) = state.setup() else {
-        return api_error(
-            &headers,
-            StatusCode::SERVICE_UNAVAILABLE,
-            lux::ApiErrorCode::DatabaseUnavailable,
-            "服务尚未就绪",
-        )
-        .into_response();
-    };
-    match setup.status().await {
+    match state.setup().status().await {
         Ok(false) => {}
         Ok(true) => {
             return api_error(
@@ -483,16 +423,7 @@ pub(in super::super) async fn setup_database_restart(
         }
     }
 
-    let Some(database_setup) = state.database_setup() else {
-        return api_error(
-            &headers,
-            StatusCode::SERVICE_UNAVAILABLE,
-            lux::ApiErrorCode::DatabaseUnavailable,
-            "服务尚未就绪",
-        )
-        .into_response();
-    };
-    let status = match database_setup.status().await {
+    let status = match state.database_setup().status().await {
         Ok(status) => status,
         Err(_) => {
             return api_error(
@@ -589,30 +520,13 @@ pub(super) fn default_setup_library_kind() -> String {
 
 pub(in super::super) async fn setup_complete(
     headers: HeaderMap,
-    State(state): State<AppState>,
+    State(state): State<SetupState>,
     Json(request): Json<SetupCompleteRequest>,
 ) -> Response {
-    let Some(setup) = state.setup() else {
-        return api_error(
-            &headers,
-            StatusCode::SERVICE_UNAVAILABLE,
-            lux::ApiErrorCode::DatabaseUnavailable,
-            "服务尚未就绪",
-        )
-        .into_response();
-    };
+    let setup = state.setup();
 
     if state.database_selection_required {
-        let Some(database_setup) = state.database_setup() else {
-            return api_error(
-                &headers,
-                StatusCode::SERVICE_UNAVAILABLE,
-                lux::ApiErrorCode::DatabaseUnavailable,
-                "服务尚未就绪",
-            )
-            .into_response();
-        };
-        match database_setup.status().await {
+        match state.database_setup().status().await {
             Ok(status) if !status.configured => {
                 return api_error(
                     &headers,
@@ -741,14 +655,12 @@ pub(in super::super) async fn setup_complete(
 /// The caller has already stored the administrator, so every error here is a partial success: the
 /// caller schedules the restart and answers the 4xx as before.
 pub(super) async fn setup_first_library(
-    state: &AppState,
+    state: &SetupState,
     headers: &HeaderMap,
     first_library: SetupFirstLibraryRequest,
     kind: LibraryKind,
 ) -> Result<Option<serde_json::Value>, Box<Response>> {
-    let Some(libraries) = state.libraries() else {
-        return Ok(None);
-    };
+    let libraries = state.libraries();
     let library = match libraries
         .create_library_with_scraper(
             &first_library.name,
@@ -777,10 +689,16 @@ pub(super) async fn setup_first_library(
             Err(error) => return Err(Box::new(library_error(headers, error))),
         }
     }
-    let scan_job = match state.as_ready() {
-        Some(ready) => spawn_library_scan(&ready, library.id).await,
-        None => Ok(None),
-    };
+    let scan_job = crate::application::admin_scan_jobs::start_library_scan(
+        state.scan_jobs(),
+        library.id,
+        crate::application::admin_scan_jobs::ScanWorkerServices {
+            probe: Some(state.probe().clone()),
+            metadata: Some(state.metadata_reidentify().clone()),
+            thumbnails: Some(state.thumbnails().clone()),
+        },
+    )
+    .await;
     let scan_job = match scan_job {
         Ok(job) => job,
         Err(error) => {
@@ -800,7 +718,7 @@ pub(super) async fn setup_first_library(
 /// Returns whether the restart was scheduled, which the `201` body reports as `restarting`. A
 /// missing handle is not an error: setup already succeeded, so the request only degrades to "no
 /// restart" (embedded states and older test fixtures inject no handle).
-pub(super) fn schedule_setup_restart(state: &AppState) -> bool {
+pub(super) fn schedule_setup_restart(state: &CoreState) -> bool {
     let Some(handle) = state.restart_handle.clone() else {
         tracing::warn!("setup completed without a restart handle");
         return false;

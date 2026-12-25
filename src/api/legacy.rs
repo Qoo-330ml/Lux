@@ -180,9 +180,7 @@ mod users;
 
 #[path = "state.rs"]
 mod state;
-#[cfg(test)]
-use state::SetupState;
-pub(crate) use state::{AppMode, ReadyAppState};
+pub(crate) use state::{AppMode, ReadyAppState, SetupState};
 pub use state::{AppState, CoreState, ReadyServices};
 
 #[path = "http_middleware.rs"]
@@ -216,7 +214,7 @@ pub fn app_with_state(state: AppState) -> Router {
 /// The router a server serves until its first administrator exists: the setup wizard routes and
 /// the public discovery probes, with every business route left unregistered.
 pub fn setup_app_with_state(state: AppState) -> Router {
-    routes::setup_router(state)
+    routes::setup_app_with_state(state)
 }
 
 async fn require_web_user(

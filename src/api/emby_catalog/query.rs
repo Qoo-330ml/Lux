@@ -544,19 +544,6 @@ impl EmbyFieldSet {
     }
 }
 
-#[allow(dead_code)]
-pub(in super::super) fn emby_fields_include(fields: Option<&str>, field: &str) -> bool {
-    if let Some(known) = EmbyField::from_name(field) {
-        return EmbyFieldSet::parse(fields).includes(known);
-    }
-    fields.is_none_or(|fields| {
-        fields
-            .split(',')
-            .map(str::trim)
-            .any(|value| value.eq_ignore_ascii_case(field))
-    })
-}
-
 /// Filmly sends `ShareLevel` as a capability hint on item detail requests. It
 /// is not a field selector, so discard it before applying the Emby field
 /// projection; if it is the only value, keep the normal full-detail response.

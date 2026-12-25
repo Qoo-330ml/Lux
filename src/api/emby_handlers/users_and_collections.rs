@@ -3,16 +3,11 @@ use super::*;
 pub(in super::super) async fn emby_ping(
     _headers: HeaderMap,
     Query(_query): Query<EmbyTokenQuery>,
-    State(_state): State<AppState>,
 ) -> Response {
     StatusCode::OK.into_response()
 }
 
-pub(in super::super) async fn emby_public_users(State(state): State<AppState>) -> Json<Value> {
-    let server_id = state.server_id.clone();
-    let Some(state) = state.as_ready() else {
-        return Json(json!([]));
-    };
+pub(in super::super) async fn emby_public_users(State(state): State<ReadyAppState>) -> Json<Value> {
     let server_name = current_emby_server_name(&state).await;
     let users = state.emby_auth().public_users().await.unwrap_or_default();
     let snapshots = emby_user_access_snapshots(&state, &users).await;
@@ -22,7 +17,7 @@ pub(in super::super) async fn emby_public_users(State(state): State<AppState>) -
             .map(|user| {
                 emby_user_json(
                     user,
-                    &server_id,
+                    &state.server_id,
                     &server_name,
                     emby_user_configuration_json(&[]),
                     snapshots.get(&user.id.to_string()),
@@ -30,6 +25,12 @@ pub(in super::super) async fn emby_public_users(State(state): State<AppState>) -
             })
             .collect(),
     ))
+}
+
+/// Fixed `GET /Users/Public` response for the setup and not-ready compatibility trees, where no
+/// users (or services) exist.
+pub(in super::super) async fn emby_empty_public_users() -> Json<Value> {
+    Json(json!([]))
 }
 
 pub(in super::super) async fn emby_users(

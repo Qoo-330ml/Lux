@@ -41,11 +41,13 @@ pub(super) use setup_and_auth::*;
 
 /// The setup wizard routes, mounted by both the ready tree and the setup tree.
 ///
-/// Their handlers answer from the shared `AppState` façade, which both trees can resolve.
+/// Their handlers extract `State<SetupState>`, which both `SetupState` (via the blanket
+/// `FromRef<T> for T`) and `ReadyAppState` (via `impl FromRef<ReadyAppState> for SetupState`)
+/// satisfy without exposing any other business services on the setup tree.
 pub(super) fn setup_routes<S>() -> Router<S>
 where
     S: Clone + Send + Sync + 'static,
-    AppState: FromRef<S>,
+    SetupState: FromRef<S>,
 {
     Router::new()
         .route("/api/v1/setup/status", get(users::setup_status))
