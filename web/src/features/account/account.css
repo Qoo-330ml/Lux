@@ -16,93 +16,102 @@
 /* Account settings */
 .lux-account-page { --lux-settings-line: var(--lux-hairline); --lux-account-settings-gap: clamp(28px, 5vw, 84px); }
 
-.lux-account-page-heading { display: flex; align-items: flex-end; justify-content: space-between; gap: 24px; margin-right: 0; margin-bottom: 42px; }
+.lux-account-page-heading { display: flex; align-items: flex-end; justify-content: space-between; gap: 24px; margin-right: 0; margin-bottom: 36px; }
 
-.lux-account-page-heading h1 { margin: 10px 0 8px; color: var(--lux-text); font-family: var(--lux-editorial-font-family); font-size: clamp(1.75rem, 3vw, 2.6rem); letter-spacing: -.075em; }
+.lux-account-page-heading h1 { margin: 8px 0 8px; color: var(--lux-text); font-family: var(--lux-editorial-font-family); font-size: clamp(1.75rem, 3vw, 2.6rem); font-weight: 760; letter-spacing: -.038em; line-height: 1.12; }
 
-.lux-account-page-heading p { margin: 0; color: var(--lux-muted); }
+.lux-account-page-heading p { margin: 0; color: var(--lux-muted); font-size: .92rem; line-height: 1.5; }
 
-.lux-account-sync-status { display: inline-flex; align-items: center; gap: 8px; padding: 8px 11px; border: 1px solid var(--lux-settings-line); border-radius: 999px; color: var(--lux-muted); background: var(--lux-canvas-card); font-size: .72rem; white-space: nowrap; }
+.lux-account-sync-status { display: inline-flex; align-items: center; gap: 8px; padding: 7px 14px; border: 1px solid var(--lux-glass-border); border-radius: 999px; color: var(--lux-muted); background: var(--lux-glass-surface); backdrop-filter: blur(16px) saturate(160%); -webkit-backdrop-filter: blur(16px) saturate(160%); font-size: .74rem; font-weight: 540; white-space: nowrap; }
 
-.lux-account-sync-status span { width: 6px; height: 6px; border-radius: 50%; background: #76d39a; box-shadow: 0 0 0 4px rgba(118,211,154,.1); }
+.lux-account-sync-status span { width: 7px; height: 7px; border-radius: 50%; background: var(--lux-status-success); box-shadow: 0 0 0 4px color-mix(in srgb, var(--lux-status-success) 18%, transparent); }
 
 .lux-account-settings-grid { display: grid; grid-template-columns: 220px minmax(0, 1fr); align-items: start; justify-content: stretch; gap: var(--lux-account-settings-gap); transform: none; }
 
-.lux-account-settings-sidebar { position: sticky; top: 32px; transform: none; }
+.lux-account-settings-sidebar { position: sticky; top: 88px; transform: none; }
 
-.lux-account-profile-card { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; align-items: center; gap: 9px; padding: 0 10px 26px; border-bottom: 1px solid var(--lux-settings-line); }
+.lux-account-profile-card { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; align-items: center; gap: 10px; padding: 14px; border: 1px solid var(--lux-hairline); border-radius: var(--lux-radius-lg); background: var(--lux-canvas-card); }
 
 .lux-account-profile-card strong, .lux-account-profile-card span { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
-.lux-account-profile-card strong { color: var(--lux-text); font-size: .86rem; }
+.lux-account-profile-card strong { color: var(--lux-text); font-size: .88rem; font-weight: 650; letter-spacing: -.015em; }
 
-.lux-account-profile-card span { margin-top: 4px; color: var(--lux-subtle); font-size: .7rem; }
+.lux-account-profile-card span { margin-top: 3px; color: var(--lux-subtle); font-size: .72rem; }
 
-.lux-account-logout-button { gap: 5px; min-width: 0; padding: 0 8px; font-size: .68rem; white-space: nowrap; }
+.lux-account-logout-button { gap: 5px; min-width: 0; padding: 0 10px; font-size: .7rem; white-space: nowrap; }
 
 .lux-account-logout-button svg { flex: 0 0 auto; }
 
-.lux-account-settings-nav { display: grid; gap: 4px; padding-top: 18px; }
+.lux-account-settings-nav { display: grid; gap: 4px; padding-top: 14px; }
 
-.lux-account-settings-nav a { display: flex; align-items: center; gap: 10px; min-height: 38px; padding: 0 var(--lux-control-padding-x); border-radius: 8px; color: var(--lux-muted); font-size: .78rem; transition: color .2s ease, background .2s ease; }
+.lux-account-settings-nav a { display: flex; align-items: center; gap: 10px; min-height: 40px; padding: 0 var(--lux-control-padding-x); border-radius: 10px; color: var(--lux-muted); font-size: .82rem; font-weight: 540; transition: color .18s ease, background .18s ease; }
 
 .lux-account-settings-nav a:hover, .lux-account-settings-nav a:focus-visible { color: var(--lux-text); background: var(--lux-surface-hover); }
 
-.lux-account-settings-nav a svg { color: var(--lux-subtle); }
+.lux-account-settings-nav a svg { color: var(--lux-subtle); transition: color .18s ease; }
+
+.lux-account-settings-nav a:hover svg, .lux-account-settings-nav a:focus-visible svg { color: var(--lux-accent); }
 
 .lux-account-settings-content { display: grid; gap: 20px; min-width: 0; }
 
 .lux-account-settings-section { overflow: hidden; border: 1px solid var(--lux-hairline); border-radius: var(--lux-radius-lg); background: var(--lux-canvas-card); }
 
-.lux-account-settings-section-heading { display: flex; align-items: center; gap: 12px; padding: 20px 22px; border-bottom: 1px solid var(--lux-settings-line); }
+.lux-account-settings-section-heading { display: flex; align-items: center; gap: 14px; padding: 20px 24px; border-bottom: 1px solid var(--lux-settings-line); }
 
-.lux-account-settings-section-heading h2 { margin: 5px 0 0; color: var(--lux-text); font-size: 1.15rem; letter-spacing: -.025em; }
+.lux-account-settings-section-heading h2 { margin: 3px 0 0; color: var(--lux-text); font-size: 1.16rem; font-weight: 720; letter-spacing: -.025em; }
 
-.lux-account-section-icon { display: grid; place-items: center; width: 34px; height: 34px; border: 1px solid color-mix(in srgb, var(--lux-accent) 28%, var(--lux-hairline)); border-radius: 10px; color: var(--lux-accent); background: color-mix(in srgb, var(--lux-accent) 12%, transparent); }
+.lux-account-section-icon { display: grid; place-items: center; width: 38px; height: 38px; border: 1px solid color-mix(in srgb, var(--lux-accent) 28%, var(--lux-hairline)); border-radius: 11px; color: var(--lux-accent); background: color-mix(in srgb, var(--lux-accent) 12%, transparent); }
 
-.lux-account-settings-section-body { padding: 4px 22px 22px; }
+.lux-account-settings-section-body { padding: 6px 24px 24px; }
 
-.lux-setting-row strong, .lux-setting-block-heading strong, .lux-setting-toggle-row strong, .lux-account-profile-editor strong { display: block; color: var(--lux-text); font-size: .84rem; font-weight: 600; }
+.lux-account-settings-section-body > .lux-setting-row + .lux-setting-row,
+.lux-account-settings-section-body > .lux-setting-row + .lux-setting-toggle-row,
+.lux-account-settings-section-body > .lux-setting-toggle-row + .lux-setting-row,
+.lux-account-settings-section-body > .lux-setting-toggle-row + .lux-setting-toggle-row,
+.lux-account-settings-section-body > .lux-setting-row + .lux-setting-block,
+.lux-account-settings-section-body > .lux-setting-toggle-row + .lux-setting-block { border-top: 1px solid var(--lux-hairline); }
 
-.lux-setting-row p, .lux-setting-block-heading p, .lux-setting-toggle-row small, .lux-account-profile-editor p { display: block; margin: 5px 0 0; color: var(--lux-muted); font-size: .74rem; line-height: 1.55; }
+.lux-setting-row strong, .lux-setting-block-heading strong, .lux-setting-toggle-row strong, .lux-account-profile-editor strong { display: block; color: var(--lux-text); font-size: .88rem; font-weight: 620; letter-spacing: -.012em; }
+
+.lux-setting-row p, .lux-setting-block-heading p, .lux-setting-toggle-row small, .lux-account-profile-editor p { display: block; margin: 4px 0 0; color: var(--lux-muted); font-size: .78rem; line-height: 1.55; }
 
 .lux-account-playback-threshold { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 8px; }
 
-.lux-account-playback-threshold > span { flex-basis: 100%; color: var(--lux-subtle); font-size: .7rem; text-align: right; }
+.lux-account-playback-threshold > span { flex-basis: 100%; color: var(--lux-subtle); font-size: .72rem; text-align: right; }
 
-.lux-account-library-list { display: grid; gap: 5px; margin-top: 15px; }
+.lux-account-library-list { display: grid; gap: 8px; margin-top: 16px; }
 
-.lux-account-library-row { display: grid; grid-template-columns: 18px 29px minmax(0,1fr) auto; align-items: center; gap: 10px; min-height: 57px; padding: 7px 8px; border: 1px solid transparent; border-radius: 9px; background: rgba(255,255,255,.035); cursor: grab; transition: border-color .2s ease, background .2s ease, transform .2s var(--lux-ease); }
+.lux-account-library-row { display: grid; grid-template-columns: 18px 32px minmax(0,1fr) auto; align-items: center; gap: 12px; min-height: 60px; padding: 9px 12px; border: 1px solid var(--lux-hairline); border-radius: 12px; background: var(--lux-surface-tint); cursor: grab; transition: border-color .18s ease, background .18s ease, transform .18s var(--lux-ease); }
 
 .lux-account-library-row:active { cursor: grabbing; }
 
-.lux-account-library-row:hover { border-color: var(--lux-settings-line); background: rgba(255,255,255,.065); transform: translateX(2px); }
+.lux-account-library-row:hover { border-color: var(--lux-line); background: var(--lux-surface-hover); transform: translateX(2px); }
 
-.lux-account-library-index { display: grid; place-items: center; width: 29px; height: 29px; border-radius: 7px; color: var(--lux-subtle); background: rgba(255,255,255,.07); font-size: .67rem; font-variant-numeric: tabular-nums; }
+.lux-account-library-index { display: grid; place-items: center; width: 30px; height: 30px; border-radius: 8px; color: var(--lux-muted); background: var(--lux-surface-tint-strong); font-size: .72rem; font-weight: 600; font-variant-numeric: tabular-nums; }
 
 .lux-account-library-copy { min-width: 0; }
 
 .lux-account-library-copy strong, .lux-account-library-copy span { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
-.lux-account-library-copy strong { color: var(--lux-text); font-size: .79rem; font-weight: 550; }
+.lux-account-library-copy strong { color: var(--lux-text); font-size: .84rem; font-weight: 600; }
 
-.lux-account-library-copy span { margin-top: 4px; color: var(--lux-subtle); font-size: .68rem; }
+.lux-account-library-copy span { margin-top: 3px; color: var(--lux-subtle); font-size: .72rem; }
 
-.lux-account-library-actions { display: flex; gap: 3px; }
+.lux-account-library-actions { display: flex; gap: 4px; }
 
-.lux-account-library-actions button { display: grid; place-items: center; width: 28px; height: 28px; padding: 0; border: 1px solid transparent; border-radius: 6px; color: var(--lux-muted); background: transparent; }
+.lux-account-library-actions button { display: grid; place-items: center; width: 30px; height: 30px; padding: 0; border: 1px solid transparent; border-radius: 8px; color: var(--lux-muted); background: transparent; transition: border-color .16s ease, background .16s ease, color .16s ease; }
 
-.lux-account-library-actions button:hover:not(:disabled), .lux-account-library-actions button:focus-visible { border-color: var(--lux-settings-line); color: var(--lux-text); background: rgba(255,255,255,.08); }
+.lux-account-library-actions button:hover:not(:disabled), .lux-account-library-actions button:focus-visible { border-color: var(--lux-hairline); color: var(--lux-text); background: var(--lux-surface-hover); }
 
 .lux-account-library-actions button:disabled { color: var(--lux-subtle); opacity: .35; }
 
-.lux-account-library-skeleton { height: 57px; border-radius: 9px; background: linear-gradient(100deg, rgba(255,255,255,.04) 25%, rgba(255,255,255,.09) 50%, rgba(255,255,255,.04) 75%); background-size: 200% 100%; animation: lux-shimmer 1.8s ease-in-out infinite; }
+.lux-account-library-skeleton { height: 60px; border-radius: 12px; background: linear-gradient(100deg, rgba(255,255,255,.04) 25%, rgba(255,255,255,.09) 50%, rgba(255,255,255,.04) 75%); background-size: 200% 100%; animation: lux-shimmer 1.8s ease-in-out infinite; }
 
-.lux-account-empty { margin-top: 15px; padding: 18px; border: 1px dashed var(--lux-settings-line); border-radius: 9px; color: var(--lux-muted); font-size: .76rem; text-align: center; }
+.lux-account-empty { margin-top: 16px; padding: 22px; border: 1px solid var(--lux-hairline); border-radius: 14px; color: var(--lux-muted); background: var(--lux-surface-tint); font-size: .8rem; text-align: center; }
 
-.lux-account-profile-editor { display: flex; align-items: center; gap: 15px; padding: 17px 0; }
+.lux-account-profile-editor { display: flex; align-items: center; gap: 16px; padding: 18px 0; }
 
-.lux-account-avatar-cropper { display: grid; grid-template-columns: 144px minmax(0, 1fr); align-items: center; gap: 16px; max-width: 570px; margin-top: 15px; padding: 12px; border: 1px solid var(--lux-settings-line); border-radius: 10px; background: rgba(255,255,255,.035); }
+.lux-account-avatar-cropper { display: grid; grid-template-columns: 144px minmax(0, 1fr); align-items: center; gap: 18px; max-width: 580px; margin-top: 14px; padding: 16px; border: 1px solid var(--lux-hairline); border-radius: 14px; background: var(--lux-surface-tint); }
 
 .lux-account-avatar-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
 
@@ -110,15 +119,24 @@
 
 .lux-account-form-grid { padding-top: 4px; }
 
-.lux-account-notice { margin: 12px 0 0; color: #f3c788; font-size: .72rem; line-height: 1.5; }
+.lux-account-notice { margin: 12px 0 0; color: var(--lux-status-warning); font-size: .76rem; line-height: 1.5; }
 
 @media (max-width: 720px) {
   .lux-account-avatar-cropper { grid-template-columns: minmax(0, 1fr); justify-items: center; }
 }
 
-html[data-lux-theme="light"] .lux-account-settings-section { box-shadow: 0 1px 3px rgba(24,24,34,.05); }
+html[data-lux-theme="light"] .lux-account-settings-section { box-shadow: 0 2px 10px rgba(0,0,0,.045); }
+html[data-lux-theme="light"] .lux-account-profile-card { box-shadow: 0 2px 10px rgba(0,0,0,.045); }
 
-html[data-lux-theme="light"] .lux-account-library-row:hover, html[data-lux-theme="light"] .lux-theme-options button:hover, html[data-lux-theme="light"] .lux-theme-options button.is-selected { background: rgba(28,28,34,.07); }
+html[data-lux-theme="light"] .lux-account-library-row:hover { background: rgba(0,0,0,.045); }
+
+html[data-lux-theme="light"] .lux-theme-options { background: rgba(118,118,128,.12); }
+
+html[data-lux-theme="light"] .lux-theme-options button:hover { color: var(--lux-text); }
+
+html[data-lux-theme="light"] .lux-theme-options button.is-selected { color: var(--lux-text); background: #ffffff; box-shadow: 0 2px 6px rgba(0,0,0,.1), 0 0 1px rgba(0,0,0,.08); }
+
+html[data-lux-theme="light"] .lux-setting-switch { background: rgba(120,120,128,.24); }
 
 @media (max-width: 900px) {
   .lux-account-settings-grid { grid-template-columns: 1fr; gap: 20px; transform: none; }
