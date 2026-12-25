@@ -835,8 +835,9 @@ async fn continue_watching_read_model_matches_the_legacy_query()
         ("resume-a-ep1", 0i64, 1, 0, 10),
         ("resume-a-ep2", 1_800_000_000, 0, 0, 20),
         ("resume-a-ep3", 1_800_000_000, 0, 1, 25),
-        // Watched longer ago than ep2 but with the higher episode number: the authoritative
-        // query prefers the higher episode inside one series, and the pointer must match.
+        // Watched longer ago than ep2 even though it has the higher episode number:
+        // the authoritative query prefers the more recently played episode inside one series,
+        // and the pointer must match.
         ("resume-a-ep4", 1_800_000_000, 0, 0, 5),
         ("resume-b-ep1", 0, 1, 0, 40),
         ("resume-movie", 2_520_000_000, 0, 0, 30),
@@ -888,7 +889,7 @@ async fn continue_watching_read_model_matches_the_legacy_query()
         vec![
             "resume-b-ep2".to_owned(),
             "resume-movie".to_owned(),
-            "resume-a-ep4".to_owned()
+            "resume-a-ep2".to_owned()
         ]
     );
     assert_eq!(legacy_total, 3);
