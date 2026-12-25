@@ -1,8 +1,8 @@
 use super::*;
 
-use crate::storage::StoredScanManifestDelta;
+use crate::application::job_runner::BoundedTaskPool;
 use crate::storage::{
-    ScanManifestRemovalCandidateQuery, StoredScanManifestDiffCandidate,
+    ScanManifestRemovalCandidateQuery, StoredScanManifestDelta, StoredScanManifestDiffCandidate,
     StoredScanManifestDirectory, StoredScanManifestRemovalCandidate,
 };
 
@@ -91,16 +91,11 @@ impl ManifestRemovalValidation {
     }
 }
 
-async fn join_manifest_delta_preparation(
-    tasks: &mut JoinSet<ManifestDeltaPreparation>,
+fn map_manifest_delta_join_result(
+    outcome: Result<ManifestDeltaPreparation, tokio::task::JoinError>,
     root_path: &Path,
 ) -> Result<ManifestDeltaPreparation, ScanJobError> {
-    tasks
-        .join_next()
-        .await
-        .ok_or_else(|| {
-            StorageError::Conflict("manifest preparation task set became empty".to_owned())
-        })?
+    outcome
         .map_err(|error| ScannerError::Io {
             path: root_path.to_owned(),
             source: std::io::Error::other(error.to_string()),
@@ -188,11 +183,12 @@ impl ScanJobService {
             if state != "COMPLETE" {
                 continue;
             }
-            let root_matches_snapshot = stat_manifest_root(PathBuf::from(&root.canonical_path))
-                .await
-                .is_ok_and(|observed| {
-                    manifest_root_identity_matches(expected_device, expected_inode, &observed)
-                });
+            let root_matches_snapshot = manifest_root_matches_identity(
+                PathBuf::from(&root.canonical_path),
+                expected_device,
+                expected_inode,
+            )
+            .await;
             if !root_matches_snapshot {
                 self.database
                     .mark_scan_manifest_root_unavailable(manifest_id, &root.id)
@@ -293,18 +289,26 @@ impl ScanJobService {
     ) -> Result<Option<ScanBatchReport>, ScanJobError> {
         if discovery_format_version != 3 {
             return self
-                .persist_legacy_scan_manifest_removals(
+                .persist_scan_manifest_removals_for_root_pages(
                     job,
                     manifest_id,
                     cancellation,
                     discovery_format_version,
+                    false,
                     page_size,
                 )
                 .await;
         }
         if lite_mode {
             return self
-                .persist_lite_scan_manifest_removals(job, manifest_id, cancellation, page_size)
+                .persist_scan_manifest_removals_for_root_pages(
+                    job,
+                    manifest_id,
+                    cancellation,
+                    3,
+                    false,
+                    page_size,
+                )
                 .await;
         }
         if let Some(report) = self
@@ -318,24 +322,6 @@ impl ScanJobService {
             manifest_id,
             cancellation,
             discovery_format_version,
-            page_size,
-        )
-        .await
-    }
-
-    async fn persist_lite_scan_manifest_removals(
-        &self,
-        job: &StoredScanJob,
-        manifest_id: &str,
-        cancellation: &AtomicBool,
-        page_size: i64,
-    ) -> Result<Option<ScanBatchReport>, ScanJobError> {
-        self.persist_scan_manifest_removals_for_root_pages(
-            job,
-            manifest_id,
-            cancellation,
-            3,
-            false,
             page_size,
         )
         .await
@@ -388,40 +374,22 @@ impl ScanJobService {
                     let Some(last_directory) = directories.last() else {
                         break;
                     };
-                    let mut after_relative_path: Option<String> = None;
-                    loop {
-                        if let Some(report) = self
-                            .manifest_diff_cancellation_report(&job.id, cancellation)
-                            .await?
-                        {
-                            return Ok(Some(report));
-                        }
-                        let removal_scope = ManifestRemovalScope {
-                            discovery_format_version: 3,
-                            uncovered_only: false,
-                            directories: Some(&directories),
-                        };
-                        let candidates = self
-                            .database
-                            .list_scan_manifest_removal_candidates_for_root(
-                                ScanManifestRemovalCandidateQuery {
-                                    manifest_id,
-                                    library_root_id: root_id,
-                                    discovery_format_version: removal_scope
-                                        .discovery_format_version,
-                                    uncovered_only: removal_scope.uncovered_only,
-                                    directories: removal_scope.directories,
-                                    after_relative_path: after_relative_path.as_deref(),
-                                    limit: page_size,
-                                },
-                            )
-                            .await?;
-                        let Some(last_candidate) = candidates.last() else {
-                            break;
-                        };
-                        self.insert_scan_manifest_removal_delta_page(manifest_id, &candidates)
-                            .await?;
-                        after_relative_path = Some(last_candidate.relative_path.clone());
+                    if let Some(report) = self
+                        .persist_scan_manifest_removals_for_root(
+                            job,
+                            manifest_id,
+                            cancellation,
+                            root_id,
+                            ManifestRemovalScope {
+                                discovery_format_version: 3,
+                                uncovered_only: false,
+                                directories: Some(&directories),
+                            },
+                            page_size,
+                        )
+                        .await?
+                    {
+                        return Ok(Some(report));
                     }
                     after_directory_path = Some(last_directory.relative_path.clone());
                 }
@@ -452,25 +420,6 @@ impl ScanJobService {
             cancellation,
             discovery_format_version,
             true,
-            page_size,
-        )
-        .await
-    }
-
-    async fn persist_legacy_scan_manifest_removals(
-        &self,
-        job: &StoredScanJob,
-        manifest_id: &str,
-        cancellation: &AtomicBool,
-        discovery_format_version: i64,
-        page_size: i64,
-    ) -> Result<Option<ScanBatchReport>, ScanJobError> {
-        self.persist_scan_manifest_removals_for_root_pages(
-            job,
-            manifest_id,
-            cancellation,
-            discovery_format_version,
-            false,
             page_size,
         )
         .await
@@ -827,11 +776,8 @@ impl ScanJobService {
             .await?;
         let root_is_same_object = match root_identity.as_ref() {
             Some((state, expected_device, expected_inode)) if state == "COMPLETE" => {
-                stat_manifest_root(root_path.clone())
+                manifest_root_matches_identity(root_path.clone(), *expected_device, *expected_inode)
                     .await
-                    .is_ok_and(|observed| {
-                        manifest_root_identity_matches(*expected_device, *expected_inode, &observed)
-                    })
             }
             _ => false,
         };
@@ -976,8 +922,7 @@ impl ScanJobService {
         let mut files = ManifestApplyPreparedFiles::default();
         let mut removal_candidates = Vec::new();
         let mut mixed_cache = MixedClassificationCache::default();
-        let preparation_concurrency = self.scanner.scan_concurrency.max(1);
-        let mut preparation_tasks: JoinSet<ManifestDeltaPreparation> = JoinSet::new();
+        let mut preparation_tasks = BoundedTaskPool::new(self.scanner.scan_concurrency);
         for delta in root_deltas {
             if cancellation.load(Ordering::Acquire) {
                 return Ok(ManifestApplyPreparationOutcome::Cancelled(
@@ -996,10 +941,8 @@ impl ScanJobService {
             let classification = self
                 .classify_manifest_delta(library_kind, &root_path, &path, &mut mixed_cache)
                 .await;
-            if preparation_tasks.len() >= preparation_concurrency {
-                let preparation =
-                    join_manifest_delta_preparation(&mut preparation_tasks, &root_path).await?;
-                files.record(preparation);
+            if let Some(preparation) = preparation_tasks.wait_for_slot().await {
+                files.record(map_manifest_delta_join_result(preparation, &root_path)?);
             }
             let scanner = self.scanner.clone();
             let root = root.clone();
@@ -1025,11 +968,7 @@ impl ScanJobService {
             });
         }
         while let Some(preparation) = preparation_tasks.join_next().await {
-            let preparation = preparation.map_err(|error| ScannerError::Io {
-                path: root_path.clone(),
-                source: std::io::Error::other(error.to_string()),
-            })?;
-            files.record(preparation);
+            files.record(map_manifest_delta_join_result(preparation, &root_path)?);
         }
         Ok(ManifestApplyPreparationOutcome::Prepared(
             ManifestApplyRootPreparation {
@@ -1088,11 +1027,12 @@ impl ScanJobService {
         expected_root_inode: Option<i64>,
         removal_candidates: &[StoredScanManifestDelta],
     ) -> Result<ManifestRemovalValidation, ScanJobError> {
-        let root_matches = stat_manifest_root(root_path.to_owned())
-            .await
-            .is_ok_and(|observed| {
-                manifest_root_identity_matches(expected_root_device, expected_root_inode, &observed)
-            });
+        let root_matches = manifest_root_matches_identity(
+            root_path.to_owned(),
+            expected_root_device,
+            expected_root_inode,
+        )
+        .await;
         let mut root_identity_lost = !root_matches;
         let mut removal_outcomes = Vec::with_capacity(removal_candidates.len());
         if !root_identity_lost {
@@ -1121,16 +1061,12 @@ impl ScanJobService {
             }
         }
         if !root_identity_lost {
-            root_identity_lost =
-                !stat_manifest_root(root_path.to_owned())
-                    .await
-                    .is_ok_and(|observed| {
-                        manifest_root_identity_matches(
-                            expected_root_device,
-                            expected_root_inode,
-                            &observed,
-                        )
-                    });
+            root_identity_lost = !manifest_root_matches_identity(
+                root_path.to_owned(),
+                expected_root_device,
+                expected_root_inode,
+            )
+            .await;
         }
         let decision = classify_manifest_removal_outcomes(&removal_outcomes);
         root_identity_lost |= decision.root_identity_lost;
@@ -1290,16 +1226,12 @@ impl ScanJobService {
             for root in pending_roots {
                 if root.has_stage_rows {
                     let root_path = PathBuf::from(&root.canonical_path);
-                    let root_matches =
-                        stat_manifest_root(root_path.clone())
-                            .await
-                            .is_ok_and(|observed| {
-                                manifest_root_identity_matches(
-                                    root.expected_device,
-                                    root.expected_inode,
-                                    &observed,
-                                )
-                            });
+                    let root_matches = manifest_root_matches_identity(
+                        root_path.clone(),
+                        root.expected_device,
+                        root.expected_inode,
+                    )
+                    .await;
                     if !root_matches {
                         self.database
                             .mark_scan_manifest_root_unavailable(
@@ -1420,36 +1352,11 @@ impl ScanJobService {
                 .database
                 .summarize_applied_scan_manifest_deltas(manifest_id)
                 .await?;
-            if delta_counts.removed > 0 {
-                let since = completed_job
-                    .started_at
-                    .unwrap_or(completed_job.created_at)
-                    .saturating_sub(1);
-                let sample_titles = if self.webhooks.is_some() {
-                    self.database
-                        .list_recent_library_removed_titles(&completed_job.library_id, since, 10)
-                        .await
-                        .unwrap_or_default()
-                } else {
-                    Vec::new()
-                };
-                let mut extra = json!({
-                    "removedCount": delta_counts.removed,
-                    "removedSource": "SCAN",
-                });
-                if !sample_titles.is_empty()
-                    && let Some(object) = extra.as_object_mut()
-                {
-                    object.insert("sampleTitles".to_owned(), json!(sample_titles));
-                }
-                self.publish_webhook_event_with_data(
-                    completed_job,
-                    WebhookEventType::MediaRemoved,
-                    None,
-                    extra,
-                )
-                .await;
-            }
+            self.publish_media_removed_event(
+                completed_job,
+                usize::try_from(delta_counts.removed).unwrap_or(0),
+            )
+            .await;
             self.publish_webhook_event_with_data(
                 completed_job,
                 WebhookEventType::ScanCompleted,

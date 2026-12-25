@@ -1,10 +1,25 @@
 use super::super::library::{
-    MoviePreparationTask, ReconciliationFingerprintTask, ReconciliationRegularGroupTask,
-    ReconciliationRegularTask, ReconciliationRegularWork, ReconciliationScanWork,
-    collect_reconciliation_fingerprint_task, collect_reconciliation_regular_group_task,
-    collect_reconciliation_regular_task, join_movie_preparation, reconciliation_regular_group_key,
+    ReconciliationRegularWork, ReconciliationScanWork, reconciliation_regular_group_key,
+    unwrap_scanner_task,
 };
 use super::*;
+use crate::application::job_runner::BoundedTaskPool;
+
+type MoviePreparationOutput = (
+    usize,
+    String,
+    StoredReconciliationScanEntry,
+    Option<NewMovieFile>,
+);
+type MoviePreparationJoinOutcome =
+    Result<Result<MoviePreparationOutput, ScannerError>, tokio::task::JoinError>;
+
+struct ReconciliationSidecarTargetMaps<'a> {
+    existing_entries_by_root: &'a HashMap<String, HashMap<String, StoredFilesystemEntry>>,
+    file_change_events_by_root: &'a mut HashMap<String, Vec<(String, String)>>,
+    changed_sidecar_paths_by_root: &'a mut HashMap<String, Vec<String>>,
+    quick_seen_entry_ids: &'a mut HashMap<String, Vec<String>>,
+}
 
 #[derive(Default)]
 struct ReconciliationFileBatchState {
@@ -580,42 +595,39 @@ impl ScanJobService {
         Ok(None)
     }
 
-    async fn discard_unavailable_reconciliation_root(
+    async fn discard_unavailable_reconciliation_root_entries(
         &self,
-        job: &StoredScanJob,
-        root: &StoredLibraryRoot,
-        state: &mut ReconciliationFileBatchState,
+        job_id: &str,
+        root_id: &str,
         already_processed: usize,
+        next_count: &mut i64,
+        processed: &mut usize,
     ) -> Result<(), ScanJobError> {
-        state.regular_works.retain(|work| work.root.id != root.id);
-        state.new_works_by_root.remove(&root.id);
         self.database
-            .update_library_root_availability(&root.id, false)
+            .update_library_root_availability(root_id, false)
             .await?;
         let discarded = self
             .database
-            .discard_reconciliation_root_entries(&job.id, &root.id)
+            .discard_reconciliation_root_entries(job_id, root_id)
             .await?
             .saturating_sub(i64::try_from(already_processed).unwrap_or(i64::MAX));
-        state.next_count = state.next_count.saturating_add(discarded);
-        state.processed = state
-            .processed
-            .saturating_add(usize::try_from(discarded).unwrap_or(usize::MAX));
+        *next_count = next_count.saturating_add(discarded);
+        *processed = processed.saturating_add(usize::try_from(discarded).unwrap_or(usize::MAX));
         self.database
-            .update_scan_job_progress(&job.id, None, state.next_count)
+            .update_scan_job_progress(job_id, None, *next_count)
             .await?;
         Ok(())
     }
 
-    async fn process_reconciliation_sidecar(
+    async fn record_reconciliation_sidecar_scan(
         &self,
         job: &StoredScanJob,
         root: &StoredLibraryRoot,
         entry: &StoredReconciliationScanEntry,
         path: &Path,
-        state: &mut ReconciliationFileBatchState,
+        maps: ReconciliationSidecarTargetMaps<'_>,
     ) -> Result<(), ScanJobError> {
-        let existing_entries = state
+        let existing_entries = maps
             .existing_entries_by_root
             .get(&root.id)
             .ok_or(ScanJobError::LibraryNotFound)?;
@@ -643,25 +655,65 @@ impl ScanJobService {
                 } else {
                     "ADD"
                 };
-                state
-                    .file_change_events_by_root
+                maps.file_change_events_by_root
                     .entry(root.id.clone())
                     .or_default()
                     .push((entry.relative_path.clone(), change_kind.to_owned()));
             } else {
-                state
-                    .changed_sidecar_paths_by_root
+                maps.changed_sidecar_paths_by_root
                     .entry(root.id.clone())
                     .or_default()
                     .push(entry.relative_path.clone());
             }
         } else {
-            state
-                .quick_seen_entry_ids
+            maps.quick_seen_entry_ids
                 .entry(root.id.clone())
                 .or_default()
                 .push(entry_id);
         }
+        Ok(())
+    }
+
+    async fn discard_unavailable_reconciliation_root(
+        &self,
+        job: &StoredScanJob,
+        root: &StoredLibraryRoot,
+        state: &mut ReconciliationFileBatchState,
+        already_processed: usize,
+    ) -> Result<(), ScanJobError> {
+        state.regular_works.retain(|work| work.root.id != root.id);
+        state.new_works_by_root.remove(&root.id);
+        self.discard_unavailable_reconciliation_root_entries(
+            &job.id,
+            &root.id,
+            already_processed,
+            &mut state.next_count,
+            &mut state.processed,
+        )
+        .await
+    }
+
+    async fn process_reconciliation_sidecar(
+        &self,
+        job: &StoredScanJob,
+        root: &StoredLibraryRoot,
+        entry: &StoredReconciliationScanEntry,
+        path: &Path,
+        state: &mut ReconciliationFileBatchState,
+    ) -> Result<(), ScanJobError> {
+        self.record_reconciliation_sidecar_scan(
+            job,
+            root,
+            entry,
+            path,
+            ReconciliationSidecarTargetMaps {
+                existing_entries_by_root: &state.existing_entries_by_root,
+                file_change_events_by_root: &mut state.file_change_events_by_root,
+                changed_sidecar_paths_by_root: &mut state.changed_sidecar_paths_by_root,
+                quick_seen_entry_ids: &mut state.quick_seen_entry_ids,
+            },
+        )
+        .await?;
         state.next_count = state.next_count.saturating_add(1);
         state.processed = state.processed.saturating_add(1);
         state.completed_entries.push(entry.clone());
@@ -811,26 +863,31 @@ impl ScanJobService {
         library_kind: &str,
         cancellation: &AtomicBool,
     ) -> Result<Option<ScanBatchReport>, ScanJobError> {
-        let mut tasks: JoinSet<ReconciliationRegularTask> = JoinSet::new();
+        let mut tasks = BoundedTaskPool::new(concurrency);
         let mut results = (0..regular_works.len()).map(|_| None).collect::<Vec<_>>();
         for (index, work) in regular_works.iter().enumerate() {
             if cancellation.load(Ordering::Acquire) {
-                tasks.abort_all();
+                drop(tasks);
                 return self.cancel_running_job(&job.id).await.map(Some);
             }
-            while tasks.len() >= concurrency {
-                if let Err(error) =
-                    collect_reconciliation_regular_task(&mut tasks, &mut results).await
-                {
-                    return self
-                        .fail_reconciliation_job(
-                            job,
-                            error,
-                            &state.completed_entries,
-                            state.next_count,
-                        )
-                        .await
-                        .map(Some);
+            if let Some(outcome) = tasks.wait_for_slot().await {
+                match unwrap_scanner_task(outcome, "<reconciliation-regular-task>") {
+                    Ok((done_index, report)) => {
+                        if let Some(slot) = results.get_mut(done_index) {
+                            *slot = Some(report);
+                        }
+                    }
+                    Err(error) => {
+                        return self
+                            .fail_reconciliation_job(
+                                job,
+                                error,
+                                &state.completed_entries,
+                                state.next_count,
+                            )
+                            .await
+                            .map(Some);
+                    }
                 }
             }
             let scanner = self.scanner.clone();
@@ -891,13 +948,24 @@ impl ScanJobService {
                 Ok((index, report))
             });
         }
-        while !tasks.is_empty() {
-            if let Err(error) = collect_reconciliation_regular_task(&mut tasks, &mut results).await
-            {
-                return self
-                    .fail_reconciliation_job(job, error, &state.completed_entries, state.next_count)
-                    .await
-                    .map(Some);
+        while let Some(outcome) = tasks.join_next().await {
+            match unwrap_scanner_task(outcome, "<reconciliation-regular-task>") {
+                Ok((done_index, report)) => {
+                    if let Some(slot) = results.get_mut(done_index) {
+                        *slot = Some(report);
+                    }
+                }
+                Err(error) => {
+                    return self
+                        .fail_reconciliation_job(
+                            job,
+                            error,
+                            &state.completed_entries,
+                            state.next_count,
+                        )
+                        .await
+                        .map(Some);
+                }
             }
         }
         if cancellation.load(Ordering::Acquire) {
@@ -1202,36 +1270,8 @@ impl ScanJobService {
             .await;
         let completed_job = self.database.find_scan_job(&job.id).await?;
         if let Some(completed_job) = completed_job.as_ref() {
-            if removed_count > 0 {
-                let since = completed_job
-                    .started_at
-                    .unwrap_or(completed_job.created_at)
-                    .saturating_sub(1);
-                let sample_titles = if self.webhooks.is_some() {
-                    self.database
-                        .list_recent_library_removed_titles(&completed_job.library_id, since, 10)
-                        .await
-                        .unwrap_or_default()
-                } else {
-                    Vec::new()
-                };
-                let mut extra = json!({
-                    "removedCount": removed_count,
-                    "removedSource": "SCAN",
-                });
-                if !sample_titles.is_empty()
-                    && let Some(object) = extra.as_object_mut()
-                {
-                    object.insert("sampleTitles".to_owned(), json!(sample_titles));
-                }
-                self.publish_webhook_event_with_data(
-                    completed_job,
-                    WebhookEventType::MediaRemoved,
-                    None,
-                    extra,
-                )
+            self.publish_media_removed_event(completed_job, removed_count)
                 .await;
-            }
             self.publish_webhook_event_with_data(
                 completed_job,
                 WebhookEventType::ScanCompleted,
@@ -1257,7 +1297,7 @@ impl ScanJobService {
         concurrency: usize,
     ) -> Result<Vec<Option<(String, ScanReport)>>, ScannerError> {
         let mut results = (0..batch.len()).map(|_| None).collect::<Vec<_>>();
-        let mut tasks: JoinSet<ReconciliationFingerprintTask> = JoinSet::new();
+        let mut tasks = BoundedTaskPool::new(concurrency);
         for (index, entry) in batch.iter().enumerate() {
             let Some(root) = roots.iter().find(|root| root.id == entry.library_root_id) else {
                 continue;
@@ -1273,8 +1313,12 @@ impl ScanJobService {
             else {
                 continue;
             };
-            while tasks.len() >= concurrency.max(1) {
-                collect_reconciliation_fingerprint_task(&mut tasks, &mut results).await?;
+            if let Some(outcome) = tasks.wait_for_slot().await {
+                let (done_index, result) =
+                    unwrap_scanner_task(outcome, "<reconciliation-fingerprint-task>")?;
+                if let Some(slot) = results.get_mut(done_index) {
+                    *slot = result;
+                }
             }
             let scanner = self.scanner.clone();
             let root_path = PathBuf::from(&root.canonical_path);
@@ -1290,8 +1334,12 @@ impl ScanJobService {
                 Ok((index, result))
             });
         }
-        while !tasks.is_empty() {
-            collect_reconciliation_fingerprint_task(&mut tasks, &mut results).await?;
+        while let Some(outcome) = tasks.join_next().await {
+            let (done_index, result) =
+                unwrap_scanner_task(outcome, "<reconciliation-fingerprint-task>")?;
+            if let Some(slot) = results.get_mut(done_index) {
+                *slot = result;
+            }
         }
         Ok(results)
     }
@@ -1486,22 +1534,14 @@ impl ScanJobService {
         state: &mut MovieReconciliationFileBatchState,
         already_processed: usize,
     ) -> Result<(), ScanJobError> {
-        self.database
-            .update_library_root_availability(&root.id, false)
-            .await?;
-        let discarded = self
-            .database
-            .discard_reconciliation_root_entries(&job.id, &root.id)
-            .await?
-            .saturating_sub(i64::try_from(already_processed).unwrap_or(i64::MAX));
-        state.next_count = state.next_count.saturating_add(discarded);
-        state.processed = state
-            .processed
-            .saturating_add(usize::try_from(discarded).unwrap_or(usize::MAX));
-        self.database
-            .update_scan_job_progress(&job.id, None, state.next_count)
-            .await?;
-        Ok(())
+        self.discard_unavailable_reconciliation_root_entries(
+            &job.id,
+            &root.id,
+            already_processed,
+            &mut state.next_count,
+            &mut state.processed,
+        )
+        .await
     }
 
     async fn process_movie_reconciliation_sidecar(
@@ -1513,53 +1553,19 @@ impl ScanJobService {
         index: usize,
         state: &mut MovieReconciliationFileBatchState,
     ) -> Result<(), ScanJobError> {
-        let existing_entries = state
-            .existing_entries_by_root
-            .get(&root.id)
-            .ok_or(ScanJobError::LibraryNotFound)?;
-        let (entry_id, changed) = self
-            .scanner
-            .scan_sidecar_file(
-                root,
-                Path::new(&root.canonical_path),
-                path,
-                existing_entries,
-                &job.generation,
-            )
-            .await?;
-        let target_needs_recovery = existing_entries
-            .get(&entry.relative_path)
-            .is_some_and(|existing| existing.last_seen_generation == job.generation);
-        if changed || target_needs_recovery {
-            if super::super::library::is_file_change_only_sidecar(path) {
-                let change_kind = if target_needs_recovery
-                    || existing_entries
-                        .get(&entry.relative_path)
-                        .is_some_and(|existing| !existing.is_missing)
-                {
-                    "CHANGE"
-                } else {
-                    "ADD"
-                };
-                state
-                    .file_change_events_by_root
-                    .entry(root.id.clone())
-                    .or_default()
-                    .push((entry.relative_path.clone(), change_kind.to_owned()));
-            } else {
-                state
-                    .changed_sidecar_paths_by_root
-                    .entry(root.id.clone())
-                    .or_default()
-                    .push(entry.relative_path.clone());
-            }
-        } else {
-            state
-                .quick_seen_entry_ids
-                .entry(root.id.clone())
-                .or_default()
-                .push(entry_id);
-        }
+        self.record_reconciliation_sidecar_scan(
+            job,
+            root,
+            entry,
+            path,
+            ReconciliationSidecarTargetMaps {
+                existing_entries_by_root: &state.existing_entries_by_root,
+                file_change_events_by_root: &mut state.file_change_events_by_root,
+                changed_sidecar_paths_by_root: &mut state.changed_sidecar_paths_by_root,
+                quick_seen_entry_ids: &mut state.quick_seen_entry_ids,
+            },
+        )
+        .await?;
         state.next_count = state.next_count.saturating_add(1);
         state.processed = state.processed.saturating_add(1);
         state.completed_entries.push((index, entry.clone()));
@@ -1595,28 +1601,35 @@ impl ScanJobService {
             });
             grouped_works[group_index].push((regular_index, work, inferred_suffix));
         }
-        let mut tasks: JoinSet<ReconciliationRegularGroupTask> = JoinSet::new();
+        let mut tasks = BoundedTaskPool::new(concurrency);
         let mut results = (0..state.regular_works.len())
             .map(|_| None)
             .collect::<Vec<_>>();
         for group in grouped_works {
             if cancellation.load(Ordering::Acquire) {
-                tasks.abort_all();
+                drop(tasks);
                 return self.cancel_running_job(&job.id).await.map(Some);
             }
-            while tasks.len() >= concurrency {
-                if let Err(error) =
-                    collect_reconciliation_regular_group_task(&mut tasks, &mut results).await
-                {
-                    return self
-                        .fail_reconciliation_job(
-                            job,
-                            error,
-                            &state.completed_entry_snapshot(),
-                            state.next_count,
-                        )
-                        .await
-                        .map(Some);
+            if let Some(outcome) = tasks.wait_for_slot().await {
+                match unwrap_scanner_task(outcome, "<reconciliation-regular-group-task>") {
+                    Ok(reports) => {
+                        for (done_index, report) in reports {
+                            if let Some(slot) = results.get_mut(done_index) {
+                                *slot = Some(report);
+                            }
+                        }
+                    }
+                    Err(error) => {
+                        return self
+                            .fail_reconciliation_job(
+                                job,
+                                error,
+                                &state.completed_entry_snapshot(),
+                                state.next_count,
+                            )
+                            .await
+                            .map(Some);
+                    }
                 }
             }
             let scanner = self.scanner.clone();
@@ -1642,19 +1655,26 @@ impl ScanJobService {
                 Ok(reports)
             });
         }
-        while !tasks.is_empty() {
-            if let Err(error) =
-                collect_reconciliation_regular_group_task(&mut tasks, &mut results).await
-            {
-                return self
-                    .fail_reconciliation_job(
-                        job,
-                        error,
-                        &state.completed_entry_snapshot(),
-                        state.next_count,
-                    )
-                    .await
-                    .map(Some);
+        while let Some(outcome) = tasks.join_next().await {
+            match unwrap_scanner_task(outcome, "<reconciliation-regular-group-task>") {
+                Ok(reports) => {
+                    for (done_index, report) in reports {
+                        if let Some(slot) = results.get_mut(done_index) {
+                            *slot = Some(report);
+                        }
+                    }
+                }
+                Err(error) => {
+                    return self
+                        .fail_reconciliation_job(
+                            job,
+                            error,
+                            &state.completed_entry_snapshot(),
+                            state.next_count,
+                        )
+                        .await
+                        .map(Some);
+                }
             }
         }
         if cancellation.load(Ordering::Acquire) {
@@ -1682,76 +1702,61 @@ impl ScanJobService {
         concurrency: usize,
         cancellation: &AtomicBool,
     ) -> Result<Option<ScanBatchReport>, ScanJobError> {
-        let mut tasks: JoinSet<MoviePreparationTask> = JoinSet::new();
-        let mut active_tasks = 0_usize;
+        let mut tasks = BoundedTaskPool::new(concurrency);
         for (index, root_id, root_path, path, entry) in std::mem::take(&mut state.new_files) {
             if cancellation.load(Ordering::Acquire) {
-                tasks.abort_all();
+                drop(tasks);
                 return self.cancel_running_job(&job.id).await.map(Some);
             }
-            if active_tasks >= concurrency {
-                if let Some(report) = self
-                    .collect_movie_reconciliation_preparation(
-                        job,
-                        state,
-                        &mut tasks,
-                        &mut active_tasks,
-                        cancellation,
-                    )
+            if let Some(outcome) = tasks.wait_for_slot().await
+                && let Some(report) = self
+                    .record_movie_reconciliation_preparation(job, state, outcome, cancellation)
                     .await?
-                {
-                    return Ok(Some(report));
-                }
+            {
+                drop(tasks);
+                return Ok(Some(report));
             }
             let scanner = self.scanner.clone();
             tasks.spawn(async move {
                 let prepared = scanner.prepare_new_movie_file(&root_path, &path).await?;
                 Ok((index, root_id, entry, prepared))
             });
-            active_tasks = active_tasks.saturating_add(1);
         }
-        while active_tasks > 0 {
+        while let Some(outcome) = tasks.join_next().await {
             if let Some(report) = self
-                .collect_movie_reconciliation_preparation(
-                    job,
-                    state,
-                    &mut tasks,
-                    &mut active_tasks,
-                    cancellation,
-                )
+                .record_movie_reconciliation_preparation(job, state, outcome, cancellation)
                 .await?
             {
+                drop(tasks);
                 return Ok(Some(report));
             }
         }
         Ok(None)
     }
 
-    async fn collect_movie_reconciliation_preparation(
+    async fn record_movie_reconciliation_preparation(
         &self,
         job: &StoredScanJob,
         state: &mut MovieReconciliationFileBatchState,
-        tasks: &mut JoinSet<MoviePreparationTask>,
-        active_tasks: &mut usize,
+        outcome: MoviePreparationJoinOutcome,
         cancellation: &AtomicBool,
     ) -> Result<Option<ScanBatchReport>, ScanJobError> {
-        let (index, root_id, entry, file) = match join_movie_preparation(tasks).await {
-            Ok(result) => result,
-            Err(error) => {
-                return self
-                    .fail_reconciliation_job(
-                        job,
-                        error,
-                        &state.completed_entry_snapshot(),
-                        state.next_count,
-                    )
-                    .await
-                    .map(Some);
-            }
-        };
-        *active_tasks = active_tasks.saturating_sub(1);
+        let (index, root_id, entry, file) =
+            match unwrap_scanner_task(outcome, "<scan-preparation-task>") {
+                Ok(result) => result,
+                Err(error) => {
+                    return self
+                        .fail_reconciliation_job(
+                            job,
+                            error,
+                            &state.completed_entry_snapshot(),
+                            state.next_count,
+                        )
+                        .await
+                        .map(Some);
+                }
+            };
         if cancellation.load(Ordering::Acquire) {
-            tasks.abort_all();
             return self.cancel_running_job(&job.id).await.map(Some);
         }
         if let Some(file) = file {
@@ -1889,31 +1894,8 @@ impl ScanJobService {
         if scanner_error_sqlite_lock_code(&error).is_some() {
             return Err(error.into());
         }
-        let error_code = error.code();
-        self.database
-            .finish_scan_manifest(&job.id, "FAILED")
+        self.mark_scan_job_failed(job, error.code(), &error.to_string())
             .await?;
-        if let Some(manifest) = self.database.get_scan_manifest_by_job(&job.id).await? {
-            self.clear_lite_manifest_discovery_session(&manifest.id);
-        }
-        self.database
-            .finish_scan_job(&job.id, "FAILED", Some(&error.to_string()))
-            .await?;
-        if job.scan_phase != "POSTPROCESSING"
-            && let Some(home) = &self.home
-        {
-            home.invalidate_scan_batch().await;
-        }
-        self.record_event(&job.id, "ERROR", error_code, "扫描任务失败", "{}")
-            .await;
-        let failed_job = self.database.find_scan_job(&job.id).await?;
-        self.publish_webhook_event(
-            failed_job.as_ref().unwrap_or(job),
-            WebhookEventType::ScanFailed,
-            Some(error_code),
-        )
-        .await;
-        self.clear_cancellation_flag(&job.id);
         Err(error.into())
     }
 }

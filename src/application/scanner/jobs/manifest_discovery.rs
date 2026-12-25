@@ -1,7 +1,162 @@
 use super::*;
-use crate::application::background_work::{
-    BackgroundWorkStage, acquire_process_background_work, run_process_background_blocking,
+use crate::application::{
+    background_work::{
+        BackgroundWorkStage, acquire_process_background_work, run_process_background_blocking,
+    },
+    job_runner::BoundedTaskPool,
 };
+
+fn validate_manifest_relative_directory(relative_directory: &str) -> Result<(), ScannerError> {
+    let relative = Path::new(relative_directory);
+    if relative.is_absolute()
+        || relative.components().any(|component| {
+            matches!(
+                component,
+                Component::CurDir
+                    | Component::ParentDir
+                    | Component::RootDir
+                    | Component::Prefix(_)
+            )
+        })
+    {
+        return Err(ScannerError::InvalidRelativePath(
+            relative_directory.to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+async fn open_manifest_directory_reader(
+    root_path: &Path,
+    relative_directory: &str,
+    cancellation: &AtomicBool,
+) -> Result<Option<ManifestDirectoryReader>, ScannerError> {
+    validate_manifest_relative_directory(relative_directory)?;
+    let open_root_path = root_path.to_owned();
+    let open_relative_directory = relative_directory.to_owned();
+    let open_started = Instant::now();
+    let open_permit = acquire_process_background_work(BackgroundWorkStage::Discovery)
+        .await
+        .map_err(|source| ScannerError::Io {
+            path: root_path.to_owned(),
+            source: std::io::Error::other(source.to_string()),
+        })?;
+    if cancellation.load(Ordering::Acquire) {
+        return Ok(None);
+    }
+    let reader = tokio::task::spawn_blocking(move || {
+        let _permit = open_permit;
+        ManifestDirectoryReader::open(&open_root_path, &open_relative_directory)
+    })
+    .await
+    .map_err(|source| ScannerError::Io {
+        path: root_path.to_owned(),
+        source: std::io::Error::other(source.to_string()),
+    })??;
+    record_manifest_scan_stage("directory_open", open_started, 1, 0, 1);
+    record_manifest_scan_activity(0, 1);
+    Ok(Some(reader))
+}
+
+async fn read_next_manifest_directory_batch(
+    root_path: &Path,
+    reader: ManifestDirectoryReader,
+    reader_batch_size: usize,
+    cancellation: &AtomicBool,
+) -> Result<Option<(ManifestDirectoryReader, ManifestDirectoryBatch, usize)>, ScannerError> {
+    let read_started = Instant::now();
+    let read_permit = acquire_process_background_work(BackgroundWorkStage::Discovery)
+        .await
+        .map_err(|source| ScannerError::Io {
+            path: root_path.to_owned(),
+            source: std::io::Error::other(source.to_string()),
+        })?;
+    if cancellation.load(Ordering::Acquire) {
+        return Ok(None);
+    }
+    let (next_reader, batch) = tokio::task::spawn_blocking(move || {
+        let _permit = read_permit;
+        reader.next_batch(reader_batch_size)
+    })
+    .await
+    .map_err(|source| ScannerError::Io {
+        path: root_path.to_owned(),
+        source: std::io::Error::other(source.to_string()),
+    })??;
+    let batch_file_count = batch
+        .entries
+        .iter()
+        .filter(|entry| entry.entry_kind == "FILE")
+        .count();
+    record_manifest_scan_stage(
+        "directory_batch_total",
+        read_started,
+        u64::try_from(batch.entries.len()).unwrap_or(u64::MAX),
+        u64::try_from(batch_file_count).unwrap_or(u64::MAX),
+        u64::try_from(batch.child_directories.len()).unwrap_or(u64::MAX),
+    );
+    record_manifest_scan_stage_duration(
+        "directory_readdir",
+        batch.readdir_duration,
+        u64::try_from(batch.readdir_entry_count).unwrap_or(u64::MAX),
+        0,
+        0,
+    );
+    record_manifest_scan_stage_duration(
+        "directory_stat",
+        batch.stat_duration,
+        u64::try_from(batch.stat_entry_count).unwrap_or(u64::MAX),
+        u64::try_from(batch_file_count).unwrap_or(u64::MAX),
+        u64::try_from(batch.child_directories.len()).unwrap_or(u64::MAX),
+    );
+    if cancellation.load(Ordering::Acquire) {
+        return Ok(None);
+    }
+    Ok(Some((next_reader, batch, batch_file_count)))
+}
+
+fn log_manifest_directory_read_budget(
+    preparation_concurrency: usize,
+    directory_count: usize,
+    reader_batch_size: usize,
+) {
+    if tracing::enabled!(target: "lux::scan_performance", tracing::Level::DEBUG) {
+        tracing::debug!(
+            target: "lux::scan_performance",
+            phase = "directory_read_budget",
+            preparation_concurrency = preparation_concurrency as u64,
+            directory_read_concurrency = 1_u64,
+            directory_count = directory_count as u64,
+            reader_batch_size = reader_batch_size as u64,
+            "manifest directory reader concurrency budget"
+        );
+    }
+}
+
+fn accumulate_discovery_commit_result(
+    result: &mut ManifestDiscoveryDirectoryResult,
+    commit_result: &ManifestDiscoveryCommitResult,
+) {
+    result.observed_file_count = result
+        .observed_file_count
+        .saturating_add(usize::try_from(commit_result.observed_file_count).unwrap_or(usize::MAX));
+    result.created_items = result
+        .created_items
+        .saturating_add(commit_result.created_items);
+}
+
+fn legacy_movie_variant_paths_for_indexes(
+    positive_indexes: &[NewScanManifestPositiveIndex],
+) -> Vec<String> {
+    positive_indexes
+        .iter()
+        .filter(|positive| positive.delta_kind != "ADD")
+        .filter_map(|positive| match &positive.file {
+            NewScanManifestIndexedFile::Movie(file) => Some(file.relative_path.clone()),
+            _ => None,
+        })
+        .collect()
+}
 
 impl ScanJobService {
     /// Remember which files this job observed through a symbolic link.
@@ -203,46 +358,12 @@ impl ScanJobService {
         if cancellation.load(Ordering::Acquire) {
             return Ok(None);
         }
-        let relative = Path::new(relative_directory);
-        if relative.is_absolute()
-            || relative.components().any(|component| {
-                matches!(
-                    component,
-                    Component::CurDir
-                        | Component::ParentDir
-                        | Component::RootDir
-                        | Component::Prefix(_)
-                )
-            })
-        {
-            return Err(ScannerError::InvalidRelativePath(
-                relative_directory.to_owned(),
-            ));
-        }
         let root_path = PathBuf::from(&root.canonical_path);
-        let open_root_path = root_path.clone();
-        let open_relative_directory = relative_directory.to_owned();
-        let open_started = Instant::now();
-        let open_permit = acquire_process_background_work(BackgroundWorkStage::Discovery)
-            .await
-            .map_err(|source| ScannerError::Io {
-                path: root_path.clone(),
-                source: std::io::Error::other(source.to_string()),
-            })?;
-        if cancellation.load(Ordering::Acquire) {
+        let Some(mut reader) =
+            open_manifest_directory_reader(&root_path, relative_directory, cancellation).await?
+        else {
             return Ok(None);
-        }
-        let mut reader = tokio::task::spawn_blocking(move || {
-            let _permit = open_permit;
-            ManifestDirectoryReader::open(&open_root_path, &open_relative_directory)
-        })
-        .await
-        .map_err(|source| ScannerError::Io {
-            path: root_path.clone(),
-            source: std::io::Error::other(source.to_string()),
-        })??;
-        record_manifest_scan_stage("directory_open", open_started, 1, 0, 1);
-        record_manifest_scan_activity(0, 1);
+        };
         let root_observation = reader.root_observation.clone();
         let directory_observation = reader.directory_observation.clone();
         let mut result = ManifestDiscoveryDirectoryResult::default();
@@ -251,68 +372,19 @@ impl ScanJobService {
         } else {
             DISCOVERY_ENTRY_BATCH_SIZE
         };
-        if tracing::enabled!(target: "lux::scan_performance", tracing::Level::DEBUG) {
-            tracing::debug!(
-                target: "lux::scan_performance",
-                phase = "directory_read_budget",
-                preparation_concurrency = preparation_concurrency as u64,
-                directory_read_concurrency = 1_u64,
-                directory_count = 1_u64,
-                reader_batch_size = reader_batch_size as u64,
-                "manifest directory reader concurrency budget"
-            );
-        }
+        log_manifest_directory_read_budget(preparation_concurrency, 1, reader_batch_size);
         loop {
-            let read_started = Instant::now();
-            let reader_to_move = reader;
-            let read_permit = acquire_process_background_work(BackgroundWorkStage::Discovery)
-                .await
-                .map_err(|source| ScannerError::Io {
-                    path: root_path.clone(),
-                    source: std::io::Error::other(source.to_string()),
-                })?;
-            if cancellation.load(Ordering::Acquire) {
+            let Some((next_reader, batch, _)) = read_next_manifest_directory_batch(
+                &root_path,
+                reader,
+                reader_batch_size,
+                cancellation,
+            )
+            .await?
+            else {
                 return Ok(None);
-            }
-            let (next_reader, batch) = tokio::task::spawn_blocking(move || {
-                let _permit = read_permit;
-                reader_to_move.next_batch(reader_batch_size)
-            })
-            .await
-            .map_err(|source| ScannerError::Io {
-                path: root_path.clone(),
-                source: std::io::Error::other(source.to_string()),
-            })??;
+            };
             reader = next_reader;
-            let batch_file_count = batch
-                .entries
-                .iter()
-                .filter(|entry| entry.entry_kind == "FILE")
-                .count();
-            record_manifest_scan_stage(
-                "directory_batch_total",
-                read_started,
-                u64::try_from(batch.entries.len()).unwrap_or(u64::MAX),
-                u64::try_from(batch_file_count).unwrap_or(u64::MAX),
-                u64::try_from(batch.child_directories.len()).unwrap_or(u64::MAX),
-            );
-            record_manifest_scan_stage_duration(
-                "directory_readdir",
-                batch.readdir_duration,
-                u64::try_from(batch.readdir_entry_count).unwrap_or(u64::MAX),
-                0,
-                0,
-            );
-            record_manifest_scan_stage_duration(
-                "directory_stat",
-                batch.stat_duration,
-                u64::try_from(batch.stat_entry_count).unwrap_or(u64::MAX),
-                u64::try_from(batch_file_count).unwrap_or(u64::MAX),
-                u64::try_from(batch.child_directories.len()).unwrap_or(u64::MAX),
-            );
-            if cancellation.load(Ordering::Acquire) {
-                return Ok(None);
-            }
             let completed = batch.completed;
             let mut child_directories = batch.child_directories;
             let mut observations = batch.entries;
@@ -397,12 +469,7 @@ impl ScanJobService {
             else {
                 return Ok(None);
             };
-            result.observed_file_count = result.observed_file_count.saturating_add(
-                usize::try_from(commit_result.observed_file_count).unwrap_or(usize::MAX),
-            );
-            result.created_items = result
-                .created_items
-                .saturating_add(commit_result.created_items);
+            accumulate_discovery_commit_result(&mut result, &commit_result);
             if completed {
                 return Ok(Some(result));
             }
@@ -467,8 +534,8 @@ impl ScanJobService {
             None;
         let mut unchanged_paths = Vec::new();
         let mut seen_filesystem_entries = Vec::new();
-        let mut preparation_tasks = tokio::task::JoinSet::new();
-        let preparation_concurrency = preparation_concurrency.max(1);
+        let mut preparation_tasks = BoundedTaskPool::new(preparation_concurrency);
+        let mut in_flight_preparation_tasks = 0_usize;
         let mut positive_indexes = Vec::new();
         let mut root_identity_lost = false;
         let mut classification_duration = Duration::ZERO;
@@ -605,23 +672,18 @@ impl ScanJobService {
                 (seed, preparation, duration)
             });
             preparation_count = preparation_count.saturating_add(1);
-            if preparation_tasks.len() > active_preparation_tasks_peak {
-                active_preparation_tasks_peak = preparation_tasks.len();
+            in_flight_preparation_tasks = in_flight_preparation_tasks.saturating_add(1);
+            if in_flight_preparation_tasks > active_preparation_tasks_peak {
+                active_preparation_tasks_peak = in_flight_preparation_tasks;
                 record_manifest_scan_activity(active_preparation_tasks_peak, 0);
             }
 
-            if preparation_tasks.len() >= preparation_concurrency {
-                let prepared = preparation_tasks
-                    .join_next()
-                    .await
-                    .ok_or_else(|| ScannerError::Io {
-                        path: root_path.clone(),
-                        source: std::io::Error::other("manifest preparation task set became empty"),
-                    })?
-                    .map_err(|error| ScannerError::Io {
-                        path: root_path.clone(),
-                        source: std::io::Error::other(error.to_string()),
-                    })?;
+            if let Some(prepared) = preparation_tasks.wait_for_slot().await {
+                in_flight_preparation_tasks = in_flight_preparation_tasks.saturating_sub(1);
+                let prepared = prepared.map_err(|error| ScannerError::Io {
+                    path: root_path.clone(),
+                    source: std::io::Error::other(error.to_string()),
+                })?;
                 file_preparation_duration = file_preparation_duration.saturating_add(prepared.2);
                 match manifest_discovery_index_from_preparation(prepared.0, prepared.1) {
                     ManifestDiscoveryIndexPreparation::Indexed(index) => {
@@ -746,17 +808,11 @@ impl ScanJobService {
         } else {
             DISCOVERY_ENTRY_BATCH_SIZE.saturating_add(1)
         };
-        if tracing::enabled!(target: "lux::scan_performance", tracing::Level::DEBUG) {
-            tracing::debug!(
-                target: "lux::scan_performance",
-                phase = "directory_read_budget",
-                preparation_concurrency = context.preparation_concurrency as u64,
-                directory_read_concurrency = 1_u64,
-                directory_count = relative_directories.len() as u64,
-                reader_batch_size = reader_batch_size as u64,
-                "manifest directory reader concurrency budget"
-            );
-        }
+        log_manifest_directory_read_budget(
+            context.preparation_concurrency,
+            relative_directories.len(),
+            reader_batch_size,
+        );
 
         let mut result = ManifestDiscoveryDirectoryResult::default();
         let mut pending_chunks = Vec::new();
@@ -767,45 +823,12 @@ impl ScanJobService {
             if cancellation.load(Ordering::Acquire) {
                 return Ok(None);
             }
-            let relative = Path::new(relative_directory);
-            if relative.is_absolute()
-                || relative.components().any(|component| {
-                    matches!(
-                        component,
-                        Component::CurDir
-                            | Component::ParentDir
-                            | Component::RootDir
-                            | Component::Prefix(_)
-                    )
-                })
-            {
-                return Err(ScannerError::InvalidRelativePath(
-                    relative_directory.clone(),
-                ));
-            }
-            let open_root_path = root_path.clone();
-            let open_relative_directory = relative_directory.clone();
-            let open_started = Instant::now();
-            let open_permit = acquire_process_background_work(BackgroundWorkStage::Discovery)
-                .await
-                .map_err(|source| ScannerError::Io {
-                    path: root_path.clone(),
-                    source: std::io::Error::other(source.to_string()),
-                })?;
-            if cancellation.load(Ordering::Acquire) {
+            let Some(mut reader) =
+                open_manifest_directory_reader(&root_path, relative_directory, cancellation)
+                    .await?
+            else {
                 return Ok(None);
-            }
-            let mut reader = tokio::task::spawn_blocking(move || {
-                let _permit = open_permit;
-                ManifestDirectoryReader::open(&open_root_path, &open_relative_directory)
-            })
-            .await
-            .map_err(|source| ScannerError::Io {
-                path: root_path.clone(),
-                source: std::io::Error::other(source.to_string()),
-            })??;
-            record_manifest_scan_stage("directory_open", open_started, 1, 0, 1);
-            record_manifest_scan_activity(0, 1);
+            };
             let root_observation = reader.root_observation.clone();
             let directory_observation = reader.directory_observation.clone();
 
@@ -813,55 +836,18 @@ impl ScanJobService {
                 if cancellation.load(Ordering::Acquire) {
                     return Ok(None);
                 }
-                let read_started = Instant::now();
-                let read_permit = acquire_process_background_work(BackgroundWorkStage::Discovery)
-                    .await
-                    .map_err(|source| ScannerError::Io {
-                        path: root_path.clone(),
-                        source: std::io::Error::other(source.to_string()),
-                    })?;
-                if cancellation.load(Ordering::Acquire) {
+                let Some((next_reader, batch, batch_file_count)) =
+                    read_next_manifest_directory_batch(
+                        &root_path,
+                        reader,
+                        reader_batch_size,
+                        cancellation,
+                    )
+                    .await?
+                else {
                     return Ok(None);
-                }
-                let (next_reader, batch) = tokio::task::spawn_blocking(move || {
-                    let _permit = read_permit;
-                    reader.next_batch(reader_batch_size)
-                })
-                .await
-                .map_err(|source| ScannerError::Io {
-                    path: root_path.clone(),
-                    source: std::io::Error::other(source.to_string()),
-                })??;
+                };
                 reader = next_reader;
-                let batch_file_count = batch
-                    .entries
-                    .iter()
-                    .filter(|entry| entry.entry_kind == "FILE")
-                    .count();
-                record_manifest_scan_stage(
-                    "directory_batch_total",
-                    read_started,
-                    u64::try_from(batch.entries.len()).unwrap_or(u64::MAX),
-                    u64::try_from(batch_file_count).unwrap_or(u64::MAX),
-                    u64::try_from(batch.child_directories.len()).unwrap_or(u64::MAX),
-                );
-                record_manifest_scan_stage_duration(
-                    "directory_readdir",
-                    batch.readdir_duration,
-                    u64::try_from(batch.readdir_entry_count).unwrap_or(u64::MAX),
-                    0,
-                    0,
-                );
-                record_manifest_scan_stage_duration(
-                    "directory_stat",
-                    batch.stat_duration,
-                    u64::try_from(batch.stat_entry_count).unwrap_or(u64::MAX),
-                    u64::try_from(batch_file_count).unwrap_or(u64::MAX),
-                    u64::try_from(batch.child_directories.len()).unwrap_or(u64::MAX),
-                );
-                if cancellation.load(Ordering::Acquire) {
-                    return Ok(None);
-                }
                 if !batch.completed
                     && batch.child_directories.is_empty()
                     && batch.entries.is_empty()
@@ -895,12 +881,7 @@ impl ScanJobService {
                     else {
                         return Ok(None);
                     };
-                    result.observed_file_count = result.observed_file_count.saturating_add(
-                        usize::try_from(commit_result.observed_file_count).unwrap_or(usize::MAX),
-                    );
-                    result.created_items = result
-                        .created_items
-                        .saturating_add(commit_result.created_items);
+                    accumulate_discovery_commit_result(&mut result, &commit_result);
                     pending_entry_count = 0;
                     pending_file_count = 0;
                     pending_child_count = 0;
@@ -929,12 +910,7 @@ impl ScanJobService {
                     else {
                         return Ok(None);
                     };
-                    result.observed_file_count = result.observed_file_count.saturating_add(
-                        usize::try_from(commit_result.observed_file_count).unwrap_or(usize::MAX),
-                    );
-                    result.created_items = result
-                        .created_items
-                        .saturating_add(commit_result.created_items);
+                    accumulate_discovery_commit_result(&mut result, &commit_result);
                     pending_entry_count = 0;
                     pending_file_count = 0;
                     pending_child_count = 0;
@@ -952,12 +928,7 @@ impl ScanJobService {
             else {
                 return Ok(None);
             };
-            result.observed_file_count = result.observed_file_count.saturating_add(
-                usize::try_from(commit_result.observed_file_count).unwrap_or(usize::MAX),
-            );
-            result.created_items = result
-                .created_items
-                .saturating_add(commit_result.created_items);
+            accumulate_discovery_commit_result(&mut result, &commit_result);
         }
         Ok(Some(result))
     }
@@ -1219,12 +1190,7 @@ impl ScanJobService {
             .any(|chunk| !chunk.positive_indexes.is_empty());
         let legacy_variant_paths = stored_chunks
             .iter()
-            .flat_map(|chunk| chunk.positive_indexes.iter())
-            .filter(|positive| positive.delta_kind != "ADD")
-            .filter_map(|positive| match &positive.file {
-                NewScanManifestIndexedFile::Movie(file) => Some(file.relative_path.clone()),
-                _ => None,
-            })
+            .flat_map(|chunk| legacy_movie_variant_paths_for_indexes(chunk.positive_indexes))
             .collect::<Vec<_>>();
         let transaction_started = Instant::now();
         let commit_result = self
@@ -1342,15 +1308,8 @@ impl ScanJobService {
         }
         match commit_result {
             Ok(result) => {
-                let legacy_variant_paths = chunk
-                    .positive_indexes
-                    .iter()
-                    .filter(|positive| positive.delta_kind != "ADD")
-                    .filter_map(|positive| match &positive.file {
-                        NewScanManifestIndexedFile::Movie(file) => Some(file.relative_path.clone()),
-                        _ => None,
-                    })
-                    .collect::<Vec<_>>();
+                let legacy_variant_paths =
+                    legacy_movie_variant_paths_for_indexes(chunk.positive_indexes);
                 let movie_identity_reassigned = self
                     .reconcile_legacy_movie_variant_paths(
                         chunk.job_id,

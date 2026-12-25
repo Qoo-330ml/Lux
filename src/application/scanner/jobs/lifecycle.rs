@@ -36,7 +36,8 @@ impl ScanJobService {
             local_metadata_image_notifications: Arc::new(Mutex::new(HashMap::new())),
             local_metadata_outbox_worker_started: Arc::new(AtomicBool::new(false)),
             local_metadata_outbox_worker_shutting_down: Arc::new(AtomicBool::new(false)),
-            local_metadata_outbox_worker: Arc::new(tokio::sync::Mutex::new(None)),
+            local_metadata_outbox_worker:
+                crate::application::background_loop::BackgroundLoopHandle::empty(),
             local_metadata_outbox_notify: Arc::new(Notify::new()),
             lite_manifest_discovery: Arc::new(Mutex::new(HashMap::new())),
             identity_merge_notify: None,
@@ -133,36 +134,48 @@ impl ScanJobService {
         self
     }
 
+    fn lock_cancellation_flags(
+        &self,
+    ) -> std::sync::MutexGuard<'_, HashMap<String, Arc<AtomicBool>>> {
+        self.cancellation_flags
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn lock_scan_run_registry(&self) -> std::sync::MutexGuard<'_, ScanRunRegistry> {
+        self.scan_run_registry
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn lock_lite_manifest_discovery(
+        &self,
+    ) -> std::sync::MutexGuard<'_, HashMap<String, LiteManifestDiscoverySession>> {
+        self.lite_manifest_discovery
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     pub(in crate::application::scanner) fn cancellation_flag(
         &self,
         job_id: &str,
     ) -> Arc<AtomicBool> {
-        let mut flags = match self.cancellation_flags.lock() {
-            Ok(flags) => flags,
-            Err(poisoned) => poisoned.into_inner(),
-        };
-        flags
+        self.lock_cancellation_flags()
             .entry(job_id.to_owned())
             .or_insert_with(|| Arc::new(AtomicBool::new(false)))
             .clone()
     }
 
     pub(in crate::application::scanner) fn clear_cancellation_flag(&self, job_id: &str) {
-        let mut flags = match self.cancellation_flags.lock() {
-            Ok(flags) => flags,
-            Err(poisoned) => poisoned.into_inner(),
-        };
-        flags.remove(job_id);
-        let mut symlink_origins = match self.symlink_origins.lock() {
-            Ok(origins) => origins,
-            Err(poisoned) => poisoned.into_inner(),
-        };
-        symlink_origins.remove(job_id);
-        let mut visited_directories = match self.visited_directories.lock() {
-            Ok(visited) => visited,
-            Err(poisoned) => poisoned.into_inner(),
-        };
-        visited_directories.remove(job_id);
+        self.lock_cancellation_flags().remove(job_id);
+        self.symlink_origins
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(job_id);
+        self.visited_directories
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(job_id);
     }
 
     pub(in crate::application::scanner) fn track_scan_job_run(
@@ -170,10 +183,7 @@ impl ScanJobService {
         job_id: &str,
         library_id: &str,
     ) -> Option<ScanJobRunGuard> {
-        let mut registry = match self.scan_run_registry.lock() {
-            Ok(registry) => registry,
-            Err(poisoned) => poisoned.into_inner(),
-        };
+        let mut registry = self.lock_scan_run_registry();
         if registry.deleting_libraries.contains_key(library_id) {
             return None;
         }
@@ -192,31 +202,20 @@ impl ScanJobService {
     }
 
     fn scan_job_run_is_active(&self, job_id: &str) -> bool {
-        let registry = match self.scan_run_registry.lock() {
-            Ok(registry) => registry,
-            Err(poisoned) => poisoned.into_inner(),
-        };
-        registry.active_runs.contains_key(job_id)
+        self.lock_scan_run_registry()
+            .active_runs
+            .contains_key(job_id)
     }
 
     async fn wait_for_scan_job_runs_to_finish(&self, job_ids: &[String]) {
         loop {
-            let run_finished = {
-                let registry = match self.scan_run_registry.lock() {
-                    Ok(registry) => registry,
-                    Err(poisoned) => poisoned.into_inner(),
-                };
-                Arc::clone(&registry.run_finished)
-            };
+            let run_finished = Arc::clone(&self.lock_scan_run_registry().run_finished);
             let notified = run_finished.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
 
             let has_active_runs = {
-                let registry = match self.scan_run_registry.lock() {
-                    Ok(registry) => registry,
-                    Err(poisoned) => poisoned.into_inner(),
-                };
+                let registry = self.lock_scan_run_registry();
                 job_ids
                     .iter()
                     .any(|job_id| registry.active_runs.contains_key(job_id))
@@ -232,14 +231,11 @@ impl ScanJobService {
         &self,
         manifest_id: &str,
     ) -> Result<(), ScanJobError> {
+        if self
+            .lock_lite_manifest_discovery()
+            .contains_key(manifest_id)
         {
-            let sessions = match self.lite_manifest_discovery.lock() {
-                Ok(sessions) => sessions,
-                Err(poisoned) => poisoned.into_inner(),
-            };
-            if sessions.contains_key(manifest_id) {
-                return Ok(());
-            }
+            return Ok(());
         }
 
         let roots = self
@@ -255,11 +251,9 @@ impl ScanJobService {
                 .directories
                 .push_back((root_id, String::new(), has_filesystem_entries));
         }
-        let mut sessions = match self.lite_manifest_discovery.lock() {
-            Ok(sessions) => sessions,
-            Err(poisoned) => poisoned.into_inner(),
-        };
-        sessions.entry(manifest_id.to_owned()).or_insert(session);
+        self.lock_lite_manifest_discovery()
+            .entry(manifest_id.to_owned())
+            .or_insert(session);
         Ok(())
     }
 
@@ -268,10 +262,7 @@ impl ScanJobService {
         manifest_id: &str,
         limit: usize,
     ) -> Vec<(String, String, bool)> {
-        let mut sessions = match self.lite_manifest_discovery.lock() {
-            Ok(sessions) => sessions,
-            Err(poisoned) => poisoned.into_inner(),
-        };
+        let mut sessions = self.lock_lite_manifest_discovery();
         let Some(session) = sessions.get_mut(manifest_id) else {
             return Vec::new();
         };
@@ -292,10 +283,7 @@ impl ScanJobService {
         has_filesystem_entries: bool,
         directories: impl IntoIterator<Item = String>,
     ) {
-        let mut sessions = match self.lite_manifest_discovery.lock() {
-            Ok(sessions) => sessions,
-            Err(poisoned) => poisoned.into_inner(),
-        };
+        let mut sessions = self.lock_lite_manifest_discovery();
         let Some(session) = sessions.get_mut(manifest_id) else {
             return;
         };
@@ -311,11 +299,7 @@ impl ScanJobService {
         manifest_id: &str,
         root_id: &str,
     ) {
-        let mut sessions = match self.lite_manifest_discovery.lock() {
-            Ok(sessions) => sessions,
-            Err(poisoned) => poisoned.into_inner(),
-        };
-        if let Some(session) = sessions.get_mut(manifest_id) {
+        if let Some(session) = self.lock_lite_manifest_discovery().get_mut(manifest_id) {
             session
                 .directories
                 .retain(|(queued_root_id, _, _)| queued_root_id != root_id);
@@ -326,22 +310,14 @@ impl ScanJobService {
         &self,
         manifest_id: &str,
     ) {
-        let mut sessions = match self.lite_manifest_discovery.lock() {
-            Ok(sessions) => sessions,
-            Err(poisoned) => poisoned.into_inner(),
-        };
-        sessions.remove(manifest_id);
+        self.lock_lite_manifest_discovery().remove(manifest_id);
     }
 
     pub(in crate::application::scanner) fn lite_manifest_has_pending_directories(
         &self,
         manifest_id: &str,
     ) -> bool {
-        let sessions = match self.lite_manifest_discovery.lock() {
-            Ok(sessions) => sessions,
-            Err(poisoned) => poisoned.into_inner(),
-        };
-        sessions
+        self.lock_lite_manifest_discovery()
             .get(manifest_id)
             .is_some_and(|session| !session.directories.is_empty())
     }
@@ -358,11 +334,7 @@ impl ScanJobService {
         &self,
         job_id: &str,
     ) -> bool {
-        let flags = match self.cancellation_flags.lock() {
-            Ok(flags) => flags,
-            Err(poisoned) => poisoned.into_inner(),
-        };
-        flags
+        self.lock_cancellation_flags()
             .get(job_id)
             .is_some_and(|flag| flag.load(Ordering::Acquire))
     }
@@ -373,10 +345,7 @@ impl ScanJobService {
     ) -> Result<LibraryDeletionGuard, ScanJobError> {
         let library_id = library_id.to_string();
         let (deletion_guard, active_job_ids) = {
-            let mut registry = match self.scan_run_registry.lock() {
-                Ok(registry) => registry,
-                Err(poisoned) => poisoned.into_inner(),
-            };
+            let mut registry = self.lock_scan_run_registry();
             *registry
                 .deleting_libraries
                 .entry(library_id.clone())
@@ -508,18 +477,57 @@ impl ScanJobService {
         Ok(())
     }
 
+    async fn require_enabled_library(
+        &self,
+        library_id: &str,
+    ) -> Result<crate::storage::StoredLibrary, ScanJobError> {
+        let Some(library) = self.database.find_library(library_id).await? else {
+            return Err(ScanJobError::LibraryNotFound);
+        };
+        if !library.is_enabled {
+            return Err(ScanJobError::LibraryNotFound);
+        }
+        Ok(library)
+    }
+
+    async fn resolve_enabled_library_root(
+        &self,
+        library_id: &str,
+        library_root_id: Option<&str>,
+    ) -> Result<StoredLibraryRoot, ScanJobError> {
+        self.require_enabled_library(library_id).await?;
+        let roots = self.database.list_library_roots(library_id).await?;
+        match library_root_id {
+            Some(root_id) => roots
+                .into_iter()
+                .find(|root| root.id == root_id)
+                .ok_or_else(|| {
+                    ScanJobError::Scanner(ScannerError::InvalidRootId(root_id.to_owned()))
+                }),
+            None => {
+                let mut roots = roots.into_iter();
+                let Some(root) = roots.next() else {
+                    return Err(ScanJobError::Scanner(ScannerError::InvalidRootId(
+                        "library has no configured roots".to_owned(),
+                    )));
+                };
+                if roots.next().is_some() {
+                    return Err(ScanJobError::Scanner(ScannerError::InvalidRootId(
+                        "library has multiple roots; rootId is required".to_owned(),
+                    )));
+                }
+                Ok(root)
+            }
+        }
+    }
+
     pub async fn enqueue_incremental_changes(
         &self,
         library_id: LibraryId,
         changes: Vec<IncrementalScanChange>,
     ) -> Result<ScanJob, ScanJobError> {
         let library_id_text = library_id.to_string();
-        let Some(library) = self.database.find_library(&library_id_text).await? else {
-            return Err(ScanJobError::LibraryNotFound);
-        };
-        if !library.is_enabled {
-            return Err(ScanJobError::LibraryNotFound);
-        }
+        let library = self.require_enabled_library(&library_id_text).await?;
         let roots = self.database.list_library_roots(&library_id_text).await?;
         let mut valid_changes = Vec::new();
         for change in changes {
@@ -590,35 +598,9 @@ impl ScanJobService {
             )));
         }
         let library_id = library_id.to_string();
-        let Some(library) = self.database.find_library(&library_id).await? else {
-            return Err(ScanJobError::LibraryNotFound);
-        };
-        if !library.is_enabled {
-            return Err(ScanJobError::LibraryNotFound);
-        }
-        let roots = self.database.list_library_roots(&library_id).await?;
-        let root = match library_root_id {
-            Some(root_id) => roots
-                .into_iter()
-                .find(|root| root.id == root_id)
-                .ok_or_else(|| {
-                    ScanJobError::Scanner(ScannerError::InvalidRootId(root_id.to_owned()))
-                })?,
-            None => {
-                let mut roots = roots.into_iter();
-                let Some(root) = roots.next() else {
-                    return Err(ScanJobError::Scanner(ScannerError::InvalidRootId(
-                        "library has no configured roots".to_owned(),
-                    )));
-                };
-                if roots.next().is_some() {
-                    return Err(ScanJobError::Scanner(ScannerError::InvalidRootId(
-                        "library has multiple roots; rootId is required".to_owned(),
-                    )));
-                }
-                root
-            }
-        };
+        let root = self
+            .resolve_enabled_library_root(&library_id, library_root_id)
+            .await?;
         let mut normalized = Vec::with_capacity(directories.len());
         for directory in directories {
             let directory = normalize_incremental_path(directory)?;
@@ -652,35 +634,9 @@ impl ScanJobService {
         relative_path: &str,
     ) -> Result<ScanJob, ScanJobError> {
         let library_id = library_id.to_string();
-        let Some(library) = self.database.find_library(&library_id).await? else {
-            return Err(ScanJobError::LibraryNotFound);
-        };
-        if !library.is_enabled {
-            return Err(ScanJobError::LibraryNotFound);
-        }
-        let roots = self.database.list_library_roots(&library_id).await?;
-        let root = match library_root_id {
-            Some(root_id) => roots
-                .into_iter()
-                .find(|root| root.id == root_id)
-                .ok_or_else(|| {
-                    ScanJobError::Scanner(ScannerError::InvalidRootId(root_id.to_owned()))
-                })?,
-            None => {
-                let mut roots = roots.into_iter();
-                let Some(root) = roots.next() else {
-                    return Err(ScanJobError::Scanner(ScannerError::InvalidRootId(
-                        "library has no configured roots".to_owned(),
-                    )));
-                };
-                if roots.next().is_some() {
-                    return Err(ScanJobError::Scanner(ScannerError::InvalidRootId(
-                        "library has multiple roots; rootId is required".to_owned(),
-                    )));
-                }
-                root
-            }
-        };
+        let root = self
+            .resolve_enabled_library_root(&library_id, library_root_id)
+            .await?;
         self.create_incremental_path_scan_job(&library_id, &root.id, relative_path)
             .await
     }
@@ -690,12 +646,7 @@ impl ScanJobService {
         library_id: LibraryId,
     ) -> Result<ScanJob, ScanJobError> {
         let library_id = library_id.to_string();
-        let Some(library) = self.database.find_library(&library_id).await? else {
-            return Err(ScanJobError::LibraryNotFound);
-        };
-        if !library.is_enabled {
-            return Err(ScanJobError::LibraryNotFound);
-        }
+        self.require_enabled_library(&library_id).await?;
         let roots = self.database.list_library_roots(&library_id).await?;
         if roots.is_empty() {
             return Err(ScanJobError::Scanner(ScannerError::InvalidRootId(
@@ -742,12 +693,7 @@ impl ScanJobService {
         library_root_id: &str,
         relative_path: &str,
     ) -> Result<ScanJob, ScanJobError> {
-        let Some(library) = self.database.find_library(library_id).await? else {
-            return Err(ScanJobError::LibraryNotFound);
-        };
-        if !library.is_enabled {
-            return Err(ScanJobError::LibraryNotFound);
-        }
+        self.require_enabled_library(library_id).await?;
         let roots = self.database.list_library_roots(library_id).await?;
         if !roots.iter().any(|root| root.id == library_root_id) {
             return Err(ScanJobError::Scanner(ScannerError::InvalidRootId(
@@ -780,12 +726,7 @@ impl ScanJobService {
         let Some(source) = self.database.find_item_scan_source_path(item_id).await? else {
             return Err(ScanJobError::ItemNotFound);
         };
-        let Some(library) = self.database.find_library(&source.library_id).await? else {
-            return Err(ScanJobError::LibraryNotFound);
-        };
-        if !library.is_enabled {
-            return Err(ScanJobError::LibraryNotFound);
-        }
+        self.require_enabled_library(&source.library_id).await?;
         let folder = media_source_folder(&source.relative_path)?;
         let job = self
             .get_or_create_incremental_scan_job(&source.library_id, false)
@@ -906,12 +847,7 @@ impl ScanJobService {
         legacy_retry_job_id: Option<&str>,
     ) -> Result<ScanJob, ScanJobError> {
         let library_id_text = library_id.to_string();
-        let Some(library) = self.database.find_library(&library_id_text).await? else {
-            return Err(ScanJobError::LibraryNotFound);
-        };
-        if !library.is_enabled {
-            return Err(ScanJobError::LibraryNotFound);
-        }
+        self.require_enabled_library(&library_id_text).await?;
         if let Some(active) = self
             .database
             .find_active_scan_job_for_library(&library_id_text)
@@ -1168,6 +1104,39 @@ impl ScanJobService {
             .await
     }
 
+    pub(in crate::application::scanner) async fn mark_scan_job_failed(
+        &self,
+        job: &StoredScanJob,
+        error_code: &str,
+        error_message: &str,
+    ) -> Result<(), ScanJobError> {
+        self.database
+            .finish_scan_manifest(&job.id, "FAILED")
+            .await?;
+        if let Some(manifest) = self.database.get_scan_manifest_by_job(&job.id).await? {
+            self.clear_lite_manifest_discovery_session(&manifest.id);
+        }
+        self.database
+            .finish_scan_job(&job.id, "FAILED", Some(error_message))
+            .await?;
+        if job.scan_phase != "POSTPROCESSING"
+            && let Some(home) = &self.home
+        {
+            home.invalidate_scan_batch().await;
+        }
+        self.record_event(&job.id, "ERROR", error_code, "扫描任务失败", "{}")
+            .await;
+        let failed_job = self.database.find_scan_job(&job.id).await?;
+        self.publish_webhook_event(
+            failed_job.as_ref().unwrap_or(job),
+            WebhookEventType::ScanFailed,
+            Some(error_code),
+        )
+        .await;
+        self.clear_cancellation_flag(&job.id);
+        Ok(())
+    }
+
     async fn fail_unhandled_scan_job(
         &self,
         job_id: &str,
@@ -1182,30 +1151,8 @@ impl ScanJobService {
         if !matches!(job.status.as_str(), "PENDING" | "RUNNING") {
             return Ok(());
         }
-        let error_code = error.code();
-        self.database.finish_scan_manifest(job_id, "FAILED").await?;
-        if let Some(manifest) = self.database.get_scan_manifest_by_job(job_id).await? {
-            self.clear_lite_manifest_discovery_session(&manifest.id);
-        }
-        self.database
-            .finish_scan_job(job_id, "FAILED", Some(&error.to_string()))
-            .await?;
-        if job.scan_phase != "POSTPROCESSING"
-            && let Some(home) = &self.home
-        {
-            home.invalidate_scan_batch().await;
-        }
-        self.record_event(job_id, "ERROR", error_code, "扫描任务失败", "{}")
-            .await;
-        let failed_job = self.database.find_scan_job(job_id).await?;
-        self.publish_webhook_event(
-            failed_job.as_ref().unwrap_or(&job),
-            WebhookEventType::ScanFailed,
-            Some(error_code),
-        )
-        .await;
-        self.clear_cancellation_flag(job_id);
-        Ok(())
+        self.mark_scan_job_failed(&job, error.code(), &error.to_string())
+            .await
     }
 
     pub async fn active_job_ids(&self) -> Result<Vec<String>, ScanJobError> {

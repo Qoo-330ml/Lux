@@ -7,13 +7,8 @@ mod tasks;
 mod walker;
 
 pub(in crate::application::scanner) use tasks::{
-    EpisodeFingerprintTask, EpisodeQuickResult, MovieFingerprintTask, MoviePreparationTask,
-    MovieQuickScanResult, ReconciliationFingerprintTask, ReconciliationRegularGroupTask,
-    ReconciliationRegularTask, ReconciliationRegularWork, ReconciliationScanWork,
-    collect_episode_fingerprint_task, collect_episode_preparation_task,
-    collect_movie_fingerprint_task, collect_movie_preparation_task,
-    collect_reconciliation_fingerprint_task, collect_reconciliation_regular_group_task,
-    collect_reconciliation_regular_task, join_movie_preparation, reconciliation_regular_group_key,
+    EpisodeQuickResult, MovieQuickScanResult, ReconciliationRegularWork, ReconciliationScanWork,
+    reconciliation_regular_group_key, unwrap_scanner_task,
 };
 use walker::strm_target_kind_name;
 pub(super) use walker::{
@@ -28,7 +23,117 @@ pub struct LibraryScanner {
     pub(super) scan_concurrency: usize,
 }
 
+fn relative_paths_under_root(
+    root_path: &Path,
+    files: &[PathBuf],
+) -> Result<Vec<String>, ScannerError> {
+    files
+        .iter()
+        .map(|path| {
+            path.strip_prefix(root_path)
+                .map_err(|error| ScannerError::InvalidRelativePath(error.to_string()))?
+                .to_str()
+                .map(str::to_owned)
+                .ok_or(ScannerError::NonUtf8Path)
+        })
+        .collect()
+}
+
 impl LibraryScanner {
+    async fn ensure_library_root_available(
+        &self,
+        root: &StoredLibraryRoot,
+        root_path: &Path,
+        report: &mut ScanReport,
+    ) -> Result<bool, ScannerError> {
+        let root_is_available = fs::metadata(root_path)
+            .await
+            .map(|metadata| metadata.is_dir())
+            .unwrap_or(false);
+        if !root_is_available {
+            self.database
+                .update_library_root_availability(&root.id, false)
+                .await?;
+            report.unavailable_roots += 1;
+            return Ok(false);
+        }
+        if !root.is_available {
+            self.database
+                .update_library_root_availability(&root.id, true)
+                .await?;
+        }
+        Ok(true)
+    }
+
+    async fn resolve_or_compute_fingerprint(
+        path: &Path,
+        observation: &CurrentFileObservation,
+        existing_entry: Option<&StoredFilesystemEntry>,
+    ) -> Result<Vec<u8>, ScannerError> {
+        if let Some(fingerprint) = existing_entry
+            .filter(|entry| observation.matches(entry))
+            .and_then(|entry| entry.fingerprint.clone())
+        {
+            return Ok(fingerprint);
+        }
+        budgeted_file_fingerprint(
+            path,
+            observation.relative_path.clone(),
+            observation.size,
+            observation.modified_at,
+            observation.device,
+            observation.inode,
+        )
+        .await
+    }
+
+    async fn upsert_filesystem_entry_for_new_source(
+        &self,
+        root_id: &str,
+        observation: &CurrentFileObservation,
+        fingerprint: &[u8],
+        generation: &str,
+        existing_entry: Option<StoredFilesystemEntry>,
+    ) -> Result<String, ScannerError> {
+        let device = observation
+            .device
+            .and_then(|value| i64::try_from(value).ok());
+        let inode = observation
+            .inode
+            .and_then(|value| i64::try_from(value).ok());
+        if let Some(orphan_entry) = existing_entry {
+            self.database
+                .update_filesystem_entry(FilesystemEntryUpdate {
+                    id: &orphan_entry.id,
+                    size: observation.size,
+                    modified_at: observation.modified_at,
+                    fingerprint,
+                    device,
+                    inode,
+                    last_seen_generation: generation,
+                })
+                .await?;
+            Ok(orphan_entry.id)
+        } else {
+            let entry_id = FilesystemEntryId::new().to_string();
+            self.database
+                .insert_filesystem_entry(NewFilesystemEntry {
+                    id: &entry_id,
+                    library_root_id: root_id,
+                    relative_path: &observation.relative_path,
+                    entry_kind: "FILE",
+                    size: observation.size,
+                    modified_at: observation.modified_at,
+                    device,
+                    inode,
+                    fingerprint,
+                    last_seen_generation: generation,
+                })
+                .await?;
+            Ok(entry_id)
+        }
+    }
+
     pub fn new(database: Database) -> Self {
         let scan_concurrency =
             usize::try_from(scan_concurrency_from_env().unwrap_or(DEFAULT_SCAN_CONCURRENCY))
@@ -124,21 +229,11 @@ impl LibraryScanner {
         let mut report = ScanReport::default();
         for root in roots {
             let root_path = PathBuf::from(&root.canonical_path);
-            let root_is_available = fs::metadata(&root_path)
-                .await
-                .map(|metadata| metadata.is_dir())
-                .unwrap_or(false);
-            if !root_is_available {
-                self.database
-                    .update_library_root_availability(&root.id, false)
-                    .await?;
-                report.unavailable_roots += 1;
+            if !self
+                .ensure_library_root_available(&root, &root_path, &mut report)
+                .await?
+            {
                 continue;
-            }
-            if !root.is_available {
-                self.database
-                    .update_library_root_availability(&root.id, true)
-                    .await?;
             }
             let mut walker = FileBatchWalker::new(&root_path).await;
             while let Some(files) = walker.next_batch(FILE_BATCH_SIZE).await? {
@@ -182,34 +277,15 @@ impl LibraryScanner {
         let mut refreshed_series = HashSet::new();
         for root in roots {
             let root_path = PathBuf::from(&root.canonical_path);
-            let root_is_available = fs::metadata(&root_path)
-                .await
-                .map(|metadata| metadata.is_dir())
-                .unwrap_or(false);
-            if !root_is_available {
-                self.database
-                    .update_library_root_availability(&root.id, false)
-                    .await?;
-                report.unavailable_roots += 1;
+            if !self
+                .ensure_library_root_available(&root, &root_path, &mut report)
+                .await?
+            {
                 continue;
-            }
-            if !root.is_available {
-                self.database
-                    .update_library_root_availability(&root.id, true)
-                    .await?;
             }
             let mut walker = FileBatchWalker::new(&root_path).await;
             while let Some(files) = walker.next_batch(FILE_BATCH_SIZE).await? {
-                let relative_paths = files
-                    .iter()
-                    .map(|path| {
-                        path.strip_prefix(&root_path)
-                            .map_err(|error| ScannerError::InvalidRelativePath(error.to_string()))?
-                            .to_str()
-                            .map(str::to_owned)
-                            .ok_or(ScannerError::NonUtf8Path)
-                    })
-                    .collect::<Result<Vec<_>, ScannerError>>()?;
+                let relative_paths = relative_paths_under_root(&root_path, &files)?;
                 let existing_entries = self
                     .database
                     .list_filesystem_entries_for_paths(&root.id, &relative_paths)
@@ -335,34 +411,15 @@ impl LibraryScanner {
         let mut refreshed_series = HashSet::new();
         for root in roots {
             let root_path = PathBuf::from(&root.canonical_path);
-            let root_is_available = fs::metadata(&root_path)
-                .await
-                .map(|metadata| metadata.is_dir())
-                .unwrap_or(false);
-            if !root_is_available {
-                self.database
-                    .update_library_root_availability(&root.id, false)
-                    .await?;
-                report.unavailable_roots += 1;
+            if !self
+                .ensure_library_root_available(&root, &root_path, &mut report)
+                .await?
+            {
                 continue;
-            }
-            if !root.is_available {
-                self.database
-                    .update_library_root_availability(&root.id, true)
-                    .await?;
             }
             let mut walker = FileBatchWalker::new(&root_path).await;
             while let Some(files) = walker.next_batch(FILE_BATCH_SIZE).await? {
-                let relative_paths = files
-                    .iter()
-                    .map(|path| {
-                        path.strip_prefix(&root_path)
-                            .map_err(|error| ScannerError::InvalidRelativePath(error.to_string()))?
-                            .to_str()
-                            .map(str::to_owned)
-                            .ok_or(ScannerError::NonUtf8Path)
-                    })
-                    .collect::<Result<Vec<_>, ScannerError>>()?;
+                let relative_paths = relative_paths_under_root(&root_path, &files)?;
                 let existing_entries = self
                     .database
                     .list_filesystem_entries_for_paths(&root.id, &relative_paths)

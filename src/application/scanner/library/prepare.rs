@@ -1,4 +1,37 @@
 use super::*;
+use crate::application::job_runner::BoundedTaskPool;
+
+async fn observed_file_as_manifest_entry(
+    root_path: &Path,
+    path: &Path,
+) -> Result<NewScanManifestEntry, ScannerError> {
+    let observation = current_file_observation(root_path, path).await?;
+    let fingerprint = budgeted_file_fingerprint(
+        path,
+        observation.relative_path.clone(),
+        observation.size,
+        observation.modified_at,
+        observation.device,
+        observation.inode,
+    )
+    .await?;
+    Ok(NewScanManifestEntry {
+        relative_path: observation.relative_path,
+        entry_kind: "FILE".to_owned(),
+        size: observation.size,
+        modified_at: observation.modified_at,
+        device: observation
+            .device
+            .and_then(|value| i64::try_from(value).ok()),
+        inode: observation
+            .inode
+            .and_then(|value| i64::try_from(value).ok()),
+        fingerprint,
+        fingerprint_pending: false,
+        is_symlink: false,
+        resolved_path: None,
+    })
+}
 
 impl LibraryScanner {
     pub(in crate::application::scanner) async fn prepare_new_movie_file(
@@ -16,29 +49,23 @@ impl LibraryScanner {
         path: &Path,
         folder_provider_ids: Option<&BTreeMap<String, String>>,
     ) -> Result<Option<NewMovieFile>, ScannerError> {
-        self.prepare_new_movie_file_with_strm_target(root_path, path, folder_provider_ids, None)
+        let Some(file_name) = path.file_name().and_then(|name| name.to_str()) else {
+            return Ok(None);
+        };
+        let inferred_suffix = infer_sibling_movie_variant_suffix(path).await;
+        let parsed_name = inferred_suffix
+            .as_deref()
+            .and_then(|suffix| parse_movie_filename_with_variant_suffix(file_name, suffix))
+            .or_else(|| parse_movie_filename(file_name));
+        let Some(parsed_name) = parsed_name else {
+            return Ok(None);
+        };
+        let observation = observed_file_as_manifest_entry(root_path, path).await?;
+        self.prepare_manifest_movie_file(path, &observation, None, parsed_name, folder_provider_ids)
             .await
     }
 
     pub(in crate::application::scanner) async fn prepare_manifest_movie_file(
-        &self,
-        path: &Path,
-        observation: &NewScanManifestEntry,
-        strm_target: Option<StrmTarget>,
-        parsed_name: ParsedMovieFilename,
-        folder_provider_ids: Option<&BTreeMap<String, String>>,
-    ) -> Result<Option<NewMovieFile>, ScannerError> {
-        self.prepare_new_movie_file_with_manifest_observation(
-            path,
-            observation,
-            strm_target,
-            parsed_name,
-            folder_provider_ids,
-        )
-        .await
-    }
-
-    pub(in crate::application::scanner) async fn prepare_new_movie_file_with_manifest_observation(
         &self,
         path: &Path,
         observation: &NewScanManifestEntry,
@@ -98,119 +125,20 @@ impl LibraryScanner {
         }))
     }
 
-    pub(in crate::application::scanner) async fn prepare_new_movie_file_with_strm_target(
-        &self,
-        root_path: &Path,
-        path: &Path,
-        folder_provider_ids: Option<&BTreeMap<String, String>>,
-        manifest_strm_target: Option<StrmTarget>,
-    ) -> Result<Option<NewMovieFile>, ScannerError> {
-        let Some(file_name) = path.file_name().and_then(|name| name.to_str()) else {
-            return Ok(None);
-        };
-        let inferred_suffix = infer_sibling_movie_variant_suffix(path).await;
-        let parsed_name = inferred_suffix
-            .as_deref()
-            .and_then(|suffix| parse_movie_filename_with_variant_suffix(file_name, suffix))
-            .or_else(|| parse_movie_filename(file_name));
-        let Some(parsed_name) = parsed_name else {
-            return Ok(None);
-        };
-        let provider_ids = match folder_provider_ids {
-            Some(folder_provider_ids) => {
-                let mut provider_ids = parsed_name.provider_ids.clone();
-                for (provider, provider_id) in folder_provider_ids {
-                    provider_ids
-                        .entry(provider.clone())
-                        .or_insert_with(|| provider_id.clone());
-                }
-                provider_ids
-            }
-            None => movie_provider_ids(path, &parsed_name.provider_ids),
-        };
-        let provider_ids_json = provider_ids_json(&provider_ids);
-        let is_strm = is_strm_file(path);
-        let strm_target = if is_strm {
-            Some(match manifest_strm_target {
-                Some(target) => target,
-                None => read_strm_target(path).await?,
-            })
-        } else {
-            None
-        };
-        let external_url = strm_target
-            .as_ref()
-            .and_then(|target| target.value.as_deref());
-        let strm_target_kind = strm_target.as_ref().map(strm_target_kind_name);
-        let relative_path = path
-            .strip_prefix(root_path)
-            .map_err(|error| ScannerError::InvalidRelativePath(error.to_string()))?
-            .to_str()
-            .ok_or(ScannerError::NonUtf8Path)?
-            .to_owned();
-        let metadata = fs::metadata(path)
-            .await
-            .map_err(|source| ScannerError::Io {
-                path: path.to_owned(),
-                source,
-            })?;
-        let size = i64::try_from(metadata.len())
-            .map_err(|_| ScannerError::FileSizeOverflow(path.to_owned()))?;
-        let modified_at = metadata
-            .modified()
-            .ok()
-            .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
-            .and_then(|duration| i64::try_from(duration.as_nanos()).ok())
-            .unwrap_or(0);
-        let (device, inode) = file_identity(&metadata);
-        let fingerprint = budgeted_file_fingerprint(
-            path,
-            relative_path.clone(),
-            size,
-            modified_at,
-            device,
-            inode,
-        )
-        .await?;
-        let container = path
-            .extension()
-            .and_then(|extension| extension.to_str())
-            .unwrap_or_default()
-            .to_ascii_lowercase();
-        Ok(Some(NewMovieFile {
-            filesystem_entry_id: FilesystemEntryId::new().to_string(),
-            source_id: SourceId::new().to_string(),
-            relative_path,
-            size,
-            modified_at,
-            device: device.and_then(|value| i64::try_from(value).ok()),
-            inode: inode.and_then(|value| i64::try_from(value).ok()),
-            fingerprint,
-            title: parsed_name.title.clone(),
-            sort_title: parsed_name.sort_title,
-            original_title: parsed_name.title,
-            production_year: parsed_name.production_year.map(i64::from),
-            provider_ids_json,
-            source_kind: if is_strm {
-                "STRM_URL".to_owned()
-            } else {
-                "LOCAL_FILE".to_owned()
-            },
-            strm_target_kind: strm_target_kind.map(str::to_owned),
-            edition_name: parsed_name.edition_name,
-            quality_label: parsed_name.quality_label,
-            container,
-            external_url: external_url.map(str::to_owned),
-        }))
-    }
-
     pub(in crate::application::scanner) async fn prepare_new_episode_file(
         &self,
         root_id: &str,
         root_path: &Path,
         path: &Path,
     ) -> Result<Option<NewEpisodeFile>, ScannerError> {
-        self.prepare_new_episode_file_with_strm_target(root_id, root_path, path, None)
+        let Some(file_name) = path.file_name().and_then(|name| name.to_str()) else {
+            return Ok(None);
+        };
+        let Some(parsed) = parse_episode_filename(file_name) else {
+            return Ok(None);
+        };
+        let observation = observed_file_as_manifest_entry(root_path, path).await?;
+        self.prepare_manifest_episode_file(root_id, path, &observation, None, parsed)
             .await
     }
 
@@ -257,109 +185,6 @@ impl LibraryScanner {
             device: observation.device,
             inode: observation.inode,
             fingerprint: observation.fingerprint.clone(),
-            series_identity,
-            series_title,
-            series_sort_title,
-            series_production_year: hierarchy.production_year.map(i64::from),
-            series_provider_ids_json,
-            season_identity,
-            season_number: i64::from(hierarchy.season_number),
-            episode_identity,
-            episode_title: parsed.title.clone(),
-            episode_sort_title: parsed.title.to_lowercase(),
-            episode_number: i64::from(parsed.episode),
-            episode_absolute_number: parsed.absolute_number.map(i64::from),
-            source_kind: if is_strm {
-                "STRM_URL".to_owned()
-            } else {
-                "LOCAL_FILE".to_owned()
-            },
-            strm_target_kind: strm_target_kind.map(str::to_owned),
-            edition_name: source_edition_name,
-            quality_label: parsed.quality_label,
-            container,
-            external_url: external_url.map(str::to_owned),
-        }))
-    }
-
-    pub(in crate::application::scanner) async fn prepare_new_episode_file_with_strm_target(
-        &self,
-        root_id: &str,
-        root_path: &Path,
-        path: &Path,
-        manifest_strm_target: Option<StrmTarget>,
-    ) -> Result<Option<NewEpisodeFile>, ScannerError> {
-        let Some(file_name) = path.file_name().and_then(|name| name.to_str()) else {
-            return Ok(None);
-        };
-        let Some(parsed) = parse_episode_filename(file_name) else {
-            return Ok(None);
-        };
-        let is_strm = is_strm_file(path);
-        let strm_target = if is_strm {
-            Some(match manifest_strm_target {
-                Some(target) => target,
-                None => read_strm_target(path).await?,
-            })
-        } else {
-            None
-        };
-        let external_url = strm_target
-            .as_ref()
-            .and_then(|target| target.value.as_deref());
-        let strm_target_kind = strm_target.as_ref().map(strm_target_kind_name);
-        let relative_path = path
-            .strip_prefix(root_path)
-            .map_err(|error| ScannerError::InvalidRelativePath(error.to_string()))?
-            .to_str()
-            .ok_or(ScannerError::NonUtf8Path)?
-            .to_owned();
-        let metadata = fs::metadata(path)
-            .await
-            .map_err(|source| ScannerError::Io {
-                path: path.to_owned(),
-                source,
-            })?;
-        let size = i64::try_from(metadata.len())
-            .map_err(|_| ScannerError::FileSizeOverflow(path.to_owned()))?;
-        let modified_at = metadata
-            .modified()
-            .ok()
-            .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
-            .and_then(|duration| i64::try_from(duration.as_nanos()).ok())
-            .unwrap_or(0);
-        let (device, inode) = file_identity(&metadata);
-        let fingerprint = budgeted_file_fingerprint(
-            path,
-            relative_path.clone(),
-            size,
-            modified_at,
-            device,
-            inode,
-        )
-        .await?;
-        let hierarchy = episode_hierarchy(&relative_path, &parsed);
-        let series_identity = format!("series:{root_id}:{}", hierarchy.series_path);
-        let season_identity = format!("{series_identity}:season:{}", hierarchy.season_number);
-        let episode_identity = Self::episode_identity_key_for_root(root_id, &hierarchy, &parsed);
-        let series_provider_ids_json = provider_ids_json(&hierarchy.provider_ids);
-        let container = path
-            .extension()
-            .and_then(|extension| extension.to_str())
-            .unwrap_or_default()
-            .to_ascii_lowercase();
-        let source_edition_name = hierarchy.source_edition_name(&parsed);
-        let series_title = hierarchy.series_title;
-        let series_sort_title = series_title.to_lowercase();
-        Ok(Some(NewEpisodeFile {
-            filesystem_entry_id: FilesystemEntryId::new().to_string(),
-            source_id: SourceId::new().to_string(),
-            relative_path,
-            size,
-            modified_at,
-            device: device.and_then(|value| i64::try_from(value).ok()),
-            inode: inode.and_then(|value| i64::try_from(value).ok()),
-            fingerprint,
             series_identity,
             series_title,
             series_sort_title,
@@ -499,13 +324,15 @@ impl LibraryScanner {
         if paths.is_empty() {
             return Ok(Vec::new());
         }
-        let concurrency = configured_concurrency.max(1);
-        let mut tasks: JoinSet<Result<(usize, Option<NewEpisodeFile>), ScannerError>> =
-            JoinSet::new();
+        let mut tasks = BoundedTaskPool::new(configured_concurrency);
         let mut results = (0..paths.len()).map(|_| None).collect::<Vec<_>>();
         for (index, path) in paths.iter().cloned().enumerate() {
-            if tasks.len() >= concurrency {
-                collect_episode_preparation_task(&mut tasks, &mut results).await?;
+            if let Some(outcome) = tasks.wait_for_slot().await {
+                let (done_index, prepared) =
+                    unwrap_scanner_task(outcome, "<episode-preparation-task>")?;
+                if let Some(slot) = results.get_mut(done_index) {
+                    *slot = prepared;
+                }
             }
             let scanner = self.clone();
             let root_id = root.id.clone();
@@ -517,8 +344,12 @@ impl LibraryScanner {
                 Ok((index, prepared))
             });
         }
-        while !tasks.is_empty() {
-            collect_episode_preparation_task(&mut tasks, &mut results).await?;
+        while let Some(outcome) = tasks.join_next().await {
+            let (done_index, prepared) =
+                unwrap_scanner_task(outcome, "<episode-preparation-task>")?;
+            if let Some(slot) = results.get_mut(done_index) {
+                *slot = prepared;
+            }
         }
         Ok(results)
     }
@@ -541,7 +372,6 @@ impl LibraryScanner {
         if paths.is_empty() {
             return Ok(Vec::new());
         }
-        let concurrency = configured_concurrency.max(1);
         let mut folder_provider_ids = HashMap::<PathBuf, BTreeMap<String, String>>::new();
         for path in paths {
             let directory = path.parent().unwrap_or(root_path).to_owned();
@@ -550,12 +380,11 @@ impl LibraryScanner {
                 .or_insert_with(|| movie_folder_provider_ids(path));
         }
 
-        let mut tasks: JoinSet<Result<(usize, Option<NewMovieFile>), ScannerError>> =
-            JoinSet::new();
+        let mut tasks = BoundedTaskPool::new(configured_concurrency);
         let mut results = Vec::with_capacity(paths.len());
         for (index, path) in paths.iter().cloned().enumerate() {
-            if tasks.len() >= concurrency {
-                collect_movie_preparation_task(&mut tasks, &mut results).await?;
+            if let Some(outcome) = tasks.wait_for_slot().await {
+                results.push(unwrap_scanner_task(outcome, "<movie-preparation-task>")?);
             }
             let scanner = self.clone();
             let root_path = root_path.to_owned();
@@ -574,8 +403,8 @@ impl LibraryScanner {
                 Ok((index, prepared))
             });
         }
-        while !tasks.is_empty() {
-            collect_movie_preparation_task(&mut tasks, &mut results).await?;
+        while let Some(outcome) = tasks.join_next().await {
+            results.push(unwrap_scanner_task(outcome, "<movie-preparation-task>")?);
         }
         results.sort_unstable_by_key(|(index, _)| *index);
         Ok(results.into_iter().map(|(_, prepared)| prepared).collect())
@@ -653,72 +482,35 @@ impl LibraryScanner {
             .as_ref()
             .and_then(|target| target.value.as_deref());
         let strm_target_kind = strm_target.as_ref().map(strm_target_kind_name);
-        let relative_path = path
-            .strip_prefix(root_path)
-            .map_err(|error| ScannerError::InvalidRelativePath(error.to_string()))?
-            .to_str()
-            .ok_or(ScannerError::NonUtf8Path)?
-            .to_owned();
-        let metadata = fs::metadata(path)
-            .await
-            .map_err(|source| ScannerError::Io {
-                path: path.to_owned(),
-                source,
-            })?;
-        let size = i64::try_from(metadata.len())
-            .map_err(|_| ScannerError::FileSizeOverflow(path.to_owned()))?;
-        let modified_at = metadata
-            .modified()
-            .ok()
-            .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
-            .and_then(|duration| i64::try_from(duration.as_nanos()).ok())
-            .unwrap_or(0);
-        let (device, inode) = file_identity(&metadata);
-        let device = device.and_then(|value| i64::try_from(value).ok());
-        let inode = inode.and_then(|value| i64::try_from(value).ok());
+        let observation = current_file_observation(root_path, path).await?;
+        let relative_path = observation.relative_path.as_str();
+        let size = observation.size;
+        let modified_at = observation.modified_at;
+        let device = observation
+            .device
+            .and_then(|value| i64::try_from(value).ok());
+        let inode = observation
+            .inode
+            .and_then(|value| i64::try_from(value).ok());
         let mut report = ScanReport {
             discovered_files: 1,
             ..ScanReport::default()
         };
         let existing_entry = self
             .database
-            .find_filesystem_entry(&root.id, &relative_path)
+            .find_filesystem_entry(&root.id, relative_path)
             .await?;
-        let fingerprint = existing_entry
-            .as_ref()
-            .filter(|entry| {
-                scan_fingerprint_matches_observation(
-                    entry,
-                    &relative_path,
-                    size,
-                    modified_at,
-                    device.and_then(|value| u64::try_from(value).ok()),
-                    inode.and_then(|value| u64::try_from(value).ok()),
-                )
-            })
-            .and_then(|entry| entry.fingerprint.clone());
-        let fingerprint = match fingerprint {
-            Some(fingerprint) => fingerprint,
-            None => {
-                budgeted_file_fingerprint(
-                    path,
-                    relative_path.clone(),
-                    size,
-                    modified_at,
-                    device.and_then(|value| u64::try_from(value).ok()),
-                    inode.and_then(|value| u64::try_from(value).ok()),
-                )
-                .await?
-            }
-        };
-        let expected_parent_identity = movie_parent_folder_identity(&root.id, &relative_path);
+        let fingerprint =
+            Self::resolve_or_compute_fingerprint(path, &observation, existing_entry.as_ref())
+                .await?;
+        let expected_parent_identity = movie_parent_folder_identity(&root.id, relative_path);
         if let Some(existing_entry) = existing_entry.as_ref()
             && existing_entry.item_type.as_deref() == Some("MOVIE")
             && existing_entry.parent_identity_key.as_deref() != expected_parent_identity.as_deref()
             && let Some(item_id) = existing_entry.item_id.as_deref()
         {
             self.database
-                .repair_movie_parent_folder(library_id_text, &root.id, &relative_path, item_id)
+                .repair_movie_parent_folder(library_id_text, &root.id, relative_path, item_id)
                 .await?;
         }
         if inferred_suffix.is_none()
@@ -806,7 +598,7 @@ impl LibraryScanner {
                 .await?;
         }
         self.database
-            .repair_movie_parent_folder(library_id_text, &root.id, &relative_path, &item_id)
+            .repair_movie_parent_folder(library_id_text, &root.id, relative_path, &item_id)
             .await?;
         if let Some(existing_entry) = existing_entry
             .as_ref()
@@ -869,37 +661,15 @@ impl LibraryScanner {
             return Ok(report);
         }
 
-        let entry_id = if let Some(orphan_entry) = existing_entry {
-            self.database
-                .update_filesystem_entry(FilesystemEntryUpdate {
-                    id: &orphan_entry.id,
-                    size,
-                    modified_at,
-                    fingerprint: &fingerprint,
-                    device,
-                    inode,
-                    last_seen_generation: generation,
-                })
-                .await?;
-            orphan_entry.id
-        } else {
-            let entry_id = FilesystemEntryId::new().to_string();
-            self.database
-                .insert_filesystem_entry(NewFilesystemEntry {
-                    id: &entry_id,
-                    library_root_id: &root.id,
-                    relative_path: &relative_path,
-                    entry_kind: "FILE",
-                    size,
-                    modified_at,
-                    device,
-                    inode,
-                    fingerprint: &fingerprint,
-                    last_seen_generation: generation,
-                })
-                .await?;
-            entry_id
-        };
+        let entry_id = self
+            .upsert_filesystem_entry_for_new_source(
+                &root.id,
+                &observation,
+                &fingerprint,
+                generation,
+                existing_entry,
+            )
+            .await?;
         let source_id = SourceId::new().to_string();
         let container = path
             .extension()

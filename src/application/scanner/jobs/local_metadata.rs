@@ -1,5 +1,6 @@
 use super::*;
 
+use crate::application::background_loop::{wait_for_wake_or_shutdown, wait_or_shutdown};
 use crate::application::candidates::LocalMetadataCompletenessPlan;
 use crate::storage::{StoredMediaMetadata, StoredScanJobMetadataPage};
 
@@ -232,10 +233,7 @@ pub(in crate::application::scanner) async fn process_scan_local_metadata_batch(
         }
     };
     if images_changed {
-        if let Some(home) = home {
-            home.invalidate_directory();
-        }
-        user_events.publish_home_coalesced().await;
+        notify_home_directory_changed(home, user_events).await;
     }
 
     match result {
@@ -255,23 +253,35 @@ pub(in crate::application::scanner) async fn process_scan_local_metadata_batch(
     }
 }
 
-pub(in crate::application::scanner) async fn finish_scan_local_metadata_batch(
+async fn notify_home_directory_changed(home: Option<&HomeService>, user_events: &UserEventHub) {
+    if let Some(home) = home {
+        home.invalidate_directory();
+    }
+    user_events.publish_home_coalesced().await;
+}
+
+fn retry_timestamp_after_seconds(delay_seconds: i64) -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |duration| {
+            i64::try_from(duration.as_secs()).unwrap_or(i64::MAX)
+        })
+        .checked_add(delay_seconds)
+        .unwrap_or(i64::MAX)
+}
+
+async fn enrich_local_metadata_nfo_and_completeness(
     database: &Database,
     enricher: &MetadataEnricher,
-    context: LocalMetadataCompletionContext<'_>,
-    prepared: PreparedScanLocalMetadataBatch,
-) {
-    let PreparedScanLocalMetadataBatch {
-        batch_id,
-        scan_job_id,
-        attempts: batch_attempts,
-        source_snapshot,
-        mut non_retryable_item_ids,
-        image_skipped_item_ids,
-    } = prepared;
+    context: &LocalMetadataCompletionContext<'_>,
+    trigger: LocalMetadataCompletenessTrigger<'_>,
+    source_snapshot: Vec<StoredScanLocalMetadataSource>,
+    non_retryable_item_ids: &mut Vec<String>,
+    image_skipped_item_ids: &[String],
+) -> Result<Option<String>, String> {
     let mut nfo_changed = false;
     let result = match enricher
-        .enrich_scan_local_metadata_batch_nfo(source_snapshot, &non_retryable_item_ids)
+        .enrich_scan_local_metadata_batch_nfo(source_snapshot, non_retryable_item_ids)
         .await
     {
         Ok(ScanLocalMetadataNfoBatch {
@@ -290,17 +300,15 @@ pub(in crate::application::scanner) async fn finish_scan_local_metadata_batch(
                     "{retryable_failed_item_count} local NFO item(s) failed"
                 ))
             } else {
-                let issue = local_metadata_completion_issue(
-                    &image_skipped_item_ids,
-                    &non_retryable_item_ids,
-                );
+                let issue =
+                    local_metadata_completion_issue(image_skipped_item_ids, non_retryable_item_ids);
                 complete_local_metadata_completeness(
                     database,
                     context.metadata_selection,
                     context.metadata_reidentify,
-                    LocalMetadataCompletenessTrigger::ScanJob(&scan_job_id),
+                    trigger,
                     &source_identities,
-                    &non_retryable_item_ids,
+                    non_retryable_item_ids,
                     context.user_events,
                 )
                 .await
@@ -310,11 +318,35 @@ pub(in crate::application::scanner) async fn finish_scan_local_metadata_batch(
         Err(error) => Err(error.to_string()),
     };
     if nfo_changed {
-        if let Some(home) = context.home {
-            home.invalidate_directory();
-        }
-        context.user_events.publish_home_coalesced().await;
+        notify_home_directory_changed(context.home, context.user_events).await;
     }
+    result
+}
+
+pub(in crate::application::scanner) async fn finish_scan_local_metadata_batch(
+    database: &Database,
+    enricher: &MetadataEnricher,
+    context: LocalMetadataCompletionContext<'_>,
+    prepared: PreparedScanLocalMetadataBatch,
+) {
+    let PreparedScanLocalMetadataBatch {
+        batch_id,
+        scan_job_id,
+        attempts: batch_attempts,
+        source_snapshot,
+        mut non_retryable_item_ids,
+        image_skipped_item_ids,
+    } = prepared;
+    let result = enrich_local_metadata_nfo_and_completeness(
+        database,
+        enricher,
+        &context,
+        LocalMetadataCompletenessTrigger::ScanJob(&scan_job_id),
+        source_snapshot,
+        &mut non_retryable_item_ids,
+        &image_skipped_item_ids,
+    )
+    .await;
 
     match result {
         Ok(issue) => match database
@@ -359,14 +391,7 @@ async fn fail_scan_local_metadata_batch(
     attempts: i64,
     error: &str,
 ) {
-    let delay = scan_local_metadata_retry_delay_seconds(attempts);
-    let retry_at = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |duration| {
-            i64::try_from(duration.as_secs()).unwrap_or(i64::MAX)
-        })
-        .checked_add(delay)
-        .unwrap_or(i64::MAX);
+    let retry_at = retry_timestamp_after_seconds(scan_local_metadata_retry_delay_seconds(attempts));
     if let Err(storage_error) = database
         .fail_scan_local_metadata_batch(batch_id, error, Some(retry_at))
         .await
@@ -382,14 +407,7 @@ async fn fail_scan_local_metadata_batch_with_non_retryable_item_ids(
     error: &str,
     non_retryable_item_ids: &[String],
 ) {
-    let delay = scan_local_metadata_retry_delay_seconds(attempts);
-    let retry_at = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |duration| {
-            i64::try_from(duration.as_secs()).unwrap_or(i64::MAX)
-        })
-        .checked_add(delay)
-        .unwrap_or(i64::MAX);
+    let retry_at = retry_timestamp_after_seconds(scan_local_metadata_retry_delay_seconds(attempts));
     if let Err(storage_error) = database
         .fail_scan_local_metadata_batch_with_non_retryable_item_ids(
             batch_id,
@@ -434,10 +452,7 @@ pub(in crate::application::scanner) async fn process_scan_local_metadata_backfil
         .await
         .map_err(|error| error.to_string())?;
     if batch.report.images_found > 0 {
-        if let Some(home) = home {
-            home.invalidate_directory();
-        }
-        user_events.publish_home_coalesced().await;
+        notify_home_directory_changed(home, user_events).await;
     }
     if !batch.report.failed_item_ids.is_empty() {
         return Err(format!(
@@ -465,52 +480,16 @@ pub(in crate::application::scanner) async fn finish_scan_local_metadata_backfill
     image_skipped_item_ids: &[String],
 ) {
     let mut non_retryable_item_ids = page.non_retryable_item_ids.clone();
-    let mut nfo_changed = false;
-    let result = match enricher
-        .enrich_scan_local_metadata_batch_nfo(source_snapshot, &page.non_retryable_item_ids)
-        .await
-    {
-        Ok(ScanLocalMetadataNfoBatch {
-            report,
-            source_identities,
-        }) => {
-            nfo_changed = report.nfo_loaded > 0;
-            for item_id in &report.non_retryable_failed_item_ids {
-                if !non_retryable_item_ids.contains(item_id) {
-                    non_retryable_item_ids.push(item_id.clone());
-                }
-            }
-            let retryable_failed_item_count = report.retryable_failed_item_count();
-            if retryable_failed_item_count > 0 {
-                Err(format!(
-                    "{retryable_failed_item_count} local NFO item(s) failed"
-                ))
-            } else {
-                let issue = local_metadata_completion_issue(
-                    image_skipped_item_ids,
-                    &non_retryable_item_ids,
-                );
-                complete_local_metadata_completeness(
-                    database,
-                    context.metadata_selection,
-                    context.metadata_reidentify,
-                    LocalMetadataCompletenessTrigger::LocalOnly,
-                    &source_identities,
-                    &non_retryable_item_ids,
-                    context.user_events,
-                )
-                .await
-                .map(|()| issue)
-            }
-        }
-        Err(error) => Err(error.to_string()),
-    };
-    if nfo_changed {
-        if let Some(home) = context.home {
-            home.invalidate_directory();
-        }
-        context.user_events.publish_home_coalesced().await;
-    }
+    let result = enrich_local_metadata_nfo_and_completeness(
+        database,
+        enricher,
+        &context,
+        LocalMetadataCompletenessTrigger::LocalOnly,
+        source_snapshot,
+        &mut non_retryable_item_ids,
+        image_skipped_item_ids,
+    )
+    .await;
 
     match result {
         Ok(issue) => match database
@@ -590,13 +569,7 @@ async fn fail_scan_local_metadata_backfill_page_with_delay(
     non_retryable_item_ids: &[String],
     retry_delay_seconds: i64,
 ) {
-    let retry_at = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |duration| {
-            i64::try_from(duration.as_secs()).unwrap_or(i64::MAX)
-        })
-        .checked_add(retry_delay_seconds)
-        .unwrap_or(i64::MAX);
+    let retry_at = retry_timestamp_after_seconds(retry_delay_seconds);
     if let Err(storage_error) = database
         .fail_scan_local_metadata_backfill_page_with_exclusions(
             page,
@@ -1034,7 +1007,7 @@ struct ScanLocalMetadataOutboxWorkerContext {
     error_retry: Duration,
 }
 
-fn build_local_metadata_enricher(
+pub(super) fn build_local_metadata_enricher(
     database: &Database,
     people: Option<&PeopleService>,
     local_nfo: Option<&LocalNfoMetadataStore>,
@@ -1118,7 +1091,7 @@ async fn run_scan_local_metadata_outbox_worker(
                     }
                     Err(error) => {
                         tracing::warn!(%error, "local metadata backfill claim failed; retrying");
-                        if sleep_or_shutdown(&mut shutdown, context.error_retry).await {
+                        if wait_or_shutdown(&mut shutdown, context.error_retry).await {
                             break;
                         }
                     }
@@ -1126,7 +1099,7 @@ async fn run_scan_local_metadata_outbox_worker(
             }
             Err(error) => {
                 tracing::warn!(%error, "local metadata outbox claim failed; retrying");
-                if sleep_or_shutdown(&mut shutdown, context.error_retry).await {
+                if wait_or_shutdown(&mut shutdown, context.error_retry).await {
                     break;
                 }
             }
@@ -1164,17 +1137,6 @@ async fn drain_outbox_nfo_tasks(nfo_tasks: &mut JoinSet<String>, timeout: Durati
                 }
             }
         }
-    }
-}
-
-/// Sleeps for `duration`, returning `true` when shutdown was requested first.
-async fn sleep_or_shutdown(shutdown: &mut watch::Receiver<bool>, duration: Duration) -> bool {
-    if *shutdown.borrow() {
-        return true;
-    }
-    tokio::select! {
-        () = tokio::time::sleep(duration) => *shutdown.borrow(),
-        changed = shutdown.changed() => changed.is_err() || *shutdown.borrow(),
     }
 }
 
@@ -1292,11 +1254,7 @@ async fn wait_for_scan_local_metadata_work(
     // `JoinSet::join_next` on an empty set returns immediately, so the task arm is only polled
     // while NFO batches are actually in flight.
     if nfo_tasks.is_empty() {
-        tokio::select! {
-            () = context.outbox_notify.notified() => false,
-            () = tokio::time::sleep(context.idle_fallback) => false,
-            changed = shutdown.changed() => changed.is_err() || *shutdown.borrow(),
-        }
+        wait_for_wake_or_shutdown(shutdown, &context.outbox_notify, context.idle_fallback).await
     } else {
         tokio::select! {
             () = context.outbox_notify.notified() => false,
@@ -1578,10 +1536,7 @@ impl ScanJobService {
             "local metadata refresh finished"
         );
         if metadata_changed {
-            if let Some(home) = &self.home {
-                home.invalidate_directory();
-            }
-            self.user_events.publish_home_coalesced().await;
+            notify_home_directory_changed(self.home.as_ref(), &self.user_events).await;
         }
     }
 
@@ -1753,6 +1708,24 @@ impl ScanJobService {
         Ok(true)
     }
 
+    async fn prepare_local_metadata_outbox_worker_state(&self) -> Result<(), ScanJobError> {
+        self.database
+            .requeue_interrupted_scan_local_metadata_batches()
+            .await?;
+        self.database
+            .requeue_interrupted_scan_local_metadata_backfills()
+            .await?;
+        self.database
+            .ensure_scan_local_metadata_backfill_roots()
+            .await?;
+        self.database
+            .requeue_completed_scan_local_metadata_backfills_once(
+                "nfo_actor_identities_backfill_v1",
+            )
+            .await?;
+        Ok(())
+    }
+
     pub async fn start_local_metadata_outbox_worker(&self) -> Result<(), ScanJobError> {
         // After the shutdown drain this is a permanent no-op: a scan that is still finishing its
         // postprocessing must not bring the worker back while the database is closing.
@@ -1777,74 +1750,38 @@ impl ScanJobService {
                 .store(false, Ordering::Release);
             return Ok(());
         }
-        if let Err(error) = self
-            .database
-            .requeue_interrupted_scan_local_metadata_batches()
-            .await
-        {
+        if let Err(error) = self.prepare_local_metadata_outbox_worker_state().await {
             self.local_metadata_outbox_worker_started
                 .store(false, Ordering::Release);
-            return Err(error.into());
+            return Err(error);
         }
-        if let Err(error) = self
-            .database
-            .requeue_interrupted_scan_local_metadata_backfills()
-            .await
+        if self
+            .local_metadata_outbox_worker_shutting_down
+            .load(Ordering::Acquire)
         {
             self.local_metadata_outbox_worker_started
                 .store(false, Ordering::Release);
-            return Err(error.into());
-        }
-        if let Err(error) = self
-            .database
-            .ensure_scan_local_metadata_backfill_roots()
-            .await
-        {
-            self.local_metadata_outbox_worker_started
-                .store(false, Ordering::Release);
-            return Err(error.into());
-        }
-        if let Err(error) = self
-            .database
-            .requeue_completed_scan_local_metadata_backfills_once(
-                "nfo_actor_identities_backfill_v1",
-            )
-            .await
-        {
-            self.local_metadata_outbox_worker_started
-                .store(false, Ordering::Release);
-            return Err(error.into());
+            return Ok(());
         }
 
-        let database = self.database.clone();
-        let people = self.people.clone();
-        let local_nfo = self.local_nfo.clone();
-        let metadata_selection = self.metadata_selection.clone();
-        let metadata_reidentify = self.metadata_reidentify.clone();
-        let home = self.home.clone();
-        let user_events = self.user_events.clone();
-        let resources = self.resources.clone();
-        let outbox_notify = Arc::clone(&self.local_metadata_outbox_notify);
-        let image_notifications = Arc::clone(&self.local_metadata_image_notifications);
         let worker_context = ScanLocalMetadataOutboxWorkerContext {
-            database,
-            people,
-            local_nfo,
-            metadata_selection,
-            metadata_reidentify,
-            home,
-            user_events,
-            resources,
-            outbox_notify,
-            image_notifications,
+            database: self.database.clone(),
+            people: self.people.clone(),
+            local_nfo: self.local_nfo.clone(),
+            metadata_selection: self.metadata_selection.clone(),
+            metadata_reidentify: self.metadata_reidentify.clone(),
+            home: self.home.clone(),
+            user_events: self.user_events.clone(),
+            resources: self.resources.clone(),
+            outbox_notify: Arc::clone(&self.local_metadata_outbox_notify),
+            image_notifications: Arc::clone(&self.local_metadata_image_notifications),
             idle_fallback: SCAN_LOCAL_METADATA_OUTBOX_IDLE_FALLBACK,
             error_retry: SCAN_LOCAL_METADATA_OUTBOX_ERROR_RETRY,
         };
         let started = Arc::clone(&self.local_metadata_outbox_worker_started);
-        // `BackgroundLoop` restarts the body after a panic (the behaviour the previous
-        // `supervise_with_restart` call provided) and keeps the stop handle the application drains
-        // on shutdown, so a stop can no longer interrupt a batch halfway.
-        let worker = crate::application::background_loop::BackgroundLoop::spawn(
+        // `BackgroundLoopHandle` restarts the body after a panic and keeps the stop handle the
+        // application drains on shutdown, so a stop can no longer interrupt a batch halfway.
+        self.local_metadata_outbox_worker.spawn_if_idle(
             "scan_local_metadata_outbox",
             move |shutdown| {
                 let context = worker_context.clone();
@@ -1858,7 +1795,14 @@ impl ScanJobService {
                 }
             },
         );
-        *self.local_metadata_outbox_worker.lock().await = Some(worker);
+        if self
+            .local_metadata_outbox_worker_shutting_down
+            .load(Ordering::Acquire)
+        {
+            self.local_metadata_outbox_worker.shutdown().await;
+            self.local_metadata_outbox_worker_started
+                .store(false, Ordering::Release);
+        }
         Ok(())
     }
 
@@ -1902,13 +1846,7 @@ impl ScanJobService {
     pub async fn shutdown_local_metadata_outbox_worker(&self) {
         self.local_metadata_outbox_worker_shutting_down
             .store(true, Ordering::Release);
-        let worker = {
-            let mut worker = self.local_metadata_outbox_worker.lock().await;
-            worker.take()
-        };
-        if let Some(worker) = worker {
-            worker.shutdown().await;
-        }
+        self.local_metadata_outbox_worker.shutdown().await;
         self.local_metadata_outbox_worker_started
             .store(false, Ordering::Release);
     }
@@ -2067,7 +2005,8 @@ mod outbox_worker_tests {
         // the worker back while the database is closing.
         jobs.start_local_metadata_outbox_worker().await?;
         assert!(
-            jobs.local_metadata_outbox_worker.lock().await.is_none(),
+            jobs.local_metadata_outbox_worker_shutting_down
+                .load(std::sync::atomic::Ordering::Acquire),
             "shutdown must be permanent"
         );
         assert!(

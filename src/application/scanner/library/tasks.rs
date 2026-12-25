@@ -1,25 +1,7 @@
 use super::*;
 
-pub(in crate::application::scanner) type MoviePreparationOutput = (
-    usize,
-    String,
-    StoredReconciliationScanEntry,
-    Option<NewMovieFile>,
-);
-pub(in crate::application::scanner) type MoviePreparationTask =
-    Result<MoviePreparationOutput, ScannerError>;
-pub(in crate::application::scanner) type MovieFingerprintTask =
-    Result<(usize, MovieQuickScanResult), ScannerError>;
 pub(in crate::application::scanner) type EpisodeQuickResult =
     Option<(String, ScanReport, Option<(String, String)>)>;
-pub(in crate::application::scanner) type EpisodeFingerprintTask =
-    Result<(usize, EpisodeQuickResult), ScannerError>;
-pub(in crate::application::scanner) type ReconciliationFingerprintTask =
-    Result<(usize, Option<(String, ScanReport)>), ScannerError>;
-pub(in crate::application::scanner) type ReconciliationRegularTask =
-    Result<(usize, ScanReport), ScannerError>;
-pub(in crate::application::scanner) type ReconciliationRegularGroupTask =
-    Result<Vec<(usize, ScanReport)>, ScannerError>;
 
 pub(in crate::application::scanner) struct ReconciliationScanWork {
     pub(in crate::application::scanner) entry: StoredReconciliationScanEntry,
@@ -85,193 +67,15 @@ pub(in crate::application::scanner) fn reconciliation_regular_group_key(
     )
 }
 
-pub(in crate::application::scanner) async fn collect_movie_fingerprint_task(
-    tasks: &mut JoinSet<MovieFingerprintTask>,
-    results: &mut [MovieQuickScanResult],
-) -> Result<(), ScannerError> {
-    let (index, result) = match tasks.join_next().await {
-        Some(Ok(result)) => result?,
-        Some(Err(error)) => {
-            return Err(ScannerError::Io {
-                path: PathBuf::from("<movie-fingerprint-task>"),
-                source: std::io::Error::other(error.to_string()),
-            });
-        }
-        None => {
-            return Err(ScannerError::Io {
-                path: PathBuf::from("<movie-fingerprint-task>"),
-                source: std::io::Error::other("movie fingerprint task set is empty"),
-            });
-        }
-    };
-    if let Some(slot) = results.get_mut(index) {
-        *slot = result;
-    }
-    Ok(())
-}
-
-pub(in crate::application::scanner) async fn collect_episode_fingerprint_task(
-    tasks: &mut JoinSet<EpisodeFingerprintTask>,
-    results: &mut [EpisodeQuickResult],
-) -> Result<(), ScannerError> {
-    let (index, result) = match tasks.join_next().await {
-        Some(Ok(result)) => result?,
-        Some(Err(error)) => {
-            return Err(ScannerError::Io {
-                path: PathBuf::from("<episode-fingerprint-task>"),
-                source: std::io::Error::other(error.to_string()),
-            });
-        }
-        None => {
-            return Err(ScannerError::Io {
-                path: PathBuf::from("<episode-fingerprint-task>"),
-                source: std::io::Error::other("episode fingerprint task set is empty"),
-            });
-        }
-    };
-    if let Some(slot) = results.get_mut(index) {
-        *slot = result;
-    }
-    Ok(())
-}
-
-pub(in crate::application::scanner) async fn collect_reconciliation_fingerprint_task(
-    tasks: &mut JoinSet<ReconciliationFingerprintTask>,
-    results: &mut [Option<(String, ScanReport)>],
-) -> Result<(), ScannerError> {
-    let (index, result) = match tasks.join_next().await {
-        Some(Ok(result)) => result?,
-        Some(Err(error)) => {
-            return Err(ScannerError::Io {
-                path: PathBuf::from("<reconciliation-fingerprint-task>"),
-                source: std::io::Error::other(error.to_string()),
-            });
-        }
-        None => {
-            return Err(ScannerError::Io {
-                path: PathBuf::from("<reconciliation-fingerprint-task>"),
-                source: std::io::Error::other("reconciliation fingerprint task set is empty"),
-            });
-        }
-    };
-    if let Some(slot) = results.get_mut(index) {
-        *slot = result;
-    }
-    Ok(())
-}
-
-pub(in crate::application::scanner) async fn collect_reconciliation_regular_task(
-    tasks: &mut JoinSet<ReconciliationRegularTask>,
-    results: &mut [Option<ScanReport>],
-) -> Result<(), ScannerError> {
-    let (index, result) = match tasks.join_next().await {
-        Some(Ok(result)) => result?,
-        Some(Err(error)) => {
-            return Err(ScannerError::Io {
-                path: PathBuf::from("<reconciliation-regular-task>"),
-                source: std::io::Error::other(error.to_string()),
-            });
-        }
-        None => {
-            return Err(ScannerError::Io {
-                path: PathBuf::from("<reconciliation-regular-task>"),
-                source: std::io::Error::other("reconciliation regular task set is empty"),
-            });
-        }
-    };
-    if let Some(slot) = results.get_mut(index) {
-        *slot = Some(result);
-    }
-    Ok(())
-}
-
-pub(in crate::application::scanner) async fn collect_reconciliation_regular_group_task(
-    tasks: &mut JoinSet<ReconciliationRegularGroupTask>,
-    results: &mut [Option<ScanReport>],
-) -> Result<(), ScannerError> {
-    let reports = match tasks.join_next().await {
-        Some(Ok(result)) => result?,
-        Some(Err(error)) => {
-            return Err(ScannerError::Io {
-                path: PathBuf::from("<reconciliation-regular-group-task>"),
-                source: std::io::Error::other(error.to_string()),
-            });
-        }
-        None => {
-            return Err(ScannerError::Io {
-                path: PathBuf::from("<reconciliation-regular-group-task>"),
-                source: std::io::Error::other("reconciliation regular group task set is empty"),
-            });
-        }
-    };
-    for (index, report) in reports {
-        if let Some(slot) = results.get_mut(index) {
-            *slot = Some(report);
-        }
-    }
-    Ok(())
-}
-
-pub(in crate::application::scanner) async fn join_movie_preparation(
-    tasks: &mut JoinSet<MoviePreparationTask>,
-) -> Result<MoviePreparationOutput, ScannerError> {
-    match tasks.join_next().await {
-        Some(Ok(result)) => result,
-        Some(Err(error)) => Err(ScannerError::Io {
-            path: PathBuf::from("<scan-preparation-task>"),
+pub(in crate::application::scanner) fn unwrap_scanner_task<T>(
+    outcome: Result<Result<T, ScannerError>, tokio::task::JoinError>,
+    task_label: &str,
+) -> Result<T, ScannerError> {
+    match outcome {
+        Ok(result) => result,
+        Err(error) => Err(ScannerError::Io {
+            path: PathBuf::from(task_label),
             source: std::io::Error::other(error.to_string()),
         }),
-        None => Err(ScannerError::Io {
-            path: PathBuf::from("<scan-preparation-task>"),
-            source: std::io::Error::other("scan preparation task set is empty"),
-        }),
     }
-}
-
-pub(in crate::application::scanner) async fn collect_movie_preparation_task(
-    tasks: &mut JoinSet<Result<(usize, Option<NewMovieFile>), ScannerError>>,
-    results: &mut Vec<(usize, Option<NewMovieFile>)>,
-) -> Result<(), ScannerError> {
-    let result = match tasks.join_next().await {
-        Some(Ok(result)) => result?,
-        Some(Err(error)) => {
-            return Err(ScannerError::Io {
-                path: PathBuf::from("<movie-preparation-task>"),
-                source: std::io::Error::other(error.to_string()),
-            });
-        }
-        None => {
-            return Err(ScannerError::Io {
-                path: PathBuf::from("<movie-preparation-task>"),
-                source: std::io::Error::other("movie preparation task set is empty"),
-            });
-        }
-    };
-    results.push(result);
-    Ok(())
-}
-
-pub(in crate::application::scanner) async fn collect_episode_preparation_task(
-    tasks: &mut JoinSet<Result<(usize, Option<NewEpisodeFile>), ScannerError>>,
-    results: &mut [Option<NewEpisodeFile>],
-) -> Result<(), ScannerError> {
-    let (index, result) = match tasks.join_next().await {
-        Some(Ok(result)) => result?,
-        Some(Err(error)) => {
-            return Err(ScannerError::Io {
-                path: PathBuf::from("<episode-preparation-task>"),
-                source: std::io::Error::other(error.to_string()),
-            });
-        }
-        None => {
-            return Err(ScannerError::Io {
-                path: PathBuf::from("<episode-preparation-task>"),
-                source: std::io::Error::other("episode preparation task set is empty"),
-            });
-        }
-    };
-    if let Some(slot) = results.get_mut(index) {
-        *slot = result;
-    }
-    Ok(())
 }

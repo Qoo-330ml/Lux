@@ -1,4 +1,5 @@
 use super::*;
+use crate::application::job_runner::BoundedTaskPool;
 
 impl LibraryScanner {
     pub async fn scan_movie_directory(
@@ -70,16 +71,7 @@ impl LibraryScanner {
         if files.is_empty() {
             return Ok(ScanReport::default());
         }
-        let relative_paths = files
-            .iter()
-            .map(|path| {
-                path.strip_prefix(root_path)
-                    .map_err(|error| ScannerError::InvalidRelativePath(error.to_string()))?
-                    .to_str()
-                    .map(str::to_owned)
-                    .ok_or(ScannerError::NonUtf8Path)
-            })
-            .collect::<Result<Vec<_>, ScannerError>>()?;
+        let relative_paths = relative_paths_under_root(root_path, files)?;
         let existing_entries = self
             .database
             .list_filesystem_entries_for_paths(&root.id, &relative_paths)
@@ -206,11 +198,17 @@ impl LibraryScanner {
             });
             grouped_paths[group_index].push((index, path, inferred_suffix));
         }
-        let mut tasks: JoinSet<ReconciliationRegularGroupTask> = JoinSet::new();
+        let mut tasks = BoundedTaskPool::new(concurrency);
         let mut results = (0..paths.len()).map(|_| None).collect::<Vec<_>>();
         for group in grouped_paths {
-            while tasks.len() >= concurrency {
-                collect_reconciliation_regular_group_task(&mut tasks, &mut results).await?;
+            if let Some(outcome) = tasks.wait_for_slot().await {
+                for (index, report) in
+                    unwrap_scanner_task(outcome, "<reconciliation-regular-group-task>")?
+                {
+                    if let Some(slot) = results.get_mut(index) {
+                        *slot = Some(report);
+                    }
+                }
             }
             let scanner = self.clone();
             let library_id_text = library_id_text.to_owned();
@@ -235,8 +233,14 @@ impl LibraryScanner {
                 Ok(reports)
             });
         }
-        while !tasks.is_empty() {
-            collect_reconciliation_regular_group_task(&mut tasks, &mut results).await?;
+        while let Some(outcome) = tasks.join_next().await {
+            for (index, report) in
+                unwrap_scanner_task(outcome, "<reconciliation-regular-group-task>")?
+            {
+                if let Some(slot) = results.get_mut(index) {
+                    *slot = Some(report);
+                }
+            }
         }
         Ok(results.into_iter().flatten().collect())
     }
@@ -254,42 +258,15 @@ impl LibraryScanner {
         if parse_movie_filename(file_name).is_none() || is_strm_file(path) {
             return Ok(MovieQuickScanResult::Rescan);
         }
-        let relative_path = path
-            .strip_prefix(root_path)
-            .map_err(|error| ScannerError::InvalidRelativePath(error.to_string()))?
-            .to_str()
-            .ok_or(ScannerError::NonUtf8Path)?
-            .to_owned();
-        let metadata = fs::metadata(path)
-            .await
-            .map_err(|source| ScannerError::Io {
-                path: path.to_owned(),
-                source,
-            })?;
-        let size = i64::try_from(metadata.len())
-            .map_err(|_| ScannerError::FileSizeOverflow(path.to_owned()))?;
-        let modified_at = metadata
-            .modified()
-            .ok()
-            .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
-            .and_then(|duration| i64::try_from(duration.as_nanos()).ok())
-            .unwrap_or(0);
-        let (device, inode) = file_identity(&metadata);
-        if !scan_fingerprint_matches_observation(
-            existing_entry,
-            &relative_path,
-            size,
-            modified_at,
-            device,
-            inode,
-        ) {
+        let observation = current_file_observation(root_path, path).await?;
+        if !observation.matches(existing_entry) {
             return Ok(MovieQuickScanResult::Rescan);
         }
         if existing_entry.item_id.is_none() {
             return Ok(MovieQuickScanResult::Rescan);
         }
         let expected_parent_identity =
-            movie_parent_folder_identity(library_root_id, &relative_path);
+            movie_parent_folder_identity(library_root_id, &observation.relative_path);
         if existing_entry.parent_identity_key.as_deref() != expected_parent_identity.as_deref() {
             return Ok(MovieQuickScanResult::Rescan);
         }
@@ -323,8 +300,8 @@ impl LibraryScanner {
         let mut results = (0..paths.len())
             .map(|_| MovieQuickScanResult::Rescan)
             .collect::<Vec<_>>();
-        let mut tasks: JoinSet<MovieFingerprintTask> = JoinSet::new();
-        let concurrency = configured_concurrency.clamp(1, FINGERPRINT_CHECK_CONCURRENCY);
+        let mut tasks =
+            BoundedTaskPool::new(configured_concurrency.clamp(1, FINGERPRINT_CHECK_CONCURRENCY));
         for (index, path) in paths.iter().enumerate() {
             let relative_path = path
                 .strip_prefix(root_path)
@@ -334,8 +311,12 @@ impl LibraryScanner {
             let Some(existing_entry) = existing_entries.get(relative_path).cloned() else {
                 continue;
             };
-            while tasks.len() >= concurrency {
-                collect_movie_fingerprint_task(&mut tasks, &mut results).await?;
+            if let Some(outcome) = tasks.wait_for_slot().await {
+                let (done_index, result) =
+                    unwrap_scanner_task(outcome, "<movie-fingerprint-task>")?;
+                if let Some(slot) = results.get_mut(done_index) {
+                    *slot = result;
+                }
             }
             let scanner = self.clone();
             let root_path = root_path.to_owned();
@@ -353,8 +334,11 @@ impl LibraryScanner {
                 Ok((index, result))
             });
         }
-        while !tasks.is_empty() {
-            collect_movie_fingerprint_task(&mut tasks, &mut results).await?;
+        while let Some(outcome) = tasks.join_next().await {
+            let (done_index, result) = unwrap_scanner_task(outcome, "<movie-fingerprint-task>")?;
+            if let Some(slot) = results.get_mut(done_index) {
+                *slot = result;
+            }
         }
         Ok(results)
     }
@@ -473,8 +457,8 @@ impl LibraryScanner {
         configured_concurrency: usize,
     ) -> Result<Vec<EpisodeQuickResult>, ScannerError> {
         let mut results = (0..paths.len()).map(|_| None).collect::<Vec<_>>();
-        let mut tasks: JoinSet<EpisodeFingerprintTask> = JoinSet::new();
-        let concurrency = configured_concurrency.clamp(1, FINGERPRINT_CHECK_CONCURRENCY);
+        let mut tasks =
+            BoundedTaskPool::new(configured_concurrency.clamp(1, FINGERPRINT_CHECK_CONCURRENCY));
         for (index, path) in paths.iter().enumerate() {
             let relative_path = path
                 .strip_prefix(root_path)
@@ -491,8 +475,12 @@ impl LibraryScanner {
             {
                 continue;
             }
-            while tasks.len() >= concurrency {
-                collect_episode_fingerprint_task(&mut tasks, &mut results).await?;
+            if let Some(outcome) = tasks.wait_for_slot().await {
+                let (done_index, result) =
+                    unwrap_scanner_task(outcome, "<episode-fingerprint-task>")?;
+                if let Some(slot) = results.get_mut(done_index) {
+                    *slot = result;
+                }
             }
             let scanner = self.clone();
             let root = root.clone();
@@ -511,8 +499,11 @@ impl LibraryScanner {
                 Ok((index, result))
             });
         }
-        while !tasks.is_empty() {
-            collect_episode_fingerprint_task(&mut tasks, &mut results).await?;
+        while let Some(outcome) = tasks.join_next().await {
+            let (done_index, result) = unwrap_scanner_task(outcome, "<episode-fingerprint-task>")?;
+            if let Some(slot) = results.get_mut(done_index) {
+                *slot = result;
+            }
         }
         Ok(results)
     }
@@ -630,24 +621,12 @@ impl LibraryScanner {
     ) -> Result<(String, bool), ScannerError> {
         let observation = current_file_observation(root_path, path).await?;
         let relative_path = &observation.relative_path;
-        let fingerprint = match existing_entries
-            .get(relative_path)
-            .filter(|entry| observation.matches(entry))
-            .and_then(|entry| entry.fingerprint.clone())
-        {
-            Some(fingerprint) => fingerprint,
-            None => {
-                budgeted_file_fingerprint(
-                    path,
-                    relative_path.clone(),
-                    observation.size,
-                    observation.modified_at,
-                    observation.device,
-                    observation.inode,
-                )
-                .await?
-            }
-        };
+        let fingerprint = Self::resolve_or_compute_fingerprint(
+            path,
+            &observation,
+            existing_entries.get(relative_path),
+        )
+        .await?;
         let device = observation
             .device
             .and_then(|value| i64::try_from(value).ok());

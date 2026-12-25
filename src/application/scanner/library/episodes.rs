@@ -51,34 +51,20 @@ impl LibraryScanner {
             .as_ref()
             .and_then(|target| target.value.as_deref());
         let strm_target_kind = strm_target.as_ref().map(strm_target_kind_name);
-        let relative_path = path
-            .strip_prefix(root_path)
-            .map_err(|error| ScannerError::InvalidRelativePath(error.to_string()))?
-            .to_str()
-            .ok_or(ScannerError::NonUtf8Path)?
-            .to_owned();
-        let metadata = fs::metadata(path)
-            .await
-            .map_err(|source| ScannerError::Io {
-                path: path.to_owned(),
-                source,
-            })?;
-        let size = i64::try_from(metadata.len())
-            .map_err(|_| ScannerError::FileSizeOverflow(path.to_owned()))?;
-        let modified_at = metadata
-            .modified()
-            .ok()
-            .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
-            .and_then(|duration| i64::try_from(duration.as_nanos()).ok())
-            .unwrap_or(0);
-        let (device, inode) = file_identity(&metadata);
-        let existing_entry = self
+        let observation = current_file_observation(root_path, path).await?;
+        let relative_path = observation.relative_path.as_str();
+        let size = observation.size;
+        let modified_at = observation.modified_at;
+        let mut existing_entry = self
             .database
-            .find_filesystem_entry(&root.id, &relative_path)
+            .find_filesystem_entry(&root.id, relative_path)
             .await?;
-        let mut existing_entry = existing_entry;
-        let device = device.and_then(|value| i64::try_from(value).ok());
-        let inode = inode.and_then(|value| i64::try_from(value).ok());
+        let device = observation
+            .device
+            .and_then(|value| i64::try_from(value).ok());
+        let inode = observation
+            .inode
+            .and_then(|value| i64::try_from(value).ok());
         if existing_entry.is_none()
             && let Some(matched_device) = device
             && let Some(matched_inode) = inode
@@ -89,13 +75,13 @@ impl LibraryScanner {
                     &root.id,
                     matched_device,
                     matched_inode,
-                    &relative_path,
+                    relative_path,
                 )
                 .await?
         {
             let fingerprint = budgeted_file_fingerprint(
                 path,
-                relative_path.clone(),
+                relative_path.to_owned(),
                 size,
                 modified_at,
                 u64::try_from(matched_device).ok(),
@@ -106,7 +92,7 @@ impl LibraryScanner {
                 .move_filesystem_entry(FilesystemEntryMove {
                     entry_id: &entry.id,
                     library_root_id: &root.id,
-                    relative_path: &relative_path,
+                    relative_path,
                     size,
                     modified_at,
                     device: Some(matched_device),
@@ -117,34 +103,10 @@ impl LibraryScanner {
                 .await?;
             existing_entry = Some(entry);
         }
-        let fingerprint = existing_entry
-            .as_ref()
-            .filter(|entry| {
-                scan_fingerprint_matches_observation(
-                    entry,
-                    &relative_path,
-                    size,
-                    modified_at,
-                    device.and_then(|value| u64::try_from(value).ok()),
-                    inode.and_then(|value| u64::try_from(value).ok()),
-                )
-            })
-            .and_then(|entry| entry.fingerprint.clone());
-        let fingerprint = match fingerprint {
-            Some(fingerprint) => fingerprint,
-            None => {
-                budgeted_file_fingerprint(
-                    path,
-                    relative_path.clone(),
-                    size,
-                    modified_at,
-                    device.and_then(|value| u64::try_from(value).ok()),
-                    inode.and_then(|value| u64::try_from(value).ok()),
-                )
-                .await?
-            }
-        };
-        let hierarchy = episode_hierarchy(&relative_path, &parsed);
+        let fingerprint =
+            Self::resolve_or_compute_fingerprint(path, &observation, existing_entry.as_ref())
+                .await?;
+        let hierarchy = episode_hierarchy(relative_path, &parsed);
         let series_identity = format!("series:{}:{}", root.id, hierarchy.series_path);
         let season_identity = format!("{series_identity}:season:{}", hierarchy.season_number);
         let episode_identity = Self::episode_identity_key(root, &hierarchy, &parsed);
@@ -219,7 +181,7 @@ impl LibraryScanner {
         }
 
         let ensured = self
-            .ensure_episode_hierarchy(library_id_text, root, &relative_path, &parsed, &hierarchy)
+            .ensure_episode_hierarchy(library_id_text, root, relative_path, &parsed, &hierarchy)
             .await?;
         if let Some(existing_entry) = existing_entry
             .as_ref()
@@ -288,37 +250,15 @@ impl LibraryScanner {
             });
         }
 
-        let entry_id = if let Some(orphan_entry) = existing_entry {
-            self.database
-                .update_filesystem_entry(FilesystemEntryUpdate {
-                    id: &orphan_entry.id,
-                    size,
-                    modified_at,
-                    fingerprint: &fingerprint,
-                    device,
-                    inode,
-                    last_seen_generation: generation,
-                })
-                .await?;
-            orphan_entry.id
-        } else {
-            let entry_id = FilesystemEntryId::new().to_string();
-            self.database
-                .insert_filesystem_entry(NewFilesystemEntry {
-                    id: &entry_id,
-                    library_root_id: &root.id,
-                    relative_path: &relative_path,
-                    entry_kind: "FILE",
-                    size,
-                    modified_at,
-                    device,
-                    inode,
-                    fingerprint: &fingerprint,
-                    last_seen_generation: generation,
-                })
-                .await?;
-            entry_id
-        };
+        let entry_id = self
+            .upsert_filesystem_entry_for_new_source(
+                &root.id,
+                &observation,
+                &fingerprint,
+                generation,
+                existing_entry,
+            )
+            .await?;
         let source_id = SourceId::new().to_string();
         let container = path
             .extension()
@@ -391,67 +331,30 @@ impl LibraryScanner {
             .as_ref()
             .and_then(|target| target.value.as_deref());
         let strm_target_kind = strm_target.as_ref().map(strm_target_kind_name);
-        let relative_path = path
-            .strip_prefix(root_path)
-            .map_err(|error| ScannerError::InvalidRelativePath(error.to_string()))?
-            .to_str()
-            .ok_or(ScannerError::NonUtf8Path)?
-            .to_owned();
-        let metadata = fs::metadata(path)
-            .await
-            .map_err(|source| ScannerError::Io {
-                path: path.to_owned(),
-                source,
-            })?;
-        let size = i64::try_from(metadata.len())
-            .map_err(|_| ScannerError::FileSizeOverflow(path.to_owned()))?;
-        let modified_at = metadata
-            .modified()
-            .ok()
-            .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
-            .and_then(|duration| i64::try_from(duration.as_nanos()).ok())
-            .unwrap_or(0);
-        let (device, inode) = file_identity(&metadata);
-        let device = device.and_then(|value| i64::try_from(value).ok());
-        let inode = inode.and_then(|value| i64::try_from(value).ok());
+        let observation = current_file_observation(root_path, path).await?;
+        let relative_path = observation.relative_path.as_str();
+        let size = observation.size;
+        let modified_at = observation.modified_at;
+        let device = observation
+            .device
+            .and_then(|value| i64::try_from(value).ok());
+        let inode = observation
+            .inode
+            .and_then(|value| i64::try_from(value).ok());
         let existing_entry = self
             .database
-            .find_filesystem_entry(&root.id, &relative_path)
+            .find_filesystem_entry(&root.id, relative_path)
             .await?;
-        let fingerprint = existing_entry
-            .as_ref()
-            .filter(|entry| {
-                scan_fingerprint_matches_observation(
-                    entry,
-                    &relative_path,
-                    size,
-                    modified_at,
-                    device.and_then(|value| u64::try_from(value).ok()),
-                    inode.and_then(|value| u64::try_from(value).ok()),
-                )
-            })
-            .and_then(|entry| entry.fingerprint.clone());
-        let fingerprint = match fingerprint {
-            Some(fingerprint) => fingerprint,
-            None => {
-                budgeted_file_fingerprint(
-                    path,
-                    relative_path.clone(),
-                    size,
-                    modified_at,
-                    device.and_then(|value| u64::try_from(value).ok()),
-                    inode.and_then(|value| u64::try_from(value).ok()),
-                )
-                .await?
-            }
-        };
+        let fingerprint =
+            Self::resolve_or_compute_fingerprint(path, &observation, existing_entry.as_ref())
+                .await?;
         if let Some(existing_entry) = existing_entry
             .as_ref()
             .filter(|entry| entry.item_id.is_some())
         {
             if existing_entry.fingerprint.as_deref() == Some(fingerprint.as_slice()) {
                 let expected_parent_identity =
-                    movie_parent_folder_identity(&root.id, &relative_path);
+                    movie_parent_folder_identity(&root.id, relative_path);
                 if existing_entry.parent_identity_key.as_deref()
                     != expected_parent_identity.as_deref()
                     && let Some(item_id) = existing_entry.item_id.as_deref()
@@ -460,7 +363,7 @@ impl LibraryScanner {
                         .repair_movie_parent_folder(
                             library_id_text,
                             &root.id,
-                            &relative_path,
+                            relative_path,
                             item_id,
                         )
                         .await?;
@@ -567,37 +470,15 @@ impl LibraryScanner {
                 .await?;
             (item_id, true)
         };
-        let entry_id = if let Some(orphan_entry) = existing_entry {
-            self.database
-                .update_filesystem_entry(FilesystemEntryUpdate {
-                    id: &orphan_entry.id,
-                    size,
-                    modified_at,
-                    fingerprint: &fingerprint,
-                    device,
-                    inode,
-                    last_seen_generation: generation,
-                })
-                .await?;
-            orphan_entry.id
-        } else {
-            let entry_id = FilesystemEntryId::new().to_string();
-            self.database
-                .insert_filesystem_entry(NewFilesystemEntry {
-                    id: &entry_id,
-                    library_root_id: &root.id,
-                    relative_path: &relative_path,
-                    entry_kind: "FILE",
-                    size,
-                    modified_at,
-                    device,
-                    inode,
-                    fingerprint: &fingerprint,
-                    last_seen_generation: generation,
-                })
-                .await?;
-            entry_id
-        };
+        let entry_id = self
+            .upsert_filesystem_entry_for_new_source(
+                &root.id,
+                &observation,
+                &fingerprint,
+                generation,
+                existing_entry,
+            )
+            .await?;
         let source_id = SourceId::new().to_string();
         let container = path
             .extension()
@@ -620,7 +501,7 @@ impl LibraryScanner {
             })
             .await?;
         self.database
-            .repair_movie_parent_folder(library_id_text, &root.id, &relative_path, &item_id)
+            .repair_movie_parent_folder(library_id_text, &root.id, relative_path, &item_id)
             .await?;
         Ok(ScanReport {
             discovered_files: 1,

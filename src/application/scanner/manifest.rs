@@ -783,6 +783,16 @@ pub(super) async fn stat_manifest_root(
     })?
 }
 
+pub(super) async fn manifest_root_matches_identity(
+    root_path: PathBuf,
+    expected_device: Option<i64>,
+    expected_inode: Option<i64>,
+) -> bool {
+    stat_manifest_root(root_path).await.is_ok_and(|observed| {
+        manifest_root_identity_matches(expected_device, expected_inode, &observed)
+    })
+}
+
 pub(super) fn stat_manifest_root_sync(
     root_path: &Path,
 ) -> Result<NewScanManifestEntry, ScannerError> {

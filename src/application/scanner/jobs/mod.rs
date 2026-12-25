@@ -8,6 +8,9 @@ mod manifest_index;
 mod postprocessing;
 mod reconciliation;
 
+type SymlinkOriginMap = HashMap<String, HashMap<(i64, i64), (String, String)>>;
+type VisitedDirectoryMap = HashMap<String, HashSet<(i64, i64)>>;
+
 #[derive(Clone)]
 pub struct ScanJobService {
     pub(super) scanner: LibraryScanner,
@@ -40,15 +43,13 @@ pub struct ScanJobService {
     /// Lite discovery settles filesystem rows without writing manifest
     /// observations, so the resolved target is remembered here and applied to
     /// `filesystem_entries` once the job reaches the indexed state.
-    #[allow(clippy::type_complexity)]
-    pub(super) symlink_origins: Arc<Mutex<HashMap<String, HashMap<(i64, i64), (String, String)>>>>,
+    pub(super) symlink_origins: Arc<Mutex<SymlinkOriginMap>>,
     /// Directory identities already queued for this job.
     ///
     /// Following a directory link can reach a subtree that a real path already
     /// covers, and a link that points at one of its own ancestors would loop
     /// forever. Both are the same check: `(device, inode)` is only walked once.
-    #[allow(clippy::type_complexity)]
-    pub(super) visited_directories: Arc<Mutex<HashMap<String, HashSet<(i64, i64)>>>>,
+    pub(super) visited_directories: Arc<Mutex<VisitedDirectoryMap>>,
     pub(super) scan_run_registry: Arc<Mutex<ScanRunRegistry>>,
     pub(super) metadata_notifications: Arc<Mutex<HashMap<String, Arc<Notify>>>>,
     pub(super) local_metadata_image_notifications: Arc<Mutex<HashMap<String, Arc<Notify>>>>,
@@ -61,7 +62,7 @@ pub struct ScanJobService {
     pub(super) local_metadata_outbox_worker_shutting_down: Arc<AtomicBool>,
     /// Stop handle of the outbox worker loop, so a shutdown can drain it instead of abandoning it.
     pub(super) local_metadata_outbox_worker:
-        Arc<tokio::sync::Mutex<Option<crate::application::background_loop::BackgroundLoop>>>,
+        crate::application::background_loop::BackgroundLoopHandle,
     pub(super) local_metadata_outbox_notify: Arc<Notify>,
     pub(super) lite_manifest_discovery: Arc<Mutex<HashMap<String, LiteManifestDiscoverySession>>>,
     /// Wake-up handle for the automatic media identity merge worker (LUX-841).
