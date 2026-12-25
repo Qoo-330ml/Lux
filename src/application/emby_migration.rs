@@ -1,4 +1,4 @@
-use std::{fmt, net::IpAddr};
+use std::net::IpAddr;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -36,30 +36,18 @@ pub enum MigrationInputError {
     NoSelectedTargetLibraries,
 }
 
-impl fmt::Display for MigrationInputError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::InvalidSourceUrl => formatter.write_str("invalid Emby source URL"),
-            Self::PrivateNetworkNotAllowed => {
-                formatter.write_str("private Emby network requires explicit approval")
-            }
-            Self::InvalidSecret => formatter.write_str("invalid Emby API key"),
-            Self::InvalidIdentifier => formatter.write_str("invalid migration identifier"),
-            Self::NoSelectedUsers => formatter.write_str("at least one Emby user must be selected"),
-            Self::NoSelectedMigrationScope => {
-                formatter.write_str("at least one migration category must be selected")
-            }
-            Self::NoSelectedItemStateFilters => {
-                formatter.write_str("at least one media state field must be selected")
-            }
-            Self::NoSelectedTargetLibraries => {
-                formatter.write_str("at least one target Lux library must be selected")
-            }
-        }
+impl_display_error! {
+    MigrationInputError {
+        Self::InvalidSourceUrl => "invalid Emby source URL";
+        Self::PrivateNetworkNotAllowed => "private Emby network requires explicit approval";
+        Self::InvalidSecret => "invalid Emby API key";
+        Self::InvalidIdentifier => "invalid migration identifier";
+        Self::NoSelectedUsers => "at least one Emby user must be selected";
+        Self::NoSelectedMigrationScope => "at least one migration category must be selected";
+        Self::NoSelectedItemStateFilters => "at least one media state field must be selected";
+        Self::NoSelectedTargetLibraries => "at least one target Lux library must be selected";
     }
 }
-
-impl std::error::Error for MigrationInputError {}
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]

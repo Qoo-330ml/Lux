@@ -1,6 +1,5 @@
 use std::{
     collections::{HashMap, HashSet},
-    fmt,
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex as StdMutex,
@@ -2087,35 +2086,21 @@ pub enum StrmProbeError {
     Storage(StorageError),
 }
 
-impl fmt::Display for StrmProbeError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::InvalidLibraryCount => formatter.write_str("invalid STRM library selection"),
-            Self::InvalidConcurrency => formatter.write_str("invalid STRM probe concurrency"),
-            Self::InvalidThumbnailPosition => {
-                formatter.write_str("invalid STRM thumbnail position percent")
-            }
-            Self::AlreadyActive => formatter.write_str("a STRM probe operation is already active"),
-            Self::LibraryNotFound => formatter.write_str("library not found"),
-            Self::JobNotFound => formatter.write_str("STRM probe job not found"),
-            Self::NotRetryable => formatter.write_str("STRM probe job is not retryable"),
-            Self::WorkerFailed => formatter.write_str("STRM probe worker failed"),
-            Self::Plugin(error) => error.fmt(formatter),
-            Self::Storage(error) => error.fmt(formatter),
-        }
+impl_display_error! {
+    StrmProbeError {
+        Self::InvalidLibraryCount => "invalid STRM library selection";
+        Self::InvalidConcurrency => "invalid STRM probe concurrency";
+        Self::InvalidThumbnailPosition => "invalid STRM thumbnail position percent";
+        Self::AlreadyActive => "a STRM probe operation is already active";
+        Self::LibraryNotFound => "library not found";
+        Self::JobNotFound => "STRM probe job not found";
+        Self::NotRetryable => "STRM probe job is not retryable";
+        Self::WorkerFailed => "STRM probe worker failed";
+        Self::Plugin(error) => delegate(error);
+        Self::Storage(error) => delegate(error);
     }
-}
-
-impl std::error::Error for StrmProbeError {}
-
-impl From<StorageError> for StrmProbeError {
-    fn from(error: StorageError) -> Self {
-        Self::Storage(error)
-    }
-}
-
-impl From<PluginServiceError> for StrmProbeError {
-    fn from(error: PluginServiceError) -> Self {
-        Self::Plugin(error)
+    from {
+        StorageError => Storage,
+        PluginServiceError => Plugin,
     }
 }

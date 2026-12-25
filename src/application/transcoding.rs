@@ -216,21 +216,17 @@ pub(crate) enum TranscodingSettingsError {
     DeviceUnusable,
 }
 
-impl std::fmt::Display for TranscodingSettingsError {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str(match self {
-            Self::SessionsOutOfRange => "invalid transcoding concurrency limit",
-            Self::QuotaOutOfRange => "invalid transcoding disk quota",
-            Self::BitrateOutOfRange => "invalid transcoding bitrate",
-            Self::UnknownPreset => "invalid software encoding preset",
-            Self::UnknownEncoder => "invalid hardware encoder",
-            Self::OutputHeightOutOfRange => "invalid maximum output height",
-            Self::DeviceUnusable => "invalid hardware device path",
-        })
+impl_display_error! {
+    TranscodingSettingsError {
+        Self::SessionsOutOfRange => "invalid transcoding concurrency limit";
+        Self::QuotaOutOfRange => "invalid transcoding disk quota";
+        Self::BitrateOutOfRange => "invalid transcoding bitrate";
+        Self::UnknownPreset => "invalid software encoding preset";
+        Self::UnknownEncoder => "invalid hardware encoder";
+        Self::OutputHeightOutOfRange => "invalid maximum output height";
+        Self::DeviceUnusable => "invalid hardware device path";
     }
 }
-
-impl std::error::Error for TranscodingSettingsError {}
 
 impl TranscodingSettings {
     /// Returns the canonical form: trimmed encoder/preset casing, `NONE` for "no encoder".

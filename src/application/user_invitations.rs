@@ -1,4 +1,4 @@
-use std::{error::Error, fmt, path::Path, time::Duration};
+use std::{path::Path, time::Duration};
 
 use lettre::Address;
 use uuid::Uuid;
@@ -34,33 +34,22 @@ pub(crate) enum UserInvitationError {
     Storage(StorageError),
 }
 
-impl fmt::Display for UserInvitationError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::AlreadyPending => formatter.write_str("an invitation is already pending"),
-            Self::InvalidEmail => formatter.write_str("invitation email is invalid"),
-            Self::InvalidInput => formatter.write_str("invitation input is invalid"),
-            Self::InvalidPreset => formatter.write_str("permission preset is unavailable"),
-            Self::NotFound => formatter.write_str("invitation was not found"),
-            Self::NotRevocable => formatter.write_str("invitation is not revocable"),
-            Self::IdempotencyConflict => {
-                formatter.write_str("invitation resend key is already used")
-            }
-            Self::RateLimited => formatter.write_str("invitation email rate limit exceeded"),
-            Self::SigningUnavailable => formatter.write_str("invitation signing is unavailable"),
-            Self::PresetUnavailable => {
-                formatter.write_str("permission preset storage is unavailable")
-            }
-            Self::Storage(error) => error.fmt(formatter),
-        }
+impl_display_error! {
+    UserInvitationError {
+        Self::AlreadyPending => "an invitation is already pending";
+        Self::InvalidEmail => "invitation email is invalid";
+        Self::InvalidInput => "invitation input is invalid";
+        Self::InvalidPreset => "permission preset is unavailable";
+        Self::NotFound => "invitation was not found";
+        Self::NotRevocable => "invitation is not revocable";
+        Self::IdempotencyConflict => "invitation resend key is already used";
+        Self::RateLimited => "invitation email rate limit exceeded";
+        Self::SigningUnavailable => "invitation signing is unavailable";
+        Self::PresetUnavailable => "permission preset storage is unavailable";
+        Self::Storage(error) => delegate(error);
     }
-}
-
-impl Error for UserInvitationError {}
-
-impl From<StorageError> for UserInvitationError {
-    fn from(error: StorageError) -> Self {
-        Self::Storage(error)
+    from {
+        StorageError => Storage,
     }
 }
 
@@ -75,27 +64,18 @@ pub(crate) enum UserInvitationAcceptanceError {
     Storage(StorageError),
 }
 
-impl fmt::Display for UserInvitationAcceptanceError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::InvalidInput => formatter.write_str("invitation account input is invalid"),
-            Self::NotAcceptable => formatter.write_str("invitation cannot be accepted"),
-            Self::UsernameTaken => formatter.write_str("username is already in use"),
-            Self::EmailAlreadyRegistered => {
-                formatter.write_str("invitation email is already registered")
-            }
-            Self::SigningUnavailable => formatter.write_str("invitation signing is unavailable"),
-            Self::PasswordUnavailable => formatter.write_str("password hashing is unavailable"),
-            Self::Storage(error) => error.fmt(formatter),
-        }
+impl_display_error! {
+    UserInvitationAcceptanceError {
+        Self::InvalidInput => "invitation account input is invalid";
+        Self::NotAcceptable => "invitation cannot be accepted";
+        Self::UsernameTaken => "username is already in use";
+        Self::EmailAlreadyRegistered => "invitation email is already registered";
+        Self::SigningUnavailable => "invitation signing is unavailable";
+        Self::PasswordUnavailable => "password hashing is unavailable";
+        Self::Storage(error) => delegate(error);
     }
-}
-
-impl Error for UserInvitationAcceptanceError {}
-
-impl From<StorageError> for UserInvitationAcceptanceError {
-    fn from(error: StorageError) -> Self {
-        Self::Storage(error)
+    from {
+        StorageError => Storage,
     }
 }
 

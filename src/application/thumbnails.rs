@@ -1,6 +1,5 @@
 use std::{
     collections::HashSet,
-    fmt,
     path::{Component, Path, PathBuf},
     process::Stdio,
     sync::{Arc, OnceLock},
@@ -1115,28 +1114,24 @@ impl ThumbnailFileError {
     }
 }
 
-impl fmt::Display for ThumbnailFileError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Cancelled => formatter.write_str("ffmpeg cancelled"),
-            Self::Exit(code) => write!(formatter, "ffmpeg exited with code {code:?}"),
-            Self::InvalidOutput => formatter.write_str("ffmpeg did not produce a JPEG image"),
-            Self::InvalidRelativePath => formatter.write_str("media relative path is invalid"),
-            Self::InvalidSourcePath => formatter.write_str("media source path is invalid"),
-            Self::Io { path, source } => write!(formatter, "{}: {source}", path.display()),
-            Self::OutsideRoot => formatter.write_str("media path is outside its library root"),
-            Self::OutputTooLarge => formatter.write_str("thumbnail output is too large"),
-            Self::ProcessIo(error) => write!(formatter, "ffmpeg process: {error}"),
-            Self::FfmpegLimit => formatter.write_str("ffmpeg concurrency limit is closed"),
-            Self::Storage(error) => write!(formatter, "thumbnail storage: {error}"),
-            Self::SymlinkTarget => formatter.write_str("thumbnail path is a symlink"),
-            Self::TargetUnavailable => {
-                formatter.write_str("thumbnail target is not a regular file")
-            }
-            Self::Timeout => formatter.write_str("ffmpeg timed out"),
-            Self::Write(error) => write!(formatter, "thumbnail write: {error}"),
-            Self::SourceNotFile => formatter.write_str("media source is not a regular file"),
-        }
+impl_display_error! {
+    ThumbnailFileError {
+        Self::Cancelled => "ffmpeg cancelled";
+        Self::Exit(code) => "ffmpeg exited with code {code:?}";
+        Self::InvalidOutput => "ffmpeg did not produce a JPEG image";
+        Self::InvalidRelativePath => "media relative path is invalid";
+        Self::InvalidSourcePath => "media source path is invalid";
+        Self::Io { path, source } => "{}: {source}", path.display();
+        Self::OutsideRoot => "media path is outside its library root";
+        Self::OutputTooLarge => "thumbnail output is too large";
+        Self::ProcessIo(error) => "ffmpeg process: {error}";
+        Self::FfmpegLimit => "ffmpeg concurrency limit is closed";
+        Self::Storage(error) => "thumbnail storage: {error}";
+        Self::SymlinkTarget => "thumbnail path is a symlink";
+        Self::TargetUnavailable => "thumbnail target is not a regular file";
+        Self::Timeout => "ffmpeg timed out";
+        Self::Write(error) => "thumbnail write: {error}";
+        Self::SourceNotFile => "media source is not a regular file";
     }
 }
 
@@ -1146,22 +1141,13 @@ pub enum ThumbnailError {
     ImageAvailabilityUnavailable,
 }
 
-impl fmt::Display for ThumbnailError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Storage(error) => error.fmt(formatter),
-            Self::ImageAvailabilityUnavailable => {
-                formatter.write_str("thumbnail image availability could not be checked")
-            }
-        }
+impl_display_error! {
+    ThumbnailError {
+        Self::Storage(error) => delegate(error);
+        Self::ImageAvailabilityUnavailable => "thumbnail image availability could not be checked";
     }
-}
-
-impl std::error::Error for ThumbnailError {}
-
-impl From<StorageError> for ThumbnailError {
-    fn from(error: StorageError) -> Self {
-        Self::Storage(error)
+    from {
+        StorageError => Storage,
     }
 }
 

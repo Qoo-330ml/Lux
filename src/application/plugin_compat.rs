@@ -47,22 +47,13 @@ pub enum PluginCompatibilityError {
     InvalidPluginConfig,
 }
 
-impl std::fmt::Display for PluginCompatibilityError {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Io(error) => write!(formatter, "plugin compatibility migration failed: {error}"),
-            Self::InvalidPluginConfig => {
-                formatter.write_str("existing metadata plugin configuration is invalid")
-            }
-        }
+impl_display_error! {
+    PluginCompatibilityError {
+        Self::Io(error) => "plugin compatibility migration failed: {error}";
+        Self::InvalidPluginConfig => "existing metadata plugin configuration is invalid";
     }
-}
-
-impl std::error::Error for PluginCompatibilityError {}
-
-impl From<io::Error> for PluginCompatibilityError {
-    fn from(error: io::Error) -> Self {
-        Self::Io(error)
+    from {
+        io::Error => Io,
     }
 }
 

@@ -1,4 +1,4 @@
-use std::{fmt, sync::OnceLock, time::Instant};
+use std::{sync::OnceLock, time::Instant};
 
 use tokio::sync::Semaphore;
 
@@ -389,23 +389,16 @@ pub(crate) enum LibraryDeletionError {
     JobNotRetryable,
 }
 
-impl fmt::Display for LibraryDeletionError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Storage(error) => write!(formatter, "{error}"),
-            Self::LibraryNotFound => formatter.write_str("library not found"),
-            Self::JobNotFound => formatter.write_str("library deletion job not found"),
-            Self::RetryRequired => formatter.write_str("library deletion requires retry"),
-            Self::JobNotRetryable => formatter.write_str("library deletion job cannot be retried"),
-        }
+impl_display_error! {
+    LibraryDeletionError {
+        Self::Storage(error) => delegate(error);
+        Self::LibraryNotFound => "library not found";
+        Self::JobNotFound => "library deletion job not found";
+        Self::RetryRequired => "library deletion requires retry";
+        Self::JobNotRetryable => "library deletion job cannot be retried";
     }
-}
-
-impl std::error::Error for LibraryDeletionError {}
-
-impl From<StorageError> for LibraryDeletionError {
-    fn from(error: StorageError) -> Self {
-        Self::Storage(error)
+    from {
+        StorageError => Storage,
     }
 }
 

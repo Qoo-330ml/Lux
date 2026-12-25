@@ -1,5 +1,5 @@
 use std::{
-    env, fmt, io,
+    env, io,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     str,
 };
@@ -70,20 +70,12 @@ pub enum DiscoveryConfigError {
     InvalidAdvertiseUrl,
 }
 
-impl fmt::Display for DiscoveryConfigError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::InvalidBindAddr { source } => {
-                write!(formatter, "invalid {DISCOVERY_BIND_ADDR_ENV}: {source}")
-            }
-            Self::InvalidAdvertiseUrl => formatter.write_str(
-                "invalid LUX_DISCOVERY_ADVERTISE_URL: expected an http or https URL without credentials, query, or fragment",
-            ),
-        }
+impl_display_error! {
+    DiscoveryConfigError {
+        Self::InvalidBindAddr { source } => "invalid {DISCOVERY_BIND_ADDR_ENV}: {source}";
+        Self::InvalidAdvertiseUrl => "invalid LUX_DISCOVERY_ADVERTISE_URL: expected an http or https URL without credentials, query, or fragment";
     }
 }
-
-impl std::error::Error for DiscoveryConfigError {}
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub struct DiscoveryResponse {

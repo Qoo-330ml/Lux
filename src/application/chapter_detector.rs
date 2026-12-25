@@ -1,6 +1,5 @@
 use std::{
     collections::{HashMap, HashSet},
-    fmt,
     path::{Component, Path, PathBuf},
     process::Stdio,
     sync::Arc,
@@ -1397,32 +1396,17 @@ enum FingerprintError {
     InvalidPath(String),
 }
 
-impl fmt::Display for FingerprintError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::ProcessIo(error) => {
-                let _ = error;
-                formatter.write_str("ffmpeg process failed")
-            }
-            Self::Timeout => formatter.write_str("ffmpeg fingerprint timed out"),
-            Self::Exit(code) => {
-                let _ = code;
-                formatter.write_str("ffmpeg fingerprint failed")
-            }
-            Self::NoOutput | Self::EmptyOutput => {
-                formatter.write_str("ffmpeg returned no fingerprint")
-            }
-            Self::MalformedOutput => formatter.write_str("ffmpeg returned malformed fingerprint"),
-            Self::OutputTooLarge => formatter.write_str("ffmpeg fingerprint output is too large"),
-            Self::InvalidPath(error) => {
-                let _ = error;
-                formatter.write_str("media path is invalid")
-            }
-        }
+impl_display_error! {
+    FingerprintError {
+        Self::ProcessIo(error) => redact(error) => "ffmpeg process failed";
+        Self::Timeout => "ffmpeg fingerprint timed out";
+        Self::Exit(code) => redact(code) => "ffmpeg fingerprint failed";
+        Self::NoOutput | Self::EmptyOutput => "ffmpeg returned no fingerprint";
+        Self::MalformedOutput => "ffmpeg returned malformed fingerprint";
+        Self::OutputTooLarge => "ffmpeg fingerprint output is too large";
+        Self::InvalidPath(error) => redact(error) => "media path is invalid";
     }
 }
-
-impl std::error::Error for FingerprintError {}
 
 fn canonicalize_raw_fingerprint(raw: &[u8]) -> Result<Vec<u8>, FingerprintError> {
     if raw.is_empty() {
@@ -1556,43 +1540,25 @@ pub enum ChapterDetectionError {
     Storage(crate::storage::StorageError),
 }
 
-impl fmt::Display for ChapterDetectionError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::InvalidOptions => formatter.write_str("invalid chapter detection options"),
-            Self::AlreadyActive => formatter.write_str("a chapter detection job is already active"),
-            Self::LibraryNotFound => formatter.write_str("library not found"),
-            Self::LibraryNotSupported => {
-                formatter.write_str("chapter detection requires a series library")
-            }
-            Self::JobNotFound => formatter.write_str("chapter detection job not found"),
-            Self::NotCancellable => formatter.write_str("chapter detection job is not cancellable"),
-            Self::NotRetryable => formatter.write_str("chapter detection job is not retryable"),
-            Self::WorkerFailed => formatter.write_str("chapter detection worker failed"),
-            Self::InvalidPluginResult => {
-                formatter.write_str("chapter detector returned an invalid result")
-            }
-            Self::SourceChanged => formatter.write_str("media source changed during detection"),
-            Self::PluginUnavailable(plugin_id) => {
-                write!(formatter, "chapter detector is unavailable: {plugin_id}")
-            }
-            Self::Plugin(error) => error.fmt(formatter),
-            Self::Storage(error) => error.fmt(formatter),
-        }
+impl_display_error! {
+    ChapterDetectionError {
+        Self::InvalidOptions => "invalid chapter detection options";
+        Self::AlreadyActive => "a chapter detection job is already active";
+        Self::LibraryNotFound => "library not found";
+        Self::LibraryNotSupported => "chapter detection requires a series library";
+        Self::JobNotFound => "chapter detection job not found";
+        Self::NotCancellable => "chapter detection job is not cancellable";
+        Self::NotRetryable => "chapter detection job is not retryable";
+        Self::WorkerFailed => "chapter detection worker failed";
+        Self::InvalidPluginResult => "chapter detector returned an invalid result";
+        Self::SourceChanged => "media source changed during detection";
+        Self::PluginUnavailable(plugin_id) => "chapter detector is unavailable: {plugin_id}";
+        Self::Plugin(error) => delegate(error);
+        Self::Storage(error) => delegate(error);
     }
-}
-
-impl std::error::Error for ChapterDetectionError {}
-
-impl From<crate::storage::StorageError> for ChapterDetectionError {
-    fn from(error: crate::storage::StorageError) -> Self {
-        Self::Storage(error)
-    }
-}
-
-impl From<PluginServiceError> for ChapterDetectionError {
-    fn from(error: PluginServiceError) -> Self {
-        Self::Plugin(error)
+    from {
+        crate::storage::StorageError => Storage,
+        PluginServiceError => Plugin,
     }
 }
 

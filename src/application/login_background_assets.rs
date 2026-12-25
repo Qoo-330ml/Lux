@@ -1,4 +1,4 @@
-use std::{fmt, io::Cursor, path::PathBuf};
+use std::{io::Cursor, path::PathBuf};
 
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
@@ -312,21 +312,16 @@ async fn write_atomically(
     })
 }
 
-impl fmt::Display for LoginBackgroundAssetError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let message = match self {
-            Self::InvalidAssetId => "login background image reference is invalid",
-            Self::InvalidContent => "login background image content is invalid",
-            Self::TooLarge => "login background image exceeds the size limit",
-            Self::DimensionsTooLarge => "login background image dimensions exceed the limit",
-            Self::InvalidPath => "login background image storage path is invalid",
-            Self::Io(_) => "login background image storage failed",
-        };
-        formatter.write_str(message)
+impl_display_error! {
+    LoginBackgroundAssetError {
+        Self::InvalidAssetId => "login background image reference is invalid";
+        Self::InvalidContent => "login background image content is invalid";
+        Self::TooLarge => "login background image exceeds the size limit";
+        Self::DimensionsTooLarge => "login background image dimensions exceed the limit";
+        Self::InvalidPath => "login background image storage path is invalid";
+        Self::Io(_) => "login background image storage failed";
     }
 }
-
-impl std::error::Error for LoginBackgroundAssetError {}
 
 #[cfg(test)]
 mod tests {

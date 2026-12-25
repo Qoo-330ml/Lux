@@ -1,7 +1,6 @@
 use crate::application::library_deletion::LibraryDeletionService;
 use std::{
     collections::{HashMap, HashSet},
-    fmt,
     sync::Arc,
     time::Duration,
 };
@@ -146,35 +145,26 @@ pub enum ScheduledTaskError {
     Storage(StorageError),
 }
 
-impl fmt::Display for ScheduledTaskError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::InvalidOwner => formatter.write_str("scheduled task owner is invalid"),
-            Self::UnsupportedTask => formatter.write_str("scheduled task is unsupported"),
-            Self::NotRegistered => formatter.write_str("scheduled task is not registered"),
-            Self::Disabled => formatter.write_str("scheduled task is disabled"),
-            Self::ServiceUnavailable => {
-                formatter.write_str("scheduled task service is unavailable")
-            }
-            Self::Scan(error) => error.fmt(formatter),
-            Self::Metadata(error) => error.fmt(formatter),
-            Self::MetadataDispatch(error) => error.fmt(formatter),
-            Self::Strm(error) => error.fmt(formatter),
-            Self::Chapter(error) => error.fmt(formatter),
-            Self::Cover(error) => error.fmt(formatter),
-            Self::Danmaku(error) => error.fmt(formatter),
-            Self::RatingsSync(error) => error.fmt(formatter),
-            Self::PluginTask(error) => error.fmt(formatter),
-            Self::Storage(error) => error.fmt(formatter),
-        }
+impl_display_error! {
+    ScheduledTaskError {
+        Self::InvalidOwner => "scheduled task owner is invalid";
+        Self::UnsupportedTask => "scheduled task is unsupported";
+        Self::NotRegistered => "scheduled task is not registered";
+        Self::Disabled => "scheduled task is disabled";
+        Self::ServiceUnavailable => "scheduled task service is unavailable";
+        Self::Scan(error) => delegate(error);
+        Self::Metadata(error) => delegate(error);
+        Self::MetadataDispatch(error) => delegate(error);
+        Self::Strm(error) => delegate(error);
+        Self::Chapter(error) => delegate(error);
+        Self::Cover(error) => delegate(error);
+        Self::Danmaku(error) => delegate(error);
+        Self::RatingsSync(error) => delegate(error);
+        Self::PluginTask(error) => delegate(error);
+        Self::Storage(error) => delegate(error);
     }
-}
-
-impl std::error::Error for ScheduledTaskError {}
-
-impl From<StorageError> for ScheduledTaskError {
-    fn from(error: StorageError) -> Self {
-        Self::Storage(error)
+    from {
+        StorageError => Storage,
     }
 }
 

@@ -1,4 +1,4 @@
-use std::{error::Error, fmt, net::IpAddr, path::Path, time::Duration};
+use std::{net::IpAddr, path::Path, time::Duration};
 
 use lettre::Address;
 use uuid::Uuid;
@@ -35,25 +35,19 @@ pub(crate) enum UserRegistrationError {
     StorageUnavailable,
 }
 
-impl fmt::Display for UserRegistrationError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::InvalidEmail => formatter.write_str("registration email is invalid"),
-            Self::InvalidInput => formatter.write_str("registration input is invalid"),
-            Self::NotAcceptable => formatter.write_str("registration challenge is not acceptable"),
-            Self::PasswordUnavailable => formatter.write_str("password hashing is unavailable"),
-            Self::RateLimited => formatter.write_str("registration rate limit exceeded"),
-            Self::RegistrationClosed => formatter.write_str("public registration is closed"),
-            Self::SettingsUnavailable => {
-                formatter.write_str("registration settings are unavailable")
-            }
-            Self::SigningUnavailable => formatter.write_str("registration signing is unavailable"),
-            Self::StorageUnavailable => formatter.write_str("registration storage is unavailable"),
-        }
+impl_display_error! {
+    UserRegistrationError {
+        Self::InvalidEmail => "registration email is invalid";
+        Self::InvalidInput => "registration input is invalid";
+        Self::NotAcceptable => "registration challenge is not acceptable";
+        Self::PasswordUnavailable => "password hashing is unavailable";
+        Self::RateLimited => "registration rate limit exceeded";
+        Self::RegistrationClosed => "public registration is closed";
+        Self::SettingsUnavailable => "registration settings are unavailable";
+        Self::SigningUnavailable => "registration signing is unavailable";
+        Self::StorageUnavailable => "registration storage is unavailable";
     }
 }
-
-impl Error for UserRegistrationError {}
 
 pub(crate) struct SubmitUserRegistrationInput<'a> {
     pub(crate) email: &'a str,

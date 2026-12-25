@@ -1,5 +1,4 @@
 use serde::{Deserialize, Serialize};
-use std::fmt;
 
 use crate::{
     application::settings::NewUserPermissions,
@@ -51,29 +50,22 @@ pub(crate) enum UserPermissionPresetError {
     VersionConflict,
 }
 
-impl fmt::Display for UserPermissionPresetError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::BuiltInPreset => formatter.write_str("built-in presets cannot be changed"),
-            Self::ConcurrentUpdate => formatter.write_str("preset list changed concurrently"),
-            Self::DuplicateName => formatter.write_str("preset name already exists"),
-            Self::InvalidName => formatter.write_str("preset name is invalid"),
-            Self::InvalidDescription => formatter.write_str("preset description is invalid"),
-            Self::InvalidRole => formatter.write_str("preset role is invalid"),
-            Self::InvalidSnapshot => formatter.write_str("permission snapshot is invalid"),
-            Self::NotFound => formatter.write_str("preset was not found"),
-            Self::PresetLimitReached => formatter.write_str("custom preset limit was reached"),
-            Self::Storage(error) => error.fmt(formatter),
-            Self::VersionConflict => formatter.write_str("preset version does not match"),
-        }
+impl_display_error! {
+    UserPermissionPresetError {
+        Self::BuiltInPreset => "built-in presets cannot be changed";
+        Self::ConcurrentUpdate => "preset list changed concurrently";
+        Self::DuplicateName => "preset name already exists";
+        Self::InvalidName => "preset name is invalid";
+        Self::InvalidDescription => "preset description is invalid";
+        Self::InvalidRole => "preset role is invalid";
+        Self::InvalidSnapshot => "permission snapshot is invalid";
+        Self::NotFound => "preset was not found";
+        Self::PresetLimitReached => "custom preset limit was reached";
+        Self::Storage(error) => delegate(error);
+        Self::VersionConflict => "preset version does not match";
     }
-}
-
-impl std::error::Error for UserPermissionPresetError {}
-
-impl From<StorageError> for UserPermissionPresetError {
-    fn from(error: StorageError) -> Self {
-        Self::Storage(error)
+    from {
+        StorageError => Storage,
     }
 }
 
@@ -87,26 +79,17 @@ pub(crate) enum UserPermissionPresetApplicationError {
     Storage(StorageError),
 }
 
-impl fmt::Display for UserPermissionPresetApplicationError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::InvalidUserId => formatter.write_str("user ID is invalid"),
-            Self::InvalidSnapshot => formatter.write_str("permission preset snapshot is invalid"),
-            Self::LastManager => {
-                formatter.write_str("at least one active server manager is required")
-            }
-            Self::NotFound => formatter.write_str("user was not found"),
-            Self::PresetNotFound => formatter.write_str("permission preset was not found"),
-            Self::Storage(error) => error.fmt(formatter),
-        }
+impl_display_error! {
+    UserPermissionPresetApplicationError {
+        Self::InvalidUserId => "user ID is invalid";
+        Self::InvalidSnapshot => "permission preset snapshot is invalid";
+        Self::LastManager => "at least one active server manager is required";
+        Self::NotFound => "user was not found";
+        Self::PresetNotFound => "permission preset was not found";
+        Self::Storage(error) => delegate(error);
     }
-}
-
-impl std::error::Error for UserPermissionPresetApplicationError {}
-
-impl From<StorageError> for UserPermissionPresetApplicationError {
-    fn from(error: StorageError) -> Self {
-        Self::Storage(error)
+    from {
+        StorageError => Storage,
     }
 }
 

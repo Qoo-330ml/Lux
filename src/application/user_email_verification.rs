@@ -1,4 +1,4 @@
-use std::{error::Error, fmt, path::Path, time::Duration};
+use std::{path::Path, time::Duration};
 
 use lettre::Address;
 use uuid::Uuid;
@@ -25,24 +25,16 @@ pub(crate) enum UserEmailVerificationError {
     StorageUnavailable,
 }
 
-impl fmt::Display for UserEmailVerificationError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::InvalidEmail => formatter.write_str("email address is invalid"),
-            Self::InvalidInput => formatter.write_str("email verification input is invalid"),
-            Self::NotAcceptable => formatter.write_str("email verification is not acceptable"),
-            Self::RateLimited => formatter.write_str("email verification rate limit exceeded"),
-            Self::SigningUnavailable => {
-                formatter.write_str("email verification signing unavailable")
-            }
-            Self::StorageUnavailable => {
-                formatter.write_str("email verification storage unavailable")
-            }
-        }
+impl_display_error! {
+    UserEmailVerificationError {
+        Self::InvalidEmail => "email address is invalid";
+        Self::InvalidInput => "email verification input is invalid";
+        Self::NotAcceptable => "email verification is not acceptable";
+        Self::RateLimited => "email verification rate limit exceeded";
+        Self::SigningUnavailable => "email verification signing unavailable";
+        Self::StorageUnavailable => "email verification storage unavailable";
     }
 }
-
-impl Error for UserEmailVerificationError {}
 
 #[derive(Debug, Eq, PartialEq)]
 pub(crate) struct PendingUserEmailChange {

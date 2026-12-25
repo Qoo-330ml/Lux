@@ -3,7 +3,6 @@
 
 use std::{
     collections::VecDeque,
-    fmt,
     path::{Path, PathBuf},
     sync::Mutex,
     time::SystemTime,
@@ -67,18 +66,14 @@ pub enum DanmakuWriteError {
     Io(String),
 }
 
-impl fmt::Display for DanmakuWriteError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::AlreadyExists => formatter.write_str("danmaku XML already exists"),
-            Self::SymlinkTarget => formatter.write_str("danmaku XML target cannot be a symlink"),
-            Self::InvalidXml(error) => error.fmt(formatter),
-            Self::Io(message) => write!(formatter, "danmaku XML IO error: {message}"),
-        }
+impl_display_error! {
+    DanmakuWriteError {
+        Self::AlreadyExists => "danmaku XML already exists";
+        Self::SymlinkTarget => "danmaku XML target cannot be a symlink";
+        Self::InvalidXml(error) => delegate(error);
+        Self::Io(message) => "danmaku XML IO error: {message}";
     }
 }
-
-impl std::error::Error for DanmakuWriteError {}
 
 pub(crate) async fn read_danmaku_sidecar_from_root(
     root_path: &Path,

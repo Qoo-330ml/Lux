@@ -318,29 +318,20 @@ pub enum ImageCandidateError {
     Storage(StorageError),
 }
 
-impl fmt::Display for ImageCandidateError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::ItemNotFound => formatter.write_str("media item not found"),
-            Self::ItemNotIdentified => formatter.write_str("media item has no provider identity"),
-            Self::ItemNotScrapable => {
-                formatter.write_str("media item type has no online image source")
-            }
-            Self::InvalidItem => formatter.write_str("media item image identity is invalid"),
-            Self::InvalidImageType(_) => formatter.write_str("unsupported image type"),
-            Self::InvalidLanguage => formatter.write_str("image language is invalid"),
-            Self::InvalidSource => formatter.write_str("unsupported image source"),
-            Self::Scraper(error) => error.fmt(formatter),
-            Self::Storage(error) => error.fmt(formatter),
-        }
+impl_display_error! {
+    ImageCandidateError {
+        Self::ItemNotFound => "media item not found";
+        Self::ItemNotIdentified => "media item has no provider identity";
+        Self::ItemNotScrapable => "media item type has no online image source";
+        Self::InvalidItem => "media item image identity is invalid";
+        Self::InvalidImageType(_) => "unsupported image type";
+        Self::InvalidLanguage => "image language is invalid";
+        Self::InvalidSource => "unsupported image source";
+        Self::Scraper(error) => delegate(error);
+        Self::Storage(error) => delegate(error);
     }
-}
-
-impl std::error::Error for ImageCandidateError {}
-
-impl From<StorageError> for ImageCandidateError {
-    fn from(error: StorageError) -> Self {
-        Self::Storage(error)
+    from {
+        StorageError => Storage,
     }
 }
 

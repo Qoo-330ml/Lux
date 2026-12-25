@@ -1,5 +1,4 @@
 use serde::{Deserialize, Serialize};
-use std::fmt;
 
 use crate::storage::{
     Database, NewUserAccountPreferences, StorageError, UserAccountPreferences as StoredPreferences,
@@ -186,18 +185,17 @@ pub(crate) enum AccountPreferencesError {
     VersionConflict,
 }
 
-impl fmt::Display for AccountPreferencesError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::InvalidPreferences => formatter.write_str("account preferences are invalid"),
-            Self::Storage(error) => error.fmt(formatter),
-            Self::UserUnavailable => formatter.write_str("account is unavailable"),
-            Self::VersionConflict => formatter.write_str("account preferences version changed"),
-        }
+impl_display_error! {
+    AccountPreferencesError {
+        Self::InvalidPreferences => "account preferences are invalid";
+        Self::Storage(error) => delegate(error);
+        Self::UserUnavailable => "account is unavailable";
+        Self::VersionConflict => "account preferences version changed";
+    }
+    from {
+        StorageError => Storage,
     }
 }
-
-impl std::error::Error for AccountPreferencesError {}
 
 #[derive(Debug)]
 pub(crate) enum AccountPreferencesCopyError {
@@ -210,40 +208,18 @@ pub(crate) enum AccountPreferencesCopyError {
     Storage(StorageError),
 }
 
-impl fmt::Display for AccountPreferencesCopyError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::InvalidRequest => {
-                formatter.write_str("account preference copy request is invalid")
-            }
-            Self::SourceUnavailable => formatter.write_str("source account is unavailable"),
-            Self::SourceVersionConflict => {
-                formatter.write_str("source account preferences version changed")
-            }
-            Self::UserUnavailable => formatter.write_str("target account is unavailable"),
-            Self::VersionConflict => {
-                formatter.write_str("target account preferences version changed")
-            }
-            Self::InvalidPreferences => formatter.write_str("account preferences are invalid"),
-            Self::Storage(error) => {
-                let _ = error;
-                formatter.write_str("account preference storage is unavailable")
-            }
-        }
+impl_display_error! {
+    AccountPreferencesCopyError {
+        Self::InvalidRequest => "account preference copy request is invalid";
+        Self::SourceUnavailable => "source account is unavailable";
+        Self::SourceVersionConflict => "source account preferences version changed";
+        Self::UserUnavailable => "target account is unavailable";
+        Self::VersionConflict => "target account preferences version changed";
+        Self::InvalidPreferences => "account preferences are invalid";
+        Self::Storage(error) => redact(error) => "account preference storage is unavailable";
     }
-}
-
-impl std::error::Error for AccountPreferencesCopyError {}
-
-impl From<StorageError> for AccountPreferencesCopyError {
-    fn from(error: StorageError) -> Self {
-        Self::Storage(error)
-    }
-}
-
-impl From<StorageError> for AccountPreferencesError {
-    fn from(error: StorageError) -> Self {
-        Self::Storage(error)
+    from {
+        StorageError => Storage,
     }
 }
 

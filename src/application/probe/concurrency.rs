@@ -1,6 +1,5 @@
 use std::{
     collections::{HashMap, VecDeque},
-    fmt,
     sync::{
         Arc, Mutex, OnceLock,
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -37,12 +36,10 @@ pub(super) enum AdmissionError {
     LockPoisoned,
 }
 
-impl fmt::Display for AdmissionError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Closed => formatter.write_str("probe admission is closed"),
-            Self::LockPoisoned => formatter.write_str("probe admission state is unavailable"),
-        }
+impl_display_error! {
+    AdmissionError {
+        Self::Closed => "probe admission is closed";
+        Self::LockPoisoned => "probe admission state is unavailable";
     }
 }
 

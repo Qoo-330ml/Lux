@@ -198,22 +198,15 @@ pub enum PluginTaskStartError {
     Storage(StorageError),
 }
 
-impl fmt::Display for PluginTaskStartError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::AlreadyActive => formatter.write_str("plugin task is already running"),
-            Self::Unavailable => formatter.write_str("plugin task is unavailable"),
-            Self::Unsupported => formatter.write_str("plugin task is unsupported"),
-            Self::Storage(error) => error.fmt(formatter),
-        }
+impl_display_error! {
+    PluginTaskStartError {
+        Self::AlreadyActive => "plugin task is already running";
+        Self::Unavailable => "plugin task is unavailable";
+        Self::Unsupported => "plugin task is unsupported";
+        Self::Storage(error) => delegate(error);
     }
-}
-
-impl std::error::Error for PluginTaskStartError {}
-
-impl From<StorageError> for PluginTaskStartError {
-    fn from(error: StorageError) -> Self {
-        Self::Storage(error)
+    from {
+        StorageError => Storage,
     }
 }
 

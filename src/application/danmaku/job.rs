@@ -3,7 +3,6 @@
 
 use std::{
     collections::HashSet,
-    fmt,
     path::{Path, PathBuf},
     sync::Arc,
     time::Duration,
@@ -762,54 +761,31 @@ pub enum DanmakuServiceError {
     Storage(StorageError),
 }
 
-impl fmt::Display for DanmakuServiceError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::InvalidConcurrency => formatter.write_str("invalid danmaku match concurrency"),
-            Self::LibraryNotFound => formatter.write_str("danmaku library was not found"),
-            Self::LibraryNotSelected => {
-                formatter.write_str("danmaku library is not selected in plugin configuration")
-            }
-            Self::SourceNotFound => formatter.write_str("danmaku media source was not found"),
-            Self::ProviderNotConfigured => {
-                formatter.write_str("danmaku provider is not configured")
-            }
-            Self::AlreadyActive => formatter.write_str("a danmaku match job is already active"),
-            Self::JobNotFound => formatter.write_str("danmaku match job was not found"),
-            Self::NotRetryable => formatter.write_str("danmaku match job cannot be retried"),
-            Self::WorkerFailed => formatter.write_str("danmaku match worker failed"),
-            Self::InvalidManualSearch => formatter.write_str("danmaku search request is invalid"),
-            Self::UnsupportedItemType => {
-                formatter.write_str("item is not a matchable local danmaku video")
-            }
-            Self::ManualMatchUnavailable => {
-                formatter.write_str("danmaku manual match is not available")
-            }
-            Self::ManualMatchUnsupported => {
-                formatter.write_str("danmaku plugin does not support manual matching")
-            }
-            Self::InvalidManualTarget => {
-                formatter.write_str("danmaku manual match target is invalid")
-            }
-            Self::SidecarNotFound => formatter.write_str("danmaku sidecar is not registered"),
-            Self::UserSidecarConfirmationRequired => {
-                formatter.write_str("user-provided danmaku sidecar needs explicit confirmation")
-            }
-            Self::InvalidSidecarPath => formatter.write_str("danmaku sidecar path is invalid"),
-            Self::SidecarDeleteFailed => {
-                formatter.write_str("danmaku sidecar could not be removed")
-            }
-            Self::Plugin(error) => error.fmt(formatter),
-            Self::Storage(error) => error.fmt(formatter),
-        }
+impl_display_error! {
+    DanmakuServiceError {
+        Self::InvalidConcurrency => "invalid danmaku match concurrency";
+        Self::LibraryNotFound => "danmaku library was not found";
+        Self::LibraryNotSelected => "danmaku library is not selected in plugin configuration";
+        Self::SourceNotFound => "danmaku media source was not found";
+        Self::ProviderNotConfigured => "danmaku provider is not configured";
+        Self::AlreadyActive => "a danmaku match job is already active";
+        Self::JobNotFound => "danmaku match job was not found";
+        Self::NotRetryable => "danmaku match job cannot be retried";
+        Self::WorkerFailed => "danmaku match worker failed";
+        Self::InvalidManualSearch => "danmaku search request is invalid";
+        Self::UnsupportedItemType => "item is not a matchable local danmaku video";
+        Self::ManualMatchUnavailable => "danmaku manual match is not available";
+        Self::ManualMatchUnsupported => "danmaku plugin does not support manual matching";
+        Self::InvalidManualTarget => "danmaku manual match target is invalid";
+        Self::SidecarNotFound => "danmaku sidecar is not registered";
+        Self::UserSidecarConfirmationRequired => "user-provided danmaku sidecar needs explicit confirmation";
+        Self::InvalidSidecarPath => "danmaku sidecar path is invalid";
+        Self::SidecarDeleteFailed => "danmaku sidecar could not be removed";
+        Self::Plugin(error) => delegate(error);
+        Self::Storage(error) => delegate(error);
     }
-}
-
-impl std::error::Error for DanmakuServiceError {}
-
-impl From<StorageError> for DanmakuServiceError {
-    fn from(error: StorageError) -> Self {
-        Self::Storage(error)
+    from {
+        StorageError => Storage,
     }
 }
 

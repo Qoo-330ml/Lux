@@ -1,5 +1,4 @@
 use std::{
-    fmt,
     path::{Component, Path, PathBuf},
     process::Stdio,
     sync::Arc,
@@ -33,22 +32,17 @@ pub(crate) enum EmbeddedSubtitleError {
     ProcessFailed,
 }
 
-impl fmt::Display for EmbeddedSubtitleError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let message = match self {
-            Self::InvalidSource => "本地内嵌字幕不可用",
-            Self::UnsupportedFormat => "字幕格式不受支持",
-            Self::Missing => "字幕媒体不存在",
-            Self::Forbidden => "字幕媒体路径不可用",
-            Self::Limit => "字幕内容超过大小限制",
-            Self::Timeout => "字幕提取超时",
-            Self::Spawn | Self::Io | Self::ProcessFailed => "字幕提取失败",
-        };
-        formatter.write_str(message)
+impl_display_error! {
+    EmbeddedSubtitleError {
+        Self::InvalidSource => "本地内嵌字幕不可用";
+        Self::UnsupportedFormat => "字幕格式不受支持";
+        Self::Missing => "字幕媒体不存在";
+        Self::Forbidden => "字幕媒体路径不可用";
+        Self::Limit => "字幕内容超过大小限制";
+        Self::Timeout => "字幕提取超时";
+        Self::Spawn | Self::Io | Self::ProcessFailed => "字幕提取失败";
     }
 }
-
-impl std::error::Error for EmbeddedSubtitleError {}
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct EmbeddedSubtitleResult {

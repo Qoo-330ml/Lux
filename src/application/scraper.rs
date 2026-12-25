@@ -1906,27 +1906,16 @@ pub enum ScraperError {
     InvalidResponse(String),
 }
 
-impl fmt::Display for ScraperError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Plugin(error) => error.fmt(formatter),
-            Self::Storage(error) => error.fmt(formatter),
-            Self::UnsupportedCapability(capability) => {
-                write!(formatter, "scraper capability unavailable: {capability}")
-            }
-            Self::Provider(error) => formatter.write_str(error),
-            Self::InvalidResponse(message) => {
-                write!(formatter, "invalid scraper response: {message}")
-            }
-        }
+impl_display_error! {
+    ScraperError {
+        Self::Plugin(error) => delegate(error);
+        Self::Storage(error) => delegate(error);
+        Self::UnsupportedCapability(capability) => "scraper capability unavailable: {capability}";
+        Self::Provider(error) => delegate(error);
+        Self::InvalidResponse(message) => "invalid scraper response: {message}";
     }
-}
-
-impl std::error::Error for ScraperError {}
-
-impl From<StorageError> for ScraperError {
-    fn from(error: StorageError) -> Self {
-        Self::Storage(error)
+    from {
+        StorageError => Storage,
     }
 }
 

@@ -1,5 +1,5 @@
 use serde::{Deserialize, Serialize};
-use std::{collections::HashSet, fmt};
+use std::collections::HashSet;
 
 use crate::{
     domain::{
@@ -60,22 +60,15 @@ pub(crate) enum UserContentRestrictionsError {
     Storage(StorageError),
 }
 
-impl fmt::Display for UserContentRestrictionsError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::InvalidPolicy => formatter.write_str("content restriction policy is invalid"),
-            Self::NotFound => formatter.write_str("user was not found"),
-            Self::VersionConflict => formatter.write_str("content restriction version changed"),
-            Self::Storage(error) => error.fmt(formatter),
-        }
+impl_display_error! {
+    UserContentRestrictionsError {
+        Self::InvalidPolicy => "content restriction policy is invalid";
+        Self::NotFound => "user was not found";
+        Self::VersionConflict => "content restriction version changed";
+        Self::Storage(error) => delegate(error);
     }
-}
-
-impl std::error::Error for UserContentRestrictionsError {}
-
-impl From<StorageError> for UserContentRestrictionsError {
-    fn from(error: StorageError) -> Self {
-        Self::Storage(error)
+    from {
+        StorageError => Storage,
     }
 }
 

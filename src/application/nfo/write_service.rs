@@ -1059,52 +1059,22 @@ pub enum NfoWriteError {
     Storage(StorageError),
 }
 
-impl fmt::Display for NfoWriteError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Nfo(error) => error.fmt(formatter),
-            Self::ItemNotFound => formatter.write_str("media item has no local media source"),
-            Self::InvalidMetadata(message) => formatter.write_str(message),
-            Self::InvalidXml(error) => write!(formatter, "NFO rewrite failed: {error}"),
-            Self::Io { path, source } => {
-                write!(formatter, "NFO write '{}': {source}", path.display())
-            }
-            Self::SymlinkTarget(path) => {
-                write!(formatter, "NFO target is a symlink: {}", path.display())
-            }
-            Self::TooLarge(path) => {
-                write!(
-                    formatter,
-                    "NFO file exceeds the {MAX_LOCAL_NFO_BYTES} byte limit: {}",
-                    path.display()
-                )
-            }
-            Self::PathOutsideRoot(path) => {
-                write!(
-                    formatter,
-                    "NFO path is outside the library root: {}",
-                    path.display()
-                )
-            }
-            Self::ConcurrentModification(path) => {
-                write!(formatter, "NFO changed while writing: {}", path.display())
-            }
-            Self::Storage(error) => error.fmt(formatter),
-        }
+impl_display_error! {
+    NfoWriteError {
+        Self::Nfo(error) => delegate(error);
+        Self::ItemNotFound => "media item has no local media source";
+        Self::InvalidMetadata(message) => delegate(message);
+        Self::InvalidXml(error) => "NFO rewrite failed: {error}";
+        Self::Io { path, source } => "NFO write '{}': {source}", path.display();
+        Self::SymlinkTarget(path) => "NFO target is a symlink: {}", path.display();
+        Self::TooLarge(path) => "NFO file exceeds the {MAX_LOCAL_NFO_BYTES} byte limit: {}", path.display();
+        Self::PathOutsideRoot(path) => "NFO path is outside the library root: {}", path.display();
+        Self::ConcurrentModification(path) => "NFO changed while writing: {}", path.display();
+        Self::Storage(error) => delegate(error);
     }
-}
-
-impl std::error::Error for NfoWriteError {}
-
-impl From<NfoError> for NfoWriteError {
-    fn from(error: NfoError) -> Self {
-        Self::Nfo(error)
-    }
-}
-
-impl From<StorageError> for NfoWriteError {
-    fn from(error: StorageError) -> Self {
-        Self::Storage(error)
+    from {
+        NfoError => Nfo,
+        StorageError => Storage,
     }
 }
 

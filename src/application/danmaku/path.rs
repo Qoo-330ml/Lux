@@ -5,10 +5,7 @@
 //! sidecar are canonicalised and checked against the library root (including
 //! the allowed-symlink rule used by the scanner).
 
-use std::{
-    fmt,
-    path::{Component, Path, PathBuf},
-};
+use std::path::{Component, Path, PathBuf};
 
 use tokio::fs;
 
@@ -44,16 +41,12 @@ pub enum DanmakuPathError {
     InvalidFileName,
 }
 
-impl fmt::Display for DanmakuPathError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::OutsideMediaRoot => formatter.write_str("danmaku path leaves the media root"),
-            Self::InvalidFileName => formatter.write_str("danmaku media filename is invalid"),
-        }
+impl_display_error! {
+    DanmakuPathError {
+        Self::OutsideMediaRoot => "danmaku path leaves the media root";
+        Self::InvalidFileName => "danmaku media filename is invalid";
     }
 }
-
-impl std::error::Error for DanmakuPathError {}
 
 /// Why a stored source could not be turned into safe filesystem paths.
 ///

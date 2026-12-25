@@ -52,16 +52,12 @@ pub enum ProviderUrlError {
     TooLong,
 }
 
-impl fmt::Display for ProviderUrlError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Invalid => formatter.write_str("danmaku provider URL is invalid"),
-            Self::TooLong => formatter.write_str("danmaku provider URL is too long"),
-        }
+impl_display_error! {
+    ProviderUrlError {
+        Self::Invalid => "danmaku provider URL is invalid";
+        Self::TooLong => "danmaku provider URL is too long";
     }
 }
-
-impl std::error::Error for ProviderUrlError {}
 
 pub fn validate_provider_base_url(value: &str) -> Result<ProviderBaseUrl, ProviderUrlError> {
     let value = value.trim();

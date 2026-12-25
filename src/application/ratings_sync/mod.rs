@@ -24,7 +24,6 @@ mod query;
 
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
-    fmt,
     path::{Component, Path, PathBuf},
     sync::{Arc, Mutex as StdMutex},
     time::{Duration, Instant},
@@ -126,31 +125,22 @@ pub enum RatingsSyncError {
     Storage(StorageError),
 }
 
-impl fmt::Display for RatingsSyncError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::InvalidLibraryId => formatter.write_str("ratings sync library id is invalid"),
-            Self::LibraryNotFound => formatter.write_str("ratings sync library does not exist"),
-            Self::LibraryDisabled => formatter.write_str("ratings sync library is disabled"),
-            Self::PluginUnavailable => formatter.write_str("ratings plugin is not available"),
-            Self::PluginNotConfigured => {
-                formatter.write_str("ratings plugin configuration is incomplete")
-            }
-            Self::AlreadyActive => formatter.write_str("a ratings sync is already running"),
-            Self::Unauthorized => formatter.write_str("ratings provider rejected the credentials"),
-            Self::BatchFailed => formatter.write_str("ratings provider batch request failed"),
-            Self::InvalidResponse => formatter.write_str("ratings provider response is invalid"),
-            Self::Cancelled => formatter.write_str("ratings sync was cancelled"),
-            Self::Storage(error) => error.fmt(formatter),
-        }
+impl_display_error! {
+    RatingsSyncError {
+        Self::InvalidLibraryId => "ratings sync library id is invalid";
+        Self::LibraryNotFound => "ratings sync library does not exist";
+        Self::LibraryDisabled => "ratings sync library is disabled";
+        Self::PluginUnavailable => "ratings plugin is not available";
+        Self::PluginNotConfigured => "ratings plugin configuration is incomplete";
+        Self::AlreadyActive => "a ratings sync is already running";
+        Self::Unauthorized => "ratings provider rejected the credentials";
+        Self::BatchFailed => "ratings provider batch request failed";
+        Self::InvalidResponse => "ratings provider response is invalid";
+        Self::Cancelled => "ratings sync was cancelled";
+        Self::Storage(error) => delegate(error);
     }
-}
-
-impl std::error::Error for RatingsSyncError {}
-
-impl From<StorageError> for RatingsSyncError {
-    fn from(error: StorageError) -> Self {
-        Self::Storage(error)
+    from {
+        StorageError => Storage,
     }
 }
 

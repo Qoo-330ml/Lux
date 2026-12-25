@@ -1,4 +1,4 @@
-use std::{fmt, net::IpAddr};
+use std::net::IpAddr;
 
 use crate::network::{IpCidr, IpCidrParseError, normalize_mapped_ipv4};
 
@@ -48,21 +48,16 @@ pub(crate) enum UserAccessBlacklistRuleValidationError {
     PrefixOutOfRange,
 }
 
-impl fmt::Display for UserAccessBlacklistRuleValidationError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let message = match self {
-            Self::Empty => "rule value must not be empty",
-            Self::TooLong => "rule value exceeds 256 bytes",
-            Self::ControlCharacter => "rule value contains a control character",
-            Self::InvalidIpAddress => "rule value must be an IPv4 or IPv6 address",
-            Self::InvalidPrefix => "rule value contains an invalid network prefix",
-            Self::PrefixOutOfRange => "network prefix is outside the address family range",
-        };
-        formatter.write_str(message)
+impl_display_error! {
+    UserAccessBlacklistRuleValidationError {
+        Self::Empty => "rule value must not be empty";
+        Self::TooLong => "rule value exceeds 256 bytes";
+        Self::ControlCharacter => "rule value contains a control character";
+        Self::InvalidIpAddress => "rule value must be an IPv4 or IPv6 address";
+        Self::InvalidPrefix => "rule value contains an invalid network prefix";
+        Self::PrefixOutOfRange => "network prefix is outside the address family range";
     }
 }
-
-impl std::error::Error for UserAccessBlacklistRuleValidationError {}
 
 impl From<IpCidrParseError> for UserAccessBlacklistRuleValidationError {
     fn from(error: IpCidrParseError) -> Self {

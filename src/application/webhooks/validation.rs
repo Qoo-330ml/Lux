@@ -11,22 +11,17 @@ pub enum WebhookUrlError {
     DangerousAddress,
 }
 
-impl fmt::Display for WebhookUrlError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let message = match self {
-            Self::Invalid => "webhook URL is invalid",
-            Self::Scheme => "webhook URL must use http or https",
-            Self::Credentials => "webhook URL must not contain credentials",
-            Self::QueryOrFragment => "webhook URL must not contain a query or fragment",
-            Self::MissingHost => "webhook URL host is missing",
-            Self::PrivateNetwork => "webhook URL targets a private network",
-            Self::DangerousAddress => "webhook URL targets a dangerous reserved address",
-        };
-        formatter.write_str(message)
+impl_display_error! {
+    WebhookUrlError {
+        Self::Invalid => "webhook URL is invalid";
+        Self::Scheme => "webhook URL must use http or https";
+        Self::Credentials => "webhook URL must not contain credentials";
+        Self::QueryOrFragment => "webhook URL must not contain a query or fragment";
+        Self::MissingHost => "webhook URL host is missing";
+        Self::PrivateNetwork => "webhook URL targets a private network";
+        Self::DangerousAddress => "webhook URL targets a dangerous reserved address";
     }
 }
-
-impl std::error::Error for WebhookUrlError {}
 
 pub fn validate_webhook_url(
     value: &str,

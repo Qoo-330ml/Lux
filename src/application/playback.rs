@@ -1,5 +1,3 @@
-use std::fmt;
-
 pub mod decision;
 pub(crate) mod hls;
 pub mod session;
@@ -16,16 +14,12 @@ pub enum RangeError {
     Unsatisfiable,
 }
 
-impl fmt::Display for RangeError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(match self {
-            Self::Invalid => "invalid single byte range",
-            Self::Unsatisfiable => "byte range is not satisfiable",
-        })
+impl_display_error! {
+    RangeError {
+        Self::Invalid => "invalid single byte range";
+        Self::Unsatisfiable => "byte range is not satisfiable";
     }
 }
-
-impl std::error::Error for RangeError {}
 
 pub fn parse_single_range(header: Option<&str>, size: u64) -> Result<ByteRange, RangeError> {
     let Some(header) = header else {

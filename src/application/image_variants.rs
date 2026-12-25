@@ -839,20 +839,18 @@ enum VariantGenerationError {
     Write,
 }
 
-impl std::fmt::Display for VariantGenerationError {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str(match self {
-            Self::QueueTimeout => "variant generation queue timed out",
-            Self::QueueClosed => "variant generation queue closed",
-            Self::Timeout => "variant generation timed out",
-            Self::Join => "variant generation task failed",
-            Self::SourceTooLarge => "source image exceeds variant limits",
-            Self::Decode => "source image could not be decoded",
-            Self::NoResize => "source image is already within the target size",
-            Self::TooManyPixels => "source image has too many pixels",
-            Self::Encode => "variant encoding failed",
-            Self::Write => "variant cache write failed",
-        })
+impl_display_error! {
+    VariantGenerationError {
+        Self::QueueTimeout => "variant generation queue timed out";
+        Self::QueueClosed => "variant generation queue closed";
+        Self::Timeout => "variant generation timed out";
+        Self::Join => "variant generation task failed";
+        Self::SourceTooLarge => "source image exceeds variant limits";
+        Self::Decode => "source image could not be decoded";
+        Self::NoResize => "source image is already within the target size";
+        Self::TooManyPixels => "source image has too many pixels";
+        Self::Encode => "variant encoding failed";
+        Self::Write => "variant cache write failed";
     }
 }
 

@@ -1,5 +1,4 @@
 use std::{
-    fmt,
     path::{Path, PathBuf},
     str::FromStr,
 };
@@ -56,13 +55,11 @@ impl FromStr for LibraryScraperRole {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct LibraryScraperRoleError(String);
 
-impl fmt::Display for LibraryScraperRoleError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(formatter, "unsupported library scraper role: {}", self.0)
+impl_display_error! {
+    LibraryScraperRoleError {
+        Self(value) => "unsupported library scraper role: {value}";
     }
 }
-
-impl std::error::Error for LibraryScraperRoleError {}
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct LibraryScraper {
@@ -145,13 +142,11 @@ impl FromStr for LibraryKind {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct LibraryKindError(String);
 
-impl fmt::Display for LibraryKindError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(formatter, "unsupported library kind: {}", self.0)
+impl_display_error! {
+    LibraryKindError {
+        Self(value) => "unsupported library kind: {value}";
     }
 }
-
-impl std::error::Error for LibraryKindError {}
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct RootPathInspection {
@@ -172,21 +167,11 @@ impl RootPathError {
     }
 }
 
-impl fmt::Display for RootPathError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Unavailable { path, reason } => {
-                write!(
-                    formatter,
-                    "root path {} is unavailable: {reason}",
-                    path.display()
-                )
-            }
-        }
+impl_display_error! {
+    RootPathError {
+        Self::Unavailable { path, reason } => "root path {} is unavailable: {reason}", path.display();
     }
 }
-
-impl std::error::Error for RootPathError {}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum RootOverlap {

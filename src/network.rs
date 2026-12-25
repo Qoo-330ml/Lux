@@ -62,21 +62,16 @@ pub(crate) enum IpCidrParseError {
     PrefixOutOfRange,
 }
 
-impl fmt::Display for IpCidrParseError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let message = match self {
-            Self::Empty => "IP/CIDR value must not be empty",
-            Self::TooLong => "IP/CIDR value exceeds 256 bytes",
-            Self::ControlCharacter => "IP/CIDR value contains a control character",
-            Self::InvalidIpAddress => "value must be an IPv4 or IPv6 address",
-            Self::InvalidPrefix => "value contains an invalid network prefix",
-            Self::PrefixOutOfRange => "network prefix is outside the address family range",
-        };
-        formatter.write_str(message)
+impl_display_error! {
+    IpCidrParseError {
+        Self::Empty => "IP/CIDR value must not be empty";
+        Self::TooLong => "IP/CIDR value exceeds 256 bytes";
+        Self::ControlCharacter => "IP/CIDR value contains a control character";
+        Self::InvalidIpAddress => "value must be an IPv4 or IPv6 address";
+        Self::InvalidPrefix => "value contains an invalid network prefix";
+        Self::PrefixOutOfRange => "network prefix is outside the address family range";
     }
 }
-
-impl std::error::Error for IpCidrParseError {}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct IpCidr {
@@ -196,17 +191,11 @@ pub enum NetworkProxyError {
     InvalidUrl,
 }
 
-impl fmt::Display for NetworkProxyError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::InvalidUrl => formatter.write_str(
-                "network proxy URL must use http, https, socks4, socks4a, socks5, or socks5h",
-            ),
-        }
+impl_display_error! {
+    NetworkProxyError {
+        Self::InvalidUrl => "network proxy URL must use http, https, socks4, socks4a, socks5, or socks5h";
     }
 }
-
-impl std::error::Error for NetworkProxyError {}
 
 pub fn proxy_url_from_env() -> Result<Option<String>, NetworkProxyError> {
     match env::var(PROXY_URL_ENV) {

@@ -1,5 +1,4 @@
 use std::{
-    fmt,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     sync::{Arc, Mutex, MutexGuard},
     time::Duration,
@@ -48,41 +47,22 @@ pub enum StrmPlaybackError {
     ClientBuild(String),
 }
 
-impl fmt::Display for StrmPlaybackError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::InvalidUrl => formatter.write_str("STRM playback URL is invalid"),
-            Self::InvalidRedirect => formatter.write_str("STRM redirect URL is invalid"),
-            Self::MissingRedirectLocation => {
-                formatter.write_str("STRM redirect response has no Location")
-            }
-            Self::TooManyRedirects => {
-                formatter.write_str("STRM playback redirected too many times")
-            }
-            Self::UnsupportedStatus(status) => {
-                write!(
-                    formatter,
-                    "STRM playback returned unsupported HTTP status {status}"
-                )
-            }
-            Self::RequestFailed => formatter.write_str("STRM playback request failed"),
-            Self::HostLookupFailed => {
-                formatter.write_str("STRM playback host could not be resolved")
-            }
-            Self::InvalidRange => formatter.write_str("STRM playback range is invalid"),
-            Self::MissingContentRange => {
-                formatter.write_str("STRM playback response has no Content-Range")
-            }
-            Self::ResponseTooLarge => {
-                formatter.write_str("STRM playback range response is too large")
-            }
-            Self::ProxyConfiguration(error) => write!(formatter, "{error}"),
-            Self::ClientBuild(error) => write!(formatter, "STRM playback client failed: {error}"),
-        }
+impl_display_error! {
+    StrmPlaybackError {
+        Self::InvalidUrl => "STRM playback URL is invalid";
+        Self::InvalidRedirect => "STRM redirect URL is invalid";
+        Self::MissingRedirectLocation => "STRM redirect response has no Location";
+        Self::TooManyRedirects => "STRM playback redirected too many times";
+        Self::UnsupportedStatus(status) => "STRM playback returned unsupported HTTP status {status}";
+        Self::RequestFailed => "STRM playback request failed";
+        Self::HostLookupFailed => "STRM playback host could not be resolved";
+        Self::InvalidRange => "STRM playback range is invalid";
+        Self::MissingContentRange => "STRM playback response has no Content-Range";
+        Self::ResponseTooLarge => "STRM playback range response is too large";
+        Self::ProxyConfiguration(error) => delegate(error);
+        Self::ClientBuild(error) => "STRM playback client failed: {error}";
     }
 }
-
-impl std::error::Error for StrmPlaybackError {}
 
 /// Future returned by a [`StrmPlaybackResolver`] host lookup.
 pub type StrmHostLookupFuture<'a> = crate::application::remote_url_policy::HostLookupFuture<'a>;

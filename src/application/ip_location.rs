@@ -47,16 +47,12 @@ pub enum IpLocationError {
     LookupFailed,
 }
 
-impl std::fmt::Display for IpLocationError {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str(match self {
-            Self::InvalidIp => "ip location input is invalid",
-            Self::LookupFailed => "ip location lookup failed",
-        })
+impl_display_error! {
+    IpLocationError {
+        Self::InvalidIp => "ip location input is invalid";
+        Self::LookupFailed => "ip location lookup failed";
     }
 }
-
-impl std::error::Error for IpLocationError {}
 
 #[derive(Clone)]
 pub struct IpLocationService {

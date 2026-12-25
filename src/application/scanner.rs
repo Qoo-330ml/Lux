@@ -202,22 +202,22 @@ impl ScanJobError {
     }
 }
 
-impl std::fmt::Display for ScanJobError {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::LibraryNotFound => formatter.write_str("library not found"),
-            Self::ItemNotFound => formatter.write_str("media item not found"),
-            Self::JobNotFound => formatter.write_str("scan job not found"),
-            Self::NoChanges => formatter.write_str("incremental scan has no valid changes"),
-            Self::AlreadyActive(id) => write!(formatter, "scan job already active: {id}"),
-            Self::InvalidBatchSize => formatter.write_str("scan batch size must be positive"),
-            Self::ScanLockClosed => formatter.write_str("scan lock is closed"),
-            Self::LibraryDeletionScanTimeout => {
-                formatter.write_str("timed out waiting for scans to stop before library deletion")
-            }
-            Self::Scanner(error) => error.fmt(formatter),
-            Self::Storage(error) => error.fmt(formatter),
-        }
+impl_display_error! {
+    ScanJobError {
+        Self::LibraryNotFound => "library not found";
+        Self::ItemNotFound => "media item not found";
+        Self::JobNotFound => "scan job not found";
+        Self::NoChanges => "incremental scan has no valid changes";
+        Self::AlreadyActive(id) => "scan job already active: {id}";
+        Self::InvalidBatchSize => "scan batch size must be positive";
+        Self::ScanLockClosed => "scan lock is closed";
+        Self::LibraryDeletionScanTimeout => "timed out waiting for scans to stop before library deletion";
+        Self::Scanner(error) => delegate(error);
+        Self::Storage(error) => delegate(error);
+    }
+    from {
+        ScannerError => Scanner,
+        StorageError => Storage,
     }
 }
 
@@ -281,20 +281,6 @@ fn change_kind_name(kind: ChangeKind) -> &'static str {
         ChangeKind::Modify => "MODIFY",
         ChangeKind::Rename => "RENAME",
         ChangeKind::Remove => "REMOVE",
-    }
-}
-
-impl std::error::Error for ScanJobError {}
-
-impl From<ScannerError> for ScanJobError {
-    fn from(error: ScannerError) -> Self {
-        Self::Scanner(error)
-    }
-}
-
-impl From<StorageError> for ScanJobError {
-    fn from(error: StorageError) -> Self {
-        Self::Storage(error)
     }
 }
 

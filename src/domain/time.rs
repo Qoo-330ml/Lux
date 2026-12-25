@@ -1,7 +1,4 @@
-use std::{
-    fmt,
-    time::{Duration, SystemTime, UNIX_EPOCH},
-};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 pub const TICKS_PER_SECOND: u64 = 10_000_000;
 const NANOS_PER_TICK: u64 = 100;
@@ -59,15 +56,10 @@ pub enum TimeError {
     Overflow,
 }
 
-impl fmt::Display for TimeError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let message = match self {
-            Self::BeforeUnixEpoch => "UTC time is before the Unix epoch",
-            Self::NegativeTicks => "Emby ticks cannot be negative",
-            Self::Overflow => "time value exceeds the supported tick range",
-        };
-        formatter.write_str(message)
+impl_display_error! {
+    TimeError {
+        Self::BeforeUnixEpoch => "UTC time is before the Unix epoch";
+        Self::NegativeTicks => "Emby ticks cannot be negative";
+        Self::Overflow => "time value exceeds the supported tick range";
     }
 }
-
-impl std::error::Error for TimeError {}

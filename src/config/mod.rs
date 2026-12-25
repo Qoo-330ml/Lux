@@ -155,34 +155,15 @@ pub enum ConfigError {
     },
 }
 
-impl std::fmt::Display for ConfigError {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::InvalidHttpAddr { value, source } => {
-                write!(formatter, "invalid LUX_HTTP_ADDR '{value}': {source}")
-            }
-            Self::InvalidProxyUrl => {
-                formatter.write_str(
-                    "invalid LUX_PROXY_URL: expected an http, https, socks4, socks4a, socks5, or socks5h proxy URL",
-                )
-            }
-            Self::InvalidScanConcurrency { value } => write!(
-                formatter,
-                "invalid LUX_SCAN_CONCURRENCY '{value}': expected an integer between 1 and {MAX_SCAN_CONCURRENCY}"
-            ),
-            Self::InvalidProbeConcurrency { value } => write!(
-                formatter,
-                "invalid LUX_PROBE_CONCURRENCY '{value}': expected an integer between 1 and {MAX_PROBE_CONCURRENCY}"
-            ),
-            Self::InvalidFfmpegConcurrency { value } => write!(
-                formatter,
-                "invalid LUX_FFMPEG_CONCURRENCY '{value}': expected an integer between 1 and {MAX_FFMPEG_CONCURRENCY}"
-            ),
-        }
+impl_display_error! {
+    ConfigError {
+        Self::InvalidHttpAddr { value, source } => "invalid LUX_HTTP_ADDR '{value}': {source}";
+        Self::InvalidProxyUrl => "invalid LUX_PROXY_URL: expected an http, https, socks4, socks4a, socks5, or socks5h proxy URL";
+        Self::InvalidScanConcurrency { value } => "invalid LUX_SCAN_CONCURRENCY '{value}': expected an integer between 1 and {MAX_SCAN_CONCURRENCY}";
+        Self::InvalidProbeConcurrency { value } => "invalid LUX_PROBE_CONCURRENCY '{value}': expected an integer between 1 and {MAX_PROBE_CONCURRENCY}";
+        Self::InvalidFfmpegConcurrency { value } => "invalid LUX_FFMPEG_CONCURRENCY '{value}': expected an integer between 1 and {MAX_FFMPEG_CONCURRENCY}";
     }
 }
-
-impl std::error::Error for ConfigError {}
 
 #[cfg(test)]
 mod tests {

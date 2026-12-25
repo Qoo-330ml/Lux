@@ -1,6 +1,5 @@
 use std::{
     collections::HashMap,
-    fmt,
     sync::{
         Arc, Mutex as StdMutex,
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -42,26 +41,14 @@ pub(crate) enum HomeError {
     Libraries(LibraryServiceError),
 }
 
-impl fmt::Display for HomeError {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Catalog(error) => error.fmt(formatter),
-            Self::Libraries(error) => error.fmt(formatter),
-        }
+impl_display_error! {
+    HomeError {
+        Self::Catalog(error) => delegate(error);
+        Self::Libraries(error) => delegate(error);
     }
-}
-
-impl std::error::Error for HomeError {}
-
-impl From<CatalogError> for HomeError {
-    fn from(error: CatalogError) -> Self {
-        Self::Catalog(error)
-    }
-}
-
-impl From<LibraryServiceError> for HomeError {
-    fn from(error: LibraryServiceError) -> Self {
-        Self::Libraries(error)
+    from {
+        CatalogError => Catalog,
+        LibraryServiceError => Libraries,
     }
 }
 

@@ -1,6 +1,5 @@
 use std::{
     collections::HashSet,
-    fmt,
     path::{Component, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -371,33 +370,17 @@ pub enum MediaDeleteError {
     Storage(StorageError),
 }
 
-impl fmt::Display for MediaDeleteError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::ItemNotFound => formatter.write_str("media item not found"),
-            Self::InvalidFileName(path) => {
-                write!(formatter, "invalid media filename '{}'", path.display())
-            }
-            Self::PathOutsideRoot(path) => {
-                write!(formatter, "media path is outside root: {}", path.display())
-            }
-            Self::Io(error) => error.fmt(formatter),
-            Self::Storage(error) => error.fmt(formatter),
-        }
+impl_display_error! {
+    MediaDeleteError {
+        Self::ItemNotFound => "media item not found";
+        Self::InvalidFileName(path) => "invalid media filename '{}'", path.display();
+        Self::PathOutsideRoot(path) => "media path is outside root: {}", path.display();
+        Self::Io(error) => delegate(error);
+        Self::Storage(error) => delegate(error);
     }
-}
-
-impl std::error::Error for MediaDeleteError {}
-
-impl From<std::io::Error> for MediaDeleteError {
-    fn from(error: std::io::Error) -> Self {
-        Self::Io(error)
-    }
-}
-
-impl From<StorageError> for MediaDeleteError {
-    fn from(error: StorageError) -> Self {
-        Self::Storage(error)
+    from {
+        std::io::Error => Io,
+        StorageError => Storage,
     }
 }
 

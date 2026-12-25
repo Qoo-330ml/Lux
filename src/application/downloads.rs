@@ -1,7 +1,4 @@
-use std::{
-    fmt,
-    path::{Path, PathBuf},
-};
+use std::path::{Path, PathBuf};
 
 use tokio::{fs, io::AsyncReadExt};
 
@@ -219,36 +216,18 @@ pub enum DownloadError {
     UnsupportedStrmTarget,
 }
 
-impl fmt::Display for DownloadError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::ItemNotFound => formatter.write_str("download item not found"),
-            Self::InvalidFileName(path) => {
-                write!(formatter, "invalid media filename '{}'", path.display())
-            }
-            Self::PathOutsideRoot(path) => write!(
-                formatter,
-                "download path is outside root: {}",
-                path.display()
-            ),
-            Self::Io(error) => write!(formatter, "download file operation failed: {error}"),
-            Self::Storage(error) => error.fmt(formatter),
-            Self::UnsupportedStrmTarget => formatter.write_str("STRM target is not downloadable"),
-        }
+impl_display_error! {
+    DownloadError {
+        Self::ItemNotFound => "download item not found";
+        Self::InvalidFileName(path) => "invalid media filename '{}'", path.display();
+        Self::PathOutsideRoot(path) => "download path is outside root: {}", path.display();
+        Self::Io(error) => "download file operation failed: {error}";
+        Self::Storage(error) => delegate(error);
+        Self::UnsupportedStrmTarget => "STRM target is not downloadable";
     }
-}
-
-impl std::error::Error for DownloadError {}
-
-impl From<std::io::Error> for DownloadError {
-    fn from(error: std::io::Error) -> Self {
-        Self::Io(error)
-    }
-}
-
-impl From<StorageError> for DownloadError {
-    fn from(error: StorageError) -> Self {
-        Self::Storage(error)
+    from {
+        std::io::Error => Io,
+        StorageError => Storage,
     }
 }
 

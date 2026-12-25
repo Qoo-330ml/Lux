@@ -1,6 +1,5 @@
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::fmt;
 
 use crate::{
     domain::ids::UserId,
@@ -150,29 +149,17 @@ pub(crate) enum PermissionCopyApplicationError {
     Storage(StorageError),
 }
 
-impl fmt::Display for PermissionCopyApplicationError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::InvalidRequest => formatter.write_str("user permission copy request is invalid"),
-            Self::SourceUnavailable => formatter.write_str("source user is unavailable"),
-            Self::UserUnavailable => formatter.write_str("target user is unavailable"),
-            Self::SourceVersionConflict => {
-                formatter.write_str("source permission snapshot changed")
-            }
-            Self::InvalidSnapshot => formatter.write_str("permission snapshot is invalid"),
-            Self::Storage(error) => {
-                let _ = error;
-                formatter.write_str("user permission copy storage is unavailable")
-            }
-        }
+impl_display_error! {
+    PermissionCopyApplicationError {
+        Self::InvalidRequest => "user permission copy request is invalid";
+        Self::SourceUnavailable => "source user is unavailable";
+        Self::UserUnavailable => "target user is unavailable";
+        Self::SourceVersionConflict => "source permission snapshot changed";
+        Self::InvalidSnapshot => "permission snapshot is invalid";
+        Self::Storage(error) => redact(error) => "user permission copy storage is unavailable";
     }
-}
-
-impl std::error::Error for PermissionCopyApplicationError {}
-
-impl From<StorageError> for PermissionCopyApplicationError {
-    fn from(error: StorageError) -> Self {
-        Self::Storage(error)
+    from {
+        StorageError => Storage,
     }
 }
 

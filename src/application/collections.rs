@@ -1,4 +1,4 @@
-use std::{fmt, sync::Arc, time::Duration};
+use std::{sync::Arc, time::Duration};
 
 use tokio::{sync::watch, task::JoinHandle};
 
@@ -201,30 +201,18 @@ pub enum CollectionError {
     Metadata(MetadataObjectError),
 }
 
-impl fmt::Display for CollectionError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::MovieProviderIdMissing => formatter.write_str("movie has no scraper provider ID"),
-            Self::InvalidProviderId => formatter.write_str("scraper provider ID is invalid"),
-            Self::NoCollection => formatter.write_str("movie does not belong to a collection"),
-            Self::Scraper(error) => error.fmt(formatter),
-            Self::Storage(error) => error.fmt(formatter),
-            Self::Metadata(error) => error.fmt(formatter),
-        }
+impl_display_error! {
+    CollectionError {
+        Self::MovieProviderIdMissing => "movie has no scraper provider ID";
+        Self::InvalidProviderId => "scraper provider ID is invalid";
+        Self::NoCollection => "movie does not belong to a collection";
+        Self::Scraper(error) => delegate(error);
+        Self::Storage(error) => delegate(error);
+        Self::Metadata(error) => delegate(error);
     }
-}
-
-impl std::error::Error for CollectionError {}
-
-impl From<StorageError> for CollectionError {
-    fn from(error: StorageError) -> Self {
-        Self::Storage(error)
-    }
-}
-
-impl From<MetadataObjectError> for CollectionError {
-    fn from(error: MetadataObjectError) -> Self {
-        Self::Metadata(error)
+    from {
+        StorageError => Storage,
+        MetadataObjectError => Metadata,
     }
 }
 

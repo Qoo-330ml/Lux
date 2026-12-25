@@ -1,6 +1,6 @@
 use std::{
     collections::BTreeMap,
-    fmt, io,
+    io,
     net::{IpAddr, SocketAddr},
     path::{Path, PathBuf},
     sync::{Arc, Mutex as StdMutex, MutexGuard as StdMutexGuard},
@@ -119,44 +119,23 @@ pub enum WebhookError {
     Plugin(String),
 }
 
-impl fmt::Display for WebhookError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Storage(error) => write!(formatter, "webhook storage error: {error}"),
-            Self::Io(error) => write!(formatter, "webhook secret storage error: {error}"),
-            Self::Serialization(error) => write!(formatter, "webhook serialization error: {error}"),
-            Self::Invalid(error) => write!(formatter, "invalid webhook configuration: {error}"),
-            Self::HttpResponse { status, .. } => {
-                write!(formatter, "webhook endpoint returned HTTP {status}")
-            }
-            Self::PluginRetryable { message, .. } => {
-                write!(
-                    formatter,
-                    "notification provider is temporarily unavailable: {message}"
-                )
-            }
-            Self::PluginFailed(message) => {
-                write!(formatter, "notification provider rejected event: {message}")
-            }
-            Self::NotFound => formatter.write_str("webhook destination not found"),
-            Self::SecretUnavailable => formatter.write_str("webhook secret is unavailable"),
-            Self::RequestSetup(error) => write!(formatter, "webhook request setup failed: {error}"),
-            Self::Plugin(error) => write!(formatter, "notification provider failed: {error}"),
-        }
+impl_display_error! {
+    WebhookError {
+        Self::Storage(error) => "webhook storage error: {error}";
+        Self::Io(error) => "webhook secret storage error: {error}";
+        Self::Serialization(error) => "webhook serialization error: {error}";
+        Self::Invalid(error) => "invalid webhook configuration: {error}";
+        Self::HttpResponse { status, .. } => "webhook endpoint returned HTTP {status}";
+        Self::PluginRetryable { message, .. } => "notification provider is temporarily unavailable: {message}";
+        Self::PluginFailed(message) => "notification provider rejected event: {message}";
+        Self::NotFound => "webhook destination not found";
+        Self::SecretUnavailable => "webhook secret is unavailable";
+        Self::RequestSetup(error) => "webhook request setup failed: {error}";
+        Self::Plugin(error) => "notification provider failed: {error}";
     }
-}
-
-impl std::error::Error for WebhookError {}
-
-impl From<StorageError> for WebhookError {
-    fn from(error: StorageError) -> Self {
-        Self::Storage(error)
-    }
-}
-
-impl From<io::Error> for WebhookError {
-    fn from(error: io::Error) -> Self {
-        Self::Io(error)
+    from {
+        StorageError => Storage,
+        io::Error => Io,
     }
 }
 

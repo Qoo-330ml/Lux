@@ -1,5 +1,3 @@
-use std::fmt;
-
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum StrmTargetKind {
     Empty,
@@ -21,16 +19,12 @@ pub enum StrmLocalPathError {
     Forbidden,
 }
 
-impl fmt::Display for StrmLocalPathError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(match self {
-            Self::Missing => "STRM local target is missing",
-            Self::Forbidden => "STRM source file is outside the library root",
-        })
+impl_display_error! {
+    StrmLocalPathError {
+        Self::Missing => "STRM local target is missing";
+        Self::Forbidden => "STRM source file is outside the library root";
     }
 }
-
-impl std::error::Error for StrmLocalPathError {}
 
 pub async fn canonical_local_strm_target(
     root_path: &str,

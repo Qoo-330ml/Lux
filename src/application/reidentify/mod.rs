@@ -1,6 +1,6 @@
 use std::{
     collections::{HashMap, HashSet},
-    env, fmt,
+    env,
     future::Future,
     sync::{
         Arc, Mutex, OnceLock,
@@ -287,28 +287,15 @@ pub enum MetadataDispatchError {
     Storage(String),
 }
 
-impl fmt::Display for MetadataDispatchError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::InvalidJob => {
-                formatter.write_str("metadata job is not a single-library FILL_MISSING job")
-            }
-            Self::ShuttingDown => formatter.write_str("metadata job dispatcher is shutting down"),
-            Self::QueueClosed => formatter.write_str("metadata job dispatcher queue is closed"),
-            Self::StateUnavailable => {
-                formatter.write_str("metadata dispatcher state lock is unavailable")
-            }
-            Self::Storage(error) => {
-                write!(
-                    formatter,
-                    "metadata job could not be verified before dispatch: {error}"
-                )
-            }
-        }
+impl_display_error! {
+    MetadataDispatchError {
+        Self::InvalidJob => "metadata job is not a single-library FILL_MISSING job";
+        Self::ShuttingDown => "metadata job dispatcher is shutting down";
+        Self::QueueClosed => "metadata job dispatcher queue is closed";
+        Self::StateUnavailable => "metadata dispatcher state lock is unavailable";
+        Self::Storage(error) => "metadata job could not be verified before dispatch: {error}";
     }
 }
-
-impl std::error::Error for MetadataDispatchError {}
 
 impl Default for MetadataFillMissingDispatchers {
     fn default() -> Self {
@@ -900,42 +887,29 @@ impl MetadataReidentifyError {
     }
 }
 
-impl fmt::Display for MetadataReidentifyError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::InvalidItemCount => {
-                formatter.write_str("metadata reidentify item count is invalid")
-            }
-            Self::InvalidRefreshMode => formatter.write_str("metadata refresh mode is invalid"),
-            Self::InvalidSearch => formatter.write_str("metadata reidentify search is invalid"),
-            Self::ItemNotFound(id) => write!(formatter, "media item not found: {id}"),
-            Self::JobNotFound => formatter.write_str("metadata reidentify job not found"),
-            Self::JobNotRetryable => {
-                formatter.write_str("metadata reidentify job is not retryable")
-            }
-            Self::JobNotCancelable => {
-                formatter.write_str("metadata reidentify job is not cancelable")
-            }
-            Self::LibraryJobAlreadyActive(job_id) => {
-                write!(
-                    formatter,
-                    "a full-library metadata job is already active: {job_id}"
-                )
-            }
-            Self::Candidate(error) => error.fmt(formatter),
-            Self::Scraper(error) => error.fmt(formatter),
-            Self::Selection(error) => error.fmt(formatter),
-            Self::SelectionUnavailable => {
-                formatter.write_str("metadata selection service is unavailable")
-            }
-            Self::NoCandidate => formatter.write_str("metadata search returned no candidates"),
-            Self::LowConfidence => formatter.write_str("metadata candidate confidence is too low"),
-            Self::Storage(error) => error.fmt(formatter),
-        }
+impl_display_error! {
+    MetadataReidentifyError {
+        Self::InvalidItemCount => "metadata reidentify item count is invalid";
+        Self::InvalidRefreshMode => "metadata refresh mode is invalid";
+        Self::InvalidSearch => "metadata reidentify search is invalid";
+        Self::ItemNotFound(id) => "media item not found: {id}";
+        Self::JobNotFound => "metadata reidentify job not found";
+        Self::JobNotRetryable => "metadata reidentify job is not retryable";
+        Self::JobNotCancelable => "metadata reidentify job is not cancelable";
+        Self::LibraryJobAlreadyActive(job_id) => "a full-library metadata job is already active: {job_id}";
+        Self::Candidate(error) => delegate(error);
+        Self::Scraper(error) => delegate(error);
+        Self::Selection(error) => delegate(error);
+        Self::SelectionUnavailable => "metadata selection service is unavailable";
+        Self::NoCandidate => "metadata search returned no candidates";
+        Self::LowConfidence => "metadata candidate confidence is too low";
+        Self::Storage(error) => delegate(error);
+    }
+    from {
+        MetadataSelectionError => Selection,
+        StorageError => Storage,
     }
 }
-
-impl std::error::Error for MetadataReidentifyError {}
 
 fn log_metadata_scraper_attempt_issue(
     job_id: &str,
@@ -1063,18 +1037,6 @@ fn image_write_failure_reason(
         ImageWriteError::AttemptInProgress => ("IMAGE_ATTEMPT_IN_PROGRESS", None),
         ImageWriteError::Io { .. } => ("IMAGE_IO_FAILED", None),
         ImageWriteError::Storage(_) => ("STORAGE_ERROR", None),
-    }
-}
-
-impl From<MetadataSelectionError> for MetadataReidentifyError {
-    fn from(error: MetadataSelectionError) -> Self {
-        Self::Selection(error)
-    }
-}
-
-impl From<StorageError> for MetadataReidentifyError {
-    fn from(error: StorageError) -> Self {
-        Self::Storage(error)
     }
 }
 

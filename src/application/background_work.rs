@@ -876,15 +876,11 @@ pub(crate) enum BackgroundWorkError {
     Closed,
 }
 
-impl std::fmt::Display for BackgroundWorkError {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Closed => formatter.write_str("background work budget is closed"),
-        }
+impl_display_error! {
+    BackgroundWorkError {
+        Self::Closed => "background work budget is closed";
     }
 }
-
-impl std::error::Error for BackgroundWorkError {}
 
 #[derive(Debug)]
 pub(crate) enum BackgroundWorkTaskError {
@@ -892,16 +888,12 @@ pub(crate) enum BackgroundWorkTaskError {
     Join(tokio::task::JoinError),
 }
 
-impl std::fmt::Display for BackgroundWorkTaskError {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Budget(error) => write!(formatter, "{error}"),
-            Self::Join(error) => write!(formatter, "background work task failed: {error}"),
-        }
+impl_display_error! {
+    BackgroundWorkTaskError {
+        Self::Budget(error) => delegate(error);
+        Self::Join(error) => "background work task failed: {error}";
     }
 }
-
-impl std::error::Error for BackgroundWorkTaskError {}
 
 static PROCESS_BACKGROUND_WORK_BUDGET: OnceCell<Arc<BackgroundWorkBudget>> = OnceCell::const_new();
 /// Bounded route samples for the foreground-latency feedback; registered once by the web app.

@@ -250,49 +250,22 @@ pub enum EmbyMigrationServiceError {
     AlreadyActive,
 }
 
-impl fmt::Display for EmbyMigrationServiceError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::InvalidInput(error) => error.fmt(formatter),
-            Self::Plugin(error) => error.fmt(formatter),
-            Self::Storage(error) => error.fmt(formatter),
-            Self::User(error) => error.fmt(formatter),
-            Self::Io(error) => write!(formatter, "migration secret storage failed: {error}"),
-            Self::NotFound => formatter.write_str("migration job not found"),
-            Self::InvalidState => formatter.write_str("migration job is not resumable"),
-            Self::AlreadyActive => formatter.write_str("an Emby migration job is already active"),
-        }
+impl_display_error! {
+    EmbyMigrationServiceError {
+        Self::InvalidInput(error) => delegate(error);
+        Self::Plugin(error) => delegate(error);
+        Self::Storage(error) => delegate(error);
+        Self::User(error) => delegate(error);
+        Self::Io(error) => "migration secret storage failed: {error}";
+        Self::NotFound => "migration job not found";
+        Self::InvalidState => "migration job is not resumable";
+        Self::AlreadyActive => "an Emby migration job is already active";
     }
-}
-
-impl std::error::Error for EmbyMigrationServiceError {}
-
-impl From<MigrationInputError> for EmbyMigrationServiceError {
-    fn from(error: MigrationInputError) -> Self {
-        Self::InvalidInput(error)
-    }
-}
-
-impl From<PluginServiceError> for EmbyMigrationServiceError {
-    fn from(error: PluginServiceError) -> Self {
-        Self::Plugin(error)
-    }
-}
-
-impl From<StorageError> for EmbyMigrationServiceError {
-    fn from(error: StorageError) -> Self {
-        Self::Storage(error)
-    }
-}
-
-impl From<UserStoreError> for EmbyMigrationServiceError {
-    fn from(error: UserStoreError) -> Self {
-        Self::User(error)
-    }
-}
-
-impl From<std::io::Error> for EmbyMigrationServiceError {
-    fn from(error: std::io::Error) -> Self {
-        Self::Io(error)
+    from {
+        MigrationInputError => InvalidInput,
+        PluginServiceError => Plugin,
+        StorageError => Storage,
+        UserStoreError => User,
+        std::io::Error => Io,
     }
 }

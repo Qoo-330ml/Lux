@@ -1,7 +1,4 @@
-use std::{
-    fmt,
-    path::{Path, PathBuf},
-};
+use std::path::{Path, PathBuf};
 
 use sha2::{Digest, Sha256};
 
@@ -247,18 +244,12 @@ pub enum MetadataPathError {
     InvalidComponent(&'static str),
 }
 
-impl fmt::Display for MetadataPathError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::EmptyComponent(label) => write!(formatter, "{label} must not be empty"),
-            Self::InvalidComponent(label) => {
-                write!(formatter, "{label} is not a safe path component")
-            }
-        }
+impl_display_error! {
+    MetadataPathError {
+        Self::EmptyComponent(label) => "{label} must not be empty";
+        Self::InvalidComponent(label) => "{label} is not a safe path component";
     }
 }
-
-impl std::error::Error for MetadataPathError {}
 
 #[cfg(test)]
 mod tests {

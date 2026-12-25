@@ -1,7 +1,4 @@
-use std::{
-    fmt,
-    path::{Path, PathBuf},
-};
+use std::path::{Path, PathBuf};
 
 use serde::Serialize;
 use tokio::fs;
@@ -127,45 +124,18 @@ pub enum MetadataObjectError {
     },
 }
 
-impl fmt::Display for MetadataObjectError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::InvalidField(field) => write!(formatter, "metadata object {field} is invalid"),
-            Self::InvalidPath(error) => error.fmt(formatter),
-            Self::Serialization(error) => {
-                write!(formatter, "metadata object serialization failed: {error}")
-            }
-            Self::TooLarge => formatter.write_str("metadata object snapshot is too large"),
-            Self::SymlinkTarget(path) => {
-                write!(
-                    formatter,
-                    "metadata object path is a symlink: {}",
-                    path.display()
-                )
-            }
-            Self::PathOutsideRoot(path) => {
-                write!(
-                    formatter,
-                    "metadata object path is outside metadata: {}",
-                    path.display()
-                )
-            }
-            Self::Io { path, source } => {
-                write!(
-                    formatter,
-                    "metadata object path '{}': {source}",
-                    path.display()
-                )
-            }
-        }
+impl_display_error! {
+    MetadataObjectError {
+        Self::InvalidField(field) => "metadata object {field} is invalid";
+        Self::InvalidPath(error) => delegate(error);
+        Self::Serialization(error) => "metadata object serialization failed: {error}";
+        Self::TooLarge => "metadata object snapshot is too large";
+        Self::SymlinkTarget(path) => "metadata object path is a symlink: {}", path.display();
+        Self::PathOutsideRoot(path) => "metadata object path is outside metadata: {}", path.display();
+        Self::Io { path, source } => "metadata object path '{}': {source}", path.display();
     }
-}
-
-impl std::error::Error for MetadataObjectError {}
-
-impl From<MetadataPathError> for MetadataObjectError {
-    fn from(error: MetadataPathError) -> Self {
-        Self::InvalidPath(error)
+    from {
+        MetadataPathError => InvalidPath,
     }
 }
 

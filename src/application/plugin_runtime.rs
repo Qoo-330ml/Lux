@@ -1,6 +1,5 @@
 use std::{
     collections::{HashMap, HashSet, VecDeque},
-    fmt,
     fs::{self, File},
     future::Future,
     io::{self, Read, Write},
@@ -242,34 +241,17 @@ pub enum PluginDiscoveryError {
     InvalidPackage(String),
 }
 
-impl fmt::Display for PluginDiscoveryError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Io(error) => write!(formatter, "plugin IO error: {error}"),
-            Self::Zip(error) => write!(formatter, "plugin ZIP error: {error}"),
-            Self::InvalidManifest(error) => write!(formatter, "invalid plugin manifest: {error}"),
-            Self::InvalidPackage(message) => formatter.write_str(message),
-        }
+impl_display_error! {
+    PluginDiscoveryError {
+        Self::Io(error) => "plugin IO error: {error}";
+        Self::Zip(error) => "plugin ZIP error: {error}";
+        Self::InvalidManifest(error) => "invalid plugin manifest: {error}";
+        Self::InvalidPackage(message) => delegate(message);
     }
-}
-
-impl std::error::Error for PluginDiscoveryError {}
-
-impl From<io::Error> for PluginDiscoveryError {
-    fn from(error: io::Error) -> Self {
-        Self::Io(error)
-    }
-}
-
-impl From<zip::result::ZipError> for PluginDiscoveryError {
-    fn from(error: zip::result::ZipError) -> Self {
-        Self::Zip(error)
-    }
-}
-
-impl From<PluginManifestError> for PluginDiscoveryError {
-    fn from(error: PluginManifestError) -> Self {
-        Self::InvalidManifest(error)
+    from {
+        io::Error => Io,
+        zip::result::ZipError => Zip,
+        PluginManifestError => InvalidManifest,
     }
 }
 
@@ -1483,21 +1465,17 @@ impl PluginRuntimeError {
     }
 }
 
-impl fmt::Display for PluginRuntimeError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::UnknownPlugin(id) => write!(formatter, "unknown plugin: {id}"),
-            Self::Io(error) => write!(formatter, "plugin process IO error: {error}"),
-            Self::Json(error) => write!(formatter, "plugin protocol JSON error: {error}"),
-            Self::Protocol(message) => write!(formatter, "plugin protocol error: {message}"),
-            Self::Plugin { code, message } => write!(formatter, "plugin error {code}: {message}"),
-            Self::Timeout => formatter.write_str("plugin request timed out"),
-            Self::Exited => formatter.write_str("plugin process exited"),
-        }
+impl_display_error! {
+    PluginRuntimeError {
+        Self::UnknownPlugin(id) => "unknown plugin: {id}";
+        Self::Io(error) => "plugin process IO error: {error}";
+        Self::Json(error) => "plugin protocol JSON error: {error}";
+        Self::Protocol(message) => "plugin protocol error: {message}";
+        Self::Plugin { code, message } => "plugin error {code}: {message}";
+        Self::Timeout => "plugin request timed out";
+        Self::Exited => "plugin process exited";
     }
 }
-
-impl std::error::Error for PluginRuntimeError {}
 
 async fn read_bounded_line<R>(
     reader: &mut R,

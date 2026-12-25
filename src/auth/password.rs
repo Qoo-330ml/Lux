@@ -112,20 +112,14 @@ pub enum PasswordError {
     InvalidHash(String),
 }
 
-impl std::fmt::Display for PasswordError {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Empty => formatter.write_str("password must not be empty"),
-            Self::TooLong => formatter.write_str("password exceeds the 1024-byte limit"),
-            Self::Hash(error) => write!(formatter, "password hashing failed: {error}"),
-            Self::InvalidHash(error) => {
-                write!(formatter, "stored password hash is invalid: {error}")
-            }
-        }
+impl_display_error! {
+    PasswordError {
+        Self::Empty => "password must not be empty";
+        Self::TooLong => "password exceeds the 1024-byte limit";
+        Self::Hash(error) => "password hashing failed: {error}";
+        Self::InvalidHash(error) => "stored password hash is invalid: {error}";
     }
 }
-
-impl std::error::Error for PasswordError {}
 
 #[cfg(test)]
 mod tests {
