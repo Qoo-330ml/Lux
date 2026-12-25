@@ -40,7 +40,7 @@ test("poster grids and editorial group headers stay consistent across browse pag
   const historyDayTitle = baseRule(".lux-history-day-title");
   const searchSectionTitle = baseRule(".lux-search-section-header h2");
 
-  assert.match(posterGridRule, /minmax\(150px,\s*1fr\)/);
+  assert.match(posterGridRule, /minmax\(156px,\s*1fr\)/);
   assert.match(historyGridRule, /display:\s*flex/);
   assert.match(historyGridRule, /flex-direction:\s*column/);
   assert.match(searchSkeletonGridRule, /minmax\(150px,\s*1fr\)/);

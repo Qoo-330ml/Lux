@@ -218,6 +218,9 @@ export const HeroCarousel = memo(function HeroCarousel({
   const ratingText = typeof item?.rating === "number" && Number.isFinite(item.rating) && item.rating > 0
     ? item.rating.toFixed(1)
     : undefined;
+  const ratingSourceLabel = item?.ratingSource?.trim()
+    ? item.ratingSource.trim().toUpperCase()
+    : (item?.providerIds?.imdb || item?.nfo?.providerIds?.imdb ? "IMDb" : "TMDb");
 
   const goTo = (index: number, direction?: SeamDirection) => {
     if (!items.length) return;
@@ -535,8 +538,16 @@ export const HeroCarousel = memo(function HeroCarousel({
             {item?.productionYear ? <span>{item.productionYear}</span> : null}
             {typeWithGenres ? <span>{typeWithGenres}</span> : null}
             {runtimeLabel(item?.runtimeTicks) ? <span>{runtimeLabel(item?.runtimeTicks)}</span> : null}
-            {ratingText ? <span className="lux-hero-rating"><i className="lux-hero-rating-star" aria-hidden="true">★</i>{ratingText}</span> : null}
           </div>
+          {ratingText ? (
+            <div className="lux-hero-ratings" aria-label={`评分 ${ratingText}`}>
+              <span className="lux-rating-badge">
+                <i className="lux-hero-rating-star" aria-hidden="true">★</i>
+                <strong>{ratingText}</strong>
+                <small>{ratingSourceLabel}</small>
+              </span>
+            </div>
+          ) : null}
           <p>{item?.overview || "在属于你的空间里，继续观看收藏的电影与剧集。"}</p>
         </div>
       ) : null}

@@ -1,4 +1,4 @@
-import { Play } from "lucide-react";
+import { Heart, Play } from "lucide-react";
 import { memo, type ReactNode } from "react";
 import { Link } from "react-router-dom";
 import type { MediaItem } from "../../lib/api/types";
@@ -24,11 +24,17 @@ export const MediaCardVisual = memo(function MediaCardVisual({ item, landscape, 
     ?? imageUrl(item, "poster", enabled ? 360 : undefined);
   const progress = playbackProgress(item);
   const isFolder = item.itemType === "FOLDER";
+  const isFavorite = Boolean(item.userData?.isFavorite);
   return (
     <MediaCardLink item={item} href={href} onActivate={onActivate}>
       <div className="lux-media-art">
         {image ? <img src={image} alt="" loading="lazy" decoding="async" /> : <MediaPlaceholder item={item} />}
         {!isFolder ? <Rating value={item.rating} placement="card" /> : null}
+        {!isFolder && isFavorite ? (
+          <span className="lux-card-favorite-badge" aria-label="已收藏">
+            <Heart size={10} fill="currentColor" aria-hidden="true" />
+          </span>
+        ) : null}
         <EpisodeCount item={item} />
         {!isFolder ? <span className="lux-media-hover-play" aria-hidden="true"><Play size={22} fill="currentColor" /></span> : null}
         {!isFolder && progress > 0 && progress < 90 ? <span className="lux-progress"><span style={{ width: `${progress}%` }} /></span> : null}

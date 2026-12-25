@@ -339,9 +339,8 @@ describe("LuxShell user control", () => {
     });
 
     expect(container.querySelector(".lux-app.is-admin-route")).not.toBeNull();
-    expect(container.querySelector(".lux-sidebar-back")?.textContent).toContain("返回媒体库");
-    expect(container.querySelector('.lux-sidebar-admin-nav a[href="/admin/settings"]')?.textContent).toBe("服务器设置");
-    expect(container.querySelector(".lux-sidebar-search")).toBeNull();
+    expect(container.querySelector('.lux-sidebar a[href="/admin"]')?.getAttribute("aria-current")).toBe("page");
+    expect(container.querySelector(".lux-sidebar-search")).not.toBeNull();
     expect(container.querySelector(".lux-mobile-tabbar-wrap")).toBeNull();
   });
 

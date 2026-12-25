@@ -1,3 +1,4 @@
+import "./libraries-and-favorites.css";
 import { keepPreviousData, useInfiniteQuery, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { ArrowDownWideNarrow, ArrowLeft, ArrowUpNarrowWide, ListChecks } from "lucide-react";
 import { Link, useParams, useSearchParams } from "react-router-dom";
@@ -326,13 +327,17 @@ export function LibraryPage({ serverName }: { serverName?: string | null } = {})
     setSearchParams(next);
   }
 
+  const itemCount = total ?? library?.itemCount;
   const headerMeta = isGlobalCollectionLibrary
     ? "按默认上映顺序"
     : isHomeVideos && folderPath.length > 0
       ? folderPath.at(-1)?.title
-      : undefined;
+      : typeof itemCount === "number" && itemCount >= 0
+        ? `共 ${itemCount.toLocaleString("zh-CN")} 项`
+        : undefined;
   const showSelectionBar = !isGlobalCollectionLibrary
     && (selectionMode || Boolean(confirmNotice) || Boolean(confirmMetadata.error));
+  const isAllQuickFilter = !filtersActive && metadataStatus !== "PENDING";
 
   return (
     <section className="lux-page lux-page-narrow">
@@ -414,6 +419,72 @@ export function LibraryPage({ serverName }: { serverName?: string | null } = {})
           </>
         ) : undefined}
       >
+        {showFilters ? (
+          <div className="lux-library-quick-pills" role="group" aria-label="快捷筛选">
+            <button
+              type="button"
+              className={`lux-browse-filter-pill${isAllQuickFilter ? " is-active" : ""}`}
+              aria-pressed={isAllQuickFilter}
+              onClick={clearLibraryFilters}
+            >
+              全部
+            </button>
+            <button
+              type="button"
+              className={`lux-browse-filter-pill${filters.played === false ? " is-active" : ""}`}
+              aria-pressed={filters.played === false}
+              onClick={() => changePlayedFilter(filters.played === false ? "ALL" : "UNPLAYED")}
+            >
+              未观看
+            </button>
+            <button
+              type="button"
+              className={`lux-browse-filter-pill${filters.played === true ? " is-active" : ""}`}
+              aria-pressed={filters.played === true}
+              onClick={() => changePlayedFilter(filters.played === true ? "ALL" : "PLAYED")}
+            >
+              已观看
+            </button>
+            <button
+              type="button"
+              className={`lux-browse-filter-pill${filters.favoriteOnly ? " is-active" : ""}`}
+              aria-pressed={filters.favoriteOnly}
+              onClick={() => changeFavoriteFilter(filters.favoriteOnly ? "ALL" : "FAVORITE")}
+            >
+              已收藏
+            </button>
+            {filterTypes.length > 1 ? (
+              <>
+                <button
+                  type="button"
+                  className={`lux-browse-filter-pill${filters.itemType === "MOVIE" ? " is-active" : ""}`}
+                  aria-pressed={filters.itemType === "MOVIE"}
+                  onClick={() => changeTypeFilter(filters.itemType === "MOVIE" ? "ALL" : "MOVIE")}
+                >
+                  仅电影
+                </button>
+                <button
+                  type="button"
+                  className={`lux-browse-filter-pill${filters.itemType === "SERIES" ? " is-active" : ""}`}
+                  aria-pressed={filters.itemType === "SERIES"}
+                  onClick={() => changeTypeFilter(filters.itemType === "SERIES" ? "ALL" : "SERIES")}
+                >
+                  仅剧集
+                </button>
+              </>
+            ) : null}
+            {showMetadataPending ? (
+              <button
+                type="button"
+                className={`lux-browse-filter-pill${metadataStatus === "PENDING" ? " is-active" : ""}`}
+                aria-pressed={metadataStatus === "PENDING"}
+                onClick={() => changeMetadataStatus(metadataStatus === "PENDING" ? "ALL" : "PENDING")}
+              >
+                待识别
+              </button>
+            ) : null}
+          </div>
+        ) : null}
         <LibraryActiveFilterChips
           chips={activeFilterChips}
           onRemove={removeFilterChip}

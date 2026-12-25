@@ -6,7 +6,7 @@ import { stylesheet as allStyles } from "./style-source.mjs";
 const styles = allStyles;
 
 test("primary page headings stay within the compact type scale", () => {
-  assert.match(styles, /\.lux-hero-title\s*\{[^}]*font-size: clamp\(2rem, 3\.8vw, 3\.05rem\)/);
+  assert.match(styles, /\.lux-hero-title\s*\{[^}]*font-size: clamp\(2\.15rem, 4\.1vw, 3\.125rem\)/);
   assert.match(styles, /\.lux-page-heading h1 \{[^}]*font-size: clamp\(1\.85rem, 2\.8vw, 2\.125rem\)/);
   assert.match(styles, /\.lux-admin-page-heading h1 \{[^}]*font-size: clamp\(1\.85rem, 2\.8vw, 2\.125rem\)/);
   assert.match(styles, /\.lux-account-page-heading h1 \{[^}]*font-size: clamp\(1\.85rem, 2\.8vw, 2\.125rem\)/);

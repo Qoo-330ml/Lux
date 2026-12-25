@@ -36,6 +36,10 @@ export function MediaSourceProvider({ item, requestedSourceId, children }: { ite
   return <SourceContext value={value}>{children}</SourceContext>;
 }
 
+export function useOptionalMediaSource() {
+  return useContext(SourceContext);
+}
+
 export function useMediaSource() {
   const value = useContext(SourceContext);
   if (!value) throw new Error("Media source selection requires MediaSourceProvider");

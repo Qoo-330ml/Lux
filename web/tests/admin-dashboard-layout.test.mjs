@@ -31,7 +31,7 @@ test("admin console uses the prototype 1200px editorial container rhythm", () =>
   const headingRule = stylesheet.match(/\.lux-admin-page-heading\s*\{([^}]*)\}/)?.[1] ?? "";
 
   assert.match(layoutRule, /width:\s*100%/);
-  assert.match(layoutRule, /max-width:\s*1200px/);
+  assert.match(layoutRule, /max-width:\s*1280px/);
   assert.match(layoutRule, /padding:\s*62px\s+34px\s+72px/);
   assert.match(sidebarRule, /background:\s*transparent/);
   assert.match(sidebarRule, /border-right:\s*0/);

@@ -17,12 +17,12 @@ function rule(selector) {
   return stylesheet.match(new RegExp(`${escapedSelector}\\s*\\{([^}]*)\\}`))?.[1] ?? "";
 }
 
-test("primary page surfaces use consistent 1200px prototype editorial containers", () => {
-  assert.match(rule(".lux-home-content"), /max-width:\s*1200px/);
+test("primary page surfaces use consistent prototype editorial containers", () => {
+  assert.match(rule(".lux-home-content"), /max-width:\s*1280px/);
   assert.match(rule(".lux-detail-content"), /max-width:\s*1200px/);
-  assert.match(rule(".lux-page"), /max-width:\s*1200px/);
-  assert.match(rule(".lux-page-narrow"), /max-width:\s*1040px/);
-  assert.match(rule(".lux-admin-layout"), /max-width:\s*1200px/);
+  assert.match(rule(".lux-page"), /max-width:\s*1280px/);
+  assert.match(rule(".lux-page-narrow"), /max-width:\s*1280px/);
+  assert.match(rule(".lux-admin-layout"), /max-width:\s*1280px/);
 });
 
 test("player overlays use viewport-relative safe-area insets", () => {

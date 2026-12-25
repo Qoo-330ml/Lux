@@ -326,6 +326,13 @@ function SeasonEpisodeRow({ episode, seasonNumber, fallbackNumber }: { episode: 
   const isPlayed = Boolean(episode.userData?.isPlayed);
   const progress = isPlayed ? 0 : playbackProgress(episode);
   const showProgress = !isPlayed && progress > 0 && progress < 100;
+  const episodeCode = seasonNumber != null ? `S${seasonNumber} · E${number}` : `E${number}`;
+  const kickerParts = [
+    `第 ${number} 集`,
+    runtime,
+    episode.productionYear ? String(episode.productionYear) : undefined,
+    showProgress ? `已看 ${progress}%` : isPlayed ? "已看完" : undefined,
+  ].filter(Boolean);
 
   return (
     <article className="lux-season-episode-row" role="listitem">
@@ -335,7 +342,9 @@ function SeasonEpisodeRow({ episode, seasonNumber, fallbackNumber }: { episode: 
           <span className="lux-season-episode-watched">
             <Check size={11} strokeWidth={2.8} aria-hidden="true" /> 已看
           </span>
-        ) : null}
+        ) : (
+          <span className="lux-season-episode-code" aria-hidden="true">{episodeCode}</span>
+        )}
         {runtime ? <span className="lux-season-episode-runtime">{runtime}</span> : null}
         <span className="lux-season-episode-play-icon" aria-hidden="true"><Play size={22} fill="currentColor" /></span>
         {showProgress ? (
@@ -345,17 +354,13 @@ function SeasonEpisodeRow({ episode, seasonNumber, fallbackNumber }: { episode: 
         ) : null}
       </Link>
       <Link className="lux-season-episode-copy" to={detailHref}>
+        <small className="lux-season-episode-kicker">{kickerParts.join(" · ")}</small>
         <strong>{episodeTitle(episode, seasonNumber, number)}</strong>
-        {(episode.productionYear || showProgress) ? (
-          <small>
-            {episode.productionYear ? episode.productionYear : null}
-            {episode.productionYear && showProgress ? " · " : null}
-            {showProgress ? `已看 ${progress}%` : null}
-          </small>
-        ) : null}
         {episode.overview ? <p>{episode.overview}</p> : null}
       </Link>
-      <Link className="lux-season-episode-arrow" to={detailHref}>查看详情 →</Link>
+      <Link className="lux-season-episode-arrow lux-episode-play-cta" to={watchHref} aria-label={`播放 ${episodeTitle(episode, seasonNumber, number)}`}>
+        <Play size={12} fill="currentColor" aria-hidden="true" /> 播放
+      </Link>
     </article>
   );
 }

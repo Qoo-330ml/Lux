@@ -12,7 +12,7 @@ import {
   sampleImageElementTint,
   type LuxRgb,
 } from "../../lib/media/poster-tint";
-import { useMediaSource } from "./MediaSourcePanel";
+import { useMediaSource, useOptionalMediaSource } from "./MediaSourcePanel";
 import { sourceBadges } from "./media-source";
 import { useRealtimeConnectionState } from "../../lib/realtime/connection-context";
 
@@ -75,6 +75,9 @@ export const MediaDetailArtwork = memo(function MediaDetailArtwork({
   onTintChange?: (tint: LuxRgb | undefined) => void;
 }) {
   const { backdrop, landscape, poster } = useDetailIdentity(media);
+  const sourceSelection = useOptionalMediaSource();
+  const source = sourceSelection?.source;
+  const selectedAudioStreamIndex = sourceSelection?.selectedAudioStreamIndex;
   const isEpisode = media.itemType === "EPISODE";
   const imageRef = useRef<HTMLImageElement>(null);
   const posterTintSource = isEpisode ? (poster ?? landscape) : poster;
@@ -82,6 +85,9 @@ export const MediaDetailArtwork = memo(function MediaDetailArtwork({
     ? Boolean(posterTintSource)
     : Boolean(backdrop && !posterTintSource);
   const tintSourceUrl = placement === "poster" ? posterTintSource : (shouldSample ? backdrop : undefined);
+  const primaryBadge = !isEpisode && placement === "poster"
+    ? (source?.qualityLabel?.trim() || sourceBadges(source, selectedAudioStreamIndex)[0]?.label)
+    : undefined;
 
   useEffect(() => {
     if (!onTintChange || !shouldSample || !tintSourceUrl) return;
@@ -118,6 +124,7 @@ export const MediaDetailArtwork = memo(function MediaDetailArtwork({
   return (
           <div className="lux-detail-poster-column">
             <div className={`lux-detail-poster${isEpisode ? " is-landscape" : ""}${isEpisode && poster ? " has-portrait" : ""}`}>
+              {primaryBadge ? <span className="lux-detail-poster-tag">{primaryBadge}</span> : null}
               {isEpisode && landscape
                 ? <>
                   <img
@@ -155,7 +162,14 @@ export const MediaDetailArtwork = memo(function MediaDetailArtwork({
 const selectLogo = (response: Awaited<ReturnType<typeof api.itemImages>>) =>
   response.images?.find((image) => image.imageType.toUpperCase() === "LOGO")?.url ?? null;
 
-export const MediaDetailHero = memo(function MediaDetailHero({ media, collectionId, tagline }: { media: MediaItem; collectionId?: string; tagline?: string }) {
+function formatCompactFileSize(bytes?: number | null) {
+  if (!bytes || !Number.isFinite(bytes) || bytes <= 0) return undefined;
+  if (bytes >= 1024 ** 3) return `${(bytes / 1024 ** 3).toFixed(1).replace(/\.0$/, "")} GB`;
+  if (bytes >= 1024 ** 2) return `${Math.round(bytes / 1024 ** 2)} MB`;
+  return undefined;
+}
+
+export const MediaDetailHero = memo(function MediaDetailHero({ media, collectionId }: { media: MediaItem; collectionId?: string }) {
   const series = useSeriesContext();
   const { source, selectedAudioStreamIndex } = useMediaSource();
   const realtimeState = useRealtimeConnectionState();
@@ -176,8 +190,13 @@ export const MediaDetailHero = memo(function MediaDetailHero({ media, collection
   const releaseYear = media.productionYear ?? (premiereDate ? String(premiereDate).match(/^\d{4}/)?.[0] : undefined);
   const rating = media.rating ?? media.nfo?.rating;
   const runtimeTicks = media.runtimeTicks ?? runtimeTicksFromMinutes(media.nfo?.runtime);
+  const runtimeText = runtimeLabel(runtimeTicks);
+  const fileSizeText = formatCompactFileSize(source?.size);
+  const genres = (media.genres?.length ? media.genres : media.nfo?.genres ?? []).filter(Boolean).slice(0, 3);
+  const certification = media.nfo?.certification?.trim();
   const badges = sourceBadges(source, selectedAudioStreamIndex);
   const detailSubtitle = isSeason ? `第 ${media.parentIndexNumber ?? ""} 季` : isEpisode ? episodeTitle(media) : undefined;
+  const hasSpecs = Boolean(runtimeText || fileSizeText || badges.length);
   return <>
             {collectionId ? <Link className="lux-detail-collection-return" to={`/collections/${encodeURIComponent(collectionId)}`}><ArrowLeft size={15} aria-hidden="true" /> 返回合集</Link> : null}
             <div className="lux-detail-title-row" data-has-logo={logoUrl ? "true" : undefined}>
@@ -191,6 +210,12 @@ export const MediaDetailHero = memo(function MediaDetailHero({ media, collection
               {detailSubtitle ? <p className="lux-detail-subtitle">{detailSubtitle}</p> : null}
             </div>
             <div className="lux-detail-meta">
+              {rating != null && Number.isFinite(rating) ? (
+                <span className="lux-detail-meta-rating">
+                  <Star size={13} className="lux-rating-star" fill="currentColor" aria-hidden="true" />
+                  <span>{rating.toFixed(1)} 评分</span>
+                </span>
+              ) : null}
               {isVideo ? <span>其他视频</span> : null}
               {isSeries ? (
                 premiereDate ? (
@@ -206,33 +231,39 @@ export const MediaDetailHero = memo(function MediaDetailHero({ media, collection
               ) : null}
               {isSeries && media.seasonCount != null ? <span>{media.seasonCount} 季</span> : null}
               {isSeries && media.episodeCount != null ? <span>{media.episodeCount} 集</span> : null}
-              {rating != null && Number.isFinite(rating) ? (
-                <span className="lux-detail-meta-rating">
-                  <Star size={13} className="lux-rating-star" fill="currentColor" aria-hidden="true" />
-                  <span>{rating.toFixed(1)} 评分</span>
-                </span>
-              ) : null}
-              {runtimeLabel(runtimeTicks) ? <span>{runtimeLabel(runtimeTicks)}</span> : null}
-              {badges.length ? (
-                <span className="lux-detail-meta-badges" aria-label="音画规格">
-                  {badges.map((badge) => (
-                    <span
-                      key={badge.key}
-                      className={`lux-badge-pill lux-detail-badge ${badge.className ?? ""}`}
-                      title={badge.title}
-                    >
-                      {badge.label}
-                    </span>
-                  ))}
-                </span>
-              ) : null}
+              {genres.length ? <span className="lux-detail-meta-genres">{genres.join(" / ")}</span> : null}
+              {certification ? <span className="lux-rating-cert">{certification}</span> : null}
             </div>
-            <ExpandableOverview overview={media.overview || "暂无简介。"} />
-            {tagline ? (
-              <p className="lux-detail-tagline lux-media-nfo-tagline">
-                <span className="lux-tagline-text">{tagline}</span>
-              </p>
+            {hasSpecs ? (
+              <div className="lux-detail-specs" aria-label="媒体规格">
+                {runtimeText ? <span className="lux-detail-spec-item">{runtimeText}</span> : null}
+                {fileSizeText ? <span className="lux-detail-spec-item">{fileSizeText}</span> : null}
+                {badges.length ? (
+                  <span className="lux-detail-meta-badges" aria-label="音画规格">
+                    {badges.map((badge) => (
+                      <span
+                        key={badge.key}
+                        className={`lux-badge-pill lux-detail-badge ${badge.className ?? ""}`}
+                        title={badge.title}
+                      >
+                        {badge.label}
+                      </span>
+                    ))}
+                  </span>
+                ) : null}
+              </div>
             ) : null}
+  </>;
+});
+
+export const MediaDetailOverview = memo(function MediaDetailOverview({ overview, tagline }: { overview?: string | null; tagline?: string }) {
+  return <>
+    <ExpandableOverview overview={overview || "暂无简介。"} />
+    {tagline ? (
+      <p className="lux-detail-tagline lux-media-nfo-tagline">
+        <span className="lux-tagline-text">{tagline}</span>
+      </p>
+    ) : null}
   </>;
 });
 

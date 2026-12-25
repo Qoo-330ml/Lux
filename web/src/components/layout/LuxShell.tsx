@@ -15,7 +15,6 @@ import {
   PanelLeft,
   Search,
   Settings2,
-  ShieldCheck,
   Sun,
   Tv,
   X,
@@ -246,7 +245,7 @@ export function LuxShell({ user, serverName }: LuxShellProps) {
     <ShellContext.Provider value={shellContextValue}>
     <AvatarContext.Provider value={avatarContextValue}>
       <div className={appClasses}>
-        <aside className="lux-sidebar" aria-label={isAdminRoute ? "管理员导航" : "侧边栏导航"}>
+        <aside className="lux-sidebar" aria-label="侧边栏导航">
           <div className="lux-sidebar-brand">
             <NavLink className="lux-brand" to="/" aria-label="Lux 首页">
               <LuxLogo className="lux-brand-logo" />
@@ -257,126 +256,101 @@ export function LuxShell({ user, serverName }: LuxShellProps) {
             ) : null}
           </div>
 
-          {!isAdminRoute ? (
-            <form className="lux-sidebar-search" role="search" onSubmit={handleSidebarSearchSubmit}>
-              <Search size={14} className="lux-sidebar-search-icon" aria-hidden="true" />
-              <input
-                ref={searchInputRef}
-                type="search"
-                value={sidebarQuery}
-                onChange={(event) => setSidebarQuery(event.target.value)}
-                placeholder="搜索影片、剧集、演职员"
-                aria-label="全局搜索"
-                onPointerEnter={() => preload("/search")}
-                onFocus={() => preload("/search")}
-              />
-              {sidebarQuery ? (
-                <button
-                  type="button"
-                  className="lux-sidebar-search-clear"
-                  aria-label="清除搜索"
-                  onClick={handleSidebarSearchClear}
-                >
-                  <X size={12} aria-hidden="true" />
-                </button>
-              ) : (
-                <kbd className="lux-sidebar-search-kbd" aria-hidden="true">⌘K</kbd>
-              )}
-            </form>
-          ) : null}
+          <form className="lux-sidebar-search" role="search" onSubmit={handleSidebarSearchSubmit}>
+            <Search size={14} className="lux-sidebar-search-icon" aria-hidden="true" />
+            <input
+              ref={searchInputRef}
+              type="search"
+              value={sidebarQuery}
+              onChange={(event) => setSidebarQuery(event.target.value)}
+              placeholder="搜索影片、剧集、演职员"
+              aria-label="全局搜索"
+              onPointerEnter={() => preload("/search")}
+              onFocus={() => preload("/search")}
+            />
+            {sidebarQuery ? (
+              <button
+                type="button"
+                className="lux-sidebar-search-clear"
+                aria-label="清除搜索"
+                onClick={handleSidebarSearchClear}
+              >
+                <X size={12} aria-hidden="true" />
+              </button>
+            ) : (
+              <kbd className="lux-sidebar-search-kbd" aria-hidden="true">⌘K</kbd>
+            )}
+          </form>
 
           <div className="lux-sidebar-scroll">
-            {isAdminRoute ? (
-              <>
-                <NavLink className="lux-sidebar-back" to="/">
-                  <ArrowLeft size={15} strokeWidth={2} aria-hidden="true" />
-                  <span>返回媒体库</span>
-                </NavLink>
-                <div className="lux-sidebar-admin-heading">
-                  <span className="lux-admin-badge"><ShieldCheck size={15} /></span>
-                  <div>
-                    <strong>Lux 控制台</strong>
-                    <small>服务器管理</small>
-                  </div>
-                </div>
-                <nav className="lux-desktop-nav lux-sidebar-admin-nav" aria-label="管理员导航">
-                  {adminNav.map(({ to, label, icon: Icon, end }) => (
-                    <NavLink
-                      key={to}
-                      to={to}
-                      end={end}
-                      className={navClass}
-                      onPointerEnter={() => prefetchAdminPage(queryClient, to)}
-                      onFocus={() => prefetchAdminPage(queryClient, to)}
-                      onPointerDown={() => prefetchAdminPage(queryClient, to)}
-                    >
-                      <Icon size={16} strokeWidth={1.85} aria-hidden="true" />
-                      <span>{label}</span>
-                    </NavLink>
-                  ))}
-                </nav>
-              </>
-            ) : (
-              <nav className="lux-desktop-nav" aria-label="主导航">
-                <div className="lux-sidebar-group-label">浏览</div>
-                <NavLink className={navClass} to="/" end>
-                  <Home size={16} strokeWidth={1.9} aria-hidden="true" />
-                  <span>首页</span>
-                </NavLink>
-                <NavLink className={navClass} to="/favorites" onPointerEnter={() => preload("/favorites")} onFocus={() => preload("/favorites")}>
-                  <Heart size={16} strokeWidth={1.9} aria-hidden="true" />
-                  <span>收藏</span>
-                </NavLink>
-                <NavLink className={navClass} to="/history" onPointerEnter={() => preload("/history")} onFocus={() => preload("/history")}>
-                  <History size={16} strokeWidth={1.9} aria-hidden="true" />
-                  <span>历史</span>
-                </NavLink>
+            <nav className="lux-desktop-nav" aria-label="主导航">
+              <div className="lux-sidebar-group-label">浏览</div>
+              <NavLink className={navClass} to="/" end>
+                <Home size={16} strokeWidth={1.9} aria-hidden="true" />
+                <span>首页</span>
+              </NavLink>
+              <NavLink className={navClass} to="/favorites" onPointerEnter={() => preload("/favorites")} onFocus={() => preload("/favorites")}>
+                <Heart size={16} strokeWidth={1.9} aria-hidden="true" />
+                <span>收藏</span>
+              </NavLink>
+              <NavLink className={navClass} to="/history" onPointerEnter={() => preload("/history")} onFocus={() => preload("/history")}>
+                <History size={16} strokeWidth={1.9} aria-hidden="true" />
+                <span>历史</span>
+              </NavLink>
 
-                <div className="lux-sidebar-group-label lux-sidebar-group-spaced">媒体库</div>
-                <NavLink className={navClass} to="/libraries" end onPointerEnter={() => preload("/libraries")} onFocus={() => preload("/libraries")}>
-                  <Library size={16} strokeWidth={1.9} aria-hidden="true" />
-                  <span>全部媒体库</span>
-                  {libraries.length > 0 ? <span className="lux-nav-count">{libraries.length}</span> : null}
-                </NavLink>
-                {libraries.map((library) => {
-                  const Icon = librarySidebarIcon(library);
-                  return (
-                    <NavLink
-                      key={library.id}
-                      className={navClass}
-                      to={`/libraries/${encodeURIComponent(library.id)}`}
-                      onPointerEnter={() => void prefetchLibraryPage(queryClient, library)}
-                      onFocus={() => void prefetchLibraryPage(queryClient, library)}
-                    >
-                      <Icon size={16} strokeWidth={1.85} aria-hidden="true" />
-                      <span className="lux-nav-label">{library.name}</span>
-                    </NavLink>
-                  );
-                })}
+              <div className="lux-sidebar-group-label lux-sidebar-group-spaced">媒体库</div>
+              <NavLink className={navClass} to="/libraries" end onPointerEnter={() => preload("/libraries")} onFocus={() => preload("/libraries")}>
+                <Library size={16} strokeWidth={1.9} aria-hidden="true" />
+                <span>全部媒体库</span>
+                {libraries.length > 0 ? <span className="lux-nav-count">{libraries.length}</span> : null}
+              </NavLink>
+              {libraries.map((library) => {
+                const Icon = librarySidebarIcon(library);
+                return (
+                  <NavLink
+                    key={library.id}
+                    className={navClass}
+                    to={`/libraries/${encodeURIComponent(library.id)}`}
+                    onPointerEnter={() => void prefetchLibraryPage(queryClient, library)}
+                    onFocus={() => void prefetchLibraryPage(queryClient, library)}
+                  >
+                    <Icon size={16} strokeWidth={1.85} aria-hidden="true" />
+                    <span className="lux-nav-label">{library.name}</span>
+                    {library.itemCount != null ? (
+                      <span className="lux-nav-count">{library.itemCount.toLocaleString("zh-CN")}</span>
+                    ) : null}
+                  </NavLink>
+                );
+              })}
 
-                {user.canManageServer ? (
-                  <>
-                    <div className="lux-sidebar-group-label lux-sidebar-group-spaced">服务端</div>
-                    <NavLink className={navClass} to="/admin" end onPointerEnter={() => preload("/admin")} onFocus={() => preload("/admin")}>
-                      <LayoutDashboard size={16} strokeWidth={1.85} aria-hidden="true" />
-                      <span>控制台</span>
-                    </NavLink>
-                    <NavLink className={navClass} to="/admin/libraries" onPointerEnter={() => preload("/admin/libraries")} onFocus={() => preload("/admin/libraries")}>
-                      <FolderCog size={16} strokeWidth={1.85} aria-hidden="true" />
-                      <span>媒体库管理</span>
-                    </NavLink>
-                    <NavLink className={navClass} to="/admin/plugins" onPointerEnter={() => preload("/admin/plugins")} onFocus={() => preload("/admin/plugins")}>
-                      <Blocks size={16} strokeWidth={1.85} aria-hidden="true" />
-                      <span>插件</span>
-                    </NavLink>
-                    <NavLink className={navClass} to="/admin/settings" onPointerEnter={() => preload("/admin/settings")} onFocus={() => preload("/admin/settings")}>
-                      <Settings2 size={16} strokeWidth={1.85} aria-hidden="true" />
-                      <span>设置</span>
-                    </NavLink>
-                  </>
-                ) : null}
-              </nav>
-            )}
+              {user.canManageServer ? (
+                <>
+                  <div className="lux-sidebar-group-label lux-sidebar-group-spaced">服务端</div>
+                  <NavLink
+                    className={({ isActive }) => (isActive || isAdminSubrouteWithoutSidebarShortcut(location.pathname) ? "lux-nav-link is-active" : "lux-nav-link")}
+                    to="/admin"
+                    end
+                    onPointerEnter={() => preload("/admin")}
+                    onFocus={() => preload("/admin")}
+                  >
+                    <LayoutDashboard size={16} strokeWidth={1.85} aria-hidden="true" />
+                    <span>控制台</span>
+                  </NavLink>
+                  <NavLink className={navClass} to="/admin/libraries" onPointerEnter={() => preload("/admin/libraries")} onFocus={() => preload("/admin/libraries")}>
+                    <FolderCog size={16} strokeWidth={1.85} aria-hidden="true" />
+                    <span>媒体库管理</span>
+                  </NavLink>
+                  <NavLink className={navClass} to="/admin/plugins" onPointerEnter={() => preload("/admin/plugins")} onFocus={() => preload("/admin/plugins")}>
+                    <Blocks size={16} strokeWidth={1.85} aria-hidden="true" />
+                    <span>插件</span>
+                  </NavLink>
+                  <NavLink className={navClass} to="/admin/settings" onPointerEnter={() => preload("/admin/settings")} onFocus={() => preload("/admin/settings")}>
+                    <Settings2 size={16} strokeWidth={1.85} aria-hidden="true" />
+                    <span>设置</span>
+                  </NavLink>
+                </>
+              ) : null}
+            </nav>
           </div>
 
           <div className="lux-sidebar-footer">
@@ -417,7 +391,7 @@ export function LuxShell({ user, serverName }: LuxShellProps) {
               <PanelLeft size={17} strokeWidth={1.9} />
             </LuxIconButton>
 
-            {isDetail ? (
+            {isMediaDetail ? (
               <LuxIconButton
                 className="lux-back-button"
                 type="button"
@@ -534,6 +508,15 @@ function librarySidebarIcon(library: LuxLibrary) {
   if (library.kind === "MOVIE") return Film;
   if (library.kind === "SERIES") return Tv;
   return FolderOpen;
+}
+
+function isAdminSubrouteWithoutSidebarShortcut(pathname: string): boolean {
+  if (!pathname.startsWith("/admin/")) return false;
+  return !(
+    pathname === "/admin/libraries" || pathname.startsWith("/admin/libraries/")
+    || pathname === "/admin/plugins" || pathname.startsWith("/admin/plugins/")
+    || pathname === "/admin/settings" || pathname.startsWith("/admin/settings/")
+  );
 }
 
 function resolveRouteCollapsedTitle(pathname: string, libraries: LuxLibrary[]): string {

@@ -53,7 +53,7 @@ test("lazy user routes use a page fallback inside the persistent shell", () => {
 });
 
 test("admin child pages suspend inside the admin content area", () => {
-  assert.match(adminLayoutSource, /<div className="lux-admin-content">\s*<Suspense fallback=\{<AdminPageSkeleton \/>\}>\s*<Outlet \/>/);
+  assert.match(adminLayoutSource, /<div className="lux-admin-content">[\s\S]*?<Suspense fallback=\{<AdminPageSkeleton \/>\}>\s*<Outlet \/>/);
   assert.match(adminLayoutSource, /role="status" aria-busy="true" aria-label="正在加载管理页面"/);
   assert.match(stylesSource, /\.lux-admin-page-skeleton\s*\{/);
 });

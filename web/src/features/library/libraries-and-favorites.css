@@ -9,6 +9,27 @@
   gap: 6px;
 }
 
+.lux-library-quick-pills {
+  display: flex;
+  flex-wrap: nowrap;
+  align-items: center;
+  gap: 8px;
+  margin-top: 14px;
+  overflow-x: auto;
+  scrollbar-width: none;
+  -ms-overflow-style: none;
+}
+
+.lux-library-quick-pills::-webkit-scrollbar {
+  display: none;
+}
+
+.lux-library-quick-pills .lux-browse-filter-pill {
+  flex: 0 0 auto;
+  min-height: 32px;
+  padding: 0 14px;
+}
+
 .lux-browse-filter-pill {
   display: inline-flex;
   align-items: center;

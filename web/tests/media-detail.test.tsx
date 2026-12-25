@@ -925,7 +925,7 @@ describe("MediaDetailPage series hierarchy", () => {
     expect(container.querySelector(".lux-season-episode-play")?.getAttribute("aria-label")).toBe("播放 第一集");
     expect(container.querySelector(".lux-season-episode-play-icon")).not.toBeNull();
     expect(container.querySelector(".lux-season-episode-copy")?.getAttribute("href")).toBe("/items/episode-1");
-    expect(container.querySelector(".lux-season-episode-arrow")?.getAttribute("href")).toBe("/items/episode-1");
+    expect(container.querySelector(".lux-season-episode-arrow")?.getAttribute("href")).toBe("/watch/episode-1");
   });
 
   it("uses the series poster on a season detail without a season poster", async () => {
@@ -1081,7 +1081,7 @@ describe("MediaDetailPage series hierarchy", () => {
     const watched = container.querySelector(".lux-detail-watched-status");
     expect(watched?.classList.contains("is-played")).toBe(true);
     expect(watched?.getAttribute("aria-label")).toBe("已看");
-    expect(watched?.querySelector(".lux-detail-action-label")).toBeNull();
+    expect(watched?.querySelector(".lux-detail-action-label")?.textContent).toBe("已看");
     expect(container.querySelector(".lux-detail-poster .lux-rating")).toBeNull();
 
     expect(container.querySelector(".lux-detail-mobile-header .lux-media-actions-trigger")).not.toBeNull();
@@ -1490,7 +1490,7 @@ describe("MediaDetailPage series hierarchy", () => {
     expect(drawerToggle?.getAttribute("aria-expanded")).toBe("false");
     expect(details?.querySelector(".lux-media-stream-disclosure")).toBeNull();
     expect(details?.querySelector(".lux-horizontal-scroll-viewport")).not.toBeNull();
-    expect(container.querySelector(".lux-detail-source")?.textContent).toContain("mkv");
+    expect(container.querySelector(".lux-detail-spec-strip")?.textContent).toContain("MKV");
     expect(container.textContent).not.toContain("暂无可播放版本");
   });
 
@@ -1815,7 +1815,8 @@ describe("MediaDetailPage series hierarchy", () => {
     expect(meta?.textContent).not.toContain("TMDb");
     expect(meta?.textContent).not.toContain("NFO 评分");
     expect(meta?.textContent).toContain("6.6 评分");
-    expect(meta?.textContent).toContain("1h 38m");
+    const specs = rendered.querySelector(".lux-detail-specs");
+    expect(specs?.textContent).toContain("1h 38m");
     const badges = rendered.querySelector(".lux-detail-meta-badges");
     expect(badges?.textContent).toContain("1080P");
     expect(badges?.textContent).toContain("H.264");

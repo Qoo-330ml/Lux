@@ -6,7 +6,7 @@ export function AdminDashboardActivity({ events }: { events: AdminActivityEvent[
     return <div className="lux-admin-dashboard-empty" role="status"><CircleDot size={22} /><div><strong>暂无账户活动</strong><span>播放事件会按时间出现在这里。</span></div></div>;
   }
 
-  return <ol className="lux-admin-activity-list">{events.map((event) => <ActivityRow key={event.id} event={event} />)}</ol>;
+  return <ol className="lux-inset-group lux-admin-activity-list">{events.map((event) => <ActivityRow key={event.id} event={event} />)}</ol>;
 }
 
 function ActivityRow({ event }: { event: AdminActivityEvent }) {
@@ -16,17 +16,17 @@ function ActivityRow({ event }: { event: AdminActivityEvent }) {
   const hasSeriesTitle = Boolean(event.targetSeriesTitle?.trim());
   const targetTitle = activityTargetTitle(event);
   return (
-    <li className="lux-admin-activity-row">
+    <li className="lux-inset-row lux-admin-activity-row">
       <span className={`lux-admin-activity-icon is-${activityTone(event.eventType)}`} aria-hidden="true">{activityIcon(event.eventType)}</span>
       <div className="lux-admin-activity-copy">
         <p><strong>{event.userName || "未知账户"}</strong><span>{activityLabel(event.eventType)}</span>{targetTitle ? <em className={hasSeriesTitle ? "lux-admin-activity-series-title" : undefined}>{targetTitle}</em> : null}</p>
-        <div>
-          <time dateTime={new Date(event.createdAt * 1000).toISOString()}>{formatActivityTime(event.createdAt)}</time>
-          {detail ? <span>· {detail}</span> : null}
-          {remoteIp ? <span className="lux-admin-activity-network-detail" aria-label="IP 地址">· {remoteIp}</span> : null}
-          {location ? <span className="lux-admin-activity-network-detail" aria-label="IP 归属地">· {location}</span> : null}
+        <div className="lux-admin-activity-meta">
+          {detail ? <span>{detail}</span> : null}
+          {remoteIp ? <span className="lux-admin-activity-network-detail" aria-label="IP 地址">{detail ? "· " : ""}{remoteIp}</span> : null}
+          {location ? <span className="lux-admin-activity-network-detail" aria-label="IP 归属地">{detail || remoteIp ? "· " : ""}{location}</span> : null}
         </div>
       </div>
+      <time className="lux-admin-activity-time" dateTime={new Date(event.createdAt * 1000).toISOString()}>{formatActivityTime(event.createdAt)}</time>
     </li>
   );
 }

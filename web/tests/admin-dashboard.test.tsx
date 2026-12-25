@@ -148,25 +148,21 @@ describe("AdminDashboardPage", () => {
     expect(overview?.querySelector(".lux-bento-hero-runtime[data-overview-value=\"运行时长\"]")).not.toBeNull();
     expect(overview?.querySelector(".lux-bento-hero-icon")).toBeNull();
     expect(overview?.querySelector(".lux-bento-hero-footer")).toBeNull();
-    expect(overview?.querySelectorAll(".lux-admin-overview-metric-value")).toHaveLength(6);
+    expect(overview?.querySelectorAll(".lux-admin-overview-metric-value")).toHaveLength(7);
     expect(overview?.querySelectorAll(".lux-admin-overview-metric-icon")).toHaveLength(0);
-    expect([...overview?.querySelectorAll(".lux-admin-overview-metric-value") ?? []].map((value) => value.textContent)).toEqual(["42", "7", "3", "0.8 / 2.0 核", "1.0 GiB / 4.0 GiB", "10.0 GiB / 100.0 GiB"]);
+    expect([...overview?.querySelectorAll(".lux-admin-overview-metric-value") ?? []].map((value) => value.textContent)).toEqual(["49", "1", "25.0%", "3", "0.8 / 2.0 核", "1.0 GiB / 4.0 GiB", "10.0 GiB / 100.0 GiB"]);
     expect(overview?.querySelector(".lux-bento-version strong")?.textContent).toBe("v0.2.7");
-    expect(overview?.querySelectorAll(".lux-bento-icon-tile")).toHaveLength(4);
+    expect(overview?.querySelectorAll(".lux-kpi-card")).toHaveLength(4);
+    expect(overview?.querySelectorAll(".lux-bento-icon-tile")).toHaveLength(3);
     expect(overview?.querySelector(".lux-bento-icon-tile.is-storage")).not.toBeNull();
-    const mediaCountCards = [...overview?.querySelectorAll(".lux-bento-card-media-count") ?? []];
-    expect(mediaCountCards).toHaveLength(2);
-    expect(mediaCountCards.map((card) => card.textContent?.trim())).toEqual(["电影数量42", "剧集数量7"]);
-    expect(overview?.querySelector(".lux-bento-card-media")).toBeNull();
+    expect(overview?.textContent).toContain("电影 42 · 剧集 7");
     expect(overview?.textContent).not.toContain("元数据已就绪");
     expect(overview?.textContent).not.toContain("进入媒体库");
-    expect(overview?.querySelector(".lux-bento-card-users .lux-bento-card-footer")).toBeNull();
-    const resourceCards = overview?.querySelectorAll(".lux-bento-card-resources") ?? [];
-    expect(resourceCards).toHaveLength(1);
-    expect([...resourceCards[0].querySelectorAll(".lux-bento-meter .lux-bento-card-title")].map((title) => title.textContent))
+    const resourceGroup = overview?.querySelector(".lux-admin-server-group");
+    expect(resourceGroup).not.toBeNull();
+    expect([...resourceGroup?.querySelectorAll(".lux-inset-meter-title") ?? []].map((title) => title.textContent))
       .toEqual(["CPU 占用", "内存占用", "存储空间"]);
-    expect(resourceCards[0].querySelectorAll('[role="progressbar"]').length).toBeGreaterThan(0);
-    expect(resourceCards[0].querySelector(".lux-bento-card-footer")).toBeNull();
+    expect(resourceGroup?.querySelectorAll('[role="progressbar"]').length).toBeGreaterThan(0);
     expect(overview?.querySelector(".lux-bento-card-cpu, .lux-bento-card-mem, .lux-bento-card-storage")).toBeNull();
     expect(overview?.textContent).not.toContain("个配置账户");
     expect(overview?.textContent).not.toContain("总核心");
@@ -182,36 +178,23 @@ describe("AdminDashboardPage", () => {
     expect(container.querySelector(".lux-admin-stat-grid")).toBeNull();
     expect(container.querySelectorAll(".lux-admin-stat")).toHaveLength(0);
     expect(container.textContent).toContain("爱情情节顶红");
-    const playbackCard = container.querySelector(".lux-now-playing-card");
-    expect(playbackCard?.querySelector(".lux-now-playing-title")?.textContent).toBe("九门");
-    expect(playbackCard?.querySelector(".lux-now-playing-title")?.getAttribute("href")).toBe("/items/series-1");
-    expect(playbackCard?.querySelector(".lux-now-playing-subtitle")?.textContent).toBe("S01E09 · 爱情情节顶红");
-    expect(playbackCard?.querySelector(".lux-now-playing-heading > .lux-now-playing-subtitle")).not.toBeNull();
-    expect(playbackCard?.querySelector(".lux-now-playing-heading-copy > .lux-now-playing-subtitle")).toBeNull();
-    expect(container.textContent).toContain("VidHub");
-    expect(container.textContent).toContain("v3.0.2");
-    const accountEntries = [...container.querySelectorAll(".lux-now-playing-account-entry")]
-      .map((entry) => entry.textContent);
-    expect(accountEntries).toEqual(["用户pdz", "设备iPhone", "客户端VidHubv3.0.2"]);
-    expect(container.textContent).toContain("4K HEVC");
-    expect(container.textContent).toContain("HEVC");
-    expect(container.textContent).toContain("AAC · zh-CN");
+    const playbackRow = container.querySelector(".lux-now-playing-row");
+    expect(playbackRow?.querySelector(".lux-now-playing-title")?.textContent).toBe("九门");
+    expect(playbackRow?.querySelector(".lux-now-playing-title")?.getAttribute("href")).toBe("/items/series-1");
+    expect(playbackRow?.querySelector(".lux-now-playing-sub-inline")?.textContent).toBe("S01E09 · 爱情情节顶红");
+    expect(container.textContent).toContain("pdz");
+    expect(container.textContent).toContain("iPhone");
+    expect(container.textContent).toContain("VidHub v3.0.2");
+    expect(container.textContent).toContain("直连播放");
+    expect(container.textContent).toContain("4K HEVC (MKV · 4.0 Mbps)");
+    expect(container.textContent).toContain("视频 HEVC (4K HDR)");
+    expect(container.textContent).toContain("音频 AAC · zh-CN (立体声)");
     expect(container.textContent).toContain("192.0.2.10");
     expect(container.textContent).not.toContain("NOW PLAYING");
     expect(container.textContent).not.toContain("IP 地址");
     expect(container.textContent).not.toContain("IP 归属地");
     expect(container.querySelector(".lux-now-playing-kicker")).toBeNull();
-    expect(container.querySelector(".lux-now-playing-network")).not.toBeNull();
-    expect(container.querySelector('[role="group"][aria-label="IP 地址"]')).not.toBeNull();
-    expect(container.querySelector('[role="group"][aria-label="IP 归属地"]')).not.toBeNull();
-    expect(container.querySelector(".lux-now-playing-account")).not.toBeNull();
-    expect(container.querySelector(".lux-now-playing-facts")).not.toBeNull();
-    expect(container.querySelectorAll(".lux-now-playing-fact")).toHaveLength(4);
-    expect(container.querySelectorAll(".lux-now-playing-fact")[0]?.textContent).toBe("播放：直连播放");
-    expect(container.querySelectorAll(".lux-now-playing-fact")[1]?.textContent).toBe("来源：4K HEVC · MKV · 4.0 Mbps");
-    expect(container.querySelectorAll(".lux-now-playing-fact")[2]?.textContent).toBe("视频：HEVC · 4K HDR");
-    expect(container.querySelectorAll(".lux-now-playing-fact")[3]?.textContent).toBe("音频：AAC · zh-CN · 立体声");
-    expect(container.querySelectorAll(".lux-now-playing-placeholder")).toHaveLength(1);
+    expect(container.querySelector('[aria-label="IP 地址"]')?.textContent).toContain("192.0.2.10");
     expect(container.textContent).toContain("开始播放");
     expect(container.textContent).toContain("暂停播放");
     expect(container.textContent).toContain("停止播放");
@@ -268,7 +251,7 @@ describe("AdminDashboardPage", () => {
       await vi.waitFor(() => expect(container.querySelector(".lux-admin-overview-card")).not.toBeNull());
     });
     const values = [...container.querySelectorAll(".lux-admin-overview-metric-value")].map((value) => value.textContent);
-    expect(values.slice(3)).toEqual(["不可用", "不可用", "不可用"]);
+    expect(values.slice(4)).toEqual(["不可用", "不可用", "不可用"]);
   });
 
   it("formats CPU against available cores and keeps unlimited memory concise", async () => {
@@ -301,7 +284,7 @@ describe("AdminDashboardPage", () => {
       await vi.waitFor(() => expect(container.querySelector(".lux-admin-overview-card")).not.toBeNull());
     });
     const values = [...container.querySelectorAll(".lux-admin-overview-metric-value")].map((value) => value.textContent);
-    expect(values.slice(3)).toEqual(["1.8 / 8.0 核", "1.0 GiB / 16.0 GiB", "10.0 GiB / 100.0 GiB"]);
+    expect(values.slice(4)).toEqual(["1.8 / 8.0 核", "1.0 GiB / 16.0 GiB", "10.0 GiB / 100.0 GiB"]);
     const memoryBar = container.querySelector('[aria-label="内存使用率"]');
     expect(memoryBar?.getAttribute("aria-valuenow")).toBe("6.25");
     expect(container.textContent).not.toContain("容器可见容量");
@@ -336,7 +319,7 @@ describe("AdminDashboardPage", () => {
       await vi.waitFor(() => expect(container.querySelector(".lux-admin-overview-card")).not.toBeNull());
     });
     const values = [...container.querySelectorAll(".lux-admin-overview-metric-value")].map((value) => value.textContent);
-    expect(values[4]).toBe("1.0 GiB");
+    expect(values[5]).toBe("1.0 GiB");
     expect(container.querySelector('[aria-label="内存使用率"]')).toBeNull();
   });
 
@@ -406,8 +389,8 @@ describe("AdminDashboardPage", () => {
       await vi.waitFor(() => expect(container.textContent).toContain("一毛"));
     });
 
-    const movieCard = container.querySelector(".lux-now-playing-card");
+    const movieCard = container.querySelector(".lux-now-playing-row");
     expect(movieCard?.querySelector(".lux-now-playing-title")?.textContent).toBe("一毛");
-    expect(movieCard?.querySelector(".lux-now-playing-subtitle")).toBeNull();
+    expect(movieCard?.querySelector(".lux-now-playing-sub-inline")?.textContent).toBe("2019");
   });
 });

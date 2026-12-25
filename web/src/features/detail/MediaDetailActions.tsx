@@ -1,6 +1,6 @@
 import { createContext, lazy, memo, useContext, useMemo, useRef, useState, type ReactNode } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { ArrowLeft, Check, Heart, Play, Radio } from "lucide-react";
+import { ArrowLeft, Check, Heart, MessageSquareText, Play } from "lucide-react";
 import { Link, useNavigate } from "react-router-dom";
 import { api } from "../../lib/api/client";
 import { queryKeys, queryRefreshIntervals } from "../../lib/api/query-keys";
@@ -34,6 +34,7 @@ type ActionContextValue = {
   nextPendingItem?: MediaItem;
   favorite: boolean;
   played: boolean;
+  hasResumeProgress: boolean;
   pending: boolean;
   confirmingMetadata: boolean;
   error?: string;
@@ -204,6 +205,8 @@ export function MediaDetailActions({ item, pendingReview, children }: {
 
   const favorite = Boolean(playback.data?.isFavorite);
   const played = Boolean(playback.data?.isPlayed);
+  const resumeTicks = playback.data?.positionTicks ?? item.userData?.positionTicks ?? 0;
+  const hasResumeProgress = !played && resumeTicks > 0;
   const pending = pendingPlaybackAction !== undefined;
   const sourceId = source?.id;
 
@@ -215,6 +218,7 @@ export function MediaDetailActions({ item, pendingReview, children }: {
     nextPendingItem,
     favorite,
     played,
+    hasResumeProgress,
     pending,
     confirmingMetadata,
     error,
@@ -238,6 +242,7 @@ export function MediaDetailActions({ item, pendingReview, children }: {
     nextPendingItem,
     favorite,
     played,
+    hasResumeProgress,
     pending,
     confirmingMetadata,
     error,
@@ -320,9 +325,14 @@ export const MediaDetailActionMenu = memo(function MediaDetailActionMenu({ class
 
 export const MediaDetailActionControls = memo(function MediaDetailActionControls() {
   const actions = useDetailActions();
+  const showDanmakuAction = actions.item.itemType !== "BOX_SET";
   return <>
     <div className="lux-hero-actions">
-      {actions.watchHref ? <Link className={luxButtonClass({ tone: "primary", size: "large" })} to={actions.watchHref}><Play size={17} fill="currentColor" /> 播放</Link> : <MediaEpisodePlayButton item={actions.item} onNotice={actions.setNotice} />}
+      {actions.watchHref ? (
+        <Link className={luxButtonClass({ tone: "primary", size: "large" })} to={actions.watchHref}>
+          <Play size={17} fill="currentColor" /> {actions.hasResumeProgress ? "继续播放" : "播放"}
+        </Link>
+      ) : <MediaEpisodePlayButton item={actions.item} onNotice={actions.setNotice} />}
       <LuxButton tone="glass" size="large" className="lux-detail-action-control" type="button" data-action="toggle-favorite" aria-pressed={actions.favorite} disabled={actions.pending} onClick={() => actions.updatePlaybackFlag("favorite")}>
         <span className="lux-detail-action-icon"><Heart size={17} fill={actions.favorite ? "currentColor" : "none"} /></span>
         <span className="lux-detail-action-label">{actions.favorite ? "已收藏" : "收藏"}</span>
@@ -331,11 +341,17 @@ export const MediaDetailActionControls = memo(function MediaDetailActionControls
         <Check size={17} /> {actions.confirmingMetadata ? "确认中…" : "确认元数据"}
       </LuxButton> : null}
       <button className={`lux-detail-watched-status${actions.played ? " is-played" : ""}`} type="button" data-action="toggle-played" aria-pressed={actions.played} aria-label={actions.played ? "已看" : "标记为已看"} title={actions.played ? "取消已看" : "标记为已看"} disabled={actions.pending} onClick={() => actions.updatePlaybackFlag("played")}>
-        <span className="lux-detail-action-icon"><Check size={20} strokeWidth={2.4} /></span>
+        <span className="lux-detail-action-icon"><Check size={17} strokeWidth={2.4} /></span>
+        <span className="lux-detail-action-label">{actions.played ? "已看" : "标记已看"}</span>
       </button>
+      {showDanmakuAction ? (
+        <LuxButton tone="glass" size="large" className="lux-detail-action-control lux-detail-danmaku-control" type="button" data-action="scrape-danmaku" onClick={() => actions.setEditor("danmaku")}>
+          <span className="lux-detail-action-icon"><MessageSquareText size={16} /></span>
+          <span className="lux-detail-action-label">匹配弹幕</span>
+        </LuxButton>
+      ) : null}
       <MediaDetailActionMenu className="lux-detail-inline-menu" showLabel />
       {actions.pendingReview && actions.nextPendingItem ? <Link className={luxButtonClass({ tone: "glass", size: "large", className: "lux-detail-next-pending" })} data-action="next-pending" to={`/items/${actions.nextPendingItem.id}?metadataStatus=pending`}>下一个待确认</Link> : null}
-      {actions.sourceId ? <span className="lux-detail-source"><Radio size={16} /> {actions.item.mediaSources?.find((source) => source.id === actions.sourceId)?.container || "DIRECT PLAY"}</span> : null}
     </div>
     {actions.error ? <p className="lux-editor-error lux-detail-action-error" role="alert">{actions.error}</p> : null}
     {actions.notice ? <p className="lux-muted-copy lux-detail-action-error" role="status">{actions.notice}</p> : null}

@@ -116,7 +116,19 @@ export function ContinueWatchingRail({
   const itemCount = total ?? items.length;
   return (
     <section className="lux-section" aria-labelledby="continue-watching-heading">
-      <div className="lux-section-heading"><h2 id="continue-watching-heading">继续观看</h2><span>{itemCount} 项</span></div>
+      <div className="lux-section-heading">
+        <h2 id="continue-watching-heading">
+          <Link className="lux-section-title-link" to="/history">
+            <span>继续观看</span>
+            <ChevronRight size={17} className="lux-section-title-chevron" aria-hidden="true" />
+          </Link>
+        </h2>
+        <Link className="lux-section-action-link" to="/history" aria-label={`查看全部继续观看（${itemCount} 项）`}>
+          <span>全部</span>
+          <span className="lux-visually-hidden">{itemCount} 项</span>
+          <ChevronRight size={14} aria-hidden="true" />
+        </Link>
+      </div>
       {removeError ? <p className="lux-editor-error" role="alert">{removeError}</p> : null}
       <HorizontalScrollRail className="lux-home-rail" ariaLabel="继续观看">
         <div className="lux-media-rail lux-continue-rail">
@@ -429,7 +441,11 @@ export function LibraryCard({
             )}
             {!isGallery ? (
               <span className="lux-library-tile-overlay">
-                <small className="lux-library-card-kind-meta">{mosaicMeta.subtitle}</small>
+                <small className="lux-library-card-kind-meta">
+                  {library.itemCount != null
+                    ? `${library.itemCount.toLocaleString("zh-CN")} 项 · ${kindBadgeLabel}`
+                    : mosaicMeta.subtitle}
+                </small>
                 <strong>{library.name}</strong>
               </span>
             ) : null}

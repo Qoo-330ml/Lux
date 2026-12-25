@@ -1,6 +1,6 @@
 .lux-app.is-admin-route { background: var(--lux-canvas-grouped); }
 
-.lux-admin-layout { display: grid; grid-template-columns: 250px minmax(0, 1fr); width: 100%; max-width: 1200px; box-sizing: border-box; min-height: 100vh; min-height: 100dvh; margin: 0 auto; padding: 62px 34px 72px; background: transparent; }
+.lux-admin-layout { display: grid; grid-template-columns: 250px minmax(0, 1fr); width: 100%; max-width: 1280px; box-sizing: border-box; min-height: 100vh; min-height: 100dvh; margin: 0 auto; padding: 62px 34px 72px; background: transparent; }
 
 .lux-admin-sidebar { position: sticky; top: 32px; display: flex; flex-direction: column; height: max-content; padding: 0 16px 22px; border-right: 0; background: transparent; backdrop-filter: none; }
 

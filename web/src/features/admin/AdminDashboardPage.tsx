@@ -78,36 +78,72 @@ export function AdminDashboardPage() {
   const { health, server, stats, nowPlaying, activity } = dashboard.data;
   const status = health.status === "ok";
   const memoryPercent = memoryUsagePercent(health.resources.memory);
+  const totalMediaCount =
+    Number.isFinite(stats.movieCount) && Number.isFinite(stats.seriesCount)
+      ? Math.max(0, Math.floor(stats.movieCount) + Math.floor(stats.seriesCount))
+      : null;
   const recentPlaybackActivity = activity
     .filter((event) => event.eventType !== "AUTH_LOGIN")
     .slice(0, 10);
   return (
     <div className="lux-admin-page lux-admin-dashboard-page">
       <header className="lux-admin-page-heading">
-        <div><h1>控制台</h1></div>
+        <div>
+          <h1>控制台</h1>
+          <p>服务器概况、实时播放与系统资源。</p>
+        </div>
       </header>
 
       <section className="lux-admin-overview-card" aria-labelledby="server-overview-heading">
         <h2 className="lux-sr-only" id="server-overview-heading">服务器概况</h2>
-        <div className="lux-bento-grid" aria-label="服务器概况指标">
-          {/* Hero Bento Card */}
-          <div className="lux-bento-card lux-bento-card-hero">
-            <div className="lux-bento-hero-top">
-              <div className="lux-bento-badges">
-                <div className={`lux-admin-overview-status${status ? " is-online" : " is-alert"}`}>
-                  {overviewStatus(health.status) ? <><i />{overviewStatus(health.status)}</> : null}
-                </div>
-                <OverviewInfo className="lux-bento-version" label="版本" value={`v${server.version}`} />
-              </div>
-              <OverviewInfo
-                className="lux-bento-hero-runtime"
-                icon={<Clock3 className="lux-bento-inline-icon" size={14} strokeWidth={1.8} />}
-                label="运行时长"
-                value={formatRuntime(health.runtime.seconds)}
-              />
-            </div>
 
-            <div className="lux-admin-overview-identity">
+        <div className="lux-kpi-grid" aria-label="服务器概况指标">
+          <div className="lux-kpi-card">
+            <span className="lux-kpi-label">媒体条目总数</span>
+            <strong className="lux-kpi-value lux-admin-overview-metric-value">
+              {totalMediaCount !== null ? formatCount(totalMediaCount) : "不可用"}
+            </strong>
+            <span className="lux-kpi-sub">
+              电影 {formatCount(stats.movieCount)} · 剧集 {formatCount(stats.seriesCount)}
+            </span>
+          </div>
+
+          <div className="lux-kpi-card">
+            <span className="lux-kpi-label">当前正在播放</span>
+            <strong className="lux-kpi-value lux-admin-overview-metric-value">
+              {formatCount(nowPlaying.length)}
+            </strong>
+            <span className="lux-kpi-sub">
+              {nowPlaying.length > 0 ? `${nowPlaying.length} 个活跃会话` : "当前无活跃会话"}
+            </span>
+          </div>
+
+          <div className="lux-kpi-card">
+            <span className="lux-kpi-label">系统内存</span>
+            <strong className="lux-kpi-value lux-admin-overview-metric-value">
+              {memoryPercent !== null ? `${memoryPercent.toFixed(1)}%` : "不可用"}
+            </strong>
+            <span className="lux-kpi-sub">{formatMemory(health.resources.memory)}</span>
+          </div>
+
+          <div className="lux-kpi-card">
+            <span className="lux-kpi-label">用户数量</span>
+            <strong className="lux-kpi-value lux-admin-overview-metric-value">
+              {formatCount(stats.userCount)}
+            </strong>
+            <span className="lux-kpi-sub">
+              <Users size={12} strokeWidth={2} aria-hidden="true" />
+              <span>v{server.version} · {overviewStatus(health.status) || "运行中"}</span>
+            </span>
+          </div>
+        </div>
+
+        <div className="lux-inset-group lux-admin-server-group" aria-label="服务器与系统资源">
+          <div className="lux-inset-row lux-inset-server-row">
+            <div className="lux-inset-server-identity">
+              <div className={`lux-admin-overview-status${status ? " is-online" : " is-alert"}`}>
+                {overviewStatus(health.status) ? <><i />{overviewStatus(health.status)}</> : null}
+              </div>
               <div className="lux-admin-overview-server-name-row">
                 <span className="lux-admin-overview-server-name">{serverName ?? server.name}</span>
                 <button
@@ -117,80 +153,54 @@ export function AdminDashboardPage() {
                   aria-label="编辑服务器名称"
                   onClick={openServerNameEditor}
                 >
-                  <Pencil size={18} />
+                  <Pencil size={15} />
                 </button>
               </div>
             </div>
-          </div>
-
-          {/* Media Count Cards */}
-          <div className="lux-bento-card lux-bento-card-media-count">
-            <div className="lux-bento-card-header">
-              <span className="lux-bento-card-title">电影数量</span>
-            </div>
-            <div className="lux-bento-metric-body">
-              <strong className="lux-admin-overview-metric-value lux-bento-big-num">{formatCount(stats.movieCount)}</strong>
-            </div>
-          </div>
-
-          <div className="lux-bento-card lux-bento-card-media-count">
-            <div className="lux-bento-card-header">
-              <span className="lux-bento-card-title">剧集数量</span>
-            </div>
-            <div className="lux-bento-metric-body">
-              <strong className="lux-admin-overview-metric-value lux-bento-big-num">{formatCount(stats.seriesCount)}</strong>
-            </div>
-          </div>
-
-          {/* Users Card */}
-          <div className="lux-bento-card lux-bento-card-users">
-            <div className="lux-bento-card-header">
-              <span className="lux-bento-card-title">用户数量</span>
-              <span className="lux-bento-icon-tile is-users" aria-hidden="true"><Users size={14} strokeWidth={1.8} /></span>
-            </div>
-            <div className="lux-bento-metric-body">
-              <strong className="lux-admin-overview-metric-value lux-bento-big-num">{formatCount(stats.userCount)}</strong>
-            </div>
-          </div>
-
-          {/* Resources: one card, three meters */}
-          <div className="lux-bento-card lux-bento-card-resources">
-            <div className="lux-bento-resource-list">
-              <ResourceMeter
-                title="CPU 占用"
-                tile={<span className="lux-bento-icon-tile is-cpu" aria-hidden="true"><Cpu size={14} strokeWidth={1.8} /></span>}
-                badge={health.resources.cpu.available && health.resources.cpu.usagePercent !== null
-                  ? <span className="lux-bento-badge-accent">{health.resources.cpu.usagePercent.toFixed(1)}%</span>
-                  : null}
-                value={formatCpu(health.resources.cpu)}
-                percent={health.resources.cpu.available ? health.resources.cpu.usagePercent : null}
-                fillClass="is-cpu"
-                progressLabel="CPU 使用率"
-              />
-              <ResourceMeter
-                title="内存占用"
-                tile={<span className="lux-bento-icon-tile is-memory" aria-hidden="true"><MemoryStick size={14} strokeWidth={1.8} /></span>}
-                badge={memoryPercent !== null
-                  ? <span className="lux-bento-badge-info">{memoryPercent.toFixed(1)}%</span>
-                  : null}
-                value={formatMemory(health.resources.memory)}
-                percent={memoryPercent}
-                fillClass="is-memory"
-                progressLabel="内存使用率"
-              />
-              <ResourceMeter
-                title="存储空间"
-                tile={<span className="lux-bento-icon-tile is-storage" aria-hidden="true"><Database size={14} strokeWidth={1.8} /></span>}
-                badge={health.resources.mediaStorage.available && health.resources.mediaStorage.usagePercent !== null
-                  ? <span className="lux-bento-badge-purple">{health.resources.mediaStorage.usagePercent.toFixed(1)}% 已用</span>
-                  : null}
-                value={formatStorage(health.resources.mediaStorage)}
-                percent={health.resources.mediaStorage.available ? health.resources.mediaStorage.usagePercent : null}
-                fillClass="is-storage"
-                progressLabel="存储空间使用率"
+            <div className="lux-inset-server-meta">
+              <OverviewInfo className="lux-bento-version" label="版本" value={`v${server.version}`} />
+              <OverviewInfo
+                className="lux-bento-hero-runtime"
+                icon={<Clock3 className="lux-bento-inline-icon" size={14} strokeWidth={1.8} />}
+                label="运行时长"
+                value={formatRuntime(health.runtime.seconds)}
               />
             </div>
           </div>
+
+          <ResourceMeter
+            title="CPU 占用"
+            tile={<span className="lux-bento-icon-tile is-cpu" aria-hidden="true"><Cpu size={14} strokeWidth={1.8} /></span>}
+            badge={health.resources.cpu.available && health.resources.cpu.usagePercent !== null
+              ? <span className="lux-inset-meter-badge is-cpu">{health.resources.cpu.usagePercent.toFixed(1)}%</span>
+              : null}
+            value={formatCpu(health.resources.cpu)}
+            percent={health.resources.cpu.available ? health.resources.cpu.usagePercent : null}
+            fillClass="is-cpu"
+            progressLabel="CPU 使用率"
+          />
+          <ResourceMeter
+            title="内存占用"
+            tile={<span className="lux-bento-icon-tile is-memory" aria-hidden="true"><MemoryStick size={14} strokeWidth={1.8} /></span>}
+            badge={memoryPercent !== null
+              ? <span className="lux-inset-meter-badge is-memory">{memoryPercent.toFixed(1)}%</span>
+              : null}
+            value={formatMemory(health.resources.memory)}
+            percent={memoryPercent}
+            fillClass="is-memory"
+            progressLabel="内存使用率"
+          />
+          <ResourceMeter
+            title="存储空间"
+            tile={<span className="lux-bento-icon-tile is-storage" aria-hidden="true"><Database size={14} strokeWidth={1.8} /></span>}
+            badge={health.resources.mediaStorage.available && health.resources.mediaStorage.usagePercent !== null
+              ? <span className="lux-inset-meter-badge is-storage">{health.resources.mediaStorage.usagePercent.toFixed(1)}% 已用</span>
+              : null}
+            value={formatStorage(health.resources.mediaStorage)}
+            percent={health.resources.mediaStorage.available ? health.resources.mediaStorage.usagePercent : null}
+            fillClass="is-storage"
+            progressLabel="存储空间使用率"
+          />
         </div>
       </section>
       {saveServerName.error ? <p className="lux-error-copy lux-dashboard-inline-error">{saveServerName.error.message}</p> : null}
@@ -236,17 +246,16 @@ interface ResourceMeterProps {
 
 function ResourceMeter({ title, tile, badge, value, percent = null, fillClass = "", progressLabel }: ResourceMeterProps) {
   return (
-    <div className="lux-bento-meter">
-      <div className="lux-bento-card-header">
-        <span className="lux-bento-card-title">{tile}{title}</span>
-        {badge}
+    <div className="lux-inset-row lux-inset-meter-row">
+      <div className="lux-inset-meter-head">
+        <span className="lux-inset-meter-title">{tile}{title}</span>
+        <strong className="lux-inset-meter-value lux-admin-overview-metric-value">{value}</strong>
       </div>
-      <div className="lux-bento-metric-body">
-        <strong className="lux-admin-overview-metric-value">{value}</strong>
+      <div className="lux-inset-meter-bar-wrap">
         {percent !== null ? (
-          <div className="lux-bento-progress-track">
+          <div className="lux-inset-progress-track">
             <div
-              className={`lux-bento-progress-fill ${fillClass}`.trim()}
+              className={`lux-inset-progress-fill ${fillClass}`.trim()}
               role="progressbar"
               aria-label={progressLabel}
               aria-valuemin={0}
@@ -256,6 +265,7 @@ function ResourceMeter({ title, tile, badge, value, percent = null, fillClass = 
             />
           </div>
         ) : null}
+        {badge}
       </div>
     </div>
   );

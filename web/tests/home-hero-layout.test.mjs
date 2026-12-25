@@ -61,7 +61,7 @@ test("hero text titles clamp overflow cleanly", () => {
   const titleRule = stylesheet.match(/\.lux-hero-title\s*\{([^}]*)\}/)?.[1] ?? "";
   const titleTextRule = stylesheet.match(/\.lux-hero-title-text\s*\{([^}]*)\}/)?.[1] ?? "";
 
-  assert.match(titleRule, /--lux-hero-title-line-height:\s*1\.06em/);
+  assert.match(titleRule, /--lux-hero-title-line-height:\s*1\.05em/);
   assert.match(titleTextRule, /-webkit-line-clamp:\s*3/);
   assert.match(titleTextRule, /overflow-wrap:\s*anywhere/);
 });

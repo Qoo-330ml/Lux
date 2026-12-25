@@ -387,8 +387,8 @@ test("mobile detail actions stack a full-width play CTA above a balanced icon ro
   const primaryRule = mobileStyles.match(/\.lux-detail-copy\s*>\s*\.lux-hero-actions\s*>\s*\.lux-button-primary\s*\{([^}]*)\}/)?.[1] ?? "";
   const hierarchyRule = mobileStyles.match(/\.lux-detail-hierarchy\s*>\s*\.lux-series-children,\s*\.lux-detail-hierarchy\s*>\s*\.lux-season-episodes,\s*\.lux-detail-hierarchy\s*>\s*\.lux-episode-rail\s*\{([^}]*)\}/)?.[1] ?? "";
 
-  assert.match(actionRule, /grid-template-columns:\s*repeat\(3,\s*minmax\(0,\s*1fr\)\)/);
-  assert.match(actionRule, /column-gap:\s*10px/);
+  assert.match(actionRule, /grid-template-columns:\s*repeat\(4,\s*minmax\(0,\s*1fr\)\)/);
+  assert.match(actionRule, /column-gap:\s*8px/);
   assert.match(actionRule, /row-gap:\s*14px/);
   assert.match(primaryRule, /grid-column:\s*1\s*\/\s*-1/);
   assert.match(primaryRule, /width:\s*100%/);
@@ -408,8 +408,8 @@ test("mobile detail actions fit a compact more action beside favorite and watche
 
   assert.match(source, /className="lux-detail-inline-menu"/);
   assert.match(source, /showLabel/);
-  assert.match(actionRule, /grid-template-columns:\s*repeat\(3,\s*minmax\(0,\s*1fr\)\)/);
-  assert.match(actionRule, /column-gap:\s*10px/);
+  assert.match(actionRule, /grid-template-columns:\s*repeat\(4,\s*minmax\(0,\s*1fr\)\)/);
+  assert.match(actionRule, /column-gap:\s*8px/);
   assert.match(inlineMenuRule, /display:\s*flex/);
 });
 

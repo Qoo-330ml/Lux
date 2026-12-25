@@ -88,8 +88,8 @@ describe("AdminDashboardNowPlaying", () => {
       );
     });
 
-    expect(container.textContent).toContain("播放：转码播放 · 服务端 HLS · 软件转码 · TS");
-    expect(container.textContent).toContain("视频：H.264 · 原始 HEVC · 4K HDR · 1.0 Mbps");
-    expect(container.textContent).toContain("音频：AAC · zh-CN · 原始 AC3 · 立体声 · 192 kbps");
+    expect(container.textContent).toContain("转码播放 · 服务端 HLS · 软件转码 · TS");
+    expect(container.textContent).toContain("视频 H.264 (原始 HEVC · 4K HDR · 1.0 Mbps)");
+    expect(container.textContent).toContain("音频 AAC · zh-CN (原始 AC3 · 立体声 · 192 kbps)");
   });
 });

@@ -59,6 +59,24 @@ export function AdminLayout() {
         </aside>
       ) : null}
       <div className="lux-admin-content">
+        {hasUnifiedSidebar ? (
+          <nav className="lux-admin-subnav" aria-label="管理员导航">
+            {adminNav.map(({ to, label, icon: Icon, end }) => (
+              <NavLink
+                key={to}
+                to={to}
+                end={end}
+                className={adminSubnavClass}
+                onPointerEnter={() => preload(to)}
+                onFocus={() => preload(to)}
+                onPointerDown={() => preload(to)}
+              >
+                <Icon size={15} strokeWidth={1.85} aria-hidden="true" />
+                <span>{label}</span>
+              </NavLink>
+            ))}
+          </nav>
+        ) : null}
         <Suspense fallback={<AdminPageSkeleton />}>
           <Outlet />
         </Suspense>
@@ -125,4 +143,8 @@ function tabClass({ isActive }: { isActive: boolean }) {
 
 function adminNavClass({ isActive }: { isActive: boolean }) {
   return isActive ? "lux-admin-nav-link is-active" : "lux-admin-nav-link";
+}
+
+function adminSubnavClass({ isActive }: { isActive: boolean }) {
+  return isActive ? "lux-admin-subnav-link is-active" : "lux-admin-subnav-link";
 }

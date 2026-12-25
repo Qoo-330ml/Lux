@@ -419,7 +419,7 @@ describe("HomePage shelves", () => {
     expect(container.querySelector<HTMLAnchorElement>(".lux-hero-card-link")?.getAttribute("href"))
       .toBe("/items/featured-1");
     expect(container.querySelector(".lux-hero-meta")?.textContent).toContain("2025");
-    expect(container.querySelector(".lux-hero-meta")?.textContent).toContain("8.7");
+    expect(container.querySelector(".lux-hero-ratings")?.textContent).toContain("8.7");
   });
 
   it("renders distance-scaled dots and hover prev/next arrows for slide navigation", async () => {

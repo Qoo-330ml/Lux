@@ -8,7 +8,7 @@ import { queryKeys, queryRefreshIntervals } from "../../lib/api/query-keys";
 import { GLOBAL_COLLECTION_LIBRARY_ID, type MediaItem } from "../../lib/api/types";
 import { LuxButton } from "../../components/ui";
 import { MediaSourcePanel, MediaSourceProvider, useMediaSource } from "./MediaSourcePanel";
-import { MediaCastSection, MediaNfoSection, MediaStillsSection } from "./MediaDetailSections";
+import { MediaCastSection, MediaNfoSection, MediaSpecStrip, MediaStillsSection } from "./MediaDetailSections";
 import { mediaTitle } from "../../lib/media/display";
 import {
   resolvePosterTintPalette,
@@ -19,7 +19,7 @@ import {
 import { MediaDetailActions, MediaDetailActionControls, MediaDetailMobileHeader } from "./MediaDetailActions";
 import { MediaEpisodesProvider, MediaEpisodesSection } from "./MediaEpisodesSection";
 import { MediaSimilarSection } from "./MediaSimilarSection";
-import { MediaDetailArtwork, MediaDetailHero, MediaSeriesProvider } from "./MediaDetailHero";
+import { MediaDetailArtwork, MediaDetailHero, MediaDetailOverview, MediaSeriesProvider } from "./MediaDetailHero";
 import { useRealtimeConnectionState } from "../../lib/realtime/connection-context";
 
 export function MediaDetailPage() {
@@ -156,8 +156,9 @@ function MediaDetailContent({ media }: { media: MediaItem }) {
         <div className="lux-detail-grid">
           <MediaDetailArtwork media={media} placement="poster" onTintChange={handleDetailTintChange} />
           <div className="lux-detail-copy">
-            <MediaDetailHero media={media} collectionId={collectionId} tagline={mediaTagline} />
+            <MediaDetailHero media={media} collectionId={collectionId} />
             <MediaDetailActionControls />
+            <MediaDetailOverview overview={media.overview} tagline={mediaTagline} />
             <MediaSourcePanel />
           </div>
         </div>
@@ -167,6 +168,7 @@ function MediaDetailContent({ media }: { media: MediaItem }) {
             <MediaCastSection actors={media.actors} />
           </div>
           </MediaEpisodesSection>
+          <MediaSpecStrip item={media} source={source} />
           <MediaSimilarSection item={media} />
           {showStills ? <MediaStillsSection itemId={media.id} title={mediaTitle(media)} /> : null}
           <div className="lux-detail-nfo">

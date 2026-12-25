@@ -1,18 +1,32 @@
-import { CircleAlert, MapPin, Monitor, Pause, Play } from "lucide-react";
+import { Monitor, Pause, Play } from "lucide-react";
 import { Link } from "react-router-dom";
-import type { CSSProperties, ReactNode } from "react";
+import type { CSSProperties } from "react";
 import type { AdminPlaybackSession } from "../../lib/api/types";
 import { formatBitrate as formatMediaBitrate } from "../../lib/format/media";
 
 export function AdminDashboardNowPlaying({ sessions }: { sessions: AdminPlaybackSession[] }) {
   if (sessions.length === 0) {
-    return <div className="lux-admin-dashboard-empty" role="status"><Monitor size={22} /><div><strong>当前没有正在播放</strong><span>当有账户开始播放时，会在这里看到实时会话。</span></div></div>;
+    return (
+      <div className="lux-admin-dashboard-empty" role="status">
+        <Monitor size={20} />
+        <div>
+          <strong>当前没有正在播放</strong>
+          <span>当有账户开始播放时，会在这里看到实时会话。</span>
+        </div>
+      </div>
+    );
   }
 
-  return <div className="lux-now-playing-grid">{sessions.map((session) => <NowPlayingCard key={session.id} session={session} />)}</div>;
+  return (
+    <div className="lux-inset-group lux-now-playing-list">
+      {sessions.map((session) => (
+        <NowPlayingRow key={session.id} session={session} />
+      ))}
+    </div>
+  );
 }
 
-function NowPlayingCard({ session }: { session: AdminPlaybackSession }) {
+function NowPlayingRow({ session }: { session: AdminPlaybackSession }) {
   const duration = session.durationTicks ?? 0;
   const percent = duration > 0 ? Math.min(100, Math.round((session.positionTicks / duration) * 100)) : 0;
   const source = session.source;
@@ -21,7 +35,9 @@ function NowPlayingCard({ session }: { session: AdminPlaybackSession }) {
   const cardTitle = isEpisode && seriesTitle ? seriesTitle : session.title;
   const subtitle = isEpisode
     ? [episodeLabel(session), seriesTitle ? session.title : undefined].filter(Boolean).join(" · ")
-    : undefined;
+    : session.productionYear
+      ? String(session.productionYear)
+      : undefined;
   const detailItemId = isEpisode ? session.seriesId || session.itemId : session.itemId;
   const posterUrl = session.posterAvailable && session.posterItemId
     ? `/api/v1/items/${encodeURIComponent(session.posterItemId)}/images/poster`
@@ -29,111 +45,108 @@ function NowPlayingCard({ session }: { session: AdminPlaybackSession }) {
 
   const playMethod = playMethodLabel(session.playMethod);
   const playDetail = playMethodDetail(session);
-  const sourceValue = sourceDetail(source);
-  const ipValue = session.remoteIp || "—";
+  const isDirect = session.playMethod === "DirectPlay" || session.playMethod === "DirectStream";
+  const isTranscode = session.playMethod === "Transcode";
+
+  const clientLabel = [session.client, session.clientVersion ? `v${session.clientVersion}` : undefined]
+    .filter(Boolean)
+    .join(" ");
+  const videoText = formatTrackSummary(videoLabel(session), videoDetail(session));
+  const audioText = formatTrackSummary(audioLabel(session), audioDetail(session));
+  const sourceText = formatTrackSummary(source?.qualityLabel ?? undefined, sourceDetail(source));
+  const locationText = [session.remoteIpLocation?.location, locationDetail(session.remoteIpLocation)]
+    .filter(Boolean)
+    .join(" · ");
+
+  const metaItems = [
+    session.userName || "未知账户",
+    session.deviceName || undefined,
+    clientLabel || undefined,
+    sourceText,
+    videoText ? `视频 ${videoText}` : undefined,
+    audioText ? `音频 ${audioText}` : undefined,
+  ].filter((part): part is string => Boolean(part));
 
   return (
-    <article className="lux-now-playing-card">
-      <div className="lux-now-playing-body">
-        <div className="lux-now-playing-poster">
-          {posterUrl ? <img src={posterUrl} alt={`${cardTitle} 海报`} /> : <span aria-hidden="true"><Monitor size={32} /></span>}
-          <span className={session.isPaused ? "lux-now-playing-poster-status is-paused" : "lux-now-playing-poster-status"}>
-            {session.isPaused ? <Pause size={12} /> : <Play size={12} fill="currentColor" />}
-            {session.isPaused ? "已暂停" : "正在播放"}
+    <article className="lux-inset-row lux-now-playing-row">
+      <div className="lux-now-playing-thumb">
+        {posterUrl ? <img src={posterUrl} alt={`${cardTitle} 海报`} /> : <span aria-hidden="true"><Monitor size={20} /></span>}
+        <span
+          className={`lux-now-playing-thumb-dot${session.isPaused ? " is-paused" : ""}`}
+          title={session.isPaused ? "已暂停" : "正在播放"}
+          aria-label={session.isPaused ? "已暂停" : "正在播放"}
+        >
+          {session.isPaused ? <Pause size={9} /> : <Play size={9} fill="currentColor" />}
+        </span>
+      </div>
+
+      <div className="lux-now-playing-main">
+        <div className="lux-now-playing-row-head">
+          <div className="lux-now-playing-title-wrap">
+            <Link className="lux-now-playing-title" to={`/items/${encodeURIComponent(detailItemId)}`}>
+              {cardTitle}
+            </Link>
+            {subtitle ? <span className="lux-now-playing-sub-inline">{subtitle}</span> : null}
+          </div>
+          <div className="lux-now-playing-pills">
+            {session.isPaused ? (
+              <span className="lux-status-pill is-paused">已暂停</span>
+            ) : null}
+            {playMethod ? (
+              <span
+                className={`lux-status-pill${isDirect ? " is-direct" : isTranscode ? " is-transcode" : ""}`}
+              >
+                <i aria-hidden="true" />
+                {playMethod}
+                {playDetail ? ` · ${playDetail}` : ""}
+              </span>
+            ) : null}
+          </div>
+        </div>
+
+        <div className="lux-now-playing-meta">
+          {metaItems.map((item, idx) => (
+            <span key={`${idx}-${item}`} className={idx === 0 ? "lux-now-playing-user" : undefined}>
+              {idx > 0 ? "· " : ""}
+              {item}
+            </span>
+          ))}
+          {session.remoteIp ? (
+            <span className="lux-now-playing-net" aria-label="IP 地址">
+              · {session.remoteIp}
+            </span>
+          ) : null}
+          {locationText ? (
+            <span className="lux-now-playing-net" aria-label="IP 归属地">
+              · {locationText}
+            </span>
+          ) : null}
+        </div>
+
+        <div className="lux-now-playing-progress-row">
+          <div
+            className="lux-now-playing-progress"
+            aria-label={`已播放 ${percent}%`}
+            role="progressbar"
+            aria-valuemin={0}
+            aria-valuemax={100}
+            aria-valuenow={percent}
+          >
+            <span style={{ "--lux-progress": `${percent}%` } as CSSProperties} />
+          </div>
+          <span className="lux-now-playing-time">
+            {formatDuration(session.positionTicks)} / {formatDuration(duration)} · <strong>{percent}%</strong>
           </span>
         </div>
-
-        <div className="lux-now-playing-content">
-          <div className="lux-now-playing-heading">
-            <div className="lux-now-playing-heading-copy">
-              <Link className="lux-now-playing-title" to={`/items/${encodeURIComponent(detailItemId)}`}>{cardTitle}</Link>
-            </div>
-            <span className="lux-now-playing-year">{session.productionYear ?? "—"}</span>
-            {subtitle ? <div className="lux-now-playing-subtitle">{subtitle}</div> : null}
-          </div>
-
-          <div className="lux-now-playing-account">
-            <InfoLine label="用户" value={session.userName || "未知账户"} bold />
-            <InfoLine label="设备" value={session.deviceName || "—"} />
-            <InfoLine label="客户端" value={session.client || "—"} detail={session.clientVersion ? `v${session.clientVersion}` : undefined} />
-          </div>
-
-          <div className="lux-now-playing-progress-block">
-            <div className="lux-now-playing-progress-label">
-              <span>{formatDuration(session.positionTicks)} / {formatDuration(duration)}</span>
-              <strong>{percent}%</strong>
-            </div>
-            <div className="lux-now-playing-progress" aria-label={`已播放 ${percent}%`} role="progressbar" aria-valuemin={0} aria-valuemax={100} aria-valuenow={percent}>
-              <span style={{ "--lux-progress": `${percent}%` } as CSSProperties} />
-            </div>
-          </div>
-        </div>
-      </div>
-
-      <div className="lux-now-playing-facts lux-now-playing-details">
-        <Fact label="播放" value={playMethod} detail={playDetail} accent="play" method={session.playMethod} />
-        <Fact label="来源" value={source?.qualityLabel || "—"} detail={sourceValue} accent="source" />
-        <Fact label="视频" value={videoLabel(session)} detail={videoDetail(session)} accent="video" />
-        <Fact label="音频" value={audioLabel(session)} detail={audioDetail(session)} accent="audio" />
-      </div>
-
-      <div className="lux-now-playing-network">
-        <NetworkField icon={<CircleAlert size={14} />} label="IP 地址" value={ipValue} />
-        <NetworkField
-          icon={<MapPin size={14} />}
-          label="IP 归属地"
-          value={session.remoteIpLocation?.location || "—"}
-          detail={locationDetail(session.remoteIpLocation)}
-        />
       </div>
     </article>
   );
 }
 
-function InfoLine({ label, value, detail, bold }: { label: string; value: string; detail?: string | null; bold?: boolean }) {
-  return (
-    <div className="lux-now-playing-info-line lux-now-playing-account-entry">
-      <span className="lux-now-playing-info-label"><small>{label}</small></span>
-      {bold ? <strong>{value}</strong> : <span>{value}</span>}
-      {detail ? <span className="lux-now-playing-info-detail"><em>{detail}</em></span> : null}
-    </div>
-  );
-}
-
-function Fact({ label, value, detail, accent, method }: { label: string; value: string; detail: string; accent?: string; method?: string | null }) {
-  const isDirectPlay = accent === "play" && (method === "DirectPlay" || method === "DirectStream");
-  const isTranscode = accent === "play" && method === "Transcode";
-  const valueClass = [
-    "lux-now-playing-kv-value",
-    accent === "play" ? "is-play" : "",
-    accent === "source" ? "is-source" : "",
-    accent === "video" || accent === "audio" ? "is-av" : "",
-    isDirectPlay ? "is-direct" : "",
-    isTranscode ? "is-transcode" : "",
-  ].filter(Boolean).join(" ");
-
-  return (
-    <div className="lux-now-playing-fact lux-now-playing-kv-row">
-      <span className="lux-now-playing-kv-label"><small>{label}：</small></span>
-      <span className={valueClass}>
-        {accent === "play" ? <span className={`lux-now-playing-kv-dot${isDirectPlay ? " is-direct" : isTranscode ? " is-transcode" : ""}`} /> : null}
-        <strong>{value}</strong>
-        {detail !== "—" ? <span className="lux-now-playing-kv-detail"> · {detail}</span> : null}
-      </span>
-    </div>
-  );
-}
-
-function NetworkField({ icon, label, value, detail }: { icon: ReactNode; label: string; value: string; detail?: string }) {
-  return (
-    <div className="lux-now-playing-network-field lux-now-playing-kv-row" role="group" aria-label={label}>
-      <span className="lux-now-playing-network-icon" aria-hidden="true">{icon}</span>
-      <div className="lux-now-playing-kv-value is-ip">
-        <strong className={value === "—" ? "lux-now-playing-placeholder" : undefined}>{value}</strong>
-        {detail ? <small className="lux-now-playing-kv-detail"> · {detail}</small> : null}
-      </div>
-    </div>
-  );
+function formatTrackSummary(primary?: string, detail?: string) {
+  if (!primary && !detail) return undefined;
+  if (primary && detail) return `${primary} (${detail})`;
+  return primary || detail;
 }
 
 function locationDetail(location: AdminPlaybackSession["remoteIpLocation"]) {
@@ -151,14 +164,14 @@ function playMethodLabel(playMethod: AdminPlaybackSession["playMethod"]) {
   if (playMethod === "DirectPlay") return "直连播放";
   if (playMethod === "DirectStream") return "直流播放";
   if (playMethod === "Transcode") return "转码播放";
-  return "—";
+  return undefined;
 }
 
 function playMethodDetail(session: AdminPlaybackSession) {
-  if (session.playMethod !== "Transcode" && session.playMethod !== "DirectStream") return "—";
+  if (session.playMethod !== "Transcode" && session.playMethod !== "DirectStream") return undefined;
   const tier = session.serverTier == null ? undefined : serverTierLabel(session.serverTier);
   const container = session.output?.container?.toUpperCase();
-  return ["服务端 HLS", tier, container].filter(Boolean).join(" · ") || "—";
+  return ["服务端 HLS", tier, container].filter(Boolean).join(" · ") || undefined;
 }
 
 function serverTierLabel(tier: number) {
@@ -176,7 +189,7 @@ function videoLabel(session: AdminPlaybackSession) {
 function audioLabel(session: AdminPlaybackSession) {
   const source = session.source;
   const codec = formatCodec(session.output?.audioCodec || source?.audio?.codec);
-  if (codec === "—") return codec;
+  if (!codec) return undefined;
   return [codec, source?.audio?.language].filter(Boolean).join(" · ");
 }
 
@@ -188,7 +201,7 @@ function videoDetail(session: AdminPlaybackSession) {
     : undefined;
   return [original, source?.title, output?.videoBitrate ? formatTrackBitrate(output.videoBitrate) : undefined]
     .filter(Boolean)
-    .join(" · ") || "—";
+    .join(" · ") || undefined;
 }
 
 function audioDetail(session: AdminPlaybackSession) {
@@ -199,7 +212,7 @@ function audioDetail(session: AdminPlaybackSession) {
     : undefined;
   return [original, source?.title, output?.audioBitrate ? formatTrackBitrate(output.audioBitrate) : undefined]
     .filter(Boolean)
-    .join(" · ") || "—";
+    .join(" · ") || undefined;
 }
 
 function formatTrackBitrate(bitsPerSecond: number) {
@@ -207,7 +220,7 @@ function formatTrackBitrate(bitsPerSecond: number) {
 }
 
 function formatCodec(codec: string | null | undefined) {
-  if (!codec) return "—";
+  if (!codec) return undefined;
   const normalized = codec.trim().toLowerCase();
   if (normalized === "h264" || normalized === "avc") return "H.264";
   if (normalized === "hevc" || normalized === "h265") return "HEVC";
@@ -216,10 +229,10 @@ function formatCodec(codec: string | null | undefined) {
 }
 
 function sourceDetail(source: AdminPlaybackSession["source"]) {
-  if (!source) return "—";
+  if (!source) return undefined;
   return [source.container?.toUpperCase(), source.bitrate ? formatBitrate(source.bitrate) : undefined]
     .filter(Boolean)
-    .join(" · ") || source.editionName || "—";
+    .join(" · ") || source.editionName || undefined;
 }
 
 function formatBitrate(bitsPerSecond: number) {
