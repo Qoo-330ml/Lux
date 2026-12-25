@@ -2,6 +2,22 @@ import type { ChangelogRelease } from "../types";
 
 export const changelogReleases08: ChangelogRelease[] = [
   {
+    version: "0.8.2",
+    date: "2026-12-25",
+    sections: [
+      { kind: "added", items: [
+        "✨ feat(web): 全新双画布视觉体系与导航框架 — 引入双画布设计 Token 与 Podcast 强调色预设，采用单侧边栏外壳、全局 Cmd+K 搜索与移动端毛玻璃底部标签栏；首页轮播支持无缝拖拽切换与实时背景色插值，媒体详情页新增整页海报色溢与移动端操作栏。",
+        "✨ feat(web): 全站核心页面重设计 — 统一媒体库、收藏、搜索与观看历史的编辑式页头、强调色筛选胶囊与网格布局，重做媒体/合集/人物详情页、认证页与共享弹窗控件；账户设置及管理后台全部子页升级为内嵌分组双画布布局。",
+      ] },
+      { kind: "changed", items: [
+        "🔧 chore(ci): 移除已废弃的 test 分支构建工作流，统一由 main 分支发布。",
+      ] },
+      { kind: "fixed", items: [
+        "🐛 fix(web): 修复首页轮播拖拽速度采样的子帧异常峰值；消除未留白卡片包裹，并打磨弹窗层级、媒体库表单、浅色模式对比度、收藏角标、搜索胶囊、管理设置/转码布局及移动端窄屏适配。",
+      ] },
+    ],
+  },
+  {
     version: "0.8.1",
     date: "2026-12-24",
     sections: [
