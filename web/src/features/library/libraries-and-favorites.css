@@ -246,31 +246,38 @@
   background: color-mix(in srgb, var(--lux-status-danger) 8%, transparent);
 }
 
+.lux-favorites-page .lux-card-favorite-badge {
+  display: none;
+}
+
 .lux-favorite-card-toggle {
   position: absolute;
   z-index: 6;
-  left: 9px;
-  bottom: 9px;
+  top: 8px;
+  right: 8px;
   display: grid;
   place-items: center;
-  width: 30px;
-  height: 30px;
+  width: 28px;
+  height: 28px;
   padding: 0;
-  border: 1px solid rgba(255, 255, 255, 0.24);
+  border: 0;
   border-radius: 50%;
   color: #f46684;
-  background: rgba(12, 12, 16, 0.74);
-  backdrop-filter: blur(8px);
-  -webkit-backdrop-filter: blur(8px);
-  box-shadow: 0 6px 16px rgba(0, 0, 0, 0.3);
+  background: rgba(12, 12, 16, 0.72);
+  backdrop-filter: blur(10px);
+  -webkit-backdrop-filter: blur(10px);
+  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.28);
   cursor: pointer;
-  transition: transform 0.18s var(--lux-ease), background 0.18s ease, border-color 0.18s ease, opacity 0.18s ease;
+  transition: transform 0.18s var(--lux-ease), background 0.18s ease, opacity 0.18s ease;
+}
+
+.lux-media-card:has(.lux-media-episode-count) .lux-favorite-card-toggle {
+  top: 34px;
 }
 
 .lux-favorite-card-toggle:hover:not(:disabled) {
   transform: scale(1.1);
-  border-color: rgba(244, 102, 132, 0.6);
-  background: rgba(244, 102, 132, 0.24);
+  background: rgba(244, 102, 132, 0.28);
 }
 
 .lux-favorite-card-toggle:focus-visible {

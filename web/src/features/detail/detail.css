@@ -14,7 +14,9 @@
 
 .lux-collection-actions-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 12px 16px; margin-top: 26px; }
 
-.lux-collection-play-cta { display: inline-flex; align-items: center; gap: 8px; max-width: 100%; min-height: var(--lux-button-height-large); padding: 0 24px; text-decoration: none; }
+.lux-collection-play-cta { display: inline-flex; align-items: center; gap: 8px; max-width: 100%; min-height: var(--lux-button-height-large); padding: 0 24px; border: 0; color: var(--lux-accent-foreground); background: var(--lux-accent); box-shadow: 0 8px 22px color-mix(in srgb, var(--lux-accent) 30%, transparent); text-decoration: none; }
+
+.lux-collection-play-cta:hover { color: var(--lux-accent-foreground); background: var(--lux-accent); opacity: .92; }
 
 .lux-collection-play-cta > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
@@ -34,13 +36,13 @@
 
 .lux-collection-count-pill { display: inline-flex; align-items: center; padding: 3px 10px; border: 1px solid var(--lux-glass-border); border-radius: 999px; color: var(--lux-subtle); background: var(--lux-glass-surface); font-size: .74rem; font-weight: 560; font-variant-numeric: tabular-nums; }
 
-.lux-collection-order-toggle { display: inline-flex; align-items: center; gap: 4px; padding: 3px; border: 1px solid var(--lux-glass-border); border-radius: 999px; background: var(--lux-glass-surface); backdrop-filter: blur(16px); -webkit-backdrop-filter: blur(16px); }
+.lux-collection-order-toggle { display: inline-flex; align-items: center; gap: 3px; padding: 3px; border: 0; border-radius: 999px; background: var(--lux-bg-pill); }
 
 .lux-detail-pill-chip { height: 30px; padding: 0 13px; border: 0; border-radius: 999px; color: var(--lux-muted); background: transparent; font: inherit; font-size: .76rem; font-weight: 560; cursor: pointer; transition: color .18s ease, background .18s ease, box-shadow .18s ease; }
 
 .lux-detail-pill-chip:hover { color: var(--lux-text); }
 
-.lux-detail-pill-chip[aria-pressed="true"] { color: var(--lux-cta-fg); background: var(--lux-cta-bg); box-shadow: 0 2px 8px rgba(0,0,0,.18); font-weight: 640; }
+.lux-detail-pill-chip[aria-pressed="true"] { color: var(--lux-text); background: var(--lux-canvas-card); box-shadow: 0 1px 4px rgba(0,0,0,.14); font-weight: 640; }
 
 .lux-collection-work-grid { margin: 0; padding: 0; list-style: none; }
 
@@ -362,13 +364,15 @@ html[data-lux-theme="light"] .lux-season-episode-arrow:hover { color: var(--lux-
 .lux-person-works-controls { display: flex; align-items: center; flex-wrap: wrap; gap: 10px 12px; }
 
 .lux-person-filter-chips,
-.lux-person-view-toggle { display: inline-flex; align-items: center; flex-wrap: wrap; gap: 4px; padding: 3px; border: 1px solid var(--lux-glass-border); border-radius: 999px; background: var(--lux-glass-surface); backdrop-filter: blur(16px); -webkit-backdrop-filter: blur(16px); }
+.lux-person-view-toggle { display: inline-flex; align-items: center; flex-wrap: wrap; gap: 3px; padding: 3px; border: 0; border-radius: 999px; background: var(--lux-bg-pill); }
 
 .lux-person-filter-chip { display: inline-flex; align-items: center; gap: 5px; height: 30px; padding: 0 13px; border: 0; border-radius: 999px; color: var(--lux-muted); background: transparent; font: inherit; font-size: .76rem; font-weight: 560; cursor: pointer; transition: color .18s ease, background .18s ease, box-shadow .18s ease; }
 
 .lux-person-filter-chip:hover { color: var(--lux-text); }
 
-.lux-person-filter-chip[aria-pressed="true"] { color: var(--lux-cta-fg); background: var(--lux-cta-bg); box-shadow: 0 2px 8px rgba(0,0,0,.18); font-weight: 640; }
+.lux-person-filter-chip[aria-pressed="true"] { color: var(--lux-accent-foreground); background: var(--lux-accent); box-shadow: 0 4px 12px color-mix(in srgb, var(--lux-accent) 26%, transparent); font-weight: 640; }
+
+.lux-person-view-toggle .lux-person-filter-chip[aria-pressed="true"] { color: var(--lux-text); background: var(--lux-canvas-card); box-shadow: 0 1px 4px rgba(0,0,0,.14); }
 
 .lux-person-timeline { position: relative; display: flex; flex-direction: column; gap: 36px; padding-left: 28px; }
 
@@ -1132,12 +1136,18 @@ html[data-lux-theme="light"] .lux-detail-watched-status.is-played { border: 0; c
 }
 
 @media (max-width: 700px) {
-  .lux-person-detail-page { width: 92%; box-sizing: border-box; }
-  .lux-person-hero { grid-template-columns: 108px minmax(0, 1fr); gap: 18px; }
+  .lux-person-detail-page { width: 92%; box-sizing: border-box; padding-bottom: calc(108px + env(safe-area-inset-bottom, 0px)); }
+  .lux-person-hero { grid-template-columns: 1fr; align-items: start; justify-items: center; gap: 18px; text-align: center; }
   .lux-person-detail-photo-frame,
-  .lux-person-skel-portrait { width: 108px; border-radius: 12px; }
+  .lux-person-skel-portrait { width: 132px; border-radius: 16px; }
+  .lux-person-detail-copy { width: 100%; }
+  .lux-person-title-row,
+  .lux-person-summary,
+  .lux-person-stat-pills,
+  .lux-person-bio-actions { justify-content: center; }
   .lux-person-detail-copy h1 { font-size: 1.75rem; }
-  .lux-person-hero-actions { margin-left: 0; }
+  .lux-person-hero-actions { justify-content: center; margin-left: 0; }
+  .lux-person-overview p { text-align: left; }
   .lux-person-timeline { padding-left: 20px; }
   .lux-person-timeline-node { left: -20px; }
   .lux-person-editor-grid,
@@ -1146,8 +1156,11 @@ html[data-lux-theme="light"] .lux-detail-watched-status.is-played { border: 0; c
 }
 
 @media (max-width: 560px) {
-  .lux-collection-back { position: absolute; z-index: 3; top: calc(14px + env(safe-area-inset-top)); left: 4%; min-height: 44px; padding: 10px 14px; border: 1px solid var(--lux-line); border-radius: 999px; color: var(--lux-text); background: var(--lux-surface-strong); }
-  .lux-collection-hero-eyebrow { margin-inline: auto; }
+  .lux-collection-back { position: absolute; z-index: 3; top: calc(14px + env(safe-area-inset-top)); left: 4%; min-height: 40px; padding: 8px 14px; border: 0; border-radius: 999px; color: var(--lux-text); background: var(--lux-surface-strong); box-shadow: 0 4px 16px rgba(0,0,0,.14); }
+  .lux-collection-hero .lux-detail-copy { display: flex; flex-direction: column; align-items: center; margin-top: -168px; }
+  .lux-collection-hero .lux-detail-title-row { margin-top: 0; }
+  .lux-collection-hero .lux-detail-overview { width: 100%; text-align: left; }
+  .lux-collection-hero-eyebrow { margin-inline: auto; margin-bottom: 10px; }
   .lux-collection-actions-bar { justify-content: center; }
   .lux-collection-members { width: 92%; margin: 32px auto 0; }
   .lux-collection-members-head { gap: 10px; }
@@ -1325,15 +1338,15 @@ html[data-lux-theme="light"] .lux-media-nfo-grid .lux-media-nfo-identity-item { 
 
 .lux-season-episodes.is-in-series { margin-top: 32px; padding-top: 0; }
 .lux-season-episodes-head-right { display: inline-flex; align-items: center; gap: 12px; color: var(--lux-subtle); font-size: .78rem; font-variant-numeric: tabular-nums; }
-.lux-episode-view-switch { display: inline-flex; align-items: center; gap: 2px; padding: 3px; border: 1px solid var(--lux-glass-border); border-radius: 999px; background: var(--lux-glass-surface); backdrop-filter: blur(16px); -webkit-backdrop-filter: blur(16px); }
+.lux-episode-view-switch { display: inline-flex; align-items: center; gap: 2px; padding: 3px; border: 0; border-radius: 999px; background: var(--lux-bg-pill); }
 .lux-episode-view-btn { display: inline-flex; align-items: center; gap: 4px; height: 26px; padding: 0 11px; border: 0; border-radius: 999px; color: var(--lux-muted); background: transparent; font: inherit; font-size: .74rem; font-weight: 560; cursor: pointer; transition: color .16s ease, background .16s ease, box-shadow .16s ease; }
 .lux-episode-view-btn:hover { color: var(--lux-text); }
-.lux-episode-view-btn.is-active { color: var(--lux-cta-fg); background: var(--lux-cta-bg); box-shadow: 0 2px 6px rgba(0,0,0,.16); font-weight: 640; }
+.lux-episode-view-btn.is-active { color: var(--lux-text); background: var(--lux-canvas-card); box-shadow: 0 1px 4px rgba(0,0,0,.14); font-weight: 640; }
 
 .lux-season-tabs { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 16px; }
-.lux-season-tab { display: inline-flex; align-items: center; gap: 6px; height: 34px; padding: 0 15px; border: 1px solid var(--lux-glass-border); border-radius: 999px; color: var(--lux-muted); background: var(--lux-glass-surface); backdrop-filter: blur(16px); -webkit-backdrop-filter: blur(16px); font: inherit; font-size: .78rem; font-weight: 560; cursor: pointer; transition: border-color .16s ease, color .16s ease, background .16s ease, box-shadow .16s ease; }
-.lux-season-tab:hover { border-color: var(--lux-line); color: var(--lux-text); background: var(--lux-glass-surface-strong); }
-.lux-season-tab.is-active { border-color: transparent; color: var(--lux-cta-fg); background: var(--lux-cta-bg); box-shadow: 0 4px 12px rgba(0,0,0,.16); font-weight: 640; }
+.lux-season-tab { display: inline-flex; align-items: center; gap: 6px; height: 34px; padding: 0 15px; border: 0; border-radius: 999px; color: var(--lux-muted); background: var(--lux-bg-pill); font: inherit; font-size: .78rem; font-weight: 560; cursor: pointer; transition: color .16s ease, background .16s ease, box-shadow .16s ease; }
+.lux-season-tab:hover { color: var(--lux-text); background: var(--lux-bg-pill-hover); }
+.lux-season-tab.is-active { color: var(--lux-accent-foreground); background: var(--lux-accent); box-shadow: 0 4px 12px color-mix(in srgb, var(--lux-accent) 26%, transparent); font-weight: 640; }
 .lux-season-tab-count { opacity: .76; font-size: .72rem; font-variant-numeric: tabular-nums; }
 
 .lux-season-episode-watched { position: absolute; top: 8px; left: 8px; z-index: 2; display: inline-flex; align-items: center; gap: 3px; padding: 3px 8px; border: 1px solid rgba(48,209,88,.42); border-radius: 999px; color: #b7f7c9; background: rgba(14,34,22,.82); backdrop-filter: blur(10px); -webkit-backdrop-filter: blur(10px); font-size: .66rem; font-weight: 640; line-height: 1.1; pointer-events: none; }

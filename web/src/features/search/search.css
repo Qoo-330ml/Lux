@@ -11,9 +11,9 @@
   gap: 10px;
   width: 100%;
   min-height: 44px;
-  padding: 4px 5px 4px 14px;
+  padding: 4px 5px 4px 16px;
   border: 0;
-  border-radius: 12px;
+  border-radius: 999px;
   color: var(--lux-muted);
   background: var(--lux-bg-pill);
   transition: box-shadow .18s ease, background .18s ease;
@@ -81,9 +81,9 @@
   justify-content: center;
   flex: 0 0 auto;
   min-height: 36px;
-  padding: 0 18px;
+  padding: 0 20px;
   border: 0;
-  border-radius: 9px;
+  border-radius: 999px;
   color: var(--lux-accent-foreground);
   background: var(--lux-accent);
   font-size: .82rem;

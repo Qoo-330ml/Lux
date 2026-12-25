@@ -224,7 +224,8 @@ html[data-lux-theme="light"] .lux-empty-card a { color: var(--lux-accent); }
 
 html[data-lux-theme="light"] .lux-library-card:not(.lux-library-card-tile) .lux-library-card-cover { background: radial-gradient(circle at 50% 18%, rgba(120,120,136,.12), transparent 52%), linear-gradient(145deg, #f2f2f7, #e5e5ea); }
 
-html[data-lux-theme="light"] .lux-library-card.lux-library-card-tile strong { color: #ffffff; }
+html[data-lux-theme="light"] .lux-library-card.lux-library-card-tile strong,
+html[data-lux-theme="light"] .lux-library-card .lux-global-collection-library-cover-title strong { color: #ffffff; }
 
 html[data-lux-theme="light"] .lux-library-icon { color: var(--lux-subtle); }
 

@@ -192,7 +192,7 @@ export function PersonDetailPage({ user }: PersonDetailPageProps) {
     detail.birthday && detail.placeOfBirth
       ? `${detail.birthday} · ${detail.placeOfBirth}`
       : detail.birthday || detail.placeOfBirth,
-    detail.knownForDepartment,
+    detail.knownForDepartment ? departmentLabel(detail.knownForDepartment) : undefined,
     detail.character ? `饰演：${detail.character}` : undefined,
   ].filter((item): item is string => Boolean(item));
 

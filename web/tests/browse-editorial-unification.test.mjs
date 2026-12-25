@@ -29,7 +29,7 @@ test("library filter popover uses frosted glass and search panel uses sleek inpu
 
   assert.match(filterPopoverRule, /backdrop-filter:\s*blur\(/);
   assert.match(filterPopoverRule, /var\(--lux-glass-surface-strong\)/);
-  assert.match(searchPanelRule, /border-radius:\s*12px/);
+  assert.match(searchPanelRule, /border-radius:\s*999px/);
   assert.match(searchPanelRule, /background:\s*var\(--lux-bg-pill\)/);
 });
 
