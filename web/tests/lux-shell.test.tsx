@@ -25,6 +25,11 @@ function LocationFixture() {
   return <output data-testid="location">{useLocation().pathname}</output>;
 }
 
+function LocationSearchFixture() {
+  const { pathname, search } = useLocation();
+  return <output data-testid="location-search">{`${pathname}${search}`}</output>;
+}
+
 /** The single realtime socket the shell owns. */
 function lastSocket(): FakeWebSocket {
   const socket = FakeWebSocket.last();
@@ -252,7 +257,7 @@ describe("LuxShell user control", () => {
     expect(container.querySelector(".lux-grid-button")).toBeNull();
   });
 
-  it("exposes the user's favorites in desktop and mobile navigation", () => {
+  it("exposes the user's favorites in desktop and mobile navigation without a duplicate desktop search link", () => {
     container = document.createElement("div");
     document.body.append(container);
     root = createRoot(container);
@@ -271,11 +276,12 @@ describe("LuxShell user control", () => {
     });
 
     expect(container.querySelector('.lux-desktop-nav a[href="/favorites"]')?.textContent).toBe("收藏");
-    act(() => container.querySelector<HTMLButtonElement>(".lux-menu-button")?.click());
-    expect(container.querySelector('.lux-mobile-nav a[href="/favorites"]')?.textContent).toBe("收藏");
+    expect(container.querySelector('.lux-desktop-nav a[href="/search"]')).toBeNull();
+    expect(container.querySelector('.lux-mobile-tabbar-wrap a[href="/favorites"]')?.textContent).toBe("收藏");
+    expect(container.querySelector('.lux-mobile-search-orb[href="/search"]')).not.toBeNull();
   });
 
-  it("keeps the closed mobile navigation inaccessible and closes it after navigation", () => {
+  it("focuses the sidebar search on Cmd/Ctrl+K and navigates to /search?q= on submit", () => {
     container = document.createElement("div");
     document.body.append(container);
     root = createRoot(container);
@@ -283,26 +289,60 @@ describe("LuxShell user control", () => {
     act(() => {
       renderWithProviders(root,
         <MemoryRouter initialEntries={["/"]}>
-          <LuxShell user={{ id: "user-1", usernameNormalized: "test" }} />
+          <Routes>
+            <Route element={<LuxShell user={{ id: "user-1", usernameNormalized: "test" }} />}>
+              <Route index element={<LocationFixture />} />
+              <Route path="search" element={<LocationSearchFixture />} />
+            </Route>
+          </Routes>
         </MemoryRouter>,
       );
     });
 
-    const nav = container.querySelector<HTMLElement>(".lux-mobile-nav");
-    expect(nav).not.toBeNull();
-    expect(nav?.getAttribute("data-state")).toBe("closed");
-    expect(nav?.getAttribute("aria-hidden")).toBe("true");
-    expect(nav?.hasAttribute("inert")).toBe(true);
+    const input = container.querySelector<HTMLInputElement>(".lux-sidebar-search input");
+    expect(input).not.toBeNull();
 
-    act(() => container.querySelector<HTMLButtonElement>('[aria-label="打开导航"]')?.click());
-    expect(nav?.getAttribute("data-state")).toBe("open");
-    expect(nav?.getAttribute("aria-hidden")).toBe("false");
-    expect(nav?.hasAttribute("inert")).toBe(false);
+    act(() => {
+      window.dispatchEvent(new KeyboardEvent("keydown", { key: "k", metaKey: true, bubbles: true, cancelable: true }));
+    });
+    expect(document.activeElement).toBe(input);
 
-    act(() => nav?.querySelector<HTMLAnchorElement>('a[href="/favorites"]')?.click());
-    expect(nav?.getAttribute("data-state")).toBe("closed");
-    expect(nav?.getAttribute("aria-hidden")).toBe("true");
-    expect(nav?.hasAttribute("inert")).toBe(true);
+    const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set;
+    act(() => {
+      setter?.call(input, "沙丘");
+      input?.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    act(() => {
+      container.querySelector<HTMLFormElement>(".lux-sidebar-search")?.dispatchEvent(
+        new Event("submit", { bubbles: true, cancelable: true }),
+      );
+    });
+
+    expect(container.querySelector("[data-testid=location-search]")?.textContent).toBe("/search?q=%E6%B2%99%E4%B8%98");
+  });
+
+  it("switches the unified sidebar to admin navigation on /admin without double sidebars or mobile tabbar collision", () => {
+    container = document.createElement("div");
+    document.body.append(container);
+    root = createRoot(container);
+
+    act(() => {
+      renderWithProviders(root,
+        <MemoryRouter initialEntries={["/admin"]}>
+          <Routes>
+            <Route element={<LuxShell user={{ id: "admin-1", usernameNormalized: "admin", canManageServer: true }} />}>
+              <Route path="admin/*" element={<div>admin-outlet</div>} />
+            </Route>
+          </Routes>
+        </MemoryRouter>,
+      );
+    });
+
+    expect(container.querySelector(".lux-app.is-admin-route")).not.toBeNull();
+    expect(container.querySelector(".lux-sidebar-back")?.textContent).toContain("返回媒体库");
+    expect(container.querySelector('.lux-sidebar-admin-nav a[href="/admin/settings"]')?.textContent).toBe("服务器设置");
+    expect(container.querySelector(".lux-sidebar-search")).toBeNull();
+    expect(container.querySelector(".lux-mobile-tabbar-wrap")).toBeNull();
   });
 
   it("hides the back button on the home page", () => {

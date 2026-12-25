@@ -38,8 +38,8 @@
   --lux-danger: var(--lux-status-danger);
   --lux-success: var(--lux-status-success);
   --lux-ease: cubic-bezier(0.16, 1, 0.3, 1);
-  --lux-header-height: 102px;
-  --lux-page-top: 126px;
+  --lux-header-height: 68px;
+  --lux-page-top: 84px;
   --lux-control-padding-x: 12px;
   --lux-button-padding-x: 16px;
   --lux-button-height-large: 48px;

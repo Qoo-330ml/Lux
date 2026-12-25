@@ -26,6 +26,10 @@
 
 .lux-admin-content { width: 100%; padding: 0 0 90px clamp(28px, 5vw, 84px); }
 
+.lux-admin-layout.is-shell-managed { grid-template-columns: minmax(0, 1fr); }
+
+.lux-admin-layout.is-shell-managed .lux-admin-content { padding-left: 0; }
+
 .lux-admin-page-skeleton { display: flex; flex-direction: column; gap: 16px; min-height: 52vh; }
 
 .lux-admin-page-skeleton-title { display: block; width: min(240px, 55vw); height: 34px; }

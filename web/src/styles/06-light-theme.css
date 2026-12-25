@@ -79,11 +79,19 @@ html[data-lux-theme="light"] .lux-library-page-skeleton-card { background: linea
 
 html[data-lux-theme="light"] .lux-media-placeholder { color: var(--lux-muted); background: radial-gradient(circle at 50% 22%, rgba(28,28,34,.07), transparent 44%), linear-gradient(145deg, #f1f0ee, #e5e4e2); }
 
-html[data-lux-theme="light"] .lux-brand-name, html[data-lux-theme="light"] .lux-nav-link, html[data-lux-theme="light"] .lux-icon-button, html[data-lux-theme="light"] .lux-user-button { color: var(--lux-text); }
+html[data-lux-theme="light"] .lux-brand-name, html[data-lux-theme="light"] .lux-icon-button, html[data-lux-theme="light"] .lux-user-button { color: var(--lux-text); }
 
-html[data-lux-theme="light"] .lux-nav-link { color: var(--lux-muted); }
+html[data-lux-theme="light"] .lux-sidebar { border-right-color: var(--lux-hairline); background: var(--lux-sidebar-bg); }
 
-html[data-lux-theme="light"] .lux-nav-link:hover, html[data-lux-theme="light"] .lux-nav-link.is-active { color: var(--lux-text); }
+html[data-lux-theme="light"] .lux-sidebar-search input { border-color: var(--lux-hairline); color: var(--lux-text); background: rgba(28,28,34,.05); }
+
+html[data-lux-theme="light"] .lux-sidebar-search input:focus { background: #fff; }
+
+html[data-lux-theme="light"] .lux-nav-link { color: var(--lux-text); }
+
+html[data-lux-theme="light"] .lux-nav-link:hover { color: var(--lux-text); background: rgba(28,28,34,.06); }
+
+html[data-lux-theme="light"] .lux-nav-link.is-active { color: var(--lux-accent); background: color-mix(in srgb, var(--lux-accent) 12%, transparent); }
 
 html[data-lux-theme="light"] .lux-icon-button { border-color: var(--lux-line); color: var(--lux-text); background: rgba(255,255,255,.66); }
 
@@ -138,32 +146,15 @@ html[data-lux-theme="light"] .lux-app.is-home-route .lux-header::before { backgr
 html[data-lux-theme="light"] .lux-app.is-home-route .lux-brand-logo { filter: drop-shadow(0 5px 12px rgba(0,0,0,.16)); }
 
 html[data-lux-theme="light"] .lux-app.is-home-route .lux-brand-name,
-html[data-lux-theme="light"] .lux-app.is-home-route .lux-nav-link,
 html[data-lux-theme="light"] .lux-app.is-home-route .lux-icon-button,
 html[data-lux-theme="light"] .lux-app.is-home-route .lux-user-button { color: var(--lux-text); }
 
-html[data-lux-theme="light"] .lux-app.is-home-route .lux-nav-link { color: var(--lux-muted); }
+html[data-lux-theme="light"] .lux-mobile-tabbar-pill,
+html[data-lux-theme="light"] .lux-mobile-search-orb { border-color: var(--lux-glass-border); background: var(--lux-glass-surface-strong); box-shadow: 0 12px 32px rgba(30,30,38,.14); }
 
-html[data-lux-theme="light"] .lux-app.is-home-route .lux-nav-link:hover,
-html[data-lux-theme="light"] .lux-app.is-home-route .lux-nav-link.is-active { color: var(--lux-text); }
+html[data-lux-theme="light"] .lux-mobile-tab { color: var(--lux-muted); }
 
-html[data-lux-theme="light"] .lux-mobile-nav { border-color: var(--lux-line); background: rgba(255,255,255,.96); box-shadow: 0 18px 44px rgba(30,30,38,.16); }
-
-html[data-lux-theme="light"] .lux-mobile-nav .lux-mobile-nav-link { color: var(--lux-muted); }
-
-html[data-lux-theme="light"] .lux-mobile-nav .lux-nav-link { color: var(--lux-muted); }
-
-html[data-lux-theme="light"] .lux-mobile-nav .lux-mobile-nav-link:hover { color: var(--lux-text); background: rgba(28,28,34,.06); }
-
-html[data-lux-theme="light"] .lux-mobile-nav .lux-nav-link:hover { color: var(--lux-text); background: rgba(28,28,34,.06); }
-
-html[data-lux-theme="light"] .lux-mobile-nav .lux-mobile-nav-link.is-active { border-color: var(--lux-line-soft); color: var(--lux-text); background: rgba(28,28,34,.08); }
-
-html[data-lux-theme="light"] .lux-mobile-nav .lux-nav-link.is-active { color: var(--lux-text); background: rgba(28,28,34,.06); }
-
-html[data-lux-theme="light"] .lux-mobile-nav .lux-mobile-nav-link svg { color: var(--lux-subtle); }
-
-html[data-lux-theme="light"] .lux-mobile-nav .lux-mobile-nav-link.is-active svg { color: var(--lux-text); }
+html[data-lux-theme="light"] .lux-mobile-tab.is-active { color: var(--lux-text); background: rgba(28,28,34,.08); }
 
 html[data-lux-theme="light"] .lux-media-info-heading h2 { color: var(--lux-text); }
 

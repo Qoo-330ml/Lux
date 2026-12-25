@@ -109,11 +109,13 @@ test("the header blur fades within the header-to-page gutter without blurring in
   assert.match(fade, /pointer-events:\s*none/);
 });
 
-test("mobile navigation stays attached below the fixed header", () => {
-  const fixedMobileNavRule = stylesheet.match(/\.lux-mobile-nav\s*\{\s*position:\s*fixed[^}]*\}/)?.[0] ?? "";
+test("mobile navigation floats as a liquid-glass bottom tab bar within safe-area insets", () => {
+  const tabbarWrap = rule(".lux-mobile-tabbar-wrap");
+  const tabbarPill = rule(".lux-mobile-tabbar-pill");
 
-  assert.match(fixedMobileNavRule, /position:\s*fixed/);
-  assert.match(fixedMobileNavRule, /top:\s*var\(--lux-header-height\)/);
+  assert.match(tabbarWrap, /position:\s*fixed/);
+  assert.match(tabbarWrap, /bottom:\s*max\([^)]*safe-area-inset-bottom/);
+  assert.match(tabbarPill, /backdrop-filter:\s*blur\(/);
 });
 
 test("mobile task activity popover stays inside the viewport and wraps its content", () => {

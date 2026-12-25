@@ -99,9 +99,6 @@ describe("LuxShell route preloading", () => {
       expect.objectContaining({ queryKey: queryKeys.adminDashboard }),
     );
     await preloadByPointer(".lux-user-button", "account");
-
-    act(() => container.querySelector<HTMLButtonElement>(".lux-menu-button")?.click());
-    await vi.waitFor(() => expect(container.querySelector(".lux-mobile-nav")).not.toBeNull());
-    await preloadByFocus('.lux-mobile-nav a[href="/search"]', "search");
+    await preloadByFocus(".lux-sidebar-search input", "search");
   });
 });

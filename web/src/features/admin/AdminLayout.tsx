@@ -1,24 +1,15 @@
 import "./admin.css";
 import "./users-workspace.css";
-import { Activity, BellRing, BookOpen, Cpu, Database, FileClock, PackageOpen, Settings2, ShieldCheck, Users } from "lucide-react";
+import { MoreHorizontal, ShieldCheck } from "lucide-react";
 import { useQueryClient } from "@tanstack/react-query";
-import { MoreHorizontal } from "lucide-react";
 import { Suspense, useEffect, useState } from "react";
 import { NavLink, Outlet, useLocation } from "react-router-dom";
+import { useShellContext } from "../../components/layout/shell-context";
+import { adminNav } from "./admin-nav-items";
 import { prefetchAdminPage } from "./admin-navigation";
 import { useAdminEvents } from "./useAdminEvents";
 
-export const adminNav = [
-  { to: "/admin", label: "仪表盘", icon: Activity, end: true },
-  { to: "/admin/libraries", label: "媒体库", icon: Database },
-  { to: "/admin/plugins", label: "插件库", icon: PackageOpen },
-  { to: "/admin/notifications", label: "通知", icon: BellRing },
-  { to: "/admin/users", label: "用户与权限", icon: Users },
-  { to: "/admin/jobs", label: "任务与日志", icon: FileClock },
-  { to: "/admin/settings", label: "服务器设置", icon: Settings2 },
-  { to: "/admin/transcoding", label: "转码", icon: Cpu },
-  { to: "/admin/changelog", label: "更新日志", icon: BookOpen },
-];
+export { adminNav };
 
 /** Phone bottom bar shows the first entries; the rest live in the "more" sheet. */
 const primaryNavCount = 4;
@@ -28,6 +19,7 @@ const secondaryNav = adminNav.slice(primaryNavCount);
 export function AdminLayout() {
   const queryClient = useQueryClient();
   const { pathname } = useLocation();
+  const { hasUnifiedSidebar } = useShellContext();
   const [moreOpen, setMoreOpen] = useState(false);
   useAdminEvents();
 
@@ -42,28 +34,30 @@ export function AdminLayout() {
   };
 
   return (
-    <section className="lux-admin-layout">
-      <aside className="lux-admin-sidebar" aria-label="管理员导航">
-        <div className="lux-admin-sidebar-heading">
-          <span className="lux-admin-badge"><ShieldCheck size={16} /></span>
-          <div><strong>Lux 控制台</strong><small>服务器管理</small></div>
-        </div>
-        <nav className="lux-admin-nav">
-          {adminNav.map(({ to, label, icon: Icon, end }) => (
-            <NavLink
-              key={to}
-              to={to}
-              end={end}
-              className={adminNavClass}
-              onPointerEnter={() => preload(to)}
-              onFocus={() => preload(to)}
-              onPointerDown={() => preload(to)}
-            >
-              <Icon size={17} strokeWidth={1.8} /><span>{label}</span>
-            </NavLink>
-          ))}
-        </nav>
-      </aside>
+    <section className={hasUnifiedSidebar ? "lux-admin-layout is-shell-managed" : "lux-admin-layout"}>
+      {!hasUnifiedSidebar ? (
+        <aside className="lux-admin-sidebar" aria-label="管理员导航">
+          <div className="lux-admin-sidebar-heading">
+            <span className="lux-admin-badge"><ShieldCheck size={16} /></span>
+            <div><strong>Lux 控制台</strong><small>服务器管理</small></div>
+          </div>
+          <nav className="lux-admin-nav">
+            {adminNav.map(({ to, label, icon: Icon, end }) => (
+              <NavLink
+                key={to}
+                to={to}
+                end={end}
+                className={adminNavClass}
+                onPointerEnter={() => preload(to)}
+                onFocus={() => preload(to)}
+                onPointerDown={() => preload(to)}
+              >
+                <Icon size={17} strokeWidth={1.8} /><span>{label}</span>
+              </NavLink>
+            ))}
+          </nav>
+        </aside>
+      ) : null}
       <div className="lux-admin-content">
         <Suspense fallback={<AdminPageSkeleton />}>
           <Outlet />

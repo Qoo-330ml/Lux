@@ -82,11 +82,13 @@ describe("light theme contrast", () => {
     expect(lightThemeRule(".lux-admin-plugin-icon")).toContain("color: var(--lux-text)");
   });
 
-  it("keeps the mobile navigation readable in light mode", () => {
-    expect(lightThemeRule(".lux-mobile-nav")).toContain("background: rgba(255,255,255");
-    expect(lightThemeRule(".lux-mobile-nav")).toContain("box-shadow: 0 18px 44px rgba(30,30,38");
-    expect(lightThemeRule(".lux-mobile-nav .lux-nav-link")).toContain("color: var(--lux-muted)");
-    expect(lightThemeRule(".lux-mobile-nav .lux-nav-link:hover")).toContain("background: rgba(28,28,34");
+  it("keeps the sidebar and mobile liquid-glass tabbar readable in light mode", () => {
+    expect(lightThemeRule(".lux-sidebar")).toContain("background: var(--lux-sidebar-bg)");
+    expect(lightThemeRule(".lux-nav-link")).toContain("color: var(--lux-text)");
+    expect(lightThemeRule(".lux-nav-link:hover")).toContain("background: rgba(28,28,34");
+    expect(lightThemeRule(".lux-mobile-tabbar-pill")).toContain("background: var(--lux-glass-surface-strong)");
+    expect(lightThemeRule(".lux-mobile-tab")).toContain("color: var(--lux-muted)");
+    expect(lightThemeRule(".lux-mobile-tab.is-active")).toContain("color: var(--lux-text)");
   });
 
   it("keeps light-theme header controls on a light surface", () => {
