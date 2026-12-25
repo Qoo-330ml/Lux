@@ -691,7 +691,9 @@ html[data-lux-theme="light"] .lux-season-episode-copy p { color: var(--lux-text)
 
 .lux-detail-collection-return:hover { color: var(--lux-text); }
 
-.lux-detail-page { position: relative; min-height: 100vh; min-height: 100dvh; overflow: hidden; isolation: isolate; background: #08080a; }
+.lux-detail-page { position: relative; min-height: 100vh; min-height: 100dvh; overflow: hidden; isolation: isolate; background: #08080a; transition: --lux-hero-tint-top .45s ease-in-out, --lux-hero-tint-bottom .45s ease-in-out, --lux-hero-tint-glow .45s ease-in-out; }
+
+.lux-detail-tint-bg { position: absolute; z-index: -4; inset: 0; pointer-events: none; background: radial-gradient(ellipse 84% 48% at 50% 8%, color-mix(in srgb, var(--lux-hero-tint-glow, #08080a) 32%, transparent) 0%, color-mix(in srgb, var(--lux-hero-tint-glow, #08080a) 10%, transparent) 52%, transparent 82%), linear-gradient(180deg, var(--lux-hero-tint-top, #08080a) 0%, var(--lux-hero-tint-top, #08080a) 30%, var(--lux-hero-tint-bottom, #08080a) 68%, color-mix(in srgb, var(--lux-hero-tint-bottom, #08080a) 84%, #08080a) 100%); }
 
 .lux-detail-mobile-header { display: none; }
 
@@ -699,7 +701,7 @@ html[data-lux-theme="light"] .lux-season-episode-copy p { color: var(--lux-text)
 
 .lux-detail-backdrop { display: block; width: 100%; height: auto; }
 
-.lux-detail-overlay { position: absolute; inset: 0; background: linear-gradient(90deg, rgba(5,5,6,.95) 0%, rgba(5,5,6,.88) 30%, rgba(5,5,6,.76) 58%, rgba(5,5,6,.64) 100%), linear-gradient(0deg, #08080a 0%, rgba(5,5,6,0) 40%), linear-gradient(180deg, rgba(5,5,6,.35) 0%, transparent 22%); }
+.lux-detail-overlay { position: absolute; inset: 0; background: linear-gradient(90deg, color-mix(in srgb, var(--lux-hero-tint-top, #08080a) 94%, transparent) 0%, color-mix(in srgb, var(--lux-hero-tint-top, #08080a) 82%, transparent) 30%, color-mix(in srgb, var(--lux-hero-tint-top, #08080a) 62%, transparent) 58%, color-mix(in srgb, var(--lux-hero-tint-top, #08080a) 48%, transparent) 100%), linear-gradient(0deg, var(--lux-hero-tint-top, #08080a) 0%, color-mix(in srgb, var(--lux-hero-tint-top, #08080a) 0%, transparent) 44%), linear-gradient(180deg, color-mix(in srgb, var(--lux-hero-tint-top, #08080a) 38%, transparent) 0%, transparent 24%); }
 
 .lux-detail-content { position: relative; width: 92%; text-shadow: 0 1px 8px rgba(0,0,0,.55); min-height: 100vh; min-height: 100dvh; margin: 0 auto; padding: var(--lux-page-top) 0 110px; }
 
@@ -795,7 +797,7 @@ html[data-lux-theme="light"] .lux-detail-badge.is-audio { border-color: rgba(4,1
 
 .lux-detail-copy > .lux-hero-actions { margin-top: 24px; }
 
-.lux-detail-overview-more-wrap { position: absolute; right: 0; bottom: 0; display: inline-flex; align-items: baseline; gap: 4px; padding-left: 22px; color: rgba(255,255,255,.78); background: linear-gradient(90deg, transparent, rgba(8,8,10,.88) 24%, rgba(8,8,10,.96)); }
+.lux-detail-overview-more-wrap { position: absolute; right: 0; bottom: 0; display: inline-flex; align-items: baseline; gap: 4px; padding-left: 22px; color: rgba(255,255,255,.78); background: linear-gradient(90deg, transparent, color-mix(in srgb, var(--lux-hero-tint-top, #08080a) 88%, transparent) 24%, color-mix(in srgb, var(--lux-hero-tint-top, #08080a) 98%, transparent)); }
 
 .lux-detail-overview-more { padding: 0; border: 0; color: #fff; background: transparent; font-size: .9rem; cursor: pointer; }
 
@@ -869,14 +871,14 @@ html[data-lux-theme="light"] .lux-detail-badge.is-audio { border-color: rgba(4,1
   .lux-detail-backdrop-frame { display: none; }
   .lux-detail-backdrop { display: none; }
   .lux-detail-overlay { display: none; }
-  .lux-detail-content { width: 100%; padding-top: 0; }
+  .lux-detail-content { width: 100%; padding-top: 0; padding-bottom: calc(116px + env(safe-area-inset-bottom)); }
   .lux-detail-grid { grid-template-columns: 1fr; gap: 28px; }
   .lux-detail-page-episode .lux-detail-grid { grid-template-columns: 1fr; gap: 28px; }
   .lux-detail-poster-column { width: 100%; }
   .lux-detail-page-episode .lux-detail-poster-column { width: 100%; }
   .lux-detail-poster { width: 100%; height: clamp(384px, 120vw, 520px); aspect-ratio: auto; border: 0; border-radius: 0; box-shadow: none; background: transparent; }
   .lux-detail-poster.is-landscape { aspect-ratio: 2 / 3; }
-  .lux-detail-poster::after { position: absolute; z-index: 1; inset: 0; pointer-events: none; background: linear-gradient(180deg, transparent 18%, rgba(8,8,10,.06) 48%, rgba(8,8,10,.34) 74%, #08080a 100%); content: ""; }
+  .lux-detail-poster::after { position: absolute; z-index: 1; inset: 0; pointer-events: none; background: linear-gradient(180deg, transparent 18%, color-mix(in srgb, var(--lux-hero-tint-top, #08080a) 10%, transparent) 46%, color-mix(in srgb, var(--lux-hero-tint-top, #08080a) 52%, transparent) 72%, var(--lux-hero-tint-top, #08080a) 100%); content: ""; }
   .lux-detail-poster img { position: relative; z-index: 0; }
   .lux-detail-poster.is-landscape.has-portrait .lux-detail-poster-landscape { display: none; }
   .lux-detail-poster.is-landscape.has-portrait .lux-detail-poster-portrait { display: block; }
@@ -886,19 +888,20 @@ html[data-lux-theme="light"] .lux-detail-badge.is-audio { border-color: rgba(4,1
   .lux-detail-logo { max-width: min(78vw, 360px); max-height: 84px; }
   .lux-detail-original-title, .lux-detail-subtitle { text-align: center; }
   .lux-detail-meta { justify-content: center; text-align: center; }
-  .lux-detail-copy > .lux-hero-actions { display: grid; grid-template-columns: minmax(0, 1fr) repeat(3, 56px); align-items: start; column-gap: 4px; row-gap: 0; margin-top: 20px; }
-  .lux-detail-copy > .lux-hero-actions > .lux-button-primary { grid-column: auto; width: auto; }
-  .lux-detail-action-control { display: flex; align-items: center; flex-direction: column; justify-content: flex-start; gap: 8px; min-width: 0; min-height: 76px; padding: 0; border: 0; border-radius: 0; color: var(--lux-muted); background: transparent; box-shadow: none; font-size: .72rem; font-weight: 550; backdrop-filter: none; }
+  .lux-detail-copy > .lux-hero-actions { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); align-items: start; justify-items: center; column-gap: 10px; row-gap: 14px; margin-top: 20px; }
+  .lux-detail-copy > .lux-hero-actions > .lux-button-primary { grid-column: 1 / -1; width: 100%; min-height: 50px; border-radius: 999px; font-size: .95rem; }
+  .lux-detail-action-control { display: flex; align-items: center; flex-direction: column; justify-content: flex-start; gap: 8px; min-width: 0; width: 100%; min-height: 76px; padding: 0; border: 0; border-radius: 0; color: var(--lux-muted); background: transparent; box-shadow: none; font-size: .72rem; font-weight: 550; backdrop-filter: none; }
   .lux-detail-action-control:hover { color: #fff; background: transparent; box-shadow: none; transform: none; }
   .lux-detail-action-icon { display: grid; place-items: center; flex: 0 0 auto; width: 48px; height: 48px; border: 1px solid var(--lux-line); border-radius: 50%; color: currentColor; background: rgba(0,0,0,.28); }
   .lux-detail-action-label { display: block; min-height: 1em; color: currentColor; font-size: .72rem; line-height: 1; }
   .lux-detail-copy > .lux-hero-actions > .lux-media-actions:not(.lux-detail-inline-menu) { display: none; }
-  .lux-detail-inline-menu { position: static; z-index: auto; display: flex; align-items: flex-start; justify-content: center; width: 56px; min-width: 0; opacity: 1; pointer-events: auto; transform: none; }
-  .lux-detail-inline-menu .lux-media-actions-trigger { display: flex; align-items: center; flex-direction: column; justify-content: flex-start; gap: 8px; width: 56px; height: auto; min-height: 76px; border: 0; border-radius: 0; color: var(--lux-muted); background: transparent; box-shadow: none; font-size: .72rem; font-weight: 550; backdrop-filter: none; }
+  .lux-detail-inline-menu { position: static; z-index: auto; display: flex; align-items: flex-start; justify-content: center; width: 100%; min-width: 0; opacity: 1; pointer-events: auto; transform: none; }
+  .lux-detail-inline-menu .lux-media-actions-trigger { display: flex; align-items: center; flex-direction: column; justify-content: flex-start; gap: 8px; width: 100%; height: auto; min-height: 76px; border: 0; border-radius: 0; color: var(--lux-muted); background: transparent; box-shadow: none; font-size: .72rem; font-weight: 550; backdrop-filter: none; }
   .lux-detail-inline-menu .lux-media-actions-trigger:hover, .lux-detail-inline-menu .lux-media-actions-trigger[aria-expanded="true"] { border-color: transparent; color: #fff; background: transparent; box-shadow: none; transform: none; }
   .lux-detail-inline-menu .lux-media-actions-trigger-icon { display: grid; place-items: center; flex: 0 0 auto; width: 48px; height: 48px; border: 1px solid var(--lux-line); border-radius: 50%; color: currentColor; background: rgba(0,0,0,.28); }
   .lux-detail-inline-menu .lux-media-actions-trigger-label { display: block; min-height: 1em; color: currentColor; font-size: .72rem; line-height: 1; }
-  .lux-detail-watched-status { display: flex; align-items: center; flex-direction: column; justify-content: flex-start; gap: 8px; width: 100%; height: auto; min-height: 76px; padding: 0; border: 0; border-radius: 0; color: var(--lux-muted); background: transparent; box-shadow: none; }
+  .lux-detail-watched-status { display: flex; align-items: center; flex-direction: column; justify-content: flex-start; gap: 8px; width: 100%; height: auto; min-height: 76px; padding: 0; border: 0; border-radius: 0; color: var(--lux-muted); background: transparent; box-shadow: none; font-size: .72rem; font-weight: 550; }
+  .lux-detail-watched-status::after { display: block; min-height: 1em; color: currentColor; font-size: .72rem; line-height: 1; content: attr(aria-label); }
   .lux-detail-watched-status:hover { color: #fff; }
   .lux-detail-watched-status.is-played { border: 0; color: #a4e4ba; background: transparent; box-shadow: none; }
   .lux-detail-watched-status.is-played .lux-detail-action-icon { border-color: rgba(155,226,183,.58); background: rgba(96,194,132,.16); box-shadow: inset 0 0 0 1px rgba(155,226,183,.12), 0 8px 22px rgba(96,194,132,.16); }
@@ -936,10 +939,12 @@ html[data-lux-theme="light"] .lux-detail-badge.is-audio { border-color: rgba(4,1
   html[data-lux-theme="light"] .lux-detail-copy > .lux-hero-actions > .lux-detail-watched-status.is-played .lux-detail-action-icon { border-color: rgba(36,123,75,.34); background: rgba(36,123,75,.1); box-shadow: inset 0 0 0 1px rgba(36,123,75,.08), 0 5px 14px rgba(36,123,75,.08); }
 }
 
-/* Detail pages use the same pale reading layer as the light home hero. */
+/* Detail pages share the Poster Tint Bleed pale canvas in light mode. */
 html[data-lux-theme="light"] .lux-detail-page { color: var(--lux-text); background: var(--lux-bg); }
 
-html[data-lux-theme="light"] .lux-detail-overlay { background: linear-gradient(90deg, rgba(244,243,241,.96) 0%, rgba(244,243,241,.88) 32%, rgba(244,243,241,.7) 60%, rgba(244,243,241,.55) 100%), linear-gradient(0deg, #f4f3f1 0%, rgba(244,243,241,0) 40%), linear-gradient(180deg, rgba(244,243,241,.4) 0%, transparent 22%); }
+html[data-lux-theme="light"] .lux-detail-tint-bg { background: radial-gradient(ellipse 84% 48% at 50% 8%, color-mix(in srgb, var(--lux-hero-tint-glow, #f4f3f1) 22%, transparent) 0%, color-mix(in srgb, var(--lux-hero-tint-glow, #f4f3f1) 7%, transparent) 52%, transparent 82%), linear-gradient(180deg, var(--lux-hero-tint-top, #f4f3f1) 0%, var(--lux-hero-tint-top, #f4f3f1) 30%, var(--lux-hero-tint-bottom, #f4f3f1) 68%, color-mix(in srgb, var(--lux-hero-tint-bottom, #f4f3f1) 60%, var(--lux-bg)) 100%); }
+
+html[data-lux-theme="light"] .lux-detail-overlay { background: linear-gradient(90deg, color-mix(in srgb, var(--lux-hero-tint-top, #f4f3f1) 94%, transparent) 0%, color-mix(in srgb, var(--lux-hero-tint-top, #f4f3f1) 84%, transparent) 32%, color-mix(in srgb, var(--lux-hero-tint-top, #f4f3f1) 66%, transparent) 60%, color-mix(in srgb, var(--lux-hero-tint-top, #f4f3f1) 50%, transparent) 100%), linear-gradient(0deg, var(--lux-hero-tint-top, #f4f3f1) 0%, color-mix(in srgb, var(--lux-hero-tint-top, #f4f3f1) 0%, transparent) 44%), linear-gradient(180deg, color-mix(in srgb, var(--lux-hero-tint-top, #f4f3f1) 42%, transparent) 0%, transparent 24%); }
 
 html[data-lux-theme="light"] .lux-detail-content { text-shadow: none; }
 
@@ -978,7 +983,7 @@ html[data-lux-theme="light"] .lux-detail-overview { color: var(--lux-muted); }
 
 html[data-lux-theme="light"] .lux-detail-overview-text { color: var(--lux-text); font-weight: 400; }
 
-html[data-lux-theme="light"] .lux-detail-overview-more-wrap { color: var(--lux-muted); background: linear-gradient(90deg, transparent, rgba(244,243,241,.88) 24%, rgba(244,243,241,.96)); }
+html[data-lux-theme="light"] .lux-detail-overview-more-wrap { color: var(--lux-muted); background: linear-gradient(90deg, transparent, color-mix(in srgb, var(--lux-hero-tint-top, #f4f3f1) 88%, transparent) 24%, color-mix(in srgb, var(--lux-hero-tint-top, #f4f3f1) 96%, transparent)); }
 
 html[data-lux-theme="light"] .lux-detail-overview-more { color: var(--lux-text); }
 
@@ -1011,7 +1016,7 @@ html[data-lux-theme="light"] .lux-detail-watched-status.is-played { border-color
 
 @media (max-width: 560px) {
   html[data-lux-theme="light"] .lux-detail-poster { border: 0; border-radius: 0; box-shadow: none; background: transparent; }
-  html[data-lux-theme="light"] .lux-detail-poster::after { background: linear-gradient(180deg, transparent 18%, rgba(244,243,241,.06) 48%, rgba(244,243,241,.34) 74%, var(--lux-bg) 100%); }
+  html[data-lux-theme="light"] .lux-detail-poster::after { background: linear-gradient(180deg, transparent 18%, color-mix(in srgb, var(--lux-hero-tint-top, #f4f3f1) 8%, transparent) 48%, color-mix(in srgb, var(--lux-hero-tint-top, #f4f3f1) 42%, transparent) 74%, var(--lux-hero-tint-top, #f4f3f1) 100%); }
 }
 
 @media (max-width: 700px) {

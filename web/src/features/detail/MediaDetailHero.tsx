@@ -7,6 +7,11 @@ import { queryKeys, queryRefreshIntervals } from "../../lib/api/query-keys";
 import type { MediaItem } from "../../lib/api/types";
 import { detailBackdropUrl, episodeTitle, imageUrl, mediaTitle, posterUrlWithFallback, runtimeLabel } from "../../lib/media/display";
 import { useImageVariants } from "../../lib/media/image-variants";
+import {
+  cachedPosterTint,
+  sampleImageElementTint,
+  type LuxRgb,
+} from "../../lib/media/poster-tint";
 import { useMediaSource } from "./MediaSourcePanel";
 import { sourceBadges } from "./media-source";
 import { useRealtimeConnectionState } from "../../lib/realtime/connection-context";
@@ -60,13 +65,52 @@ function useDetailIdentity(media: MediaItem) {
   return { series, backdrop, landscape, poster };
 }
 
-export const MediaDetailArtwork = memo(function MediaDetailArtwork({ media, placement }: { media: MediaItem; placement: "backdrop" | "poster" }) {
+export const MediaDetailArtwork = memo(function MediaDetailArtwork({
+  media,
+  placement,
+  onTintChange,
+}: {
+  media: MediaItem;
+  placement: "backdrop" | "poster";
+  onTintChange?: (tint: LuxRgb | undefined) => void;
+}) {
   const { backdrop, landscape, poster } = useDetailIdentity(media);
   const isEpisode = media.itemType === "EPISODE";
+  const imageRef = useRef<HTMLImageElement>(null);
+  const posterTintSource = isEpisode ? (poster ?? landscape) : poster;
+  const shouldSample = placement === "poster"
+    ? Boolean(posterTintSource)
+    : Boolean(backdrop && !posterTintSource);
+  const tintSourceUrl = placement === "poster" ? posterTintSource : (shouldSample ? backdrop : undefined);
+
+  useEffect(() => {
+    if (!onTintChange || !shouldSample || !tintSourceUrl) return;
+    const cached = cachedPosterTint(tintSourceUrl);
+    if (cached !== undefined) {
+      onTintChange(cached);
+      return;
+    }
+    const element = imageRef.current;
+    if (element && element.complete && element.naturalWidth > 0) {
+      onTintChange(sampleImageElementTint(element, tintSourceUrl));
+    }
+  }, [onTintChange, shouldSample, tintSourceUrl]);
+
+  const handleTintLoad = (element: HTMLImageElement, url: string | undefined) => {
+    if (!onTintChange || !shouldSample || !url) return;
+    onTintChange(sampleImageElementTint(element, url));
+  };
+
   if (placement === "backdrop") {
     return backdrop
       ? <div className="lux-detail-backdrop-frame">
-        <img className="lux-detail-backdrop" src={backdrop} alt="" />
+        <img
+          ref={shouldSample ? imageRef : undefined}
+          className="lux-detail-backdrop"
+          src={backdrop}
+          alt=""
+          onLoad={shouldSample ? (event) => handleTintLoad(event.currentTarget, backdrop) : undefined}
+        />
         <div className="lux-detail-overlay" />
       </div>
       : null;
@@ -76,11 +120,32 @@ export const MediaDetailArtwork = memo(function MediaDetailArtwork({ media, plac
             <div className={`lux-detail-poster${isEpisode ? " is-landscape" : ""}${isEpisode && poster ? " has-portrait" : ""}`}>
               {isEpisode && landscape
                 ? <>
-                  <img className="lux-detail-poster-landscape" src={landscape} alt={`${mediaTitle(media)} 剧照`} />
-                  {poster ? <img className="lux-detail-poster-portrait" src={poster} alt={`${mediaTitle(media)} 海报`} /> : null}
+                  <img
+                    ref={!poster ? imageRef : undefined}
+                    className="lux-detail-poster-landscape"
+                    src={landscape}
+                    alt={`${mediaTitle(media)} 剧照`}
+                    onLoad={!poster ? (event) => handleTintLoad(event.currentTarget, landscape) : undefined}
+                  />
+                  {poster ? (
+                    <img
+                      ref={imageRef}
+                      className="lux-detail-poster-portrait"
+                      src={poster}
+                      alt={`${mediaTitle(media)} 海报`}
+                      onLoad={(event) => handleTintLoad(event.currentTarget, poster)}
+                    />
+                  ) : null}
                 </>
                 : poster
-                  ? <img src={poster} alt={`${mediaTitle(media)} 海报`} />
+                  ? (
+                    <img
+                      ref={imageRef}
+                      src={poster}
+                      alt={`${mediaTitle(media)} 海报`}
+                      onLoad={(event) => handleTintLoad(event.currentTarget, poster)}
+                    />
+                  )
                   : <span><Sparkles size={32} />{mediaTitle(media)}</span>}
             </div>
           </div>

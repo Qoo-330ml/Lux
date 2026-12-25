@@ -52,15 +52,15 @@ test("mobile detail hero keeps the immersive poster compact", () => {
   assert.match(posterRule, /border-radius:\s*0/);
 });
 
-test("mobile detail poster fades broadly into the content surface", () => {
+test("mobile detail poster fades broadly into the tinted content surface", () => {
   const stylesheet = allStyles;
   const mobileStyles = mediaStyles("@media (max-width: 560px)");
   const posterFadeRule = mobileStyles.match(/\.lux-detail-poster::after\s*\{([^}]*)\}/)?.[1] ?? "";
 
   assert.match(posterFadeRule, /transparent\s+18%/);
-  assert.match(posterFadeRule, /rgba\(8,8,10,\.06\)\s+48%/);
-  assert.match(posterFadeRule, /rgba\(8,8,10,\.34\)\s+74%/);
-  assert.match(posterFadeRule, /#08080a\s+100%/);
+  assert.match(posterFadeRule, /var\(--lux-hero-tint-top,\s*#08080a\)\s+10%,\s*transparent\)\s+46%/);
+  assert.match(posterFadeRule, /var\(--lux-hero-tint-top,\s*#08080a\)\s+52%,\s*transparent\)\s+72%/);
+  assert.match(posterFadeRule, /var\(--lux-hero-tint-top,\s*#08080a\)\s+100%/);
 });
 
 test("mobile detail identity pulls above the poster edge", () => {
@@ -209,8 +209,8 @@ test("media metadata uses an unframed surface with compact spacing", () => {
   assert.match(taglineRule, /font-size:\s*1rem/);
   assert.match(taglineRule, /font-family:\s*var\(--lux-editorial-font-family\)/);
   assert.doesNotMatch(component, /lux-media-nfo-tagline[^\"]*text-xs/);
-  assert.match(lightOverlayRule, /rgba\(244,\s*243,\s*241,\s*\.55\)/);
-  assert.match(lightOverlayRule, /#f4f3f1\s+0%/);
+  assert.match(lightOverlayRule, /var\(--lux-hero-tint-top,\s*#f4f3f1\)\s+94%/);
+  assert.match(lightOverlayRule, /var\(--lux-hero-tint-top,\s*#f4f3f1\)\s+0%/);
 });
 
 test("media file address and summary share one surface with an unboxed toggle", () => {
@@ -387,18 +387,19 @@ test("mobile detail sections put hierarchy before cast and metadata", () => {
   assert.match(stylesheet, /@media \(max-width: 560px\) \{\s*html\[data-lux-theme="light"\] \.lux-detail-poster\s*\{[^}]*border:\s*0[^}]*box-shadow:\s*none/);
 });
 
-test("mobile detail actions share one row and sit directly above the hierarchy", () => {
+test("mobile detail actions stack a full-width play CTA above a balanced icon row", () => {
   const stylesheet = allStyles;
   const mobileStyles = mediaStyles("@media (max-width: 560px)");
   const actionRule = mobileStyles.match(/\.lux-detail-copy\s*>\s*\.lux-hero-actions\s*\{([^}]*)\}/)?.[1] ?? "";
   const primaryRule = mobileStyles.match(/\.lux-detail-copy\s*>\s*\.lux-hero-actions\s*>\s*\.lux-button-primary\s*\{([^}]*)\}/)?.[1] ?? "";
   const hierarchyRule = mobileStyles.match(/\.lux-detail-hierarchy\s*>\s*\.lux-series-children,\s*\.lux-detail-hierarchy\s*>\s*\.lux-season-episodes,\s*\.lux-detail-hierarchy\s*>\s*\.lux-episode-rail\s*\{([^}]*)\}/)?.[1] ?? "";
 
-  assert.match(actionRule, /grid-template-columns:\s*minmax\(0,\s*1fr\)\s+repeat\(3,\s*56px\)/);
-  assert.match(actionRule, /column-gap:\s*4px/);
-  assert.match(actionRule, /row-gap:\s*0/);
-  assert.match(primaryRule, /grid-column:\s*auto/);
-  assert.match(primaryRule, /width:\s*auto/);
+  assert.match(actionRule, /grid-template-columns:\s*repeat\(3,\s*minmax\(0,\s*1fr\)\)/);
+  assert.match(actionRule, /column-gap:\s*10px/);
+  assert.match(actionRule, /row-gap:\s*14px/);
+  assert.match(primaryRule, /grid-column:\s*1\s*\/\s*-1/);
+  assert.match(primaryRule, /width:\s*100%/);
+  assert.match(primaryRule, /border-radius:\s*999px/);
   assert.match(hierarchyRule, /margin-top:\s*0/);
   assert.match(hierarchyRule, /padding-top:\s*0/);
 });
@@ -414,8 +415,8 @@ test("mobile detail actions fit a compact more action beside favorite and watche
 
   assert.match(source, /className="lux-detail-inline-menu"/);
   assert.match(source, /showLabel/);
-  assert.match(actionRule, /grid-template-columns:\s*minmax\(0,\s*1fr\)\s+repeat\(3,\s*56px\)/);
-  assert.match(actionRule, /column-gap:\s*4px/);
+  assert.match(actionRule, /grid-template-columns:\s*repeat\(3,\s*minmax\(0,\s*1fr\)\)/);
+  assert.match(actionRule, /column-gap:\s*10px/);
   assert.match(inlineMenuRule, /display:\s*flex/);
 });
 

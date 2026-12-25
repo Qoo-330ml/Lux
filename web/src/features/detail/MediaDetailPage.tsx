@@ -1,4 +1,5 @@
 import "./detail.css";
+import { useCallback, useMemo, useState, type CSSProperties } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { Navigate, useNavigate, useParams, useSearchParams } from "react-router-dom";
 import { AlertCircle, RotateCw } from "lucide-react";
@@ -9,6 +10,12 @@ import { LuxButton } from "../../components/ui";
 import { MediaSourcePanel, MediaSourceProvider, useMediaSource } from "./MediaSourcePanel";
 import { MediaCastSection, MediaNfoSection, MediaStillsSection } from "./MediaDetailSections";
 import { mediaTitle } from "../../lib/media/display";
+import {
+  resolvePosterTintPalette,
+  rgbToHex,
+  useDocumentTheme,
+  type LuxRgb,
+} from "../../lib/media/poster-tint";
 import { MediaDetailActions, MediaDetailActionControls, MediaDetailMobileHeader } from "./MediaDetailActions";
 import { MediaEpisodesProvider, MediaEpisodesSection } from "./MediaEpisodesSection";
 import { MediaSimilarSection } from "./MediaSimilarSection";
@@ -117,17 +124,37 @@ function MediaDetailContent({ media }: { media: MediaItem }) {
   const [searchParams] = useSearchParams();
   const collectionId = searchParams.get("collectionId") ?? undefined;
   const { source } = useMediaSource();
+  const theme = useDocumentTheme();
+  const [tintState, setTintState] = useState<{ itemId: string; tint?: LuxRgb }>(() => ({
+    itemId: media.id,
+  }));
+  const detailTint = tintState.itemId === media.id ? tintState.tint : undefined;
+  const handleDetailTintChange = useCallback(
+    (tint: LuxRgb | undefined) => {
+      setTintState({ itemId: media.id, tint });
+    },
+    [media.id],
+  );
+  const detailTintStyle = useMemo(() => {
+    const palette = resolvePosterTintPalette(detailTint, theme);
+    return {
+      "--lux-hero-tint-top": rgbToHex(palette.top),
+      "--lux-hero-tint-bottom": rgbToHex(palette.bottom),
+      "--lux-hero-tint-glow": rgbToHex(palette.glow),
+    } as CSSProperties;
+  }, [detailTint, theme]);
   const detailKind = ({ VIDEO: "video", SERIES: "series", SEASON: "season", EPISODE: "episode" } as Record<string, string>)[media.itemType ?? ""] ?? "movie";
   const showStills = media.itemType === "MOVIE" || media.itemType === "SERIES";
   const mediaTagline = media.nfo?.tagline?.trim();
 
   return (
-    <article className={`lux-detail-page lux-detail-page-${detailKind}`}>
+    <article className={`lux-detail-page lux-detail-page-${detailKind}`} style={detailTintStyle}>
+      <div className="lux-detail-tint-bg" aria-hidden="true" />
       <MediaDetailMobileHeader />
-      <MediaDetailArtwork media={media} placement="backdrop" />
+      <MediaDetailArtwork media={media} placement="backdrop" onTintChange={handleDetailTintChange} />
       <div className="lux-detail-content">
         <div className="lux-detail-grid">
-          <MediaDetailArtwork media={media} placement="poster" />
+          <MediaDetailArtwork media={media} placement="poster" onTintChange={handleDetailTintChange} />
           <div className="lux-detail-copy">
             <MediaDetailHero media={media} collectionId={collectionId} />
             <MediaDetailActionControls />

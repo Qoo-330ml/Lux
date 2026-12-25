@@ -247,7 +247,8 @@ describe("light theme contrast", () => {
 
   it("keeps the media detail page light and readable", () => {
     expect(lightThemeRule(".lux-detail-page")).toContain("background: var(--lux-bg)");
-    expect(lightThemeRule(".lux-detail-overlay")).toContain("rgba(244,243,241");
+    expect(lightThemeRule(".lux-detail-tint-bg")).toContain("var(--lux-hero-tint-top, #f4f3f1)");
+    expect(lightThemeRule(".lux-detail-overlay")).toContain("var(--lux-hero-tint-top, #f4f3f1)");
     expect(lightThemeRule(".lux-detail-overlay")).not.toContain("rgba(5,5,6");
     expect(lightThemeRule(".lux-detail-copy h1")).toContain("color: var(--lux-text)");
     expect(lightThemeRule(".lux-detail-overview")).toContain("color: var(--lux-muted)");
