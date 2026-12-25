@@ -146,7 +146,7 @@ pub struct WebhookService {
     secret_lock: Arc<Mutex<()>>,
     server_id: String,
     plugins: Option<PluginService>,
-    worker: Arc<tokio::sync::Mutex<Option<super::background_loop::BackgroundLoop>>>,
+    worker: super::background_loop::BackgroundLoopHandle,
     /// Wakes the delivery worker as soon as [`Self::publish`] commits a delivery row.
     delivery_notify: Arc<tokio::sync::Notify>,
     /// Shared literal client + bounded LRU of DNS-pinned delivery clients.
@@ -183,7 +183,7 @@ impl WebhookService {
             secret_lock: Arc::new(Mutex::new(())),
             server_id,
             plugins: None,
-            worker: Arc::new(tokio::sync::Mutex::new(None)),
+            worker: super::background_loop::BackgroundLoopHandle::empty(),
             delivery_notify: Arc::new(tokio::sync::Notify::new()),
             http_clients: WebhookHttpClients::default(),
         })

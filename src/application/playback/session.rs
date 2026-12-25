@@ -258,8 +258,8 @@ impl From<HlsError> for WebPlaybackSessionError {
 struct WebPlaybackSessionCleanup {
     /// Wakes the reaper so it recomputes the next deadline.
     wake: Arc<tokio::sync::Notify>,
-    /// The stop handle of the reaper; `None` when the process has no runtime to run it.
-    worker: Arc<std::sync::Mutex<Option<crate::application::background_loop::BackgroundLoop>>>,
+    /// The stop handle of the reaper; empty when the process has no runtime to run it.
+    worker: crate::application::background_loop::BackgroundLoopHandle,
 }
 
 #[derive(Clone)]
@@ -319,47 +319,30 @@ impl WebPlaybackSessionService {
         let wake = Arc::new(tokio::sync::Notify::new());
         // The reaper used to be a bare `tokio::spawn` with a dropped handle: a shutdown could not
         // stop it while it was stopping HLS sessions.
-        let worker = match tokio::runtime::Handle::try_current() {
-            Ok(_) => {
-                let reaper_database = database.clone();
-                let reaper_hls = hls.clone();
-                let reaper_wake = Arc::clone(&wake);
-                Some(crate::application::background_loop::BackgroundLoop::spawn(
-                    "web_playback_cleanup",
-                    move |shutdown| {
-                        let database = reaper_database.clone();
-                        let hls = reaper_hls.clone();
-                        let wake = Arc::clone(&reaper_wake);
-                        async move { run_web_playback_cleanup(database, hls, wake, shutdown).await }
-                    },
-                ))
-            }
-            // Without a runtime (checkout-style construction in tests) there is nothing to stop.
-            Err(_) => None,
-        };
+        let reaper_database = database.clone();
+        let reaper_hls = hls.clone();
+        let reaper_wake = Arc::clone(&wake);
+        let worker = crate::application::background_loop::BackgroundLoopHandle::try_spawn(
+            "web_playback_cleanup",
+            move |shutdown| {
+                let database = reaper_database.clone();
+                let hls = reaper_hls.clone();
+                let wake = Arc::clone(&reaper_wake);
+                async move { run_web_playback_cleanup(database, hls, wake, shutdown).await }
+            },
+        );
         Self {
             database,
             signer: Arc::new(ResourceSigner::random()),
             hls,
             start_locks: SessionStartLocks::default(),
-            cleanup: WebPlaybackSessionCleanup {
-                wake,
-                worker: Arc::new(std::sync::Mutex::new(worker)),
-            },
+            cleanup: WebPlaybackSessionCleanup { wake, worker },
         }
     }
 
     /// Stops the session reaper and waits for the current pass to finish.
     pub(crate) async fn shutdown(&self) {
-        let worker = self
-            .cleanup
-            .worker
-            .lock()
-            .ok()
-            .and_then(|mut slot| slot.take());
-        if let Some(worker) = worker {
-            worker.shutdown().await;
-        }
+        self.cleanup.worker.shutdown().await;
     }
 
     pub(crate) fn with_hls_executable(mut self, executable: std::path::PathBuf) -> Self {

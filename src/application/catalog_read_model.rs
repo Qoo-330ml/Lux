@@ -4,13 +4,16 @@
 //! item id, and never blocks a request path. Consumers for incremental changes are wired in
 //! LUX-865; until then this module only provides the full rebuild and its validation summary.
 
-use std::{sync::Arc, time::Duration};
+use std::time::Duration;
 
-use tokio::{sync::watch, task::JoinHandle};
+use tokio::sync::watch;
 
-use crate::storage::{
-    CATALOG_ITEMS_INCREMENTAL_CONSUMER, CATALOG_OUTBOX, Database, SEARCH_OUTBOX,
-    SEARCH_REINDEX_CONSUMER, StorageError,
+use crate::{
+    application::background_loop::BackgroundLoopHandle,
+    storage::{
+        CATALOG_ITEMS_INCREMENTAL_CONSUMER, CATALOG_OUTBOX, Database, SEARCH_OUTBOX,
+        SEARCH_REINDEX_CONSUMER, StorageError,
+    },
 };
 
 /// Bumped whenever the derived row shape or its inputs change, so a read model written by an older
@@ -172,8 +175,8 @@ const OUTBOX_STEP_ERROR_RETRY: Duration = Duration::from_secs(1);
 /// workers, so a stop can no longer interrupt a write halfway.
 #[derive(Clone)]
 pub(crate) struct CatalogOutboxWorkers {
-    shutdown_sender: watch::Sender<bool>,
-    tasks: Arc<tokio::sync::Mutex<Vec<JoinHandle<()>>>>,
+    catalog_items: BackgroundLoopHandle,
+    search_reindex: BackgroundLoopHandle,
 }
 
 impl CatalogOutboxWorkers {
@@ -182,36 +185,29 @@ impl CatalogOutboxWorkers {
     }
 
     fn start_with_fallback(database: Database, fallback: Duration) -> Self {
-        let (shutdown_sender, shutdown_receiver) = watch::channel(false);
-        let tasks = vec![
-            tokio::spawn(run_catalog_items_incremental_worker(
-                database.clone(),
-                shutdown_receiver.clone(),
-                fallback,
-            )),
-            tokio::spawn(run_search_reindex_worker(
-                database,
-                shutdown_receiver,
-                fallback,
-            )),
-        ];
+        let catalog_db = database.clone();
+        let catalog_items = BackgroundLoopHandle::try_spawn(
+            "catalog_items_incremental",
+            move |shutdown| {
+                let database = catalog_db.clone();
+                async move { run_catalog_items_incremental_worker(database, shutdown, fallback).await }
+            },
+        );
+        let search_reindex = BackgroundLoopHandle::try_spawn("search_reindex", move |shutdown| {
+            let database = database.clone();
+            async move { run_search_reindex_worker(database, shutdown, fallback).await }
+        });
         Self {
-            shutdown_sender,
-            tasks: Arc::new(tokio::sync::Mutex::new(tasks)),
+            catalog_items,
+            search_reindex,
         }
     }
 
     pub(crate) async fn shutdown(&self) {
-        self.shutdown_sender.send_replace(true);
-        let tasks = {
-            let mut tasks = self.tasks.lock().await;
-            std::mem::take(&mut *tasks)
-        };
-        for task in tasks {
-            if let Err(error) = task.await {
-                tracing::warn!(%error, "catalog outbox worker stopped unexpectedly");
-            }
-        }
+        tokio::join!(
+            self.catalog_items.shutdown(),
+            self.search_reindex.shutdown(),
+        );
     }
 }
 

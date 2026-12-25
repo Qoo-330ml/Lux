@@ -199,7 +199,7 @@ pub struct LibraryWatchService {
     library_change_notifier: LibraryChangeNotifier,
     library_change_receiver: watch::Receiver<u64>,
     /// Stop handle of the loop started by [`LibraryWatchService::spawn_managed`].
-    worker: Arc<std::sync::Mutex<Option<crate::application::background_loop::BackgroundLoop>>>,
+    worker: crate::application::background_loop::BackgroundLoopHandle,
 }
 
 impl LibraryWatchService {
@@ -227,7 +227,7 @@ impl LibraryWatchService {
             watcher_init_permits: Arc::new(Semaphore::new(WATCHER_INIT_CONCURRENCY)),
             library_change_notifier,
             library_change_receiver,
-            worker: Arc::new(std::sync::Mutex::new(None)),
+            worker: crate::application::background_loop::BackgroundLoopHandle::empty(),
         }
     }
 
@@ -264,33 +264,16 @@ impl LibraryWatchService {
 
     /// Starts the loop once under a supervised stop handle.
     pub fn spawn_managed(&self) {
-        if self
-            .worker
-            .lock()
-            .map(|slot| slot.is_some())
-            .unwrap_or(false)
-        {
-            return;
-        }
         let service = self.clone();
-        let worker = crate::application::background_loop::BackgroundLoop::spawn(
-            "library_watch",
-            move |shutdown| {
-                let service = service.clone();
-                async move { service.run(shutdown).await }
-            },
-        );
-        if let Ok(mut slot) = self.worker.lock() {
-            *slot = Some(worker);
-        }
+        self.worker.spawn_if_idle("library_watch", move |shutdown| {
+            let service = service.clone();
+            async move { service.run(shutdown).await }
+        });
     }
 
     /// Stops the loop and waits for it to drop its root watchers.
     pub(crate) async fn shutdown(&self) {
-        let worker = self.worker.lock().ok().and_then(|mut slot| slot.take());
-        if let Some(worker) = worker {
-            worker.shutdown().await;
-        }
+        self.worker.shutdown().await;
     }
 
     async fn run(self, mut shutdown: watch::Receiver<bool>) {

@@ -69,7 +69,7 @@ pub struct ScheduledTaskService {
     ratings_sync: Option<RatingsSyncService>,
     cursors: Arc<Mutex<HashMap<String, TaskCursor>>>,
     thumbnail_retry_semaphore: Arc<Semaphore>,
-    worker: Arc<tokio::sync::Mutex<Option<super::background_loop::BackgroundLoop>>>,
+    worker: super::background_loop::BackgroundLoopHandle,
     library_deletion: Option<LibraryDeletionService>,
 }
 
@@ -213,7 +213,7 @@ impl ScheduledTaskService {
                 THUMBNAIL_SCRAPER_RETRY_BATCH_SIZE as usize,
             )),
             library_deletion: None,
-            worker: Arc::new(tokio::sync::Mutex::new(None)),
+            worker: super::background_loop::BackgroundLoopHandle::empty(),
         }
     }
 
@@ -256,18 +256,12 @@ impl ScheduledTaskService {
 
     /// Starts the scheduler loop once and records its stop handle.
     pub async fn spawn(&self) {
-        let mut worker = self.worker.lock().await;
-        if worker.is_some() {
-            return;
-        }
         let service = self.clone();
-        *worker = Some(super::background_loop::BackgroundLoop::spawn(
-            "scheduled_tasks",
-            move |shutdown| {
+        self.worker
+            .spawn_if_idle("scheduled_tasks", move |shutdown| {
                 let service = service.clone();
                 async move { run_scheduled_task_worker(service, shutdown).await }
-            },
-        ));
+            });
     }
 
     /// Starts queued library deletions once at startup instead of waiting for the
@@ -287,10 +281,7 @@ impl ScheduledTaskService {
     /// The syncs are stopped before this returns because the caller closes the plugin processes
     /// and the database right afterwards.
     pub async fn shutdown(&self) {
-        let worker = self.worker.lock().await.take();
-        if let Some(worker) = worker {
-            worker.shutdown().await;
-        }
+        self.worker.shutdown().await;
         if let Some(ratings_sync) = self.ratings_sync.as_ref() {
             ratings_sync.shutdown().await;
         }

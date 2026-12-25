@@ -25,7 +25,7 @@ use tokio::{
 };
 
 use crate::{
-    application::background_loop::{BackgroundLoop, wait_or_shutdown},
+    application::background_loop::{BackgroundLoopHandle, wait_or_shutdown},
     storage::{
         Database, NewPlaybackEvent, PlaybackEventEffects, StorageError, StoredPlaybackSession,
         playback_reached_played_threshold,
@@ -188,7 +188,7 @@ struct Shared {
     notify: Notify,
     window: Duration,
     max_pending: usize,
-    flusher: Mutex<Option<BackgroundLoop>>,
+    flusher: BackgroundLoopHandle,
 }
 
 /// The merge layer in front of [`Database::record_playback_event`].
@@ -220,7 +220,7 @@ impl PlaybackProgressService {
                 notify: Notify::new(),
                 window,
                 max_pending: max_pending.max(1),
-                flusher: Mutex::new(None),
+                flusher: BackgroundLoopHandle::empty(),
             }),
         }
     }
@@ -230,28 +230,20 @@ impl PlaybackProgressService {
     /// The loop sleeps until the earliest pending tick is due, and waits for a notification
     /// instead of polling while nothing is pending, so an idle server does not wake up for it.
     pub(crate) async fn spawn(&self) {
-        let mut flusher = self.shared.flusher.lock().await;
-        if flusher.is_some() {
-            return;
-        }
         let shared = self.shared.clone();
-        *flusher = Some(BackgroundLoop::spawn(
-            "playback_progress_flush",
-            move |shutdown| {
+        self.shared
+            .flusher
+            .spawn_if_idle("playback_progress_flush", move |shutdown| {
                 let shared = shared.clone();
                 async move { run_flush_worker(shared, shutdown).await }
-            },
-        ));
+            });
     }
 
     /// Stops the flush loop and writes everything it still holds.
     ///
     /// This runs inside the shutdown drain: after it returns, no progress tick is left in memory.
     pub(crate) async fn shutdown(&self) {
-        let flusher = self.shared.flusher.lock().await.take();
-        if let Some(flusher) = flusher {
-            flusher.shutdown().await;
-        }
+        self.shared.flusher.shutdown().await;
         // The loop drains on its way out; this covers a service that never started the loop and
         // any entry a failed write put back after that drain.
         self.shared.flush_all().await;

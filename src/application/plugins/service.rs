@@ -69,8 +69,8 @@ impl PluginService {
                 config_dir.join("metadata/provider-responses.json"),
             )),
             login_background_refresh_notify: Arc::new(Notify::new()),
-            login_background_refresh_worker_started: Arc::new(AtomicBool::new(false)),
-            login_background_refresh_worker: Arc::new(std::sync::Mutex::new(None)),
+            login_background_refresh_worker:
+                crate::application::background_loop::BackgroundLoopHandle::empty(),
             login_background_refresh_failures: Arc::new(Mutex::new(HashMap::new())),
             login_background_asset_upload_lock: Arc::new(Mutex::new(())),
             danmaku_call_timeout,
@@ -94,14 +94,7 @@ impl PluginService {
     /// Stops the login-background refresh loop and gracefully shuts down all running plugin
     /// processes so shutdown / online restart never leaves orphan child processes mid-request.
     pub(crate) async fn shutdown(&self) {
-        let worker = self
-            .login_background_refresh_worker
-            .lock()
-            .ok()
-            .and_then(|mut slot| slot.take());
-        if let Some(worker) = worker {
-            worker.shutdown().await;
-        }
+        self.login_background_refresh_worker.shutdown().await;
         self.supervisor.stop_all().await;
     }
 

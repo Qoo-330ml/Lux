@@ -5,7 +5,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicU64, Ordering},
     },
     time::Duration,
 };
@@ -168,11 +168,9 @@ pub struct PluginService {
     store: Option<PluginStore>,
     provider_cache: ProviderResponseCache,
     login_background_refresh_notify: Arc<Notify>,
-    login_background_refresh_worker_started: Arc<AtomicBool>,
-    /// Stop handle of the login-background refresh loop; `None` before it starts (and in tests that
+    /// Stop handle of the login-background refresh loop; empty before it starts (and in tests that
     /// deliberately build a service without it).
-    login_background_refresh_worker:
-        Arc<std::sync::Mutex<Option<crate::application::background_loop::BackgroundLoop>>>,
+    login_background_refresh_worker: crate::application::background_loop::BackgroundLoopHandle,
     login_background_refresh_failures: Arc<Mutex<HashMap<String, LoginBackgroundRefreshFailure>>>,
     login_background_asset_upload_lock: Arc<Mutex<()>>,
     /// Deadline for one danmaku plugin RPC. Production keeps the supervisor default; tests lower

@@ -485,62 +485,83 @@ impl AppState {
     }
 
     pub async fn shutdown_background_workers_checked(&self) -> Result<(), String> {
-        if let Some(worker) = self.content_restriction_index_worker() {
-            worker.shutdown().await;
-        }
-        if let Some(worker) = self.identity_merge_worker() {
-            worker.shutdown().await;
-        }
-        if let Some(scan_jobs) = self.scan_jobs() {
-            scan_jobs.shutdown_local_metadata_outbox_worker().await;
-        }
-        // A failed probe drain must not leave the workers below running: it is reported after they
-        // were stopped, so the database is never closed under an active worker.
-        let probe_shutdown_error = crate::application::probe::shutdown_probe_runtime()
+        use crate::application::background_loop::ShutdownSequence;
+
+        ShutdownSequence::new()
+            .push_some(
+                "content_restriction_index_worker",
+                self.content_restriction_index_worker(),
+                ContentRestrictionIndexWorker::shutdown,
+            )
+            .push_some(
+                "identity_merge_worker",
+                self.identity_merge_worker(),
+                IdentityMergeWorker::shutdown,
+            )
+            .push_some(
+                "local_metadata_outbox_worker",
+                self.scan_jobs(),
+                ScanJobService::shutdown_local_metadata_outbox_worker,
+            )
+            // A failed probe drain must not leave the workers below running: it is reported after
+            // they were stopped, so the database is never closed under an active worker.
+            .push_fallible(
+                "probe_runtime",
+                crate::application::probe::shutdown_probe_runtime(),
+            )
+            .push_some(
+                "metadata_reidentify",
+                self.metadata_reidentify(),
+                MetadataReidentifyService::shutdown,
+            )
+            .push_some(
+                "global_collection_sync_worker",
+                self.global_collection_sync_worker(),
+                GlobalCollectionSyncWorker::shutdown,
+            )
+            .push_some(
+                "catalog_outbox_workers",
+                self.catalog_outbox_workers(),
+                crate::application::catalog_read_model::CatalogOutboxWorkers::shutdown,
+            )
+            .push_some("webhooks", self.webhooks(), WebhookService::shutdown)
+            .push_some(
+                "scheduled_tasks",
+                self.scheduled_tasks(),
+                ScheduledTaskService::shutdown,
+            )
+            // Playback progress lives in memory between ticks, so the drain has to write it before
+            // the database goes away.
+            .push_some(
+                "playback_progress",
+                self.playback_progress(),
+                PlaybackProgressService::shutdown,
+            )
+            // Retention purges delete rows, so they must not be mid-batch when the database closes.
+            .push_some(
+                "user_cleanup_worker",
+                self.user_cleanup_worker(),
+                UserCleanupWorker::shutdown,
+            )
+            // The session reaper stops HLS sessions, so it must finish before the HLS directories
+            // and the database go away.
+            .push_some(
+                "web_playback",
+                self.web_playback(),
+                WebPlaybackSessionService::shutdown,
+            )
+            // The login-background refresh reads plugin results, so it must stop before the
+            // plugins do.
+            .push_some("plugins", self.plugins(), PluginService::shutdown)
+            // The library watcher owns `notify` watcher threads; stopping it drops them with the
+            // loop.
+            .push_some(
+                "library_watch",
+                self.library_watch(),
+                LibraryWatchService::shutdown,
+            )
+            .run()
             .await
-            .err()
-            .map(|error| error.to_string());
-        if let Some(metadata_reidentify) = self.metadata_reidentify() {
-            metadata_reidentify.shutdown().await;
-        }
-        if let Some(worker) = self.global_collection_sync_worker() {
-            worker.shutdown().await;
-        }
-        if let Some(workers) = self.catalog_outbox_workers() {
-            workers.shutdown().await;
-        }
-        if let Some(webhooks) = self.webhooks() {
-            webhooks.shutdown().await;
-        }
-        if let Some(scheduled_tasks) = self.scheduled_tasks() {
-            scheduled_tasks.shutdown().await;
-        }
-        // Playback progress lives in memory between ticks, so the drain has to write it before the
-        // database goes away.
-        if let Some(playback_progress) = self.playback_progress() {
-            playback_progress.shutdown().await;
-        }
-        // Retention purges delete rows, so they must not be mid-batch when the database closes.
-        if let Some(worker) = self.user_cleanup_worker() {
-            worker.shutdown().await;
-        }
-        // The session reaper stops HLS sessions, so it must finish before the HLS directories and
-        // the database go away.
-        if let Some(web_playback) = self.web_playback() {
-            web_playback.shutdown().await;
-        }
-        // The login-background refresh reads plugin results, so it must stop before the plugins do.
-        if let Some(plugins) = self.plugins() {
-            plugins.shutdown().await;
-        }
-        // The library watcher owns `notify` watcher threads; stopping it drops them with the loop.
-        if let Some(library_watch) = self.library_watch() {
-            library_watch.shutdown().await;
-        }
-        match probe_shutdown_error {
-            Some(error) => Err(error),
-            None => Ok(()),
-        }
     }
 
     /// Overrides the per-peer request budget (tests use a small value).

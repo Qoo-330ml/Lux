@@ -131,26 +131,17 @@ pub(super) async fn run_webhook_delivery_worker(
 impl WebhookService {
     /// Starts the delivery worker once and records its stop handle.
     pub async fn spawn_worker(&self) {
-        let mut worker = self.worker.lock().await;
-        if worker.is_some() {
-            return;
-        }
         let service = self.clone();
-        *worker = Some(crate::application::background_loop::BackgroundLoop::spawn(
-            "webhook_delivery",
-            move |shutdown| {
+        self.worker
+            .spawn_if_idle("webhook_delivery", move |shutdown| {
                 let service = service.clone();
                 async move { run_webhook_delivery_worker(service, shutdown).await }
-            },
-        ));
+            });
     }
 
     /// Stops the delivery worker and waits for its current iteration.
     pub async fn shutdown(&self) {
-        let worker = self.worker.lock().await.take();
-        if let Some(worker) = worker {
-            worker.shutdown().await;
-        }
+        self.worker.shutdown().await;
     }
 
     pub(super) async fn prune_history(&self) {

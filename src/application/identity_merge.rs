@@ -2,6 +2,7 @@ use crate::{
     application::{
         admin_cache,
         admin_events::{AdminEventHub, AdminEventScope},
+        background_loop::BackgroundLoopHandle,
         catalog::CatalogService,
         home::HomeService,
         item_merge::{IDENTITY_MERGE_GROUP_BUDGET, IdentityMergeReport, ItemMergeService},
@@ -14,10 +15,7 @@ use std::{
     sync::Arc,
     time::Duration,
 };
-use tokio::{
-    sync::{Notify, watch},
-    task::JoinHandle,
-};
+use tokio::sync::{Notify, watch};
 use uuid::Uuid;
 
 /// Coalescing window after a storage outbox write or scan completion before sweeping for duplicate
@@ -29,8 +27,7 @@ const IDENTITY_MERGE_DRAIN_PAUSE: Duration = Duration::from_millis(250);
 
 #[derive(Clone)]
 pub(crate) struct IdentityMergeWorker {
-    shutdown_sender: watch::Sender<bool>,
-    task: Arc<tokio::sync::Mutex<Option<JoinHandle<()>>>>,
+    worker: BackgroundLoopHandle,
 }
 
 impl IdentityMergeWorker {
@@ -65,31 +62,34 @@ impl IdentityMergeWorker {
         coalesce_delay: Duration,
         retry_interval: Duration,
     ) -> Self {
-        let (shutdown_sender, shutdown_receiver) = watch::channel(false);
-        let task = tokio::spawn(run_identity_merge_worker(
-            database,
-            home,
-            catalog,
-            admin_events,
-            config_dir,
-            notify,
-            coalesce_delay,
-            retry_interval,
-            shutdown_receiver,
-        ));
         Self {
-            shutdown_sender,
-            task: Arc::new(tokio::sync::Mutex::new(Some(task))),
+            worker: BackgroundLoopHandle::try_spawn("identity_merge", move |shutdown| {
+                let database = database.clone();
+                let home = home.clone();
+                let catalog = catalog.clone();
+                let admin_events = admin_events.clone();
+                let config_dir = config_dir.clone();
+                let notify = Arc::clone(&notify);
+                async move {
+                    run_identity_merge_worker(
+                        database,
+                        home,
+                        catalog,
+                        admin_events,
+                        config_dir,
+                        notify,
+                        coalesce_delay,
+                        retry_interval,
+                        shutdown,
+                    )
+                    .await
+                }
+            }),
         }
     }
 
     pub(crate) async fn shutdown(&self) {
-        self.shutdown_sender.send_replace(true);
-        if let Some(task) = self.task.lock().await.take()
-            && let Err(error) = task.await
-        {
-            tracing::warn!(%error, "identity merge worker stopped unexpectedly");
-        }
+        self.worker.shutdown().await;
     }
 }
 

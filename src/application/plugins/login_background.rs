@@ -2,18 +2,8 @@ use super::*;
 
 impl PluginService {
     pub(super) fn start_login_background_refresh_worker(&self) {
-        if tokio::runtime::Handle::try_current().is_err() {
-            return;
-        }
-        if self
-            .login_background_refresh_worker_started
-            .swap(true, Ordering::AcqRel)
-        {
-            return;
-        }
-
         let service = self.clone();
-        let worker = crate::application::background_loop::BackgroundLoop::spawn(
+        self.login_background_refresh_worker.spawn_if_idle(
             "login_background_refresh",
             move |mut shutdown| {
                 let service = service.clone();
@@ -43,9 +33,6 @@ impl PluginService {
                 }
             },
         );
-        if let Ok(mut slot) = self.login_background_refresh_worker.lock() {
-            *slot = Some(worker);
-        }
     }
 
     pub(crate) fn request_login_background_refresh(&self) {

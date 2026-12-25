@@ -1,9 +1,12 @@
-use std::{sync::Arc, time::Duration};
+use std::time::Duration;
 
-use tokio::{sync::watch, task::JoinHandle};
+use tokio::sync::watch;
 
 use crate::{
-    application::nfo::{LocalNfoDetails, local_nfo_details_from_cache_json},
+    application::{
+        background_loop::{BackgroundLoopHandle, wait_or_shutdown},
+        nfo::{LocalNfoDetails, local_nfo_details_from_cache_json},
+    },
     domain::content_restrictions::project_content_restriction_index,
     storage::{
         CONTENT_RESTRICTION_INDEX_BATCH_LIMIT, ContentRestrictionIndexWrite, Database,
@@ -136,30 +139,21 @@ const CONTENT_RESTRICTION_INDEX_BATCH_YIELD: Duration = Duration::from_millis(10
 
 #[derive(Clone)]
 pub(crate) struct ContentRestrictionIndexWorker {
-    shutdown_sender: watch::Sender<bool>,
-    task: Arc<tokio::sync::Mutex<Option<JoinHandle<()>>>>,
+    worker: BackgroundLoopHandle,
 }
 
 impl ContentRestrictionIndexWorker {
     pub(crate) fn start(database: Database) -> Self {
-        let (shutdown_sender, shutdown_receiver) = watch::channel(false);
-        let task = tokio::spawn(run_content_restriction_index_worker(
-            database,
-            shutdown_receiver,
-        ));
         Self {
-            shutdown_sender,
-            task: Arc::new(tokio::sync::Mutex::new(Some(task))),
+            worker: BackgroundLoopHandle::try_spawn("content_restriction_index", move |shutdown| {
+                let database = database.clone();
+                async move { run_content_restriction_index_worker(database, shutdown).await }
+            }),
         }
     }
 
     pub(crate) async fn shutdown(&self) {
-        self.shutdown_sender.send_replace(true);
-        if let Some(task) = self.task.lock().await.take()
-            && let Err(error) = task.await
-        {
-            tracing::warn!(%error, "content restriction index worker stopped unexpectedly");
-        }
+        self.worker.shutdown().await;
     }
 }
 
@@ -195,7 +189,7 @@ async fn run_content_restriction_index_worker(
                     );
                 }
                 cursor = report.last_item_id;
-                if wait_for_content_restriction_index_worker(
+                if wait_or_shutdown(
                     &mut shutdown_receiver,
                     CONTENT_RESTRICTION_INDEX_BATCH_YIELD,
                 )
@@ -206,18 +200,15 @@ async fn run_content_restriction_index_worker(
             }
             Ok(_) => {
                 cursor = None;
-                if wait_for_content_restriction_index_worker(
-                    &mut shutdown_receiver,
-                    CONTENT_RESTRICTION_INDEX_IDLE_RETRY,
-                )
-                .await
+                if wait_or_shutdown(&mut shutdown_receiver, CONTENT_RESTRICTION_INDEX_IDLE_RETRY)
+                    .await
                 {
                     return;
                 }
             }
             Err(error) => {
                 tracing::warn!(%error, "content restriction indexing failed; will retry");
-                if wait_for_content_restriction_index_worker(
+                if wait_or_shutdown(
                     &mut shutdown_receiver,
                     CONTENT_RESTRICTION_INDEX_ERROR_RETRY,
                 )
@@ -226,18 +217,6 @@ async fn run_content_restriction_index_worker(
                     return;
                 }
             }
-        }
-    }
-}
-
-async fn wait_for_content_restriction_index_worker(
-    shutdown_receiver: &mut watch::Receiver<bool>,
-    delay: Duration,
-) -> bool {
-    tokio::select! {
-        _ = tokio::time::sleep(delay) => *shutdown_receiver.borrow(),
-        changed = shutdown_receiver.changed() => {
-            changed.is_err() || *shutdown_receiver.borrow()
         }
     }
 }

@@ -5,7 +5,7 @@
 //! kept running, so background work silently stopped until the next restart. [`BackgroundLoop`]
 //! keeps a stop handle and restarts the loop body after a panic, logging the failure.
 
-use std::{future::Future, sync::Arc, time::Duration};
+use std::{future::Future, pin::Pin, sync::Arc, time::Duration};
 
 use tokio::{
     sync::{Mutex, watch},
@@ -50,6 +50,148 @@ impl BackgroundLoop {
                 %error,
                 "background loop stopped unexpectedly"
             );
+        }
+    }
+}
+
+/// Cloneable lifecycle handle for a single supervised [`BackgroundLoop`].
+///
+/// Services hold this handle so clones share one running loop, repeated start calls are
+/// idempotent, constructors called outside a Tokio runtime safely leave the slot empty, and
+/// [`Self::shutdown`] takes the loop out of the lock before awaiting its drain.
+#[derive(Clone, Default)]
+pub(crate) struct BackgroundLoopHandle {
+    worker: Arc<std::sync::Mutex<Option<BackgroundLoop>>>,
+}
+
+impl BackgroundLoopHandle {
+    /// Creates a handle with no running loop.
+    pub(crate) fn empty() -> Self {
+        Self::default()
+    }
+
+    /// Spawns `run` under supervision when a Tokio runtime is active, or returns an empty handle
+    /// when called outside a runtime (for example in synchronous test constructors).
+    pub(crate) fn try_spawn<F, Fut>(name: &'static str, run: F) -> Self
+    where
+        F: Fn(watch::Receiver<bool>) -> Fut + Send + 'static,
+        Fut: Future<Output = ()> + Send + 'static,
+    {
+        let handle = Self::empty();
+        handle.spawn_if_idle(name, run);
+        handle
+    }
+
+    /// Starts `run` under supervision if no loop is currently running and a Tokio runtime is
+    /// active. Calling this repeatedly on an already-running handle is a no-op.
+    pub(crate) fn spawn_if_idle<F, Fut>(&self, name: &'static str, run: F)
+    where
+        F: Fn(watch::Receiver<bool>) -> Fut + Send + 'static,
+        Fut: Future<Output = ()> + Send + 'static,
+    {
+        if tokio::runtime::Handle::try_current().is_err() {
+            return;
+        }
+        let mut slot = self.lock_slot();
+        if slot.is_some() {
+            return;
+        }
+        *slot = Some(BackgroundLoop::spawn(name, run));
+    }
+
+    /// Stops the running loop, if any, and waits for it to finish.
+    ///
+    /// The mutex guard is released before awaiting [`BackgroundLoop::shutdown`].
+    pub(crate) async fn shutdown(&self) {
+        let worker = self.lock_slot().take();
+        if let Some(worker) = worker {
+            worker.shutdown().await;
+        }
+    }
+
+    fn lock_slot(&self) -> std::sync::MutexGuard<'_, Option<BackgroundLoop>> {
+        self.worker
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+}
+
+type ShutdownStepFuture<'a> = Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>>;
+
+/// Ordered list of shutdown steps that always drains every registered worker.
+///
+/// Steps run strictly in registration order. When a fallible step returns `Err`, the first error
+/// is recorded and every subsequent step still runs before [`Self::run`] returns `Err`, so a
+/// single drain failure never leaves later workers running while the database closes.
+#[derive(Default)]
+pub(crate) struct ShutdownSequence<'a> {
+    steps: Vec<(&'static str, ShutdownStepFuture<'a>)>,
+}
+
+impl<'a> ShutdownSequence<'a> {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    /// Registers an infallible shutdown step.
+    pub(crate) fn push<Fut>(mut self, name: &'static str, future: Fut) -> Self
+    where
+        Fut: Future<Output = ()> + Send + 'a,
+    {
+        self.steps.push((
+            name,
+            Box::pin(async move {
+                future.await;
+                Ok(())
+            }),
+        ));
+        self
+    }
+
+    /// Registers an infallible shutdown step when `target` is present.
+    pub(crate) fn push_some<T, F, Fut>(self, name: &'static str, target: Option<T>, run: F) -> Self
+    where
+        F: FnOnce(T) -> Fut,
+        Fut: Future<Output = ()> + Send + 'a,
+    {
+        match target {
+            Some(target) => self.push(name, run(target)),
+            None => self,
+        }
+    }
+
+    /// Registers a fallible shutdown step whose failure is recorded without skipping later steps.
+    pub(crate) fn push_fallible<E, Fut>(mut self, name: &'static str, future: Fut) -> Self
+    where
+        E: std::fmt::Display + 'a,
+        Fut: Future<Output = Result<(), E>> + Send + 'a,
+    {
+        self.steps.push((
+            name,
+            Box::pin(async move { future.await.map_err(|error| error.to_string()) }),
+        ));
+        self
+    }
+
+    /// Runs every registered step in order and returns the first error, if any.
+    pub(crate) async fn run(self) -> Result<(), String> {
+        let mut first_error = None;
+        for (name, step) in self.steps {
+            if let Err(error) = step.await {
+                if first_error.is_none() {
+                    first_error = Some(error);
+                } else {
+                    tracing::warn!(
+                        step = name,
+                        %error,
+                        "additional background worker shutdown step failed"
+                    );
+                }
+            }
+        }
+        match first_error {
+            Some(error) => Err(error),
+            None => Ok(()),
         }
     }
 }
@@ -133,7 +275,7 @@ mod tests {
 
     use tokio::sync::Mutex;
 
-    use super::{BackgroundLoop, wait_or_shutdown};
+    use super::{BackgroundLoop, BackgroundLoopHandle, ShutdownSequence, wait_or_shutdown};
 
     #[tokio::test]
     async fn restarting_a_panicking_loop_keeps_it_running() {
@@ -197,5 +339,118 @@ mod tests {
             1,
             "shutdown must not restart the loop"
         );
+    }
+
+    #[tokio::test]
+    async fn handle_spawn_if_idle_is_idempotent_and_shutdown_stops_loop() {
+        let started = Arc::new(AtomicUsize::new(0));
+        let handle = BackgroundLoopHandle::empty();
+        let clone = handle.clone();
+
+        for target in [&handle, &clone] {
+            let started = Arc::clone(&started);
+            target.spawn_if_idle("idempotent_handle", move |mut shutdown| {
+                let started = Arc::clone(&started);
+                async move {
+                    started.fetch_add(1, Ordering::SeqCst);
+                    while !wait_or_shutdown(&mut shutdown, Duration::from_secs(60)).await {}
+                }
+            });
+        }
+
+        for _ in 0..250 {
+            if started.load(Ordering::SeqCst) > 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(
+            started.load(Ordering::SeqCst),
+            1,
+            "spawn_if_idle must only spawn once across clones"
+        );
+
+        tokio::time::timeout(Duration::from_secs(5), clone.shutdown())
+            .await
+            .expect("shutdown must stop the loop promptly");
+        // Calling shutdown again on an already-stopped handle is a safe no-op.
+        handle.shutdown().await;
+    }
+
+    #[test]
+    fn handle_try_spawn_without_runtime_is_empty() {
+        let handle = BackgroundLoopHandle::try_spawn("no_runtime", |_shutdown| async {});
+        assert!(handle.lock_slot().is_none());
+    }
+
+    #[tokio::test]
+    async fn shutdown_sequence_runs_all_steps_in_order_despite_earlier_error() {
+        let order = Arc::new(Mutex::new(Vec::<&'static str>::new()));
+        let record = |label: &'static str| {
+            let order = Arc::clone(&order);
+            async move {
+                order.lock().await.push(label);
+            }
+        };
+
+        let result = ShutdownSequence::new()
+            .push("first", record("first"))
+            .push_some("present", Some("present"), record)
+            .push_some("absent", Option::<&'static str>::None, record)
+            .push_fallible("first_err", {
+                let order = Arc::clone(&order);
+                async move {
+                    order.lock().await.push("first_err");
+                    Err::<(), _>("probe drain failed")
+                }
+            })
+            .push("after_first_err", record("after_first_err"))
+            .push_fallible("second_err", {
+                let order = Arc::clone(&order);
+                async move {
+                    order.lock().await.push("second_err");
+                    Err::<(), _>("later drain failed")
+                }
+            })
+            .push("last", record("last"))
+            .run()
+            .await;
+
+        assert_eq!(result, Err("probe drain failed".to_owned()));
+        assert_eq!(
+            *order.lock().await,
+            vec![
+                "first",
+                "present",
+                "first_err",
+                "after_first_err",
+                "second_err",
+                "last",
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn shutdown_sequence_returns_ok_when_all_steps_succeed() {
+        let order = Arc::new(Mutex::new(Vec::<&'static str>::new()));
+        let result = ShutdownSequence::new()
+            .push("step_1", {
+                let order = Arc::clone(&order);
+                async move {
+                    order.lock().await.push("step_1");
+                }
+            })
+            .push_fallible("step_2", {
+                let order = Arc::clone(&order);
+                async move {
+                    order.lock().await.push("step_2");
+                    Ok::<(), &'static str>(())
+                }
+            })
+            .run()
+            .await;
+
+        assert_eq!(result, Ok(()));
+        assert_eq!(*order.lock().await, vec!["step_1", "step_2"]);
     }
 }

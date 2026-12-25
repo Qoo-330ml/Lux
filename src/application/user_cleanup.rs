@@ -1,8 +1,8 @@
-use std::{path::PathBuf, sync::Arc, time::Duration};
+use std::{path::PathBuf, time::Duration};
 
 use crate::{
     application::{
-        background_loop::{BackgroundLoop, wait_or_shutdown},
+        background_loop::{BackgroundLoopHandle, wait_or_shutdown},
         user_avatars::UserAvatarService,
     },
     domain::ids::UserId,
@@ -48,7 +48,7 @@ async fn purge_expired_user_activity_batch(
 /// shutting it down is a method call on the same instance every clone sees.
 #[derive(Clone)]
 pub(crate) struct UserCleanupWorker {
-    worker: Arc<tokio::sync::Mutex<Option<BackgroundLoop>>>,
+    worker: BackgroundLoopHandle,
 }
 
 impl UserCleanupWorker {
@@ -74,8 +74,8 @@ impl UserCleanupWorker {
         first_delay: Duration,
         interval: Duration,
     ) -> Self {
-        let worker = match tokio::runtime::Handle::try_current() {
-            Ok(_) => Some(BackgroundLoop::spawn("user_cleanup", move |shutdown| {
+        Self {
+            worker: BackgroundLoopHandle::try_spawn("user_cleanup", move |shutdown| {
                 let database = database.clone();
                 let avatars = avatars.clone();
                 let config_dir = config_dir.clone();
@@ -90,20 +90,12 @@ impl UserCleanupWorker {
                     )
                     .await
                 }
-            })),
-            // Without a runtime (checkout-style construction in tests) there is nothing to stop.
-            Err(_) => None,
-        };
-        Self {
-            worker: Arc::new(tokio::sync::Mutex::new(worker)),
+            }),
         }
     }
 
     pub(crate) async fn shutdown(&self) {
-        let worker = self.worker.lock().await.take();
-        if let Some(worker) = worker {
-            worker.shutdown().await;
-        }
+        self.worker.shutdown().await;
     }
 }
 

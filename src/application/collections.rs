@@ -1,9 +1,10 @@
-use std::{sync::Arc, time::Duration};
+use std::time::Duration;
 
-use tokio::{sync::watch, task::JoinHandle};
+use tokio::sync::watch;
 
 use crate::{
     application::{
+        background_loop::{BackgroundLoopHandle, wait_or_shutdown},
         metadata_objects::{MetadataObjectError, MetadataObjectSnapshot, MetadataObjectStore},
         nfo::local_nfo_details_from_cache_json,
         scraper::{
@@ -230,8 +231,7 @@ const GLOBAL_COLLECTION_SYNC_IDLE_FALLBACK: Duration = Duration::from_secs(10);
 
 #[derive(Clone)]
 pub struct GlobalCollectionSyncWorker {
-    shutdown_sender: watch::Sender<bool>,
-    task: Arc<tokio::sync::Mutex<Option<JoinHandle<()>>>>,
+    worker: BackgroundLoopHandle,
 }
 
 const GLOBAL_COLLECTION_SYNC_COALESCE_DELAY: Duration = Duration::from_secs(1);
@@ -261,27 +261,25 @@ impl GlobalCollectionSyncWorker {
         idle_fallback: Duration,
         coalesce_delay: Duration,
     ) -> Self {
-        let (shutdown_sender, shutdown_receiver) = watch::channel(false);
-        let task = tokio::spawn(run_global_collection_sync_worker(
-            database,
-            shutdown_receiver,
-            retry_delay,
-            idle_fallback,
-            coalesce_delay,
-        ));
         Self {
-            shutdown_sender,
-            task: Arc::new(tokio::sync::Mutex::new(Some(task))),
+            worker: BackgroundLoopHandle::try_spawn("global_collection_sync", move |shutdown| {
+                let database = database.clone();
+                async move {
+                    run_global_collection_sync_worker(
+                        database,
+                        shutdown,
+                        retry_delay,
+                        idle_fallback,
+                        coalesce_delay,
+                    )
+                    .await
+                }
+            }),
         }
     }
 
     pub async fn shutdown(&self) {
-        self.shutdown_sender.send_replace(true);
-        if let Some(task) = self.task.lock().await.take()
-            && let Err(error) = task.await
-        {
-            tracing::warn!(%error, "global collection sync worker stopped unexpectedly");
-        }
+        self.worker.shutdown().await;
     }
 }
 
@@ -300,8 +298,7 @@ async fn run_global_collection_sync_worker(
             Ok(reconciled) => reconciled,
             Err(error) => {
                 tracing::warn!(%error, "failed to reconcile pending movie NFO collection identities; will retry");
-                if wait_for_global_collection_sync_retry(&mut shutdown_receiver, retry_delay).await
-                {
+                if wait_or_shutdown(&mut shutdown_receiver, retry_delay).await {
                     return;
                 }
                 continue;
@@ -314,8 +311,7 @@ async fn run_global_collection_sync_worker(
             Ok(pending) => pending,
             Err(error) => {
                 tracing::warn!(%error, "failed to load global collection sync jobs; will retry");
-                if wait_for_global_collection_sync_retry(&mut shutdown_receiver, retry_delay).await
-                {
+                if wait_or_shutdown(&mut shutdown_receiver, retry_delay).await {
                     return;
                 }
                 continue;
@@ -357,9 +353,7 @@ async fn run_global_collection_sync_worker(
                 break;
             }
         }
-        if failed
-            && wait_for_global_collection_sync_retry(&mut shutdown_receiver, retry_delay).await
-        {
+        if failed && wait_or_shutdown(&mut shutdown_receiver, retry_delay).await {
             return;
         }
         // A queued batch was processed: loop again immediately so a backlog drains continuously.
@@ -468,23 +462,9 @@ async fn wait_for_global_collection_sync_work(
         }
     };
     if signalled && !coalesce_delay.is_zero() {
-        return wait_for_global_collection_sync_retry(shutdown_receiver, coalesce_delay).await;
+        return wait_or_shutdown(shutdown_receiver, coalesce_delay).await;
     }
     false
-}
-
-/// Waits `delay` before retrying a failed attempt; write signals do not shorten it.
-async fn wait_for_global_collection_sync_retry(
-    shutdown_receiver: &mut watch::Receiver<bool>,
-    delay: Duration,
-) -> bool {
-    if *shutdown_receiver.borrow() {
-        return true;
-    }
-    tokio::select! {
-        () = tokio::time::sleep(delay) => false,
-        changed = shutdown_receiver.changed() => changed.is_err() || *shutdown_receiver.borrow(),
-    }
 }
 
 #[cfg(test)]
