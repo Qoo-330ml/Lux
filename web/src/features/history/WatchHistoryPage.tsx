@@ -1,12 +1,14 @@
+import "../library/libraries-and-favorites.css";
 import "./watch-history.css";
 import { useState } from "react";
 import { Link } from "react-router-dom";
 import { useQuery } from "@tanstack/react-query";
-import { Check, Play } from "lucide-react";
+import { Check, Clock, Play } from "lucide-react";
 import { api } from "../../lib/api/client";
 import { queryKeys } from "../../lib/api/query-keys";
 import type { MediaItem } from "../../lib/api/types";
 import { BrowsePageHeader } from "../../components/layout/BrowsePageHeader";
+import { LuxButton } from "../../components/ui";
 import { MediaPlaceholder, imageUrl, playbackProgress, remainingRuntimeLabel } from "../../lib/media/display";
 import {
   groupWatchHistoryByDay,
@@ -28,7 +30,19 @@ export function WatchHistoryPage() {
   });
 
   if (history.isPending) return <WatchHistoryLoadingState />;
-  if (history.error) return <section className="lux-page-state"><h1>观看历史加载失败</h1><p>{history.error.message}</p></section>;
+  if (history.error) {
+    return (
+      <section className="lux-page lux-page-narrow">
+        <BrowsePageHeader title="观看历史" />
+        <div className="lux-browse-empty-stage" role="alert">
+          <div className="lux-browse-empty-icon" aria-hidden="true"><Clock size={24} /></div>
+          <h2>观看历史加载失败</h2>
+          <p>{history.error.message}</p>
+          <LuxButton tone="secondary" type="button" onClick={() => void history.refetch()}>重试</LuxButton>
+        </div>
+      </section>
+    );
+  }
 
   const items = history.data.items ?? [];
   const total = history.data.total ?? 0;
@@ -94,7 +108,12 @@ export function WatchHistoryPage() {
           })}
         </div>
       ) : (
-        <div className="lux-empty-card"><span>还没有观看记录。</span><Link to="/libraries">去媒体库看看</Link></div>
+        <div className="lux-browse-empty-stage">
+          <div className="lux-browse-empty-icon" aria-hidden="true"><Clock size={24} /></div>
+          <h2>还没有观看记录。</h2>
+          <p>播放过的电影与剧集会自动按观看日期整理在这里，方便随时续播。</p>
+          <Link className="lux-browse-empty-cta" to="/libraries">去媒体库看看</Link>
+        </div>
       )}
       {total > 0 ? (
         <nav className="lux-history-pagination" aria-label="观看历史分页">

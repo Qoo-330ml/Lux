@@ -15,7 +15,7 @@
   gap: 6px;
   min-height: 34px;
   padding: 0 13px;
-  border: 1px solid var(--lux-line-soft);
+  border: 1px solid var(--lux-hairline);
   border-radius: 999px;
   color: var(--lux-muted);
   background: var(--lux-surface-tint);
@@ -54,7 +54,7 @@
 .lux-favorites-sort-select {
   min-height: 34px;
   padding: 0 28px 0 13px;
-  border: 1px solid var(--lux-line-soft);
+  border: 1px solid var(--lux-hairline);
   border-radius: 999px;
   color: var(--lux-muted);
   background: var(--lux-surface-tint);
@@ -91,8 +91,8 @@
 }
 
 .lux-libraries-gallery .lux-library-card-gallery .lux-library-card-cover {
-  border-radius: 12px;
-  border-color: var(--lux-line-soft);
+  border-radius: var(--lux-radius-md);
+  border-color: var(--lux-hairline);
   box-shadow: 0 14px 32px rgba(0, 0, 0, 0.3);
   transition: border-color 0.24s ease, box-shadow 0.24s ease;
 }
@@ -186,6 +186,7 @@
 }
 
 .lux-libraries-gallery .lux-library-card-gallery strong {
+  font-family: var(--lux-media-title-font-family);
   font-size: 0.94rem;
   font-weight: 600;
   letter-spacing: -0.015em;
@@ -314,8 +315,8 @@
   gap: 12px;
   margin-top: 16px;
   padding: 60px 24px;
-  border: 1px solid var(--lux-line-soft);
-  border-radius: 20px;
+  border: 1px solid var(--lux-hairline);
+  border-radius: var(--lux-radius-lg);
   background: radial-gradient(circle at 50% 0%, color-mix(in srgb, var(--lux-accent) 8%, transparent), transparent 60%),
     var(--lux-surface-tint);
   text-align: center;

@@ -20,7 +20,8 @@
 .lux-history-day-title {
   margin: 0;
   color: var(--lux-text);
-  font-size: .94rem;
+  font-family: var(--lux-editorial-font-family);
+  font-size: 1.08rem;
   font-weight: 650;
   letter-spacing: -.015em;
   white-space: nowrap;
@@ -30,7 +31,7 @@
   display: inline-flex;
   align-items: center;
   padding: 2px 8px;
-  border: 1px solid var(--lux-line-soft);
+  border: 1px solid var(--lux-hairline);
   border-radius: 999px;
   color: var(--lux-subtle);
   background: var(--lux-surface-tint);
@@ -43,13 +44,13 @@
 .lux-history-day-rule {
   flex: 1 1 auto;
   height: 1px;
-  background: linear-gradient(90deg, var(--lux-line-soft), transparent);
+  background: linear-gradient(90deg, var(--lux-hairline), transparent);
 }
 
 .lux-history-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(165px, 1fr));
-  gap: 26px 16px;
+  grid-template-columns: repeat(auto-fill, minmax(168px, 1fr));
+  gap: 28px 18px;
   margin: 0;
   padding: 0;
   list-style: none;
@@ -66,9 +67,9 @@
   position: relative;
   aspect-ratio: 2 / 3;
   overflow: hidden;
-  border-radius: 10px;
+  border-radius: var(--lux-radius-md);
   background: #1b1b20;
-  box-shadow: 0 10px 25px rgba(0, 0, 0, .26);
+  box-shadow: 0 10px 26px rgba(0, 0, 0, .26), inset 0 0 0 1px var(--lux-hairline);
   transition: transform .26s var(--lux-ease), box-shadow .26s var(--lux-ease);
 }
 
@@ -236,6 +237,7 @@
   min-width: 0;
   overflow: hidden;
   color: var(--lux-text);
+  font-family: var(--lux-media-title-font-family);
   font-size: .88rem;
   font-weight: 600;
   text-overflow: ellipsis;
@@ -270,7 +272,7 @@
   gap: 12px;
   margin-top: 32px;
   padding-top: 18px;
-  border-top: 1px solid var(--lux-line-soft);
+  border-top: 1px solid var(--lux-hairline);
   color: var(--lux-subtle);
   font-size: .78rem;
   font-variant-numeric: tabular-nums;

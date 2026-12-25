@@ -87,7 +87,7 @@
   .lux-page { width: 92%; }
   .lux-page-heading { margin-bottom: 20px; }
   .lux-page-heading h1 { font-size: 2rem; }
-  .lux-browse-head-wrap { margin-bottom: 18px; }
+  .lux-browse-head-wrap { margin-bottom: 18px; padding-bottom: 14px; }
   .lux-browse-header { align-items: flex-start; gap: 10px; }
   .lux-browse-controls { width: 100%; gap: 8px; }
   .lux-sort-combo, .lux-browse-pill { min-height: var(--lux-button-height-touch); }
