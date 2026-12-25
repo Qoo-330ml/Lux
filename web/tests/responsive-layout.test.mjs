@@ -19,11 +19,11 @@ function rule(selector) {
 
 test("primary page surfaces use viewport-relative widths on large displays", () => {
   assert.match(rule(".lux-home-content"), /width:\s*min\(1360px,\s*94%\)/);
+  assert.match(rule(".lux-detail-content"), /width:\s*min\(1360px,\s*94%\)/);
 
   for (const selector of [
     ".lux-page",
     ".lux-page-narrow",
-    ".lux-detail-content",
     ".lux-admin-layout",
   ]) {
     assert.match(rule(selector), responsiveWidth, selector);
@@ -76,7 +76,6 @@ test("large-display page surfaces do not keep fixed pixel width caps", () => {
   for (const selector of [
     ".lux-page",
     ".lux-page-narrow",
-    ".lux-detail-content",
     ".lux-player-topbar",
     ".lux-player-frame",
     ".lux-admin-layout",
@@ -138,7 +137,7 @@ test("person details reserve top page clearance below the fixed header on deskto
   const mobileStyles = mediaStyles("@media (max-width: 700px)");
   const personRule = mobileStyles.match(/\.lux-person-detail-page\s*\{([^}]*)\}/)?.[1] ?? "";
 
-  assert.match(basePersonRule, /padding:\s*var\(--lux-page-top\)\s+0\s+84px/);
+  assert.match(basePersonRule, /padding:\s*var\(--lux-page-top\)\s+0\s+92px/);
   assert.match(personRule, /width:\s*92%/);
   assert.match(personRule, /box-sizing:\s*border-box/);
   assert.doesNotMatch(personRule, /padding-top:\s*0/);

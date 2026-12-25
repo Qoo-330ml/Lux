@@ -109,13 +109,14 @@ describe("light theme contrast", () => {
 
   it("uses a pale mobile detail header mask with dark controls", () => {
     const mask = lightThemeRule(".lux-detail-mobile-header::before");
-    expect(mask).toContain("rgba(244,243,241");
+    expect(mask).toContain("rgba(255,255,255");
     expect(mask).not.toContain("rgba(5,5,6");
+    expect(mask).not.toContain("rgba(0,0,0");
     expect(lightThemeRule(".lux-detail-mobile-brand")).toContain("color: var(--lux-text)");
     expect(lightThemeRule(".lux-detail-mobile-back")).toContain("color: var(--lux-text)");
-    expect(lightThemeRule(".lux-detail-mobile-back")).toContain("background: rgba(255,255,255");
+    expect(lightThemeRule(".lux-detail-mobile-back")).toContain("background: var(--lux-glass-surface-strong)");
     expect(lightThemeRule(".lux-detail-mobile-header .lux-media-actions-trigger")).toContain("color: var(--lux-text)");
-    expect(lightThemeRule(".lux-detail-mobile-header .lux-media-actions-trigger")).toContain("background: rgba(255,255,255");
+    expect(lightThemeRule(".lux-detail-mobile-header .lux-media-actions-trigger")).toContain("background: var(--lux-glass-surface-strong)");
   });
 
   it("uses light surfaces and readable controls in media editor dialogs", () => {
@@ -249,8 +250,8 @@ describe("light theme contrast", () => {
 
   it("keeps the media detail page light and readable", () => {
     expect(lightThemeRule(".lux-detail-page")).toContain("background: var(--lux-bg)");
-    expect(lightThemeRule(".lux-detail-tint-bg")).toContain("var(--lux-hero-tint-top, #f4f3f1)");
-    expect(lightThemeRule(".lux-detail-overlay")).toContain("var(--lux-hero-tint-top, #f4f3f1)");
+    expect(lightThemeRule(".lux-detail-tint-bg")).toContain("var(--lux-hero-tint-top, #ffffff)");
+    expect(lightThemeRule(".lux-detail-overlay")).toContain("var(--lux-hero-tint-top, #ffffff)");
     expect(lightThemeRule(".lux-detail-overlay")).not.toContain("rgba(5,5,6");
     expect(lightThemeRule(".lux-detail-copy h1")).toContain("color: var(--lux-text)");
     expect(lightThemeRule(".lux-detail-overview")).toContain("color: var(--lux-muted)");
@@ -261,10 +262,10 @@ describe("light theme contrast", () => {
     expect(lightThemeRule('.lux-select-option[aria-selected="true"]')).toContain("color: var(--lux-text)");
     expect(lightThemeRule(".lux-media-info-row")).toContain("background: rgba(255,255,255");
     expect(lightThemeRule(".lux-media-info-row > strong")).toContain("color: var(--lux-text)");
-    expect(lightThemeRule(".lux-media-file-facts")).toContain("background: rgba(255,255,255,.22)");
-    expect(lightThemeRule(".lux-media-file-facts")).toContain("backdrop-filter: blur(12px)");
-    expect(lightThemeRule(".lux-media-stream-card")).toContain("background: rgba(255,255,255,.22)");
-    expect(lightThemeRule(".lux-media-stream-card")).toContain("backdrop-filter: blur(12px)");
+    expect(lightThemeRule(".lux-media-file-facts")).toContain("background: var(--lux-glass-surface)");
+    expect(lightThemeRule(".lux-media-file-facts")).toContain("backdrop-filter: blur(20px)");
+    expect(lightThemeRule(".lux-media-stream-card")).toContain("background: var(--lux-glass-surface)");
+    expect(lightThemeRule(".lux-media-stream-card")).toContain("backdrop-filter: blur(20px)");
     expect(lightThemeRule(".lux-media-stream-heading h3")).toContain("color: var(--lux-text)");
     expect(lightThemeRule(".lux-season-tab.is-active")).toContain("color: var(--lux-text)");
     expect(lightThemeRule(".lux-episode-link")).toContain("background: rgba(255,255,255");
@@ -273,9 +274,9 @@ describe("light theme contrast", () => {
   it("keeps detail metadata and technical source readable in light mode", () => {
     expect(lightThemeRule(".lux-media-nfo-media-heading h3")).toContain("color: var(--lux-text)");
     expect(lightThemeRule(".lux-media-nfo-rating-val strong")).toContain("color: var(--lux-text)");
-    expect(lightThemeRule(".lux-media-nfo-grid .lux-media-nfo-row")).toContain("background: rgba(28,28,34");
-    expect(lightThemeRule(".lux-badge-accent")).toContain("color: var(--lux-muted)");
-    expect(lightThemeRule(".lux-media-nfo-collection-card")).toContain("background: rgba(28,28,34");
+    expect(lightThemeRule(".lux-media-nfo-grid .lux-media-nfo-row")).toContain("background: var(--lux-glass-surface)");
+    expect(lightThemeRule(".lux-badge-accent")).toContain("color: var(--lux-text)");
+    expect(lightThemeRule(".lux-media-nfo-collection-card")).toContain("background: var(--lux-glass-surface)");
     expect(lightThemeRule(".lux-media-nfo-collection-card .lux-collection-name")).toContain("color: var(--lux-text)");
     expect(lightThemeRule(".lux-media-nfo-provider-badge strong")).toContain("color: var(--lux-text)");
     expect(lightThemeRule(".lux-media-address-value")).toContain("color: var(--lux-text)");
@@ -325,8 +326,8 @@ describe("light theme contrast", () => {
       ".lux-media-nfo-provider-badge",
     ];
     for (const family of families) {
-      expect(lightThemeRule(family), `${family} needs its own light pill surface`).toContain(
-        "background: rgba(28,28,34",
+      expect(lightThemeRule(family), `${family} needs its own light pill surface`).toMatch(
+        /background:\s*(?:var\(--lux-glass-surface\)|rgba\(28,28,34)/,
       );
     }
   });

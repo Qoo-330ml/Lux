@@ -6,6 +6,8 @@ import { QueryClient, QueryClientProvider, notifyManager } from "@tanstack/react
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { MemoryRouter, Route, Routes } from "react-router-dom";
 import { MediaDetailPage } from "../src/features/detail/MediaDetailPage";
+import { CollectionDetailPage } from "../src/features/detail/CollectionDetailPage";
+import { PersonDetailPage } from "../src/features/detail/PersonDetailPage";
 import { api } from "../src/lib/api/client";
 import { posterUrlWithFallback } from "../src/lib/media/display";
 import {
@@ -118,5 +120,114 @@ describe("MediaDetailPage Poster Tint Bleed", () => {
     const expectedDark = resolvePosterTintPalette(undefined, "dark");
     expect(page?.style.getPropertyValue("--lux-hero-tint-top")).toBe(rgbToHex(expectedDark.top));
     expect(page?.style.getPropertyValue("--lux-hero-tint-bottom")).toBe(rgbToHex(expectedDark.bottom));
+  });
+
+  it("applies Poster Tint Bleed to CollectionDetailPage in dark and light modes", async () => {
+    const collectionItem: MediaItem = {
+      id: "collection-tint-1",
+      title: "星际穿越合集",
+      itemType: "BOX_SET",
+      imageTags: { poster: "cp1", fanart: "cf1" },
+      memberCount: 2,
+      playedMemberCount: 1,
+    };
+    const posterUrl = posterUrlWithFallback(collectionItem)!;
+    const sampledTint: LuxRgb = { r: 78, g: 132, b: 196 };
+    rememberPosterTint(posterUrl, sampledTint);
+    vi.spyOn(api, "collection").mockResolvedValue({
+      collection: collectionItem,
+      members: [],
+    });
+
+    if (root) act(() => root?.unmount());
+    container?.remove();
+    const rendered = document.createElement("div");
+    container = rendered;
+    document.body.append(rendered);
+    root = createRoot(rendered);
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+
+    await act(async () => {
+      root?.render(
+        <QueryClientProvider client={queryClient}>
+          <MemoryRouter initialEntries={["/collections/collection-tint-1"]}>
+            <Routes>
+              <Route path="collections/:collectionId" element={<CollectionDetailPage />} />
+            </Routes>
+          </MemoryRouter>
+        </QueryClientProvider>,
+      );
+    });
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+
+    const page = rendered.querySelector<HTMLElement>(".lux-collection-detail");
+    expect(page).not.toBeNull();
+    expect(page?.querySelector(".lux-detail-tint-bg")).not.toBeNull();
+
+    const expectedDark = resolvePosterTintPalette(sampledTint, "dark");
+    expect(page?.style.getPropertyValue("--lux-hero-tint-top")).toBe(rgbToHex(expectedDark.top));
+    expect(page?.style.getPropertyValue("--lux-hero-tint-bottom")).toBe(rgbToHex(expectedDark.bottom));
+
+    await act(async () => {
+      document.documentElement.dataset.luxTheme = "light";
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+
+    const expectedLight = resolvePosterTintPalette(sampledTint, "light");
+    expect(page?.style.getPropertyValue("--lux-hero-tint-top")).toBe(rgbToHex(expectedLight.top));
+    expect(page?.style.getPropertyValue("--lux-hero-tint-bottom")).toBe(rgbToHex(expectedLight.bottom));
+  });
+
+  it("applies Portrait Tint Bleed to PersonDetailPage in dark and light modes", async () => {
+    const portraitUrl = "/api/v1/people/person-tint-1/image";
+    const person = {
+      id: "person-tint-1",
+      name: "丹尼斯·维伦纽瓦",
+      imageUrl: portraitUrl,
+    };
+    const sampledTint: LuxRgb = { r: 168, g: 98, b: 72 };
+    rememberPosterTint(portraitUrl, sampledTint);
+    vi.spyOn(api, "person").mockResolvedValue(person as never);
+    vi.spyOn(api, "personItems").mockResolvedValue({ items: [], total: 0, page: 1, pageSize: 40 });
+
+    if (root) act(() => root?.unmount());
+    container?.remove();
+    const rendered = document.createElement("div");
+    container = rendered;
+    document.body.append(rendered);
+    root = createRoot(rendered);
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+
+    await act(async () => {
+      root?.render(
+        <QueryClientProvider client={queryClient}>
+          <MemoryRouter initialEntries={["/people/person-tint-1"]}>
+            <Routes>
+              <Route path="people/:personId" element={<PersonDetailPage />} />
+            </Routes>
+          </MemoryRouter>
+        </QueryClientProvider>,
+      );
+    });
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+
+    const page = rendered.querySelector<HTMLElement>(".lux-person-detail-page");
+    expect(page).not.toBeNull();
+    const expectedDark = resolvePosterTintPalette(sampledTint, "dark");
+    expect(page?.style.getPropertyValue("--lux-hero-tint-top")).toBe(rgbToHex(expectedDark.top));
+    expect(page?.style.getPropertyValue("--lux-hero-tint-bottom")).toBe(rgbToHex(expectedDark.bottom));
+
+    await act(async () => {
+      document.documentElement.dataset.luxTheme = "light";
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+
+    const expectedLight = resolvePosterTintPalette(sampledTint, "light");
+    expect(page?.style.getPropertyValue("--lux-hero-tint-top")).toBe(rgbToHex(expectedLight.top));
+    expect(page?.style.getPropertyValue("--lux-hero-tint-bottom")).toBe(rgbToHex(expectedLight.bottom));
   });
 });

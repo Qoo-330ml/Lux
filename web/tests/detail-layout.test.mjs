@@ -58,9 +58,9 @@ test("mobile detail poster fades broadly into the tinted content surface", () =>
   const posterFadeRule = mobileStyles.match(/\.lux-detail-poster::after\s*\{([^}]*)\}/)?.[1] ?? "";
 
   assert.match(posterFadeRule, /transparent\s+18%/);
-  assert.match(posterFadeRule, /var\(--lux-hero-tint-top,\s*#08080a\)\s+10%,\s*transparent\)\s+46%/);
-  assert.match(posterFadeRule, /var\(--lux-hero-tint-top,\s*#08080a\)\s+52%,\s*transparent\)\s+72%/);
-  assert.match(posterFadeRule, /var\(--lux-hero-tint-top,\s*#08080a\)\s+100%/);
+  assert.match(posterFadeRule, /var\(--lux-hero-tint-top,\s*#000000\)\s+10%,\s*transparent\)\s+46%/);
+  assert.match(posterFadeRule, /var\(--lux-hero-tint-top,\s*#000000\)\s+52%,\s*transparent\)\s+72%/);
+  assert.match(posterFadeRule, /var\(--lux-hero-tint-top,\s*#000000\)\s+100%/);
 });
 
 test("mobile detail identity pulls above the poster edge", () => {
@@ -94,7 +94,7 @@ test("mobile detail header keeps the desktop shadow and fade above its controls"
 
   assert.match(mobileHeaderRule, /isolation:\s*isolate/);
   assert.match(mobileFadeRule, /top:\s*calc\(-14px\s*-\s*env\(safe-area-inset-top\)\)/);
-  assert.match(mobileFadeRule, /background:\s*linear-gradient\(180deg, rgba\(5,5,6,\.88\) 0%/);
+  assert.match(mobileFadeRule, /background:\s*linear-gradient\(180deg, rgba\(0,0,0,\.86\) 0%/);
   assert.match(mobileFadeRule, /backdrop-filter:\s*blur\(18px\)/);
   assert.match(mobileFadeRule, /mask-image:\s*linear-gradient\(180deg, #000 0%/);
   assert.match(mobileFadeRule, /-webkit-mask-image:\s*linear-gradient\(180deg, #000 0%/);
@@ -109,8 +109,8 @@ test("detail grid fills the container so left and right outer spacing match", ()
   const detailGridRule = stylesheet.match(/\.lux-detail-grid\s*\{([^}]*)\}/)?.[1] ?? "";
   const episodeGridRule = stylesheet.match(/\.lux-detail-page-episode \.lux-detail-grid\s*\{([^}]*)\}/)?.[1] ?? "";
 
-  assert.match(detailGridRule, /grid-template-columns:\s*250px\s+minmax\(0,\s*1fr\)/);
-  assert.match(episodeGridRule, /grid-template-columns:\s*minmax\(320px,\s*420px\)\s+minmax\(0,\s*1fr\)/);
+  assert.match(detailGridRule, /grid-template-columns:\s*264px\s+minmax\(0,\s*1fr\)/);
+  assert.match(episodeGridRule, /grid-template-columns:\s*minmax\(320px,\s*430px\)\s+minmax\(0,\s*1fr\)/);
 });
 
 test("active React pages do not render global back controls", () => {
@@ -123,11 +123,11 @@ test("active React pages do not render global back controls", () => {
   assert.doesNotMatch(sources, /className="lux-detail-back"|lux-player-topbar[^\n]*返回媒体详情|className="lux-admin-back"/);
 });
 
-test("detail page uses a compact title and a three-line expandable overview", () => {
+test("detail page uses an editorial title and a three-line expandable overview", () => {
   const stylesheet = allStyles;
 
-  assert.match(stylesheet, /\.lux-detail-copy h1\s*\{[^}]*font-size:\s*28px/);
-  assert.match(stylesheet, /\.lux-detail-overview-text\s*\{[^}]*max-height:\s*calc\(1\.7em\s*\*\s*3\)/);
+  assert.match(stylesheet, /\.lux-detail-title-row h1\s*\{[^}]*font-size:\s*clamp\(1\.9rem,\s*3vw,\s*2\.65rem\)/);
+  assert.match(stylesheet, /\.lux-detail-overview-text\s*\{[^}]*max-height:\s*calc\(1\.72em\s*\*\s*3\)/);
   assert.match(stylesheet, /\.lux-detail-overview-more\.is-underlined\s*\{[^}]*text-decoration:\s*underline/);
 });
 
@@ -147,7 +147,7 @@ test("media stream cards keep a compact width on wide detail pages", () => {
   assert.match(streamGridRule, /display:\s*flex/);
   assert.match(streamGridRule, /flex-wrap:\s*nowrap/);
   assert.match(scrollViewportRule, /overflow-x:\s*auto/);
-  assert.match(streamCardRule, /flex:\s*0\s*0\s*260px/);
+  assert.match(streamCardRule, /flex:\s*0\s*0\s*272px/);
 });
 
 test("shared horizontal rails hide native scrollbars while preserving horizontal scrolling", () => {
@@ -206,11 +206,11 @@ test("media metadata uses an unframed surface with compact spacing", () => {
   assert.match(secondaryRule, /padding:\s*4px 0 0/);
   assert.doesNotMatch(linksRule, /border-top/);
   assert.match(linksRule, /padding:\s*0/);
-  assert.match(taglineRule, /font-size:\s*1rem/);
-  assert.match(taglineRule, /font-family:\s*var\(--lux-editorial-font-family\)/);
+  assert.match(taglineRule, /font-size:\s*1\.02rem/);
+  assert.match(taglineRule, /font-style:\s*italic/);
   assert.doesNotMatch(component, /lux-media-nfo-tagline[^\"]*text-xs/);
-  assert.match(lightOverlayRule, /var\(--lux-hero-tint-top,\s*#f4f3f1\)\s+94%/);
-  assert.match(lightOverlayRule, /var\(--lux-hero-tint-top,\s*#f4f3f1\)\s+0%/);
+  assert.match(lightOverlayRule, /var\(--lux-hero-tint-top,\s*#ffffff\)\s+94%/);
+  assert.match(lightOverlayRule, /var\(--lux-hero-tint-top,\s*#ffffff\)\s+0%/);
 });
 
 test("media file address and summary share one surface with an unboxed toggle", () => {
@@ -347,7 +347,7 @@ test("series seasons sit between cast and stills with a gap before more informat
 
   assert.match(source, /className="lux-detail-series-seasons"/);
   assert.match(desktopSeasonRule, /order:\s*2/);
-  assert.match(desktopNfoRule, /margin-top:\s*32px/);
+  assert.match(desktopNfoRule, /margin-top:\s*44px/);
   assert.match(mobileSeasonRule, /order:\s*3/);
   assert.match(mobileNfoRule, /margin-top:\s*32px/);
 });
@@ -441,14 +441,14 @@ test("mobile detail lower sections reuse the page gutter", () => {
   assert.match(sectionRule, /margin-inline:\s*auto/);
 });
 
-test("detail section headings share the same type scale", () => {
+test("detail section headings share the same editorial type scale", () => {
   const stylesheet = allStyles;
   const headingRule = stylesheet.match(/\.lux-detail-page \.lux-media-cast-heading h2,\s*\.lux-detail-page \.lux-media-stills-heading h2,\s*\.lux-detail-page \.lux-section-heading h2,\s*\.lux-detail-page \.lux-media-nfo-heading h2,\s*\.lux-detail-page \.lux-media-nfo-media-heading h3\s*\{([^}]*)\}/)?.[1] ?? "";
 
   assert.ok(headingRule, "cast, stills, detail sections, more information, and media file headings share one rule");
-  assert.match(headingRule, /font-size:\s*1\.15rem/);
-  assert.match(headingRule, /font-weight:\s*700/);
-  assert.match(headingRule, /letter-spacing:\s*\.02em/);
+  assert.match(headingRule, /font-size:\s*clamp\(1\.26rem,\s*1\.55vw,\s*1\.48rem\)/);
+  assert.match(headingRule, /font-weight:\s*720/);
+  assert.match(headingRule, /letter-spacing:\s*-\.028em/);
 });
 
 test("detail backdrop keeps the natural image height and fades into the page color", () => {
@@ -464,5 +464,5 @@ test("detail backdrop keeps the natural image height and fades into the page col
   assert.match(backdropRule, /height:\s*auto/);
   assert.doesNotMatch(backdropRule, /object-fit|inset:\s*0|blur\(|opacity:|brightness\(/);
   assert.match(overlayRule, /inset:\s*0/);
-  assert.match(overlayRule, /#08080a/);
+  assert.match(overlayRule, /#000000/);
 });

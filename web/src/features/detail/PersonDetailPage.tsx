@@ -1,11 +1,19 @@
 import "./detail.css";
 import { ArrowLeft, Heart, LayoutGrid, ListTree, Star, UserRound } from "lucide-react";
-import { type FormEvent, useEffect, useMemo, useRef, useState } from "react";
+import { type CSSProperties, type FormEvent, useEffect, useMemo, useRef, useState } from "react";
 import { useNavigate, useParams } from "react-router-dom";
 import { useInfiniteQuery, useQuery, useQueryClient } from "@tanstack/react-query";
 import { api } from "../../lib/api/client";
 import { queryKeys } from "../../lib/api/query-keys";
 import type { LuxUser, PersonDetail } from "../../lib/api/types";
+import {
+  cachedPosterTint,
+  resolvePosterTintPalette,
+  rgbToHex,
+  sampleImageElementTint,
+  useDocumentTheme,
+  type LuxRgb,
+} from "../../lib/media/poster-tint";
 import { MediaCard, mediaTypeLabel } from "../home/media";
 import { LuxButton, LuxTextField } from "../../components/ui";
 import {
@@ -70,6 +78,20 @@ export function PersonDetailPage({ user }: PersonDetailPageProps) {
   const [worksView, setWorksView] = useState<PersonWorksView>("grid");
   const [worksSort, setWorksSort] = useState<PersonWorksSort>("year");
   const dossierDialogRef = useRef<HTMLDialogElement>(null);
+  const portraitRef = useRef<HTMLImageElement>(null);
+  const theme = useDocumentTheme();
+  const [tintState, setTintState] = useState<{ personId: string; tint?: LuxRgb }>(() => ({
+    personId,
+  }));
+  const personTint = tintState.personId === personId ? tintState.tint : undefined;
+  const personTintStyle = useMemo(() => {
+    const palette = resolvePosterTintPalette(personTint, theme);
+    return {
+      "--lux-hero-tint-top": rgbToHex(palette.top),
+      "--lux-hero-tint-bottom": rgbToHex(palette.bottom),
+      "--lux-hero-tint-glow": rgbToHex(palette.glow),
+    } as CSSProperties;
+  }, [personTint, theme]);
 
   useEffect(() => {
     setImageFailed(false);
@@ -78,6 +100,20 @@ export function PersonDetailPage({ user }: PersonDetailPageProps) {
     setWorksView("grid");
     setWorksSort("year");
   }, [personId]);
+
+  const portraitUrl = person.data?.imageUrl;
+  useEffect(() => {
+    if (!portraitUrl || imageFailed) return;
+    const cached = cachedPosterTint(portraitUrl);
+    if (cached !== undefined) {
+      setTintState({ personId, tint: cached });
+      return;
+    }
+    const element = portraitRef.current;
+    if (element && element.complete && element.naturalWidth > 0) {
+      setTintState({ personId, tint: sampleImageElementTint(element, portraitUrl) });
+    }
+  }, [imageFailed, personId, portraitUrl]);
 
   const workItems = useMemo(
     () => works.data?.pages.flatMap((page) => page.items ?? []) ?? [],
@@ -112,7 +148,19 @@ export function PersonDetailPage({ user }: PersonDetailPageProps) {
 
   const detail = person.data;
   const image = detail.imageUrl && !imageFailed ? (
-    <img key={detail.id} className="lux-person-detail-photo" src={detail.imageUrl} alt={`${detail.name} 照片`} onError={() => setImageFailed(true)} />
+    <img
+      ref={portraitRef}
+      key={detail.id}
+      className="lux-person-detail-photo"
+      src={detail.imageUrl}
+      alt={`${detail.name} 照片`}
+      onLoad={(event) => {
+        if (detail.imageUrl) {
+          setTintState({ personId, tint: sampleImageElementTint(event.currentTarget, detail.imageUrl) });
+        }
+      }}
+      onError={() => setImageFailed(true)}
+    />
   ) : (
     <div className="lux-person-detail-placeholder" role="img" aria-label={`${detail.name} 暂无照片`}><UserRound size={44} strokeWidth={1.35} /></div>
   );
@@ -213,7 +261,7 @@ export function PersonDetailPage({ user }: PersonDetailPageProps) {
   }
 
   return (
-    <article className="lux-person-detail-page">
+    <article className="lux-person-detail-page" style={personTintStyle}>
       <div className="lux-person-aura" aria-hidden="true" />
       <button className="lux-person-back" type="button" onClick={() => navigate(-1)}><ArrowLeft size={16} aria-hidden="true" /> 返回</button>
 

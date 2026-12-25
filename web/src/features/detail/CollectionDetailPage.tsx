@@ -1,12 +1,18 @@
 import "./detail.css";
 import { useInfiniteQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { ArrowLeft, Check, ChevronRight, Layers, Play, Sparkles, Star, X } from "lucide-react";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
 import { Link, useNavigate, useParams } from "react-router-dom";
 import { api } from "../../lib/api/client";
 import { queryKeys } from "../../lib/api/query-keys";
 import { GLOBAL_COLLECTION_LIBRARY_ID, type CollectionMember, type CollectionSourceCopy, type CollectionSourceVersion } from "../../lib/api/types";
 import { mediaTitle, MediaPlaceholder } from "../../lib/media/display";
+import {
+  resolvePosterTintPalette,
+  rgbToHex,
+  useDocumentTheme,
+  type LuxRgb,
+} from "../../lib/media/poster-tint";
 import { MediaCardCopy, MediaCardVisual } from "../home/media-card-visual";
 import { MediaDetailArtwork } from "./MediaDetailHero";
 import { LuxButton } from "../../components/ui";
@@ -25,6 +31,25 @@ export function CollectionDetailPage() {
   const { collectionId = "" } = useParams();
   const [choosingMemberId, setChoosingMemberId] = useState<string>();
   const [order, setOrder] = useState<CollectionOrder>("asc");
+  const theme = useDocumentTheme();
+  const [tintState, setTintState] = useState<{ collectionId: string; tint?: LuxRgb }>(() => ({
+    collectionId,
+  }));
+  const collectionTint = tintState.collectionId === collectionId ? tintState.tint : undefined;
+  const handleCollectionTintChange = useCallback(
+    (tint: LuxRgb | undefined) => {
+      setTintState({ collectionId, tint });
+    },
+    [collectionId],
+  );
+  const collectionTintStyle = useMemo(() => {
+    const palette = resolvePosterTintPalette(collectionTint, theme);
+    return {
+      "--lux-hero-tint-top": rgbToHex(palette.top),
+      "--lux-hero-tint-bottom": rgbToHex(palette.bottom),
+      "--lux-hero-tint-glow": rgbToHex(palette.glow),
+    } as CSSProperties;
+  }, [collectionTint, theme]);
   const collectionQuery = useInfiniteQuery({
     queryKey: queryKeys.collection(collectionId),
     queryFn: ({ pageParam }) => api.collection(collectionId, pageParam, COLLECTION_PAGE_SIZE),
@@ -86,14 +111,17 @@ export function CollectionDetailPage() {
   const hasBackdrop = Boolean(collection.imageTags?.fanart);
 
   return (
-    <main className="lux-detail-page lux-collection-detail">
-      {hasBackdrop ? <MediaDetailArtwork media={collection} placement="backdrop" /> : <div className="lux-collection-ambient-glow" aria-hidden="true" />}
+    <main className="lux-detail-page lux-collection-detail" style={collectionTintStyle}>
+      <div className="lux-detail-tint-bg" aria-hidden="true" />
+      {hasBackdrop
+        ? <MediaDetailArtwork media={collection} placement="backdrop" onTintChange={handleCollectionTintChange} />
+        : <div className="lux-collection-ambient-glow" aria-hidden="true" />}
       <div className="lux-detail-content">
         <Link className="lux-detail-collection-return lux-collection-back" to={`/libraries/${GLOBAL_COLLECTION_LIBRARY_ID}`}>
           <ArrowLeft size={15} aria-hidden="true" /> 返回合集库
         </Link>
         <header className="lux-detail-grid lux-collection-hero">
-          <MediaDetailArtwork media={collection} placement="poster" />
+          <MediaDetailArtwork media={collection} placement="poster" onTintChange={handleCollectionTintChange} />
           <div className="lux-detail-copy">
             <span className="lux-collection-hero-eyebrow">
               <Sparkles size={12} aria-hidden="true" /> THE COMPLETE COLLECTION
