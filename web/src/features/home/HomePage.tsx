@@ -18,8 +18,10 @@ import {
 import { HeroCarousel } from "./HeroCarousel";
 import {
   resolveHeroTintPalette,
+  resolveInterpolatedTintPalette,
   rgbToHex,
   useDocumentTheme,
+  type HeroTintBlend,
   type LuxRgb,
 } from "./hero-tint";
 import { ContinueWatchingRail, LibraryCard, MediaRail } from "./media";
@@ -174,14 +176,17 @@ export function HomePage({ user }: { user: LuxUser }) {
 
   const theme = useDocumentTheme();
   const [heroTint, setHeroTint] = useState<LuxRgb | undefined>(undefined);
+  const [heroTintBlend, setHeroTintBlend] = useState<HeroTintBlend | undefined>(undefined);
   const homeTintStyle = useMemo(() => {
-    const palette = resolveHeroTintPalette(heroTint, theme);
+    const palette = heroTintBlend
+      ? resolveInterpolatedTintPalette(heroTintBlend.from, heroTintBlend.to, heroTintBlend.progress, theme)
+      : resolveHeroTintPalette(heroTint, theme);
     return {
       "--lux-hero-tint-top": rgbToHex(palette.top),
       "--lux-hero-tint-bottom": rgbToHex(palette.bottom),
       "--lux-hero-tint-glow": rgbToHex(palette.glow),
     } as CSSProperties;
-  }, [heroTint, theme]);
+  }, [heroTint, heroTintBlend, theme]);
 
   const continueWatching = continueWatchingQuery.data?.items ?? EMPTY_MEDIA_ITEMS;
   const slides = useMemo(() => heroSlides({
@@ -196,9 +201,15 @@ export function HomePage({ user }: { user: LuxUser }) {
   const showEmptyHero = slides.length === 0 && !heroIsLoading &&
     carousel.isSuccess && librariesQuery.isSuccess && continueWatchingQuery.isSuccess;
   return (
-    <div className="lux-home" style={homeTintStyle}>
+    <div className={heroTintBlend?.dragging ? "lux-home is-dragging" : "lux-home"} style={homeTintStyle}>
       <div className="lux-home-tint-bg" aria-hidden="true" />
-      <HeroCarousel items={slides} isLoading={heroIsLoading} showEmptyState={showEmptyHero} onTintChange={setHeroTint} />
+      <HeroCarousel
+        items={slides}
+        isLoading={heroIsLoading}
+        showEmptyState={showEmptyHero}
+        onTintChange={setHeroTint}
+        onTintBlendChange={setHeroTintBlend}
+      />
       {carousel.error && !carousel.data ? (
         <div className="lux-editor-error" role="status">
           精选轮播加载失败。<LuxButton tone="secondary" type="button" onClick={() => void carousel.refetch()}>重试</LuxButton>

@@ -1,6 +1,17 @@
 import { ChevronLeft, ChevronRight } from "lucide-react";
 import { Link } from "react-router-dom";
-import { memo, useEffect, useMemo, useRef, useState, type CSSProperties, type MouseEvent, type PointerEvent } from "react";
+import {
+  memo,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type CSSProperties,
+  type KeyboardEvent,
+  type MouseEvent,
+  type PointerEvent,
+} from "react";
 import type { MediaItem } from "../../lib/api/types";
 import { useImageVariants } from "../../lib/media/image-variants";
 import { heroTitleScale } from "./carousel";
@@ -8,20 +19,63 @@ import { nextCarouselIndex, useDocumentHidden, useHeroCarouselAutoplay } from ".
 import { useHeroOrientation } from "./hero-orientation";
 import { heroBackdropUrl, useHeroBackdropPreload } from "./hero-preload";
 import {
+  clampSeamProgress,
+  HERO_SNAP_DURATION_MS,
+  seamIncomingClipPath,
+  seamLinePositionPercent,
+  shouldCommitSeamSwipe,
+  shouldLockHorizontalDrag,
+  type DragAxisLock,
+  type SeamDirection,
+} from "./hero-seam-wipe";
+import {
   cachedHeroTint,
   heroDotDiameterPx,
+  lerpRgb,
   sampleImageElementTint,
+  type HeroTintBlend,
   type LuxRgb,
 } from "./hero-tint";
 import { imageUrl, mediaTitle, mediaTypeLabel, runtimeLabel } from "./media";
 
-const HERO_SWIPE_THRESHOLD_PX = 48;
+interface DragTracker {
+  pointerId: number;
+  startX: number;
+  startY: number;
+  lastX: number;
+  lastTime: number;
+  velocity: number;
+  width: number;
+  lock: DragAxisLock;
+}
 
-export const HeroCarousel = memo(function HeroCarousel({ items, isLoading, showEmptyState, onTintChange }: {
+interface DragSeamState {
+  direction: SeamDirection;
+  targetIndex: number;
+  progress: number;
+  offsetPx: number;
+}
+
+interface SeamWipeTransition {
+  fromId: string;
+  fromImage: string;
+  direction: SeamDirection;
+  startProgress: number;
+  token: number;
+}
+
+export const HeroCarousel = memo(function HeroCarousel({
+  items,
+  isLoading,
+  showEmptyState,
+  onTintChange,
+  onTintBlendChange,
+}: {
   items: MediaItem[];
   isLoading: boolean;
   showEmptyState: boolean;
   onTintChange: (tint: LuxRgb | undefined) => void;
+  onTintBlendChange?: (blend: HeroTintBlend | undefined) => void;
 }) {
   const [activeIndex, setActiveIndex] = useState(0);
   const { enabled } = useImageVariants();
@@ -29,6 +83,10 @@ export const HeroCarousel = memo(function HeroCarousel({ items, isLoading, showE
   const [focusWithin, setFocusWithin] = useState(false);
   const [pausedByDot, setPausedByDot] = useState(false);
   const [failedLogos, setFailedLogos] = useState<ReadonlySet<string>>(() => new Set());
+  const [activeTint, setActiveTint] = useState<LuxRgb | undefined>(undefined);
+  const [incomingTint, setIncomingTint] = useState<LuxRgb | undefined>(undefined);
+  const [dragSeam, setDragSeam] = useState<DragSeamState | null>(null);
+  const [wipeTransition, setWipeTransition] = useState<SeamWipeTransition | null>(null);
   const documentHidden = useDocumentHidden();
   const slideKey = useMemo(() => items.map((item) => item.id).join("|"), [items]);
   const [slideKeyState, setSlideKeyState] = useState(slideKey);
@@ -39,17 +97,9 @@ export const HeroCarousel = memo(function HeroCarousel({ items, isLoading, showE
     setSlideKeyState(slideKey);
     setActiveIndex(0);
     setPausedByDot(false);
+    setDragSeam(null);
+    setWipeTransition(null);
   }
-  // WCAG 2.2.2: moving content stops while the user points at it, reads it with the keyboard,
-  // pauses on the active dot, or switches to another tab. Resuming keeps the remaining time.
-  const paused = hovered || focusWithin || documentHidden || pausedByDot;
-
-  useHeroCarouselAutoplay({
-    slideCount: items.length,
-    paused,
-    restartToken: activeIndex,
-    onAdvance: () => setActiveIndex((index) => nextCarouselIndex(index, items.length)),
-  });
 
   const safeIndex = items.length ? activeIndex % items.length : 0;
   const item = items[safeIndex];
@@ -58,27 +108,103 @@ export const HeroCarousel = memo(function HeroCarousel({ items, isLoading, showE
   // The artwork follows the shape of the hero box: poster in a tall box, fanart in a wide one.
   const heroRef = useRef<HTMLElement>(null);
   const backdropRef = useRef<HTMLImageElement>(null);
-  const dragStartXRef = useRef<number | null>(null);
+  const dragRef = useRef<DragTracker | null>(null);
   const suppressCardClickRef = useRef(false);
+  const wipeTokenRef = useRef(0);
   const orientation = useHeroOrientation(heroRef);
   const image = orientation ? heroBackdropUrl(item, enabled, orientation) : undefined;
+  const incomingItem = dragSeam && items.length > 1 ? items[dragSeam.targetIndex] : undefined;
+  const incomingImage = incomingItem && orientation ? heroBackdropUrl(incomingItem, enabled, orientation) : undefined;
   useHeroBackdropPreload({ items, activeIndex: safeIndex, variantsEnabled: enabled, orientation });
+
+  const commitSlideChange = useCallback((targetIndex: number, direction: SeamDirection, startProgress = 0) => {
+    if (!items.length) return;
+    const wrappedIndex = (targetIndex + items.length) % items.length;
+    if (wrappedIndex === safeIndex) return;
+    const targetItem = items[wrappedIndex];
+    if (image && targetItem && targetItem.id !== item?.id) {
+      wipeTokenRef.current += 1;
+      setWipeTransition({
+        fromId: item?.id ?? "prev",
+        fromImage: image,
+        direction,
+        startProgress,
+        token: wipeTokenRef.current,
+      });
+    } else {
+      setWipeTransition(null);
+    }
+    setPausedByDot(false);
+    setActiveIndex(wrappedIndex);
+  }, [image, item?.id, items, safeIndex]);
+
+  // WCAG 2.2.2: moving content stops while the user points at it, reads it with the keyboard,
+  // pauses on the active dot, drags a slide, or switches to another tab.
+  const paused = hovered || focusWithin || documentHidden || pausedByDot || dragSeam !== null;
+
+  useHeroCarouselAutoplay({
+    slideCount: items.length,
+    paused,
+    restartToken: activeIndex,
+    onAdvance: () => {
+      if (items.length < 2) return;
+      commitSlideChange(nextCarouselIndex(safeIndex, items.length), "next", 0);
+    },
+  });
+
+  useEffect(() => {
+    if (!wipeTransition) return undefined;
+    const timer = window.setTimeout(() => {
+      setWipeTransition((current) => (current?.token === wipeTransition.token ? null : current));
+    }, HERO_SNAP_DURATION_MS + 60);
+    return () => window.clearTimeout(timer);
+  }, [wipeTransition]);
 
   useEffect(() => {
     if (!image) {
+      setActiveTint(undefined);
       onTintChange(undefined);
       return;
     }
     const cached = cachedHeroTint(image);
     if (cached !== undefined) {
+      setActiveTint(cached);
       onTintChange(cached);
       return;
     }
     const element = backdropRef.current;
     if (element && element.complete && element.naturalWidth > 0) {
-      onTintChange(sampleImageElementTint(element, image));
+      const sampled = sampleImageElementTint(element, image);
+      setActiveTint(sampled);
+      onTintChange(sampled);
+      return;
     }
+    setActiveTint(undefined);
   }, [image, onTintChange]);
+
+  useEffect(() => {
+    if (!incomingImage) {
+      setIncomingTint(undefined);
+      return;
+    }
+    setIncomingTint(cachedHeroTint(incomingImage));
+  }, [incomingImage]);
+
+  useEffect(() => {
+    if (!dragSeam) {
+      onTintBlendChange?.(undefined);
+      return;
+    }
+    onTintBlendChange?.({
+      from: activeTint,
+      to: incomingTint,
+      progress: dragSeam.progress,
+      dragging: true,
+    });
+    if (activeTint && incomingTint) {
+      onTintChange(lerpRgb(activeTint, incomingTint, dragSeam.progress));
+    }
+  }, [activeTint, dragSeam, incomingTint, onTintBlendChange, onTintChange]);
 
   const title = item ? mediaTitle(item) : "你的私人影院";
   const titleClassName = logo
@@ -93,27 +219,123 @@ export const HeroCarousel = memo(function HeroCarousel({ items, isLoading, showE
     ? item.rating.toFixed(1)
     : undefined;
 
-  const goTo = (index: number) => {
+  const goTo = (index: number, direction?: SeamDirection) => {
     if (!items.length) return;
-    setPausedByDot(false);
-    setActiveIndex((index + items.length) % items.length);
+    const resolvedDirection: SeamDirection = direction ?? (index < safeIndex ? "prev" : "next");
+    commitSlideChange(index, resolvedDirection, 0);
+  };
+
+  const releaseDrag = (target: HTMLElement | null, pointerId: number) => {
+    if (!target) return;
+    try {
+      if (target.hasPointerCapture?.(pointerId)) {
+        target.releasePointerCapture(pointerId);
+      }
+    } catch {
+      // Ignore synthetic/jsdom pointer capture errors.
+    }
   };
 
   const handlePointerDown = (event: PointerEvent<HTMLElement>) => {
     if (items.length < 2) return;
+    if (event.pointerType === "mouse" && event.button !== 0) return;
     if (event.target instanceof Element && event.target.closest("button")) return;
-    dragStartXRef.current = event.clientX;
+    const rectWidth = heroRef.current?.getBoundingClientRect().width || 800;
+    dragRef.current = {
+      pointerId: event.pointerId,
+      startX: event.clientX,
+      startY: event.clientY,
+      lastX: event.clientX,
+      lastTime: event.timeStamp || Date.now(),
+      velocity: 0,
+      width: rectWidth,
+      lock: "undecided",
+    };
     suppressCardClickRef.current = false;
   };
 
-  const handlePointerUp = (event: PointerEvent<HTMLElement>) => {
-    const startX = dragStartXRef.current;
-    dragStartXRef.current = null;
-    if (startX === null || items.length < 2) return;
-    const deltaX = event.clientX - startX;
-    if (Math.abs(deltaX) >= HERO_SWIPE_THRESHOLD_PX) {
+  const handlePointerMove = (event: PointerEvent<HTMLElement>) => {
+    const tracker = dragRef.current;
+    if (!tracker || tracker.pointerId !== event.pointerId || items.length < 2) return;
+    const deltaX = event.clientX - tracker.startX;
+    const deltaY = event.clientY - tracker.startY;
+
+    if (tracker.lock === "undecided") {
+      const lock = shouldLockHorizontalDrag(deltaX, deltaY);
+      if (lock === "vertical") {
+        dragRef.current = null;
+        return;
+      }
+      if (lock === "undecided") return;
+      tracker.lock = "horizontal";
       suppressCardClickRef.current = true;
-      goTo(deltaX < 0 ? safeIndex + 1 : safeIndex - 1);
+      setWipeTransition(null);
+      try {
+        event.currentTarget.setPointerCapture?.(event.pointerId);
+      } catch {
+        // Ignore jsdom / unsupported pointer capture.
+      }
+    }
+
+    const now = event.timeStamp || Date.now();
+    const dt = now - tracker.lastTime;
+    if (dt > 0) {
+      tracker.velocity = (event.clientX - tracker.lastX) / dt;
+      tracker.lastX = event.clientX;
+      tracker.lastTime = now;
+    }
+
+    const direction: SeamDirection = deltaX < 0 ? "next" : "prev";
+    const targetIndex = (safeIndex + (direction === "next" ? 1 : -1) + items.length) % items.length;
+    const progress = clampSeamProgress(Math.abs(deltaX), tracker.width);
+    setDragSeam({ direction, targetIndex, progress, offsetPx: deltaX });
+  };
+
+  const handlePointerUp = (event: PointerEvent<HTMLElement>) => {
+    const tracker = dragRef.current;
+    if (!tracker || tracker.pointerId !== event.pointerId) return;
+    dragRef.current = null;
+    releaseDrag(event.currentTarget, event.pointerId);
+    if (items.length < 2) {
+      setDragSeam(null);
+      return;
+    }
+
+    const deltaX = event.clientX - tracker.startX;
+    const deltaY = event.clientY - tracker.startY;
+    const isHorizontal = tracker.lock === "horizontal" || shouldLockHorizontalDrag(deltaX, deltaY) === "horizontal";
+    const committed = isHorizontal && shouldCommitSeamSwipe(deltaX, tracker.width, tracker.velocity);
+    setDragSeam(null);
+
+    if (committed) {
+      suppressCardClickRef.current = true;
+      const direction: SeamDirection = deltaX < 0 ? "next" : "prev";
+      const targetIndex = (safeIndex + (direction === "next" ? 1 : -1) + items.length) % items.length;
+      const startProgress = tracker.lock === "horizontal" ? clampSeamProgress(Math.abs(deltaX), tracker.width) : 0;
+      commitSlideChange(targetIndex, direction, startProgress);
+    } else if (tracker.lock === "horizontal") {
+      onTintChange(activeTint);
+    }
+  };
+
+  const handlePointerCancel = (event: PointerEvent<HTMLElement>) => {
+    const tracker = dragRef.current;
+    if (!tracker || tracker.pointerId !== event.pointerId) return;
+    dragRef.current = null;
+    releaseDrag(event.currentTarget, event.pointerId);
+    setDragSeam(null);
+    onTintChange(activeTint);
+  };
+
+  const handleKeyDown = (event: KeyboardEvent<HTMLElement>) => {
+    if (items.length < 2) return;
+    if (event.target instanceof Element && event.target.closest("input, textarea, select")) return;
+    if (event.key === "ArrowLeft") {
+      event.preventDefault();
+      goTo(safeIndex - 1, "prev");
+    } else if (event.key === "ArrowRight") {
+      event.preventDefault();
+      goTo(safeIndex + 1, "next");
     }
   };
 
@@ -124,18 +346,58 @@ export const HeroCarousel = memo(function HeroCarousel({ items, isLoading, showE
     }
   };
 
+  const isPortrait = orientation === "portrait";
+  const heroClassName = [
+    "lux-hero",
+    isPortrait ? "is-portrait" : "",
+    dragSeam ? "is-dragging" : "",
+  ].filter(Boolean).join(" ");
+
+  const activeSeamMode = !dragSeam && wipeTransition ? wipeTransition : null;
+  const activeBackdropClassName = [
+    "lux-hero-backdrop",
+    activeSeamMode
+      ? `lux-hero-backdrop-seam lux-hero-backdrop-seam--${activeSeamMode.direction}`
+      : "lux-hero-backdrop-animated",
+    isPortrait ? "lux-hero-backdrop-portrait" : "",
+  ].filter(Boolean).join(" ");
+  const activeBackdropStyle = activeSeamMode
+    ? ({
+      "--lux-seam-from": `${((1 - activeSeamMode.startProgress) * 100).toFixed(2)}%`,
+    } as CSSProperties)
+    : undefined;
+
+  const incomingBackdropClassName = [
+    "lux-hero-backdrop",
+    "lux-hero-backdrop-incoming",
+    isPortrait ? "lux-hero-backdrop-portrait" : "",
+  ].filter(Boolean).join(" ");
+
+  const previousBackdropClassName = [
+    "lux-hero-backdrop",
+    "lux-hero-backdrop-previous",
+    isPortrait ? "lux-hero-backdrop-portrait" : "",
+  ].filter(Boolean).join(" ");
+
+  const copyDragStyle = dragSeam
+    ? ({
+      transform: `translate3d(${(dragSeam.offsetPx * 0.24).toFixed(1)}px, 0, 0)`,
+      opacity: Math.max(0.35, Number((1 - dragSeam.progress * 0.65).toFixed(3))),
+    } as CSSProperties)
+    : undefined;
+
   return (
     <section
       ref={heroRef}
-      className="lux-hero"
+      className={heroClassName}
       aria-label="精选媒体轮播"
       aria-roledescription="carousel"
       aria-busy={isLoading}
       onPointerDown={handlePointerDown}
+      onPointerMove={handlePointerMove}
       onPointerUp={handlePointerUp}
-      onPointerCancel={() => {
-        dragStartXRef.current = null;
-      }}
+      onPointerCancel={handlePointerCancel}
+      onKeyDown={handleKeyDown}
       onPointerEnter={(event) => {
         if (event.pointerType === "mouse") setHovered(true);
       }}
@@ -153,18 +415,62 @@ export const HeroCarousel = memo(function HeroCarousel({ items, isLoading, showE
         if (!(nextFocus instanceof Node) || !event.currentTarget.contains(nextFocus)) setFocusWithin(false);
       }}
     >
+      {activeSeamMode ? (
+        <img
+          key={`prev-${activeSeamMode.fromId}-${activeSeamMode.token}`}
+          className={previousBackdropClassName}
+          src={activeSeamMode.fromImage}
+          alt=""
+          aria-hidden="true"
+          decoding="async"
+        />
+      ) : null}
       {image ? (
         <img
           ref={backdropRef}
           key={`backdrop-${item?.id}`}
-          className={orientation === "portrait" ? "lux-hero-backdrop lux-hero-backdrop-animated lux-hero-backdrop-portrait" : "lux-hero-backdrop lux-hero-backdrop-animated"}
+          className={activeBackdropClassName}
+          style={activeBackdropStyle}
           src={image}
           alt=""
           decoding="async"
           fetchPriority="high"
-          onLoad={(event) => onTintChange(sampleImageElementTint(event.currentTarget, image))}
+          onAnimationEnd={() => {
+            if (activeSeamMode) {
+              setWipeTransition((current) => (current?.token === activeSeamMode.token ? null : current));
+            }
+          }}
+          onLoad={(event) => {
+            const sampled = sampleImageElementTint(event.currentTarget, image);
+            setActiveTint(sampled);
+            if (!dragSeam) {
+              onTintChange(sampled);
+            }
+          }}
         />
       ) : <div className="lux-hero-backdrop lux-hero-backdrop-empty" />}
+      {dragSeam && incomingImage ? (
+        <img
+          key={`incoming-${incomingItem?.id ?? dragSeam.targetIndex}`}
+          className={incomingBackdropClassName}
+          style={{ clipPath: seamIncomingClipPath(dragSeam.direction, dragSeam.progress) }}
+          src={incomingImage}
+          alt=""
+          aria-hidden="true"
+          decoding="async"
+          onLoad={(event) => {
+            const sampled = sampleImageElementTint(event.currentTarget, incomingImage);
+            setIncomingTint(sampled);
+          }}
+        />
+      ) : null}
+      {dragSeam ? (
+        <div
+          className="lux-hero-seam-divider"
+          aria-hidden="true"
+          style={{ left: `${seamLinePositionPercent(dragSeam.direction, dragSeam.progress).toFixed(2)}%` }}
+        />
+      ) : null}
       <div className="lux-hero-overlay" />
       {item || showEmptyState ? (
         <Link
@@ -180,7 +486,7 @@ export const HeroCarousel = memo(function HeroCarousel({ items, isLoading, showE
             type="button"
             className="lux-hero-arrow lux-hero-arrow--prev"
             aria-label="上一条精选"
-            onClick={() => goTo(safeIndex - 1)}
+            onClick={() => goTo(safeIndex - 1, "prev")}
           >
             <ChevronLeft size={20} aria-hidden="true" />
           </button>
@@ -188,7 +494,7 @@ export const HeroCarousel = memo(function HeroCarousel({ items, isLoading, showE
             type="button"
             className="lux-hero-arrow lux-hero-arrow--next"
             aria-label="下一条精选"
-            onClick={() => goTo(safeIndex + 1)}
+            onClick={() => goTo(safeIndex + 1, "next")}
           >
             <ChevronRight size={20} aria-hidden="true" />
           </button>
@@ -197,7 +503,8 @@ export const HeroCarousel = memo(function HeroCarousel({ items, isLoading, showE
       {item || showEmptyState ? (
         <div
           key={item?.id ?? "empty"}
-          className="lux-hero-copy lux-hero-copy-animated"
+          className={dragSeam ? "lux-hero-copy is-dragging" : "lux-hero-copy lux-hero-copy-animated"}
+          style={copyDragStyle}
           role="group"
           aria-roledescription="slide"
           aria-label={item ? `第 ${safeIndex + 1} 条精选，共 ${items.length} 条：${mediaTitle(item)}` : "Lux 精选内容"}

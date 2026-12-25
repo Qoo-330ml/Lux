@@ -36,19 +36,42 @@
 
 .lux-home { position: relative; isolation: isolate; min-height: 100vh; min-height: 100dvh; transition: --lux-hero-tint-top .45s ease-in-out, --lux-hero-tint-bottom .45s ease-in-out, --lux-hero-tint-glow .45s ease-in-out; }
 
+.lux-home.is-dragging { transition: none; }
+
 .lux-home-tint-bg { position: absolute; z-index: 0; top: 0; right: 0; left: 0; height: 1580px; pointer-events: none; background: radial-gradient(ellipse 78% 42% at 50% 18%, color-mix(in srgb, var(--lux-hero-tint-glow) 34%, transparent) 0%, color-mix(in srgb, var(--lux-hero-tint-glow) 11%, transparent) 54%, transparent 82%), linear-gradient(180deg, var(--lux-hero-tint-top) 0%, var(--lux-hero-tint-top) 36%, var(--lux-hero-tint-bottom) 62%, color-mix(in srgb, var(--lux-hero-tint-bottom) 44%, transparent) 82%, transparent 100%); }
 
-.lux-hero { position: relative; z-index: 1; display: flex; flex-direction: column; align-items: center; justify-content: flex-end; min-height: clamp(500px, 64vh, 620px); overflow: hidden; isolation: isolate; user-select: none; }
+.lux-hero { position: relative; z-index: 1; display: flex; flex-direction: column; align-items: center; justify-content: flex-end; min-height: clamp(500px, 64vh, 620px); overflow: hidden; isolation: isolate; user-select: none; touch-action: pan-y; }
 
-.lux-hero-backdrop { position: absolute; z-index: -3; inset: 0; width: 100%; height: 100%; object-fit: cover; object-position: center; transform: scale(1.015); transition: transform .7s var(--lux-ease); }
+.lux-hero.is-dragging { cursor: grabbing; }
+
+.lux-hero-backdrop { position: absolute; z-index: -3; inset: 0; width: 100%; height: 100%; object-fit: cover; object-position: center; transform: scale(1.015); transition: transform .7s var(--lux-ease); pointer-events: none; }
+
+.lux-hero-backdrop-previous { z-index: -4; animation: none; }
+
+.lux-hero-backdrop-incoming { z-index: -3; animation: none; transition: none; will-change: clip-path; }
+
+.lux-hero-backdrop-seam { will-change: clip-path; }
+
+.lux-hero-backdrop-seam--next { animation: lux-hero-seam-next .34s cubic-bezier(.22, 1, .36, 1) both; }
+
+.lux-hero-backdrop-seam--prev { animation: lux-hero-seam-prev .34s cubic-bezier(.22, 1, .36, 1) both; }
+
+@keyframes lux-hero-seam-next { from { clip-path: inset(0 0 0 var(--lux-seam-from, 100%)); } to { clip-path: inset(0 0 0 0%); } }
+
+@keyframes lux-hero-seam-prev { from { clip-path: inset(0 var(--lux-seam-from, 100%) 0 0); } to { clip-path: inset(0 0% 0 0); } }
+
+.lux-hero-seam-divider { position: absolute; z-index: -1; top: 0; bottom: 0; width: 1px; background: linear-gradient(180deg, transparent 0%, rgba(255,255,255,.28) 28%, rgba(255,255,255,.18) 72%, transparent 100%); pointer-events: none; transform: translateX(-0.5px); }
 
 .lux-hero:hover .lux-hero-backdrop { transform: scale(1.03); }
+
+.lux-hero.is-dragging .lux-hero-backdrop { transform: scale(1.015); transition: none; }
 
 /* Portrait artwork (a poster in a tall hero box): keep the top, where the faces are, and fade the
    lower half cleanly into the sampled tint so copy stays readable over printed poster titles. */
 .lux-hero-backdrop-portrait { object-position: center top; }
 
-.lux-hero-backdrop-portrait + .lux-hero-overlay { background: linear-gradient(0deg, var(--lux-hero-tint-top) 0%, color-mix(in srgb, var(--lux-hero-tint-top) 92%, transparent) 18%, color-mix(in srgb, var(--lux-hero-tint-top) 56%, transparent) 40%, color-mix(in srgb, var(--lux-hero-tint-top) 16%, transparent) 60%, transparent 76%); }
+.lux-hero-backdrop-portrait + .lux-hero-overlay,
+.lux-hero.is-portrait .lux-hero-overlay { background: linear-gradient(0deg, var(--lux-hero-tint-top) 0%, color-mix(in srgb, var(--lux-hero-tint-top) 94%, transparent) 16%, color-mix(in srgb, var(--lux-hero-tint-top) 62%, transparent) 38%, color-mix(in srgb, var(--lux-hero-tint-top) 22%, transparent) 60%, transparent 78%); }
 
 .lux-hero-backdrop-animated { animation: lux-hero-backdrop-in .55s ease-out both; }
 
@@ -59,6 +82,8 @@
 .lux-hero-overlay { position: absolute; z-index: -2; inset: 0; pointer-events: none; background: linear-gradient(90deg, color-mix(in srgb, var(--lux-hero-tint-top) 72%, transparent) 0%, color-mix(in srgb, var(--lux-hero-tint-top) 28%, transparent) 24%, transparent 52%, color-mix(in srgb, var(--lux-hero-tint-top) 28%, transparent) 78%, color-mix(in srgb, var(--lux-hero-tint-top) 68%, transparent) 100%), linear-gradient(0deg, var(--lux-hero-tint-top) 0%, var(--lux-hero-tint-top) 2%, color-mix(in srgb, var(--lux-hero-tint-top) 74%, transparent) 24%, color-mix(in srgb, var(--lux-hero-tint-top) 22%, transparent) 48%, transparent 70%, color-mix(in srgb, var(--lux-hero-tint-top) 22%, transparent) 100%); }
 
 .lux-hero-card-link { position: absolute; z-index: 2; inset: 0; display: block; cursor: pointer; }
+
+.lux-hero.is-dragging .lux-hero-card-link { cursor: grabbing; }
 
 .lux-hero-card-link:focus-visible { outline: 2px solid var(--lux-focus-ring); outline-offset: -4px; }
 
@@ -71,6 +96,8 @@
 .lux-hero-arrow:hover { background: color-mix(in srgb, var(--lux-hero-tint-top) 78%, rgba(255,255,255,.16)); transform: scale(1.06); }
 
 .lux-hero-copy { position: relative; z-index: 3; display: flex; flex-direction: column; align-items: center; width: min(680px, calc(100% - 48px)); margin: 0 auto 10px; padding: 0 20px; text-align: center; gap: 9px; pointer-events: none; }
+
+.lux-hero-copy.is-dragging { animation: none; will-change: transform, opacity; }
 
 .lux-hero-copy-animated { animation: lux-hero-copy-in .38s ease both; }
 

@@ -1,7 +1,15 @@
 import { describe, expect, it } from "vitest";
 import {
+  cachedPosterTint,
+  clearPosterTintCache,
+  rememberPosterTint,
+  resolvePosterTintPalette,
+} from "../src/lib/media/poster-tint";
+import {
   heroDotDiameterPx,
+  lerpRgb,
   resolveHeroTintPalette,
+  resolveInterpolatedTintPalette,
   rgbToHex,
   sampleVividTintFromPixels,
   type LuxRgb,
@@ -114,5 +122,42 @@ describe("heroDotDiameterPx", () => {
     expect(heroDotDiameterPx(3)).toBeCloseTo(5.6, 5);
     expect(heroDotDiameterPx(4)).toBe(5);
     expect(heroDotDiameterPx(9)).toBe(5);
+  });
+});
+
+describe("shared poster-tint interpolation", () => {
+  it("re-exports the shared poster tint resolver and cache helpers", () => {
+    expect(resolveHeroTintPalette).toBe(resolvePosterTintPalette);
+    clearPosterTintCache();
+    rememberPosterTint("/poster-a.jpg", { r: 0.2, g: 0.4, b: 0.8 });
+    expect(cachedPosterTint("/poster-a.jpg")).toEqual({ r: 0.2, g: 0.4, b: 0.8 });
+    clearPosterTintCache();
+    expect(cachedPosterTint("/poster-a.jpg")).toBeUndefined();
+  });
+
+  it("linearly interpolates RGB values and clamps progress to [0, 1]", () => {
+    const red: LuxRgb = { r: 1, g: 0, b: 0 };
+    const blue: LuxRgb = { r: 0, g: 0, b: 1 };
+    expect(lerpRgb(red, blue, -0.5)).toEqual(red);
+    expect(lerpRgb(red, blue, 0.5)).toEqual({ r: 0.5, g: 0, b: 0.5 });
+    expect(lerpRgb(red, blue, 1.5)).toEqual(blue);
+  });
+
+  it("interpolates dark and light palettes smoothly even when one artwork tint is missing", () => {
+    const crimson: LuxRgb = { r: 0.85, g: 0.14, b: 0.24 };
+    const ocean: LuxRgb = { r: 0.14, g: 0.45, b: 0.85 };
+
+    const fromDark = resolvePosterTintPalette(crimson, "dark");
+    const toDark = resolvePosterTintPalette(ocean, "dark");
+    const midDark = resolveInterpolatedTintPalette(crimson, ocean, 0.5, "dark");
+    expect(midDark.top.r).toBeCloseTo((fromDark.top.r + toDark.top.r) / 2, 5);
+    expect(midDark.top.b).toBeCloseTo((fromDark.top.b + toDark.top.b) / 2, 5);
+    expect(midDark.glow.b).toBeCloseTo((fromDark.glow.b + toDark.glow.b) / 2, 5);
+
+    const lightBase = resolvePosterTintPalette(undefined, "light");
+    const lightOcean = resolvePosterTintPalette(ocean, "light");
+    const halfLoadedLight = resolveInterpolatedTintPalette(ocean, undefined, 0.5, "light");
+    expect(halfLoadedLight.top.r).toBeCloseTo((lightOcean.top.r + lightBase.top.r) / 2, 5);
+    expect(halfLoadedLight.bottom.b).toBeCloseTo((lightOcean.bottom.b + lightBase.bottom.b) / 2, 5);
   });
 });

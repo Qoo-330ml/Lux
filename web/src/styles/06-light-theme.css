@@ -115,6 +115,10 @@ html[data-lux-theme="light"] .lux-hero-backdrop-empty { background: radial-gradi
 
 html[data-lux-theme="light"] .lux-hero-overlay { background: linear-gradient(90deg, color-mix(in srgb, var(--lux-hero-tint-top) 78%, transparent) 0%, color-mix(in srgb, var(--lux-hero-tint-top) 32%, transparent) 24%, transparent 52%, color-mix(in srgb, var(--lux-hero-tint-top) 32%, transparent) 78%, color-mix(in srgb, var(--lux-hero-tint-top) 74%, transparent) 100%), linear-gradient(0deg, var(--lux-hero-tint-top) 0%, var(--lux-hero-tint-top) 2%, color-mix(in srgb, var(--lux-hero-tint-top) 80%, transparent) 24%, color-mix(in srgb, var(--lux-hero-tint-top) 24%, transparent) 48%, transparent 70%, color-mix(in srgb, var(--lux-hero-tint-top) 24%, transparent) 100%); }
 
+html[data-lux-theme="light"] .lux-hero.is-portrait .lux-hero-overlay { background: linear-gradient(0deg, var(--lux-hero-tint-top) 0%, color-mix(in srgb, var(--lux-hero-tint-top) 94%, transparent) 16%, color-mix(in srgb, var(--lux-hero-tint-top) 64%, transparent) 38%, color-mix(in srgb, var(--lux-hero-tint-top) 24%, transparent) 60%, transparent 78%); }
+
+html[data-lux-theme="light"] .lux-hero-seam-divider { background: linear-gradient(180deg, transparent 0%, rgba(24,24,27,.18) 28%, rgba(24,24,27,.1) 72%, transparent 100%); }
+
 html[data-lux-theme="light"] .lux-hero-arrow { border-color: color-mix(in srgb, var(--lux-hero-tint-glow) 28%, rgba(255,255,255,.8)); color: var(--lux-text); background: color-mix(in srgb, var(--lux-hero-tint-top) 48%, rgba(255,255,255,.72)); box-shadow: 0 6px 18px rgba(15,23,36,.14); }
 
 html[data-lux-theme="light"] .lux-hero-arrow:hover { background: color-mix(in srgb, var(--lux-hero-tint-top) 64%, rgba(255,255,255,.88)); }
