@@ -9,10 +9,10 @@
 .lux-workbench-nav {
   display: grid;
   gap: 10px;
-  padding: 10px;
-  border: 1px solid var(--lux-line-soft);
-  border-radius: 12px;
-  background: rgba(255, 255, 255, .02);
+  padding: 12px;
+  border: 1px solid var(--lux-hairline);
+  border-radius: var(--lux-radius-lg);
+  background: var(--lux-canvas-card);
 }
 
 .lux-workbench-nav-section {
@@ -78,10 +78,10 @@
   display: grid;
   gap: 18px;
   min-width: 0;
-  padding: 18px;
-  border: 1px solid var(--lux-line-soft);
-  border-radius: 12px;
-  background: rgba(255, 255, 255, .02);
+  padding: 20px 22px;
+  border: 1px solid var(--lux-hairline);
+  border-radius: var(--lux-radius-lg);
+  background: var(--lux-canvas-card);
 }
 
 .lux-workbench-detail-head {
@@ -91,7 +91,7 @@
   justify-content: space-between;
   gap: 12px;
   padding-bottom: 14px;
-  border-bottom: 1px solid var(--lux-line-soft);
+  border-bottom: 1px solid var(--lux-hairline);
 }
 
 .lux-workbench-detail-title {
@@ -104,9 +104,10 @@
 
 .lux-workbench-detail-title h3 {
   margin: 0;
-  color: #fff;
-  font-size: 1.02rem;
-  letter-spacing: -.02em;
+  color: var(--lux-text);
+  font-size: 1.06rem;
+  font-weight: 700;
+  letter-spacing: -.022em;
 }
 
 .lux-workbench-detail-title code {
@@ -412,6 +413,7 @@ html[data-lux-theme="light"] .lux-workbench-nav,
 html[data-lux-theme="light"] .lux-workbench-detail {
   border-color: var(--lux-hairline);
   background: var(--lux-canvas-card);
+  box-shadow: 0 2px 10px rgba(0, 0, 0, .045);
 }
 
 html[data-lux-theme="light"] .lux-workbench-task-item:hover {

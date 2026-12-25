@@ -46,15 +46,15 @@
 
 .lux-admin-page-heading:not(:has(> .lux-button, > .lux-admin-plugin-heading-actions)) { height: 0; margin-bottom: 0; }
 
-.lux-admin-page-heading h1 { margin: 10px 0 8px; color: #fff; font-family: var(--lux-editorial-font-family); font-size: clamp(1.75rem, 3vw, 2.6rem); letter-spacing: -.075em; }
+.lux-admin-page-heading h1 { margin: 10px 0 8px; color: var(--lux-text); font-family: var(--lux-editorial-font-family); font-size: clamp(1.75rem, 3vw, 2.6rem); font-weight: 760; letter-spacing: -.038em; }
 
 .lux-admin-page-heading p { margin: 0; color: var(--lux-muted); }
 
 .lux-admin-panel { min-width: 0; padding: var(--lux-panel-padding); border: 1px solid var(--lux-hairline); border-radius: var(--lux-radius-lg); background: var(--lux-canvas-card); }
 
-.lux-admin-panel-heading { display: flex; align-items: flex-start; justify-content: space-between; gap: 16px; margin-bottom: 23px; }
+.lux-admin-panel-heading { display: flex; align-items: flex-start; justify-content: space-between; gap: 16px; margin-bottom: 22px; }
 
-.lux-admin-panel-heading h2 { margin: 8px 0 0; color: #fff; font-size: 1.22rem; letter-spacing: -.03em; }
+.lux-admin-panel-heading h2 { margin: 8px 0 0; color: var(--lux-text); font-size: 1.22rem; font-weight: 720; letter-spacing: -.028em; }
 
 .lux-admin-panel-icon { color: var(--lux-subtle); }
 
@@ -164,23 +164,25 @@
 
 .lux-admin-monitor-heading { display: flex; align-items: end; justify-content: space-between; gap: 18px; margin-bottom: 18px; }
 
-.lux-admin-monitor-heading h2 { margin: 8px 0 6px; color: #fff; font-size: clamp(1.2rem, 2vw, 1.55rem); letter-spacing: -.045em; }
+.lux-admin-monitor-heading h2 { margin: 8px 0 6px; color: var(--lux-text); font-family: var(--lux-editorial-font-family); font-size: clamp(1.2rem, 2vw, 1.55rem); font-weight: 740; letter-spacing: -.032em; }
 
-.lux-admin-monitor-heading p { margin: 0; color: var(--lux-muted); font-size: .8rem; }
+.lux-admin-monitor-heading p { margin: 0; color: var(--lux-muted); font-size: .82rem; }
 
-.lux-admin-monitor-count { flex: 0 0 auto; color: var(--lux-subtle); font-size: .72rem; }
+.lux-admin-monitor-count { flex: 0 0 auto; color: var(--lux-subtle); font-size: .74rem; }
 
-.lux-admin-dashboard-empty { display: flex; align-items: center; gap: 12px; min-height: 108px; padding: 20px; border: 1px dashed var(--lux-line-soft); border-radius: 14px; color: var(--lux-subtle); }
+.lux-admin-dashboard-empty { display: flex; align-items: center; gap: 12px; min-height: 108px; padding: 20px 22px; border: 1px solid var(--lux-hairline); border-radius: var(--lux-radius-lg); color: var(--lux-subtle); background: var(--lux-canvas-card); }
 
 .lux-admin-dashboard-empty > div { display: grid; gap: 4px; }
 
-.lux-admin-dashboard-empty strong { color: var(--lux-muted); font-size: .84rem; font-weight: 600; }
+.lux-admin-dashboard-empty strong { color: var(--lux-text); font-size: .86rem; font-weight: 620; }
 
-.lux-admin-dashboard-empty span { color: var(--lux-subtle); font-size: .72rem; }
+.lux-admin-dashboard-empty span { color: var(--lux-subtle); font-size: .74rem; }
 
-.lux-admin-activity-list { display: grid; margin: 0; padding: 0; border-top: 1px solid var(--lux-line-soft); list-style: none; }
+.lux-admin-activity-list { display: grid; margin: 0; padding: 4px 20px; border: 1px solid var(--lux-hairline); border-radius: var(--lux-radius-lg); background: var(--lux-canvas-card); list-style: none; }
 
-.lux-admin-activity-row { display: grid; grid-template-columns: 34px minmax(0, 1fr); align-items: center; gap: 12px; min-height: 64px; border-bottom: 1px solid var(--lux-line-soft); }
+.lux-admin-activity-row { display: grid; grid-template-columns: 34px minmax(0, 1fr); align-items: center; gap: 12px; min-height: 64px; padding: 8px 0; border-bottom: 1px solid var(--lux-hairline); }
+
+.lux-admin-activity-row:last-child { border-bottom: 0; }
 
 .lux-admin-activity-icon { display: grid; place-items: center; width: 30px; height: 30px; border-radius: 50%; }
 
@@ -216,9 +218,9 @@
 
 .lux-admin-form label, .lux-admin-schedule-field { display: grid; gap: 7px; color: var(--lux-muted); font-size: .74rem; }
 
-.lux-admin-form input:not([type="checkbox"]):not([type="radio"]), .lux-admin-form select, .lux-admin-schedule-field input:not([type="checkbox"]):not([type="radio"]), .lux-admin-root-form input:not([type="checkbox"]):not([type="radio"]) { min-width: 0; min-height: 42px; padding: 0 var(--lux-control-padding-x); border: 1px solid var(--lux-line-soft); border-radius: 8px; outline: 0; color: #fff; background: rgba(255,255,255,.05); }
+.lux-admin-form input:not([type="checkbox"]):not([type="radio"]), .lux-admin-form select, .lux-admin-schedule-field input:not([type="checkbox"]):not([type="radio"]), .lux-admin-root-form input:not([type="checkbox"]):not([type="radio"]) { min-width: 0; min-height: 42px; padding: 0 var(--lux-control-padding-x); border: 1px solid var(--lux-hairline); border-radius: 11px; outline: 0; color: var(--lux-text); background: var(--lux-input-bg); transition: border-color .16s ease, box-shadow .16s ease; }
 
-.lux-admin-form input:not([type="checkbox"]):not([type="radio"]):focus, .lux-admin-form select:focus, .lux-admin-schedule-field input:not([type="checkbox"]):not([type="radio"]):focus, .lux-admin-root-form input:not([type="checkbox"]):not([type="radio"]):focus { border-color: rgba(255,255,255,.46); box-shadow: 0 0 0 3px rgba(255,255,255,.06); }
+.lux-admin-form input:not([type="checkbox"]):not([type="radio"]):focus, .lux-admin-form select:focus, .lux-admin-schedule-field input:not([type="checkbox"]):not([type="radio"]):focus, .lux-admin-root-form input:not([type="checkbox"]):not([type="radio"]):focus { border-color: var(--lux-accent); box-shadow: 0 0 0 3px color-mix(in srgb, var(--lux-accent) 18%, transparent); }
 
 .lux-admin-form select { appearance: auto; }
 
@@ -480,20 +482,20 @@ html[data-lux-theme="light"] .lux-admin-job-details { background: rgba(28,28,34,
 
 .lux-admin-settings-form { display: grid; width: 100%; gap: 22px; max-width: 760px; }
 
-.lux-admin-settings-form label { display: grid; gap: 7px; color: #fff; font-size: .86rem; }
+.lux-admin-settings-form label { display: grid; gap: 7px; color: var(--lux-text); font-size: .86rem; font-weight: 580; }
 
-.lux-admin-settings-form label small { color: var(--lux-subtle); font-size: .72rem; line-height: 1.5; }
+.lux-admin-settings-form label small { color: var(--lux-subtle); font-size: .74rem; font-weight: 400; line-height: 1.5; }
 
-.lux-admin-settings-form select { min-height: 42px; padding: 0 var(--lux-control-padding-x); border: 1px solid var(--lux-line-soft); border-radius: 8px; outline: 0; color: #fff; background: rgba(255,255,255,.05); }
+.lux-admin-settings-form select { min-height: 42px; padding: 0 var(--lux-control-padding-x); border: 1px solid var(--lux-hairline); border-radius: 11px; outline: 0; color: var(--lux-text); background: var(--lux-input-bg); transition: border-color .16s ease, box-shadow .16s ease; }
 
-.lux-admin-settings-form select:focus { border-color: rgba(184,164,236,.7); box-shadow: 0 0 0 3px rgba(154,126,232,.12); }
-
-
+.lux-admin-settings-form select:focus { border-color: var(--lux-accent); box-shadow: 0 0 0 3px color-mix(in srgb, var(--lux-accent) 18%, transparent); }
 
 
-.lux-admin-settings-form > label > input[type="url"] { min-height: 42px; padding: 0 var(--lux-control-padding-x); border: 1px solid var(--lux-line-soft); border-radius: 8px; outline: 0; color: #fff; background: rgba(255,255,255,.05); }
 
-.lux-admin-settings-form > label > input[type="url"]:focus { border-color: rgba(184,164,236,.7); box-shadow: 0 0 0 3px rgba(154,126,232,.12); }
+
+.lux-admin-settings-form > label > input[type="url"] { min-height: 42px; padding: 0 var(--lux-control-padding-x); border: 1px solid var(--lux-hairline); border-radius: 11px; outline: 0; color: var(--lux-text); background: var(--lux-input-bg); transition: border-color .16s ease, box-shadow .16s ease; }
+
+.lux-admin-settings-form > label > input[type="url"]:focus { border-color: var(--lux-accent); box-shadow: 0 0 0 3px color-mix(in srgb, var(--lux-accent) 18%, transparent); }
 
 .lux-admin-settings-note { max-width: 760px; margin-top: 16px; }
 
@@ -551,11 +553,11 @@ html[data-lux-theme="light"] .lux-admin-job-details { background: rgba(28,28,34,
 
 /* Library manager reference layout */
 .lux-admin-library-page {
-  --lux-library-page-bg: var(--lux-bg);
-  --lux-library-card-bg: rgba(22,22,25,.72);
-  --lux-library-text: #f5f5f5;
-  --lux-library-muted: rgba(245,245,245,.64);
-  --lux-library-line: var(--lux-line-soft);
+  --lux-library-page-bg: var(--lux-canvas-grouped);
+  --lux-library-card-bg: var(--lux-canvas-card);
+  --lux-library-text: var(--lux-text);
+  --lux-library-muted: var(--lux-muted);
+  --lux-library-line: var(--lux-hairline);
   min-height: calc(100vh - var(--lux-header-height));
   min-height: calc(100dvh - var(--lux-header-height));
   margin: -24px clamp(-64px, -4vw, -24px) -90px;
@@ -567,9 +569,11 @@ html[data-lux-theme="light"] .lux-admin-job-details { background: rgba(28,28,34,
 
 .lux-admin-library-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 20px; }
 
-.lux-admin-library-card { position: relative; overflow: visible; min-width: 0; border: 1px solid var(--lux-line-soft); border-radius: 10px; color: var(--lux-library-text); background: var(--lux-library-card-bg); box-shadow: 0 10px 25px rgba(0,0,0,.2); }
+.lux-admin-library-card { position: relative; overflow: visible; min-width: 0; border: 1px solid var(--lux-hairline); border-radius: var(--lux-radius-lg); color: var(--lux-library-text); background: var(--lux-library-card-bg); box-shadow: 0 8px 24px rgba(0,0,0,.22); transition: transform .22s var(--lux-ease), box-shadow .22s ease, border-color .2s ease; }
 
-.lux-admin-library-cover-wrap { position: relative; aspect-ratio: 16 / 9; overflow: hidden; border-radius: 9px 9px 0 0; background: #1b1b20; }
+.lux-admin-library-card:hover { transform: translateY(-2px); border-color: var(--lux-line); }
+
+.lux-admin-library-cover-wrap { position: relative; aspect-ratio: 16 / 9; overflow: hidden; border-radius: calc(var(--lux-radius-lg) - 1px) calc(var(--lux-radius-lg) - 1px) 0 0; background: var(--lux-surface-raised); }
 
 .lux-admin-library-cover-wrap::after { position: absolute; inset: 0; z-index: 1; background: rgba(0,0,0,.42); content: ""; opacity: 0; transition: opacity .2s ease; pointer-events: none; }
 

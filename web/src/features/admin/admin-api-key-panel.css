@@ -4,11 +4,11 @@
 
 .lux-account-api-key-panel .lux-setting-block-heading p { display: block; margin: 5px 0 0; color: var(--lux-muted); font-size: .74rem; line-height: 1.55; }
 
-.lux-account-api-key-warning { padding: 10px 12px; border-left: 2px solid #d99a47; color: var(--lux-muted); background: rgba(217,154,71,.08); font-size: .72rem; line-height: 1.55; }
+.lux-account-api-key-warning { padding: 11px 14px; border: 1px solid color-mix(in srgb, var(--lux-status-warning) 30%, var(--lux-hairline)); border-left: 3px solid var(--lux-status-warning); border-radius: 10px; color: var(--lux-muted); background: color-mix(in srgb, var(--lux-status-warning) 9%, transparent); font-size: .74rem; line-height: 1.55; }
 
-.lux-account-api-key-status { margin: 0; color: var(--lux-subtle); font-size: .72rem; }
+.lux-account-api-key-status { margin: 0; color: var(--lux-subtle); font-size: .74rem; }
 
-.lux-account-api-key-value { display: grid; gap: 11px; padding: 13px; border: 1px solid var(--lux-settings-line); border-radius: 9px; background: rgba(255,255,255,.035); }
+.lux-account-api-key-value { display: grid; gap: 11px; padding: 14px 16px; border: 1px solid var(--lux-hairline); border-radius: 12px; background: var(--lux-surface-tint); }
 
 .lux-account-api-key-value code { overflow-wrap: anywhere; color: var(--lux-text); font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: .74rem; line-height: 1.5; }
 

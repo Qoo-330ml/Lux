@@ -242,10 +242,10 @@ describe("light theme contrast", () => {
   });
 
   it("keeps the plugin configuration dialog readable in light mode", () => {
-    expect(lightThemeRule(".lux-admin-plugin-dialog")).toContain("background: rgba(255,255,255");
+    expect(lightThemeRule(".lux-admin-plugin-dialog")).toContain("background: var(--lux-glass-surface-strong)");
     expect(lightThemeRule(".lux-admin-plugin-dialog-heading h2")).toContain("color: var(--lux-text)");
     expect(lightThemeRule(".lux-admin-plugin-dialog-form input")).toContain("color: var(--lux-text)");
-    expect(lightThemeRule(".lux-admin-plugin-dialog-form input")).toContain("background: rgba(28,28,34");
+    expect(lightThemeRule(".lux-admin-plugin-dialog-form input")).toContain("background: var(--lux-input-bg)");
   });
 
   it("keeps the media detail page light and readable", () => {

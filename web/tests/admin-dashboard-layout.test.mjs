@@ -84,8 +84,8 @@ test("dashboard overview uses modern bento box grid rhythm", () => {
   assert.match(bentoGridRule, /grid-template-columns:\s*repeat\(6,\s*minmax\(0,\s*1fr\)\)/);
   assert.match(bentoCardRule, /display:\s*flex/);
   assert.match(bentoCardRule, /flex-direction:\s*column/);
-  assert.match(bentoCardRule, /border-radius:\s*16px/);
-  assert.match(bentoCardRule, /background:\s*rgba\(255,\s*255,\s*255,\s*(?:0)?\.008\)/);
+  assert.match(bentoCardRule, /border-radius:\s*var\(--lux-radius-lg\)/);
+  assert.match(bentoCardRule, /background:\s*var\(--lux-canvas-card\)/);
   assert.match(bentoCardRule, /box-shadow:/);
   assert.match(bentoHeroRule, /grid-column:\s*span 3/);
   assert.match(bentoHeroRule, /min-height:\s*128px/);
@@ -106,7 +106,7 @@ test("dashboard overview uses modern bento box grid rhythm", () => {
   assert.match(nameRule, /overflow:\s*hidden/);
   assert.match(dialogRule, /width:\s*min\(568px,\s*calc\(100vw\s*-\s*20px\)\)/);
   assert.match(dialogRule, /min-height:\s*316px/);
-  assert.match(dialogRule, /border-radius:\s*13px/);
+  assert.match(dialogRule, /border-radius:\s*var\(--lux-radius-xl\)/);
   assert.match(dialogFormRule, /display:\s*flex/);
   assert.doesNotMatch(stylesheet, /\.lux-admin-overview-device\s*\{/);
   assert.doesNotMatch(stylesheet, /\.lux-admin-overview-info-icon/);
@@ -173,5 +173,5 @@ test("now-playing cards use theme tokens and compact proportions", () => {
   assert.doesNotMatch(networkRule, /border-top:\s*1px/);
   assert.doesNotMatch(stylesheet, /\.lux-now-playing-fact \+ \.lux-now-playing-fact \{[^}]*border-left:\s*1px/);
   assert.doesNotMatch(stylesheet, /\.lux-now-playing-network-field \+ \.lux-now-playing-network-field \{[^}]*border-left:\s*1px/);
-  assert.match(lightRule, /--lux-now-card-bg:\s*#fbfcfe/);
+  assert.match(lightRule, /--lux-now-card-bg:\s*#ffffff/);
 });
