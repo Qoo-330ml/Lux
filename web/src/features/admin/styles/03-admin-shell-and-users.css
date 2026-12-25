@@ -1,4 +1,6 @@
-.lux-admin-layout { display: grid; grid-template-columns: 250px minmax(0, 1fr); width: 92%; min-height: 100vh; min-height: 100dvh; margin: 0 auto; padding: var(--lux-page-top) 0 90px; background: var(--lux-canvas-grouped); }
+.lux-app.is-admin-route { background: var(--lux-canvas-grouped); }
+
+.lux-admin-layout { display: grid; grid-template-columns: 250px minmax(0, 1fr); width: 100%; max-width: 1200px; box-sizing: border-box; min-height: 100vh; min-height: 100dvh; margin: 0 auto; padding: 62px 34px 72px; background: transparent; }
 
 .lux-admin-sidebar { position: sticky; top: 32px; display: flex; flex-direction: column; height: max-content; padding: 0 16px 22px; border-right: 0; background: transparent; backdrop-filter: none; }
 
@@ -24,7 +26,7 @@
 
 .lux-admin-back:hover { color: #fff; }
 
-.lux-admin-content { width: 100%; padding: 0 0 90px clamp(28px, 5vw, 84px); }
+.lux-admin-content { width: 100%; min-width: 0; padding: 0 0 24px clamp(28px, 4vw, 48px); }
 
 .lux-admin-layout.is-shell-managed { grid-template-columns: minmax(0, 1fr); }
 
@@ -40,17 +42,13 @@
 
 .lux-admin-page { width: 100%; }
 
-.lux-admin-page-heading { display: flex; align-items: flex-end; justify-content: flex-end; gap: 24px; margin-bottom: 28px; }
+.lux-admin-page-heading { display: flex; flex-wrap: wrap; align-items: flex-end; justify-content: space-between; gap: 16px 24px; margin-bottom: 24px; padding-bottom: 14px; border-bottom: 1px solid var(--lux-hairline); }
 
-.lux-admin-page-heading > div:first-child { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); clip-path: inset(50%); white-space: nowrap; }
+.lux-admin-page-heading h1 { margin: 4px 0 0; color: var(--lux-text); font-family: var(--lux-editorial-font-family); font-size: clamp(1.75rem, 2.5vw, 2rem); font-weight: 750; letter-spacing: -.032em; line-height: 1.15; }
 
-.lux-admin-page-heading:not(:has(> .lux-button, > .lux-admin-plugin-heading-actions)) { height: 0; margin-bottom: 0; }
+.lux-admin-page-heading p { margin: 6px 0 0; color: var(--lux-muted); font-size: .88rem; line-height: 1.5; }
 
-.lux-admin-page-heading h1 { margin: 10px 0 8px; color: var(--lux-text); font-family: var(--lux-editorial-font-family); font-size: clamp(1.75rem, 3vw, 2.6rem); font-weight: 760; letter-spacing: -.038em; }
-
-.lux-admin-page-heading p { margin: 0; color: var(--lux-muted); }
-
-.lux-admin-panel { min-width: 0; padding: var(--lux-panel-padding); border: 1px solid var(--lux-hairline); border-radius: var(--lux-radius-lg); background: var(--lux-canvas-card); }
+.lux-admin-panel { min-width: 0; padding: var(--lux-panel-padding); border: 1px solid var(--lux-hairline); border-radius: 14px; background: var(--lux-canvas-card); }
 
 .lux-admin-panel-heading { display: flex; align-items: flex-start; justify-content: space-between; gap: 16px; margin-bottom: 22px; }
 
@@ -170,7 +168,7 @@
 
 .lux-admin-monitor-count { flex: 0 0 auto; color: var(--lux-subtle); font-size: .74rem; }
 
-.lux-admin-dashboard-empty { display: flex; align-items: center; gap: 12px; min-height: 108px; padding: 20px 22px; border: 1px solid var(--lux-hairline); border-radius: var(--lux-radius-lg); color: var(--lux-subtle); background: var(--lux-canvas-card); }
+.lux-admin-dashboard-empty { display: flex; align-items: center; gap: 12px; min-height: 108px; padding: 20px 22px; border: 1px solid var(--lux-hairline); border-radius: 14px; color: var(--lux-subtle); background: var(--lux-canvas-card); }
 
 .lux-admin-dashboard-empty > div { display: grid; gap: 4px; }
 
@@ -178,7 +176,7 @@
 
 .lux-admin-dashboard-empty span { color: var(--lux-subtle); font-size: .74rem; }
 
-.lux-admin-activity-list { display: grid; margin: 0; padding: 4px 20px; border: 1px solid var(--lux-hairline); border-radius: var(--lux-radius-lg); background: var(--lux-canvas-card); list-style: none; }
+.lux-admin-activity-list { display: grid; margin: 0; padding: 4px 20px; border: 1px solid var(--lux-hairline); border-radius: 14px; background: var(--lux-canvas-card); list-style: none; }
 
 .lux-admin-activity-row { display: grid; grid-template-columns: 34px minmax(0, 1fr); align-items: center; gap: 12px; min-height: 64px; padding: 8px 0; border-bottom: 1px solid var(--lux-hairline); }
 
@@ -502,23 +500,22 @@ html[data-lux-theme="light"] .lux-admin-job-details { background: rgba(28,28,34,
 .lux-admin-settings-note p { margin: 0; color: var(--lux-muted); font-size: .8rem; line-height: 1.7; }
 
 @media (max-width: 900px) {
-  .lux-admin-layout { display: block; padding-top: var(--lux-header-height); }
+  .lux-admin-layout { display: block; padding: calc(var(--lux-header-height) + 12px) 18px 64px; }
   .lux-admin-sidebar { position: static; height: auto; padding: 18px 16px 12px; border-right: 0; border-bottom: 1px solid var(--lux-line-soft); }
   .lux-admin-sidebar-heading { padding: 5px 5px 16px; }
   .lux-admin-nav { display: flex; overflow-x: auto; padding-bottom: 3px; scrollbar-width: none; }
   .lux-admin-nav::-webkit-scrollbar { display: none; }
   .lux-admin-nav-link { flex: 0 0 auto; min-height: var(--lux-button-height-touch); }
   .lux-admin-back { display: none; }
-  .lux-admin-content { padding: 24px 20px 64px; }
+  .lux-admin-content { padding: 0; }
   .lux-admin-server-identity { grid-template-columns: auto minmax(0, 1fr); }
   .lux-admin-server-form { grid-column: 1 / -1; }
 }
 
 @media (max-width: 560px) {
-  .lux-admin-layout { width: 100%; }
-  .lux-admin-content { padding: 24px max(12px, env(safe-area-inset-right)) 64px max(12px, env(safe-area-inset-left)); }
-  .lux-admin-page-heading:has(> .lux-button) { align-items: center; flex-direction: row; margin-bottom: 22px; }
-  .lux-admin-layout { padding-top: var(--lux-header-height); }
+  .lux-admin-layout { width: 100%; padding: calc(var(--lux-header-height) + 10px) max(14px, env(safe-area-inset-right)) 64px max(14px, env(safe-area-inset-left)); }
+  .lux-admin-content { padding: 0; }
+  .lux-admin-page-heading:has(> .lux-button) { align-items: flex-end; flex-direction: row; margin-bottom: 20px; }
   .lux-admin-panel { padding: var(--lux-panel-padding); }
   .lux-admin-monitor-heading { align-items: flex-start; flex-direction: column; gap: 8px; }
   .lux-admin-overview-card { margin: 0 -2px; }
@@ -553,21 +550,20 @@ html[data-lux-theme="light"] .lux-admin-job-details { background: rgba(28,28,34,
 
 /* Library manager reference layout */
 .lux-admin-library-page {
-  --lux-library-page-bg: var(--lux-canvas-grouped);
+  --lux-library-page-bg: transparent;
   --lux-library-card-bg: var(--lux-canvas-card);
   --lux-library-text: var(--lux-text);
   --lux-library-muted: var(--lux-muted);
   --lux-library-line: var(--lux-hairline);
-  min-height: calc(100vh - var(--lux-header-height));
-  min-height: calc(100dvh - var(--lux-header-height));
-  margin: -24px clamp(-64px, -4vw, -24px) -90px;
-  padding: 14px clamp(24px, 4vw, 64px) 90px;
+  min-height: 0;
+  margin: 0;
+  padding: 0;
   color: var(--lux-library-text);
   background: var(--lux-library-page-bg);
   color-scheme: dark;
 }
 
-.lux-admin-library-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 20px; }
+.lux-admin-library-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(240px, 1fr)); gap: 16px; }
 
 .lux-admin-library-card { position: relative; overflow: visible; min-width: 0; border: 1px solid var(--lux-hairline); border-radius: var(--lux-radius-lg); color: var(--lux-library-text); background: var(--lux-library-card-bg); box-shadow: 0 8px 24px rgba(0,0,0,.22); transition: transform .22s var(--lux-ease), box-shadow .22s ease, border-color .2s ease; }
 
@@ -632,7 +628,6 @@ html[data-lux-theme="light"] .lux-admin-job-details { background: rgba(28,28,34,
 }
 
 @media (max-width: 720px) {
-  .lux-admin-library-page { width: auto; margin-right: -20px; margin-left: -20px; padding-right: 20px; padding-left: 20px; }
   .lux-admin-library-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; }
   .lux-admin-library-overflow { opacity: 1; transform: none; }
 }
@@ -676,8 +671,4 @@ html[data-lux-theme="light"] .lux-admin-job-attention:hover { color: var(--lux-s
 html[data-lux-theme="light"] .lux-admin-job-error { color: var(--lux-status-danger); }
 
 html[data-lux-theme="light"] .lux-admin-library-cover-placeholder { color: var(--lux-subtle); background: radial-gradient(circle at 50% 20%, rgba(28,28,34,.07), transparent 44%), linear-gradient(145deg, #f1f0ee, #e5e4e2); }
-
-html[data-lux-theme="light"] .lux-app.is-home-route .lux-icon-button,
-html[data-lux-theme="light"] .lux-app.is-home-route .lux-user-button,
-html[data-lux-theme="light"] .lux-app.is-home-route .lux-scan-activity-trigger { border-color: var(--lux-line); background: rgba(255,255,255,.66); }
 

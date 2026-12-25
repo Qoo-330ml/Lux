@@ -389,7 +389,7 @@ describe("LuxShell user control", () => {
     expect(container.querySelector(".lux-app.is-home-route")).toBeTruthy();
   });
 
-  it("hides the back button on nested pages too", () => {
+  it("shows the circular back button in the floating topbar on nested detail pages", () => {
     container = document.createElement("div");
     document.body.append(container);
     root = createRoot(container);
@@ -408,7 +408,9 @@ describe("LuxShell user control", () => {
       );
     });
 
-    expect(container.querySelector(".lux-back-button")).toBeNull();
+    const backButton = container.querySelector<HTMLButtonElement>(".lux-back-button");
+    expect(backButton).not.toBeNull();
+    expect(backButton?.getAttribute("aria-label")).toBe("返回上一页");
   });
 
   it("invalidates home and library queries when user events announce new content", () => {

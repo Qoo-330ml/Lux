@@ -168,7 +168,7 @@ describe("HomePage shelves", () => {
     expect(container.querySelector<HTMLAnchorElement>('[aria-label="我的媒体库"] .lux-library-card a'))
       .toMatchObject({ href: `${window.location.origin}/libraries/library-1` });
     expect([...container.querySelectorAll(".lux-home-content .lux-section h2")].map((heading) => heading.textContent))
-      .toEqual(["我的媒体库", "继续观看", "最新华语电影"]);
+      .toEqual(["继续观看", "我的媒体库", "最新华语电影"]);
     const loadedHomeQuery = queryClient.getQueryCache().find({ queryKey: queryKeys.homeCarousel });
     expect(homeRefetchInterval(loadedHomeQuery?.state.data)).toBe(queryRefreshIntervals.mediaSurface);
     expect(loadedHomeQuery?.options.refetchIntervalInBackground).toBe(false);

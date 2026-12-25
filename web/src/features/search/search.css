@@ -1,32 +1,28 @@
 /* Search workbench: fixed search bar, recent chips, library shortcuts, filter strip & results */
 
 .lux-search-workbench-bar {
-  max-width: 780px;
-  margin-bottom: 28px;
+  max-width: 680px;
+  margin-bottom: 22px;
 }
 
 .lux-search-panel {
   display: flex;
   align-items: center;
-  gap: 10px;
+  gap: 8px;
   width: 100%;
-  padding: 7px 7px 7px 20px;
-  border: 1px solid var(--lux-glass-border);
-  border-radius: 999px;
+  padding: 4px 5px 4px 14px;
+  border: 1px solid var(--lux-hairline);
+  border-radius: 12px;
   color: var(--lux-muted);
-  background: var(--lux-glass-surface);
-  backdrop-filter: blur(24px) saturate(180%);
-  -webkit-backdrop-filter: blur(24px) saturate(180%);
-  box-shadow: var(--lux-shadow-floating);
-  transition: border-color .2s ease, box-shadow .2s ease, background .2s ease;
+  background: var(--lux-input-bg);
+  box-shadow: none;
+  transition: border-color .18s ease, box-shadow .18s ease, background .18s ease;
 }
 
 .lux-search-panel:focus-within {
   border-color: color-mix(in srgb, var(--lux-accent) 62%, var(--lux-line));
-  background: var(--lux-glass-surface-strong);
-  box-shadow:
-    0 0 0 4px color-mix(in srgb, var(--lux-accent) 16%, transparent),
-    var(--lux-shadow-floating);
+  background: var(--lux-canvas-card);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--lux-accent) 16%, transparent);
 }
 
 .lux-search-panel-icon {
@@ -37,7 +33,7 @@
 .lux-search-panel .lux-input {
   flex: 1 1 auto;
   min-width: 0;
-  min-height: 40px;
+  min-height: 36px;
   padding: 0 4px;
   border: 0;
   border-radius: 0;
@@ -45,7 +41,7 @@
   color: var(--lux-text);
   background: transparent;
   box-shadow: none;
-  font-size: .94rem;
+  font-size: .92rem;
 }
 
 .lux-search-panel .lux-input:hover:not(:disabled),
@@ -85,14 +81,14 @@
   align-items: center;
   justify-content: center;
   flex: 0 0 auto;
-  min-height: 40px;
-  padding: 0 22px;
+  min-height: 34px;
+  padding: 0 16px;
   border: 0;
-  border-radius: 999px;
+  border-radius: 9px;
   color: var(--lux-accent-foreground);
   background: var(--lux-accent);
-  font-size: .84rem;
-  font-weight: 650;
+  font-size: .82rem;
+  font-weight: 620;
   white-space: nowrap;
   cursor: pointer;
   transition: opacity .16s ease, transform .16s var(--lux-ease);
@@ -281,16 +277,16 @@
 .lux-search-filter-pill {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
-  min-height: 35px;
-  padding: 0 15px;
+  gap: 5px;
+  min-height: 30px;
+  padding: 0 13px;
   border: 1px solid var(--lux-glass-border);
   border-radius: 999px;
   color: var(--lux-muted);
   background: var(--lux-glass-surface);
   backdrop-filter: blur(16px) saturate(160%);
   -webkit-backdrop-filter: blur(16px) saturate(160%);
-  font-size: .8rem;
+  font-size: .78rem;
   font-weight: 540;
   cursor: pointer;
   transition: border-color .15s ease, background .15s ease, color .15s ease, box-shadow .15s ease;
@@ -524,8 +520,8 @@
 
 .lux-search-skeleton-poster-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(168px, 1fr));
-  gap: 28px 18px;
+  grid-template-columns: repeat(auto-fill, minmax(150px, 1fr));
+  gap: 20px 16px;
 }
 
 .lux-search-skeleton-card {
@@ -587,8 +583,8 @@ html[data-lux-theme="light"] .lux-person-search-card {
   }
 
   .lux-search-skeleton-poster-grid {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-    gap: 18px 12px;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 14px 10px;
   }
 }
 

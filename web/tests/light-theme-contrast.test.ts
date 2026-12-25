@@ -61,13 +61,12 @@ describe("light theme contrast", () => {
     expect(lightThemeRule(".lux-empty-card")).toContain("color: var(--lux-muted)");
   });
 
-  it("uses a light tinted hero mask and readable dark hero copy", () => {
-    expect(lightThemeRule(".lux-hero-overlay")).toContain("var(--lux-hero-tint-top)");
+  it("uses a light tinted hero stage and readable dark hero copy without fog walls", () => {
+    expect(lightThemeRule(".lux-hero-overlay")).toContain("background: transparent");
     expect(lightThemeRule(".lux-hero-overlay")).not.toContain("rgba(0,0,0");
     expect(lightThemeRule(".lux-hero-title")).toContain("color: var(--lux-text)");
     expect(lightThemeRule(".lux-hero-copy p")).toContain("color: var(--lux-muted)");
-    expect(lightThemeRule(".lux-app.is-home-route .lux-header::before")).toContain("rgba(255,255,255");
-    expect(lightThemeRule(".lux-header::before")).toContain("rgba(255,255,255");
+    expect(lightThemeRule(".lux-header::before")).toBe("");
   });
 
   it("uses light surfaces and dark text throughout the admin dashboard", () => {
@@ -92,9 +91,11 @@ describe("light theme contrast", () => {
     expect(lightThemeRule(".lux-mobile-tab.is-active")).toContain("color: var(--lux-text)");
   });
 
-  it("keeps light-theme header controls on a light surface", () => {
-    expect(lightThemeRule(".lux-icon-button")).toContain("background: rgba(255,255,255");
+  it("keeps light-theme header controls readable on editorial and immersive surfaces", () => {
+    expect(lightThemeRule(".lux-icon-button")).toContain("color: var(--lux-text)");
     expect(lightThemeRule(".lux-icon-button:hover")).toContain("background: rgba(28,28,34");
+    expect(lightThemeRule(".lux-app.is-immersive-route .lux-header:not(.is-scrolled) .lux-icon-button")).toContain("color: #ffffff");
+    expect(lightThemeRule(".lux-app.is-immersive-route .lux-header:not(.is-scrolled) .lux-icon-button")).toContain("background: rgba(14,14,18");
   });
 
   it("keeps portaled media action menus readable in light mode", () => {
@@ -107,16 +108,16 @@ describe("light theme contrast", () => {
     expect(lightThemeRule(".lux-media-action:focus-visible")).toContain("background: rgba(28,28,34");
   });
 
-  it("uses a pale mobile detail header mask with dark controls", () => {
+  it("uses frosted floating mobile detail header controls without a dark fog mask", () => {
     const mask = lightThemeRule(".lux-detail-mobile-header::before");
-    expect(mask).toContain("rgba(255,255,255");
+    expect(mask).toContain("display: none");
     expect(mask).not.toContain("rgba(5,5,6");
     expect(mask).not.toContain("rgba(0,0,0");
-    expect(lightThemeRule(".lux-detail-mobile-brand")).toContain("color: var(--lux-text)");
-    expect(lightThemeRule(".lux-detail-mobile-back")).toContain("color: var(--lux-text)");
-    expect(lightThemeRule(".lux-detail-mobile-back")).toContain("background: var(--lux-glass-surface-strong)");
-    expect(lightThemeRule(".lux-detail-mobile-header .lux-media-actions-trigger")).toContain("color: var(--lux-text)");
-    expect(lightThemeRule(".lux-detail-mobile-header .lux-media-actions-trigger")).toContain("background: var(--lux-glass-surface-strong)");
+    expect(lightThemeRule(".lux-detail-mobile-brand")).toContain("text-shadow:");
+    expect(lightThemeRule(".lux-detail-mobile-back")).toContain("color: #fff");
+    expect(lightThemeRule(".lux-detail-mobile-back")).toContain("background: rgba(14,14,18");
+    expect(lightThemeRule(".lux-detail-mobile-header .lux-media-actions-trigger")).toContain("color: #fff");
+    expect(lightThemeRule(".lux-detail-mobile-header .lux-media-actions-trigger")).toContain("background: rgba(14,14,18");
   });
 
   it("uses light surfaces and readable controls in media editor dialogs", () => {

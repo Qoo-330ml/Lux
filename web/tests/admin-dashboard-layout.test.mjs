@@ -24,18 +24,20 @@ function extractBlock(source, marker) {
   return "";
 }
 
-test("admin console uses the account settings page rhythm", () => {
+test("admin console uses the prototype 1200px editorial container rhythm", () => {
   const layoutRule = stylesheet.match(/\.lux-admin-layout\s*\{([^}]*)\}/)?.[1] ?? "";
   const sidebarRule = stylesheet.match(/\.lux-admin-sidebar\s*\{([^}]*)\}/)?.[1] ?? "";
   const contentRule = stylesheet.match(/\.lux-admin-content\s*\{([^}]*)\}/)?.[1] ?? "";
   const headingRule = stylesheet.match(/\.lux-admin-page-heading\s*\{([^}]*)\}/)?.[1] ?? "";
 
-  assert.match(layoutRule, /width:\s*92%/);
-  assert.match(layoutRule, /padding:\s*var\(--lux-page-top\)\s+0\s+90px/);
+  assert.match(layoutRule, /width:\s*100%/);
+  assert.match(layoutRule, /max-width:\s*1200px/);
+  assert.match(layoutRule, /padding:\s*62px\s+34px\s+72px/);
   assert.match(sidebarRule, /background:\s*transparent/);
   assert.match(sidebarRule, /border-right:\s*0/);
-  assert.match(contentRule, /padding:\s*0\s+0\s+90px\s+clamp\(28px,\s*5vw,\s*84px\)/);
-  assert.match(headingRule, /margin-bottom:\s*28px/);
+  assert.match(contentRule, /min-width:\s*0/);
+  assert.match(headingRule, /margin-bottom:\s*24px/);
+  assert.match(headingRule, /border-bottom:\s*1px solid var\(--lux-hairline\)/);
 });
 
 test("phone admin content uses the available width with safe-area-aware gutters", () => {
@@ -47,9 +49,10 @@ test("phone admin content uses the available width with safe-area-aware gutters"
 
   assert.match(adminLayoutRule, /width:\s*100%/);
   assert.match(
-    adminContentRule,
-    /padding:\s*24px\s+max\(12px,\s*env\(safe-area-inset-right\)\)\s+64px\s+max\(12px,\s*env\(safe-area-inset-left\)\)/,
+    adminLayoutRule,
+    /padding:\s*calc\(var\(--lux-header-height\)\s*\+\s*10px\)\s+max\(14px,\s*env\(safe-area-inset-right\)\)\s+64px\s+max\(14px,\s*env\(safe-area-inset-left\)\)/,
   );
+  assert.match(adminContentRule, /padding:\s*0/);
   assert.doesNotMatch(tabletAdminLayoutRule, /width:\s*100%/);
 });
 
@@ -84,9 +87,9 @@ test("dashboard overview uses modern bento box grid rhythm", () => {
   assert.match(bentoGridRule, /grid-template-columns:\s*repeat\(6,\s*minmax\(0,\s*1fr\)\)/);
   assert.match(bentoCardRule, /display:\s*flex/);
   assert.match(bentoCardRule, /flex-direction:\s*column/);
-  assert.match(bentoCardRule, /border-radius:\s*var\(--lux-radius-lg\)/);
+  assert.match(bentoCardRule, /border-radius:\s*14px/);
   assert.match(bentoCardRule, /background:\s*var\(--lux-canvas-card\)/);
-  assert.match(bentoCardRule, /box-shadow:/);
+  assert.match(bentoCardRule, /box-shadow:\s*none/);
   assert.match(bentoHeroRule, /grid-column:\s*span 3/);
   assert.match(bentoHeroRule, /min-height:\s*128px/);
   assert.match(heroRuntimeRule, /white-space:\s*nowrap/);
@@ -131,13 +134,11 @@ test("desktop dashboard lays the resource card out as three columns", () => {
 test("light mode uses the grouped settings canvas with Inset Grouped admin cards", () => {
   const lightAdminStyles = stylesheet.slice(stylesheet.indexOf("/* The admin console uses the Apple Settings grouped canvas"));
 
-  assert.match(lightAdminStyles, /html\[data-lux-theme="light"\] \.lux-admin-layout \{[^}]*background:\s*var\(--lux-canvas-grouped\)/);
+  assert.match(lightAdminStyles, /html\[data-lux-theme="light"\] \.lux-app\.is-admin-route \{[^}]*background:\s*var\(--lux-canvas-grouped\)/);
+  assert.match(lightAdminStyles, /html\[data-lux-theme="light"\] \.lux-admin-layout \{[^}]*background:\s*transparent/);
   assert.match(lightAdminStyles, /html\[data-lux-theme="light"\] \.lux-admin-sidebar \{[^}]*background:\s*transparent/);
-  assert.match(lightAdminStyles, /html\[data-lux-theme="light"\] \.lux-admin-panel \{[^}]*background:\s*var\(--lux-canvas-card\)/);
+  assert.match(lightAdminStyles, /html\[data-lux-theme="light"\] \.lux-admin-panel,\s*html\[data-lux-theme="light"\] \.lux-bento-card \{[^}]*background:\s*var\(--lux-canvas-card\)/);
   assert.match(lightAdminStyles, /html\[data-lux-theme="light"\] \.lux-admin-overview-card \{[^}]*--lux-overview-value:\s*var\(--lux-text\)/);
-  // The shared bento card lives in the base stylesheet, which the admin route
-  // stylesheet now overrides; assert the global light rule instead of a slice.
-  assert.match(stylesheet, /html\[data-lux-theme="light"\] \.lux-bento-card \{[^}]*background:/);
 });
 
 test("now-playing cards use theme tokens and compact proportions", () => {

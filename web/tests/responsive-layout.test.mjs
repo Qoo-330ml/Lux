@@ -17,17 +17,12 @@ function rule(selector) {
   return stylesheet.match(new RegExp(`${escapedSelector}\\s*\\{([^}]*)\\}`))?.[1] ?? "";
 }
 
-test("primary page surfaces use viewport-relative widths on large displays", () => {
-  assert.match(rule(".lux-home-content"), /width:\s*min\(1360px,\s*94%\)/);
-  assert.match(rule(".lux-detail-content"), /width:\s*min\(1360px,\s*94%\)/);
-  assert.match(rule(".lux-page"), /width:\s*min\(1360px,\s*94%\)/);
-  assert.match(rule(".lux-page-narrow"), /width:\s*min\(1160px,\s*94%\)/);
-
-  for (const selector of [
-    ".lux-admin-layout",
-  ]) {
-    assert.match(rule(selector), responsiveWidth, selector);
-  }
+test("primary page surfaces use consistent 1200px prototype editorial containers", () => {
+  assert.match(rule(".lux-home-content"), /max-width:\s*1200px/);
+  assert.match(rule(".lux-detail-content"), /max-width:\s*1200px/);
+  assert.match(rule(".lux-page"), /max-width:\s*1200px/);
+  assert.match(rule(".lux-page-narrow"), /max-width:\s*1040px/);
+  assert.match(rule(".lux-admin-layout"), /max-width:\s*1200px/);
 });
 
 test("player overlays use viewport-relative safe-area insets", () => {
@@ -72,11 +67,10 @@ test("volume slider keeps a visible drag thumb across its full range", () => {
   assert.match(stylesheet, /\.lux-player-volume-slider-wrap:focus-within\s*\{[^}]*overflow:\s*visible/);
 });
 
-test("large-display page surfaces do not keep fixed pixel width caps", () => {
+test("player surfaces do not keep fixed pixel width caps", () => {
   for (const selector of [
     ".lux-player-topbar",
     ".lux-player-frame",
-    ".lux-admin-layout",
   ]) {
     assert.doesNotMatch(rule(selector), fixedPixelWidth, selector);
   }
@@ -87,23 +81,13 @@ test("the global header stays fixed while page content scrolls", () => {
   assert.match(rule(".lux-header"), /(?:top:\s*0|inset:\s*0\s+0\s+auto)/);
 });
 
-test("the fixed header softens scrolling content behind its gradient", () => {
-  const veil = rule(".lux-header::before");
+test("the fixed header stays transparent at top and frosts on scroll without a fog pseudo-element", () => {
+  const scrolledHeader = rule(".lux-header.is-scrolled");
 
   assert.match(rule(".lux-header"), /background:\s*transparent/);
-  assert.match(veil, /background:\s*linear-gradient\(/);
-  assert.match(veil, /backdrop-filter:\s*blur\(18px\)/);
-  assert.match(veil, /-webkit-backdrop-filter:\s*blur\(18px\)/);
-});
-
-test("the header blur fades within the header-to-page gutter without blurring initial content", () => {
-  const fade = rule(".lux-header::before");
-
-  assert.match(fade, /inset:\s*0\s+0\s+auto/);
-  assert.match(fade, /height:\s*calc\(100%\s*\+\s*26px\)/);
-  assert.match(fade, /backdrop-filter:\s*blur\(18px\)/);
-  assert.match(fade, /mask-image:\s*linear-gradient\(/);
-  assert.match(fade, /pointer-events:\s*none/);
+  assert.equal(rule(".lux-header::before"), "");
+  assert.match(scrolledHeader, /backdrop-filter:\s*blur\(26px\)/);
+  assert.match(scrolledHeader, /-webkit-backdrop-filter:\s*blur\(26px\)/);
 });
 
 test("mobile navigation floats as a liquid-glass bottom tab bar within safe-area insets", () => {
@@ -135,7 +119,7 @@ test("person details reserve top page clearance below the fixed header on deskto
   const mobileStyles = mediaStyles("@media (max-width: 700px)");
   const personRule = mobileStyles.match(/\.lux-person-detail-page\s*\{([^}]*)\}/)?.[1] ?? "";
 
-  assert.match(basePersonRule, /padding:\s*var\(--lux-page-top\)\s+0\s+92px/);
+  assert.match(basePersonRule, /padding:\s*62px\s+34px\s+72px/);
   assert.match(personRule, /width:\s*92%/);
   assert.match(personRule, /box-sizing:\s*border-box/);
   assert.doesNotMatch(personRule, /padding-top:\s*0/);
@@ -325,9 +309,9 @@ test("touch account controls retain a usable hit area", () => {
   assert.match(mobileStyles, /\.lux-account-library-actions button\s*\{[^}]*min-height:\s*var\(--lux-button-height-touch\)/);
 });
 
-test("mobile admin library surface expands with its negative outer gutter", () => {
+test("mobile admin library grid switches cleanly to two columns without negative margin hacks", () => {
   const mobileStyles = mediaStyles("@media (max-width: 720px)");
-  const libraryPageRule = mobileStyles.match(/\.lux-admin-library-page\s*\{([^}]*)\}/)?.[1] ?? "";
+  const libraryGridRule = mobileStyles.match(/\.lux-admin-library-grid\s*\{([^}]*)\}/)?.[1] ?? "";
 
-  assert.match(libraryPageRule, /width:\s*auto/);
+  assert.match(libraryGridRule, /grid-template-columns:\s*repeat\(2,\s*minmax\(0,\s*1fr\)\)/);
 });

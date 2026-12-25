@@ -195,10 +195,10 @@ describe("account settings", () => {
     expect(readStoredAccountSettings(user.id)).toBeNull();
   });
 
-  it("defaults to silver when no valid accent preference is saved", () => {
-    expect(readAccountSettings(user.id).accentColor).toBe("silver");
+  it("defaults to podcast when no valid accent preference is saved", () => {
+    expect(readAccountSettings(user.id).accentColor).toBe("podcast");
     localStorage.setItem(accountSettingsStorageKey(user.id), JSON.stringify({ accentColor: "unknown" }));
-    expect(readAccountSettings(user.id).accentColor).toBe("silver");
+    expect(readAccountSettings(user.id).accentColor).toBe("podcast");
   });
 
   it.each(["silver", "podcast", "berry", "ocean", "amber", "mint"])("keeps the saved %s accent preference", (accentColor) => {
@@ -225,10 +225,10 @@ describe("account settings", () => {
 
     try {
       applyAccountTheme("light");
-      expect(themeColor.content).toBe("#f4f3f1");
+      expect(themeColor.content).toBe("#ffffff");
 
       applyAccountTheme("dark");
-      expect(themeColor.content).toBe("#050506");
+      expect(themeColor.content).toBe("#000000");
     } finally {
       themeColor.remove();
     }

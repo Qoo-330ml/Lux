@@ -241,11 +241,18 @@ export function MediaRail({ title, items, landscape = false, linkTo }: { title: 
           {linkTo ? (
             <Link className="lux-section-title-link" to={linkTo}>
               <span>{title}</span>
-              <ChevronRight size={19} className="lux-section-title-chevron" aria-hidden="true" />
+              <ChevronRight size={17} className="lux-section-title-chevron" aria-hidden="true" />
             </Link>
           ) : title}
         </h2>
-        <span className="lux-section-meta-pill">{items.length} 项</span>
+        {linkTo ? (
+          <Link className="lux-section-action-link" to={linkTo}>
+            全部
+            <ChevronRight size={14} aria-hidden="true" />
+          </Link>
+        ) : (
+          <span className="lux-section-meta-pill">{items.length} 项</span>
+        )}
       </div>
       <HorizontalScrollRail className="lux-home-rail" ariaLabel={title}>
         <div className={landscape ? "lux-media-rail lux-media-rail-landscape" : "lux-media-rail"}>
@@ -399,11 +406,15 @@ export function LibraryCard({
   return (
     <article
       ref={cardRef}
-      className={isGallery ? "lux-library-card lux-library-card-gallery" : "lux-library-card"}
+      className={[
+        "lux-library-card",
+        isGallery ? "lux-library-card-gallery" : "lux-library-card-tile",
+        `is-tone-${mosaicMeta.tone}`,
+      ].join(" ")}
       onContextMenu={handleContextMenu}
     >
       <div className="lux-library-card-cover-shell">
-        <Link className="lux-library-card-cover-link" to={`/libraries/${library.id}`} onMouseEnter={isSystemCollection ? undefined : onPrefetch} onFocus={isSystemCollection ? undefined : onPrefetch}>
+        <Link className={isGallery ? "lux-library-card-cover-link" : "lux-library-card-cover-link lux-library-card-copy-link"} to={`/libraries/${library.id}`} onMouseEnter={isSystemCollection ? undefined : onPrefetch} onFocus={isSystemCollection ? undefined : onPrefetch}>
           <span className="lux-library-card-cover">
             {library.coverImageUrl ? (
               <img className="lux-library-cover lux-library-cover-full" src={library.coverImageUrl} alt="" loading="lazy" decoding="async" />
@@ -418,6 +429,12 @@ export function LibraryCard({
             ) : (
               <span className="lux-library-icon" aria-hidden="true">{library.kind === "SERIES" ? "▣" : "◈"}</span>
             )}
+            {!isGallery ? (
+              <span className="lux-library-tile-overlay">
+                <small className="lux-library-card-kind-meta">{kindBadgeLabel}</small>
+                <strong>{library.name}</strong>
+              </span>
+            ) : null}
           </span>
         </Link>
         {isGallery ? (
@@ -437,16 +454,14 @@ export function LibraryCard({
           <MoreHorizontal size={16} aria-hidden="true" />
         </button> : null}
       </div>
-      <Link className="lux-library-card-copy-link" to={`/libraries/${library.id}`} onMouseEnter={isSystemCollection ? undefined : onPrefetch} onFocus={isSystemCollection ? undefined : onPrefetch}>
-        <span className="lux-library-card-copy">
-          <strong>{library.name}</strong>
-          {isGallery && subtitle ? (
-            <small className="lux-library-card-subtitle">{subtitle}</small>
-          ) : !isGallery ? (
-            <small className="lux-library-card-kind-meta">{kindBadgeLabel}</small>
-          ) : null}
-        </span>
-      </Link>
+      {isGallery ? (
+        <Link className="lux-library-card-copy-link" to={`/libraries/${library.id}`} onMouseEnter={isSystemCollection ? undefined : onPrefetch} onFocus={isSystemCollection ? undefined : onPrefetch}>
+          <span className="lux-library-card-copy">
+            <strong>{library.name}</strong>
+            {subtitle ? <small className="lux-library-card-subtitle">{subtitle}</small> : null}
+          </span>
+        </Link>
+      ) : null}
       {actionNotice ? <p className="lux-library-card-action-feedback" role="status">{actionNotice}</p> : null}
       {actionError ? <p className="lux-library-card-action-feedback is-error" role="alert">{actionError}</p> : null}
       {pendingAction ? <span className="lux-visually-hidden" role="status">{pendingAction === "reidentify" ? "正在提交整库元数据匹配任务" : pendingAction === "danmaku" ? "正在提交整库弹幕匹配任务" : "正在提交扫描任务"}</span> : null}

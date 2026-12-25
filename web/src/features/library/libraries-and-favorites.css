@@ -12,16 +12,16 @@
 .lux-browse-filter-pill {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
-  min-height: 36px;
-  padding: 0 15px;
+  gap: 5px;
+  min-height: 30px;
+  padding: 0 13px;
   border: 1px solid var(--lux-glass-border);
   border-radius: 999px;
   color: var(--lux-muted);
   background: var(--lux-glass-surface);
   backdrop-filter: blur(16px) saturate(160%);
   -webkit-backdrop-filter: blur(16px) saturate(160%);
-  font-size: 0.8rem;
+  font-size: 0.78rem;
   font-weight: 540;
   cursor: pointer;
   transition: color 0.18s ease, background 0.18s ease, border-color 0.18s ease, transform 0.18s var(--lux-ease), box-shadow 0.18s ease;
@@ -55,15 +55,15 @@
 }
 
 .lux-favorites-sort-select {
-  min-height: 36px;
-  padding: 0 28px 0 15px;
+  min-height: 30px;
+  padding: 0 26px 0 13px;
   border: 1px solid var(--lux-glass-border);
   border-radius: 999px;
   color: var(--lux-text);
   background: var(--lux-glass-surface);
   backdrop-filter: blur(16px) saturate(160%);
   -webkit-backdrop-filter: blur(16px) saturate(160%);
-  font-size: 0.8rem;
+  font-size: 0.78rem;
   font-weight: 540;
   cursor: pointer;
   outline: 0;
@@ -81,8 +81,8 @@
 
 .lux-libraries-gallery {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(min(300px, 100%), 1fr));
-  gap: 28px 22px;
+  grid-template-columns: repeat(auto-fill, minmax(min(220px, 100%), 1fr));
+  gap: 18px 16px;
   align-items: start;
 }
 

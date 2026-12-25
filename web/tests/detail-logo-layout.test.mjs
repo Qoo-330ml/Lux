@@ -16,6 +16,6 @@ test("detail logo sits above the title in the copy column", () => {
   assert.ok(titleRow.indexOf('className="lux-detail-logo"') < titleRow.indexOf("<h1>"), "the logo should appear before the title");
   assert.match(titleRowRule, /flex-direction:\s*column/);
   assert.match(titleRowRule, /align-items:\s*flex-start/);
-  assert.match(logoRule, /max-width:\s*min\(360px,\s*100%\)/);
-  assert.match(logoRule, /max-height:\s*96px/);
+  assert.match(logoRule, /max-width:\s*min\(320px,\s*100%\)/);
+  assert.match(logoRule, /max-height:\s*82px/);
 });

@@ -13,10 +13,11 @@ test("hero carousel derives its slide index from the list instead of remounting"
   assert.match(heroCarouselSource, /if \(slideKeyState !== slideKey\) \{[\s\S]*?setActiveIndex\(0\);/);
 });
 
-test("hero carousel centers copy, dots, and hover arrows over a full-bleed tinted backdrop", () => {
+test("hero carousel centers copy, dots, and hover arrows over a feathered tinted backdrop", () => {
   const heroRule = stylesheet.match(/\.lux-hero\s*\{([^}]*)\}/)?.[1] ?? "";
   const copyRule = stylesheet.match(/\.lux-hero-copy\s*\{([^}]*)\}/)?.[1] ?? "";
   const controlsRule = stylesheet.match(/\.lux-hero-carousel-controls\s*\{([^}]*)\}/)?.[1] ?? "";
+  const stageRule = stylesheet.match(/\.lux-hero-art-stage\s*\{([^}]*)\}/)?.[1] ?? "";
   const overlayRule = stylesheet.match(/\.lux-hero-overlay\s*\{([^}]*)\}/)?.[1] ?? "";
 
   assert.match(heroRule, /flex-direction:\s*column/);
@@ -24,7 +25,8 @@ test("hero carousel centers copy, dots, and hover arrows over a full-bleed tinte
   assert.match(copyRule, /align-items:\s*center/);
   assert.match(copyRule, /text-align:\s*center/);
   assert.match(controlsRule, /justify-content:\s*center/);
-  assert.match(overlayRule, /var\(--lux-hero-tint-top\)/);
+  assert.match(stageRule, /mask-image:\s*linear-gradient\(to top,/);
+  assert.match(overlayRule, /background:\s*transparent/);
   assert.match(stylesheet, /\.lux-home-tint-bg\s*\{[^}]*var\(--lux-hero-tint-top\)/);
 });
 
@@ -41,16 +43,16 @@ test("hero carousel uses distance-scaled circular dots and tinted hover arrows",
 });
 
 test("hero keeps a compact vertical footprint across responsive breakpoints", () => {
-  assert.match(stylesheet, /\.lux-hero\s*\{[^}]*min-height:\s*clamp\(500px,\s*64vh,\s*620px\)/);
-  assert.match(stylesheet, /@media \(max-width: 900px\) \{[\s\S]*?\.lux-hero\s*\{\s*min-height:\s*540px/);
-  assert.match(stylesheet, /@media \(max-width: 560px\) \{[\s\S]*?\.lux-hero\s*\{\s*min-height:\s*540px/);
+  assert.match(stylesheet, /\.lux-hero\s*\{[^}]*min-height:\s*clamp\(440px,\s*58vh,\s*540px\)/);
+  assert.match(stylesheet, /@media \(max-width: 900px\) \{[\s\S]*?\.lux-hero\s*\{\s*min-height:\s*460px/);
+  assert.match(stylesheet, /@media \(max-width: 560px\) \{[\s\S]*?\.lux-hero\s*\{\s*min-height:\s*440px/);
   assert.match(stylesheet, /@media \(max-width: 560px\) \{[\s\S]*?\.lux-hero-arrows\s*\{\s*display:\s*none/);
 });
 
 test("hero logos fit centered inside the compact title area without distortion", () => {
   const logoRule = stylesheet.match(/\.lux-hero-logo\s*\{([^}]*)\}/)?.[1] ?? "";
 
-  assert.match(logoRule, /max-height:\s*82px/);
+  assert.match(logoRule, /max-height:\s*76px/);
   assert.match(logoRule, /object-fit:\s*contain/);
   assert.match(logoRule, /object-position:\s*center\s+bottom/);
 });

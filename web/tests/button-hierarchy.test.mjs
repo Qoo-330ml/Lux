@@ -13,9 +13,9 @@ function rule(selector) {
 }
 
 test("global action buttons use named size tiers", () => {
-  assert.match(stylesheet, /--lux-button-height-large:\s*48px/);
-  assert.match(stylesheet, /--lux-button-height:\s*40px/);
-  assert.match(stylesheet, /--lux-button-height-compact:\s*34px/);
+  assert.match(stylesheet, /--lux-button-height-large:\s*46px/);
+  assert.match(stylesheet, /--lux-button-height:\s*38px/);
+  assert.match(stylesheet, /--lux-button-height-compact:\s*32px/);
   assert.match(stylesheet, /--lux-button-height-touch:\s*44px/);
 
   assert.match(rule(".lux-button"), /min-height:\s*var\(--lux-button-height\)/);

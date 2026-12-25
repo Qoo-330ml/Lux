@@ -417,62 +417,64 @@ export const HeroCarousel = memo(function HeroCarousel({
         if (!(nextFocus instanceof Node) || !event.currentTarget.contains(nextFocus)) setFocusWithin(false);
       }}
     >
-      {activeSeamMode ? (
-        <img
-          key={`prev-${activeSeamMode.fromId}-${activeSeamMode.token}`}
-          className={previousBackdropClassName}
-          src={activeSeamMode.fromImage}
-          alt=""
-          aria-hidden="true"
-          decoding="async"
-        />
-      ) : null}
-      {image ? (
-        <img
-          ref={backdropRef}
-          key={`backdrop-${item?.id}`}
-          className={activeBackdropClassName}
-          style={activeBackdropStyle}
-          src={image}
-          alt=""
-          decoding="async"
-          fetchPriority="high"
-          onAnimationEnd={() => {
-            if (activeSeamMode) {
-              setWipeTransition((current) => (current?.token === activeSeamMode.token ? null : current));
-            }
-          }}
-          onLoad={(event) => {
-            const sampled = sampleImageElementTint(event.currentTarget, image);
-            setActiveTint(sampled);
-            if (!dragSeam) {
-              onTintChange(sampled);
-            }
-          }}
-        />
-      ) : <div className="lux-hero-backdrop lux-hero-backdrop-empty" />}
-      {dragSeam && incomingImage ? (
-        <img
-          key={`incoming-${incomingItem?.id ?? dragSeam.targetIndex}`}
-          className={incomingBackdropClassName}
-          style={{ clipPath: seamIncomingClipPath(dragSeam.direction, dragSeam.progress) }}
-          src={incomingImage}
-          alt=""
-          aria-hidden="true"
-          decoding="async"
-          onLoad={(event) => {
-            const sampled = sampleImageElementTint(event.currentTarget, incomingImage);
-            setIncomingTint(sampled);
-          }}
-        />
-      ) : null}
-      {dragSeam ? (
-        <div
-          className="lux-hero-seam-divider"
-          aria-hidden="true"
-          style={{ left: `${seamLinePositionPercent(dragSeam.direction, dragSeam.progress).toFixed(2)}%` }}
-        />
-      ) : null}
+      <div className="lux-hero-art-stage" aria-hidden="true">
+        {activeSeamMode ? (
+          <img
+            key={`prev-${activeSeamMode.fromId}-${activeSeamMode.token}`}
+            className={previousBackdropClassName}
+            src={activeSeamMode.fromImage}
+            alt=""
+            aria-hidden="true"
+            decoding="async"
+          />
+        ) : null}
+        {image ? (
+          <img
+            ref={backdropRef}
+            key={`backdrop-${item?.id}`}
+            className={activeBackdropClassName}
+            style={activeBackdropStyle}
+            src={image}
+            alt=""
+            decoding="async"
+            fetchPriority="high"
+            onAnimationEnd={() => {
+              if (activeSeamMode) {
+                setWipeTransition((current) => (current?.token === activeSeamMode.token ? null : current));
+              }
+            }}
+            onLoad={(event) => {
+              const sampled = sampleImageElementTint(event.currentTarget, image);
+              setActiveTint(sampled);
+              if (!dragSeam) {
+                onTintChange(sampled);
+              }
+            }}
+          />
+        ) : <div className="lux-hero-backdrop lux-hero-backdrop-empty" />}
+        {dragSeam && incomingImage ? (
+          <img
+            key={`incoming-${incomingItem?.id ?? dragSeam.targetIndex}`}
+            className={incomingBackdropClassName}
+            style={{ clipPath: seamIncomingClipPath(dragSeam.direction, dragSeam.progress) }}
+            src={incomingImage}
+            alt=""
+            aria-hidden="true"
+            decoding="async"
+            onLoad={(event) => {
+              const sampled = sampleImageElementTint(event.currentTarget, incomingImage);
+              setIncomingTint(sampled);
+            }}
+          />
+        ) : null}
+        {dragSeam ? (
+          <div
+            className="lux-hero-seam-divider"
+            aria-hidden="true"
+            style={{ left: `${seamLinePositionPercent(dragSeam.direction, dragSeam.progress).toFixed(2)}%` }}
+          />
+        ) : null}
+      </div>
       <div className="lux-hero-overlay" />
       {item || showEmptyState ? (
         <Link

@@ -1,5 +1,7 @@
 /* The admin console uses the Apple Settings grouped canvas with Inset Grouped cards. */
-html[data-lux-theme="light"] .lux-admin-layout { color: var(--lux-text); background: var(--lux-canvas-grouped); }
+html[data-lux-theme="light"] .lux-app.is-admin-route { background: var(--lux-canvas-grouped); }
+
+html[data-lux-theme="light"] .lux-admin-layout { color: var(--lux-text); background: transparent; }
 
 html[data-lux-theme="light"] .lux-admin-sidebar { border-color: transparent; background: transparent; }
 
@@ -17,10 +19,11 @@ html[data-lux-theme="light"] .lux-admin-back:hover { color: var(--lux-text); }
 
 html[data-lux-theme="light"] .lux-admin-page-heading h1 { color: var(--lux-text); }
 
-html[data-lux-theme="light"] .lux-admin-panel { border-color: var(--lux-hairline); background: var(--lux-canvas-card); box-shadow: 0 2px 10px rgba(0,0,0,.045), 0 1px 2px rgba(0,0,0,.025); }
+html[data-lux-theme="light"] .lux-admin-panel,
+html[data-lux-theme="light"] .lux-bento-card { border-color: var(--lux-hairline); background: var(--lux-canvas-card); box-shadow: 0 1px 4px rgba(0,0,0,.04); }
 
 html[data-lux-theme="light"] .lux-admin-activity-list,
-html[data-lux-theme="light"] .lux-admin-dashboard-empty { border-color: var(--lux-hairline); background: var(--lux-canvas-card); box-shadow: 0 2px 10px rgba(0,0,0,.045); }
+html[data-lux-theme="light"] .lux-admin-dashboard-empty { border-color: var(--lux-hairline); background: var(--lux-canvas-card); box-shadow: 0 1px 4px rgba(0,0,0,.04); }
 
 html[data-lux-theme="light"] .lux-admin-panel-heading h2 { color: var(--lux-text); }
 
@@ -149,7 +152,7 @@ html[data-lux-theme="light"] .lux-admin-root-form input:focus { border-color: rg
 html[data-lux-theme="light"] .lux-admin-form select,
 html[data-lux-theme="light"] .lux-admin-scraper-field select { color: var(--lux-text); background: rgba(28,28,34,.035); }
 
-html[data-lux-theme="light"] .lux-admin-library-page { --lux-library-page-bg: var(--lux-canvas-grouped); --lux-library-card-bg: var(--lux-canvas-card); --lux-library-text: var(--lux-text); --lux-library-muted: var(--lux-muted); color-scheme: light; }
+html[data-lux-theme="light"] .lux-admin-library-page { --lux-library-page-bg: transparent; --lux-library-card-bg: var(--lux-canvas-card); --lux-library-text: var(--lux-text); --lux-library-muted: var(--lux-muted); color-scheme: light; }
 
 html[data-lux-theme="light"] .lux-admin-library-page .lux-library-dialog input,
 html[data-lux-theme="light"] .lux-admin-library-page .lux-library-dialog select { color: var(--lux-text); background: rgba(28,28,34,.035); }

@@ -6,13 +6,13 @@ import { stylesheet as allStyles } from "./style-source.mjs";
 const stylesheet = allStyles;
 const accountStyles = stylesheet.slice(stylesheet.indexOf("/* Account settings */"));
 
-test("account settings uses the full viewport-relative page surface on large displays", () => {
+test("account settings uses the prototype editorial layout with a compact left sidebar", () => {
   const pageRule = stylesheet.match(/\.lux-account-page-heading\s*\{([^}]*)\}/)?.[1] ?? "";
   const settingsGridRule = stylesheet.match(/\.lux-account-settings-grid\s*\{([^}]*)\}/)?.[1] ?? "";
   const sidebarRule = stylesheet.match(/\.lux-account-settings-sidebar\s*\{([^}]*)\}/)?.[1] ?? "";
 
-  assert.match(pageRule, /margin-right:\s*0/);
-  assert.match(settingsGridRule, /grid-template-columns:\s*220px\s+minmax\(0,\s*1fr\)/);
+  assert.match(pageRule, /border-bottom:\s*1px solid var\(--lux-hairline\)/);
+  assert.match(settingsGridRule, /grid-template-columns:\s*208px\s+minmax\(0,\s*1fr\)/);
   assert.match(settingsGridRule, /transform:\s*none/);
   assert.match(sidebarRule, /transform:\s*none/);
   assert.doesNotMatch(settingsGridRule, /minmax\(0,\s*760px\)/);
@@ -25,7 +25,7 @@ test("account settings sections use Apple Settings Inset Grouped rounded cards",
 
   assert.match(contentRule, /gap:\s*20px/);
   assert.match(sectionRule, /border:\s*1px\s+solid\s+var\(--lux-hairline\)/);
-  assert.match(sectionRule, /border-radius:\s*var\(--lux-radius-lg\)/);
+  assert.match(sectionRule, /border-radius:\s*14px/);
   assert.match(sectionRule, /background:\s*var\(--lux-canvas-card\)/);
   assert.match(accountStyles, /html\[data-lux-theme="light"\]\s+\.lux-account-settings-section\s*\{[^}]*box-shadow:/);
 });
@@ -38,9 +38,9 @@ test("account settings keeps the sidebar left and sync status aligned across the
   const mobileSidebarRule = accountStyles.match(/@media \(max-width: 900px\) \{[\s\S]*?\.lux-account-settings-sidebar\s*\{([^}]*)\}/)?.[1] ?? "";
   const mobileGridRule = accountStyles.match(/@media \(max-width: 900px\) \{\s*\.lux-account-settings-grid\s*\{([^}]*)\}/)?.[1] ?? "";
 
-  assert.match(pageRule, /--lux-account-settings-gap:\s*clamp\(28px,\s*5vw,\s*84px\)/);
+  assert.match(pageRule, /--lux-account-settings-gap:\s*28px/);
   assert.match(headingRule, /margin-right:\s*0/);
-  assert.match(headingTitleRule, /font-size:\s*clamp\(1\.75rem,\s*3vw,\s*2\.6rem\)/);
+  assert.match(headingTitleRule, /font-size:\s*clamp\(1\.75rem,\s*2\.5vw,\s*2rem\)/);
   assert.match(sidebarRule, /transform:\s*none/);
   assert.match(mobileGridRule, /transform:\s*none/);
   assert.match(mobileSidebarRule, /transform:\s*none/);

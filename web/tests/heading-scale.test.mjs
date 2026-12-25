@@ -6,12 +6,12 @@ import { stylesheet as allStyles } from "./style-source.mjs";
 const styles = allStyles;
 
 test("primary page headings stay within the compact type scale", () => {
-  assert.match(styles, /\.lux-hero-title\s*\{[^}]*font-size: clamp\(2\.1rem, 4vw, 3\.2rem\)/);
-  assert.match(styles, /\.lux-page-heading h1 \{[^}]*font-size: clamp\(1\.75rem, 3vw, 2\.6rem\)/);
-  assert.match(styles, /\.lux-admin-page-heading h1 \{[^}]*font-size: clamp\(1\.75rem, 3vw, 2\.6rem\)/);
-  assert.match(styles, /\.lux-account-page-heading h1 \{[^}]*font-size: clamp\(1\.75rem, 3vw, 2\.6rem\)/);
+  assert.match(styles, /\.lux-hero-title\s*\{[^}]*font-size: clamp\(2rem, 3\.8vw, 3\.05rem\)/);
+  assert.match(styles, /\.lux-page-heading h1 \{[^}]*font-size: clamp\(1\.75rem, 2\.5vw, 2rem\)/);
+  assert.match(styles, /\.lux-admin-page-heading h1 \{[^}]*font-size: clamp\(1\.75rem, 2\.5vw, 2rem\)/);
+  assert.match(styles, /\.lux-account-page-heading h1 \{[^}]*font-size: clamp\(1\.75rem, 2\.5vw, 2rem\)/);
   assert.match(styles, /\.lux-auth-card h1 \{[^}]*font-size: 1\.82rem/);
-  assert.match(styles, /\.lux-detail-title-row h1 \{[^}]*font-size: clamp\(1\.9rem, 3vw, 2\.65rem\)/);
+  assert.match(styles, /\.lux-detail-title-row h1 \{[^}]*font-size: clamp\(1\.85rem, 3\.6vw, 2\.75rem\)/);
 });
 
 test("secondary headings do not grow beyond the page title hierarchy", () => {

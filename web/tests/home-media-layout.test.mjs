@@ -35,12 +35,12 @@ test("detail ratings stay upper-right while home and library card ratings move u
   const cardRatingRule = stylesheet.match(/\.lux-card-rating\s*\{([^}]*)\}/)?.[1] ?? "";
 
   assert.match(ratingRule, /position:\s*absolute/);
-  assert.match(ratingRule, /top:\s*9px/);
-  assert.match(ratingRule, /right:\s*9px/);
-  assert.match(cardRatingRule, /left:\s*9px/);
+  assert.match(ratingRule, /top:\s*8px/);
+  assert.match(ratingRule, /right:\s*8px/);
+  assert.match(cardRatingRule, /left:\s*8px/);
   assert.match(cardRatingRule, /right:\s*auto/);
   assert.match(ratingRule, /background:\s*rgba\(14,14,18,\.68\)/);
-  assert.match(ratingRule, /backdrop-filter:\s*blur\(14px\)/);
+  assert.match(ratingRule, /backdrop-filter:\s*blur\(12px\)/);
 });
 
 test("series cards render the episode count in the poster upper-right corner", () => {
@@ -48,20 +48,20 @@ test("series cards render the episode count in the poster upper-right corner", (
 
   const episodeCountRule = stylesheet.match(/\.lux-media-episode-count\s*\{([^}]*)\}/)?.[1] ?? "";
   assert.match(episodeCountRule, /position:\s*absolute/);
-  assert.match(episodeCountRule, /top:\s*9px/);
-  assert.match(episodeCountRule, /right:\s*9px/);
+  assert.match(episodeCountRule, /top:\s*8px/);
+  assert.match(episodeCountRule, /right:\s*8px/);
 });
 
-test("homepage library cards use an editorial adaptive grid", () => {
+test("homepage library cards use a compact prototype editorial grid", () => {
   const libraryRailRule = stylesheet.match(/\.lux-library-rail\s*\{([^}]*)\}/)?.[1] ?? "";
 
   assert.match(libraryRailRule, /display:\s*grid/);
-  assert.match(libraryRailRule, /grid-template-columns:\s*repeat\(auto-fill,\s*minmax\(min\(248px,\s*100%\),\s*1fr\)\)/);
+  assert.match(libraryRailRule, /grid-template-columns:\s*repeat\(auto-fill,\s*minmax\(min\(210px,\s*100%\),\s*1fr\)\)/);
   assert.match(libraryRailRule, /width:\s*100%/);
   assert.match(libraryRailRule, /min-width:\s*0/);
 
   const continueCardRule = stylesheet.match(/\.lux-continue-card\s*\{([^}]*)\}/)?.[1] ?? "";
-  assert.match(continueCardRule, /flex:\s*0 0 304px/);
+  assert.match(continueCardRule, /flex:\s*0 0 264px/);
   assert.match(mediaSource, /className="lux-continue-card"/);
 });
 
@@ -76,7 +76,7 @@ test("homepage library cards stay compact in one horizontal row with shared scro
   assert.match(mobileLibraryRule, /width:\s*max-content/);
   assert.match(mobileLibraryRule, /min-width:\s*100%/);
   assert.match(mobileLibraryCardRule, /flex:\s*0 0 min\(180px,\s*56vw\)/);
-  assert.match(libraryCardRule, /flex:\s*0 0 248px/);
+  assert.match(libraryCardRule, /flex:\s*0 0 210px/);
 });
 
 test("continue-watching titles shrink before the remaining-time label", () => {

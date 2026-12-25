@@ -18,7 +18,7 @@ export const ACCOUNT_SETTINGS_STORAGE_KEY = "lux.account.settings";
 
 export const DEFAULT_ACCOUNT_SETTINGS: AccountSettings = {
   theme: "dark",
-  accentColor: "silver",
+  accentColor: "podcast",
   libraryOrder: [],
   showMediaLibraries: true,
   showContinueWatching: true,
@@ -103,7 +103,7 @@ export function applyAccountTheme(theme: LuxTheme): void {
     const favicon = document.querySelector<HTMLLinkElement>('link[rel="icon"]');
     if (favicon) favicon.href = theme === "light" ? "/favicon.svg" : "/favicon-white.svg";
     const themeColor = document.querySelector<HTMLMetaElement>('meta[name="theme-color"]');
-    if (themeColor) themeColor.content = theme === "light" ? "#f4f3f1" : "#050506";
+    if (themeColor) themeColor.content = theme === "light" ? "#ffffff" : "#000000";
   }
 }
 

@@ -23,13 +23,14 @@ test("admin and account panels adopt Inset Grouped rounded card surfaces", () =>
   const adminPanelRule = stylesheet.match(/\.lux-admin-panel\s*\{([^}]*)\}/)?.[1] ?? "";
   const accountSectionRule = stylesheet.match(/\.lux-account-settings-section\s*\{([^}]*)\}/)?.[1] ?? "";
 
-  assert.match(adminLayoutRule, /background:\s*var\(--lux-canvas-grouped\)/);
+  assert.match(stylesheet, /\.lux-app\.is-admin-route\s*\{[^}]*background:\s*var\(--lux-canvas-grouped\)/);
+  assert.match(adminLayoutRule, /background:\s*transparent/);
   assert.match(adminPanelRule, /border:\s*1px\s+solid\s+var\(--lux-hairline\)/);
-  assert.match(adminPanelRule, /border-radius:\s*var\(--lux-radius-lg\)/);
+  assert.match(adminPanelRule, /border-radius:\s*14px/);
   assert.match(adminPanelRule, /background:\s*var\(--lux-canvas-card\)/);
 
   assert.match(accountSectionRule, /border:\s*1px\s+solid\s+var\(--lux-hairline\)/);
-  assert.match(accountSectionRule, /border-radius:\s*var\(--lux-radius-lg\)/);
+  assert.match(accountSectionRule, /border-radius:\s*14px/);
   assert.match(accountSectionRule, /background:\s*var\(--lux-canvas-card\)/);
 });
 
@@ -38,9 +39,9 @@ test("admin and account headings share the editorial title font while preserving
   const accountHeading = stylesheet.match(/\.lux-account-page-heading h1\s*\{([^}]*)\}/)?.[1] ?? "";
 
   assert.match(adminHeading, /font-family:\s*var\(--lux-editorial-font-family\)/);
-  assert.match(adminHeading, /font-size:\s*clamp\(1\.75rem,\s*3vw,\s*2\.6rem\)/);
+  assert.match(adminHeading, /font-size:\s*clamp\(1\.75rem,\s*2\.5vw,\s*2rem\)/);
   assert.match(accountHeading, /font-family:\s*var\(--lux-editorial-font-family\)/);
-  assert.match(accountHeading, /font-size:\s*clamp\(1\.75rem,\s*3vw,\s*2\.6rem\)/);
+  assert.match(accountHeading, /font-size:\s*clamp\(1\.75rem,\s*2\.5vw,\s*2rem\)/);
 });
 
 test("mobile admin tab bar and more sheet match the v3 liquid glass surface", () => {

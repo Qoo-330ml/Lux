@@ -336,8 +336,8 @@ export function AccountPage({ user }: { user: LuxUser }) {
                 <p>用于按钮、进度和选中状态的界面色彩。</p>
               </div>
               <div className="lux-accent-options" role="group" aria-label="界面强调色">
-                <AccentOption color="silver" label="银灰" selected={settings.accentColor === "silver"} disabled={accountPreferencesDisabled} onSelect={() => updateSettings({ accentColor: "silver" })} />
                 <AccentOption color="podcast" label="播客紫" selected={settings.accentColor === "podcast"} disabled={accountPreferencesDisabled} onSelect={() => updateSettings({ accentColor: "podcast" })} />
+                <AccentOption color="silver" label="银灰" selected={settings.accentColor === "silver"} disabled={accountPreferencesDisabled} onSelect={() => updateSettings({ accentColor: "silver" })} />
                 <AccentOption color="berry" label="莓果" selected={settings.accentColor === "berry"} disabled={accountPreferencesDisabled} onSelect={() => updateSettings({ accentColor: "berry" })} />
                 <AccentOption color="ocean" label="海蓝" selected={settings.accentColor === "ocean"} disabled={accountPreferencesDisabled} onSelect={() => updateSettings({ accentColor: "ocean" })} />
                 <AccentOption color="amber" label="琥珀" selected={settings.accentColor === "amber"} disabled={accountPreferencesDisabled} onSelect={() => updateSettings({ accentColor: "amber" })} />

@@ -23,14 +23,14 @@ test("library browse pills and filter chips honor the active accent token", () =
   assert.doesNotMatch(activeChipRule, /--lux-silver-accent/);
 });
 
-test("library filter popover and search workbench use frosted glass surfaces", () => {
+test("library filter popover uses frosted glass and search panel uses sleek input surface", () => {
   const filterPopoverRule = baseRule(".lux-library-filter-toolbar");
   const searchPanelRule = baseRule(".lux-search-panel");
 
   assert.match(filterPopoverRule, /backdrop-filter:\s*blur\(/);
   assert.match(filterPopoverRule, /var\(--lux-glass-surface-strong\)/);
-  assert.match(searchPanelRule, /backdrop-filter:\s*blur\(/);
-  assert.match(searchPanelRule, /var\(--lux-glass-surface\)/);
+  assert.match(searchPanelRule, /border-radius:\s*12px/);
+  assert.match(searchPanelRule, /background:\s*var\(--lux-input-bg\)/);
 });
 
 test("poster grids and editorial group headers stay consistent across browse pages", () => {
@@ -40,9 +40,9 @@ test("poster grids and editorial group headers stay consistent across browse pag
   const historyDayTitle = baseRule(".lux-history-day-title");
   const searchSectionTitle = baseRule(".lux-search-section-header h2");
 
-  assert.match(posterGridRule, /minmax\(168px,\s*1fr\)/);
-  assert.match(historyGridRule, /minmax\(168px,\s*1fr\)/);
-  assert.match(searchSkeletonGridRule, /minmax\(168px,\s*1fr\)/);
+  assert.match(posterGridRule, /minmax\(150px,\s*1fr\)/);
+  assert.match(historyGridRule, /minmax\(150px,\s*1fr\)/);
+  assert.match(searchSkeletonGridRule, /minmax\(150px,\s*1fr\)/);
   assert.match(historyDayTitle, /font-family:\s*var\(--lux-editorial-font-family\)/);
   assert.match(searchSectionTitle, /font-family:\s*var\(--lux-editorial-font-family\)/);
   assert.match(stylesheet, /\.lux-media-copy strong\s*\{[^}]*font-family:\s*var\(--lux-media-title-font-family\)/);

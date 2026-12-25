@@ -9,16 +9,14 @@
   min-width: 0;
   padding: 16px 18px;
   border: 1px solid var(--lux-hairline);
-  border-radius: var(--lux-radius-lg);
+  border-radius: 14px;
   background: var(--lux-canvas-card);
-  box-shadow: 0 4px 18px rgba(0, 0, 0, .24);
-  transition: border-color 0.2s ease, transform 0.2s var(--lux-ease), box-shadow 0.2s ease;
+  box-shadow: none;
+  transition: border-color 0.2s ease, background 0.2s ease;
 }
 
 .lux-bento-card:hover {
   border-color: var(--lux-line);
-  transform: translateY(-1px);
-  box-shadow: 0 10px 28px rgba(0, 0, 0, .34);
 }
 
 .lux-bento-hero-top {
@@ -82,8 +80,11 @@
 }
 
 .lux-bento-big-num {
-  font-size: 1.65rem !important;
-  font-family: ui-monospace, monospace;
+  font-family: inherit;
+  font-variant-numeric: tabular-nums;
+  font-size: 1.625rem !important;
+  font-weight: 740;
+  letter-spacing: -.03em;
 }
 
 .lux-bento-progress-track {

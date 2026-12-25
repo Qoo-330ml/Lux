@@ -217,38 +217,6 @@ export function HomePage({ user }: { user: LuxUser }) {
         </div>
       ) : null}
       <div className="lux-home-content">
-        {accountSettings.showMediaLibraries ? (
-          <section className="lux-section lux-library-section" aria-label="我的媒体库">
-            <div className="lux-section-heading">
-              <h2>
-                <Link className="lux-section-title-link" to="/libraries">
-                  <span>我的媒体库</span>
-                  <ChevronRight size={19} className="lux-section-title-chevron" aria-hidden="true" />
-                </Link>
-              </h2>
-              <span className="lux-section-meta-pill">{librariesQuery.data ? `${libraries.length} 个库` : ""}</span>
-            </div>
-            <HorizontalScrollRail className="lux-home-rail" ariaLabel="我的媒体库">
-              <div className="lux-library-rail">
-                {librariesQuery.isPending && !librariesQuery.data ? <div className="lux-skeleton-row" /> : null}
-                {librariesQuery.error && !librariesQuery.data ? (
-                  <div className="lux-editor-error" role="alert">
-                    媒体库加载失败。<LuxButton tone="secondary" type="button" onClick={() => void librariesQuery.refetch()}>重试</LuxButton>
-                  </div>
-                ) : null}
-                {librariesQuery.data && libraries.length ? libraries.map((library) => (
-                  <LibraryCard
-                    key={library.id}
-                    library={library}
-                    coverItems={library.id === GLOBAL_COLLECTION_LIBRARY_ID ? latestItemsByLibraryId.get(library.id) : undefined}
-                    onPrefetch={() => void prefetchLibraryPage(queryClient, library)}
-                  />
-                )) : null}
-                {librariesQuery.data && !libraries.length ? <EmptyLibraries /> : null}
-              </div>
-            </HorizontalScrollRail>
-          </section>
-        ) : null}
         {accountSettings.showContinueWatching && continueWatchingQuery.isPending && !continueWatchingQuery.data ? (
           <section className="lux-section" aria-label="继续观看">
             <div className="lux-section-heading"><h2>继续观看</h2></div>
@@ -271,6 +239,41 @@ export function HomePage({ user }: { user: LuxUser }) {
           <div className="lux-editor-error" role="alert">
             继续观看加载失败。<LuxButton tone="secondary" type="button" onClick={() => void continueWatchingQuery.refetch()}>重试</LuxButton>
           </div>
+        ) : null}
+        {accountSettings.showMediaLibraries ? (
+          <section className="lux-section lux-library-section" aria-label="我的媒体库">
+            <div className="lux-section-heading">
+              <h2>
+                <Link className="lux-section-title-link" to="/libraries">
+                  <span>我的媒体库</span>
+                  <ChevronRight size={17} className="lux-section-title-chevron" aria-hidden="true" />
+                </Link>
+              </h2>
+              <Link className="lux-section-action-link" to="/libraries">
+                {librariesQuery.data ? `${libraries.length} 个库` : "全部"}
+                <ChevronRight size={14} aria-hidden="true" />
+              </Link>
+            </div>
+            <HorizontalScrollRail className="lux-home-rail" ariaLabel="我的媒体库">
+              <div className="lux-library-rail">
+                {librariesQuery.isPending && !librariesQuery.data ? <div className="lux-skeleton-row" /> : null}
+                {librariesQuery.error && !librariesQuery.data ? (
+                  <div className="lux-editor-error" role="alert">
+                    媒体库加载失败。<LuxButton tone="secondary" type="button" onClick={() => void librariesQuery.refetch()}>重试</LuxButton>
+                  </div>
+                ) : null}
+                {librariesQuery.data && libraries.length ? libraries.map((library) => (
+                  <LibraryCard
+                    key={library.id}
+                    library={library}
+                    coverItems={library.id === GLOBAL_COLLECTION_LIBRARY_ID ? latestItemsByLibraryId.get(library.id) : undefined}
+                    onPrefetch={() => void prefetchLibraryPage(queryClient, library)}
+                  />
+                )) : null}
+                {librariesQuery.data && !libraries.length ? <EmptyLibraries /> : null}
+              </div>
+            </HorizontalScrollRail>
+          </section>
         ) : null}
         {libraries.map((library) => (
           <HomeLatestRail
