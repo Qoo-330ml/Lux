@@ -1768,7 +1768,7 @@ impl Database {
     ) -> Result<bool, StorageError> {
         let _write_guard = self.acquire_metadata_write_lock().await;
         let mut transaction = self.begin_metadata_write_transaction().await?;
-        let lock_clause = nfo_reconciliation_lock_clause(self.backend == DatabaseBackend::Postgres);
+        let lock_clause = nfo_reconciliation_lock_clause(self.is_postgres());
         let current_query = format!(
             "SELECT item.provider_ids_json, item.metadata_scraper_id,
                     library.scraper_id, item.production_year, cache.json,

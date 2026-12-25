@@ -38,7 +38,7 @@ impl Database {
         let mut successfully_seen_paths: std::collections::HashSet<Cow<'data, str>> =
             std::collections::HashSet::new();
         if discovery_format_version == 3 && !seen_filesystem_entries.is_empty() {
-            if self.backend() == DatabaseBackend::Sqlite {
+            if self.is_sqlite() {
                 self.query("DROP TABLE IF EXISTS temp.lux_manifest_presence_incoming")
                     .execute(&mut **transaction)
                     .await
@@ -64,7 +64,7 @@ impl Database {
                 if entries.is_empty() {
                     continue;
                 }
-                let updated_count = if self.backend() == DatabaseBackend::Sqlite {
+                let updated_count = if self.is_sqlite() {
                     self.update_manifest_presence_entries_sqlite(
                         transaction,
                         chunk.library_root_id,
@@ -180,7 +180,7 @@ impl Database {
                         .map(|row| Cow::Owned(row.get::<String, _>("relative_path"))),
                 );
             }
-            if self.backend() == DatabaseBackend::Sqlite {
+            if self.is_sqlite() {
                 let _ = self
                     .query("DROP TABLE IF EXISTS temp.lux_manifest_presence_incoming")
                     .execute(&mut **transaction)

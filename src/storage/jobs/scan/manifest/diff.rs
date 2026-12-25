@@ -712,14 +712,14 @@ fn manifest_baseline_template_construction_benchmark() {
     use std::{hint::black_box, time::Instant};
 
     let cache = SqlTemplateCache::default();
+    let sqlite = DatabaseBackend::Sqlite;
     let path_count = 257;
     let iterations = 50_000;
-    let capacity =
-        manifest_filesystem_baselines_by_paths_capacity(DatabaseBackend::Sqlite, path_count)
-            .expect("valid manifest path count");
+    let capacity = manifest_filesystem_baselines_by_paths_capacity(sqlite, path_count)
+        .expect("valid manifest path count");
     assert_eq!(capacity, 512);
     black_box(
-        manifest_filesystem_baselines_by_paths_template(&cache, DatabaseBackend::Sqlite, capacity)
+        manifest_filesystem_baselines_by_paths_template(&cache, sqlite, capacity)
             .expect("cached manifest baseline template"),
     );
 
@@ -734,18 +734,11 @@ fn manifest_baseline_template_construction_benchmark() {
 
         let started = Instant::now();
         for _ in 0..iterations {
-            let capacity = manifest_filesystem_baselines_by_paths_capacity(
-                DatabaseBackend::Sqlite,
-                path_count,
-            )
-            .expect("valid manifest path count");
+            let capacity = manifest_filesystem_baselines_by_paths_capacity(sqlite, path_count)
+                .expect("valid manifest path count");
             black_box(
-                manifest_filesystem_baselines_by_paths_template(
-                    &cache,
-                    DatabaseBackend::Sqlite,
-                    capacity,
-                )
-                .expect("cached manifest baseline template"),
+                manifest_filesystem_baselines_by_paths_template(&cache, sqlite, capacity)
+                    .expect("cached manifest baseline template"),
             );
         }
         cached_rounds.push(started.elapsed().as_nanos() / iterations);

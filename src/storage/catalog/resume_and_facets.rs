@@ -719,11 +719,7 @@ impl Database {
             MediaFacetKind::Tag.as_str()
         );
         // Both backends run the same query text; only the explicit byte-order collation differs.
-        let collation = if self.backend == DatabaseBackend::Postgres {
-            "\"C\""
-        } else {
-            "BINARY"
-        };
+        let collation = self.select_sql("BINARY", "\"C\"");
         let list_query = format!(
             "SELECT facet.name_key AS name_key,
                     MIN(facet.name COLLATE {collation}) AS name,

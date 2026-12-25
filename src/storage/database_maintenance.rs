@@ -339,9 +339,10 @@ impl Database {
     }
 
     async fn maintenance_candidates(&self) -> Result<Vec<MaintenanceCandidate>, StorageError> {
-        match self.backend {
-            DatabaseBackend::Sqlite => self.sqlite_maintenance_candidates().await,
-            DatabaseBackend::Postgres => self.postgres_maintenance_candidates().await,
+        if self.is_sqlite() {
+            self.sqlite_maintenance_candidates().await
+        } else {
+            self.postgres_maintenance_candidates().await
         }
     }
 
@@ -481,64 +482,61 @@ impl Database {
     }
 
     async fn run_maintenance_vacuum(&self, table: &str, report: &mut MaintenanceReport) -> bool {
-        match self.backend {
-            DatabaseBackend::Sqlite => {
-                if self.sqlite_auto_vacuum_mode().await.unwrap_or_default()
-                    == SQLITE_AUTO_VACUUM_INCREMENTAL
-                {
-                    return self.run_sqlite_incremental_vacuum(table, report).await;
+        if self.is_sqlite() {
+            if self.sqlite_auto_vacuum_mode().await.unwrap_or_default()
+                == SQLITE_AUTO_VACUUM_INCREMENTAL
+            {
+                return self.run_sqlite_incremental_vacuum(table, report).await;
+            }
+            match tokio::time::timeout(
+                sqlite_vacuum_timeout(),
+                self.query("VACUUM").execute(&self.pool),
+            )
+            .await
+            {
+                Ok(Ok(_)) => {
+                    report.vacuumed.push(table.to_owned());
+                    true
                 }
-                match tokio::time::timeout(
-                    sqlite_vacuum_timeout(),
-                    self.query("VACUUM").execute(&self.pool),
-                )
-                .await
-                {
-                    Ok(Ok(_)) => {
-                        report.vacuumed.push(table.to_owned());
-                        true
-                    }
-                    Ok(Err(error)) => {
-                        tracing::warn!(%error, table, "sqlite vacuum failed");
-                        report.failed.push(table.to_owned());
-                        false
-                    }
-                    Err(_) => {
-                        tracing::warn!(
-                            table,
-                            "sqlite vacuum timed out; this database predates incremental                              auto-vacuum, so reclaiming the space needs an offline VACUUM"
-                        );
-                        report.failed.push(table.to_owned());
-                        false
-                    }
+                Ok(Err(error)) => {
+                    tracing::warn!(%error, table, "sqlite vacuum failed");
+                    report.failed.push(table.to_owned());
+                    false
+                }
+                Err(_) => {
+                    tracing::warn!(
+                        table,
+                        "sqlite vacuum timed out; this database predates incremental                              auto-vacuum, so reclaiming the space needs an offline VACUUM"
+                    );
+                    report.failed.push(table.to_owned());
+                    false
                 }
             }
-            DatabaseBackend::Postgres => {
-                // Parallel index vacuum needs shared memory beyond Docker's 64 MB
-                // default /dev/shm. Keep maintenance single-process so it cannot
-                // fail with "could not resize shared memory segment".
-                let statement = format!("VACUUM (ANALYZE, PARALLEL 0) {}", quote_identifier(table));
-                match tokio::time::timeout(
-                    PER_TABLE_TIMEOUT,
-                    self.query(sqlx::AssertSqlSafe(statement))
-                        .execute(&self.pool),
-                )
-                .await
-                {
-                    Ok(Ok(_)) => {
-                        report.vacuumed.push(table.to_owned());
-                        true
-                    }
-                    Ok(Err(error)) => {
-                        tracing::warn!(%error, table, "postgres vacuum failed");
-                        report.failed.push(table.to_owned());
-                        false
-                    }
-                    Err(_) => {
-                        tracing::warn!(table, "postgres vacuum timed out");
-                        report.failed.push(table.to_owned());
-                        false
-                    }
+        } else {
+            // Parallel index vacuum needs shared memory beyond Docker's 64 MB
+            // default /dev/shm. Keep maintenance single-process so it cannot
+            // fail with "could not resize shared memory segment".
+            let statement = format!("VACUUM (ANALYZE, PARALLEL 0) {}", quote_identifier(table));
+            match tokio::time::timeout(
+                PER_TABLE_TIMEOUT,
+                self.query(sqlx::AssertSqlSafe(statement))
+                    .execute(&self.pool),
+            )
+            .await
+            {
+                Ok(Ok(_)) => {
+                    report.vacuumed.push(table.to_owned());
+                    true
+                }
+                Ok(Err(error)) => {
+                    tracing::warn!(%error, table, "postgres vacuum failed");
+                    report.failed.push(table.to_owned());
+                    false
+                }
+                Err(_) => {
+                    tracing::warn!(table, "postgres vacuum timed out");
+                    report.failed.push(table.to_owned());
+                    false
                 }
             }
         }
@@ -547,7 +545,7 @@ impl Database {
     /// Applies table-level autovacuum overrides. SQLite has no autovacuum, so the
     /// caller-facing report keeps it out of `parameters_applied`.
     async fn apply_maintenance_parameters(&self, table: &str) -> Result<(), StorageError> {
-        if self.backend == DatabaseBackend::Sqlite {
+        if self.is_sqlite() {
             return Ok(());
         }
         let statement = format!(
@@ -817,7 +815,7 @@ impl Database {
     /// `PRAGMA optimize` is restored after the full pass, so this never turns into sampled
     /// statistics by accident.
     pub async fn refresh_query_statistics(&self) -> Result<SqliteStatisticsRefresh, StorageError> {
-        if self.backend != DatabaseBackend::Sqlite {
+        if !self.is_sqlite() {
             return Ok(SqliteStatisticsRefresh::SkippedBackend);
         }
         let _refresh_guard = acquire_write_lock_without_outbox_signal(
@@ -865,7 +863,7 @@ impl Database {
     pub async fn refresh_query_statistics_after_bulk_change(
         &self,
     ) -> Result<SqliteStatisticsRefresh, StorageError> {
-        if self.backend != DatabaseBackend::Sqlite {
+        if !self.is_sqlite() {
             return Ok(SqliteStatisticsRefresh::SkippedBackend);
         }
         let _refresh_guard = acquire_write_lock_without_outbox_signal(
@@ -1028,7 +1026,7 @@ impl Database {
     pub(crate) async fn ensure_postgres_query_statistics_extension(
         &self,
     ) -> QueryStatisticsExtensionOutcome {
-        if self.backend != DatabaseBackend::Postgres {
+        if !self.is_postgres() {
             return QueryStatisticsExtensionOutcome::NotApplicable;
         }
         let enabled = resolve_query_statistics_extension_enabled(
@@ -1221,7 +1219,7 @@ impl Database {
                 return report;
             }
         }
-        if self.backend == DatabaseBackend::Postgres {
+        if self.is_postgres() {
             // media_search is populated by triggers and can remain "untrusted"
             // forever because autovacuum has never analyzed it. Refresh its
             // statistics before selecting maintenance candidates.
@@ -1251,9 +1249,10 @@ impl Database {
                 report.skipped_untrusted.push(candidate.table.clone());
                 continue;
             }
-            let worth_vacuum = match self.backend {
-                DatabaseBackend::Sqlite => candidate.sqlite_freelist_worth_vacuum(),
-                DatabaseBackend::Postgres => candidate.exceeds_vacuum_trigger(),
+            let worth_vacuum = if self.is_sqlite() {
+                candidate.sqlite_freelist_worth_vacuum()
+            } else {
+                candidate.exceeds_vacuum_trigger()
             };
             if !worth_vacuum {
                 report.skipped_below_threshold.push(candidate.table.clone());

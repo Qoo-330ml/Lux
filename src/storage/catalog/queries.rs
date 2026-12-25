@@ -499,7 +499,7 @@ impl Database {
         if item_types.is_empty() {
             return Ok((Vec::new(), 0));
         }
-        if self.backend == DatabaseBackend::Postgres {
+        if self.is_postgres() {
             return self.search_catalog_item_ids_postgres(search).await;
         }
 
@@ -934,7 +934,7 @@ impl Database {
         );
         let mut rows = Vec::new();
         for library_ids in library_ids.chunks(500) {
-            let (selection_query, binds) = if self.backend == DatabaseBackend::Postgres {
+            let (selection_query, binds) = if self.is_postgres() {
                 let mut binds =
                     Vec::with_capacity(library_ids.len() + content_restriction_binds.len() + 1);
                 binds.extend(library_ids.iter().map(|id| CatalogBind::Text(id)));

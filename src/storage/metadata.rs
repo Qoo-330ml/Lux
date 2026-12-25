@@ -468,23 +468,8 @@ impl Database {
 
         let _write_guard = self.acquire_metadata_write_lock().await;
         let mut transaction = self.begin_metadata_write_transaction().await?;
-        let library_exists = if self.backend == crate::config::DatabaseBackend::Postgres {
-            self.query_scalar::<String>("SELECT id FROM libraries WHERE id = ? FOR UPDATE")
-                .bind(library_id)
-                .fetch_optional(&mut *transaction)
-                .await
-        } else {
-            self.query_scalar::<String>("SELECT id FROM libraries WHERE id = ?")
-                .bind(library_id)
-                .fetch_optional(&mut *transaction)
-                .await
-        }
-        .map_err(self.sqlx_err())?;
-        if library_exists.is_none() {
-            return Err(StorageError::Conflict(
-                "metadata completeness library was not found".into(),
-            ));
-        }
+        self.ensure_metadata_completeness_library_locked(&mut transaction, library_id)
+            .await?;
         let lock_ids = checks
             .iter()
             .map(|check| check.item_id.to_owned())
@@ -837,31 +822,8 @@ impl Database {
 
         let _write_guard = self.acquire_metadata_write_lock().await;
         let mut transaction = self.begin_metadata_write_transaction().await?;
-        if self.backend == crate::config::DatabaseBackend::Postgres {
-            let library_exists = self
-                .query_scalar::<String>("SELECT id FROM libraries WHERE id = ? FOR UPDATE")
-                .bind(library_id)
-                .fetch_optional(&mut *transaction)
-                .await
-                .map_err(self.sqlx_err())?;
-            if library_exists.is_none() {
-                return Err(StorageError::Conflict(
-                    "metadata completeness library was not found".into(),
-                ));
-            }
-        } else {
-            let library_exists = self
-                .query_scalar::<String>("SELECT id FROM libraries WHERE id = ?")
-                .bind(library_id)
-                .fetch_optional(&mut *transaction)
-                .await
-                .map_err(self.sqlx_err())?;
-            if library_exists.is_none() {
-                return Err(StorageError::Conflict(
-                    "metadata completeness library was not found".into(),
-                ));
-            }
-        }
+        self.ensure_metadata_completeness_library_locked(&mut transaction, library_id)
+            .await?;
 
         let lock_ids = results
             .iter()
@@ -883,6 +845,29 @@ impl Database {
 
         transaction.commit().await.map_err(self.sqlx_err())?;
         Ok(commit)
+    }
+
+    async fn ensure_metadata_completeness_library_locked(
+        &self,
+        transaction: &mut sqlx::Transaction<'_, Any>,
+        library_id: &str,
+    ) -> Result<(), StorageError> {
+        let query = self.select_sql(
+            "SELECT id FROM libraries WHERE id = ?",
+            "SELECT id FROM libraries WHERE id = ? FOR UPDATE",
+        );
+        let library_exists = self
+            .query_scalar::<String>(query)
+            .bind(library_id)
+            .fetch_optional(&mut **transaction)
+            .await
+            .map_err(self.sqlx_err())?;
+        if library_exists.is_none() {
+            return Err(StorageError::Conflict(
+                "metadata completeness library was not found".into(),
+            ));
+        }
+        Ok(())
     }
 
     pub(crate) async fn build_metadata_fill_missing_requests(

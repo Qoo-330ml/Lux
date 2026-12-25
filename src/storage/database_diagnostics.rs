@@ -85,12 +85,11 @@ impl Database {
         &self,
         include_relation_sizes: bool,
     ) -> Result<DatabaseDiagnosticsSnapshot, StorageError> {
-        let details = match self.backend {
-            DatabaseBackend::Sqlite => {
-                self.collect_sqlite_diagnostics(include_relation_sizes)
-                    .await?
-            }
-            DatabaseBackend::Postgres => self.collect_postgres_diagnostics().await?,
+        let details = if self.is_sqlite() {
+            self.collect_sqlite_diagnostics(include_relation_sizes)
+                .await?
+        } else {
+            self.collect_postgres_diagnostics().await?
         };
         Ok(DatabaseDiagnosticsSnapshot {
             collected_at: current_unix_timestamp(),

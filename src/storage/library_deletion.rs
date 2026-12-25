@@ -275,38 +275,30 @@ pub(crate) fn resolve_library_deletion_batch_size(
     backend: DatabaseBackend,
     batch: LibraryDeletionBatch,
 ) -> i64 {
-    match (batch, backend) {
-        (LibraryDeletionBatch::MediaItems, DatabaseBackend::Sqlite) => {
-            SQLITE_MEDIA_ITEM_DELETION_BATCH
-        }
-        (LibraryDeletionBatch::MediaItems, DatabaseBackend::Postgres) => {
-            POSTGRES_MEDIA_ITEM_DELETION_BATCH
-        }
-        (LibraryDeletionBatch::FilesystemEntries, DatabaseBackend::Sqlite) => {
-            SQLITE_FILESYSTEM_ENTRY_DELETION_BATCH
-        }
-        (LibraryDeletionBatch::FilesystemEntries, DatabaseBackend::Postgres) => {
-            POSTGRES_FILESYSTEM_ENTRY_DELETION_BATCH
-        }
-        (LibraryDeletionBatch::ScanJobs, _) => JOB_ROW_DELETION_BATCH,
-        (LibraryDeletionBatch::ScanManifests, _) => JOB_ROW_DELETION_BATCH,
-        (LibraryDeletionBatch::StrmProbeJobs, _) => JOB_ROW_DELETION_BATCH,
+    match batch {
+        LibraryDeletionBatch::MediaItems => select_by_backend(
+            backend,
+            SQLITE_MEDIA_ITEM_DELETION_BATCH,
+            POSTGRES_MEDIA_ITEM_DELETION_BATCH,
+        ),
+        LibraryDeletionBatch::FilesystemEntries => select_by_backend(
+            backend,
+            SQLITE_FILESYSTEM_ENTRY_DELETION_BATCH,
+            POSTGRES_FILESYSTEM_ENTRY_DELETION_BATCH,
+        ),
+        LibraryDeletionBatch::ScanJobs
+        | LibraryDeletionBatch::ScanManifests
+        | LibraryDeletionBatch::StrmProbeJobs => JOB_ROW_DELETION_BATCH,
         _ => SCAN_ROW_DELETION_BATCH,
     }
 }
 
 fn deletion_durability_pragmas(backend: DatabaseBackend) -> &'static [&'static str] {
-    match backend {
-        DatabaseBackend::Sqlite => SQLITE_DELETION_DURABILITY_PRAGMAS,
-        DatabaseBackend::Postgres => &[],
-    }
+    select_by_backend::<&'static [&'static str]>(backend, SQLITE_DELETION_DURABILITY_PRAGMAS, &[])
 }
 
 fn deletion_restore_pragmas(backend: DatabaseBackend) -> &'static [&'static str] {
-    match backend {
-        DatabaseBackend::Sqlite => SQLITE_DELETION_RESTORE_PRAGMAS,
-        DatabaseBackend::Postgres => &[],
-    }
+    select_by_backend::<&'static [&'static str]>(backend, SQLITE_DELETION_RESTORE_PRAGMAS, &[])
 }
 
 /// Translates the admin list filter into a SQL predicate and its bound parameter.
@@ -350,7 +342,7 @@ impl Database {
         job_id: &str,
     ) -> Result<Option<StoredLibraryDeletionJob>, StorageError> {
         let mut transaction = self.pool.begin().await.map_err(self.sqlx_err())?;
-        if self.backend() == DatabaseBackend::Postgres {
+        if self.is_postgres() {
             self.query("SET LOCAL lock_timeout = '2s'")
                 .execute(&mut *transaction)
                 .await
@@ -548,7 +540,7 @@ impl Database {
     /// Best-effort WAL trimming between stages. `PASSIVE` never blocks readers, so
     /// it is safe while the server keeps serving requests.
     pub(crate) async fn checkpoint_library_deletion_wal(&self) {
-        if self.backend() != DatabaseBackend::Sqlite {
+        if !self.is_sqlite() {
             return;
         }
         let _ = self
@@ -612,7 +604,7 @@ impl Database {
         limit: i64,
     ) -> Result<Option<u64>, StorageError> {
         let mut transaction = connection.begin().await.map_err(self.sqlx_err())?;
-        if self.backend() == DatabaseBackend::Postgres {
+        if self.is_postgres() {
             // Every batch is idempotent and the job restarts from committed data,
             // so the commit fsync is not worth paying for on a multi-hour deletion.
             self.query("SET LOCAL synchronous_commit = off")
@@ -647,7 +639,7 @@ impl Database {
             self.archive_playback_history_for_library(&mut transaction, library_id)
                 .await?;
         }
-        if batch == LibraryDeletionBatch::MediaItems && self.backend() == DatabaseBackend::Sqlite {
+        if batch == LibraryDeletionBatch::MediaItems && self.is_sqlite() {
             // Set-based child deletes: same rows, a fixed number of statements instead
             // of one foreign-key cascade lookup per parent row.
             for statement in media_item_child_deletes() {
@@ -941,7 +933,7 @@ impl Database {
         library_id: &str,
     ) -> Result<Option<bool>, StorageError> {
         let mut transaction = self.pool.begin().await.map_err(self.sqlx_err())?;
-        if self.backend() == DatabaseBackend::Postgres {
+        if self.is_postgres() {
             self.query("SET LOCAL lock_timeout = '5s'")
                 .execute(&mut *transaction)
                 .await
@@ -996,94 +988,5 @@ impl Database {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn deletion_batch_sizes_are_backend_specific_and_bounded() {
-        let sqlite_media = resolve_library_deletion_batch_size(
-            DatabaseBackend::Sqlite,
-            LibraryDeletionBatch::MediaItems,
-        );
-        let postgres_media = resolve_library_deletion_batch_size(
-            DatabaseBackend::Postgres,
-            LibraryDeletionBatch::MediaItems,
-        );
-        assert_eq!(sqlite_media, SQLITE_MEDIA_ITEM_DELETION_BATCH);
-        assert_eq!(postgres_media, POSTGRES_MEDIA_ITEM_DELETION_BATCH);
-        assert!(postgres_media > sqlite_media);
-        assert!(
-            sqlite_media >= 500,
-            "SQLite must keep its bounded write lock"
-        );
-        assert_eq!(
-            resolve_library_deletion_batch_size(
-                DatabaseBackend::Sqlite,
-                LibraryDeletionBatch::FilesystemEntries
-            ),
-            SQLITE_FILESYSTEM_ENTRY_DELETION_BATCH
-        );
-        assert_eq!(
-            resolve_library_deletion_batch_size(
-                DatabaseBackend::Postgres,
-                LibraryDeletionBatch::ScanManifestEntries
-            ),
-            SCAN_ROW_DELETION_BATCH
-        );
-        assert_eq!(
-            resolve_library_deletion_batch_size(
-                DatabaseBackend::Postgres,
-                LibraryDeletionBatch::ScanJobs
-            ),
-            JOB_ROW_DELETION_BATCH
-        );
-        for batch in [
-            LibraryDeletionBatch::MediaItems,
-            LibraryDeletionBatch::FilesystemEntries,
-            LibraryDeletionBatch::StrmProbeJobs,
-            LibraryDeletionBatch::ScanManifestDeltas,
-            LibraryDeletionBatch::ScanManifestEntries,
-            LibraryDeletionBatch::ScanManifestDirectories,
-            LibraryDeletionBatch::ScanManifestSeenPaths,
-            LibraryDeletionBatch::ScanManifestRoots,
-            LibraryDeletionBatch::ScanManifests,
-            LibraryDeletionBatch::ScanJobTargets,
-            LibraryDeletionBatch::ScanJobPaths,
-            LibraryDeletionBatch::ReconciliationEntries,
-            LibraryDeletionBatch::ScanJobFileChanges,
-            LibraryDeletionBatch::ScanJobProcessedMediaItems,
-            LibraryDeletionBatch::ScanJobEvents,
-            LibraryDeletionBatch::ScanLocalMetadataBatches,
-            LibraryDeletionBatch::ScanJobs,
-        ] {
-            for backend in [DatabaseBackend::Sqlite, DatabaseBackend::Postgres] {
-                let size = resolve_library_deletion_batch_size(backend, batch);
-                assert!(size > 0, "{batch:?} must delete at least one row per batch");
-                assert!(
-                    size <= POSTGRES_MEDIA_ITEM_DELETION_BATCH,
-                    "{batch:?} holds the write lock for too long"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn deletion_durability_pragmas_are_sqlite_only_and_restored() {
-        assert!(deletion_durability_pragmas(DatabaseBackend::Postgres).is_empty());
-        assert!(deletion_restore_pragmas(DatabaseBackend::Postgres).is_empty());
-        assert_eq!(
-            deletion_durability_pragmas(DatabaseBackend::Sqlite),
-            [
-                "PRAGMA synchronous = NORMAL",
-                "PRAGMA wal_autocheckpoint = 20000"
-            ]
-        );
-        assert_eq!(
-            deletion_restore_pragmas(DatabaseBackend::Sqlite),
-            [
-                "PRAGMA synchronous = FULL",
-                "PRAGMA wal_autocheckpoint = 1000"
-            ]
-        );
-    }
-}
+#[path = "library_deletion_tests.rs"]
+mod tests;

@@ -222,10 +222,6 @@ impl Database {
         }
     }
 
-    fn is_postgres(&self) -> bool {
-        self.backend == DatabaseBackend::Postgres
-    }
-
     async fn advance_person_id_sequence_postgres(
         &self,
         transaction: &mut sqlx::Transaction<'_, Any>,

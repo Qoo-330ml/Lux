@@ -152,6 +152,9 @@ async fn execute_count_query(
     statement.fetch_one(connection).await
 }
 
+const SQLITE: DatabaseBackend = DatabaseBackend::Sqlite;
+const POSTGRES: DatabaseBackend = DatabaseBackend::Postgres;
+
 fn filesystem_path_template(cache: &SqlTemplateCache, capacity: u16) -> Arc<str> {
     filesystem_entries_by_paths_template(cache, POSTGRES, capacity)
         .expect("valid filesystem path template")
@@ -163,7 +166,7 @@ async fn dynamic_sql_allocation_baseline() -> Result<(), Box<dyn std::error::Err
     let iterations = 2_000;
     let static_sql =
         "SELECT id FROM filesystem_entries WHERE library_root_id = ? AND relative_path = ?";
-    let adapted = adapt_sql_for_backend(DatabaseBackend::Sqlite, static_sql);
+    let adapted = adapt_sql_for_backend(SQLITE, static_sql);
     assert_eq!(adapted.as_str(), static_sql);
     println!(
         "sqlite_static_adapter_pointer_preserved={}",
@@ -171,8 +174,8 @@ async fn dynamic_sql_allocation_baseline() -> Result<(), Box<dyn std::error::Err
     );
     let (elapsed, snapshot) = measure_operation(
         iterations,
-        || adapt_sql_for_backend(DatabaseBackend::Sqlite, static_sql),
-        || adapt_sql_for_backend(DatabaseBackend::Sqlite, static_sql),
+        || adapt_sql_for_backend(SQLITE, static_sql),
+        || adapt_sql_for_backend(SQLITE, static_sql),
     );
     report_allocation_case("sqlite_static_sql_adapter", iterations, elapsed, snapshot);
 
@@ -188,7 +191,7 @@ async fn dynamic_sql_allocation_baseline() -> Result<(), Box<dyn std::error::Err
         iterations,
         || {
             adapt_sql_for_backend(
-                DatabaseBackend::Sqlite,
+                SQLITE,
                 sqlx::AssertSqlSafe(
                     owned_inputs_for_allocations
                         .next()
@@ -198,7 +201,7 @@ async fn dynamic_sql_allocation_baseline() -> Result<(), Box<dyn std::error::Err
         },
         || {
             adapt_sql_for_backend(
-                DatabaseBackend::Sqlite,
+                SQLITE,
                 sqlx::AssertSqlSafe(owned_inputs_for_timing.next().expect("prebuilt SQL input")),
             )
         },
@@ -218,7 +221,7 @@ async fn dynamic_sql_allocation_baseline() -> Result<(), Box<dyn std::error::Err
         iterations,
         || {
             adapt_sql_for_backend(
-                DatabaseBackend::Postgres,
+                POSTGRES,
                 sqlx::AssertSqlSafe(
                     postgres_inputs_for_allocations
                         .next()
@@ -228,7 +231,7 @@ async fn dynamic_sql_allocation_baseline() -> Result<(), Box<dyn std::error::Err
         },
         || {
             adapt_sql_for_backend(
-                DatabaseBackend::Postgres,
+                POSTGRES,
                 sqlx::AssertSqlSafe(
                     postgres_inputs_for_timing
                         .next()
@@ -253,10 +256,8 @@ async fn dynamic_sql_allocation_baseline() -> Result<(), Box<dyn std::error::Err
             .collect::<Vec<_>>()
             .join(", ")
     );
-    let expected_template = adapt_sql_for_backend(
-        DatabaseBackend::Postgres,
-        sqlx::AssertSqlSafe(source_query.clone()),
-    );
+    let expected_template =
+        adapt_sql_for_backend(POSTGRES, sqlx::AssertSqlSafe(source_query.clone()));
     assert_eq!(cached_template.as_ref(), expected_template.as_str());
 
     let adapter_inputs_for_allocations = (0..iterations)
@@ -271,7 +272,7 @@ async fn dynamic_sql_allocation_baseline() -> Result<(), Box<dyn std::error::Err
         iterations,
         || {
             adapt_sql_for_backend(
-                DatabaseBackend::Postgres,
+                POSTGRES,
                 sqlx::AssertSqlSafe(
                     adapter_inputs_for_allocations
                         .next()
@@ -281,7 +282,7 @@ async fn dynamic_sql_allocation_baseline() -> Result<(), Box<dyn std::error::Err
         },
         || {
             adapt_sql_for_backend(
-                DatabaseBackend::Postgres,
+                POSTGRES,
                 sqlx::AssertSqlSafe(
                     adapter_inputs_for_timing
                         .next()
@@ -584,9 +585,9 @@ fn manifest_directory_frontier_sql_construction_benchmark() {
     for (batch_name, row_count, iterations) in
         [("full_batch", 200, 2_000), ("tail_batch", 17, 5_000)]
     {
-        manifest_directory_frontier_insert_template(&cache, DatabaseBackend::Sqlite, row_count)
+        manifest_directory_frontier_insert_template(&cache, SQLITE, row_count)
             .expect("warm directory insert template");
-        manifest_directory_frontier_complete_template(&cache, DatabaseBackend::Sqlite, row_count)
+        manifest_directory_frontier_complete_template(&cache, SQLITE, row_count)
             .expect("warm directory completion template");
 
         let (elapsed, snapshot) = measure_operation(
@@ -603,20 +604,12 @@ fn manifest_directory_frontier_sql_construction_benchmark() {
         let (elapsed, snapshot) = measure_operation(
             iterations,
             || {
-                manifest_directory_frontier_insert_template(
-                    &cache,
-                    DatabaseBackend::Sqlite,
-                    row_count,
-                )
-                .expect("cached directory insert template")
+                manifest_directory_frontier_insert_template(&cache, SQLITE, row_count)
+                    .expect("cached directory insert template")
             },
             || {
-                manifest_directory_frontier_insert_template(
-                    &cache,
-                    DatabaseBackend::Sqlite,
-                    row_count,
-                )
-                .expect("cached directory insert template")
+                manifest_directory_frontier_insert_template(&cache, SQLITE, row_count)
+                    .expect("cached directory insert template")
             },
         );
         report_allocation_case(
@@ -640,20 +633,12 @@ fn manifest_directory_frontier_sql_construction_benchmark() {
         let (elapsed, snapshot) = measure_operation(
             iterations,
             || {
-                manifest_directory_frontier_complete_template(
-                    &cache,
-                    DatabaseBackend::Sqlite,
-                    row_count,
-                )
-                .expect("cached directory completion template")
+                manifest_directory_frontier_complete_template(&cache, SQLITE, row_count)
+                    .expect("cached directory completion template")
             },
             || {
-                manifest_directory_frontier_complete_template(
-                    &cache,
-                    DatabaseBackend::Sqlite,
-                    row_count,
-                )
-                .expect("cached directory completion template")
+                manifest_directory_frontier_complete_template(&cache, SQLITE, row_count)
+                    .expect("cached directory completion template")
             },
         );
         report_allocation_case(
@@ -672,11 +657,11 @@ fn manifest_delta_sql_construction_benchmark() {
     for (batch_name, row_count, iterations) in
         [("full_batch", 100, 2_000), ("tail_batch", 17, 5_000)]
     {
-        manifest_delta_verify_template(&cache, DatabaseBackend::Sqlite, row_count)
+        manifest_delta_verify_template(&cache, SQLITE, row_count)
             .expect("warm delta verify template");
-        manifest_delta_insert_template(&cache, DatabaseBackend::Sqlite, row_count)
+        manifest_delta_insert_template(&cache, SQLITE, row_count)
             .expect("warm delta insert template");
-        manifest_delta_finalize_template(&cache, DatabaseBackend::Sqlite, row_count)
+        manifest_delta_finalize_template(&cache, SQLITE, row_count)
             .expect("warm delta finalizer template");
 
         for (operation_name, legacy) in [
@@ -700,33 +685,33 @@ fn manifest_delta_sql_construction_benchmark() {
                 "verify" => measure_operation(
                     iterations,
                     || {
-                        manifest_delta_verify_template(&cache, DatabaseBackend::Sqlite, row_count)
+                        manifest_delta_verify_template(&cache, SQLITE, row_count)
                             .expect("cached delta verify template")
                     },
                     || {
-                        manifest_delta_verify_template(&cache, DatabaseBackend::Sqlite, row_count)
+                        manifest_delta_verify_template(&cache, SQLITE, row_count)
                             .expect("cached delta verify template")
                     },
                 ),
                 "insert" => measure_operation(
                     iterations,
                     || {
-                        manifest_delta_insert_template(&cache, DatabaseBackend::Sqlite, row_count)
+                        manifest_delta_insert_template(&cache, SQLITE, row_count)
                             .expect("cached delta insert template")
                     },
                     || {
-                        manifest_delta_insert_template(&cache, DatabaseBackend::Sqlite, row_count)
+                        manifest_delta_insert_template(&cache, SQLITE, row_count)
                             .expect("cached delta insert template")
                     },
                 ),
                 _ => measure_operation(
                     iterations,
                     || {
-                        manifest_delta_finalize_template(&cache, DatabaseBackend::Sqlite, row_count)
+                        manifest_delta_finalize_template(&cache, SQLITE, row_count)
                             .expect("cached delta finalizer template")
                     },
                     || {
-                        manifest_delta_finalize_template(&cache, DatabaseBackend::Sqlite, row_count)
+                        manifest_delta_finalize_template(&cache, SQLITE, row_count)
                             .expect("cached delta finalizer template")
                     },
                 ),
@@ -867,9 +852,6 @@ fn adaptation_benchmark_cases() -> Vec<(&'static str, &'static str, usize)> {
         ),
     ]
 }
-
-/// The dialect these benchmarks exercise, named once so the rest of the file stays dialect-neutral.
-const POSTGRES: DatabaseBackend = DatabaseBackend::Postgres;
 
 /// The production entry point: what `Database::query*` pays, memo included.
 fn adapt_production(sql: &'static str) -> sqlx::SqlStr {

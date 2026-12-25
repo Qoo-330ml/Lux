@@ -782,7 +782,7 @@ impl Database {
             query = query.bind(cutoff);
         }
         let query = query.bind(batch);
-        if self.backend != DatabaseBackend::Postgres {
+        if !self.is_postgres() {
             return query
                 .execute(&self.pool)
                 .await

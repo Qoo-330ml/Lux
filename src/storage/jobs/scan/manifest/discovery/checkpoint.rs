@@ -275,24 +275,14 @@ mod tests {
 
     #[test]
     fn observation_rows_are_capped_by_the_statement_bind_budget() {
+        let sqlite = DatabaseBackend::Sqlite;
+        let postgres = DatabaseBackend::Postgres;
         // SQLite accepts 32,766 variables: 14 binds per row (link provenance adds two)
         // leaves room for 2,340 rows; the sequence shape uses 10 binds per row.
-        assert_eq!(
-            observation_batch_row_cap(DatabaseBackend::Sqlite, false),
-            2_340
-        );
-        assert_eq!(
-            observation_batch_row_cap(DatabaseBackend::Sqlite, true),
-            3_276
-        );
+        assert_eq!(observation_batch_row_cap(sqlite, false), 2_340);
+        assert_eq!(observation_batch_row_cap(sqlite, true), 3_276);
         // PostgreSQL's 65,535 budget: 4,680 rows without a sequence, 6,553 with one.
-        assert_eq!(
-            observation_batch_row_cap(DatabaseBackend::Postgres, false),
-            4_680
-        );
-        assert_eq!(
-            observation_batch_row_cap(DatabaseBackend::Postgres, true),
-            6_553
-        );
+        assert_eq!(observation_batch_row_cap(postgres, false), 4_680);
+        assert_eq!(observation_batch_row_cap(postgres, true), 6_553);
     }
 }

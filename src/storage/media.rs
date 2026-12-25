@@ -672,7 +672,7 @@ impl Database {
         }
         let batch_size = super::manifest_positive_index_insert_chunk_size(self.backend());
         // The no-RETURNING fast path only improved SQLite in the measured scan workload.
-        if self.backend() == DatabaseBackend::Postgres {
+        if self.is_postgres() {
             return self
                 .claim_manifest_add_filesystem_entries_with_returning(
                     transaction,

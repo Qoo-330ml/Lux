@@ -1277,3 +1277,93 @@ mod stored_row_decoding_tests {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod manifest_positive_index_batch_tests {
+    use super::*;
+
+    #[test]
+    fn backend_batches_respect_query_parameter_limits() {
+        let sqlite_size = manifest_positive_index_insert_chunk_size(DatabaseBackend::Sqlite);
+        let postgres_size = manifest_positive_index_insert_chunk_size(DatabaseBackend::Postgres);
+
+        assert_eq!(sqlite_size, 2_900);
+        assert_eq!(postgres_size, 5_000);
+        assert!(
+            sqlite_size * MANIFEST_POSITIVE_INDEX_MAX_BIND_VALUES_PER_ROW
+                <= SQLITE_MAX_BIND_PARAMETERS
+        );
+        assert!(
+            postgres_size * MANIFEST_POSITIVE_INDEX_MAX_BIND_VALUES_PER_ROW
+                <= POSTGRES_MAX_BIND_PARAMETERS
+        );
+        assert!(postgres_size > sqlite_size);
+
+        let sqlite_update_size = manifest_existing_file_update_chunk_size(DatabaseBackend::Sqlite);
+        let postgres_update_size =
+            manifest_existing_file_update_chunk_size(DatabaseBackend::Postgres);
+        assert_eq!(sqlite_update_size, 1_800);
+        assert_eq!(postgres_update_size, 3_800);
+        assert!(
+            sqlite_update_size * MANIFEST_EXISTING_FILE_UPDATE_MAX_BIND_VALUES_PER_ROW
+                <= SQLITE_MAX_BIND_PARAMETERS
+        );
+        assert!(
+            postgres_update_size * MANIFEST_EXISTING_FILE_UPDATE_MAX_BIND_VALUES_PER_ROW
+                <= POSTGRES_MAX_BIND_PARAMETERS
+        );
+
+        // The media-source insert binds 13 values per row, so the 2,900-row path batch would
+        // overflow SQLite's 32,766-variable limit on database scans.
+        let sqlite_source_size = media_source_insert_chunk_size(DatabaseBackend::Sqlite, 2_900);
+        assert_eq!(sqlite_source_size, 2_520);
+        assert!(sqlite_source_size * 13 <= SQLITE_MAX_BIND_PARAMETERS);
+        assert_eq!(
+            media_source_insert_chunk_size(DatabaseBackend::Postgres, 2_900),
+            2_900
+        );
+    }
+
+    #[test]
+    fn manifest_path_batches_are_backend_aware() {
+        assert_eq!(
+            manifest_path_query_chunk_size(DatabaseBackend::Sqlite),
+            2_900
+        );
+        assert_eq!(
+            manifest_path_query_chunk_size(DatabaseBackend::Postgres),
+            5_000
+        );
+    }
+
+    #[test]
+    fn seen_filesystem_update_batches_use_all_safe_sqlite_parameters() {
+        let sqlite_size = manifest_seen_filesystem_update_chunk_size(DatabaseBackend::Sqlite);
+        let postgres_size = manifest_seen_filesystem_update_chunk_size(DatabaseBackend::Postgres);
+
+        assert_eq!(sqlite_size, 4_680);
+        assert_eq!(
+            postgres_size,
+            manifest_path_query_chunk_size(DatabaseBackend::Postgres)
+        );
+        assert!(sqlite_size * 7 + 2 <= SQLITE_MAX_BIND_PARAMETERS);
+    }
+
+    #[test]
+    fn hierarchy_batches_respect_media_item_bind_limits() {
+        let sqlite_size = media_item_hierarchy_insert_chunk_size(DatabaseBackend::Sqlite);
+        let postgres_size = media_item_hierarchy_insert_chunk_size(DatabaseBackend::Postgres);
+
+        assert_eq!(sqlite_size, 2_000);
+        assert_eq!(postgres_size, 4_000);
+        assert!(
+            sqlite_size * MEDIA_ITEM_HIERARCHY_MAX_BIND_VALUES_PER_ROW
+                <= SQLITE_MAX_BIND_PARAMETERS
+        );
+        assert!(
+            postgres_size * MEDIA_ITEM_HIERARCHY_MAX_BIND_VALUES_PER_ROW
+                <= POSTGRES_MAX_BIND_PARAMETERS
+        );
+        assert!(postgres_size > sqlite_size);
+    }
+}

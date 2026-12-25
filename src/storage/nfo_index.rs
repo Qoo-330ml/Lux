@@ -266,18 +266,14 @@ impl Database {
     ) -> Result<bool, StorageError> {
         let _write_guard = self.acquire_metadata_write_lock().await;
         let mut transaction = self.begin_metadata_write_transaction().await?;
-        let snapshot_query = match self.backend() {
-            DatabaseBackend::Sqlite => {
-                "SELECT cache.json FROM media_items item
-                 LEFT JOIN media_item_nfo_cache cache ON cache.item_id = item.id
-                 WHERE item.id = ? AND item.removed_at IS NULL"
-            }
-            DatabaseBackend::Postgres => {
-                "SELECT cache.json FROM media_items item
-                 LEFT JOIN media_item_nfo_cache cache ON cache.item_id = item.id
-                 WHERE item.id = ? AND item.removed_at IS NULL FOR UPDATE OF item"
-            }
-        };
+        let snapshot_query = self.select_sql(
+            "SELECT cache.json FROM media_items item
+             LEFT JOIN media_item_nfo_cache cache ON cache.item_id = item.id
+             WHERE item.id = ? AND item.removed_at IS NULL",
+            "SELECT cache.json FROM media_items item
+             LEFT JOIN media_item_nfo_cache cache ON cache.item_id = item.id
+             WHERE item.id = ? AND item.removed_at IS NULL FOR UPDATE OF item",
+        );
         let current: Option<(Option<String>,)> = self
             .query_as(snapshot_query)
             .bind(item_id)
@@ -356,18 +352,14 @@ impl Database {
                 .await
                 .map_err(self.sqlx_err())?;
         }
-        let snapshot_query = match self.backend() {
-            DatabaseBackend::Sqlite => {
-                "SELECT cache.json, item.removed_at FROM media_items item
-                 LEFT JOIN media_item_nfo_cache cache ON cache.item_id = item.id
-                 WHERE item.id = ?"
-            }
-            DatabaseBackend::Postgres => {
-                "SELECT cache.json, item.removed_at FROM media_items item
-                 LEFT JOIN media_item_nfo_cache cache ON cache.item_id = item.id
-                 WHERE item.id = ? FOR UPDATE OF item"
-            }
-        };
+        let snapshot_query = self.select_sql(
+            "SELECT cache.json, item.removed_at FROM media_items item
+             LEFT JOIN media_item_nfo_cache cache ON cache.item_id = item.id
+             WHERE item.id = ?",
+            "SELECT cache.json, item.removed_at FROM media_items item
+             LEFT JOIN media_item_nfo_cache cache ON cache.item_id = item.id
+             WHERE item.id = ? FOR UPDATE OF item",
+        );
         for write in writes {
             let current: Option<(Option<String>, Option<i64>)> = self
                 .query_as(snapshot_query)
@@ -554,27 +546,23 @@ impl Database {
         if !json_changed && !fingerprint_changed {
             return Ok(false);
         }
-        let (byte_length, now) = match self.backend() {
-            DatabaseBackend::Sqlite => ("length(CAST(? AS BLOB))", "unixepoch()"),
-            DatabaseBackend::Postgres => ("octet_length(?)", "EXTRACT(EPOCH FROM now())::BIGINT"),
-        };
-        let query = format!(
+        let byte_len = i64::try_from(json.len()).unwrap_or(i64::MAX);
+        self.query(
             "INSERT INTO media_item_nfo_cache (item_id, fingerprint, json, bytes, updated_at)
-             VALUES (?, ?, ?, {byte_length}, {now})
+             VALUES (?, ?, ?, ?, unixepoch())
              ON CONFLICT(item_id) DO UPDATE SET
                  fingerprint = excluded.fingerprint,
                  json = excluded.json,
                  bytes = excluded.bytes,
-                 updated_at = {now}"
-        );
-        self.query(sqlx::AssertSqlSafe(query))
-            .bind(item_id)
-            .bind(fingerprint)
-            .bind(json)
-            .bind(json)
-            .execute(&mut **transaction)
-            .await
-            .map_err(self.sqlx_err())?;
+                 updated_at = unixepoch()",
+        )
+        .bind(item_id)
+        .bind(fingerprint)
+        .bind(json)
+        .bind(byte_len)
+        .execute(&mut **transaction)
+        .await
+        .map_err(self.sqlx_err())?;
         Ok(json_changed)
     }
 

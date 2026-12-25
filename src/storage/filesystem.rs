@@ -580,13 +580,13 @@ fn filesystem_path_template_construction_benchmark() {
     use std::{hint::black_box, time::Instant};
 
     let cache = SqlTemplateCache::default();
+    let sqlite = DatabaseBackend::Sqlite;
     let path_count = 127;
-    let capacity = filesystem_entries_by_paths_capacity(DatabaseBackend::Sqlite, path_count)
+    let capacity = filesystem_entries_by_paths_capacity(sqlite, path_count)
         .expect("valid filesystem path count");
     assert_eq!(capacity, 128);
-    let cached =
-        filesystem_entry_records_by_paths_template(&cache, DatabaseBackend::Sqlite, capacity)
-            .expect("cached filesystem path template");
+    let cached = filesystem_entry_records_by_paths_template(&cache, sqlite, capacity)
+        .expect("cached filesystem path template");
     assert!(cached.contains("WHERE fe.library_root_id = ? AND fe.relative_path IN ("));
     assert!(legacy_filesystem_entry_records_query(path_count).contains("IN ("));
 
@@ -602,16 +602,11 @@ fn filesystem_path_template_construction_benchmark() {
 
         let started = Instant::now();
         for _ in 0..iterations {
-            let capacity =
-                filesystem_entries_by_paths_capacity(DatabaseBackend::Sqlite, path_count)
-                    .expect("valid filesystem path count");
+            let capacity = filesystem_entries_by_paths_capacity(sqlite, path_count)
+                .expect("valid filesystem path count");
             black_box(
-                filesystem_entry_records_by_paths_template(
-                    &cache,
-                    DatabaseBackend::Sqlite,
-                    capacity,
-                )
-                .expect("cached filesystem path template"),
+                filesystem_entry_records_by_paths_template(&cache, sqlite, capacity)
+                    .expect("cached filesystem path template"),
             );
         }
         cached_rounds.push(started.elapsed().as_nanos() / iterations);

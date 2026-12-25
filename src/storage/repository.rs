@@ -192,17 +192,41 @@ const MEDIA_ITEM_HIERARCHY_POSTGRES_CHUNK_SIZE: usize = 4_000;
 const MEDIA_ITEM_HIERARCHY_MAX_BIND_VALUES_PER_ROW: usize = 15;
 pub(crate) const MANIFEST_POSTPROCESSING_TARGET_PAGE_SIZE: usize = 32_000;
 
+/// Selects a backend-specific value without scattering per-backend matches across storage modules.
+#[inline]
+pub(in crate::storage) fn select_by_backend<T>(
+    backend: DatabaseBackend,
+    sqlite: T,
+    postgres: T,
+) -> T {
+    match backend {
+        DatabaseBackend::Sqlite => sqlite,
+        DatabaseBackend::Postgres => postgres,
+    }
+}
+
+#[inline]
+pub(in crate::storage) fn is_sqlite_backend(backend: DatabaseBackend) -> bool {
+    select_by_backend(backend, true, false)
+}
+
+#[inline]
+pub(in crate::storage) fn is_postgres_backend(backend: DatabaseBackend) -> bool {
+    select_by_backend(backend, false, true)
+}
+
 pub(crate) fn manifest_positive_index_insert_chunk_size(backend: DatabaseBackend) -> usize {
-    let (chunk_size, max_bind_parameters) = match backend {
-        DatabaseBackend::Sqlite => (
+    let (chunk_size, max_bind_parameters) = select_by_backend(
+        backend,
+        (
             MANIFEST_POSITIVE_INDEX_INSERT_CHUNK_SIZE,
             SQLITE_MAX_BIND_PARAMETERS,
         ),
-        DatabaseBackend::Postgres => (
+        (
             POSTGRES_MANIFEST_POSITIVE_INDEX_INSERT_CHUNK_SIZE,
             POSTGRES_MAX_BIND_PARAMETERS,
         ),
-    };
+    );
     debug_assert!(
         chunk_size <= max_bind_parameters / MANIFEST_POSITIVE_INDEX_MAX_BIND_VALUES_PER_ROW
     );
@@ -210,16 +234,17 @@ pub(crate) fn manifest_positive_index_insert_chunk_size(backend: DatabaseBackend
 }
 
 pub(crate) fn manifest_existing_file_update_chunk_size(backend: DatabaseBackend) -> usize {
-    let (chunk_size, max_bind_parameters) = match backend {
-        DatabaseBackend::Sqlite => (
+    let (chunk_size, max_bind_parameters) = select_by_backend(
+        backend,
+        (
             MANIFEST_EXISTING_FILE_UPDATE_SQLITE_CHUNK_SIZE,
             SQLITE_MAX_BIND_PARAMETERS,
         ),
-        DatabaseBackend::Postgres => (
+        (
             MANIFEST_EXISTING_FILE_UPDATE_POSTGRES_CHUNK_SIZE,
             POSTGRES_MAX_BIND_PARAMETERS,
         ),
-    };
+    );
     debug_assert!(
         chunk_size * MANIFEST_EXISTING_FILE_UPDATE_MAX_BIND_VALUES_PER_ROW <= max_bind_parameters
     );
@@ -228,10 +253,11 @@ pub(crate) fn manifest_existing_file_update_chunk_size(backend: DatabaseBackend)
 
 /// Maximum bind parameters SQLite/PostgreSQL accept for one prepared statement.
 pub(crate) fn max_sql_bind_parameters(backend: DatabaseBackend) -> usize {
-    match backend {
-        DatabaseBackend::Sqlite => SQLITE_MAX_BIND_PARAMETERS,
-        DatabaseBackend::Postgres => POSTGRES_MAX_BIND_PARAMETERS,
-    }
+    select_by_backend(
+        backend,
+        SQLITE_MAX_BIND_PARAMETERS,
+        POSTGRES_MAX_BIND_PARAMETERS,
+    )
 }
 
 /// Rows per media-source insert, capped by the backend's bind budget (13 binds per row).
@@ -243,133 +269,38 @@ pub(crate) fn media_source_insert_chunk_size(backend: DatabaseBackend, requested
 }
 
 pub(crate) fn manifest_path_query_chunk_size(backend: DatabaseBackend) -> usize {
-    match backend {
-        DatabaseBackend::Sqlite => MANIFEST_PATH_QUERY_SQLITE_CHUNK_SIZE,
-        DatabaseBackend::Postgres => MANIFEST_PATH_QUERY_POSTGRES_CHUNK_SIZE,
-    }
+    select_by_backend(
+        backend,
+        MANIFEST_PATH_QUERY_SQLITE_CHUNK_SIZE,
+        MANIFEST_PATH_QUERY_POSTGRES_CHUNK_SIZE,
+    )
 }
 
 pub(crate) fn manifest_seen_filesystem_update_chunk_size(backend: DatabaseBackend) -> usize {
-    match backend {
-        // The SQLite presence path binds seven values per row when filling its
-        // temporary table; keep the chunk below SQLite's variable limit instead
-        // of assuming three binds per row.
-        DatabaseBackend::Sqlite => SQLITE_MAX_BIND_PARAMETERS.saturating_sub(2) / 7,
-        DatabaseBackend::Postgres => manifest_path_query_chunk_size(backend),
-    }
+    // The SQLite presence path binds seven values per row when filling its
+    // temporary table; keep the chunk below SQLite's variable limit instead
+    // of assuming three binds per row.
+    select_by_backend(
+        backend,
+        SQLITE_MAX_BIND_PARAMETERS.saturating_sub(2) / 7,
+        MANIFEST_PATH_QUERY_POSTGRES_CHUNK_SIZE,
+    )
 }
 
 pub(crate) fn media_item_hierarchy_insert_chunk_size(backend: DatabaseBackend) -> usize {
-    let (chunk_size, max_bind_parameters) = match backend {
-        DatabaseBackend::Sqlite => (
+    let (chunk_size, max_bind_parameters) = select_by_backend(
+        backend,
+        (
             MEDIA_ITEM_HIERARCHY_SQLITE_CHUNK_SIZE,
             SQLITE_MAX_BIND_PARAMETERS,
         ),
-        DatabaseBackend::Postgres => (
+        (
             MEDIA_ITEM_HIERARCHY_POSTGRES_CHUNK_SIZE,
             POSTGRES_MAX_BIND_PARAMETERS,
         ),
-    };
+    );
     debug_assert!(chunk_size * MEDIA_ITEM_HIERARCHY_MAX_BIND_VALUES_PER_ROW <= max_bind_parameters);
     chunk_size
-}
-
-#[cfg(test)]
-mod manifest_positive_index_batch_tests {
-    use super::{
-        DatabaseBackend, MANIFEST_EXISTING_FILE_UPDATE_MAX_BIND_VALUES_PER_ROW,
-        MANIFEST_POSITIVE_INDEX_MAX_BIND_VALUES_PER_ROW,
-        MEDIA_ITEM_HIERARCHY_MAX_BIND_VALUES_PER_ROW, POSTGRES_MAX_BIND_PARAMETERS,
-        SQLITE_MAX_BIND_PARAMETERS, manifest_existing_file_update_chunk_size,
-        manifest_path_query_chunk_size, manifest_positive_index_insert_chunk_size,
-        manifest_seen_filesystem_update_chunk_size, media_item_hierarchy_insert_chunk_size,
-        media_source_insert_chunk_size,
-    };
-
-    #[test]
-    fn backend_batches_respect_query_parameter_limits() {
-        let sqlite_size = manifest_positive_index_insert_chunk_size(DatabaseBackend::Sqlite);
-        let postgres_size = manifest_positive_index_insert_chunk_size(DatabaseBackend::Postgres);
-
-        assert_eq!(sqlite_size, 2_900);
-        assert_eq!(postgres_size, 5_000);
-        assert!(
-            sqlite_size * MANIFEST_POSITIVE_INDEX_MAX_BIND_VALUES_PER_ROW
-                <= SQLITE_MAX_BIND_PARAMETERS
-        );
-        assert!(
-            postgres_size * MANIFEST_POSITIVE_INDEX_MAX_BIND_VALUES_PER_ROW
-                <= POSTGRES_MAX_BIND_PARAMETERS
-        );
-        assert!(postgres_size > sqlite_size);
-
-        let sqlite_update_size = manifest_existing_file_update_chunk_size(DatabaseBackend::Sqlite);
-        let postgres_update_size =
-            manifest_existing_file_update_chunk_size(DatabaseBackend::Postgres);
-        assert_eq!(sqlite_update_size, 1_800);
-        assert_eq!(postgres_update_size, 3_800);
-        assert!(
-            sqlite_update_size * MANIFEST_EXISTING_FILE_UPDATE_MAX_BIND_VALUES_PER_ROW
-                <= SQLITE_MAX_BIND_PARAMETERS
-        );
-        assert!(
-            postgres_update_size * MANIFEST_EXISTING_FILE_UPDATE_MAX_BIND_VALUES_PER_ROW
-                <= POSTGRES_MAX_BIND_PARAMETERS
-        );
-
-        // The media-source insert binds 13 values per row, so the 2,900-row path batch would
-        // overflow SQLite's 32,766-variable limit on database scans.
-        let sqlite_source_size = media_source_insert_chunk_size(DatabaseBackend::Sqlite, 2_900);
-        assert_eq!(sqlite_source_size, 2_520);
-        assert!(sqlite_source_size * 13 <= SQLITE_MAX_BIND_PARAMETERS);
-        assert_eq!(
-            media_source_insert_chunk_size(DatabaseBackend::Postgres, 2_900),
-            2_900
-        );
-    }
-
-    #[test]
-    fn manifest_path_batches_are_backend_aware() {
-        assert_eq!(
-            manifest_path_query_chunk_size(DatabaseBackend::Sqlite),
-            2_900
-        );
-        assert_eq!(
-            manifest_path_query_chunk_size(DatabaseBackend::Postgres),
-            5_000
-        );
-    }
-
-    #[test]
-    fn seen_filesystem_update_batches_use_all_safe_sqlite_parameters() {
-        let sqlite_size = manifest_seen_filesystem_update_chunk_size(DatabaseBackend::Sqlite);
-        let postgres_size = manifest_seen_filesystem_update_chunk_size(DatabaseBackend::Postgres);
-
-        assert_eq!(sqlite_size, 4_680);
-        assert_eq!(
-            postgres_size,
-            manifest_path_query_chunk_size(DatabaseBackend::Postgres)
-        );
-        assert!(sqlite_size * 7 + 2 <= SQLITE_MAX_BIND_PARAMETERS);
-    }
-
-    #[test]
-    fn hierarchy_batches_respect_media_item_bind_limits() {
-        let sqlite_size = media_item_hierarchy_insert_chunk_size(DatabaseBackend::Sqlite);
-        let postgres_size = media_item_hierarchy_insert_chunk_size(DatabaseBackend::Postgres);
-
-        assert_eq!(sqlite_size, 2_000);
-        assert_eq!(postgres_size, 4_000);
-        assert!(
-            sqlite_size * MEDIA_ITEM_HIERARCHY_MAX_BIND_VALUES_PER_ROW
-                <= SQLITE_MAX_BIND_PARAMETERS
-        );
-        assert!(
-            postgres_size * MEDIA_ITEM_HIERARCHY_MAX_BIND_VALUES_PER_ROW
-                <= POSTGRES_MAX_BIND_PARAMETERS
-        );
-        assert!(postgres_size > sqlite_size);
-    }
 }
 
 pub use database_cleanup::DatabaseLifecycleCleanupReport;
@@ -713,10 +644,11 @@ fn resolve_database_pool_max_connections(
     backend: DatabaseBackend,
     configured: Option<&str>,
 ) -> Result<u32, DatabaseConfigurationError> {
-    let default = match backend {
-        DatabaseBackend::Sqlite => SQLITE_DATABASE_POOL_MAX_CONNECTIONS,
-        DatabaseBackend::Postgres => POSTGRES_DATABASE_POOL_MAX_CONNECTIONS,
-    };
+    let default = select_by_backend(
+        backend,
+        SQLITE_DATABASE_POOL_MAX_CONNECTIONS,
+        POSTGRES_DATABASE_POOL_MAX_CONNECTIONS,
+    );
     let Some(configured) = configured
         .map(str::trim)
         .filter(|configured| !configured.is_empty())
@@ -883,9 +815,10 @@ impl Database {
                 source,
             })?;
 
-        let path = match backend {
-            DatabaseBackend::Sqlite => config.config_dir.join("lux.db"),
-            DatabaseBackend::Postgres => PathBuf::from("external PostgreSQL"),
+        let path = if is_sqlite_backend(backend) {
+            config.config_dir.join("lux.db")
+        } else {
+            PathBuf::from("external PostgreSQL")
         };
         sqlx::any::install_default_drivers();
         let database_url = match configuration {
@@ -911,23 +844,22 @@ impl Database {
                 path: path.clone(),
                 source,
             })?;
-        let after_connect_sql = match backend {
-            DatabaseBackend::Sqlite => {
-                // The level is connection state and never stored in the file, so this line is
-                // how an A/B run confirms which level the running process applied.
-                tracing::info!(
-                    synchronous = sqlite_synchronous.pragma_name(),
-                    "sqlite connection durability level"
-                );
-                sqlite_after_connect_sql(sqlite_synchronous)
-            }
-            DatabaseBackend::Postgres => "SET TIME ZONE 'UTC';
+        let after_connect_sql = if is_sqlite_backend(backend) {
+            // The level is connection state and never stored in the file, so this line is
+            // how an A/B run confirms which level the running process applied.
+            tracing::info!(
+                synchronous = sqlite_synchronous.pragma_name(),
+                "sqlite connection durability level"
+            );
+            sqlite_after_connect_sql(sqlite_synchronous)
+        } else {
+            "SET TIME ZONE 'UTC';
                  SET idle_in_transaction_session_timeout = '60s';
                  SET work_mem = '16MB';
                  SET jit = off;
                  SET max_parallel_workers_per_gather = 1;
                  SET statement_timeout = '1800s'"
-                .to_owned(),
+                .to_owned()
         };
         let pool = database_pool_options(pool_max_connections)
             .after_connect(move |connection, _| {
@@ -941,7 +873,7 @@ impl Database {
                     connection
                         .execute(sqlx::raw_sql(sqlx::AssertSqlSafe(after_connect_sql)))
                         .await?;
-                    if backend == DatabaseBackend::Postgres {
+                    if is_postgres_backend(backend) {
                         connection.execute("SET application_name = 'lux'").await?;
                     }
                     Ok(())
@@ -953,7 +885,7 @@ impl Database {
                 path: path.clone(),
                 source,
             })?;
-        if backend == DatabaseBackend::Sqlite && sqlite_incremental_auto_vacuum_requested() {
+        if is_sqlite_backend(backend) && sqlite_incremental_auto_vacuum_requested() {
             reserve_sqlite_incremental_vacuum(&pool)
                 .await
                 .map_err(|source| StorageError::Sqlx {
@@ -962,36 +894,34 @@ impl Database {
                 })?;
         }
 
-        if backend == DatabaseBackend::Postgres
+        if is_postgres_backend(backend)
             && let Err(error) = migration::validate_postgres_schema(&pool).await
         {
             pool.close().await;
             return Err(error);
         }
 
-        let migration_result = match backend {
-            DatabaseBackend::Sqlite => {
-                match sqlite_has_legacy_timestamp_migration_checksum(&pool).await {
-                    Ok(true) => {
-                        if let Some(legacy_migrator) =
-                            sqlite_migrator_with_legacy_timestamp_checksum()
-                        {
-                            legacy_migrator.run(&pool).await
-                        } else {
-                            SQLITE_MIGRATOR.run(&pool).await
-                        }
+        let migration_result = if is_sqlite_backend(backend) {
+            match sqlite_has_legacy_timestamp_migration_checksum(&pool).await {
+                Ok(true) => {
+                    if let Some(legacy_migrator) = sqlite_migrator_with_legacy_timestamp_checksum()
+                    {
+                        legacy_migrator.run(&pool).await
+                    } else {
+                        SQLITE_MIGRATOR.run(&pool).await
                     }
-                    Ok(false) => SQLITE_MIGRATOR.run(&pool).await,
-                    Err(source) => Err(MigrateError::Execute(source)),
                 }
+                Ok(false) => SQLITE_MIGRATOR.run(&pool).await,
+                Err(source) => Err(MigrateError::Execute(source)),
             }
-            DatabaseBackend::Postgres => POSTGRES_MIGRATOR.run(&pool).await,
+        } else {
+            POSTGRES_MIGRATOR.run(&pool).await
         };
         if let Err(source) = migration_result {
             pool.close().await;
             return Err(StorageError::Migration { path, source });
         }
-        if backend == DatabaseBackend::Sqlite {
+        if is_sqlite_backend(backend) {
             migration::migrate_sqlite_catalog_constraints(&pool, &path).await?;
         }
         let server_id = migration::ensure_server_id(&pool, backend)
@@ -1053,7 +983,7 @@ impl Database {
         let lock = self.metadata_write_lock.clone();
         let outbox_signals = Arc::clone(&self.outbox_signals);
         async move {
-            if backend == DatabaseBackend::Sqlite {
+            if is_sqlite_backend(backend) {
                 Some(
                     acquire_write_lock_after(
                         &lock,
@@ -1078,6 +1008,17 @@ impl Database {
         }
     }
 
+    async fn begin_immediate_write_transaction(
+        &self,
+    ) -> Result<sqlx::Transaction<'_, Any>, StorageError> {
+        let transaction = if self.is_sqlite() {
+            self.pool.begin_with("BEGIN IMMEDIATE").await
+        } else {
+            self.pool.begin().await
+        };
+        transaction.map_err(self.sqlx_err())
+    }
+
     /// Starts a SQLite write transaction that may read before it writes.
     ///
     /// A deferred transaction upgrades to the write lock on its first write; when another
@@ -1090,23 +1031,13 @@ impl Database {
     ) -> Result<sqlx::Transaction<'_, Any>, StorageError> {
         #[cfg(test)]
         metadata_write_transaction_counter(&self.path).fetch_add(1, AtomicOrdering::Relaxed);
-        let transaction = if self.backend == DatabaseBackend::Sqlite {
-            self.pool.begin_with("BEGIN IMMEDIATE").await
-        } else {
-            self.pool.begin().await
-        };
-        transaction.map_err(self.sqlx_err())
+        self.begin_immediate_write_transaction().await
     }
 
     pub(crate) async fn begin_playback_admission_transaction(
         &self,
     ) -> Result<sqlx::Transaction<'_, Any>, StorageError> {
-        let transaction = if self.backend == DatabaseBackend::Sqlite {
-            self.pool.begin_with("BEGIN IMMEDIATE").await
-        } else {
-            self.pool.begin().await
-        };
-        transaction.map_err(self.sqlx_err())
+        self.begin_immediate_write_transaction().await
     }
 
     /// Starts the write transaction that records one finished transcode.
@@ -1125,13 +1056,8 @@ impl Database {
     pub(crate) async fn begin_scan_write_transaction(
         &self,
     ) -> Result<sqlx::Transaction<'_, Any>, StorageError> {
-        let transaction = if self.backend == DatabaseBackend::Sqlite {
-            self.pool.begin_with("BEGIN IMMEDIATE").await
-        } else {
-            self.pool.begin().await
-        };
-        let mut transaction = transaction.map_err(self.sqlx_err())?;
-        if self.backend == DatabaseBackend::Postgres {
+        let mut transaction = self.begin_immediate_write_transaction().await?;
+        if self.is_postgres() {
             // Keep the reduced commit durability limited to this rebuildable scan transaction.
             sqlx::query("SET LOCAL synchronous_commit = off")
                 .execute(&mut *transaction)
@@ -1180,7 +1106,7 @@ impl Database {
         transaction: &mut sqlx::Transaction<'_, Any>,
         item_ids: &[String],
     ) -> Result<(), StorageError> {
-        if self.backend != DatabaseBackend::Postgres || item_ids.is_empty() {
+        if !self.is_postgres() || item_ids.is_empty() {
             return Ok(());
         }
         let mut unique_ids = item_ids.to_vec();
@@ -1208,7 +1134,7 @@ impl Database {
         configuration
             .validate()
             .map_err(StorageError::Configuration)?;
-        if configuration.backend() == DatabaseBackend::Sqlite {
+        if is_sqlite_backend(configuration.backend()) {
             return Ok(());
         }
 
@@ -1281,36 +1207,49 @@ impl Database {
         self.backend
     }
 
+    #[inline]
+    pub(in crate::storage) fn select_by_backend<T>(&self, sqlite: T, postgres: T) -> T {
+        select_by_backend(self.backend, sqlite, postgres)
+    }
+
+    #[inline]
+    pub(in crate::storage) fn select_sql(
+        &self,
+        sqlite: &'static str,
+        postgres: &'static str,
+    ) -> &'static str {
+        self.select_by_backend(sqlite, postgres)
+    }
+
+    #[inline]
+    pub(in crate::storage) fn is_sqlite(&self) -> bool {
+        is_sqlite_backend(self.backend)
+    }
+
+    #[inline]
+    pub(in crate::storage) fn is_postgres(&self) -> bool {
+        is_postgres_backend(self.backend)
+    }
+
     pub(crate) fn health_backend_info(&self) -> (&'static str, &'static str) {
-        match self.backend {
-            DatabaseBackend::Sqlite => ("SQLITE", "wal"),
-            DatabaseBackend::Postgres => ("POSTGRESQL", ""),
-        }
+        self.select_by_backend(("SQLITE", "wal"), ("POSTGRESQL", ""))
     }
 
     pub(crate) fn supports_concurrent_writers(&self) -> bool {
-        matches!(self.backend, DatabaseBackend::Postgres)
+        self.is_postgres()
     }
 
     fn for_update_clause(&self) -> &'static str {
-        if matches!(self.backend, DatabaseBackend::Postgres) {
-            " FOR UPDATE"
-        } else {
-            ""
-        }
+        self.select_sql("", " FOR UPDATE")
     }
 
     #[cfg(test)]
     fn for_update_skip_locked_clause(&self) -> &'static str {
-        if matches!(self.backend, DatabaseBackend::Postgres) {
-            " FOR UPDATE SKIP LOCKED"
-        } else {
-            ""
-        }
+        self.select_sql("", " FOR UPDATE SKIP LOCKED")
     }
 
     fn for_update_of_clause(&self, targets: &str) -> std::borrow::Cow<'static, str> {
-        if matches!(self.backend, DatabaseBackend::Postgres) {
+        if self.is_postgres() {
             std::borrow::Cow::Owned(format!(" FOR UPDATE OF {targets}"))
         } else {
             std::borrow::Cow::Borrowed("")
@@ -1318,17 +1257,11 @@ impl Database {
     }
 
     fn scalar_max_function(&self) -> &'static str {
-        match self.backend {
-            DatabaseBackend::Sqlite => "MAX",
-            DatabaseBackend::Postgres => "GREATEST",
-        }
+        self.select_sql("MAX", "GREATEST")
     }
 
     fn scalar_min_function(&self) -> &'static str {
-        match self.backend {
-            DatabaseBackend::Sqlite => "MIN",
-            DatabaseBackend::Postgres => "LEAST",
-        }
+        self.select_sql("MIN", "LEAST")
     }
 
     pub async fn schema_version(&self) -> Result<i64, StorageError> {
@@ -1432,7 +1365,7 @@ impl Database {
     /// an ungraceful stop. Nothing may be reading while the truncation runs -- a reader pins the
     /// log open and makes it fail -- so this belongs at shutdown, after the workers stopped.
     pub async fn close(self) {
-        if self.backend == DatabaseBackend::Sqlite {
+        if self.is_sqlite() {
             match tokio::time::timeout(
                 WAL_TRUNCATE_TIMEOUT,
                 self.query("PRAGMA wal_checkpoint(TRUNCATE)")
@@ -1650,7 +1583,7 @@ fn sqlite_migrator_with_legacy_timestamp_checksum() -> Option<Migrator> {
 }
 
 fn adapt_sql_for_backend(backend: DatabaseBackend, sql: impl AdaptSqlText) -> sqlx::SqlStr {
-    if backend == DatabaseBackend::Sqlite {
+    if is_sqlite_backend(backend) {
         // SQLite accepts `?` as-is: the text is never rewritten and never enters the memo.
         return sql.into_sql_str();
     }

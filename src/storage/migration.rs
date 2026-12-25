@@ -140,14 +140,19 @@ const MEDIA_CONTENT_RESTRICTION_INDEX_QUEUE_TRIGGER: &str =
 ///
 /// A future task should replace this with a replayable rebuild migration, which requires pinning
 /// the column set of the migration it is inserted at; see the storage review notes.
+fn migration_sqlx_err(path: &Path) -> impl Fn(sqlx::Error) -> StorageError + '_ {
+    move |source| StorageError::Sqlx {
+        path: path.to_path_buf(),
+        source,
+    }
+}
+
 pub(super) async fn migrate_sqlite_catalog_constraints(
     pool: &AnyPool,
     path: &Path,
 ) -> Result<(), StorageError> {
-    let mut connection = pool.acquire().await.map_err(|source| StorageError::Sqlx {
-        path: path.to_path_buf(),
-        source,
-    })?;
+    let map_err = migration_sqlx_err(path);
+    let mut connection = pool.acquire().await.map_err(&map_err)?;
     let has_legacy_unique = sqlx::query_scalar::<_, i64>(
         "SELECT EXISTS (
              SELECT 1
@@ -159,28 +164,19 @@ pub(super) async fn migrate_sqlite_catalog_constraints(
     )
     .fetch_one(&mut *connection)
     .await
-    .map_err(|source| StorageError::Sqlx {
-        path: path.to_path_buf(),
-        source,
-    })?;
+    .map_err(&map_err)?;
     let library_schema = sqlx::query_scalar::<_, String>(
         "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'libraries'",
     )
     .fetch_optional(&mut *connection)
     .await
-    .map_err(|source| StorageError::Sqlx {
-        path: path.to_path_buf(),
-        source,
-    })?;
+    .map_err(&map_err)?;
     let media_item_schema = sqlx::query_scalar::<_, String>(
         "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'media_items'",
     )
     .fetch_optional(&mut *connection)
     .await
-    .map_err(|source| StorageError::Sqlx {
-        path: path.to_path_buf(),
-        source,
-    })?;
+    .map_err(&map_err)?;
     let needs_library_type_upgrade = library_schema
         .as_deref()
         .is_some_and(|schema| !schema.contains("'HOMEVIDEOS'"));
@@ -188,49 +184,23 @@ pub(super) async fn migrate_sqlite_catalog_constraints(
         .as_deref()
         .is_some_and(|schema| !schema.contains("'VIDEO'"));
     if has_legacy_unique == 0 && !needs_library_type_upgrade && !needs_media_item_type_upgrade {
-        sqlx::query(
+        let fast_path_statements = [
             "CREATE INDEX IF NOT EXISTS idx_media_items_people_visible
              ON media_items(library_id, id)
              WHERE removed_at IS NULL",
-        )
-        .execute(&mut *connection)
-        .await
-        .map_err(|source| StorageError::Sqlx {
-            path: path.to_path_buf(),
-            source,
-        })?;
-        sqlx::query(
             "CREATE INDEX IF NOT EXISTS idx_media_items_merged_into
              ON media_items(merged_into_item_id)",
-        )
-        .execute(&mut *connection)
-        .await
-        .map_err(|source| StorageError::Sqlx {
-            path: path.to_path_buf(),
-            source,
-        })?;
-        sqlx::query(MEDIA_CONTENT_RESTRICTION_INDEX_INVALIDATION_TRIGGER)
-            .execute(&mut *connection)
-            .await
-            .map_err(|source| StorageError::Sqlx {
-                path: path.to_path_buf(),
-                source,
-            })?;
-        sqlx::query(MEDIA_CONTENT_RESTRICTION_INDEX_QUEUE_TRIGGER)
-            .execute(&mut *connection)
-            .await
-            .map_err(|source| StorageError::Sqlx {
-                path: path.to_path_buf(),
-                source,
-            })?;
-        for statement in CATALOG_ITEMS_OUTBOX_TRIGGERS {
+            MEDIA_CONTENT_RESTRICTION_INDEX_INVALIDATION_TRIGGER,
+            MEDIA_CONTENT_RESTRICTION_INDEX_QUEUE_TRIGGER,
+        ];
+        for statement in fast_path_statements
+            .into_iter()
+            .chain(CATALOG_ITEMS_OUTBOX_TRIGGERS)
+        {
             sqlx::query(statement)
                 .execute(&mut *connection)
                 .await
-                .map_err(|source| StorageError::Sqlx {
-                    path: path.to_path_buf(),
-                    source,
-                })?;
+                .map_err(&map_err)?;
         }
         return Ok(());
     }
@@ -238,19 +208,10 @@ pub(super) async fn migrate_sqlite_catalog_constraints(
     sqlx::query("PRAGMA foreign_keys = OFF")
         .execute(&mut *connection)
         .await
-        .map_err(|source| StorageError::Sqlx {
-            path: path.to_path_buf(),
-            source,
-        })?;
+        .map_err(&map_err)?;
 
     let migration_result = async {
-        let mut transaction = connection
-            .begin()
-            .await
-            .map_err(|source| StorageError::Sqlx {
-                path: path.to_path_buf(),
-                source,
-            })?;
+        let mut transaction = connection.begin().await.map_err(&map_err)?;
         let mut statements = vec![
             "CREATE TABLE libraries_new (
                 id TEXT PRIMARY KEY NOT NULL,
@@ -683,18 +644,9 @@ pub(super) async fn migrate_sqlite_catalog_constraints(
             sqlx::query(statement)
                 .execute(&mut *transaction)
                 .await
-                .map_err(|source| StorageError::Sqlx {
-                    path: path.to_path_buf(),
-                    source,
-                })?;
+                .map_err(&map_err)?;
         }
-        transaction
-            .commit()
-            .await
-            .map_err(|source| StorageError::Sqlx {
-                path: path.to_path_buf(),
-                source,
-            })?;
+        transaction.commit().await.map_err(&map_err)?;
         Ok::<(), StorageError>(())
     }
     .await;
@@ -702,15 +654,13 @@ pub(super) async fn migrate_sqlite_catalog_constraints(
     let foreign_keys_result = sqlx::query("PRAGMA foreign_keys = ON")
         .execute(&mut *connection)
         .await
-        .map_err(|source| StorageError::Sqlx {
-            path: path.to_path_buf(),
-            source,
-        });
+        .map_err(&map_err);
     migration_result.and(foreign_keys_result.map(|_| ()))
 }
 
 pub(super) async fn validate_postgres_schema(pool: &AnyPool) -> Result<(), StorageError> {
     let path = PathBuf::from("external PostgreSQL");
+    let map_err = migration_sqlx_err(&path);
     let application_table_count: i64 = sqlx::query_scalar(
         "SELECT COUNT(*)
          FROM information_schema.tables
@@ -718,10 +668,7 @@ pub(super) async fn validate_postgres_schema(pool: &AnyPool) -> Result<(), Stora
     )
     .fetch_one(pool)
     .await
-    .map_err(|source| StorageError::Sqlx {
-        path: path.clone(),
-        source,
-    })?;
+    .map_err(&map_err)?;
     if application_table_count == 0 {
         return Ok(());
     }
@@ -733,7 +680,7 @@ pub(super) async fn validate_postgres_schema(pool: &AnyPool) -> Result<(), Stora
     )
     .fetch_one(pool)
     .await
-    .map_err(|source| StorageError::Sqlx { path, source })?;
+    .map_err(&map_err)?;
     if lux_meta_count == 0 {
         return Err(StorageError::Configuration(
             DatabaseConfigurationError::Invalid(
@@ -794,12 +741,11 @@ pub(super) async fn refuse_empty_database_when_initialized(
     if !server_state_marker_present(config_dir).await? {
         return Ok(());
     }
-    let has_identity = match backend {
-        DatabaseBackend::Sqlite => sqlite_database_has_identity(path).await?,
-        DatabaseBackend::Postgres => {
-            postgres_database_has_identity(database_url).await?
-                || discard_marker_of_unused_placeholder(config_dir).await?
-        }
+    let has_identity = if is_sqlite_backend(backend) {
+        sqlite_database_has_identity(path).await?
+    } else {
+        postgres_database_has_identity(database_url).await?
+            || discard_marker_of_unused_placeholder(config_dir).await?
     };
     if has_identity {
         return Ok(());
@@ -905,6 +851,32 @@ async fn server_state_marker_present(config_dir: &Path) -> Result<bool, StorageE
     }
 }
 
+async fn pool_has_server_identity(
+    pool: AnyPool,
+    path: &Path,
+    has_meta_table_sql: &'static str,
+) -> Result<bool, StorageError> {
+    let map_err = migration_sqlx_err(path);
+    let result: Result<bool, StorageError> = async {
+        let has_meta_table: i64 = sqlx::query_scalar(has_meta_table_sql)
+            .fetch_one(&pool)
+            .await
+            .map_err(&map_err)?;
+        if has_meta_table == 0 {
+            return Ok(false);
+        }
+        let identities: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM lux_meta WHERE key = 'server_id'")
+                .fetch_one(&pool)
+                .await
+                .map_err(&map_err)?;
+        Ok(identities > 0)
+    }
+    .await;
+    pool.close().await;
+    result
+}
+
 async fn sqlite_database_has_identity(path: &Path) -> Result<bool, StorageError> {
     if fs::metadata(path).await.is_err() {
         return Ok(false);
@@ -912,10 +884,7 @@ async fn sqlite_database_has_identity(path: &Path) -> Result<bool, StorageError>
     // Read-only, and before the read-write pool exists: opening read-write would create the very
     // empty database this check is looking for.
     let url = format!("sqlite://{}?mode=ro", path.display());
-    let options = AnyConnectOptions::from_str(&url).map_err(|source| StorageError::Sqlx {
-        path: path.to_path_buf(),
-        source,
-    })?;
+    let options = AnyConnectOptions::from_str(&url).map_err(migration_sqlx_err(path))?;
     let pool = match AnyPoolOptions::new()
         .max_connections(1)
         .connect_with(options)
@@ -933,72 +902,30 @@ async fn sqlite_database_has_identity(path: &Path) -> Result<bool, StorageError>
             return Ok(true);
         }
     };
-    let has_meta_table: i64 = sqlx::query_scalar(
+    pool_has_server_identity(
+        pool,
+        path,
         "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'lux_meta'",
     )
-    .fetch_one(&pool)
     .await
-    .map_err(|source| StorageError::Sqlx {
-        path: path.to_path_buf(),
-        source,
-    })?;
-    let has_identity = if has_meta_table == 0 {
-        false
-    } else {
-        let identities: i64 =
-            sqlx::query_scalar("SELECT COUNT(*) FROM lux_meta WHERE key = 'server_id'")
-                .fetch_one(&pool)
-                .await
-                .map_err(|source| StorageError::Sqlx {
-                    path: path.to_path_buf(),
-                    source,
-                })?;
-        identities > 0
-    };
-    pool.close().await;
-    Ok(has_identity)
 }
 
 async fn postgres_database_has_identity(database_url: &str) -> Result<bool, StorageError> {
     let path = PathBuf::from("external PostgreSQL");
-    let options =
-        AnyConnectOptions::from_str(database_url).map_err(|source| StorageError::Sqlx {
-            path: path.clone(),
-            source,
-        })?;
+    let map_err = migration_sqlx_err(&path);
+    let options = AnyConnectOptions::from_str(database_url).map_err(&map_err)?;
     let pool = AnyPoolOptions::new()
         .max_connections(1)
         .connect_with(options)
         .await
-        .map_err(|source| StorageError::Sqlx {
-            path: path.clone(),
-            source,
-        })?;
-    let has_meta_table: i64 = sqlx::query_scalar(
+        .map_err(&map_err)?;
+    pool_has_server_identity(
+        pool,
+        &path,
         "SELECT COUNT(*) FROM information_schema.tables
          WHERE table_schema = 'public' AND table_name = 'lux_meta'",
     )
-    .fetch_one(&pool)
     .await
-    .map_err(|source| StorageError::Sqlx {
-        path: path.clone(),
-        source,
-    })?;
-    let has_identity = if has_meta_table == 0 {
-        false
-    } else {
-        let identities: i64 =
-            sqlx::query_scalar("SELECT COUNT(*) FROM lux_meta WHERE key = 'server_id'")
-                .fetch_one(&pool)
-                .await
-                .map_err(|source| StorageError::Sqlx {
-                    path: path.clone(),
-                    source,
-                })?;
-        identities > 0
-    };
-    pool.close().await;
-    Ok(has_identity)
 }
 
 /// Records that this configuration directory now belongs to an initialized server.

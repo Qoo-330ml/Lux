@@ -449,7 +449,7 @@ impl Database {
         }
 
         let mut transaction = self.begin_metadata_write_transaction().await?;
-        if self.backend() == crate::config::DatabaseBackend::Postgres && !preset.can_manage_server {
+        if self.is_postgres() && !preset.can_manage_server {
             // Lock all current managers in stable order so concurrent demotions cannot each see
             // the other's still-active row and remove the last manager together.
             let _active_manager_ids: Vec<String> = self
@@ -1188,7 +1188,7 @@ impl Database {
         loop {
             match self.update_user_once(user_id, &update).await {
                 Err(error)
-                    if self.backend == DatabaseBackend::Sqlite
+                    if self.is_sqlite()
                         && is_sqlite_lock_error(&error)
                         && Instant::now() < retry_deadline =>
                 {

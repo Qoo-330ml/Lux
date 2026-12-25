@@ -46,7 +46,7 @@ impl Database {
             // PostgreSQL: byte-order range operators served by idx_filesystem_entries_dir_prefix,
             // driven from the directories with LATERAL (a plain join is planned as a full scan of
             // filesystem_entries; see postgres_sidecar_target_query).
-            let query = if self.backend == DatabaseBackend::Postgres {
+            let query = if self.is_postgres() {
                 format!(
                     "WITH sd(directory) AS (VALUES {values})
                      SELECT DISTINCT matched.id

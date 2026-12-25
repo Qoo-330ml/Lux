@@ -54,7 +54,7 @@ impl Database {
 
     /// Rewrites the search rows for `item_ids` from the authoritative tables in one transaction.
     async fn reindex_search_items(&self, item_ids: &[String]) -> Result<(), StorageError> {
-        if self.backend == DatabaseBackend::Postgres {
+        if self.is_postgres() {
             return self.reindex_search_items_postgres(item_ids).await;
         }
         let placeholders = sql_placeholders(item_ids.len());

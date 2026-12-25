@@ -1215,7 +1215,19 @@ fn watch_history_candidate_clause<'a>(
 /// the matching entries are collected per scanned path with byte-order range operators served by
 /// `idx_filesystem_entries_dir_prefix` (same approach as the sidecar target lookup).
 fn incremental_scan_scope_sql(backend: DatabaseBackend) -> &'static str {
-    if backend == DatabaseBackend::Postgres {
+    select_by_backend(
+        backend,
+        "EXISTS (
+                   SELECT 1 FROM scan_job_paths sjp
+                   WHERE sjp.job_id = ? AND sjp.processed_at IS NOT NULL
+                     AND sjp.library_root_id = fe.library_root_id
+                     AND (
+                           sjp.relative_path = '.'
+                           OR fe.relative_path = sjp.relative_path
+                           OR substr(fe.relative_path, 1, length(sjp.relative_path) + 1)
+                              = sjp.relative_path || '/'
+                         )
+               )",
         "fe.id IN (
                    SELECT matched.id
                    FROM scan_job_paths sjp
@@ -1237,20 +1249,8 @@ fn incremental_scan_scope_sql(backend: DatabaseBackend) -> &'static str {
                          AND entry.relative_path ~<~ (sjp.relative_path || '0')
                    ) matched
                    WHERE sjp.job_id = ? AND sjp.processed_at IS NOT NULL
-               )"
-    } else {
-        "EXISTS (
-                   SELECT 1 FROM scan_job_paths sjp
-                   WHERE sjp.job_id = ? AND sjp.processed_at IS NOT NULL
-                     AND sjp.library_root_id = fe.library_root_id
-                     AND (
-                           sjp.relative_path = '.'
-                           OR fe.relative_path = sjp.relative_path
-                           OR substr(fe.relative_path, 1, length(sjp.relative_path) + 1)
-                              = sjp.relative_path || '/'
-                         )
-               )"
-    }
+               )",
+    )
 }
 
 /// Pending NFO collection reconciliations. The `LIMIT` must stay outside the joins: with it in

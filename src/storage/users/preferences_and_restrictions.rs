@@ -477,7 +477,7 @@ impl Database {
         }
 
         let mut transaction = self.pool.begin().await.map_err(self.sqlx_err())?;
-        if self.backend() == crate::config::DatabaseBackend::Postgres {
+        if self.is_postgres() {
             sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
                 .execute(&mut *transaction)
                 .await
@@ -586,13 +586,11 @@ impl Database {
         }
 
         let mut transaction = self.begin_metadata_write_transaction().await?;
-        if self.backend() == crate::config::DatabaseBackend::Postgres {
+        if self.is_postgres() {
             let mut lock_ids = [source_user_id.to_owned(), target_user_id.to_owned()];
             lock_ids.sort_unstable();
-            let lock_sql =
-                "SELECT id FROM users WHERE id IN (?, ?) ORDER BY id FOR UPDATE".to_owned();
             let lock_query = self
-                .query(sqlx::AssertSqlSafe(lock_sql))
+                .query("SELECT id FROM users WHERE id IN (?, ?) ORDER BY id FOR UPDATE")
                 .bind(&lock_ids[0])
                 .bind(&lock_ids[1]);
             lock_query
@@ -860,7 +858,7 @@ impl Database {
         let blocked_tags = normalize_user_content_restriction_tags(restrictions.blocked_tags)?;
 
         let mut transaction = self.pool.begin().await.map_err(self.sqlx_err())?;
-        if self.backend() == crate::config::DatabaseBackend::Postgres {
+        if self.is_postgres() {
             let active_user: Option<String> = self
                 .query_scalar("SELECT id FROM users WHERE id = ? AND deleted_at IS NULL FOR UPDATE")
                 .bind(user_id)

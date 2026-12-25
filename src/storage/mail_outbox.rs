@@ -82,52 +82,53 @@ impl Database {
             ));
         }
         let lease_expires_at = now.saturating_add(lease_seconds);
-        let statement = match self.backend {
-            DatabaseBackend::Sqlite => {
-                "UPDATE mail_outbox
-                 SET status = 'SENDING', attempt_count = attempt_count + 1,
-                     lease_expires_at = ?, last_error_code = NULL,
-                     sent_at = NULL, updated_at = ?
-                 WHERE id = (
-                     SELECT id FROM mail_outbox
-                     WHERE (status IN ('PENDING', 'RETRY_WAIT') AND available_at <= ?)
-                        OR (status = 'SENDING' AND lease_expires_at <= ?)
-                     ORDER BY available_at, created_at, id
-                     LIMIT 1
-                 )
-                 RETURNING id, idempotency_key, recipient_email, template_kind,
-                           reference_id, status, attempt_count, available_at,
-                           lease_expires_at, last_error_code, sent_at, created_at, updated_at"
-            }
-            DatabaseBackend::Postgres => {
-                "WITH candidate AS (
-                     SELECT id FROM mail_outbox
-                     WHERE (status IN ('PENDING', 'RETRY_WAIT') AND available_at <= ?)
-                        OR (status = 'SENDING' AND lease_expires_at <= ?)
-                     ORDER BY available_at, created_at, id
-                     LIMIT 1 FOR UPDATE SKIP LOCKED
-                 )
-                 UPDATE mail_outbox AS outbox
-                 SET status = 'SENDING', attempt_count = outbox.attempt_count + 1,
-                     lease_expires_at = ?, last_error_code = NULL,
-                     sent_at = NULL, updated_at = ?
-                 FROM candidate
-                 WHERE outbox.id = candidate.id
-                 RETURNING outbox.id, outbox.idempotency_key, outbox.recipient_email,
-                           outbox.template_kind, outbox.reference_id, outbox.status,
-                           outbox.attempt_count, outbox.available_at,
-                           outbox.lease_expires_at, outbox.last_error_code,
-                           outbox.sent_at, outbox.created_at, outbox.updated_at"
-            }
+        let statement = self.select_sql(
+            "UPDATE mail_outbox
+             SET status = 'SENDING', attempt_count = attempt_count + 1,
+                 lease_expires_at = ?, last_error_code = NULL,
+                 sent_at = NULL, updated_at = ?
+             WHERE id = (
+                 SELECT id FROM mail_outbox
+                 WHERE (status IN ('PENDING', 'RETRY_WAIT') AND available_at <= ?)
+                    OR (status = 'SENDING' AND lease_expires_at <= ?)
+                 ORDER BY available_at, created_at, id
+                 LIMIT 1
+             )
+             RETURNING id, idempotency_key, recipient_email, template_kind,
+                       reference_id, status, attempt_count, available_at,
+                       lease_expires_at, last_error_code, sent_at, created_at, updated_at",
+            "WITH candidate AS (
+                 SELECT id FROM mail_outbox
+                 WHERE (status IN ('PENDING', 'RETRY_WAIT') AND available_at <= ?)
+                    OR (status = 'SENDING' AND lease_expires_at <= ?)
+                 ORDER BY available_at, created_at, id
+                 LIMIT 1 FOR UPDATE SKIP LOCKED
+             )
+             UPDATE mail_outbox AS outbox
+             SET status = 'SENDING', attempt_count = outbox.attempt_count + 1,
+                 lease_expires_at = ?, last_error_code = NULL,
+                 sent_at = NULL, updated_at = ?
+             FROM candidate
+             WHERE outbox.id = candidate.id
+             RETURNING outbox.id, outbox.idempotency_key, outbox.recipient_email,
+                       outbox.template_kind, outbox.reference_id, outbox.status,
+                       outbox.attempt_count, outbox.available_at,
+                       outbox.lease_expires_at, outbox.last_error_code,
+                       outbox.sent_at, outbox.created_at, outbox.updated_at",
+        );
+        let query = if self.is_postgres() {
+            self.query_as::<MailOutboxRecord>(statement)
+                .bind(now)
+                .bind(now)
+                .bind(lease_expires_at)
+                .bind(now)
+        } else {
+            self.query_as::<MailOutboxRecord>(statement)
+                .bind(lease_expires_at)
+                .bind(now)
+                .bind(now)
+                .bind(now)
         };
-        let mut query = self.query_as::<MailOutboxRecord>(statement);
-        if self.backend == DatabaseBackend::Postgres {
-            query = query.bind(now).bind(now);
-        }
-        query = query.bind(lease_expires_at).bind(now);
-        if self.backend == DatabaseBackend::Sqlite {
-            query = query.bind(now).bind(now);
-        }
         query
             .fetch_optional(&self.pool)
             .await
