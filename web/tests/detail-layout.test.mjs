@@ -97,12 +97,12 @@ test("mobile detail header floats transparent frosted circular controls without 
   assert.match(stylesheet, /\.lux-detail-mobile-header\s*>\s*\*\s*\{[^}]*z-index:\s*1/);
 });
 
-test("detail grid uses prototype 184px poster column proportions", () => {
+test("detail grid uses prototype 200px poster column proportions", () => {
   const stylesheet = allStyles;
   const detailGridRule = stylesheet.match(/\.lux-detail-grid\s*\{([^}]*)\}/)?.[1] ?? "";
   const episodeGridRule = stylesheet.match(/\.lux-detail-page-episode \.lux-detail-grid\s*\{([^}]*)\}/)?.[1] ?? "";
 
-  assert.match(detailGridRule, /grid-template-columns:\s*184px\s+minmax\(0,\s*1fr\)/);
+  assert.match(detailGridRule, /grid-template-columns:\s*200px\s+minmax\(0,\s*1fr\)/);
   assert.match(episodeGridRule, /grid-template-columns:\s*minmax\(240px,\s*320px\)\s+minmax\(0,\s*1fr\)/);
 });
 
@@ -119,7 +119,7 @@ test("active React pages do not render global back controls", () => {
 test("detail page uses an editorial title and a three-line expandable overview", () => {
   const stylesheet = allStyles;
 
-  assert.match(stylesheet, /\.lux-detail-title-row h1\s*\{[^}]*font-size:\s*clamp\(1\.85rem,\s*3\.6vw,\s*2\.75rem\)/);
+  assert.match(stylesheet, /\.lux-detail-title-row h1\s*\{[^}]*font-size:\s*clamp\(2rem,\s*3\.6vw,\s*2\.75rem\)/);
   assert.match(stylesheet, /\.lux-detail-overview-text\s*\{[^}]*max-height:\s*calc\(1\.66em\s*\*\s*3\)/);
   assert.match(stylesheet, /\.lux-detail-overview-more\.is-underlined\s*\{[^}]*text-decoration:\s*underline/);
 });
@@ -140,7 +140,7 @@ test("media stream cards keep a compact width on wide detail pages", () => {
   assert.match(streamGridRule, /display:\s*flex/);
   assert.match(streamGridRule, /flex-wrap:\s*nowrap/);
   assert.match(scrollViewportRule, /overflow-x:\s*auto/);
-  assert.match(streamCardRule, /flex:\s*0\s*0\s*272px/);
+  assert.match(streamCardRule, /flex:\s*0\s*0\s*264px/);
 });
 
 test("shared horizontal rails hide native scrollbars while preserving horizontal scrolling", () => {

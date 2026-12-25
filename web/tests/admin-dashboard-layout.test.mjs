@@ -137,7 +137,7 @@ test("light mode uses the grouped settings canvas with Inset Grouped admin cards
   assert.match(lightAdminStyles, /html\[data-lux-theme="light"\] \.lux-app\.is-admin-route \{[^}]*background:\s*var\(--lux-canvas-grouped\)/);
   assert.match(lightAdminStyles, /html\[data-lux-theme="light"\] \.lux-admin-layout \{[^}]*background:\s*transparent/);
   assert.match(lightAdminStyles, /html\[data-lux-theme="light"\] \.lux-admin-sidebar \{[^}]*background:\s*transparent/);
-  assert.match(lightAdminStyles, /html\[data-lux-theme="light"\] \.lux-admin-panel,\s*html\[data-lux-theme="light"\] \.lux-bento-card \{[^}]*background:\s*var\(--lux-canvas-card\)/);
+  assert.match(lightAdminStyles, /html\[data-lux-theme="light"\] \.lux-admin-panel,[\s\S]*?html\[data-lux-theme="light"\] \.lux-bento-card[\s\S]*?\{[^}]*background:\s*var\(--lux-canvas-card\)/);
   assert.match(lightAdminStyles, /html\[data-lux-theme="light"\] \.lux-admin-overview-card \{[^}]*--lux-overview-value:\s*var\(--lux-text\)/);
 });
 
@@ -174,5 +174,5 @@ test("now-playing cards use theme tokens and compact proportions", () => {
   assert.doesNotMatch(networkRule, /border-top:\s*1px/);
   assert.doesNotMatch(stylesheet, /\.lux-now-playing-fact \+ \.lux-now-playing-fact \{[^}]*border-left:\s*1px/);
   assert.doesNotMatch(stylesheet, /\.lux-now-playing-network-field \+ \.lux-now-playing-network-field \{[^}]*border-left:\s*1px/);
-  assert.match(lightRule, /--lux-now-card-bg:\s*#ffffff/);
+  assert.match(stylesheet, /html\[data-lux-theme="light"\]\s+\.lux-now-playing-card[\s\S]*?background:\s*var\(--lux-canvas-card\)/);
 });

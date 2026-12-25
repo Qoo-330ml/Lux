@@ -39,8 +39,8 @@ test("detail ratings stay upper-right while home and library card ratings move u
   assert.match(ratingRule, /right:\s*8px/);
   assert.match(cardRatingRule, /left:\s*8px/);
   assert.match(cardRatingRule, /right:\s*auto/);
-  assert.match(ratingRule, /background:\s*rgba\(14,14,18,\.68\)/);
-  assert.match(ratingRule, /backdrop-filter:\s*blur\(12px\)/);
+  assert.match(ratingRule, /background:\s*rgba\(0,0,0,\.52\)/);
+  assert.match(ratingRule, /backdrop-filter:\s*blur\(8px\)/);
 });
 
 test("series cards render the episode count in the poster upper-right corner", () => {

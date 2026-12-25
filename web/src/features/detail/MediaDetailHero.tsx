@@ -155,7 +155,7 @@ export const MediaDetailArtwork = memo(function MediaDetailArtwork({
 const selectLogo = (response: Awaited<ReturnType<typeof api.itemImages>>) =>
   response.images?.find((image) => image.imageType.toUpperCase() === "LOGO")?.url ?? null;
 
-export const MediaDetailHero = memo(function MediaDetailHero({ media, collectionId }: { media: MediaItem; collectionId?: string }) {
+export const MediaDetailHero = memo(function MediaDetailHero({ media, collectionId, tagline }: { media: MediaItem; collectionId?: string; tagline?: string }) {
   const series = useSeriesContext();
   const { source, selectedAudioStreamIndex } = useMediaSource();
   const realtimeState = useRealtimeConnectionState();
@@ -228,6 +228,11 @@ export const MediaDetailHero = memo(function MediaDetailHero({ media, collection
               ) : null}
             </div>
             <ExpandableOverview overview={media.overview || "暂无简介。"} />
+            {tagline ? (
+              <p className="lux-detail-tagline lux-media-nfo-tagline">
+                <span className="lux-tagline-text">{tagline}</span>
+              </p>
+            ) : null}
   </>;
 });
 

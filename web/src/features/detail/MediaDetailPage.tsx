@@ -156,22 +156,13 @@ function MediaDetailContent({ media }: { media: MediaItem }) {
         <div className="lux-detail-grid">
           <MediaDetailArtwork media={media} placement="poster" onTintChange={handleDetailTintChange} />
           <div className="lux-detail-copy">
-            <MediaDetailHero media={media} collectionId={collectionId} />
+            <MediaDetailHero media={media} collectionId={collectionId} tagline={mediaTagline} />
             <MediaDetailActionControls />
             <MediaSourcePanel />
           </div>
         </div>
         <div className="lux-detail-sections">
           <MediaEpisodesSection item={media}>
-          {mediaTagline ? (
-            <div className="lux-detail-tagline-wrap">
-              <div className="lux-detail-tagline lux-media-nfo-tagline">
-                <span className="lux-tagline-quote" aria-hidden="true">“</span>
-                <span className="lux-tagline-text">{mediaTagline}</span>
-                <span className="lux-tagline-quote" aria-hidden="true">”</span>
-              </div>
-            </div>
-          ) : null}
           <div className="lux-detail-cast">
             <MediaCastSection actors={media.actors} />
           </div>

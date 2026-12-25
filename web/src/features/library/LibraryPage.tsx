@@ -481,7 +481,7 @@ export function LibraryPage({ serverName }: { serverName?: string | null } = {})
           <LuxButton tone="secondary" type="button" onClick={() => void pages.fetchNextPage()}>重试</LuxButton>
         </p>
       ) : null}
-      {!pages.hasNextPage && loadedItems.length ? <p className="lux-muted-copy" role="status">已加载全部 {total ?? loadedItems.length} 项</p> : null}
+      {!pages.hasNextPage && loadedItems.length ? <p className="lux-muted-copy lux-browse-end-hint" role="status">已加载全部 {total ?? loadedItems.length} 项</p> : null}
     </section>
   );
 }

@@ -42,13 +42,13 @@
 
 .lux-admin-page { width: 100%; }
 
-.lux-admin-page-heading { display: flex; flex-wrap: wrap; align-items: flex-end; justify-content: space-between; gap: 16px 24px; margin-bottom: 24px; padding-bottom: 14px; border-bottom: 1px solid var(--lux-hairline); }
+.lux-admin-page-heading { display: flex; flex-wrap: wrap; align-items: flex-end; justify-content: space-between; gap: 16px 24px; margin-bottom: 24px; padding-bottom: 16px; border-bottom: 1px solid var(--lux-hairline); }
 
-.lux-admin-page-heading h1 { margin: 4px 0 0; color: var(--lux-text); font-family: var(--lux-editorial-font-family); font-size: clamp(1.75rem, 2.5vw, 2rem); font-weight: 750; letter-spacing: -.032em; line-height: 1.15; }
+.lux-admin-page-heading h1 { margin: 4px 0 0; color: var(--lux-text); font-family: var(--lux-editorial-font-family); font-size: clamp(1.85rem, 2.8vw, 2.125rem); font-weight: 800; letter-spacing: -.034em; line-height: 1.12; }
 
 .lux-admin-page-heading p { margin: 6px 0 0; color: var(--lux-muted); font-size: .88rem; line-height: 1.5; }
 
-.lux-admin-panel { min-width: 0; padding: var(--lux-panel-padding); border: 1px solid var(--lux-hairline); border-radius: 14px; background: var(--lux-canvas-card); }
+.lux-admin-panel { min-width: 0; padding: var(--lux-panel-padding); border: 0; border-radius: 14px; background: var(--lux-canvas-card); }
 
 .lux-admin-panel-heading { display: flex; align-items: flex-start; justify-content: space-between; gap: 16px; margin-bottom: 22px; }
 
@@ -104,13 +104,13 @@
 
 .lux-admin-overview-server-name { min-width: 0; overflow: hidden; color: var(--lux-overview-text); font-size: 1.05rem; font-weight: 550; letter-spacing: -.025em; text-overflow: ellipsis; white-space: nowrap; }
 
-.lux-admin-overview-name-edit { display: grid; place-items: center; flex: 0 0 auto; width: 28px; height: 28px; padding: 0; border: 1px solid var(--lux-line-soft); border-radius: 8px; color: var(--lux-overview-icon); background: rgba(255,255,255,.05); transition: color .18s ease, background .18s ease, border-color .18s ease; }
+.lux-admin-overview-name-edit { display: grid; place-items: center; flex: 0 0 auto; width: 28px; height: 28px; padding: 0; border: 0; border-radius: 8px; color: var(--lux-overview-icon); background: var(--lux-bg-pill); transition: color .18s ease, background .18s ease; }
 
-.lux-admin-overview-name-edit:hover { border-color: rgba(255,255,255,.18); background: rgba(255,255,255,.1); }
+.lux-admin-overview-name-edit:hover { background: var(--lux-bg-pill-hover); }
 
 .lux-admin-overview-name-edit:hover, .lux-admin-overview-name-edit:focus-visible { color: var(--lux-accent); }
 
-.lux-admin-overview-status { display: inline-flex; align-items: center; justify-content: center; gap: 6px; min-height: 25px; padding: 0 10px; border: 1px solid color-mix(in srgb, var(--lux-overview-accent) 28%, var(--lux-overview-line)); border-radius: 999px; color: var(--lux-overview-accent); background: var(--lux-overview-status-bg); font-size: .68rem; font-weight: 650; white-space: nowrap; }
+.lux-admin-overview-status { display: inline-flex; align-items: center; justify-content: center; gap: 6px; min-height: 25px; padding: 0 10px; border: 0; border-radius: 999px; color: var(--lux-overview-accent); background: var(--lux-overview-status-bg); font-size: .68rem; font-weight: 650; white-space: nowrap; }
 
 .lux-admin-overview-status i { width: 7px; height: 7px; border-radius: 50%; background: currentColor; box-shadow: 0 0 0 3px color-mix(in srgb, var(--lux-overview-accent) 12%, transparent); }
 
@@ -168,7 +168,7 @@
 
 .lux-admin-monitor-count { flex: 0 0 auto; color: var(--lux-subtle); font-size: .74rem; }
 
-.lux-admin-dashboard-empty { display: flex; align-items: center; gap: 12px; min-height: 108px; padding: 20px 22px; border: 1px solid var(--lux-hairline); border-radius: 14px; color: var(--lux-subtle); background: var(--lux-canvas-card); }
+.lux-admin-dashboard-empty { display: flex; align-items: center; gap: 12px; min-height: 108px; padding: 20px 22px; border: 0; border-radius: 14px; color: var(--lux-subtle); background: var(--lux-canvas-card); }
 
 .lux-admin-dashboard-empty > div { display: grid; gap: 4px; }
 
@@ -176,7 +176,7 @@
 
 .lux-admin-dashboard-empty span { color: var(--lux-subtle); font-size: .74rem; }
 
-.lux-admin-activity-list { display: grid; margin: 0; padding: 4px 20px; border: 1px solid var(--lux-hairline); border-radius: 14px; background: var(--lux-canvas-card); list-style: none; }
+.lux-admin-activity-list { display: grid; margin: 0; padding: 4px 20px; border: 0; border-radius: 14px; background: var(--lux-canvas-card); list-style: none; }
 
 .lux-admin-activity-row { display: grid; grid-template-columns: 34px minmax(0, 1fr); align-items: center; gap: 12px; min-height: 64px; padding: 8px 0; border-bottom: 1px solid var(--lux-hairline); }
 
@@ -216,9 +216,9 @@
 
 .lux-admin-form label, .lux-admin-schedule-field { display: grid; gap: 7px; color: var(--lux-muted); font-size: .74rem; }
 
-.lux-admin-form input:not([type="checkbox"]):not([type="radio"]), .lux-admin-form select, .lux-admin-schedule-field input:not([type="checkbox"]):not([type="radio"]), .lux-admin-root-form input:not([type="checkbox"]):not([type="radio"]) { min-width: 0; min-height: 42px; padding: 0 var(--lux-control-padding-x); border: 1px solid var(--lux-hairline); border-radius: 11px; outline: 0; color: var(--lux-text); background: var(--lux-input-bg); transition: border-color .16s ease, box-shadow .16s ease; }
+.lux-admin-form input:not([type="checkbox"]):not([type="radio"]), .lux-admin-form select, .lux-admin-schedule-field input:not([type="checkbox"]):not([type="radio"]), .lux-admin-root-form input:not([type="checkbox"]):not([type="radio"]) { min-width: 0; min-height: 40px; padding: 0 var(--lux-control-padding-x); border: 0; border-radius: 10px; outline: 0; color: var(--lux-text); background: var(--lux-bg-pill); transition: box-shadow .16s ease, background .16s ease; }
 
-.lux-admin-form input:not([type="checkbox"]):not([type="radio"]):focus, .lux-admin-form select:focus, .lux-admin-schedule-field input:not([type="checkbox"]):not([type="radio"]):focus, .lux-admin-root-form input:not([type="checkbox"]):not([type="radio"]):focus { border-color: var(--lux-accent); box-shadow: 0 0 0 3px color-mix(in srgb, var(--lux-accent) 18%, transparent); }
+.lux-admin-form input:not([type="checkbox"]):not([type="radio"]):focus, .lux-admin-form select:focus, .lux-admin-schedule-field input:not([type="checkbox"]):not([type="radio"]):focus, .lux-admin-root-form input:not([type="checkbox"]):not([type="radio"]):focus { box-shadow: 0 0 0 2px color-mix(in srgb, var(--lux-accent) 42%, transparent); }
 
 .lux-admin-form select { appearance: auto; }
 

@@ -13,31 +13,26 @@
   display: inline-flex;
   align-items: center;
   gap: 5px;
-  min-height: 30px;
-  padding: 0 13px;
-  border: 1px solid var(--lux-glass-border);
+  min-height: 34px;
+  padding: 0 14px;
+  border: 0;
   border-radius: 999px;
   color: var(--lux-muted);
-  background: var(--lux-glass-surface);
-  backdrop-filter: blur(16px) saturate(160%);
-  -webkit-backdrop-filter: blur(16px) saturate(160%);
-  font-size: 0.78rem;
-  font-weight: 540;
+  background: var(--lux-bg-pill);
+  font-size: 0.8rem;
+  font-weight: 560;
   cursor: pointer;
-  transition: color 0.18s ease, background 0.18s ease, border-color 0.18s ease, transform 0.18s var(--lux-ease), box-shadow 0.18s ease;
+  transition: color 0.16s ease, background 0.16s ease, transform 0.16s var(--lux-ease);
 }
 
 .lux-browse-filter-pill:hover {
-  border-color: var(--lux-line);
   color: var(--lux-text);
-  background: var(--lux-glass-surface-strong);
+  background: var(--lux-bg-pill-hover);
 }
 
 .lux-browse-filter-pill.is-active {
-  border-color: transparent;
   color: var(--lux-accent-foreground);
   background: var(--lux-accent);
-  box-shadow: 0 4px 14px color-mix(in srgb, var(--lux-accent) 26%, transparent);
   font-weight: 620;
 }
 
@@ -55,26 +50,23 @@
 }
 
 .lux-favorites-sort-select {
-  min-height: 30px;
-  padding: 0 26px 0 13px;
-  border: 1px solid var(--lux-glass-border);
+  min-height: 34px;
+  padding: 0 28px 0 14px;
+  border: 0;
   border-radius: 999px;
   color: var(--lux-text);
-  background: var(--lux-glass-surface);
-  backdrop-filter: blur(16px) saturate(160%);
-  -webkit-backdrop-filter: blur(16px) saturate(160%);
-  font-size: 0.78rem;
-  font-weight: 540;
+  background: var(--lux-bg-pill);
+  font-size: 0.8rem;
+  font-weight: 560;
   cursor: pointer;
   outline: 0;
-  transition: border-color 0.18s ease, color 0.18s ease, background 0.18s ease;
+  transition: color 0.16s ease, background 0.16s ease;
 }
 
 .lux-favorites-sort-select:hover,
 .lux-favorites-sort-select:focus-visible {
-  border-color: var(--lux-line);
   color: var(--lux-text);
-  background: var(--lux-glass-surface-strong);
+  background: var(--lux-bg-pill-hover);
 }
 
 /* ==================== Libraries Gallery (Plan A) ==================== */
@@ -175,20 +167,19 @@
   display: inline-flex;
   align-items: center;
   padding: 4px 9px;
-  border: 1px solid rgba(255, 255, 255, 0.18);
+  border: 0;
   border-radius: 999px;
-  color: rgba(255, 255, 255, 0.92);
-  background: rgba(12, 12, 16, 0.68);
+  color: rgba(255, 255, 255, 0.94);
+  background: rgba(12, 12, 16, 0.62);
   backdrop-filter: blur(10px);
   -webkit-backdrop-filter: blur(10px);
   font-size: 0.68rem;
-  font-weight: 550;
+  font-weight: 560;
   line-height: 1.1;
   pointer-events: none;
 }
 
 .lux-library-kind-badge.is-collection {
-  border-color: rgba(229, 184, 105, 0.42);
   color: #f6d598;
   background: rgba(34, 24, 14, 0.74);
 }
@@ -284,23 +275,20 @@
   align-items: center;
   justify-content: center;
   gap: 8px;
-  min-height: 42px;
-  padding: 0 24px;
-  border: 1px solid var(--lux-glass-border);
+  min-height: 40px;
+  padding: 0 22px;
+  border: 0;
   border-radius: 999px;
   color: var(--lux-text);
-  background: var(--lux-glass-surface);
-  backdrop-filter: blur(18px) saturate(160%);
-  -webkit-backdrop-filter: blur(18px) saturate(160%);
-  font-size: 0.85rem;
-  font-weight: 580;
+  background: var(--lux-bg-pill);
+  font-size: 0.84rem;
+  font-weight: 600;
   cursor: pointer;
-  transition: background 0.18s ease, border-color 0.18s ease, transform 0.18s var(--lux-ease);
+  transition: background 0.16s ease, transform 0.16s var(--lux-ease);
 }
 
 .lux-favorites-load-more:hover:not(:disabled) {
-  border-color: var(--lux-line);
-  background: var(--lux-glass-surface-strong);
+  background: var(--lux-bg-pill-hover);
   transform: translateY(-1px);
 }
 
@@ -331,27 +319,24 @@
   align-items: center;
   gap: 12px;
   margin-top: 20px;
-  padding: 64px 28px;
-  border: 1px solid var(--lux-glass-border);
-  border-radius: var(--lux-radius-xl);
-  background: radial-gradient(circle at 50% 0%, color-mix(in srgb, var(--lux-accent) 10%, transparent), transparent 62%),
-    var(--lux-glass-surface);
-  backdrop-filter: blur(20px) saturate(160%);
-  -webkit-backdrop-filter: blur(20px) saturate(160%);
+  padding: 60px 28px;
+  border: 0;
+  border-radius: 18px;
+  background: var(--lux-bg-pill);
   text-align: center;
 }
 
 .lux-browse-empty-icon {
   display: grid;
   place-items: center;
-  width: 60px;
-  height: 60px;
+  width: 56px;
+  height: 56px;
   margin-bottom: 4px;
-  border: 1px solid var(--lux-glass-border);
-  border-radius: 18px;
+  border: 0;
+  border-radius: 16px;
   color: var(--lux-muted);
-  background: var(--lux-glass-surface-strong);
-  box-shadow: var(--lux-poster-shadow);
+  background: var(--lux-canvas-card);
+  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.08);
 }
 
 .lux-browse-empty-icon.is-favorite {

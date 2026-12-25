@@ -18,7 +18,7 @@ export const ACCOUNT_SETTINGS_STORAGE_KEY = "lux.account.settings";
 
 export const DEFAULT_ACCOUNT_SETTINGS: AccountSettings = {
   theme: "dark",
-  accentColor: "podcast",
+  accentColor: "silver",
   libraryOrder: [],
   showMediaLibraries: true,
   showContinueWatching: true,

@@ -79,12 +79,11 @@ describe("ContinueWatchingRail", () => {
     expect(container.querySelector<HTMLAnchorElement>(".lux-continue-card")?.getAttribute("href")).toBe(
       "/watch/episode-1",
     );
-    expect(container.querySelector(".lux-continue-card .lux-rating")).toBeNull();
+    expect(container.querySelector(".lux-continue-card .lux-rating")?.textContent).toBe("8.4");
     expect(container.querySelector(".lux-continue-card img")?.getAttribute("src"))
       .toBe("/api/v1/items/episode-1/images/thumb?tag=episode-thumb-tag");
     expect(container.querySelector(".lux-progress span")?.getAttribute("style")).toContain("width: 33%");
-    expect(container.querySelector(".lux-continue-remaining")?.textContent).toBe("还剩 4m");
-    expect(container.querySelector(".lux-continue-recency")).toBeNull();
+    expect(container.querySelector(".lux-continue-copy small")?.textContent).toContain("还剩 4m");
   });
 
   it("shows the series title, formatted episode, and recent viewing for an episode", () => {
@@ -113,9 +112,9 @@ describe("ContinueWatchingRail", () => {
       );
     });
 
-    expect(container.querySelector(".lux-continue-primary strong")?.textContent).toBe("我不是大师");
-    expect(container.querySelector(".lux-continue-context")?.textContent).toBe("S01E05·用魔法打败魔法");
-    expect(container.querySelector(".lux-continue-recency")?.textContent).toBe("半小时前停下的");
+    expect(container.querySelector(".lux-continue-copy strong")?.textContent).toBe("我不是大师");
+    expect(container.querySelector(".lux-continue-copy small")?.textContent).toContain("S01E05·用魔法打败魔法");
+    expect(container.querySelector(".lux-continue-copy small")?.textContent).toContain("还剩 43m");
   });
 
   it("shows a movie title, remaining time, year, and recent viewing on separate lines", () => {
@@ -141,10 +140,9 @@ describe("ContinueWatchingRail", () => {
       );
     });
 
-    expect(container.querySelector(".lux-continue-primary strong")?.textContent).toBe("蜘蛛侠：崭新之日");
-    expect(container.querySelector(".lux-continue-remaining")?.textContent).toBe("还剩 1h 30m");
-    expect(container.querySelector(".lux-continue-context")?.textContent).toBe("2026");
-    expect(container.querySelector(".lux-continue-recency")?.textContent).toBe("25 分钟前停下的");
+    expect(container.querySelector(".lux-continue-copy strong")?.textContent).toBe("蜘蛛侠：崭新之日");
+    expect(container.querySelector(".lux-continue-copy small")?.textContent).toContain("2026");
+    expect(container.querySelector(".lux-continue-copy small")?.textContent).toContain("还剩 1h 30m");
   });
 
   it("varies playback copy by progress state, item type, and timezone-local time", () => {
@@ -212,7 +210,7 @@ describe("ContinueWatchingRail", () => {
 
     const card = container.querySelector<HTMLAnchorElement>(".lux-continue-card");
     expect(card?.getAttribute("href")).toBe("/watch/video-continue");
-    expect(card?.querySelector(".lux-continue-copy small")?.textContent).toBe("其他视频");
+    expect(card?.querySelector(".lux-continue-copy small")?.textContent).toContain("其他视频");
     expect(card?.querySelector(".lux-progress span")?.getAttribute("style")).toContain("width: 40%");
   });
 

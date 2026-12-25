@@ -381,8 +381,8 @@ export function LuxShell({ user, serverName }: LuxShellProps) {
 
           <div className="lux-sidebar-footer">
             <div className="lux-sidebar-status-pill" aria-live="polite">
-              <span className={isRealtimeConnected ? "lux-pulse-dot" : "lux-pulse-dot is-warn"} aria-hidden="true" />
-              <span>{isRealtimeConnected ? "实时同步 · 在线" : "服务端已连接"}</span>
+              <span className={isRealtimeConnected ? "lux-pulse-dot" : "lux-pulse-dot"} aria-hidden="true" />
+              <span>{isRealtimeConnected ? "实时同步 · 在线" : "服务端在线"}</span>
             </div>
             <NavLink
               className={({ isActive }) => (isActive ? "lux-sidebar-user-mini is-active" : "lux-sidebar-user-mini")}

@@ -13,7 +13,7 @@ import { MediaCardOverlay } from "./media-card-overlay";
 import { useItemMetadataRefreshMode } from "../media/useItemMetadataRefreshMode";
 import { usePopoverPosition } from "../media/usePopoverPosition";
 import type { MediaCardEditor } from "./media-card-editors";
-import { EpisodeCount, MediaPlaceholder, episodeTitle, imageUrl, mediaTitle, mediaTypeLabel, playbackProgress, playbackPositionTicks, remainingRuntimeLabel } from "../../lib/media/display";
+import { EpisodeCount, MediaPlaceholder, Rating, episodeTitle, imageUrl, mediaTitle, mediaTypeLabel, playbackProgress, playbackPositionTicks, remainingRuntimeLabel } from "../../lib/media/display";
 export { EpisodeCount, Rating, episodeTitle, imageUrl, mediaTitle, mediaTypeLabel, playbackPositionTicks, playbackProgress, posterUrlWithFallback, remainingRuntimeLabel, runtimeLabel } from "../../lib/media/display";
 
 export const MediaCard = memo(function MediaCard({ item, landscape = false, metadataAttention = false, detailSearch, selectionMode = false, selected = false, folderHref, detailHref: detailHrefOverride, readOnly = false, artOverlay, onSelectionChange }: { item: MediaItem; landscape?: boolean; metadataAttention?: boolean; detailSearch?: string; selectionMode?: boolean; selected?: boolean; folderHref?: string; detailHref?: string; readOnly?: boolean; artOverlay?: ReactNode; onSelectionChange?: (itemId: string, selected: boolean) => void }) {
@@ -157,23 +157,21 @@ function ContinueWatchingCard({
       ? String(item.productionYear)
       : mediaTypeLabel(item.itemType);
   const recency = recentPlaybackLabel(item);
+  const metaSummary = [subtitle, remaining ? `还剩 ${remaining}` : undefined].filter(Boolean).join(" · ");
   const accessibleLabel = `继续播放 ${title}，${subtitle}${remaining ? `，还剩 ${remaining}` : ""}${recency ? `，${recency}` : ""}`;
   return (
     <div className="lux-continue-card-shell">
       <Link className="lux-continue-card" to={`/watch/${item.id}`} aria-label={accessibleLabel}>
         <div className="lux-media-art">
           {image ? <img src={image} alt="" loading="lazy" decoding="async" /> : <MediaPlaceholder item={item} />}
+          {item.rating != null ? <Rating value={item.rating} placement="card" /> : null}
           <EpisodeCount item={item} />
-          <span className="lux-media-hover-play" aria-hidden="true"><Play size={22} fill="currentColor" /></span>
+          <span className="lux-media-hover-play" aria-hidden="true"><Play size={14} fill="currentColor" /></span>
           {progress > 0 && progress < 100 ? <span className="lux-progress"><span style={{ width: `${progress}%` }} /></span> : null}
         </div>
         <div className="lux-continue-copy">
-          <div className="lux-continue-primary">
-            <strong>{title}</strong>
-            {remaining ? <span className="lux-continue-remaining">还剩 {remaining}</span> : null}
-          </div>
-          <small className="lux-continue-context">{subtitle}</small>
-          {recency ? <small className="lux-continue-recency">{recency}</small> : null}
+          <strong>{title}</strong>
+          <small className="lux-continue-context">{metaSummary || recency || subtitle}</small>
         </div>
       </Link>
       {onRemove ? (
@@ -427,11 +425,11 @@ export function LibraryCard({
                 showFallbackCards={isSystemCollection}
               />
             ) : (
-              <span className="lux-library-icon" aria-hidden="true">{library.kind === "SERIES" ? "▣" : "◈"}</span>
+              <span className="lux-library-tile-glow" aria-hidden="true" />
             )}
             {!isGallery ? (
               <span className="lux-library-tile-overlay">
-                <small className="lux-library-card-kind-meta">{kindBadgeLabel}</small>
+                <small className="lux-library-card-kind-meta">{mosaicMeta.subtitle}</small>
                 <strong>{library.name}</strong>
               </span>
             ) : null}

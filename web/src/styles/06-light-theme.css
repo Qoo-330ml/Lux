@@ -6,7 +6,7 @@ html[data-lux-theme="light"] .lux-select-trigger[aria-expanded="true"], html[dat
 
 html[data-lux-theme="light"] .lux-sort-combo,
 html[data-lux-theme="light"] .lux-browse-pill,
-html[data-lux-theme="light"] .lux-active-chip { box-shadow: 0 1px 4px rgba(24, 24, 30, 0.05); }
+html[data-lux-theme="light"] .lux-active-chip { box-shadow: none; }
 
 html[data-lux-theme="light"] .lux-sort-combo-select .lux-select-trigger { border-color: transparent; background: transparent; box-shadow: none; }
 
@@ -171,7 +171,7 @@ html[data-lux-theme="light"] .lux-media-info-row > code { color: var(--lux-text)
 
 html[data-lux-theme="light"] .lux-media-info-address code { color: var(--lux-muted); }
 
-html[data-lux-theme="light"] .lux-media-nfo-rating { background: rgba(28,28,34,.035); border-color: var(--lux-line-soft); }
+html[data-lux-theme="light"] .lux-media-nfo-rating { background: transparent; border-color: transparent; }
 
 html[data-lux-theme="light"] .lux-media-nfo-rating-val strong,
 html[data-lux-theme="light"] .lux-media-nfo-summary .lux-media-nfo-row > strong,
@@ -179,31 +179,27 @@ html[data-lux-theme="light"] .lux-media-nfo-collection-card .lux-collection-name
 html[data-lux-theme="light"] .lux-media-nfo-provider-badge strong { color: var(--lux-text); }
 
 html[data-lux-theme="light"] .lux-media-nfo-grid .lux-media-nfo-row,
-html[data-lux-theme="light"] .lux-media-nfo-identity-item { background: rgba(28,28,34,.035); }
+html[data-lux-theme="light"] .lux-media-nfo-identity-item { background: transparent; border-color: transparent; }
 
 html[data-lux-theme="light"] .lux-media-nfo-taxonomy-group > strong { color: var(--lux-text); }
-
-html[data-lux-theme="light"] .lux-media-nfo-row { border-color: var(--lux-line-soft); }
-
-html[data-lux-theme="light"] .lux-media-nfo-identity-item { border-color: var(--lux-line-soft); }
 
 html[data-lux-theme="light"] .lux-media-nfo-row > strong, html[data-lux-theme="light"] .lux-media-nfo-identity-item > strong, html[data-lux-theme="light"] .lux-media-nfo-secondary-item > strong, html[data-lux-theme="light"] .lux-media-nfo-rating > strong { color: var(--lux-text); }
 
 html[data-lux-theme="light"] .lux-media-nfo-identity-item > span, html[data-lux-theme="light"] .lux-media-nfo-secondary-item > span, html[data-lux-theme="light"] .lux-media-nfo-rating > span:first-child, html[data-lux-theme="light"] .lux-media-nfo-row > span { color: var(--lux-subtle); font-weight: 500; }
 
-html[data-lux-theme="light"] .lux-media-info-address { border-color: var(--lux-line-soft); background: rgba(255,255,255,.72); }
+html[data-lux-theme="light"] .lux-media-info-address { border-color: transparent; background: var(--lux-bg-pill); }
 
 html[data-lux-theme="light"] .lux-media-info-address summary, html[data-lux-theme="light"] .lux-media-stream-disclosure > summary { color: var(--lux-muted); }
 
-html[data-lux-theme="light"] .lux-season-tab { border-color: var(--lux-line-soft); color: var(--lux-muted); background: rgba(255,255,255,.72); }
+html[data-lux-theme="light"] .lux-season-tab { border-color: transparent; color: var(--lux-muted); background: var(--lux-bg-pill); }
 
-html[data-lux-theme="light"] .lux-season-tab:hover { border-color: var(--lux-line); color: var(--lux-text); background: rgba(28,28,34,.06); }
+html[data-lux-theme="light"] .lux-season-tab:hover { border-color: transparent; color: var(--lux-text); background: var(--lux-bg-pill-hover); }
 
-html[data-lux-theme="light"] .lux-season-tab.is-active { border-color: var(--lux-line); color: var(--lux-text); background: rgba(28,28,34,.1); }
+html[data-lux-theme="light"] .lux-season-tab.is-active { border-color: transparent; color: var(--lux-accent-foreground); background: var(--lux-accent); }
 
-html[data-lux-theme="light"] .lux-episode-link { border-color: var(--lux-line-soft); color: var(--lux-muted); background: rgba(255,255,255,.72); }
+html[data-lux-theme="light"] .lux-episode-link { border-color: transparent; color: var(--lux-text); background: var(--lux-bg-pill); }
 
-html[data-lux-theme="light"] .lux-episode-link:hover { border-color: var(--lux-line); color: var(--lux-text); background: rgba(28,28,34,.06); }
+html[data-lux-theme="light"] .lux-episode-link:hover { border-color: transparent; color: var(--lux-text); background: var(--lux-bg-pill-hover); }
 
 html[data-lux-theme="light"] .lux-section-heading span { color: var(--lux-muted); }
 

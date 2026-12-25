@@ -24,10 +24,10 @@ test("account settings sections use Apple Settings Inset Grouped rounded cards",
   const sectionRule = accountStyles.match(/\.lux-account-settings-section\s*\{([^}]*)\}/)?.[1] ?? "";
 
   assert.match(contentRule, /gap:\s*20px/);
-  assert.match(sectionRule, /border:\s*1px\s+solid\s+var\(--lux-hairline\)/);
+  assert.match(sectionRule, /border:\s*0/);
   assert.match(sectionRule, /border-radius:\s*14px/);
   assert.match(sectionRule, /background:\s*var\(--lux-canvas-card\)/);
-  assert.match(accountStyles, /html\[data-lux-theme="light"\]\s+\.lux-account-settings-section\s*\{[^}]*box-shadow:/);
+  assert.match(accountStyles, /html\[data-lux-theme="light"\]\s+\.lux-account-settings-section[\s\S]*?\{[^}]*box-shadow:/);
 });
 
 test("account settings keeps the sidebar left and sync status aligned across the page surface", () => {
@@ -40,7 +40,7 @@ test("account settings keeps the sidebar left and sync status aligned across the
 
   assert.match(pageRule, /--lux-account-settings-gap:\s*28px/);
   assert.match(headingRule, /margin-right:\s*0/);
-  assert.match(headingTitleRule, /font-size:\s*clamp\(1\.75rem,\s*2\.5vw,\s*2rem\)/);
+  assert.match(headingTitleRule, /font-size:\s*clamp\(1\.85rem,\s*2\.8vw,\s*2\.125rem\)/);
   assert.match(sidebarRule, /transform:\s*none/);
   assert.match(mobileGridRule, /transform:\s*none/);
   assert.match(mobileSidebarRule, /transform:\s*none/);

@@ -76,7 +76,6 @@ export function MediaNfoPanel({
       <div className="lux-media-nfo-heading">
         <div className="lux-heading-lead">
           <h2 id="media-nfo-heading">更多信息</h2>
-          <span className="lux-section-heading-sub">ARCHIVE & DETAILS</span>
         </div>
         <span className="lux-media-nfo-source">{headingSource}</span>
       </div>

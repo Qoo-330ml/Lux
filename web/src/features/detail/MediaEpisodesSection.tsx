@@ -144,7 +144,6 @@ function SeriesChildren({
       <div className="lux-section-heading">
         <div className="lux-heading-lead">
           <h2 id="series-children-heading">播出季</h2>
-          <span className="lux-section-heading-sub">SEASONS</span>
         </div>
         <span>{seasons.length} 个季度</span>
       </div>
@@ -238,7 +237,6 @@ function SeasonEpisodes({
       <div className="lux-section-heading">
         <div className="lux-heading-lead">
           <h2 id="season-episodes-heading">单集</h2>
-          <span className="lux-section-heading-sub">EPISODES</span>
         </div>
         <div className="lux-season-episodes-head-right">
           <span>{total ?? episodes.length} 集</span>
@@ -381,7 +379,6 @@ function EpisodeRail({
       <div className="lux-section-heading">
         <div className="lux-heading-lead">
           <h2 id="episode-rail-heading">更多来自第 {seasonNumber ?? ""} 季</h2>
-          <span className="lux-section-heading-sub">MORE EPISODES</span>
         </div>
         <span>{otherEpisodes.length} 集</span>
       </div>

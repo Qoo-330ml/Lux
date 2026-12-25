@@ -7,16 +7,16 @@
   flex-direction: column;
   justify-content: space-between;
   min-width: 0;
-  padding: 16px 18px;
-  border: 1px solid var(--lux-hairline);
+  padding: 18px 20px;
+  border: 0;
   border-radius: 14px;
   background: var(--lux-canvas-card);
   box-shadow: none;
-  transition: border-color 0.2s ease, background 0.2s ease;
+  transition: background 0.2s ease, box-shadow 0.2s ease;
 }
 
 .lux-bento-card:hover {
-  border-color: var(--lux-line);
+  background: var(--lux-canvas-card);
 }
 
 .lux-bento-hero-top {
@@ -114,10 +114,10 @@
 }
 
 .lux-bento-badge-accent {
-  padding: 2px 7px;
-  border: 1px solid color-mix(in srgb, var(--lux-overview-cpu) 20%, transparent);
+  padding: 3px 8px;
+  border: 0;
   border-radius: 999px;
-  background: color-mix(in srgb, var(--lux-overview-cpu) 12%, transparent);
+  background: color-mix(in srgb, var(--lux-overview-cpu) 14%, transparent);
   color: var(--lux-overview-cpu);
   font-size: 0.7rem;
   font-weight: 650;
@@ -125,10 +125,10 @@
 }
 
 .lux-bento-badge-info {
-  padding: 2px 7px;
-  border: 1px solid color-mix(in srgb, var(--lux-overview-memory) 20%, transparent);
+  padding: 3px 8px;
+  border: 0;
   border-radius: 999px;
-  background: color-mix(in srgb, var(--lux-overview-memory) 12%, transparent);
+  background: color-mix(in srgb, var(--lux-overview-memory) 14%, transparent);
   color: var(--lux-overview-memory);
   font-size: 0.7rem;
   font-weight: 650;
@@ -136,10 +136,10 @@
 }
 
 .lux-bento-badge-purple {
-  padding: 2px 7px;
-  border: 1px solid color-mix(in srgb, var(--lux-overview-storage) 20%, transparent);
+  padding: 3px 8px;
+  border: 0;
   border-radius: 999px;
-  background: color-mix(in srgb, var(--lux-overview-storage) 12%, transparent);
+  background: color-mix(in srgb, var(--lux-overview-storage) 14%, transparent);
   color: var(--lux-overview-storage);
   font-size: 0.7rem;
   font-weight: 650;
@@ -149,38 +149,35 @@
 .lux-bento-icon-tile {
   display: grid;
   place-items: center;
-  flex: 0 0 24px;
-  width: 24px;
-  height: 24px;
-  border: 1px solid color-mix(in srgb, var(--lux-overview-icon) 15%, var(--lux-line-soft));
+  flex: 0 0 26px;
+  width: 26px;
+  height: 26px;
+  border: 0;
   border-radius: 8px;
   color: var(--lux-overview-icon);
-  background: rgba(255, 255, 255, .05);
+  background: var(--lux-bg-pill);
 }
 
 .lux-bento-icon-tile.is-users { color: var(--lux-overview-icon); }
 
 .lux-bento-icon-tile.is-cpu {
-  border-color: color-mix(in srgb, var(--lux-overview-cpu) 22%, var(--lux-line-soft));
   color: var(--lux-overview-cpu);
-  background: color-mix(in srgb, var(--lux-overview-cpu) 10%, transparent);
+  background: color-mix(in srgb, var(--lux-overview-cpu) 12%, transparent);
 }
 
 .lux-bento-icon-tile.is-memory {
-  border-color: color-mix(in srgb, var(--lux-overview-memory) 22%, var(--lux-line-soft));
   color: var(--lux-overview-memory);
-  background: color-mix(in srgb, var(--lux-overview-memory) 10%, transparent);
+  background: color-mix(in srgb, var(--lux-overview-memory) 12%, transparent);
 }
 
 .lux-bento-icon-tile.is-storage {
-  border-color: color-mix(in srgb, var(--lux-overview-storage) 22%, var(--lux-line-soft));
   color: var(--lux-overview-storage);
-  background: color-mix(in srgb, var(--lux-overview-storage) 10%, transparent);
+  background: color-mix(in srgb, var(--lux-overview-storage) 12%, transparent);
 }
 
 .lux-bento-icon-tile svg { display: block; }
 
-.lux-bento-version > span { padding: 2px 7px; border: 1px solid var(--lux-line-soft); border-radius: 6px; background: rgba(255,255,255,.05); }
+.lux-bento-version > span { padding: 3px 8px; border: 0; border-radius: 6px; background: var(--lux-bg-pill); }
 
 .lux-bento-version small { position: absolute; width: 1px; height: 1px; padding: 0; overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; border: 0; }
 
@@ -228,11 +225,11 @@
   width: 100%;
   max-width: 336px;
   overflow: hidden;
-  border: 1px solid var(--lux-now-card-border);
-  border-radius: var(--lux-radius-lg);
+  border: 0;
+  border-radius: 14px;
   color: var(--lux-now-card-title);
   background: var(--lux-now-card-bg);
-  box-shadow: 0 6px 20px rgba(0,0,0,.16);
+  box-shadow: none;
 }
 
 .lux-now-playing-poster-status { position: absolute; right: 4px; bottom: 4px; left: 4px; display: inline-flex; align-items: center; justify-content: center; gap: 3px; min-height: 18px; border: 1px solid rgba(255,255,255,.5); border-radius: 6px; color: #fff; background: rgba(28,48,73,.72); font-size: .5rem; font-weight: 650; backdrop-filter: blur(10px); }

@@ -30,7 +30,7 @@ test("library filter popover uses frosted glass and search panel uses sleek inpu
   assert.match(filterPopoverRule, /backdrop-filter:\s*blur\(/);
   assert.match(filterPopoverRule, /var\(--lux-glass-surface-strong\)/);
   assert.match(searchPanelRule, /border-radius:\s*12px/);
-  assert.match(searchPanelRule, /background:\s*var\(--lux-input-bg\)/);
+  assert.match(searchPanelRule, /background:\s*var\(--lux-bg-pill\)/);
 });
 
 test("poster grids and editorial group headers stay consistent across browse pages", () => {
@@ -41,7 +41,8 @@ test("poster grids and editorial group headers stay consistent across browse pag
   const searchSectionTitle = baseRule(".lux-search-section-header h2");
 
   assert.match(posterGridRule, /minmax\(150px,\s*1fr\)/);
-  assert.match(historyGridRule, /minmax\(150px,\s*1fr\)/);
+  assert.match(historyGridRule, /display:\s*flex/);
+  assert.match(historyGridRule, /flex-direction:\s*column/);
   assert.match(searchSkeletonGridRule, /minmax\(150px,\s*1fr\)/);
   assert.match(historyDayTitle, /font-family:\s*var\(--lux-editorial-font-family\)/);
   assert.match(searchSectionTitle, /font-family:\s*var\(--lux-editorial-font-family\)/);

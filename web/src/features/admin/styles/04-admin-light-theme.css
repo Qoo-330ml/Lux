@@ -20,32 +20,31 @@ html[data-lux-theme="light"] .lux-admin-back:hover { color: var(--lux-text); }
 html[data-lux-theme="light"] .lux-admin-page-heading h1 { color: var(--lux-text); }
 
 html[data-lux-theme="light"] .lux-admin-panel,
-html[data-lux-theme="light"] .lux-bento-card { border-color: var(--lux-hairline); background: var(--lux-canvas-card); box-shadow: 0 1px 4px rgba(0,0,0,.04); }
-
+html[data-lux-theme="light"] .lux-bento-card,
+html[data-lux-theme="light"] .lux-now-playing-card,
 html[data-lux-theme="light"] .lux-admin-activity-list,
-html[data-lux-theme="light"] .lux-admin-dashboard-empty { border-color: var(--lux-hairline); background: var(--lux-canvas-card); box-shadow: 0 1px 4px rgba(0,0,0,.04); }
+html[data-lux-theme="light"] .lux-admin-dashboard-empty { border: 0; background: var(--lux-canvas-card); box-shadow: 0 1px 2px rgba(0,0,0,.04); }
 
 html[data-lux-theme="light"] .lux-admin-panel-heading h2 { color: var(--lux-text); }
 
 html[data-lux-theme="light"] .lux-admin-panel-icon { color: var(--lux-subtle); }
 
-html[data-lux-theme="light"] .lux-admin-overview-card {
-  --lux-overview-muted: rgba(28, 28, 34, .62);
-  --lux-overview-icon: rgba(28, 28, 34, .72);
-  --lux-overview-value: var(--lux-text);
-  --lux-overview-status-bg: rgba(36, 123, 75, .1);
-}
-
 html[data-lux-theme="light"] .lux-admin-page-state h1 { color: var(--lux-text); }
 
 html[data-lux-theme="light"] .lux-admin-overview-card {
-  --lux-overview-line: #e1e7f0;
-  --lux-overview-text: #172337;
-  --lux-overview-muted: #60738c;
-  --lux-overview-icon: #30445a;
-  --lux-overview-accent: #18a832;
-  --lux-overview-status-bg: #edf9ef;
+  --lux-overview-line: var(--lux-hairline);
+  --lux-overview-text: var(--lux-text);
+  --lux-overview-muted: var(--lux-muted);
+  --lux-overview-icon: var(--lux-text);
+  --lux-overview-value: var(--lux-text);
+  --lux-overview-accent: var(--lux-status-success);
+  --lux-overview-cpu: #248a3d;
+  --lux-overview-memory: #0071e3;
+  --lux-overview-storage: #872ec4;
+  --lux-overview-status-bg: rgba(36, 138, 61, .11);
 }
+
+html[data-lux-theme="light"] .lux-bento-progress-track { background: rgba(60, 60, 67, .1); }
 
 html[data-lux-theme="light"] .lux-admin-server-identity { border-color: var(--lux-line-soft); background: rgba(255,255,255,.78); box-shadow: 0 12px 30px rgba(30,30,38,.06); }
 
@@ -61,7 +60,7 @@ html[data-lux-theme="light"] .lux-admin-server-form input { border-color: var(--
 
 html[data-lux-theme="light"] .lux-admin-monitor-heading h2 { color: var(--lux-text); }
 
-html[data-lux-theme="light"] .lux-admin-dashboard-empty { border-color: var(--lux-line); }
+html[data-lux-theme="light"] .lux-admin-dashboard-empty { border: 0; }
 
 html[data-lux-theme="light"] .lux-admin-dashboard-empty strong { color: var(--lux-text); }
 
@@ -93,7 +92,7 @@ html[data-lux-theme="light"] .lux-admin-plugin-tabs button.is-active { color: va
 
 html[data-lux-theme="light"] .lux-admin-plugin-tabs button span { color: var(--lux-subtle); background: rgba(28,28,34,.07); }
 
-html[data-lux-theme="light"] .lux-admin-plugin-card { box-shadow: 0 2px 10px rgba(0,0,0,.045); }
+html[data-lux-theme="light"] .lux-admin-plugin-card { border: 0; box-shadow: 0 1px 2px rgba(0,0,0,.04); }
 
 html[data-lux-theme="light"] .lux-admin-plugin-category { border-color: color-mix(in srgb, var(--lux-accent) 24%, transparent); color: color-mix(in srgb, var(--lux-accent) 70%, #000); background: color-mix(in srgb, var(--lux-accent) 10%, transparent); }
 
@@ -114,13 +113,13 @@ html[data-lux-theme="light"] .lux-admin-plugin-dialog-form input { border-color:
 html[data-lux-theme="light"] .lux-admin-plugin-dialog-form input:focus { border-color: var(--lux-accent); box-shadow: 0 0 0 3px color-mix(in srgb, var(--lux-accent) 18%, transparent); }
 
 /* Apply the same semantic palette to the remaining admin views and their controls. */
-html[data-lux-theme="light"] .lux-admin-library-card { border-color: var(--lux-hairline); background: var(--lux-canvas-card); box-shadow: 0 2px 12px rgba(0,0,0,.055), 0 1px 2px rgba(0,0,0,.03); }
+html[data-lux-theme="light"] .lux-admin-library-card { border: 0; background: var(--lux-canvas-card); box-shadow: 0 1px 2px rgba(0,0,0,.04); }
 
-html[data-lux-theme="light"] .lux-admin-library-card:hover { box-shadow: 0 10px 26px rgba(0,0,0,.09); }
+html[data-lux-theme="light"] .lux-admin-library-card:hover { box-shadow: 0 6px 18px rgba(0,0,0,.07); }
 
 html[data-lux-theme="light"] .lux-admin-subpanel,
 html[data-lux-theme="light"] .lux-admin-user-row,
-html[data-lux-theme="light"] .lux-admin-log-row { border-color: var(--lux-hairline); background: var(--lux-canvas-card); }
+html[data-lux-theme="light"] .lux-admin-log-row { border: 0; background: var(--lux-canvas-card); }
 
 html[data-lux-theme="light"] .lux-admin-library-heading h2,
 html[data-lux-theme="light"] .lux-admin-subpanel-heading,

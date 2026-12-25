@@ -72,7 +72,6 @@ export function MediaStills({ images, title }: { images: ItemImage[]; title: str
       <div className="lux-media-stills-heading">
         <div className="lux-heading-lead">
           <h2 id="media-stills-heading">剧照</h2>
-          <span className="lux-section-heading-sub">STILLS</span>
         </div>
         <span>{stills.length} 张</span>
       </div>

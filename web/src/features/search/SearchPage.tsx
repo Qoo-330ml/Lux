@@ -341,10 +341,20 @@ export function SearchPage() {
                     libraryKindLabel(library),
                     library.itemCount != null ? `${library.itemCount} 项` : undefined,
                   ].filter(Boolean).join(" · ");
+                  const tone = library.id === GLOBAL_COLLECTION_LIBRARY_ID
+                    ? "collection"
+                    : library.kind === "MOVIE"
+                      ? "movie"
+                      : library.kind === "SERIES"
+                        ? "series"
+                        : library.kind === "HOMEVIDEOS"
+                          ? "home"
+                          : "mixed";
                   return (
                     <Link
                       key={library.id}
                       className="lux-search-quick-lib"
+                      data-tone={tone}
                       to={`/libraries/${encodeURIComponent(library.id)}`}
                     >
                       <span className="lux-search-quick-lib-copy">

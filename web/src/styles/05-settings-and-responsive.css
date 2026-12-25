@@ -83,6 +83,9 @@
   .lux-hero-copy p { font-size: .82rem; }
   .lux-hero-carousel-controls { margin-bottom: 12px; }
   .lux-home-content { padding: 12px 16px 32px; }
+  .lux-library-rail { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
+  .lux-library-tile-overlay { inset: 11px 12px; }
+  .lux-library-tile-overlay strong { font-size: .96rem; }
   .lux-media-card { flex-basis: 116px; }
   .lux-continue-card, .lux-continue-card-shell { flex-basis: 218px; }
   .lux-section { margin: 0 0 28px; }
@@ -312,23 +315,23 @@
 
 .lux-setting-row, .lux-setting-toggle-row { display: flex; align-items: center; justify-content: space-between; gap: 20px; min-height: 76px; padding: 14px 0; }
 
-.lux-theme-options { display: flex; gap: 3px; padding: 3px; border: 1px solid var(--lux-hairline); border-radius: 11px; background: var(--lux-input-bg); }
+.lux-theme-options { display: flex; gap: 3px; padding: 3px; border: 0; border-radius: 10px; background: var(--lux-bg-pill); }
 
-.lux-theme-options button { display: inline-flex; align-items: center; gap: 7px; min-height: var(--lux-button-height-compact); padding: 0 13px; border: 0; border-radius: 8px; color: var(--lux-muted); background: transparent; font-size: .76rem; font-weight: 540; cursor: pointer; transition: color .18s ease, background .18s ease, box-shadow .18s ease; }
+.lux-theme-options button { display: inline-flex; align-items: center; gap: 7px; min-height: var(--lux-button-height-compact); padding: 0 13px; border: 0; border-radius: 8px; color: var(--lux-muted); background: transparent; font-size: .76rem; font-weight: 560; cursor: pointer; transition: color .18s ease, background .18s ease, box-shadow .18s ease; }
 
 .lux-theme-options button:hover { color: var(--lux-text); }
 
-.lux-theme-options button.is-selected { color: var(--lux-text); background: var(--lux-canvas-card-elevated); box-shadow: 0 2px 8px rgba(0,0,0,.22), 0 0 1px rgba(255,255,255,.08); font-weight: 620; }
+.lux-theme-options button.is-selected { color: var(--lux-text); background: var(--lux-canvas-card-elevated); box-shadow: 0 1px 4px rgba(0,0,0,.18); font-weight: 640; }
 
 .lux-accent-row { min-height: 86px; }
 
 .lux-accent-options { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 8px; }
 
-.lux-accent-option { display: inline-flex; align-items: center; gap: 7px; min-height: var(--lux-button-height-compact); padding: 0 12px; border: 1px solid var(--lux-hairline); border-radius: 999px; color: var(--lux-muted); background: var(--lux-surface-tint); font-size: .74rem; font-weight: 540; cursor: pointer; transition: color .18s ease, border-color .18s ease, background .18s ease, transform .16s var(--lux-ease); }
+.lux-accent-option { display: inline-flex; align-items: center; gap: 7px; min-height: var(--lux-button-height-compact); padding: 0 12px; border: 0; border-radius: 999px; color: var(--lux-muted); background: var(--lux-bg-pill); font-size: .74rem; font-weight: 560; cursor: pointer; transition: color .18s ease, background .18s ease, box-shadow .18s ease, transform .16s var(--lux-ease); }
 
-.lux-accent-option:hover { border-color: var(--lux-line); color: var(--lux-text); background: var(--lux-surface-hover); }
+.lux-accent-option:hover { color: var(--lux-text); background: var(--lux-bg-pill-hover); }
 
-.lux-accent-option.is-selected { border-color: var(--lux-accent); color: var(--lux-text); background: color-mix(in srgb, var(--lux-accent) 12%, transparent); font-weight: 620; }
+.lux-accent-option.is-selected { color: var(--lux-text); background: var(--lux-accent-soft); box-shadow: inset 0 0 0 1.5px var(--lux-accent); font-weight: 640; }
 
 .lux-accent-swatch { display: block; width: 14px; height: 14px; border-radius: 50%; background: var(--lux-accent); box-shadow: 0 0 0 2px rgba(255,255,255,.12), inset 0 1px 1px rgba(255,255,255,.28); forced-color-adjust: none; }
 
@@ -348,7 +351,7 @@
 
 .lux-setting-block-heading { display: flex; align-items: flex-start; justify-content: space-between; gap: 14px; }
 
-.lux-setting-hint { flex: 0 0 auto; padding: 5px 10px; border: 1px solid var(--lux-hairline); border-radius: 999px; color: var(--lux-subtle); background: var(--lux-surface-tint); font-size: .68rem; font-weight: 540; }
+.lux-setting-hint { flex: 0 0 auto; padding: 5px 10px; border: 0; border-radius: 999px; color: var(--lux-subtle); background: var(--lux-bg-pill); font-size: .68rem; font-weight: 560; }
 
 .lux-drag-handle { color: var(--lux-subtle); }
 
@@ -380,9 +383,9 @@
 
 .lux-setting-field small { color: var(--lux-subtle); font-size: .72rem; line-height: 1.48; }
 
-.lux-setting-field input:not([type="checkbox"]):not([type="radio"]), .lux-setting-field select { width: 100%; min-height: 42px; padding: 0 var(--lux-control-padding-x); border: 1px solid var(--lux-hairline); border-radius: 11px; outline: 0; color: var(--lux-text); background: var(--lux-input-bg); transition: border-color .16s ease, box-shadow .16s ease, background .16s ease; }
+.lux-setting-field input:not([type="checkbox"]):not([type="radio"]), .lux-setting-field select { width: 100%; min-height: 40px; padding: 0 var(--lux-control-padding-x); border: 0; border-radius: 10px; outline: 0; color: var(--lux-text); background: var(--lux-bg-pill); transition: box-shadow .16s ease, background .16s ease; }
 
-.lux-setting-field input:not([type="checkbox"]):not([type="radio"]):focus, .lux-setting-field select:focus { border-color: var(--lux-accent); box-shadow: 0 0 0 3px color-mix(in srgb, var(--lux-accent) 18%, transparent); }
+.lux-setting-field input:not([type="checkbox"]):not([type="radio"]):focus, .lux-setting-field select:focus { box-shadow: 0 0 0 2px color-mix(in srgb, var(--lux-accent) 42%, transparent); }
 
 .lux-setting-field input:not([type="checkbox"]):not([type="radio"])[readonly] { color: var(--lux-subtle); cursor: not-allowed; }
 
@@ -410,19 +413,19 @@ html[data-lux-theme="light"] .lux-button-danger:hover:not(:disabled), html[data-
 
 .lux-avatar-crop-controls input[type="range"] { width: 100%; min-height: 18px; margin: 0; padding: 0; border: 0; background: transparent; accent-color: var(--lux-accent); }
 
-.lux-avatar-crop-reset { justify-self: start; min-height: var(--lux-button-height-compact); padding: 0 12px; border: 1px solid var(--lux-hairline); border-radius: 999px; color: var(--lux-muted); background: var(--lux-surface-tint); font-size: .72rem; cursor: pointer; transition: color .16s ease, background .16s ease, border-color .16s ease; }
+.lux-avatar-crop-reset { justify-self: start; min-height: var(--lux-button-height-compact); padding: 0 12px; border: 0; border-radius: 999px; color: var(--lux-muted); background: var(--lux-bg-pill); font-size: .72rem; cursor: pointer; transition: color .16s ease, background .16s ease; }
 
-.lux-avatar-crop-reset:hover, .lux-avatar-crop-reset:focus-visible { border-color: var(--lux-line); color: var(--lux-text); background: var(--lux-surface-hover); }
+.lux-avatar-crop-reset:hover, .lux-avatar-crop-reset:focus-visible { color: var(--lux-text); background: var(--lux-bg-pill-hover); }
 
 .lux-avatar-crop-controls small { color: var(--lux-subtle); font-size: .7rem; line-height: 1.45; }
 
-.lux-upload-button { display: inline-flex; align-items: center; min-height: var(--lux-button-height-compact); margin-top: 10px; padding: 0 var(--lux-control-padding-x); border: 1px solid var(--lux-hairline); border-radius: 999px; color: var(--lux-text); background: var(--lux-surface-tint-strong); font-size: .74rem; font-weight: 540; cursor: pointer; transition: background .18s ease, border-color .18s ease; }
+.lux-upload-button { display: inline-flex; align-items: center; min-height: var(--lux-button-height-compact); margin-top: 10px; padding: 0 var(--lux-control-padding-x); border: 0; border-radius: 999px; color: var(--lux-text); background: var(--lux-bg-pill); font-size: .74rem; font-weight: 560; cursor: pointer; transition: background .18s ease; }
 
-.lux-upload-button:hover { border-color: var(--lux-line); background: var(--lux-surface-hover); }
+.lux-upload-button:hover { background: var(--lux-bg-pill-hover); }
 
 .lux-upload-button input { position: absolute; width: 1px; height: 1px; overflow: hidden; opacity: 0; }
 
-.lux-password-panel { margin-top: 8px; padding: 20px; border: 1px solid var(--lux-hairline); border-radius: 14px; background: var(--lux-surface-tint); }
+.lux-password-panel { margin-top: 8px; padding: 20px; border: 0; border-radius: 14px; background: var(--lux-bg-pill); }
 
 .lux-password-panel > .lux-setting-block-heading > svg { flex: 0 0 auto; color: var(--lux-subtle); }
 

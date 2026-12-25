@@ -143,7 +143,7 @@ export function WatchHistoryPage() {
 }
 
 function WatchHistoryCard({ item }: { item: MediaItem }) {
-  const image = imageUrl(item, "poster", 360) ?? imageUrl(item, "thumb", 360) ?? imageUrl(item, "fanart", 360);
+  const image = imageUrl(item, "fanart", 480) ?? imageUrl(item, "thumb", 480) ?? imageUrl(item, "poster", 360);
   const detailHref = `/items/${item.id}`;
   const title = watchHistoryTitle(item);
   const subtitle = watchHistorySubtitle(item);
@@ -161,21 +161,6 @@ function WatchHistoryCard({ item }: { item: MediaItem }) {
       <div className="lux-history-poster-shell">
         <Link className="lux-history-art" to={detailHref} aria-label={`查看 ${title} 详情`}>
           {image ? <img src={image} alt="" loading="lazy" decoding="async" /> : <MediaPlaceholder item={item} />}
-          <span className="lux-history-poster-scrim" aria-hidden="true" />
-        </Link>
-        {progressLabel ? (
-          <span className={`lux-history-status ${isFinished ? "is-done" : "is-watching"}`}>
-            {isFinished ? <Check size={11} strokeWidth={2.75} aria-hidden="true" /> : null}
-            {progressLabel}
-          </span>
-        ) : null}
-        <Link
-          className="lux-history-resume"
-          to={`/watch/${item.id}`}
-          aria-label={`${resumeLabel} ${title}`}
-        >
-          <Play size={13} fill="currentColor" aria-hidden="true" />
-          <span>{resumeLabel}</span>
         </Link>
         {!isFinished && progress > 0 ? (
           <span className="lux-progress lux-history-progress" aria-hidden="true">
@@ -184,16 +169,30 @@ function WatchHistoryCard({ item }: { item: MediaItem }) {
         ) : null}
       </div>
       <div className="lux-history-copy">
-        <div className="lux-history-title-row">
-          <Link className="lux-history-title" to={detailHref} title={title}>{title}</Link>
+        <div className="lux-history-kicker">
           {clockLabel ? (
             <time className="lux-history-time" title={watchedAt}>{clockLabel}</time>
           ) : null}
+          {progressLabel ? (
+            <span className={`lux-history-status ${isFinished ? "is-done" : "is-watching"}`}>
+              {isFinished ? <Check size={11} strokeWidth={2.75} aria-hidden="true" /> : null}
+              {progressLabel}
+            </span>
+          ) : null}
         </div>
+        <Link className="lux-history-title" to={detailHref} title={title}>{title}</Link>
         {secondaryMeta ? (
           <div className="lux-history-meta" title={secondaryMeta}>{secondaryMeta}</div>
         ) : null}
       </div>
+      <Link
+        className="lux-history-resume"
+        to={`/watch/${item.id}`}
+        aria-label={`${resumeLabel} ${title}`}
+      >
+        <Play size={13} fill="currentColor" aria-hidden="true" />
+        <span>{resumeLabel}</span>
+      </Link>
     </li>
   );
 }

@@ -263,19 +263,17 @@ describe("light theme contrast", () => {
     expect(lightThemeRule('.lux-select-option[aria-selected="true"]')).toContain("color: var(--lux-text)");
     expect(lightThemeRule(".lux-media-info-row")).toContain("background: rgba(255,255,255");
     expect(lightThemeRule(".lux-media-info-row > strong")).toContain("color: var(--lux-text)");
-    expect(lightThemeRule(".lux-media-file-facts")).toContain("background: var(--lux-glass-surface)");
-    expect(lightThemeRule(".lux-media-file-facts")).toContain("backdrop-filter: blur(20px)");
-    expect(lightThemeRule(".lux-media-stream-card")).toContain("background: var(--lux-glass-surface)");
-    expect(lightThemeRule(".lux-media-stream-card")).toContain("backdrop-filter: blur(20px)");
+    expect(lightThemeRule(".lux-media-file-facts")).toContain("background: var(--lux-bg-pill)");
+    expect(lightThemeRule(".lux-media-stream-card")).toContain("background: var(--lux-bg-pill)");
     expect(lightThemeRule(".lux-media-stream-heading h3")).toContain("color: var(--lux-text)");
-    expect(lightThemeRule(".lux-season-tab.is-active")).toContain("color: var(--lux-text)");
-    expect(lightThemeRule(".lux-episode-link")).toContain("background: rgba(255,255,255");
+    expect(lightThemeRule(".lux-season-tab.is-active")).toContain("color: var(--lux-accent-foreground)");
+    expect(lightThemeRule(".lux-episode-link")).toContain("background: var(--lux-bg-pill)");
   });
 
   it("keeps detail metadata and technical source readable in light mode", () => {
     expect(lightThemeRule(".lux-media-nfo-media-heading h3")).toContain("color: var(--lux-text)");
     expect(lightThemeRule(".lux-media-nfo-rating-val strong")).toContain("color: var(--lux-text)");
-    expect(lightThemeRule(".lux-media-nfo-grid .lux-media-nfo-row")).toContain("background: var(--lux-glass-surface)");
+    expect(lightThemeRule(".lux-media-nfo-grid .lux-media-nfo-row")).toContain("background: transparent");
     expect(lightThemeRule(".lux-badge-accent")).toContain("color: var(--lux-text)");
     expect(lightThemeRule(".lux-media-nfo-collection-card")).toContain("background: var(--lux-glass-surface)");
     expect(lightThemeRule(".lux-media-nfo-collection-card .lux-collection-name")).toContain("color: var(--lux-text)");

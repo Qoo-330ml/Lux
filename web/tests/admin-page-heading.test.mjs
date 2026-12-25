@@ -17,7 +17,7 @@ test("admin pages expose visible Apple Settings headings and loading states", ()
   assert.doesNotMatch(styles, /\.lux-admin-page-heading:not\(:has\(> \.lux-button/);
   assert.match(headingRule, /justify-content:\s*space-between/);
   assert.match(headingRule, /border-bottom:\s*1px solid var\(--lux-hairline\)/);
-  assert.match(headingTitleRule, /font-size:\s*clamp\(1\.75rem,\s*2\.5vw,\s*2rem\)/);
+  assert.match(headingTitleRule, /font-size:\s*clamp\(1\.85rem,\s*2\.8vw,\s*2\.125rem\)/);
   assert.match(operationsPage, /aria-busy=\{!error\}/);
   assert.match(operationsPage, /className="lux-spinner"/);
 });

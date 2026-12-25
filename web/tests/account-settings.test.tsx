@@ -196,9 +196,9 @@ describe("account settings", () => {
   });
 
   it("defaults to podcast when no valid accent preference is saved", () => {
-    expect(readAccountSettings(user.id).accentColor).toBe("podcast");
+    expect(readAccountSettings(user.id).accentColor).toBe("silver");
     localStorage.setItem(accountSettingsStorageKey(user.id), JSON.stringify({ accentColor: "unknown" }));
-    expect(readAccountSettings(user.id).accentColor).toBe("podcast");
+    expect(readAccountSettings(user.id).accentColor).toBe("silver");
   });
 
   it.each(["silver", "podcast", "berry", "ocean", "amber", "mint"])("keeps the saved %s accent preference", (accentColor) => {
