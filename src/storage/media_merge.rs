@@ -497,27 +497,27 @@ impl Database {
         transaction: &mut sqlx::Transaction<'_, Any>,
         item_ids: &[String],
     ) -> Result<(), StorageError> {
-        for chunk in item_ids.chunks(MAX_MERGE_EPISODE_UPDATE_BATCH_SIZE) {
-            let placeholders = sql_placeholders(chunk.len());
-            let mut query = self.query(sqlx::AssertSqlSafe(format!(
-                "UPDATE media_sources
-                 SET is_default = CASE WHEN id = (
-                     SELECT id FROM media_sources selected
-                     WHERE selected.item_id = media_sources.item_id
-                     ORDER BY selected.is_default DESC, selected.id
-                     LIMIT 1
-                 ) THEN 1 ELSE 0 END,
-                     updated_at = unixepoch()
-                 WHERE item_id IN ({placeholders})"
-            )));
-            for item_id in chunk {
-                query = query.bind(item_id);
-            }
-            query
-                .execute(&mut **transaction)
-                .await
-                .map_err(self.sqlx_err())?;
-        }
+        self.execute_by_chunked_ids_in_transaction(
+            transaction,
+            item_ids,
+            MAX_MERGE_EPISODE_UPDATE_BATCH_SIZE,
+            &[],
+            &[],
+            |placeholders| {
+                format!(
+                    "UPDATE media_sources
+                     SET is_default = CASE WHEN id = (
+                         SELECT id FROM media_sources selected
+                         WHERE selected.item_id = media_sources.item_id
+                         ORDER BY selected.is_default DESC, selected.id
+                         LIMIT 1
+                     ) THEN 1 ELSE 0 END,
+                         updated_at = unixepoch()
+                     WHERE item_id IN ({placeholders})"
+                )
+            },
+        )
+        .await?;
         Ok(())
     }
 
@@ -623,36 +623,41 @@ impl Database {
         parent_id: Option<&str>,
         series_id: &str,
     ) -> Result<(), StorageError> {
-        for chunk in item_ids.chunks(MAX_MERGE_EPISODE_UPDATE_BATCH_SIZE) {
-            let placeholders = sql_placeholders(chunk.len());
-            let query_text = if parent_id.is_some() {
-                format!(
-                    "UPDATE media_items
-                     SET parent_id = ?, series_id = ?, updated_at = unixepoch()
-                     WHERE id IN ({placeholders}) AND item_type = '{}'",
-                    item_type.as_sql()
-                )
-            } else {
-                format!(
-                    "UPDATE media_items
-                     SET series_id = ?, updated_at = unixepoch()
-                     WHERE id IN ({placeholders}) AND item_type = '{}'",
-                    item_type.as_sql()
-                )
-            };
-            let mut query = self.query(sqlx::AssertSqlSafe(query_text));
-            if let Some(parent_id) = parent_id {
-                query = query.bind(parent_id);
+        let prefix_binds: [&str; 2];
+        let prefix_slice: &[&str] = match parent_id {
+            Some(parent_id) => {
+                prefix_binds = [parent_id, series_id];
+                &prefix_binds
             }
-            query = query.bind(series_id);
-            for item_id in chunk {
-                query = query.bind(item_id);
+            None => {
+                prefix_binds = [series_id, ""];
+                &prefix_binds[..1]
             }
-            query
-                .execute(&mut **transaction)
-                .await
-                .map_err(self.sqlx_err())?;
-        }
+        };
+        let item_type_sql = item_type.as_sql();
+        self.execute_by_chunked_ids_in_transaction(
+            transaction,
+            item_ids,
+            MAX_MERGE_EPISODE_UPDATE_BATCH_SIZE,
+            prefix_slice,
+            &[],
+            |placeholders| {
+                if parent_id.is_some() {
+                    format!(
+                        "UPDATE media_items
+                         SET parent_id = ?, series_id = ?, updated_at = unixepoch()
+                         WHERE id IN ({placeholders}) AND item_type = '{item_type_sql}'"
+                    )
+                } else {
+                    format!(
+                        "UPDATE media_items
+                         SET series_id = ?, updated_at = unixepoch()
+                         WHERE id IN ({placeholders}) AND item_type = '{item_type_sql}'"
+                    )
+                }
+            },
+        )
+        .await?;
         Ok(())
     }
 

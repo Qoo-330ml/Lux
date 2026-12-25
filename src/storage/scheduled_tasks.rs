@@ -621,31 +621,27 @@ impl Database {
             ));
         }
         const MAX_LIBRARY_IDS_PER_QUERY: usize = 100;
-        let mut configs =
-            HashMap::<String, (String, Option<String>)>::with_capacity(library_ids.len());
-        for batch in library_ids.chunks(MAX_LIBRARY_IDS_PER_QUERY) {
-            let placeholders = sql_placeholders(batch.len());
-            let mut query =
-                self.query_as::<(String, String, Option<String>)>(sqlx::AssertSqlSafe(format!(
-                    "SELECT owner_id, source_type, plugin_id
-                     FROM scheduled_task_configs
-                     WHERE owner_type = 'LIBRARY' AND task_type = ?
-                       AND owner_id IN ({placeholders})"
-                )));
-            query = query.bind(task_type);
-            for library_id in batch {
-                query = query.bind(library_id);
-            }
-            let rows = query
-                .fetch_all(&mut **transaction)
-                .await
-                .map_err(self.sqlx_err())?;
-            configs.extend(rows.into_iter().map(
-                |(library_id, actual_source_type, actual_plugin_id)| {
-                    (library_id, (actual_source_type, actual_plugin_id))
+        let configs: HashMap<String, (String, Option<String>)> = self
+            .fetch_all_by_chunked_ids_in_transaction::<(String, String, Option<String>), _>(
+                transaction,
+                library_ids,
+                MAX_LIBRARY_IDS_PER_QUERY,
+                &[task_type],
+                |placeholders| {
+                    format!(
+                        "SELECT owner_id, source_type, plugin_id
+                         FROM scheduled_task_configs
+                         WHERE owner_type = 'LIBRARY' AND task_type = ?
+                           AND owner_id IN ({placeholders})"
+                    )
                 },
-            ));
-        }
+            )
+            .await?
+            .into_iter()
+            .map(|(library_id, actual_source_type, actual_plugin_id)| {
+                (library_id, (actual_source_type, actual_plugin_id))
+            })
+            .collect();
 
         let mut seen = HashSet::with_capacity(library_ids.len());
         for library_id in library_ids {
@@ -1619,32 +1615,30 @@ impl Database {
             }
         }
         let mut configs = HashMap::with_capacity(unique_owner_ids.len());
-        for chunk in unique_owner_ids.chunks(SCHEDULED_TASK_CONFIG_OWNER_BATCH_SIZE) {
-            if chunk.is_empty() {
-                continue;
-            }
-            let placeholders = sql_placeholders(chunk.len());
-            let mut query = self.query(sqlx::AssertSqlSafe(format!(
-                "SELECT s.owner_type, s.owner_id, s.task_type, s.plan_id, s.task_name,
-                        s.task_description, s.source_type, s.plugin_id,
-                        s.cron_or_interval, s.is_enabled, s.resource_limit_json,
-                        s.created_at, s.updated_at,
-                        l.name AS library_name
-                 FROM scheduled_task_configs s
-                 LEFT JOIN libraries l
-                   ON s.owner_type = 'LIBRARY' AND l.id = s.owner_id
-                 WHERE s.owner_type = ? AND s.task_type = ?
-                   AND s.owner_id IN ({placeholders})"
-            )));
-            query = query.bind(owner_type).bind(task_type);
-            for owner_id in chunk {
-                query = query.bind(owner_id);
-            }
-            let rows = query.fetch_all(&self.pool).await.map_err(self.sqlx_err())?;
-            for row in rows {
-                let config = stored_scheduled_task(row).map_err(self.sqlx_err())?;
-                configs.insert(config.owner_id.clone(), config);
-            }
+        for row in self
+            .fetch_rows_by_chunked_ids(
+                &unique_owner_ids,
+                SCHEDULED_TASK_CONFIG_OWNER_BATCH_SIZE,
+                &[owner_type, task_type],
+                |placeholders| {
+                    format!(
+                        "SELECT s.owner_type, s.owner_id, s.task_type, s.plan_id, s.task_name,
+                                s.task_description, s.source_type, s.plugin_id,
+                                s.cron_or_interval, s.is_enabled, s.resource_limit_json,
+                                s.created_at, s.updated_at,
+                                l.name AS library_name
+                         FROM scheduled_task_configs s
+                         LEFT JOIN libraries l
+                           ON s.owner_type = 'LIBRARY' AND l.id = s.owner_id
+                         WHERE s.owner_type = ? AND s.task_type = ?
+                           AND s.owner_id IN ({placeholders})"
+                    )
+                },
+            )
+            .await?
+        {
+            let config = stored_scheduled_task(row).map_err(self.sqlx_err())?;
+            configs.insert(config.owner_id.clone(), config);
         }
         Ok(configs)
     }

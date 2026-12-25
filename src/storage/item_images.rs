@@ -1,4 +1,5 @@
 use super::*;
+use crate::storage::sql_helpers::DEFAULT_SQL_IN_CHUNK_SIZE;
 
 /// Row of `list_catalog_image_tags_by_ids`: one image tag of a catalog item.
 #[derive(Debug, sqlx::FromRow)]
@@ -547,35 +548,28 @@ impl Database {
     ) -> Result<std::collections::HashSet<String>, StorageError> {
         const MAX_SOURCE_URLS_PER_QUERY: usize = 100;
 
-        let mut existing = std::collections::HashSet::new();
-        for chunk in source_urls.chunks(MAX_SOURCE_URLS_PER_QUERY) {
-            let unique_urls = chunk
-                .iter()
-                .map(String::as_str)
-                .collect::<std::collections::HashSet<_>>();
-            if unique_urls.is_empty() {
-                continue;
-            }
-            let placeholders = sql_placeholders(unique_urls.len());
-            let query = format!(
-                "SELECT source_url FROM item_images
-                 WHERE item_id = ? AND image_type = ?
-                   AND source_url IS NOT NULL
-                   AND source_url IN ({placeholders})"
-            );
-            let mut statement = self.query_scalar::<String>(sqlx::AssertSqlSafe(query));
-            statement = statement.bind(item_id).bind(image_type);
-            for source_url in unique_urls {
-                statement = statement.bind(source_url);
-            }
-            existing.extend(
-                statement
-                    .fetch_all(&self.pool)
-                    .await
-                    .map_err(self.sqlx_err())?,
-            );
-        }
-        Ok(existing)
+        let unique_urls = source_urls
+            .iter()
+            .map(String::as_str)
+            .collect::<std::collections::HashSet<_>>()
+            .into_iter()
+            .collect::<Vec<_>>();
+        let rows = self
+            .fetch_scalars_by_chunked_ids::<String, _>(
+                &unique_urls,
+                MAX_SOURCE_URLS_PER_QUERY,
+                &[item_id, image_type],
+                |placeholders| {
+                    format!(
+                        "SELECT source_url FROM item_images
+                         WHERE item_id = ? AND image_type = ?
+                           AND source_url IS NOT NULL
+                           AND source_url IN ({placeholders})"
+                    )
+                },
+            )
+            .await?;
+        Ok(rows.into_iter().collect())
     }
 
     pub(crate) async fn list_item_images(
@@ -608,37 +602,27 @@ impl Database {
         item_ids: &[String],
     ) -> Result<HashMap<String, Vec<StoredItemImage>>, StorageError> {
         let mut images_by_item = HashMap::<String, Vec<StoredItemImage>>::new();
-        for chunk in item_ids.chunks(500) {
-            if chunk.is_empty() {
-                continue;
-            }
-            let placeholders = sql_placeholders(chunk.len());
-            let query = format!(
-                "SELECT ii.id, ii.item_id, ii.image_type, ii.image_index,
-                        ii.local_path, ii.file_size, ii.content_tag, ii.source,
-                        MIN(lr.canonical_path) AS root_path
-                 FROM item_images ii
-                 JOIN media_items mi ON mi.id = ii.item_id
-                 LEFT JOIN library_roots lr ON lr.library_id = mi.library_id
-                 WHERE ii.item_id IN ({placeholders})
-                 GROUP BY ii.id
-                 ORDER BY ii.item_id, ii.image_type, ii.image_index, ii.id"
-            );
-            let mut statement = self.query(sqlx::AssertSqlSafe(query));
-            for item_id in chunk {
-                statement = statement.bind(item_id);
-            }
-            let rows = statement
-                .fetch_all(&self.pool)
-                .await
-                .map_err(self.sqlx_err())?;
-            for row in rows {
-                let image = stored_item_image(row).map_err(self.sqlx_err())?;
-                images_by_item
-                    .entry(image.item_id.clone())
-                    .or_default()
-                    .push(image);
-            }
+        let rows = self
+            .fetch_rows_by_chunked_ids(item_ids, DEFAULT_SQL_IN_CHUNK_SIZE, &[], |placeholders| {
+                format!(
+                    "SELECT ii.id, ii.item_id, ii.image_type, ii.image_index,
+                            ii.local_path, ii.file_size, ii.content_tag, ii.source,
+                            MIN(lr.canonical_path) AS root_path
+                     FROM item_images ii
+                     JOIN media_items mi ON mi.id = ii.item_id
+                     LEFT JOIN library_roots lr ON lr.library_id = mi.library_id
+                     WHERE ii.item_id IN ({placeholders})
+                     GROUP BY ii.id
+                     ORDER BY ii.item_id, ii.image_type, ii.image_index, ii.id"
+                )
+            })
+            .await?;
+        for row in rows {
+            let image = stored_item_image(row).map_err(self.sqlx_err())?;
+            images_by_item
+                .entry(image.item_id.clone())
+                .or_default()
+                .push(image);
         }
         Ok(images_by_item)
     }
@@ -759,30 +743,24 @@ impl Database {
         item_ids: &[String],
     ) -> Result<HashMap<String, Vec<StoredCatalogImageTag>>, StorageError> {
         let mut tags = HashMap::with_capacity(item_ids.len());
-        for item_ids in item_ids.chunks(500) {
-            if item_ids.is_empty() {
-                continue;
-            }
-            let placeholders = sql_placeholders(item_ids.len());
-            let query = format!(
-                "SELECT item_id, id, image_type, image_index
-                 FROM item_images
-                 WHERE item_id IN ({placeholders})
-                 ORDER BY item_id, image_type, image_index, id"
-            );
-            let mut statement = self.query_as::<CatalogImageTagRow>(sqlx::AssertSqlSafe(query));
-            for item_id in item_ids {
-                statement = statement.bind(item_id);
-            }
-            let rows = statement
-                .fetch_all(&self.pool)
-                .await
-                .map_err(self.sqlx_err())?;
-            for row in rows {
-                tags.entry(row.item_id.clone())
-                    .or_insert_with(Vec::new)
-                    .push(StoredCatalogImageTag::from(row));
-            }
+        let rows = self
+            .fetch_all_by_chunked_ids::<CatalogImageTagRow, _>(
+                item_ids,
+                DEFAULT_SQL_IN_CHUNK_SIZE,
+                |placeholders| {
+                    format!(
+                        "SELECT item_id, id, image_type, image_index
+                         FROM item_images
+                         WHERE item_id IN ({placeholders})
+                         ORDER BY item_id, image_type, image_index, id"
+                    )
+                },
+            )
+            .await?;
+        for row in rows {
+            tags.entry(row.item_id.clone())
+                .or_insert_with(Vec::new)
+                .push(StoredCatalogImageTag::from(row));
         }
         Ok(tags)
     }

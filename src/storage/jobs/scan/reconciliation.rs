@@ -402,34 +402,22 @@ impl Database {
         transaction: &mut sqlx::Transaction<'_, Any>,
         batch: &ReconciliationBatchCommit<'_>,
     ) -> Result<u64, StorageError> {
-        if batch.missing_paths.is_empty() {
-            return Ok(0);
-        }
-        let mut discarded = 0_u64;
-        for paths in batch.missing_paths.chunks(SCAN_DML_CHUNK_SIZE) {
-            let placeholders = crate::storage::repository::sql_placeholders(paths.len());
-            let query = format!(
-                "DELETE FROM reconciliation_scan_entries
-                 WHERE job_id = ? AND library_root_id = ?
-                   AND entry_type = 'FILE' AND status = 'PENDING'
-                   AND relative_path IN ({placeholders})"
-            );
-            let mut statement = self
-                .query(sqlx::AssertSqlSafe(query))
-                .bind(batch.job_id)
-                .bind(batch.library_root_id);
-            for path in paths {
-                statement = statement.bind(path);
-            }
-            discarded = discarded.saturating_add(
-                statement
-                    .execute(&mut **transaction)
-                    .await
-                    .map_err(self.sqlx_err())?
-                    .rows_affected(),
-            );
-        }
-        Ok(discarded)
+        self.execute_by_chunked_ids_in_transaction(
+            transaction,
+            batch.missing_paths,
+            SCAN_DML_CHUNK_SIZE,
+            &[batch.job_id, batch.library_root_id],
+            &[],
+            |placeholders| {
+                format!(
+                    "DELETE FROM reconciliation_scan_entries
+                     WHERE job_id = ? AND library_root_id = ?
+                       AND entry_type = 'FILE' AND status = 'PENDING'
+                       AND relative_path IN ({placeholders})"
+                )
+            },
+        )
+        .await
     }
 
     async fn confirm_reconciliation_entries_in_transaction(
@@ -442,34 +430,24 @@ impl Database {
             .iter()
             .map(|entry| entry.relative_path.as_str())
             .collect::<Vec<_>>();
-        let mut confirmed = 0_u64;
-        for chunk in paths.chunks(SCAN_DML_CHUNK_SIZE) {
-            if chunk.is_empty() {
-                continue;
-            }
-            let placeholders = crate::storage::repository::sql_placeholders(chunk.len());
-            let query = format!(
-                "UPDATE reconciliation_scan_entries
-                 SET status = 'DONE'
-                 WHERE job_id = ? AND library_root_id = ?
-                   AND entry_type = 'FILE' AND status = 'PENDING'
-                   AND relative_path IN ({placeholders})"
-            );
-            let mut statement = self
-                .query(sqlx::AssertSqlSafe(query))
-                .bind(batch.job_id)
-                .bind(batch.library_root_id);
-            for path in chunk {
-                statement = statement.bind(path);
-            }
-            confirmed = confirmed.saturating_add(
-                statement
-                    .execute(&mut **transaction)
-                    .await
-                    .map_err(self.sqlx_err())?
-                    .rows_affected(),
-            );
-        }
+        let confirmed = self
+            .execute_by_chunked_ids_in_transaction(
+                transaction,
+                &paths,
+                SCAN_DML_CHUNK_SIZE,
+                &[batch.job_id, batch.library_root_id],
+                &[],
+                |placeholders| {
+                    format!(
+                        "UPDATE reconciliation_scan_entries
+                         SET status = 'DONE'
+                         WHERE job_id = ? AND library_root_id = ?
+                           AND entry_type = 'FILE' AND status = 'PENDING'
+                           AND relative_path IN ({placeholders})"
+                    )
+                },
+            )
+            .await?;
         usize::try_from(confirmed).map_err(|_| {
             StorageError::Conflict("reconciliation confirmation count overflow".to_owned())
         })
@@ -485,38 +463,24 @@ impl Database {
             .iter()
             .map(|entry| entry.relative_path.as_str())
             .collect::<Vec<_>>();
-        if paths.is_empty() {
-            return Ok(HashSet::new());
-        }
-        let mut pending = HashSet::new();
-        for chunk in paths.chunks(SCAN_DML_CHUNK_SIZE) {
-            let placeholders = crate::storage::repository::sql_placeholders(chunk.len());
-            let query = format!(
-                "SELECT relative_path
-                 FROM reconciliation_scan_entries
-                 WHERE job_id = ? AND library_root_id = ?
-                   AND entry_type = 'FILE' AND status = 'PENDING'
-                   AND relative_path IN ({placeholders})"
-            );
-            let mut statement = self
-                .query(sqlx::AssertSqlSafe(query))
-                .bind(batch.job_id)
-                .bind(batch.library_root_id);
-            for path in chunk {
-                statement = statement.bind(path);
-            }
-            let rows = statement
-                .fetch_all(&mut **transaction)
-                .await
-                .map_err(self.sqlx_err())?;
-            for row in rows {
-                let path = row
-                    .try_get::<String, _>("relative_path")
-                    .map_err(self.sqlx_err())?;
-                pending.insert(path);
-            }
-        }
-        Ok(pending)
+        let rows = self
+            .fetch_all_by_chunked_ids_in_transaction::<(String,), _>(
+                transaction,
+                &paths,
+                SCAN_DML_CHUNK_SIZE,
+                &[batch.job_id, batch.library_root_id],
+                |placeholders| {
+                    format!(
+                        "SELECT relative_path
+                         FROM reconciliation_scan_entries
+                         WHERE job_id = ? AND library_root_id = ?
+                           AND entry_type = 'FILE' AND status = 'PENDING'
+                           AND relative_path IN ({placeholders})"
+                    )
+                },
+            )
+            .await?;
+        Ok(rows.into_iter().map(|(path,)| path).collect())
     }
 
     async fn record_reconciliation_file_changes_in_transaction(

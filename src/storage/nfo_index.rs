@@ -44,28 +44,21 @@ impl Database {
         item_ids: &[String],
     ) -> Result<std::collections::HashMap<String, (Vec<u8>, i64, i64)>, StorageError> {
         let mut validities = std::collections::HashMap::new();
-        for chunk in item_ids.chunks(NFO_METADATA_BATCH_SIZE) {
-            if chunk.is_empty() {
-                continue;
-            }
-            let placeholders = sql_placeholders(chunk.len());
-            let query = format!(
-                "SELECT item_id, fingerprint, bytes, updated_at
-                 FROM media_item_nfo_cache
-                 WHERE item_id IN ({placeholders}) AND fingerprint IS NOT NULL"
-            );
-            let mut statement =
-                self.query_as::<(String, Vec<u8>, i64, i64)>(sqlx::AssertSqlSafe(query));
-            for item_id in chunk {
-                statement = statement.bind(item_id);
-            }
-            let rows = statement
-                .fetch_all(&self.pool)
-                .await
-                .map_err(self.sqlx_err())?;
-            for (item_id, fingerprint, bytes, updated_at) in rows {
-                validities.insert(item_id, (fingerprint, bytes, updated_at));
-            }
+        for (item_id, fingerprint, bytes, updated_at) in self
+            .fetch_all_by_chunked_ids::<(String, Vec<u8>, i64, i64), _>(
+                item_ids,
+                NFO_METADATA_BATCH_SIZE,
+                |placeholders| {
+                    format!(
+                        "SELECT item_id, fingerprint, bytes, updated_at
+                         FROM media_item_nfo_cache
+                         WHERE item_id IN ({placeholders}) AND fingerprint IS NOT NULL"
+                    )
+                },
+            )
+            .await?
+        {
+            validities.insert(item_id, (fingerprint, bytes, updated_at));
         }
         Ok(validities)
     }
@@ -93,29 +86,21 @@ impl Database {
     ) -> Result<std::collections::HashMap<String, (String, Option<Vec<u8>>, i64, i64)>, StorageError>
     {
         let mut snapshots = std::collections::HashMap::new();
-        for chunk in item_ids.chunks(NFO_METADATA_BATCH_SIZE) {
-            if chunk.is_empty() {
-                continue;
-            }
-            let placeholders = sql_placeholders(chunk.len());
-            let query = format!(
-                "SELECT item_id, json, fingerprint, bytes, updated_at
-                 FROM media_item_nfo_cache
-                 WHERE item_id IN ({placeholders})"
-            );
-            let mut statement = self.query_as::<(String, String, Option<Vec<u8>>, i64, i64)>(
-                sqlx::AssertSqlSafe(query),
-            );
-            for item_id in chunk {
-                statement = statement.bind(item_id);
-            }
-            let rows = statement
-                .fetch_all(&self.pool)
-                .await
-                .map_err(self.sqlx_err())?;
-            for (item_id, json, fingerprint, bytes, updated_at) in rows {
-                snapshots.insert(item_id, (json, fingerprint, bytes, updated_at));
-            }
+        for (item_id, json, fingerprint, bytes, updated_at) in self
+            .fetch_all_by_chunked_ids::<(String, String, Option<Vec<u8>>, i64, i64), _>(
+                item_ids,
+                NFO_METADATA_BATCH_SIZE,
+                |placeholders| {
+                    format!(
+                        "SELECT item_id, json, fingerprint, bytes, updated_at
+                         FROM media_item_nfo_cache
+                         WHERE item_id IN ({placeholders})"
+                    )
+                },
+            )
+            .await?
+        {
+            snapshots.insert(item_id, (json, fingerprint, bytes, updated_at));
         }
         Ok(snapshots)
     }

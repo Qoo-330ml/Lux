@@ -501,39 +501,35 @@ impl Database {
         identity_keys: &[String],
     ) -> Result<(HashMap<String, String>, HashSet<String>), StorageError> {
         let mut resolved = HashMap::<String, (String, Option<i64>, Option<String>)>::new();
-        for chunk in identity_keys.chunks(super::manifest_path_query_chunk_size(self.backend())) {
-            if chunk.is_empty() {
-                continue;
-            }
-            let placeholders = sql_placeholders(chunk.len());
-            let query = format!(
-                "SELECT target_item.id AS id,
-                        source_item.identity_key AS identity_key,
-                        target_item.removed_at AS removed_at,
-                        target_item.merged_into_item_id AS merged_into_item_id
-                 FROM media_items source_item
-                 JOIN media_items target_item
-                   ON target_item.id = COALESCE(source_item.merged_into_item_id, source_item.id)
-                 WHERE source_item.identity_key IN ({placeholders})
-                 ORDER BY CASE WHEN source_item.merged_into_item_id IS NULL THEN 0 ELSE 1 END,
-                          CASE WHEN target_item.removed_at IS NULL THEN 0 ELSE 1 END,
-                          target_item.id"
-            );
-            let mut statement = self.query_as::<HierarchyIdentityRow>(sqlx::AssertSqlSafe(query));
-            for identity_key in chunk {
-                statement = statement.bind(identity_key);
-            }
-            let rows = statement
-                .fetch_all(&mut **transaction)
-                .await
-                .map_err(self.sqlx_err())?;
-            for row in rows {
-                resolved.entry(row.identity_key).or_insert((
-                    row.id,
-                    row.removed_at,
-                    row.merged_into_item_id,
-                ));
-            }
+        for row in self
+            .fetch_all_by_chunked_ids_in_transaction::<HierarchyIdentityRow, _>(
+                transaction,
+                identity_keys,
+                super::manifest_path_query_chunk_size(self.backend()),
+                &[],
+                |placeholders| {
+                    format!(
+                        "SELECT target_item.id AS id,
+                                source_item.identity_key AS identity_key,
+                                target_item.removed_at AS removed_at,
+                                target_item.merged_into_item_id AS merged_into_item_id
+                         FROM media_items source_item
+                         JOIN media_items target_item
+                           ON target_item.id = COALESCE(source_item.merged_into_item_id, source_item.id)
+                         WHERE source_item.identity_key IN ({placeholders})
+                         ORDER BY CASE WHEN source_item.merged_into_item_id IS NULL THEN 0 ELSE 1 END,
+                                  CASE WHEN target_item.removed_at IS NULL THEN 0 ELSE 1 END,
+                                  target_item.id"
+                    )
+                },
+            )
+            .await?
+        {
+            resolved.entry(row.identity_key).or_insert((
+                row.id,
+                row.removed_at,
+                row.merged_into_item_id,
+            ));
         }
 
         let mut visited_per_key = HashMap::<String, HashSet<String>>::new();
@@ -549,26 +545,23 @@ impl Database {
             }
             pending_target_ids.sort_unstable();
             let mut next_targets = HashMap::<String, (Option<i64>, Option<String>)>::new();
-            for chunk in
-                pending_target_ids.chunks(super::manifest_path_query_chunk_size(self.backend()))
+            for row in self
+                .fetch_all_by_chunked_ids_in_transaction::<MergedTargetRow, _>(
+                    transaction,
+                    &pending_target_ids,
+                    super::manifest_path_query_chunk_size(self.backend()),
+                    &[],
+                    |placeholders| {
+                        format!(
+                            "SELECT id, removed_at, merged_into_item_id
+                             FROM media_items
+                             WHERE id IN ({placeholders})"
+                        )
+                    },
+                )
+                .await?
             {
-                let placeholders = sql_placeholders(chunk.len());
-                let query = format!(
-                    "SELECT id, removed_at, merged_into_item_id
-                     FROM media_items
-                     WHERE id IN ({placeholders})"
-                );
-                let mut statement = self.query_as::<MergedTargetRow>(sqlx::AssertSqlSafe(query));
-                for target_id in chunk {
-                    statement = statement.bind(target_id);
-                }
-                for row in statement
-                    .fetch_all(&mut **transaction)
-                    .await
-                    .map_err(self.sqlx_err())?
-                {
-                    next_targets.insert(row.id, (row.removed_at, row.merged_into_item_id));
-                }
+                next_targets.insert(row.id, (row.removed_at, row.merged_into_item_id));
             }
             let mut progressed = false;
             for (identity_key, (current_id, removed_at, next_merged)) in &mut resolved {
@@ -610,33 +603,29 @@ impl Database {
         series_ids: &[String],
     ) -> Result<HashMap<(String, i64), (String, bool)>, StorageError> {
         let mut seasons = HashMap::new();
-        for chunk in series_ids.chunks(super::manifest_path_query_chunk_size(self.backend())) {
-            if chunk.is_empty() {
-                continue;
-            }
-            let placeholders = sql_placeholders(chunk.len());
-            let query = format!(
-                "SELECT id, series_id, season_number, removed_at
-                 FROM media_items
-                 WHERE item_type = 'SEASON'
-                   AND merged_into_item_id IS NULL
-                   AND series_id IN ({placeholders})
-                   AND season_number IS NOT NULL
-                 ORDER BY CASE WHEN removed_at IS NULL THEN 0 ELSE 1 END, id"
-            );
-            let mut statement = self.query_as::<ExistingSeasonRow>(sqlx::AssertSqlSafe(query));
-            for series_id in chunk {
-                statement = statement.bind(series_id);
-            }
-            for row in statement
-                .fetch_all(&mut **transaction)
-                .await
-                .map_err(self.sqlx_err())?
-            {
-                seasons
-                    .entry((row.series_id, row.season_number))
-                    .or_insert((row.id, row.removed_at.is_some()));
-            }
+        for row in self
+            .fetch_all_by_chunked_ids_in_transaction::<ExistingSeasonRow, _>(
+                transaction,
+                series_ids,
+                super::manifest_path_query_chunk_size(self.backend()),
+                &[],
+                |placeholders| {
+                    format!(
+                        "SELECT id, series_id, season_number, removed_at
+                         FROM media_items
+                         WHERE item_type = 'SEASON'
+                           AND merged_into_item_id IS NULL
+                           AND series_id IN ({placeholders})
+                           AND season_number IS NOT NULL
+                         ORDER BY CASE WHEN removed_at IS NULL THEN 0 ELSE 1 END, id"
+                    )
+                },
+            )
+            .await?
+        {
+            seasons
+                .entry((row.series_id, row.season_number))
+                .or_insert((row.id, row.removed_at.is_some()));
         }
         Ok(seasons)
     }
@@ -647,34 +636,30 @@ impl Database {
         season_ids: &[String],
     ) -> Result<HashMap<(String, i64), Vec<(String, Option<String>, bool)>>, StorageError> {
         let mut episodes = HashMap::<(String, i64), Vec<(String, Option<String>, bool)>>::new();
-        for chunk in season_ids.chunks(super::manifest_path_query_chunk_size(self.backend())) {
-            if chunk.is_empty() {
-                continue;
-            }
-            let placeholders = sql_placeholders(chunk.len());
-            let query = format!(
-                "SELECT id, parent_id, episode_number, identity_key, removed_at
-                 FROM media_items
-                 WHERE item_type = 'EPISODE'
-                   AND merged_into_item_id IS NULL
-                   AND parent_id IN ({placeholders})
-                   AND episode_number IS NOT NULL
-                 ORDER BY CASE WHEN removed_at IS NULL THEN 0 ELSE 1 END, id"
-            );
-            let mut statement = self.query_as::<ExistingEpisodeRow>(sqlx::AssertSqlSafe(query));
-            for season_id in chunk {
-                statement = statement.bind(season_id);
-            }
-            for row in statement
-                .fetch_all(&mut **transaction)
-                .await
-                .map_err(self.sqlx_err())?
-            {
-                episodes
-                    .entry((row.parent_id, row.episode_number))
-                    .or_default()
-                    .push((row.id, row.identity_key, row.removed_at.is_some()));
-            }
+        for row in self
+            .fetch_all_by_chunked_ids_in_transaction::<ExistingEpisodeRow, _>(
+                transaction,
+                season_ids,
+                super::manifest_path_query_chunk_size(self.backend()),
+                &[],
+                |placeholders| {
+                    format!(
+                        "SELECT id, parent_id, episode_number, identity_key, removed_at
+                         FROM media_items
+                         WHERE item_type = 'EPISODE'
+                           AND merged_into_item_id IS NULL
+                           AND parent_id IN ({placeholders})
+                           AND episode_number IS NOT NULL
+                         ORDER BY CASE WHEN removed_at IS NULL THEN 0 ELSE 1 END, id"
+                    )
+                },
+            )
+            .await?
+        {
+            episodes
+                .entry((row.parent_id, row.episode_number))
+                .or_default()
+                .push((row.id, row.identity_key, row.removed_at.is_some()));
         }
         Ok(episodes)
     }

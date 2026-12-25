@@ -837,6 +837,7 @@ mod repository_unit_tests;
 mod sql_adapter;
 
 pub(crate) use catalog_predicates::movie_parent_folder_identity;
+pub(in crate::storage) use catalog_predicates::sql_placeholders;
 #[allow(unused_imports)]
 use catalog_predicates::*;
 #[allow(unused_imports)]
@@ -1185,21 +1186,19 @@ impl Database {
         let mut unique_ids = item_ids.to_vec();
         unique_ids.sort_unstable();
         unique_ids.dedup();
-        for chunk in unique_ids.chunks(BATCH_INSERT_CHUNK_SIZE) {
-            let placeholders = sql_placeholders(chunk.len());
-            let query = format!(
-                "SELECT id FROM media_items
-                 WHERE id IN ({placeholders}) ORDER BY id FOR UPDATE"
-            );
-            let mut statement = self.query(sqlx::AssertSqlSafe(query));
-            for item_id in chunk {
-                statement = statement.bind(item_id);
-            }
-            statement
-                .fetch_all(&mut **transaction)
-                .await
-                .map_err(self.sqlx_err())?;
-        }
+        self.fetch_all_by_chunked_ids_in_transaction::<(String,), _>(
+            transaction,
+            &unique_ids,
+            BATCH_INSERT_CHUNK_SIZE,
+            &[],
+            |placeholders| {
+                format!(
+                    "SELECT id FROM media_items
+                     WHERE id IN ({placeholders}) ORDER BY id FOR UPDATE"
+                )
+            },
+        )
+        .await?;
         Ok(())
     }
 
@@ -1567,11 +1566,11 @@ impl Database {
     /// Call sites read `.map_err(database.sqlx_err())` instead of spelling out the
     /// `StorageError::Sqlx` literal. The returned closure only borrows `self`, so nothing is
     /// allocated up front and the database path is still cloned on the error path alone.
-    pub(super) fn sqlx_err(&self) -> impl Fn(sqlx::Error) -> StorageError + '_ {
+    pub(in crate::storage) fn sqlx_err(&self) -> impl Fn(sqlx::Error) -> StorageError + '_ {
         move |source| self.storage_error(source)
     }
 
-    fn query(
+    pub(in crate::storage) fn query(
         &self,
         sql: impl AdaptSqlText,
     ) -> sqlx::query::Query<'static, sqlx::Any, sqlx::any::AnyArguments> {
@@ -1580,7 +1579,7 @@ impl Database {
         sqlx::query(adapt_sql_for_backend(self.backend, sql))
     }
 
-    fn query_as<O>(
+    pub(in crate::storage) fn query_as<O>(
         &self,
         sql: impl AdaptSqlText,
     ) -> sqlx::query::QueryAs<'static, sqlx::Any, O, sqlx::any::AnyArguments>
@@ -1592,7 +1591,7 @@ impl Database {
         sqlx::query_as(adapt_sql_for_backend(self.backend, sql))
     }
 
-    fn query_scalar<O>(
+    pub(in crate::storage) fn query_scalar<O>(
         &self,
         sql: impl AdaptSqlText,
     ) -> sqlx::query::QueryScalar<'static, sqlx::Any, O, sqlx::any::AnyArguments>

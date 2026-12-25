@@ -2,6 +2,7 @@
 
 use super::catalog::{catalog_stream_columns, catalog_stream_join, catalog_stream_order};
 use super::*;
+use crate::storage::sql_helpers::SqlWhereBuilder;
 
 /// One independent event stream: its own table (and therefore its own id sequence) plus the kind it
 /// carries. Streams never share a sequence, so a consumer's watermark and the "is there a hole"
@@ -671,20 +672,20 @@ impl Database {
         // Mirrors `CATALOG_VISIBLE_PREDICATE`: an item with a source is visible, and so is a
         // series, season, box set or folder without one when a visible child (or collection
         // member) exists. Requiring `has_available_source = 1` alone hid every series.
-        let mut base_conditions = vec![
-            "ci.library_id = ?".to_owned(),
-            "ci.removed_at IS NULL".to_owned(),
-            "ci.merged_into IS NULL".to_owned(),
-        ];
+        let mut base_where_builder = SqlWhereBuilder::new();
+        base_where_builder
+            .push("ci.library_id = ?")
+            .push("ci.removed_at IS NULL")
+            .push("ci.merged_into IS NULL");
         if !item_types.is_empty() {
             let placeholders = sql_placeholders(item_types.len());
-            base_conditions.push(format!("ci.item_type IN ({placeholders})"));
+            base_where_builder.push(format!("ci.item_type IN ({placeholders})"));
         }
         if !excluded_item_types.is_empty() {
             let placeholders = sql_placeholders(excluded_item_types.len());
-            base_conditions.push(format!("ci.item_type NOT IN ({placeholders})"));
+            base_where_builder.push(format!("ci.item_type NOT IN ({placeholders})"));
         }
-        let base_where = base_conditions.join(" AND ");
+        let base_where = base_where_builder.to_predicates();
         let list_query = format!(
             "SELECT ci.item_id FROM catalog_items ci
              WHERE {base_where}

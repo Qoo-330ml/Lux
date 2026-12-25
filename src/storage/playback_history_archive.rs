@@ -13,6 +13,7 @@
 //!   duplicated.
 
 use super::*;
+use crate::storage::sql_helpers::{DEFAULT_SQL_IN_CHUNK_SIZE, PlaybackRepo};
 
 /// Events examined per reconciler pass. Imported history is a handful of rows per playback, so the
 /// pass stays small; whatever does not fit is picked up by the next one.
@@ -234,23 +235,21 @@ impl Database {
         &self,
         ids: &[String],
     ) -> Result<u64, StorageError> {
-        let mut deleted = 0_u64;
-        for chunk in ids.chunks(500) {
-            if chunk.is_empty() {
-                continue;
-            }
-            let placeholders = sql_placeholders(chunk.len());
-            let query = format!("DELETE FROM playback_history_events WHERE id IN ({placeholders})");
-            let mut statement = self.query(sqlx::AssertSqlSafe(query));
-            for id in chunk {
-                statement = statement.bind(id);
-            }
-            deleted += statement
-                .execute(&self.pool)
-                .await
-                .map_err(self.sqlx_err())?
-                .rows_affected();
-        }
-        Ok(deleted)
+        self.playback_repo()
+            .delete_playback_history_events(ids)
+            .await
+    }
+}
+
+impl PlaybackRepo<'_> {
+    pub(crate) async fn delete_playback_history_events(
+        &self,
+        ids: &[String],
+    ) -> Result<u64, StorageError> {
+        self.db
+            .execute_by_chunked_ids(ids, DEFAULT_SQL_IN_CHUNK_SIZE, &[], &[], |placeholders| {
+                format!("DELETE FROM playback_history_events WHERE id IN ({placeholders})")
+            })
+            .await
     }
 }

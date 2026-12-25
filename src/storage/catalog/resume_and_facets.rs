@@ -1,4 +1,5 @@
 use super::*;
+use crate::storage::sql_helpers::{CatalogRepo, DEFAULT_SQL_IN_CHUNK_SIZE};
 
 impl Database {
     pub(crate) async fn list_home_resume_items_with_total(
@@ -1415,52 +1416,46 @@ impl Database {
         } else {
             "0"
         };
-        for item_ids in item_ids.chunks(500) {
-            if item_ids.is_empty() {
-                continue;
-            }
-            let placeholders = sql_placeholders(item_ids.len());
-            let query = format!(
-                "SELECT mi.id AS item_id, mi.premiere_date, mi.last_air_date,
-                        mi.status, mi.original_language, mi.provider_ids_json,
-                        (SELECT series.title
-                         FROM media_items series
-                         WHERE series.id = CASE
-                             WHEN mi.item_type = 'SEASON' THEN mi.parent_id
-                             ELSE mi.series_id
-                         END
-                           AND series.removed_at IS NULL) AS series_name,
-                        (SELECT COUNT(*) FROM media_items child
-                         WHERE child.parent_id = mi.id AND child.item_type = 'SEASON'
-                           AND child.removed_at IS NULL) AS season_count,
-                        {episode_count_expr} AS episode_count
-                 FROM media_items mi
-                 JOIN libraries l ON l.id = mi.library_id AND l.is_enabled = 1
-                 WHERE mi.id IN ({placeholders}) AND mi.removed_at IS NULL"
+        let batch = self
+            .fetch_all_by_chunked_ids::<CatalogDetailRow, _>(
+                item_ids,
+                DEFAULT_SQL_IN_CHUNK_SIZE,
+                |placeholders| {
+                    format!(
+                        "SELECT mi.id AS item_id, mi.premiere_date, mi.last_air_date,
+                                mi.status, mi.original_language, mi.provider_ids_json,
+                                (SELECT series.title
+                                 FROM media_items series
+                                 WHERE series.id = CASE
+                                     WHEN mi.item_type = 'SEASON' THEN mi.parent_id
+                                     ELSE mi.series_id
+                                 END
+                                   AND series.removed_at IS NULL) AS series_name,
+                                (SELECT COUNT(*) FROM media_items child
+                                 WHERE child.parent_id = mi.id AND child.item_type = 'SEASON'
+                                   AND child.removed_at IS NULL) AS season_count,
+                                {episode_count_expr} AS episode_count
+                         FROM media_items mi
+                         JOIN libraries l ON l.id = mi.library_id AND l.is_enabled = 1
+                         WHERE mi.id IN ({placeholders}) AND mi.removed_at IS NULL"
+                    )
+                },
+            )
+            .await?;
+        for row in batch {
+            details.insert(
+                row.item_id,
+                StoredCatalogDetail {
+                    premiere_date: row.premiere_date,
+                    last_air_date: row.last_air_date,
+                    status: row.status,
+                    original_language: row.original_language,
+                    provider_ids_json: row.provider_ids_json,
+                    series_name: row.series_name,
+                    season_count: row.season_count,
+                    episode_count: row.episode_count,
+                },
             );
-            let mut statement = self.query_as::<CatalogDetailRow>(sqlx::AssertSqlSafe(query));
-            for item_id in item_ids {
-                statement = statement.bind(item_id);
-            }
-            let batch = statement
-                .fetch_all(&self.pool)
-                .await
-                .map_err(self.sqlx_err())?;
-            for row in batch {
-                details.insert(
-                    row.item_id,
-                    StoredCatalogDetail {
-                        premiere_date: row.premiere_date,
-                        last_air_date: row.last_air_date,
-                        status: row.status,
-                        original_language: row.original_language,
-                        provider_ids_json: row.provider_ids_json,
-                        series_name: row.series_name,
-                        season_count: row.season_count,
-                        episode_count: row.episode_count,
-                    },
-                );
-            }
         }
         Ok(details)
     }
@@ -1469,71 +1464,9 @@ impl Database {
         &self,
         source_ids: &[String],
     ) -> Result<HashMap<String, Vec<StoredMediaChapter>>, StorageError> {
-        let mut chapters = HashMap::<String, Vec<StoredMediaChapter>>::new();
-        for source_ids in source_ids.chunks(500) {
-            if source_ids.is_empty() {
-                continue;
-            }
-            let placeholders = sql_placeholders(source_ids.len());
-            let query = format!(
-                "SELECT mc.media_source_id, mc.start_position_ticks, mc.name, mc.marker_type, mc.chapter_index
-                 FROM media_chapters mc
-                 JOIN media_sources ms ON ms.id = mc.media_source_id
-                 JOIN media_items mi ON mi.id = ms.item_id
-                 JOIN libraries l ON l.id = mi.library_id
-                 WHERE mc.media_source_id IN ({placeholders})
-                   AND mi.item_type = 'EPISODE'
-                   AND l.chapter_source_id = mc.provider_id
-                 ORDER BY media_source_id, start_position_ticks,
-                          CASE marker_type
-                              WHEN 'INTRO_START' THEN 0
-                              WHEN 'INTRO_END' THEN 1
-                              WHEN 'CREDITS_START' THEN 2
-                              ELSE 99
-                          END,
-                          chapter_index, mc.id"
-            );
-            let mut statement = self.query_as::<StoredMediaChapter>(sqlx::AssertSqlSafe(query));
-            for source_id in source_ids {
-                statement = statement.bind(source_id);
-            }
-            let rows = statement
-                .fetch_all(&self.pool)
-                .await
-                .map_err(self.sqlx_err())?;
-            for chapter in rows {
-                chapters
-                    .entry(chapter.source_id.clone())
-                    .or_default()
-                    .push(chapter);
-            }
-        }
-        for source_ids in source_ids.chunks(500) {
-            if source_ids.is_empty() {
-                continue;
-            }
-            let placeholders = sql_placeholders(source_ids.len());
-            let query = format!(
-                "SELECT media_source_id, start_position_ticks, name, chapter_index
-                 FROM media_info_chapters WHERE media_source_id IN ({placeholders})
-                 ORDER BY media_source_id, start_position_ticks, chapter_index, id"
-            );
-            let mut statement = self.query_as::<MediaInfoChapterRow>(sqlx::AssertSqlSafe(query));
-            for source_id in source_ids {
-                statement = statement.bind(source_id);
-            }
-            let rows = statement
-                .fetch_all(&self.pool)
-                .await
-                .map_err(self.sqlx_err())?;
-            for row in rows {
-                chapters
-                    .entry(row.media_source_id.clone())
-                    .or_default()
-                    .push(StoredMediaChapter::from(row));
-            }
-        }
-        Ok(chapters)
+        self.catalog_repo()
+            .list_media_chapters_by_source_ids(source_ids)
+            .await
     }
 
     pub(super) async fn fetch_catalog_rows(
@@ -1584,5 +1517,68 @@ impl Database {
             rows.push(StoredCatalogRow::from(row));
         }
         Ok((rows, total))
+    }
+}
+
+impl CatalogRepo<'_> {
+    pub(crate) async fn list_media_chapters_by_source_ids(
+        &self,
+        source_ids: &[String],
+    ) -> Result<HashMap<String, Vec<StoredMediaChapter>>, StorageError> {
+        let mut chapters = HashMap::<String, Vec<StoredMediaChapter>>::new();
+        for chapter in self
+            .db
+            .fetch_all_by_chunked_ids::<StoredMediaChapter, _>(
+                source_ids,
+                DEFAULT_SQL_IN_CHUNK_SIZE,
+                |placeholders| {
+                    format!(
+                        "SELECT mc.media_source_id, mc.start_position_ticks, mc.name, mc.marker_type, mc.chapter_index
+                         FROM media_chapters mc
+                         JOIN media_sources ms ON ms.id = mc.media_source_id
+                         JOIN media_items mi ON mi.id = ms.item_id
+                         JOIN libraries l ON l.id = mi.library_id
+                         WHERE mc.media_source_id IN ({placeholders})
+                           AND mi.item_type = 'EPISODE'
+                           AND l.chapter_source_id = mc.provider_id
+                         ORDER BY media_source_id, start_position_ticks,
+                                  CASE marker_type
+                                      WHEN 'INTRO_START' THEN 0
+                                      WHEN 'INTRO_END' THEN 1
+                                      WHEN 'CREDITS_START' THEN 2
+                                      ELSE 99
+                                  END,
+                                  chapter_index, mc.id"
+                    )
+                },
+            )
+            .await?
+        {
+            chapters
+                .entry(chapter.source_id.clone())
+                .or_default()
+                .push(chapter);
+        }
+        for row in self
+            .db
+            .fetch_all_by_chunked_ids::<MediaInfoChapterRow, _>(
+                source_ids,
+                DEFAULT_SQL_IN_CHUNK_SIZE,
+                |placeholders| {
+                    format!(
+                        "SELECT media_source_id, start_position_ticks, name, chapter_index
+                         FROM media_info_chapters WHERE media_source_id IN ({placeholders})
+                         ORDER BY media_source_id, start_position_ticks, chapter_index, id"
+                    )
+                },
+            )
+            .await?
+        {
+            chapters
+                .entry(row.media_source_id.clone())
+                .or_default()
+                .push(StoredMediaChapter::from(row));
+        }
+        Ok(chapters)
     }
 }

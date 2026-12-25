@@ -1,6 +1,7 @@
 pub(crate) const MAX_MEDIA_SOURCE_DELETE_BATCH_SIZE: usize = 250;
 
 use super::*;
+use crate::storage::sql_helpers::DEFAULT_SQL_IN_CHUNK_SIZE;
 
 impl Database {
     pub(crate) async fn restore_media_item(&self, item_id: &str) -> Result<(), StorageError> {
@@ -213,44 +214,39 @@ impl Database {
         transaction: &mut sqlx::Transaction<'_, Any>,
         entry_ids: &[String],
     ) -> Result<u64, StorageError> {
-        let mut restored = 0_u64;
-        for chunk in entry_ids.chunks(500) {
-            if chunk.is_empty() {
-                continue;
-            }
-            let placeholders = sql_placeholders(chunk.len());
-            let query = format!(
-                "WITH source_items(item_id) AS (
-                     SELECT item_id
-                     FROM media_sources
-                     WHERE filesystem_entry_id IN ({placeholders})
-                 ),
-                 items_to_restore(item_id) AS (
-                     SELECT item_id FROM source_items
-                     UNION
-                     SELECT parent_id
-                     FROM media_items
-                     WHERE id IN (SELECT item_id FROM source_items)
-                     UNION
-                     SELECT series_id
-                     FROM media_items
-                     WHERE id IN (SELECT item_id FROM source_items)
-                 )
-                 UPDATE media_items
-                 SET removed_at = NULL, updated_at = unixepoch()
-                 WHERE removed_at IS NOT NULL
-                   AND id IN (SELECT item_id FROM items_to_restore)"
-            );
-            let mut statement = self.query(sqlx::AssertSqlSafe(query));
-            for entry_id in chunk {
-                statement = statement.bind(entry_id);
-            }
-            restored += statement
-                .execute(&mut **transaction)
-                .await
-                .map_err(self.sqlx_err())?
-                .rows_affected();
-        }
+        let restored = self
+            .execute_by_chunked_ids_in_transaction(
+                transaction,
+                entry_ids,
+                DEFAULT_SQL_IN_CHUNK_SIZE,
+                &[],
+                &[],
+                |placeholders| {
+                    format!(
+                        "WITH source_items(item_id) AS (
+                             SELECT item_id
+                             FROM media_sources
+                             WHERE filesystem_entry_id IN ({placeholders})
+                         ),
+                         items_to_restore(item_id) AS (
+                             SELECT item_id FROM source_items
+                             UNION
+                             SELECT parent_id
+                             FROM media_items
+                             WHERE id IN (SELECT item_id FROM source_items)
+                             UNION
+                             SELECT series_id
+                             FROM media_items
+                             WHERE id IN (SELECT item_id FROM source_items)
+                         )
+                         UPDATE media_items
+                         SET removed_at = NULL, updated_at = unixepoch()
+                         WHERE removed_at IS NOT NULL
+                           AND id IN (SELECT item_id FROM items_to_restore)"
+                    )
+                },
+            )
+            .await?;
         if restored > 0 {
             // Items became visible again, so their derived rows (read model, search index,
             // collection membership) are stale. The signal is sent from the one place every scan

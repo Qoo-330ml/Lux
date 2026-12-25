@@ -421,24 +421,20 @@ impl Database {
         let collection_id = row.id;
         let library_id = row.library_id;
         let title = row.title;
-        for chunk in item_ids.chunks(EMBY_COLLECTION_MEMBER_DELETE_BATCH_SIZE) {
-            if chunk.is_empty() {
-                continue;
-            }
-            let placeholders = sql_placeholders(chunk.len());
-            let query = format!(
-                "DELETE FROM collection_items
-                 WHERE collection_id = ? AND item_id IN ({placeholders})"
-            );
-            let mut statement = self.query(sqlx::AssertSqlSafe(query)).bind(&collection_id);
-            for item_id in chunk {
-                statement = statement.bind(item_id);
-            }
-            statement
-                .execute(&mut *transaction)
-                .await
-                .map_err(self.sqlx_err())?;
-        }
+        self.execute_by_chunked_ids_in_transaction(
+            &mut transaction,
+            item_ids,
+            EMBY_COLLECTION_MEMBER_DELETE_BATCH_SIZE,
+            &[collection_id.as_str()],
+            &[],
+            |placeholders| {
+                format!(
+                    "DELETE FROM collection_items
+                     WHERE collection_id = ? AND item_id IN ({placeholders})"
+                )
+            },
+        )
+        .await?;
         transaction.commit().await.map_err(self.sqlx_err())?;
         Ok(Some(StoredEmbyCollection {
             collection_item_id: collection_item_id.to_owned(),

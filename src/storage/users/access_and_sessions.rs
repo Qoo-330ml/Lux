@@ -1,5 +1,6 @@
 use super::*;
 use crate::storage::NewUserActivityEvent;
+use crate::storage::sql_helpers::{DEFAULT_SQL_IN_CHUNK_SIZE, SqlWhereBuilder};
 
 impl Database {
     pub(crate) async fn insert_user_activity_event(
@@ -444,17 +445,13 @@ impl Database {
             .event_type
             .map(str::trim)
             .filter(|event_type| !event_type.is_empty());
-        let mut conditions = vec!["user_id = ?"];
-        if event_type.is_some() {
-            conditions.push("event_type = ?");
-        }
-        if query.from_at.is_some() {
-            conditions.push("occurred_at >= ?");
-        }
-        if query.to_at.is_some() {
-            conditions.push("occurred_at <= ?");
-        }
-        let where_clause = format!(" WHERE {}", conditions.join(" AND "));
+        let mut where_builder = SqlWhereBuilder::new();
+        where_builder
+            .push("user_id = ?")
+            .push_if(event_type.is_some(), "event_type = ?")
+            .push_if(query.from_at.is_some(), "occurred_at >= ?")
+            .push_if(query.to_at.is_some(), "occurred_at <= ?");
+        let where_clause = where_builder.to_where_clause();
 
         let count_sql =
             format!("SELECT COUNT(*) AS total_count FROM user_activity_events{where_clause}");
@@ -617,31 +614,25 @@ impl Database {
     ) -> Result<HashMap<String, String>, StorageError> {
         let user_ids = user_ids
             .iter()
+            .map(String::as_str)
             .collect::<HashSet<_>>()
             .into_iter()
             .collect::<Vec<_>>();
-        let mut usernames = HashMap::with_capacity(user_ids.len());
-        for chunk in user_ids.chunks(500) {
-            if chunk.is_empty() {
-                continue;
-            }
-            let placeholders = sql_placeholders(chunk.len());
-            let query =
-                format!("SELECT id, username_normalized FROM users WHERE id IN ({placeholders})");
-            let mut statement = self.query_as::<UserIdUsernameRow>(sqlx::AssertSqlSafe(query));
-            for user_id in chunk {
-                statement = statement.bind(user_id.as_str());
-            }
-            let rows = statement
-                .fetch_all(&self.pool)
-                .await
-                .map_err(self.sqlx_err())?;
-            usernames.extend(
-                rows.into_iter()
-                    .map(|row| (row.id, row.username_normalized)),
-            );
-        }
-        Ok(usernames)
+        let rows = self
+            .fetch_all_by_chunked_ids::<UserIdUsernameRow, _>(
+                &user_ids,
+                DEFAULT_SQL_IN_CHUNK_SIZE,
+                |placeholders| {
+                    format!(
+                        "SELECT id, username_normalized FROM users WHERE id IN ({placeholders})"
+                    )
+                },
+            )
+            .await?;
+        Ok(rows
+            .into_iter()
+            .map(|row| (row.id, row.username_normalized))
+            .collect())
     }
 
     /// Resolves an Emby access token to its user and its device identity in one JOIN.
@@ -1149,81 +1140,72 @@ impl Database {
         user_ids: &[String],
     ) -> Result<std::collections::HashMap<String, UserAccessSnapshot>, StorageError> {
         let mut snapshots = std::collections::HashMap::new();
-        for chunk in user_ids.chunks(200) {
-            let placeholders = sql_placeholders(chunk.len());
-            let mode_query =
-                format!("SELECT id, library_access_mode FROM users WHERE id IN ({placeholders})");
-            let mut mode_statement =
-                self.query_as::<UserLibraryAccessModeRow>(sqlx::AssertSqlSafe(mode_query));
-            for user_id in chunk {
-                mode_statement = mode_statement.bind(user_id);
-            }
-            for row in mode_statement
-                .fetch_all(&self.pool)
-                .await
-                .map_err(self.sqlx_err())?
-            {
-                snapshots.insert(
-                    row.id,
-                    UserAccessSnapshot {
-                        library_access_mode: row
-                            .library_access_mode
-                            .unwrap_or_else(|| "ALL".to_owned()),
-                        library_ids: Vec::new(),
-                        restrictions: None,
-                    },
-                );
-            }
-
-            let access_query = format!(
-                "SELECT user_id, library_id FROM user_library_access
-                 WHERE user_id IN ({placeholders}) AND can_view = 1
-                 ORDER BY user_id, library_id"
+        for row in self
+            .fetch_all_by_chunked_ids::<UserLibraryAccessModeRow, _>(
+                user_ids,
+                200,
+                |placeholders| {
+                    format!(
+                        "SELECT id, library_access_mode FROM users WHERE id IN ({placeholders})"
+                    )
+                },
+            )
+            .await?
+        {
+            snapshots.insert(
+                row.id,
+                UserAccessSnapshot {
+                    library_access_mode: row
+                        .library_access_mode
+                        .unwrap_or_else(|| "ALL".to_owned()),
+                    library_ids: Vec::new(),
+                    restrictions: None,
+                },
             );
-            let mut access_statement =
-                self.query_as::<UserLibraryAccessRow>(sqlx::AssertSqlSafe(access_query));
-            for user_id in chunk {
-                access_statement = access_statement.bind(user_id);
-            }
-            for row in access_statement
-                .fetch_all(&self.pool)
-                .await
-                .map_err(self.sqlx_err())?
-            {
-                if let Some(snapshot) = snapshots.get_mut(&row.user_id) {
-                    snapshot.library_ids.push(row.library_id);
-                }
-            }
+        }
 
-            let restriction_query = format!(
-                "SELECT restrictions.user_id, restrictions.rating_system,
-                        restrictions.maximum_rating, restrictions.allow_unrated,
-                        restrictions.version, restrictions.updated_at,
-                        tags.tag_kind, tags.tag
-                 FROM user_content_restrictions restrictions
-                 LEFT JOIN user_content_restriction_tags tags
-                   ON tags.user_id = restrictions.user_id
-                 WHERE restrictions.user_id IN ({placeholders})
-                 ORDER BY restrictions.user_id, tags.tag_kind, tags.tag"
-            );
-            let mut restriction_statement = self
-                .query_as::<UserContentRestrictionTagRow>(sqlx::AssertSqlSafe(restriction_query));
-            for user_id in chunk {
-                restriction_statement = restriction_statement.bind(user_id);
+        for row in self
+            .fetch_all_by_chunked_ids::<UserLibraryAccessRow, _>(user_ids, 200, |placeholders| {
+                format!(
+                    "SELECT user_id, library_id FROM user_library_access
+                     WHERE user_id IN ({placeholders}) AND can_view = 1
+                     ORDER BY user_id, library_id"
+                )
+            })
+            .await?
+        {
+            if let Some(snapshot) = snapshots.get_mut(&row.user_id) {
+                snapshot.library_ids.push(row.library_id);
             }
-            let mut restrictions_by_user =
-                std::collections::HashMap::<String, UserContentRestrictions>::new();
-            for row in restriction_statement
-                .fetch_all(&self.pool)
-                .await
-                .map_err(self.sqlx_err())?
-            {
-                row.merge_into(&mut restrictions_by_user)?;
-            }
-            for (user_id, restrictions) in restrictions_by_user {
-                if let Some(snapshot) = snapshots.get_mut(&user_id) {
-                    snapshot.restrictions = Some(restrictions);
-                }
+        }
+
+        let mut restrictions_by_user =
+            std::collections::HashMap::<String, UserContentRestrictions>::new();
+        for row in self
+            .fetch_all_by_chunked_ids::<UserContentRestrictionTagRow, _>(
+                user_ids,
+                200,
+                |placeholders| {
+                    format!(
+                        "SELECT restrictions.user_id, restrictions.rating_system,
+                                restrictions.maximum_rating, restrictions.allow_unrated,
+                                restrictions.version, restrictions.updated_at,
+                                tags.tag_kind, tags.tag
+                         FROM user_content_restrictions restrictions
+                         LEFT JOIN user_content_restriction_tags tags
+                           ON tags.user_id = restrictions.user_id
+                         WHERE restrictions.user_id IN ({placeholders})
+                         ORDER BY restrictions.user_id, tags.tag_kind, tags.tag"
+                    )
+                },
+            )
+            .await?
+        {
+            row.merge_into(&mut restrictions_by_user)?;
+        }
+        for (user_id, restrictions) in restrictions_by_user {
+            if let Some(snapshot) = snapshots.get_mut(&user_id) {
+                snapshot.restrictions = Some(restrictions);
             }
         }
         Ok(snapshots)

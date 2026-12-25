@@ -1,4 +1,5 @@
 use super::*;
+use crate::storage::sql_helpers::{DEFAULT_SQL_IN_CHUNK_SIZE, LibrariesRepo};
 
 /// Row of `person_index_item_state_matches_snapshot`: the snapshot marker recorded for one
 /// person index item.
@@ -263,39 +264,9 @@ impl Database {
         &self,
         library_ids: &[String],
     ) -> Result<HashMap<String, Vec<StoredLibraryScraper>>, StorageError> {
-        if library_ids.is_empty() {
-            return Ok(HashMap::new());
-        }
-        let mut scrapers = HashMap::<String, Vec<StoredLibraryScraper>>::new();
-        for library_ids in library_ids.chunks(500) {
-            let placeholders = sql_placeholders(library_ids.len());
-            let query = format!(
-                "SELECT library_id, scraper_id, position, role
-                 FROM library_scrapers
-                 WHERE library_id IN ({placeholders})
-                 ORDER BY library_id, position"
-            );
-            let mut statement =
-                self.query_as::<LibraryScraperByLibraryRow>(sqlx::AssertSqlSafe(query));
-            for library_id in library_ids {
-                statement = statement.bind(library_id);
-            }
-            let rows = statement
-                .fetch_all(&self.pool)
-                .await
-                .map_err(self.sqlx_err())?;
-            for row in rows {
-                scrapers
-                    .entry(row.library_id)
-                    .or_default()
-                    .push(StoredLibraryScraper {
-                        scraper_id: row.scraper_id,
-                        position: row.position,
-                        role: row.role,
-                    });
-            }
-        }
-        Ok(scrapers)
+        self.libraries_repo()
+            .list_library_scrapers_by_library_ids(library_ids)
+            .await
     }
 
     pub(crate) async fn list_libraries(&self) -> Result<Vec<StoredLibrary>, StorageError> {
@@ -396,29 +367,9 @@ impl Database {
         plugin_id: &str,
         library_ids: &[String],
     ) -> Result<(), StorageError> {
-        if library_ids.is_empty() {
-            return Ok(());
-        }
-        let mut transaction = self.pool.begin().await.map_err(self.sqlx_err())?;
-        for chunk in library_ids.chunks(100) {
-            let placeholders = sql_placeholders(chunk.len());
-            let mut query = self.query(sqlx::AssertSqlSafe(format!(
-                "UPDATE libraries
-                 SET chapter_source_id = ?, updated_at = unixepoch()
-                 WHERE kind <> 'MOVIE'
-                   AND chapter_source_id IS NULL
-                   AND id IN ({placeholders})"
-            )));
-            query = query.bind(plugin_id);
-            for library_id in chunk {
-                query = query.bind(library_id);
-            }
-            query
-                .execute(&mut *transaction)
-                .await
-                .map_err(self.sqlx_err())?;
-        }
-        transaction.commit().await.map_err(self.sqlx_err())
+        self.libraries_repo()
+            .assign_chapter_source_to_unassigned_libraries(plugin_id, library_ids)
+            .await
     }
 
     pub(crate) async fn register_auto_library_cover_task(
@@ -1073,6 +1024,71 @@ impl Database {
         .await
         .map(|result| result.rows_affected() == 1)
         .map_err(self.sqlx_err())
+    }
+}
+
+impl LibrariesRepo<'_> {
+    pub(crate) async fn list_library_scrapers_by_library_ids(
+        &self,
+        library_ids: &[String],
+    ) -> Result<HashMap<String, Vec<StoredLibraryScraper>>, StorageError> {
+        let mut scrapers = HashMap::<String, Vec<StoredLibraryScraper>>::new();
+        for row in self
+            .db
+            .fetch_all_by_chunked_ids::<LibraryScraperByLibraryRow, _>(
+                library_ids,
+                DEFAULT_SQL_IN_CHUNK_SIZE,
+                |placeholders| {
+                    format!(
+                        "SELECT library_id, scraper_id, position, role
+                         FROM library_scrapers
+                         WHERE library_id IN ({placeholders})
+                         ORDER BY library_id, position"
+                    )
+                },
+            )
+            .await?
+        {
+            scrapers
+                .entry(row.library_id)
+                .or_default()
+                .push(StoredLibraryScraper {
+                    scraper_id: row.scraper_id,
+                    position: row.position,
+                    role: row.role,
+                });
+        }
+        Ok(scrapers)
+    }
+
+    pub(crate) async fn assign_chapter_source_to_unassigned_libraries(
+        &self,
+        plugin_id: &str,
+        library_ids: &[String],
+    ) -> Result<(), StorageError> {
+        if library_ids.is_empty() {
+            return Ok(());
+        }
+        let mut transaction = self.db.pool.begin().await.map_err(self.db.sqlx_err())?;
+        self.db
+            .execute_by_chunked_ids_in_transaction(
+                &mut transaction,
+                library_ids,
+                100,
+                &[plugin_id],
+                &[],
+                |placeholders| {
+                    format!(
+                        "UPDATE libraries
+                         SET chapter_source_id = ?, updated_at = unixepoch()
+                         WHERE kind <> 'MOVIE'
+                           AND chapter_source_id IS NULL
+                           AND id IN ({placeholders})"
+                    )
+                },
+            )
+            .await?;
+        transaction.commit().await.map_err(self.db.sqlx_err())
     }
 }
 

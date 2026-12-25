@@ -1,5 +1,6 @@
 use super::*;
 use crate::storage::repository::{stored_admin_user_list_item, stored_user};
+use crate::storage::sql_helpers::{DEFAULT_SQL_IN_CHUNK_SIZE, SqlWhereBuilder, UsersRepo};
 use crate::storage::{
     ApplyUserPermissionPreset, NewStoredUserPermissions, StoredEmbyLoginSessionSummary,
     UserPermissionCopyGroups, UserPermissionCopyResult, UserPermissionCopySnapshot,
@@ -606,31 +607,9 @@ impl Database {
         &self,
         user_ids: &[String],
     ) -> Result<HashMap<String, StoredUserPermissionPresetSource>, StorageError> {
-        if user_ids.is_empty() {
-            return Ok(HashMap::new());
-        }
-
-        let mut sources = HashMap::with_capacity(user_ids.len());
-        for user_ids in user_ids.chunks(500) {
-            let placeholders = sql_placeholders(user_ids.len());
-            let query = format!(
-                "SELECT user_id, preset_id, preset_name, preset_version, applied_at
-                 FROM user_permission_preset_sources WHERE user_id IN ({placeholders})"
-            );
-            let mut statement =
-                self.query_as::<UserPermissionPresetSourceRow>(sqlx::AssertSqlSafe(query));
-            for user_id in user_ids {
-                statement = statement.bind(user_id);
-            }
-            for row in statement
-                .fetch_all(&self.pool)
-                .await
-                .map_err(self.sqlx_err())?
-            {
-                sources.insert(row.user_id.clone(), row.into_source());
-            }
-        }
-        Ok(sources)
+        self.users_repo()
+            .user_permission_preset_sources(user_ids)
+            .await
     }
 
     pub(crate) async fn has_users(&self) -> Result<bool, StorageError> {
@@ -863,42 +842,27 @@ impl Database {
         &self,
         usernames: &[String],
     ) -> Result<Vec<StoredUser>, StorageError> {
-        if usernames.is_empty() {
-            return Ok(Vec::new());
-        }
-        let mut users = Vec::new();
-        for chunk in usernames.chunks(BATCH_INSERT_CHUNK_SIZE) {
-            let placeholders = sql_placeholders(chunk.len());
-            let query = format!(
+        self.fetch_rows_by_chunked_ids(usernames, BATCH_INSERT_CHUNK_SIZE, &[], |placeholders| {
+            format!(
                 "SELECT id, username_normalized, display_name, password_hash,
-                        has_password,
-                        is_disabled, is_admin, can_manage_server,
-                        can_remote_access, can_download, email, email_verified_at,
-                        deleted_at, deletion_purge_at, last_login_at,
-                        COALESCE(
-                            (SELECT MAX(COALESCE(at.last_seen_at, at.created_at))
-                             FROM access_tokens at WHERE at.user_id = users.id),
-                            last_login_at
-                        ) AS last_activity_at
-                 FROM users WHERE username_normalized IN ({placeholders})
-                 ORDER BY username_normalized"
-            );
-            let mut query = self.query(sqlx::AssertSqlSafe(query));
-            for username in chunk {
-                query = query.bind(username);
-            }
-            users.extend(
-                query
-                    .fetch_all(&self.pool)
-                    .await
-                    .map_err(self.sqlx_err())?
-                    .into_iter()
-                    .map(stored_user)
-                    .collect::<Result<Vec<_>, _>>()
-                    .map_err(self.sqlx_err())?,
-            );
-        }
-        Ok(users)
+                            has_password,
+                            is_disabled, is_admin, can_manage_server,
+                            can_remote_access, can_download, email, email_verified_at,
+                            deleted_at, deletion_purge_at, last_login_at,
+                            COALESCE(
+                                (SELECT MAX(COALESCE(at.last_seen_at, at.created_at))
+                                 FROM access_tokens at WHERE at.user_id = users.id),
+                                last_login_at
+                            ) AS last_activity_at
+                     FROM users WHERE username_normalized IN ({placeholders})
+                     ORDER BY username_normalized"
+            )
+        })
+        .await?
+        .into_iter()
+        .map(stored_user)
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(self.sqlx_err())
     }
 
     pub(crate) async fn user_exists(&self, user_id: &str) -> Result<bool, StorageError> {
@@ -943,17 +907,16 @@ impl Database {
                 .replace('_', "!_");
             format!("%{escaped}%")
         });
-        let where_clause = if search_pattern.is_some() {
-            format!(
-                "{status_clause} AND (
-                    LOWER(username_normalized) LIKE ? ESCAPE '!'
-                    OR LOWER(display_name) LIKE ? ESCAPE '!'
-                    OR LOWER(COALESCE(email, '')) LIKE ? ESCAPE '!'
-                )"
-            )
-        } else {
-            status_clause.to_owned()
-        };
+        let mut where_builder = SqlWhereBuilder::new();
+        where_builder.push(status_clause).push_if(
+            search_pattern.is_some(),
+            "(
+                LOWER(username_normalized) LIKE ? ESCAPE '!'
+                OR LOWER(display_name) LIKE ? ESCAPE '!'
+                OR LOWER(COALESCE(email, '')) LIKE ? ESCAPE '!'
+            )",
+        );
+        let where_clause = where_builder.to_predicates();
         let count_query = format!("SELECT COUNT(*) FROM users WHERE {where_clause}");
         let mut count_statement = self.query_scalar::<i64>(sqlx::AssertSqlSafe(count_query));
         if let Some(search_pattern) = search_pattern.as_deref() {
@@ -1038,32 +1001,9 @@ impl Database {
         &self,
         user_ids: &[String],
     ) -> Result<HashMap<String, String>, StorageError> {
-        if user_ids.is_empty() {
-            return Ok(HashMap::new());
-        }
-        let unique_user_ids = user_ids
-            .iter()
-            .cloned()
-            .collect::<HashSet<_>>()
-            .into_iter()
-            .collect::<Vec<_>>();
-        let mut display_names = HashMap::with_capacity(unique_user_ids.len());
-        for user_ids in unique_user_ids.chunks(500) {
-            let placeholders = sql_placeholders(user_ids.len());
-            let query = format!("SELECT id, display_name FROM users WHERE id IN ({placeholders})");
-            let mut statement = self.query_as::<UserDisplayNameRow>(sqlx::AssertSqlSafe(query));
-            for user_id in user_ids {
-                statement = statement.bind(user_id);
-            }
-            for row in statement
-                .fetch_all(&self.pool)
-                .await
-                .map_err(self.sqlx_err())?
-            {
-                display_names.insert(row.id, row.display_name);
-            }
-        }
-        Ok(display_names)
+        self.users_repo()
+            .list_user_display_names_by_ids(user_ids)
+            .await
     }
 
     async fn list_users_with_disabled(
@@ -1118,18 +1058,14 @@ impl Database {
         offset: i64,
         limit: i64,
     ) -> Result<(Vec<StoredUser>, i64), StorageError> {
-        let mut conditions = Vec::new();
-        if is_disabled.is_some() {
-            conditions.push("is_disabled = ?");
-        }
-        if name_starts_with_or_greater.is_some() {
-            conditions.push("username_normalized >= ?");
-        }
-        let where_clause = if conditions.is_empty() {
-            String::new()
-        } else {
-            format!(" WHERE {}", conditions.join(" AND "))
-        };
+        let mut where_builder = SqlWhereBuilder::new();
+        where_builder
+            .push_if(is_disabled.is_some(), "is_disabled = ?")
+            .push_if(
+                name_starts_with_or_greater.is_some(),
+                "username_normalized >= ?",
+            );
+        let where_clause = where_builder.to_where_clause();
         let direction = if descending { "DESC" } else { "ASC" };
         let query = format!(
             "SELECT id, username_normalized, display_name, password_hash,
@@ -1783,3 +1719,56 @@ mod access_and_sessions;
 mod preferences_and_restrictions;
 #[cfg(test)]
 mod users_tests;
+
+impl UsersRepo<'_> {
+    pub(crate) async fn user_permission_preset_sources(
+        &self,
+        user_ids: &[String],
+    ) -> Result<HashMap<String, StoredUserPermissionPresetSource>, StorageError> {
+        let mut sources = HashMap::with_capacity(user_ids.len());
+        for row in self
+            .db
+            .fetch_all_by_chunked_ids::<UserPermissionPresetSourceRow, _>(
+                user_ids,
+                DEFAULT_SQL_IN_CHUNK_SIZE,
+                |placeholders| {
+                    format!(
+                        "SELECT user_id, preset_id, preset_name, preset_version, applied_at
+                         FROM user_permission_preset_sources WHERE user_id IN ({placeholders})"
+                    )
+                },
+            )
+            .await?
+        {
+            sources.insert(row.user_id.clone(), row.into_source());
+        }
+        Ok(sources)
+    }
+
+    pub(crate) async fn list_user_display_names_by_ids(
+        &self,
+        user_ids: &[String],
+    ) -> Result<HashMap<String, String>, StorageError> {
+        let unique_user_ids = user_ids
+            .iter()
+            .map(String::as_str)
+            .collect::<HashSet<_>>()
+            .into_iter()
+            .collect::<Vec<_>>();
+        let mut display_names = HashMap::with_capacity(unique_user_ids.len());
+        for row in self
+            .db
+            .fetch_all_by_chunked_ids::<UserDisplayNameRow, _>(
+                &unique_user_ids,
+                DEFAULT_SQL_IN_CHUNK_SIZE,
+                |placeholders| {
+                    format!("SELECT id, display_name FROM users WHERE id IN ({placeholders})")
+                },
+            )
+            .await?
+        {
+            display_names.insert(row.id, row.display_name);
+        }
+        Ok(display_names)
+    }
+}

@@ -49,50 +49,45 @@ impl Database {
     ) -> Result<Vec<StoredScanLocalMetadataSource>, StorageError> {
         let mut referenced_directories = Vec::new();
         let mut seen_directories = std::collections::HashSet::new();
-        for entry_ids in filesystem_entry_ids.chunks(SCAN_DML_CHUNK_SIZE) {
-            if entry_ids.is_empty() {
-                continue;
+        let entry_filter = if include_missing_directory_anchors {
+            "entry_kind = 'FILE'"
+        } else {
+            "entry_kind = 'FILE' AND is_missing = 0"
+        };
+        let rows = self
+            .fetch_rows_by_chunked_ids(
+                filesystem_entry_ids,
+                SCAN_DML_CHUNK_SIZE,
+                &[],
+                |placeholders| {
+                    format!(
+                        "SELECT DISTINCT library_root_id, relative_path
+                         FROM filesystem_entries
+                         WHERE id IN ({placeholders}) AND {entry_filter}"
+                    )
+                },
+            )
+            .await?;
+        for row in rows {
+            let library_root_id: String = row.get("library_root_id");
+            let relative_path: String = row.get("relative_path");
+            let directory_path = relative_path
+                .rsplit_once('/')
+                .map_or_else(String::new, |(parent, _)| parent.to_owned());
+            let directory = (library_root_id, directory_path);
+            if seen_directories.insert(directory.clone()) {
+                referenced_directories.push(directory);
             }
-            let placeholders = crate::storage::repository::sql_placeholders(entry_ids.len());
-            let entry_filter = if include_missing_directory_anchors {
-                "entry_kind = 'FILE'"
-            } else {
-                "entry_kind = 'FILE' AND is_missing = 0"
-            };
-            let query = format!(
-                "SELECT DISTINCT library_root_id, relative_path
-                 FROM filesystem_entries
-                 WHERE id IN ({placeholders}) AND {entry_filter}"
-            );
-            let mut statement = self.query(sqlx::AssertSqlSafe(query));
-            for entry_id in entry_ids {
-                statement = statement.bind(entry_id);
-            }
-            let rows = statement
-                .fetch_all(&self.pool)
-                .await
-                .map_err(self.sqlx_err())?;
-            for row in rows {
-                let library_root_id: String = row.get("library_root_id");
-                let relative_path: String = row.get("relative_path");
-                let directory_path = relative_path
+            if include_missing_directory_anchors
+                && is_extrafanart_image_relative_path(&relative_path)
+            {
+                let parent_path = relative_path
                     .rsplit_once('/')
+                    .and_then(|(directory, _)| directory.rsplit_once('/'))
                     .map_or_else(String::new, |(parent, _)| parent.to_owned());
-                let directory = (library_root_id, directory_path);
-                if seen_directories.insert(directory.clone()) {
-                    referenced_directories.push(directory);
-                }
-                if include_missing_directory_anchors
-                    && is_extrafanart_image_relative_path(&relative_path)
-                {
-                    let parent_path = relative_path
-                        .rsplit_once('/')
-                        .and_then(|(directory, _)| directory.rsplit_once('/'))
-                        .map_or_else(String::new, |(parent, _)| parent.to_owned());
-                    let parent_directory = (row.get("library_root_id"), parent_path);
-                    if seen_directories.insert(parent_directory.clone()) {
-                        referenced_directories.push(parent_directory);
-                    }
+                let parent_directory = (row.get("library_root_id"), parent_path);
+                if seen_directories.insert(parent_directory.clone()) {
+                    referenced_directories.push(parent_directory);
                 }
             }
         }
@@ -305,58 +300,52 @@ impl Database {
         item_ids.sort_unstable();
 
         let mut current_item_ids = Vec::with_capacity(item_ids.len());
-        for chunk in item_ids.chunks(SCAN_LOCAL_METADATA_SOURCE_IDENTITY_BATCH_SIZE) {
-            if chunk.is_empty() {
-                continue;
-            }
-            let placeholders = crate::storage::repository::sql_placeholders(chunk.len());
-            let query = format!(
-                "WITH current_sources AS (
-                     SELECT mi.id AS source_item_id, mi.parent_id, mi.series_id,
-                            mi.library_id, preferred.id AS source_id
-                     FROM media_items mi
-                     JOIN media_sources preferred ON preferred.id = (
-                         SELECT candidate.id FROM media_sources candidate
-                         JOIN filesystem_entries candidate_entry
-                           ON candidate_entry.id = candidate.filesystem_entry_id
-                         WHERE candidate.item_id = mi.id AND candidate_entry.is_missing = 0
-                         ORDER BY candidate.is_default DESC, candidate.id
-                         LIMIT 1
-                     )
-                     JOIN filesystem_entries preferred_entry
-                       ON preferred_entry.id = preferred.filesystem_entry_id
-                     JOIN library_roots lr ON lr.id = preferred_entry.library_root_id
-                     WHERE mi.id IN ({placeholders}) AND mi.removed_at IS NULL
-                       AND preferred_entry.is_missing = 0
-                 )
-                 SELECT source_item_id, source_id, source_item_id AS item_id
-                 FROM current_sources
-                 UNION ALL
-                 SELECT current_sources.source_item_id, current_sources.source_id,
-                        related.id AS item_id
-                 FROM current_sources
-                 JOIN media_items related
-                   ON related.id IN (current_sources.parent_id, current_sources.series_id)
-                  AND related.library_id = current_sources.library_id
-                  AND related.removed_at IS NULL
-                  AND related.item_type IN ('SERIES', 'SEASON')"
-            );
-            let mut statement = self.query(sqlx::AssertSqlSafe(query));
-            for item_id in chunk {
-                statement = statement.bind(item_id);
-            }
-            let rows = statement
-                .fetch_all(&self.pool)
-                .await
-                .map_err(self.sqlx_err())?;
-            for row in rows {
-                let source_item_id: String = row.get("source_item_id");
-                let item_id: String = row.get("item_id");
-                let source_id: String = row.get("source_id");
-                if expected_source_by_item.get(source_item_id.as_str()) == Some(&source_id.as_str())
-                {
-                    current_item_ids.push(item_id);
-                }
+        let rows = self
+            .fetch_rows_by_chunked_ids(
+                &item_ids,
+                SCAN_LOCAL_METADATA_SOURCE_IDENTITY_BATCH_SIZE,
+                &[],
+                |placeholders| {
+                    format!(
+                        "WITH current_sources AS (
+                             SELECT mi.id AS source_item_id, mi.parent_id, mi.series_id,
+                                    mi.library_id, preferred.id AS source_id
+                             FROM media_items mi
+                             JOIN media_sources preferred ON preferred.id = (
+                                 SELECT candidate.id FROM media_sources candidate
+                                 JOIN filesystem_entries candidate_entry
+                                   ON candidate_entry.id = candidate.filesystem_entry_id
+                                 WHERE candidate.item_id = mi.id AND candidate_entry.is_missing = 0
+                                 ORDER BY candidate.is_default DESC, candidate.id
+                                 LIMIT 1
+                             )
+                             JOIN filesystem_entries preferred_entry
+                               ON preferred_entry.id = preferred.filesystem_entry_id
+                             JOIN library_roots lr ON lr.id = preferred_entry.library_root_id
+                             WHERE mi.id IN ({placeholders}) AND mi.removed_at IS NULL
+                               AND preferred_entry.is_missing = 0
+                         )
+                         SELECT source_item_id, source_id, source_item_id AS item_id
+                         FROM current_sources
+                         UNION ALL
+                         SELECT current_sources.source_item_id, current_sources.source_id,
+                                related.id AS item_id
+                         FROM current_sources
+                         JOIN media_items related
+                           ON related.id IN (current_sources.parent_id, current_sources.series_id)
+                          AND related.library_id = current_sources.library_id
+                          AND related.removed_at IS NULL
+                          AND related.item_type IN ('SERIES', 'SEASON')"
+                    )
+                },
+            )
+            .await?;
+        for row in rows {
+            let source_item_id: String = row.get("source_item_id");
+            let item_id: String = row.get("item_id");
+            let source_id: String = row.get("source_id");
+            if expected_source_by_item.get(source_item_id.as_str()) == Some(&source_id.as_str()) {
+                current_item_ids.push(item_id);
             }
         }
 

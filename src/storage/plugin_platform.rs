@@ -1,4 +1,5 @@
 use super::*;
+use crate::storage::sql_helpers::{PluginsRepo, SqlWhereBuilder};
 
 #[derive(Clone, Debug, Eq, PartialEq, sqlx::FromRow)]
 pub(crate) struct StoredPluginKvEntry {
@@ -204,54 +205,9 @@ impl Database {
         cursor: Option<&str>,
         limit: usize,
     ) -> Result<(Vec<StoredPluginKvMeta>, Option<String>), StorageError> {
-        let limit = limit.clamp(1, 100);
-        let fetch_limit = (limit + 1) as i64;
-        let escaped_prefix = prefix.map(|value| {
-            let escaped = value
-                .replace('\\', "\\\\")
-                .replace('%', "\\%")
-                .replace('_', "\\_");
-            format!("{escaped}%")
-        });
-
-        let mut sql = String::from(
-            "SELECT key, value_bytes, updated_at
-             FROM plugin_kv
-             WHERE plugin_id = ?",
-        );
-        if escaped_prefix.is_some() {
-            sql.push_str(" AND key LIKE ? ESCAPE '\\'");
-        }
-        if cursor.is_some() {
-            sql.push_str(" AND key > ?");
-        }
-        sql.push_str(" ORDER BY key ASC LIMIT ?");
-
-        let mut query = self
-            .query_as::<StoredPluginKvMeta>(sqlx::AssertSqlSafe(sql))
-            .bind(plugin_id);
-        if let Some(pattern) = escaped_prefix {
-            query = query.bind(pattern);
-        }
-        if let Some(cursor) = cursor {
-            query = query.bind(cursor);
-        }
-        let mut entries = query
-            .bind(fetch_limit)
-            .fetch_all(&self.pool)
+        self.plugins_repo()
+            .plugin_kv_list(plugin_id, prefix, cursor, limit)
             .await
-            .map_err(self.sqlx_err())?;
-
-        let has_more = entries.len() > limit;
-        if has_more {
-            entries.truncate(limit);
-        }
-        let next_cursor = if has_more {
-            entries.last().map(|row| row.key.clone())
-        } else {
-            None
-        };
-        Ok((entries, next_cursor))
     }
 
     /// Projected read-only media item lookup for Host API (`catalog.read`).
@@ -287,67 +243,9 @@ impl Database {
         offset: i64,
         limit: i64,
     ) -> Result<(Vec<StoredPluginHostItem>, i64), StorageError> {
-        let offset = offset.max(0);
-        let limit = limit.clamp(1, 100);
-        let mut where_clause = String::from(
-            "FROM media_items mi
-             JOIN libraries l ON l.id = mi.library_id AND l.is_enabled = 1
-             WHERE mi.removed_at IS NULL
-               AND mi.merged_into_item_id IS NULL",
-        );
-        if library_id.is_some() {
-            where_clause.push_str(" AND mi.library_id = ?");
-        }
-        if item_type.is_some() {
-            where_clause.push_str(" AND mi.item_type = ?");
-        }
-        if parent_id.is_some() {
-            where_clause.push_str(" AND mi.parent_id = ?");
-        }
-
-        let count_sql = format!("SELECT COUNT(*) {where_clause}");
-        let mut count_query = self.query_scalar::<i64>(sqlx::AssertSqlSafe(count_sql));
-        if let Some(library_id) = library_id {
-            count_query = count_query.bind(library_id);
-        }
-        if let Some(item_type) = item_type {
-            count_query = count_query.bind(item_type);
-        }
-        if let Some(parent_id) = parent_id {
-            count_query = count_query.bind(parent_id);
-        }
-        let total = count_query
-            .fetch_one(&self.pool)
+        self.plugins_repo()
+            .plugin_host_list_items(library_id, item_type, parent_id, offset, limit)
             .await
-            .map_err(self.sqlx_err())?;
-
-        let list_sql = format!(
-            "SELECT mi.id, mi.library_id, mi.item_type, mi.title, mi.original_title,
-                    mi.production_year, mi.parent_id, mi.series_id, mi.season_number,
-                    mi.episode_number, mi.runtime_ticks, mi.rating, mi.provider_ids_json,
-                    mi.added_at
-             {where_clause}
-             ORDER BY mi.added_at DESC, mi.id ASC
-             LIMIT ? OFFSET ?"
-        );
-        let mut list_query = self.query_as::<StoredPluginHostItem>(sqlx::AssertSqlSafe(list_sql));
-        if let Some(library_id) = library_id {
-            list_query = list_query.bind(library_id);
-        }
-        if let Some(item_type) = item_type {
-            list_query = list_query.bind(item_type);
-        }
-        if let Some(parent_id) = parent_id {
-            list_query = list_query.bind(parent_id);
-        }
-        let items = list_query
-            .bind(limit)
-            .bind(offset)
-            .fetch_all(&self.pool)
-            .await
-            .map_err(self.sqlx_err())?;
-
-        Ok((items, total))
     }
 
     /// Resolves the primary non-missing media source of an active item for host-controlled sidecar
@@ -634,5 +532,134 @@ impl Database {
         .await
         .map(|result| result.rows_affected() == 1)
         .map_err(self.sqlx_err())
+    }
+}
+
+impl PluginsRepo<'_> {
+    pub(crate) async fn plugin_kv_list(
+        &self,
+        plugin_id: &str,
+        prefix: Option<&str>,
+        cursor: Option<&str>,
+        limit: usize,
+    ) -> Result<(Vec<StoredPluginKvMeta>, Option<String>), StorageError> {
+        let limit = limit.clamp(1, 100);
+        let fetch_limit = (limit + 1) as i64;
+        let escaped_prefix = prefix.map(|value| {
+            let escaped = value
+                .replace('\\', "\\\\")
+                .replace('%', "\\%")
+                .replace('_', "\\_");
+            format!("{escaped}%")
+        });
+
+        let mut where_builder = SqlWhereBuilder::new();
+        where_builder
+            .push("plugin_id = ?")
+            .push_if(escaped_prefix.is_some(), "key LIKE ? ESCAPE '\\'")
+            .push_if(cursor.is_some(), "key > ?");
+        let sql = format!(
+            "SELECT key, value_bytes, updated_at
+             FROM plugin_kv{}
+             ORDER BY key ASC LIMIT ?",
+            where_builder.to_where_clause()
+        );
+
+        let mut query = self
+            .db
+            .query_as::<StoredPluginKvMeta>(sqlx::AssertSqlSafe(sql))
+            .bind(plugin_id);
+        if let Some(pattern) = escaped_prefix {
+            query = query.bind(pattern);
+        }
+        if let Some(cursor) = cursor {
+            query = query.bind(cursor);
+        }
+        let mut entries = query
+            .bind(fetch_limit)
+            .fetch_all(&self.db.pool)
+            .await
+            .map_err(self.db.sqlx_err())?;
+
+        let has_more = entries.len() > limit;
+        if has_more {
+            entries.truncate(limit);
+        }
+        let next_cursor = if has_more {
+            entries.last().map(|row| row.key.clone())
+        } else {
+            None
+        };
+        Ok((entries, next_cursor))
+    }
+
+    pub(crate) async fn plugin_host_list_items(
+        &self,
+        library_id: Option<&str>,
+        item_type: Option<&str>,
+        parent_id: Option<&str>,
+        offset: i64,
+        limit: i64,
+    ) -> Result<(Vec<StoredPluginHostItem>, i64), StorageError> {
+        let offset = offset.max(0);
+        let limit = limit.clamp(1, 100);
+        let mut where_builder = SqlWhereBuilder::new();
+        where_builder
+            .push("mi.removed_at IS NULL")
+            .push("mi.merged_into_item_id IS NULL")
+            .push_if(library_id.is_some(), "mi.library_id = ?")
+            .push_if(item_type.is_some(), "mi.item_type = ?")
+            .push_if(parent_id.is_some(), "mi.parent_id = ?");
+        let from_and_where = format!(
+            "FROM media_items mi
+             JOIN libraries l ON l.id = mi.library_id AND l.is_enabled = 1{}",
+            where_builder.to_where_clause()
+        );
+
+        let count_sql = format!("SELECT COUNT(*) {from_and_where}");
+        let mut count_query = self.db.query_scalar::<i64>(sqlx::AssertSqlSafe(count_sql));
+        if let Some(library_id) = library_id {
+            count_query = count_query.bind(library_id);
+        }
+        if let Some(item_type) = item_type {
+            count_query = count_query.bind(item_type);
+        }
+        if let Some(parent_id) = parent_id {
+            count_query = count_query.bind(parent_id);
+        }
+        let total = count_query
+            .fetch_one(&self.db.pool)
+            .await
+            .map_err(self.db.sqlx_err())?;
+
+        let list_sql = format!(
+            "SELECT mi.id, mi.library_id, mi.item_type, mi.title, mi.original_title,
+                    mi.production_year, mi.parent_id, mi.series_id, mi.season_number,
+                    mi.episode_number, mi.runtime_ticks, mi.rating, mi.provider_ids_json,
+                    mi.added_at
+             {from_and_where}
+             ORDER BY mi.added_at DESC, mi.id ASC
+             LIMIT ? OFFSET ?"
+        );
+        let mut list_query = self
+            .db
+            .query_as::<StoredPluginHostItem>(sqlx::AssertSqlSafe(list_sql));
+        if let Some(library_id) = library_id {
+            list_query = list_query.bind(library_id);
+        }
+        if let Some(item_type) = item_type {
+            list_query = list_query.bind(item_type);
+        }
+        if let Some(parent_id) = parent_id {
+            list_query = list_query.bind(parent_id);
+        }
+        let items = list_query
+            .bind(limit)
+            .bind(offset)
+            .fetch_all(&self.db.pool)
+            .await
+            .map_err(self.db.sqlx_err())?;
+
+        Ok((items, total))
     }
 }

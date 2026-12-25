@@ -95,50 +95,47 @@ impl Database {
             .collect::<Vec<_>>();
         sort_titles.sort_unstable();
         let mut movie_items = HashMap::new();
-        for chunk in sort_titles.chunks(batch_size) {
-            let placeholders = sql_placeholders(chunk.len());
-            let query = format!(
-                "SELECT COALESCE(source_item.merged_into_item_id, source_item.id) AS id,
-                        source_item.sort_title, source_item.production_year,
-                        target_item.parent_id, target_item.provider_ids_json,
-                        target_item.removed_at
-                 FROM media_items source_item
-                 JOIN media_items target_item
-                   ON target_item.id = COALESCE(source_item.merged_into_item_id, source_item.id)
-                 WHERE source_item.library_id = ? AND source_item.item_type = 'MOVIE'
-                   AND source_item.sort_title IN ({placeholders})
-                 ORDER BY CASE WHEN source_item.merged_into_item_id IS NULL THEN 0 ELSE 1 END,
-                          CASE WHEN target_item.removed_at IS NULL THEN 0 ELSE 1 END,
-                          target_item.id"
-            );
-            let mut statement = self
-                .query_as::<PrefetchedMovieItemRow>(sqlx::AssertSqlSafe(query))
-                .bind(library_id);
-            for sort_title in chunk {
-                statement = statement.bind(sort_title);
-            }
-            let rows = statement
-                .fetch_all(&mut **transaction)
-                .await
-                .map_err(self.sqlx_err())?;
-            for row in rows {
-                let PrefetchedMovieItemRow {
+        for row in self
+            .fetch_all_by_chunked_ids_in_transaction::<PrefetchedMovieItemRow, _>(
+                transaction,
+                &sort_titles,
+                batch_size,
+                &[library_id],
+                |placeholders| {
+                    format!(
+                        "SELECT COALESCE(source_item.merged_into_item_id, source_item.id) AS id,
+                                source_item.sort_title, source_item.production_year,
+                                target_item.parent_id, target_item.provider_ids_json,
+                                target_item.removed_at
+                         FROM media_items source_item
+                         JOIN media_items target_item
+                           ON target_item.id = COALESCE(source_item.merged_into_item_id, source_item.id)
+                         WHERE source_item.library_id = ? AND source_item.item_type = 'MOVIE'
+                           AND source_item.sort_title IN ({placeholders})
+                         ORDER BY CASE WHEN source_item.merged_into_item_id IS NULL THEN 0 ELSE 1 END,
+                                  CASE WHEN target_item.removed_at IS NULL THEN 0 ELSE 1 END,
+                                  target_item.id"
+                    )
+                },
+            )
+            .await?
+        {
+            let PrefetchedMovieItemRow {
+                id,
+                sort_title,
+                production_year,
+                parent_id,
+                provider_ids_json,
+                removed_at,
+            } = row;
+            movie_items
+                .entry((sort_title, production_year))
+                .or_insert(PrefetchedMovieItem {
                     id,
-                    sort_title,
-                    production_year,
                     parent_id,
                     provider_ids_json,
                     removed_at,
-                } = row;
-                movie_items
-                    .entry((sort_title, production_year))
-                    .or_insert(PrefetchedMovieItem {
-                        id,
-                        parent_id,
-                        provider_ids_json,
-                        removed_at,
-                    });
-            }
+                });
         }
         Ok(movie_items)
     }
@@ -177,24 +174,23 @@ impl Database {
         let mut identity_keys = identity_keys.into_iter().collect::<Vec<_>>();
         identity_keys.sort_unstable();
         let mut folders = HashMap::new();
-        for chunk in identity_keys.chunks(batch_size) {
-            let placeholders = sql_placeholders(chunk.len());
-            let query = format!(
-                "SELECT id, identity_key
-                 FROM media_items
-                 WHERE item_type = 'FOLDER' AND identity_key IN ({placeholders})"
-            );
-            let mut statement = self.query_as::<ItemIdentityKeyIdRow>(sqlx::AssertSqlSafe(query));
-            for identity_key in chunk {
-                statement = statement.bind(identity_key);
-            }
-            let rows = statement
-                .fetch_all(&mut **transaction)
-                .await
-                .map_err(self.sqlx_err())?;
-            for row in rows {
-                folders.insert(row.identity_key, row.id);
-            }
+        for row in self
+            .fetch_all_by_chunked_ids_in_transaction::<ItemIdentityKeyIdRow, _>(
+                transaction,
+                &identity_keys,
+                batch_size,
+                &[],
+                |placeholders| {
+                    format!(
+                        "SELECT id, identity_key
+                         FROM media_items
+                         WHERE item_type = 'FOLDER' AND identity_key IN ({placeholders})"
+                    )
+                },
+            )
+            .await?
+        {
+            folders.insert(row.identity_key, row.id);
         }
         Ok(folders)
     }
@@ -983,30 +979,27 @@ impl Database {
             .map(|(_, item_id, _)| item_id)
             .collect::<HashSet<_>>();
         let strm_item_ids = strm_item_ids.into_iter().collect::<Vec<_>>();
-        for chunk in strm_item_ids.chunks(super::manifest_path_query_chunk_size(self.backend())) {
-            if chunk.is_empty() {
-                continue;
-            }
-            let placeholders = sql_placeholders(chunk.len());
-            let mut statement = self.query(sqlx::AssertSqlSafe(format!(
-                "UPDATE media_items
-                 SET poster_fallback_required = 1
-                 WHERE id IN ({placeholders})
-                   AND NOT EXISTS (
-                       SELECT 1 FROM item_images
-                       WHERE item_id = media_items.id
-                         AND image_type IN ('POSTER', 'THUMB')
-                         AND image_index = 0
-                   )"
-            )));
-            for item_id in chunk {
-                statement = statement.bind(item_id);
-            }
-            statement
-                .execute(&mut **transaction)
-                .await
-                .map_err(self.sqlx_err())?;
-        }
+        self.execute_by_chunked_ids_in_transaction(
+            transaction,
+            &strm_item_ids,
+            super::manifest_path_query_chunk_size(self.backend()),
+            &[],
+            &[],
+            |placeholders| {
+                format!(
+                    "UPDATE media_items
+                     SET poster_fallback_required = 1
+                     WHERE id IN ({placeholders})
+                       AND NOT EXISTS (
+                           SELECT 1 FROM item_images
+                           WHERE item_id = media_items.id
+                             AND image_type IN ('POSTER', 'THUMB')
+                             AND image_index = 0
+                       )"
+                )
+            },
+        )
+        .await?;
         record_manifest_storage_stage(
             "derived_index",
             derived_index_started,

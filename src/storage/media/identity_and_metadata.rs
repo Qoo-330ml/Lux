@@ -1,4 +1,5 @@
 use super::*;
+use crate::storage::sql_helpers::DEFAULT_SQL_IN_CHUNK_SIZE;
 
 impl Database {
     pub(crate) async fn find_media_item(
@@ -410,51 +411,41 @@ impl Database {
         &self,
         item_ids: &[String],
     ) -> Result<Vec<MediaMetadataRow>, StorageError> {
-        let mut metadata_rows = Vec::with_capacity(item_ids.len());
-        for chunk in item_ids.chunks(500) {
-            if chunk.is_empty() {
-                continue;
-            }
-            let placeholders = sql_placeholders(chunk.len());
-            let query = format!(
-                "SELECT mi.id AS item_id, mi.library_id AS library_id, mi.item_type, mi.title, mi.original_title, mi.overview,
-                        mi.production_year, mi.premiere_date, mi.last_air_date, mi.status,
-                        mi.original_language, mi.rating, mi.provider_ids_json,
-                        mi.metadata_scraper_id, mi.identification_status,
-                        mi.metadata_provenance_json, mi.locked_fields_json,
-                        cache.json AS nfo_metadata_json, mi.metadata_fingerprint,
-                        mi.nfo_collection_reference_key, mi.series_id,
-                        collection_reference.movie_provider AS collection_movie_provider,
-                        collection_reference.movie_provider_id AS collection_movie_provider_id,
-                        collection_reference.collection_provider AS collection_provider,
-                        collection_reference.collection_provider_id AS collection_provider_id,
-                        mi.season_number, mi.episode_number,
-                        series.title AS series_title,
-                        series.production_year AS series_production_year,
-                        series.provider_ids_json AS series_provider_ids_json,
-                        series.metadata_scraper_id AS series_metadata_scraper_id,
-                        libraries.scraper_id AS scraper_id,
-                        CAST(CASE WHEN mi.removed_at IS NULL AND mi.merged_into_item_id IS NULL
-                             THEN 1 ELSE 0 END AS BIGINT) AS is_active
-                 FROM media_items mi
-                 LEFT JOIN media_item_nfo_cache cache ON cache.item_id = mi.id
-                 LEFT JOIN collection_item_references collection_reference
-                   ON collection_reference.item_id = mi.id
-                 LEFT JOIN media_items series ON series.id = mi.series_id
-                 LEFT JOIN libraries ON libraries.id = mi.library_id
-                 WHERE mi.id IN ({placeholders})"
-            );
-            let mut statement = self.query_as::<MediaMetadataRow>(sqlx::AssertSqlSafe(query));
-            for item_id in chunk {
-                statement = statement.bind(item_id);
-            }
-            let rows = statement
-                .fetch_all(&self.pool)
-                .await
-                .map_err(self.sqlx_err())?;
-            metadata_rows.extend(rows);
-        }
-        Ok(metadata_rows)
+        self.fetch_all_by_chunked_ids::<MediaMetadataRow, _>(
+            item_ids,
+            DEFAULT_SQL_IN_CHUNK_SIZE,
+            |placeholders| {
+                format!(
+                    "SELECT mi.id AS item_id, mi.library_id AS library_id, mi.item_type, mi.title, mi.original_title, mi.overview,
+                            mi.production_year, mi.premiere_date, mi.last_air_date, mi.status,
+                            mi.original_language, mi.rating, mi.provider_ids_json,
+                            mi.metadata_scraper_id, mi.identification_status,
+                            mi.metadata_provenance_json, mi.locked_fields_json,
+                            cache.json AS nfo_metadata_json, mi.metadata_fingerprint,
+                            mi.nfo_collection_reference_key, mi.series_id,
+                            collection_reference.movie_provider AS collection_movie_provider,
+                            collection_reference.movie_provider_id AS collection_movie_provider_id,
+                            collection_reference.collection_provider AS collection_provider,
+                            collection_reference.collection_provider_id AS collection_provider_id,
+                            mi.season_number, mi.episode_number,
+                            series.title AS series_title,
+                            series.production_year AS series_production_year,
+                            series.provider_ids_json AS series_provider_ids_json,
+                            series.metadata_scraper_id AS series_metadata_scraper_id,
+                            libraries.scraper_id AS scraper_id,
+                            CAST(CASE WHEN mi.removed_at IS NULL AND mi.merged_into_item_id IS NULL
+                                 THEN 1 ELSE 0 END AS BIGINT) AS is_active
+                     FROM media_items mi
+                     LEFT JOIN media_item_nfo_cache cache ON cache.item_id = mi.id
+                     LEFT JOIN collection_item_references collection_reference
+                       ON collection_reference.item_id = mi.id
+                     LEFT JOIN media_items series ON series.id = mi.series_id
+                     LEFT JOIN libraries ON libraries.id = mi.library_id
+                     WHERE mi.id IN ({placeholders})"
+                )
+            },
+        )
+        .await
     }
 
     pub(crate) async fn list_active_media_item_metadata_with_libraries(
@@ -462,55 +453,49 @@ impl Database {
         item_ids: &[String],
     ) -> Result<HashMap<String, (String, StoredMediaMetadata)>, StorageError> {
         let mut metadata = HashMap::with_capacity(item_ids.len());
-        for chunk in item_ids.chunks(500) {
-            if chunk.is_empty() {
-                continue;
-            }
-            let placeholders = sql_placeholders(chunk.len());
-            let query = format!(
-                "SELECT mi.id AS item_id, mi.library_id AS library_id,
-                        mi.item_type, mi.title, mi.original_title, mi.overview,
-                        mi.production_year, mi.premiere_date, mi.last_air_date, mi.status,
-                        mi.original_language, mi.rating, mi.provider_ids_json,
-                        mi.metadata_scraper_id, mi.identification_status,
-                        mi.metadata_provenance_json, mi.locked_fields_json,
-                        cache.json AS nfo_metadata_json, mi.metadata_fingerprint,
-                        mi.nfo_collection_reference_key, mi.series_id,
-                        collection_reference.movie_provider AS collection_movie_provider,
-                        collection_reference.movie_provider_id AS collection_movie_provider_id,
-                        collection_reference.collection_provider AS collection_provider,
-                        collection_reference.collection_provider_id AS collection_provider_id,
-                        mi.season_number, mi.episode_number,
-                        series.title AS series_title,
-                        series.production_year AS series_production_year,
-                        series.provider_ids_json AS series_provider_ids_json,
-                        series.metadata_scraper_id AS series_metadata_scraper_id,
-                        libraries.scraper_id AS scraper_id,
-                        CAST(1 AS BIGINT) AS is_active
-                 FROM media_items mi
-                 LEFT JOIN media_item_nfo_cache cache ON cache.item_id = mi.id
-                 JOIN libraries
-                   ON libraries.id = mi.library_id AND libraries.is_enabled = 1
-                 LEFT JOIN collection_item_references collection_reference
-                   ON collection_reference.item_id = mi.id
-                 LEFT JOIN media_items series ON series.id = mi.series_id
-                 WHERE mi.id IN ({placeholders})
-                   AND mi.removed_at IS NULL
-                   AND mi.merged_into_item_id IS NULL"
-            );
-            let mut statement = self.query_as::<MediaMetadataRow>(sqlx::AssertSqlSafe(query));
-            for item_id in chunk {
-                statement = statement.bind(item_id);
-            }
-            let rows = statement
-                .fetch_all(&self.pool)
-                .await
-                .map_err(self.sqlx_err())?;
-            for row in rows {
-                let item_id = row.item_id.clone();
-                let library_id = row.library_id.clone();
-                metadata.insert(item_id, (library_id, stored_media_metadata(row)));
-            }
+        for row in self
+            .fetch_all_by_chunked_ids::<MediaMetadataRow, _>(
+                item_ids,
+                DEFAULT_SQL_IN_CHUNK_SIZE,
+                |placeholders| {
+                    format!(
+                        "SELECT mi.id AS item_id, mi.library_id AS library_id,
+                                mi.item_type, mi.title, mi.original_title, mi.overview,
+                                mi.production_year, mi.premiere_date, mi.last_air_date, mi.status,
+                                mi.original_language, mi.rating, mi.provider_ids_json,
+                                mi.metadata_scraper_id, mi.identification_status,
+                                mi.metadata_provenance_json, mi.locked_fields_json,
+                                cache.json AS nfo_metadata_json, mi.metadata_fingerprint,
+                                mi.nfo_collection_reference_key, mi.series_id,
+                                collection_reference.movie_provider AS collection_movie_provider,
+                                collection_reference.movie_provider_id AS collection_movie_provider_id,
+                                collection_reference.collection_provider AS collection_provider,
+                                collection_reference.collection_provider_id AS collection_provider_id,
+                                mi.season_number, mi.episode_number,
+                                series.title AS series_title,
+                                series.production_year AS series_production_year,
+                                series.provider_ids_json AS series_provider_ids_json,
+                                series.metadata_scraper_id AS series_metadata_scraper_id,
+                                libraries.scraper_id AS scraper_id,
+                                CAST(1 AS BIGINT) AS is_active
+                         FROM media_items mi
+                         LEFT JOIN media_item_nfo_cache cache ON cache.item_id = mi.id
+                         JOIN libraries
+                           ON libraries.id = mi.library_id AND libraries.is_enabled = 1
+                         LEFT JOIN collection_item_references collection_reference
+                           ON collection_reference.item_id = mi.id
+                         LEFT JOIN media_items series ON series.id = mi.series_id
+                         WHERE mi.id IN ({placeholders})
+                           AND mi.removed_at IS NULL
+                           AND mi.merged_into_item_id IS NULL"
+                    )
+                },
+            )
+            .await?
+        {
+            let item_id = row.item_id.clone();
+            let library_id = row.library_id.clone();
+            metadata.insert(item_id, (library_id, stored_media_metadata(row)));
         }
         Ok(metadata)
     }

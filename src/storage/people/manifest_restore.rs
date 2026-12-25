@@ -180,29 +180,23 @@ impl Database {
         &self,
         person_ids: &[String],
     ) -> Result<HashMap<String, (String, i64)>, StorageError> {
-        let mut states = HashMap::new();
-        for chunk in person_ids.chunks(PERSON_MANIFEST_STATE_QUERY_BATCH_SIZE) {
-            let placeholders = sql_placeholders(chunk.len());
-            let mut query = self.query(sqlx::AssertSqlSafe(format!(
-                "SELECT person_id, manifest_checksum, manifest_schema_version
-                 FROM person_manifest_index_state
-                 WHERE person_id IN ({placeholders})"
-            )));
-            for person_id in chunk {
-                query = query.bind(person_id);
-            }
-            let rows = query.fetch_all(&self.pool).await.map_err(self.sqlx_err())?;
-            states.extend(rows.into_iter().map(|row| {
-                (
-                    row.get::<String, _>("person_id"),
-                    (
-                        row.get::<String, _>("manifest_checksum"),
-                        row.get::<i64, _>("manifest_schema_version"),
-                    ),
-                )
-            }));
-        }
-        Ok(states)
+        let rows = self
+            .fetch_all_by_chunked_ids::<(String, String, i64), _>(
+                person_ids,
+                PERSON_MANIFEST_STATE_QUERY_BATCH_SIZE,
+                |placeholders| {
+                    format!(
+                        "SELECT person_id, manifest_checksum, manifest_schema_version
+                         FROM person_manifest_index_state
+                         WHERE person_id IN ({placeholders})"
+                    )
+                },
+            )
+            .await?;
+        Ok(rows
+            .into_iter()
+            .map(|(person_id, checksum, schema_version)| (person_id, (checksum, schema_version)))
+            .collect())
     }
 
     pub(crate) async fn legacy_person_migration_needed(

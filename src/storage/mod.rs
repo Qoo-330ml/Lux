@@ -1,5 +1,6 @@
 pub(crate) mod payload_compaction;
 mod repository;
+pub(crate) mod sql_helpers;
 
 pub(crate) struct CatalogSearchQuery<'a> {
     pub(crate) query: &'a str,

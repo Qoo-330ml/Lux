@@ -1,4 +1,5 @@
 use super::*;
+use crate::storage::sql_helpers::DEFAULT_SQL_IN_CHUNK_SIZE;
 use crate::storage::{
     GlobalMovieCollectionReference, ItemMetadataCompletenessCommit, MetadataAutoMatchPolicy,
     MetadataFillMissingRequest, NewItemMetadataCompletenessCheck,
@@ -909,69 +910,62 @@ impl Database {
         }
 
         let mut missing_by_item = HashMap::<String, Vec<(String, Option<Vec<u8>>)>>::new();
-        for item_batch in item_ids.chunks(100) {
-            if item_batch.is_empty() {
-                continue;
-            }
-            let placeholders = sql_placeholders(item_batch.len());
-            let query = format!(
-                "SELECT completeness.item_id, completeness.capability,
-                        completeness.input_fingerprint
-                 FROM item_metadata_completeness completeness
-                 JOIN media_items item ON item.id = completeness.item_id
-                 WHERE item.library_id = ? AND item.removed_at IS NULL
-                   AND item.merged_into_item_id IS NULL
-                   AND item.item_type IN ('MOVIE', 'SERIES', 'SEASON', 'EPISODE')
-                   AND completeness.local_state = 'READY'
-                   AND completeness.is_missing = 1
-                   AND completeness.item_id IN ({placeholders})
-                 ORDER BY completeness.item_id, completeness.updated_at DESC,
-                          completeness.checked_at DESC, completeness.capability"
-            );
-            let mut statement = self.query(sqlx::AssertSqlSafe(query)).bind(library_id);
-            for item_id in item_batch {
-                statement = statement.bind(item_id);
-            }
-            for row in statement
-                .fetch_all(&mut **transaction)
-                .await
-                .map_err(self.sqlx_err())?
-            {
-                missing_by_item
-                    .entry(row.get("item_id"))
-                    .or_default()
-                    .push((row.get("capability"), row.get("input_fingerprint")));
-            }
+        for (item_id, capability, input_fingerprint) in self
+            .fetch_all_by_chunked_ids_in_transaction::<(String, String, Option<Vec<u8>>), _>(
+                transaction,
+                item_ids,
+                100,
+                &[library_id],
+                |placeholders| {
+                    format!(
+                        "SELECT completeness.item_id, completeness.capability,
+                                completeness.input_fingerprint
+                         FROM item_metadata_completeness completeness
+                         JOIN media_items item ON item.id = completeness.item_id
+                         WHERE item.library_id = ? AND item.removed_at IS NULL
+                           AND item.merged_into_item_id IS NULL
+                           AND item.item_type IN ('MOVIE', 'SERIES', 'SEASON', 'EPISODE')
+                           AND completeness.local_state = 'READY'
+                           AND completeness.is_missing = 1
+                           AND completeness.item_id IN ({placeholders})
+                         ORDER BY completeness.item_id, completeness.updated_at DESC,
+                                  completeness.checked_at DESC, completeness.capability"
+                    )
+                },
+            )
+            .await?
+        {
+            missing_by_item
+                .entry(item_id)
+                .or_default()
+                .push((capability, input_fingerprint));
+        }
 
-            let snapshot_query = format!(
-                "SELECT snap.item_id, snap.input_fingerprint, snap.missing_mask
-                 FROM item_metadata_completeness_snapshots snap
-                 JOIN media_items item ON item.id = snap.item_id
-                 WHERE item.library_id = ? AND item.removed_at IS NULL
-                   AND item.merged_into_item_id IS NULL
-                   AND item.item_type IN ('MOVIE', 'SERIES', 'SEASON', 'EPISODE')
-                   AND snap.missing_mask <> 0
-                   AND snap.item_id IN ({placeholders})
-                 ORDER BY snap.item_id"
-            );
-            let mut snapshot_statement = self
-                .query(sqlx::AssertSqlSafe(snapshot_query))
-                .bind(library_id);
-            for item_id in item_batch {
-                snapshot_statement = snapshot_statement.bind(item_id);
-            }
-            for row in snapshot_statement
-                .fetch_all(&mut **transaction)
-                .await
-                .map_err(self.sqlx_err())?
-            {
-                let item_id: String = row.get("item_id");
-                let fingerprint: Vec<u8> = row.get("input_fingerprint");
-                let missing_mask: i64 = row.get("missing_mask");
-                let entry = missing_by_item.entry(item_id).or_default();
-                for capability in decode_completeness_mask(missing_mask) {
-                    entry.push((capability.to_owned(), Some(fingerprint.clone())));
-                }
+        for (item_id, fingerprint, missing_mask) in self
+            .fetch_all_by_chunked_ids_in_transaction::<(String, Vec<u8>, i64), _>(
+                transaction,
+                item_ids,
+                100,
+                &[library_id],
+                |placeholders| {
+                    format!(
+                        "SELECT snap.item_id, snap.input_fingerprint, snap.missing_mask
+                         FROM item_metadata_completeness_snapshots snap
+                         JOIN media_items item ON item.id = snap.item_id
+                         WHERE item.library_id = ? AND item.removed_at IS NULL
+                           AND item.merged_into_item_id IS NULL
+                           AND item.item_type IN ('MOVIE', 'SERIES', 'SEASON', 'EPISODE')
+                           AND snap.missing_mask <> 0
+                           AND snap.item_id IN ({placeholders})
+                         ORDER BY snap.item_id"
+                    )
+                },
+            )
+            .await?
+        {
+            let entry = missing_by_item.entry(item_id).or_default();
+            for capability in decode_completeness_mask(missing_mask) {
+                entry.push((capability.to_owned(), Some(fingerprint.clone())));
             }
         }
 
@@ -1458,27 +1452,20 @@ impl Database {
         &self,
         item_ids: &[String],
     ) -> Result<HashSet<String>, StorageError> {
-        let mut pending = HashSet::new();
-        for chunk in item_ids.chunks(500) {
-            if chunk.is_empty() {
-                continue;
-            }
-            let placeholders = sql_placeholders(chunk.len());
-            let query = format!(
-                "SELECT DISTINCT item_id FROM metadata_candidates
-                 WHERE status = 'PENDING' AND item_id IN ({placeholders})"
-            );
-            let mut statement = self.query(sqlx::AssertSqlSafe(query));
-            for item_id in chunk {
-                statement = statement.bind(item_id);
-            }
-            let rows = statement
-                .fetch_all(&self.pool)
-                .await
-                .map_err(self.sqlx_err())?;
-            pending.extend(rows.into_iter().map(|row| row.get("item_id")));
-        }
-        Ok(pending)
+        let rows = self
+            .fetch_scalars_by_chunked_ids::<String, _>(
+                item_ids,
+                DEFAULT_SQL_IN_CHUNK_SIZE,
+                &[],
+                |placeholders| {
+                    format!(
+                        "SELECT DISTINCT item_id FROM metadata_candidates
+                         WHERE status = 'PENDING' AND item_id IN ({placeholders})"
+                    )
+                },
+            )
+            .await?;
+        Ok(rows.into_iter().collect())
     }
 
     pub(crate) async fn insert_metadata_candidates(

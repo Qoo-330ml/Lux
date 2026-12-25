@@ -1,4 +1,5 @@
 use super::*;
+use crate::storage::sql_helpers::{DEFAULT_SQL_IN_CHUNK_SIZE, SqlWhereBuilder};
 
 impl Database {
     pub(crate) async fn insert_media_item(
@@ -573,30 +574,25 @@ impl Database {
         &self,
         library_ids: &[String],
     ) -> Result<HashMap<String, i64>, StorageError> {
-        if library_ids.is_empty() {
-            return Ok(HashMap::new());
-        }
         let mut counts = HashMap::with_capacity(library_ids.len());
-        for chunk in library_ids.chunks(100) {
-            let placeholders = sql_placeholders(chunk.len());
-            let mut query = self.query_as::<StrmSourceCountRow>(sqlx::AssertSqlSafe(format!(
-                "SELECT l.id, COUNT(fe.id) AS total_count
-                 FROM libraries l
-                 LEFT JOIN media_items mi
-                   ON mi.library_id = l.id AND mi.removed_at IS NULL
-                 LEFT JOIN media_sources ms
-                   ON ms.item_id = mi.id AND ms.source_kind = 'STRM_URL'
-                 LEFT JOIN filesystem_entries fe
-                   ON fe.id = ms.filesystem_entry_id AND fe.is_missing = 0
-                 WHERE l.id IN ({placeholders})
-                 GROUP BY l.id"
-            )));
-            for library_id in chunk {
-                query = query.bind(library_id);
-            }
-            for row in query.fetch_all(&self.pool).await.map_err(self.sqlx_err())? {
-                counts.insert(row.id, row.total_count);
-            }
+        for row in self
+            .fetch_all_by_chunked_ids::<StrmSourceCountRow, _>(library_ids, 100, |placeholders| {
+                format!(
+                    "SELECT l.id, COUNT(fe.id) AS total_count
+                     FROM libraries l
+                     LEFT JOIN media_items mi
+                       ON mi.library_id = l.id AND mi.removed_at IS NULL
+                     LEFT JOIN media_sources ms
+                       ON ms.item_id = mi.id AND ms.source_kind = 'STRM_URL'
+                     LEFT JOIN filesystem_entries fe
+                       ON fe.id = ms.filesystem_entry_id AND fe.is_missing = 0
+                     WHERE l.id IN ({placeholders})
+                     GROUP BY l.id"
+                )
+            })
+            .await?
+        {
+            counts.insert(row.id, row.total_count);
         }
         Ok(counts)
     }
@@ -607,97 +603,58 @@ impl Database {
         after_source_id: Option<&str>,
         limit: i64,
     ) -> Result<Vec<StoredStrmMediaSource>, StorageError> {
-        let rows = if let Some(after_source_id) = after_source_id {
-            self.query_as::<StrmMediaSourceRow>(sqlx::AssertSqlSafe(
-                "SELECT ms.id AS source_id, ms.item_id, ms.external_url,
-                        mi.poster_fallback_required,
-                        CASE WHEN EXISTS (
-                            SELECT 1 FROM media_streams mt
-                            WHERE mt.media_source_id = ms.id AND mt.is_external = 0
-                        ) OR ms.duration_ticks IS NOT NULL
-                            OR ms.bitrate IS NOT NULL
-                            OR (ms.container IS NOT NULL AND lower(ms.container) <> 'strm')
-                        THEN 1 ELSE 0 END AS has_media_info,
-                        CASE WHEN EXISTS (
-                            SELECT 1 FROM item_images screenshot
-                            WHERE screenshot.item_id = ms.item_id
-                              AND screenshot.image_index = 0
-                              AND screenshot.source = 'STRM_FFMPEG'
-                              AND screenshot.image_type = 'POSTER'
-                        ) AND EXISTS (
-                            SELECT 1 FROM item_images screenshot
-                            WHERE screenshot.item_id = ms.item_id
-                              AND screenshot.image_index = 0
-                              AND screenshot.source = 'STRM_FFMPEG'
-                              AND screenshot.image_type = 'THUMB'
-                        ) THEN 1 ELSE 0 END AS has_strm_thumbnail,
-                        lr.canonical_path AS root_path, fe.relative_path,
-                        ii.local_path AS thumbnail_path
-                 FROM media_sources ms
-                 JOIN media_items mi ON mi.id = ms.item_id
-                 JOIN filesystem_entries fe ON fe.id = ms.filesystem_entry_id
-                 JOIN library_roots lr ON lr.id = fe.library_root_id
-                 LEFT JOIN item_images ii
-                   ON ii.item_id = ms.item_id AND ii.image_type = 'THUMB'
-                  AND ii.image_index = 0
-                 WHERE ms.source_kind = 'STRM_URL'
-                   AND fe.is_missing = 0 AND mi.removed_at IS NULL
-                   AND ms.id > ? AND {SCOPE}
-                 ORDER BY ms.id, fe.relative_path
-                 LIMIT ?"
-                    .replace("{SCOPE}", incremental_scan_scope_sql(self.backend)),
-            ))
-            .bind(after_source_id)
+        let mut where_builder = SqlWhereBuilder::new();
+        where_builder.push_if(after_source_id.is_some(), "ms.id > ?");
+        let after_clause = where_builder.to_and_clause();
+        let scope = incremental_scan_scope_sql(self.backend);
+        let sql = format!(
+            "SELECT ms.id AS source_id, ms.item_id, ms.external_url,
+                    mi.poster_fallback_required,
+                    CASE WHEN EXISTS (
+                        SELECT 1 FROM media_streams mt
+                        WHERE mt.media_source_id = ms.id AND mt.is_external = 0
+                    ) OR ms.duration_ticks IS NOT NULL
+                        OR ms.bitrate IS NOT NULL
+                        OR (ms.container IS NOT NULL AND lower(ms.container) <> 'strm')
+                    THEN 1 ELSE 0 END AS has_media_info,
+                    CASE WHEN EXISTS (
+                        SELECT 1 FROM item_images screenshot
+                        WHERE screenshot.item_id = ms.item_id
+                          AND screenshot.image_index = 0
+                          AND screenshot.source = 'STRM_FFMPEG'
+                          AND screenshot.image_type = 'POSTER'
+                    ) AND EXISTS (
+                        SELECT 1 FROM item_images screenshot
+                        WHERE screenshot.item_id = ms.item_id
+                          AND screenshot.image_index = 0
+                          AND screenshot.source = 'STRM_FFMPEG'
+                          AND screenshot.image_type = 'THUMB'
+                    ) THEN 1 ELSE 0 END AS has_strm_thumbnail,
+                    lr.canonical_path AS root_path, fe.relative_path,
+                    ii.local_path AS thumbnail_path
+             FROM media_sources ms
+             JOIN media_items mi ON mi.id = ms.item_id
+             JOIN filesystem_entries fe ON fe.id = ms.filesystem_entry_id
+             JOIN library_roots lr ON lr.id = fe.library_root_id
+             LEFT JOIN item_images ii
+               ON ii.item_id = ms.item_id AND ii.image_type = 'THUMB'
+              AND ii.image_index = 0
+             WHERE ms.source_kind = 'STRM_URL'
+               AND fe.is_missing = 0 AND mi.removed_at IS NULL{after_clause}
+               AND {scope}
+             ORDER BY ms.id, fe.relative_path
+             LIMIT ?"
+        );
+        let mut query = self.query_as::<StrmMediaSourceRow>(sqlx::AssertSqlSafe(sql));
+        if let Some(after_source_id) = after_source_id {
+            query = query.bind(after_source_id);
+        }
+        query
             .bind(scan_job_id)
             .bind(limit.clamp(1, MAX_BACKGROUND_PAGE_SIZE))
             .fetch_all(&self.pool)
             .await
-        } else {
-            self.query_as::<StrmMediaSourceRow>(sqlx::AssertSqlSafe(
-                "SELECT ms.id AS source_id, ms.item_id, ms.external_url,
-                        mi.poster_fallback_required,
-                        CASE WHEN EXISTS (
-                            SELECT 1 FROM media_streams mt
-                            WHERE mt.media_source_id = ms.id AND mt.is_external = 0
-                        ) OR ms.duration_ticks IS NOT NULL
-                            OR ms.bitrate IS NOT NULL
-                            OR (ms.container IS NOT NULL AND lower(ms.container) <> 'strm')
-                        THEN 1 ELSE 0 END AS has_media_info,
-                        CASE WHEN EXISTS (
-                            SELECT 1 FROM item_images screenshot
-                            WHERE screenshot.item_id = ms.item_id
-                              AND screenshot.image_index = 0
-                              AND screenshot.source = 'STRM_FFMPEG'
-                              AND screenshot.image_type = 'POSTER'
-                        ) AND EXISTS (
-                            SELECT 1 FROM item_images screenshot
-                            WHERE screenshot.item_id = ms.item_id
-                              AND screenshot.image_index = 0
-                              AND screenshot.source = 'STRM_FFMPEG'
-                              AND screenshot.image_type = 'THUMB'
-                        ) THEN 1 ELSE 0 END AS has_strm_thumbnail,
-                        lr.canonical_path AS root_path, fe.relative_path,
-                        ii.local_path AS thumbnail_path
-                 FROM media_sources ms
-                 JOIN media_items mi ON mi.id = ms.item_id
-                 JOIN filesystem_entries fe ON fe.id = ms.filesystem_entry_id
-                 JOIN library_roots lr ON lr.id = fe.library_root_id
-                 LEFT JOIN item_images ii
-                   ON ii.item_id = ms.item_id AND ii.image_type = 'THUMB'
-                  AND ii.image_index = 0
-                 WHERE ms.source_kind = 'STRM_URL'
-                   AND fe.is_missing = 0 AND mi.removed_at IS NULL
-                   AND {SCOPE}
-                 ORDER BY ms.id, fe.relative_path
-                 LIMIT ?"
-                    .replace("{SCOPE}", incremental_scan_scope_sql(self.backend)),
-            ))
-            .bind(scan_job_id)
-            .bind(limit.clamp(1, MAX_BACKGROUND_PAGE_SIZE))
-            .fetch_all(&self.pool)
-            .await
-        };
-        rows.map(|rows| rows.into_iter().map(StoredStrmMediaSource::from).collect())
+            .map(|rows| rows.into_iter().map(StoredStrmMediaSource::from).collect())
             .map_err(self.sqlx_err())
     }
 
@@ -805,60 +762,53 @@ impl Database {
         item_ids: &[String],
     ) -> Result<HashMap<String, StoredMediaWritebackContext>, StorageError> {
         let mut contexts = HashMap::with_capacity(item_ids.len());
-        for chunk in item_ids.chunks(500) {
-            if chunk.is_empty() {
-                continue;
-            }
-            let placeholders = sql_placeholders(chunk.len());
-            let query = format!(
-                "SELECT mi.id AS item_id, mi.item_type,
-                        ms.id AS source_id, ms.item_id AS source_item_id,
-                        ms.probe_status, lr.canonical_path AS root_path,
-                        fe.relative_path
-                 FROM media_items mi
-                 LEFT JOIN media_sources ms ON ms.id = CASE
-                     WHEN mi.item_type IN ('SERIES', 'SEASON') THEN (
-                         SELECT episode_source.id
-                         FROM media_items episode
-                         JOIN media_sources episode_source
-                           ON episode_source.item_id = episode.id
-                         JOIN filesystem_entries episode_fe
-                           ON episode_fe.id = episode_source.filesystem_entry_id
-                         WHERE episode.item_type = 'EPISODE'
-                           AND (episode.series_id = mi.id OR episode.parent_id = mi.id)
-                           AND episode_fe.is_missing = 0
-                         ORDER BY episode.id, episode_fe.relative_path
-                         LIMIT 1
-                     )
-                     ELSE (
-                         SELECT direct_source.id
-                         FROM media_sources direct_source
-                         JOIN filesystem_entries direct_fe
-                           ON direct_fe.id = direct_source.filesystem_entry_id
-                         WHERE direct_source.item_id = mi.id
-                           AND direct_source.source_kind IN ('LOCAL_FILE', 'STRM_URL')
-                           AND direct_fe.is_missing = 0
-                         ORDER BY direct_source.is_default DESC, direct_source.id
-                         LIMIT 1
-                     )
-                 END
-                 LEFT JOIN filesystem_entries fe ON fe.id = ms.filesystem_entry_id
-                 LEFT JOIN library_roots lr ON lr.id = fe.library_root_id
-                 WHERE mi.id IN ({placeholders})"
-            );
-            let mut statement =
-                self.query_as::<MediaWritebackContextRow>(sqlx::AssertSqlSafe(query));
-            for item_id in chunk {
-                statement = statement.bind(item_id);
-            }
-            let rows = statement
-                .fetch_all(&self.pool)
-                .await
-                .map_err(self.sqlx_err())?;
-            for row in rows {
-                let (item_id, context) = row.into_keyed_context();
-                contexts.insert(item_id, context);
-            }
+        for row in self
+            .fetch_all_by_chunked_ids::<MediaWritebackContextRow, _>(
+                item_ids,
+                DEFAULT_SQL_IN_CHUNK_SIZE,
+                |placeholders| {
+                    format!(
+                        "SELECT mi.id AS item_id, mi.item_type,
+                                ms.id AS source_id, ms.item_id AS source_item_id,
+                                ms.probe_status, lr.canonical_path AS root_path,
+                                fe.relative_path
+                         FROM media_items mi
+                         LEFT JOIN media_sources ms ON ms.id = CASE
+                             WHEN mi.item_type IN ('SERIES', 'SEASON') THEN (
+                                 SELECT episode_source.id
+                                 FROM media_items episode
+                                 JOIN media_sources episode_source
+                                   ON episode_source.item_id = episode.id
+                                 JOIN filesystem_entries episode_fe
+                                   ON episode_fe.id = episode_source.filesystem_entry_id
+                                 WHERE episode.item_type = 'EPISODE'
+                                   AND (episode.series_id = mi.id OR episode.parent_id = mi.id)
+                                   AND episode_fe.is_missing = 0
+                                 ORDER BY episode.id, episode_fe.relative_path
+                                 LIMIT 1
+                             )
+                             ELSE (
+                                 SELECT direct_source.id
+                                 FROM media_sources direct_source
+                                 JOIN filesystem_entries direct_fe
+                                   ON direct_fe.id = direct_source.filesystem_entry_id
+                                 WHERE direct_source.item_id = mi.id
+                                   AND direct_source.source_kind IN ('LOCAL_FILE', 'STRM_URL')
+                                   AND direct_fe.is_missing = 0
+                                 ORDER BY direct_source.is_default DESC, direct_source.id
+                                 LIMIT 1
+                             )
+                         END
+                         LEFT JOIN filesystem_entries fe ON fe.id = ms.filesystem_entry_id
+                         LEFT JOIN library_roots lr ON lr.id = fe.library_root_id
+                         WHERE mi.id IN ({placeholders})"
+                    )
+                },
+            )
+            .await?
+        {
+            let (item_id, context) = row.into_keyed_context();
+            contexts.insert(item_id, context);
         }
         Ok(contexts)
     }
@@ -964,31 +914,23 @@ impl Database {
         &self,
         source_ids: &[String],
     ) -> Result<Vec<StoredMediaSourcePath>, StorageError> {
-        let mut paths = Vec::new();
-        for source_ids in source_ids.chunks(500) {
-            let placeholders = sql_placeholders(source_ids.len());
-            let query = format!(
-                "SELECT ms.id AS source_id, ms.item_id, ms.probe_status,
-                        lr.canonical_path AS root_path, fe.relative_path
-                 FROM media_sources ms
-                 JOIN filesystem_entries fe ON fe.id = ms.filesystem_entry_id
-                 JOIN library_roots lr ON lr.id = fe.library_root_id
-                 WHERE fe.is_missing = 0
-                   AND ms.id IN ({placeholders})
-                 ORDER BY ms.item_id, ms.is_default DESC, ms.id"
-            );
-            let mut statement = self.query_as::<StoredMediaSourcePath>(sqlx::AssertSqlSafe(query));
-            for source_id in source_ids {
-                statement = statement.bind(source_id);
-            }
-            paths.extend(
-                statement
-                    .fetch_all(&self.pool)
-                    .await
-                    .map_err(self.sqlx_err())?,
-            );
-        }
-        Ok(paths)
+        self.fetch_all_by_chunked_ids::<StoredMediaSourcePath, _>(
+            source_ids,
+            DEFAULT_SQL_IN_CHUNK_SIZE,
+            |placeholders| {
+                format!(
+                    "SELECT ms.id AS source_id, ms.item_id, ms.probe_status,
+                            lr.canonical_path AS root_path, fe.relative_path
+                     FROM media_sources ms
+                     JOIN filesystem_entries fe ON fe.id = ms.filesystem_entry_id
+                     JOIN library_roots lr ON lr.id = fe.library_root_id
+                     WHERE fe.is_missing = 0
+                       AND ms.id IN ({placeholders})
+                     ORDER BY ms.item_id, ms.is_default DESC, ms.id"
+                )
+            },
+        )
+        .await
     }
 
     /// Reads one representative indexed `STRM_URL` episode source path for each requested
@@ -1033,49 +975,45 @@ impl Database {
         let mut unique_ids = item_ids.to_vec();
         unique_ids.sort();
         unique_ids.dedup();
-        for chunk in unique_ids.chunks(500) {
-            let placeholders = sql_placeholders(chunk.len());
-            let query = format!(
-                "SELECT mi.id AS container_id,
-                        ms.id AS source_id, ms.item_id, ms.probe_status,
-                        lr.canonical_path AS root_path, fe.relative_path
-                 FROM media_items mi
-                 JOIN media_sources ms ON ms.id = (
-                     SELECT episode_source.id
-                     FROM media_items episode
-                     JOIN media_sources episode_source
-                       ON episode_source.item_id = episode.id
-                     JOIN filesystem_entries episode_fe
-                       ON episode_fe.id = episode_source.filesystem_entry_id
-                     WHERE episode.item_type = 'EPISODE'
-                       AND episode.removed_at IS NULL
-                       AND episode.merged_into_item_id IS NULL
-                       AND {episode_link_predicate}
-                       AND episode_source.source_kind = 'STRM_URL'
-                       AND episode_fe.is_missing = 0
-                     ORDER BY episode_source.is_default DESC, episode_fe.relative_path ASC, episode_source.id ASC
-                     LIMIT 1
-                 )
-                 JOIN filesystem_entries fe ON fe.id = ms.filesystem_entry_id
-                 JOIN library_roots lr ON lr.id = fe.library_root_id
-                 WHERE mi.item_type = ?
-                   AND mi.removed_at IS NULL
-                   AND mi.id IN ({placeholders})"
-            );
-            let mut statement =
-                self.query_as::<ContainerMediaSourcePathRow>(sqlx::AssertSqlSafe(query));
-            statement = statement.bind(item_type);
-            for item_id in chunk {
-                statement = statement.bind(item_id);
-            }
-            for row in statement
-                .fetch_all(&self.pool)
-                .await
-                .map_err(self.sqlx_err())?
-            {
-                let (container_id, path) = row.into_keyed_path();
-                paths.insert(container_id, path);
-            }
+        for row in self
+            .fetch_all_by_chunked_ids_with_prefix_binds::<ContainerMediaSourcePathRow, _>(
+                &unique_ids,
+                DEFAULT_SQL_IN_CHUNK_SIZE,
+                &[item_type],
+                |placeholders| {
+                    format!(
+                        "SELECT mi.id AS container_id,
+                                ms.id AS source_id, ms.item_id, ms.probe_status,
+                                lr.canonical_path AS root_path, fe.relative_path
+                         FROM media_items mi
+                         JOIN media_sources ms ON ms.id = (
+                             SELECT episode_source.id
+                             FROM media_items episode
+                             JOIN media_sources episode_source
+                               ON episode_source.item_id = episode.id
+                             JOIN filesystem_entries episode_fe
+                               ON episode_fe.id = episode_source.filesystem_entry_id
+                             WHERE episode.item_type = 'EPISODE'
+                               AND episode.removed_at IS NULL
+                               AND episode.merged_into_item_id IS NULL
+                               AND {episode_link_predicate}
+                               AND episode_source.source_kind = 'STRM_URL'
+                               AND episode_fe.is_missing = 0
+                             ORDER BY episode_source.is_default DESC, episode_fe.relative_path ASC, episode_source.id ASC
+                             LIMIT 1
+                         )
+                         JOIN filesystem_entries fe ON fe.id = ms.filesystem_entry_id
+                         JOIN library_roots lr ON lr.id = fe.library_root_id
+                         WHERE mi.item_type = ?
+                           AND mi.removed_at IS NULL
+                           AND mi.id IN ({placeholders})"
+                    )
+                },
+            )
+            .await?
+        {
+            let (container_id, path) = row.into_keyed_path();
+            paths.insert(container_id, path);
         }
         Ok(())
     }

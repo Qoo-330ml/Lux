@@ -80,7 +80,7 @@ impl std::fmt::Display for StorageError {
 /// stays valid exactly while the text lives in static storage. Strings assembled with `format!`
 /// (and the `SqlTemplateCache` templates) keep the previous rewrite-on-every-call behaviour,
 /// because their address is reuse of a heap allocation rather than a stable identity.
-pub(in crate::storage::repository) trait AdaptSqlText {
+pub(in crate::storage) trait AdaptSqlText {
     /// Hands the text back untouched, with no rewriting and no allocation.
     fn into_sql_str(self) -> sqlx::SqlStr;
 

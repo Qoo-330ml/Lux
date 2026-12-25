@@ -182,36 +182,32 @@ impl Database {
         let obsolete_item_ids = item_ids
             .iter()
             .filter(|item_id| !current_request_item_ids.contains(item_id.as_str()))
+            .map(String::as_str)
             .collect::<Vec<_>>();
-        for batch in obsolete_item_ids.chunks(BATCH_INSERT_CHUNK_SIZE) {
-            if batch.is_empty() {
-                continue;
-            }
-            let placeholders = crate::storage::repository::sql_placeholders(batch.len());
-            let query = format!(
-                "UPDATE metadata_reidentify_job_items
-                 SET automatic_retry_consumed = 1, updated_at = unixepoch()
-                 WHERE status = 'FAILED' AND error = 'SCRAPER_UNAVAILABLE'
-                   AND automatic_retry_consumed = 0
-                   AND item_id IN ({placeholders})
-                   AND EXISTS (
-                       SELECT 1 FROM metadata_reidentify_jobs jobs
-                       WHERE jobs.id = metadata_reidentify_job_items.job_id
-                         AND jobs.library_id = ? AND jobs.mode = 'FILL_MISSING'
-                         AND jobs.dispatch_source = 'AUTOMATIC'
-                         AND jobs.status IN ('DEFERRED', 'COMPLETED_WITH_ISSUES')
-                   )"
-            );
-            let mut statement = self.query(sqlx::AssertSqlSafe(query));
-            for item_id in batch {
-                statement = statement.bind(item_id.as_str());
-            }
-            statement
-                .bind(library_id)
-                .execute(&mut *transaction)
-                .await
-                .map_err(self.sqlx_err())?;
-        }
+        self.execute_by_chunked_ids_in_transaction(
+            &mut transaction,
+            &obsolete_item_ids,
+            BATCH_INSERT_CHUNK_SIZE,
+            &[],
+            &[library_id],
+            |placeholders| {
+                format!(
+                    "UPDATE metadata_reidentify_job_items
+                     SET automatic_retry_consumed = 1, updated_at = unixepoch()
+                     WHERE status = 'FAILED' AND error = 'SCRAPER_UNAVAILABLE'
+                       AND automatic_retry_consumed = 0
+                       AND item_id IN ({placeholders})
+                       AND EXISTS (
+                           SELECT 1 FROM metadata_reidentify_jobs jobs
+                           WHERE jobs.id = metadata_reidentify_job_items.job_id
+                             AND jobs.library_id = ? AND jobs.mode = 'FILL_MISSING'
+                             AND jobs.dispatch_source = 'AUTOMATIC'
+                             AND jobs.status IN ('DEFERRED', 'COMPLETED_WITH_ISSUES')
+                       )"
+                )
+            },
+        )
+        .await?;
         let job_ids = self
             .enqueue_or_update_fill_missing_requests_in_transaction(
                 &mut transaction,

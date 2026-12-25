@@ -1,5 +1,6 @@
 use super::*;
 use crate::storage::global_movie_collection_reference_identity_key;
+use crate::storage::sql_helpers::DEFAULT_SQL_IN_CHUNK_SIZE;
 use std::time::Instant;
 
 #[path = "media/collections.rs"]
@@ -129,34 +130,27 @@ impl Database {
         item_ids: &[String],
     ) -> Result<HashMap<String, (Option<String>, Option<String>)>, StorageError> {
         let mut strategies = HashMap::with_capacity(item_ids.len());
-        for chunk in item_ids.chunks(500) {
-            if chunk.is_empty() {
-                continue;
-            }
-            let placeholders = sql_placeholders(chunk.len());
-            let query = format!(
-                "SELECT media_items.id AS item_id,
-                        libraries.media_strategy_json AS library_strategy,
-                        server_settings.value AS global_strategy
-                 FROM media_items
-                 JOIN libraries
-                   ON libraries.id = media_items.library_id AND libraries.is_enabled = 1
-                 LEFT JOIN server_settings ON server_settings.key = 'media_strategy'
-                 WHERE media_items.id IN ({placeholders})
-                   AND media_items.removed_at IS NULL"
-            );
-            let mut statement =
-                self.query_as::<ItemMediaStrategySettingsByIdRow>(sqlx::AssertSqlSafe(query));
-            for item_id in chunk {
-                statement = statement.bind(item_id);
-            }
-            let rows = statement
-                .fetch_all(&self.pool)
-                .await
-                .map_err(self.sqlx_err())?;
-            for row in rows {
-                strategies.insert(row.item_id, (row.library_strategy, row.global_strategy));
-            }
+        for row in self
+            .fetch_all_by_chunked_ids::<ItemMediaStrategySettingsByIdRow, _>(
+                item_ids,
+                DEFAULT_SQL_IN_CHUNK_SIZE,
+                |placeholders| {
+                    format!(
+                        "SELECT media_items.id AS item_id,
+                                libraries.media_strategy_json AS library_strategy,
+                                server_settings.value AS global_strategy
+                         FROM media_items
+                         JOIN libraries
+                           ON libraries.id = media_items.library_id AND libraries.is_enabled = 1
+                         LEFT JOIN server_settings ON server_settings.key = 'media_strategy'
+                         WHERE media_items.id IN ({placeholders})
+                           AND media_items.removed_at IS NULL"
+                    )
+                },
+            )
+            .await?
+        {
+            strategies.insert(row.item_id, (row.library_strategy, row.global_strategy));
         }
         Ok(strategies)
     }
@@ -346,48 +340,41 @@ impl Database {
         item_ids: &[String],
     ) -> Result<HashMap<String, (Vec<StoredLibraryScraper>, Option<String>)>, StorageError> {
         let mut configurations = HashMap::with_capacity(item_ids.len());
-        for chunk in item_ids.chunks(500) {
-            if chunk.is_empty() {
-                continue;
-            }
-            let placeholders = sql_placeholders(chunk.len());
-            let query = format!(
-                "SELECT mi.id AS item_id, l.scraper_id AS legacy_scraper_id,
-                        ls.scraper_id AS selected_scraper_id, ls.position, ls.role
-                 FROM media_items mi
-                 JOIN libraries l ON l.id = mi.library_id AND l.is_enabled = 1
-                 LEFT JOIN library_scrapers ls ON ls.library_id = l.id
-                 WHERE mi.id IN ({placeholders}) AND mi.removed_at IS NULL
-                 ORDER BY mi.id, ls.position"
-            );
-            let mut statement =
-                self.query_as::<ItemScraperConfigurationRow>(sqlx::AssertSqlSafe(query));
-            for item_id in chunk {
-                statement = statement.bind(item_id);
-            }
-            let rows = statement
-                .fetch_all(&self.pool)
-                .await
-                .map_err(self.sqlx_err())?;
-            for row in rows {
-                let ItemScraperConfigurationRow {
-                    item_id,
-                    legacy_scraper_id,
-                    selected_scraper_id,
-                    position,
-                    role,
-                } = row;
-                let legacy_scraper_id = legacy_scraper_id.filter(|value| !value.trim().is_empty());
-                let entry = configurations
-                    .entry(item_id)
-                    .or_insert_with(|| (Vec::new(), legacy_scraper_id.clone()));
-                if let Some(scraper_id) = selected_scraper_id {
-                    entry.0.push(StoredLibraryScraper {
-                        scraper_id,
-                        position: position.unwrap_or_default(),
-                        role: role.unwrap_or_default(),
-                    });
-                }
+        let rows = self
+            .fetch_all_by_chunked_ids::<ItemScraperConfigurationRow, _>(
+                item_ids,
+                DEFAULT_SQL_IN_CHUNK_SIZE,
+                |placeholders| {
+                    format!(
+                        "SELECT mi.id AS item_id, l.scraper_id AS legacy_scraper_id,
+                                ls.scraper_id AS selected_scraper_id, ls.position, ls.role
+                         FROM media_items mi
+                         JOIN libraries l ON l.id = mi.library_id AND l.is_enabled = 1
+                         LEFT JOIN library_scrapers ls ON ls.library_id = l.id
+                         WHERE mi.id IN ({placeholders}) AND mi.removed_at IS NULL
+                         ORDER BY mi.id, ls.position"
+                    )
+                },
+            )
+            .await?;
+        for row in rows {
+            let ItemScraperConfigurationRow {
+                item_id,
+                legacy_scraper_id,
+                selected_scraper_id,
+                position,
+                role,
+            } = row;
+            let legacy_scraper_id = legacy_scraper_id.filter(|value| !value.trim().is_empty());
+            let entry = configurations
+                .entry(item_id)
+                .or_insert_with(|| (Vec::new(), legacy_scraper_id.clone()));
+            if let Some(scraper_id) = selected_scraper_id {
+                entry.0.push(StoredLibraryScraper {
+                    scraper_id,
+                    position: position.unwrap_or_default(),
+                    role: role.unwrap_or_default(),
+                });
             }
         }
         Ok(configurations)

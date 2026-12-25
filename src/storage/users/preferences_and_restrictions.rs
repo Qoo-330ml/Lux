@@ -1,4 +1,5 @@
 use super::*;
+use crate::storage::sql_helpers::DEFAULT_SQL_IN_CHUNK_SIZE;
 use crate::storage::{
     NewUserAccountPreferences, UserAccountPreferences, UserAccountPreferencesCasResult,
 };
@@ -34,39 +35,29 @@ impl Database {
             .iter()
             .map(|user_id| (user_id.clone(), Vec::new()))
             .collect::<std::collections::HashMap<_, _>>();
-        for chunk in user_ids.chunks(200) {
-            if chunk.is_empty() {
-                continue;
-            }
-            let placeholders = sql_placeholders(chunk.len());
-            let query = format!(
-                "SELECT access_user.id AS user_id, media_library.id AS library_id
-                 FROM users access_user
-                 JOIN libraries media_library
-                   ON media_library.is_enabled = 1 AND media_library.system_kind IS NULL
-                 WHERE access_user.id IN ({placeholders})
-                   AND media_library.deletion_state = 'ACTIVE'
-                   AND (access_user.library_access_mode = 'ALL'
-                        OR (access_user.library_access_mode = 'SELECTED' AND EXISTS (
-                            SELECT 1 FROM user_library_access allowed_library
-                            WHERE allowed_library.user_id = access_user.id
-                              AND allowed_library.library_id = media_library.id
-                              AND allowed_library.can_view = 1
-                        )))
-                 ORDER BY access_user.id, media_library.name, media_library.id"
-            );
-            let mut statement = self.query_as::<UserLibraryAccessRow>(sqlx::AssertSqlSafe(query));
-            for user_id in chunk {
-                statement = statement.bind(user_id);
-            }
-            for row in statement
-                .fetch_all(&self.pool)
-                .await
-                .map_err(self.sqlx_err())?
-            {
-                if let Some(library_ids) = accessible.get_mut(&row.user_id) {
-                    library_ids.push(row.library_id);
-                }
+        for row in self
+            .fetch_all_by_chunked_ids::<UserLibraryAccessRow, _>(user_ids, 200, |placeholders| {
+                format!(
+                    "SELECT access_user.id AS user_id, media_library.id AS library_id
+                     FROM users access_user
+                     JOIN libraries media_library
+                       ON media_library.is_enabled = 1 AND media_library.system_kind IS NULL
+                     WHERE access_user.id IN ({placeholders})
+                       AND media_library.deletion_state = 'ACTIVE'
+                       AND (access_user.library_access_mode = 'ALL'
+                            OR (access_user.library_access_mode = 'SELECTED' AND EXISTS (
+                                SELECT 1 FROM user_library_access allowed_library
+                                WHERE allowed_library.user_id = access_user.id
+                                  AND allowed_library.library_id = media_library.id
+                                  AND allowed_library.can_view = 1
+                            )))
+                     ORDER BY access_user.id, media_library.name, media_library.id"
+                )
+            })
+            .await?
+        {
+            if let Some(library_ids) = accessible.get_mut(&row.user_id) {
+                library_ids.push(row.library_id);
             }
         }
         Ok(accessible)
@@ -142,28 +133,21 @@ impl Database {
         plugin_ids: &[String],
     ) -> Result<HashMap<String, bool>, StorageError> {
         let mut statuses = HashMap::with_capacity(plugin_ids.len());
-        for chunk in plugin_ids.chunks(500) {
-            if chunk.is_empty() {
-                continue;
-            }
-            let placeholders = sql_placeholders(chunk.len());
-            let query = format!(
-                "SELECT plugin_id, is_enabled
-                 FROM installed_plugins
-                 WHERE plugin_id IN ({placeholders})"
-            );
-            let mut statement =
-                self.query_as::<PluginInstallationStatusRow>(sqlx::AssertSqlSafe(query));
-            for plugin_id in chunk {
-                statement = statement.bind(plugin_id);
-            }
-            let rows = statement
-                .fetch_all(&self.pool)
-                .await
-                .map_err(self.sqlx_err())?;
-            for row in rows {
-                statuses.insert(row.plugin_id, row.is_enabled != 0);
-            }
+        for row in self
+            .fetch_all_by_chunked_ids::<PluginInstallationStatusRow, _>(
+                plugin_ids,
+                DEFAULT_SQL_IN_CHUNK_SIZE,
+                |placeholders| {
+                    format!(
+                        "SELECT plugin_id, is_enabled
+                         FROM installed_plugins
+                         WHERE plugin_id IN ({placeholders})"
+                    )
+                },
+            )
+            .await?
+        {
+            statuses.insert(row.plugin_id, row.is_enabled != 0);
         }
         Ok(statuses)
     }
@@ -222,30 +206,23 @@ impl Database {
         item_ids: &[String],
     ) -> Result<HashMap<String, StoredUserItemState>, StorageError> {
         let mut states = HashMap::with_capacity(item_ids.len());
-        for chunk in item_ids.chunks(500) {
-            if chunk.is_empty() {
-                continue;
-            }
-            let placeholders = sql_placeholders(chunk.len());
-            let query = format!(
-                "SELECT item_id, position_ticks, is_played, is_favorite, hide_from_resume, play_count,
-                        last_played_at, version
-                 FROM user_item_state WHERE user_id = ? AND item_id IN ({placeholders})"
-            );
-            let mut statement = self
-                .query_as::<UserItemStateRow>(sqlx::AssertSqlSafe(query))
-                .bind(user_id);
-            for item_id in chunk {
-                statement = statement.bind(item_id);
-            }
-            let rows = statement
-                .fetch_all(&self.pool)
-                .await
-                .map_err(self.sqlx_err())?;
-            for row in rows {
-                let item_id = row.item_id.clone();
-                states.insert(item_id, row.into_state());
-            }
+        for row in self
+            .fetch_all_by_chunked_ids_with_prefix_binds::<UserItemStateRow, _>(
+                item_ids,
+                DEFAULT_SQL_IN_CHUNK_SIZE,
+                &[user_id],
+                |placeholders| {
+                    format!(
+                        "SELECT item_id, position_ticks, is_played, is_favorite, hide_from_resume, play_count,
+                                last_played_at, version
+                         FROM user_item_state WHERE user_id = ? AND item_id IN ({placeholders})"
+                    )
+                },
+            )
+            .await?
+        {
+            let item_id = row.item_id.clone();
+            states.insert(item_id, row.into_state());
         }
         Ok(states)
     }
@@ -1223,27 +1200,17 @@ impl Database {
         user_ids: &[String],
     ) -> Result<std::collections::HashMap<String, Vec<String>>, StorageError> {
         let mut orders = std::collections::HashMap::<String, Vec<String>>::new();
-        for chunk in user_ids.chunks(200) {
-            if chunk.is_empty() {
-                continue;
-            }
-            let placeholders = sql_placeholders(chunk.len());
-            let query = format!(
-                "SELECT user_id, library_id FROM user_library_order
-                 WHERE user_id IN ({placeholders})
-                 ORDER BY user_id, position, library_id"
-            );
-            let mut statement = self.query_as::<UserLibraryOrderRow>(sqlx::AssertSqlSafe(query));
-            for user_id in chunk {
-                statement = statement.bind(user_id);
-            }
-            for row in statement
-                .fetch_all(&self.pool)
-                .await
-                .map_err(self.sqlx_err())?
-            {
-                orders.entry(row.user_id).or_default().push(row.library_id);
-            }
+        for row in self
+            .fetch_all_by_chunked_ids::<UserLibraryOrderRow, _>(user_ids, 200, |placeholders| {
+                format!(
+                    "SELECT user_id, library_id FROM user_library_order
+                     WHERE user_id IN ({placeholders})
+                     ORDER BY user_id, position, library_id"
+                )
+            })
+            .await?
+        {
+            orders.entry(row.user_id).or_default().push(row.library_id);
         }
         Ok(orders)
     }
@@ -1257,27 +1224,20 @@ impl Database {
         user_ids: &[String],
     ) -> Result<std::collections::HashMap<String, bool>, StorageError> {
         let mut flags = std::collections::HashMap::<String, bool>::new();
-        for chunk in user_ids.chunks(200) {
-            if chunk.is_empty() {
-                continue;
-            }
-            let placeholders = sql_placeholders(chunk.len());
-            let query = format!(
-                "SELECT user_id, use_admin_library_order FROM user_library_order_preferences
-                 WHERE user_id IN ({placeholders})"
-            );
-            let mut statement =
-                self.query_as::<UserAdminLibraryOrderFlagRow>(sqlx::AssertSqlSafe(query));
-            for user_id in chunk {
-                statement = statement.bind(user_id);
-            }
-            for row in statement
-                .fetch_all(&self.pool)
-                .await
-                .map_err(self.sqlx_err())?
-            {
-                flags.insert(row.user_id, row.use_admin_library_order != 0);
-            }
+        for row in self
+            .fetch_all_by_chunked_ids::<UserAdminLibraryOrderFlagRow, _>(
+                user_ids,
+                200,
+                |placeholders| {
+                    format!(
+                        "SELECT user_id, use_admin_library_order FROM user_library_order_preferences
+                         WHERE user_id IN ({placeholders})"
+                    )
+                },
+            )
+            .await?
+        {
+            flags.insert(row.user_id, row.use_admin_library_order != 0);
         }
         for user_id in user_ids {
             flags.entry(user_id.clone()).or_insert(true);
@@ -1291,27 +1251,20 @@ impl Database {
         user_ids: &[String],
     ) -> Result<std::collections::HashMap<String, String>, StorageError> {
         let mut configurations = std::collections::HashMap::<String, String>::new();
-        for chunk in user_ids.chunks(200) {
-            if chunk.is_empty() {
-                continue;
-            }
-            let placeholders = sql_placeholders(chunk.len());
-            let query = format!(
-                "SELECT user_id, configuration_json FROM user_emby_configuration
-                 WHERE user_id IN ({placeholders})"
-            );
-            let mut statement =
-                self.query_as::<UserEmbyConfigurationRow>(sqlx::AssertSqlSafe(query));
-            for user_id in chunk {
-                statement = statement.bind(user_id);
-            }
-            for row in statement
-                .fetch_all(&self.pool)
-                .await
-                .map_err(self.sqlx_err())?
-            {
-                configurations.insert(row.user_id, row.configuration_json);
-            }
+        for row in self
+            .fetch_all_by_chunked_ids::<UserEmbyConfigurationRow, _>(
+                user_ids,
+                200,
+                |placeholders| {
+                    format!(
+                        "SELECT user_id, configuration_json FROM user_emby_configuration
+                         WHERE user_id IN ({placeholders})"
+                    )
+                },
+            )
+            .await?
+        {
+            configurations.insert(row.user_id, row.configuration_json);
         }
         Ok(configurations)
     }
@@ -1392,20 +1345,17 @@ impl Database {
         }
         let library_ids = scrapers_by_library.keys().cloned().collect::<Vec<_>>();
 
-        const LIBRARY_ID_QUERY_CHUNK_SIZE: usize = 500;
-        for library_id_chunk in library_ids.chunks(LIBRARY_ID_QUERY_CHUNK_SIZE) {
-            let placeholders = sql_placeholders(library_id_chunk.len());
-            let mut query = self.query(sqlx::AssertSqlSafe(format!(
-                "DELETE FROM library_scrapers WHERE library_id IN ({placeholders})"
-            )));
-            for library_id in library_id_chunk {
-                query = query.bind(library_id);
-            }
-            query
-                .execute(&mut *transaction)
-                .await
-                .map_err(self.sqlx_err())?;
-        }
+        self.execute_by_chunked_ids_in_transaction(
+            &mut transaction,
+            &library_ids,
+            DEFAULT_SQL_IN_CHUNK_SIZE,
+            &[],
+            &[],
+            |placeholders| {
+                format!("DELETE FROM library_scrapers WHERE library_id IN ({placeholders})")
+            },
+        )
+        .await?;
 
         let mut rebuilt_rows = Vec::new();
         let mut primary_by_library = Vec::with_capacity(scrapers_by_library.len());

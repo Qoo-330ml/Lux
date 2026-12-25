@@ -123,21 +123,15 @@ impl Database {
         }
 
         let old_ids = deduplicated.keys().cloned().collect::<Vec<_>>();
-        let mut present = std::collections::HashSet::<String>::new();
-        for chunk in old_ids.chunks(200) {
-            let placeholders = sql_placeholders(chunk.len());
-            let mut query = self.query(sqlx::AssertSqlSafe(format!(
-                "SELECT DISTINCT person_id FROM user_person_state WHERE person_id IN ({placeholders})"
-            )));
-            for person_id in chunk {
-                query = query.bind(person_id);
-            }
-            let rows = query.fetch_all(&self.pool).await.map_err(self.sqlx_err())?;
-            for row in rows {
-                let person_id: String = row.try_get("person_id").map_err(self.sqlx_err())?;
-                present.insert(person_id);
-            }
-        }
+        let present: std::collections::HashSet<String> = self
+            .fetch_scalars_by_chunked_ids::<String, _>(&old_ids, 200, &[], |placeholders| {
+                format!(
+                    "SELECT DISTINCT person_id FROM user_person_state WHERE person_id IN ({placeholders})"
+                )
+            })
+            .await?
+            .into_iter()
+            .collect();
         let to_migrate = deduplicated
             .into_iter()
             .filter(|(old_id, _)| present.contains(old_id))

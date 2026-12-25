@@ -1,4 +1,5 @@
 use super::*;
+use crate::storage::sql_helpers::DEFAULT_SQL_IN_CHUNK_SIZE;
 
 impl Database {
     pub(crate) async fn insert_library_root(
@@ -62,31 +63,21 @@ impl Database {
         &self,
         root_ids: &[String],
     ) -> Result<HashMap<String, StoredLibraryRoot>, StorageError> {
-        if root_ids.is_empty() {
-            return Ok(HashMap::new());
-        }
         let mut roots = HashMap::with_capacity(root_ids.len());
-        for root_ids in root_ids.chunks(500) {
-            let placeholders = sql_placeholders(root_ids.len());
-            let query = format!(
-                "SELECT id, library_id, canonical_path, display_path,
-                        is_available, is_writable, last_checked_at,
-                        unavailable_since, scan_cursor
-                 FROM library_roots
-                 WHERE id IN ({placeholders})"
-            );
-            let mut statement = self.query(sqlx::AssertSqlSafe(query));
-            for root_id in root_ids {
-                statement = statement.bind(root_id);
-            }
-            let rows = statement
-                .fetch_all(&self.pool)
-                .await
-                .map_err(self.sqlx_err())?;
-            for row in rows {
-                let root = stored_library_root(row).map_err(self.sqlx_err())?;
-                roots.insert(root.id.clone(), root);
-            }
+        let rows = self
+            .fetch_rows_by_chunked_ids(root_ids, DEFAULT_SQL_IN_CHUNK_SIZE, &[], |placeholders| {
+                format!(
+                    "SELECT id, library_id, canonical_path, display_path,
+                            is_available, is_writable, last_checked_at,
+                            unavailable_since, scan_cursor
+                     FROM library_roots
+                     WHERE id IN ({placeholders})"
+                )
+            })
+            .await?;
+        for row in rows {
+            let root = stored_library_root(row).map_err(self.sqlx_err())?;
+            roots.insert(root.id.clone(), root);
         }
         Ok(roots)
     }
@@ -95,35 +86,30 @@ impl Database {
         &self,
         library_ids: &[String],
     ) -> Result<HashMap<String, Vec<StoredLibraryRoot>>, StorageError> {
-        if library_ids.is_empty() {
-            return Ok(HashMap::new());
-        }
         let mut roots = HashMap::<String, Vec<StoredLibraryRoot>>::new();
-        for library_ids in library_ids.chunks(500) {
-            let placeholders = sql_placeholders(library_ids.len());
-            let query = format!(
-                "SELECT id, library_id, canonical_path, display_path,
-                        is_available, is_writable, last_checked_at,
-                        unavailable_since, scan_cursor
-                 FROM library_roots
-                 WHERE library_id IN ({placeholders})
-                 ORDER BY library_id, canonical_path, id"
-            );
-            let mut statement = self.query(sqlx::AssertSqlSafe(query));
-            for library_id in library_ids {
-                statement = statement.bind(library_id);
-            }
-            let rows = statement
-                .fetch_all(&self.pool)
-                .await
-                .map_err(self.sqlx_err())?;
-            for row in rows {
-                let library_id: String = row.get("library_id");
-                roots
-                    .entry(library_id)
-                    .or_default()
-                    .push(stored_library_root(row).map_err(self.sqlx_err())?);
-            }
+        let rows = self
+            .fetch_rows_by_chunked_ids(
+                library_ids,
+                DEFAULT_SQL_IN_CHUNK_SIZE,
+                &[],
+                |placeholders| {
+                    format!(
+                        "SELECT id, library_id, canonical_path, display_path,
+                                is_available, is_writable, last_checked_at,
+                                unavailable_since, scan_cursor
+                         FROM library_roots
+                         WHERE library_id IN ({placeholders})
+                         ORDER BY library_id, canonical_path, id"
+                    )
+                },
+            )
+            .await?;
+        for row in rows {
+            let library_id: String = row.get("library_id");
+            roots
+                .entry(library_id)
+                .or_default()
+                .push(stored_library_root(row).map_err(self.sqlx_err())?);
         }
         Ok(roots)
     }

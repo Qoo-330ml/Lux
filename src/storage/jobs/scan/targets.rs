@@ -1,4 +1,5 @@
 use super::*;
+use crate::storage::sql_helpers::JobsRepo;
 
 // Separate EXISTS predicates let SQLite use each stage's partial index even when
 // the job retains a large number of completed targets.
@@ -86,12 +87,6 @@ impl LocalMetadataCompletionWaitRow {
     }
 }
 
-/// Row of `list_pending_local_metadata_item_ids`.
-#[derive(sqlx::FromRow)]
-struct PendingLocalMetadataItemRow {
-    item_id: String,
-}
-
 /// Row of `load_scan_job_metadata_page`: the job lifecycle columns are optional because the job
 /// row is joined, while the source columns are `COALESCE`d to empty strings and `target_kind`
 /// selects the shape of each row.
@@ -143,33 +138,32 @@ impl Database {
         job_ids: &[String],
     ) -> Result<HashMap<String, StoredScanJobRetryState>, StorageError> {
         let mut states = HashMap::with_capacity(job_ids.len());
-        for chunk in job_ids.chunks(SCAN_DML_CHUNK_SIZE) {
-            let placeholders = crate::storage::repository::sql_placeholders(chunk.len());
-            let sql = format!(
-                "SELECT sj.id,
-                CASE WHEN {} THEN 1 ELSE 0 END AS issues,
-                CASE WHEN {UNFINISHED_TARGETS} THEN 1 ELSE 0 END AS unfinished,
-                CASE WHEN {UNREADY_TARGETS} THEN 1 ELSE 0 END AS unready,
-                CASE WHEN EXISTS (SELECT 1 FROM reconciliation_scan_entries r
-                    WHERE r.job_id = sj.id AND r.status = 'PENDING')
-                    THEN 1 ELSE 0 END AS legacy_work,
-                CASE WHEN EXISTS (SELECT 1 FROM scan_jobs active
-                    WHERE active.library_id = sj.library_id AND active.job_type = sj.job_type
-                      AND active.status IN ('PENDING', 'RUNNING'))
-                    THEN 1 ELSE 0 END AS active_job
-                FROM scan_jobs sj WHERE sj.id IN ({placeholders})",
-                postprocessing_issues_predicate()
-            );
-            // Only fixed predicates and generated placeholders enter SQL; IDs are bound below.
-            let mut query = self.query_as::<ScanJobRetryStateRow>(sqlx::AssertSqlSafe(sql));
-            for id in chunk {
-                query = query.bind(id);
-            }
-            let rows = query.fetch_all(&self.pool).await.map_err(self.sqlx_err())?;
-            for state in rows {
-                let (id, state) = state.into_keyed_state();
-                states.insert(id, state);
-            }
+        let issues_predicate = postprocessing_issues_predicate();
+        for state in self
+            .fetch_all_by_chunked_ids::<ScanJobRetryStateRow, _>(
+                job_ids,
+                SCAN_DML_CHUNK_SIZE,
+                |placeholders| {
+                    format!(
+                        "SELECT sj.id,
+                        CASE WHEN {issues_predicate} THEN 1 ELSE 0 END AS issues,
+                        CASE WHEN {UNFINISHED_TARGETS} THEN 1 ELSE 0 END AS unfinished,
+                        CASE WHEN {UNREADY_TARGETS} THEN 1 ELSE 0 END AS unready,
+                        CASE WHEN EXISTS (SELECT 1 FROM reconciliation_scan_entries r
+                            WHERE r.job_id = sj.id AND r.status = 'PENDING')
+                            THEN 1 ELSE 0 END AS legacy_work,
+                        CASE WHEN EXISTS (SELECT 1 FROM scan_jobs active
+                            WHERE active.library_id = sj.library_id AND active.job_type = sj.job_type
+                              AND active.status IN ('PENDING', 'RUNNING'))
+                            THEN 1 ELSE 0 END AS active_job
+                        FROM scan_jobs sj WHERE sj.id IN ({placeholders})"
+                    )
+                },
+            )
+            .await?
+        {
+            let (id, state) = state.into_keyed_state();
+            states.insert(id, state);
         }
         Ok(states)
     }
@@ -610,61 +604,52 @@ impl Database {
         library_root_id: &str,
         relative_paths: &[String],
     ) -> Result<(), StorageError> {
-        if relative_paths.is_empty() {
-            return Ok(());
-        }
-        for paths in relative_paths.chunks(SCAN_DML_CHUNK_SIZE) {
-            let placeholders = crate::storage::repository::sql_placeholders(paths.len());
-            let source_query = format!(
-                "INSERT INTO scan_job_targets (
-                     job_id, target_type, target_id, source_id, item_id, change_kind,
-                     probe_state, metadata_state, thumbnail_state
-                 )
-                 SELECT ?, 'SOURCE', ms.id, ms.id, ms.item_id, 'REMOVED',
-                        'SKIPPED', 'SKIPPED', 'SKIPPED'
-                 FROM media_sources ms
-                 JOIN filesystem_entries fe ON fe.id = ms.filesystem_entry_id
-                 WHERE fe.library_root_id = ? AND fe.is_missing = 0
-                   AND fe.relative_path IN ({placeholders})
-                 ON CONFLICT(job_id, target_type, target_id) DO NOTHING"
-            );
-            let mut source_statement = self
-                .query(sqlx::AssertSqlSafe(source_query))
-                .bind(job_id)
-                .bind(library_root_id);
-            for path in paths {
-                source_statement = source_statement.bind(path);
-            }
-            source_statement
-                .execute(&mut **transaction)
-                .await
-                .map_err(self.sqlx_err())?;
-
-            let item_query = format!(
-                "INSERT INTO scan_job_targets (
-                     job_id, target_type, target_id, item_id, change_kind,
-                     probe_state, metadata_state, thumbnail_state
-                 )
-                 SELECT ?, 'ITEM', ms.item_id, ms.item_id, 'REMOVED',
-                        'SKIPPED', 'SKIPPED', 'SKIPPED'
-                 FROM media_sources ms
-                 JOIN filesystem_entries fe ON fe.id = ms.filesystem_entry_id
-                 WHERE fe.library_root_id = ? AND fe.is_missing = 0
-                   AND fe.relative_path IN ({placeholders})
-                 ON CONFLICT(job_id, target_type, target_id) DO NOTHING"
-            );
-            let mut item_statement = self
-                .query(sqlx::AssertSqlSafe(item_query))
-                .bind(job_id)
-                .bind(library_root_id);
-            for path in paths {
-                item_statement = item_statement.bind(path);
-            }
-            item_statement
-                .execute(&mut **transaction)
-                .await
-                .map_err(self.sqlx_err())?;
-        }
+        self.execute_by_chunked_ids_in_transaction(
+            transaction,
+            relative_paths,
+            SCAN_DML_CHUNK_SIZE,
+            &[job_id, library_root_id],
+            &[],
+            |placeholders| {
+                format!(
+                    "INSERT INTO scan_job_targets (
+                         job_id, target_type, target_id, source_id, item_id, change_kind,
+                         probe_state, metadata_state, thumbnail_state
+                     )
+                     SELECT ?, 'SOURCE', ms.id, ms.id, ms.item_id, 'REMOVED',
+                            'SKIPPED', 'SKIPPED', 'SKIPPED'
+                     FROM media_sources ms
+                     JOIN filesystem_entries fe ON fe.id = ms.filesystem_entry_id
+                     WHERE fe.library_root_id = ? AND fe.is_missing = 0
+                       AND fe.relative_path IN ({placeholders})
+                     ON CONFLICT(job_id, target_type, target_id) DO NOTHING"
+                )
+            },
+        )
+        .await?;
+        self.execute_by_chunked_ids_in_transaction(
+            transaction,
+            relative_paths,
+            SCAN_DML_CHUNK_SIZE,
+            &[job_id, library_root_id],
+            &[],
+            |placeholders| {
+                format!(
+                    "INSERT INTO scan_job_targets (
+                         job_id, target_type, target_id, item_id, change_kind,
+                         probe_state, metadata_state, thumbnail_state
+                     )
+                     SELECT ?, 'ITEM', ms.item_id, ms.item_id, 'REMOVED',
+                            'SKIPPED', 'SKIPPED', 'SKIPPED'
+                     FROM media_sources ms
+                     JOIN filesystem_entries fe ON fe.id = ms.filesystem_entry_id
+                     WHERE fe.library_root_id = ? AND fe.is_missing = 0
+                       AND fe.relative_path IN ({placeholders})
+                     ON CONFLICT(job_id, target_type, target_id) DO NOTHING"
+                )
+            },
+        )
+        .await?;
         Ok(())
     }
 
@@ -674,41 +659,37 @@ impl Database {
         job_id: &str,
         filesystem_entry_ids: &[String],
     ) -> Result<(), StorageError> {
-        if filesystem_entry_ids.is_empty() {
-            return Ok(());
-        }
-        for ids in filesystem_entry_ids.chunks(SCAN_DML_CHUNK_SIZE) {
-            let placeholders = crate::storage::repository::sql_placeholders(ids.len());
-            for (columns, values) in [
-                (
-                    "target_id, source_id, item_id, change_kind, probe_state,
-                     metadata_state, thumbnail_state",
-                    "?, 'SOURCE', ms.id, ms.id, ms.item_id, 'REMOVED', 'SKIPPED', 'SKIPPED', 'SKIPPED'",
-                ),
-                (
-                    "target_id, item_id, change_kind, probe_state,
-                     metadata_state, thumbnail_state",
-                    "?, 'ITEM', ms.item_id, ms.item_id, 'REMOVED', 'SKIPPED', 'SKIPPED', 'SKIPPED'",
-                ),
-            ] {
-                let query = format!(
-                    "INSERT INTO scan_job_targets (
-                         job_id, target_type, {columns}
-                     )
-                     SELECT {values}
-                     FROM media_sources ms
-                     WHERE ms.filesystem_entry_id IN ({placeholders})
-                     ON CONFLICT(job_id, target_type, target_id) DO NOTHING"
-                );
-                let mut statement = self.query(sqlx::AssertSqlSafe(query)).bind(job_id);
-                for id in ids {
-                    statement = statement.bind(id);
-                }
-                statement
-                    .execute(&mut **transaction)
-                    .await
-                    .map_err(self.sqlx_err())?;
-            }
+        for (columns, values) in [
+            (
+                "target_id, source_id, item_id, change_kind, probe_state,
+                 metadata_state, thumbnail_state",
+                "?, 'SOURCE', ms.id, ms.id, ms.item_id, 'REMOVED', 'SKIPPED', 'SKIPPED', 'SKIPPED'",
+            ),
+            (
+                "target_id, item_id, change_kind, probe_state,
+                 metadata_state, thumbnail_state",
+                "?, 'ITEM', ms.item_id, ms.item_id, 'REMOVED', 'SKIPPED', 'SKIPPED', 'SKIPPED'",
+            ),
+        ] {
+            self.execute_by_chunked_ids_in_transaction(
+                transaction,
+                filesystem_entry_ids,
+                SCAN_DML_CHUNK_SIZE,
+                &[job_id],
+                &[],
+                |placeholders| {
+                    format!(
+                        "INSERT INTO scan_job_targets (
+                             job_id, target_type, {columns}
+                         )
+                         SELECT {values}
+                         FROM media_sources ms
+                         WHERE ms.filesystem_entry_id IN ({placeholders})
+                         ON CONFLICT(job_id, target_type, target_id) DO NOTHING"
+                    )
+                },
+            )
+            .await?;
         }
         Ok(())
     }
@@ -1085,36 +1066,9 @@ impl Database {
         &self,
         item_ids: &[String],
     ) -> Result<HashSet<String>, StorageError> {
-        let mut pending = HashSet::new();
-        for chunk in item_ids.chunks(SCAN_DML_CHUNK_SIZE) {
-            if chunk.is_empty() {
-                continue;
-            }
-            let placeholders = crate::storage::repository::sql_placeholders(chunk.len());
-            let query = format!(
-                "SELECT DISTINCT t.item_id
-                 FROM scan_job_targets t
-                 JOIN scan_jobs sj ON sj.id = t.job_id
-                 WHERE t.target_type = 'ITEM' AND t.metadata_state = 'PENDING'
-                   AND sj.job_type = 'RECONCILE_LIBRARY'
-                   AND (
-                       sj.status IN ('PENDING', 'RUNNING')
-                       OR (sj.status = 'COMPLETED' AND sj.scan_phase = 'POSTPROCESSING')
-                   )
-                   AND t.item_id IN ({placeholders})"
-            );
-            let mut statement =
-                self.query_as::<PendingLocalMetadataItemRow>(sqlx::AssertSqlSafe(query));
-            for item_id in chunk {
-                statement = statement.bind(item_id);
-            }
-            let rows = statement
-                .fetch_all(&self.pool)
-                .await
-                .map_err(self.sqlx_err())?;
-            pending.extend(rows.into_iter().map(|row| row.item_id));
-        }
-        Ok(pending)
+        self.jobs_repo()
+            .list_pending_local_metadata_item_ids(item_ids)
+            .await
     }
 
     pub(crate) async fn mark_scan_job_target_stage(
@@ -1125,42 +1079,9 @@ impl Database {
         stage: &str,
         state: &str,
     ) -> Result<(), StorageError> {
-        if target_ids.is_empty() {
-            return Ok(());
-        }
-        let column = match stage {
-            "PROBE" => "probe_state",
-            "METADATA" => "metadata_state",
-            "THUMBNAIL" => "thumbnail_state",
-            _ => {
-                return Err(StorageError::Conflict(
-                    "invalid scan target stage".to_owned(),
-                ));
-            }
-        };
-        for chunk in target_ids.chunks(SCAN_DML_CHUNK_SIZE) {
-            let placeholders = crate::storage::repository::sql_placeholders(chunk.len());
-            let query = format!(
-                "UPDATE scan_job_targets
-                 SET {column} = ?, updated_at = unixepoch()
-                 WHERE job_id = ? AND target_type = ? AND target_id IN ({placeholders})
-                   AND {column} <> ?"
-            );
-            let mut statement = self
-                .query(sqlx::AssertSqlSafe(query))
-                .bind(state)
-                .bind(job_id)
-                .bind(target_type);
-            for target_id in chunk {
-                statement = statement.bind(target_id);
-            }
-            statement = statement.bind(state);
-            statement
-                .execute(&self.pool)
-                .await
-                .map_err(self.sqlx_err())?;
-        }
-        Ok(())
+        self.jobs_repo()
+            .mark_scan_job_target_stage(job_id, target_type, target_ids, stage, state)
+            .await
     }
 
     pub(crate) async fn skip_pending_scan_job_target_stage(
@@ -1275,6 +1196,77 @@ impl Database {
         .await
         .map(|_| ())
         .map_err(self.sqlx_err())
+    }
+}
+
+impl JobsRepo<'_> {
+    pub(crate) async fn list_pending_local_metadata_item_ids(
+        &self,
+        item_ids: &[String],
+    ) -> Result<HashSet<String>, StorageError> {
+        let rows = self
+            .db
+            .fetch_scalars_by_chunked_ids::<String, _>(
+                item_ids,
+                SCAN_DML_CHUNK_SIZE,
+                &[],
+                |placeholders| {
+                    format!(
+                        "SELECT DISTINCT t.item_id
+                         FROM scan_job_targets t
+                         JOIN scan_jobs sj ON sj.id = t.job_id
+                         WHERE t.target_type = 'ITEM' AND t.metadata_state = 'PENDING'
+                           AND sj.job_type = 'RECONCILE_LIBRARY'
+                           AND (
+                               sj.status IN ('PENDING', 'RUNNING')
+                               OR (sj.status = 'COMPLETED' AND sj.scan_phase = 'POSTPROCESSING')
+                           )
+                           AND t.item_id IN ({placeholders})"
+                    )
+                },
+            )
+            .await?;
+        Ok(rows.into_iter().collect())
+    }
+
+    pub(crate) async fn mark_scan_job_target_stage(
+        &self,
+        job_id: &str,
+        target_type: &str,
+        target_ids: &[String],
+        stage: &str,
+        state: &str,
+    ) -> Result<(), StorageError> {
+        if target_ids.is_empty() {
+            return Ok(());
+        }
+        let column = match stage {
+            "PROBE" => "probe_state",
+            "METADATA" => "metadata_state",
+            "THUMBNAIL" => "thumbnail_state",
+            _ => {
+                return Err(StorageError::Conflict(
+                    "invalid scan target stage".to_owned(),
+                ));
+            }
+        };
+        self.db
+            .execute_by_chunked_ids(
+                target_ids,
+                SCAN_DML_CHUNK_SIZE,
+                &[state, job_id, target_type],
+                &[state],
+                |placeholders| {
+                    format!(
+                        "UPDATE scan_job_targets
+                         SET {column} = ?, updated_at = unixepoch()
+                         WHERE job_id = ? AND target_type = ? AND target_id IN ({placeholders})
+                           AND {column} <> ?"
+                    )
+                },
+            )
+            .await?;
+        Ok(())
     }
 }
 

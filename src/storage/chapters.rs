@@ -1,4 +1,5 @@
 use super::*;
+use crate::storage::sql_helpers::SqlWhereBuilder;
 
 const CHAPTER_DETECTION_JOB_ITEM_INSERT_BATCH_SIZE: usize = 100;
 const MEDIA_CHAPTER_INSERT_BATCH_SIZE: usize = 100;
@@ -121,7 +122,10 @@ impl Database {
         } else {
             sql_placeholders(supported_media_source_kinds.len())
         };
-        let query_with_fingerprint = format!(
+        let mut fingerprint_builder = SqlWhereBuilder::new();
+        fingerprint_builder.push_if(require_fingerprint, "fe.fingerprint IS NOT NULL");
+        let fingerprint_clause = fingerprint_builder.to_and_clause();
+        let query_sql = format!(
             "SELECT ms.id AS source_id, episode.id AS item_id, season.id AS season_id,
                     fe.fingerprint, fe.relative_path, fe.size, fe.modified_at,
                     fe.device, fe.inode, ms.duration_ticks,
@@ -148,44 +152,7 @@ impl Database {
                AND series.item_type = 'SERIES'
                AND ms.source_kind IN ({source_kind_placeholders})
                AND episode.removed_at IS NULL
-               AND fe.is_missing = 0
-               AND fe.fingerprint IS NOT NULL
-               AND (ms.is_default = 1 OR NOT EXISTS (
-                   SELECT 1 FROM media_sources preferred
-                   WHERE preferred.item_id = episode.id AND preferred.is_default = 1
-               ))
-               AND (? IS NULL OR ms.id > ?)
-               ORDER BY ms.id
-             LIMIT ?"
-        );
-        let query_without_fingerprint = format!(
-            "SELECT ms.id AS source_id, episode.id AS item_id, season.id AS season_id,
-                    fe.fingerprint, fe.relative_path, fe.size, fe.modified_at,
-                    fe.device, fe.inode, ms.duration_ticks,
-                    episode.provider_ids_json,
-                    series.provider_ids_json AS series_provider_ids_json,
-                    episode.season_number, episode.episode_number,
-                    states.input_fingerprint AS state_input_fingerprint,
-                    states.status AS state_status,
-                    states.last_checked_at AS state_last_checked_at,
-                    states.next_retry_at AS state_next_retry_at,
-                    states.intro_fingerprint AS state_intro_fingerprint,
-                    states.credits_fingerprint AS state_credits_fingerprint
-             FROM media_sources ms
-             JOIN media_items episode ON episode.id = ms.item_id
-             JOIN media_items season ON season.id = episode.parent_id
-             JOIN media_items series ON series.id = episode.series_id
-             JOIN filesystem_entries fe ON fe.id = ms.filesystem_entry_id
-             JOIN library_roots lr ON lr.id = fe.library_root_id
-             LEFT JOIN chapter_detection_source_states states
-               ON states.source_id = ms.id AND states.plugin_id = ?
-             WHERE episode.library_id = ?
-               AND episode.item_type = 'EPISODE'
-               AND season.item_type = 'SEASON'
-               AND series.item_type = 'SERIES'
-               AND ms.source_kind IN ({source_kind_placeholders})
-               AND episode.removed_at IS NULL
-               AND fe.is_missing = 0
+               AND fe.is_missing = 0{fingerprint_clause}
                AND (ms.is_default = 1 OR NOT EXISTS (
                    SELECT 1 FROM media_sources preferred
                    WHERE preferred.item_id = episode.id AND preferred.is_default = 1
@@ -195,37 +162,19 @@ impl Database {
              LIMIT ?"
         );
         let limit = limit.clamp(1, MAX_BACKGROUND_PAGE_SIZE);
-        let rows = if require_fingerprint {
-            let mut query = self
-                .query_as::<ChapterDetectionSourceRow>(sqlx::AssertSqlSafe(query_with_fingerprint))
-                .bind(plugin_id)
-                .bind(library_id);
-            for source_kind in supported_media_source_kinds {
-                query = query.bind(source_kind);
-            }
-            query
-                .bind(after_source_id)
-                .bind(after_source_id)
-                .bind(limit)
-                .fetch_all(&self.pool)
-                .await
-        } else {
-            let mut query = self
-                .query_as::<ChapterDetectionSourceRow>(sqlx::AssertSqlSafe(
-                    query_without_fingerprint,
-                ))
-                .bind(plugin_id)
-                .bind(library_id);
-            for source_kind in supported_media_source_kinds {
-                query = query.bind(source_kind);
-            }
-            query
-                .bind(after_source_id)
-                .bind(after_source_id)
-                .bind(limit)
-                .fetch_all(&self.pool)
-                .await
-        };
+        let mut query = self
+            .query_as::<ChapterDetectionSourceRow>(sqlx::AssertSqlSafe(query_sql))
+            .bind(plugin_id)
+            .bind(library_id);
+        for source_kind in supported_media_source_kinds {
+            query = query.bind(source_kind);
+        }
+        let rows = query
+            .bind(after_source_id)
+            .bind(after_source_id)
+            .bind(limit)
+            .fetch_all(&self.pool)
+            .await;
         rows.map_err(self.sqlx_err()).map(|rows| {
             rows.into_iter()
                 .map(StoredChapterDetectionSource::from)
@@ -250,11 +199,9 @@ impl Database {
         } else {
             sql_placeholders(supported_media_source_kinds.len())
         };
-        let fingerprint_predicate = if require_fingerprint {
-            "AND fe.fingerprint IS NOT NULL"
-        } else {
-            ""
-        };
+        let mut fingerprint_builder = SqlWhereBuilder::new();
+        fingerprint_builder.push_if(require_fingerprint, "fe.fingerprint IS NOT NULL");
+        let fingerprint_predicate = fingerprint_builder.to_and_clause();
         let query = format!(
             "SELECT season.id AS season_id, COUNT(*) AS source_count
              FROM media_sources ms
@@ -268,8 +215,7 @@ impl Database {
                AND series.item_type = 'SERIES'
                AND ms.source_kind IN ({source_kind_placeholders})
                AND episode.removed_at IS NULL
-               AND fe.is_missing = 0
-               {fingerprint_predicate}
+               AND fe.is_missing = 0{fingerprint_predicate}
                AND (ms.is_default = 1 OR NOT EXISTS (
                    SELECT 1 FROM media_sources preferred
                    WHERE preferred.item_id = episode.id AND preferred.is_default = 1
