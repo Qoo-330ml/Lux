@@ -24,106 +24,58 @@ pub(super) struct LuxPeopleSearchQuery {
 }
 
 pub(super) async fn lux_search_people(
+    WebPrincipal(auth_principal): WebPrincipal,
     headers: HeaderMap,
     Query(query): Query<LuxPeopleSearchQuery>,
     State(state): State<ReadyAppState>,
-) -> Response {
-    let auth_principal = match require_web_principal(&headers, &state).await {
-        Ok(principal) => principal,
-        Err(response) => return *response,
-    };
-    let principal = match emby_access_principal(&auth_principal, None) {
-        Ok(principal) => principal,
-        Err(status) => return status.into_response(),
-    };
-    let Some(raw_query) = query
+) -> JsonResult<LuxPeopleSearchResponse> {
+    let principal = emby_access_principal(&auth_principal, None)?;
+    let raw_query = query
         .q
         .as_deref()
         .map(str::trim)
         .filter(|value| !value.is_empty())
-    else {
-        return api_error(
-            &headers,
-            StatusCode::BAD_REQUEST,
-            lux::ApiErrorCode::InvalidRequest,
-            "人物搜索关键词不能为空",
-        )
-        .into_response();
-    };
-    let (offset, limit) = match page_params(query.page, query.page_size) {
-        Ok(params) => params,
-        Err(message) => {
-            return api_error(
-                &headers,
-                StatusCode::BAD_REQUEST,
-                lux::ApiErrorCode::InvalidRequest,
-                message,
-            )
-            .into_response();
-        }
-    };
-    let library_ids = match state.access().accessible_library_ids(principal).await {
-        Ok(ids) => ids,
-        Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
-    };
-    match state
+        .ok_or_else(|| ApiError::bad_request(&headers, "人物搜索关键词不能为空"))?;
+    let (offset, limit) = page_params(query.page, query.page_size).api_err(&headers)?;
+    let library_ids = state
+        .access()
+        .accessible_library_ids(principal)
+        .await
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    let (actors, total) = state
         .people()
         .search_actors(&library_ids, raw_query, offset, limit)
         .await
-    {
-        Ok((actors, total)) => {
-            let has_next = offset + (actors.len() as i64) < total;
-            Json(LuxPeopleSearchResponse {
-                has_next,
-                items: actors,
-                page: offset / limit + 1,
-                page_size: limit,
-                total,
-            })
-            .into_response()
-        }
-        Err(PeopleError::InvalidComponent(_)) => api_error(
-            &headers,
-            StatusCode::BAD_REQUEST,
-            lux::ApiErrorCode::InvalidRequest,
-            "人物搜索关键词无效",
-        )
-        .into_response(),
-        Err(PeopleError::Storage(_)) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
-        Err(_) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
-    }
+        .map_err(|error| match error {
+            PeopleError::InvalidComponent(_) => {
+                ApiError::bad_request(&headers, "人物搜索关键词无效")
+            }
+            _ => StatusCode::SERVICE_UNAVAILABLE.into(),
+        })?;
+    let has_next = offset + (actors.len() as i64) < total;
+    Ok(Json(LuxPeopleSearchResponse {
+        has_next,
+        items: actors,
+        page: offset / limit + 1,
+        page_size: limit,
+        total,
+    }))
 }
 
 pub(super) async fn lux_get_person_items(
+    WebPrincipal(auth_principal): WebPrincipal,
     headers: HeaderMap,
     Path(person_id): Path<String>,
     Query(query): Query<LuxPageQuery>,
     State(state): State<ReadyAppState>,
-) -> Response {
-    let auth_principal = match require_web_principal(&headers, &state).await {
-        Ok(principal) => principal,
-        Err(response) => return *response,
-    };
-    let principal = match emby_access_principal(&auth_principal, None) {
-        Ok(principal) => principal,
-        Err(status) => return status.into_response(),
-    };
-    let (offset, limit) = match lux_page_params(&query) {
-        Ok(params) => params,
-        Err(message) => {
-            return api_error(
-                &headers,
-                StatusCode::BAD_REQUEST,
-                lux::ApiErrorCode::InvalidRequest,
-                message,
-            )
-            .into_response();
-        }
-    };
-    let library_ids = match state.access().accessible_library_ids(principal).await {
-        Ok(ids) => ids,
-        Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
-    };
+) -> JsonResult {
+    let principal = emby_access_principal(&auth_principal, None)?;
+    let (offset, limit) = lux_page_params(&query).api_err(&headers)?;
+    let library_ids = state
+        .access()
+        .accessible_library_ids(principal)
+        .await
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
     let person = match state
         .people()
         .find_person(&library_ids, "Actor", &person_id)
@@ -131,16 +83,9 @@ pub(super) async fn lux_get_person_items(
     {
         Ok(Some(person)) => person,
         Ok(None) | Err(PeopleError::InvalidComponent(_)) => {
-            return api_error(
-                &headers,
-                StatusCode::NOT_FOUND,
-                lux::ApiErrorCode::NotFound,
-                "人物不存在",
-            )
-            .into_response();
+            return Err(ApiError::not_found(&headers, "人物不存在"));
         }
-        Err(PeopleError::Storage(_)) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
-        Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+        Err(_) => return Err(StatusCode::SERVICE_UNAVAILABLE.into()),
     };
     let filter = CatalogFilter {
         item_types: vec!["MOVIE".to_owned(), "SERIES".to_owned()],
@@ -150,114 +95,82 @@ pub(super) async fn lux_get_person_items(
         ..CatalogFilter::default()
     };
     let catalog = state.catalog();
-    match catalog
+    let page = catalog
         .list_all_items_filtered(principal, &filter, offset, limit)
         .await
-    {
-        Ok(page) => {
-            match lux_catalog_page_json_for_user(catalog, &principal.user_id_string(), &page).await
-            {
-                Ok(body) => Json(body).into_response(),
-                Err(_) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
-            }
-        }
-        Err(CatalogError::Storage(_)) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
-        Err(CatalogError::LibraryNotFound | CatalogError::AccessDenied) => {
-            StatusCode::NOT_FOUND.into_response()
-        }
-    }
+        .map_err(|error| match error {
+            CatalogError::LibraryNotFound | CatalogError::AccessDenied => StatusCode::NOT_FOUND,
+            CatalogError::Storage(_) => StatusCode::SERVICE_UNAVAILABLE,
+        })?;
+    let body = lux_catalog_page_json_for_user(catalog, &principal.user_id_string(), &page)
+        .await
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    Ok(Json(body))
 }
 
 pub(super) async fn lux_get_person_image(
-    headers: HeaderMap,
+    _principal: WebPrincipal,
     Path(person_id): Path<String>,
     State(state): State<ReadyAppState>,
-) -> Response {
-    lux_get_person_image_inner(headers, None, person_id, state).await
+) -> ApiResult {
+    lux_get_person_image_inner(None, person_id, state).await
 }
 
 pub(super) async fn lux_get_person(
+    WebPrincipal(auth_principal): WebPrincipal,
     headers: HeaderMap,
     Path(person_id): Path<String>,
     State(state): State<ReadyAppState>,
-) -> Response {
-    let auth_principal = match require_web_principal(&headers, &state).await {
-        Ok(principal) => principal,
-        Err(response) => return *response,
-    };
-    let principal = match emby_access_principal(&auth_principal, None) {
-        Ok(principal) => principal,
-        Err(status) => return status.into_response(),
-    };
-    let library_ids = match state.access().accessible_library_ids(principal).await {
-        Ok(ids) => ids,
-        Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
-    };
+) -> ApiResult {
+    let principal = emby_access_principal(&auth_principal, None)?;
+    let library_ids = state
+        .access()
+        .accessible_library_ids(principal)
+        .await
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
     let people = state.people();
-    match people.find_person(&library_ids, "Actor", &person_id).await {
-        Ok(Some(mut person)) => {
-            person.is_favorite = match auth_principal.user_id() {
-                Some(user_id) => {
-                    let user_id_str = user_id.to_string();
-                    match people
-                        .find_user_person_favorite(&user_id_str, &person.lookup_id)
-                        .await
-                    {
-                        Ok(true) => true,
-                        Ok(false) if person.lookup_id != person.id => match people
-                            .find_user_person_favorite(&user_id_str, &person.id)
-                            .await
-                        {
-                            Ok(is_favorite) => is_favorite,
-                            Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
-                        },
-                        Ok(false) => false,
-                        Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
-                    }
-                }
-                None => false,
-            };
-            Json(person).into_response()
+    let mut person = match people.find_person(&library_ids, "Actor", &person_id).await {
+        Ok(Some(person)) => person,
+        Ok(None) | Err(PeopleError::InvalidComponent(_)) => {
+            return Err(ApiError::not_found(&headers, "人物不存在"));
         }
-        Ok(None) | Err(PeopleError::InvalidComponent(_)) => api_error(
-            &headers,
-            StatusCode::NOT_FOUND,
-            lux::ApiErrorCode::NotFound,
-            "人物不存在",
-        )
-        .into_response(),
-        Err(PeopleError::Storage(_)) => api_error(
-            &headers,
-            StatusCode::SERVICE_UNAVAILABLE,
-            lux::ApiErrorCode::DatabaseUnavailable,
-            "数据库暂时不可用",
-        )
-        .into_response(),
-        Err(_) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
-    }
+        Err(PeopleError::Storage(_)) => {
+            return Err(ApiError::service_unavailable(&headers, "数据库暂时不可用"));
+        }
+        Err(_) => return Err(StatusCode::SERVICE_UNAVAILABLE.into()),
+    };
+    person.is_favorite = match auth_principal.user_id() {
+        Some(user_id) => {
+            let user_id_str = user_id.to_string();
+            match people
+                .find_user_person_favorite(&user_id_str, &person.lookup_id)
+                .await
+            {
+                Ok(true) => true,
+                Ok(false) if person.lookup_id != person.id => people
+                    .find_user_person_favorite(&user_id_str, &person.id)
+                    .await
+                    .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?,
+                Ok(false) => false,
+                Err(_) => return Err(StatusCode::SERVICE_UNAVAILABLE.into()),
+            }
+        }
+        None => false,
+    };
+    Ok(Json(person).into_response())
 }
 
 pub(super) async fn lux_set_person_favorite(
-    headers: HeaderMap,
+    WebCsrfUser(user): WebCsrfUser,
     Path(person_id): Path<String>,
     State(state): State<ReadyAppState>,
     Json(request): Json<LuxFavoriteRequest>,
-) -> Response {
-    let user = match require_web_user(&headers, &state).await {
-        Ok(user) => user,
-        Err(response) => return *response,
-    };
-    if let Err(response) = require_web_csrf(&headers, &state).await {
-        return *response;
-    }
-    let library_ids = match state
+) -> ApiResult<StatusCode> {
+    let library_ids = state
         .access()
         .accessible_library_ids(AccessPrincipal::new(user.id, user.is_admin))
         .await
-    {
-        Ok(ids) => ids,
-        Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
-    };
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
     let person = match state
         .people()
         .find_person(&library_ids, "Actor", &person_id)
@@ -265,9 +178,9 @@ pub(super) async fn lux_set_person_favorite(
     {
         Ok(Some(person)) => person,
         Ok(None) | Err(PeopleError::InvalidComponent(_)) => {
-            return StatusCode::NOT_FOUND.into_response();
+            return Err(StatusCode::NOT_FOUND.into());
         }
-        Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+        Err(_) => return Err(StatusCode::SERVICE_UNAVAILABLE.into()),
     };
     let people = state.people();
     let user_id = user.id.to_string();
@@ -282,15 +195,11 @@ pub(super) async fn lux_set_person_favorite(
         }
         other => other,
     };
-    match favorite_result {
-        Ok(()) => {
-            state
-                .user_events
-                .publish_for_user(UserEventScope::Favorites, &user.id.to_string());
-            StatusCode::NO_CONTENT.into_response()
-        }
-        Err(_) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
-    }
+    favorite_result.map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    state
+        .user_events
+        .publish_for_user(UserEventScope::Favorites, &user.id.to_string());
+    Ok(StatusCode::NO_CONTENT)
 }
 
 #[derive(Deserialize)]
@@ -324,35 +233,25 @@ pub(super) struct LuxPersonUpdateRequest {
 }
 
 pub(super) async fn lux_update_person(
+    _admin: AdminCsrfUser,
+    WebPrincipal(auth_principal): WebPrincipal,
     headers: HeaderMap,
     Path(person_id): Path<String>,
     State(state): State<ReadyAppState>,
     Json(request): Json<LuxPersonUpdateRequest>,
-) -> Response {
-    if let Err(response) = require_admin(&headers, &state, true).await {
-        return *response;
-    }
-    let auth_principal = match require_web_principal(&headers, &state).await {
-        Ok(principal) => principal,
-        Err(response) => return *response,
-    };
-    let principal = match emby_access_principal(&auth_principal, None) {
-        Ok(principal) => principal,
-        Err(status) => return status.into_response(),
-    };
+) -> ApiResult {
+    let principal = emby_access_principal(&auth_principal, None)?;
     if !person_update_is_bounded(&request) {
-        return api_error(
+        return Err(ApiError::bad_request(
             &headers,
-            StatusCode::BAD_REQUEST,
-            lux::ApiErrorCode::InvalidRequest,
             "人物资料内容过长或格式无效",
-        )
-        .into_response();
+        ));
     }
-    let library_ids = match state.access().accessible_library_ids(principal).await {
-        Ok(ids) => ids,
-        Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
-    };
+    let library_ids = state
+        .access()
+        .accessible_library_ids(principal)
+        .await
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
     let update = PersonMetadataUpdate {
         name: request.name.trim().to_owned(),
         biography: clean_person_text(request.biography),
@@ -374,25 +273,11 @@ pub(super) async fn lux_update_person(
         .await
     {
         Ok(true) => {}
-        Ok(false) => {
-            return api_error(
-                &headers,
-                StatusCode::NOT_FOUND,
-                lux::ApiErrorCode::NotFound,
-                "人物不存在",
-            )
-            .into_response();
-        }
+        Ok(false) => return Err(ApiError::not_found(&headers, "人物不存在")),
         Err(PeopleError::InvalidComponent(_)) => {
-            return api_error(
-                &headers,
-                StatusCode::BAD_REQUEST,
-                lux::ApiErrorCode::InvalidRequest,
-                "人物资料无效",
-            )
-            .into_response();
+            return Err(ApiError::bad_request(&headers, "人物资料无效"));
         }
-        Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+        Err(_) => return Err(StatusCode::SERVICE_UNAVAILABLE.into()),
     }
     record_audit_event(
         &state,
@@ -408,9 +293,9 @@ pub(super) async fn lux_update_person(
         .find_person(&library_ids, "Actor", &person_id)
         .await
     {
-        Ok(Some(person)) => Json(person).into_response(),
-        Ok(None) | Err(PeopleError::InvalidComponent(_)) => StatusCode::NOT_FOUND.into_response(),
-        Err(_) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+        Ok(Some(person)) => Ok(Json(person).into_response()),
+        Ok(None) | Err(PeopleError::InvalidComponent(_)) => Err(StatusCode::NOT_FOUND.into()),
+        Err(_) => Err(StatusCode::SERVICE_UNAVAILABLE.into()),
     }
 }
 
@@ -474,36 +359,33 @@ fn person_update_is_bounded(request: &LuxPersonUpdateRequest) -> bool {
 }
 
 pub(super) async fn lux_get_person_image_for_provider(
-    headers: HeaderMap,
+    _principal: WebPrincipal,
     Path((provider, person_id)): Path<(String, String)>,
     State(state): State<ReadyAppState>,
-) -> Response {
-    lux_get_person_image_inner(headers, Some(provider), person_id, state).await
+) -> ApiResult {
+    lux_get_person_image_inner(Some(provider), person_id, state).await
 }
 
 async fn lux_get_person_image_inner(
-    headers: HeaderMap,
     provider: Option<String>,
     person_id: String,
     state: ReadyAppState,
-) -> Response {
-    if let Err(response) = require_web_principal(&headers, &state).await {
-        return *response;
-    }
+) -> ApiResult {
     let people = state.people();
     let image = match people
         .profile_image_for_provider(provider.as_deref(), &person_id)
         .await
     {
         Ok(Some(image)) => image,
-        Ok(None) => return StatusCode::NOT_FOUND.into_response(),
-        Err(PeopleError::InvalidComponent(_)) => return StatusCode::NOT_FOUND.into_response(),
-        Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+        Ok(None) | Err(PeopleError::InvalidComponent(_)) => {
+            return Err(StatusCode::NOT_FOUND.into());
+        }
+        Err(_) => return Err(StatusCode::SERVICE_UNAVAILABLE.into()),
     };
-    let Ok(file) = tokio::fs::File::open(&image.path).await else {
-        return StatusCode::NOT_FOUND.into_response();
-    };
-    Response::builder()
+    let file = tokio::fs::File::open(&image.path)
+        .await
+        .map_err(|_| StatusCode::NOT_FOUND)?;
+    Ok(Response::builder()
         .status(StatusCode::OK)
         .header("Content-Type", image.content_type)
         .header("Content-Length", image.content_length)
@@ -513,5 +395,5 @@ async fn lux_get_person_image_inner(
             image.content_length,
             crate::api::ASSET_STREAM_BUFFER_BYTES,
         ))
-        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response()))
 }

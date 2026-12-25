@@ -167,23 +167,17 @@ where
 }
 
 pub(crate) async fn admin_list_libraries(
+    _admin: AdminUser,
     headers: HeaderMap,
     State(state): State<ReadyAppState>,
-) -> Response {
-    if let Err(response) = require_admin(&headers, &state, false).await {
-        return *response;
-    }
-    let libraries = state.libraries();
-    match libraries.list_libraries().await {
-        Ok(views) => Json(json!({
-            "libraries": views
-                .iter()
-                .map(|view| library_json(&view.library, &view.roots))
-                .collect::<Vec<_>>()
-        }))
-        .into_response(),
-        Err(error) => library_error(&headers, error),
-    }
+) -> JsonResult {
+    let views = state.libraries().list_libraries().await.api_err(&headers)?;
+    Ok(Json(json!({
+        "libraries": views
+            .iter()
+            .map(|view| library_json(&view.library, &view.roots))
+            .collect::<Vec<_>>()
+    })))
 }
 
 #[derive(Deserialize, Default)]
@@ -197,56 +191,36 @@ pub(crate) struct DirectoryBrowseQuery {
 }
 
 pub(crate) async fn admin_list_directories(
+    _admin: AdminUser,
     headers: HeaderMap,
     Query(query): Query<DirectoryBrowseQuery>,
-    State(state): State<ReadyAppState>,
-) -> Response {
-    if let Err(response) = require_admin(&headers, &state, false).await {
-        return *response;
-    }
+) -> JsonResult {
     let (offset, limit) = match page_params(query.page, query.page_size) {
         Ok(params) if params.0 <= 10_000 => params,
-        Ok(_) | Err(_) => {
-            return api_error(
-                &headers,
-                StatusCode::BAD_REQUEST,
-                lux::ApiErrorCode::InvalidRequest,
-                "分页参数无效",
-            )
-            .into_response();
-        }
+        Ok(_) | Err(_) => return Err(ApiError::bad_request(&headers, "分页参数无效")),
     };
     let path = query.path.as_deref().unwrap_or("/");
     let page = query.page.unwrap_or(1);
     let page_size = query.page_size.unwrap_or(50);
-    match list_directories(FsPath::new(path), offset as usize, limit as usize).await {
-        Ok(result) => Json(json!({
-            "path": result.path,
-            "parentPath": result.parent_path,
-            "directories": result.directories.iter().map(|entry| json!({
-                "name": entry.name,
-                "path": entry.path,
-            })).collect::<Vec<_>>(),
-            "page": page,
-            "pageSize": page_size,
-            "hasMore": result.has_more,
-        }))
-        .into_response(),
-        Err(DirectoryBrowserError::InvalidPath | DirectoryBrowserError::NotDirectory) => api_error(
-            &headers,
-            StatusCode::BAD_REQUEST,
-            lux::ApiErrorCode::InvalidRequest,
-            "目录路径无效",
-        )
-        .into_response(),
-        Err(DirectoryBrowserError::Unavailable) => api_error(
-            &headers,
-            StatusCode::BAD_REQUEST,
-            lux::ApiErrorCode::InvalidRequest,
-            "目录不可访问",
-        )
-        .into_response(),
-    }
+    let result = list_directories(FsPath::new(path), offset as usize, limit as usize)
+        .await
+        .map_err(|error| match error {
+            DirectoryBrowserError::InvalidPath | DirectoryBrowserError::NotDirectory => {
+                ApiError::bad_request(&headers, "目录路径无效")
+            }
+            DirectoryBrowserError::Unavailable => ApiError::bad_request(&headers, "目录不可访问"),
+        })?;
+    Ok(Json(json!({
+        "path": result.path,
+        "parentPath": result.parent_path,
+        "directories": result.directories.iter().map(|entry| json!({
+            "name": entry.name,
+            "path": entry.path,
+        })).collect::<Vec<_>>(),
+        "page": page,
+        "pageSize": page_size,
+        "hasMore": result.has_more,
+    })))
 }
 
 pub(crate) async fn validate_scraper_selection(
@@ -366,52 +340,21 @@ pub(crate) async fn validate_chapter_source_selection(
 }
 
 pub(crate) async fn admin_create_library(
+    _admin: AdminCsrfUser,
     headers: HeaderMap,
     State(state): State<ReadyAppState>,
     Json(request): Json<CreateLibraryRequest>,
-) -> Response {
-    if let Err(response) = require_admin(&headers, &state, true).await {
-        return *response;
-    }
+) -> ApiResult<(StatusCode, Json<Value>)> {
     let libraries = state.libraries();
-    let scrapers = match create_library_scrapers(&request) {
-        Ok(scrapers) => scrapers,
-        Err(message) => {
-            return api_error(
-                &headers,
-                StatusCode::BAD_REQUEST,
-                lux::ApiErrorCode::InvalidRequest,
-                message,
-            )
-            .into_response();
-        }
-    };
-    if let Err(response) = validate_scraper_selections(&headers, &state, &scrapers).await {
-        return *response;
-    }
-    let kind = match request.kind.parse::<LibraryKind>() {
-        Ok(kind) => kind,
-        Err(_error) => {
-            return api_error(
-                &headers,
-                StatusCode::BAD_REQUEST,
-                lux::ApiErrorCode::InvalidRequest,
-                "媒体库类型无效",
-            )
-            .into_response();
-        }
-    };
-    if let Err(response) = validate_chapter_source_selection(
-        &headers,
-        &state,
-        kind,
-        request.chapter_source_id.as_deref(),
-    )
-    .await
-    {
-        return *response;
-    }
-    match crate::application::admin_library_settings::create_library(
+    let scrapers = create_library_scrapers(&request).api_err(&headers)?;
+    validate_scraper_selections(&headers, &state, &scrapers).await?;
+    let kind = request
+        .kind
+        .parse::<LibraryKind>()
+        .map_err(|_| ApiError::bad_request(&headers, "媒体库类型无效"))?;
+    validate_chapter_source_selection(&headers, &state, kind, request.chapter_source_id.as_deref())
+        .await?;
+    let library = crate::application::admin_library_settings::create_library(
         libraries,
         Some(state.home()),
         Some(state.plugins()),
@@ -425,77 +368,56 @@ pub(crate) async fn admin_create_library(
         },
     )
     .await
-    {
-        Ok(library) => {
-            let library_id = library.id.to_string();
-            record_audit_event(
-                &state,
-                &headers,
-                "LIBRARY_CREATED",
-                Some("library"),
-                Some(&library_id),
-                &json!({"name": request.name, "kind": kind.as_str()}).to_string(),
-            )
-            .await;
-            (
-                StatusCode::CREATED,
-                Json(json!({
-                    "library": library_json(&library, &[]),
-                    "warnings": []
-                })),
-            )
-                .into_response()
+    .map_err(|error| match error {
+        crate::application::admin_library_settings::LibrarySettingsWriteError::Library(error) => {
+            error.into_api_error(&headers)
         }
-        Err(crate::application::admin_library_settings::LibrarySettingsWriteError::Library(
+        crate::application::admin_library_settings::LibrarySettingsWriteError::ChapterSchedule(
             error,
-        )) => library_error(&headers, error),
-        Err(
-            crate::application::admin_library_settings::LibrarySettingsWriteError::ChapterSchedule(
-                error,
-            ),
-        ) => plugin_error(&headers, error),
-    }
+        ) => ApiError::from(plugin_error(&headers, error)),
+    })?;
+    let library_id = library.id.to_string();
+    record_audit_event(
+        &state,
+        &headers,
+        "LIBRARY_CREATED",
+        Some("library"),
+        Some(&library_id),
+        &json!({"name": request.name, "kind": kind.as_str()}).to_string(),
+    )
+    .await;
+    Ok((
+        StatusCode::CREATED,
+        Json(json!({
+            "library": library_json(&library, &[]),
+            "warnings": []
+        })),
+    ))
 }
 
 pub(crate) async fn admin_update_library(
+    _admin: AdminCsrfUser,
     headers: HeaderMap,
     Path(library_id): Path<String>,
     State(state): State<ReadyAppState>,
     Json(request): Json<UpdateLibraryRequest>,
-) -> Response {
-    if let Err(response) = require_admin(&headers, &state, true).await {
-        return *response;
-    }
-    let library_id = match library_id.parse::<crate::domain::ids::LibraryId>() {
-        Ok(id) => id,
-        Err(error) => {
-            return library_error(
-                &headers,
-                LibraryServiceError::InvalidLibraryId(error.to_string()),
-            );
-        }
-    };
+) -> JsonResult {
+    let library_id = library_id
+        .parse::<crate::domain::ids::LibraryId>()
+        .map_err(|error| LibraryServiceError::InvalidLibraryId(error.to_string()))
+        .api_err(&headers)?;
     let libraries = state.libraries();
-    let kind = match request.kind.as_deref() {
-        Some(value) => match value.parse::<LibraryKind>() {
-            Ok(kind) => Some(kind),
-            Err(_error) => {
-                return api_error(
-                    &headers,
-                    StatusCode::BAD_REQUEST,
-                    lux::ApiErrorCode::InvalidRequest,
-                    "媒体库类型无效",
-                )
-                .into_response();
-            }
-        },
-        None => None,
-    };
-    let current_library = match libraries.get_library(library_id).await {
-        Ok(library) => library,
-        Err(error) => return library_error(&headers, error),
-    };
-    if let Err(response) = validate_chapter_source_selection(
+    let kind = request
+        .kind
+        .as_deref()
+        .map(|value| {
+            value
+                .parse::<LibraryKind>()
+                .map_err(|_| ApiError::bad_request(&headers, "媒体库类型无效"))
+        })
+        .transpose()?;
+    let current_library = libraries.get_library(library_id).await.api_err(&headers)?;
+    validate_chapter_source_selection(
         &headers,
         &state,
         kind.unwrap_or(current_library.kind),
@@ -504,10 +426,7 @@ pub(crate) async fn admin_update_library(
             .as_ref()
             .and_then(|value| value.as_deref()),
     )
-    .await
-    {
-        return *response;
-    }
+    .await?;
     let effective_kind = kind.unwrap_or(current_library.kind);
     let chapter_source_id = request.chapter_source_id.clone().or_else(|| {
         (!effective_kind.supports_chapter_source() && current_library.chapter_source_id.is_some())
@@ -518,42 +437,19 @@ pub(crate) async fn admin_update_library(
         Some(None) => Some(None),
         Some(Some(strategy)) => {
             if !validate_media_strategy(strategy) {
-                return api_error(
-                    &headers,
-                    StatusCode::BAD_REQUEST,
-                    lux::ApiErrorCode::InvalidRequest,
-                    "媒体库策略无效",
-                )
-                .into_response();
+                return Err(ApiError::bad_request(&headers, "媒体库策略无效"));
             }
-            if let Some(scraper_id) = strategy.scraper_id.as_deref()
-                && let Err(response) =
-                    validate_scraper_selection(&headers, &state, Some(scraper_id)).await
-            {
-                return *response;
+            if let Some(scraper_id) = strategy.scraper_id.as_deref() {
+                validate_scraper_selection(&headers, &state, Some(scraper_id)).await?;
             }
-            match serde_json::to_string(strategy) {
-                Ok(value) => Some(Some(value)),
-                Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
-            }
+            let serialized =
+                serde_json::to_string(strategy).map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+            Some(Some(serialized))
         }
     };
-    let (scraper_id, scrapers) = match update_library_scrapers(&request) {
-        Ok(value) => value,
-        Err(message) => {
-            return api_error(
-                &headers,
-                StatusCode::BAD_REQUEST,
-                lux::ApiErrorCode::InvalidRequest,
-                message,
-            )
-            .into_response();
-        }
-    };
-    if let Some(scrapers) = scrapers.as_ref().and_then(|value| value.as_ref())
-        && let Err(response) = validate_scraper_selections(&headers, &state, scrapers).await
-    {
-        return *response;
+    let (scraper_id, scrapers) = update_library_scrapers(&request).api_err(&headers)?;
+    if let Some(scrapers) = scrapers.as_ref().and_then(|value| value.as_ref()) {
+        validate_scraper_selections(&headers, &state, scrapers).await?;
     }
     let changed_fields = changed_library_fields(&request);
     let settings = LibrarySettingsPatch {
@@ -571,7 +467,7 @@ pub(crate) async fn admin_update_library(
         scan_concurrency: request.scan_concurrency,
         probe_concurrency: request.probe_concurrency,
     };
-    match crate::application::admin_library_settings::update_library_settings(
+    let view = crate::application::admin_library_settings::update_library_settings(
         libraries,
         Some(state.home()),
         Some(state.plugins()),
@@ -579,112 +475,78 @@ pub(crate) async fn admin_update_library(
         settings,
     )
     .await
-    {
-        Ok(view) => {
-            let target_id = library_id.to_string();
-            record_audit_event(
-                &state,
-                &headers,
-                "LIBRARY_UPDATED",
-                Some("library"),
-                Some(&target_id),
-                &json!({"fields": changed_fields}).to_string(),
-            )
-            .await;
-            (
-                StatusCode::OK,
-                Json(json!({
-                    "library": library_json(&view.library, &view.roots)
-                })),
-            )
-                .into_response()
+    .map_err(|error| match error {
+        crate::application::admin_library_settings::LibrarySettingsWriteError::Library(error) => {
+            error.into_api_error(&headers)
         }
-        Err(crate::application::admin_library_settings::LibrarySettingsWriteError::Library(
+        crate::application::admin_library_settings::LibrarySettingsWriteError::ChapterSchedule(
             error,
-        )) => library_error(&headers, error),
-        Err(
-            crate::application::admin_library_settings::LibrarySettingsWriteError::ChapterSchedule(
-                error,
-            ),
-        ) => plugin_error(&headers, error),
-    }
+        ) => ApiError::from(plugin_error(&headers, error)),
+    })?;
+    let target_id = library_id.to_string();
+    record_audit_event(
+        &state,
+        &headers,
+        "LIBRARY_UPDATED",
+        Some("library"),
+        Some(&target_id),
+        &json!({"fields": changed_fields}).to_string(),
+    )
+    .await;
+    Ok(Json(json!({
+        "library": library_json(&view.library, &view.roots)
+    })))
 }
 
 pub(crate) async fn admin_update_library_cover(
+    _admin: AdminCsrfUser,
     headers: HeaderMap,
     Path(library_id): Path<String>,
     State(state): State<ReadyAppState>,
     body: Bytes,
-) -> Response {
-    if let Err(response) = require_admin(&headers, &state, true).await {
-        return *response;
-    }
-    let library_id = match library_id.parse::<crate::domain::ids::LibraryId>() {
-        Ok(id) => id,
-        Err(error) => {
-            return library_error(
-                &headers,
-                LibraryServiceError::InvalidLibraryId(error.to_string()),
-            );
-        }
-    };
-    let covers = state.library_covers();
+) -> JsonResult {
+    let library_id = library_id
+        .parse::<crate::domain::ids::LibraryId>()
+        .map_err(|error| LibraryServiceError::InvalidLibraryId(error.to_string()))
+        .api_err(&headers)?;
     let content_type = headers
         .get("content-type")
         .and_then(|value| value.to_str().ok())
         .unwrap_or("");
-    match covers.store(library_id, content_type, &body).await {
-        Ok(cover) => {
-            let target_id = library_id.to_string();
-            let cover_url =
-                library_cover_url_for_tag(&target_id, Some(cover.etag.trim_matches('"')));
-            record_audit_event(
-                &state,
-                &headers,
-                "LIBRARY_COVER_UPDATED",
-                Some("library"),
-                Some(&target_id),
-                &json!({"contentType": content_type.split(';').next().unwrap_or_default().trim()})
-                    .to_string(),
-            )
-            .await;
-            (
-                StatusCode::OK,
-                Json(json!({
-                    "library": {
-                        "id": target_id,
-                        "coverImageUrl": cover_url,
-                        "contentType": cover.content_type,
-                        "contentLength": cover.content_length,
-                    }
-                })),
-            )
-                .into_response()
+    let cover = state
+        .library_covers()
+        .store(library_id, content_type, &body)
+        .await
+        .api_err(&headers)?;
+    let target_id = library_id.to_string();
+    let cover_url = library_cover_url_for_tag(&target_id, Some(cover.etag.trim_matches('"')));
+    record_audit_event(
+        &state,
+        &headers,
+        "LIBRARY_COVER_UPDATED",
+        Some("library"),
+        Some(&target_id),
+        &json!({"contentType": content_type.split(';').next().unwrap_or_default().trim()})
+            .to_string(),
+    )
+    .await;
+    Ok(Json(json!({
+        "library": {
+            "id": target_id,
+            "coverImageUrl": cover_url,
+            "contentType": cover.content_type,
+            "contentLength": cover.content_length,
         }
-        Err(error) => library_cover_error(&headers, error),
-    }
+    })))
 }
 
 pub(crate) async fn admin_list_library_cover_jobs(
+    _admin: AdminUser,
     headers: HeaderMap,
     Query(query): Query<AdminJobsQuery>,
     State(state): State<ReadyAppState>,
-) -> Response {
-    if let Err(response) = require_admin(&headers, &state, false).await {
-        return *response;
-    }
-    let (offset, limit) = match page_params(query.page, query.page_size) {
-        Ok(value) => value,
-        Err(message) => {
-            return api_error(
-                &headers,
-                StatusCode::BAD_REQUEST,
-                lux::ApiErrorCode::InvalidRequest,
-                message,
-            )
-            .into_response();
-        }
-    };
+) -> JsonResult {
+    let (offset, limit) = page_params(query.page, query.page_size).api_err(&headers)?;
     let status = query.status.as_deref().map(str::to_ascii_uppercase);
     if status.as_deref().is_some_and(|value| {
         !matches!(
@@ -692,80 +554,61 @@ pub(crate) async fn admin_list_library_cover_jobs(
             "PENDING" | "RUNNING" | "COMPLETED" | "CANCELLED" | "FAILED"
         )
     }) {
-        return api_error(
-            &headers,
-            StatusCode::BAD_REQUEST,
-            lux::ApiErrorCode::InvalidRequest,
-            "任务状态无效",
-        )
-        .into_response();
+        return Err(ApiError::bad_request(&headers, "任务状态无效"));
     }
-    let service = state.library_covers();
-    match service.list(status.as_deref(), offset, limit).await {
-        Ok(jobs) => Json(json!({
-            "jobs": jobs,
-            "page": offset / limit + 1,
-            "pageSize": limit,
-        }))
-        .into_response(),
-        Err(error) => library_cover_error(&headers, error),
-    }
+    let jobs = state
+        .library_covers()
+        .list(status.as_deref(), offset, limit)
+        .await
+        .api_err(&headers)?;
+    Ok(Json(json!({
+        "jobs": jobs,
+        "page": offset / limit + 1,
+        "pageSize": limit,
+    })))
 }
 
 pub(crate) async fn admin_get_library_cover_job(
+    _admin: AdminUser,
     headers: HeaderMap,
     Path(job_id): Path<String>,
     State(state): State<ReadyAppState>,
-) -> Response {
-    if let Err(response) = require_admin(&headers, &state, false).await {
-        return *response;
-    }
-    let service = state.library_covers();
-    match service.get(&job_id).await {
-        Ok(job) => Json(json!({ "job": job })).into_response(),
-        Err(error) => library_cover_error(&headers, error),
-    }
+) -> JsonResult {
+    let job = state
+        .library_covers()
+        .get(&job_id)
+        .await
+        .api_err(&headers)?;
+    Ok(Json(json!({ "job": job })))
 }
 
 pub(crate) async fn admin_run_auto_library_cover(
+    _admin: AdminCsrfUser,
     headers: HeaderMap,
     Path(library_id): Path<String>,
     State(state): State<ReadyAppState>,
-) -> Response {
-    if let Err(response) = require_admin(&headers, &state, true).await {
-        return *response;
-    }
-    let library_id = match library_id.parse::<crate::domain::ids::LibraryId>() {
-        Ok(id) => id,
-        Err(error) => {
-            return library_error(
-                &headers,
-                LibraryServiceError::InvalidLibraryId(error.to_string()),
-            );
-        }
-    };
+) -> ApiResult<(StatusCode, Json<Value>)> {
+    let library_id = library_id
+        .parse::<crate::domain::ids::LibraryId>()
+        .map_err(|error| LibraryServiceError::InvalidLibraryId(error.to_string()))
+        .api_err(&headers)?;
     let library_id_text = library_id.to_string();
-    let covers = state.library_covers();
-    let job = match covers.dispatch_manual_job(library_id).await {
-        Ok(job) => job,
-        Err(
-            crate::application::library_covers::ManualLibraryCoverDispatchError::TaskNotRegistered,
-        ) => {
-            return api_error(
-                &headers,
-                StatusCode::NOT_FOUND,
-                lux::ApiErrorCode::NotFound,
-                "自动媒体库封面任务尚未注册",
-            )
-            .into_response();
-        }
-        Err(
-            crate::application::library_covers::ManualLibraryCoverDispatchError::StorageUnavailable,
-        ) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
-        Err(crate::application::library_covers::ManualLibraryCoverDispatchError::Job(error)) => {
-            return library_cover_error(&headers, error);
-        }
-    };
+    let job = state
+        .library_covers()
+        .dispatch_manual_job(library_id)
+        .await
+        .map_err(|error| {
+            use crate::application::library_covers::ManualLibraryCoverDispatchError;
+            match error {
+                ManualLibraryCoverDispatchError::TaskNotRegistered => {
+                    ApiError::not_found(&headers, "自动媒体库封面任务尚未注册")
+                }
+                ManualLibraryCoverDispatchError::StorageUnavailable => {
+                    StatusCode::SERVICE_UNAVAILABLE.into()
+                }
+                ManualLibraryCoverDispatchError::Job(error) => error.into_api_error(&headers),
+            }
+        })?;
     record_audit_event(
         &state,
         &headers,
@@ -775,135 +618,96 @@ pub(crate) async fn admin_run_auto_library_cover(
         "{\"mode\":\"manual\"}",
     )
     .await;
-    (
+    Ok((
         StatusCode::ACCEPTED,
         Json(json!({
             "status": "QUEUED",
             "taskType": crate::application::library_covers::AUTO_LIBRARY_COVER_TASK_TYPE,
             "job": job,
         })),
-    )
-        .into_response()
+    ))
 }
 
 pub(crate) async fn admin_delete_library_root(
+    _admin: AdminCsrfUser,
     headers: HeaderMap,
     Path((library_id, root_id)): Path<(String, String)>,
     State(state): State<ReadyAppState>,
-) -> Response {
-    if let Err(response) = require_admin(&headers, &state, true).await {
-        return *response;
-    }
-    let library_id = match library_id.parse::<crate::domain::ids::LibraryId>() {
-        Ok(id) => id,
-        Err(error) => {
-            return library_error(
-                &headers,
-                LibraryServiceError::InvalidLibraryId(error.to_string()),
-            );
-        }
-    };
-    let root_id = match root_id.parse::<crate::domain::ids::LibraryRootId>() {
-        Ok(id) => id,
-        Err(error) => {
-            return library_error(
-                &headers,
-                LibraryServiceError::InvalidRootId(error.to_string()),
-            );
-        }
-    };
-    let libraries = state.libraries();
-    match crate::application::admin_library_settings::delete_library_root(
-        libraries,
+) -> ApiResult<StatusCode> {
+    let library_id = library_id
+        .parse::<crate::domain::ids::LibraryId>()
+        .map_err(|error| LibraryServiceError::InvalidLibraryId(error.to_string()))
+        .api_err(&headers)?;
+    let root_id = root_id
+        .parse::<crate::domain::ids::LibraryRootId>()
+        .map_err(|error| LibraryServiceError::InvalidRootId(error.to_string()))
+        .api_err(&headers)?;
+    crate::application::admin_library_settings::delete_library_root(
+        state.libraries(),
         Some(state.home()),
         library_id,
         root_id,
     )
     .await
-    {
-        Ok(()) => {
-            let target_id = root_id.to_string();
-            record_audit_event(
-                &state,
-                &headers,
-                "LIBRARY_ROOT_DELETED",
-                Some("library_root"),
-                Some(&target_id),
-                &json!({"libraryId": library_id.to_string(), "rootId": target_id}).to_string(),
-            )
-            .await;
-            StatusCode::NO_CONTENT.into_response()
-        }
-        Err(error) => library_error(&headers, error),
-    }
+    .api_err(&headers)?;
+    let target_id = root_id.to_string();
+    record_audit_event(
+        &state,
+        &headers,
+        "LIBRARY_ROOT_DELETED",
+        Some("library_root"),
+        Some(&target_id),
+        &json!({"libraryId": library_id.to_string(), "rootId": target_id}).to_string(),
+    )
+    .await;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 pub(crate) async fn admin_delete_library(
+    _admin: AdminCsrfUser,
     headers: HeaderMap,
     Path(library_id): Path<String>,
     State(state): State<ReadyAppState>,
-) -> Response {
-    if let Err(response) = require_admin(&headers, &state, true).await {
-        return *response;
-    }
-    let library_id = match library_id.parse::<crate::domain::ids::LibraryId>() {
-        Ok(id) => id,
-        Err(error) => {
-            return library_error(
-                &headers,
-                LibraryServiceError::InvalidLibraryId(error.to_string()),
-            );
-        }
-    };
+) -> ApiResult<(StatusCode, Json<Value>)> {
+    let library_id = library_id
+        .parse::<crate::domain::ids::LibraryId>()
+        .map_err(|error| LibraryServiceError::InvalidLibraryId(error.to_string()))
+        .api_err(&headers)?;
     let libraries = state.libraries();
-    let service = state.library_deletion();
-    let job = match service.request(library_id).await {
-        Ok(job) => job,
-        Err(crate::application::library_deletion::LibraryDeletionError::LibraryNotFound) => {
-            return api_error(
-                &headers,
-                StatusCode::NOT_FOUND,
-                lux::ApiErrorCode::NotFound,
-                "媒体库不存在",
-            )
-            .into_response();
-        }
-        Err(crate::application::library_deletion::LibraryDeletionError::RetryRequired) => {
-            return api_error(
-                &headers,
-                StatusCode::CONFLICT,
-                lux::ApiErrorCode::VersionConflict,
-                "该媒体库的删除任务已停止，请在任务与日志中重试",
-            )
-            .into_response();
-        }
-        Err(crate::application::library_deletion::LibraryDeletionError::Storage(error)) => {
-            tracing::error!(library_id = %library_id, %error, "failed to enqueue library deletion");
-            return api_error(
-                &headers,
-                StatusCode::SERVICE_UNAVAILABLE,
-                lux::ApiErrorCode::DatabaseUnavailable,
-                "媒体库删除任务提交失败",
-            )
-            .into_response();
-        }
-        Err(error) => {
-            tracing::error!(library_id = %library_id, %error, "failed to enqueue library deletion");
-            return api_error(
-                &headers,
-                StatusCode::INTERNAL_SERVER_ERROR,
-                lux::ApiErrorCode::Internal,
-                "媒体库删除任务提交失败",
-            )
-            .into_response();
-        }
-    };
+    let job = state
+        .library_deletion()
+        .request(library_id)
+        .await
+        .map_err(|error| {
+            use crate::application::library_deletion::LibraryDeletionError;
+            match error {
+                LibraryDeletionError::LibraryNotFound => {
+                    ApiError::not_found(&headers, "媒体库不存在")
+                }
+                LibraryDeletionError::RetryRequired => ApiError::new(
+                    &headers,
+                    StatusCode::CONFLICT,
+                    lux::ApiErrorCode::VersionConflict,
+                    "该媒体库的删除任务已停止，请在任务与日志中重试",
+                ),
+                LibraryDeletionError::Storage(error) => {
+                    tracing::error!(library_id = %library_id, %error, "failed to enqueue library deletion");
+                    ApiError::service_unavailable(&headers, "媒体库删除任务提交失败")
+                }
+                error => {
+                    tracing::error!(library_id = %library_id, %error, "failed to enqueue library deletion");
+                    ApiError::new(
+                        &headers,
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        lux::ApiErrorCode::Internal,
+                        "媒体库删除任务提交失败",
+                    )
+                }
+            }
+        })?;
     let target_id = library_id.to_string();
     libraries.notify_library_changed();
-    {
-        let home = state.home();
-        home.invalidate_directory();
-    }
+    state.home().invalidate_directory();
     record_audit_event(
         &state,
         &headers,
@@ -913,11 +717,10 @@ pub(crate) async fn admin_delete_library(
         &format!(r#"{{"jobId":"{}"}}"#, job.id),
     )
     .await;
-    (
+    Ok((
         StatusCode::ACCEPTED,
         Json(json!({"job": library_deletion_job_json(&job)})),
-    )
-        .into_response()
+    ))
 }
 
 #[derive(Deserialize, Default)]
@@ -929,25 +732,12 @@ pub(crate) struct LibraryDeletionJobsQuery {
 }
 
 pub(crate) async fn admin_list_library_deletion_jobs(
+    _admin: AdminUser,
     headers: HeaderMap,
     Query(query): Query<LibraryDeletionJobsQuery>,
     State(state): State<ReadyAppState>,
-) -> Response {
-    if let Err(response) = require_admin(&headers, &state, false).await {
-        return *response;
-    }
-    let (offset, limit) = match page_params(query.page, query.page_size) {
-        Ok(params) => params,
-        Err(message) => {
-            return api_error(
-                &headers,
-                StatusCode::BAD_REQUEST,
-                lux::ApiErrorCode::InvalidRequest,
-                message,
-            )
-            .into_response();
-        }
-    };
+) -> JsonResult {
+    let (offset, limit) = page_params(query.page, query.page_size).api_err(&headers)?;
     let status = query.status.map(|value| value.to_ascii_uppercase());
     if status.as_deref().is_some_and(|status| {
         !matches!(
@@ -955,91 +745,56 @@ pub(crate) async fn admin_list_library_deletion_jobs(
             "OPEN" | "PENDING" | "RUNNING" | "COMPLETED" | "FAILED" | "CANCELLED"
         )
     }) {
-        return api_error(
-            &headers,
-            StatusCode::BAD_REQUEST,
-            lux::ApiErrorCode::InvalidRequest,
-            "删除任务状态筛选无效",
-        )
-        .into_response();
+        return Err(ApiError::bad_request(&headers, "删除任务状态筛选无效"));
     }
-    let service = state.library_deletion();
-    match service.list(offset, limit, status.as_deref()).await {
-        Ok((jobs, total)) => (
-            StatusCode::OK,
-            Json(json!({
-                "jobs": jobs.iter().map(library_deletion_job_json).collect::<Vec<_>>(),
-                "page": query.page.unwrap_or(1),
-                "pageSize": limit,
-                "total": total,
-            })),
-        )
-            .into_response(),
-        Err(error) => {
+    let (jobs, total) = state
+        .library_deletion()
+        .list(offset, limit, status.as_deref())
+        .await
+        .map_err(|error| {
             tracing::error!(%error, "failed to list library deletion jobs");
-            api_error(
-                &headers,
-                StatusCode::SERVICE_UNAVAILABLE,
-                lux::ApiErrorCode::DatabaseUnavailable,
-                "删除任务暂时不可用",
-            )
-            .into_response()
-        }
-    }
+            ApiError::service_unavailable(&headers, "删除任务暂时不可用")
+        })?;
+    Ok(Json(json!({
+        "jobs": jobs.iter().map(library_deletion_job_json).collect::<Vec<_>>(),
+        "page": query.page.unwrap_or(1),
+        "pageSize": limit,
+        "total": total,
+    })))
 }
 
 pub(crate) async fn admin_retry_library_deletion(
+    _admin: AdminCsrfUser,
     headers: HeaderMap,
     Path(job_id): Path<String>,
     State(state): State<ReadyAppState>,
-) -> Response {
-    if let Err(response) = require_admin(&headers, &state, true).await {
-        return *response;
-    }
-    let job_id = match job_id.parse::<crate::domain::ids::LibraryDeletionJobId>() {
-        Ok(job_id) => job_id.to_string(),
-        Err(_) => {
-            return api_error(
-                &headers,
-                StatusCode::BAD_REQUEST,
-                lux::ApiErrorCode::InvalidRequest,
-                "删除任务 ID 无效",
-            )
-            .into_response();
-        }
-    };
-    let service = state.library_deletion();
-    let job = match service.retry(&job_id).await {
-        Ok(job) => job,
-        Err(crate::application::library_deletion::LibraryDeletionError::JobNotFound) => {
-            return api_error(
-                &headers,
-                StatusCode::NOT_FOUND,
-                lux::ApiErrorCode::NotFound,
-                "删除任务不存在",
-            )
-            .into_response();
-        }
-        Err(crate::application::library_deletion::LibraryDeletionError::JobNotRetryable) => {
-            return api_error(
-                &headers,
-                StatusCode::CONFLICT,
-                lux::ApiErrorCode::VersionConflict,
-                "该删除任务当前不可重试",
-            )
-            .into_response();
-        }
-        Err(error) => {
-            tracing::error!(job_id, %error, "failed to retry library deletion");
-            return api_error(
-                &headers,
-                StatusCode::SERVICE_UNAVAILABLE,
-                lux::ApiErrorCode::DatabaseUnavailable,
-                "删除任务重试失败",
-            )
-            .into_response();
-        }
-    };
+) -> ApiResult<(StatusCode, Json<Value>)> {
+    let job_id = job_id
+        .parse::<crate::domain::ids::LibraryDeletionJobId>()
+        .map_err(|_| ApiError::bad_request(&headers, "删除任务 ID 无效"))?
+        .to_string();
+    let job = state
+        .library_deletion()
+        .retry(&job_id)
+        .await
+        .map_err(|error| {
+            use crate::application::library_deletion::LibraryDeletionError;
+            match error {
+                LibraryDeletionError::JobNotFound => {
+                    ApiError::not_found(&headers, "删除任务不存在")
+                }
+                LibraryDeletionError::JobNotRetryable => ApiError::new(
+                    &headers,
+                    StatusCode::CONFLICT,
+                    lux::ApiErrorCode::VersionConflict,
+                    "该删除任务当前不可重试",
+                ),
+                error => {
+                    tracing::error!(job_id, %error, "failed to retry library deletion");
+                    ApiError::service_unavailable(&headers, "删除任务重试失败")
+                }
+            }
+        })?;
     record_audit_event(
         &state,
         &headers,
@@ -1049,11 +804,10 @@ pub(crate) async fn admin_retry_library_deletion(
         "{}",
     )
     .await;
-    (
+    Ok((
         StatusCode::ACCEPTED,
         Json(json!({"job": library_deletion_job_json(&job)})),
-    )
-        .into_response()
+    ))
 }
 
 fn library_deletion_job_json(job: &crate::storage::StoredLibraryDeletionJob) -> Value {
@@ -1073,61 +827,55 @@ fn library_deletion_job_json(job: &crate::storage::StoredLibraryDeletionJob) -> 
 }
 
 pub(crate) async fn admin_add_library_root(
+    _admin: AdminCsrfUser,
     headers: HeaderMap,
     Path(library_id): Path<String>,
     State(state): State<ReadyAppState>,
     Json(request): Json<AddLibraryRootRequest>,
-) -> Response {
-    if let Err(response) = require_admin(&headers, &state, true).await {
-        return *response;
-    }
-    let library_id = match library_id.parse::<crate::domain::ids::LibraryId>() {
-        Ok(id) => id,
-        Err(error) => {
-            return library_error(
-                &headers,
-                LibraryServiceError::InvalidLibraryId(error.to_string()),
-            );
-        }
-    };
-    let libraries = state.libraries();
-    match crate::application::admin_library_settings::add_library_root(
-        libraries,
+) -> ApiResult<(StatusCode, Json<Value>)> {
+    let library_id = library_id
+        .parse::<crate::domain::ids::LibraryId>()
+        .map_err(|error| LibraryServiceError::InvalidLibraryId(error.to_string()))
+        .api_err(&headers)?;
+    let result = crate::application::admin_library_settings::add_library_root(
+        state.libraries(),
         Some(state.home()),
         library_id,
         &request.path,
     )
     .await
-    {
-        Ok(result) => {
-            let target_id = library_id.to_string();
-            record_audit_event(
-                &state,
-                &headers,
-                "LIBRARY_ROOT_ADDED",
-                Some("library"),
-                Some(&target_id),
-                &json!({"rootId": result.root.id.to_string(), "warningCount": result.warnings.len()}).to_string(),
-            )
-            .await;
-            let scan_job = match spawn_library_scan(&state, library_id).await {
-                Ok(job) => job,
-                Err(error) => {
-                    tracing::warn!(library_id = %target_id, %error, "library root added but automatic scan could not be started");
-                    None
-                }
-            };
-            (
-                StatusCode::CREATED,
-                Json(json!({
-                    "root": root_json(&result.root),
-                    "warnings": result.warnings.iter().map(|warning| warning.as_str()).collect::<Vec<_>>(),
-                    "scanJob": scan_job.as_ref().map(scan_job_json),
-                })),
-            )
-                .into_response()
+    .api_err(&headers)?;
+    let target_id = library_id.to_string();
+    record_audit_event(
+        &state,
+        &headers,
+        "LIBRARY_ROOT_ADDED",
+        Some("library"),
+        Some(&target_id),
+        &json!({"rootId": result.root.id.to_string(), "warningCount": result.warnings.len()})
+            .to_string(),
+    )
+    .await;
+    let scan_job = match spawn_library_scan(&state, library_id).await {
+        Ok(job) => job,
+        Err(error) => {
+            tracing::warn!(library_id = %target_id, %error, "library root added but automatic scan could not be started");
+            None
         }
-        Err(error) => library_error(&headers, error),
+    };
+    Ok((
+        StatusCode::CREATED,
+        Json(json!({
+            "root": root_json(&result.root),
+            "warnings": result.warnings.iter().map(|warning| warning.as_str()).collect::<Vec<_>>(),
+            "scanJob": scan_job.as_ref().map(scan_job_json),
+        })),
+    ))
+}
+
+impl IntoApiError for LibraryCoverError {
+    fn into_api_error(self, headers: &HeaderMap) -> ApiError {
+        ApiError::from(library_cover_error(headers, self))
     }
 }
 

@@ -5,16 +5,11 @@ pub(super) fn api_routes() -> Router<ReadyAppState> {
 }
 
 pub(crate) async fn admin_health(
-    headers: HeaderMap,
+    _admin: AdminUser,
     State(state): State<ReadyAppState>,
-) -> Response {
-    if let Err(response) = require_admin(&headers, &state, false).await {
-        return *response;
-    }
-    match admin_health_payload(&state).await {
-        Ok(payload) => Json(payload).into_response(),
-        Err(status) => status.into_response(),
-    }
+) -> JsonResult {
+    let payload = admin_health_payload(&state).await?;
+    Ok(Json(payload))
 }
 
 pub(crate) async fn admin_health_payload(state: &ReadyAppState) -> Result<Value, StatusCode> {

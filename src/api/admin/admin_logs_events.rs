@@ -287,35 +287,20 @@ pub(crate) fn playback_activity_event_type(
 }
 
 pub(crate) async fn admin_list_audit(
+    _admin: AdminUser,
     headers: HeaderMap,
     Query(query): Query<MetadataCandidateQuery>,
     State(state): State<ReadyAppState>,
-) -> Response {
-    if let Err(response) = require_admin(&headers, &state, false).await {
-        return *response;
-    }
-    let (offset, limit) = match metadata_page_params(&query) {
-        Ok(params) => params,
-        Err(message) => {
-            return api_error(
-                &headers,
-                StatusCode::BAD_REQUEST,
-                lux::ApiErrorCode::InvalidRequest,
-                message,
-            )
-            .into_response();
-        }
-    };
-    let Some(config_dir) = state.config_dir.as_deref() else {
-        return StatusCode::SERVICE_UNAVAILABLE.into_response();
-    };
-    let file_events = match crate::observability::logs::LogStore::new(config_dir)
+) -> JsonResult {
+    let (offset, limit) = metadata_page_params(&query).api_err(&headers)?;
+    let config_dir = state
+        .config_dir
+        .as_deref()
+        .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+    let (_, file_events) = crate::observability::logs::LogStore::new(config_dir)
         .list_audit_events(offset, limit)
         .await
-    {
-        Ok((_, events)) => events,
-        Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
-    };
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
     let events = file_events
         .into_iter()
         .map(|event| {
@@ -332,59 +317,54 @@ pub(crate) async fn admin_list_audit(
             })
         })
         .collect::<Vec<_>>();
-    Json(json!({
+    Ok(Json(json!({
         "events": events,
         "page": offset / limit + 1,
         "pageSize": limit,
-    }))
-    .into_response()
+    })))
 }
 
 pub(crate) async fn admin_list_logs(
+    admin: AdminUser,
     headers: HeaderMap,
     Query(query): Query<MetadataCandidateQuery>,
     State(state): State<ReadyAppState>,
-) -> Response {
-    admin_list_audit(headers, Query(query), State(state)).await
+) -> JsonResult {
+    admin_list_audit(admin, headers, Query(query), State(state)).await
 }
 
 pub(crate) async fn admin_export_logs(
+    _admin: AdminUser,
     headers: HeaderMap,
     Query(query): Query<AdminLogExportQuery>,
     State(state): State<ReadyAppState>,
-) -> Response {
-    if let Err(response) = require_admin(&headers, &state, false).await {
-        return *response;
-    }
-    let range = match LogDateRange::from_query(query.from.as_deref(), query.to.as_deref()) {
-        Ok(range) => range,
-        Err(error) => return log_export_error_response(&headers, error),
+) -> ApiResult {
+    let range =
+        LogDateRange::from_query(query.from.as_deref(), query.to.as_deref()).api_err(&headers)?;
+    let config_dir = state
+        .config_dir
+        .as_deref()
+        .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+    let export = export_logs(config_dir, range).await.api_err(&headers)?;
+    let (content_type, filename, contents) = match export {
+        LogExport::Daily { contents, filename } => ("application/x-ndjson", filename, contents),
+        LogExport::Archive { contents, filename } => ("application/zip", filename, contents),
     };
-    let Some(config_dir) = state.config_dir.as_deref() else {
-        return StatusCode::SERVICE_UNAVAILABLE.into_response();
-    };
-    match export_logs(config_dir, range).await {
-        Ok(export) => {
-            let (content_type, filename, contents) = match export {
-                LogExport::Daily { contents, filename } => {
-                    ("application/x-ndjson", filename, contents)
-                }
-                LogExport::Archive { contents, filename } => {
-                    ("application/zip", filename, contents)
-                }
-            };
-            Response::builder()
-                .status(StatusCode::OK)
-                .header("Content-Type", content_type)
-                .header(
-                    "Content-Disposition",
-                    format!("attachment; filename=\"{filename}\""),
-                )
-                .header("Cache-Control", "no-store")
-                .body(Body::from(contents))
-                .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
-        }
-        Err(error) => log_export_error_response(&headers, error),
+    Ok(Response::builder()
+        .status(StatusCode::OK)
+        .header("Content-Type", content_type)
+        .header(
+            "Content-Disposition",
+            format!("attachment; filename=\"{filename}\""),
+        )
+        .header("Cache-Control", "no-store")
+        .body(Body::from(contents))
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response()))
+}
+
+impl IntoApiError for LogExportError {
+    fn into_api_error(self, headers: &HeaderMap) -> ApiError {
+        ApiError::from(log_export_error_response(headers, self))
     }
 }
 

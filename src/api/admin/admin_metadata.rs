@@ -183,54 +183,32 @@ fn metadata_dispatch_unavailable(
 }
 
 pub(crate) async fn admin_refresh_library_local_metadata(
+    _admin: AdminCsrfUser,
     headers: HeaderMap,
     Path(library_id): Path<String>,
     State(state): State<ReadyAppState>,
     Json(request): Json<RefreshLocalMetadataRequest>,
-) -> Response {
-    if let Err(response) = require_admin(&headers, &state, true).await {
-        return *response;
-    }
-    let Ok(library_id) = library_id.parse::<crate::domain::ids::LibraryId>() else {
-        return api_error(
-            &headers,
-            StatusCode::BAD_REQUEST,
-            lux::ApiErrorCode::InvalidRequest,
-            "媒体库 ID 无效",
-        )
-        .into_response();
-    };
-    let scan_jobs = state.scan_jobs();
-    let accepted = match scan_jobs
+) -> ApiResult<(StatusCode, Json<Value>)> {
+    let library_id = library_id
+        .parse::<crate::domain::ids::LibraryId>()
+        .map_err(|_| ApiError::bad_request(&headers, "媒体库 ID 无效"))?;
+    let accepted = state
+        .scan_jobs()
         .start_local_metadata_refresh(library_id, request.root_id.as_deref(), &request.paths)
         .await
-    {
-        Ok(accepted) => accepted,
-        Err(ScanJobError::LibraryNotFound) => {
-            return api_error(
-                &headers,
-                StatusCode::NOT_FOUND,
-                lux::ApiErrorCode::NotFound,
-                "媒体库不存在",
-            )
-            .into_response();
-        }
-        Err(
+        .map_err(|error| match error {
+            ScanJobError::LibraryNotFound => ApiError::not_found(&headers, "媒体库不存在"),
             ScanJobError::NoChanges
             | ScanJobError::Scanner(
                 ScannerError::InvalidRootId(_) | ScannerError::InvalidRelativePath(_),
-            ),
-        ) => {
-            return api_error(
+            ) => ApiError::new(
                 &headers,
                 StatusCode::UNPROCESSABLE_ENTITY,
                 lux::ApiErrorCode::InvalidRequest,
                 "目录列表为空，或根目录 / 相对路径无效",
-            )
-            .into_response();
-        }
-        Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
-    };
+            ),
+            _ => StatusCode::SERVICE_UNAVAILABLE.into(),
+        })?;
     record_audit_event(
         &state,
         &headers,
@@ -240,48 +218,37 @@ pub(crate) async fn admin_refresh_library_local_metadata(
         "{}",
     )
     .await;
-    (
+    Ok((
         StatusCode::ACCEPTED,
         Json(json!({
             "scope": "LOCAL_METADATA",
             "directories": accepted.directories,
             "entries": accepted.entries,
         })),
-    )
-        .into_response()
+    ))
 }
 
 pub(crate) async fn admin_start_library_reidentify(
+    _admin: AdminCsrfUser,
     headers: HeaderMap,
     Path(library_id): Path<String>,
     State(state): State<ReadyAppState>,
-) -> Response {
-    if let Err(response) = require_admin(&headers, &state, true).await {
-        return *response;
-    }
-    let Ok(library_id) = library_id.parse::<crate::domain::ids::LibraryId>() else {
-        return api_error(
-            &headers,
-            StatusCode::BAD_REQUEST,
-            lux::ApiErrorCode::InvalidRequest,
-            "媒体库 ID 无效",
-        )
-        .into_response();
-    };
+) -> ApiResult<(StatusCode, Json<Value>)> {
+    let library_id = library_id
+        .parse::<crate::domain::ids::LibraryId>()
+        .map_err(|_| ApiError::bad_request(&headers, "媒体库 ID 无效"))?;
     let reidentify = state.metadata_reidentify().clone();
-    let job = match reidentify
+    let job = reidentify
         .create_library_refresh_job(
             &library_id.to_string(),
             crate::application::reidentify::MetadataRefreshMode::FillMissing,
         )
         .await
-    {
-        Ok(job) => job,
-        Err(error) => return metadata_reidentify_error(&headers, error),
-    };
-    if let Err(error) = reidentify.dispatch_job(&job).await {
-        return metadata_dispatch_unavailable(&headers, &job.id, error);
-    }
+        .api_err(&headers)?;
+    reidentify
+        .dispatch_job(&job)
+        .await
+        .map_err(|error| metadata_dispatch_unavailable(&headers, &job.id, error))?;
     record_audit_event(
         &state,
         &headers,
@@ -294,46 +261,35 @@ pub(crate) async fn admin_start_library_reidentify(
         ),
     )
     .await;
-    (
+    Ok((
         StatusCode::ACCEPTED,
         Json(json!({
             "totalCount": job.total_count,
             "job": metadata_reidentify_job_json(&job),
         })),
-    )
-        .into_response()
+    ))
 }
 
 pub(crate) async fn admin_start_library_metadata_refresh(
+    _admin: AdminCsrfUser,
     headers: HeaderMap,
     Path(library_id): Path<String>,
     State(state): State<ReadyAppState>,
     Json(request): Json<MetadataRefreshRequest>,
-) -> Response {
-    if let Err(response) = require_admin(&headers, &state, true).await {
-        return *response;
-    }
-    let Ok(library_id) = library_id.parse::<crate::domain::ids::LibraryId>() else {
-        return api_error(
-            &headers,
-            StatusCode::BAD_REQUEST,
-            lux::ApiErrorCode::InvalidRequest,
-            "媒体库 ID 无效",
-        )
-        .into_response();
-    };
+) -> ApiResult<(StatusCode, Json<Value>)> {
+    let library_id = library_id
+        .parse::<crate::domain::ids::LibraryId>()
+        .map_err(|_| ApiError::bad_request(&headers, "媒体库 ID 无效"))?;
     let reidentify = state.metadata_reidentify().clone();
     let mode = request.mode.application_mode();
-    let job = match reidentify
+    let job = reidentify
         .create_library_refresh_job(&library_id.to_string(), mode)
         .await
-    {
-        Ok(job) => job,
-        Err(error) => return metadata_reidentify_error(&headers, error),
-    };
-    if let Err(error) = reidentify.dispatch_job(&job).await {
-        return metadata_dispatch_unavailable(&headers, &job.id, error);
-    }
+        .api_err(&headers)?;
+    reidentify
+        .dispatch_job(&job)
+        .await
+        .map_err(|error| metadata_dispatch_unavailable(&headers, &job.id, error))?;
     record_audit_event(
         &state,
         &headers,
@@ -348,64 +304,38 @@ pub(crate) async fn admin_start_library_metadata_refresh(
         ),
     )
     .await;
-    (
+    Ok((
         StatusCode::ACCEPTED,
         Json(json!({
             "totalCount": job.total_count,
             "mode": request.mode.as_str(),
             "job": metadata_reidentify_job_json(&job),
         })),
-    )
-        .into_response()
+    ))
 }
 
 pub(crate) async fn admin_list_pending_metadata(
+    _admin: AdminUser,
     headers: HeaderMap,
     Query(query): Query<MetadataCandidateQuery>,
     State(state): State<ReadyAppState>,
-) -> Response {
-    if let Err(response) = require_admin(&headers, &state, false).await {
-        return *response;
-    }
-    let (offset, limit) = match metadata_page_params(&query) {
-        Ok(params) => params,
-        Err(message) => {
-            return api_error(
-                &headers,
-                StatusCode::BAD_REQUEST,
-                lux::ApiErrorCode::InvalidRequest,
-                message,
-            )
-            .into_response();
-        }
-    };
-    let candidates = state.metadata_candidates();
-    match candidates.list_pending(offset, limit).await {
-        Ok(page) => Json(metadata_candidate_page_json(&page)).into_response(),
-        Err(error) => metadata_candidate_error(&headers, error),
-    }
+) -> JsonResult {
+    let (offset, limit) = metadata_page_params(&query).api_err(&headers)?;
+    let page = state
+        .metadata_candidates()
+        .list_pending(offset, limit)
+        .await
+        .api_err(&headers)?;
+    Ok(Json(metadata_candidate_page_json(&page)))
 }
 
 pub(crate) async fn admin_list_metadata_reidentify(
+    _admin: AdminUser,
     headers: HeaderMap,
     Query(query): Query<MetadataReidentifyListQuery>,
     State(state): State<ReadyAppState>,
-) -> Response {
-    if let Err(response) = require_admin(&headers, &state, false).await {
-        return *response;
-    }
-    let (offset, limit) = match page_params(query.page, query.page_size) {
-        Ok(params) => params,
-        Err(message) => {
-            return api_error(
-                &headers,
-                StatusCode::BAD_REQUEST,
-                lux::ApiErrorCode::InvalidRequest,
-                message,
-            )
-            .into_response();
-        }
-    };
+) -> JsonResult {
+    let (offset, limit) = page_params(query.page, query.page_size).api_err(&headers)?;
     let status = query.status.as_deref().map(str::to_ascii_uppercase);
     if status.as_deref().is_some_and(|value| {
         !matches!(
@@ -419,59 +349,43 @@ pub(crate) async fn admin_list_metadata_reidentify(
                 | "FAILED"
         )
     }) {
-        return api_error(
-            &headers,
-            StatusCode::BAD_REQUEST,
-            lux::ApiErrorCode::InvalidRequest,
-            "元数据任务状态无效",
-        )
-        .into_response();
+        return Err(ApiError::bad_request(&headers, "元数据任务状态无效"));
     }
     let include_pending = query_flag(query.include_pending.as_deref());
-    match state
+    let jobs = state
         .metadata_reidentify()
         .list_jobs(status.as_deref(), offset, limit, include_pending)
         .await
-    {
-        Ok(jobs) => Json(json!({
-            "jobs": jobs.iter().map(metadata_reidentify_job_summary_json).collect::<Vec<_>>(),
-            "page": offset / limit + 1,
-            "pageSize": limit,
-        }))
-        .into_response(),
-        Err(_) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
-    }
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    Ok(Json(json!({
+        "jobs": jobs.iter().map(metadata_reidentify_job_summary_json).collect::<Vec<_>>(),
+        "page": offset / limit + 1,
+        "pageSize": limit,
+    })))
 }
 
 pub(crate) async fn admin_start_metadata_reidentify(
+    _admin: AdminCsrfUser,
     headers: HeaderMap,
     State(state): State<ReadyAppState>,
     Json(request): Json<MetadataReidentifyRequest>,
-) -> Response {
-    if let Err(response) = require_admin(&headers, &state, true).await {
-        return *response;
-    }
+) -> ApiResult<(StatusCode, Json<Value>)> {
     if request
         .item_ids
         .iter()
         .any(|item_id| item_id.parse::<crate::domain::ids::ItemId>().is_err())
     {
-        return api_error(
-            &headers,
-            StatusCode::BAD_REQUEST,
-            lux::ApiErrorCode::InvalidRequest,
-            "媒体条目 ID 无效",
-        )
-        .into_response();
+        return Err(ApiError::bad_request(&headers, "媒体条目 ID 无效"));
     }
     let reidentify = state.metadata_reidentify();
-    let job = match reidentify.create_job(request.item_ids).await {
-        Ok(job) => job,
-        Err(error) => return metadata_reidentify_error(&headers, error),
-    };
-    if let Err(error) = reidentify.dispatch_job(&job).await {
-        return metadata_dispatch_unavailable(&headers, &job.id, error);
-    }
+    let job = reidentify
+        .create_job(request.item_ids)
+        .await
+        .api_err(&headers)?;
+    reidentify
+        .dispatch_job(&job)
+        .await
+        .map_err(|error| metadata_dispatch_unavailable(&headers, &job.id, error))?;
     record_audit_event(
         &state,
         &headers,
@@ -481,29 +395,23 @@ pub(crate) async fn admin_start_metadata_reidentify(
         "{}",
     )
     .await;
-    (
+    Ok((
         StatusCode::ACCEPTED,
         Json(json!({ "job": metadata_reidentify_job_json(&job) })),
-    )
-        .into_response()
+    ))
 }
 
 pub(crate) async fn admin_confirm_metadata(
+    _admin: AdminCsrfUser,
     headers: HeaderMap,
     State(state): State<ReadyAppState>,
     Json(request): Json<MetadataBatchConfirmationRequest>,
-) -> Response {
-    if let Err(response) = require_admin(&headers, &state, true).await {
-        return *response;
-    }
+) -> JsonResult {
     if request.item_ids.is_empty() || request.item_ids.len() > 100 {
-        return api_error(
+        return Err(ApiError::bad_request(
             &headers,
-            StatusCode::BAD_REQUEST,
-            lux::ApiErrorCode::InvalidRequest,
             "批量确认条目数量必须在 1 到 100 之间",
-        )
-        .into_response();
+        ));
     }
     let requested_item_count = request.item_ids.len();
     let item_ids: Vec<String> = request
@@ -512,32 +420,14 @@ pub(crate) async fn admin_confirm_metadata(
         .filter(|item_id| item_id.parse::<crate::domain::ids::ItemId>().is_ok())
         .collect();
     if item_ids.len() != item_ids.iter().collect::<HashSet<_>>().len() {
-        return api_error(
-            &headers,
-            StatusCode::BAD_REQUEST,
-            lux::ApiErrorCode::InvalidRequest,
-            "批量确认条目不能重复",
-        )
-        .into_response();
+        return Err(ApiError::bad_request(&headers, "批量确认条目不能重复"));
     }
     if item_ids.len() != requested_item_count {
-        return api_error(
-            &headers,
-            StatusCode::BAD_REQUEST,
-            lux::ApiErrorCode::InvalidRequest,
-            "媒体条目 ID 无效",
-        )
-        .into_response();
+        return Err(ApiError::bad_request(&headers, "媒体条目 ID 无效"));
     }
-    let Some(selection) = state.metadata_selection() else {
-        return api_error(
-            &headers,
-            StatusCode::SERVICE_UNAVAILABLE,
-            lux::ApiErrorCode::DatabaseUnavailable,
-            "元数据写回服务尚未就绪",
-        )
-        .into_response();
-    };
+    let selection = state
+        .metadata_selection()
+        .ok_or_else(|| ApiError::service_unavailable(&headers, "元数据写回服务尚未就绪"))?;
     let mut confirmed_count = 0_usize;
     let mut failed_item_ids = Vec::new();
     let mut single_error = None;
@@ -576,32 +466,26 @@ pub(crate) async fn admin_confirm_metadata(
     )
     .await;
     if let Some((item_id, error)) = single_error {
-        return metadata_selection_error(&headers, &item_id, error);
+        return Err(metadata_selection_error(&headers, &item_id, error).into());
     }
-    Json(json!({
+    Ok(Json(json!({
         "confirmedCount": confirmed_count,
         "failedCount": failed_item_ids.len(),
         "failedItemIds": failed_item_ids,
-    }))
-    .into_response()
+    })))
 }
 
 pub(crate) async fn admin_merge_items(
+    _admin: AdminCsrfUser,
     headers: HeaderMap,
     State(state): State<ReadyAppState>,
     Json(request): Json<ItemMergeRequest>,
-) -> Response {
-    if let Err(response) = require_admin(&headers, &state, true).await {
-        return *response;
-    }
+) -> JsonResult {
     if !(2..=100).contains(&request.item_ids.len()) {
-        return api_error(
+        return Err(ApiError::bad_request(
             &headers,
-            StatusCode::BAD_REQUEST,
-            lux::ApiErrorCode::InvalidRequest,
             "合并条目数量必须在 2 到 100 之间",
-        )
-        .into_response();
+        ));
     }
     if request
         .item_ids
@@ -612,45 +496,23 @@ pub(crate) async fn admin_merge_items(
             .parse::<crate::domain::ids::ItemId>()
             .is_err()
     {
-        return api_error(
-            &headers,
-            StatusCode::BAD_REQUEST,
-            lux::ApiErrorCode::InvalidRequest,
-            "媒体条目 ID 无效",
-        )
-        .into_response();
+        return Err(ApiError::bad_request(&headers, "媒体条目 ID 无效"));
     }
     if request.item_ids.iter().collect::<HashSet<_>>().len() != request.item_ids.len() {
-        return api_error(
-            &headers,
-            StatusCode::BAD_REQUEST,
-            lux::ApiErrorCode::InvalidRequest,
-            "待合并条目不能重复",
-        )
-        .into_response();
+        return Err(ApiError::bad_request(&headers, "待合并条目不能重复"));
     }
-    let service = state.item_merge();
-    let result = match crate::application::admin_media_mutations::merge_media_items(
-        service,
+    let result = crate::application::admin_media_mutations::merge_media_items(
+        state.item_merge(),
         Some(state.home()),
         Some(state.catalog()),
         &request.primary_item_id,
         &request.item_ids,
     )
     .await
-    {
-        Ok(result) => result,
-        Err(StorageError::Conflict(message)) => {
-            return api_error(
-                &headers,
-                StatusCode::CONFLICT,
-                lux::ApiErrorCode::InvalidRequest,
-                &message,
-            )
-            .into_response();
-        }
-        Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
-    };
+    .map_err(|error| match error {
+        StorageError::Conflict(message) => ApiError::conflict(&headers, &message),
+        _ => StatusCode::SERVICE_UNAVAILABLE.into(),
+    })?;
     record_audit_event(
         &state,
         &headers,
@@ -665,44 +527,38 @@ pub(crate) async fn admin_merge_items(
         .to_string(),
     )
     .await;
-    Json(json!({
+    Ok(Json(json!({
         "primaryItemId": result.primary_item_id,
         "mergedItemIds": result.merged_item_ids,
-    }))
-    .into_response()
+    })))
 }
 
 pub(crate) async fn admin_get_metadata_reidentify(
+    _admin: AdminUser,
     headers: HeaderMap,
     Path(job_id): Path<String>,
     State(state): State<ReadyAppState>,
-) -> Response {
-    if let Err(response) = require_admin(&headers, &state, false).await {
-        return *response;
-    }
-    let reidentify = state.metadata_reidentify();
-    match reidentify.get_job(&job_id).await {
-        Ok(job) => Json(json!({ "job": metadata_reidentify_job_json(&job) })).into_response(),
-        Err(error) => metadata_reidentify_error(&headers, error),
-    }
+) -> JsonResult {
+    let job = state
+        .metadata_reidentify()
+        .get_job(&job_id)
+        .await
+        .api_err(&headers)?;
+    Ok(Json(json!({ "job": metadata_reidentify_job_json(&job) })))
 }
 
 pub(crate) async fn admin_retry_metadata_reidentify(
+    _admin: AdminCsrfUser,
     headers: HeaderMap,
     Path(job_id): Path<String>,
     State(state): State<ReadyAppState>,
-) -> Response {
-    if let Err(response) = require_admin(&headers, &state, true).await {
-        return *response;
-    }
+) -> ApiResult<(StatusCode, Json<Value>)> {
     let reidentify = state.metadata_reidentify();
-    let job = match reidentify.retry_job(&job_id).await {
-        Ok(job) => job,
-        Err(error) => return metadata_reidentify_error(&headers, error),
-    };
-    if let Err(error) = reidentify.dispatch_job(&job).await {
-        return metadata_dispatch_unavailable(&headers, &job.id, error);
-    }
+    let job = reidentify.retry_job(&job_id).await.api_err(&headers)?;
+    reidentify
+        .dispatch_job(&job)
+        .await
+        .map_err(|error| metadata_dispatch_unavailable(&headers, &job.id, error))?;
     record_audit_event(
         &state,
         &headers,
@@ -712,21 +568,18 @@ pub(crate) async fn admin_retry_metadata_reidentify(
         "{}",
     )
     .await;
-    (
+    Ok((
         StatusCode::ACCEPTED,
         Json(json!({ "job": metadata_reidentify_job_json(&job) })),
-    )
-        .into_response()
+    ))
 }
 
 pub(crate) async fn admin_cancel_metadata_reidentify(
+    _admin: AdminCsrfUser,
     headers: HeaderMap,
     Path(job_id): Path<String>,
     State(state): State<ReadyAppState>,
-) -> Response {
-    if let Err(response) = require_admin(&headers, &state, true).await {
-        return *response;
-    }
+) -> ApiResult<StatusCode> {
     let reidentify = state.metadata_reidentify();
     let previous = reidentify.get_job(&job_id).await.ok();
     let cancel_metadata = json!({
@@ -734,84 +587,51 @@ pub(crate) async fn admin_cancel_metadata_reidentify(
         "previousStatus": previous.as_ref().map(|job| job.status.clone()),
     })
     .to_string();
-    match reidentify.cancel(&job_id).await {
-        Ok(()) => {
-            record_audit_event(
-                &state,
-                &headers,
-                "METADATA_REIDENTIFY_CANCELLED",
-                Some("metadata_reidentify_job"),
-                Some(&job_id),
-                &cancel_metadata,
-            )
-            .await;
-            StatusCode::ACCEPTED.into_response()
-        }
-        Err(error) => metadata_reidentify_error(&headers, error),
-    }
+    reidentify.cancel(&job_id).await.api_err(&headers)?;
+    record_audit_event(
+        &state,
+        &headers,
+        "METADATA_REIDENTIFY_CANCELLED",
+        Some("metadata_reidentify_job"),
+        Some(&job_id),
+        &cancel_metadata,
+    )
+    .await;
+    Ok(StatusCode::ACCEPTED)
 }
 
 pub(crate) async fn admin_list_item_candidates(
+    _admin: AdminUser,
     headers: HeaderMap,
     Path(item_id): Path<String>,
     Query(query): Query<MetadataCandidateQuery>,
     State(state): State<ReadyAppState>,
-) -> Response {
-    if let Err(response) = require_admin(&headers, &state, false).await {
-        return *response;
-    }
+) -> JsonResult {
     if item_id.parse::<crate::domain::ids::ItemId>().is_err() {
-        return api_error(
-            &headers,
-            StatusCode::BAD_REQUEST,
-            lux::ApiErrorCode::InvalidRequest,
-            "媒体条目 ID 无效",
-        )
-        .into_response();
+        return Err(ApiError::bad_request(&headers, "媒体条目 ID 无效"));
     }
-    let (offset, limit) = match metadata_page_params(&query) {
-        Ok(params) => params,
-        Err(message) => {
-            return api_error(
-                &headers,
-                StatusCode::BAD_REQUEST,
-                lux::ApiErrorCode::InvalidRequest,
-                message,
-            )
-            .into_response();
-        }
-    };
-    let candidates = state.metadata_candidates();
-    match candidates
+    let (offset, limit) = metadata_page_params(&query).api_err(&headers)?;
+    let page = state
+        .metadata_candidates()
         .list_for_item(&item_id, query.search.as_deref(), offset, limit)
         .await
-    {
-        Ok(page) => Json(metadata_candidate_page_json(&page)).into_response(),
-        Err(error) => metadata_candidate_error(&headers, error),
-    }
+        .api_err(&headers)?;
+    Ok(Json(metadata_candidate_page_json(&page)))
 }
 
 pub(crate) async fn admin_search_item_candidates(
+    _admin: AdminCsrfUser,
     headers: HeaderMap,
     Path(item_id): Path<String>,
     State(state): State<ReadyAppState>,
     Json(request): Json<MetadataCandidateSearchRequest>,
-) -> Response {
-    if let Err(response) = require_admin(&headers, &state, true).await {
-        return *response;
-    }
+) -> JsonResult {
     if item_id.parse::<crate::domain::ids::ItemId>().is_err() {
-        return api_error(
-            &headers,
-            StatusCode::BAD_REQUEST,
-            lux::ApiErrorCode::InvalidRequest,
-            "媒体条目 ID 无效",
-        )
-        .into_response();
+        return Err(ApiError::bad_request(&headers, "媒体条目 ID 无效"));
     }
-    let metadata_reidentify = state.metadata_reidentify();
     let provider_ids = (!request.provider_ids.is_empty()).then_some(&request.provider_ids);
-    match metadata_reidentify
+    let page = state
+        .metadata_reidentify()
         .search_item_candidates_with_provider_ids(
             &item_id,
             request.query.as_deref(),
@@ -819,112 +639,83 @@ pub(crate) async fn admin_search_item_candidates(
             provider_ids,
         )
         .await
-    {
-        Ok(page) => {
-            record_audit_event(
-                &state,
-                &headers,
-                "METADATA_SEARCHED",
-                Some("item"),
-                Some(&item_id),
-                "{}",
-            )
-            .await;
-            Json(metadata_candidate_page_json(&page)).into_response()
-        }
-        Err(error) => metadata_candidate_error(&headers, error),
-    }
+        .api_err(&headers)?;
+    record_audit_event(
+        &state,
+        &headers,
+        "METADATA_SEARCHED",
+        Some("item"),
+        Some(&item_id),
+        "{}",
+    )
+    .await;
+    Ok(Json(metadata_candidate_page_json(&page)))
 }
 
 pub(crate) async fn admin_list_item_images(
+    _admin: AdminUser,
     headers: HeaderMap,
     Path(item_id): Path<String>,
     State(state): State<ReadyAppState>,
-) -> Response {
-    if let Err(response) = require_admin(&headers, &state, false).await {
-        return *response;
-    }
+) -> JsonResult {
     if item_id.parse::<crate::domain::ids::ItemId>().is_err() {
-        return api_error(
-            &headers,
-            StatusCode::BAD_REQUEST,
-            lux::ApiErrorCode::InvalidRequest,
-            "媒体条目 ID 无效",
-        )
-        .into_response();
+        return Err(ApiError::bad_request(&headers, "媒体条目 ID 无效"));
     }
-    match state
+    let images = state
         .catalog()
         .list_admin_item_images(state.image_writes(), &item_id)
         .await
-    {
-        Ok(images) => Json(json!({
-            "images": images.iter().map(|image| json!({
-                "id": image.id,
-                "itemId": image.item_id,
-                "imageType": image.image_type,
-                "imageIndex": image.image_index,
-                "fileSize": image.file_size,
-                "contentTag": image.content_tag,
-                "source": image.source,
-            })).collect::<Vec<_>>()
-        }))
-        .into_response(),
-        Err(crate::application::admin_media_mutations::AdminItemImageListError::Unavailable) => {
-            StatusCode::SERVICE_UNAVAILABLE.into_response()
-        }
-        Err(crate::application::admin_media_mutations::AdminItemImageListError::ItemNotFound) => {
-            api_error(
-                &headers,
-                StatusCode::NOT_FOUND,
-                lux::ApiErrorCode::NotFound,
-                "媒体条目不存在",
-            )
-            .into_response()
-        }
-        Err(crate::application::admin_media_mutations::AdminItemImageListError::Image(error)) => {
-            image_write_error(&headers, error)
-        }
-    }
+        .map_err(|error| {
+            use crate::application::admin_media_mutations::AdminItemImageListError;
+            match error {
+                AdminItemImageListError::Unavailable => StatusCode::SERVICE_UNAVAILABLE.into(),
+                AdminItemImageListError::ItemNotFound => {
+                    ApiError::not_found(&headers, "媒体条目不存在")
+                }
+                AdminItemImageListError::Image(error) => error.into_api_error(&headers),
+            }
+        })?;
+    Ok(Json(json!({
+        "images": images.iter().map(|image| json!({
+            "id": image.id,
+            "itemId": image.item_id,
+            "imageType": image.image_type,
+            "imageIndex": image.image_index,
+            "fileSize": image.file_size,
+            "contentTag": image.content_tag,
+            "source": image.source,
+        })).collect::<Vec<_>>()
+    })))
 }
 
 pub(crate) async fn admin_upload_item_image(
+    _admin: AdminCsrfUser,
     headers: HeaderMap,
     Path((item_id, image_type)): Path<(String, String)>,
     State(state): State<ReadyAppState>,
     body: axum::body::Bytes,
-) -> Response {
-    if let Err(response) = require_admin(&headers, &state, true).await {
-        return *response;
-    }
+) -> JsonResult {
     if item_id.parse::<crate::domain::ids::ItemId>().is_err() {
-        return api_error(
-            &headers,
-            StatusCode::BAD_REQUEST,
-            lux::ApiErrorCode::InvalidRequest,
-            "媒体条目 ID 无效",
-        )
-        .into_response();
+        return Err(ApiError::bad_request(&headers, "媒体条目 ID 无效"));
     }
     let content_type = headers
         .get(axum::http::header::CONTENT_TYPE)
         .and_then(|value| value.to_str().ok())
         .unwrap_or_default();
-    let images = require_service!(state.image_writes);
-    let report = match images
+    let images = state
+        .image_writes()
+        .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+    let report = images
         .upload_item_image(&item_id, &image_type, content_type, &body)
         .await
-    {
-        Ok(report) => report,
-        Err(error) => return image_write_error(&headers, error),
-    };
-    let image = match images.list_item_images(&item_id).await {
-        Ok(images) => images.into_iter().find(|image| image.id == report.id),
-        Err(error) => return image_write_error(&headers, error),
-    };
-    let Some(image) = image else {
-        return StatusCode::SERVICE_UNAVAILABLE.into_response();
-    };
+        .api_err(&headers)?;
+    let image = images
+        .list_item_images(&item_id)
+        .await
+        .api_err(&headers)?
+        .into_iter()
+        .find(|image| image.id == report.id)
+        .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
     record_audit_event(
         &state,
         &headers,
@@ -934,44 +725,37 @@ pub(crate) async fn admin_upload_item_image(
         &json!({ "itemId": item_id, "imageType": image.image_type }).to_string(),
     )
     .await;
-    Json(json!({ "image": item_image_json(&item_id, &image) })).into_response()
+    Ok(Json(json!({ "image": item_image_json(&item_id, &image) })))
 }
 
 pub(crate) async fn admin_delete_item_image(
+    _admin: AdminCsrfUser,
     headers: HeaderMap,
     Path((item_id, image_id)): Path<(String, String)>,
     State(state): State<ReadyAppState>,
-) -> Response {
-    if let Err(response) = require_admin(&headers, &state, true).await {
-        return *response;
-    }
+) -> ApiResult<StatusCode> {
     if item_id.parse::<crate::domain::ids::ItemId>().is_err()
         || image_id.parse::<uuid::Uuid>().is_err()
     {
-        return api_error(
-            &headers,
-            StatusCode::BAD_REQUEST,
-            lux::ApiErrorCode::InvalidRequest,
-            "图片或媒体条目 ID 无效",
-        )
-        .into_response();
+        return Err(ApiError::bad_request(&headers, "图片或媒体条目 ID 无效"));
     }
-    let images = require_service!(state.image_writes);
-    match images.delete_item_image(&item_id, &image_id).await {
-        Ok(()) => {
-            record_audit_event(
-                &state,
-                &headers,
-                "IMAGE_DELETED",
-                Some("item_image"),
-                Some(&image_id),
-                "{}",
-            )
-            .await;
-            StatusCode::NO_CONTENT.into_response()
-        }
-        Err(error) => image_write_error(&headers, error),
-    }
+    let images = state
+        .image_writes()
+        .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+    images
+        .delete_item_image(&item_id, &image_id)
+        .await
+        .api_err(&headers)?;
+    record_audit_event(
+        &state,
+        &headers,
+        "IMAGE_DELETED",
+        Some("item_image"),
+        Some(&image_id),
+        "{}",
+    )
+    .await;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 #[derive(Deserialize)]
@@ -980,33 +764,19 @@ pub(crate) struct MetadataSelectionRequest {
 }
 
 pub(crate) async fn admin_select_candidate(
+    _admin: AdminCsrfUser,
     headers: HeaderMap,
     Path((item_id, candidate_id)): Path<(String, String)>,
     State(state): State<ReadyAppState>,
     Json(request): Json<MetadataSelectionRequest>,
-) -> Response {
-    if let Err(response) = require_admin(&headers, &state, true).await {
-        return *response;
-    }
+) -> JsonResult {
     if item_id.parse::<crate::domain::ids::ItemId>().is_err() {
-        return api_error(
-            &headers,
-            StatusCode::BAD_REQUEST,
-            lux::ApiErrorCode::InvalidRequest,
-            "媒体条目 ID 无效",
-        )
-        .into_response();
+        return Err(ApiError::bad_request(&headers, "媒体条目 ID 无效"));
     }
-    let Some(selection) = state.metadata_selection() else {
-        return api_error(
-            &headers,
-            StatusCode::SERVICE_UNAVAILABLE,
-            lux::ApiErrorCode::DatabaseUnavailable,
-            "元数据写回服务尚未就绪",
-        )
-        .into_response();
-    };
-    match crate::application::admin_metadata::select_metadata_candidate(
+    let selection = state
+        .metadata_selection()
+        .ok_or_else(|| ApiError::service_unavailable(&headers, "元数据写回服务尚未就绪"))?;
+    let report = crate::application::admin_metadata::select_metadata_candidate(
         selection,
         Some(state.metadata_reidentify()),
         &item_id,
@@ -1014,29 +784,24 @@ pub(crate) async fn admin_select_candidate(
         request.mode,
     )
     .await
-    {
-        Ok(report) => {
-            record_audit_event(
-                &state,
-                &headers,
-                "METADATA_SELECTED",
-                Some("item"),
-                Some(&report.item_id),
-                "{}",
-            )
-            .await;
-            Json(json!({
-                "itemId": report.item_id,
-                "candidateId": report.candidate_id,
-                "mode": report.mode.as_str(),
-                "status": report.status,
-                "imageTypes": report.image_types,
-                "actorCount": report.actor_count,
-            }))
-            .into_response()
-        }
-        Err(error) => metadata_selection_error(&headers, &item_id, error),
-    }
+    .map_err(|error| metadata_selection_error(&headers, &item_id, error))?;
+    record_audit_event(
+        &state,
+        &headers,
+        "METADATA_SELECTED",
+        Some("item"),
+        Some(&report.item_id),
+        "{}",
+    )
+    .await;
+    Ok(Json(json!({
+        "itemId": report.item_id,
+        "candidateId": report.candidate_id,
+        "mode": report.mode.as_str(),
+        "status": report.status,
+        "imageTypes": report.image_types,
+        "actorCount": report.actor_count,
+    })))
 }
 
 fn selection_error_diagnostic(
@@ -1921,36 +1686,38 @@ fn scraper_source_label(label: Option<&str>) -> String {
     }
 }
 
+impl IntoApiError for MetadataReidentifyError {
+    fn into_api_error(self, headers: &HeaderMap) -> ApiError {
+        ApiError::from(metadata_reidentify_error(headers, self))
+    }
+}
+
+impl IntoApiError for MetadataCandidateError {
+    fn into_api_error(self, headers: &HeaderMap) -> ApiError {
+        ApiError::from(metadata_candidate_error(headers, self))
+    }
+}
+
 pub(crate) async fn admin_start_item_metadata_refresh(
+    _admin: AdminCsrfUser,
     headers: HeaderMap,
     Path(item_id): Path<String>,
     State(state): State<ReadyAppState>,
     Json(request): Json<MetadataRefreshRequest>,
-) -> Response {
-    if let Err(response) = require_admin(&headers, &state, true).await {
-        return *response;
-    }
-    let Ok(item_id) = item_id.parse::<crate::domain::ids::ItemId>() else {
-        return api_error(
-            &headers,
-            StatusCode::BAD_REQUEST,
-            lux::ApiErrorCode::InvalidRequest,
-            "媒体条目 ID 无效",
-        )
-        .into_response();
-    };
+) -> ApiResult<(StatusCode, Json<Value>)> {
+    let item_id = item_id
+        .parse::<crate::domain::ids::ItemId>()
+        .map_err(|_| ApiError::bad_request(&headers, "媒体条目 ID 无效"))?;
     let reidentify = state.metadata_reidentify().clone();
     let mode = request.mode.application_mode();
-    let job = match reidentify
+    let job = reidentify
         .create_item_refresh_job(&item_id.to_string(), mode)
         .await
-    {
-        Ok(job) => job,
-        Err(error) => return metadata_reidentify_error(&headers, error),
-    };
-    if let Err(error) = reidentify.dispatch_job(&job).await {
-        return metadata_dispatch_unavailable(&headers, &job.id, error);
-    }
+        .api_err(&headers)?;
+    reidentify
+        .dispatch_job(&job)
+        .await
+        .map_err(|error| metadata_dispatch_unavailable(&headers, &job.id, error))?;
     record_audit_event(
         &state,
         &headers,
@@ -1964,15 +1731,14 @@ pub(crate) async fn admin_start_item_metadata_refresh(
         ),
     )
     .await;
-    (
+    Ok((
         StatusCode::ACCEPTED,
         Json(json!({
             "totalCount": job.total_count,
             "mode": request.mode.as_str(),
             "job": metadata_reidentify_job_json(&job),
         })),
-    )
-        .into_response()
+    ))
 }
 
 #[cfg(test)]

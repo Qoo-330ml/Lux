@@ -128,6 +128,9 @@ use crate::{
 };
 use tokio::io::{AsyncReadExt, AsyncSeekExt, SeekFrom};
 
+#[path = "extractors.rs"]
+mod extractors;
+use extractors::*;
 #[path = "admin.rs"]
 mod admin;
 use admin::*;

@@ -17,12 +17,9 @@ pub(super) fn api_routes() -> Router<ReadyAppState> {
 }
 
 pub(crate) async fn admin_database_diagnostics_status(
-    headers: HeaderMap,
+    _admin: AdminUser,
     State(state): State<ReadyAppState>,
 ) -> Response {
-    if let Err(response) = require_admin(&headers, &state, false).await {
-        return *response;
-    }
     let diagnostics = state.database_diagnostics();
     let mut response = Json(diagnostics.status().await).into_response();
     response.headers_mut().insert(
@@ -33,52 +30,38 @@ pub(crate) async fn admin_database_diagnostics_status(
 }
 
 pub(crate) async fn admin_start_database_diagnostics(
+    _admin: AdminCsrfUser,
     headers: HeaderMap,
     State(state): State<ReadyAppState>,
-) -> Response {
-    if let Err(response) = require_admin(&headers, &state, true).await {
-        return *response;
-    }
+) -> ApiResult {
     let diagnostics = state.database_diagnostics();
-    match diagnostics.request_collection().await {
-        Ok(status) => {
-            let mut response = (StatusCode::ACCEPTED, Json(status)).into_response();
-            response.headers_mut().insert(
-                CACHE_CONTROL,
-                HeaderValue::from_static("no-store, max-age=0"),
-            );
-            response
+    let status =
+        diagnostics.request_collection().await.map_err(|error| {
+            match error {
+        crate::application::database_diagnostics::DatabaseDiagnosticsStartError::AlreadyRunning => {
+            ApiError::conflict(&headers, "数据库体检正在运行")
         }
-        Err(
-            crate::application::database_diagnostics::DatabaseDiagnosticsStartError::AlreadyRunning,
-        ) => api_error(
-            &headers,
-            StatusCode::CONFLICT,
-            lux::ApiErrorCode::InvalidRequest,
-            "数据库体检正在运行",
-        )
-        .into_response(),
     }
+        })?;
+    let mut response = (StatusCode::ACCEPTED, Json(status)).into_response();
+    response.headers_mut().insert(
+        CACHE_CONTROL,
+        HeaderValue::from_static("no-store, max-age=0"),
+    );
+    Ok(response)
 }
 
 pub(crate) async fn admin_export_database_diagnostics(
+    _admin: AdminUser,
     headers: HeaderMap,
     State(state): State<ReadyAppState>,
-) -> Response {
-    if let Err(response) = require_admin(&headers, &state, false).await {
-        return *response;
-    }
+) -> ApiResult {
     let diagnostics = state.database_diagnostics();
-    let Some(report) = diagnostics.report().await else {
-        return api_error(
-            &headers,
-            StatusCode::CONFLICT,
-            lux::ApiErrorCode::InvalidRequest,
-            "数据库体检报告尚未就绪",
-        )
-        .into_response();
-    };
-    database_diagnostics_export_response(report)
+    let report = diagnostics
+        .report()
+        .await
+        .ok_or_else(|| ApiError::conflict(&headers, "数据库体检报告尚未就绪"))?;
+    Ok(database_diagnostics_export_response(report))
 }
 
 fn database_diagnostics_export_response(report: Value) -> Response {

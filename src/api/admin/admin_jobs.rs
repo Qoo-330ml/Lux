@@ -151,17 +151,25 @@ pub(crate) async fn queue_all_library_scans(
     Ok(queued)
 }
 
+fn parse_job_status_filter(headers: &HeaderMap, status: Option<&str>) -> ApiResult<Option<String>> {
+    let status = status.map(str::to_ascii_uppercase);
+    if status.as_deref().is_some_and(|value| {
+        !matches!(
+            value,
+            "PENDING" | "RUNNING" | "COMPLETED" | "CANCELLED" | "FAILED"
+        )
+    }) {
+        return Err(ApiError::bad_request(headers, "任务状态无效"));
+    }
+    Ok(status)
+}
+
 pub(crate) async fn admin_start_all_scans(
+    _admin: AdminCsrfUser,
     headers: HeaderMap,
     State(state): State<ReadyAppState>,
-) -> Response {
-    if let Err(response) = require_admin(&headers, &state, true).await {
-        return *response;
-    }
-    let queued = match queue_all_library_scans(&state).await {
-        Ok(queued) => queued,
-        Err(status) => return status.into_response(),
-    };
+) -> ApiResult<(StatusCode, Json<Value>)> {
+    let queued = queue_all_library_scans(&state).await?;
     for entry in queued.iter().filter(|entry| entry.newly_created) {
         record_audit_event(
             &state,
@@ -177,62 +185,35 @@ pub(crate) async fn admin_start_all_scans(
         .into_iter()
         .map(|entry| entry.job_json)
         .collect::<Vec<_>>();
-    (
+    Ok((
         StatusCode::ACCEPTED,
         Json(json!({
             "scope": "ALL",
             "jobs": jobs,
         })),
-    )
-        .into_response()
+    ))
 }
 
 pub(crate) async fn admin_start_scan(
+    _admin: AdminCsrfUser,
     headers: HeaderMap,
     Path(library_id): Path<String>,
     State(state): State<ReadyAppState>,
-) -> Response {
-    if let Err(response) = require_admin(&headers, &state, true).await {
-        return *response;
-    }
-    let Ok(library_id) = library_id.parse::<crate::domain::ids::LibraryId>() else {
-        return api_error(
-            &headers,
-            StatusCode::BAD_REQUEST,
-            lux::ApiErrorCode::InvalidRequest,
-            "媒体库 ID 无效",
-        )
-        .into_response();
-    };
-    let scan_jobs = state.scan_jobs();
-    let job = match crate::application::admin_scan_jobs::start_movie_scan_job(
-        scan_jobs,
+) -> ApiResult<(StatusCode, Json<Value>)> {
+    let library_id = library_id
+        .parse::<crate::domain::ids::LibraryId>()
+        .map_err(|_| ApiError::bad_request(&headers, "媒体库 ID 无效"))?;
+    let job = crate::application::admin_scan_jobs::start_movie_scan_job(
+        state.scan_jobs(),
         library_id,
         scan_worker_services(&state),
     )
     .await
-    {
-        Ok(job) => job,
-        Err(ScanJobError::LibraryNotFound) => {
-            return api_error(
-                &headers,
-                StatusCode::NOT_FOUND,
-                lux::ApiErrorCode::NotFound,
-                "媒体库不存在",
-            )
-            .into_response();
-        }
-        Err(ScanJobError::AlreadyActive(_)) => {
-            return api_error(
-                &headers,
-                StatusCode::CONFLICT,
-                lux::ApiErrorCode::InvalidRequest,
-                "媒体库已有扫描任务运行",
-            )
-            .into_response();
-        }
-        Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
-    };
+    .map_err(|error| match error {
+        ScanJobError::LibraryNotFound => ApiError::not_found(&headers, "媒体库不存在"),
+        ScanJobError::AlreadyActive(_) => ApiError::conflict(&headers, "媒体库已有扫描任务运行"),
+        _ => StatusCode::SERVICE_UNAVAILABLE.into(),
+    })?;
     let target_id = job.id.clone();
     record_audit_event(
         &state,
@@ -243,73 +224,50 @@ pub(crate) async fn admin_start_scan(
         &json!({"libraryId": job.library_id, "jobType": job.job_type}).to_string(),
     )
     .await;
-    (
+    Ok((
         StatusCode::ACCEPTED,
         Json(json!({ "job": scan_job_json(&job) })),
-    )
-        .into_response()
+    ))
 }
 
 pub(crate) async fn admin_start_library_path_scan(
+    _admin: AdminCsrfUser,
     headers: HeaderMap,
     Path(library_id): Path<String>,
     State(state): State<ReadyAppState>,
     Json(request): Json<ScanPathRequest>,
-) -> Response {
-    if let Err(response) = require_admin(&headers, &state, true).await {
-        return *response;
-    }
+) -> ApiResult<(StatusCode, Json<Value>)> {
     if !request.recursive {
-        return api_error(
+        return Err(ApiError::new(
             &headers,
             StatusCode::UNPROCESSABLE_ENTITY,
             lux::ApiErrorCode::InvalidRequest,
             "按路径刷新暂只支持递归扫描",
-        )
-        .into_response();
+        ));
     }
-    let Ok(library_id) = library_id.parse::<crate::domain::ids::LibraryId>() else {
-        return api_error(
-            &headers,
-            StatusCode::BAD_REQUEST,
-            lux::ApiErrorCode::InvalidRequest,
-            "媒体库 ID 无效",
-        )
-        .into_response();
-    };
-    let scan_jobs = state.scan_jobs();
-    let job = match crate::application::admin_scan_jobs::start_path_scan_job(
-        scan_jobs,
+    let library_id = library_id
+        .parse::<crate::domain::ids::LibraryId>()
+        .map_err(|_| ApiError::bad_request(&headers, "媒体库 ID 无效"))?;
+    let job = crate::application::admin_scan_jobs::start_path_scan_job(
+        state.scan_jobs(),
         library_id,
         request.root_id.as_deref(),
         &request.path,
         scan_worker_services(&state),
     )
     .await
-    {
-        Ok(job) => job,
-        Err(ScanJobError::LibraryNotFound) => {
-            return api_error(
-                &headers,
-                StatusCode::NOT_FOUND,
-                lux::ApiErrorCode::NotFound,
-                "媒体库不存在",
-            )
-            .into_response();
-        }
-        Err(ScanJobError::Scanner(
+    .map_err(|error| match error {
+        ScanJobError::LibraryNotFound => ApiError::not_found(&headers, "媒体库不存在"),
+        ScanJobError::Scanner(
             ScannerError::InvalidRootId(_) | ScannerError::InvalidRelativePath(_),
-        )) => {
-            return api_error(
-                &headers,
-                StatusCode::UNPROCESSABLE_ENTITY,
-                lux::ApiErrorCode::InvalidRequest,
-                "扫描根目录或相对路径无效",
-            )
-            .into_response();
-        }
-        Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
-    };
+        ) => ApiError::new(
+            &headers,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            lux::ApiErrorCode::InvalidRequest,
+            "扫描根目录或相对路径无效",
+        ),
+        _ => StatusCode::SERVICE_UNAVAILABLE.into(),
+    })?;
     let target_id = job.id.clone();
     record_audit_event(
         &state,
@@ -320,15 +278,14 @@ pub(crate) async fn admin_start_library_path_scan(
         &json!({"libraryId": job.library_id, "jobType": job.job_type}).to_string(),
     )
     .await;
-    (
+    Ok((
         StatusCode::ACCEPTED,
         Json(json!({
             "scope": "PATH",
             "path": request.path,
             "job": scan_job_json(&job),
         })),
-    )
-        .into_response()
+    ))
 }
 
 /// Re-indexes NFO and images for exact directories without a scan. Meant for tools that write
@@ -347,13 +304,11 @@ pub(crate) async fn spawn_library_scan(
 }
 
 pub(crate) async fn admin_cancel_scan(
+    _admin: AdminCsrfUser,
     headers: HeaderMap,
     Path(job_id): Path<String>,
     State(state): State<ReadyAppState>,
-) -> Response {
-    if let Err(response) = require_admin(&headers, &state, true).await {
-        return *response;
-    }
+) -> ApiResult<StatusCode> {
     let scan_jobs = state.scan_jobs();
     let previous = scan_jobs.find_admin_scan_job(&job_id).await.ok().flatten();
     let cancel_metadata = json!({
@@ -361,37 +316,34 @@ pub(crate) async fn admin_cancel_scan(
         "previousStatus": previous.as_ref().map(|found| found.job.status.clone()),
     })
     .to_string();
-    match scan_jobs.cancel(&job_id).await {
-        Ok(()) => {
-            record_audit_event(
-                &state,
-                &headers,
-                "SCAN_CANCELLED",
-                Some("scan_job"),
-                Some(&job_id),
-                &cancel_metadata,
-            )
-            .await;
-            StatusCode::ACCEPTED.into_response()
-        }
-        Err(ScanJobError::JobNotFound) => StatusCode::NOT_FOUND.into_response(),
-        Err(_) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
-    }
+    scan_jobs
+        .cancel(&job_id)
+        .await
+        .map_err(|error| match error {
+            ScanJobError::JobNotFound => StatusCode::NOT_FOUND,
+            _ => StatusCode::SERVICE_UNAVAILABLE,
+        })?;
+    record_audit_event(
+        &state,
+        &headers,
+        "SCAN_CANCELLED",
+        Some("scan_job"),
+        Some(&job_id),
+        &cancel_metadata,
+    )
+    .await;
+    Ok(StatusCode::ACCEPTED)
 }
 
 pub(crate) async fn admin_start_strm_probe(
+    _admin: AdminCsrfUser,
     headers: HeaderMap,
     State(state): State<ReadyAppState>,
-) -> Response {
-    if let Err(response) = require_admin(&headers, &state, true).await {
-        return *response;
-    }
-    let service = state.strm_probe();
+) -> ApiResult<(StatusCode, Json<Value>)> {
     let jobs =
-        match crate::application::admin_job_workers::start_admin_strm_probe_jobs(service).await {
-            Ok(jobs) => jobs,
-            Err(error) => return strm_probe_error(&headers, error),
-        };
+        crate::application::admin_job_workers::start_admin_strm_probe_jobs(state.strm_probe())
+            .await
+            .api_err(&headers)?;
     let operation_id = jobs
         .first()
         .map(|job| job.operation_id.clone())
@@ -405,86 +357,51 @@ pub(crate) async fn admin_start_strm_probe(
         &format!(r#"{{"jobCount":{}}}"#, jobs.len()),
     )
     .await;
-    (
+    Ok((
         StatusCode::ACCEPTED,
         Json(json!({
             "operationId": operation_id,
             "jobs": jobs,
         })),
-    )
-        .into_response()
+    ))
 }
 
 pub(crate) async fn admin_list_strm_probe_jobs(
+    _admin: AdminUser,
     headers: HeaderMap,
     Query(query): Query<AdminJobsQuery>,
     State(state): State<ReadyAppState>,
-) -> Response {
-    if let Err(response) = require_admin(&headers, &state, false).await {
-        return *response;
-    }
-    let (offset, limit) = match page_params(query.page, query.page_size) {
-        Ok(params) => params,
-        Err(message) => {
-            return api_error(
-                &headers,
-                StatusCode::BAD_REQUEST,
-                lux::ApiErrorCode::InvalidRequest,
-                message,
-            )
-            .into_response();
-        }
-    };
-    let status = query.status.as_deref().map(str::to_ascii_uppercase);
-    if status.as_deref().is_some_and(|value| {
-        !matches!(
-            value,
-            "PENDING" | "RUNNING" | "COMPLETED" | "CANCELLED" | "FAILED"
-        )
-    }) {
-        return api_error(
-            &headers,
-            StatusCode::BAD_REQUEST,
-            lux::ApiErrorCode::InvalidRequest,
-            "任务状态无效",
-        )
-        .into_response();
-    }
-    let service = state.strm_probe();
-    match service.list(status.as_deref(), offset, limit).await {
-        Ok(jobs) => Json(json!({
-            "jobs": jobs,
-            "page": offset / limit + 1,
-            "pageSize": limit,
-        }))
-        .into_response(),
-        Err(error) => strm_probe_error(&headers, error),
-    }
+) -> JsonResult {
+    let (offset, limit) = page_params(query.page, query.page_size).api_err(&headers)?;
+    let status = parse_job_status_filter(&headers, query.status.as_deref())?;
+    let jobs = state
+        .strm_probe()
+        .list(status.as_deref(), offset, limit)
+        .await
+        .api_err(&headers)?;
+    Ok(Json(json!({
+        "jobs": jobs,
+        "page": offset / limit + 1,
+        "pageSize": limit,
+    })))
 }
 
 pub(crate) async fn admin_get_strm_probe_job(
+    _admin: AdminUser,
     headers: HeaderMap,
     Path(job_id): Path<String>,
     State(state): State<ReadyAppState>,
-) -> Response {
-    if let Err(response) = require_admin(&headers, &state, false).await {
-        return *response;
-    }
-    let service = state.strm_probe();
-    match service.get(&job_id).await {
-        Ok(job) => Json(json!({ "job": job })).into_response(),
-        Err(error) => strm_probe_error(&headers, error),
-    }
+) -> JsonResult {
+    let job = state.strm_probe().get(&job_id).await.api_err(&headers)?;
+    Ok(Json(json!({ "job": job })))
 }
 
 pub(crate) async fn admin_cancel_strm_probe(
+    _admin: AdminCsrfUser,
     headers: HeaderMap,
     Path(job_id): Path<String>,
     State(state): State<ReadyAppState>,
-) -> Response {
-    if let Err(response) = require_admin(&headers, &state, true).await {
-        return *response;
-    }
+) -> ApiResult<StatusCode> {
     let service = state.strm_probe();
     let previous = service.get(&job_id).await.ok();
     let cancel_metadata = json!({
@@ -492,37 +409,29 @@ pub(crate) async fn admin_cancel_strm_probe(
         "previousStatus": previous.as_ref().map(|job| job.status.clone()),
     })
     .to_string();
-    match service.cancel(&job_id).await {
-        Ok(()) => {
-            record_audit_event(
-                &state,
-                &headers,
-                "STRM_PROBE_CANCEL_REQUESTED",
-                Some("strm_probe_job"),
-                Some(&job_id),
-                &cancel_metadata,
-            )
-            .await;
-            StatusCode::ACCEPTED.into_response()
-        }
-        Err(error) => strm_probe_error(&headers, error),
-    }
+    service.cancel(&job_id).await.api_err(&headers)?;
+    record_audit_event(
+        &state,
+        &headers,
+        "STRM_PROBE_CANCEL_REQUESTED",
+        Some("strm_probe_job"),
+        Some(&job_id),
+        &cancel_metadata,
+    )
+    .await;
+    Ok(StatusCode::ACCEPTED)
 }
 
 pub(crate) async fn admin_retry_strm_probe(
+    _admin: AdminCsrfUser,
     headers: HeaderMap,
     Path(job_id): Path<String>,
     State(state): State<ReadyAppState>,
-) -> Response {
-    if let Err(response) = require_admin(&headers, &state, true).await {
-        return *response;
-    }
-    let service = state.strm_probe();
+) -> ApiResult<(StatusCode, Json<Value>)> {
     let job =
-        match crate::application::admin_job_workers::retry_strm_probe_job(service, &job_id).await {
-            Ok(job) => job,
-            Err(error) => return strm_probe_error(&headers, error),
-        };
+        crate::application::admin_job_workers::retry_strm_probe_job(state.strm_probe(), &job_id)
+            .await
+            .api_err(&headers)?;
     record_audit_event(
         &state,
         &headers,
@@ -532,7 +441,7 @@ pub(crate) async fn admin_retry_strm_probe(
         &format!(r#"{{"newJobId":"{}"}}"#, job.id),
     )
     .await;
-    (StatusCode::ACCEPTED, Json(json!({ "job": job }))).into_response()
+    Ok((StatusCode::ACCEPTED, Json(json!({ "job": job }))))
 }
 
 #[derive(Deserialize, Default)]
@@ -553,17 +462,16 @@ pub(crate) struct ChapterDetectionRequest {
 }
 
 pub(crate) async fn admin_start_chapter_detection(
+    _admin: AdminCsrfUser,
     headers: HeaderMap,
     Path(library_id): Path<String>,
     State(state): State<ReadyAppState>,
     Json(request): Json<ChapterDetectionRequest>,
-) -> Response {
-    if let Err(response) = require_admin(&headers, &state, true).await {
-        return *response;
-    }
-    let Ok(library_id) = library_id.parse::<crate::domain::ids::LibraryId>() else {
-        return chapter_detection_error(&headers, ChapterDetectionError::LibraryNotFound);
-    };
+) -> ApiResult<(StatusCode, Json<Value>)> {
+    let library_id = library_id
+        .parse::<crate::domain::ids::LibraryId>()
+        .map_err(|_| ChapterDetectionError::LibraryNotFound)
+        .api_err(&headers)?;
     let overrides = crate::application::admin_job_workers::ChapterDetectionOverrides {
         concurrency: request.concurrency,
         intro_window_seconds: request.intro_window_seconds,
@@ -571,7 +479,7 @@ pub(crate) async fn admin_start_chapter_detection(
         match_threshold: request.match_threshold,
         force_refresh: request.force_refresh,
     };
-    let job = match crate::application::admin_job_workers::start_admin_chapter_detection_job(
+    let job = crate::application::admin_job_workers::start_admin_chapter_detection_job(
         Some(state.chapter_detection()),
         Some(state.plugins()),
         library_id,
@@ -579,19 +487,14 @@ pub(crate) async fn admin_start_chapter_detection(
         overrides,
     )
     .await
-    {
-        Ok(job) => job,
-        Err(
-            crate::application::admin_job_workers::AdminChapterDetectionError::ServiceUnavailable,
-        ) => {
-            return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    .map_err(|error| match error {
+        crate::application::admin_job_workers::AdminChapterDetectionError::ServiceUnavailable => {
+            StatusCode::SERVICE_UNAVAILABLE.into()
         }
-        Err(crate::application::admin_job_workers::AdminChapterDetectionError::Detection(
-            error,
-        )) => {
-            return chapter_detection_error(&headers, error);
+        crate::application::admin_job_workers::AdminChapterDetectionError::Detection(error) => {
+            error.into_api_error(&headers)
         }
-    };
+    })?;
     record_audit_event(
         &state,
         &headers,
@@ -604,79 +507,49 @@ pub(crate) async fn admin_start_chapter_detection(
         ),
     )
     .await;
-    (StatusCode::ACCEPTED, Json(json!({ "job": job }))).into_response()
+    Ok((StatusCode::ACCEPTED, Json(json!({ "job": job }))))
 }
 
 pub(crate) async fn admin_list_chapter_detection_jobs(
+    _admin: AdminUser,
     headers: HeaderMap,
     Query(query): Query<AdminJobsQuery>,
     State(state): State<ReadyAppState>,
-) -> Response {
-    if let Err(response) = require_admin(&headers, &state, false).await {
-        return *response;
-    }
-    let (offset, limit) = match page_params(query.page, query.page_size) {
-        Ok(params) => params,
-        Err(message) => {
-            return api_error(
-                &headers,
-                StatusCode::BAD_REQUEST,
-                lux::ApiErrorCode::InvalidRequest,
-                message,
-            )
-            .into_response();
-        }
-    };
-    let status = query.status.as_deref().map(str::to_ascii_uppercase);
-    if status.as_deref().is_some_and(|value| {
-        !matches!(
-            value,
-            "PENDING" | "RUNNING" | "COMPLETED" | "CANCELLED" | "FAILED"
-        )
-    }) {
-        return api_error(
-            &headers,
-            StatusCode::BAD_REQUEST,
-            lux::ApiErrorCode::InvalidRequest,
-            "任务状态无效",
-        )
-        .into_response();
-    }
-    let service = state.chapter_detection();
-    match service.list(status.as_deref(), offset, limit).await {
-        Ok(jobs) => Json(json!({
-            "jobs": jobs,
-            "page": offset / limit + 1,
-            "pageSize": limit,
-        }))
-        .into_response(),
-        Err(error) => chapter_detection_error(&headers, error),
-    }
+) -> JsonResult {
+    let (offset, limit) = page_params(query.page, query.page_size).api_err(&headers)?;
+    let status = parse_job_status_filter(&headers, query.status.as_deref())?;
+    let jobs = state
+        .chapter_detection()
+        .list(status.as_deref(), offset, limit)
+        .await
+        .api_err(&headers)?;
+    Ok(Json(json!({
+        "jobs": jobs,
+        "page": offset / limit + 1,
+        "pageSize": limit,
+    })))
 }
 
 pub(crate) async fn admin_get_chapter_detection_job(
+    _admin: AdminUser,
     headers: HeaderMap,
     Path(job_id): Path<String>,
     State(state): State<ReadyAppState>,
-) -> Response {
-    if let Err(response) = require_admin(&headers, &state, false).await {
-        return *response;
-    }
-    let service = state.chapter_detection();
-    match service.get(&job_id).await {
-        Ok(job) => Json(json!({ "job": job })).into_response(),
-        Err(error) => chapter_detection_error(&headers, error),
-    }
+) -> JsonResult {
+    let job = state
+        .chapter_detection()
+        .get(&job_id)
+        .await
+        .api_err(&headers)?;
+    Ok(Json(json!({ "job": job })))
 }
 
 pub(crate) async fn admin_cancel_chapter_detection(
+    _admin: AdminCsrfUser,
     headers: HeaderMap,
     Path(job_id): Path<String>,
     State(state): State<ReadyAppState>,
-) -> Response {
-    if let Err(response) = require_admin(&headers, &state, true).await {
-        return *response;
-    }
+) -> ApiResult<StatusCode> {
     let service = state.chapter_detection();
     let previous = service.get(&job_id).await.ok();
     let cancel_metadata = json!({
@@ -684,39 +557,31 @@ pub(crate) async fn admin_cancel_chapter_detection(
         "previousStatus": previous.as_ref().map(|job| job.status.clone()),
     })
     .to_string();
-    match service.cancel(&job_id).await {
-        Ok(()) => {
-            record_audit_event(
-                &state,
-                &headers,
-                "CHAPTER_DETECTION_CANCEL_REQUESTED",
-                Some("chapter_detection_job"),
-                Some(&job_id),
-                &cancel_metadata,
-            )
-            .await;
-            StatusCode::ACCEPTED.into_response()
-        }
-        Err(error) => chapter_detection_error(&headers, error),
-    }
+    service.cancel(&job_id).await.api_err(&headers)?;
+    record_audit_event(
+        &state,
+        &headers,
+        "CHAPTER_DETECTION_CANCEL_REQUESTED",
+        Some("chapter_detection_job"),
+        Some(&job_id),
+        &cancel_metadata,
+    )
+    .await;
+    Ok(StatusCode::ACCEPTED)
 }
 
 pub(crate) async fn admin_retry_chapter_detection(
+    _admin: AdminCsrfUser,
     headers: HeaderMap,
     Path(job_id): Path<String>,
     State(state): State<ReadyAppState>,
-) -> Response {
-    if let Err(response) = require_admin(&headers, &state, true).await {
-        return *response;
-    }
-    let service = state.chapter_detection();
-    let job =
-        match crate::application::admin_job_workers::retry_chapter_detection_job(service, &job_id)
-            .await
-        {
-            Ok(job) => job,
-            Err(error) => return chapter_detection_error(&headers, error),
-        };
+) -> ApiResult<(StatusCode, Json<Value>)> {
+    let job = crate::application::admin_job_workers::retry_chapter_detection_job(
+        state.chapter_detection(),
+        &job_id,
+    )
+    .await
+    .api_err(&headers)?;
     record_audit_event(
         &state,
         &headers,
@@ -726,7 +591,13 @@ pub(crate) async fn admin_retry_chapter_detection(
         &format!(r#"{{"newJobId":"{}"}}"#, job.id),
     )
     .await;
-    (StatusCode::ACCEPTED, Json(json!({ "job": job }))).into_response()
+    Ok((StatusCode::ACCEPTED, Json(json!({ "job": job }))))
+}
+
+impl IntoApiError for ChapterDetectionError {
+    fn into_api_error(self, headers: &HeaderMap) -> ApiError {
+        ApiError::from(chapter_detection_error(headers, self))
+    }
 }
 
 pub(crate) fn chapter_detection_error(
@@ -792,38 +663,23 @@ const fn default_danmaku_concurrency() -> i64 {
 }
 
 pub(crate) async fn admin_start_danmaku_match(
+    _admin: AdminCsrfUser,
     headers: HeaderMap,
     Path(library_id): Path<String>,
     State(state): State<ReadyAppState>,
     Json(request): Json<DanmakuMatchRequest>,
-) -> Response {
-    if let Err(response) = require_admin(&headers, &state, true).await {
-        return *response;
-    }
-    let library_id = match library_id.parse::<crate::domain::ids::LibraryId>() {
-        Ok(value) => value,
-        Err(_) => {
-            return api_error(
-                &headers,
-                StatusCode::BAD_REQUEST,
-                lux::ApiErrorCode::InvalidRequest,
-                "媒体库 ID 无效",
-            )
-            .into_response();
-        }
-    };
-    let service = state.danmaku();
-    let job = match crate::application::admin_job_workers::start_danmaku_match_job(
-        service,
+) -> ApiResult<(StatusCode, Json<Value>)> {
+    let library_id = library_id
+        .parse::<crate::domain::ids::LibraryId>()
+        .map_err(|_| ApiError::bad_request(&headers, "媒体库 ID 无效"))?;
+    let job = crate::application::admin_job_workers::start_danmaku_match_job(
+        state.danmaku(),
         library_id,
         request.concurrency,
         request.overwrite,
     )
     .await
-    {
-        Ok(job) => job,
-        Err(error) => return danmaku_service_error(&headers, error),
-    };
+    .api_err(&headers)?;
     record_audit_event(
         &state,
         &headers,
@@ -833,112 +689,68 @@ pub(crate) async fn admin_start_danmaku_match(
         "{}",
     )
     .await;
-    (StatusCode::ACCEPTED, Json(json!({ "job": job }))).into_response()
+    Ok((StatusCode::ACCEPTED, Json(json!({ "job": job }))))
 }
 
 pub(crate) async fn admin_list_danmaku_match_jobs(
+    _admin: AdminUser,
     headers: HeaderMap,
     Query(query): Query<AdminJobsQuery>,
     State(state): State<ReadyAppState>,
-) -> Response {
-    if let Err(response) = require_admin(&headers, &state, false).await {
-        return *response;
-    }
-    let (offset, limit) = match page_params(query.page, query.page_size) {
-        Ok(value) => value,
-        Err(message) => {
-            return api_error(
-                &headers,
-                StatusCode::BAD_REQUEST,
-                lux::ApiErrorCode::InvalidRequest,
-                message,
-            )
-            .into_response();
-        }
-    };
-    let status = query.status.as_deref().map(str::to_ascii_uppercase);
-    if status.as_deref().is_some_and(|value| {
-        !matches!(
-            value,
-            "PENDING" | "RUNNING" | "COMPLETED" | "CANCELLED" | "FAILED"
-        )
-    }) {
-        return api_error(
-            &headers,
-            StatusCode::BAD_REQUEST,
-            lux::ApiErrorCode::InvalidRequest,
-            "任务状态无效",
-        )
-        .into_response();
-    }
-    let service = state.danmaku();
-    match service.list(status.as_deref(), offset, limit).await {
-        Ok(jobs) => Json(json!({
-            "jobs": jobs,
-            "page": offset / limit + 1,
-            "pageSize": limit,
-        }))
-        .into_response(),
-        Err(error) => danmaku_service_error(&headers, error),
-    }
+) -> JsonResult {
+    let (offset, limit) = page_params(query.page, query.page_size).api_err(&headers)?;
+    let status = parse_job_status_filter(&headers, query.status.as_deref())?;
+    let jobs = state
+        .danmaku()
+        .list(status.as_deref(), offset, limit)
+        .await
+        .api_err(&headers)?;
+    Ok(Json(json!({
+        "jobs": jobs,
+        "page": offset / limit + 1,
+        "pageSize": limit,
+    })))
 }
 
 pub(crate) async fn admin_get_danmaku_match_job(
+    _admin: AdminUser,
     headers: HeaderMap,
     Path(job_id): Path<String>,
     State(state): State<ReadyAppState>,
-) -> Response {
-    if let Err(response) = require_admin(&headers, &state, false).await {
-        return *response;
-    }
-    let service = state.danmaku();
-    match service.get(&job_id).await {
-        Ok(job) => Json(json!({ "job": job })).into_response(),
-        Err(error) => danmaku_service_error(&headers, error),
-    }
+) -> JsonResult {
+    let job = state.danmaku().get(&job_id).await.api_err(&headers)?;
+    Ok(Json(json!({ "job": job })))
 }
 
 pub(crate) async fn admin_cancel_danmaku_match(
+    _admin: AdminCsrfUser,
     headers: HeaderMap,
     Path(job_id): Path<String>,
     State(state): State<ReadyAppState>,
-) -> Response {
-    if let Err(response) = require_admin(&headers, &state, true).await {
-        return *response;
-    }
-    let service = state.danmaku();
-    match service.cancel(&job_id).await {
-        Ok(()) => {
-            record_audit_event(
-                &state,
-                &headers,
-                "DANMAKU_MATCH_CANCEL_REQUESTED",
-                Some("danmaku_match_job"),
-                Some(&job_id),
-                "{}",
-            )
-            .await;
-            StatusCode::ACCEPTED.into_response()
-        }
-        Err(error) => danmaku_service_error(&headers, error),
-    }
+) -> ApiResult<StatusCode> {
+    state.danmaku().cancel(&job_id).await.api_err(&headers)?;
+    record_audit_event(
+        &state,
+        &headers,
+        "DANMAKU_MATCH_CANCEL_REQUESTED",
+        Some("danmaku_match_job"),
+        Some(&job_id),
+        "{}",
+    )
+    .await;
+    Ok(StatusCode::ACCEPTED)
 }
 
 pub(crate) async fn admin_retry_danmaku_match(
+    _admin: AdminCsrfUser,
     headers: HeaderMap,
     Path(job_id): Path<String>,
     State(state): State<ReadyAppState>,
-) -> Response {
-    if let Err(response) = require_admin(&headers, &state, true).await {
-        return *response;
-    }
-    let service = state.danmaku();
-    let job = match crate::application::admin_job_workers::retry_danmaku_match_job(service, &job_id)
-        .await
-    {
-        Ok(job) => job,
-        Err(error) => return danmaku_service_error(&headers, error),
-    };
+) -> ApiResult<(StatusCode, Json<Value>)> {
+    let job =
+        crate::application::admin_job_workers::retry_danmaku_match_job(state.danmaku(), &job_id)
+            .await
+            .api_err(&headers)?;
     record_audit_event(
         &state,
         &headers,
@@ -948,7 +760,7 @@ pub(crate) async fn admin_retry_danmaku_match(
         &format!(r#"{{"newJobId":"{}"}}"#, job.id),
     )
     .await;
-    (StatusCode::ACCEPTED, Json(json!({ "job": job }))).into_response()
+    Ok((StatusCode::ACCEPTED, Json(json!({ "job": job }))))
 }
 
 #[derive(Deserialize, Default)]
@@ -971,41 +783,14 @@ pub(crate) struct AdminJobEventsQuery {
 }
 
 pub(crate) async fn admin_list_jobs(
+    _admin: AdminUser,
     headers: HeaderMap,
     Query(query): Query<AdminJobsQuery>,
     State(state): State<ReadyAppState>,
-) -> Response {
-    if let Err(response) = require_admin(&headers, &state, false).await {
-        return *response;
-    }
-    let (offset, limit) = match page_params(query.page, query.page_size) {
-        Ok(params) => params,
-        Err(message) => {
-            return api_error(
-                &headers,
-                StatusCode::BAD_REQUEST,
-                lux::ApiErrorCode::InvalidRequest,
-                message,
-            )
-            .into_response();
-        }
-    };
-    let status = query.status.as_deref().map(str::to_ascii_uppercase);
-    if status.as_deref().is_some_and(|value| {
-        !matches!(
-            value,
-            "PENDING" | "RUNNING" | "COMPLETED" | "CANCELLED" | "FAILED"
-        )
-    }) {
-        return api_error(
-            &headers,
-            StatusCode::BAD_REQUEST,
-            lux::ApiErrorCode::InvalidRequest,
-            "任务状态无效",
-        )
-        .into_response();
-    }
-    match state
+) -> JsonResult {
+    let (offset, limit) = page_params(query.page, query.page_size).api_err(&headers)?;
+    let status = parse_job_status_filter(&headers, query.status.as_deref())?;
+    let jobs = state
         .scan_jobs()
         .list_admin_scan_jobs(
             status.as_deref(),
@@ -1014,71 +799,43 @@ pub(crate) async fn admin_list_jobs(
             limit,
         )
         .await
-    {
-        Ok(jobs) => Json(json!({
-            "jobs": jobs.iter().map(admin_scan_job_json).collect::<Vec<_>>(),
-            "page": offset / limit + 1,
-            "pageSize": limit,
-        }))
-        .into_response(),
-        Err(_) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
-    }
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    Ok(Json(json!({
+        "jobs": jobs.iter().map(admin_scan_job_json).collect::<Vec<_>>(),
+        "page": offset / limit + 1,
+        "pageSize": limit,
+    })))
 }
 
 pub(crate) async fn admin_get_job(
+    _admin: AdminUser,
     headers: HeaderMap,
     Path(job_id): Path<String>,
     State(state): State<ReadyAppState>,
-) -> Response {
-    if let Err(response) = require_admin(&headers, &state, false).await {
-        return *response;
-    }
-    match state.scan_jobs().find_admin_scan_job(&job_id).await {
-        Ok(Some(job)) => Json(json!({ "job": admin_scan_job_json(&job) })).into_response(),
-        Ok(None) => api_error(
-            &headers,
-            StatusCode::NOT_FOUND,
-            lux::ApiErrorCode::NotFound,
-            "任务不存在",
-        )
-        .into_response(),
-        Err(_) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
-    }
+) -> JsonResult {
+    let job = state
+        .scan_jobs()
+        .find_admin_scan_job(&job_id)
+        .await
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
+        .ok_or_else(|| ApiError::not_found(&headers, "任务不存在"))?;
+    Ok(Json(json!({ "job": admin_scan_job_json(&job) })))
 }
 
 pub(crate) async fn admin_list_job_events(
+    _admin: AdminUser,
     headers: HeaderMap,
     Path(job_id): Path<String>,
     Query(query): Query<AdminJobEventsQuery>,
     State(state): State<ReadyAppState>,
-) -> Response {
-    if let Err(response) = require_admin(&headers, &state, false).await {
-        return *response;
-    }
-    let (offset, limit) = match page_params(query.page, query.page_size) {
-        Ok(params) => params,
-        Err(message) => {
-            return api_error(
-                &headers,
-                StatusCode::BAD_REQUEST,
-                lux::ApiErrorCode::InvalidRequest,
-                message,
-            )
-            .into_response();
-        }
-    };
+) -> JsonResult {
+    let (offset, limit) = page_params(query.page, query.page_size).api_err(&headers)?;
     let level = query.level.as_deref().map(str::to_ascii_uppercase);
     if level
         .as_deref()
         .is_some_and(|value| !matches!(value, "INFO" | "WARN" | "ERROR"))
     {
-        return api_error(
-            &headers,
-            StatusCode::BAD_REQUEST,
-            lux::ApiErrorCode::InvalidRequest,
-            "日志级别无效",
-        )
-        .into_response();
+        return Err(ApiError::bad_request(&headers, "日志级别无效"));
     }
     let event_code = query
         .event_code
@@ -1092,15 +849,9 @@ pub(crate) async fn admin_list_job_events(
                 !(character.is_ascii_uppercase() || character.is_ascii_digit() || character == '_')
             })
     }) {
-        return api_error(
-            &headers,
-            StatusCode::BAD_REQUEST,
-            lux::ApiErrorCode::InvalidRequest,
-            "事件代码无效",
-        )
-        .into_response();
+        return Err(ApiError::bad_request(&headers, "事件代码无效"));
     }
-    let file_events = match state
+    let file_events = state
         .scan_jobs()
         .list_admin_scan_job_events(
             state.config_dir.as_deref(),
@@ -1111,60 +862,39 @@ pub(crate) async fn admin_list_job_events(
             limit,
         )
         .await
-    {
-        Ok(events) => events,
-        Err(crate::application::admin_scan_jobs::AdminScanJobEventsError::NotFound) => {
-            return api_error(
-                &headers,
-                StatusCode::NOT_FOUND,
-                lux::ApiErrorCode::NotFound,
-                "任务不存在",
-            )
-            .into_response();
-        }
-        Err(crate::application::admin_scan_jobs::AdminScanJobEventsError::Unavailable) => {
-            return StatusCode::SERVICE_UNAVAILABLE.into_response();
-        }
-    };
-    Json(json!({
+        .map_err(|error| match error {
+            crate::application::admin_scan_jobs::AdminScanJobEventsError::NotFound => {
+                ApiError::not_found(&headers, "任务不存在")
+            }
+            crate::application::admin_scan_jobs::AdminScanJobEventsError::Unavailable => {
+                StatusCode::SERVICE_UNAVAILABLE.into()
+            }
+        })?;
+    Ok(Json(json!({
         "events": file_events.1.iter().map(scan_job_event_json).collect::<Vec<_>>(),
         "total": file_events.0,
         "page": offset / limit + 1,
         "pageSize": limit,
-    }))
-    .into_response()
+    })))
 }
 
 pub(crate) async fn admin_retry_scan(
+    _admin: AdminCsrfUser,
     headers: HeaderMap,
     Path(job_id): Path<String>,
     State(state): State<ReadyAppState>,
-) -> Response {
-    if let Err(response) = require_admin(&headers, &state, true).await {
-        return *response;
-    }
-    let scan_jobs = state.scan_jobs();
-    let job = match crate::application::admin_scan_jobs::retry_scan_job(
-        scan_jobs,
+) -> ApiResult<(StatusCode, Json<Value>)> {
+    let job = crate::application::admin_scan_jobs::retry_scan_job(
+        state.scan_jobs(),
         &job_id,
         scan_worker_services(&state),
     )
     .await
-    {
-        Ok(job) => job,
-        Err(ScanJobError::JobNotFound) => return StatusCode::NOT_FOUND.into_response(),
-        Err(ScanJobError::AlreadyActive(_)) => {
-            return api_error(
-                &headers,
-                StatusCode::CONFLICT,
-                lux::ApiErrorCode::InvalidRequest,
-                "任务仍在运行或不可重试",
-            )
-            .into_response();
-        }
-        Err(ScanJobError::LibraryNotFound) => return StatusCode::NOT_FOUND.into_response(),
-        Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
-    };
+    .map_err(|error| match error {
+        ScanJobError::JobNotFound | ScanJobError::LibraryNotFound => StatusCode::NOT_FOUND.into(),
+        ScanJobError::AlreadyActive(_) => ApiError::conflict(&headers, "任务仍在运行或不可重试"),
+        _ => StatusCode::SERVICE_UNAVAILABLE.into(),
+    })?;
     record_audit_event(
         &state,
         &headers,
@@ -1174,11 +904,10 @@ pub(crate) async fn admin_retry_scan(
         &format!(r#"{{"newJobId":"{}"}}"#, job.id),
     )
     .await;
-    (
+    Ok((
         StatusCode::ACCEPTED,
         Json(json!({ "job": scan_job_json(&job) })),
-    )
-        .into_response()
+    ))
 }
 
 fn admin_scan_job_json(job: &crate::application::admin_scan_jobs::AdminScanJob) -> Value {
@@ -1244,6 +973,12 @@ pub(crate) fn scan_job_json(job: &crate::application::scanner::ScanJob) -> Value
         "currentItem": job.current_item,
         "scanPhase": job.scan_phase,
     })
+}
+
+impl IntoApiError for DanmakuServiceError {
+    fn into_api_error(self, headers: &HeaderMap) -> ApiError {
+        ApiError::from(danmaku_service_error(headers, self))
+    }
 }
 
 pub(crate) fn danmaku_service_error(headers: &HeaderMap, error: DanmakuServiceError) -> Response {

@@ -24,28 +24,24 @@ pub(super) fn api_routes() -> Router<ReadyAppState> {
 /// and the poll costs one statement however many sessions are running. Expired or already stopped
 /// rows simply have no progress.
 pub(crate) async fn admin_transcoding_sessions(
-    headers: HeaderMap,
+    _admin: AdminUser,
     State(state): State<ReadyAppState>,
-) -> Response {
-    if let Err(response) = require_admin(&headers, &state, false).await {
-        return *response;
-    }
+) -> JsonResult {
     let service = state.web_playback();
-    let listing = match service.live_transcoding_sessions(24).await {
-        Ok(listing) => listing,
-        Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
-    };
+    let listing = service
+        .live_transcoding_sessions(24)
+        .await
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
     let mut sessions = Vec::with_capacity(listing.len());
     let mut summary = TranscodingSummary::default();
     for session in &listing {
         summary.record(session);
         sessions.push(transcoding_session_json(session));
     }
-    Json(json!({
+    Ok(Json(json!({
         "sessions": sessions,
         "summary": summary.to_json(),
-    }))
-    .into_response()
+    })))
 }
 
 #[derive(Default)]
@@ -125,41 +121,40 @@ fn transcoding_session_json(session: &LiveTranscodingSession) -> Value {
 
 /// Stops one active transcoding session on behalf of its owner and records the audit event.
 pub(crate) async fn admin_stop_transcoding_session(
+    _admin: AdminCsrfUser,
     headers: HeaderMap,
     Path(session_id): Path<String>,
     State(state): State<ReadyAppState>,
-) -> Response {
-    if let Err(response) = require_admin(&headers, &state, true).await {
-        return *response;
-    }
+) -> ApiResult<StatusCode> {
     let service = state.web_playback();
     let session = match service.find_web_playback_session(&session_id).await {
         Ok(Some(session)) if session.plan == "SERVER_HLS" && session.state == "ACTIVE" => session,
-        Ok(_) => return StatusCode::NOT_FOUND.into_response(),
-        Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+        Ok(_) => return Err(StatusCode::NOT_FOUND.into()),
+        Err(_) => return Err(StatusCode::SERVICE_UNAVAILABLE.into()),
     };
-    match service.stop(&session_id, &session.user_id).await {
-        Ok(()) => {
-            record_audit_event(
-                &state,
-                &headers,
-                "TRANSCODING_SESSION_STOPPED",
-                Some("transcoding_session"),
-                Some(&session.item_id),
-                &json!({
-                    "sessionIdPrefix": playback_identifier_prefix(&session_id),
-                    "tier": session.tier,
-                })
-                .to_string(),
-            )
-            .await;
-            StatusCode::NO_CONTENT.into_response()
-        }
-        Err(crate::application::playback::session::WebPlaybackSessionError::NotFound) => {
-            StatusCode::NOT_FOUND.into_response()
-        }
-        Err(_) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
-    }
+    service
+        .stop(&session_id, &session.user_id)
+        .await
+        .map_err(|error| match error {
+            crate::application::playback::session::WebPlaybackSessionError::NotFound => {
+                StatusCode::NOT_FOUND
+            }
+            _ => StatusCode::SERVICE_UNAVAILABLE,
+        })?;
+    record_audit_event(
+        &state,
+        &headers,
+        "TRANSCODING_SESSION_STOPPED",
+        Some("transcoding_session"),
+        Some(&session.item_id),
+        &json!({
+            "sessionIdPrefix": playback_identifier_prefix(&session_id),
+            "tier": session.tier,
+        })
+        .to_string(),
+    )
+    .await;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 #[derive(Deserialize)]
@@ -171,31 +166,24 @@ pub(crate) struct TranscodingHistoryQuery {
 
 /// Paginated history of completed, failed and expired server-side transcodes.
 pub(crate) async fn admin_transcoding_history(
-    headers: HeaderMap,
+    _admin: AdminUser,
     Query(query): Query<TranscodingHistoryQuery>,
     State(state): State<ReadyAppState>,
-) -> Response {
-    if let Err(response) = require_admin(&headers, &state, false).await {
-        return *response;
-    }
+) -> JsonResult {
     let page = query.page.unwrap_or(1).clamp(1, 10_000);
     let page_size = query.page_size.unwrap_or(10).clamp(1, 50);
     let offset = page.saturating_sub(1).saturating_mul(page_size);
-    let (items, total) = match state
+    let (items, total) = state
         .web_playback()
         .transcoding_history_page(page_size, offset)
         .await
-    {
-        Ok(result) => result,
-        Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
-    };
-    Json(json!({
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    Ok(Json(json!({
         "page": page,
         "pageSize": page_size,
         "total": total,
         "items": items.iter().map(transcoding_history_json).collect::<Vec<_>>(),
-    }))
-    .into_response()
+    })))
 }
 
 fn transcoding_history_json(item: &crate::storage::StoredTranscodingHistory) -> Value {

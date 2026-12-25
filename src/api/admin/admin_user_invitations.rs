@@ -40,13 +40,11 @@ pub(super) fn api_routes() -> Router<ReadyAppState> {
 }
 
 async fn admin_list_user_invitations(
+    _admin: AdminUser,
     headers: HeaderMap,
     Query(query): Query<AdminUserInvitationListQuery>,
     State(state): State<ReadyAppState>,
-) -> Response {
-    if let Err(response) = require_admin(&headers, &state, false).await {
-        return *response;
-    }
+) -> JsonResult {
     let database = state.database();
     let status = match query.status.as_deref() {
         None | Some("all") => None,
@@ -54,17 +52,9 @@ async fn admin_list_user_invitations(
         Some("accepted") => Some(UserInvitationStatus::Accepted),
         Some("revoked") => Some(UserInvitationStatus::Revoked),
         Some("expired") => Some(UserInvitationStatus::Expired),
-        Some(_) => {
-            return api_error(
-                &headers,
-                StatusCode::BAD_REQUEST,
-                lux::ApiErrorCode::InvalidRequest,
-                "邀请状态筛选项无效",
-            )
-            .into_response();
-        }
+        Some(_) => return Err(ApiError::bad_request(&headers, "邀请状态筛选项无效")),
     };
-    match list_user_invitations(
+    let page = list_user_invitations(
         database,
         status,
         query.page.unwrap_or(1),
@@ -72,32 +62,28 @@ async fn admin_list_user_invitations(
         current_unix_time(),
     )
     .await
-    {
-        Ok(page) => Json(json!({
-            "invitations": page.entries.iter().map(invitation_json).collect::<Vec<_>>(),
-            "page": page.page,
-            "pageSize": page.page_size,
-            "totalCount": page.total_count,
-        }))
-        .into_response(),
-        Err(error) => invitation_error(&headers, error),
-    }
+    .api_err(&headers)?;
+    Ok(Json(json!({
+        "invitations": page.entries.iter().map(invitation_json).collect::<Vec<_>>(),
+        "page": page.page,
+        "pageSize": page.page_size,
+        "totalCount": page.total_count,
+    })))
 }
 
 async fn admin_create_user_invitation(
+    _admin: AdminCsrfUser,
     headers: HeaderMap,
     State(state): State<ReadyAppState>,
     Json(request): Json<CreateAdminUserInvitationRequest>,
-) -> Response {
-    if let Err(response) = require_admin(&headers, &state, true).await {
-        return *response;
-    }
+) -> ApiResult<(StatusCode, Json<Value>)> {
     let database = state.database();
-    let Some(config_dir) = state.config_dir.as_deref() else {
-        return StatusCode::SERVICE_UNAVAILABLE.into_response();
-    };
+    let config_dir = state
+        .config_dir
+        .as_deref()
+        .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
     let created_by_user_id = admin_invitation_creator(&headers, &state).await;
-    match create_user_invitation(
+    let created = create_user_invitation(
         database,
         config_dir,
         CreateUserInvitationInput {
@@ -108,93 +94,78 @@ async fn admin_create_user_invitation(
         current_unix_time(),
     )
     .await
-    {
-        Ok(created) => {
-            let invitation_id = created.invitation.id.clone();
-            record_audit_event(
-                &state,
-                &headers,
-                "USER_INVITATION_CREATED",
-                Some("user_invitation"),
-                Some(&invitation_id),
-                "{}",
-            )
-            .await;
-            (
-                StatusCode::CREATED,
-                Json(json!({
-                    "invitation": invitation_json(&created.invitation),
-                    "invitationUrl": created.invitation_url,
-                    "emailQueued": true,
-                })),
-            )
-                .into_response()
-        }
-        Err(error) => invitation_error(&headers, error),
-    }
+    .api_err(&headers)?;
+    let invitation_id = created.invitation.id.clone();
+    record_audit_event(
+        &state,
+        &headers,
+        "USER_INVITATION_CREATED",
+        Some("user_invitation"),
+        Some(&invitation_id),
+        "{}",
+    )
+    .await;
+    Ok((
+        StatusCode::CREATED,
+        Json(json!({
+            "invitation": invitation_json(&created.invitation),
+            "invitationUrl": created.invitation_url,
+            "emailQueued": true,
+        })),
+    ))
 }
 
 async fn admin_revoke_user_invitation(
+    _admin: AdminCsrfUser,
     headers: HeaderMap,
     Path(invitation_id): Path<String>,
     State(state): State<ReadyAppState>,
-) -> Response {
-    if let Err(response) = require_admin(&headers, &state, true).await {
-        return *response;
-    }
+) -> JsonResult {
     let database = state.database();
-    match revoke_user_invitation(database, &invitation_id, current_unix_time()).await {
-        Ok(()) => {
-            record_audit_event(
-                &state,
-                &headers,
-                "USER_INVITATION_REVOKED",
-                Some("user_invitation"),
-                Some(&invitation_id),
-                "{}",
-            )
-            .await;
-            Json(json!({ "revoked": true })).into_response()
-        }
-        Err(error) => invitation_error(&headers, error),
-    }
+    revoke_user_invitation(database, &invitation_id, current_unix_time())
+        .await
+        .api_err(&headers)?;
+    record_audit_event(
+        &state,
+        &headers,
+        "USER_INVITATION_REVOKED",
+        Some("user_invitation"),
+        Some(&invitation_id),
+        "{}",
+    )
+    .await;
+    Ok(Json(json!({ "revoked": true })))
 }
 
 async fn admin_resend_user_invitation(
+    _admin: AdminCsrfUser,
     headers: HeaderMap,
     Path(invitation_id): Path<String>,
     State(state): State<ReadyAppState>,
-) -> Response {
-    if let Err(response) = require_admin(&headers, &state, true).await {
-        return *response;
-    }
+) -> ApiResult<(StatusCode, Json<Value>)> {
     let database = state.database();
     let idempotency_key = headers
         .get("Idempotency-Key")
         .and_then(|value| value.to_str().ok())
         .unwrap_or_default();
-    match queue_user_invitation_resend(
+    queue_user_invitation_resend(
         database,
         &invitation_id,
         idempotency_key,
         current_unix_time(),
     )
     .await
-    {
-        Ok(()) => {
-            record_audit_event(
-                &state,
-                &headers,
-                "USER_INVITATION_RESEND_QUEUED",
-                Some("user_invitation"),
-                Some(&invitation_id),
-                "{}",
-            )
-            .await;
-            (StatusCode::ACCEPTED, Json(json!({ "emailQueued": true }))).into_response()
-        }
-        Err(error) => invitation_error(&headers, error),
-    }
+    .api_err(&headers)?;
+    record_audit_event(
+        &state,
+        &headers,
+        "USER_INVITATION_RESEND_QUEUED",
+        Some("user_invitation"),
+        Some(&invitation_id),
+        "{}",
+    )
+    .await;
+    Ok((StatusCode::ACCEPTED, Json(json!({ "emailQueued": true }))))
 }
 
 async fn admin_invitation_creator(headers: &HeaderMap, state: &ReadyAppState) -> Option<String> {
@@ -235,6 +206,12 @@ fn invitation_status_name(status: UserInvitationStatus) -> &'static str {
         UserInvitationStatus::Accepted => "ACCEPTED",
         UserInvitationStatus::Revoked => "REVOKED",
         UserInvitationStatus::Expired => "EXPIRED",
+    }
+}
+
+impl IntoApiError for UserInvitationError {
+    fn into_api_error(self, headers: &HeaderMap) -> ApiError {
+        ApiError::from(invitation_error(headers, self))
     }
 }
 

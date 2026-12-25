@@ -38,31 +38,26 @@ pub(super) fn api_routes() -> Router<ReadyAppState> {
 }
 
 async fn admin_list_user_registrations(
+    _admin: AdminUser,
     headers: HeaderMap,
     Query(query): Query<AdminUserRegistrationListQuery>,
     State(state): State<ReadyAppState>,
-) -> Response {
-    if let Err(response) = require_admin(&headers, &state, false).await {
-        return *response;
-    }
+) -> JsonResult {
     let database = state.database();
-    match list_pending_user_registrations(
+    let page = list_pending_user_registrations(
         database,
         query.page.unwrap_or(1),
         query.page_size.unwrap_or(20),
         current_unix_time(),
     )
     .await
-    {
-        Ok(page) => Json(json!({
-            "requests": page.requests.into_iter().map(registration_request_json).collect::<Vec<_>>(),
-            "page": page.page,
-            "pageSize": page.page_size,
-            "totalCount": page.total_count,
-        }))
-        .into_response(),
-        Err(error) => registration_error(&headers, error),
-    }
+    .api_err(&headers)?;
+    Ok(Json(json!({
+        "requests": page.requests.into_iter().map(registration_request_json).collect::<Vec<_>>(),
+        "page": page.page,
+        "pageSize": page.page_size,
+        "totalCount": page.total_count,
+    })))
 }
 
 async fn admin_approve_user_registration(
@@ -70,13 +65,10 @@ async fn admin_approve_user_registration(
     Path(request_id): Path<String>,
     State(state): State<ReadyAppState>,
     Json(request): Json<ApproveUserRegistrationRequest>,
-) -> Response {
-    let reviewer_user_id = match registration_reviewer_user_id(&headers, &state).await {
-        Ok(user_id) => user_id,
-        Err(response) => return *response,
-    };
+) -> JsonResult {
+    let reviewer_user_id = registration_reviewer_user_id(&headers, &state).await?;
     let database = state.database();
-    match approve_pending_user_registration(
+    let user_id = approve_pending_user_registration(
         database,
         &request_id,
         &reviewer_user_id,
@@ -84,55 +76,44 @@ async fn admin_approve_user_registration(
         current_unix_time(),
     )
     .await
-    {
-        Ok(user_id) => {
-            record_audit_event(
-                &state,
-                &headers,
-                "USER_REGISTRATION_APPROVED",
-                Some("user_registration_request"),
-                Some(&request_id),
-                "{}",
-            )
-            .await;
-            Json(json!({ "approved": true, "userId": user_id })).into_response()
-        }
-        Err(error) => registration_error(&headers, error),
-    }
+    .api_err(&headers)?;
+    record_audit_event(
+        &state,
+        &headers,
+        "USER_REGISTRATION_APPROVED",
+        Some("user_registration_request"),
+        Some(&request_id),
+        "{}",
+    )
+    .await;
+    Ok(Json(json!({ "approved": true, "userId": user_id })))
 }
 
 async fn admin_reject_user_registration(
     headers: HeaderMap,
     Path(request_id): Path<String>,
     State(state): State<ReadyAppState>,
-) -> Response {
-    let reviewer_user_id = match registration_reviewer_user_id(&headers, &state).await {
-        Ok(user_id) => user_id,
-        Err(response) => return *response,
-    };
+) -> JsonResult {
+    let reviewer_user_id = registration_reviewer_user_id(&headers, &state).await?;
     let database = state.database();
-    match reject_pending_user_registration(
+    reject_pending_user_registration(
         database,
         &request_id,
         &reviewer_user_id,
         current_unix_time(),
     )
     .await
-    {
-        Ok(()) => {
-            record_audit_event(
-                &state,
-                &headers,
-                "USER_REGISTRATION_REJECTED",
-                Some("user_registration_request"),
-                Some(&request_id),
-                "{}",
-            )
-            .await;
-            Json(json!({ "rejected": true })).into_response()
-        }
-        Err(error) => registration_error(&headers, error),
-    }
+    .api_err(&headers)?;
+    record_audit_event(
+        &state,
+        &headers,
+        "USER_REGISTRATION_REJECTED",
+        Some("user_registration_request"),
+        Some(&request_id),
+        "{}",
+    )
+    .await;
+    Ok(Json(json!({ "rejected": true })))
 }
 
 async fn registration_reviewer_user_id(
@@ -206,6 +187,12 @@ fn registration_request_json(
         "emailVerifiedAt": request.email_verified_at,
         "permissions": request.permissions,
     })
+}
+
+impl IntoApiError for UserRegistrationReviewError {
+    fn into_api_error(self, headers: &HeaderMap) -> ApiError {
+        ApiError::from(registration_error(headers, self))
+    }
 }
 
 fn registration_error(headers: &HeaderMap, error: UserRegistrationReviewError) -> Response {

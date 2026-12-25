@@ -5,14 +5,11 @@ pub(super) fn api_routes() -> Router<ReadyAppState> {
 }
 
 pub(crate) async fn admin_dashboard(
-    headers: HeaderMap,
+    _admin: AdminUser,
     State(state): State<ReadyAppState>,
-) -> Response {
-    if let Err(response) = require_admin(&headers, &state, false).await {
-        return *response;
-    }
+) -> JsonResult {
     let database = state.database();
-    let snapshot = match crate::application::admin_dashboard::load_admin_dashboard(
+    let snapshot = crate::application::admin_dashboard::load_admin_dashboard(
         database,
         state.config_dir.as_deref(),
         &state.resources,
@@ -25,14 +22,9 @@ pub(crate) async fn admin_dashboard(
         },
     )
     .await
-    {
-        Ok(snapshot) => snapshot,
-        Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
-    };
-    let health = match serde_json::to_value(&snapshot.health) {
-        Ok(health) => health,
-        Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
-    };
+    .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    let health =
+        serde_json::to_value(&snapshot.health).map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
     let activity = snapshot
         .activity
         .iter()
@@ -58,7 +50,7 @@ pub(crate) async fn admin_dashboard(
             )
         })
         .collect::<Vec<_>>();
-    Json(json!({
+    Ok(Json(json!({
         "server": {
             "name": snapshot.server_name,
             "version": VERSION,
@@ -69,8 +61,7 @@ pub(crate) async fn admin_dashboard(
         "health": health,
         "nowPlaying": now_playing,
         "activity": activity,
-    }))
-    .into_response()
+    })))
 }
 
 pub(crate) fn dashboard_stats_json(stats: &DashboardStats) -> Value {

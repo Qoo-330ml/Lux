@@ -129,22 +129,14 @@ fn manual_search_rate_key(headers: &HeaderMap) -> String {
 }
 
 pub(crate) async fn admin_search_item_danmaku(
+    _admin: AdminUser,
     headers: HeaderMap,
     Path(item_id): Path<String>,
     Query(query): Query<ManualDanmakuSearchQuery>,
     State(state): State<ReadyAppState>,
-) -> Response {
-    if let Err(response) = require_admin(&headers, &state, false).await {
-        return *response;
-    }
+) -> JsonResult<ManualDanmakuSearchResponse> {
     if item_id.parse::<crate::domain::ids::ItemId>().is_err() {
-        return api_error(
-            &headers,
-            StatusCode::BAD_REQUEST,
-            lux::ApiErrorCode::InvalidRequest,
-            "媒体条目 ID 无效",
-        )
-        .into_response();
+        return Err(ApiError::bad_request(&headers, "媒体条目 ID 无效"));
     }
     // Every search reaches an upstream provider, so the administrator's own session is budgeted.
     if !state
@@ -162,25 +154,17 @@ pub(crate) async fn admin_search_item_danmaku(
         response
             .headers_mut()
             .insert("retry-after", HeaderValue::from_static("1"));
-        return response;
+        return Err(response.into());
     }
-    let limit = match query.limit {
-        Some(limit) => match u32::try_from(limit) {
-            Ok(limit) => Some(limit),
-            Err(_) => {
-                return api_error(
-                    &headers,
-                    StatusCode::BAD_REQUEST,
-                    lux::ApiErrorCode::InvalidRequest,
-                    "弹幕搜索分页参数无效",
-                )
-                .into_response();
-            }
-        },
-        None => None,
-    };
-    let service = state.danmaku();
-    match service
+    let limit = query
+        .limit
+        .map(|limit| {
+            u32::try_from(limit)
+                .map_err(|_| ApiError::bad_request(&headers, "弹幕搜索分页参数无效"))
+        })
+        .transpose()?;
+    let candidates = state
+        .danmaku()
         .search_for_item(
             &item_id,
             query.query.as_deref(),
@@ -188,36 +172,25 @@ pub(crate) async fn admin_search_item_danmaku(
             limit,
         )
         .await
-    {
-        Ok(candidates) => Json(ManualDanmakuSearchResponse {
-            items: candidates
-                .into_iter()
-                .map(manual_candidate_json)
-                .collect::<Vec<_>>(),
-            supported: true,
-        })
-        .into_response(),
-        Err(error) => super::admin_jobs::danmaku_service_error(&headers, error),
-    }
+        .api_err(&headers)?;
+    Ok(Json(ManualDanmakuSearchResponse {
+        items: candidates
+            .into_iter()
+            .map(manual_candidate_json)
+            .collect::<Vec<_>>(),
+        supported: true,
+    }))
 }
 
 pub(crate) async fn admin_start_manual_danmaku_match(
+    _admin: AdminCsrfUser,
     headers: HeaderMap,
     Path(item_id): Path<String>,
     State(state): State<ReadyAppState>,
     Json(request): Json<ManualDanmakuMatchRequest>,
-) -> Response {
-    if let Err(response) = require_admin(&headers, &state, true).await {
-        return *response;
-    }
+) -> ApiResult<(StatusCode, Json<Value>)> {
     if item_id.parse::<crate::domain::ids::ItemId>().is_err() {
-        return api_error(
-            &headers,
-            StatusCode::BAD_REQUEST,
-            lux::ApiErrorCode::InvalidRequest,
-            "媒体条目 ID 无效",
-        )
-        .into_response();
+        return Err(ApiError::bad_request(&headers, "媒体条目 ID 无效"));
     }
     let target = crate::application::danmaku::ManualMatchTarget {
         source_id: request.source_id,
@@ -227,14 +200,11 @@ pub(crate) async fn admin_start_manual_danmaku_match(
         overwrite: request.overwrite,
     };
     let service = state.danmaku();
-    let started = match crate::application::admin_job_workers::start_manual_danmaku_match_job(
+    let started = crate::application::admin_job_workers::start_manual_danmaku_match_job(
         service, &item_id, target,
     )
     .await
-    {
-        Ok(started) => started,
-        Err(error) => return super::admin_jobs::danmaku_service_error(&headers, error),
-    };
+    .api_err(&headers)?;
     record_audit_event(
         &state,
         &headers,
@@ -250,55 +220,43 @@ pub(crate) async fn admin_start_manual_danmaku_match(
         .to_string(),
     )
     .await;
-    (StatusCode::ACCEPTED, Json(json!({ "job": started.job }))).into_response()
+    Ok((StatusCode::ACCEPTED, Json(json!({ "job": started.job }))))
 }
 
 pub(crate) async fn admin_delete_item_danmaku(
+    _admin: AdminCsrfUser,
     headers: HeaderMap,
     Path(item_id): Path<String>,
     Query(query): Query<ManualDanmakuDeleteQuery>,
     State(state): State<ReadyAppState>,
-) -> Response {
-    if let Err(response) = require_admin(&headers, &state, true).await {
-        return *response;
-    }
+) -> ApiResult<StatusCode> {
     if item_id.parse::<crate::domain::ids::ItemId>().is_err() {
-        return api_error(
-            &headers,
-            StatusCode::BAD_REQUEST,
-            lux::ApiErrorCode::InvalidRequest,
-            "媒体条目 ID 无效",
-        )
-        .into_response();
+        return Err(ApiError::bad_request(&headers, "媒体条目 ID 无效"));
     }
-    let service = state.danmaku();
-    match service
+    let source_id = state
+        .danmaku()
         .delete_for_source(
             &item_id,
             query.source_id.as_deref(),
             query.confirm_user_sidecar.unwrap_or(false),
         )
         .await
-    {
-        Ok(source_id) => {
-            // Audit the source the delete actually resolved (the item's default source when the
-            // request omitted `sourceId`), never a `null` request parameter.
-            record_audit_event(
-                &state,
-                &headers,
-                "DANMAKU_SIDECAR_DELETED",
-                Some("danmaku_track"),
-                Some(&source_id),
-                &json!({
-                    "itemId": item_id,
-                    "sourceId": source_id,
-                    "confirmUserSidecar": query.confirm_user_sidecar.unwrap_or(false),
-                })
-                .to_string(),
-            )
-            .await;
-            StatusCode::NO_CONTENT.into_response()
-        }
-        Err(error) => super::admin_jobs::danmaku_service_error(&headers, error),
-    }
+        .api_err(&headers)?;
+    // Audit the source the delete actually resolved (the item's default source when the
+    // request omitted `sourceId`), never a `null` request parameter.
+    record_audit_event(
+        &state,
+        &headers,
+        "DANMAKU_SIDECAR_DELETED",
+        Some("danmaku_track"),
+        Some(&source_id),
+        &json!({
+            "itemId": item_id,
+            "sourceId": source_id,
+            "confirmUserSidecar": query.confirm_user_sidecar.unwrap_or(false),
+        })
+        .to_string(),
+    )
+    .await;
+    Ok(StatusCode::NO_CONTENT)
 }

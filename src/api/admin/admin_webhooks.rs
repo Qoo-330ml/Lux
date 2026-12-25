@@ -74,93 +74,57 @@ const fn default_enabled() -> bool {
     true
 }
 
+fn webhook_service_unavailable(headers: &HeaderMap) -> ApiError {
+    ApiError::service_unavailable(headers, "Webhook 通知服务尚未就绪")
+}
+
 pub(crate) async fn admin_list_webhook_destinations(
+    _admin: AdminUser,
     headers: HeaderMap,
     Query(query): Query<LuxPageQuery>,
     State(state): State<ReadyAppState>,
-) -> Response {
-    if let Err(response) = require_admin(&headers, &state, false).await {
-        return *response;
-    }
-    let (offset, limit) = match lux_page_params(&query) {
-        Ok(value) => value,
-        Err(message) => {
-            return api_error(
-                &headers,
-                StatusCode::BAD_REQUEST,
-                lux::ApiErrorCode::InvalidRequest,
-                message,
-            )
-            .into_response();
-        }
-    };
-    let Some(service) = state.webhooks() else {
-        return api_error(
-            &headers,
-            StatusCode::SERVICE_UNAVAILABLE,
-            lux::ApiErrorCode::DatabaseUnavailable,
-            "Webhook 通知服务尚未就绪",
-        )
-        .into_response();
-    };
-    match service.list_destinations(offset, limit).await {
-        Ok(destinations) => Json(json!({
-            "destinations": destinations,
-            "page": offset / limit + 1,
-            "pageSize": limit,
-        }))
-        .into_response(),
-        Err(error) => webhook_error_response(&headers, error),
-    }
+) -> JsonResult {
+    let (offset, limit) = lux_page_params(&query).api_err(&headers)?;
+    let service = state
+        .webhooks()
+        .ok_or_else(|| webhook_service_unavailable(&headers))?;
+    let destinations = service
+        .list_destinations(offset, limit)
+        .await
+        .api_err(&headers)?;
+    Ok(Json(json!({
+        "destinations": destinations,
+        "page": offset / limit + 1,
+        "pageSize": limit,
+    })))
 }
 
 pub(crate) async fn admin_get_webhook_destination(
+    _admin: AdminUser,
     headers: HeaderMap,
     Path(destination_id): Path<String>,
     State(state): State<ReadyAppState>,
-) -> Response {
-    if let Err(response) = require_admin(&headers, &state, false).await {
-        return *response;
-    }
-    let Some(service) = state.webhooks() else {
-        return api_error(
-            &headers,
-            StatusCode::SERVICE_UNAVAILABLE,
-            lux::ApiErrorCode::DatabaseUnavailable,
-            "Webhook 通知服务尚未就绪",
-        )
-        .into_response();
-    };
-    match service.get_destination(&destination_id).await {
-        Ok(Some(destination)) => Json(json!({ "destination": destination })).into_response(),
-        Ok(None) => api_error(
-            &headers,
-            StatusCode::NOT_FOUND,
-            lux::ApiErrorCode::NotFound,
-            "Webhook 目标不存在",
-        )
-        .into_response(),
-        Err(error) => webhook_error_response(&headers, error),
-    }
+) -> JsonResult {
+    let service = state
+        .webhooks()
+        .ok_or_else(|| webhook_service_unavailable(&headers))?;
+    let destination = service
+        .get_destination(&destination_id)
+        .await
+        .api_err(&headers)?
+        .ok_or_else(|| ApiError::not_found(&headers, "Webhook 目标不存在"))?;
+    Ok(Json(json!({ "destination": destination })))
 }
 
 pub(crate) async fn admin_create_webhook_destination(
+    _admin: AdminCsrfUser,
     headers: HeaderMap,
     State(state): State<ReadyAppState>,
     Json(request): Json<WebhookDestinationCreateRequest>,
-) -> Response {
-    if let Err(response) = require_admin(&headers, &state, true).await {
-        return *response;
-    }
-    let Some(service) = state.webhooks() else {
-        return api_error(
-            &headers,
-            StatusCode::SERVICE_UNAVAILABLE,
-            lux::ApiErrorCode::DatabaseUnavailable,
-            "Webhook 通知服务尚未就绪",
-        )
-        .into_response();
-    };
+) -> ApiResult<(StatusCode, Json<Value>)> {
+    let service = state
+        .webhooks()
+        .ok_or_else(|| webhook_service_unavailable(&headers))?;
     let provider_plugin_id = request
         .provider_plugin_id
         .as_deref()
@@ -170,7 +134,7 @@ pub(crate) async fn admin_create_webhook_destination(
         .as_ref()
         .cloned()
         .unwrap_or_else(|| json!({}));
-    match service
+    let (destination, secret) = service
         .create_destination_with_provider(
             &request.name,
             &request.url,
@@ -183,35 +147,24 @@ pub(crate) async fn admin_create_webhook_destination(
             &provider_config,
         )
         .await
-    {
-        Ok((destination, secret)) => (
-            StatusCode::CREATED,
-            Json(json!({ "destination": destination, "secret": secret })),
-        )
-            .into_response(),
-        Err(error) => webhook_error_response(&headers, error),
-    }
+        .api_err(&headers)?;
+    Ok((
+        StatusCode::CREATED,
+        Json(json!({ "destination": destination, "secret": secret })),
+    ))
 }
 
 pub(crate) async fn admin_update_webhook_destination(
+    _admin: AdminCsrfUser,
     headers: HeaderMap,
     Path(destination_id): Path<String>,
     State(state): State<ReadyAppState>,
     Json(request): Json<WebhookDestinationUpdateRequest>,
-) -> Response {
-    if let Err(response) = require_admin(&headers, &state, true).await {
-        return *response;
-    }
-    let Some(service) = state.webhooks() else {
-        return api_error(
-            &headers,
-            StatusCode::SERVICE_UNAVAILABLE,
-            lux::ApiErrorCode::DatabaseUnavailable,
-            "Webhook 通知服务尚未就绪",
-        )
-        .into_response();
-    };
-    match service
+) -> JsonResult {
+    let service = state
+        .webhooks()
+        .ok_or_else(|| webhook_service_unavailable(&headers))?;
+    let destination = service
         .update_destination_with_provider(
             &destination_id,
             request.name.as_deref(),
@@ -225,84 +178,58 @@ pub(crate) async fn admin_update_webhook_destination(
             request.secret.as_deref(),
         )
         .await
-    {
-        Ok(destination) => Json(json!({ "destination": destination })).into_response(),
-        Err(error) => webhook_error_response(&headers, error),
-    }
+        .api_err(&headers)?;
+    Ok(Json(json!({ "destination": destination })))
 }
 
 pub(crate) async fn admin_delete_webhook_destination(
+    _admin: AdminCsrfUser,
     headers: HeaderMap,
     Path(destination_id): Path<String>,
     State(state): State<ReadyAppState>,
-) -> Response {
-    if let Err(response) = require_admin(&headers, &state, true).await {
-        return *response;
-    }
-    let Some(service) = state.webhooks() else {
-        return api_error(
-            &headers,
-            StatusCode::SERVICE_UNAVAILABLE,
-            lux::ApiErrorCode::DatabaseUnavailable,
-            "Webhook 通知服务尚未就绪",
-        )
-        .into_response();
-    };
-    match service.delete_destination(&destination_id).await {
-        Ok(()) => StatusCode::NO_CONTENT.into_response(),
-        Err(error) => webhook_error_response(&headers, error),
-    }
+) -> ApiResult<StatusCode> {
+    let service = state
+        .webhooks()
+        .ok_or_else(|| webhook_service_unavailable(&headers))?;
+    service
+        .delete_destination(&destination_id)
+        .await
+        .api_err(&headers)?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 pub(crate) async fn admin_test_webhook_destination(
+    _admin: AdminCsrfUser,
     headers: HeaderMap,
     Path(destination_id): Path<String>,
     State(state): State<ReadyAppState>,
-) -> Response {
-    if let Err(response) = require_admin(&headers, &state, true).await {
-        return *response;
-    }
-    let Some(service) = state.webhooks() else {
-        return api_error(
-            &headers,
-            StatusCode::SERVICE_UNAVAILABLE,
-            lux::ApiErrorCode::DatabaseUnavailable,
-            "Webhook 通知服务尚未就绪",
-        )
-        .into_response();
-    };
-    match service.test_destination(&destination_id).await {
-        Ok(status) => Json(json!({ "status": status })).into_response(),
-        Err(error) => webhook_error_response(&headers, error),
-    }
+) -> JsonResult {
+    let service = state
+        .webhooks()
+        .ok_or_else(|| webhook_service_unavailable(&headers))?;
+    let status = service
+        .test_destination(&destination_id)
+        .await
+        .api_err(&headers)?;
+    Ok(Json(json!({ "status": status })))
 }
 
 pub(crate) async fn admin_rotate_webhook_secret(
+    _admin: AdminCsrfUser,
     headers: HeaderMap,
     Path(destination_id): Path<String>,
     State(state): State<ReadyAppState>,
     body: Option<Json<WebhookSecretRotateRequest>>,
-) -> Response {
-    if let Err(response) = require_admin(&headers, &state, true).await {
-        return *response;
-    }
-    let Some(service) = state.webhooks() else {
-        return api_error(
-            &headers,
-            StatusCode::SERVICE_UNAVAILABLE,
-            lux::ApiErrorCode::DatabaseUnavailable,
-            "Webhook 通知服务尚未就绪",
-        )
-        .into_response();
-    };
+) -> JsonResult {
+    let service = state
+        .webhooks()
+        .ok_or_else(|| webhook_service_unavailable(&headers))?;
     let requested = body.and_then(|Json(request)| request.secret);
-    match service
+    let secret = service
         .rotate_secret(&destination_id, requested.as_deref())
         .await
-    {
-        Ok(secret) => Json(json!({ "secret": secret })).into_response(),
-        Err(error) => webhook_error_response(&headers, error),
-    }
+        .api_err(&headers)?;
+    Ok(Json(json!({ "secret": secret })))
 }
 
 #[derive(Deserialize, Default)]
@@ -318,84 +245,55 @@ pub(crate) struct DeliveryListQuery {
 }
 
 pub(crate) async fn admin_list_webhook_deliveries(
+    _admin: AdminUser,
     headers: HeaderMap,
     Query(query): Query<DeliveryListQuery>,
     State(state): State<ReadyAppState>,
-) -> Response {
-    if let Err(response) = require_admin(&headers, &state, false).await {
-        return *response;
-    }
-    let (offset, limit) = match page_params(query.page, query.page_size) {
-        Ok(value) => value,
-        Err(message) => {
-            return api_error(
-                &headers,
-                StatusCode::BAD_REQUEST,
-                lux::ApiErrorCode::InvalidRequest,
-                message,
-            )
-            .into_response();
-        }
-    };
+) -> JsonResult {
+    let (offset, limit) = page_params(query.page, query.page_size).api_err(&headers)?;
     let status = query.status.as_deref().filter(|value| !value.is_empty());
     if status.is_some_and(|value| !matches!(value, "PENDING" | "RUNNING" | "DELIVERED" | "FAILED"))
     {
-        return api_error(
-            &headers,
-            StatusCode::BAD_REQUEST,
-            lux::ApiErrorCode::InvalidRequest,
-            "投递状态无效",
-        )
-        .into_response();
+        return Err(ApiError::bad_request(&headers, "投递状态无效"));
     }
     let destination_id = query
         .destination_id
         .as_deref()
         .filter(|value| !value.is_empty());
-    let Some(service) = state.webhooks() else {
-        return api_error(
-            &headers,
-            StatusCode::SERVICE_UNAVAILABLE,
-            lux::ApiErrorCode::DatabaseUnavailable,
-            "Webhook 通知服务尚未就绪",
-        )
-        .into_response();
-    };
-    match service
+    let service = state
+        .webhooks()
+        .ok_or_else(|| webhook_service_unavailable(&headers))?;
+    let (deliveries, total) = service
         .list_deliveries(offset, limit, status, destination_id)
         .await
-    {
-        Ok((deliveries, total)) => Json(json!({
-            "deliveries": deliveries,
-            "page": offset / limit + 1,
-            "pageSize": limit,
-            "total": total,
-        }))
-        .into_response(),
-        Err(error) => webhook_error_response(&headers, error),
-    }
+        .api_err(&headers)?;
+    Ok(Json(json!({
+        "deliveries": deliveries,
+        "page": offset / limit + 1,
+        "pageSize": limit,
+        "total": total,
+    })))
 }
 
 pub(crate) async fn admin_retry_webhook_delivery(
+    _admin: AdminCsrfUser,
     headers: HeaderMap,
     Path(delivery_id): Path<String>,
     State(state): State<ReadyAppState>,
-) -> Response {
-    if let Err(response) = require_admin(&headers, &state, true).await {
-        return *response;
-    }
-    let Some(service) = state.webhooks() else {
-        return api_error(
-            &headers,
-            StatusCode::SERVICE_UNAVAILABLE,
-            lux::ApiErrorCode::DatabaseUnavailable,
-            "Webhook 通知服务尚未就绪",
-        )
-        .into_response();
-    };
-    match service.retry_delivery(&delivery_id).await {
-        Ok(()) => StatusCode::NO_CONTENT.into_response(),
-        Err(error) => webhook_error_response(&headers, error),
+) -> ApiResult<StatusCode> {
+    let service = state
+        .webhooks()
+        .ok_or_else(|| webhook_service_unavailable(&headers))?;
+    service
+        .retry_delivery(&delivery_id)
+        .await
+        .api_err(&headers)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+impl IntoApiError for WebhookError {
+    fn into_api_error(self, headers: &HeaderMap) -> ApiError {
+        ApiError::from(webhook_error_response(headers, self))
     }
 }
 

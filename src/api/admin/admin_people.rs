@@ -75,98 +75,63 @@ pub(crate) struct PersonFieldLocksRequest {
     pub(crate) evidence: Value,
 }
 
-pub(crate) async fn admin_list_people_index_rebuild(
-    headers: HeaderMap,
-    Query(query): Query<AdminJobsQuery>,
-    State(state): State<ReadyAppState>,
-) -> Response {
-    if let Err(response) = require_admin(&headers, &state, false).await {
-        return *response;
-    }
-    let (offset, limit) = match page_params(query.page, query.page_size) {
-        Ok(params) => params,
-        Err(message) => {
-            return api_error(
-                &headers,
-                StatusCode::BAD_REQUEST,
-                lux::ApiErrorCode::InvalidRequest,
-                message,
-            )
-            .into_response();
-        }
-    };
-    let people = state.people();
-    match crate::application::admin_people::list_person_index_rebuild_jobs(people, offset, limit)
-        .await
-    {
-        Ok(page) => Json(json!({
-            "jobs": page.jobs.iter().map(people_index_rebuild_job_json).collect::<Vec<_>>(),
-            "total": page.total,
-            "page": offset / limit + 1,
-            "pageSize": limit,
-        }))
-        .into_response(),
-        Err(_) => api_error(
-            &headers,
-            StatusCode::SERVICE_UNAVAILABLE,
-            lux::ApiErrorCode::DatabaseUnavailable,
-            "人物索引任务暂时不可用",
-        )
-        .into_response(),
+fn encode_bounded_evidence(
+    headers: &HeaderMap,
+    evidence: &Value,
+    invalid_message: &str,
+) -> ApiResult<String> {
+    match serde_json::to_string(evidence) {
+        Ok(value) if value.len() <= 16 * 1024 => Ok(value),
+        Ok(_) | Err(_) => Err(ApiError::bad_request(headers, invalid_message)),
     }
 }
 
+pub(crate) async fn admin_list_people_index_rebuild(
+    _admin: AdminUser,
+    headers: HeaderMap,
+    Query(query): Query<AdminJobsQuery>,
+    State(state): State<ReadyAppState>,
+) -> JsonResult {
+    let (offset, limit) = page_params(query.page, query.page_size).api_err(&headers)?;
+    let page = crate::application::admin_people::list_person_index_rebuild_jobs(
+        state.people(),
+        offset,
+        limit,
+    )
+    .await
+    .map_err(|_| ApiError::service_unavailable(&headers, "人物索引任务暂时不可用"))?;
+    Ok(Json(json!({
+        "jobs": page.jobs.iter().map(people_index_rebuild_job_json).collect::<Vec<_>>(),
+        "total": page.total,
+        "page": offset / limit + 1,
+        "pageSize": limit,
+    })))
+}
+
 pub(crate) async fn admin_queue_people_index_rebuild(
+    _admin: AdminCsrfUser,
     headers: HeaderMap,
     Path(library_id): Path<String>,
     State(state): State<ReadyAppState>,
-) -> Response {
-    if let Err(response) = require_admin(&headers, &state, true).await {
-        return *response;
-    }
-    let Ok(library_id) = library_id.parse::<crate::domain::ids::LibraryId>() else {
-        return api_error(
-            &headers,
-            StatusCode::NOT_FOUND,
-            lux::ApiErrorCode::NotFound,
-            "媒体库不存在",
-        )
-        .into_response();
-    };
+) -> ApiResult<(StatusCode, Json<Value>)> {
+    let library_id = library_id
+        .parse::<crate::domain::ids::LibraryId>()
+        .map_err(|_| ApiError::not_found(&headers, "媒体库不存在"))?;
     let library_id_string = library_id.to_string();
     let people = state.people();
-    let job = match crate::application::admin_people::queue_person_index_rebuild(people, library_id)
+    let job = crate::application::admin_people::queue_person_index_rebuild(people, library_id)
         .await
-    {
-        Ok(job) => job,
-        Err(crate::application::admin_people::PersonIndexRebuildRequestError::AlreadyRunning) => {
-            return api_error(
-                &headers,
-                StatusCode::CONFLICT,
-                lux::ApiErrorCode::InvalidRequest,
-                "人物索引重建正在运行",
-            )
-            .into_response();
-        }
-        Err(crate::application::admin_people::PersonIndexRebuildRequestError::LibraryNotFound) => {
-            return api_error(
-                &headers,
-                StatusCode::NOT_FOUND,
-                lux::ApiErrorCode::NotFound,
-                "媒体库不存在或未启用",
-            )
-            .into_response();
-        }
-        Err(crate::application::admin_people::PersonIndexRebuildRequestError::Unavailable) => {
-            return api_error(
-                &headers,
-                StatusCode::SERVICE_UNAVAILABLE,
-                lux::ApiErrorCode::DatabaseUnavailable,
-                "人物索引任务暂时不可用",
-            )
-            .into_response();
-        }
-    };
+        .map_err(|error| match error {
+            crate::application::admin_people::PersonIndexRebuildRequestError::AlreadyRunning => {
+                ApiError::conflict(&headers, "人物索引重建正在运行")
+            }
+            crate::application::admin_people::PersonIndexRebuildRequestError::LibraryNotFound => {
+                ApiError::not_found(&headers, "媒体库不存在或未启用")
+            }
+            crate::application::admin_people::PersonIndexRebuildRequestError::Unavailable => {
+                ApiError::service_unavailable(&headers, "人物索引任务暂时不可用")
+            }
+        })?;
     record_audit_event(
         &state,
         &headers,
@@ -177,58 +142,33 @@ pub(crate) async fn admin_queue_people_index_rebuild(
     )
     .await;
     crate::application::admin_people::start_person_index_rebuild(people);
-    (
+    Ok((
         StatusCode::ACCEPTED,
         Json(json!({ "job": people_index_rebuild_job_json(&job) })),
-    )
-        .into_response()
+    ))
 }
 
 pub(crate) async fn admin_cancel_people_index_rebuild(
+    _admin: AdminCsrfUser,
     headers: HeaderMap,
     Path(library_id): Path<String>,
     State(state): State<ReadyAppState>,
-) -> Response {
-    if let Err(response) = require_admin(&headers, &state, true).await {
-        return *response;
-    }
-    let Ok(library_id) = library_id.parse::<crate::domain::ids::LibraryId>() else {
-        return api_error(
-            &headers,
-            StatusCode::NOT_FOUND,
-            lux::ApiErrorCode::NotFound,
-            "媒体库不存在",
-        )
-        .into_response();
-    };
+) -> ApiResult<(StatusCode, Json<Value>)> {
+    let library_id = library_id
+        .parse::<crate::domain::ids::LibraryId>()
+        .map_err(|_| ApiError::not_found(&headers, "媒体库不存在"))?;
     let library_id_string = library_id.to_string();
-    let people = state.people();
     let job =
-        match crate::application::admin_people::cancel_person_index_rebuild(people, library_id)
+        crate::application::admin_people::cancel_person_index_rebuild(state.people(), library_id)
             .await
-        {
-            Ok(job) => job,
-            Err(
-                crate::application::admin_people::PersonIndexRebuildCancelError::NotCancellable,
-            ) => {
-                return api_error(
-                    &headers,
-                    StatusCode::CONFLICT,
-                    lux::ApiErrorCode::InvalidRequest,
-                    "没有可取消的人物索引重建任务",
-                )
-                .into_response();
-            }
-            Err(crate::application::admin_people::PersonIndexRebuildCancelError::Unavailable) => {
-                return api_error(
-                    &headers,
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    lux::ApiErrorCode::DatabaseUnavailable,
-                    "人物索引任务暂时不可用",
-                )
-                .into_response();
-            }
-        };
+            .map_err(|error| match error {
+                crate::application::admin_people::PersonIndexRebuildCancelError::NotCancellable => {
+                    ApiError::conflict(&headers, "没有可取消的人物索引重建任务")
+                }
+                crate::application::admin_people::PersonIndexRebuildCancelError::Unavailable => {
+                    ApiError::service_unavailable(&headers, "人物索引任务暂时不可用")
+                }
+            })?;
     record_audit_event(
         &state,
         &headers,
@@ -238,11 +178,10 @@ pub(crate) async fn admin_cancel_people_index_rebuild(
         &json!({"status": job.status}).to_string(),
     )
     .await;
-    (
+    Ok((
         StatusCode::ACCEPTED,
         Json(json!({ "job": people_index_rebuild_job_json(&job) })),
-    )
-        .into_response()
+    ))
 }
 
 pub(crate) fn people_index_rebuild_job_json(
@@ -259,219 +198,131 @@ pub(crate) fn people_index_rebuild_job_json(
 }
 
 pub(crate) async fn admin_list_pending_person_matches(
+    _admin: AdminUser,
     headers: HeaderMap,
     Query(query): Query<MetadataCandidateQuery>,
     State(state): State<ReadyAppState>,
-) -> Response {
-    if let Err(response) = require_admin(&headers, &state, false).await {
-        return *response;
-    }
-    let (offset, limit) = match metadata_page_params(&query) {
-        Ok(params) => params,
-        Err(message) => {
-            return api_error(
-                &headers,
-                StatusCode::BAD_REQUEST,
-                lux::ApiErrorCode::InvalidRequest,
-                message,
-            )
-            .into_response();
-        }
-    };
-    let people = state.people();
-    match people
+) -> JsonResult {
+    let (offset, limit) = metadata_page_params(&query).api_err(&headers)?;
+    let (items, total) = state
+        .people()
         .list_pending_person_match_candidates(offset, limit)
         .await
-    {
-        Ok((items, total)) => Json(json!({
-            "items": items,
-            "total": total,
-            "offset": offset,
-            "limit": limit,
-        }))
-        .into_response(),
-        Err(error) => people_match_error(&headers, error),
-    }
+        .map_err(|error| people_match_error(&headers, error))?;
+    Ok(Json(json!({
+        "items": items,
+        "total": total,
+        "offset": offset,
+        "limit": limit,
+    })))
 }
 
 pub(crate) async fn admin_confirm_person_match(
+    _admin: AdminCsrfUser,
     headers: HeaderMap,
     Path(candidate_id): Path<String>,
     State(state): State<ReadyAppState>,
     Json(request): Json<PersonMatchConfirmRequest>,
-) -> Response {
-    if let Err(response) = require_admin(&headers, &state, true).await {
-        return *response;
-    }
-    let people = state.people();
+) -> JsonResult {
     let evidence_json = match serde_json::to_string(&request.evidence) {
         Ok(value) if value.len() <= 16 * 1024 => value,
-        Ok(_) => {
-            return api_error(
-                &headers,
-                StatusCode::BAD_REQUEST,
-                lux::ApiErrorCode::InvalidRequest,
-                "匹配证据过大",
-            )
-            .into_response();
-        }
-        Err(_) => {
-            return api_error(
-                &headers,
-                StatusCode::BAD_REQUEST,
-                lux::ApiErrorCode::InvalidRequest,
-                "匹配证据无效",
-            )
-            .into_response();
-        }
+        Ok(_) => return Err(ApiError::bad_request(&headers, "匹配证据过大")),
+        Err(_) => return Err(ApiError::bad_request(&headers, "匹配证据无效")),
     };
-    match people
+    let move_result = state
+        .people()
         .confirm_person_match_candidate(&candidate_id, &request.target_person_id, &evidence_json)
         .await
-    {
-        Ok(move_result) => {
-            record_audit_event(
-                &state,
-                &headers,
-                "PERSON_MATCH_CONFIRMED",
-                Some("person_match_candidate"),
-                Some(&candidate_id),
-                &json!({
-                    "targetPersonId": request.target_person_id,
-                    "previousPersonId": move_result.previous_person_id,
-                    "evidence": request.evidence,
-                })
-                .to_string(),
-            )
-            .await;
-            Json(json!({
-                "candidateId": candidate_id,
-                "status": "CONFIRMED",
-                "targetPersonId": request.target_person_id,
-                "previousPersonId": move_result.previous_person_id,
-            }))
-            .into_response()
-        }
-        Err(error) => people_match_error(&headers, error),
-    }
+        .map_err(|error| people_match_error(&headers, error))?;
+    record_audit_event(
+        &state,
+        &headers,
+        "PERSON_MATCH_CONFIRMED",
+        Some("person_match_candidate"),
+        Some(&candidate_id),
+        &json!({
+            "targetPersonId": request.target_person_id,
+            "previousPersonId": move_result.previous_person_id,
+            "evidence": request.evidence,
+        })
+        .to_string(),
+    )
+    .await;
+    Ok(Json(json!({
+        "candidateId": candidate_id,
+        "status": "CONFIRMED",
+        "targetPersonId": request.target_person_id,
+        "previousPersonId": move_result.previous_person_id,
+    })))
 }
 
 pub(crate) async fn admin_reject_person_match(
+    _admin: AdminCsrfUser,
     headers: HeaderMap,
     Path(candidate_id): Path<String>,
     State(state): State<ReadyAppState>,
     Json(request): Json<PersonMatchRejectRequest>,
-) -> Response {
-    if let Err(response) = require_admin(&headers, &state, true).await {
-        return *response;
-    }
-    let people = state.people();
-    let evidence_json = match serde_json::to_string(&request.evidence) {
-        Ok(value) if value.len() <= 16 * 1024 => value,
-        Ok(_) | Err(_) => {
-            return api_error(
-                &headers,
-                StatusCode::BAD_REQUEST,
-                lux::ApiErrorCode::InvalidRequest,
-                "匹配证据无效或过大",
-            )
-            .into_response();
-        }
-    };
-    match people
+) -> JsonResult {
+    let evidence_json = encode_bounded_evidence(&headers, &request.evidence, "匹配证据无效或过大")?;
+    state
+        .people()
         .reject_person_match_candidate(&candidate_id, &evidence_json)
         .await
-    {
-        Ok(()) => {
-            record_audit_event(
-                &state,
-                &headers,
-                "PERSON_MATCH_REJECTED",
-                Some("person_match_candidate"),
-                Some(&candidate_id),
-                &evidence_json,
-            )
-            .await;
-            Json(json!({
-                "candidateId": candidate_id,
-                "status": "REJECTED",
-            }))
-            .into_response()
-        }
-        Err(error) => people_match_error(&headers, error),
-    }
+        .map_err(|error| people_match_error(&headers, error))?;
+    record_audit_event(
+        &state,
+        &headers,
+        "PERSON_MATCH_REJECTED",
+        Some("person_match_candidate"),
+        Some(&candidate_id),
+        &evidence_json,
+    )
+    .await;
+    Ok(Json(json!({
+        "candidateId": candidate_id,
+        "status": "REJECTED",
+    })))
 }
 
 pub(crate) async fn admin_undo_person_match(
+    _admin: AdminCsrfUser,
     headers: HeaderMap,
     Path(candidate_id): Path<String>,
     State(state): State<ReadyAppState>,
     Json(request): Json<PersonMatchRejectRequest>,
-) -> Response {
-    if let Err(response) = require_admin(&headers, &state, true).await {
-        return *response;
-    }
-    let people = state.people();
-    let evidence_json = match serde_json::to_string(&request.evidence) {
-        Ok(value) if value.len() <= 16 * 1024 => value,
-        Ok(_) | Err(_) => {
-            return api_error(
-                &headers,
-                StatusCode::BAD_REQUEST,
-                lux::ApiErrorCode::InvalidRequest,
-                "撤销证据无效或过大",
-            )
-            .into_response();
-        }
-    };
-    match people
+) -> JsonResult {
+    let evidence_json = encode_bounded_evidence(&headers, &request.evidence, "撤销证据无效或过大")?;
+    let move_result = state
+        .people()
         .undo_person_match_candidate(&candidate_id, &evidence_json)
         .await
-    {
-        Ok(move_result) => {
-            record_audit_event(
-                &state,
-                &headers,
-                "PERSON_MATCH_UNDONE",
-                Some("person_match_candidate"),
-                Some(&candidate_id),
-                &evidence_json,
-            )
-            .await;
-            Json(json!({
-                "candidateId": candidate_id,
-                "status": "UNDONE",
-                "previousPersonId": move_result.previous_person_id,
-            }))
-            .into_response()
-        }
-        Err(error) => people_match_error(&headers, error),
-    }
+        .map_err(|error| people_match_error(&headers, error))?;
+    record_audit_event(
+        &state,
+        &headers,
+        "PERSON_MATCH_UNDONE",
+        Some("person_match_candidate"),
+        Some(&candidate_id),
+        &evidence_json,
+    )
+    .await;
+    Ok(Json(json!({
+        "candidateId": candidate_id,
+        "status": "UNDONE",
+        "previousPersonId": move_result.previous_person_id,
+    })))
 }
 
 pub(crate) async fn admin_split_person_identity(
+    _admin: AdminCsrfUser,
     headers: HeaderMap,
     Path(person_id): Path<String>,
     State(state): State<ReadyAppState>,
     Json(request): Json<PersonIdentitySplitRequest>,
-) -> Response {
-    if let Err(response) = require_admin(&headers, &state, true).await {
-        return *response;
-    }
-    let people = state.people();
-    let evidence_json = match serde_json::to_string(&request.evidence) {
-        Ok(value) if value.len() <= 16 * 1024 => value,
-        Ok(_) | Err(_) => {
-            return api_error(
-                &headers,
-                StatusCode::BAD_REQUEST,
-                lux::ApiErrorCode::InvalidRequest,
-                "拆分证据无效或过大",
-            )
-            .into_response();
-        }
-    };
-    match people
+) -> JsonResult {
+    let evidence_json = encode_bounded_evidence(&headers, &request.evidence, "拆分证据无效或过大")?;
+    let new_person_id = state
+        .people()
         .split_person_identity(
             &person_id,
             &request.provider,
@@ -480,80 +331,58 @@ pub(crate) async fn admin_split_person_identity(
             &evidence_json,
         )
         .await
-    {
-        Ok(new_person_id) => {
-            record_audit_event(
-                &state,
-                &headers,
-                "PERSON_IDENTITY_SPLIT",
-                Some("person"),
-                Some(&person_id),
-                &json!({
-                    "provider": request.provider,
-                    "providerId": request.provider_id,
-                    "newPersonId": new_person_id,
-                    "displayName": request.display_name,
-                    "evidence": request.evidence,
-                })
-                .to_string(),
-            )
-            .await;
-            Json(json!({
-                "sourcePersonId": person_id,
-                "newPersonId": new_person_id,
-                "status": "SPLIT",
-            }))
-            .into_response()
-        }
-        Err(error) => people_match_error(&headers, error),
-    }
+        .map_err(|error| people_match_error(&headers, error))?;
+    record_audit_event(
+        &state,
+        &headers,
+        "PERSON_IDENTITY_SPLIT",
+        Some("person"),
+        Some(&person_id),
+        &json!({
+            "provider": request.provider,
+            "providerId": request.provider_id,
+            "newPersonId": new_person_id,
+            "displayName": request.display_name,
+            "evidence": request.evidence,
+        })
+        .to_string(),
+    )
+    .await;
+    Ok(Json(json!({
+        "sourcePersonId": person_id,
+        "newPersonId": new_person_id,
+        "status": "SPLIT",
+    })))
 }
 
 pub(crate) async fn admin_set_person_field_locks(
+    _admin: AdminCsrfUser,
     headers: HeaderMap,
     Path(person_id): Path<String>,
     State(state): State<ReadyAppState>,
     Json(request): Json<PersonFieldLocksRequest>,
-) -> Response {
-    if let Err(response) = require_admin(&headers, &state, true).await {
-        return *response;
-    }
-    let people = state.people();
-    let evidence_json = match serde_json::to_string(&request.evidence) {
-        Ok(value) if value.len() <= 16 * 1024 => value,
-        Ok(_) | Err(_) => {
-            return api_error(
-                &headers,
-                StatusCode::BAD_REQUEST,
-                lux::ApiErrorCode::InvalidRequest,
-                "人物字段锁定证据无效或过大",
-            )
-            .into_response();
-        }
-    };
-    match people
+) -> JsonResult {
+    let evidence_json =
+        encode_bounded_evidence(&headers, &request.evidence, "人物字段锁定证据无效或过大")?;
+    let fields = state
+        .people()
         .set_person_field_locks(&person_id, &request.fields, &evidence_json)
         .await
-    {
-        Ok(fields) => {
-            record_audit_event(
-                &state,
-                &headers,
-                "PERSON_FIELD_LOCKS_UPDATED",
-                Some("person"),
-                Some(&person_id),
-                &json!({"fields": fields, "evidence": request.evidence}).to_string(),
-            )
-            .await;
-            Json(json!({
-                "personId": person_id,
-                "lockedFields": fields,
-                "status": "UPDATED",
-            }))
-            .into_response()
-        }
-        Err(error) => people_match_error(&headers, error),
-    }
+        .map_err(|error| people_match_error(&headers, error))?;
+    record_audit_event(
+        &state,
+        &headers,
+        "PERSON_FIELD_LOCKS_UPDATED",
+        Some("person"),
+        Some(&person_id),
+        &json!({"fields": fields, "evidence": request.evidence}).to_string(),
+    )
+    .await;
+    Ok(Json(json!({
+        "personId": person_id,
+        "lockedFields": fields,
+        "status": "UPDATED",
+    })))
 }
 
 #[derive(Deserialize)]
@@ -570,60 +399,42 @@ fn default_person_merge_evidence() -> serde_json::Value {
 }
 
 pub(crate) async fn admin_merge_people(
+    _admin: AdminCsrfUser,
     headers: HeaderMap,
     State(state): State<ReadyAppState>,
     Json(request): Json<PersonMergeRequest>,
-) -> Response {
-    if let Err(response) = require_admin(&headers, &state, true).await {
-        return *response;
-    }
-    let people = state.people();
-    let evidence_json = match serde_json::to_string(&request.evidence) {
-        Ok(value) if value.len() <= 16 * 1024 => value,
-        Ok(_) | Err(_) => {
-            return api_error(
-                &headers,
-                StatusCode::BAD_REQUEST,
-                lux::ApiErrorCode::InvalidRequest,
-                "合并证据无效或过大",
-            )
-            .into_response();
-        }
-    };
-    match people
+) -> JsonResult {
+    let evidence_json = encode_bounded_evidence(&headers, &request.evidence, "合并证据无效或过大")?;
+    let result = state
+        .people()
         .merge_canonical_people(
             &request.source_person_id,
             &request.target_person_id,
             &evidence_json,
         )
         .await
-    {
-        Ok(result) => {
-            record_audit_event(
-                &state,
-                &headers,
-                "PEOPLE_MERGED",
-                Some("person"),
-                Some(&result.target_person_id),
-                &json!({
-                    "sourcePersonId": result.source_person_id,
-                    "targetPersonId": result.target_person_id,
-                    "movedIdentities": result.moved_identities,
-                    "evidence": request.evidence,
-                })
-                .to_string(),
-            )
-            .await;
-            Json(json!({
-                "sourcePersonId": result.source_person_id,
-                "targetPersonId": result.target_person_id,
-                "movedIdentities": result.moved_identities,
-                "status": "MERGED",
-            }))
-            .into_response()
-        }
-        Err(error) => people_match_error(&headers, error),
-    }
+        .map_err(|error| people_match_error(&headers, error))?;
+    record_audit_event(
+        &state,
+        &headers,
+        "PEOPLE_MERGED",
+        Some("person"),
+        Some(&result.target_person_id),
+        &json!({
+            "sourcePersonId": result.source_person_id,
+            "targetPersonId": result.target_person_id,
+            "movedIdentities": result.moved_identities,
+            "evidence": request.evidence,
+        })
+        .to_string(),
+    )
+    .await;
+    Ok(Json(json!({
+        "sourcePersonId": result.source_person_id,
+        "targetPersonId": result.target_person_id,
+        "movedIdentities": result.moved_identities,
+        "status": "MERGED",
+    })))
 }
 
 pub(crate) fn people_match_error(headers: &HeaderMap, error: PeopleError) -> Response {

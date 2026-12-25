@@ -1,55 +1,28 @@
 use super::*;
 
 pub(crate) async fn admin_list_users(
+    _admin: AdminUser,
     headers: HeaderMap,
     Query(query): Query<AdminUsersQuery>,
     State(state): State<ReadyAppState>,
-) -> Response {
-    if let Err(response) = require_admin(&headers, &state, false).await {
-        return *response;
-    }
-    let users = state.user_store();
+) -> JsonResult {
     let status = match query.status.as_deref().unwrap_or("all") {
         "all" => crate::storage::AdminUserStatusFilter::All,
         "active" => crate::storage::AdminUserStatusFilter::Active,
         "disabled" => crate::storage::AdminUserStatusFilter::Disabled,
         "deleted" => crate::storage::AdminUserStatusFilter::Deleted,
-        _ => {
-            return api_error(
-                &headers,
-                StatusCode::BAD_REQUEST,
-                lux::ApiErrorCode::InvalidRequest,
-                "用户状态筛选项无效",
-            )
-            .into_response();
-        }
+        _ => return Err(ApiError::bad_request(&headers, "用户状态筛选项无效")),
     };
     let sort_by = match query.sort_by.as_deref().unwrap_or("lastActivityAt") {
         "createdAt" => crate::storage::AdminUserSortField::Created,
         "lastLoginAt" => crate::storage::AdminUserSortField::LastLogin,
         "lastActivityAt" => crate::storage::AdminUserSortField::LastActivity,
-        _ => {
-            return api_error(
-                &headers,
-                StatusCode::BAD_REQUEST,
-                lux::ApiErrorCode::InvalidRequest,
-                "用户排序项无效",
-            )
-            .into_response();
-        }
+        _ => return Err(ApiError::bad_request(&headers, "用户排序项无效")),
     };
     let descending = match query.sort_order.as_deref().unwrap_or("desc") {
         "asc" => false,
         "desc" => true,
-        _ => {
-            return api_error(
-                &headers,
-                StatusCode::BAD_REQUEST,
-                lux::ApiErrorCode::InvalidRequest,
-                "排序方向无效",
-            )
-            .into_response();
-        }
+        _ => return Err(ApiError::bad_request(&headers, "排序方向无效")),
     };
     let search = query
         .search
@@ -57,29 +30,24 @@ pub(crate) async fn admin_list_users(
         .map(str::trim)
         .filter(|search| !search.is_empty());
     if search.is_some_and(|search| search.chars().count() > 200) {
-        return api_error(
+        return Err(ApiError::bad_request(
             &headers,
-            StatusCode::BAD_REQUEST,
-            lux::ApiErrorCode::InvalidRequest,
             "搜索内容不能超过 200 个字符",
-        )
-        .into_response();
+        ));
     }
     let page = i64::from(query.page.unwrap_or(1).max(1));
     let page_size = i64::from(query.page_size.unwrap_or(20).clamp(1, 100));
-    match users
+    let result = state
+        .user_store()
         .list_admin_users(status, search, sort_by, descending, page, page_size)
         .await
-    {
-        Ok(result) => Json(json!({
-            "users": result.entries.iter().map(admin_user_list_entry_json).collect::<Vec<_>>(),
-            "page": result.page,
-            "pageSize": result.page_size,
-            "totalCount": result.total_count,
-        }))
-        .into_response(),
-        Err(error) => user_store_error(&headers, error),
-    }
+        .api_err(&headers)?;
+    Ok(Json(json!({
+        "users": result.entries.iter().map(admin_user_list_entry_json).collect::<Vec<_>>(),
+        "page": result.page,
+        "pageSize": result.page_size,
+        "totalCount": result.total_count,
+    })))
 }
 
 #[derive(Deserialize, Default)]
@@ -127,102 +95,61 @@ pub(super) fn admin_user_permission_preset_source_fields(
 }
 
 pub(crate) async fn admin_get_user(
+    _admin: AdminUser,
     headers: HeaderMap,
     Path(user_id): Path<String>,
     State(state): State<ReadyAppState>,
-) -> Response {
-    if let Err(response) = require_admin(&headers, &state, false).await {
-        return *response;
-    }
-    let Ok(user_id) = user_id.parse::<crate::domain::ids::UserId>() else {
-        return api_error(
-            &headers,
-            StatusCode::BAD_REQUEST,
-            lux::ApiErrorCode::InvalidRequest,
-            "用户 ID 无效",
-        )
-        .into_response();
-    };
-    let users = state.user_store();
-    match users.find_admin_profile_by_id(&user_id.to_string()).await {
-        Ok(Some(profile)) => {
-            Json(json!({ "user": admin_user_profile_json(&profile) })).into_response()
-        }
-        Ok(None) => api_error(
-            &headers,
-            StatusCode::NOT_FOUND,
-            lux::ApiErrorCode::NotFound,
-            "用户不存在",
-        )
-        .into_response(),
-        Err(error) => user_store_error(&headers, error),
-    }
+) -> JsonResult {
+    let user_id = user_id
+        .parse::<crate::domain::ids::UserId>()
+        .map_err(|_| ApiError::bad_request(&headers, "用户 ID 无效"))?;
+    let profile = state
+        .user_store()
+        .find_admin_profile_by_id(&user_id.to_string())
+        .await
+        .api_err(&headers)?
+        .ok_or_else(|| ApiError::not_found(&headers, "用户不存在"))?;
+    Ok(Json(json!({ "user": admin_user_profile_json(&profile) })))
 }
 
 pub(crate) async fn admin_get_user_account_preferences(
+    _admin: AdminUser,
     headers: HeaderMap,
     Path(user_id): Path<String>,
     State(state): State<ReadyAppState>,
-) -> Response {
-    if let Err(response) = require_admin(&headers, &state, false).await {
-        return *response;
-    }
-    let Ok(user_id) = user_id.parse::<crate::domain::ids::UserId>() else {
-        return api_error(
-            &headers,
-            StatusCode::BAD_REQUEST,
-            lux::ApiErrorCode::InvalidRequest,
-            "用户 ID 无效",
-        )
-        .into_response();
-    };
-    let database = state.database();
-    let users = state.user_store();
-    let profile = match users.find_admin_profile_by_id(&user_id.to_string()).await {
-        Ok(Some(profile)) => profile,
-        Ok(None) => {
-            return api_error(
-                &headers,
-                StatusCode::NOT_FOUND,
-                lux::ApiErrorCode::NotFound,
-                "用户不存在",
-            )
-            .into_response();
-        }
-        Err(error) => return user_store_error(&headers, error),
-    };
-    let mut preferences = match crate::application::user_account_preferences::get_account_preferences(
-        database,
+) -> ApiResult {
+    let user_id = user_id
+        .parse::<crate::domain::ids::UserId>()
+        .map_err(|_| ApiError::bad_request(&headers, "用户 ID 无效"))?;
+    let profile = state
+        .user_store()
+        .find_admin_profile_by_id(&user_id.to_string())
+        .await
+        .api_err(&headers)?
+        .ok_or_else(|| ApiError::not_found(&headers, "用户不存在"))?;
+    let mut preferences = crate::application::user_account_preferences::get_account_preferences(
+        state.database(),
         &user_id.to_string(),
     )
     .await
-    {
-        Ok(preferences) => preferences,
-        Err(crate::application::user_account_preferences::AccountPreferencesError::UserUnavailable) => {
-            return api_error(
-                &headers,
-                StatusCode::NOT_FOUND,
-                lux::ApiErrorCode::NotFound,
-                "用户不存在",
-            )
-            .into_response();
+    .map_err(|error| match error {
+        crate::application::user_account_preferences::AccountPreferencesError::UserUnavailable => {
+            ApiError::not_found(&headers, "用户不存在")
         }
-        Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
-    };
+        _ => StatusCode::SERVICE_UNAVAILABLE.into(),
+    })?;
     let principal =
         crate::application::access::AccessPrincipal::new(profile.user.id, profile.user.is_admin);
-    let mut accessible_library_ids = match state.access().accessible_library_ids(principal).await {
-        Ok(ids) => ids,
-        Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
-    };
-    let collections = match state
+    let mut accessible_library_ids = state
+        .access()
+        .accessible_library_ids(principal)
+        .await
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    let collections = state
         .catalog()
         .list_global_collection_cards(principal, 0, 1)
         .await
-    {
-        Ok(collections) => collections,
-        Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
-    };
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
     if collections.total > 0 {
         accessible_library_ids.push(crate::storage::GLOBAL_COLLECTION_LIBRARY_ID.to_owned());
     }
@@ -234,7 +161,7 @@ pub(crate) async fn admin_get_user_account_preferences(
         axum::http::header::CACHE_CONTROL,
         axum::http::HeaderValue::from_static("private, no-store"),
     );
-    response
+    Ok(response)
 }
 
 #[derive(Deserialize, Default)]
@@ -245,16 +172,14 @@ pub(crate) struct UpdateUserProfileRequest {
 }
 
 pub(crate) async fn admin_update_user_profile(
+    _admin: AdminCsrfUser,
     headers: HeaderMap,
     Path(user_id): Path<String>,
     State(state): State<ReadyAppState>,
     Json(request): Json<UpdateUserProfileRequest>,
-) -> Response {
-    if let Err(response) = require_admin(&headers, &state, true).await {
-        return *response;
-    }
-    let users = state.user_store();
-    match users
+) -> JsonResult {
+    let profile = state
+        .user_store()
         .update_profile(
             &user_id,
             request.display_name.as_deref(),
@@ -267,19 +192,9 @@ pub(crate) async fn admin_update_user_profile(
             }),
         )
         .await
-    {
-        Ok(Some(profile)) => {
-            Json(json!({ "user": admin_user_profile_json(&profile) })).into_response()
-        }
-        Ok(None) => api_error(
-            &headers,
-            StatusCode::NOT_FOUND,
-            lux::ApiErrorCode::NotFound,
-            "用户不存在",
-        )
-        .into_response(),
-        Err(error) => user_store_error(&headers, error),
-    }
+        .api_err(&headers)?
+        .ok_or_else(|| ApiError::not_found(&headers, "用户不存在"))?;
+    Ok(Json(json!({ "user": admin_user_profile_json(&profile) })))
 }
 
 #[derive(Deserialize)]
@@ -293,39 +208,29 @@ pub(crate) struct SetUserPlaybackPolicyRequest {
 }
 
 pub(crate) async fn admin_get_user_playback_policy(
+    _admin: AdminUser,
     headers: HeaderMap,
     Path(user_id): Path<String>,
     State(state): State<ReadyAppState>,
-) -> Response {
-    if let Err(response) = require_admin(&headers, &state, false).await {
-        return *response;
-    }
-    let users = state.user_store();
-    match users.get_playback_policy(&user_id).await {
-        Ok(Some(policy)) => {
-            Json(json!({ "policy": admin_user_playback_policy_json(policy) })).into_response()
-        }
-        Ok(None) => api_error(
-            &headers,
-            StatusCode::NOT_FOUND,
-            lux::ApiErrorCode::NotFound,
-            "用户不存在",
-        )
-        .into_response(),
-        Err(error) => user_store_error(&headers, error),
-    }
+) -> JsonResult {
+    let policy = state
+        .user_store()
+        .get_playback_policy(&user_id)
+        .await
+        .api_err(&headers)?
+        .ok_or_else(|| ApiError::not_found(&headers, "用户不存在"))?;
+    Ok(Json(
+        json!({ "policy": admin_user_playback_policy_json(policy) }),
+    ))
 }
 
 pub(crate) async fn admin_set_user_playback_policy(
+    _admin: AdminCsrfUser,
     headers: HeaderMap,
     Path(user_id): Path<String>,
     State(state): State<ReadyAppState>,
     Json(request): Json<SetUserPlaybackPolicyRequest>,
-) -> Response {
-    if let Err(response) = require_admin(&headers, &state, true).await {
-        return *response;
-    }
-    let users = state.user_store();
+) -> JsonResult {
     let policy = crate::storage::UserPlaybackPolicy {
         can_play: request.can_play,
         max_simultaneous_playbacks: request.max_simultaneous_playbacks,
@@ -333,116 +238,97 @@ pub(crate) async fn admin_set_user_playback_policy(
         allow_audio_transcode: request.allow_audio_transcode,
         allow_video_transcode: request.allow_video_transcode,
     };
-    match users.update_playback_policy(&user_id, policy).await {
-        Ok(true) => {
-            let metadata = json!({
-                "canPlay": policy.can_play,
-                "maxSimultaneousPlaybacks": policy.max_simultaneous_playbacks,
-                "allowRemux": policy.allow_remux,
-                "allowAudioTranscode": policy.allow_audio_transcode,
-                "allowVideoTranscode": policy.allow_video_transcode,
-            })
-            .to_string();
-            record_audit_event(
-                &state,
-                &headers,
-                "USER_PLAYBACK_POLICY_UPDATED",
-                Some("user"),
-                Some(&user_id),
-                &metadata,
-            )
-            .await;
-            Json(json!({ "policy": admin_user_playback_policy_json(policy) })).into_response()
-        }
-        Ok(false) => api_error(
-            &headers,
-            StatusCode::NOT_FOUND,
-            lux::ApiErrorCode::NotFound,
-            "用户不存在",
-        )
-        .into_response(),
-        Err(error) => user_store_error(&headers, error),
+    if !state
+        .user_store()
+        .update_playback_policy(&user_id, policy)
+        .await
+        .api_err(&headers)?
+    {
+        return Err(ApiError::not_found(&headers, "用户不存在"));
     }
+    let metadata = json!({
+        "canPlay": policy.can_play,
+        "maxSimultaneousPlaybacks": policy.max_simultaneous_playbacks,
+        "allowRemux": policy.allow_remux,
+        "allowAudioTranscode": policy.allow_audio_transcode,
+        "allowVideoTranscode": policy.allow_video_transcode,
+    })
+    .to_string();
+    record_audit_event(
+        &state,
+        &headers,
+        "USER_PLAYBACK_POLICY_UPDATED",
+        Some("user"),
+        Some(&user_id),
+        &metadata,
+    )
+    .await;
+    Ok(Json(
+        json!({ "policy": admin_user_playback_policy_json(policy) }),
+    ))
 }
 
 pub(super) async fn admin_get_user_content_restrictions(
+    _admin: AdminUser,
     headers: HeaderMap,
     Path(user_id): Path<String>,
     State(state): State<ReadyAppState>,
-) -> Response {
-    if let Err(response) = require_admin(&headers, &state, false).await {
-        return *response;
-    }
-    let Ok(user_id) = user_id.parse::<crate::domain::ids::UserId>() else {
-        return api_error(
-            &headers,
-            StatusCode::BAD_REQUEST,
-            lux::ApiErrorCode::InvalidRequest,
-            "用户 ID 无效",
-        )
-        .into_response();
-    };
-    let database = state.database();
-
-    match crate::application::user_content_restrictions::get_user_content_restrictions(
-        database, user_id,
+) -> JsonResult {
+    let user_id = user_id
+        .parse::<crate::domain::ids::UserId>()
+        .map_err(|_| ApiError::bad_request(&headers, "用户 ID 无效"))?;
+    let policy = crate::application::user_content_restrictions::get_user_content_restrictions(
+        state.database(),
+        user_id,
     )
     .await
-    {
-        Ok(policy) => Json(json!({ "policy": policy })).into_response(),
-        Err(error) => user_content_restrictions_error(&headers, error),
-    }
+    .api_err(&headers)?;
+    Ok(Json(json!({ "policy": policy })))
 }
 
 pub(super) async fn admin_update_user_content_restrictions(
+    _admin: AdminCsrfUser,
     headers: HeaderMap,
     Path(user_id): Path<String>,
     State(state): State<ReadyAppState>,
     Json(request): Json<
         crate::application::user_content_restrictions::UpdateUserContentRestrictionsInput,
     >,
-) -> Response {
-    if let Err(response) = require_admin(&headers, &state, true).await {
-        return *response;
-    }
-    let Ok(user_id) = user_id.parse::<crate::domain::ids::UserId>() else {
-        return api_error(
-            &headers,
-            StatusCode::BAD_REQUEST,
-            lux::ApiErrorCode::InvalidRequest,
-            "用户 ID 无效",
-        )
-        .into_response();
-    };
-    let database = state.database();
-
-    match crate::application::user_content_restrictions::update_user_content_restrictions(
-        database, user_id, request,
+) -> JsonResult {
+    let user_id = user_id
+        .parse::<crate::domain::ids::UserId>()
+        .map_err(|_| ApiError::bad_request(&headers, "用户 ID 无效"))?;
+    let policy = crate::application::user_content_restrictions::update_user_content_restrictions(
+        state.database(),
+        user_id,
+        request,
     )
     .await
-    {
-        Ok(policy) => {
-            let metadata = json!({
-                "ratingSystem": policy.rating_system,
-                "hasMaximumRating": policy.maximum_rating.is_some(),
-                "allowUnrated": policy.allow_unrated,
-                "allowedTagCount": policy.allowed_tags.len(),
-                "blockedTagCount": policy.blocked_tags.len(),
-                "version": policy.version,
-            })
-            .to_string();
-            record_audit_event(
-                &state,
-                &headers,
-                "USER_CONTENT_RESTRICTIONS_UPDATED",
-                Some("user"),
-                Some(&user_id.to_string()),
-                &metadata,
-            )
-            .await;
-            Json(json!({ "policy": policy })).into_response()
-        }
-        Err(error) => user_content_restrictions_error(&headers, error),
+    .api_err(&headers)?;
+    let metadata = json!({
+        "ratingSystem": policy.rating_system,
+        "hasMaximumRating": policy.maximum_rating.is_some(),
+        "allowUnrated": policy.allow_unrated,
+        "allowedTagCount": policy.allowed_tags.len(),
+        "blockedTagCount": policy.blocked_tags.len(),
+        "version": policy.version,
+    })
+    .to_string();
+    record_audit_event(
+        &state,
+        &headers,
+        "USER_CONTENT_RESTRICTIONS_UPDATED",
+        Some("user"),
+        Some(&user_id.to_string()),
+        &metadata,
+    )
+    .await;
+    Ok(Json(json!({ "policy": policy })))
+}
+
+impl IntoApiError for crate::application::user_content_restrictions::UserContentRestrictionsError {
+    fn into_api_error(self, headers: &HeaderMap) -> ApiError {
+        ApiError::from(user_content_restrictions_error(headers, self))
     }
 }
 
@@ -492,158 +378,96 @@ pub(super) fn user_content_restrictions_error(
 }
 
 pub(crate) async fn admin_list_user_library_access(
+    _admin: AdminUser,
     headers: HeaderMap,
     Path(user_id): Path<String>,
     State(state): State<ReadyAppState>,
-) -> Response {
-    if let Err(response) = require_admin(&headers, &state, false).await {
-        return *response;
-    }
-    let Ok(user_id) = user_id.parse::<crate::domain::ids::UserId>() else {
-        return api_error(
-            &headers,
-            StatusCode::BAD_REQUEST,
-            lux::ApiErrorCode::InvalidRequest,
-            "用户 ID 无效",
-        )
-        .into_response();
-    };
+) -> JsonResult {
+    let user_id = user_id
+        .parse::<crate::domain::ids::UserId>()
+        .map_err(|_| ApiError::bad_request(&headers, "用户 ID 无效"))?
+        .to_string();
     let database = state.database();
-    let user_id = user_id.to_string();
-    let mode = match database.user_library_access_mode(&user_id).await {
-        Ok(Some(mode)) => mode,
-        Ok(None) => {
-            return api_error(
-                &headers,
-                StatusCode::NOT_FOUND,
-                lux::ApiErrorCode::NotFound,
-                "用户不存在",
-            )
-            .into_response();
-        }
-        Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
-    };
+    let mode = database
+        .user_library_access_mode(&user_id)
+        .await
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
+        .ok_or_else(|| ApiError::not_found(&headers, "用户不存在"))?;
     let library_ids = if mode == "SELECTED" {
-        match database.list_selected_library_ids(&user_id).await {
-            Ok(library_ids) => library_ids,
-            Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
-        }
+        database
+            .list_selected_library_ids(&user_id)
+            .await
+            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
     } else {
         Vec::new()
     };
-    Json(json!({
+    Ok(Json(json!({
         "libraryAccessMode": mode,
         "libraryIds": library_ids,
-    }))
-    .into_response()
+    })))
 }
 
 pub(crate) async fn admin_replace_user_library_access(
+    _admin: AdminCsrfUser,
     headers: HeaderMap,
     Path(user_id): Path<String>,
     State(state): State<ReadyAppState>,
     Json(request): Json<ReplaceLibraryAccessRequest>,
-) -> Response {
-    if let Err(response) = require_admin(&headers, &state, true).await {
-        return *response;
-    }
-    let user_id = match user_id.parse::<crate::domain::ids::UserId>() {
-        Ok(id) => id.to_string(),
-        Err(_) => {
-            return api_error(
-                &headers,
-                StatusCode::BAD_REQUEST,
-                lux::ApiErrorCode::InvalidRequest,
-                "用户 ID 无效",
-            )
-            .into_response();
-        }
-    };
+) -> JsonResult {
+    let user_id = user_id
+        .parse::<crate::domain::ids::UserId>()
+        .map_err(|_| ApiError::bad_request(&headers, "用户 ID 无效"))?
+        .to_string();
     let mut library_ids = Vec::with_capacity(request.library_ids.len());
     for library_id in request.library_ids {
-        match library_id.parse::<crate::domain::ids::LibraryId>() {
-            Ok(id) => library_ids.push(id.to_string()),
-            Err(_) => {
-                return api_error(
-                    &headers,
-                    StatusCode::BAD_REQUEST,
-                    lux::ApiErrorCode::InvalidRequest,
-                    "媒体库 ID 无效",
-                )
-                .into_response();
-            }
-        }
+        let id = library_id
+            .parse::<crate::domain::ids::LibraryId>()
+            .map_err(|_| ApiError::bad_request(&headers, "媒体库 ID 无效"))?;
+        library_ids.push(id.to_string());
     }
-    let database = state.database();
-    match crate::application::admin_user_access::replace_library_access(
-        database,
+    let (mode, library_ids) = crate::application::admin_user_access::replace_library_access(
+        state.database(),
         Some(state.home()),
         &user_id,
         &request.library_access_mode,
         &library_ids,
     )
     .await
-    {
-        Ok((mode, library_ids)) => {
-            let metadata = json!({
-                "libraryAccessMode": mode,
-                "libraryIds": library_ids,
-            })
-            .to_string();
-            record_audit_event(
-                &state,
-                &headers,
-                "LIBRARY_ACCESS_MODE_UPDATED",
-                Some("user_library_access"),
-                Some(&user_id),
-                &metadata,
-            )
-            .await;
-            Json(json!({
-                "userId": user_id,
-                "libraryAccessMode": mode,
-                "libraryIds": library_ids,
-            }))
-            .into_response()
+    .map_err(|error| {
+        use crate::application::admin_user_access::ReplaceLibraryAccessError;
+        match error {
+            ReplaceLibraryAccessError::UserNotFound => ApiError::not_found(&headers, "用户不存在"),
+            ReplaceLibraryAccessError::LibraryNotFound => {
+                ApiError::not_found(&headers, "媒体库不存在或未启用")
+            }
+            ReplaceLibraryAccessError::InvalidMode
+            | ReplaceLibraryAccessError::DuplicateLibrary => {
+                ApiError::bad_request(&headers, "媒体库权限模式或选择无效")
+            }
+            ReplaceLibraryAccessError::Storage => {
+                ApiError::service_unavailable(&headers, "数据库暂时不可用")
+            }
         }
-        Err(crate::application::admin_user_access::ReplaceLibraryAccessError::UserNotFound) => {
-            api_error(
-                &headers,
-                StatusCode::NOT_FOUND,
-                lux::ApiErrorCode::NotFound,
-                "用户不存在",
-            )
-            .into_response()
-        }
-        Err(crate::application::admin_user_access::ReplaceLibraryAccessError::LibraryNotFound) => {
-            api_error(
-                &headers,
-                StatusCode::NOT_FOUND,
-                lux::ApiErrorCode::NotFound,
-                "媒体库不存在或未启用",
-            )
-            .into_response()
-        }
-        Err(crate::application::admin_user_access::ReplaceLibraryAccessError::InvalidMode)
-        | Err(crate::application::admin_user_access::ReplaceLibraryAccessError::DuplicateLibrary) => {
-            api_error(
-                &headers,
-                StatusCode::BAD_REQUEST,
-                lux::ApiErrorCode::InvalidRequest,
-                "媒体库权限模式或选择无效",
-            )
-            .into_response()
-        }
-        Err(crate::application::admin_user_access::ReplaceLibraryAccessError::Storage) => {
-            api_error(
-                &headers,
-                StatusCode::SERVICE_UNAVAILABLE,
-                lux::ApiErrorCode::DatabaseUnavailable,
-                "数据库暂时不可用",
-            )
-            .into_response()
-        }
-    }
+    })?;
+    let metadata = json!({
+        "libraryAccessMode": mode,
+        "libraryIds": library_ids,
+    })
+    .to_string();
+    record_audit_event(
+        &state,
+        &headers,
+        "LIBRARY_ACCESS_MODE_UPDATED",
+        Some("user_library_access"),
+        Some(&user_id),
+        &metadata,
+    )
+    .await;
+    Ok(Json(json!({
+        "userId": user_id,
+        "libraryAccessMode": mode,
+        "libraryIds": library_ids,
+    })))
 }
 
 #[derive(Deserialize)]
@@ -660,21 +484,16 @@ pub(crate) struct CreateUserRequest {
 }
 
 pub(crate) async fn admin_create_user(
+    _admin: AdminCsrfUser,
     headers: HeaderMap,
     State(state): State<ReadyAppState>,
     Json(request): Json<CreateUserRequest>,
-) -> Response {
-    if let Err(response) = require_admin(&headers, &state, true).await {
-        return *response;
-    }
-    let database = state.database();
-    let users = state.user_store();
-    let permissions = match crate::application::settings::read_new_user_permissions(database).await
-    {
-        Ok(permissions) => permissions,
-        Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
-    };
-    match users
+) -> ApiResult<(StatusCode, Json<Value>)> {
+    let permissions = crate::application::settings::read_new_user_permissions(state.database())
+        .await
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    let user = state
+        .user_store()
         .create_user_with_email_and_permission_snapshot(
             &request.username,
             &request.display_name,
@@ -684,26 +503,21 @@ pub(crate) async fn admin_create_user(
             permissions.stored_snapshot(),
         )
         .await
-    {
-        Ok(user) => {
-            let target_id = user.id.to_string();
-            record_audit_event(
-                &state,
-                &headers,
-                "USER_CREATED",
-                Some("user"),
-                Some(&target_id),
-                "{}",
-            )
-            .await;
-            (
-                StatusCode::CREATED,
-                Json(json!({ "user": user_json(&user) })),
-            )
-                .into_response()
-        }
-        Err(error) => user_store_error(&headers, error),
-    }
+        .api_err(&headers)?;
+    let target_id = user.id.to_string();
+    record_audit_event(
+        &state,
+        &headers,
+        "USER_CREATED",
+        Some("user"),
+        Some(&target_id),
+        "{}",
+    )
+    .await;
+    Ok((
+        StatusCode::CREATED,
+        Json(json!({ "user": user_json(&user) })),
+    ))
 }
 
 pub(super) fn admin_user_profile_json(profile: &crate::auth::users::AdminUserProfile) -> Value {
@@ -739,16 +553,14 @@ pub(crate) struct UpdateUserRequest {
 }
 
 pub(crate) async fn admin_update_user(
+    _admin: AdminCsrfUser,
     headers: HeaderMap,
     Path(user_id): Path<String>,
     State(state): State<ReadyAppState>,
     Json(request): Json<UpdateUserRequest>,
-) -> Response {
-    if let Err(response) = require_admin(&headers, &state, true).await {
-        return *response;
-    }
-    let users = state.user_store();
-    match users
+) -> JsonResult {
+    let (user, hls_session_ids) = state
+        .user_store()
         .update_user_with_hls_session_ids(
             &user_id,
             UserUpdate {
@@ -762,172 +574,131 @@ pub(crate) async fn admin_update_user(
             },
         )
         .await
-    {
-        Ok(Some((user, hls_session_ids))) => {
-            {
-                let web_playback = state.web_playback();
-                web_playback
-                    .stop_server_hls_sessions(&hls_session_ids)
-                    .await;
-            }
-            let event_type = if request.is_disabled == Some(true) {
-                "USER_DISABLED"
-            } else {
-                "USER_UPDATED"
-            };
-            record_audit_event(
-                &state,
-                &headers,
-                event_type,
-                Some("user"),
-                Some(&user_id),
-                "{}",
-            )
-            .await;
-            Json(json!({ "user": user_json(&user) })).into_response()
-        }
-        Ok(None) => api_error(
-            &headers,
-            StatusCode::NOT_FOUND,
-            lux::ApiErrorCode::NotFound,
-            "用户不存在",
-        )
-        .into_response(),
-        Err(error) => user_store_error(&headers, error),
-    }
+        .api_err(&headers)?
+        .ok_or_else(|| ApiError::not_found(&headers, "用户不存在"))?;
+    state
+        .web_playback()
+        .stop_server_hls_sessions(&hls_session_ids)
+        .await;
+    let event_type = if request.is_disabled == Some(true) {
+        "USER_DISABLED"
+    } else {
+        "USER_UPDATED"
+    };
+    record_audit_event(
+        &state,
+        &headers,
+        event_type,
+        Some("user"),
+        Some(&user_id),
+        "{}",
+    )
+    .await;
+    Ok(Json(json!({ "user": user_json(&user) })))
 }
 
 pub(crate) async fn admin_delete_user(
+    _admin: AdminCsrfUser,
     headers: HeaderMap,
     Path(user_id): Path<String>,
     State(state): State<ReadyAppState>,
-) -> Response {
-    if let Err(response) = require_admin(&headers, &state, true).await {
-        return *response;
-    }
+) -> JsonResult {
     let users = state.user_store();
-    match users.soft_delete_user(&user_id).await {
-        Ok(Some(hls_session_ids)) => {
-            {
-                let web_playback = state.web_playback();
-                web_playback
-                    .stop_server_hls_sessions(&hls_session_ids)
-                    .await;
-            }
-            let profile = match users.find_admin_profile_by_id(&user_id).await {
-                Ok(Some(profile)) => profile,
-                Ok(None) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
-                Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
-            };
-            record_audit_event(
-                &state,
-                &headers,
-                "USER_DELETED",
-                Some("user"),
-                Some(&user_id),
-                &json!({ "deletionPurgeAt": profile.deletion_purge_at }).to_string(),
-            )
-            .await;
-            Json(json!({ "user": admin_user_profile_json(&profile) })).into_response()
-        }
-        Ok(None) => api_error(
-            &headers,
-            StatusCode::NOT_FOUND,
-            lux::ApiErrorCode::NotFound,
-            "用户不存在",
-        )
-        .into_response(),
-        Err(error) => user_store_error(&headers, error),
-    }
+    let hls_session_ids = users
+        .soft_delete_user(&user_id)
+        .await
+        .api_err(&headers)?
+        .ok_or_else(|| ApiError::not_found(&headers, "用户不存在"))?;
+    state
+        .web_playback()
+        .stop_server_hls_sessions(&hls_session_ids)
+        .await;
+    let profile = users
+        .find_admin_profile_by_id(&user_id)
+        .await
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
+        .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+    record_audit_event(
+        &state,
+        &headers,
+        "USER_DELETED",
+        Some("user"),
+        Some(&user_id),
+        &json!({ "deletionPurgeAt": profile.deletion_purge_at }).to_string(),
+    )
+    .await;
+    Ok(Json(json!({ "user": admin_user_profile_json(&profile) })))
 }
 
 pub(crate) async fn admin_restore_user(
+    _admin: AdminCsrfUser,
     headers: HeaderMap,
     Path(user_id): Path<String>,
     State(state): State<ReadyAppState>,
-) -> Response {
-    if let Err(response) = require_admin(&headers, &state, true).await {
-        return *response;
-    }
+) -> JsonResult {
     let users = state.user_store();
-    match users.restore_deleted_user(&user_id).await {
-        Ok(true) => {
-            let profile = match users.find_admin_profile_by_id(&user_id).await {
-                Ok(Some(profile)) => profile,
-                Ok(None) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
-                Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
-            };
-            record_audit_event(
-                &state,
-                &headers,
-                "USER_RESTORED",
-                Some("user"),
-                Some(&user_id),
-                "{}",
-            )
-            .await;
-            Json(json!({ "user": admin_user_profile_json(&profile) })).into_response()
-        }
-        Ok(false) => api_error(
-            &headers,
-            StatusCode::NOT_FOUND,
-            lux::ApiErrorCode::NotFound,
-            "已删除用户不存在",
-        )
-        .into_response(),
-        Err(error) => user_store_error(&headers, error),
+    if !users
+        .restore_deleted_user(&user_id)
+        .await
+        .api_err(&headers)?
+    {
+        return Err(ApiError::not_found(&headers, "已删除用户不存在"));
     }
+    let profile = users
+        .find_admin_profile_by_id(&user_id)
+        .await
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
+        .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+    record_audit_event(
+        &state,
+        &headers,
+        "USER_RESTORED",
+        Some("user"),
+        Some(&user_id),
+        "{}",
+    )
+    .await;
+    Ok(Json(json!({ "user": admin_user_profile_json(&profile) })))
 }
 
 pub(crate) async fn admin_purge_user(
+    _admin: AdminCsrfUser,
     headers: HeaderMap,
     Path(user_id): Path<String>,
     State(state): State<ReadyAppState>,
-) -> Response {
-    if let Err(response) = require_admin(&headers, &state, true).await {
-        return *response;
-    }
+) -> ApiResult<StatusCode> {
     let users = state.user_store();
-    let profile = match users.find_admin_profile_by_id(&user_id).await {
-        Ok(Some(profile)) => profile,
-        Ok(None) => return StatusCode::NOT_FOUND.into_response(),
-        Err(error) => return user_store_error(&headers, error),
-    };
+    let profile = users
+        .find_admin_profile_by_id(&user_id)
+        .await
+        .api_err(&headers)?
+        .ok_or(StatusCode::NOT_FOUND)?;
     if profile.deleted_at.is_none() {
-        return api_error(
-            &headers,
-            StatusCode::CONFLICT,
-            lux::ApiErrorCode::InvalidRequest,
-            "只能彻底删除回收站中的用户",
-        )
-        .into_response();
+        return Err(ApiError::conflict(&headers, "只能彻底删除回收站中的用户"));
     }
-    match users.purge_deleted_user(&user_id).await {
-        Ok(true) => {
-            if let Ok(user_id) = user_id.parse::<crate::domain::ids::UserId>()
-                && let Err(error) = state.user_avatars().remove(user_id).await
-            {
-                tracing::warn!(%error, "failed to remove purged user avatar");
-            }
-            record_audit_event(
-                &state,
-                &headers,
-                "USER_PURGED",
-                Some("user"),
-                Some(&user_id),
-                "{}",
-            )
-            .await;
-            StatusCode::NO_CONTENT.into_response()
-        }
-        Ok(false) => api_error(
-            &headers,
-            StatusCode::NOT_FOUND,
-            lux::ApiErrorCode::NotFound,
-            "已删除用户不存在",
-        )
-        .into_response(),
-        Err(error) => user_store_error(&headers, error),
+    if !users.purge_deleted_user(&user_id).await.api_err(&headers)? {
+        return Err(ApiError::not_found(&headers, "已删除用户不存在"));
+    }
+    if let Ok(user_id) = user_id.parse::<crate::domain::ids::UserId>()
+        && let Err(error) = state.user_avatars().remove(user_id).await
+    {
+        tracing::warn!(%error, "failed to remove purged user avatar");
+    }
+    record_audit_event(
+        &state,
+        &headers,
+        "USER_PURGED",
+        Some("user"),
+        Some(&user_id),
+        "{}",
+    )
+    .await;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+impl IntoApiError for UserStoreError {
+    fn into_api_error(self, headers: &HeaderMap) -> ApiError {
+        ApiError::from(user_store_error(headers, self))
     }
 }
 
@@ -995,152 +766,100 @@ pub(crate) fn user_json(user: &UserRecord) -> Value {
 }
 
 pub(crate) async fn admin_set_library_access(
+    _admin: AdminCsrfUser,
     headers: HeaderMap,
     Path((user_id, library_id)): Path<(String, String)>,
     State(state): State<ReadyAppState>,
     Json(request): Json<SetLibraryAccessRequest>,
-) -> Response {
-    if let Err(response) = require_admin(&headers, &state, true).await {
-        return *response;
-    }
-    let user_id = match user_id.parse::<crate::domain::ids::UserId>() {
-        Ok(id) => id.to_string(),
-        Err(_) => {
-            return api_error(
-                &headers,
-                StatusCode::BAD_REQUEST,
-                lux::ApiErrorCode::InvalidRequest,
-                "用户 ID 无效",
-            )
-            .into_response();
-        }
-    };
-    let library_id = match library_id.parse::<crate::domain::ids::LibraryId>() {
-        Ok(id) => id.to_string(),
-        Err(_) => {
-            return api_error(
-                &headers,
-                StatusCode::BAD_REQUEST,
-                lux::ApiErrorCode::InvalidRequest,
-                "媒体库 ID 无效",
-            )
-            .into_response();
-        }
-    };
-    let database = state.database();
-    match crate::application::admin_user_access::set_library_access(
-        database,
+) -> JsonResult {
+    let user_id = user_id
+        .parse::<crate::domain::ids::UserId>()
+        .map_err(|_| ApiError::bad_request(&headers, "用户 ID 无效"))?
+        .to_string();
+    let library_id = library_id
+        .parse::<crate::domain::ids::LibraryId>()
+        .map_err(|_| ApiError::bad_request(&headers, "媒体库 ID 无效"))?
+        .to_string();
+    crate::application::admin_user_access::set_library_access(
+        state.database(),
         Some(state.home()),
         &user_id,
         &library_id,
         request.can_view,
     )
     .await
-    {
-        Ok(()) => {
-            record_audit_event(
-                &state,
-                &headers,
-                "LIBRARY_ACCESS_UPDATED",
-                Some("user_library_access"),
-                Some(&user_id),
-                &format!(
-                    r#"{{"libraryId":"{library_id}","canView":{}}}"#,
-                    request.can_view
-                ),
-            )
-            .await;
-            Json(json!({
-                "userId": user_id,
-                "libraryId": library_id,
-                "canView": request.can_view,
-            }))
-            .into_response()
+    .map_err(|error| {
+        use crate::application::admin_user_access::SetLibraryAccessError;
+        match error {
+            SetLibraryAccessError::UserNotFound => ApiError::not_found(&headers, "用户不存在"),
+            SetLibraryAccessError::LibraryNotFound => ApiError::not_found(&headers, "媒体库不存在"),
+            SetLibraryAccessError::Storage => {
+                ApiError::service_unavailable(&headers, "数据库暂时不可用")
+            }
         }
-        Err(crate::application::admin_user_access::SetLibraryAccessError::UserNotFound) => {
-            api_error(
-                &headers,
-                StatusCode::NOT_FOUND,
-                lux::ApiErrorCode::NotFound,
-                "用户不存在",
-            )
-            .into_response()
-        }
-        Err(crate::application::admin_user_access::SetLibraryAccessError::LibraryNotFound) => {
-            api_error(
-                &headers,
-                StatusCode::NOT_FOUND,
-                lux::ApiErrorCode::NotFound,
-                "媒体库不存在",
-            )
-            .into_response()
-        }
-        Err(crate::application::admin_user_access::SetLibraryAccessError::Storage) => api_error(
-            &headers,
-            StatusCode::SERVICE_UNAVAILABLE,
-            lux::ApiErrorCode::DatabaseUnavailable,
-            "数据库暂时不可用",
-        )
-        .into_response(),
-    }
+    })?;
+    record_audit_event(
+        &state,
+        &headers,
+        "LIBRARY_ACCESS_UPDATED",
+        Some("user_library_access"),
+        Some(&user_id),
+        &format!(
+            r#"{{"libraryId":"{library_id}","canView":{}}}"#,
+            request.can_view
+        ),
+    )
+    .await;
+    Ok(Json(json!({
+        "userId": user_id,
+        "libraryId": library_id,
+        "canView": request.can_view,
+    })))
 }
 
 pub(crate) async fn admin_get_user_avatar(
+    _admin: AdminUser,
     headers: HeaderMap,
     Path(user_id): Path<String>,
     State(state): State<ReadyAppState>,
-) -> Response {
-    if let Err(response) = require_admin(&headers, &state, false).await {
-        return *response;
-    }
-    let Ok(user_id) = user_id.parse::<crate::domain::ids::UserId>() else {
-        return api_error(
-            &headers,
-            StatusCode::BAD_REQUEST,
-            lux::ApiErrorCode::InvalidRequest,
-            "用户 ID 无效",
-        )
-        .into_response();
-    };
-    let avatars = state.user_avatars();
-    match avatars.load(user_id).await {
-        Ok(Some(avatar)) => Response::builder()
-            .status(StatusCode::OK)
-            .header(CONTENT_TYPE, avatar.content_type)
-            .header(CACHE_CONTROL, "private, no-cache")
-            .body(Body::from(avatar.bytes))
-            .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response()),
-        Ok(None) => StatusCode::NOT_FOUND.into_response(),
-        Err(error) => user_avatar_error(&headers, error),
-    }
+) -> ApiResult {
+    let user_id = user_id
+        .parse::<crate::domain::ids::UserId>()
+        .map_err(|_| ApiError::bad_request(&headers, "用户 ID 无效"))?;
+    let avatar = state
+        .user_avatars()
+        .load(user_id)
+        .await
+        .api_err(&headers)?
+        .ok_or(StatusCode::NOT_FOUND)?;
+    Ok(Response::builder()
+        .status(StatusCode::OK)
+        .header(CONTENT_TYPE, avatar.content_type)
+        .header(CACHE_CONTROL, "private, no-cache")
+        .body(Body::from(avatar.bytes))
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response()))
 }
 
 pub(crate) async fn admin_update_user_avatar(
+    _admin: AdminCsrfUser,
     headers: HeaderMap,
     Path(user_id): Path<String>,
     State(state): State<ReadyAppState>,
     body: Bytes,
-) -> Response {
-    if let Err(response) = require_admin(&headers, &state, true).await {
-        return *response;
-    }
-    let Ok(user_id) = user_id.parse::<crate::domain::ids::UserId>() else {
-        return api_error(
-            &headers,
-            StatusCode::BAD_REQUEST,
-            lux::ApiErrorCode::InvalidRequest,
-            "用户 ID 无效",
-        )
-        .into_response();
-    };
-    let avatars = state.user_avatars();
+) -> JsonResult {
+    let user_id = user_id
+        .parse::<crate::domain::ids::UserId>()
+        .map_err(|_| ApiError::bad_request(&headers, "用户 ID 无效"))?;
     let content_type = headers
         .get(CONTENT_TYPE)
         .and_then(|value| value.to_str().ok())
         .unwrap_or_default();
-    match avatars.store(user_id, content_type, &body).await {
-        Ok(()) => Json(json!({ "avatarUrl": format!("/api/v1/admin/users/{user_id}/avatar") }))
-            .into_response(),
-        Err(error) => user_avatar_error(&headers, error),
-    }
+    state
+        .user_avatars()
+        .store(user_id, content_type, &body)
+        .await
+        .api_err(&headers)?;
+    Ok(Json(
+        json!({ "avatarUrl": format!("/api/v1/admin/users/{user_id}/avatar") }),
+    ))
 }

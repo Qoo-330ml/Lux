@@ -12,12 +12,9 @@ pub(super) fn api_routes() -> Router<ReadyAppState> {
 /// The snapshot never includes request paths with identifiers, query strings, headers, user
 /// details, or media names; see `observability::request_metrics`.
 pub(crate) async fn admin_performance_metrics(
-    headers: HeaderMap,
+    _admin: AdminUser,
     State(state): State<ReadyAppState>,
 ) -> Response {
-    if let Err(response) = require_admin(&headers, &state, false).await {
-        return *response;
-    }
     let mut response = Json(state.request_metrics.snapshot()).into_response();
     response.headers_mut().insert(
         CACHE_CONTROL,

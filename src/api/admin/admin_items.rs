@@ -45,25 +45,16 @@ pub(crate) struct UpdateExternalSubtitleRequest {
 }
 
 pub(crate) async fn admin_start_item_scan(
+    _admin: AdminCsrfUser,
     headers: HeaderMap,
     Path(item_id): Path<String>,
     State(state): State<ReadyAppState>,
-) -> Response {
-    if let Err(response) = require_admin(&headers, &state, true).await {
-        return *response;
-    }
+) -> ApiResult<(StatusCode, Json<Value>)> {
     if item_id.parse::<crate::domain::ids::ItemId>().is_err() {
-        return api_error(
-            &headers,
-            StatusCode::BAD_REQUEST,
-            lux::ApiErrorCode::InvalidRequest,
-            "媒体条目 ID 无效",
-        )
-        .into_response();
+        return Err(ApiError::bad_request(&headers, "媒体条目 ID 无效"));
     }
-    let scan_jobs = state.scan_jobs();
-    let job = match crate::application::admin_scan_jobs::start_item_folder_scan_job(
-        scan_jobs,
+    let job = crate::application::admin_scan_jobs::start_item_folder_scan_job(
+        state.scan_jobs(),
         &item_id,
         crate::application::admin_scan_jobs::ScanWorkerServices {
             probe: Some(state.probe().clone()),
@@ -72,37 +63,13 @@ pub(crate) async fn admin_start_item_scan(
         },
     )
     .await
-    {
-        Ok(job) => job,
-        Err(ScanJobError::ItemNotFound) => {
-            return api_error(
-                &headers,
-                StatusCode::NOT_FOUND,
-                lux::ApiErrorCode::NotFound,
-                "媒体条目不存在",
-            )
-            .into_response();
+    .map_err(|error| match error {
+        ScanJobError::ItemNotFound | ScanJobError::LibraryNotFound => {
+            ApiError::not_found(&headers, "媒体条目不存在")
         }
-        Err(ScanJobError::LibraryNotFound) => {
-            return api_error(
-                &headers,
-                StatusCode::NOT_FOUND,
-                lux::ApiErrorCode::NotFound,
-                "媒体条目不存在",
-            )
-            .into_response();
-        }
-        Err(ScanJobError::AlreadyActive(_)) => {
-            return api_error(
-                &headers,
-                StatusCode::CONFLICT,
-                lux::ApiErrorCode::InvalidRequest,
-                "媒体库已有扫描任务运行",
-            )
-            .into_response();
-        }
-        Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
-    };
+        ScanJobError::AlreadyActive(_) => ApiError::conflict(&headers, "媒体库已有扫描任务运行"),
+        _ => StatusCode::SERVICE_UNAVAILABLE.into(),
+    })?;
     let target_id = job.id.clone();
     record_audit_event(
         &state,
@@ -113,41 +80,26 @@ pub(crate) async fn admin_start_item_scan(
         "{}",
     )
     .await;
-    (
+    Ok((
         StatusCode::ACCEPTED,
         Json(json!({ "job": scan_job_json(&job) })),
-    )
-        .into_response()
+    ))
 }
 
 pub(crate) async fn admin_update_item_subtitle(
+    _admin: AdminCsrfUser,
     headers: HeaderMap,
     Path((item_id, stream_index)): Path<(String, String)>,
     State(state): State<ReadyAppState>,
     Json(request): Json<UpdateExternalSubtitleRequest>,
-) -> Response {
-    if let Err(response) = require_admin(&headers, &state, true).await {
-        return *response;
-    }
+) -> JsonResult {
     if item_id.parse::<crate::domain::ids::ItemId>().is_err() || request.source_id.trim().is_empty()
     {
-        return api_error(
-            &headers,
-            StatusCode::BAD_REQUEST,
-            lux::ApiErrorCode::InvalidRequest,
-            "字幕或媒体条目参数无效",
-        )
-        .into_response();
+        return Err(ApiError::bad_request(&headers, "字幕或媒体条目参数无效"));
     }
-    let Ok(stream_index) = stream_index.parse::<i64>() else {
-        return api_error(
-            &headers,
-            StatusCode::BAD_REQUEST,
-            lux::ApiErrorCode::InvalidRequest,
-            "字幕轨道编号无效",
-        )
-        .into_response();
-    };
+    let stream_index = stream_index
+        .parse::<i64>()
+        .map_err(|_| ApiError::bad_request(&headers, "字幕轨道编号无效"))?;
     if stream_index < 0
         || request.source_id.chars().count() > 128
         || request
@@ -159,13 +111,7 @@ pub(crate) async fn admin_update_item_subtitle(
             .as_deref()
             .is_some_and(|value| value.chars().count() > 32)
     {
-        return api_error(
-            &headers,
-            StatusCode::BAD_REQUEST,
-            lux::ApiErrorCode::InvalidRequest,
-            "字幕属性长度无效",
-        )
-        .into_response();
+        return Err(ApiError::bad_request(&headers, "字幕属性长度无效"));
     }
     let title = request
         .title
@@ -177,7 +123,7 @@ pub(crate) async fn admin_update_item_subtitle(
         .as_deref()
         .map(str::trim)
         .filter(|value| !value.is_empty());
-    let updated = match state
+    let updated = state
         .catalog()
         .update_external_subtitle(ExternalSubtitleUpdate {
             item_id: &item_id,
@@ -189,18 +135,9 @@ pub(crate) async fn admin_update_item_subtitle(
             is_forced: request.is_forced,
         })
         .await
-    {
-        Ok(updated) => updated,
-        Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
-    };
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
     if !updated {
-        return api_error(
-            &headers,
-            StatusCode::NOT_FOUND,
-            lux::ApiErrorCode::NotFound,
-            "外挂字幕不存在",
-        )
-        .into_response();
+        return Err(ApiError::not_found(&headers, "外挂字幕不存在"));
     }
     record_audit_event(
         &state,
@@ -211,26 +148,23 @@ pub(crate) async fn admin_update_item_subtitle(
         "{}",
     )
     .await;
-    Json(json!({
+    Ok(Json(json!({
         "sourceId": request.source_id.trim(),
         "streamIndex": stream_index,
         "title": title,
         "language": language,
         "isDefault": request.is_default,
         "isForced": request.is_forced,
-    }))
-    .into_response()
+    })))
 }
 
 pub(crate) async fn admin_delete_item(
+    _admin: AdminCsrfUser,
     headers: HeaderMap,
     Path(item_id): Path<String>,
     Query(query): Query<LuxStreamQuery>,
     State(state): State<ReadyAppState>,
 ) -> Response {
-    if let Err(response) = require_admin(&headers, &state, true).await {
-        return *response;
-    }
     delete_media_item(&headers, &state, &item_id, query.source_id.as_deref()).await
 }
 
@@ -313,61 +247,42 @@ pub(crate) async fn delete_media_item(
 }
 
 pub(crate) async fn admin_refresh_collection(
+    _admin: AdminCsrfUser,
     headers: HeaderMap,
     Path(item_id): Path<String>,
     State(state): State<ReadyAppState>,
-) -> Response {
-    if let Err(response) = require_admin(&headers, &state, true).await {
-        return *response;
-    }
-    let collections = state.collections();
-    match collections.refresh_for_item(&item_id).await {
-        Ok(report) => {
-            record_audit_event(
-                &state,
-                &headers,
-                "COLLECTION_REFRESHED",
-                Some("item"),
-                Some(&item_id),
-                "{}",
-            )
-            .await;
-            (
-                StatusCode::OK,
-                Json(json!({
-                    "sourceItemId": report.source_item_id,
-                    "collectionItemId": report.collection_item_id,
-                    "memberCount": report.member_count,
-                })),
-            )
-                .into_response()
-        }
-        Err(CollectionError::MovieProviderIdMissing | CollectionError::NoCollection) => api_error(
-            &headers,
-            StatusCode::NOT_FOUND,
-            lux::ApiErrorCode::NotFound,
-            "电影没有可用的刮削器合集",
-        )
-        .into_response(),
-        Err(CollectionError::InvalidProviderId) => api_error(
-            &headers,
-            StatusCode::BAD_REQUEST,
-            lux::ApiErrorCode::InvalidRequest,
-            "刮削器 provider ID 无效",
-        )
-        .into_response(),
-        Err(
+) -> JsonResult {
+    let report = state
+        .collections()
+        .refresh_for_item(&item_id)
+        .await
+        .map_err(|error| match error {
+            CollectionError::MovieProviderIdMissing | CollectionError::NoCollection => {
+                ApiError::not_found(&headers, "电影没有可用的刮削器合集")
+            }
+            CollectionError::InvalidProviderId => {
+                ApiError::bad_request(&headers, "刮削器 provider ID 无效")
+            }
             CollectionError::Scraper(_)
             | CollectionError::Storage(_)
-            | CollectionError::Metadata(_),
-        ) => api_error(
-            &headers,
-            StatusCode::SERVICE_UNAVAILABLE,
-            lux::ApiErrorCode::DatabaseUnavailable,
-            "刮削器合集刷新失败，可重试",
-        )
-        .into_response(),
-    }
+            | CollectionError::Metadata(_) => {
+                ApiError::service_unavailable(&headers, "刮削器合集刷新失败，可重试")
+            }
+        })?;
+    record_audit_event(
+        &state,
+        &headers,
+        "COLLECTION_REFRESHED",
+        Some("item"),
+        Some(&item_id),
+        "{}",
+    )
+    .await;
+    Ok(Json(json!({
+        "sourceItemId": report.source_item_id,
+        "collectionItemId": report.collection_item_id,
+        "memberCount": report.member_count,
+    })))
 }
 
 #[derive(Deserialize, Default)]
@@ -384,61 +299,50 @@ pub(crate) struct UnmergeItemsRequest {
 }
 
 pub(crate) async fn admin_list_item_merge_records(
+    _admin: AdminUser,
     headers: HeaderMap,
     Path(item_id): Path<String>,
     Query(query): Query<ItemMergeRecordsQuery>,
     State(state): State<ReadyAppState>,
-) -> Response {
-    if let Err(response) = require_admin(&headers, &state, false).await {
-        return *response;
-    }
+) -> JsonResult {
     if item_id.parse::<crate::domain::ids::ItemId>().is_err() {
-        return api_error(
-            &headers,
-            StatusCode::BAD_REQUEST,
-            lux::ApiErrorCode::InvalidRequest,
-            "媒体条目 ID 无效",
-        )
-        .into_response();
+        return Err(ApiError::bad_request(&headers, "媒体条目 ID 无效"));
     }
-    let merge = state.item_merge();
     let offset = query.offset.unwrap_or(0).max(0);
     let limit = query.limit.unwrap_or(50).clamp(1, 100);
-    match crate::application::admin_media_mutations::list_media_merge_records(
-        merge, &item_id, offset, limit,
+    let records = crate::application::admin_media_mutations::list_media_merge_records(
+        state.item_merge(),
+        &item_id,
+        offset,
+        limit,
     )
     .await
-    {
-        Ok(records) => Json(json!({
-            "offset": offset,
-            "limit": limit,
-            "records": records
-                .into_iter()
-                .map(|record| json!({
-                    "id": record.id,
-                    "mergedItemId": record.merged_item_id,
-                    "mergedItemTitle": record.merged_item_title,
-                    "itemType": record.item_type,
-                    "origin": record.origin,
-                    "mergedAt": record.merged_at,
-                    "undoneAt": record.undone_at,
-                    "sourceCount": record.source_count,
-                }))
-                .collect::<Vec<_>>(),
-        }))
-        .into_response(),
-        Err(_) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
-    }
+    .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    Ok(Json(json!({
+        "offset": offset,
+        "limit": limit,
+        "records": records
+            .into_iter()
+            .map(|record| json!({
+                "id": record.id,
+                "mergedItemId": record.merged_item_id,
+                "mergedItemTitle": record.merged_item_title,
+                "itemType": record.item_type,
+                "origin": record.origin,
+                "mergedAt": record.merged_at,
+                "undoneAt": record.undone_at,
+                "sourceCount": record.source_count,
+            }))
+            .collect::<Vec<_>>(),
+    })))
 }
 
 pub(crate) async fn admin_unmerge_items(
+    _admin: AdminCsrfUser,
     headers: HeaderMap,
     State(state): State<ReadyAppState>,
     Json(request): Json<UnmergeItemsRequest>,
-) -> Response {
-    if let Err(response) = require_admin(&headers, &state, true).await {
-        return *response;
-    }
+) -> JsonResult {
     if request
         .primary_item_id
         .parse::<crate::domain::ids::ItemId>()
@@ -448,36 +352,20 @@ pub(crate) async fn admin_unmerge_items(
             .parse::<crate::domain::ids::ItemId>()
             .is_err()
     {
-        return api_error(
-            &headers,
-            StatusCode::BAD_REQUEST,
-            lux::ApiErrorCode::InvalidRequest,
-            "媒体条目 ID 无效",
-        )
-        .into_response();
+        return Err(ApiError::bad_request(&headers, "媒体条目 ID 无效"));
     }
-    let merge = state.item_merge();
-    let result = match crate::application::admin_media_mutations::unmerge_media_items(
-        merge,
+    let result = crate::application::admin_media_mutations::unmerge_media_items(
+        state.item_merge(),
         Some(state.home()),
         Some(state.catalog()),
         &request.primary_item_id,
         &request.merged_item_id,
     )
     .await
-    {
-        Ok(result) => result,
-        Err(StorageError::Conflict(message)) => {
-            return api_error(
-                &headers,
-                StatusCode::CONFLICT,
-                lux::ApiErrorCode::InvalidRequest,
-                &message,
-            )
-            .into_response();
-        }
-        Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
-    };
+    .map_err(|error| match error {
+        StorageError::Conflict(message) => ApiError::conflict(&headers, &message),
+        _ => StatusCode::SERVICE_UNAVAILABLE.into(),
+    })?;
     record_audit_event(
         &state,
         &headers,
@@ -494,7 +382,7 @@ pub(crate) async fn admin_unmerge_items(
         .to_string(),
     )
     .await;
-    Json(json!({
+    Ok(Json(json!({
         "primaryItemId": result.primary_item_id,
         "mergedItemId": result.merged_item_id,
         "libraryId": result.library_id,
@@ -502,8 +390,7 @@ pub(crate) async fn admin_unmerge_items(
         "restoredItemIds": result.restored_item_ids,
         "restoredSourceCount": result.restored_source_count,
         "userStateRestored": false,
-    }))
-    .into_response()
+    })))
 }
 
 #[derive(Deserialize, Default)]
@@ -608,26 +495,19 @@ fn subtitle_plugin_error_response(headers: &HeaderMap, error: PluginServiceError
 }
 
 pub(crate) async fn admin_list_item_subtitle_plugins(
+    _admin: AdminUser,
     headers: HeaderMap,
     Path(item_id): Path<String>,
     State(state): State<ReadyAppState>,
-) -> Response {
-    if let Err(response) = require_admin(&headers, &state, false).await {
-        return *response;
-    }
+) -> JsonResult {
     if item_id.parse::<crate::domain::ids::ItemId>().is_err() {
-        return api_error(
-            &headers,
-            StatusCode::BAD_REQUEST,
-            lux::ApiErrorCode::InvalidRequest,
-            "媒体条目 ID 无效",
-        )
-        .into_response();
+        return Err(ApiError::bad_request(&headers, "媒体条目 ID 无效"));
     }
-    let plugins = match state.plugins().list_subtitle_plugins().await {
-        Ok(plugins) => plugins,
-        Err(error) => return subtitle_plugin_error_response(&headers, error),
-    };
+    let plugins = state
+        .plugins()
+        .list_subtitle_plugins()
+        .await
+        .map_err(|error| subtitle_plugin_error_response(&headers, error))?;
     let items = plugins
         .into_iter()
         .map(|plugin| {
@@ -639,26 +519,18 @@ pub(crate) async fn admin_list_item_subtitle_plugins(
             })
         })
         .collect::<Vec<_>>();
-    Json(json!({ "plugins": items })).into_response()
+    Ok(Json(json!({ "plugins": items })))
 }
 
 pub(crate) async fn admin_search_item_subtitles(
+    _admin: AdminCsrfUser,
     headers: HeaderMap,
     Path(item_id): Path<String>,
     State(state): State<ReadyAppState>,
     Json(request): Json<AdminSubtitleSearchRequest>,
-) -> Response {
-    if let Err(response) = require_admin(&headers, &state, true).await {
-        return *response;
-    }
+) -> JsonResult {
     if item_id.parse::<crate::domain::ids::ItemId>().is_err() {
-        return api_error(
-            &headers,
-            StatusCode::BAD_REQUEST,
-            lux::ApiErrorCode::InvalidRequest,
-            "媒体条目 ID 无效",
-        )
-        .into_response();
+        return Err(ApiError::bad_request(&headers, "媒体条目 ID 无效"));
     }
     if request
         .query
@@ -670,35 +542,19 @@ pub(crate) async fn admin_search_item_subtitles(
             .iter()
             .any(|lang| lang.trim().chars().count() > 16)
     {
-        return api_error(
-            &headers,
-            StatusCode::BAD_REQUEST,
-            lux::ApiErrorCode::InvalidRequest,
-            "字幕搜索参数无效",
-        )
-        .into_response();
+        return Err(ApiError::bad_request(&headers, "字幕搜索参数无效"));
     }
-    let item = match state.plugins().get_plugin_host_item(&item_id).await {
-        Ok(Some(item)) => item,
-        Ok(None) => {
-            return api_error(
-                &headers,
-                StatusCode::NOT_FOUND,
-                lux::ApiErrorCode::NotFound,
-                "媒体条目不存在",
-            )
-            .into_response();
-        }
-        Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
-    };
-    let plugin_id = match state
+    let item = state
+        .plugins()
+        .get_plugin_host_item(&item_id)
+        .await
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
+        .ok_or_else(|| ApiError::not_found(&headers, "媒体条目不存在"))?;
+    let plugin_id = state
         .plugins()
         .resolve_subtitle_plugin_id(request.plugin_id.as_deref())
         .await
-    {
-        Ok(plugin_id) => plugin_id,
-        Err(error) => return subtitle_plugin_error_response(&headers, error),
-    };
+        .map_err(|error| subtitle_plugin_error_response(&headers, error))?;
     let title = request
         .query
         .as_deref()
@@ -727,30 +583,24 @@ pub(crate) async fn admin_search_item_subtitles(
             .filter(|&ticks| ticks > 0)
             .map(|ticks| ticks / 10_000_000),
     };
-    let result = match state
+    let result = state
         .plugins()
         .search_subtitles(&plugin_id, rpc_request)
         .await
-    {
-        Ok(result) => result,
-        Err(error) => return subtitle_plugin_error_response(&headers, error),
-    };
-    Json(json!({
+        .map_err(|error| subtitle_plugin_error_response(&headers, error))?;
+    Ok(Json(json!({
         "pluginId": plugin_id,
         "candidates": result.candidates,
-    }))
-    .into_response()
+    })))
 }
 
 pub(crate) async fn admin_download_item_subtitle(
+    _admin: AdminCsrfUser,
     headers: HeaderMap,
     Path(item_id): Path<String>,
     State(state): State<ReadyAppState>,
     Json(request): Json<AdminSubtitleDownloadRequest>,
-) -> Response {
-    if let Err(response) = require_admin(&headers, &state, true).await {
-        return *response;
-    }
+) -> JsonResult {
     if item_id.parse::<crate::domain::ids::ItemId>().is_err()
         || request.candidate_id.trim().is_empty()
         || request.candidate_id.chars().count() > 256
@@ -767,36 +617,20 @@ pub(crate) async fn admin_download_item_subtitle(
             .as_deref()
             .is_some_and(|value| value.chars().count() > 16)
     {
-        return api_error(
-            &headers,
-            StatusCode::BAD_REQUEST,
-            lux::ApiErrorCode::InvalidRequest,
-            "字幕下载参数无效",
-        )
-        .into_response();
+        return Err(ApiError::bad_request(&headers, "字幕下载参数无效"));
     }
-    match state.plugins().get_plugin_host_item(&item_id).await {
-        Ok(Some(_)) => {}
-        Ok(None) => {
-            return api_error(
-                &headers,
-                StatusCode::NOT_FOUND,
-                lux::ApiErrorCode::NotFound,
-                "媒体条目不存在",
-            )
-            .into_response();
-        }
-        Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
-    }
-    let plugin_id = match state
+    state
+        .plugins()
+        .get_plugin_host_item(&item_id)
+        .await
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
+        .ok_or_else(|| ApiError::not_found(&headers, "媒体条目不存在"))?;
+    let plugin_id = state
         .plugins()
         .resolve_subtitle_plugin_id(request.plugin_id.as_deref())
         .await
-    {
-        Ok(plugin_id) => plugin_id,
-        Err(error) => return subtitle_plugin_error_response(&headers, error),
-    };
-    let downloaded = match state
+        .map_err(|error| subtitle_plugin_error_response(&headers, error))?;
+    let downloaded = state
         .plugins()
         .download_subtitle(
             &plugin_id,
@@ -817,10 +651,7 @@ pub(crate) async fn admin_download_item_subtitle(
             },
         )
         .await
-    {
-        Ok(downloaded) => downloaded,
-        Err(error) => return subtitle_plugin_error_response(&headers, error),
-    };
+        .map_err(|error| subtitle_plugin_error_response(&headers, error))?;
 
     let title = request
         .title
@@ -835,7 +666,7 @@ pub(crate) async fn admin_download_item_subtitle(
                 .filter(|value| !value.is_empty())
         });
     let is_forced = request.is_forced.unwrap_or(downloaded.forced);
-    let written = match state
+    let written = state
         .plugins()
         .write_item_subtitle_sidecar(
             crate::application::plugins::host_api::SubtitleSidecarWriteInput {
@@ -851,51 +682,30 @@ pub(crate) async fn admin_download_item_subtitle(
             },
         )
         .await
-    {
-        Ok(written) => written,
-        Err(crate::application::plugins::host_api::SubtitleSidecarWriteError::InvalidParams(
-            message,
-        )) => {
-            return api_error(
-                &headers,
-                StatusCode::BAD_REQUEST,
-                lux::ApiErrorCode::InvalidRequest,
-                &message,
-            )
-            .into_response();
-        }
-        Err(crate::application::plugins::host_api::SubtitleSidecarWriteError::NotFound(_)) => {
-            return api_error(
-                &headers,
-                StatusCode::NOT_FOUND,
-                lux::ApiErrorCode::NotFound,
-                "未找到可写入外挂字幕的媒体文件版本",
-            )
-            .into_response();
-        }
-        Err(crate::application::plugins::host_api::SubtitleSidecarWriteError::Conflict(_)) => {
-            return api_error(
-                &headers,
-                StatusCode::CONFLICT,
-                lux::ApiErrorCode::InvalidRequest,
-                "同语言外挂字幕文件已存在，请勾选覆盖已有文件后重试",
-            )
-            .into_response();
-        }
-        Err(crate::application::plugins::host_api::SubtitleSidecarWriteError::UnsafePath(_)) => {
-            return api_error(
-                &headers,
-                StatusCode::FORBIDDEN,
-                lux::ApiErrorCode::PermissionDenied,
-                "字幕旁车写入路径超出媒体库允许范围",
-            )
-            .into_response();
-        }
-        Err(
-            crate::application::plugins::host_api::SubtitleSidecarWriteError::Io(_)
-            | crate::application::plugins::host_api::SubtitleSidecarWriteError::Storage(_),
-        ) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
-    };
+        .map_err(|error| {
+            use crate::application::plugins::host_api::SubtitleSidecarWriteError;
+            match error {
+                SubtitleSidecarWriteError::InvalidParams(message) => {
+                    ApiError::bad_request(&headers, &message)
+                }
+                SubtitleSidecarWriteError::NotFound(_) => {
+                    ApiError::not_found(&headers, "未找到可写入外挂字幕的媒体文件版本")
+                }
+                SubtitleSidecarWriteError::Conflict(_) => ApiError::conflict(
+                    &headers,
+                    "同语言外挂字幕文件已存在，请勾选覆盖已有文件后重试",
+                ),
+                SubtitleSidecarWriteError::UnsafePath(_) => ApiError::new(
+                    &headers,
+                    StatusCode::FORBIDDEN,
+                    lux::ApiErrorCode::PermissionDenied,
+                    "字幕旁车写入路径超出媒体库允许范围",
+                ),
+                SubtitleSidecarWriteError::Io(_) | SubtitleSidecarWriteError::Storage(_) => {
+                    StatusCode::SERVICE_UNAVAILABLE.into()
+                }
+            }
+        })?;
 
     record_audit_event(
         &state,
@@ -917,7 +727,7 @@ pub(crate) async fn admin_download_item_subtitle(
     )
     .await;
 
-    Json(json!({
+    Ok(Json(json!({
         "pluginId": plugin_id,
         "itemId": written.item_id,
         "sourceId": written.media_source_id,
@@ -928,6 +738,5 @@ pub(crate) async fn admin_download_item_subtitle(
         "title": title,
         "isDefault": request.is_default,
         "isForced": is_forced,
-    }))
-    .into_response()
+    })))
 }

@@ -100,32 +100,28 @@ const SCHEDULE_TASK_TYPES: [&str; 4] = [
 ];
 
 pub(crate) async fn admin_run_scheduled_task(
+    _admin: AdminCsrfUser,
     headers: HeaderMap,
     State(state): State<ReadyAppState>,
     Json(request): Json<AdminScheduledTaskRunRequest>,
-) -> Response {
-    if let Err(response) = require_admin(&headers, &state, true).await {
-        return *response;
-    }
-    let scheduled_tasks = state.scheduled_tasks();
-    let owner_type = request.owner_type.trim();
-    let owner_id = request.owner_id.trim();
-    let task_type = request.task_type.trim();
-    match scheduled_tasks
-        .run_task(owner_type, owner_id, task_type)
-        .await
-    {
-        Ok(run) => (
-            StatusCode::ACCEPTED,
-            Json(json!({
-                "status": "ACCEPTED",
-                "taskType": run.task_type(),
-                "run": scheduled_task_run_json(&run),
-            })),
+) -> ApiResult<(StatusCode, Json<Value>)> {
+    let run = state
+        .scheduled_tasks()
+        .run_task(
+            request.owner_type.trim(),
+            request.owner_id.trim(),
+            request.task_type.trim(),
         )
-            .into_response(),
-        Err(error) => scheduled_task_error(&headers, error),
-    }
+        .await
+        .api_err(&headers)?;
+    Ok((
+        StatusCode::ACCEPTED,
+        Json(json!({
+            "status": "ACCEPTED",
+            "taskType": run.task_type(),
+            "run": scheduled_task_run_json(&run),
+        })),
+    ))
 }
 
 pub(crate) fn scheduled_task_run_json(run: &ScheduledTaskRun) -> Value {
@@ -212,63 +208,45 @@ pub(crate) fn scheduled_task_error(headers: &HeaderMap, error: ScheduledTaskErro
     api_error(headers, status, code, message).into_response()
 }
 
-pub(crate) async fn admin_list_task_activity(
-    headers: HeaderMap,
-    State(state): State<ReadyAppState>,
-) -> Response {
-    if let Err(response) = require_admin(&headers, &state, false).await {
-        return *response;
+impl IntoApiError for ScheduledTaskError {
+    fn into_api_error(self, headers: &HeaderMap) -> ApiError {
+        ApiError::from(scheduled_task_error(headers, self))
     }
-    let activities = match state.scheduled_tasks().list_admin_task_activity().await {
-        Ok(activities) => activities,
-        Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
-    };
-    Json(json!({
+}
+
+pub(crate) async fn admin_list_task_activity(
+    _admin: AdminUser,
+    State(state): State<ReadyAppState>,
+) -> JsonResult {
+    let activities = state
+        .scheduled_tasks()
+        .list_admin_task_activity()
+        .await
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    Ok(Json(json!({
         "activities": activities.iter().map(admin_task_activity_json).collect::<Vec<_>>()
-    }))
-    .into_response()
+    })))
 }
 
 pub(crate) async fn admin_list_library_pipeline_activity(
+    _admin: AdminUser,
     headers: HeaderMap,
     Query(query): Query<AdminLibraryPipelineActivityQuery>,
     State(state): State<ReadyAppState>,
-) -> Response {
-    if let Err(response) = require_admin(&headers, &state, false).await {
-        return *response;
-    }
+) -> JsonResult {
     let page = query.page.unwrap_or(1);
     let page_size = query.page_size.unwrap_or(20);
     if !(1..=50).contains(&page_size) {
-        return api_error(
-            &headers,
-            StatusCode::BAD_REQUEST,
-            lux::ApiErrorCode::InvalidRequest,
-            "分页参数无效",
-        )
-        .into_response();
+        return Err(ApiError::bad_request(&headers, "分页参数无效"));
     }
-    let (offset, page_size) = match page_params(Some(page), Some(page_size)) {
-        Ok(params) => params,
-        Err(message) => {
-            return api_error(
-                &headers,
-                StatusCode::BAD_REQUEST,
-                lux::ApiErrorCode::InvalidRequest,
-                message,
-            )
-            .into_response();
-        }
-    };
+    let (offset, page_size) = page_params(Some(page), Some(page_size)).api_err(&headers)?;
     let page = offset / page_size + 1;
-    match state
+    let activity = state
         .scheduled_tasks()
         .list_admin_library_pipeline_activity(page, page_size)
         .await
-    {
-        Ok(activity) => Json(admin_library_pipeline_activity_json(&activity)).into_response(),
-        Err(_) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
-    }
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    Ok(Json(admin_library_pipeline_activity_json(&activity)))
 }
 
 fn admin_library_pipeline_activity_json(
@@ -444,110 +422,64 @@ fn admin_task_activity_json(
 }
 
 pub(crate) async fn admin_list_scheduled_tasks(
+    _admin: AdminUser,
     headers: HeaderMap,
     Query(query): Query<AdminScheduledTasksQuery>,
     State(state): State<ReadyAppState>,
-) -> Response {
-    if let Err(response) = require_admin(&headers, &state, false).await {
-        return *response;
-    }
-    let (offset, limit) = match page_params(query.page, query.page_size) {
-        Ok(params) => params,
-        Err(message) => {
-            return api_error(
-                &headers,
-                StatusCode::BAD_REQUEST,
-                lux::ApiErrorCode::InvalidRequest,
-                message,
-            )
-            .into_response();
-        }
-    };
-    match state
+) -> JsonResult {
+    let (offset, limit) = page_params(query.page, query.page_size).api_err(&headers)?;
+    let (tasks, total) = state
         .scheduled_tasks()
         .list_scheduled_task_configs(offset, limit)
         .await
-    {
-        Ok((tasks, total)) => Json(json!({
-            "scheduledTasks": tasks.iter().map(scheduled_task_json).collect::<Vec<_>>(),
-            "total": total,
-            "page": offset / limit + 1,
-            "pageSize": limit,
-        }))
-        .into_response(),
-        Err(_) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
-    }
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    Ok(Json(json!({
+        "scheduledTasks": tasks.iter().map(scheduled_task_json).collect::<Vec<_>>(),
+        "total": total,
+        "page": offset / limit + 1,
+        "pageSize": limit,
+    })))
 }
 
 pub(crate) async fn admin_list_scheduled_task_plans(
+    _admin: AdminUser,
     headers: HeaderMap,
     Query(query): Query<AdminScheduledTaskPlansQuery>,
     State(state): State<ReadyAppState>,
-) -> Response {
-    if let Err(response) = require_admin(&headers, &state, false).await {
-        return *response;
-    }
-    let (offset, limit) = match page_params(query.page, query.page_size) {
-        Ok(params) => params,
-        Err(message) => {
-            return api_error(
-                &headers,
-                StatusCode::BAD_REQUEST,
-                lux::ApiErrorCode::InvalidRequest,
-                message,
-            )
-            .into_response();
-        }
-    };
+) -> JsonResult {
+    let (offset, limit) = page_params(query.page, query.page_size).api_err(&headers)?;
     let task_type = query
         .task_type
         .as_deref()
         .map(str::trim)
         .filter(|value| !value.is_empty())
         .map(str::to_ascii_uppercase);
-    match state
+    let (plans, total) = state
         .scheduled_tasks()
         .list_scheduled_task_plans(offset, limit, task_type.as_deref(), query.search.as_deref())
         .await
-    {
-        Ok((plans, total)) => Json(json!({
-            "plans": plans.iter().map(scheduled_task_plan_json).collect::<Vec<_>>(),
-            "total": total,
-            "page": offset / limit + 1,
-            "pageSize": limit,
-        }))
-        .into_response(),
-        Err(_) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
-    }
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    Ok(Json(json!({
+        "plans": plans.iter().map(scheduled_task_plan_json).collect::<Vec<_>>(),
+        "total": total,
+        "page": offset / limit + 1,
+        "pageSize": limit,
+    })))
 }
 
 pub(crate) async fn admin_create_scheduled_task_plan(
+    _admin: AdminCsrfUser,
     headers: HeaderMap,
     State(state): State<ReadyAppState>,
     Json(request): Json<AdminScheduledTaskPlanCreateRequest>,
-) -> Response {
-    if let Err(response) = require_admin(&headers, &state, true).await {
-        return *response;
-    }
+) -> ApiResult<(StatusCode, Json<Value>)> {
     let task_type = request.task_type.trim().to_ascii_uppercase();
     if !SCHEDULE_TASK_TYPES.contains(&task_type.as_str()) {
-        return api_error(
-            &headers,
-            StatusCode::BAD_REQUEST,
-            lux::ApiErrorCode::InvalidRequest,
-            "任务类型无效",
-        )
-        .into_response();
+        return Err(ApiError::bad_request(&headers, "任务类型无效"));
     }
     let name = request.name.trim();
     if name.is_empty() || name.chars().count() > 128 || request.library_ids.is_empty() {
-        return api_error(
-            &headers,
-            StatusCode::BAD_REQUEST,
-            lux::ApiErrorCode::InvalidRequest,
-            "计划名称和媒体库不能为空",
-        )
-        .into_response();
+        return Err(ApiError::bad_request(&headers, "计划名称和媒体库不能为空"));
     }
     let schedule = match request
         .schedule
@@ -556,13 +488,7 @@ pub(crate) async fn admin_create_scheduled_task_plan(
         .filter(|value| !value.is_empty())
     {
         Some(value) if validate_cron(value).is_err() => {
-            return api_error(
-                &headers,
-                StatusCode::BAD_REQUEST,
-                lux::ApiErrorCode::InvalidRequest,
-                "Cron 执行计划无效",
-            )
-            .into_response();
+            return Err(ApiError::bad_request(&headers, "Cron 执行计划无效"));
         }
         Some(value) => Some(value.to_owned()),
         None => None,
@@ -576,55 +502,45 @@ pub(crate) async fn admin_create_scheduled_task_plan(
         resource_limit: request.resource_limit,
         library_ids: request.library_ids,
     };
-    match state
+    let plan = state
         .scheduled_tasks()
         .create_scheduled_task_plan(plan_request)
         .await
-    {
-        Ok(Some(plan)) => (
-            StatusCode::CREATED,
-            Json(json!({ "plan": scheduled_task_plan_json(&plan) })),
-        )
-            .into_response(),
-        Ok(None) => StatusCode::NOT_FOUND.into_response(),
-        Err(crate::application::admin_scheduled_tasks::ScheduledTaskPlanCreateError::TaskNotRegistered) => api_error(
-            &headers,
-            StatusCode::CONFLICT,
-            lux::ApiErrorCode::InvalidRequest,
-            "选中的媒体库尚未注册该任务",
-        ).into_response(),
-        Err(crate::application::admin_scheduled_tasks::ScheduledTaskPlanCreateError::InvalidLibraries) => api_error(
-            &headers,
-            StatusCode::BAD_REQUEST,
-            lux::ApiErrorCode::InvalidRequest,
-            "计划名称和媒体库不能为空",
-        ).into_response(),
-        Err(crate::application::admin_scheduled_tasks::ScheduledTaskPlanCreateError::InvalidResourceLimit) => api_error(
-            &headers,
-            StatusCode::BAD_REQUEST,
-            lux::ApiErrorCode::InvalidRequest,
-            "资源限制必须是 JSON 对象",
-        ).into_response(),
-        Err(crate::application::admin_scheduled_tasks::ScheduledTaskPlanCreateError::ResourceLimitSerialization) => StatusCode::BAD_REQUEST.into_response(),
-        Err(crate::application::admin_scheduled_tasks::ScheduledTaskPlanCreateError::Storage(StorageError::Conflict(message))) => api_error(
-            &headers,
-            StatusCode::CONFLICT,
-            lux::ApiErrorCode::InvalidRequest,
-            &message,
-        ).into_response(),
-        Err(crate::application::admin_scheduled_tasks::ScheduledTaskPlanCreateError::Storage(_)) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
-    }
+        .map_err(|error| {
+            use crate::application::admin_scheduled_tasks::ScheduledTaskPlanCreateError;
+            match error {
+                ScheduledTaskPlanCreateError::TaskNotRegistered => {
+                    ApiError::conflict(&headers, "选中的媒体库尚未注册该任务")
+                }
+                ScheduledTaskPlanCreateError::InvalidLibraries => {
+                    ApiError::bad_request(&headers, "计划名称和媒体库不能为空")
+                }
+                ScheduledTaskPlanCreateError::InvalidResourceLimit => {
+                    ApiError::bad_request(&headers, "资源限制必须是 JSON 对象")
+                }
+                ScheduledTaskPlanCreateError::ResourceLimitSerialization => {
+                    StatusCode::BAD_REQUEST.into()
+                }
+                ScheduledTaskPlanCreateError::Storage(StorageError::Conflict(message)) => {
+                    ApiError::conflict(&headers, &message)
+                }
+                ScheduledTaskPlanCreateError::Storage(_) => StatusCode::SERVICE_UNAVAILABLE.into(),
+            }
+        })?
+        .ok_or(StatusCode::NOT_FOUND)?;
+    Ok((
+        StatusCode::CREATED,
+        Json(json!({ "plan": scheduled_task_plan_json(&plan) })),
+    ))
 }
 
 pub(crate) async fn admin_update_scheduled_task_plan(
+    _admin: AdminCsrfUser,
     headers: HeaderMap,
     Path(plan_id): Path<String>,
     State(state): State<ReadyAppState>,
     Json(request): Json<AdminScheduledTaskPlanUpdateRequest>,
-) -> Response {
-    if let Err(response) = require_admin(&headers, &state, true).await {
-        return *response;
-    }
+) -> JsonResult {
     let update = crate::application::admin_scheduled_tasks::ScheduledTaskPlanUpdate {
         name: request.name,
         schedule: request.schedule,
@@ -632,127 +548,91 @@ pub(crate) async fn admin_update_scheduled_task_plan(
         library_ids: request.library_ids,
         resource_limit: request.resource_limit,
     };
-    match state
+    let plan = state
         .scheduled_tasks()
         .update_scheduled_task_plan(&plan_id, update)
         .await
-    {
-        Ok(Some(plan)) => Json(json!({ "plan": scheduled_task_plan_json(&plan) })).into_response(),
-        Ok(None) => StatusCode::NOT_FOUND.into_response(),
-        Err(crate::application::admin_scheduled_tasks::ScheduledTaskPlanUpdateError::NotFound) => api_error(
-            &headers,
-            StatusCode::NOT_FOUND,
-            lux::ApiErrorCode::NotFound,
-            "执行计划不存在",
-        ).into_response(),
-        Err(crate::application::admin_scheduled_tasks::ScheduledTaskPlanUpdateError::InvalidNameOrLibraries) => api_error(
-            &headers,
-            StatusCode::BAD_REQUEST,
-            lux::ApiErrorCode::InvalidRequest,
-            "计划名称和媒体库不能为空",
-        ).into_response(),
-        Err(crate::application::admin_scheduled_tasks::ScheduledTaskPlanUpdateError::InvalidSchedule) => api_error(
-            &headers,
-            StatusCode::BAD_REQUEST,
-            lux::ApiErrorCode::InvalidRequest,
-            "Cron 执行计划无效",
-        ).into_response(),
-        Err(crate::application::admin_scheduled_tasks::ScheduledTaskPlanUpdateError::InvalidResourceLimit) => api_error(
-            &headers,
-            StatusCode::BAD_REQUEST,
-            lux::ApiErrorCode::InvalidRequest,
-            "资源限制必须是 JSON 对象",
-        ).into_response(),
-        Err(crate::application::admin_scheduled_tasks::ScheduledTaskPlanUpdateError::ResourceLimitSerialization) => StatusCode::BAD_REQUEST.into_response(),
-        Err(crate::application::admin_scheduled_tasks::ScheduledTaskPlanUpdateError::Storage(StorageError::Conflict(message))) => api_error(
-            &headers,
-            StatusCode::CONFLICT,
-            lux::ApiErrorCode::InvalidRequest,
-            &message,
-        ).into_response(),
-        Err(crate::application::admin_scheduled_tasks::ScheduledTaskPlanUpdateError::Storage(_)) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
-    }
+        .map_err(|error| {
+            use crate::application::admin_scheduled_tasks::ScheduledTaskPlanUpdateError;
+            match error {
+                ScheduledTaskPlanUpdateError::NotFound => {
+                    ApiError::not_found(&headers, "执行计划不存在")
+                }
+                ScheduledTaskPlanUpdateError::InvalidNameOrLibraries => {
+                    ApiError::bad_request(&headers, "计划名称和媒体库不能为空")
+                }
+                ScheduledTaskPlanUpdateError::InvalidSchedule => {
+                    ApiError::bad_request(&headers, "Cron 执行计划无效")
+                }
+                ScheduledTaskPlanUpdateError::InvalidResourceLimit => {
+                    ApiError::bad_request(&headers, "资源限制必须是 JSON 对象")
+                }
+                ScheduledTaskPlanUpdateError::ResourceLimitSerialization => {
+                    StatusCode::BAD_REQUEST.into()
+                }
+                ScheduledTaskPlanUpdateError::Storage(StorageError::Conflict(message)) => {
+                    ApiError::conflict(&headers, &message)
+                }
+                ScheduledTaskPlanUpdateError::Storage(_) => StatusCode::SERVICE_UNAVAILABLE.into(),
+            }
+        })?
+        .ok_or(StatusCode::NOT_FOUND)?;
+    Ok(Json(json!({ "plan": scheduled_task_plan_json(&plan) })))
 }
 
 pub(crate) async fn admin_delete_scheduled_task_plan(
+    _admin: AdminCsrfUser,
     headers: HeaderMap,
     Path(plan_id): Path<String>,
     State(state): State<ReadyAppState>,
-) -> Response {
-    if let Err(response) = require_admin(&headers, &state, true).await {
-        return *response;
-    }
-    match state
+) -> ApiResult<StatusCode> {
+    let deleted = state
         .scheduled_tasks()
         .delete_scheduled_task_plan(&plan_id)
         .await
-    {
-        Ok(true) => {
-            record_audit_event(
-                &state,
-                &headers,
-                "SCHEDULE_PLAN_DELETED",
-                Some("scheduled_task_plan"),
-                Some(&plan_id),
-                "{}",
-            )
-            .await;
-            StatusCode::NO_CONTENT.into_response()
-        }
-        Ok(false) => api_error(
-            &headers,
-            StatusCode::NOT_FOUND,
-            lux::ApiErrorCode::NotFound,
-            "执行计划不存在",
-        )
-        .into_response(),
-        Err(StorageError::Conflict(message)) => api_error(
-            &headers,
-            StatusCode::CONFLICT,
-            lux::ApiErrorCode::InvalidRequest,
-            &message,
-        )
-        .into_response(),
-        Err(_) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+        .map_err(|error| match error {
+            StorageError::Conflict(message) => ApiError::conflict(&headers, &message),
+            _ => StatusCode::SERVICE_UNAVAILABLE.into(),
+        })?;
+    if !deleted {
+        return Err(ApiError::not_found(&headers, "执行计划不存在"));
     }
+    record_audit_event(
+        &state,
+        &headers,
+        "SCHEDULE_PLAN_DELETED",
+        Some("scheduled_task_plan"),
+        Some(&plan_id),
+        "{}",
+    )
+    .await;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 pub(crate) async fn admin_run_scheduled_task_plan(
+    _admin: AdminCsrfUser,
     headers: HeaderMap,
     Path(plan_id): Path<String>,
     State(state): State<ReadyAppState>,
-) -> Response {
-    if let Err(response) = require_admin(&headers, &state, true).await {
-        return *response;
-    }
+) -> ApiResult<(StatusCode, Json<Value>)> {
     let result = state
         .scheduled_tasks()
         .run_scheduled_task_plan(&plan_id)
-        .await;
-    let result = match result {
-        Ok(result) => result,
-        Err(crate::application::admin_scheduled_tasks::ScheduledTaskPlanRunError::NotFound) => {
-            return api_error(
-                &headers,
-                StatusCode::NOT_FOUND,
-                lux::ApiErrorCode::NotFound,
-                "执行计划不存在",
-            )
-            .into_response();
-        }
-        Err(crate::application::admin_scheduled_tasks::ScheduledTaskPlanRunError::GlobalPlan) => {
-            return api_error(
-                &headers,
-                StatusCode::CONFLICT,
-                lux::ApiErrorCode::InvalidRequest,
-                "全局插件计划不能通过媒体库计划接口执行",
-            )
-            .into_response();
-        }
-        Err(crate::application::admin_scheduled_tasks::ScheduledTaskPlanRunError::ServiceUnavailable) => {
-            return StatusCode::SERVICE_UNAVAILABLE.into_response();
-        }
-    };
+        .await
+        .map_err(|error| {
+            use crate::application::admin_scheduled_tasks::ScheduledTaskPlanRunError;
+            match error {
+                ScheduledTaskPlanRunError::NotFound => {
+                    ApiError::not_found(&headers, "执行计划不存在")
+                }
+                ScheduledTaskPlanRunError::GlobalPlan => {
+                    ApiError::conflict(&headers, "全局插件计划不能通过媒体库计划接口执行")
+                }
+                ScheduledTaskPlanRunError::ServiceUnavailable => {
+                    StatusCode::SERVICE_UNAVAILABLE.into()
+                }
+            }
+        })?;
     let runs = result
         .runs
         .iter()
@@ -763,7 +643,7 @@ pub(crate) async fn admin_run_scheduled_task_plan(
             })
         })
         .collect::<Vec<_>>();
-    (
+    Ok((
         StatusCode::ACCEPTED,
         Json(json!({
             "status": "ACCEPTED",
@@ -772,27 +652,21 @@ pub(crate) async fn admin_run_scheduled_task_plan(
             "runs": runs,
             "skippedLibraryIds": result.skipped_library_ids,
         })),
-    )
-        .into_response()
+    ))
 }
 
 pub(crate) async fn admin_upsert_scheduled_task(
+    _admin: AdminCsrfUser,
     headers: HeaderMap,
     State(state): State<ReadyAppState>,
     Json(request): Json<AdminScheduledTaskRequest>,
-) -> Response {
-    if let Err(response) = require_admin(&headers, &state, true).await {
-        return *response;
-    }
+) -> JsonResult {
     let owner_type = request.owner_type.trim().to_ascii_uppercase();
     if owner_type != "GLOBAL" && owner_type != "LIBRARY" {
-        return api_error(
+        return Err(ApiError::bad_request(
             &headers,
-            StatusCode::BAD_REQUEST,
-            lux::ApiErrorCode::InvalidRequest,
             "计划归属必须是全局或媒体库",
-        )
-        .into_response();
+        ));
     }
     let task_type = request.task_type.trim().to_ascii_uppercase();
     let is_global_strm = owner_type == "GLOBAL"
@@ -808,42 +682,26 @@ pub(crate) async fn admin_upsert_scheduled_task(
         && !is_global_danmaku
         && !is_library_ratings
     {
-        return api_error(
-            &headers,
-            StatusCode::BAD_REQUEST,
-            lux::ApiErrorCode::InvalidRequest,
-            "任务类型无效",
-        )
-        .into_response();
+        return Err(ApiError::bad_request(&headers, "任务类型无效"));
     }
     let (owner, target_owner) = if owner_type == "GLOBAL" {
         if !request.owner_id.trim().eq_ignore_ascii_case("global") {
-            return api_error(
+            return Err(ApiError::bad_request(
                 &headers,
-                StatusCode::BAD_REQUEST,
-                lux::ApiErrorCode::InvalidRequest,
                 "全局计划的 ownerId 必须是 global",
-            )
-            .into_response();
+            ));
         }
         (
             crate::application::admin_scheduled_tasks::ScheduledTaskOwner::Global,
             "global".to_owned(),
         )
     } else {
-        let library_id = match request
+        let library_id = request
             .owner_id
             .trim()
             .parse::<crate::domain::ids::LibraryId>()
-        {
-            Ok(id) => id,
-            Err(error) => {
-                return library_error(
-                    &headers,
-                    LibraryServiceError::InvalidLibraryId(error.to_string()),
-                );
-            }
-        };
+            .map_err(|error| LibraryServiceError::InvalidLibraryId(error.to_string()))
+            .api_err(&headers)?;
         (
             crate::application::admin_scheduled_tasks::ScheduledTaskOwner::Library(library_id),
             library_id.to_string(),
@@ -855,82 +713,54 @@ pub(crate) async fn admin_upsert_scheduled_task(
         schedule: request.schedule,
         is_enabled: request.is_enabled,
     };
-    let task = match state
+    let task = state
         .scheduled_tasks()
         .update_scheduled_task_config(state.libraries(), state.plugins(), update)
         .await
-    {
-        Ok(task) => task,
-        Err(crate::application::admin_scheduled_tasks::ScheduledTaskConfigUpdateError::TaskNotRegistered) => {
-            return api_error(
-                &headers,
-                StatusCode::NOT_FOUND,
-                lux::ApiErrorCode::NotFound,
-                "任务尚未注册",
-            )
-            .into_response();
-        }
-        Err(crate::application::admin_scheduled_tasks::ScheduledTaskConfigUpdateError::ChapterPluginNotRegistered) => {
-            return api_error(
-                &headers,
-                StatusCode::NOT_FOUND,
-                lux::ApiErrorCode::NotFound,
-                "片头片尾检测任务插件未注册",
-            )
-            .into_response();
-        }
-        Err(crate::application::admin_scheduled_tasks::ScheduledTaskConfigUpdateError::RatingsPluginNotRegistered) => {
-            return api_error(
-                &headers,
-                StatusCode::NOT_FOUND,
-                lux::ApiErrorCode::NotFound,
-                "评分同步任务插件未注册",
-            )
-            .into_response();
-        }
-        Err(crate::application::admin_scheduled_tasks::ScheduledTaskConfigUpdateError::RequiredSchedule(required)) => {
-            let message = match required {
-                crate::application::admin_scheduled_tasks::RequiredScheduledTaskSchedule::StrmMediaInfo => {
-                    "STRM 媒体信息任务必须保留 Cron 执行计划"
-                }
-                crate::application::admin_scheduled_tasks::RequiredScheduledTaskSchedule::DanmakuMatch => {
-                    "弹幕匹配任务必须保留 Cron 执行计划"
-                }
-                crate::application::admin_scheduled_tasks::RequiredScheduledTaskSchedule::ChapterDetection => {
-                    "片头片尾检测任务必须保留 Cron 执行计划"
-                }
-                crate::application::admin_scheduled_tasks::RequiredScheduledTaskSchedule::RatingsSync => {
-                    "评分同步任务必须保留 Cron 执行计划"
-                }
+        .map_err(|error| {
+            use crate::application::admin_scheduled_tasks::{
+                RequiredScheduledTaskSchedule, ScheduledTaskConfigUpdateError,
             };
-            return api_error(
-                &headers,
-                StatusCode::BAD_REQUEST,
-                lux::ApiErrorCode::InvalidRequest,
-                message,
-            )
-            .into_response();
-        }
-        Err(crate::application::admin_scheduled_tasks::ScheduledTaskConfigUpdateError::InvalidSchedule) => {
-            return api_error(
-                &headers,
-                StatusCode::BAD_REQUEST,
-                lux::ApiErrorCode::InvalidRequest,
-                "Cron 执行计划无效",
-            )
-            .into_response();
-        }
-        Err(crate::application::admin_scheduled_tasks::ScheduledTaskConfigUpdateError::ServiceUnavailable)
-        | Err(crate::application::admin_scheduled_tasks::ScheduledTaskConfigUpdateError::StorageUnavailable) => {
-            return StatusCode::SERVICE_UNAVAILABLE.into_response();
-        }
-        Err(crate::application::admin_scheduled_tasks::ScheduledTaskConfigUpdateError::Library(error)) => {
-            return library_error(&headers, error);
-        }
-        Err(crate::application::admin_scheduled_tasks::ScheduledTaskConfigUpdateError::Plugin(error)) => {
-            return plugin_error(&headers, error);
-        }
-    };
+            match error {
+                ScheduledTaskConfigUpdateError::TaskNotRegistered => {
+                    ApiError::not_found(&headers, "任务尚未注册")
+                }
+                ScheduledTaskConfigUpdateError::ChapterPluginNotRegistered => {
+                    ApiError::not_found(&headers, "片头片尾检测任务插件未注册")
+                }
+                ScheduledTaskConfigUpdateError::RatingsPluginNotRegistered => {
+                    ApiError::not_found(&headers, "评分同步任务插件未注册")
+                }
+                ScheduledTaskConfigUpdateError::RequiredSchedule(required) => {
+                    let message = match required {
+                        RequiredScheduledTaskSchedule::StrmMediaInfo => {
+                            "STRM 媒体信息任务必须保留 Cron 执行计划"
+                        }
+                        RequiredScheduledTaskSchedule::DanmakuMatch => {
+                            "弹幕匹配任务必须保留 Cron 执行计划"
+                        }
+                        RequiredScheduledTaskSchedule::ChapterDetection => {
+                            "片头片尾检测任务必须保留 Cron 执行计划"
+                        }
+                        RequiredScheduledTaskSchedule::RatingsSync => {
+                            "评分同步任务必须保留 Cron 执行计划"
+                        }
+                    };
+                    ApiError::bad_request(&headers, message)
+                }
+                ScheduledTaskConfigUpdateError::InvalidSchedule => {
+                    ApiError::bad_request(&headers, "Cron 执行计划无效")
+                }
+                ScheduledTaskConfigUpdateError::ServiceUnavailable
+                | ScheduledTaskConfigUpdateError::StorageUnavailable => {
+                    StatusCode::SERVICE_UNAVAILABLE.into()
+                }
+                ScheduledTaskConfigUpdateError::Library(error) => error.into_api_error(&headers),
+                ScheduledTaskConfigUpdateError::Plugin(error) => {
+                    ApiError::from(plugin_error(&headers, error))
+                }
+            }
+        })?;
     let target_id = format!("{target_owner}:{task_type}");
     record_audit_event(
         &state,
@@ -941,11 +771,7 @@ pub(crate) async fn admin_upsert_scheduled_task(
         "{}",
     )
     .await;
-    (
-        StatusCode::OK,
-        Json(json!({ "scheduledTask": scheduled_task_json(&task) })),
-    )
-        .into_response()
+    Ok(Json(json!({ "scheduledTask": scheduled_task_json(&task) })))
 }
 
 pub(crate) fn scheduled_task_json(task: &crate::storage::StoredScheduledTaskConfig) -> Value {

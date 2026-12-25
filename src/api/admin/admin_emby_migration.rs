@@ -45,191 +45,133 @@ pub(super) fn api_routes() -> Router<ReadyAppState> {
 }
 
 pub(crate) async fn admin_test_emby_migration(
+    _admin: AdminCsrfUser,
     headers: HeaderMap,
     State(state): State<ReadyAppState>,
-) -> Response {
-    if let Err(response) = require_admin(&headers, &state, true).await {
-        return *response;
-    }
+) -> ApiResult {
     let service = state.emby_migration().clone();
-    match service.test_connection().await {
-        Ok(info) => Json(info).into_response(),
-        Err(error) => emby_migration_error(&headers, error),
-    }
+    let info = service.test_connection().await.api_err(&headers)?;
+    Ok(Json(info).into_response())
 }
 
 pub(crate) async fn admin_list_emby_migration_source_users(
+    _admin: AdminUser,
     headers: HeaderMap,
     Query(query): Query<AdminJobsQuery>,
     State(state): State<ReadyAppState>,
-) -> Response {
-    if let Err(response) = require_admin(&headers, &state, false).await {
-        return *response;
-    }
-    let (offset, limit) = match page_params(query.page, query.page_size) {
-        Ok(params) => params,
-        Err(message) => {
-            return api_error(
-                &headers,
-                StatusCode::BAD_REQUEST,
-                lux::ApiErrorCode::InvalidRequest,
-                message,
-            )
-            .into_response();
-        }
-    };
-    let service = state.emby_migration();
-    match service
+) -> JsonResult {
+    let (offset, limit) = page_params(query.page, query.page_size).api_err(&headers)?;
+    let page = state
+        .emby_migration()
         .list_source_users_filtered(offset, limit, query.search.as_deref())
         .await
-    {
-        Ok(page) => Json(json!({
-            "users": page.users,
-            "total": page.total,
-            "page": offset / limit + 1,
-            "pageSize": limit,
-        }))
-        .into_response(),
-        Err(error) => emby_migration_error(&headers, error),
-    }
+        .api_err(&headers)?;
+    Ok(Json(json!({
+        "users": page.users,
+        "total": page.total,
+        "page": offset / limit + 1,
+        "pageSize": limit,
+    })))
 }
 
 pub(crate) async fn admin_create_emby_migration(
+    WebUser(actor): WebUser,
+    _admin: AdminCsrfUser,
     headers: HeaderMap,
     State(state): State<ReadyAppState>,
     Json(request): Json<CreateMigrationRequest>,
-) -> Response {
-    let actor = match require_web_user(&headers, &state).await {
-        Ok(user) => user,
-        Err(response) => return *response,
-    };
-    if let Err(response) = require_admin(&headers, &state, true).await {
-        return *response;
-    }
+) -> ApiResult<(StatusCode, Json<Value>)> {
     let service = state.emby_migration().clone();
-    match service.create_job(&actor.id.to_string(), request).await {
-        Ok(job) => {
-            let job_id = job.id.clone();
-            crate::application::admin_job_workers::dispatch_emby_migration_job(
-                service.clone(),
-                job_id.clone(),
-            );
-            record_audit_event(
-                &state,
-                &headers,
-                "EMBY_MIGRATION_CREATED",
-                Some("emby_migration_job"),
-                Some(&job_id),
-                "{}",
-            )
-            .await;
-            (StatusCode::ACCEPTED, Json(json!({ "job": job }))).into_response()
-        }
-        Err(error) => emby_migration_error(&headers, error),
-    }
+    let job = service
+        .create_job(&actor.id.to_string(), request)
+        .await
+        .api_err(&headers)?;
+    let job_id = job.id.clone();
+    crate::application::admin_job_workers::dispatch_emby_migration_job(
+        service.clone(),
+        job_id.clone(),
+    );
+    record_audit_event(
+        &state,
+        &headers,
+        "EMBY_MIGRATION_CREATED",
+        Some("emby_migration_job"),
+        Some(&job_id),
+        "{}",
+    )
+    .await;
+    Ok((StatusCode::ACCEPTED, Json(json!({ "job": job }))))
 }
 
 pub(crate) async fn admin_list_emby_migrations(
+    _admin: AdminUser,
     headers: HeaderMap,
     Query(query): Query<AdminJobsQuery>,
     State(state): State<ReadyAppState>,
-) -> Response {
-    if let Err(response) = require_admin(&headers, &state, false).await {
-        return *response;
-    }
-    let (offset, limit) = match page_params(query.page, query.page_size) {
-        Ok(params) => params,
-        Err(message) => {
-            return api_error(
-                &headers,
-                StatusCode::BAD_REQUEST,
-                lux::ApiErrorCode::InvalidRequest,
-                message,
-            )
-            .into_response();
-        }
-    };
-    let service = state.emby_migration();
-    let page = match service.list_job_page(offset, limit).await {
-        Ok(page) => page,
-        Err(error) => return emby_migration_error(&headers, error),
-    };
-    Json(json!({
+) -> JsonResult {
+    let (offset, limit) = page_params(query.page, query.page_size).api_err(&headers)?;
+    let page = state
+        .emby_migration()
+        .list_job_page(offset, limit)
+        .await
+        .api_err(&headers)?;
+    Ok(Json(json!({
         "jobs": page.jobs,
         "total": page.total,
         "page": offset / limit + 1,
         "pageSize": limit,
-    }))
-    .into_response()
+    })))
 }
 
 pub(crate) async fn admin_get_emby_migration(
+    _admin: AdminUser,
     headers: HeaderMap,
     Path(job_id): Path<String>,
     State(state): State<ReadyAppState>,
-) -> Response {
-    if let Err(response) = require_admin(&headers, &state, false).await {
-        return *response;
-    }
-    let service = state.emby_migration();
-    match service.get_job(&job_id).await {
-        Ok(job) => Json(json!({ "job": job })).into_response(),
-        Err(error) => emby_migration_error(&headers, error),
-    }
+) -> JsonResult {
+    let job = state
+        .emby_migration()
+        .get_job(&job_id)
+        .await
+        .api_err(&headers)?;
+    Ok(Json(json!({ "job": job })))
 }
 
 pub(crate) async fn admin_cancel_emby_migration(
+    _admin: AdminCsrfUser,
     headers: HeaderMap,
     Path(job_id): Path<String>,
     State(state): State<ReadyAppState>,
-) -> Response {
-    if let Err(response) = require_admin(&headers, &state, true).await {
-        return *response;
+) -> JsonResult {
+    if !state
+        .emby_migration()
+        .cancel_job(&job_id)
+        .await
+        .api_err(&headers)?
+    {
+        return Err(ApiError::conflict(&headers, "迁移任务不存在或已经结束"));
     }
-    let service = state.emby_migration();
-    match service.cancel_job(&job_id).await {
-        Ok(true) => Json(json!({ "cancelRequested": true })).into_response(),
-        Ok(false) => api_error(
-            &headers,
-            StatusCode::CONFLICT,
-            lux::ApiErrorCode::InvalidRequest,
-            "迁移任务不存在或已经结束",
-        )
-        .into_response(),
-        Err(error) => emby_migration_error(&headers, error),
-    }
+    Ok(Json(json!({ "cancelRequested": true })))
 }
 
 pub(crate) async fn admin_retry_emby_migration(
+    _admin: AdminCsrfUser,
     headers: HeaderMap,
     Path(job_id): Path<String>,
     State(state): State<ReadyAppState>,
-) -> Response {
-    if let Err(response) = require_admin(&headers, &state, true).await {
-        return *response;
-    }
+) -> ApiResult<(StatusCode, Json<Value>)> {
     let service = state.emby_migration().clone();
-    match service.resume_job(&job_id).await {
-        Ok(true) => {
-            crate::application::admin_job_workers::dispatch_emby_migration_job(
-                service.clone(),
-                job_id.clone(),
-            );
-            (
-                StatusCode::ACCEPTED,
-                Json(json!({ "jobId": job_id, "status": "ACCEPTED" })),
-            )
-                .into_response()
-        }
-        Ok(false) => api_error(
-            &headers,
-            StatusCode::CONFLICT,
-            lux::ApiErrorCode::InvalidRequest,
-            "迁移任务不能恢复",
-        )
-        .into_response(),
-        Err(error) => emby_migration_error(&headers, error),
+    if !service.resume_job(&job_id).await.api_err(&headers)? {
+        return Err(ApiError::conflict(&headers, "迁移任务不能恢复"));
     }
+    crate::application::admin_job_workers::dispatch_emby_migration_job(
+        service.clone(),
+        job_id.clone(),
+    );
+    Ok((
+        StatusCode::ACCEPTED,
+        Json(json!({ "jobId": job_id, "status": "ACCEPTED" })),
+    ))
 }
 
 pub(crate) fn emby_migration_error(
@@ -284,11 +226,12 @@ pub(crate) fn emby_migration_error(
 }
 
 pub(crate) async fn admin_list_emby_migration_users(
+    _admin: AdminUser,
     headers: HeaderMap,
     Path(job_id): Path<String>,
     Query(query): Query<AdminJobsQuery>,
     State(state): State<ReadyAppState>,
-) -> Response {
+) -> JsonResult {
     admin_list_emby_migration_report(
         headers,
         job_id,
@@ -300,11 +243,12 @@ pub(crate) async fn admin_list_emby_migration_users(
 }
 
 pub(crate) async fn admin_list_emby_migration_matches(
+    _admin: AdminUser,
     headers: HeaderMap,
     Path(job_id): Path<String>,
     Query(query): Query<AdminJobsQuery>,
     State(state): State<ReadyAppState>,
-) -> Response {
+) -> JsonResult {
     admin_list_emby_migration_report(
         headers,
         job_id,
@@ -316,11 +260,12 @@ pub(crate) async fn admin_list_emby_migration_matches(
 }
 
 pub(crate) async fn admin_list_emby_migration_imports(
+    _admin: AdminUser,
     headers: HeaderMap,
     Path(job_id): Path<String>,
     Query(query): Query<AdminJobsQuery>,
     State(state): State<ReadyAppState>,
-) -> Response {
+) -> JsonResult {
     admin_list_emby_migration_report(
         headers,
         job_id,
@@ -332,11 +277,12 @@ pub(crate) async fn admin_list_emby_migration_imports(
 }
 
 pub(crate) async fn admin_list_emby_migration_person_favorites(
+    _admin: AdminUser,
     headers: HeaderMap,
     Path(job_id): Path<String>,
     Query(query): Query<AdminJobsQuery>,
     State(state): State<ReadyAppState>,
-) -> Response {
+) -> JsonResult {
     admin_list_emby_migration_report(
         headers,
         job_id,
@@ -361,24 +307,10 @@ pub(crate) async fn admin_list_emby_migration_report(
     query: AdminJobsQuery,
     state: ReadyAppState,
     kind: EmbyMigrationReportKind,
-) -> Response {
-    if let Err(response) = require_admin(&headers, &state, false).await {
-        return *response;
-    }
-    let (offset, limit) = match page_params(query.page, query.page_size) {
-        Ok(params) => params,
-        Err(message) => {
-            return api_error(
-                &headers,
-                StatusCode::BAD_REQUEST,
-                lux::ApiErrorCode::InvalidRequest,
-                message,
-            )
-            .into_response();
-        }
-    };
+) -> JsonResult {
+    let (offset, limit) = page_params(query.page, query.page_size).api_err(&headers)?;
     let service = state.emby_migration();
-    let result = match kind {
+    let mut response = match kind {
         EmbyMigrationReportKind::Users => service
             .list_user_links(&job_id, offset, limit)
             .await
@@ -395,13 +327,9 @@ pub(crate) async fn admin_list_emby_migration_report(
             .list_person_favorite_records(&job_id, offset, limit)
             .await
             .map(|items| json!({ "personFavorites": items })),
-    };
-    match result {
-        Ok(mut response) => {
-            response["page"] = json!(offset / limit + 1);
-            response["pageSize"] = json!(limit);
-            Json(response).into_response()
-        }
-        Err(error) => emby_migration_error(&headers, error),
     }
+    .api_err(&headers)?;
+    response["page"] = json!(offset / limit + 1);
+    response["pageSize"] = json!(limit);
+    Ok(Json(response))
 }

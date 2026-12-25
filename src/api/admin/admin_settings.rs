@@ -51,257 +51,203 @@ fn registration_settings_response(settings: crate::storage::StoredRegistrationMo
 }
 
 async fn admin_get_registration_settings(
-    headers: HeaderMap,
+    _admin: AdminUser,
     State(state): State<ReadyAppState>,
-) -> Response {
-    if let Err(response) = require_admin(&headers, &state, false).await {
-        return *response;
-    }
-    let database = state.database();
-    match crate::application::settings::read_registration_mode(database).await {
-        Ok(settings) => registration_settings_response(settings),
-        Err(_) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
-    }
+) -> ApiResult {
+    let settings = crate::application::settings::read_registration_mode(state.database())
+        .await
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    Ok(registration_settings_response(settings))
 }
 
 async fn admin_update_registration_settings(
+    _admin: AdminCsrfUser,
     headers: HeaderMap,
     State(state): State<ReadyAppState>,
     payload: Result<Json<Value>, axum::extract::rejection::JsonRejection>,
-) -> Response {
-    if let Err(response) = require_admin(&headers, &state, true).await {
-        return *response;
-    }
-    let invalid = || {
-        api_error(
-            &headers,
-            StatusCode::BAD_REQUEST,
-            lux::ApiErrorCode::InvalidRequest,
-            "注册设置无效",
-        )
-        .into_response()
-    };
+) -> ApiResult {
+    let invalid = || ApiError::bad_request(&headers, "注册设置无效");
     let value = match payload {
         Ok(Json(value)) => value,
         Err(error) if error.status() == StatusCode::PAYLOAD_TOO_LARGE => {
-            return StatusCode::PAYLOAD_TOO_LARGE.into_response();
+            return Err(StatusCode::PAYLOAD_TOO_LARGE.into());
         }
-        Err(_) => return invalid(),
+        Err(_) => return Err(invalid()),
     };
     if value
         .as_object()
         .is_some_and(|fields| fields.values().any(Value::is_null))
     {
-        return invalid();
+        return Err(invalid());
     }
-    let Ok(request) = serde_json::from_value::<RegistrationSettingsPatch>(value) else {
-        return invalid();
-    };
+    let request =
+        serde_json::from_value::<RegistrationSettingsPatch>(value).map_err(|_| invalid())?;
     if request.version.is_some_and(|version| version < 0) {
-        return invalid();
+        return Err(invalid());
     }
     let database = state.database();
     let Some(mode) = request.registration_mode else {
-        return match crate::application::settings::read_registration_mode(database).await {
-            Ok(settings) => registration_settings_response(settings),
-            Err(_) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
-        };
+        let settings = crate::application::settings::read_registration_mode(database)
+            .await
+            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+        return Ok(registration_settings_response(settings));
     };
-    let Some(version) = request.version else {
-        return invalid();
-    };
+    let version = request.version.ok_or_else(invalid)?;
     use crate::application::settings::RegistrationModeError;
-    match crate::application::settings::update_registration_mode(database, &mode, version).await {
-        Ok(settings) => {
-            record_audit_event(
-                &state,
+    let settings = crate::application::settings::update_registration_mode(database, &mode, version)
+        .await
+        .map_err(|error| match error {
+            RegistrationModeError::InvalidMode => invalid(),
+            RegistrationModeError::Conflict => ApiError::new(
                 &headers,
-                "SETTINGS_UPDATED",
-                Some("registration_settings"),
-                None,
-                &json!({"registrationMode": settings.mode, "version": settings.version})
-                    .to_string(),
-            )
-            .await;
-            registration_settings_response(settings)
-        }
-        Err(RegistrationModeError::InvalidMode) => invalid(),
-        Err(RegistrationModeError::Conflict) => api_error(
-            &headers,
-            StatusCode::CONFLICT,
-            lux::ApiErrorCode::VersionConflict,
-            "注册设置已更新，请刷新后重试",
-        )
-        .into_response(),
-        Err(RegistrationModeError::Unavailable) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
-    }
+                StatusCode::CONFLICT,
+                lux::ApiErrorCode::VersionConflict,
+                "注册设置已更新，请刷新后重试",
+            ),
+            RegistrationModeError::Unavailable => StatusCode::SERVICE_UNAVAILABLE.into(),
+        })?;
+    record_audit_event(
+        &state,
+        &headers,
+        "SETTINGS_UPDATED",
+        Some("registration_settings"),
+        None,
+        &json!({"registrationMode": settings.mode, "version": settings.version}).to_string(),
+    )
+    .await;
+    Ok(registration_settings_response(settings))
 }
 
 pub(crate) async fn admin_get_mail_settings(
-    headers: HeaderMap,
+    _admin: AdminUser,
     State(state): State<ReadyAppState>,
-) -> Response {
-    if let Err(response) = require_admin(&headers, &state, false).await {
-        return *response;
-    }
-    let Some(config_dir) = state.config_dir.as_deref() else {
-        return StatusCode::SERVICE_UNAVAILABLE.into_response();
-    };
-    let settings = match crate::application::mail::read_mail_settings(config_dir).await {
-        Ok(settings) => settings,
-        Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
-    };
-    let credentials_configured =
-        match crate::application::mail::read_smtp_credentials(config_dir).await {
-            Ok(credentials) => credentials.is_some(),
-            Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
-        };
-    Json(json!({
+) -> JsonResult {
+    let config_dir = state
+        .config_dir
+        .as_deref()
+        .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+    let settings = crate::application::mail::read_mail_settings(config_dir)
+        .await
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    let credentials_configured = crate::application::mail::read_smtp_credentials(config_dir)
+        .await
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
+        .is_some();
+    Ok(Json(json!({
         "configured": settings.is_some(),
         "credentialsConfigured": credentials_configured,
         "settings": settings,
-    }))
-    .into_response()
+    })))
 }
 
 pub(crate) async fn admin_update_mail_settings(
+    _admin: AdminCsrfUser,
     headers: HeaderMap,
     State(state): State<ReadyAppState>,
     Json(settings): Json<crate::application::mail::MailSettings>,
-) -> Response {
-    if let Err(response) = require_admin(&headers, &state, true).await {
-        return *response;
-    }
+) -> ApiResult<StatusCode> {
     if settings.validate().is_err() {
-        return api_error(
-            &headers,
-            StatusCode::BAD_REQUEST,
-            lux::ApiErrorCode::InvalidRequest,
-            "SMTP 设置无效",
-        )
-        .into_response();
+        return Err(ApiError::bad_request(&headers, "SMTP 设置无效"));
     }
-    let Some(config_dir) = state.config_dir.as_deref() else {
-        return StatusCode::SERVICE_UNAVAILABLE.into_response();
-    };
-    match crate::application::mail::write_mail_settings(config_dir, Some(&settings)).await {
-        Ok(()) => StatusCode::NO_CONTENT.into_response(),
-        Err(error) if error.kind() == std::io::ErrorKind::InvalidInput => api_error(
-            &headers,
-            StatusCode::BAD_REQUEST,
-            lux::ApiErrorCode::InvalidRequest,
-            "SMTP 设置无效",
-        )
-        .into_response(),
-        Err(_) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
-    }
+    let config_dir = state
+        .config_dir
+        .as_deref()
+        .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+    crate::application::mail::write_mail_settings(config_dir, Some(&settings))
+        .await
+        .map_err(|error| {
+            if error.kind() == std::io::ErrorKind::InvalidInput {
+                ApiError::bad_request(&headers, "SMTP 设置无效")
+            } else {
+                StatusCode::SERVICE_UNAVAILABLE.into()
+            }
+        })?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 pub(crate) async fn admin_update_mail_credentials(
+    _admin: AdminCsrfUser,
     headers: HeaderMap,
     State(state): State<ReadyAppState>,
     Json(credentials): Json<crate::application::mail::SmtpCredentials>,
-) -> Response {
-    if let Err(response) = require_admin(&headers, &state, true).await {
-        return *response;
-    }
+) -> ApiResult<StatusCode> {
     if credentials.validate().is_err() {
-        return api_error(
-            &headers,
-            StatusCode::BAD_REQUEST,
-            lux::ApiErrorCode::InvalidRequest,
-            "SMTP 凭据无效",
-        )
-        .into_response();
+        return Err(ApiError::bad_request(&headers, "SMTP 凭据无效"));
     }
-    let Some(config_dir) = state.config_dir.as_deref() else {
-        return StatusCode::SERVICE_UNAVAILABLE.into_response();
-    };
-    match crate::application::mail::write_smtp_credentials(config_dir, Some(&credentials)).await {
-        Ok(()) => StatusCode::NO_CONTENT.into_response(),
-        Err(error) if error.kind() == std::io::ErrorKind::InvalidInput => api_error(
-            &headers,
-            StatusCode::BAD_REQUEST,
-            lux::ApiErrorCode::InvalidRequest,
-            "SMTP 凭据无效",
-        )
-        .into_response(),
-        Err(_) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
-    }
+    let config_dir = state
+        .config_dir
+        .as_deref()
+        .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+    crate::application::mail::write_smtp_credentials(config_dir, Some(&credentials))
+        .await
+        .map_err(|error| {
+            if error.kind() == std::io::ErrorKind::InvalidInput {
+                ApiError::bad_request(&headers, "SMTP 凭据无效")
+            } else {
+                StatusCode::SERVICE_UNAVAILABLE.into()
+            }
+        })?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 pub(crate) async fn admin_delete_mail_credentials(
-    headers: HeaderMap,
+    _admin: AdminCsrfUser,
     State(state): State<ReadyAppState>,
-) -> Response {
-    if let Err(response) = require_admin(&headers, &state, true).await {
-        return *response;
-    }
-    let Some(config_dir) = state.config_dir.as_deref() else {
-        return StatusCode::SERVICE_UNAVAILABLE.into_response();
-    };
-    match crate::application::mail::write_smtp_credentials(config_dir, None).await {
-        Ok(()) => StatusCode::NO_CONTENT.into_response(),
-        Err(_) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
-    }
+) -> ApiResult<StatusCode> {
+    let config_dir = state
+        .config_dir
+        .as_deref()
+        .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+    crate::application::mail::write_smtp_credentials(config_dir, None)
+        .await
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 pub(crate) async fn admin_test_mail_connection(
+    _admin: AdminCsrfUser,
     headers: HeaderMap,
     State(state): State<ReadyAppState>,
-) -> Response {
-    if let Err(response) = require_admin(&headers, &state, true).await {
-        return *response;
-    }
-    let Some(config_dir) = state.config_dir.as_deref() else {
-        return StatusCode::SERVICE_UNAVAILABLE.into_response();
-    };
-    match crate::application::mail::test_smtp_connection(config_dir).await {
-        Ok(()) => Json(json!({ "reachable": true })).into_response(),
-        Err(crate::application::mail::MailError::SettingsNotConfigured) => api_error(
-            &headers,
-            StatusCode::BAD_REQUEST,
-            lux::ApiErrorCode::InvalidRequest,
-            "请先保存 SMTP 设置",
-        )
-        .into_response(),
-        Err(crate::application::mail::MailError::SettingsRejected) => api_error(
-            &headers,
-            StatusCode::BAD_REQUEST,
-            lux::ApiErrorCode::InvalidRequest,
-            "SMTP 设置无效",
-        )
-        .into_response(),
-        Err(crate::application::mail::MailError::SettingsUnavailable)
-        | Err(crate::application::mail::MailError::CredentialsUnavailable) => {
-            StatusCode::SERVICE_UNAVAILABLE.into_response()
-        }
-        Err(crate::application::mail::MailError::CredentialsRejected) => api_error(
-            &headers,
-            StatusCode::SERVICE_UNAVAILABLE,
-            lux::ApiErrorCode::Internal,
-            "SMTP 配置暂时不可用",
-        )
-        .into_response(),
-        Err(crate::application::mail::MailError::ConnectionFailed)
-        | Err(crate::application::mail::MailError::TransportUnavailable) => api_error(
-            &headers,
-            StatusCode::BAD_GATEWAY,
-            lux::ApiErrorCode::Internal,
-            "SMTP 连接失败",
-        )
-        .into_response(),
-    }
+) -> JsonResult {
+    let config_dir = state
+        .config_dir
+        .as_deref()
+        .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+    crate::application::mail::test_smtp_connection(config_dir)
+        .await
+        .map_err(|error| match error {
+            crate::application::mail::MailError::SettingsNotConfigured => {
+                ApiError::bad_request(&headers, "请先保存 SMTP 设置")
+            }
+            crate::application::mail::MailError::SettingsRejected => {
+                ApiError::bad_request(&headers, "SMTP 设置无效")
+            }
+            crate::application::mail::MailError::SettingsUnavailable
+            | crate::application::mail::MailError::CredentialsUnavailable => {
+                StatusCode::SERVICE_UNAVAILABLE.into()
+            }
+            crate::application::mail::MailError::CredentialsRejected => ApiError::new(
+                &headers,
+                StatusCode::SERVICE_UNAVAILABLE,
+                lux::ApiErrorCode::Internal,
+                "SMTP 配置暂时不可用",
+            ),
+            crate::application::mail::MailError::ConnectionFailed
+            | crate::application::mail::MailError::TransportUnavailable => ApiError::new(
+                &headers,
+                StatusCode::BAD_GATEWAY,
+                lux::ApiErrorCode::Internal,
+                "SMTP 连接失败",
+            ),
+        })?;
+    Ok(Json(json!({ "reachable": true })))
 }
 
 /// Re-runs the hardware encoder self-test on demand.
 pub(crate) async fn admin_probe_transcoding(
-    headers: HeaderMap,
+    _admin: AdminCsrfUser,
     State(state): State<ReadyAppState>,
 ) -> Response {
-    if let Err(response) = require_admin(&headers, &state, true).await {
-        return *response;
-    }
     let service = state.web_playback();
     let status = service.refresh_hardware_status().await;
     Json(json!({
@@ -316,25 +262,18 @@ pub(crate) async fn admin_probe_transcoding(
 }
 
 pub(crate) async fn admin_settings(
-    headers: HeaderMap,
+    _admin: AdminUser,
     State(state): State<ReadyAppState>,
-) -> Response {
-    if let Err(response) = require_admin(&headers, &state, false).await {
-        return *response;
-    }
-    let database = state.database();
-    let settings = match crate::application::settings::read_admin_settings(
-        database,
+) -> JsonResult {
+    let settings = crate::application::settings::read_admin_settings(
+        state.database(),
         Some(state.plugins()),
         state.config_dir.as_deref(),
     )
     .await
-    {
-        Ok(settings) => settings,
-        Err(()) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
-    };
+    .map_err(|()| StatusCode::SERVICE_UNAVAILABLE)?;
     let status = Some(state.web_playback().hardware_status());
-    Json(admin_settings_json(&settings, status.as_ref())).into_response()
+    Ok(Json(admin_settings_json(&settings, status.as_ref())))
 }
 
 pub(crate) fn admin_settings_json(
@@ -398,35 +337,21 @@ pub(crate) struct NetworkProxyProbeResponse {
 }
 
 pub(crate) async fn admin_test_network_proxy(
+    _admin: AdminCsrfUser,
     headers: HeaderMap,
     State(state): State<ReadyAppState>,
     Json(request): Json<NetworkProxyTestRequest>,
-) -> Response {
-    if let Err(response) = require_admin(&headers, &state, true).await {
-        return *response;
-    }
-    let (proxy_source, diagnostics) = match crate::application::settings::test_admin_network_proxy(
+) -> JsonResult<NetworkProxyDiagnosticsResponse> {
+    let (proxy_source, diagnostics) = crate::application::settings::test_admin_network_proxy(
         state.config_dir.as_deref(),
         request.network_proxy_url,
     )
     .await
-    {
-        Ok(value) => value,
-        Err(()) => {
-            return api_error(
-                &headers,
-                StatusCode::BAD_REQUEST,
-                lux::ApiErrorCode::InvalidRequest,
-                "网络代理地址无效",
-            )
-            .into_response();
-        }
-    };
-    Json(network_proxy_diagnostics_response(
+    .map_err(|()| ApiError::bad_request(&headers, "网络代理地址无效"))?;
+    Ok(Json(network_proxy_diagnostics_response(
         proxy_source,
         diagnostics,
-    ))
-    .into_response()
+    )))
 }
 
 pub(crate) fn network_proxy_diagnostics_response(
@@ -477,85 +402,73 @@ pub(crate) struct UpdatePlaybackSettingsRequest {
 }
 
 pub(crate) async fn admin_get_api_key(
-    headers: HeaderMap,
+    _admin: AdminWebSession,
     State(state): State<ReadyAppState>,
-) -> Response {
-    if let Err(response) = require_admin_web_session(&headers, &state, false).await {
-        return *response;
-    }
-    let service = state.admin_api_key();
-    match service.current().await {
-        Ok(api_key) => Json(json!({
-            "configured": api_key.is_some(),
-            "apiKey": api_key,
-        }))
-        .into_response(),
-        Err(_) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
-    }
+) -> JsonResult {
+    let api_key = state
+        .admin_api_key()
+        .current()
+        .await
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    Ok(Json(json!({
+        "configured": api_key.is_some(),
+        "apiKey": api_key,
+    })))
 }
 
 pub(crate) async fn admin_rotate_api_key(
+    _admin: AdminWebSessionCsrf,
     headers: HeaderMap,
     State(state): State<ReadyAppState>,
-) -> Response {
-    if let Err(response) = require_admin_web_session(&headers, &state, true).await {
-        return *response;
-    }
-    let service = state.admin_api_key();
-    match service.rotate().await {
-        Ok(api_key) => {
-            record_audit_event(
-                &state,
-                &headers,
-                "ADMIN_API_KEY_ROTATED",
-                Some("admin_api_key"),
-                None,
-                "{}",
-            )
-            .await;
-            Json(json!({
-                "configured": true,
-                "apiKey": api_key,
-            }))
-            .into_response()
-        }
-        Err(_) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
-    }
+) -> JsonResult {
+    let api_key = state
+        .admin_api_key()
+        .rotate()
+        .await
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    record_audit_event(
+        &state,
+        &headers,
+        "ADMIN_API_KEY_ROTATED",
+        Some("admin_api_key"),
+        None,
+        "{}",
+    )
+    .await;
+    Ok(Json(json!({
+        "configured": true,
+        "apiKey": api_key,
+    })))
 }
 
 pub(crate) async fn admin_revoke_api_key(
+    _admin: AdminWebSessionCsrf,
     headers: HeaderMap,
     State(state): State<ReadyAppState>,
-) -> Response {
-    if let Err(response) = require_admin_web_session(&headers, &state, true).await {
-        return *response;
-    }
-    let service = state.admin_api_key();
-    match service.revoke().await {
-        Ok(()) => {
-            record_audit_event(
-                &state,
-                &headers,
-                "ADMIN_API_KEY_REVOKED",
-                Some("admin_api_key"),
-                None,
-                "{}",
-            )
-            .await;
-            StatusCode::NO_CONTENT.into_response()
-        }
-        Err(_) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
-    }
+) -> ApiResult<StatusCode> {
+    state
+        .admin_api_key()
+        .revoke()
+        .await
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    record_audit_event(
+        &state,
+        &headers,
+        "ADMIN_API_KEY_REVOKED",
+        Some("admin_api_key"),
+        None,
+        "{}",
+    )
+    .await;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 pub(crate) async fn admin_update_settings(
+    _admin: AdminCsrfUser,
     headers: HeaderMap,
     State(state): State<ReadyAppState>,
     Json(request): Json<UpdatePlaybackSettingsRequest>,
-) -> Response {
-    if let Err(response) = require_admin(&headers, &state, true).await {
-        return *response;
-    }
+) -> JsonResult {
     let database = state.database();
     let network_proxy = match request.extra.get("networkProxyUrl") {
         None => crate::application::settings::NetworkProxyChange::Unchanged,
@@ -565,7 +478,7 @@ pub(crate) async fn admin_update_settings(
         }
         Some(_) => crate::application::settings::NetworkProxyChange::Invalid,
     };
-    let settings = match crate::application::settings::update_admin_settings(
+    let settings = crate::application::settings::update_admin_settings(
         database,
         Some(state.home()),
         Some(state.plugins()),
@@ -586,108 +499,44 @@ pub(crate) async fn admin_update_settings(
         },
     )
     .await
-    {
-        Ok(settings) => settings,
-        Err(crate::application::settings::AdminSettingsError::Unavailable) => {
-            return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    .map_err(|error| {
+        use crate::application::settings::AdminSettingsError;
+        match error {
+            AdminSettingsError::Unavailable => StatusCode::SERVICE_UNAVAILABLE.into(),
+            AdminSettingsError::InvalidLoginBackgroundSource => {
+                ApiError::bad_request(&headers, "登录页背景来源无效")
+            }
+            AdminSettingsError::LoginBackgroundPluginUnavailable => {
+                ApiError::bad_request(&headers, "登录页背景插件不可用")
+            }
+            AdminSettingsError::InvalidServerName => StatusCode::BAD_REQUEST.into(),
+            AdminSettingsError::InvalidGlobalSettings => {
+                ApiError::bad_request(&headers, "全局媒体策略无效")
+            }
+            AdminSettingsError::InvalidUserDeletionGraceDays => {
+                ApiError::bad_request(&headers, "用户删除保留期限必须在 1 到 3650 天之间")
+            }
+            AdminSettingsError::InvalidUserActivityRetentionDays => {
+                ApiError::bad_request(&headers, "用户活动记录保留期限必须在 1 到 3650 天之间")
+            }
+            AdminSettingsError::InvalidTrustedProxyCidrs => {
+                ApiError::bad_request(&headers, "可信代理网段无效")
+            }
+            AdminSettingsError::InvalidNewUserPermissions => {
+                ApiError::bad_request(&headers, "新用户权限设置无效")
+            }
+            AdminSettingsError::InvalidTranscodingSettings => {
+                ApiError::bad_request(&headers, "服务端转码设置无效")
+            }
+            AdminSettingsError::InvalidNetworkProxy => {
+                ApiError::bad_request(&headers, "网络代理地址无效")
+            }
+            AdminSettingsError::PluginServiceUnavailable => {
+                ApiError::service_unavailable(&headers, "服务尚未就绪")
+            }
+            AdminSettingsError::Plugin(error) => ApiError::from(plugin_error(&headers, error)),
         }
-        Err(crate::application::settings::AdminSettingsError::InvalidLoginBackgroundSource) => {
-            return api_error(
-                &headers,
-                StatusCode::BAD_REQUEST,
-                lux::ApiErrorCode::InvalidRequest,
-                "登录页背景来源无效",
-            )
-            .into_response();
-        }
-        Err(crate::application::settings::AdminSettingsError::LoginBackgroundPluginUnavailable) => {
-            return api_error(
-                &headers,
-                StatusCode::BAD_REQUEST,
-                lux::ApiErrorCode::InvalidRequest,
-                "登录页背景插件不可用",
-            )
-            .into_response();
-        }
-        Err(crate::application::settings::AdminSettingsError::InvalidServerName) => {
-            return StatusCode::BAD_REQUEST.into_response();
-        }
-        Err(crate::application::settings::AdminSettingsError::InvalidGlobalSettings) => {
-            return api_error(
-                &headers,
-                StatusCode::BAD_REQUEST,
-                lux::ApiErrorCode::InvalidRequest,
-                "全局媒体策略无效",
-            )
-            .into_response();
-        }
-        Err(crate::application::settings::AdminSettingsError::InvalidUserDeletionGraceDays) => {
-            return api_error(
-                &headers,
-                StatusCode::BAD_REQUEST,
-                lux::ApiErrorCode::InvalidRequest,
-                "用户删除保留期限必须在 1 到 3650 天之间",
-            )
-            .into_response();
-        }
-        Err(crate::application::settings::AdminSettingsError::InvalidUserActivityRetentionDays) => {
-            return api_error(
-                &headers,
-                StatusCode::BAD_REQUEST,
-                lux::ApiErrorCode::InvalidRequest,
-                "用户活动记录保留期限必须在 1 到 3650 天之间",
-            )
-            .into_response();
-        }
-        Err(crate::application::settings::AdminSettingsError::InvalidTrustedProxyCidrs) => {
-            return api_error(
-                &headers,
-                StatusCode::BAD_REQUEST,
-                lux::ApiErrorCode::InvalidRequest,
-                "可信代理网段无效",
-            )
-            .into_response();
-        }
-        Err(crate::application::settings::AdminSettingsError::InvalidNewUserPermissions) => {
-            return api_error(
-                &headers,
-                StatusCode::BAD_REQUEST,
-                lux::ApiErrorCode::InvalidRequest,
-                "新用户权限设置无效",
-            )
-            .into_response();
-        }
-        Err(crate::application::settings::AdminSettingsError::InvalidTranscodingSettings) => {
-            return api_error(
-                &headers,
-                StatusCode::BAD_REQUEST,
-                lux::ApiErrorCode::InvalidRequest,
-                "服务端转码设置无效",
-            )
-            .into_response();
-        }
-        Err(crate::application::settings::AdminSettingsError::InvalidNetworkProxy) => {
-            return api_error(
-                &headers,
-                StatusCode::BAD_REQUEST,
-                lux::ApiErrorCode::InvalidRequest,
-                "网络代理地址无效",
-            )
-            .into_response();
-        }
-        Err(crate::application::settings::AdminSettingsError::PluginServiceUnavailable) => {
-            return api_error(
-                &headers,
-                StatusCode::SERVICE_UNAVAILABLE,
-                lux::ApiErrorCode::DatabaseUnavailable,
-                "服务尚未就绪",
-            )
-            .into_response();
-        }
-        Err(crate::application::settings::AdminSettingsError::Plugin(error)) => {
-            return plugin_error(&headers, error);
-        }
-    };
+    })?;
     {
         let variants = state.image_variants();
         variants.apply_settings(settings.media_strategy.images.variant_cache.clone());
@@ -707,5 +556,8 @@ pub(crate) async fn admin_update_settings(
         &format!(r#"{{"resumePlayedPercent":{},"resumeMinTicks":{},"forceAdminLibraryOrder":{},"userDeletionGraceDays":{},"userActivityRetentionDays":{},"loginBackgroundSource":"{}","transcodingEnabled":{},"transcodingPreset":"{}"}}"#, settings.resume_played_percent, settings.resume_min_ticks, settings.force_admin_library_order, settings.user_deletion_grace_days, settings.user_activity_retention_days, settings.login_background_source, settings.transcoding.enabled, settings.transcoding.software_preset),
     )
     .await;
-    Json(admin_settings_json(&settings, hardware_status.as_ref())).into_response()
+    Ok(Json(admin_settings_json(
+        &settings,
+        hardware_status.as_ref(),
+    )))
 }
