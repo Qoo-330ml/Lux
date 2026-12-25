@@ -617,18 +617,7 @@ impl MetadataEnricher {
         #[cfg(test)]
         let mut identity_conflict_gate = None;
         if let Some(current) = current.as_ref() {
-            let mut state = MetadataState::from_persisted(
-                NfoMetadata {
-                    title: Some(current.title.clone()),
-                    original_title: current.original_title.clone(),
-                    overview: current.overview.clone(),
-                    production_year: current
-                        .production_year
-                        .and_then(|year| i32::try_from(year).ok()),
-                },
-                current.provenance_json.as_deref(),
-                current.locked_fields_json.as_deref(),
-            );
+            let mut state = MetadataState::from_stored(current);
             state.apply_automatic(&MetadataCandidate {
                 source: MetadataSource::LocalNfo,
                 metadata: projection.metadata.clone(),
@@ -797,18 +786,7 @@ impl MetadataEnricher {
         if let Some(fingerprint) = fingerprint.as_deref()
             && let Some(current) = current.as_ref()
         {
-            let mut state = MetadataState::from_persisted(
-                NfoMetadata {
-                    title: Some(current.title.clone()),
-                    original_title: current.original_title.clone(),
-                    overview: current.overview.clone(),
-                    production_year: current
-                        .production_year
-                        .and_then(|year| i32::try_from(year).ok()),
-                },
-                current.provenance_json.as_deref(),
-                current.locked_fields_json.as_deref(),
-            );
+            let mut state = MetadataState::from_stored(current);
             state.apply_automatic(&MetadataCandidate {
                 source: MetadataSource::LocalNfo,
                 metadata: projection.metadata,

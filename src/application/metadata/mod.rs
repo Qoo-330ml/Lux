@@ -283,6 +283,44 @@ pub(crate) fn insert_normalized_provider_id_if_missing(
     true
 }
 
+/// Inserts `provider -> provider_id` under its trimmed lowercase key, removing any existing
+/// case-insensitive entry so authoritative candidate IDs replace stale values cleanly.
+pub(crate) fn replace_normalized_provider_id(
+    provider_ids: &mut BTreeMap<String, String>,
+    provider: &str,
+    provider_id: &str,
+) {
+    let provider = provider.trim().to_ascii_lowercase();
+    let provider_id = provider_id.trim();
+    if provider.is_empty() || provider_id.is_empty() {
+        return;
+    }
+    provider_ids.retain(|existing, _| !existing.trim().eq_ignore_ascii_case(&provider));
+    provider_ids.insert(provider, provider_id.to_owned());
+}
+
+pub(crate) fn merge_normalized_provider_ids_if_missing(
+    target: &mut BTreeMap<String, String>,
+    incoming: &BTreeMap<String, String>,
+) -> bool {
+    let mut changed = false;
+    for (provider, provider_id) in normalize_provider_ids(incoming) {
+        if insert_normalized_provider_id_if_missing(target, &provider, &provider_id) {
+            changed = true;
+        }
+    }
+    changed
+}
+
+pub(crate) fn merge_normalized_provider_ids_replacing(
+    target: &mut BTreeMap<String, String>,
+    incoming: &BTreeMap<String, String>,
+) {
+    for (provider, provider_id) in normalize_provider_ids(incoming) {
+        replace_normalized_provider_id(target, &provider, &provider_id);
+    }
+}
+
 fn merged_provider_ids_json(
     current_json: Option<&str>,
     incoming: &BTreeMap<String, String>,
@@ -298,10 +336,8 @@ fn merged_provider_ids_json(
         || raw_current
             .iter()
             .any(|(key, value)| key.trim().is_empty() || value.trim().is_empty());
-    for (provider, provider_id) in incoming {
-        if insert_normalized_provider_id_if_missing(&mut merged, provider, provider_id) {
-            changed = true;
-        }
+    if merge_normalized_provider_ids_if_missing(&mut merged, incoming) {
+        changed = true;
     }
     changed
         .then(|| serde_json::to_string(&merged).ok())
@@ -357,20 +393,23 @@ fn path_authoritative_provider_ids(
     media_path: Option<&Path>,
 ) -> BTreeMap<String, String> {
     let mut ids = BTreeMap::new();
+    let mut collect_from_name =
+        |name: &str, kind: crate::application::media_matching::MediaKind| {
+            if let Some(parsed) = crate::application::media_matching::parse_media_name(name, kind) {
+                merge_normalized_provider_ids_if_missing(&mut ids, &parsed.provider_ids);
+            }
+        };
     match item_type {
         "SERIES" => {
             if let Some(folder_name) = nfo_path
                 .parent()
                 .and_then(|parent| parent.file_name())
                 .and_then(|name| name.to_str())
-                && let Some(parsed) = crate::application::media_matching::parse_media_name(
+            {
+                collect_from_name(
                     folder_name,
                     crate::application::media_matching::MediaKind::Series,
-                )
-            {
-                for (provider, id) in normalize_provider_ids(&parsed.provider_ids) {
-                    insert_normalized_provider_id_if_missing(&mut ids, &provider, &id);
-                }
+                );
             }
         }
         "MOVIE" => {
@@ -378,40 +417,30 @@ fn path_authoritative_provider_ids(
                 .file_name()
                 .and_then(|name| name.to_str())
                 .filter(|name| !name.eq_ignore_ascii_case("movie.nfo"));
-            if let Some(file_name) = nfo_file_name
-                && let Some(parsed) = crate::application::media_matching::parse_media_name(
+            if let Some(file_name) = nfo_file_name {
+                collect_from_name(
                     file_name,
                     crate::application::media_matching::MediaKind::Movie,
-                )
-            {
-                for (provider, id) in normalize_provider_ids(&parsed.provider_ids) {
-                    insert_normalized_provider_id_if_missing(&mut ids, &provider, &id);
-                }
+                );
             }
             if let Some(file_name) = media_path
                 .and_then(|path| path.file_name())
                 .and_then(|name| name.to_str())
-                && let Some(parsed) = crate::application::media_matching::parse_media_name(
+            {
+                collect_from_name(
                     file_name,
                     crate::application::media_matching::MediaKind::Movie,
-                )
-            {
-                for (provider, id) in normalize_provider_ids(&parsed.provider_ids) {
-                    insert_normalized_provider_id_if_missing(&mut ids, &provider, &id);
-                }
+                );
             }
             if let Some(folder_name) = nfo_path
                 .parent()
                 .and_then(|parent| parent.file_name())
                 .and_then(|name| name.to_str())
-                && let Some(parsed) = crate::application::media_matching::parse_media_name(
+            {
+                collect_from_name(
                     folder_name,
                     crate::application::media_matching::MediaKind::Movie,
-                )
-            {
-                for (provider, id) in normalize_provider_ids(&parsed.provider_ids) {
-                    insert_normalized_provider_id_if_missing(&mut ids, &provider, &id);
-                }
+                );
             }
         }
         _ => {}
@@ -429,10 +458,10 @@ fn authoritative_provider_ids_for_nfo(
     } else {
         BTreeMap::new()
     };
-    for (provider, id) in path_authoritative_provider_ids(&current.item_type, nfo_path, media_path)
-    {
-        insert_normalized_provider_id_if_missing(&mut authoritative, &provider, &id);
-    }
+    merge_normalized_provider_ids_if_missing(
+        &mut authoritative,
+        &path_authoritative_provider_ids(&current.item_type, nfo_path, media_path),
+    );
     (!authoritative.is_empty()).then_some(authoritative)
 }
 
@@ -441,9 +470,7 @@ fn provider_ids_for_nfo_collection_reference(
     incoming: &BTreeMap<String, String>,
 ) -> BTreeMap<String, String> {
     let mut provider_ids = parse_normalized_provider_ids_json(current_json);
-    for (provider, provider_id) in incoming {
-        insert_normalized_provider_id_if_missing(&mut provider_ids, provider, provider_id);
-    }
+    merge_normalized_provider_ids_if_missing(&mut provider_ids, incoming);
     provider_ids
 }
 
@@ -516,6 +543,15 @@ pub enum MetadataField {
     ProductionYear,
 }
 
+impl MetadataField {
+    pub(crate) const ALL: [Self; 4] = [
+        Self::Title,
+        Self::OriginalTitle,
+        Self::Overview,
+        Self::ProductionYear,
+    ];
+}
+
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum MetadataSource {
@@ -551,17 +587,27 @@ pub struct MetadataState {
 }
 
 impl MetadataState {
+    pub(crate) fn from_stored(current: &StoredMediaMetadata) -> Self {
+        Self::from_persisted(
+            NfoMetadata {
+                title: Some(current.title.clone()),
+                original_title: current.original_title.clone(),
+                overview: current.overview.clone(),
+                production_year: current
+                    .production_year
+                    .and_then(|year| i32::try_from(year).ok()),
+            },
+            current.provenance_json.as_deref(),
+            current.locked_fields_json.as_deref(),
+        )
+    }
+
     pub fn from_metadata(metadata: NfoMetadata) -> Self {
         let mut state = Self {
             metadata,
             ..Self::default()
         };
-        for field in [
-            MetadataField::Title,
-            MetadataField::OriginalTitle,
-            MetadataField::Overview,
-            MetadataField::ProductionYear,
-        ] {
+        for field in MetadataField::ALL {
             if state.has_value(field) {
                 state.provenance.insert(field, MetadataSource::Fallback);
             }
@@ -586,12 +632,7 @@ impl MetadataState {
                     .cloned()
                     .and_then(|value| serde_json::from_value::<MetadataSource>(value).ok());
                 if let Some(source) = legacy_source {
-                    for field in [
-                        MetadataField::Title,
-                        MetadataField::OriginalTitle,
-                        MetadataField::Overview,
-                        MetadataField::ProductionYear,
-                    ] {
+                    for field in MetadataField::ALL {
                         if state.has_value(field) {
                             state.provenance.insert(field, source);
                         }
@@ -615,12 +656,7 @@ impl MetadataState {
     }
 
     pub fn apply_automatic(&mut self, candidate: &MetadataCandidate) {
-        for field in [
-            MetadataField::Title,
-            MetadataField::OriginalTitle,
-            MetadataField::Overview,
-            MetadataField::ProductionYear,
-        ] {
+        for field in MetadataField::ALL {
             if self.locked_fields.contains(&field) {
                 continue;
             }
@@ -653,12 +689,7 @@ impl MetadataState {
     }
 
     pub fn apply_fill_missing(&mut self, candidate: &MetadataCandidate) {
-        for field in [
-            MetadataField::Title,
-            MetadataField::OriginalTitle,
-            MetadataField::Overview,
-            MetadataField::ProductionYear,
-        ] {
+        for field in MetadataField::ALL {
             if self.locked_fields.contains(&field) {
                 continue;
             }
@@ -667,12 +698,7 @@ impl MetadataState {
     }
 
     pub fn apply_refresh_unlocked(&mut self, candidate: &MetadataCandidate) {
-        for field in [
-            MetadataField::Title,
-            MetadataField::OriginalTitle,
-            MetadataField::Overview,
-            MetadataField::ProductionYear,
-        ] {
+        for field in MetadataField::ALL {
             if self.locked_fields.contains(&field) {
                 continue;
             }
@@ -998,8 +1024,7 @@ fn extrafanart_local_images(paths: &[PathBuf], resource_directory: &Path) -> Vec
 }
 
 fn image_type_for_media(path: &Path, media_stem: &str) -> Option<ImageType> {
-    let extension = path.extension()?.to_str()?.to_ascii_lowercase();
-    if !matches!(extension.as_str(), "jpg" | "jpeg" | "png" | "webp") {
+    if !is_supported_local_image_path(path) {
         return None;
     }
     let stem = path.file_stem()?.to_str()?;
@@ -2203,13 +2228,7 @@ async fn find_episode_nfo_with_cache(
 fn find_series_images(paths: &[PathBuf], season_number: Option<i64>) -> Vec<LocalImage> {
     let mut images = Vec::new();
     for path in paths {
-        let Some(extension) = path.extension().and_then(|value| value.to_str()) else {
-            continue;
-        };
-        if !matches!(
-            extension.to_ascii_lowercase().as_str(),
-            "jpg" | "jpeg" | "png" | "webp"
-        ) {
+        if !is_supported_local_image_path(path) {
             continue;
         }
         let Some(stem) = path.file_stem().and_then(|value| value.to_str()) else {
@@ -2297,13 +2316,7 @@ fn find_episode_images(paths: &[PathBuf], media_path: &Path) -> Vec<LocalImage> 
     let prefix = format!("{}-", episode_stem.to_ascii_lowercase());
     let mut images = Vec::new();
     for path in paths {
-        let Some(extension) = path.extension().and_then(|value| value.to_str()) else {
-            continue;
-        };
-        if !matches!(
-            extension.to_ascii_lowercase().as_str(),
-            "jpg" | "jpeg" | "png" | "webp"
-        ) {
+        if !is_supported_local_image_path(path) {
             continue;
         }
         let Some(stem) = path.file_stem().and_then(|value| value.to_str()) else {
@@ -2313,40 +2326,8 @@ fn find_episode_images(paths: &[PathBuf], media_path: &Path) -> Vec<LocalImage> 
         let Some(suffix) = stem.strip_prefix(&prefix) else {
             continue;
         };
-        let image_type = match suffix {
-            value if matches_indexed_stem(value, "poster") => ImageType::Poster,
-            value
-                if matches_indexed_stem(value, "fanart")
-                    || matches_indexed_stem(value, "backdrop") =>
-            {
-                ImageType::Fanart
-            }
-            value
-                if matches_indexed_stem(value, "thumb")
-                    || matches_indexed_stem(value, "thumbnail") =>
-            {
-                ImageType::Thumb
-            }
-            value
-                if matches_indexed_stem(value, "logo")
-                    || matches_indexed_stem(value, "clearlogo") =>
-            {
-                ImageType::Logo
-            }
-            value if matches_indexed_stem(value, "banner") => ImageType::Banner,
-            value
-                if matches_indexed_stem(value, "disc")
-                    || matches_indexed_stem(value, "discart") =>
-            {
-                ImageType::Disc
-            }
-            value
-                if matches_indexed_stem(value, "art") || matches_indexed_stem(value, "artwork") =>
-            {
-                ImageType::Art
-            }
-            value if matches_indexed_stem(value, "wallpaper") => ImageType::Wallpaper,
-            _ => continue,
+        let Some(image_type) = image_type_for_stem(suffix) else {
+            continue;
         };
         if image_type != ImageType::Fanart {
             if let Some(existing) = images
@@ -2515,7 +2496,9 @@ mod nfo_path_selection_tests {
 }
 
 mod enricher;
-#[allow(unused_imports)]
-use enricher::*;
+use enricher::{
+    local_nfo_defaults_missing, local_nfo_premiere_date, next_local_image_index,
+    prepare_local_image, prepare_scan_local_movie_image_batch_item,
+};
 #[cfg(test)]
 mod metadata_tests;

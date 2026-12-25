@@ -137,53 +137,14 @@ pub(in crate::application::metadata) async fn prepare_local_image_batch_item(
                 }))
         })
         .collect::<Vec<_>>();
-    let prepared = prepare_local_images(images, background_cpu_budgeted).await;
-    let mut assigned_indexes = BTreeMap::<&'static str, BTreeSet<i64>>::new();
-    let mut records = Vec::new();
-    let mut skipped_image_count = 0;
-    for result in prepared {
-        let prepared = match result {
-            Ok(prepared) => prepared,
-            Err(error) => {
-                tracing::warn!(
-                    item_id,
-                    path = %error.path.display(),
-                    error = %error.error,
-                    "local series image could not be read; skipping image"
-                );
-                skipped_image_count += 1;
-                continue;
-            }
-        };
-        let image_index = next_local_image_index(
-            prepared.image.image_type,
-            &prepared.image.path,
-            indexed_images,
-            &mut assigned_indexes,
-        );
-        records.push(ItemImageInsert {
-            image_type: prepared.image.image_type.as_str().to_owned(),
-            image_index,
-            local_path: prepared.image.path.to_string_lossy().into_owned(),
-            file_size: prepared.file_size,
-            width: prepared.dimensions.map(|(width, _)| width),
-            height: prepared.dimensions.map(|(_, height)| height),
-            content_tag: prepared.content_tag,
-            source: "LOCAL".to_owned(),
-            source_url: None,
-        });
-    }
-    let clear_poster_fallback = records
-        .iter()
-        .any(|image| image.image_type == "POSTER" || image.image_type == "THUMB");
-    PreparedItemImageBatch {
-        insert: ItemImageBatchInsert {
-            item_id: item_id.to_owned(),
-            images: records,
-            clear_poster_fallback,
-        },
-        skipped_image_count,
-    }
+    build_prepared_local_image_batch(
+        item_id,
+        images,
+        indexed_images,
+        background_cpu_budgeted,
+        "local series image could not be read; skipping image",
+    )
+    .await
 }
 
 pub(in crate::application::metadata) async fn prepare_scan_local_movie_image_batch_item(
@@ -230,6 +191,24 @@ pub(in crate::application::metadata) async fn prepare_scan_local_movie_image_bat
         };
     images.extend(extrafanart_local_images(&image_paths, resource_directory));
     images.sort_by(|left, right| left.path.cmp(&right.path));
+    let prepared = build_prepared_local_image_batch(
+        &source.item_id,
+        images,
+        indexed_images,
+        background_cpu_budgeted,
+        "local movie image could not be read; skipping image",
+    )
+    .await;
+    Some((prepared.insert, prepared.skipped_image_count))
+}
+
+async fn build_prepared_local_image_batch(
+    item_id: &str,
+    images: Vec<LocalImage>,
+    indexed_images: &[StoredItemImage],
+    background_cpu_budgeted: bool,
+    read_error_message: &'static str,
+) -> PreparedItemImageBatch {
     let prepared = prepare_local_images(images, background_cpu_budgeted).await;
     let mut assigned_indexes = BTreeMap::<&'static str, BTreeSet<i64>>::new();
     let mut records = Vec::new();
@@ -239,10 +218,10 @@ pub(in crate::application::metadata) async fn prepare_scan_local_movie_image_bat
             Ok(prepared) => prepared,
             Err(error) => {
                 tracing::warn!(
-                    item_id = %source.item_id,
+                    item_id,
                     path = %error.path.display(),
                     error = %error.error,
-                    "local movie image could not be read; skipping image"
+                    "{read_error_message}"
                 );
                 skipped_image_count += 1;
                 continue;
@@ -269,14 +248,14 @@ pub(in crate::application::metadata) async fn prepare_scan_local_movie_image_bat
     let clear_poster_fallback = records
         .iter()
         .any(|image| image.image_type == "POSTER" || image.image_type == "THUMB");
-    Some((
-        ItemImageBatchInsert {
-            item_id: source.item_id.clone(),
+    PreparedItemImageBatch {
+        insert: ItemImageBatchInsert {
+            item_id: item_id.to_owned(),
             images: records,
             clear_poster_fallback,
         },
         skipped_image_count,
-    ))
+    }
 }
 
 /// Picks the image index one local image registers under.

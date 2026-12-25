@@ -413,11 +413,8 @@ impl MetadataSelectionService {
             .enabled_types()
             .filter(|image_type| matches!(*image_type, "POSTER" | "THUMB"))
         {
-            if let Some(index) = SCRAPER_IMAGE_TYPES
-                .iter()
-                .position(|candidate| *candidate == image_type)
-            {
-                thumbnail_mask |= 1_u16 << index;
+            if let Some(bit) = image_type_bit(image_type) {
+                thumbnail_mask |= bit;
             }
         }
         request_plan.actual_missing_image_mask & thumbnail_mask != 0
@@ -910,9 +907,10 @@ impl MetadataSelectionService {
             });
         }
         if options.supplemental || options.preserve_identity {
-            for (provider, provider_id) in &movie_nfo.provider_ids {
-                insert_provider_id_if_missing(&mut provider_ids, provider, provider_id);
-            }
+            crate::application::metadata::merge_normalized_provider_ids_if_missing(
+                &mut provider_ids,
+                &movie_nfo.provider_ids,
+            );
             insert_provider_id_if_missing(
                 &mut provider_ids,
                 &candidate.provider,
@@ -923,9 +921,10 @@ impl MetadataSelectionService {
             // provider ids that came from a sidecar NFO with the same provider namespace instead
             // of keeping both: a leftover IMDb/TVDB id from another film would otherwise feed the
             // automatic merge with a false identity key.
-            for (provider, provider_id) in &movie_nfo.provider_ids {
-                replace_provider_id_with_candidate(&mut provider_ids, provider, provider_id);
-            }
+            crate::application::metadata::merge_normalized_provider_ids_replacing(
+                &mut provider_ids,
+                &movie_nfo.provider_ids,
+            );
             replace_provider_id_with_candidate(
                 &mut provider_ids,
                 &candidate.provider,
@@ -1178,12 +1177,12 @@ impl MetadataSelectionService {
         if !self.images.has_local_writeback_directory(item_id).await? {
             return Ok(Vec::new());
         }
-        let item_permits = Arc::new(Semaphore::new(IMAGE_ITEM_CONCURRENCY));
-        let mut tasks = JoinSet::new();
+        let mut tasks = BoundedTaskPool::new(IMAGE_ITEM_CONCURRENCY);
+        let mut image_types = Vec::new();
         for (index, (image_type, urls, image_index)) in specs.into_iter().enumerate() {
-            let permit = item_permits.clone().acquire_owned().await.map_err(|_| {
-                MetadataSelectionError::InvalidCandidate("image semaphore closed".to_owned())
-            })?;
+            while let Some(result) = tasks.wait_for_slot().await {
+                collect_selected_image_task(result, &mut image_types)?;
+            }
             let images = self.images.clone();
             let item_id = item_id.to_owned();
             let source = source.to_owned();
@@ -1191,7 +1190,6 @@ impl MetadataSelectionService {
                 .type_policy_for_item_type(item_type, image_type)
                 .overwrite;
             tasks.spawn(async move {
-                let _permit = permit;
                 if matches!(overwrite, ArtworkOverwrite::Keep) {
                     match images.has_local_image(&item_id, image_type).await {
                         Ok(true) => return Ok(None),
@@ -1258,15 +1256,8 @@ impl MetadataSelectionService {
                 Ok(None)
             });
         }
-        let mut image_types = Vec::new();
         while let Some(result) = tasks.join_next().await {
-            match result.map_err(|_| {
-                MetadataSelectionError::InvalidCandidate("image task failed".to_owned())
-            })? {
-                Ok(Some(image_type)) => image_types.push(image_type),
-                Ok(None) => {}
-                Err(error) => return Err(MetadataSelectionError::Image(error)),
-            }
+            collect_selected_image_task(result, &mut image_types)?;
         }
         image_types.sort_unstable_by_key(|(index, _)| *index);
         let mut result = Vec::new();
@@ -1526,10 +1517,27 @@ pub(super) fn merge_supplemental_movie_nfo(
             candidate.actors = fill_missing_actor_values(&existing.actors, &candidate.actors);
         }
     }
-    for (provider, id) in &details.provider_ids {
-        insert_provider_id_if_missing(&mut candidate.provider_ids, provider, id);
-    }
+    crate::application::metadata::merge_normalized_provider_ids_if_missing(
+        &mut candidate.provider_ids,
+        &details.provider_ids,
+    );
     false
+}
+
+type SelectedImageWriteOutcome = Result<Option<(usize, &'static str)>, ImageWriteError>;
+
+fn collect_selected_image_task(
+    result: Result<SelectedImageWriteOutcome, tokio::task::JoinError>,
+    image_types: &mut Vec<(usize, &'static str)>,
+) -> Result<(), MetadataSelectionError> {
+    match result
+        .map_err(|_| MetadataSelectionError::InvalidCandidate("image task failed".to_owned()))?
+    {
+        Ok(Some(image_type)) => image_types.push(image_type),
+        Ok(None) => {}
+        Err(error) => return Err(MetadataSelectionError::Image(error)),
+    }
+    Ok(())
 }
 
 pub(super) fn selected_nfo_details(
@@ -1933,18 +1941,7 @@ pub(super) fn fill_missing_fields(item_type: &str) -> Option<&'static [MetadataF
 }
 
 pub(super) fn metadata_state(current: &StoredMediaMetadata) -> MetadataState {
-    MetadataState::from_persisted(
-        NfoMetadata {
-            title: Some(current.title.clone()),
-            original_title: current.original_title.clone(),
-            overview: current.overview.clone(),
-            production_year: current
-                .production_year
-                .and_then(|year| i32::try_from(year).ok()),
-        },
-        current.provenance_json.as_deref(),
-        current.locked_fields_json.as_deref(),
-    )
+    MetadataState::from_stored(current)
 }
 
 pub(super) fn fill_missing_scalar_values_complete(current: &StoredMediaMetadata) -> bool {
@@ -2076,17 +2073,6 @@ pub(super) struct CandidatePayload {
     pub(super) actors: Vec<ActorCredit>,
 }
 
-pub(crate) const IMAGE_TYPE_KEYS: [&str; 8] = [
-    "POSTER",
-    "FANART",
-    "LOGO",
-    "THUMB",
-    "BANNER",
-    "DISC",
-    "ART",
-    "WALLPAPER",
-];
-
 /// Maps the persisted settings key (camelCase artwork name) to the internal
 /// image type stored in `item_images`.
 pub(super) fn image_type_index_from_settings_key(key: &str) -> Option<usize> {
@@ -2102,31 +2088,4 @@ pub(super) fn image_type_index_from_settings_key(key: &str) -> Option<usize> {
         _ => return None,
     };
     image_type_index(image_type)
-}
-
-pub(super) const fn image_type_index(image_type: &str) -> Option<usize> {
-    let mut index = 0;
-    while index < IMAGE_TYPE_KEYS.len() {
-        if const_str_eq(IMAGE_TYPE_KEYS[index], image_type) {
-            return Some(index);
-        }
-        index += 1;
-    }
-    None
-}
-
-pub(super) const fn const_str_eq(left: &str, right: &str) -> bool {
-    let left = left.as_bytes();
-    let right = right.as_bytes();
-    if left.len() != right.len() {
-        return false;
-    }
-    let mut index = 0;
-    while index < left.len() {
-        if left[index] != right[index] {
-            return false;
-        }
-        index += 1;
-    }
-    true
 }

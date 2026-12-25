@@ -6,7 +6,7 @@ use std::{
         Arc, Mutex, OnceLock,
         atomic::{AtomicBool, Ordering},
     },
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant},
 };
 
 use serde_json::{Value, json};
@@ -27,6 +27,7 @@ use crate::{
             MetadataSelectionMode, MetadataSelectionService, ScraperAttemptFailure,
             SelectionInputs, has_selected_provider_id,
         },
+        job_runner::run_supervised_result,
         notification_template::bounded_display_text,
         scraper::{
             ResolvedScraper, ScraperError, ScraperFailureCause, ScraperProvider, ScraperResolver,
@@ -434,19 +435,15 @@ where
     R: FnMut(String) -> RFut,
     RFut: Future<Output = ()> + Send + 'static,
 {
-    match tokio::spawn(run_job(job_id.clone())).await {
-        Ok(settled) => settled,
-        Err(error) => {
-            tracing::error!(
-                job_id,
-                worker_panicked = error.is_panic(),
-                worker_cancelled = error.is_cancelled(),
-                "FILL_MISSING dispatcher job runner stopped unexpectedly"
-            );
-            recover_failed_job(job_id).await;
-            true
-        }
-    }
+    let recover_job_id = job_id.clone();
+    run_supervised_result(
+        "metadata_fill_missing",
+        &job_id,
+        run_job(job_id.clone()),
+        |_reason| recover_failed_job(recover_job_id),
+    )
+    .await
+    .unwrap_or(true)
 }
 
 async fn reserve_fill_missing_queue_capacity<'a>(
@@ -1095,11 +1092,7 @@ fn is_provider_not_found_attempt(error: &MetadataReidentifyError) -> bool {
 }
 
 fn unix_now() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .ok()
-        .and_then(|duration| i64::try_from(duration.as_secs()).ok())
-        .unwrap_or(0)
+    crate::clock::unix_timestamp()
 }
 
 fn metadata_reidentify_item(item: StoredMetadataReidentifyItem) -> MetadataReidentifyItem {
@@ -1231,12 +1224,7 @@ fn metadata_worker_configured_concurrency(
 }
 
 fn metadata_request_plan_is_complete(plan: MetadataRequestPlan) -> bool {
-    !plan.needs_metadata
-        && !plan.needs_images
-        && !plan.needs_credits
-        && !plan.needs_actor_profiles
-        && !plan.needs_external_ids
-        && !plan.needs_trailers
+    plan.is_complete()
 }
 
 fn item_identity_is_confirmed(
@@ -1259,15 +1247,10 @@ fn item_identity_is_confirmed(
 }
 
 fn has_any_provider_id(item: &crate::storage::StoredMediaMetadata) -> bool {
-    let Some(raw) = item.provider_ids_json.as_deref() else {
-        return false;
-    };
-    let Ok(Value::Object(provider_ids)) = serde_json::from_str::<Value>(raw) else {
-        return false;
-    };
-    provider_ids
-        .values()
-        .any(|value| value.as_str().is_some_and(|id| !id.trim().is_empty()))
+    !crate::application::metadata::parse_normalized_provider_ids_json(
+        item.provider_ids_json.as_deref(),
+    )
+    .is_empty()
 }
 
 fn deduplicate_item_ids_preserving_first_occurrence(item_ids: Vec<String>) -> Vec<String> {
@@ -1281,8 +1264,6 @@ fn deduplicate_item_ids_preserving_first_occurrence(item_ids: Vec<String>) -> Ve
     unique_ids
 }
 
-mod service;
-#[allow(unused_imports)]
-use service::*;
 #[cfg(test)]
 mod reidentify_tests;
+mod service;

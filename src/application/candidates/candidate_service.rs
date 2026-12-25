@@ -468,11 +468,10 @@ impl MetadataCandidateService {
             };
             let mut provider_ids = current_provider_ids(current);
             if let Some(details) = details.as_ref() {
-                for (key, value) in
-                    crate::application::metadata::normalize_provider_ids(&details.provider_ids)
-                {
-                    replace_provider_id_with_candidate(&mut provider_ids, &key, &value);
-                }
+                crate::application::metadata::merge_normalized_provider_ids_replacing(
+                    &mut provider_ids,
+                    &details.provider_ids,
+                );
             }
             insert_provider_id_if_missing(&mut provider_ids, scraper.provider_key(), provider_id);
             (
@@ -881,11 +880,10 @@ impl MetadataCandidateService {
                 .unwrap_or_default();
             insert_provider_id_if_missing(&mut provider_ids, scraper.provider_key(), &provider_id);
             if let Some(external_ids) = external_ids {
-                for (key, value) in
-                    crate::application::metadata::normalize_provider_ids(&external_ids.provider_ids)
-                {
-                    replace_provider_id_with_candidate(&mut provider_ids, &key, &value);
-                }
+                crate::application::metadata::merge_normalized_provider_ids_replacing(
+                    &mut provider_ids,
+                    &external_ids.provider_ids,
+                );
             }
             pending_candidates.push((
                 CandidateMetadata {
@@ -1079,11 +1077,10 @@ impl MetadataCandidateService {
     ) -> Result<Value, MetadataCandidateError> {
         let mut provider_ids = candidate_provider_ids(&value)
             .map_err(|error| MetadataCandidateError::InvalidCandidateJson(error.to_string()))?;
-        for (key, val) in
-            crate::application::metadata::normalize_provider_ids(&details.provider_ids)
-        {
-            replace_provider_id_with_candidate(&mut provider_ids, &key, &val);
-        }
+        crate::application::metadata::merge_normalized_provider_ids_replacing(
+            &mut provider_ids,
+            &details.provider_ids,
+        );
         let object = value.as_object_mut().ok_or_else(|| {
             MetadataCandidateError::InvalidCandidateJson("candidate must be an object".to_owned())
         })?;
@@ -1512,11 +1509,7 @@ impl MetadataCandidateService {
         } else {
             canonical_source.as_str()
         };
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .ok()
-            .and_then(|duration| i64::try_from(duration.as_secs()).ok())
-            .unwrap_or_default();
+        let now = current_unix_timestamp();
         let mut candidate_keys = Vec::with_capacity(image_types.len());
         for image_type in &image_types {
             candidate_keys.push((
@@ -1551,7 +1544,7 @@ pub(super) fn explicitly_unavailable_image_types(
 ) -> Vec<&'static str> {
     let has_poster = poster_url.is_some_and(|url| !url.trim().is_empty());
     let has_backdrop = backdrop_url.is_some_and(|url| !url.trim().is_empty());
-    SCRAPER_IMAGE_TYPES
+    IMAGE_TYPE_KEYS
         .into_iter()
         .filter(|image_type| match *image_type {
             // `Primary` typed images feed both POSTER and DISC (DISC only as a fallback for an
@@ -1578,10 +1571,7 @@ pub(super) fn explicitly_unavailable_image_types_for_plan(
         return candidates
             .into_iter()
             .filter(|image_type| {
-                SCRAPER_IMAGE_TYPES
-                    .iter()
-                    .position(|candidate| candidate == image_type)
-                    .is_some_and(|index| plan.missing_image_mask & (1_u16 << index) != 0)
+                image_type_bit(image_type).is_some_and(|bit| plan.missing_image_mask & bit != 0)
             })
             .collect();
     }
@@ -1717,11 +1707,7 @@ pub(super) fn empty_candidate_page() -> MetadataCandidatePage {
 }
 
 pub(super) fn candidate_expiry() -> Option<i64> {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .ok()
-        .and_then(|duration| i64::try_from(duration.as_secs()).ok())
-        .and_then(|now| now.checked_add(24 * 60 * 60))
+    current_unix_timestamp().checked_add(24 * 60 * 60)
 }
 
 pub(super) fn current_unix_timestamp() -> i64 {
@@ -1796,13 +1782,11 @@ pub(super) fn replace_provider_id_with_candidate(
     provider: &str,
     provider_id: &str,
 ) {
-    let provider = provider.trim().to_ascii_lowercase();
-    let provider_id = provider_id.trim();
-    if provider.is_empty() || provider_id.is_empty() {
-        return;
-    }
-    provider_ids.retain(|key, _| !key.trim().eq_ignore_ascii_case(&provider));
-    provider_ids.insert(provider, provider_id.to_owned());
+    crate::application::metadata::replace_normalized_provider_id(
+        provider_ids,
+        provider,
+        provider_id,
+    );
 }
 
 pub(super) fn image_attempt_identities(
@@ -1828,19 +1812,26 @@ pub(super) fn selected_capability_identity(
     (!provider_id.is_empty()).then(|| (provider.to_owned(), provider_id.to_owned()))
 }
 
+fn find_capability_state<'a>(
+    states: &'a [StoredMetadataCapabilityAttempt],
+    identity: Option<&(String, String)>,
+    capability: &str,
+) -> Option<&'a StoredMetadataCapabilityAttempt> {
+    let (provider, provider_id) = identity?;
+    let expected_provider = provider_key_from_plugin_id(provider);
+    states.iter().find(|state| {
+        state.capability.eq_ignore_ascii_case(capability)
+            && state.provider_id == *provider_id
+            && provider_key_from_plugin_id(&state.provider) == expected_provider
+    })
+}
+
 pub(super) fn capability_needs_request(
     states: &[StoredMetadataCapabilityAttempt],
     identity: Option<&(String, String)>,
     capability: &str,
 ) -> bool {
-    let Some((provider, provider_id)) = identity else {
-        return true;
-    };
-    let Some(state) = states.iter().find(|state| {
-        state.capability.eq_ignore_ascii_case(capability)
-            && state.provider_id == *provider_id
-            && provider_key_from_plugin_id(&state.provider) == provider_key_from_plugin_id(provider)
-    }) else {
+    let Some(state) = find_capability_state(states, identity, capability) else {
         return true;
     };
     match state.status.as_str() {
@@ -1856,14 +1847,7 @@ pub(super) fn credits_capability_allows_actor_profiles(
     states: &[StoredMetadataCapabilityAttempt],
     identity: Option<&(String, String)>,
 ) -> bool {
-    let Some((provider, provider_id)) = identity else {
-        return true;
-    };
-    let Some(state) = states.iter().find(|state| {
-        state.capability.eq_ignore_ascii_case(CAPABILITY_CREDITS)
-            && state.provider_id == *provider_id
-            && provider_key_from_plugin_id(&state.provider) == provider_key_from_plugin_id(provider)
-    }) else {
+    let Some(state) = find_capability_state(states, identity, CAPABILITY_CREDITS) else {
         return true;
     };
     match state.status.as_str() {
@@ -2213,48 +2197,50 @@ pub(super) async fn enrich_actor_metadata(scraper: &ScraperProvider, actors: &mu
             (!provider_id.is_empty()).then(|| (index, provider_id.to_owned()))
         })
         .collect::<Vec<_>>();
-    let mut next_request = 0;
-    let mut pending = JoinSet::new();
-    while next_request < requests.len() || !pending.is_empty() {
-        while next_request < requests.len() && pending.len() < ACTOR_METADATA_FETCH_CONCURRENCY {
-            let (index, provider_id) = &requests[next_request];
-            let index = *index;
-            let scraper = scraper.clone();
-            let provider_id = provider_id.clone();
-            pending.spawn(async move {
-                let request = ScraperGetRequest::new(ScraperItemType::Person, provider_id, "zh-CN");
-                (index, scraper.get_generic(request).await.ok())
-            });
-            next_request += 1;
+    let mut pending = BoundedTaskPool::new(ACTOR_METADATA_FETCH_CONCURRENCY);
+    for (index, provider_id) in requests {
+        while let Some(result) = pending.wait_for_slot().await {
+            apply_enriched_actor_metadata(actors, result);
         }
-        let Some(result) = pending.join_next().await else {
-            break;
-        };
-        let Ok((index, Some(metadata))) = result else {
-            continue;
-        };
-        let person = crate::application::people::PersonMetadata {
-            biography: metadata.overview,
-            birthday: metadata.birthday,
-            deathday: metadata.deathday,
-            known_for_department: metadata.known_for_department,
-            place_of_birth: metadata.place_of_birth,
-            provider_ids: std::collections::BTreeMap::new(),
-            genres: Vec::new(),
-            tags: Vec::new(),
-            production_locations: Vec::new(),
-            premiere_date: None,
-            production_year: None,
-            taglines: Vec::new(),
-        };
-        if person.biography.is_some()
-            || person.birthday.is_some()
-            || person.deathday.is_some()
-            || person.known_for_department.is_some()
-            || person.place_of_birth.is_some()
-        {
-            actors[index].person = Some(person);
-        }
+        let scraper = scraper.clone();
+        pending.spawn(async move {
+            let request = ScraperGetRequest::new(ScraperItemType::Person, provider_id, "zh-CN");
+            (index, scraper.get_generic(request).await.ok())
+        });
+    }
+    while let Some(result) = pending.join_next().await {
+        apply_enriched_actor_metadata(actors, result);
+    }
+}
+
+fn apply_enriched_actor_metadata(
+    actors: &mut [ActorCredit],
+    result: Result<(usize, Option<ScraperMetadata>), tokio::task::JoinError>,
+) {
+    let Ok((index, Some(metadata))) = result else {
+        return;
+    };
+    let person = crate::application::people::PersonMetadata {
+        biography: metadata.overview,
+        birthday: metadata.birthday,
+        deathday: metadata.deathday,
+        known_for_department: metadata.known_for_department,
+        place_of_birth: metadata.place_of_birth,
+        provider_ids: std::collections::BTreeMap::new(),
+        genres: Vec::new(),
+        tags: Vec::new(),
+        production_locations: Vec::new(),
+        premiere_date: None,
+        production_year: None,
+        taglines: Vec::new(),
+    };
+    if person.biography.is_some()
+        || person.birthday.is_some()
+        || person.deathday.is_some()
+        || person.known_for_department.is_some()
+        || person.place_of_birth.is_some()
+    {
+        actors[index].person = Some(person);
     }
 }
 

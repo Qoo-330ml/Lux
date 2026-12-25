@@ -1,22 +1,18 @@
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     fmt,
-    sync::Arc,
-    time::{SystemTime, UNIX_EPOCH},
 };
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use tokio::{
-    sync::{OwnedMutexGuard, Semaphore},
-    task::JoinSet,
-};
+use tokio::sync::OwnedMutexGuard;
 
 use crate::{
     application::{
         home::HomeService,
         images::{ImageWriteError, ImageWriteService, MAX_IMAGE_VARIANTS, image_no_candidate_key},
+        job_runner::{BoundedTaskPool, run_bounded_stream},
         media_matching::{MediaKind, parse_media_name, title_candidates},
         metadata::{MetadataCandidate, MetadataField, MetadataSource, MetadataState, NfoMetadata},
         nfo::{
@@ -45,7 +41,7 @@ const MAX_ACTOR_DETAIL_FETCHES: usize = 12;
 const ACTOR_METADATA_FETCH_CONCURRENCY: usize = 4;
 const IMAGE_ITEM_CONCURRENCY: usize = 4;
 const COMPLETENESS_PLAN_ITEM_CONCURRENCY: usize = 4;
-const SCRAPER_IMAGE_TYPES: [&str; 8] = [
+pub(crate) const IMAGE_TYPE_KEYS: [&str; 8] = [
     "POSTER",
     "FANART",
     "LOGO",
@@ -55,11 +51,44 @@ const SCRAPER_IMAGE_TYPES: [&str; 8] = [
     "ART",
     "WALLPAPER",
 ];
+#[cfg(test)]
+const SCRAPER_IMAGE_TYPES: [&str; 8] = IMAGE_TYPE_KEYS;
 const CAPABILITY_CREDITS: &str = "CREDITS";
 const CAPABILITY_EXTERNAL_IDS: &str = "EXTERNAL_IDS";
 const CAPABILITY_TRAILERS: &str = "TRAILERS";
 const CANDIDATE_METADATA_DETAILS_VERSION: u64 = 2;
 const COMPLETENESS_INPUT_VERSION: u64 = 1;
+
+const fn const_str_eq(left: &str, right: &str) -> bool {
+    let left = left.as_bytes();
+    let right = right.as_bytes();
+    if left.len() != right.len() {
+        return false;
+    }
+    let mut index = 0;
+    while index < left.len() {
+        if left[index] != right[index] {
+            return false;
+        }
+        index += 1;
+    }
+    true
+}
+
+const fn image_type_index(image_type: &str) -> Option<usize> {
+    let mut index = 0;
+    while index < IMAGE_TYPE_KEYS.len() {
+        if const_str_eq(IMAGE_TYPE_KEYS[index], image_type) {
+            return Some(index);
+        }
+        index += 1;
+    }
+    None
+}
+
+fn image_type_bit(image_type: &str) -> Option<u16> {
+    image_type_index(image_type).map(|index| 1_u16 << index)
+}
 
 static METADATA_SELECTION_ITEM_LOCKS: std::sync::LazyLock<
     crate::application::keyed_lock::KeyedAsyncLocks<String>,
@@ -104,22 +133,13 @@ type CompletenessPlanTask<T> =
 async fn run_bounded_completeness_plan_tasks<T: Send + 'static>(
     tasks: Vec<(usize, CompletenessPlanTask<T>)>,
 ) -> Result<Vec<(usize, T)>, tokio::task::JoinError> {
-    let mut queued = tasks.into_iter();
-    let mut pending = JoinSet::new();
-    let mut results = Vec::new();
-
-    while pending.len() < COMPLETENESS_PLAN_ITEM_CONCURRENCY {
-        let Some((index, task)) = queued.next() else {
-            break;
-        };
-        pending.spawn(async move { (index, task.await) });
-    }
-    while let Some(result) = pending.join_next().await {
-        results.push(result?);
-        if let Some((index, task)) = queued.next() {
-            pending.spawn(async move { (index, task.await) });
-        }
-    }
+    let mut results = run_bounded_stream(
+        tasks,
+        COMPLETENESS_PLAN_ITEM_CONCURRENCY,
+        None,
+        |(index, task)| async move { (index, task.await) },
+    )
+    .await?;
     results.sort_unstable_by_key(|(index, _)| *index);
     Ok(results)
 }
@@ -155,6 +175,19 @@ impl MetadataRequestPlan {
             image_policy: None,
             missing_image_mask: 0,
         }
+    }
+
+    pub(crate) const fn has_work(self) -> bool {
+        self.needs_metadata
+            || self.needs_images
+            || self.needs_credits
+            || self.needs_actor_profiles
+            || self.needs_external_ids
+            || self.needs_trailers
+    }
+
+    pub(crate) const fn is_complete(self) -> bool {
+        !self.has_work()
     }
 
     fn capability_count(self) -> usize {
@@ -217,10 +250,8 @@ fn completeness_capabilities(
     let mut capabilities = vec![("METADATA".to_owned(), plan.needs_metadata)];
     if let Some(image_policy) = plan.image_policy {
         for image_type in image_policy.enabled_types_for_item_type(&current.item_type) {
-            let missing = SCRAPER_IMAGE_TYPES
-                .iter()
-                .position(|candidate| *candidate == image_type)
-                .is_some_and(|index| plan.missing_image_mask & (1_u16 << index) != 0);
+            let missing =
+                image_type_bit(image_type).is_some_and(|bit| plan.missing_image_mask & bit != 0);
             capabilities.push((image_type.to_owned(), missing));
         }
     }
@@ -294,12 +325,7 @@ fn request_plan_json(plan: MetadataRequestPlan) -> Value {
 }
 
 fn metadata_request_plan_has_work(plan: MetadataRequestPlan) -> bool {
-    plan.needs_metadata
-        || plan.needs_images
-        || plan.needs_credits
-        || plan.needs_actor_profiles
-        || plan.needs_external_ids
-        || plan.needs_trailers
+    plan.has_work()
 }
 
 fn automatic_fill_missing_plan_has_work(plan: MetadataRequestPlan) -> bool {
@@ -313,10 +339,7 @@ fn missing_image_mask(image_types: &[&str], local_image_types: &BTreeSet<String>
         if local_image_types.contains(*image_type) {
             return mask;
         }
-        SCRAPER_IMAGE_TYPES
-            .iter()
-            .position(|candidate| *candidate == *image_type)
-            .map_or(mask, |index| mask | (1_u16 << index))
+        image_type_bit(image_type).map_or(mask, |bit| mask | bit)
     })
 }
 
@@ -343,13 +366,9 @@ fn requestable_metadata_plan(
     };
     let mut requestable_missing_image_mask = actual_plan.missing_image_mask;
     for image_type in image_types {
-        let Some(index) = SCRAPER_IMAGE_TYPES
-            .iter()
-            .position(|candidate| *candidate == *image_type)
-        else {
+        let Some(image_mask) = image_type_bit(image_type) else {
             continue;
         };
-        let image_mask = 1_u16 << index;
         if actual_plan.missing_image_mask & image_mask == 0 {
             continue;
         }

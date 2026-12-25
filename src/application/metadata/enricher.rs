@@ -75,6 +75,34 @@ impl MetadataEnricher {
         Ok(report)
     }
 
+    pub(in crate::application::metadata) async fn record_scan_job_metadata_stage(
+        &self,
+        scan_job_id: &str,
+        item_ids: Vec<String>,
+        batch_report: MetadataReport,
+        report: &mut MetadataReport,
+    ) -> Result<(Vec<String>, Vec<String>), MetadataError> {
+        let failed_item_ids = batch_report.failed_item_ids.clone();
+        report.merge(batch_report);
+        self.database
+            .mark_scan_job_target_stage(scan_job_id, "ITEM", &failed_item_ids, "METADATA", "FAILED")
+            .await?;
+        let completed_item_ids = item_ids
+            .into_iter()
+            .filter(|item_id| !failed_item_ids.iter().any(|failed| failed == item_id))
+            .collect::<Vec<_>>();
+        self.database
+            .mark_scan_job_target_stage(
+                scan_job_id,
+                "ITEM",
+                &completed_item_ids,
+                "METADATA",
+                "DONE",
+            )
+            .await?;
+        Ok((completed_item_ids, failed_item_ids))
+    }
+
     pub async fn enrich_scan_job(
         &self,
         scan_job_id: &str,
@@ -99,29 +127,7 @@ impl MetadataEnricher {
             let mut batch_report = MetadataReport::default();
             self.enrich_movie_sources(sources, &mut batch_report, true)
                 .await;
-            let failed_item_ids = batch_report.failed_item_ids.clone();
-            report.merge(batch_report);
-            self.database
-                .mark_scan_job_target_stage(
-                    scan_job_id,
-                    "ITEM",
-                    &failed_item_ids,
-                    "METADATA",
-                    "FAILED",
-                )
-                .await?;
-            let completed_item_ids = item_ids
-                .into_iter()
-                .filter(|item_id| !failed_item_ids.iter().any(|failed| failed == item_id))
-                .collect::<Vec<_>>();
-            self.database
-                .mark_scan_job_target_stage(
-                    scan_job_id,
-                    "ITEM",
-                    &completed_item_ids,
-                    "METADATA",
-                    "DONE",
-                )
+            self.record_scan_job_metadata_stage(scan_job_id, item_ids, batch_report, &mut report)
                 .await?;
         }
 
@@ -144,29 +150,7 @@ impl MetadataEnricher {
             let mut batch_report = MetadataReport::default();
             self.enrich_home_video_sources(sources, &mut batch_report, true)
                 .await;
-            let failed_item_ids = batch_report.failed_item_ids.clone();
-            report.merge(batch_report);
-            self.database
-                .mark_scan_job_target_stage(
-                    scan_job_id,
-                    "ITEM",
-                    &failed_item_ids,
-                    "METADATA",
-                    "FAILED",
-                )
-                .await?;
-            let completed_item_ids = item_ids
-                .into_iter()
-                .filter(|item_id| !failed_item_ids.iter().any(|failed| failed == item_id))
-                .collect::<Vec<_>>();
-            self.database
-                .mark_scan_job_target_stage(
-                    scan_job_id,
-                    "ITEM",
-                    &completed_item_ids,
-                    "METADATA",
-                    "DONE",
-                )
+            self.record_scan_job_metadata_stage(scan_job_id, item_ids, batch_report, &mut report)
                 .await?;
         }
 
@@ -195,29 +179,7 @@ impl MetadataEnricher {
                 SeriesEnrichmentOptions::new(SeriesEnrichmentMode::ImagesAndNfo, true),
             )
             .await;
-            let failed_item_ids = batch_report.failed_item_ids.clone();
-            report.merge(batch_report);
-            self.database
-                .mark_scan_job_target_stage(
-                    scan_job_id,
-                    "ITEM",
-                    &failed_item_ids,
-                    "METADATA",
-                    "FAILED",
-                )
-                .await?;
-            let completed_item_ids = item_ids
-                .into_iter()
-                .filter(|item_id| !failed_item_ids.iter().any(|failed| failed == item_id))
-                .collect::<Vec<_>>();
-            self.database
-                .mark_scan_job_target_stage(
-                    scan_job_id,
-                    "ITEM",
-                    &completed_item_ids,
-                    "METADATA",
-                    "DONE",
-                )
+            self.record_scan_job_metadata_stage(scan_job_id, item_ids, batch_report, &mut report)
                 .await?;
         }
         Ok(report)

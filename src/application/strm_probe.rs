@@ -32,15 +32,18 @@ use crate::{
             MAX_STRM_THUMBNAIL_POSITION_PERCENT, MIN_STRM_THUMBNAIL_POSITION_PERCENT,
             MediaProbeOutput, PluginService, PluginServiceError,
         },
-        probe::{MediaInfoSidecarContext, safe_media_path, write_media_info_sidecar_with_context},
+        probe::{
+            MediaInfoSidecarContext, safe_media_path, save_media_probe_result,
+            write_media_info_sidecar_with_context,
+        },
         strm_probe_policy::validate_remote_media_url,
         thumbnail_policy::ThumbnailScrapingMode,
     },
     domain::ids::LibraryId,
     observability::resources::ResourceMetrics,
     storage::{
-        Database, ItemImageBatchInsert, ItemImageInsert, MediaProbeUpdate, MediaStreamUpdate,
-        StorageError, StoredStrmMediaSource, StoredStrmProbeJob,
+        Database, ItemImageBatchInsert, ItemImageInsert, StorageError, StoredStrmMediaSource,
+        StoredStrmProbeJob,
     },
 };
 
@@ -70,6 +73,78 @@ pub struct StrmProbeOptions {
     pub media_info_enabled: bool,
     pub thumbnail_enabled: bool,
     pub thumbnail_position_percent: i64,
+}
+
+impl StrmProbeOptions {
+    fn from_media_info_settings(settings: &crate::application::plugins::MediaInfoSettings) -> Self {
+        Self {
+            concurrency: settings.concurrency,
+            include_ready: settings.include_ready,
+            write_sidecars: settings.write_sidecars,
+            media_info_enabled: settings.media_info_enabled,
+            thumbnail_enabled: settings.thumbnail_enabled,
+            thumbnail_position_percent: settings.thumbnail_position_percent,
+        }
+    }
+}
+
+#[derive(Clone)]
+struct CooldownMap {
+    entries: Arc<StdMutex<HashMap<String, Instant>>>,
+    prune_threshold: usize,
+}
+
+impl CooldownMap {
+    fn new(prune_threshold: usize) -> Self {
+        Self {
+            entries: Arc::new(StdMutex::new(HashMap::new())),
+            prune_threshold,
+        }
+    }
+
+    fn is_active(&self, key: &str, now: Instant) -> bool {
+        let Ok(mut entries) = self.entries.lock() else {
+            return false;
+        };
+        entries.retain(|_, until| *until > now);
+        entries.get(key).is_some_and(|until| *until > now)
+    }
+
+    fn insert_deadline(&self, key: &str, duration: Duration, extend_only: bool) {
+        let Ok(mut entries) = self.entries.lock() else {
+            return;
+        };
+        let now = Instant::now();
+        if entries.len() >= self.prune_threshold {
+            entries.retain(|_, until| *until > now);
+        }
+        let deadline = now + duration;
+        if extend_only {
+            entries
+                .entry(key.to_owned())
+                .and_modify(|existing| {
+                    if deadline > *existing {
+                        *existing = deadline;
+                    }
+                })
+                .or_insert(deadline);
+        } else {
+            entries.insert(key.to_owned(), deadline);
+        }
+    }
+
+    fn clear(&self, key: &str) {
+        if let Ok(mut entries) = self.entries.lock() {
+            entries.remove(key);
+        }
+    }
+
+    fn remaining(&self, key: &str, max_wait: Duration) -> Option<Duration> {
+        let entries = self.entries.lock().ok()?;
+        let deadline = *entries.get(key)?;
+        let now = Instant::now();
+        (deadline > now).then(|| (deadline - now).min(max_wait))
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -102,9 +177,9 @@ pub struct StrmProbeService {
     playback_probe_sources: Arc<StdMutex<HashSet<String>>>,
     /// Per-source failure cooldown for playback-triggered probes so repeated HTTP Range
     /// requests on a broken STRM never spin up infinite jobs and ffprobe processes.
-    playback_probe_cooldowns: Arc<StdMutex<HashMap<String, Instant>>>,
+    playback_probe_cooldowns: CooldownMap,
     /// Per-host rate-limit cooldown shared across bulk and playback probes.
-    host_cooldowns: Arc<StdMutex<HashMap<String, Instant>>>,
+    host_cooldowns: CooldownMap,
     /// Serializes playback-triggered probes so a burst of plays adds at most one extra plugin
     /// process to whatever bulk job is running.
     playback_probe_slot: Arc<Semaphore>,
@@ -122,8 +197,8 @@ impl StrmProbeService {
             incremental_creation_lock: Arc::new(Mutex::new(())),
             configured_start_scheduled: Arc::new(AtomicBool::new(false)),
             playback_probe_sources: Arc::new(StdMutex::new(HashSet::new())),
-            playback_probe_cooldowns: Arc::new(StdMutex::new(HashMap::new())),
-            host_cooldowns: Arc::new(StdMutex::new(HashMap::new())),
+            playback_probe_cooldowns: CooldownMap::new(1024),
+            host_cooldowns: CooldownMap::new(256),
             playback_probe_slot: Arc::new(Semaphore::new(1)),
             cancellations: CancelRegistry::new(),
             resources: ResourceMetrics::new(),
@@ -248,14 +323,7 @@ impl StrmProbeService {
                     ..ProbeJobTarget::default()
                 },
                 total_count,
-                StrmProbeOptions {
-                    concurrency: settings.concurrency,
-                    include_ready: settings.include_ready,
-                    write_sidecars: settings.write_sidecars,
-                    media_info_enabled: settings.media_info_enabled,
-                    thumbnail_enabled: settings.thumbnail_enabled,
-                    thumbnail_position_percent: settings.thumbnail_position_percent,
-                },
+                StrmProbeOptions::from_media_info_settings(&settings),
             )
             .await?;
         Ok(Some(job))
@@ -305,11 +373,8 @@ impl StrmProbeService {
             return false;
         };
         let now = Instant::now();
-        if let Ok(mut cooldowns) = self.playback_probe_cooldowns.lock() {
-            cooldowns.retain(|_, until| *until > now);
-            if cooldowns.get(source_id).is_some_and(|until| *until > now) {
-                return false;
-            }
+        if self.playback_probe_cooldowns.is_active(source_id, now) {
+            return false;
         }
         let Ok(mut pending_sources) = self.playback_probe_sources.lock() else {
             return false;
@@ -500,6 +565,7 @@ impl StrmProbeService {
         {
             return Err(StrmProbeError::LibraryNotFound);
         }
+        let options = StrmProbeOptions::from_media_info_settings(&settings);
         let selected_library_ids = settings
             .library_ids
             .into_iter()
@@ -512,18 +578,7 @@ impl StrmProbeService {
         if selected_library_ids.is_empty() {
             return Ok(Vec::new());
         }
-        self.create_jobs(
-            &selected_library_ids,
-            StrmProbeOptions {
-                concurrency: settings.concurrency,
-                include_ready: settings.include_ready,
-                write_sidecars: settings.write_sidecars,
-                media_info_enabled: settings.media_info_enabled,
-                thumbnail_enabled: settings.thumbnail_enabled,
-                thumbnail_position_percent: settings.thumbnail_position_percent,
-            },
-        )
-        .await
+        self.create_jobs(&selected_library_ids, options).await
     }
 
     pub async fn cancel_active_jobs(&self) -> Result<(), StrmProbeError> {
@@ -697,43 +752,44 @@ impl StrmProbeService {
             thumbnail_enabled: job.thumbnail_enabled,
             thumbnail_position_percent: job.thumbnail_position_percent,
         };
-        if let Some(source_id) = job.target_source_id.as_deref() {
-            let _creation_guard = self.incremental_creation_lock.lock().await;
-            if self.database.has_active_bulk_strm_probe_jobs().await? {
-                return Err(StrmProbeError::AlreadyActive);
-            }
-            let operation_id = Uuid::now_v7().to_string();
-            let library_id_text = library_id.to_string();
-            self.create_job_record(
-                &operation_id,
-                &library_id_text,
+        let retry_scope = if let Some(source_id) = job.target_source_id.as_deref() {
+            Some((
                 ProbeJobTarget {
                     source_id: Some(source_id),
                     user_agent: job.target_user_agent.as_deref(),
                     ..ProbeJobTarget::default()
                 },
-                1,
-                options,
-            )
-            .await
-        } else if let Some(scan_job_id) = job.target_scan_job_id.as_deref() {
+                None,
+            ))
+        } else {
+            job.target_scan_job_id.as_deref().map(|scan_job_id| {
+                (
+                    ProbeJobTarget {
+                        scan_job_id: Some(scan_job_id),
+                        ..ProbeJobTarget::default()
+                    },
+                    Some(scan_job_id),
+                )
+            })
+        };
+        if let Some((target, scan_job_id)) = retry_scope {
             let _creation_guard = self.incremental_creation_lock.lock().await;
             if self.database.has_active_bulk_strm_probe_jobs().await? {
                 return Err(StrmProbeError::AlreadyActive);
             }
-            let total_count = self
-                .database
-                .count_strm_media_sources_for_incremental_scan(scan_job_id)
-                .await?;
+            let total_count = match scan_job_id {
+                Some(scan_job_id) => {
+                    self.database
+                        .count_strm_media_sources_for_incremental_scan(scan_job_id)
+                        .await?
+                }
+                None => 1,
+            };
             let operation_id = Uuid::now_v7().to_string();
-            let library_id_text = library_id.to_string();
             self.create_job_record(
                 &operation_id,
-                &library_id_text,
-                ProbeJobTarget {
-                    scan_job_id: Some(scan_job_id),
-                    ..ProbeJobTarget::default()
-                },
+                &library_id.to_string(),
+                target,
                 total_count,
                 options,
             )
@@ -1156,48 +1212,15 @@ impl StrmProbeService {
             return Ok(1);
         };
         if outcome.media_info_needed {
-            let details = result
-                .media
-                .streams
-                .iter()
-                .map(|stream| {
-                    if stream.details.is_empty() {
-                        None
-                    } else {
-                        serde_json::to_string(&stream.details).ok()
-                    }
-                })
-                .collect::<Vec<_>>();
-            let streams = result
-                .media
-                .streams
-                .iter()
-                .zip(details.iter())
-                .map(|(stream, details)| MediaStreamUpdate {
-                    stream_index: stream.stream_index,
-                    stream_type: stream.stream_type.as_str(),
-                    codec: stream.codec.as_deref(),
-                    language: stream.language.as_deref(),
-                    title: stream.title.as_deref(),
-                    details_json: details.as_deref(),
-                    external_path: None,
-                    is_external: false,
-                    is_default: stream.is_default,
-                    is_forced: stream.is_forced,
-                })
-                .collect::<Vec<_>>();
-            self.database
-                .save_media_probe(MediaProbeUpdate {
-                    source_id: &outcome.source_id,
-                    container: result.media.container.as_deref(),
-                    source_size: result.media.source_size,
-                    duration_ticks: result.media.duration_ticks,
-                    bitrate: result.media.bitrate,
-                    streams: &streams,
-                    chapters: &[],
-                    preserve_external_streams: true,
-                })
-                .await?;
+            save_media_probe_result(
+                &self.database,
+                &outcome.source_id,
+                &result.media,
+                &[],
+                &[],
+                true,
+            )
+            .await?;
             let sidecar_result = if job.write_sidecars {
                 write_media_info_sidecar_with_context(
                     &outcome.path,
@@ -1345,46 +1368,20 @@ impl StrmProbeService {
         } else {
             PLAYBACK_PROBE_TRANSIENT_COOLDOWN
         };
-        if let Ok(mut cooldowns) = self.playback_probe_cooldowns.lock() {
-            let now = Instant::now();
-            if cooldowns.len() >= 1024 {
-                cooldowns.retain(|_, until| *until > now);
-            }
-            cooldowns.insert(source_id.to_owned(), now + duration);
-        }
+        self.playback_probe_cooldowns
+            .insert_deadline(source_id, duration, false);
     }
 
     fn clear_playback_cooldown(&self, source_id: &str) {
-        if let Ok(mut cooldowns) = self.playback_probe_cooldowns.lock() {
-            cooldowns.remove(source_id);
-        }
+        self.playback_probe_cooldowns.clear(source_id);
     }
 
     fn record_host_cooldown(&self, host: &str, duration: Duration) {
-        if let Ok(mut cooldowns) = self.host_cooldowns.lock() {
-            let now = Instant::now();
-            if cooldowns.len() >= 256 {
-                cooldowns.retain(|_, until| *until > now);
-            }
-            let deadline = now + duration;
-            cooldowns
-                .entry(host.to_owned())
-                .and_modify(|existing| {
-                    if deadline > *existing {
-                        *existing = deadline;
-                    }
-                })
-                .or_insert(deadline);
-        }
+        self.host_cooldowns.insert_deadline(host, duration, true);
     }
 
     async fn wait_for_host_cooldown(&self, host: &str) {
-        let wait_duration = self.host_cooldowns.lock().ok().and_then(|cooldowns| {
-            let deadline = *cooldowns.get(host)?;
-            let now = Instant::now();
-            (deadline > now).then(|| (deadline - now).min(MAX_HOST_COOLDOWN_WAIT))
-        });
-        if let Some(duration) = wait_duration {
+        if let Some(duration) = self.host_cooldowns.remaining(host, MAX_HOST_COOLDOWN_WAIT) {
             tokio::time::sleep(duration).await;
         }
     }

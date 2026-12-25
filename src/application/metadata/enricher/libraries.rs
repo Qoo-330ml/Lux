@@ -30,33 +30,15 @@ impl MetadataEnricher {
                 let mut batch_report = MetadataReport::default();
                 self.enrich_movie_sources(movie_sources, &mut batch_report, true)
                     .await;
-                let failed_item_ids = batch_report.failed_item_ids.clone();
-                report.merge(batch_report);
-                self.database
-                    .mark_scan_job_target_stage(
+                let (completed_item_ids, _) = self
+                    .record_scan_job_metadata_stage(
                         scan_job_id,
-                        "ITEM",
-                        &failed_item_ids,
-                        "METADATA",
-                        "FAILED",
+                        item_ids,
+                        batch_report,
+                        &mut report,
                     )
                     .await?;
-                let completed_item_ids = item_ids
-                    .into_iter()
-                    .filter(|item_id| !failed_item_ids.iter().any(|failed| failed == item_id))
-                    .collect::<Vec<_>>();
-                self.database
-                    .mark_scan_job_target_stage(
-                        scan_job_id,
-                        "ITEM",
-                        &completed_item_ids,
-                        "METADATA",
-                        "DONE",
-                    )
-                    .await?;
-                report
-                    .locally_enriched_item_ids
-                    .extend(completed_item_ids.iter().cloned());
+                report.locally_enriched_item_ids.extend(completed_item_ids);
                 Ok(report)
             }
             StoredScanJobMetadataSources::HomeVideos(home_video_sources) => {
@@ -67,33 +49,15 @@ impl MetadataEnricher {
                 let mut batch_report = MetadataReport::default();
                 self.enrich_home_video_sources(home_video_sources, &mut batch_report, true)
                     .await;
-                let failed_item_ids = batch_report.failed_item_ids.clone();
-                report.merge(batch_report);
-                self.database
-                    .mark_scan_job_target_stage(
+                let (completed_item_ids, _) = self
+                    .record_scan_job_metadata_stage(
                         scan_job_id,
-                        "ITEM",
-                        &failed_item_ids,
-                        "METADATA",
-                        "FAILED",
+                        item_ids,
+                        batch_report,
+                        &mut report,
                     )
                     .await?;
-                let completed_item_ids = item_ids
-                    .into_iter()
-                    .filter(|item_id| !failed_item_ids.iter().any(|failed| failed == item_id))
-                    .collect::<Vec<_>>();
-                self.database
-                    .mark_scan_job_target_stage(
-                        scan_job_id,
-                        "ITEM",
-                        &completed_item_ids,
-                        "METADATA",
-                        "DONE",
-                    )
-                    .await?;
-                report
-                    .locally_enriched_item_ids
-                    .extend(completed_item_ids.iter().cloned());
+                report.locally_enriched_item_ids.extend(completed_item_ids);
                 Ok(report)
             }
             StoredScanJobMetadataSources::Episodes(series_sources) => {
@@ -120,36 +84,19 @@ impl MetadataEnricher {
                     SeriesEnrichmentOptions::new(SeriesEnrichmentMode::ImagesAndNfo, true),
                 )
                 .await;
-                let failed_item_ids = batch_report.failed_item_ids.clone();
-                let failed_item_id_set = failed_item_ids.iter().cloned().collect::<HashSet<_>>();
-                report.merge(batch_report);
-                self.database
-                    .mark_scan_job_target_stage(
+                let (completed_item_ids, failed_item_ids) = self
+                    .record_scan_job_metadata_stage(
                         scan_job_id,
-                        "ITEM",
-                        &failed_item_ids,
-                        "METADATA",
-                        "FAILED",
+                        item_ids,
+                        batch_report,
+                        &mut report,
                     )
                     .await?;
-                let completed_item_ids = item_ids
-                    .into_iter()
-                    .filter(|item_id| !failed_item_ids.iter().any(|failed| failed == item_id))
-                    .collect::<Vec<_>>();
-                self.database
-                    .mark_scan_job_target_stage(
-                        scan_job_id,
-                        "ITEM",
-                        &completed_item_ids,
-                        "METADATA",
-                        "DONE",
-                    )
-                    .await?;
+                let failed_item_id_set = failed_item_ids.into_iter().collect::<HashSet<_>>();
                 report
                     .locally_enriched_item_ids
                     .extend(completed_item_ids.iter().cloned());
-                let completed_item_id_set =
-                    completed_item_ids.iter().cloned().collect::<HashSet<_>>();
+                let completed_item_id_set = completed_item_ids.into_iter().collect::<HashSet<_>>();
                 for (episode_id, series_id, season_id) in hierarchy_item_ids {
                     if !completed_item_id_set.contains(&episode_id) {
                         continue;
@@ -560,20 +507,13 @@ impl MetadataEnricher {
                     None
                 };
                 if let Some(nfo_path) = nfo_path {
-                    let metadata = nfo_snapshot
-                        .as_deref_mut()
-                        .and_then(|snapshot| snapshot.metadata_by_item.remove(&source.series_id));
-                    let deferred_metadata_updates = nfo_snapshot
-                        .as_deref()
-                        .map(|snapshot| snapshot.deferred_metadata_updates.clone());
-                    nfo_requests.push(SeriesNfoRequest {
-                        item_id: source.series_id.clone(),
+                    push_series_nfo_request(
+                        &mut nfo_requests,
+                        &source.series_id,
                         nfo_path,
-                        metadata,
-                        on_demand: nfo_snapshot.is_none(),
+                        nfo_snapshot.as_deref_mut(),
                         background_cpu_budgeted,
-                        deferred_metadata_updates,
-                    });
+                    );
                 }
                 if process_images && let Some(series_paths) = series_paths.as_ref() {
                     let mut images = find_series_images(series_paths, None);
@@ -637,20 +577,13 @@ impl MetadataEnricher {
                     None
                 };
                 if let Some(nfo_path) = nfo_path {
-                    let metadata = nfo_snapshot
-                        .as_deref_mut()
-                        .and_then(|snapshot| snapshot.metadata_by_item.remove(&source.season_id));
-                    let deferred_metadata_updates = nfo_snapshot
-                        .as_deref()
-                        .map(|snapshot| snapshot.deferred_metadata_updates.clone());
-                    nfo_requests.push(SeriesNfoRequest {
-                        item_id: source.season_id.clone(),
+                    push_series_nfo_request(
+                        &mut nfo_requests,
+                        &source.season_id,
                         nfo_path,
-                        metadata,
-                        on_demand: nfo_snapshot.is_none(),
+                        nfo_snapshot.as_deref_mut(),
                         background_cpu_budgeted,
-                        deferred_metadata_updates,
-                    });
+                    );
                 }
                 if process_images {
                     let images = find_series_images(&season_paths, Some(season_number));
@@ -680,20 +613,13 @@ impl MetadataEnricher {
                     None
                 };
                 if let Some(nfo_path) = nfo_path {
-                    let metadata = nfo_snapshot
-                        .as_deref_mut()
-                        .and_then(|snapshot| snapshot.metadata_by_item.remove(&source.episode_id));
-                    let deferred_metadata_updates = nfo_snapshot
-                        .as_deref()
-                        .map(|snapshot| snapshot.deferred_metadata_updates.clone());
-                    nfo_requests.push(SeriesNfoRequest {
-                        item_id: source.episode_id.clone(),
+                    push_series_nfo_request(
+                        &mut nfo_requests,
+                        &source.episode_id,
                         nfo_path,
-                        metadata,
-                        on_demand: nfo_snapshot.is_none(),
+                        nfo_snapshot.as_deref_mut(),
                         background_cpu_budgeted,
-                        deferred_metadata_updates,
-                    });
+                    );
                 }
                 if process_images {
                     let images = find_episode_images(&season_paths, &media_path);
@@ -770,4 +696,29 @@ impl MetadataEnricher {
             .await;
         Ok(())
     }
+}
+
+fn push_series_nfo_request(
+    requests: &mut Vec<SeriesNfoRequest>,
+    item_id: &str,
+    nfo_path: PathBuf,
+    nfo_snapshot: Option<&mut ScanLocalMetadataNfoSnapshot>,
+    background_cpu_budgeted: bool,
+) {
+    let on_demand = nfo_snapshot.is_none();
+    let (metadata, deferred_metadata_updates) = match nfo_snapshot {
+        Some(snapshot) => (
+            snapshot.metadata_by_item.remove(item_id),
+            Some(snapshot.deferred_metadata_updates.clone()),
+        ),
+        None => (None, None),
+    };
+    requests.push(SeriesNfoRequest {
+        item_id: item_id.to_owned(),
+        nfo_path,
+        metadata,
+        on_demand,
+        background_cpu_budgeted,
+        deferred_metadata_updates,
+    });
 }

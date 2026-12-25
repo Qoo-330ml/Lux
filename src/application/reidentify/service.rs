@@ -67,16 +67,18 @@ impl MetadataReidentifyService {
         service
     }
 
-    pub fn new<T>(database: Database, scraper: T) -> Self
-    where
-        T: Into<ScraperProvider>,
-    {
+    fn build(
+        database: Database,
+        scraper: ScraperProvider,
+        resolver: Option<ScraperResolver>,
+        selection: Option<MetadataSelectionService>,
+    ) -> Self {
         Self {
             candidates: MetadataCandidateService::new(database.clone()),
-            selection: None,
+            selection,
             database,
-            scraper: scraper.into(),
-            resolver: None,
+            scraper,
+            resolver,
             admin_events: AdminEventHub::new(),
             resources: ResourceMetrics::new(),
             webhooks: None,
@@ -93,11 +95,18 @@ impl MetadataReidentifyService {
         }
     }
 
+    pub fn new<T>(database: Database, scraper: T) -> Self
+    where
+        T: Into<ScraperProvider>,
+    {
+        Self::build(database, scraper.into(), None, None)
+    }
+
     pub fn with_resolver<T>(database: Database, scraper: T, resolver: ScraperResolver) -> Self
     where
         T: Into<ScraperProvider>,
     {
-        Self::with_resolver_and_selection(database, scraper, resolver, None)
+        Self::build(database, scraper.into(), Some(resolver), None)
     }
 
     pub fn with_selection<T>(
@@ -108,26 +117,7 @@ impl MetadataReidentifyService {
     where
         T: Into<ScraperProvider>,
     {
-        Self {
-            candidates: MetadataCandidateService::new(database.clone()),
-            selection,
-            database,
-            scraper: scraper.into(),
-            resolver: None,
-            admin_events: AdminEventHub::new(),
-            resources: ResourceMetrics::new(),
-            webhooks: None,
-            progress_events: MetadataProgressEventGate::default(),
-            worker_permits: metadata_global_permits(),
-            fill_missing_worker_permits: metadata_fill_missing_global_permits(),
-            fill_missing_worker_limit: metadata_fill_missing_configured_worker_limit(),
-            #[cfg(feature = "performance-benchmarks")]
-            benchmark_item_timings: None,
-            fill_missing_dispatchers: Some(MetadataFillMissingDispatchers::default()),
-            running_jobs: MetadataJobOwners::default(),
-            library_job_creation: Arc::new(AsyncMutex::new(())),
-            actor_enrichment: ActorEnrichmentQueue::new(),
-        }
+        Self::build(database, scraper.into(), None, selection)
     }
 
     pub fn with_resolver_and_selection<T>(
@@ -139,26 +129,7 @@ impl MetadataReidentifyService {
     where
         T: Into<ScraperProvider>,
     {
-        Self {
-            candidates: MetadataCandidateService::new(database.clone()),
-            selection,
-            database,
-            scraper: scraper.into(),
-            resolver: Some(resolver),
-            admin_events: AdminEventHub::new(),
-            resources: ResourceMetrics::new(),
-            webhooks: None,
-            progress_events: MetadataProgressEventGate::default(),
-            worker_permits: metadata_global_permits(),
-            fill_missing_worker_permits: metadata_fill_missing_global_permits(),
-            fill_missing_worker_limit: metadata_fill_missing_configured_worker_limit(),
-            #[cfg(feature = "performance-benchmarks")]
-            benchmark_item_timings: None,
-            fill_missing_dispatchers: Some(MetadataFillMissingDispatchers::default()),
-            running_jobs: MetadataJobOwners::default(),
-            library_job_creation: Arc::new(AsyncMutex::new(())),
-            actor_enrichment: ActorEnrichmentQueue::new(),
-        }
+        Self::build(database, scraper.into(), Some(resolver), selection)
     }
 
     pub fn with_admin_events(mut self, admin_events: AdminEventHub) -> Self {
@@ -1285,54 +1256,46 @@ impl MetadataReidentifyService {
                 error @ (MetadataReidentifyError::LowConfidence
                 | MetadataReidentifyError::NoCandidate),
             ) => {
-                let code = error.code();
-                let recorded = self
-                    .database
-                    .finish_metadata_reidentify_item(job_id, item_id, "COMPLETED", 0, Some(code))
+                self.record_item_error_outcome(job_id, item_id, mode, "COMPLETED", &error)
                     .await;
-                self.log_metadata_reidentify_item_issue(
-                    job_id,
-                    item_id,
-                    mode,
-                    "COMPLETED",
-                    &error,
-                    recorded.is_ok(),
-                );
-                if recorded.is_err() {
-                    tracing::error!(
-                        job_id,
-                        item_id,
-                        error_code = code,
-                        "metadata refresh item result could not be recorded"
-                    );
-                }
-                self.publish_job_progress(job_id);
             }
             Err(error) => {
-                let code = error.code();
-                let recorded = self
-                    .database
-                    .finish_metadata_reidentify_item(job_id, item_id, "FAILED", 0, Some(code))
+                self.record_item_error_outcome(job_id, item_id, mode, "FAILED", &error)
                     .await;
-                self.log_metadata_reidentify_item_issue(
-                    job_id,
-                    item_id,
-                    mode,
-                    "FAILED",
-                    &error,
-                    recorded.is_ok(),
-                );
-                if recorded.is_err() {
-                    tracing::error!(
-                        job_id,
-                        item_id,
-                        error_code = code,
-                        "metadata refresh item result could not be recorded"
-                    );
-                }
-                self.publish_job_progress(job_id);
             }
         }
+    }
+
+    async fn record_item_error_outcome(
+        &self,
+        job_id: &str,
+        item_id: &str,
+        mode: MetadataRefreshMode,
+        item_status: &str,
+        error: &MetadataReidentifyError,
+    ) {
+        let code = error.code();
+        let recorded = self
+            .database
+            .finish_metadata_reidentify_item(job_id, item_id, item_status, 0, Some(code))
+            .await;
+        self.log_metadata_reidentify_item_issue(
+            job_id,
+            item_id,
+            mode,
+            item_status,
+            error,
+            recorded.is_ok(),
+        );
+        if recorded.is_err() {
+            tracing::error!(
+                job_id,
+                item_id,
+                error_code = code,
+                "metadata refresh item result could not be recorded"
+            );
+        }
+        self.publish_job_progress(job_id);
     }
 
     pub(super) fn log_metadata_reidentify_item_issue(
@@ -1495,6 +1458,18 @@ impl MetadataReidentifyService {
         prefetch
     }
 
+    fn default_resolved_scrapers(&self) -> Vec<ResolvedScraper> {
+        vec![ResolvedScraper {
+            scraper_id: self
+                .scraper
+                .plugin_id()
+                .unwrap_or(self.scraper.provider_key())
+                .to_owned(),
+            role: crate::library::LibraryScraperRole::Primary,
+            provider: self.scraper.clone(),
+        }]
+    }
+
     pub(super) async fn providers_for_item(
         &self,
         item_id: &str,
@@ -1502,15 +1477,7 @@ impl MetadataReidentifyService {
         prefetched_configuration: Option<&StoredItemScraperConfiguration>,
     ) -> Result<Option<Vec<ResolvedScraper>>, ScraperError> {
         let Some(resolver) = &self.resolver else {
-            return Ok(Some(vec![ResolvedScraper {
-                scraper_id: self
-                    .scraper
-                    .plugin_id()
-                    .unwrap_or(self.scraper.provider_key())
-                    .to_owned(),
-                role: crate::library::LibraryScraperRole::Primary,
-                provider: self.scraper.clone(),
-            }]));
+            return Ok(Some(self.default_resolved_scrapers()));
         };
         let clients = match prefetched_configuration {
             // The claim batch read this item's configuration together with the rest of the batch
@@ -1526,15 +1493,7 @@ impl MetadataReidentifyService {
             return Ok(None);
         }
         if clients.is_empty() {
-            return Ok(Some(vec![ResolvedScraper {
-                scraper_id: self
-                    .scraper
-                    .plugin_id()
-                    .unwrap_or(self.scraper.provider_key())
-                    .to_owned(),
-                role: crate::library::LibraryScraperRole::Primary,
-                provider: self.scraper.clone(),
-            }]));
+            return Ok(Some(self.default_resolved_scrapers()));
         }
         Ok(Some(clients))
     }
@@ -2188,18 +2147,7 @@ impl MetadataReidentifyService {
             }
             library_cursor = library_ids.last().cloned();
             for library_id in &library_ids {
-                let has_scraper =
-                    self.database
-                        .find_library(library_id)
-                        .await?
-                        .is_some_and(|library| {
-                            library.is_enabled
-                                && library
-                                    .scraper_id
-                                    .as_deref()
-                                    .is_some_and(|scraper_id| !scraper_id.trim().is_empty())
-                        });
-                if !has_scraper {
+                if !self.enabled_library_has_scraper(library_id).await? {
                     continue;
                 }
                 let job_ids = self
@@ -2243,6 +2191,20 @@ impl MetadataReidentifyService {
         Ok(dispatched_jobs)
     }
 
+    async fn enabled_library_has_scraper(&self, library_id: &str) -> Result<bool, StorageError> {
+        Ok(self
+            .database
+            .find_library(library_id)
+            .await?
+            .is_some_and(|library| {
+                library.is_enabled
+                    && library
+                        .scraper_id
+                        .as_deref()
+                        .is_some_and(|scraper_id| !scraper_id.trim().is_empty())
+            }))
+    }
+
     pub(super) async fn has_selected_scraper_for_shutdown_recovery(
         &self,
         job: &StoredMetadataReidentifyJob,
@@ -2251,17 +2213,7 @@ impl MetadataReidentifyService {
             return Ok(true);
         }
         if let Some(library_id) = job.library_id.as_deref() {
-            return Ok(self
-                .database
-                .find_library(library_id)
-                .await?
-                .is_some_and(|library| {
-                    library.is_enabled
-                        && library
-                            .scraper_id
-                            .as_deref()
-                            .is_some_and(|scraper_id| !scraper_id.trim().is_empty())
-                }));
+            return Ok(self.enabled_library_has_scraper(library_id).await?);
         }
 
         let mut offset = 0;

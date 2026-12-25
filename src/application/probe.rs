@@ -361,10 +361,7 @@ fn bool_field(object: &serde_json::Map<String, Value>, key: &str) -> bool {
     match object.get(key) {
         Some(Value::Bool(value)) => *value,
         Some(Value::Number(value)) => value.as_i64().is_some_and(|value| value != 0),
-        Some(Value::String(value)) => matches!(
-            value.trim().to_ascii_lowercase().as_str(),
-            "true" | "1" | "yes"
-        ),
+        Some(Value::String(value)) => parse_bool_text(value),
         _ => false,
     }
 }
@@ -1034,46 +1031,15 @@ impl MediaProbeService {
             .find_strm_source_by_absolute_path(absolute_path)
             .await?
             .ok_or_else(|| ProbeServiceError::Worker("STRM source was not indexed".to_owned()))?;
-        let details = result
-            .streams
-            .iter()
-            .map(|stream| {
-                if stream.details.is_empty() {
-                    None
-                } else {
-                    serde_json::to_string(&stream.details).ok()
-                }
-            })
-            .collect::<Vec<_>>();
-        let streams = result
-            .streams
-            .iter()
-            .zip(details.iter())
-            .map(|(stream, details)| MediaStreamUpdate {
-                stream_index: stream.stream_index,
-                stream_type: stream.stream_type.as_str(),
-                codec: stream.codec.as_deref(),
-                language: stream.language.as_deref(),
-                title: stream.title.as_deref(),
-                details_json: details.as_deref(),
-                external_path: None,
-                is_external: false,
-                is_default: stream.is_default,
-                is_forced: stream.is_forced,
-            })
-            .collect::<Vec<_>>();
-        self.database
-            .save_media_probe(MediaProbeUpdate {
-                source_id: &source.source_id,
-                container: result.container.as_deref(),
-                source_size: result.source_size,
-                duration_ticks: result.duration_ticks,
-                bitrate: result.bitrate,
-                streams: &streams,
-                chapters,
-                preserve_external_streams: true,
-            })
-            .await?;
+        save_media_probe_result(
+            &self.database,
+            &source.source_id,
+            result,
+            &[],
+            chapters,
+            true,
+        )
+        .await?;
         Ok(())
     }
 
@@ -1401,71 +1367,17 @@ impl MediaProbeService {
     ) -> Result<ProbeTargetState, ProbeServiceError> {
         match result {
             Ok(Some(result)) => {
-                let detail_json = result
-                    .streams
-                    .iter()
-                    .map(|stream| {
-                        if stream.details.is_empty() {
-                            None
-                        } else {
-                            serde_json::to_string(&stream.details).ok()
-                        }
-                    })
-                    .collect::<Vec<_>>();
-                let streams = result
-                    .streams
-                    .iter()
-                    .zip(detail_json.iter())
-                    .map(|(stream, details)| MediaStreamUpdate {
-                        stream_index: stream.stream_index,
-                        stream_type: stream.stream_type.as_str(),
-                        codec: stream.codec.as_deref(),
-                        language: stream.language.as_deref(),
-                        title: stream.title.as_deref(),
-                        details_json: details.as_deref(),
-                        external_path: None,
-                        is_external: false,
-                        is_default: stream.is_default,
-                        is_forced: stream.is_forced,
-                    })
-                    .collect::<Vec<_>>();
                 let external_subtitles =
                     discover_external_subtitles(path, &source.root_path, subtitle_cache).await;
-                let next_stream_index = result
-                    .streams
-                    .iter()
-                    .map(|stream| stream.stream_index)
-                    .max()
-                    .unwrap_or(-1)
-                    .saturating_add(1);
-                let mut streams = streams;
-                for (offset, subtitle) in external_subtitles.iter().enumerate() {
-                    streams.push(MediaStreamUpdate {
-                        stream_index: next_stream_index
-                            .saturating_add(i64::try_from(offset).unwrap_or(i64::MAX)),
-                        stream_type: "SUBTITLE",
-                        codec: subtitle.codec.as_deref(),
-                        language: subtitle.language.as_deref(),
-                        title: subtitle.title.as_deref(),
-                        details_json: None,
-                        external_path: Some(subtitle.relative_path.as_str()),
-                        is_external: true,
-                        is_default: subtitle.is_default,
-                        is_forced: subtitle.is_forced,
-                    });
-                }
-                self.database
-                    .save_media_probe(MediaProbeUpdate {
-                        source_id: &source.source_id,
-                        container: result.container.as_deref(),
-                        source_size: result.source_size,
-                        duration_ticks: result.duration_ticks,
-                        bitrate: result.bitrate,
-                        streams: &streams,
-                        chapters: &[],
-                        preserve_external_streams: false,
-                    })
-                    .await?;
+                save_media_probe_result(
+                    &self.database,
+                    &source.source_id,
+                    &result,
+                    &external_subtitles,
+                    &[],
+                    false,
+                )
+                .await?;
                 if let Some(nfo_writer) = &self.nfo_writer
                     && let Err(error) = nfo_writer
                         .write_item_probe_details(&source.item_id, &source.source_id, &result)
@@ -1528,6 +1440,87 @@ impl MediaProbeService {
     }
 }
 
+/// Serializes probed stream metadata and optional external subtitles, then persists the
+/// probe result for `source_id` through `Database::save_media_probe`.
+pub(crate) async fn save_media_probe_result(
+    database: &Database,
+    source_id: &str,
+    result: &MediaProbeResult,
+    external_subtitles: &[ExternalSubtitle],
+    chapters: &[crate::storage::MediaInfoChapterUpdate],
+    preserve_external_streams: bool,
+) -> Result<(), StorageError> {
+    let detail_json = result
+        .streams
+        .iter()
+        .map(|stream| {
+            if stream.details.is_empty() {
+                None
+            } else {
+                serde_json::to_string(&stream.details).ok()
+            }
+        })
+        .collect::<Vec<_>>();
+    let mut streams = result
+        .streams
+        .iter()
+        .zip(detail_json.iter())
+        .map(|(stream, details)| MediaStreamUpdate {
+            stream_index: stream.stream_index,
+            stream_type: stream.stream_type.as_str(),
+            codec: stream.codec.as_deref(),
+            language: stream.language.as_deref(),
+            title: stream.title.as_deref(),
+            details_json: details.as_deref(),
+            external_path: None,
+            is_external: false,
+            is_default: stream.is_default,
+            is_forced: stream.is_forced,
+        })
+        .collect::<Vec<_>>();
+    if !external_subtitles.is_empty() {
+        let next_stream_index = result
+            .streams
+            .iter()
+            .map(|stream| stream.stream_index)
+            .max()
+            .unwrap_or(-1)
+            .saturating_add(1);
+        for (offset, subtitle) in external_subtitles.iter().enumerate() {
+            streams.push(MediaStreamUpdate {
+                stream_index: next_stream_index
+                    .saturating_add(i64::try_from(offset).unwrap_or(i64::MAX)),
+                stream_type: "SUBTITLE",
+                codec: subtitle.codec.as_deref(),
+                language: subtitle.language.as_deref(),
+                title: subtitle.title.as_deref(),
+                details_json: None,
+                external_path: Some(subtitle.relative_path.as_str()),
+                is_external: true,
+                is_default: subtitle.is_default,
+                is_forced: subtitle.is_forced,
+            });
+        }
+    }
+    database
+        .save_media_probe(MediaProbeUpdate {
+            source_id,
+            container: result.container.as_deref(),
+            source_size: result.source_size,
+            duration_ticks: result.duration_ticks,
+            bitrate: result.bitrate,
+            streams: &streams,
+            chapters,
+            preserve_external_streams,
+        })
+        .await
+}
+
+fn is_within_root_or_allowed_symlink(root: &Path, canonical: &Path) -> bool {
+    canonical.starts_with(root)
+        || crate::application::scanner::symlink::path_is_allowed(root, canonical)
+}
+
 /// Resolves symlinks and refuses a target that leaves the library root.
 ///
 /// Unresolvable paths are returned unchanged so the probe still reports the I/O error the way it
@@ -1539,9 +1532,7 @@ async fn confine_to_root(root_path: &str, path: PathBuf) -> Option<PathBuf> {
     ) else {
         return Some(path);
     };
-    if canonical.starts_with(&root)
-        || crate::application::scanner::symlink::path_is_allowed(&root, &canonical)
-    {
+    if is_within_root_or_allowed_symlink(&root, &canonical) {
         Some(canonical)
     } else {
         tracing::warn!(
@@ -1558,17 +1549,20 @@ fn is_strm_path(path: &Path) -> bool {
         .is_some_and(|extension| extension.eq_ignore_ascii_case("strm"))
 }
 
-async fn read_media_info_sidecar(path: &Path) -> Option<MediaProbeResult> {
+fn media_info_sidecar_path(path: &Path) -> Option<PathBuf> {
     let stem = path.file_stem()?.to_str()?;
-    let sidecar = path.with_file_name(format!("{stem}-mediainfo.json"));
+    Some(path.with_file_name(format!("{stem}-mediainfo.json")))
+}
+
+async fn read_media_info_sidecar(path: &Path) -> Option<MediaProbeResult> {
+    let sidecar = media_info_sidecar_path(path)?;
     read_media_info_sidecar_file(&sidecar).await.ok()
 }
 
 async fn has_strm_sidecar(path: &Path) -> bool {
-    let Some(stem) = path.file_stem().and_then(|stem| stem.to_str()) else {
+    let Some(media_info) = media_info_sidecar_path(path) else {
         return false;
     };
-    let media_info = path.with_file_name(format!("{stem}-mediainfo.json"));
     let nfo = path.with_extension("nfo");
     fs::try_exists(media_info).await.unwrap_or(false) || fs::try_exists(nfo).await.unwrap_or(false)
 }
@@ -1590,9 +1584,7 @@ pub(crate) async fn read_media_info_sidecar_from_root(
     })?;
     let root = fs::canonicalize(root_path).await.map_err(ProbeError::Io)?;
     let path = fs::canonicalize(path).await.map_err(ProbeError::Io)?;
-    if !path.starts_with(&root)
-        && !crate::application::scanner::symlink::path_is_allowed(&root, &path)
-    {
+    if !is_within_root_or_allowed_symlink(&root, &path) {
         return Err(ProbeError::InvalidOutput(
             "media info path is outside its library root".to_owned(),
         ));
@@ -1613,25 +1605,60 @@ async fn read_existing_media_info_sidecar(target: &Path) -> Result<Option<Value>
     Ok(Some(document))
 }
 
-fn media_info_stream_value(stream: &MediaStreamResult) -> Value {
-    let mut value = Map::new();
+fn apply_media_info_stream_fields(value: &mut Map<String, Value>, stream: &MediaStreamResult) {
     value.insert("Index".to_owned(), Value::from(stream.stream_index));
     value.insert("Type".to_owned(), Value::from(stream.stream_type.as_str()));
-    if let Some(codec) = &stream.codec {
-        value.insert("Codec".to_owned(), Value::from(codec.clone()));
-    }
-    if let Some(language) = &stream.language {
-        value.insert("Language".to_owned(), Value::from(language.clone()));
-    }
-    if let Some(title) = &stream.title {
-        value.insert("DisplayTitle".to_owned(), Value::from(title.clone()));
+    for (key, field) in [
+        ("Codec", stream.codec.as_deref()),
+        ("Language", stream.language.as_deref()),
+        ("DisplayTitle", stream.title.as_deref()),
+    ] {
+        match field {
+            Some(text) => {
+                value.insert(key.to_owned(), Value::from(text));
+            }
+            None => {
+                value.remove(key);
+            }
+        }
     }
     value.insert("IsDefault".to_owned(), Value::from(stream.is_default));
     value.insert("IsForced".to_owned(), Value::from(stream.is_forced));
     for (key, detail) in &stream.details {
         value.insert(key.clone(), detail.clone());
     }
+}
+
+fn media_info_stream_value(stream: &MediaStreamResult) -> Value {
+    let mut value = Map::new();
+    apply_media_info_stream_fields(&mut value, stream);
     Value::Object(value)
+}
+
+fn apply_media_info_source_scalars(source: &mut Map<String, Value>, result: &MediaProbeResult) {
+    source.insert(
+        "Container".to_owned(),
+        result
+            .container
+            .clone()
+            .map(Value::String)
+            .unwrap_or(Value::Null),
+    );
+    source.insert(
+        "Size".to_owned(),
+        result.source_size.map(Value::from).unwrap_or(Value::Null),
+    );
+    source.insert(
+        "RunTimeTicks".to_owned(),
+        result
+            .duration_ticks
+            .map(Value::from)
+            .unwrap_or(Value::Null),
+    );
+    source.insert(
+        "Bitrate".to_owned(),
+        result.bitrate.map(Value::from).unwrap_or(Value::Null),
+    );
 }
 
 fn apply_media_info_source_context(
@@ -1675,29 +1702,7 @@ fn media_info_source_value(
     context: Option<MediaInfoSidecarContext>,
 ) -> Value {
     let mut source = Map::new();
-    source.insert(
-        "Container".to_owned(),
-        result
-            .container
-            .clone()
-            .map(Value::String)
-            .unwrap_or(Value::Null),
-    );
-    source.insert(
-        "Size".to_owned(),
-        result.source_size.map(Value::from).unwrap_or(Value::Null),
-    );
-    source.insert(
-        "RunTimeTicks".to_owned(),
-        result
-            .duration_ticks
-            .map(Value::from)
-            .unwrap_or(Value::Null),
-    );
-    source.insert(
-        "Bitrate".to_owned(),
-        result.bitrate.map(Value::from).unwrap_or(Value::Null),
-    );
+    apply_media_info_source_scalars(&mut source, result);
     source.insert(
         "MediaStreams".to_owned(),
         Value::Array(result.streams.iter().map(media_info_stream_value).collect()),
@@ -1739,37 +1744,7 @@ fn merge_media_info_streams(existing: &[Value], streams: &[MediaStreamResult]) -
             let mut value = existing_by_index
                 .remove(&stream.stream_index)
                 .unwrap_or_default();
-            value.insert("Index".to_owned(), Value::from(stream.stream_index));
-            value.insert("Type".to_owned(), Value::from(stream.stream_type.as_str()));
-            match &stream.codec {
-                Some(codec) => {
-                    value.insert("Codec".to_owned(), Value::from(codec.clone()));
-                }
-                None => {
-                    value.remove("Codec");
-                }
-            }
-            match &stream.language {
-                Some(language) => {
-                    value.insert("Language".to_owned(), Value::from(language.clone()));
-                }
-                None => {
-                    value.remove("Language");
-                }
-            }
-            match &stream.title {
-                Some(title) => {
-                    value.insert("DisplayTitle".to_owned(), Value::from(title.clone()));
-                }
-                None => {
-                    value.remove("DisplayTitle");
-                }
-            }
-            value.insert("IsDefault".to_owned(), Value::from(stream.is_default));
-            value.insert("IsForced".to_owned(), Value::from(stream.is_forced));
-            for (key, detail) in &stream.details {
-                value.insert(key.clone(), detail.clone());
-            }
+            apply_media_info_stream_fields(&mut value, stream);
             Value::Object(value)
         })
         .collect()
@@ -1780,29 +1755,7 @@ fn merge_media_info_source(
     result: &MediaProbeResult,
     context: Option<MediaInfoSidecarContext>,
 ) -> Result<(), ProbeError> {
-    source.insert(
-        "Container".to_owned(),
-        result
-            .container
-            .clone()
-            .map(Value::String)
-            .unwrap_or(Value::Null),
-    );
-    source.insert(
-        "Size".to_owned(),
-        result.source_size.map(Value::from).unwrap_or(Value::Null),
-    );
-    source.insert(
-        "RunTimeTicks".to_owned(),
-        result
-            .duration_ticks
-            .map(Value::from)
-            .unwrap_or(Value::Null),
-    );
-    source.insert(
-        "Bitrate".to_owned(),
-        result.bitrate.map(Value::from).unwrap_or(Value::Null),
-    );
+    apply_media_info_source_scalars(source, result);
     let existing_streams = source
         .get("MediaStreams")
         .and_then(Value::as_array)
@@ -1869,11 +1822,12 @@ pub(crate) async fn write_media_info_sidecar_with_context(
     result: &MediaProbeResult,
     context: Option<MediaInfoSidecarContext>,
 ) -> Result<(), ProbeError> {
+    let target = media_info_sidecar_path(path)
+        .ok_or_else(|| ProbeError::InvalidOutput("media path has no valid file stem".to_owned()))?;
     let stem = path
         .file_stem()
         .and_then(|value| value.to_str())
         .ok_or_else(|| ProbeError::InvalidOutput("media path has no valid file stem".to_owned()))?;
-    let target = path.with_file_name(format!("{stem}-mediainfo.json"));
     let temporary =
         target.with_file_name(format!(".{stem}-mediainfo.{}.tmp", uuid::Uuid::now_v7()));
     let contents = match read_existing_media_info_sidecar(&target).await? {
@@ -1946,16 +1900,7 @@ async fn enumerate_external_subtitle_paths(directory: &Path) -> Vec<PathBuf> {
         if !file_type.is_file() {
             continue;
         }
-        let supported = path
-            .extension()
-            .and_then(|value| value.to_str())
-            .is_some_and(|value| {
-                matches!(
-                    value.to_ascii_lowercase().as_str(),
-                    "srt" | "ass" | "ssa" | "vtt" | "sub" | "sup"
-                )
-            });
-        if supported {
+        if is_external_subtitle_path(&path) {
             paths.push(path);
         }
     }
