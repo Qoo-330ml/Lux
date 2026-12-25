@@ -1,4 +1,4 @@
-/* Lux 自研控件层：所有样式复用 react.css 的主题 token，不引入新的硬编码品牌色。 */
+/* Lux 自研控件层：Apple macOS/iOS 液态玻璃与无边框分组控件风格，完全复用主题 token */
 
 /* ---------- 动作 ---------- */
 [data-lux-control$="button"] {
@@ -6,28 +6,12 @@
   isolation: isolate;
 }
 
-[data-lux-control$="button"]::before {
-  content: "";
-  position: absolute;
-  inset: 0;
-  z-index: -1;
-  border-radius: inherit;
-  background: radial-gradient(120% 140% at 50% -20%, color-mix(in srgb, var(--lux-accent) 22%, transparent), transparent 62%);
-  opacity: 0;
-  transition: opacity .2s var(--lux-ease);
-}
-
-[data-lux-control$="button"]:hover:not(:disabled)::before,
-[data-lux-control$="button"]:focus-visible::before {
-  opacity: 1;
-}
-
 [data-lux-control$="button"]:active:not(:disabled) {
-  transform: translateY(0) scale(.985);
+  transform: scale(.97);
 }
 
 [data-lux-control$="button"]:focus-visible {
-  outline: 2px solid var(--lux-accent);
+  outline: 2px solid var(--lux-focus-ring);
   outline-offset: 2px;
 }
 
@@ -42,19 +26,21 @@
 }
 
 [data-lux-control$="button"].lux-button-danger {
-  border-color: rgba(219, 100, 100, .5);
-  color: #ffd9dc;
-  background: linear-gradient(180deg, rgba(190, 66, 74, .92), rgba(150, 44, 54, .92));
+  border-color: transparent;
+  color: #ffffff;
+  background: var(--lux-status-danger);
+  box-shadow: 0 4px 14px color-mix(in srgb, var(--lux-status-danger) 28%, transparent);
 }
 
 [data-lux-control$="button"].lux-button-danger:hover:not(:disabled),
 [data-lux-control$="button"].lux-button-danger:focus-visible {
-  border-color: rgba(255, 176, 184, .78);
-  background: linear-gradient(180deg, rgba(206, 78, 86, .98), rgba(166, 50, 60, .98));
+  border-color: transparent;
+  color: #ffffff;
+  background: color-mix(in srgb, var(--lux-status-danger) 88%, #000000);
 }
 
 [data-lux-control="icon-button"] {
-  transition: background .2s ease, border-color .2s ease, color .2s ease, transform .2s var(--lux-ease);
+  transition: background .16s ease, border-color .16s ease, color .16s ease, transform .16s var(--lux-ease);
 }
 
 [data-lux-control="icon-button"]:active:not(:disabled) {
@@ -62,14 +48,17 @@
 }
 
 [data-lux-control="icon-button"]:focus-visible {
-  outline: 2px solid var(--lux-accent);
+  outline: 2px solid var(--lux-focus-ring);
   outline-offset: 2px;
 }
 
 /* ---------- 文本输入 ---------- */
 .lux-input {
+  border: 0;
   border-radius: 10px;
-  transition: border-color .2s ease, background .2s ease, box-shadow .2s ease, opacity .2s ease;
+  color: var(--lux-text);
+  background: var(--lux-bg-pill);
+  transition: background .16s ease, box-shadow .16s ease, opacity .16s ease;
 }
 
 .lux-input-block {
@@ -77,19 +66,17 @@
 }
 
 .lux-input:hover:not(:disabled) {
-  border-color: rgba(255, 255, 255, .24);
-  background: rgba(255, 255, 255, .07);
+  background: var(--lux-bg-pill-hover);
 }
 
 .lux-input:focus,
 .lux-input:focus-visible {
-  border-color: color-mix(in srgb, var(--lux-accent) 70%, var(--lux-line));
-  box-shadow: 0 0 0 3px color-mix(in srgb, var(--lux-accent) 18%, transparent);
+  background: var(--lux-canvas-card);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--lux-accent) 44%, transparent);
 }
 
 .lux-input.is-invalid {
-  border-color: rgba(219, 100, 100, .7);
-  box-shadow: 0 0 0 3px rgba(219, 100, 100, .14);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--lux-status-danger) 68%, transparent);
 }
 
 .lux-textarea {
@@ -98,7 +85,7 @@
   resize: vertical;
 }
 
-/* ---------- 复选 / 单选 / 开关 ---------- */
+/* ---------- 复选 / 单选 ---------- */
 .lux-choice {
   position: relative;
   display: inline-flex;
@@ -106,13 +93,13 @@
   align-items: center;
   gap: 4px 9px;
   color: var(--lux-text);
-  font-size: .8rem;
-  line-height: 1.4;
+  font-size: .82rem;
+  line-height: 1.42;
   cursor: pointer;
 }
 
 .lux-choice.is-disabled {
-  opacity: .55;
+  opacity: .52;
   cursor: not-allowed;
 }
 
@@ -133,10 +120,10 @@
   flex: 0 0 auto;
   width: 18px;
   height: 18px;
-  border: 1px solid var(--lux-line);
-  border-radius: 5px;
-  background: rgba(255, 255, 255, .05);
-  transition: border-color .18s ease, background .18s ease, box-shadow .18s ease;
+  border: 1.5px solid var(--lux-line);
+  border-radius: 6px;
+  background: var(--lux-bg-pill);
+  transition: border-color .16s ease, background .16s ease, box-shadow .16s ease;
 }
 
 .lux-radio .lux-choice-box {
@@ -144,7 +131,8 @@
 }
 
 .lux-choice:hover .lux-choice-box {
-  border-color: rgba(255, 255, 255, .38);
+  border-color: var(--lux-muted);
+  background: var(--lux-bg-pill-hover);
 }
 
 .lux-choice-box::after {
@@ -152,11 +140,11 @@
   position: absolute;
   inset: 0;
   opacity: 0;
-  transition: opacity .16s ease;
+  transition: opacity .15s ease;
 }
 
 .lux-checkbox .lux-choice-box::after {
-  inset: 3px 3px 6px;
+  inset: 2.5px 3px 5.5px;
   border-left: 2px solid var(--lux-accent-foreground);
   border-bottom: 2px solid var(--lux-accent-foreground);
   transform: rotate(-45deg);
@@ -169,7 +157,7 @@
 }
 
 .lux-check-input:checked + .lux-choice-box {
-  border-color: color-mix(in srgb, var(--lux-accent) 78%, transparent);
+  border-color: var(--lux-accent);
   background: var(--lux-accent);
 }
 
@@ -191,10 +179,10 @@
   flex: 1 0 100%;
   padding-left: 27px;
   color: var(--lux-subtle);
-  font-size: .72rem;
+  font-size: .74rem;
 }
 
-/* ---------- 开关 ---------- */
+/* ---------- 开关（Apple iOS / macOS Switch） ---------- */
 .lux-switch-input {
   position: absolute;
   width: 1px;
@@ -206,39 +194,38 @@
 .lux-switch-track {
   position: relative;
   flex: 0 0 auto;
-  width: 42px;
-  height: 24px;
-  border: 1px solid var(--lux-line-soft);
+  width: 46px;
+  height: 28px;
+  border: 0;
   border-radius: 999px;
-  background: rgba(255, 255, 255, .12);
-  transition: background .2s var(--lux-ease), border-color .2s ease;
+  background: rgba(120, 120, 128, .32);
+  transition: background .2s var(--lux-ease);
 }
 
 .lux-switch-thumb {
   position: absolute;
-  top: 50%;
-  left: 3px;
-  width: 16px;
-  height: 16px;
+  top: 2px;
+  left: 2px;
+  width: 24px;
+  height: 24px;
   border-radius: 50%;
-  background: #fff;
-  box-shadow: 0 2px 6px rgba(0, 0, 0, .35);
-  transform: translateY(-50%);
-  transition: transform .22s var(--lux-ease), background .2s ease;
+  background: #ffffff;
+  box-shadow: 0 2px 6px rgba(0, 0, 0, .24), 0 0 1px rgba(0, 0, 0, .14);
+  transform: translateX(0);
+  transition: transform .22s var(--lux-ease);
 }
 
 .lux-switch-input:checked + .lux-switch-track {
-  border-color: transparent;
-  background: color-mix(in srgb, var(--lux-accent) 82%, transparent);
+  background: var(--lux-status-success);
 }
 
 .lux-switch-input:checked + .lux-switch-track .lux-switch-thumb {
-  background: var(--lux-accent-foreground);
-  transform: translateY(-50%) translateX(18px);
+  background: #ffffff;
+  transform: translateX(18px);
 }
 
 .lux-switch-input:focus-visible + .lux-switch-track {
-  outline: 2px solid var(--lux-accent);
+  outline: 2px solid var(--lux-focus-ring);
   outline-offset: 3px;
 }
 
@@ -253,23 +240,21 @@
 .lux-progress-track {
   position: relative;
   width: 100%;
-  height: 8px;
+  height: 6px;
   overflow: hidden;
   border-radius: 999px;
-  background: rgba(255, 255, 255, .1);
-  box-shadow: inset 0 1px 2px rgba(0, 0, 0, .35);
+  background: var(--lux-bg-pill);
 }
 
 .lux-progress-compact .lux-progress-track {
-  height: 5px;
+  height: 4px;
 }
 
 .lux-progress-fill {
   display: block;
   height: 100%;
   border-radius: inherit;
-  background: linear-gradient(90deg, color-mix(in srgb, var(--lux-accent) 62%, transparent), var(--lux-accent));
-  box-shadow: 0 0 12px color-mix(in srgb, var(--lux-accent) 40%, transparent);
+  background: var(--lux-accent);
   transition: width .32s var(--lux-ease);
 }
 
@@ -288,25 +273,29 @@
   100% { transform: translateX(320%); }
 }
 
-/* ---------- 折叠 ---------- */
+/* ---------- 折叠（Apple Inset Disclosure） ---------- */
 .lux-disclosure {
-  border: 1px solid var(--lux-line-soft);
-  border-radius: 12px;
-  background: rgba(255, 255, 255, .03);
-  transition: border-color .2s ease, background .2s ease;
+  border: 0;
+  border-radius: 14px;
+  background: var(--lux-bg-pill);
+  transition: background .16s ease;
 }
 
 .lux-disclosure:hover {
-  border-color: rgba(255, 255, 255, .22);
+  background: var(--lux-bg-pill-hover);
+}
+
+.lux-disclosure[open] {
+  background: var(--lux-bg-pill);
 }
 
 .lux-disclosure-summary {
   display: flex;
   align-items: center;
   gap: 10px;
-  padding: 12px 14px;
+  padding: 12px 15px;
   color: var(--lux-text);
-  font-size: .8rem;
+  font-size: .82rem;
   font-weight: 600;
   list-style: none;
   cursor: pointer;
@@ -322,18 +311,18 @@
 
 .lux-disclosure-hint {
   color: var(--lux-subtle);
-  font-size: .72rem;
-  font-weight: 400;
+  font-size: .74rem;
+  font-weight: 450;
 }
 
 .lux-disclosure-chevron {
   margin-left: auto;
-  width: 8px;
-  height: 8px;
-  border-right: 1.6px solid var(--lux-muted);
-  border-bottom: 1.6px solid var(--lux-muted);
+  width: 7px;
+  height: 7px;
+  border-right: 1.6px solid var(--lux-subtle);
+  border-bottom: 1.6px solid var(--lux-subtle);
   transform: rotate(45deg);
-  transition: transform .2s var(--lux-ease), border-color .2s ease;
+  transition: transform .2s var(--lux-ease), border-color .16s ease;
 }
 
 .lux-disclosure[open] > .lux-disclosure-summary .lux-disclosure-chevron {
@@ -342,10 +331,10 @@
 }
 
 .lux-disclosure-body {
-  padding: 0 14px 14px;
+  padding: 0 15px 15px;
 }
 
-/* ---------- 模态 ---------- */
+/* ---------- 模态（Apple Liquid-Glass Sheet） ---------- */
 .lux-dialog-backdrop {
   position: fixed;
   inset: 0;
@@ -353,8 +342,9 @@
   display: grid;
   place-items: center;
   padding: 16px;
-  background: rgba(4, 4, 6, .66);
-  backdrop-filter: blur(10px);
+  background: rgba(0, 0, 0, .44);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
   animation: lux-dialog-fade .16s ease;
 }
 
@@ -365,21 +355,15 @@
   width: min(480px, 100%);
   max-height: min(86vh, 760px);
   overflow: hidden;
-  border: 1px solid var(--lux-line);
-  border-radius: 18px;
-  background: linear-gradient(158deg, rgba(32, 32, 38, .98), rgba(17, 17, 21, .99));
-  box-shadow: 0 32px 90px rgba(0, 0, 0, .6), 0 0 0 1px rgba(255, 255, 255, .04);
+  border: 1px solid var(--lux-glass-border);
+  border-radius: 22px;
+  color: var(--lux-text);
+  background: var(--lux-surface-elevated);
+  box-shadow: var(--lux-shadow-dialog);
+  backdrop-filter: blur(32px) saturate(185%);
+  -webkit-backdrop-filter: blur(32px) saturate(185%);
   outline: 0;
   animation: lux-dialog-rise .2s var(--lux-ease);
-}
-
-.lux-dialog::before {
-  content: "";
-  position: absolute;
-  inset: 0 0 auto;
-  height: 1px;
-  background: linear-gradient(90deg, transparent, color-mix(in srgb, var(--lux-accent) 66%, transparent), transparent);
-  pointer-events: none;
 }
 
 .lux-dialog-wide {
@@ -392,7 +376,7 @@
   align-items: flex-start;
   justify-content: space-between;
   padding: var(--lux-dialog-header-padding);
-  border-bottom: 1px solid var(--lux-line-soft);
+  border-bottom: 1px solid var(--lux-hairline);
 }
 
 .lux-dialog-heading {
@@ -402,21 +386,29 @@
 .lux-dialog-title {
   margin: 0;
   color: var(--lux-text);
-  font-size: 1rem;
-  font-weight: 650;
-  line-height: 1.35;
+  font-size: 1.06rem;
+  font-weight: 700;
+  letter-spacing: -.022em;
+  line-height: 1.3;
 }
 
 .lux-dialog-description {
   margin: 6px 0 0;
   color: var(--lux-muted);
-  font-size: .8rem;
-  line-height: 1.65;
+  font-size: .82rem;
+  line-height: 1.6;
   white-space: pre-line;
 }
 
 .lux-dialog-close {
   flex: 0 0 auto;
+  border: 0;
+  border-radius: 50%;
+  background: var(--lux-bg-pill);
+}
+
+.lux-dialog-close:hover {
+  background: var(--lux-bg-pill-hover);
 }
 
 .lux-dialog-body {
@@ -429,13 +421,23 @@
   flex-wrap: wrap;
   gap: 10px;
   justify-content: flex-end;
-  padding: 14px 24px 20px;
-  border-top: 1px solid var(--lux-line-soft);
+  padding: 14px 22px 20px;
+  border-top: 1px solid var(--lux-hairline);
 }
 
 .lux-confirm .lux-dialog-header {
   border-bottom: 0;
   padding-bottom: 4px;
+}
+
+html[data-lux-theme="light"] .lux-dialog {
+  border-color: var(--lux-hairline);
+  background: rgba(255, 255, 255, .96);
+  box-shadow: 0 28px 80px rgba(0, 0, 0, .18), 0 1px 4px rgba(0, 0, 0, .06);
+}
+
+html[data-lux-theme="light"] .lux-dialog-backdrop {
+  background: rgba(15, 15, 20, .32);
 }
 
 @keyframes lux-dialog-fade {
@@ -457,7 +459,7 @@
   .lux-dialog {
     width: 100%;
     max-height: 92dvh;
-    border-radius: 18px 18px 0 0;
+    border-radius: 22px 22px 0 0;
   }
 
   .lux-dialog-footer .lux-button {
@@ -466,17 +468,18 @@
   }
 
   .lux-choice {
-    font-size: .82rem;
+    font-size: .84rem;
   }
 }
 
 /* Shared by non-admin routes; moved out of the lazily loaded admin.css. */
-.lux-danger-icon { color: var(--lux-danger); }
-.lux-icon-button-small { min-width: 32px; width: 32px; height: 32px; border-radius: 8px; box-shadow: none; }
-.lux-admin-pagination { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-top: 14px; color: var(--lux-subtle); font-size: .72rem; }
+.lux-danger-icon { color: var(--lux-status-danger); }
+.lux-icon-button-small { min-width: 32px; width: 32px; height: 32px; border-radius: 999px; box-shadow: none; }
+.lux-admin-pagination { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-top: 14px; color: var(--lux-subtle); font-size: .74rem; }
 .lux-admin-pagination > div { display: flex; gap: 8px; }
-.lux-admin-input-with-suffix { display: flex; align-items: center; max-width: 250px; border: 1px solid var(--lux-line-soft); border-radius: 8px; background: rgba(255,255,255,.05); }
-.lux-admin-input-with-suffix input { width: 100%; min-height: 42px; padding: 0 var(--lux-control-padding-x); border: 0; outline: 0; color: #fff; background: transparent; }
+.lux-admin-input-with-suffix { display: flex; align-items: center; max-width: 250px; border: 0; border-radius: 10px; background: var(--lux-bg-pill); transition: box-shadow .16s ease, background .16s ease; }
+.lux-admin-input-with-suffix:focus-within { box-shadow: 0 0 0 2px color-mix(in srgb, var(--lux-accent) 44%, transparent); }
+.lux-admin-input-with-suffix input { width: 100%; min-height: 40px; padding: 0 var(--lux-control-padding-x); border: 0; outline: 0; color: var(--lux-text); background: transparent; }
 .lux-admin-input-with-suffix em { padding-right: 12px; color: var(--lux-subtle); font-size: .74rem; font-style: normal; }
 
 @media (max-width: 560px) {
@@ -485,5 +488,3 @@
 }
 
 .lux-account-playback-threshold .lux-admin-input-with-suffix { width: 100px; }
-
-html[data-lux-theme="light"] .lux-admin-input-with-suffix { color: var(--lux-text); background: rgba(28,28,34,.035); }

@@ -99,13 +99,13 @@ describe("light theme contrast", () => {
   });
 
   it("keeps portaled media action menus readable in light mode", () => {
-    expect(lightThemeRule(".lux-media-action-menu")).toContain("background: rgba(255,255,255");
-    expect(lightThemeRule(".lux-media-action-menu")).toContain("border-color: var(--lux-line)");
+    expect(lightThemeRule(".lux-media-action-menu")).toContain("background: var(--lux-glass-surface-strong)");
+    expect(lightThemeRule(".lux-media-action-menu")).toContain("border-color: var(--lux-glass-border)");
     expect(lightThemeRule(".lux-media-action-menu-heading strong")).toContain("color: var(--lux-text)");
-    expect(lightThemeRule(".lux-media-action-menu-heading > span")).toContain("background: rgba(28,28,34");
+    expect(lightThemeRule(".lux-media-action-menu-heading > span")).toContain("background: var(--lux-bg-pill)");
     expect(lightThemeRule(".lux-media-action svg")).toContain("color: var(--lux-muted)");
     expect(lightThemeRule(".lux-media-action:hover")).toContain("color: var(--lux-text)");
-    expect(lightThemeRule(".lux-media-action:focus-visible")).toContain("background: rgba(28,28,34");
+    expect(lightThemeRule(".lux-media-action:focus-visible")).toContain("background: var(--lux-surface-hover)");
   });
 
   it("uses frosted floating mobile detail header controls without a dark fog mask", () => {
@@ -121,7 +121,8 @@ describe("light theme contrast", () => {
   });
 
   it("uses light surfaces and readable controls in media editor dialogs", () => {
-    expect(lightThemeRule(".lux-media-editor")).toContain("background: var(--lux-surface-strong)");
+    expect(lightThemeRule(".lux-media-editor")).toContain("background: rgba(255,255,255");
+    expect(lightThemeRule(".lux-dialog")).toContain("background: rgba(255, 255, 255");
     expect(lightThemeRule(".lux-media-editor-header h2")).toContain("color: var(--lux-text)");
     expect(lightThemeRule(".lux-media-editor-close:hover")).toContain("color: var(--lux-text)");
     expect(lightThemeRule('.lux-metadata-field input:not([type="checkbox"]):not([type="radio"])')).toContain("color: var(--lux-text)");
@@ -174,12 +175,13 @@ describe("light theme contrast", () => {
 
     expect(cssRule(".lux-delete-dialog-body p")).toContain("color: var(--lux-text)");
     expect(lightThemeRule(".lux-button-danger")).toContain("background: #a13d53");
-    expect(cssRule(".lux-subtitle-option:hover, .lux-subtitle-option.is-active")).toContain("color: var(--lux-text)");
+    expect(cssRule(".lux-subtitle-option:hover")).toContain("color: var(--lux-text)");
+    expect(cssRule(".lux-subtitle-option.is-active")).toContain("color: var(--lux-text)");
     expect(cssRule('.lux-subtitle-form input[type="text"], .lux-subtitle-form input:not([type])')).toContain(
       "color: var(--lux-text)",
     );
     expect(cssRule('.lux-subtitle-form input[type="text"], .lux-subtitle-form input:not([type])')).toContain(
-      "background: color-mix(in srgb, var(--lux-text)",
+      "background: var(--lux-bg-pill)",
     );
 
     expect(cssRule(".lux-admin-plugin-toggle strong")).toContain("color: var(--lux-text)");
@@ -200,7 +202,7 @@ describe("light theme contrast", () => {
     expect(cssRule(".lux-now-playing-kv-value.is-direct")).toContain("color: var(--lux-status-success)");
     expect(cssRule(".lux-now-playing-kv-value.is-transcode")).toContain("color: var(--lux-status-warning)");
     expect(cssRule(".lux-now-playing-kv-value.is-source")).toContain("color: var(--lux-status-info)");
-    expect(cssRule(".lux-danger-icon")).toContain("color: var(--lux-danger)");
+    expect(cssRule(".lux-danger-icon")).toContain("color: var(--lux-status-danger)");
   });
 
   it("uses semantic colors for user batch results without inline overrides", () => {
@@ -259,8 +261,8 @@ describe("light theme contrast", () => {
   });
 
   it("keeps detail versions and media cards readable in light mode", () => {
-    expect(lightThemeRule(".lux-select-trigger")).toContain("background: rgba(28,28,34");
-    expect(lightThemeRule('.lux-select-option[aria-selected="true"]')).toContain("color: var(--lux-text)");
+    expect(lightThemeRule(".lux-select-trigger")).toContain("background: var(--lux-bg-pill)");
+    expect(lightThemeRule('.lux-select-option[aria-selected="true"]')).toContain("color: var(--lux-accent)");
     expect(lightThemeRule(".lux-media-info-row")).toContain("background: rgba(255,255,255");
     expect(lightThemeRule(".lux-media-info-row > strong")).toContain("color: var(--lux-text)");
     expect(lightThemeRule(".lux-media-file-facts")).toContain("background: var(--lux-bg-pill)");

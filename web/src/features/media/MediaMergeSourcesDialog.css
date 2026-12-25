@@ -2,30 +2,30 @@
 
 .lux-merge-dialog-body { display: grid; gap: 12px; padding: 18px 22px 20px; overflow-y: auto; }
 
-.lux-merge-dialog-banner { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin: 0; padding: 10px 12px; border-radius: 10px; font-size: .8rem; line-height: 1.5; }
-.lux-merge-dialog-banner.is-success { border: 1px solid color-mix(in srgb, var(--lux-status-success) 32%, transparent); color: var(--lux-status-success); background: color-mix(in srgb, var(--lux-status-success) 10%, transparent); }
-.lux-merge-dialog-banner.is-error { border: 1px solid color-mix(in srgb, var(--lux-status-danger) 32%, transparent); color: var(--lux-status-danger); background: color-mix(in srgb, var(--lux-status-danger) 10%, transparent); }
+.lux-merge-dialog-banner { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin: 0; padding: 11px 14px; border: 0; border-radius: 12px; font-size: .8rem; line-height: 1.5; }
+.lux-merge-dialog-banner.is-success { color: var(--lux-status-success); background: color-mix(in srgb, var(--lux-status-success) 13%, transparent); }
+.lux-merge-dialog-banner.is-error { color: var(--lux-status-danger); background: color-mix(in srgb, var(--lux-status-danger) 13%, transparent); }
 
 .lux-merge-dialog-list { display: grid; gap: 10px; margin: 0; padding: 0; list-style: none; }
 
-.lux-merge-dialog-item { display: grid; gap: 12px; padding: 12px 14px; border: 1px solid var(--lux-line-soft); border-radius: 12px; background: var(--lux-surface-tint); transition: border-color .18s ease, background .18s ease; }
-.lux-merge-dialog-item.is-confirming { border-color: var(--lux-line); background: var(--lux-surface-tint-strong); }
+.lux-merge-dialog-item { display: grid; gap: 12px; padding: 14px 16px; border: 1px solid transparent; border-radius: 14px; background: var(--lux-bg-pill); transition: border-color .16s ease, background .16s ease; }
+.lux-merge-dialog-item.is-confirming { border-color: color-mix(in srgb, var(--lux-accent) 36%, transparent); background: var(--lux-bg-pill-hover); }
 
 .lux-merge-dialog-row { display: flex; align-items: center; justify-content: space-between; gap: 14px; }
 
 .lux-merge-dialog-info { display: grid; gap: 4px; min-width: 0; }
-.lux-merge-dialog-title { overflow: hidden; color: var(--lux-text); font-size: .92rem; font-weight: 600; line-height: 1.35; text-overflow: ellipsis; white-space: nowrap; }
+.lux-merge-dialog-title { overflow: hidden; color: var(--lux-text); font-size: .92rem; font-weight: 640; line-height: 1.35; text-overflow: ellipsis; white-space: nowrap; }
 
 .lux-merge-dialog-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; color: var(--lux-subtle); font-size: .75rem; line-height: 1.4; }
-.lux-merge-dialog-origin { padding: 1px 7px; border: 1px solid var(--lux-line-soft); border-radius: 999px; color: var(--lux-muted); font-size: .7rem; }
+.lux-merge-dialog-origin { padding: 2px 8px; border: 0; border-radius: 999px; color: var(--lux-muted); background: var(--lux-canvas-card); font-size: .7rem; font-weight: 540; }
 
-.lux-merge-dialog-confirm { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px 12px; padding-top: 10px; border-top: 1px solid var(--lux-line-soft); }
+.lux-merge-dialog-confirm { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px 12px; padding-top: 10px; border-top: 1px solid var(--lux-hairline); }
 .lux-merge-dialog-confirm-copy { color: var(--lux-muted); font-size: .76rem; line-height: 1.45; }
 .lux-merge-dialog-confirm-actions { display: flex; flex: 0 0 auto; align-items: center; gap: 8px; margin-left: auto; }
 
 .lux-merge-dialog-empty { display: flex; align-items: center; justify-content: center; gap: 8px; margin: 0; padding: 24px 12px; color: var(--lux-subtle); font-size: .84rem; text-align: center; }
 
-.lux-merge-dialog-footer { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 12px 22px; border-top: 1px solid var(--lux-line-soft); color: var(--lux-subtle); font-size: .75rem; }
+.lux-merge-dialog-footer { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 12px 22px; border-top: 1px solid var(--lux-hairline); color: var(--lux-subtle); font-size: .76rem; }
 
 @media (max-width: 560px) {
   .lux-merge-dialog-body { padding: 14px 16px 16px; }

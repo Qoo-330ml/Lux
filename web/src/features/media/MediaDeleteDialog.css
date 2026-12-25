@@ -1,8 +1,8 @@
-.lux-delete-dialog { width: min(470px, 100%); }
-.lux-delete-dialog-body { display: grid; justify-items: center; gap: 13px; padding: 26px; text-align: center; }
-.lux-delete-dialog-icon { display: grid; place-items: center; width: 52px; height: 52px; border: 1px solid color-mix(in srgb, var(--lux-status-danger) 35%, transparent); border-radius: 50%; color: var(--lux-status-danger); background: color-mix(in srgb, var(--lux-status-danger) 10%, transparent); }
-.lux-delete-dialog-body p { margin: 0; color: var(--lux-text); font-size: .96rem; line-height: 1.55; }
-.lux-delete-dialog-body small { max-width: 350px; color: var(--lux-subtle); font-size: .74rem; line-height: 1.6; }
+.lux-delete-dialog { width: min(460px, 100%); }
+.lux-delete-dialog-body { display: grid; justify-items: center; gap: 14px; padding: 28px 26px 26px; text-align: center; }
+.lux-delete-dialog-icon { display: grid; place-items: center; width: 54px; height: 54px; border: 0; border-radius: 50%; color: var(--lux-status-danger); background: color-mix(in srgb, var(--lux-status-danger) 14%, transparent); }
+.lux-delete-dialog-body p { margin: 0; color: var(--lux-text); font-size: .96rem; font-weight: 580; line-height: 1.55; }
+.lux-delete-dialog-body small { max-width: 350px; color: var(--lux-muted); font-size: .78rem; line-height: 1.6; }
 .lux-delete-dialog-body .lux-editor-error { width: 100%; text-align: left; }
-.lux-delete-dialog-actions { display: flex; justify-content: center; gap: 9px; margin-top: 6px; }
-.lux-delete-dialog-actions .lux-button { padding: 0 18px; }
+.lux-delete-dialog-actions { display: flex; justify-content: center; gap: 10px; margin-top: 8px; }
+.lux-delete-dialog-actions .lux-button { min-width: 108px; padding: 0 20px; }
