@@ -53,20 +53,35 @@ export function AdminUserPlaybackSessionsPanel({ user }: { user: AdminUser }) {
     ? Math.max(1, Math.ceil(sessionPage.totalCount / sessionPage.pageSize))
     : 1;
 
+  const retrySessions = () => void sessionsQuery.refetch();
+  const retryingSessions = sessionsQuery.isFetching;
+
   if (sessionsQuery.isPending) {
-    return <AdminUserManagementState label="正在读取当前播放…" />;
+    return <AdminUserManagementState variant="panel" title="当前播放" label="正在读取当前播放…" />;
   }
   if (sessionsQuery.error) {
     return (
-      <section className="lux-admin-panel lux-admin-user-playback-sessions" aria-labelledby="lux-admin-user-playback-sessions-title">
-        <div className="lux-admin-panel-heading"><div><h2 id="lux-admin-user-playback-sessions-title">当前播放</h2></div></div>
-        <p role="alert">读取当前播放失败：{sessionsQuery.error.message}</p>
-        <LuxButton tone="secondary" type="button" onClick={() => void sessionsQuery.refetch()}>重试</LuxButton>
-      </section>
+      <AdminUserManagementState
+        variant="panel"
+        title="当前播放"
+        label={`读取当前播放失败：${sessionsQuery.error.message}`}
+        error
+        onRetry={retrySessions}
+        retryDisabled={retryingSessions}
+      />
     );
   }
   if (!sessionPage) {
-    return <AdminUserManagementState label="暂时无法读取当前播放。" error />;
+    return (
+      <AdminUserManagementState
+        variant="panel"
+        title="当前播放"
+        label="暂时无法读取当前播放。"
+        error
+        onRetry={retrySessions}
+        retryDisabled={retryingSessions}
+      />
+    );
   }
 
   async function requestStop(session: AdminUserPlaybackSession) {

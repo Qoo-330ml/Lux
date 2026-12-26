@@ -37,12 +37,15 @@ export function DirectoryPicker({
   onClose: () => void;
 }) {
   const closeRef = useRef<HTMLButtonElement>(null);
+  const loadingPathsRef = useRef<Set<string>>(new Set());
   const [selectedPath, setSelectedPath] = useState(initialPath?.startsWith("/") ? initialPath : "/");
   const [nodes, setNodes] = useState<Record<string, DirectoryNode>>({
     "/": createNode({ name: "/", path: "/" }, true),
   });
 
   const loadNode = useCallback(async (path: string, page: number, append: boolean) => {
+    if (loadingPathsRef.current.has(path)) return;
+    loadingPathsRef.current.add(path);
     setNodes((current) => ({
       ...current,
       [path]: { ...current[path], loading: true, error: "" },
@@ -78,6 +81,8 @@ export function DirectoryPicker({
           error: error instanceof Error ? error.message : "目录读取失败",
         },
       }));
+    } finally {
+      loadingPathsRef.current.delete(path);
     }
   }, []);
 
@@ -163,8 +168,8 @@ function DirectoryTreeItem({
     {node.expanded ? <ul role="group">
       {node.children.map((childPath) => <DirectoryTreeItem key={childPath} path={childPath} nodes={nodes} selectedPath={selectedPath} onSelect={onSelect} onToggle={onToggle} onLoadMore={onLoadMore} />)}
       {node.loaded && node.children.length === 0 && !node.error ? <li className="lux-directory-tree-state" role="none">此目录没有子目录</li> : null}
-      {node.error ? <li className="lux-directory-tree-state is-error" role="none"><span>{node.error}</span><button type="button" onClick={() => onLoadMore(path, node.children.length > 0 ? node.page + 1 : 1, node.children.length > 0)}>重试</button></li> : null}
-      {node.hasMore ? <li className="lux-directory-tree-state" role="none"><button type="button" onClick={() => onLoadMore(path, node.page + 1, true)}>加载更多目录</button></li> : null}
+      {node.error ? <li className="lux-directory-tree-state is-error" role="none"><span>{node.error}</span><button type="button" disabled={node.loading} onClick={() => onLoadMore(path, node.children.length > 0 ? node.page + 1 : 1, node.children.length > 0)}>重试</button></li> : null}
+      {node.hasMore ? <li className="lux-directory-tree-state" role="none"><button type="button" aria-label="加载更多目录" disabled={node.loading} onClick={() => onLoadMore(path, node.page + 1, true)}>{node.loading ? "加载中…" : "加载更多目录"}</button></li> : null}
     </ul> : null}
   </li>;
 }

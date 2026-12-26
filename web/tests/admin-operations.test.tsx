@@ -1928,6 +1928,169 @@ describe("AdminOperationsPage", () => {
     }
   });
 
+  it("quick-assigns plans spanning >50 pages, invalidates all plan pages, clears empty-plan notice on row delete/edit, and blocks closing PlanEditorDialog while pending", async () => {
+    vi.spyOn(api, "adminScheduledTasks").mockResolvedValue({ scheduledTasks: [], total: 0 });
+    const page1Plans = Array.from({ length: 50 }, (_, index) => ({
+      id: `plan-p1-${index + 1}`,
+      taskType: "RECONCILIATION_SCAN",
+      name: `第一页计划 ${index + 1}`,
+      schedule: "0 2 * * *",
+      isEnabled: true,
+      sourceType: "SYSTEM",
+      scopeType: "LIBRARY" as const,
+      isDefault: index === 0,
+      libraries: index === 0 ? [{ id: "lib-1", name: "电影库" }] : [],
+      libraryCount: index === 0 ? 1 : 0,
+    }));
+    const page2Solo = {
+      id: "plan-p2-solo",
+      taskType: "RECONCILIATION_SCAN",
+      name: "第二页独享计划",
+      schedule: "0 3 * * *",
+      isEnabled: true,
+      sourceType: "SYSTEM",
+      scopeType: "LIBRARY" as const,
+      isDefault: false,
+      libraries: [{ id: "lib-2", name: "剧集库" }],
+      libraryCount: 1,
+    };
+    const page2Target = {
+      id: "plan-p2-target",
+      taskType: "RECONCILIATION_SCAN",
+      name: "第二页目标计划",
+      schedule: "0 4 * * *",
+      isEnabled: true,
+      sourceType: "SYSTEM",
+      scopeType: "LIBRARY" as const,
+      isDefault: false,
+      libraries: [{ id: "lib-3", name: "纪录片库" }],
+      libraryCount: 1,
+    };
+    vi.spyOn(api, "adminScheduledTaskPlans").mockImplementation(async (page = 1) => (
+      page === 2
+        ? { plans: [page2Solo, page2Target], total: 52, page: 2, pageSize: 50 }
+        : { plans: page1Plans, total: 52, page: 1, pageSize: 50 }
+    ));
+    vi.spyOn(api, "adminLibraries").mockResolvedValue({
+      libraries: [
+        { id: "lib-1", name: "电影库" },
+        { id: "lib-2", name: "剧集库" },
+        { id: "lib-3", name: "纪录片库" },
+      ],
+    });
+    let resolveEditSave: (() => void) | undefined;
+    const updatePlan = vi.spyOn(api, "updateAdminScheduledTaskPlan")
+      .mockResolvedValueOnce({ plan: { id: "plan-p2-target" } })
+      .mockImplementationOnce(() => new Promise((resolve) => {
+        resolveEditSave = () => resolve({ plan: { id: "plan-p2-target" } });
+      }));
+    vi.spyOn(api, "deleteAdminScheduledTaskPlan").mockResolvedValue(undefined);
+    vi.spyOn(window, "confirm").mockReturnValue(true);
+    vi.spyOn(api, "adminJobs").mockResolvedValue({ jobs: [] });
+    vi.spyOn(api, "adminMetadataReidentifyJobs").mockResolvedValue({ jobs: [] });
+    vi.spyOn(api, "adminLogs").mockResolvedValue({ events: [] });
+
+    const queryClient = renderPage();
+    const invalidate = vi.spyOn(queryClient, "invalidateQueries");
+    await act(async () => {
+      await vi.waitFor(() => expect(container.textContent).toContain("第一页计划 1"));
+    });
+
+    // Navigate to page 2 (52 plans total > 50)
+    const nextPage = container.querySelectorAll<HTMLButtonElement>(".lux-admin-pagination button")[1];
+    act(() => nextPage?.click());
+    await act(async () => {
+      await vi.waitFor(() => expect(container.textContent).toContain("第二页独享计划"));
+    });
+
+    // Quick-assign lib-2 from plan-p2-solo to plan-p2-target (both live on page 2 while page 1 has 50 items)
+    const seriesAssign = container.querySelector<HTMLButtonElement>('button[role="combobox"][aria-label="剧集库 所属计划"]');
+    expect(seriesAssign).not.toBeNull();
+    await act(async () => seriesAssign?.click());
+    await act(async () => document.querySelector<HTMLButtonElement>('[role="option"][data-value="plan-p2-target"]')?.click());
+    await act(async () => {
+      await vi.waitFor(() => expect(updatePlan).toHaveBeenCalledWith("plan-p2-target", {
+        libraryIds: ["lib-3", "lib-2"],
+      }));
+    });
+    expect(container.textContent).not.toContain("目标执行计划不存在");
+    expect(container.textContent).toContain("「第二页独享计划」已没有关联媒体库");
+
+    // Deleting the emptied row clears the empty-plan warning and invalidates all plan pages
+    invalidate.mockClear();
+    act(() => container.querySelector<HTMLButtonElement>('button[aria-label="删除第二页独享计划"]')?.click());
+    await act(async () => {
+      await vi.waitFor(() => expect(container.textContent).not.toContain("「第二页独享计划」已没有关联媒体库"));
+    });
+    expect(invalidate).toHaveBeenCalledWith({ queryKey: queryKeys.adminScheduledTaskPlansRoot });
+
+    // Editing plan-p2-target: dialog cannot be closed while submission is pending, and invalidates all pages on success
+    invalidate.mockClear();
+    act(() => container.querySelector<HTMLButtonElement>('button[aria-label="编辑第二页目标计划"]')?.click());
+    const dialog = document.querySelector<HTMLElement>('.lux-dialog[role="dialog"]');
+    expect(dialog).not.toBeNull();
+    act(() => dialog?.querySelector<HTMLButtonElement>('button[type="submit"]')?.click());
+    await vi.waitFor(() => expect(dialog?.querySelector<HTMLButtonElement>('button[type="submit"]')?.disabled).toBe(true));
+
+    const cancelBtn = [...(dialog?.querySelectorAll<HTMLButtonElement>("button") ?? [])].find((btn) => btn.textContent?.trim() === "取消");
+    expect(cancelBtn?.disabled).toBe(true);
+    act(() => {
+      cancelBtn?.click();
+      dialog?.querySelector<HTMLButtonElement>('button[aria-label="关闭"]')?.click();
+      dialog?.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
+      document.querySelector<HTMLElement>(".lux-dialog-backdrop")?.dispatchEvent(new MouseEvent("mousedown", { bubbles: true }));
+    });
+    expect(document.querySelector('.lux-dialog[role="dialog"]')).not.toBeNull();
+
+    await act(async () => {
+      resolveEditSave?.();
+      await vi.waitFor(() => expect(document.querySelector('.lux-dialog[role="dialog"]')).toBeNull());
+    });
+    expect(invalidate).toHaveBeenCalledWith({ queryKey: queryKeys.adminScheduledTaskPlansRoot });
+  });
+
+  it("keeps global KPI summary cards unpolluted when filtering runtime records by status and switching tabs", async () => {
+    vi.spyOn(api, "adminScheduledTasks").mockResolvedValue({ scheduledTasks: [], total: 0 });
+    vi.spyOn(api, "adminLogs").mockResolvedValue({ events: [] });
+    vi.spyOn(api, "adminJobs").mockImplementation(async (status) => {
+      const jobs = [
+        { id: "scan-run", libraryId: "library-1", jobType: "INCREMENTAL_SCAN", status: "RUNNING", createdAt: 1_700_000_300 },
+        { id: "scan-fail", libraryId: "library-1", jobType: "INCREMENTAL_SCAN", status: "FAILED", error: "WORKER_FAILED", createdAt: 1_700_000_200 },
+        { id: "scan-done", libraryId: "library-1", jobType: "INCREMENTAL_SCAN", status: "COMPLETED", createdAt: 1_700_000_100 },
+      ];
+      return { jobs: status ? jobs.filter((job) => job.status === status) : jobs };
+    });
+    vi.spyOn(api, "adminMetadataReidentifyJobs").mockResolvedValue({ jobs: [] });
+    renderPage();
+
+    const kpiValue = (label: string) => {
+      const stat = [...container.querySelectorAll<HTMLElement>(".lux-operations-stat")]
+        .find((node) => node.querySelector("small")?.textContent === label);
+      return stat?.querySelector("strong")?.textContent;
+    };
+
+    await act(async () => {
+      await vi.waitFor(() => expect(kpiValue("正在运行")).toBe("1"));
+    });
+    expect(kpiValue("失败记录")).toBe("1");
+
+    // Switch to Runs tab and filter to COMPLETED only
+    act(() => container.querySelector<HTMLButtonElement>('button[role="tab"]:nth-child(2)')?.click());
+    act(() => container.querySelector<HTMLButtonElement>('button[aria-label="运行记录状态"]')?.click());
+    act(() => document.querySelector<HTMLButtonElement>('button[data-value="COMPLETED"]')?.click());
+
+    await act(async () => {
+      await vi.waitFor(() => expect(container.querySelectorAll(".lux-admin-job-row")).toHaveLength(1));
+    });
+    expect(kpiValue("正在运行")).toBe("1");
+    expect(kpiValue("失败记录")).toBe("1");
+
+    // Switch to Logs tab: global KPI summary cards must remain 1 and 1 (never 0)
+    act(() => container.querySelector<HTMLButtonElement>('button[role="tab"]:nth-child(3)')?.click());
+    expect(kpiValue("正在运行")).toBe("1");
+    expect(kpiValue("失败记录")).toBe("1");
+  });
+
   function renderPage() {
     container = document.createElement("div");
     document.body.append(container);

@@ -572,13 +572,13 @@
 
 .lux-library-root-form input { min-width: 0; }
 
-.lux-directory-picker { display: grid; gap: 12px; margin-top: 12px; padding: 14px; border: 1px solid var(--lux-line-soft); border-radius: 10px; background: rgba(255,255,255,.025); }
+.lux-directory-picker { display: grid; gap: 12px; margin-top: 12px; padding: 14px; border: 1px solid var(--lux-line-soft); border-radius: 10px; background: var(--lux-surface-tint); }
 
 .lux-directory-picker-header h4 { margin: 5px 0 0; color: var(--lux-text); font-size: .9rem; }
 
 .lux-directory-picker-help { margin: 0; color: var(--lux-subtle); font-size: .7rem; line-height: 1.5; }
 
-.lux-directory-picker-selected { min-width: 0; padding: 9px 11px; border: 1px solid var(--lux-line-soft); border-radius: 8px; color: var(--lux-subtle); font-size: .68rem; }
+.lux-directory-picker-selected { min-width: 0; padding: 9px 11px; border: 1px solid var(--lux-line-soft); border-radius: 8px; color: var(--lux-subtle); background: var(--lux-surface-tint); font-size: .68rem; }
 
 .lux-directory-picker-selected strong { min-width: 0; overflow: hidden; color: var(--lux-text); font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: .72rem; font-weight: 500; text-overflow: ellipsis; white-space: nowrap; }
 
@@ -590,15 +590,21 @@
 
 .lux-directory-tree-row { display: grid; grid-template-columns: 30px minmax(0, 1fr); align-items: center; min-height: 34px; border-radius: 7px; color: var(--lux-muted); }
 
-.lux-directory-tree-row:hover, .lux-directory-tree-row.is-selected { color: var(--lux-text); background: rgba(255,255,255,.065); }
+.lux-directory-tree-row:hover { color: var(--lux-text); background: var(--lux-surface-hover); }
 
-.lux-directory-tree-row.is-selected { box-shadow: inset 2px 0 var(--lux-accent); }
+.lux-directory-tree-row.is-selected { color: var(--lux-text); background: color-mix(in srgb, var(--lux-accent) 12%, var(--lux-surface-tint-strong)); box-shadow: inset 2px 0 var(--lux-accent); }
+
+.lux-directory-tree-toggle:focus-visible, .lux-directory-tree-name:focus-visible { outline: 2px solid var(--lux-focus-ring); outline-offset: -2px; border-radius: 6px; }
 
 .lux-directory-tree-state { display: flex; align-items: center; gap: 8px; min-height: 30px; padding: 4px 8px 4px 38px; color: var(--lux-subtle); font-size: .68rem; }
 
 .lux-directory-tree-state.is-error { color: var(--lux-status-danger); }
 
 .lux-directory-tree-state button { padding: 0; border: 0; color: var(--lux-text); background: transparent; font-size: inherit; text-decoration: underline; text-underline-offset: 3px; }
+
+.lux-directory-tree-state button:focus-visible { outline: 2px solid var(--lux-focus-ring); outline-offset: 2px; border-radius: 4px; }
+
+.lux-directory-tree-state button:disabled { opacity: .5; cursor: not-allowed; text-decoration: none; }
 
 .lux-library-settings-form { display: grid; gap: 14px; }
 

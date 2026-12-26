@@ -48,11 +48,70 @@ export function EmbyMigrationPluginConfig({ plugin }: { plugin: AdminPlugin }) {
   const [selectedUserIds, setSelectedUserIds] = useState<string[]>([]);
   const [mergePolicy, setMergePolicy] = useState<MergePolicy>("MERGE");
   const [scope, setScope] = useState<AdminEmbyMigrationScope>(defaultMigrationScope);
+  const [selectedJobId, setSelectedJobId] = useState<string | null>(null);
+  const [tab, setTab] = useState<ReportTab>("users");
+  const [reportPage, setReportPage] = useState<Record<ReportTab, number>>(() => initialReportPages());
+  const [historyOpen, setHistoryOpen] = useState(false);
   const connectionRef = useRef<ConnectionInfo | null>(null);
   const connectionDirtyRef = useRef(false);
   const baseUrlField = plugin.configFields.find((field) => field.key === "baseUrl");
   const apiKeyField = plugin.configFields.find((field) => field.key === "apiKey");
   const privateNetworkField = plugin.configFields.find((field) => field.key === "allowPrivateNetwork");
+
+  const jobs = useQuery({
+    queryKey: queryKeys.adminEmbyMigrations(),
+    queryFn: () => api.adminEmbyMigrations(),
+    enabled: historyOpen,
+    refetchInterval: historyOpen ? 5_000 : false,
+  });
+  const selectedFromList = jobs.data?.jobs?.find((candidate) => candidate.id === selectedJobId) ?? null;
+  const detail = useQuery({
+    queryKey: queryKeys.adminEmbyMigration(selectedJobId ?? "none"),
+    queryFn: () => api.adminEmbyMigration(selectedJobId!),
+    enabled: Boolean(selectedJobId),
+    retry: false,
+    refetchInterval: (query) => isActiveJob(query.state.data?.job) ? 5_000 : false,
+  });
+  const job = detail.data?.job ?? selectedFromList;
+  const activeJob = isActiveJob(job);
+  const cancelJob = useMutation({
+    mutationFn: (jobId: string) => api.cancelAdminEmbyMigration(jobId),
+    onSuccess: (_, jobId) => {
+      void queryClient.invalidateQueries({ queryKey: queryKeys.adminEmbyMigration(jobId) });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.adminEmbyMigrations() });
+    },
+  });
+  const retryJob = useMutation({
+    mutationFn: (jobId: string) => api.retryAdminEmbyMigration(jobId),
+    onSuccess: (_, jobId) => {
+      void queryClient.invalidateQueries({ queryKey: queryKeys.adminEmbyMigration(jobId) });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.adminEmbyMigrations() });
+    },
+  });
+  const selectJob = (jobId: string) => {
+    cancelJob.reset();
+    retryJob.reset();
+    setSelectedJobId(jobId);
+    setTab("users");
+    setReportPage(initialReportPages());
+  };
+  const detailError = selectedJobId && detail.error
+    ? (detail.error instanceof Error ? detail.error.message : "任务详情加载失败")
+    : null;
+  const actionPendingForJob = Boolean(
+    job
+    && (
+      (cancelJob.isPending && cancelJob.variables === job.id)
+      || (retryJob.isPending && retryJob.variables === job.id)
+    ),
+  );
+  const actionErrorForJob = job
+    ? (
+      (cancelJob.variables === job.id ? cancelJob.error?.message : null)
+      || (retryJob.variables === job.id ? retryJob.error?.message : null)
+      || null
+    )
+    : null;
 
   const clearConnection = () => {
     setConnection(null);
@@ -144,8 +203,50 @@ export function EmbyMigrationPluginConfig({ plugin }: { plugin: AdminPlugin }) {
             {connection ? <ConnectionResult connection={connection} /> : null}
           </section>
         ) : (
-          <MigrationWorkspace connection={connection} currentStep={currentStep} onStepChange={setCurrentStep} selectedUserIds={selectedUserIds} onSelectedUserIdsChange={setSelectedUserIds} mergePolicy={mergePolicy} onMergePolicyChange={setMergePolicy} scope={scope} onScopeChange={setScope} />
+          <MigrationWorkspace
+            connection={connection}
+            currentStep={currentStep}
+            onStepChange={setCurrentStep}
+            selectedUserIds={selectedUserIds}
+            onSelectedUserIdsChange={setSelectedUserIds}
+            mergePolicy={mergePolicy}
+            onMergePolicyChange={setMergePolicy}
+            scope={scope}
+            onScopeChange={setScope}
+            activeJob={activeJob}
+            onJobCreated={selectJob}
+          />
         )}
+
+        <details className="lux-emby-migration-section lux-emby-history" open={historyOpen} onToggle={(event) => setHistoryOpen(event.currentTarget.open)}>
+          <summary aria-labelledby="emby-migration-jobs-heading"><span className="lux-admin-eyebrow">可选</span><h3 id="emby-migration-jobs-heading">任务记录与报告</h3><span>需要时查看历史任务和详细结果</span></summary>
+          {jobs.isPending ? <LoadingState label="正在读取任务…" /> : jobs.error ? <InlineError message={jobs.error.message} /> : jobs.data?.jobs?.length ? (
+            <div className="lux-emby-job-list">
+              {jobs.data.jobs.map((candidate) => <JobSummary key={candidate.id} job={candidate} selected={candidate.id === selectedJobId} onSelect={() => selectJob(candidate.id)} />)}
+            </div>
+          ) : <EmptyState label="还没有任务" detail="完成前三步后，迁移任务会出现在这里。" />}
+        </details>
+
+        {job ? (
+          <MigrationDetails
+            key={job.id}
+            job={job}
+            tab={tab}
+            page={reportPage[tab]}
+            onTabChange={(nextTab) => { setTab(nextTab); setReportPage((current) => ({ ...current, [nextTab]: 1 })); }}
+            onPageChange={(page) => setReportPage((current) => ({ ...current, [tab]: page }))}
+            onCancel={() => cancelJob.mutate(job.id)}
+            onRetry={() => retryJob.mutate(job.id)}
+            actionPending={actionPendingForJob}
+            actionError={actionErrorForJob}
+            detailError={detailError}
+          />
+        ) : selectedJobId ? (
+          <section className="lux-emby-migration-section lux-emby-migration-details" aria-labelledby="emby-migration-detail-heading">
+            <h3 id="emby-migration-detail-heading" className="lux-sr-only">当前任务</h3>
+            {detail.isPending ? <LoadingState label="正在读取任务详情…" /> : detailError ? <InlineError message={detailError} /> : null}
+          </section>
+        ) : null}
       </div>
     </div>
   );
@@ -167,15 +268,11 @@ function MigrationStepper({ currentStep }: { currentStep: MigrationStep }) {
   );
 }
 
-function MigrationWorkspace({ connection, currentStep, onStepChange, selectedUserIds, onSelectedUserIdsChange, mergePolicy, onMergePolicyChange, scope, onScopeChange }: { connection: ConnectionInfo | null; currentStep: MigrationStep; onStepChange: (step: MigrationStep) => void; selectedUserIds: string[]; onSelectedUserIdsChange: (ids: string[]) => void; mergePolicy: MergePolicy; onMergePolicyChange: (policy: MergePolicy) => void; scope: AdminEmbyMigrationScope; onScopeChange: (scope: AdminEmbyMigrationScope) => void }) {
+function MigrationWorkspace({ connection, currentStep, onStepChange, selectedUserIds, onSelectedUserIdsChange, mergePolicy, onMergePolicyChange, scope, onScopeChange, activeJob, onJobCreated }: { connection: ConnectionInfo | null; currentStep: MigrationStep; onStepChange: (step: MigrationStep) => void; selectedUserIds: string[]; onSelectedUserIdsChange: (ids: string[]) => void; mergePolicy: MergePolicy; onMergePolicyChange: (policy: MergePolicy) => void; scope: AdminEmbyMigrationScope; onScopeChange: (scope: AdminEmbyMigrationScope) => void; activeJob: boolean; onJobCreated: (jobId: string) => void }) {
   const queryClient = useQueryClient();
   const [sourceUserPage, setSourceUserPage] = useState(1);
   const [sourceUserSearchInput, setSourceUserSearchInput] = useState("");
   const sourceUserSearch = useDebouncedValue(sourceUserSearchInput.trim(), 250);
-  const [selectedJobId, setSelectedJobId] = useState<string | null>(null);
-  const [tab, setTab] = useState<ReportTab>("users");
-  const [reportPage, setReportPage] = useState<Record<ReportTab, number>>(() => initialReportPages());
-  const [historyOpen, setHistoryOpen] = useState(false);
 
   const sourceUsers = useQuery({
     queryKey: queryKeys.adminEmbyMigrationSourceUsers(sourceUserPage, sourceUserSearch),
@@ -204,21 +301,7 @@ function MigrationWorkspace({ connection, currentStep, onStepChange, selectedUse
   });
   const enabledTargetLibraries = targetLibraries.data?.libraries?.filter((library) => library.isEnabled) ?? [];
 
-  const jobs = useQuery({
-    queryKey: queryKeys.adminEmbyMigrations(),
-    queryFn: () => api.adminEmbyMigrations(),
-    enabled: historyOpen && Boolean(connection),
-    refetchInterval: historyOpen ? 5_000 : false,
-  });
-  const selectedFromList = jobs.data?.jobs?.find((job) => job.id === selectedJobId) ?? null;
-  const detail = useQuery({
-    queryKey: queryKeys.adminEmbyMigration(selectedJobId ?? "none"),
-    queryFn: () => api.adminEmbyMigration(selectedJobId!),
-    enabled: Boolean(selectedJobId),
-    refetchInterval: (query) => isActiveJob(query.state.data?.job) ? 5_000 : false,
-  });
-  const job = detail.data?.job ?? selectedFromList;
-  const active = isActiveJob(job);
+  const active = activeJob;
   const selectedItemStateFilters = scope.itemStateFilters ?? [];
   const hasSelectedMediaState = scope.itemState && selectedItemStateFilters.length > 0;
   const hasSelectedScope = scope.userProfile || scope.libraryAccess || hasSelectedMediaState || scope.personFavorites;
@@ -232,7 +315,6 @@ function MigrationWorkspace({ connection, currentStep, onStepChange, selectedUse
   useEffect(() => {
     setSourceUserPage(1);
     setSourceUserSearchInput("");
-    setSelectedJobId(null);
   }, [connection]);
 
   useEffect(() => {
@@ -253,29 +335,10 @@ function MigrationWorkspace({ connection, currentStep, onStepChange, selectedUse
       scope,
     }),
     onSuccess: ({ job: created }) => {
-      selectJob(created.id);
+      onJobCreated(created.id);
       void queryClient.invalidateQueries({ queryKey: queryKeys.adminEmbyMigrations() });
     },
   });
-  const cancelJob = useMutation({
-    mutationFn: (jobId: string) => api.cancelAdminEmbyMigration(jobId),
-    onSuccess: (_, jobId) => {
-      void queryClient.invalidateQueries({ queryKey: queryKeys.adminEmbyMigration(jobId) });
-      void queryClient.invalidateQueries({ queryKey: queryKeys.adminEmbyMigrations() });
-    },
-  });
-  const retryJob = useMutation({
-    mutationFn: (jobId: string) => api.retryAdminEmbyMigration(jobId),
-    onSuccess: (_, jobId) => {
-      void queryClient.invalidateQueries({ queryKey: queryKeys.adminEmbyMigration(jobId) });
-      void queryClient.invalidateQueries({ queryKey: queryKeys.adminEmbyMigrations() });
-    },
-  });
-  function selectJob(jobId: string) {
-    setSelectedJobId(jobId);
-    setTab("users");
-    setReportPage(initialReportPages());
-  }
 
   const toggleUser = (user: AdminEmbyMigrationSourceUser) => {
     onSelectedUserIdsChange(selectedUserIds.includes(user.id)
@@ -404,17 +467,6 @@ function MigrationWorkspace({ connection, currentStep, onStepChange, selectedUse
           </div>
         </section>
       )}
-
-      <details className="lux-emby-migration-section lux-emby-history" open={historyOpen} onToggle={(event) => setHistoryOpen(event.currentTarget.open)}>
-        <summary aria-labelledby="emby-migration-jobs-heading"><span className="lux-admin-eyebrow">可选</span><h3 id="emby-migration-jobs-heading">任务记录与报告</h3><span>需要时查看历史任务和详细结果</span></summary>
-        {jobs.isPending ? <LoadingState label="正在读取任务…" /> : jobs.error ? <InlineError message={jobs.error.message} /> : jobs.data?.jobs?.length ? (
-          <div className="lux-emby-job-list">
-            {jobs.data.jobs.map((candidate) => <JobSummary key={candidate.id} job={candidate} selected={candidate.id === selectedJobId} onSelect={() => selectJob(candidate.id)} />)}
-          </div>
-        ) : <EmptyState label="还没有任务" detail="完成前三步后，迁移任务会出现在这里。" />}
-      </details>
-
-      {job ? <MigrationDetails key={job.id} job={job} tab={tab} page={reportPage[tab]} onTabChange={(nextTab) => { setTab(nextTab); setReportPage((current) => ({ ...current, [nextTab]: 1 })); }} onPageChange={(page) => setReportPage((current) => ({ ...current, [tab]: page }))} onCancel={() => cancelJob.mutate(job.id)} onRetry={() => retryJob.mutate(job.id)} actionPending={cancelJob.isPending || retryJob.isPending} actionError={cancelJob.error?.message || retryJob.error?.message || null} /> : null}
     </>
   );
 }
@@ -446,7 +498,7 @@ function MergePolicyOption({ value, selected, onChange, title, detail }: { value
   return <LuxRadio name="emby-merge-policy" value={value} checked={selected === value} onChange={() => onChange(value)} label=<><strong>{title}</strong><small>{detail}</small></> />;
 }
 
-function MigrationDetails({ job, tab, page, onTabChange, onPageChange, onCancel, onRetry, actionPending, actionError }: { job: AdminEmbyMigrationJob; tab: ReportTab; page: number; onTabChange: (tab: ReportTab) => void; onPageChange: (page: number) => void; onCancel: () => void; onRetry: () => void; actionPending: boolean; actionError: string | null }) {
+function MigrationDetails({ job, tab, page, onTabChange, onPageChange, onCancel, onRetry, actionPending, actionError, detailError }: { job: AdminEmbyMigrationJob; tab: ReportTab; page: number; onTabChange: (tab: ReportTab) => void; onPageChange: (page: number) => void; onCancel: () => void; onRetry: () => void; actionPending: boolean; actionError: string | null; detailError: string | null }) {
   const queryClient = useQueryClient();
   const progress = job.totalCount > 0 ? Math.min(100, Math.round((job.processedCount / job.totalCount) * 100)) : 0;
   const active = isActiveJob(job);
@@ -479,6 +531,7 @@ function MigrationDetails({ job, tab, page, onTabChange, onPageChange, onCancel,
         <div className="lux-emby-progress-track"><span style={{ width: `${progress}%` }} /></div>
       </div>
       <div className="lux-emby-job-stats"><Stat label="已匹配" value={job.matchedCount} /><Stat label="已跳过" value={job.skippedCount} /><Stat label="失败" value={job.failedCount} /></div>
+      {detailError ? <InlineError message={detailError} /> : null}
       {job.error ? <InlineError message={job.error} /> : null}
       {actionError ? <InlineError message={actionError} /> : null}
       <details className="lux-emby-reports" open={reportsOpen} onToggle={(event) => setReportsOpen(event.currentTarget.open)}>

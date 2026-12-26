@@ -1,5 +1,8 @@
 import { describe, expect, it } from "vitest";
+import { ApiError } from "../src/lib/api/client";
 import {
+  accessBlacklistErrorMessage,
+  isRetryableBlacklistMutationError,
   isValidIpCidr,
   normalizeClientName,
   ruleEffectConfirmation,
@@ -23,12 +26,34 @@ describe("access-rules validation", () => {
   it("validates IPv4, IPv6, IPv4-mapped IPv6, and CIDR ranges", () => {
     expect(isValidIpCidr("192.0.2.1")).toBe(true);
     expect(isValidIpCidr("192.0.2.0/24")).toBe(true);
+    expect(isValidIpCidr("0.0.0.0/0")).toBe(true);
     expect(isValidIpCidr("2001:db8::/32")).toBe(true);
+    expect(isValidIpCidr("2001:0db8::/32")).toBe(true);
+    expect(isValidIpCidr("::/0")).toBe(true);
     expect(isValidIpCidr("::ffff:192.0.2.10/128")).toBe(true);
     expect(isValidIpCidr("192.0.2.1/33")).toBe(false);
     expect(isValidIpCidr("2001:db8::1/129")).toBe(false);
     expect(isValidIpCidr("fe80::1%eth0")).toBe(false);
     expect(isValidIpCidr("256.0.0.1")).toBe(false);
+    expect(isValidIpCidr("01.2.3.4")).toBe(false);
+    expect(isValidIpCidr("10.00.0.1")).toBe(false);
+    expect(isValidIpCidr("10.0.0.1/08")).toBe(false);
+    expect(isValidIpCidr("10.0.0.1/00")).toBe(false);
+    expect(isValidIpCidr("::ffff:01.2.3.4/128")).toBe(false);
+    expect(isValidIpCidr("2001:db8::/032")).toBe(false);
+  });
+
+  it("surfaces 400 validation details and marks client errors as non-retryable", () => {
+    const badRequest = new ApiError("IP/CIDR 格式无效", { status: 400 });
+    const conflict = new ApiError("duplicate", { status: 409 });
+    const serverError = new ApiError("internal db failure", { status: 500 });
+
+    expect(accessBlacklistErrorMessage(badRequest, "fallback")).toBe("IP/CIDR 格式无效");
+    expect(accessBlacklistErrorMessage(serverError, "fallback")).toBe("fallback");
+    expect(isRetryableBlacklistMutationError(badRequest)).toBe(false);
+    expect(isRetryableBlacklistMutationError(conflict)).toBe(false);
+    expect(isRetryableBlacklistMutationError(serverError)).toBe(true);
+    expect(isRetryableBlacklistMutationError(new Error("network down"))).toBe(true);
   });
 
   it("enforces UTF-8 byte limits, control character ban, and custom empty device copy", () => {

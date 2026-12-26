@@ -45,20 +45,35 @@ export function AdminUserWebSessionsPanel({ user }: { user: AdminUser }) {
     ? Math.max(1, Math.ceil(sessionPage.totalCount / sessionPage.pageSize))
     : 1;
 
+  const retrySessions = () => void sessionsQuery.refetch();
+  const retryingSessions = sessionsQuery.isFetching;
+
   if (sessionsQuery.isPending) {
-    return <AdminUserManagementState label="正在读取 Web 登录会话…" />;
+    return <AdminUserManagementState variant="panel" title="Web 登录" label="正在读取 Web 登录会话…" />;
   }
   if (sessionsQuery.error) {
     return (
-      <section className="lux-admin-panel lux-admin-user-sessions lux-admin-user-web-sessions" aria-labelledby="lux-admin-user-sessions-title">
-        <div className="lux-admin-panel-heading"><div><h2 id="lux-admin-user-sessions-title">Web 登录</h2></div></div>
-        <p role="alert">读取登录会话失败：{sessionsQuery.error.message}</p>
-        <LuxButton tone="secondary" type="button" onClick={() => void sessionsQuery.refetch()}>重试</LuxButton>
-      </section>
+      <AdminUserManagementState
+        variant="panel"
+        title="Web 登录"
+        label={`读取登录会话失败：${sessionsQuery.error.message}`}
+        error
+        onRetry={retrySessions}
+        retryDisabled={retryingSessions}
+      />
     );
   }
   if (!sessionPage) {
-    return <AdminUserManagementState label="暂时无法读取 Web 登录会话。" error />;
+    return (
+      <AdminUserManagementState
+        variant="panel"
+        title="Web 登录"
+        label="暂时无法读取 Web 登录会话。"
+        error
+        onRetry={retrySessions}
+        retryDisabled={retryingSessions}
+      />
+    );
   }
 
   async function requestRevoke(session: AdminUserWebSession) {

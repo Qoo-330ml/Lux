@@ -96,7 +96,11 @@ export function ScheduledTaskPlanRow({
 
   const deletePlan = useMutation({
     mutationFn: () => api.deleteAdminScheduledTaskPlan(plan.id),
-    onSuccess: onDeleted,
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: queryKeys.adminScheduledTaskPlansRoot });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.adminScheduledTasksRoot });
+      onDeleted();
+    },
   });
 
   const handleDelete = async () => {

@@ -191,6 +191,88 @@ describe("AdminUserSettingsPage new user permission defaults", () => {
     expect(container.querySelector('[role="status"]')?.textContent).toContain("已创建");
   });
 
+  it("defers empty preset validation errors until interaction/submit, marks them role=alert, preserves draft when deleting another preset, and warns on disabled libraries", async () => {
+    const presetA = {
+      ...permissionPreset({ id: "preset-a", name: "Preset A", version: 2 }),
+      permissions: defaults({ libraryAccessMode: "SELECTED", libraryIds: ["library-1", "library-disabled"] }),
+    };
+    const presetB = permissionPreset({ id: "preset-b", name: "Preset B", version: 1 });
+    vi.spyOn(api, "adminUserPermissionPresets").mockResolvedValue({ presets: [presetA, presetB] });
+    const remove = vi.spyOn(api, "deleteAdminUserPermissionPreset").mockResolvedValue(undefined);
+    const update = vi.spyOn(api, "updateAdminUserPermissionPreset").mockResolvedValue({ preset: { ...presetA, version: 3 } });
+    vi.spyOn(window, "confirm").mockReturnValue(true);
+    renderPage(defaults(), "/admin/users/settings?section=presets");
+    await waitForPresets();
+
+    await act(async () => findButton("新建角色预设").click());
+    expect(container.querySelector(".lux-admin-user-playback-validation")).toBeNull();
+
+    await act(async () => findButton("保存预设").click());
+    const nameAlert = container.querySelector('.lux-admin-user-playback-validation[role="alert"]');
+    expect(nameAlert?.textContent).toContain("请输入 1–80 个字符的预设名称");
+
+    await act(async () => findActionButton("编辑预设 Preset A").click());
+    expect(container.textContent).toContain("停用库");
+
+    // Toggling enabled library or switching mode back and forth keeps the disabled library notice intact.
+    await act(async () => {
+      findMode("ALL").click();
+      findMode("SELECTED").click();
+    });
+    expect(container.textContent).toContain("停用库");
+
+    // Deleting a different preset (Preset B) preserves the active edit draft for Preset A.
+    await act(async () => changeTextInput("预设名称", "Preset A Draft"));
+    await act(async () => {
+      findActionButton("删除预设 Preset B").click();
+      await vi.waitFor(() => expect(remove).toHaveBeenCalledWith("preset-b", 1));
+    });
+    expect((container.querySelector('input[aria-label="预设名称"]') as HTMLInputElement | null)?.value).toBe("Preset A Draft");
+    expect(container.textContent).toContain("停用库");
+
+    // Saving submits valid enabled libraries per backend contract.
+    await act(async () => {
+      findButton("保存预设").click();
+      await vi.waitFor(() => expect(update).toHaveBeenCalledWith("preset-a", 2, expect.objectContaining({
+        name: "Preset A Draft",
+        permissions: expect.objectContaining({
+          libraryAccessMode: "SELECTED",
+          libraryIds: ["library-1"],
+        }),
+      })));
+    });
+  });
+
+  it("renders compact panel error states with retry in settings cards", async () => {
+    vi.spyOn(api, "adminSettings")
+      .mockRejectedValueOnce(new Error("默认权限拉取失败"))
+      .mockResolvedValueOnce(settings(defaults()));
+    vi.spyOn(api, "adminUserPermissionPresets").mockResolvedValue({ presets: [] });
+    vi.spyOn(api, "adminLibraries").mockResolvedValue({ libraries: [] });
+    container = document.createElement("div");
+    document.body.append(container);
+    root = createRoot(container);
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    act(() => root.render(
+      <QueryClientProvider client={queryClient}>
+        <MemoryRouter initialEntries={["/admin/users/settings?section=defaults"]}>
+          <AdminUserSettingsPage />
+        </MemoryRouter>
+      </QueryClientProvider>,
+    ));
+
+    await act(async () => {
+      await vi.waitFor(() => expect(container.textContent).toContain("默认权限拉取失败"));
+    });
+    expect(container.querySelector(".lux-admin-page-state")).toBeNull();
+    expect(container.querySelector(".lux-admin-user-panel-state h3")?.textContent).toBe("新用户默认权限");
+
+    await act(async () => {
+      findButton("重试").click();
+      await vi.waitFor(() => expect(container.querySelector(".lux-admin-new-user-permissions")).toBeTruthy());
+    });
+  });
+
   function renderPage(permissionDefaults: NewUserPermissions, initialEntry = "/admin/users/settings?section=defaults") {
     vi.spyOn(api, "adminSettings").mockResolvedValue(settings(permissionDefaults));
     if (!vi.isMockFunction(api.adminUserPermissionPresets)) {

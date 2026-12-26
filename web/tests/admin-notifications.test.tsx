@@ -7,7 +7,10 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { MemoryRouter } from "react-router-dom";
 import { AdminNotificationsPage } from "../src/features/admin/AdminNotificationsPage";
 import { api } from "../src/lib/api/client";
+import { queryKeys } from "../src/lib/api/query-keys";
+import { subscribeRealtime } from "../src/lib/realtime/client";
 import { chooseLuxOptionByValue } from "./lux-select-helpers";
+import { FakeWebSocket, installFakeWebSocket } from "./support/fake-websocket";
 
 (globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -955,6 +958,198 @@ describe("AdminNotificationsPage", () => {
       expect(container.querySelector('.lux-notification-secret [role="alert"]')?.textContent).toContain("自动复制失败");
     } finally {
       Object.defineProperty(navigator, "clipboard", { configurable: true, value: originalClipboard });
+    }
+  });
+
+  it("clears form drafts and plaintext secret when closing the create dialog and when providers auto-switch", async () => {
+    const barkProvider = {
+      id: "org.lux.bark",
+      name: "Bark 通知器",
+      description: "推送到 Bark",
+      category: "NOTIFICATION",
+      version: "0.1.0",
+      runtime: "process",
+      capabilities: ["notification.send"],
+      permissions: { network: ["notification-target"] },
+      status: "READY",
+      running: true,
+      installed: true,
+      enabled: true,
+      configured: true,
+      available: true,
+      configurable: true,
+      secretField: { key: "secret", label: "设备密钥", type: "password" as const, required: true, sensitive: true },
+      configFields: [],
+      configSource: "PLUGIN_DEFAULT",
+    };
+    const webhookProvider = {
+      id: "org.lux.webhook",
+      name: "Webhook 通知器",
+      description: "标准 Webhook",
+      category: "NOTIFICATION",
+      version: "0.1.0",
+      runtime: "process",
+      capabilities: ["notification.send"],
+      permissions: { network: ["notification-target"] },
+      status: "READY",
+      running: true,
+      installed: true,
+      enabled: true,
+      configured: true,
+      available: true,
+      configurable: true,
+      secretField: { key: "secret", label: "签名密钥", type: "password" as const, required: true, sensitive: true },
+      configFields: [],
+      configSource: "PLUGIN_DEFAULT",
+    };
+    vi.mocked(api.adminNotificationProviders).mockResolvedValue({
+      plugins: [barkProvider, webhookProvider],
+      total: 2,
+      page: 1,
+      pageSize: 50,
+    });
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    await act(async () => {
+      root.render(createElement(
+        QueryClientProvider,
+        { client: queryClient },
+        createElement(MemoryRouter, null, createElement(AdminNotificationsPage)),
+      ));
+    });
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
+
+    // Open create dialog, fill drafts including plaintext secret and target URL
+    await act(async () => {
+      (container.querySelector('button[aria-label="新建通知"]') as HTMLButtonElement).click();
+    });
+    const setInput = (selector: string, value: string) => {
+      const input = container.querySelector<HTMLInputElement>(selector);
+      expect(input).toBeTruthy();
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set?.call(input, value);
+      input!.dispatchEvent(new Event("input", { bubbles: true }));
+    };
+    await act(async () => {
+      setInput("#notification-name", "草稿名称");
+      setInput('input[name="notification-url"]', "https://bark.example.test/push");
+      setInput('input[name="notification-secret"]', "plaintext-bark-secret");
+    });
+
+    // Auto-switch provider when Bark becomes unavailable -> stale secret & url must be cleared
+    await act(async () => {
+      queryClient.setQueryData(queryKeys.adminNotificationProviders, {
+        plugins: [webhookProvider],
+        total: 1,
+        page: 1,
+        pageSize: 50,
+      });
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    expect(container.querySelector<HTMLInputElement>('input[name="notification-secret"]')?.value).toBe("");
+    expect(container.querySelector<HTMLInputElement>('input[name="notification-url"]')?.value).toBe("");
+
+    // Fill again, close dialog, reopen -> drafts & secret must be reset
+    await act(async () => {
+      setInput("#notification-name", "临时草稿");
+      setInput('input[name="notification-url"]', "https://hook.example.test/v1");
+      setInput('input[name="notification-secret"]', "temp-webhook-secret");
+    });
+    await act(async () => {
+      (container.querySelector('button[aria-label="关闭新建通知"]') as HTMLButtonElement).click();
+    });
+    await act(async () => {
+      (container.querySelector('button[aria-label="新建通知"]') as HTMLButtonElement).click();
+    });
+    expect(container.querySelector<HTMLInputElement>("#notification-name")?.value).toBe("");
+    expect(container.querySelector<HTMLInputElement>('input[name="notification-url"]')?.value).toBe("");
+    expect(container.querySelector<HTMLInputElement>('input[name="notification-secret"]')?.value).toBe("");
+  });
+
+  it("exposes a manual refresh button in DeliveryList (disabled while fetching) and refreshes on admin realtime events", async () => {
+    installFakeWebSocket();
+    vi.useFakeTimers();
+    try {
+      let resolveRefresh: ((value: Awaited<ReturnType<typeof api.adminWebhookDeliveries>>) => void) | undefined;
+      const baseDeliveries = {
+        deliveries: [{
+          id: "delivery-1",
+          eventId: "event-1",
+          destinationId: "destination-1",
+          destinationName: "本地接收器",
+          eventType: "MEDIA_ADDED",
+          status: "PENDING",
+          attemptCount: 1,
+          nextAttemptAt: 1_700_000_200,
+          lastHttpStatus: null,
+          lastError: null,
+          title: "扫描完成",
+          content: "媒体库更新",
+          deliveredAt: null,
+          createdAt: 1_700_000_000,
+          updatedAt: 1_700_000_200,
+        }],
+        page: 1,
+        pageSize: 20,
+        total: 1,
+      };
+      vi.mocked(api.adminWebhookDeliveries)
+        .mockResolvedValueOnce(baseDeliveries)
+        .mockImplementationOnce(() => new Promise((resolve) => { resolveRefresh = resolve; }))
+        .mockResolvedValue({
+          ...baseDeliveries,
+          deliveries: [{ ...baseDeliveries.deliveries[0], status: "DELIVERED" }],
+        });
+
+      const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+      const unsubscribe = subscribeRealtime(queryClient, { onReady() {}, onInvalidate() {} });
+      try {
+        await act(async () => {
+          root.render(createElement(
+            QueryClientProvider,
+            { client: queryClient },
+            createElement(MemoryRouter, null, createElement(AdminNotificationsPage)),
+          ));
+        });
+        await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+
+        await act(async () => {
+          (container.querySelector('[role="tab"][data-tab="deliveries"]') as HTMLButtonElement).click();
+        });
+        await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+
+        const refreshBtn = container.querySelector<HTMLButtonElement>('button[aria-label="刷新投递记录"]');
+        expect(refreshBtn).toBeTruthy();
+        expect(refreshBtn?.disabled).toBe(false);
+
+        // Manual refresh disables button while in-flight
+        await act(async () => {
+          refreshBtn!.click();
+          await vi.advanceTimersByTimeAsync(0);
+        });
+        expect(container.querySelector<HTMLButtonElement>('button[aria-label="刷新投递记录"]')?.disabled).toBe(true);
+        expect(api.adminWebhookDeliveries).toHaveBeenCalledTimes(2);
+
+        await act(async () => {
+          resolveRefresh?.(baseDeliveries);
+          await vi.advanceTimersByTimeAsync(0);
+        });
+        expect(container.querySelector<HTMLButtonElement>('button[aria-label="刷新投递记录"]')?.disabled).toBe(false);
+
+        // Realtime admin event invalidates and refreshes deliveries
+        const ws = FakeWebSocket.last()!;
+        act(() => ws.ready());
+        await act(async () => { await vi.advanceTimersByTimeAsync(250); });
+        const callsAfterReady = vi.mocked(api.adminWebhookDeliveries).mock.calls.length;
+
+        act(() => ws.message({ type: "invalidate", channel: "admin", scope: "jobs" }));
+        await act(async () => { await vi.advanceTimersByTimeAsync(250); });
+        expect(vi.mocked(api.adminWebhookDeliveries).mock.calls.length).toBeGreaterThan(callsAfterReady);
+        expect(container.textContent).toContain("已送达");
+      } finally {
+        unsubscribe();
+      }
+    } finally {
+      vi.useRealTimers();
+      vi.unstubAllGlobals();
     }
   });
 });

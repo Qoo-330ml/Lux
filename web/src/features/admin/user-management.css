@@ -1,4 +1,14 @@
 .lux-admin-user-management-page { display: grid; gap: 16px; }
+.lux-admin-user-panel-state { display: grid; justify-items: start; gap: 8px; padding: 18px 20px; border: 1px solid var(--lux-hairline); border-radius: var(--lux-radius-lg); background: var(--lux-canvas-card); }
+.lux-admin-user-panel-state h3 { margin: 0; color: var(--lux-text); font-size: .9rem; font-weight: 650; }
+.lux-admin-user-panel-state p { margin: 0; font-size: .76rem; line-height: 1.55; }
+.lux-admin-user-panel-state-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 4px; }
+.lux-admin-user-page-state-actions { display: flex; flex-wrap: wrap; justify-content: center; gap: 10px; margin-top: 12px; }
+.lux-admin-user-access-notice { margin: 10px 0 0; padding: 8px 12px; border: 1px solid color-mix(in srgb, var(--lux-status-success) 32%, transparent); border-radius: 8px; background: color-mix(in srgb, var(--lux-status-success) 10%, transparent); color: var(--lux-status-success); font-size: .76rem; line-height: 1.5; }
+.lux-users-cards-toolbar { grid-column: 1 / -1; display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 4px 2px 6px; border-bottom: 1px solid var(--lux-line-soft); }
+.lux-users-cards-select-all { display: inline-flex; align-items: center; gap: 8px; color: var(--lux-text); font-size: .76rem; cursor: pointer; }
+.lux-users-cards-select-all input { width: 16px; height: 16px; margin: 0; accent-color: var(--lux-accent); }
+.lux-users-cards-summary { color: var(--lux-subtle); font-size: .72rem; }
 .lux-admin-user-module-placeholder .lux-admin-eyebrow { margin-top: 2px; }
 .lux-admin-user-profile-panel { max-width: 760px; border: 1px solid var(--lux-hairline); border-radius: var(--lux-radius-lg); background: var(--lux-canvas-card); }
 .lux-admin-user-preferences-panel { display: grid; gap: 14px; min-width: 0; }
@@ -78,7 +88,7 @@
 .lux-admin-user-select input { width: 16px; height: 16px; margin: 0; accent-color: var(--lux-accent); }
 .lux-admin-user-batch-panel .lux-admin-panel-heading p { margin: 5px 0 0; color: var(--lux-muted); font-size: .72rem; }
 .lux-admin-user-preference-copy-backdrop { position: fixed; z-index: 60; inset: 0; display: grid; place-items: center; padding: max(12px, env(safe-area-inset-top)) max(12px, env(safe-area-inset-right)) max(12px, env(safe-area-inset-bottom)) max(12px, env(safe-area-inset-left)); background: rgba(0,0,0,.62); backdrop-filter: blur(12px); -webkit-backdrop-filter: blur(12px); }
-.lux-admin-user-preference-copy { display: grid; gap: 16px; width: min(640px, 100%); max-height: min(88dvh, 820px); overflow: auto; padding: clamp(18px, 3vw, 26px); border: 1px solid var(--lux-glass-border); border-radius: var(--lux-radius-xl); color: var(--lux-text); background: var(--lux-canvas-card); box-shadow: 0 24px 64px rgba(0,0,0,.38); }
+.lux-admin-user-preference-copy { display: grid; gap: 16px; width: min(640px, 100%); min-width: 0; max-height: min(88dvh, 820px); overflow: auto; padding: clamp(18px, 3vw, 26px); border: 1px solid var(--lux-glass-border); border-radius: var(--lux-radius-xl); color: var(--lux-text); background: var(--lux-canvas-card); box-shadow: 0 24px 64px rgba(0,0,0,.38); }
 .lux-admin-user-preference-copy-heading { display: flex; align-items: flex-start; justify-content: space-between; gap: 16px; }
 .lux-admin-user-preference-copy-heading h2 { margin: 4px 0 0; font-size: 1.15rem; }
 .lux-admin-user-preference-copy-heading p, .lux-admin-user-preference-copy-form > p, .lux-admin-user-preference-copy-preview > p { margin: 6px 0 0; color: var(--lux-muted); font-size: .76rem; line-height: 1.5; }
@@ -139,12 +149,19 @@
 .lux-admin-user-permission-copy-results li.is-failure { color: var(--lux-danger, #d86d6d); }
 .lux-admin-user-permission-copy-footer { display: flex; justify-content: flex-end; padding-top: 4px; }
 @media (max-width: 600px) {
+  .lux-admin-user-preference-copy-backdrop,
   .lux-admin-user-permission-copy-backdrop { place-items: start center; padding: max(8px, env(safe-area-inset-top)) max(8px, env(safe-area-inset-right)) max(8px, env(safe-area-inset-bottom)) max(8px, env(safe-area-inset-left)); }
+  .lux-admin-user-preference-copy,
   .lux-admin-user-permission-copy { width: 100%; max-height: 96dvh; padding: 16px; border-radius: 12px; }
+  .lux-admin-user-preference-copy-form fieldset,
   .lux-admin-user-permission-copy-form fieldset { display: grid; grid-template-columns: minmax(0, 1fr); }
+  .lux-admin-user-preference-copy-snapshot,
   .lux-admin-user-permission-copy-snapshot { grid-template-columns: minmax(0, 1fr); gap: 3px; }
+  .lux-admin-user-preference-copy-snapshot dd,
   .lux-admin-user-permission-copy-snapshot dd { margin-bottom: 8px; }
+  .lux-admin-user-preference-copy-versions li,
   .lux-admin-user-permission-copy-versions li { grid-template-columns: minmax(0, 1fr); }
+  .lux-admin-user-preference-copy-versions li span:nth-child(2) { white-space: normal; }
 }
 .lux-admin-user-pagination { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-top: 16px; color: var(--lux-subtle); font-size: .72rem; }
 .lux-admin-user-pagination > div { display: flex; align-items: center; gap: 9px; }
@@ -298,4 +315,70 @@
   .lux-admin-user-registration-card-heading { flex-direction: column; }
   .lux-admin-user-registration-panel .lux-admin-user-session-pagination { align-items: flex-start; flex-direction: column; }
   .lux-admin-user-registration-panel .lux-admin-user-session-pagination > div { width: 100%; justify-content: space-between; }
+}
+
+/* Light theme overrides for user-management dialogs, inset panels, and semantic notices */
+html[data-lux-theme="light"] .lux-admin-user-preference-copy-backdrop,
+html[data-lux-theme="light"] .lux-admin-user-permission-copy-backdrop {
+  background: rgba(20, 20, 24, .36);
+}
+html[data-lux-theme="light"] .lux-admin-user-preference-copy,
+html[data-lux-theme="light"] .lux-admin-user-permission-copy {
+  border-color: var(--lux-line);
+  background: var(--lux-canvas-card);
+  color: var(--lux-text);
+  box-shadow: var(--lux-shadow-dialog);
+}
+html[data-lux-theme="light"] .lux-admin-user-preference-copy-targets,
+html[data-lux-theme="light"] .lux-admin-user-permission-copy-targets,
+html[data-lux-theme="light"] .lux-admin-user-preference-copy-versions li,
+html[data-lux-theme="light"] .lux-admin-user-permission-copy-versions li,
+html[data-lux-theme="light"] .lux-admin-user-registration-card {
+  border-color: var(--lux-line-soft);
+  background: var(--lux-surface-tint);
+}
+html[data-lux-theme="light"] .lux-admin-user-preference-copy-targets li,
+html[data-lux-theme="light"] .lux-admin-user-permission-copy-targets li {
+  border-color: var(--lux-line-soft);
+  background: var(--lux-canvas-card);
+  color: var(--lux-text);
+}
+html[data-lux-theme="light"] .lux-admin-user-preference-copy-form input[type="search"],
+html[data-lux-theme="light"] .lux-admin-user-preference-copy-form select,
+html[data-lux-theme="light"] .lux-admin-user-permission-copy-form input[type="search"],
+html[data-lux-theme="light"] .lux-admin-user-permission-copy-form select,
+html[data-lux-theme="light"] .lux-admin-user-content-policy-form textarea,
+html[data-lux-theme="light"] .lux-admin-user-activity-filters input,
+html[data-lux-theme="light"] .lux-admin-user-activity-filters select,
+html[data-lux-theme="light"] .lux-admin-user-registration-field select,
+html[data-lux-theme="light"] .lux-admin-user-registration-field input {
+  border-color: var(--lux-line);
+  background: var(--lux-input-bg);
+  color: var(--lux-text);
+}
+html[data-lux-theme="light"] .lux-admin-user-panel-state {
+  border-color: var(--lux-hairline);
+  background: var(--lux-canvas-card);
+  box-shadow: 0 1px 2px rgba(0, 0, 0, .04);
+}
+html[data-lux-theme="light"] .lux-admin-user-preference-copy-results li.is-success,
+html[data-lux-theme="light"] .lux-admin-user-permission-copy-results li.is-success,
+html[data-lux-theme="light"] .lux-admin-user-registration-notice,
+html[data-lux-theme="light"] .lux-admin-user-registration-verified {
+  color: var(--lux-status-success);
+}
+html[data-lux-theme="light"] .lux-admin-user-registration-verified {
+  border-color: color-mix(in srgb, var(--lux-status-success) 35%, transparent);
+}
+html[data-lux-theme="light"] .lux-admin-user-preference-copy-results li.is-failure,
+html[data-lux-theme="light"] .lux-admin-user-permission-copy-results li.is-failure,
+html[data-lux-theme="light"] .lux-admin-user-registration-error p,
+html[data-lux-theme="light"] .lux-admin-user-playback-validation,
+html[data-lux-theme="light"] .lux-admin-user-profile-actions [role="alert"],
+html[data-lux-theme="light"] .lux-admin-user-remote-access-feedback[role="alert"],
+html[data-lux-theme="light"] .lux-admin-user-avatar-actions [role="alert"],
+html[data-lux-theme="light"] .lux-admin-purge-user,
+html[data-lux-theme="light"] .lux-admin-user-session-revoke,
+html[data-lux-theme="light"] .lux-admin-user-session-revoke-all {
+  color: var(--lux-status-danger);
 }

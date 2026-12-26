@@ -393,4 +393,52 @@ describe("AdminDashboardPage", () => {
     expect(movieCard?.querySelector(".lux-now-playing-title")?.textContent).toBe("一毛");
     expect(movieCard?.querySelector(".lux-now-playing-sub-inline")?.textContent).toBe("2019");
   });
+
+  it("renders server rename failure only inside the dialog and clears stale error on close/reopen", async () => {
+    vi.spyOn(api, "adminDashboard").mockResolvedValue(dashboard);
+    vi.spyOn(api, "updateAdminSettings").mockRejectedValueOnce(new Error("服务器名称重复"));
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+
+    act(() => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <MemoryRouter>
+            <AdminDashboardPage />
+          </MemoryRouter>
+        </QueryClientProvider>,
+      );
+    });
+    await act(async () => {
+      await vi.waitFor(() => expect(container.querySelector(".lux-admin-overview-server-name")?.textContent).toBe("客厅 Lux"));
+    });
+
+    await act(async () => {
+      container.querySelector<HTMLButtonElement>('[aria-label="编辑服务器名称"]')?.click();
+    });
+    const input = container.querySelector<HTMLInputElement>("input[name='serverName']")!;
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set?.call(input, "冲突名称");
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+      container.querySelector<HTMLButtonElement>(".lux-server-name-dialog-save")?.click();
+      await vi.waitFor(() => expect(container.textContent).toContain("服务器名称重复"));
+    });
+
+    // Error appears exactly once inside the dialog, never duplicated outside
+    expect(container.querySelector(".lux-dashboard-inline-error")).toBeNull();
+    const dialogErrors = container.querySelectorAll('[role="dialog"] [role="alert"]');
+    expect(dialogErrors).toHaveLength(1);
+    expect(dialogErrors[0]?.textContent).toBe("服务器名称重复");
+
+    // Closing and reopening clears the stale error
+    await act(async () => {
+      container.querySelector<HTMLButtonElement>('[aria-label="关闭服务器名称编辑"]')?.click();
+    });
+    expect(container.querySelector('[role="dialog"]')).toBeNull();
+    expect(container.textContent).not.toContain("服务器名称重复");
+
+    await act(async () => {
+      container.querySelector<HTMLButtonElement>('[aria-label="编辑服务器名称"]')?.click();
+    });
+    expect(container.querySelector('[role="dialog"] [role="alert"]')).toBeNull();
+  });
 });

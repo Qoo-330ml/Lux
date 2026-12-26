@@ -157,6 +157,46 @@ html[data-lux-theme="light"] .lux-library-delete-dialog { --lux-library-page-bg:
 html[data-lux-theme="light"] .lux-library-dialog input:not([type="checkbox"]):not([type="radio"]),
 html[data-lux-theme="light"] .lux-library-dialog select { color: var(--lux-text); background: var(--lux-bg-pill); }
 
+html[data-lux-theme="light"] .lux-directory-picker,
+html[data-lux-theme="light"] .lux-directory-picker-selected { border-color: var(--lux-line-soft); background: var(--lux-surface-tint); }
+
+html[data-lux-theme="light"] .lux-directory-tree-row:hover { color: var(--lux-text); background: var(--lux-surface-hover); }
+
+html[data-lux-theme="light"] .lux-directory-tree-row.is-selected { color: var(--lux-text); background: color-mix(in srgb, var(--lux-accent) 12%, var(--lux-surface-tint-strong)); box-shadow: inset 2px 0 var(--lux-accent); }
+
+html[data-lux-theme="light"] .lux-emby-plugin-settings-form input:not([type="checkbox"]):not([type="radio"]),
+html[data-lux-theme="light"] .lux-emby-user-search input,
+html[data-lux-theme="light"] .lux-emby-advanced-options select { border-color: var(--lux-line-soft); color: var(--lux-text); background: var(--lux-input-bg); }
+
+html[data-lux-theme="light"] .lux-emby-plugin-settings-form input:not([type="checkbox"]):not([type="radio"]):focus,
+html[data-lux-theme="light"] .lux-emby-user-search input:focus { border-color: var(--lux-accent); background: var(--lux-canvas-card); box-shadow: 0 0 0 3px color-mix(in srgb, var(--lux-accent) 18%, transparent); }
+
+html[data-lux-theme="light"] .lux-emby-confirm-summary > div,
+html[data-lux-theme="light"] .lux-emby-user-option,
+html[data-lux-theme="light"] .lux-emby-merge-option,
+html[data-lux-theme="light"] .lux-emby-scope-option,
+html[data-lux-theme="light"] .lux-emby-state-fields,
+html[data-lux-theme="light"] .lux-emby-migration-action { border-color: var(--lux-line-soft); background: var(--lux-surface-tint); }
+
+html[data-lux-theme="light"] .lux-emby-user-option:hover,
+html[data-lux-theme="light"] .lux-emby-merge-option:hover,
+html[data-lux-theme="light"] .lux-emby-scope-option:hover { border-color: var(--lux-line); background: var(--lux-surface-hover); }
+
+html[data-lux-theme="light"] .lux-emby-user-option:has(input:checked),
+html[data-lux-theme="light"] .lux-emby-merge-option:has(input:checked),
+html[data-lux-theme="light"] .lux-emby-merge-option.is-selected,
+html[data-lux-theme="light"] .lux-emby-scope-option:has(input:checked),
+html[data-lux-theme="light"] .lux-emby-scope-option.is-selected { border-color: color-mix(in srgb, var(--lux-accent) 55%, var(--lux-line)); background: color-mix(in srgb, var(--lux-accent) 11%, var(--lux-surface-tint)); }
+
+html[data-lux-theme="light"] .lux-admin-scraper-row { border-color: var(--lux-line-soft); background: var(--lux-surface-tint); }
+
+html[data-lux-theme="light"] .lux-admin-scraper-row:hover { border-color: var(--lux-line); background: var(--lux-surface-hover); }
+
+html[data-lux-theme="light"] .lux-admin-scraper-field select:focus { border-color: var(--lux-accent); box-shadow: 0 0 0 3px color-mix(in srgb, var(--lux-accent) 18%, transparent); }
+
+html[data-lux-theme="light"] .lux-library-settings-form .lux-admin-scraper-field select,
+html[data-lux-theme="light"] .lux-library-settings-form .lux-admin-schedule-field input { color: var(--lux-text); background: var(--lux-bg-pill); }
+
 @media (max-width: 1024px) {
   .lux-bento-card-hero { grid-column: span 6; }
   .lux-bento-card-media-count,

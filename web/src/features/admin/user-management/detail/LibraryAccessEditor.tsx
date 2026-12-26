@@ -25,17 +25,47 @@ export function AdminUserLibraryAccessEditor({ user, resetToken = 0 }: { user: A
     toggleLibrary,
   } = useLibraryAccessForm(user, resetToken);
 
+  const retryAccess = () => void accessQuery.refetch();
+  const retryingAccess = accessQuery.isFetching;
+
   if (accessQuery.isPending || librariesQuery.isPending) {
-    return <AdminUserManagementState label="正在读取媒体库权限…" />;
+    return <AdminUserManagementState variant="panel" title="权限" label="正在读取媒体库权限…" />;
   }
   if (accessQuery.error) {
-    return <AdminUserManagementState label={`读取媒体库权限失败：${accessQuery.error.message}`} error />;
+    return (
+      <AdminUserManagementState
+        variant="panel"
+        title="权限"
+        label={`读取媒体库权限失败：${accessQuery.error.message}`}
+        error
+        onRetry={retryAccess}
+        retryDisabled={retryingAccess}
+      />
+    );
   }
   if (librariesQuery.error) {
-    return <AdminUserManagementState label={`读取媒体库列表失败：${librariesQuery.error.message}`} error />;
+    return (
+      <AdminUserManagementState
+        variant="panel"
+        title="权限"
+        label={`读取媒体库列表失败：${librariesQuery.error.message}`}
+        error
+        onRetry={() => void librariesQuery.refetch()}
+        retryDisabled={librariesQuery.isFetching}
+      />
+    );
   }
   if (!accessQuery.data) {
-    return <AdminUserManagementState label="暂时无法读取媒体库权限。" error />;
+    return (
+      <AdminUserManagementState
+        variant="panel"
+        title="权限"
+        label="暂时无法读取媒体库权限。"
+        error
+        onRetry={retryAccess}
+        retryDisabled={retryingAccess}
+      />
+    );
   }
 
   return (

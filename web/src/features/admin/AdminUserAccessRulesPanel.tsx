@@ -1,12 +1,13 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import type { FormEvent } from "react";
 import { useEffect, useState } from "react";
-import { ApiError, api } from "../../lib/api/client";
+import { api } from "../../lib/api/client";
 import { queryKeys } from "../../lib/api/query-keys";
 import type { AdminUserAccessBlacklistRule, AdminUserAccessBlacklistRuleType, AdminUserDevice } from "../../lib/api/types";
 import { LuxButton, LuxSelectField, LuxSwitch, LuxTextField, useLuxConfirm } from "../../components/ui";
 import {
   accessBlacklistErrorMessage,
+  isRetryableBlacklistMutationError,
   normalizeClientName,
   ruleEffectConfirmation,
   ruleTypeLabel,
@@ -78,7 +79,7 @@ export function AdminUserAccessRulesPanel({ userId }: { userId: string }) {
       void queryClient.invalidateQueries({ queryKey: ruleQueryKey });
     },
     onError: (error, input) => {
-      setRetryAction(error instanceof ApiError && error.status === 409 ? null : { type: "create", input });
+      setRetryAction(isRetryableBlacklistMutationError(error) ? { type: "create", input } : null);
       setNotice({
         kind: "error",
         message: accessBlacklistErrorMessage(error, "规则创建失败，请重试或检查输入。", { allowDuplicate: true }),
@@ -95,7 +96,7 @@ export function AdminUserAccessRulesPanel({ userId }: { userId: string }) {
       void queryClient.invalidateQueries({ queryKey: ruleQueryKey });
     },
     onError: (error, input) => {
-      setRetryAction(error instanceof ApiError && error.status === 409 ? null : { type: "toggle", ...input });
+      setRetryAction(isRetryableBlacklistMutationError(error) ? { type: "toggle", ...input } : null);
       setNotice({
         kind: "error",
         message: accessBlacklistErrorMessage(error, "规则状态更新失败，请重试。"),
@@ -113,14 +114,20 @@ export function AdminUserAccessRulesPanel({ userId }: { userId: string }) {
       if (page > lastPage) setPage(lastPage);
       void queryClient.invalidateQueries({ queryKey: ruleQueryKey });
     },
-    onError: (_error, ruleId) => {
-      setRetryAction({ type: "delete", ruleId });
-      setNotice({ kind: "error", message: "规则删除失败，请重试。" });
+    onError: (error, ruleId) => {
+      setRetryAction(isRetryableBlacklistMutationError(error) ? { type: "delete", ruleId } : null);
+      setNotice({
+        kind: "error",
+        message: accessBlacklistErrorMessage(error, "规则删除失败，请重试。"),
+      });
     },
   });
 
+  const mutationPending = createRule.isPending || setRuleEnabled.isPending || deleteRule.isPending;
+
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
+    if (mutationPending) return;
     const value = ruleType === "DEVICE" ? selectedDeviceId : matchValue;
     const validation = validateRuleValue(ruleType, value, {
       emptyDeviceMessage: "请选择此账号已记录的设备。",
@@ -140,6 +147,7 @@ export function AdminUserAccessRulesPanel({ userId }: { userId: string }) {
   }
 
   async function toggleRule(rule: AdminUserAccessBlacklistRule) {
+    if (mutationPending) return;
     const isEnabled = !rule.isEnabled;
     if (isEnabled && !(await confirm(ruleEffectConfirmation(rule.ruleType, "user")))) return;
     setNotice(null);
@@ -148,6 +156,7 @@ export function AdminUserAccessRulesPanel({ userId }: { userId: string }) {
   }
 
   async function confirmDelete(rule: AdminUserAccessBlacklistRule) {
+    if (mutationPending) return;
     if (!(await confirm(`确认删除这条${ruleTypeLabel(rule.ruleType)}规则？删除后该账号的匹配值不再被阻止。`))) return;
     setNotice(null);
     setRetryAction(null);
@@ -155,7 +164,7 @@ export function AdminUserAccessRulesPanel({ userId }: { userId: string }) {
   }
 
   function retryFailedOperation() {
-    if (!retryAction) return;
+    if (!retryAction || mutationPending) return;
     const action = retryAction;
     setRetryAction(null);
     setNotice(null);
@@ -163,8 +172,6 @@ export function AdminUserAccessRulesPanel({ userId }: { userId: string }) {
     else if (action.type === "toggle") setRuleEnabled.mutate({ ruleId: action.ruleId, isEnabled: action.isEnabled });
     else deleteRule.mutate(action.ruleId);
   }
-
-  const mutationPending = createRule.isPending || setRuleEnabled.isPending || deleteRule.isPending;
 
   return (
     <section className="lux-admin-panel lux-admin-user-profile-panel lux-admin-user-access-rules" aria-labelledby="lux-admin-user-access-rules-title" aria-busy={mutationPending}>
@@ -174,7 +181,7 @@ export function AdminUserAccessRulesPanel({ userId }: { userId: string }) {
       <p className="lux-admin-muted">规则仅应用于此账号，不影响其他用户。命中时会拒绝该账号登录、撤销或拒绝其已有会话，并阻止其播放授权。</p>
       <p className="lux-admin-muted">IP/CIDR 只依据连接 peer 或已配置的可信代理链判定，不直接信任客户端提交的转发头。</p>
 
-      <form className="lux-admin-form lux-admin-user-profile-form lux-admin-user-access-form" onSubmit={submit} aria-busy={createRule.isPending}>
+      <form className="lux-admin-form lux-admin-user-profile-form lux-admin-user-access-form" onSubmit={submit} aria-busy={mutationPending}>
         <label>规则类型
           <LuxSelectField aria-label="规则类型" value={ruleType} disabled={mutationPending} onChange={(event) => { setRuleType(event.target.value as AdminUserAccessBlacklistRuleType); setValidationError(""); setNotice(null); setRetryAction(null); }}>
             <option value="DEVICE">设备 ID</option>
@@ -219,7 +226,7 @@ export function AdminUserAccessRulesPanel({ userId }: { userId: string }) {
         {validationError ? <p className="lux-error-copy" role="alert">{validationError}</p> : null}
       </form>
 
-      {notice ? <p className={notice.kind === "error" ? "lux-error-copy" : "lux-account-notice"} role={notice.kind === "error" ? "alert" : "status"}>{notice.message}</p> : null}
+      {notice ? <p className={notice.kind === "error" ? "lux-error-copy" : "lux-admin-user-access-notice"} role={notice.kind === "error" ? "alert" : "status"}>{notice.message}</p> : null}
       {notice?.kind === "error" && retryAction ? <LuxButton tone="secondary" type="button" onClick={retryFailedOperation} disabled={mutationPending}>重试上次失败操作</LuxButton> : null}
 
       {rules.isPending ? <p className="lux-admin-muted" role="status">正在读取此用户的访问规则…</p> : null}

@@ -147,6 +147,25 @@ describe("AdminUserDetailPage playback policy", () => {
     });
   });
 
+  it("renders a compact panel error state with retry when playback policy fails to load", async () => {
+    const getPolicy = vi.spyOn(api, "adminUserPlaybackPolicy")
+      .mockRejectedValueOnce(new Error("策略服务暂不可用"))
+      .mockResolvedValueOnce({ policy: defaultPolicy });
+    renderDetail();
+
+    await act(async () => {
+      await vi.waitFor(() => expect(container.textContent).toContain("策略服务暂不可用"));
+    });
+    expect(container.querySelector(".lux-admin-page-state")).toBeNull();
+    expect(container.querySelector(".lux-admin-user-panel-state h3")?.textContent).toBe("播放与转码");
+
+    await act(async () => {
+      findButton("重试").click();
+      await vi.waitFor(() => expect(getPolicy).toHaveBeenCalledTimes(2));
+      await vi.waitFor(() => expect(container.querySelector(".lux-admin-user-playback-form")).toBeTruthy());
+    });
+  });
+
   function renderDetail(user = makeUser()) {
     vi.spyOn(api, "adminUser").mockResolvedValue({ user });
     if (!vi.isMockFunction(api.adminUserPermissionPresets)) vi.spyOn(api, "adminUserPermissionPresets").mockResolvedValue({ presets: [] });

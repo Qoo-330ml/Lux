@@ -53,12 +53,14 @@ describe("AdminUsersPage user actions", () => {
     openRowMenu();
     const button = container.querySelector<HTMLButtonElement>('button[aria-label="禁用观众账户"]');
     act(() => button?.click());
+    expect(container.querySelector(".lux-users-menu")).toBeNull();
     expect(confirm).toHaveBeenCalledWith("确定要禁用账户“观众”吗？账户数据会保留，但用户将无法登录。");
     expect(disable).not.toHaveBeenCalled();
 
     confirm.mockReturnValue(true);
+    openRowMenu();
     await act(async () => {
-      button?.click();
+      container.querySelector<HTMLButtonElement>('button[aria-label="禁用观众账户"]')?.click();
       await vi.waitFor(() => expect(disable).toHaveBeenCalledWith("user-1"));
       await vi.waitFor(() => expect(list).toHaveBeenCalledTimes(2));
     });
@@ -84,12 +86,14 @@ describe("AdminUsersPage user actions", () => {
     expect(button?.textContent).toContain("启用");
     expect(container.querySelector('button[aria-label="禁用观众账户"]')).toBeNull();
     act(() => button?.click());
+    expect(container.querySelector(".lux-users-menu")).toBeNull();
     expect(confirm).toHaveBeenCalledWith("确定要启用账户“观众”吗？账户将恢复登录。");
     expect(update).not.toHaveBeenCalled();
 
     confirm.mockReturnValue(true);
+    openRowMenu();
     await act(async () => {
-      button?.click();
+      container.querySelector<HTMLButtonElement>('button[aria-label="启用观众账户"]')?.click();
       await vi.waitFor(() => expect(update).toHaveBeenCalledWith("user-1", { isDisabled: false }));
       await vi.waitFor(() => expect(list).toHaveBeenCalledTimes(2));
     });
@@ -131,12 +135,14 @@ describe("AdminUsersPage user actions", () => {
     const button = container.querySelector<HTMLButtonElement>('button[aria-label="删除观众账户"]');
     await act(async () => { await vi.waitFor(() => expect(button?.title).toBe("移入回收站，保留 14 天")); });
     act(() => button?.click());
+    expect(container.querySelector(".lux-users-menu")).toBeNull();
     expect(confirm).toHaveBeenCalledWith("确定将账户“观众”移入回收站吗？账号会保留 14 天，你可以在期限内恢复。");
     expect(remove).not.toHaveBeenCalled();
 
     confirm.mockReturnValue(true);
+    openRowMenu();
     await act(async () => {
-      button?.click();
+      container.querySelector<HTMLButtonElement>('button[aria-label="删除观众账户"]')?.click();
       await vi.waitFor(() => expect(remove).toHaveBeenCalledWith("user-1"));
       await vi.waitFor(() => expect(list).toHaveBeenCalledTimes(2));
     });

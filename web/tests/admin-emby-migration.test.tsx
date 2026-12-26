@@ -494,4 +494,119 @@ describe("EmbyMigrationPluginConfig", () => {
       allowPrivateNetwork: false,
     });
   });
+
+  it("allows browsing historical jobs and reports on step 1, surfaces job detail errors, and clears stale action errors when switching jobs", async () => {
+    const jobA = {
+      id: "job-a",
+      sourceLabel: "emby-a.local",
+      sourceBaseUrl: "http://emby-a.local:8096/",
+      status: "FAILED",
+      phase: "IMPORTING",
+      dryRun: false,
+      mergePolicy: "MERGE",
+      scope: { userProfile: true, libraryAccess: false, itemState: false, personFavorites: false, targetLibraryIds: [] },
+      historyCapability: "ITEM_STATE",
+      processedCount: 1,
+      totalCount: 2,
+      matchedCount: 1,
+      skippedCount: 0,
+      failedCount: 1,
+      cancelRequested: false,
+      error: null,
+    };
+    const jobB = {
+      ...jobA,
+      id: "job-b",
+      sourceLabel: "emby-b.local",
+      status: "COMPLETED",
+      processedCount: 2,
+      failedCount: 0,
+    };
+    const testSource = vi.spyOn(api, "testAdminEmbyMigration");
+    vi.spyOn(api, "adminEmbyMigrations").mockResolvedValue({ jobs: [jobA, jobB], total: 2, page: 1, pageSize: 20 });
+    vi.spyOn(api, "adminEmbyMigration").mockImplementation(async (jobId) => {
+      if (jobId === "job-a") throw new Error("任务详情拉取失败");
+      return { job: jobB };
+    });
+    vi.spyOn(api, "retryAdminEmbyMigration").mockRejectedValueOnce(new Error("重试任务 A 失败"));
+    vi.spyOn(api, "adminEmbyMigrationUsers").mockResolvedValue({
+      users: [{ jobId: "job-b", embyUserId: "u1", embyUsername: "Bob", luxUserId: "lux-u2", status: "LINKED", error: null }],
+      page: 1,
+      pageSize: 50,
+    });
+    const plugin: AdminPlugin = {
+      id: "org.lux.emby-migration",
+      name: "Emby 迁移助手",
+      description: "仅支持 Emby 到 Lux。",
+      category: "MIGRATION",
+      version: "1.0.0",
+      runtime: "process",
+      capabilities: ["migration.emby"],
+      status: "READY",
+      running: true,
+      lastError: null,
+      installed: true,
+      enabled: true,
+      configured: true,
+      available: true,
+      configurable: true,
+      configFields: [
+        { key: "baseUrl", label: "Emby 地址", type: "text", required: true, sensitive: false },
+        { key: "apiKey", label: "Emby API Key", type: "password", required: true, sensitive: true },
+      ],
+      configValues: { baseUrl: "http://emby.local:8096" },
+      configSource: "PLUGIN_CONFIG",
+    };
+
+    container = document.createElement("div");
+    document.body.appendChild(container);
+    root = createRoot(container);
+    act(() => {
+      root.render(
+        <QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}>
+          <MemoryRouter><EmbyMigrationPluginConfig plugin={plugin} /></MemoryRouter>
+        </QueryClientProvider>,
+      );
+    });
+
+    // Still on step 1: open history without testing connection
+    expect(container.querySelector<HTMLElement>('[data-testid="emby-migration-step-panel"]')?.dataset.step).toBe("1");
+    await act(async () => {
+      const historyDetails = container.querySelector<HTMLDetailsElement>("details.lux-emby-history");
+      expect(historyDetails).not.toBeNull();
+      historyDetails!.open = true;
+      historyDetails!.dispatchEvent(new Event("toggle", { bubbles: true }));
+    });
+    await vi.waitFor(() => expect(container.textContent).toContain("emby-a.local"));
+    expect(testSource).not.toHaveBeenCalled();
+
+    // Select job A: detail query error must be surfaced
+    act(() => {
+      container.querySelector<HTMLButtonElement>('button[aria-label="查看迁移任务 emby-a.local"]')?.click();
+    });
+    await vi.waitFor(() => expect(container.textContent).toContain("任务详情拉取失败"));
+
+    // Trigger retry failure on job A
+    act(() => {
+      const retryBtn = [...container.querySelectorAll<HTMLButtonElement>("button")].find((btn) => btn.textContent?.includes("重试"));
+      retryBtn?.click();
+    });
+    await vi.waitFor(() => expect(container.textContent).toContain("重试任务 A 失败"));
+
+    // Switch to job B: stale detail error and retry error from job A must be cleared, and reports load without connection test
+    act(() => {
+      container.querySelector<HTMLButtonElement>('button[aria-label="查看迁移任务 emby-b.local"]')?.click();
+    });
+    await vi.waitFor(() => expect(container.querySelector("#emby-migration-detail-heading")?.textContent).toBe("emby-b.local"));
+    expect(container.textContent).not.toContain("重试任务 A 失败");
+    expect(container.textContent).not.toContain("任务详情拉取失败");
+
+    act(() => {
+      const reports = container.querySelector<HTMLDetailsElement>("details.lux-emby-reports");
+      reports!.open = true;
+      reports!.dispatchEvent(new Event("toggle", { bubbles: true }));
+    });
+    await vi.waitFor(() => expect(container.textContent).toContain("Bob"));
+    expect(testSource).not.toHaveBeenCalled();
+  });
 });

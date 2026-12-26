@@ -473,6 +473,295 @@ describe("AdminUsersPage batch user actions", () => {
     await vi.waitFor(() => expect(container.textContent).toContain("当前页已选 1 人"));
   });
 
+  it("clears stale permission copy preview when search hides the selected source and keeps multi-select on row-menu copy", async () => {
+    const sourceA = user("source-a", "alpha", "来源甲");
+    const sourceB = user("source-b", "beta", "来源乙");
+    const alice = user("user-a", "alice", "爱丽丝");
+    const bob = user("user-b", "bob", "鲍勃");
+    vi.spyOn(api, "adminUsers").mockImplementation(async (params) => {
+      if (params?.search === "beta") {
+        return { users: [sourceB], page: 1, pageSize: 100, totalCount: 1 };
+      }
+      return { users: [sourceA, sourceB, alice, bob], page: 1, pageSize: params?.pageSize ?? 20, totalCount: 4 };
+    });
+    vi.spyOn(api, "adminLibraries").mockResolvedValue({ libraries: [] });
+    vi.spyOn(api, "adminUserPermissionPresets").mockResolvedValue({ presets: [preset] });
+    vi.spyOn(api, "adminSettings").mockResolvedValue({ userDeletionGraceDays: 7 } as AdminSettings);
+    vi.spyOn(api, "previewAdminUserPermissionCopy").mockImplementation(async (input) => ({
+      sourceUserId: input.sourceUserId,
+      sourceVersion: "a".repeat(64),
+      sourceSnapshot: { library: { accessMode: "ALL", libraryIds: [] } },
+      targets: input.targetUserIds.map((userId) => ({ userId, expectedVersion: "b".repeat(64) })),
+      groups: input.groups,
+    }));
+    const apply = vi.spyOn(api, "copyAdminUserPermissionGroups").mockResolvedValue({
+      sourceUserId: sourceB.id,
+      sourceVersion: "a".repeat(64),
+      results: [{ userId: bob.id, success: true, errorCode: null }],
+    });
+    renderPage();
+
+    await act(async () => {
+      await vi.waitFor(() => expect(container.textContent).toContain("鲍勃"));
+      container.querySelector<HTMLInputElement>('input[aria-label="选择爱丽丝"]')?.click();
+    });
+    expect(container.textContent).toContain("当前页已选 1 人");
+
+    const bobMenuTrigger = container.querySelector<HTMLButtonElement>('button[aria-label="更多操作：鲍勃"]');
+    await act(async () => { bobMenuTrigger?.click(); });
+    const rowCopyBtn = [...container.querySelectorAll<HTMLButtonElement>('.lux-users-menu button[role="menuitem"]')]
+      .find((item) => item.textContent?.includes("复制权限"));
+    await act(async () => {
+      rowCopyBtn?.click();
+      await vi.waitFor(() => expect(container.querySelector('[role="dialog"][aria-label="权限复制"]')).toBeTruthy());
+    });
+
+    await chooseLuxOptionByValue(container, "权限复制来源", sourceA.id);
+    await act(async () => {
+      container.querySelector<HTMLButtonElement>('button[aria-label="预览权限复制"]')?.click();
+      await vi.waitFor(() => expect(container.querySelector('[aria-label="权限复制预览"]')).toBeTruthy());
+    });
+
+    const searchInput = container.querySelector<HTMLInputElement>('.lux-admin-user-permission-copy input[type="search"]');
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set?.call(searchInput, "beta");
+      searchInput!.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    await vi.waitFor(() => {
+      expect(container.querySelector('[aria-label="权限复制预览"]')).toBeNull();
+      expect(luxCombobox(container, "权限复制来源")).toBeTruthy();
+      expect(container.querySelector<HTMLButtonElement>('button[aria-label="预览权限复制"]')?.disabled).toBe(true);
+    });
+
+    await chooseLuxOptionByValue(container, "权限复制来源", sourceB.id);
+    await act(async () => {
+      container.querySelector<HTMLButtonElement>('button[aria-label="预览权限复制"]')?.click();
+      await vi.waitFor(() => expect(container.querySelector('button[aria-label="应用权限复制"]')).toBeTruthy());
+      container.querySelector<HTMLButtonElement>('button[aria-label="应用权限复制"]')?.click();
+      await vi.waitFor(() => expect(apply).toHaveBeenCalledOnce());
+    });
+
+    // Multi-select for Alice stays intact after row-menu permission copy.
+    expect(container.textContent).toContain("当前页已选 1 人");
+    expect(container.querySelector<HTMLInputElement>('input[aria-label="选择爱丽丝"]')?.checked).toBe(true);
+  });
+
+  it("disables Clear Selection while a batch mutation is pending so errors are not swallowed", async () => {
+    const alice = user("user-a", "alice", "爱丽丝");
+    vi.spyOn(api, "adminUsers").mockResolvedValue({ users: [alice], page: 1, pageSize: 20, totalCount: 1 });
+    vi.spyOn(api, "adminUserPermissionPresets").mockResolvedValue({ presets: [preset] });
+    vi.spyOn(api, "adminSettings").mockResolvedValue({ userDeletionGraceDays: 7 } as AdminSettings);
+    let rejectBatch!: (error: Error) => void;
+    vi.spyOn(api, "updateAdminUserStatusBatch").mockImplementation(
+      () => new Promise((_resolve, reject) => { rejectBatch = reject; }),
+    );
+    vi.spyOn(window, "confirm").mockReturnValue(true);
+    renderPage();
+
+    await act(async () => {
+      await vi.waitFor(() => expect(container.textContent).toContain("爱丽丝"));
+      container.querySelector<HTMLInputElement>('input[aria-label="选择爱丽丝"]')?.click();
+    });
+
+    await act(async () => {
+      container.querySelector<HTMLButtonElement>('button[aria-label="批量禁用用户"]')?.click();
+    });
+    const clearButton = [...container.querySelectorAll<HTMLButtonElement>(".lux-users-selection button")]
+      .find((button) => button.textContent?.trim() === "清除选择");
+    expect(clearButton?.disabled).toBe(true);
+
+    await act(async () => {
+      rejectBatch(new Error("批量接口异常"));
+      await vi.waitFor(() => expect(container.querySelector('[role="alert"]')?.textContent).toContain("批量接口异常"));
+    });
+    expect(clearButton?.disabled).toBe(false);
+  });
+
+  it("traps focus in CreateUserDrawer, blocks closing while pending, and clears plaintext password on cancel", async () => {
+    vi.spyOn(api, "adminUsers").mockResolvedValue({ users: [], page: 1, pageSize: 20, totalCount: 0 });
+    vi.spyOn(api, "adminSettings").mockResolvedValue({ userDeletionGraceDays: 7 } as AdminSettings);
+    let resolveCreate!: (value: { user: AdminUser }) => void;
+    const create = vi.spyOn(api, "createAdminUser").mockImplementation(
+      () => new Promise((resolve) => { resolveCreate = resolve; }),
+    );
+    renderPage();
+
+    await act(async () => {
+      await vi.waitFor(() => expect(container.textContent).toContain("当前没有用户"));
+    });
+
+    const createTrigger = [...container.querySelectorAll<HTMLButtonElement>("button")]
+      .find((button) => button.textContent?.includes("创建用户"));
+    expect(createTrigger).toBeTruthy();
+    createTrigger!.focus();
+    await act(async () => { createTrigger!.click(); });
+
+    const drawer = container.querySelector<HTMLElement>('.lux-users-drawer[role="dialog"]');
+    expect(drawer).toBeTruthy();
+    const usernameInput = drawer!.querySelector<HTMLInputElement>('input[autocomplete="off"]');
+    const passwordInput = drawer!.querySelector<HTMLInputElement>('input[type="password"]');
+    expect(document.activeElement).toBe(usernameInput);
+
+    // Tab wraps from the last focusable button back to the first focusable control inside the drawer.
+    const submitButton = drawer!.querySelector<HTMLButtonElement>('button[type="submit"]');
+    const closeButton = drawer!.querySelector<HTMLButtonElement>('button[aria-label="关闭创建用户"]');
+    submitButton!.focus();
+    await act(async () => {
+      document.dispatchEvent(new KeyboardEvent("keydown", { key: "Tab", bubbles: true, cancelable: true }));
+    });
+    expect(document.activeElement).toBe(closeButton);
+
+    // Entering a plaintext password then cancelling clears it when reopened.
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set?.call(usernameInput, "tempuser");
+      usernameInput!.dispatchEvent(new Event("input", { bubbles: true }));
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set?.call(passwordInput, "SecretPass123!");
+      passwordInput!.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    await act(async () => {
+      document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
+    });
+    expect(container.querySelector(".lux-users-drawer")).toBeNull();
+    await vi.waitFor(() => expect(document.activeElement).toBe(createTrigger));
+
+    await act(async () => { createTrigger!.click(); });
+    const reopenedDrawer = container.querySelector<HTMLElement>(".lux-users-drawer")!;
+    const reopenedUsername = reopenedDrawer.querySelector<HTMLInputElement>('input[autocomplete="off"]')!;
+    const reopenedPassword = reopenedDrawer.querySelector<HTMLInputElement>('input[type="password"]')!;
+    expect(reopenedUsername.value).toBe("");
+    expect(reopenedPassword.value).toBe("");
+
+    // Submitting blocks closing via Escape, scrim, close button, and cancel button until settled.
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set?.call(reopenedUsername, "newuser");
+      reopenedUsername.dispatchEvent(new Event("input", { bubbles: true }));
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set?.call(reopenedPassword, "ValidPass123!");
+      reopenedPassword.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    await act(async () => {
+      reopenedDrawer.querySelector<HTMLFormElement>("form")?.dispatchEvent(
+        new Event("submit", { bubbles: true, cancelable: true }),
+      );
+      await vi.waitFor(() => expect(create).toHaveBeenCalledOnce());
+    });
+    expect(reopenedDrawer.querySelector<HTMLButtonElement>('button[aria-label="关闭创建用户"]')?.disabled).toBe(true);
+    await act(async () => {
+      document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
+      container.querySelector<HTMLElement>(".lux-users-drawer-scrim")?.click();
+    });
+    expect(container.querySelector(".lux-users-drawer")).toBeTruthy();
+
+    await act(async () => {
+      resolveCreate({ user: user("created-1", "newuser", "newuser") });
+      await vi.waitFor(() => expect(container.querySelector(".lux-users-drawer")).toBeNull());
+    });
+  });
+
+  it("supports toolbar sort direction, mobile card select-all, keyboard menu navigation, and aligned recycle-bin detail links", async () => {
+    const alice = user("user-a", "alice", "爱丽丝");
+    const bob = user("user-b", "bob", "鲍勃");
+    const list = vi.spyOn(api, "adminUsers").mockResolvedValue({ users: [alice, bob], page: 1, pageSize: 20, totalCount: 2 });
+    vi.spyOn(api, "adminUserPermissionPresets").mockResolvedValue({ presets: [preset] });
+    vi.spyOn(api, "adminSettings").mockResolvedValue({ userDeletionGraceDays: 7 } as AdminSettings);
+    renderPage();
+
+    await act(async () => {
+      await vi.waitFor(() => expect(container.textContent).toContain("鲍勃"));
+    });
+
+    // Toolbar sort direction button works independently of the desktop table header.
+    const sortDirBtn = container.querySelector<HTMLButtonElement>('button[aria-label^="切换排序方向"]');
+    expect(sortDirBtn).toBeTruthy();
+    await act(async () => {
+      sortDirBtn!.click();
+      await vi.waitFor(() => expect(list).toHaveBeenLastCalledWith(expect.objectContaining({ sortOrder: "asc" })));
+    });
+
+    // Mobile card view provides a select-all toggle.
+    const mobileSelectAll = container.querySelector<HTMLInputElement>('input[aria-label="全选本页（卡片视图）"]');
+    expect(mobileSelectAll).toBeTruthy();
+    await act(async () => { mobileSelectAll!.click(); });
+    expect(container.textContent).toContain("当前页已选 2 人");
+    const mobileClearAll = container.querySelector<HTMLInputElement>('input[aria-label="取消本页全选（卡片视图）"]');
+    await act(async () => { mobileClearAll!.click(); });
+    expect(container.querySelector(".lux-users-selection")).toBeNull();
+
+    // Keyboard navigation on UserMenu: ArrowDown, ArrowUp, Home, End, Escape restores trigger focus.
+    const trigger = container.querySelector<HTMLButtonElement>('button[aria-label="更多操作：爱丽丝"]')!;
+    trigger.focus();
+    await act(async () => {
+      trigger.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true, cancelable: true }));
+    });
+    const menu = container.querySelector<HTMLElement>('.lux-users-menu[role="menu"]')!;
+    expect(menu).toBeTruthy();
+    const menuItems = [...menu.querySelectorAll<HTMLElement>('[role="menuitem"]:not([disabled])')];
+    expect(document.activeElement).toBe(menuItems[0]);
+
+    await act(async () => {
+      menu.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true, cancelable: true }));
+    });
+    expect(document.activeElement).toBe(menuItems[1]);
+
+    await act(async () => {
+      menu.dispatchEvent(new KeyboardEvent("keydown", { key: "End", bubbles: true, cancelable: true }));
+    });
+    expect(document.activeElement).toBe(menuItems[menuItems.length - 1]);
+
+    await act(async () => {
+      menu.dispatchEvent(new KeyboardEvent("keydown", { key: "Home", bubbles: true, cancelable: true }));
+    });
+    expect(document.activeElement).toBe(menuItems[0]);
+
+    await act(async () => {
+      menu.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowUp", bubbles: true, cancelable: true }));
+    });
+    expect(document.activeElement).toBe(menuItems[menuItems.length - 1]);
+
+    await act(async () => {
+      menu.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
+    });
+    expect(container.querySelector(".lux-users-menu")).toBeNull();
+    expect(document.activeElement).toBe(trigger);
+
+    // Recycle-bin desktop row and mobile card share identical detail entry links.
+    act(() => root.unmount());
+    container.remove();
+    vi.mocked(api.adminUsers).mockResolvedValue({
+      users: [{
+        ...alice,
+        isDisabled: true,
+        deletedAt: 1_800_000_000,
+        deletionPurgeAt: 1_800_604_800,
+      }],
+      page: 1,
+      pageSize: 20,
+      totalCount: 1,
+    });
+    container = document.createElement("div");
+    document.body.append(container);
+    root = createRoot(container);
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    act(() => root.render(
+      <QueryClientProvider client={queryClient}>
+        <MemoryRouter initialEntries={["/admin/users?view=deleted"]}>
+          <AdminUsersPage />
+        </MemoryRouter>
+      </QueryClientProvider>,
+    ));
+    await act(async () => {
+      await vi.waitFor(() => expect(container.textContent).toContain("爱丽丝"));
+    });
+    const deletedRow = container.querySelector(".lux-users-row")!;
+    const deletedCard = container.querySelector(".lux-users-card-item")!;
+    const expectedHref = "/admin/users/user-a";
+    expect(deletedRow.querySelector("a.lux-users-avatar")?.getAttribute("href")).toBe(expectedHref);
+    expect(deletedRow.querySelector("a.lux-users-account-name")?.getAttribute("href")).toBe(expectedHref);
+    expect(deletedRow.querySelector("a.lux-users-account-username")?.getAttribute("href")).toBe(expectedHref);
+    expect(deletedCard.querySelector("a.lux-users-avatar")?.getAttribute("href")).toBe(expectedHref);
+    expect(deletedCard.querySelector("a.lux-users-account-name")?.getAttribute("href")).toBe(expectedHref);
+    expect(deletedCard.querySelector("a.lux-users-account-username")?.getAttribute("href")).toBe(expectedHref);
+  });
+
   function renderPage(seed?: (queryClient: QueryClient) => void) {
     container = document.createElement("div");
     document.body.append(container);

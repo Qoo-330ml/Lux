@@ -1,8 +1,9 @@
-import { useMutation } from "@tanstack/react-query";
+import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { Save } from "lucide-react";
 import { useMemo, useState, type FormEvent } from "react";
 import { LuxButton, LuxCheckbox, LuxDialog, LuxSelect, LuxSwitch, LuxTextField } from "../../../components/ui";
 import { api } from "../../../lib/api/client";
+import { queryKeys } from "../../../lib/api/query-keys";
 import type { AdminLibrary, AdminScheduledTaskPlan } from "../../../lib/api/types";
 import {
   buildCronPresets,
@@ -32,6 +33,7 @@ export function PlanEditorDialog({
   onClose: () => void;
   onSaved: () => void;
 }) {
+  const queryClient = useQueryClient();
   const isEdit = dialogState.mode === "edit";
   const editingPlan = dialogState.mode === "edit" ? dialogState.plan : null;
   const isGlobal = editingPlan?.scopeType === "GLOBAL";
@@ -122,8 +124,17 @@ export function PlanEditorDialog({
         libraryIds: selectedIds,
       });
     },
-    onSuccess: onSaved,
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: queryKeys.adminScheduledTaskPlansRoot });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.adminScheduledTasksRoot });
+      onSaved();
+    },
   });
+
+  const handleClose = () => {
+    if (mutation.isPending) return;
+    onClose();
+  };
 
   const handleSubmit = (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
@@ -173,7 +184,7 @@ export function PlanEditorDialog({
       : "支持同时修改计划名称、定时与多选媒体库；从其他计划勾选的媒体库将在保存后自动移入。";
 
   return (
-    <LuxDialog title={title} description={description} size="wide" onClose={onClose}>
+    <LuxDialog title={title} description={description} size="wide" closeOnBackdrop={!mutation.isPending} onClose={handleClose}>
       <form className="lux-plan-dialog-form" onSubmit={handleSubmit}>
         {dialogState.mode === "create" && !dialogState.lockTaskType ? (
           <label className="lux-plan-dialog-field">
@@ -306,7 +317,7 @@ export function PlanEditorDialog({
         {mutation.error ? <p className="lux-error-copy" role="alert">{mutation.error.message}</p> : null}
 
         <div className="lux-plan-dialog-actions">
-          <LuxButton tone="secondary" type="button" onClick={onClose}>取消</LuxButton>
+          <LuxButton tone="secondary" type="button" disabled={mutation.isPending} onClick={handleClose}>取消</LuxButton>
           <LuxButton tone="primary" type="submit" disabled={mutation.isPending}>
             <Save size={15} />
             {mutation.isPending ? "保存中…" : isEdit ? "保存计划" : "创建执行计划"}

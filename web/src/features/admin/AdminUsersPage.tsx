@@ -34,6 +34,19 @@ const SORT_BY_LABELS: Record<AdminUserSortBy, string> = {
   createdAt: "创建时间",
 };
 
+const EMPTY_CREATE_USER_FORM: CreateUserFormState = {
+  username: "",
+  displayName: "",
+  password: "",
+  isAdmin: false,
+};
+
+type CopyDialogState = {
+  targets: AdminUser[];
+  mode: "batch" | "row";
+  returnFocusEl?: HTMLElement | null;
+};
+
 export function AdminUsersPage() {
   const [searchParams, setSearchParams] = useSearchParams();
   const requestedView = searchParams.get("view");
@@ -49,17 +62,18 @@ export function AdminUsersPage() {
   const [openMenuId, setOpenMenuId] = useState<string | null>(null);
   const [actionError, setActionError] = useState("");
   const [createOpen, setCreateOpen] = useState(false);
-  const [form, setForm] = useState<CreateUserFormState>({ username: "", displayName: "", password: "", isAdmin: false });
+  const [form, setForm] = useState<CreateUserFormState>(EMPTY_CREATE_USER_FORM);
   const [formError, setFormError] = useState("");
   const [batchPresetId, setBatchPresetId] = useState("");
   const [batchResults, setBatchResults] = useState<BatchPresetResultState | null>(null);
   const [batchError, setBatchError] = useState("");
   const [batchStatusResults, setBatchStatusResults] = useState<BatchStatusResultState | null>(null);
   const [batchStatusError, setBatchStatusError] = useState("");
-  const [copyTargets, setCopyTargets] = useState<AdminUser[] | null>(null);
-  const [permissionCopyTargets, setPermissionCopyTargets] = useState<AdminUser[] | null>(null);
-  const anyCopyDialogOpen = copyTargets !== null || permissionCopyTargets !== null;
+  const [preferenceCopyDialog, setPreferenceCopyDialog] = useState<CopyDialogState | null>(null);
+  const [permissionCopyDialog, setPermissionCopyDialog] = useState<CopyDialogState | null>(null);
+  const anyCopyDialogOpen = preferenceCopyDialog !== null || permissionCopyDialog !== null;
   const currentUserId = useCurrentUserId();
+  const preferenceCopyButtonRef = useRef<HTMLButtonElement>(null);
   const permissionCopyButtonRef = useRef<HTMLButtonElement>(null);
   const createButtonRef = useRef<HTMLButtonElement>(null);
   const createFirstFieldRef = useRef<HTMLInputElement>(null);
@@ -85,16 +99,6 @@ export function AdminUsersPage() {
       document.removeEventListener("keydown", closeOnEscape);
     };
   }, [openMenuId]);
-
-  useEffect(() => {
-    if (!createOpen) return;
-    createFirstFieldRef.current?.focus();
-    function closeOnEscape(event: KeyboardEvent) {
-      if (event.key === "Escape") closeCreate();
-    }
-    document.addEventListener("keydown", closeOnEscape);
-    return () => document.removeEventListener("keydown", closeOnEscape);
-  }, [createOpen]);
 
   useEffect(() => {
     setSelectedUserIds([]);
@@ -180,13 +184,16 @@ export function AdminUsersPage() {
   }
 
   function closeCreate() {
+    if (create.isPending) return;
     setCreateOpen(false);
+    setForm(EMPTY_CREATE_USER_FORM);
     setFormError("");
     window.requestAnimationFrame(() => createButtonRef.current?.focus());
   }
 
   function submit(event: FormEvent) {
     event.preventDefault();
+    if (create.isPending) return;
     if (!form.username.trim() || !form.password) {
       setFormError("用户名和密码不能为空");
       return;
@@ -195,7 +202,7 @@ export function AdminUsersPage() {
   }
 
   function toggleUserSelection(userId: string, selected: boolean) {
-    if (currentUserId && userId === currentUserId) return;
+    if (actionsDisabled || (currentUserId && userId === currentUserId)) return;
     setSelectedUserIds((current) => selected
       ? current.includes(userId) ? current : [...current, userId]
       : current.filter((id) => id !== userId));
@@ -206,6 +213,7 @@ export function AdminUsersPage() {
   }
 
   function toggleCurrentPageSelection() {
+    if (actionsDisabled) return;
     if (allCurrentPageSelected) {
       const pageIds = new Set(selectableItems.map((user) => user.id));
       setSelectedUserIds((current) => current.filter((id) => !pageIds.has(id)));
@@ -218,23 +226,41 @@ export function AdminUsersPage() {
     setBatchStatusResults(null);
   }
 
-  function openPermissionCopy(user: AdminUser) {
+  function openPermissionCopy(user: AdminUser, trigger?: HTMLButtonElement | null) {
     setOpenMenuId(null);
-    setPermissionCopyTargets([user]);
+    setPermissionCopyDialog({ targets: [user], mode: "row", returnFocusEl: trigger ?? null });
   }
 
-  function openPreferenceCopy(user: AdminUser) {
+  function openPreferenceCopy(user: AdminUser, trigger?: HTMLButtonElement | null) {
     setOpenMenuId(null);
-    setCopyTargets([user]);
+    setPreferenceCopyDialog({ targets: [user], mode: "row", returnFocusEl: trigger ?? null });
+  }
+
+  function restoreFocusAfterCopyDialog(dialog: CopyDialogState | null, batchButton: HTMLButtonElement | null) {
+    window.requestAnimationFrame(() => {
+      const rowTrigger = dialog?.mode === "row" ? dialog.returnFocusEl : null;
+      if (rowTrigger && rowTrigger.isConnected && !(rowTrigger instanceof HTMLButtonElement && rowTrigger.disabled)) {
+        rowTrigger.focus();
+      } else if (batchButton && batchButton.isConnected && !batchButton.disabled) {
+        batchButton.focus();
+      } else if (batchPanelHeadingRef.current?.isConnected) {
+        batchPanelHeadingRef.current.focus();
+      } else {
+        listHeadingRef.current?.focus();
+      }
+    });
   }
 
   function closePermissionCopyDialog() {
-    setPermissionCopyTargets(null);
-    window.requestAnimationFrame(() => {
-      if (permissionCopyButtonRef.current && !permissionCopyButtonRef.current.disabled) permissionCopyButtonRef.current.focus();
-      else if (batchPanelHeadingRef.current) batchPanelHeadingRef.current.focus();
-      else listHeadingRef.current?.focus();
-    });
+    const dialog = permissionCopyDialog;
+    setPermissionCopyDialog(null);
+    restoreFocusAfterCopyDialog(dialog, permissionCopyButtonRef.current);
+  }
+
+  function closePreferenceCopyDialog() {
+    const dialog = preferenceCopyDialog;
+    setPreferenceCopyDialog(null);
+    restoreFocusAfterCopyDialog(dialog, preferenceCopyButtonRef.current);
   }
 
   return (
@@ -244,7 +270,7 @@ export function AdminUsersPage() {
         actions={view === "users" ? (
           <>
             <LuxButton tone="secondary" type="button" onClick={() => changeView("invitations")}>邀请成员</LuxButton>
-            <LuxButton tone="primary" ref={createButtonRef} type="button" onClick={() => { setFormError(""); setCreateOpen(true); }}>
+            <LuxButton tone="primary" ref={createButtonRef} type="button" onClick={() => { setForm(EMPTY_CREATE_USER_FORM); setFormError(""); setCreateOpen(true); }}>
               <Plus size={16} aria-hidden="true" />创建用户
             </LuxButton>
           </>
@@ -279,6 +305,16 @@ export function AdminUsersPage() {
                     <option value="lastLoginAt">最近登录</option>
                     <option value="createdAt">创建时间</option>
                   </LuxSelectField>
+                  <LuxButton
+                    tone="secondary"
+                    size="compact"
+                    type="button"
+                    aria-label={`切换排序方向，当前${sortOrder === "desc" ? "降序" : "升序"}`}
+                    aria-pressed={sortOrder === "asc"}
+                    onClick={() => setSortOrder((order) => order === "desc" ? "asc" : "desc")}
+                  >
+                    {sortOrder === "desc" ? "降序 ↓" : "升序 ↑"}
+                  </LuxButton>
                 </div>
               ) : null}
             </section>
@@ -338,10 +374,10 @@ export function AdminUsersPage() {
                           <tr key={user.id} className="lux-users-row">
                             <td>
                               <div className="lux-users-account">
-                                <span className="lux-users-avatar" aria-hidden="true">{avatarInitial(user)}</span>
+                                <Link className="lux-users-avatar" to={`/admin/users/${encodeURIComponent(user.id)}`} tabIndex={-1} aria-hidden="true">{avatarInitial(user)}</Link>
                                 <div className="lux-users-account-copy">
-                                  <strong className="lux-users-account-name">{user.displayName || user.usernameNormalized}</strong>
-                                  <span className="lux-users-account-meta">{user.usernameNormalized}{user.email ? ` · ${user.email}` : ""}</span>
+                                  <Link className="lux-users-account-name" to={`/admin/users/${encodeURIComponent(user.id)}`}>{user.displayName || user.usernameNormalized}</Link>
+                                  <span className="lux-users-account-meta"><Link className="lux-users-account-username" to={`/admin/users/${encodeURIComponent(user.id)}`} tabIndex={-1} aria-hidden="true">@{user.usernameNormalized}</Link>{user.email ? ` · ${user.email}` : ""}</span>
                                 </div>
                               </div>
                             </td>
@@ -365,27 +401,45 @@ export function AdminUsersPage() {
                             selected={!isCurrentUser(user) && selectedUserIds.includes(user.id)}
                             isCurrentUser={isCurrentUser(user)}
                             disabled={actionsDisabled}
-                            menuOpen={openMenuId === user.id}
+                            menuOpen={openMenuId === `table:${user.id}`}
                             onSelect={(selected) => toggleUserSelection(user.id, selected)}
-                            onToggleMenu={() => setOpenMenuId((current) => current === user.id ? null : user.id)}
+                            onToggleMenu={() => setOpenMenuId((current) => current === `table:${user.id}` ? null : `table:${user.id}`)}
+                            onCloseMenu={() => setOpenMenuId(null)}
                             onDisable={() => confirmDisable(user)}
                             onEnable={() => confirmEnable(user)}
                             onDelete={() => confirmDelete(user)}
-                            onCopyPermission={() => openPermissionCopy(user)}
-                            onCopyPreference={() => openPreferenceCopy(user)}
+                            onCopyPermission={(trigger) => openPermissionCopy(user, trigger)}
+                            onCopyPreference={(trigger) => openPreferenceCopy(user, trigger)}
                           />
                         ))}
                       </tbody>
                     </table>
                   </div>
                   <div className="lux-users-cards">
+                    {view === "users" ? (
+                      <div className="lux-users-cards-toolbar">
+                        <label className="lux-users-cards-select-all">
+                          <input
+                            type="checkbox"
+                            aria-label={allCurrentPageSelected ? "取消本页全选（卡片视图）" : "全选本页（卡片视图）"}
+                            checked={allCurrentPageSelected}
+                            disabled={!selectableItems.length || actionsDisabled}
+                            onChange={toggleCurrentPageSelection}
+                          />
+                          <span>{allCurrentPageSelected ? "取消本页全选" : "全选本页"}</span>
+                        </label>
+                        <span className="lux-users-cards-summary">
+                          {selectedOnCurrentPage.length > 0 ? `已选 ${selectedOnCurrentPage.length} / ${selectableItems.length}` : `本页可选 ${selectableItems.length} 人`}
+                        </span>
+                      </div>
+                    ) : null}
                     {items.map((user) => view === "deleted" ? (
                       <article className="lux-users-card-item" key={user.id}>
                         <div className="lux-users-card-item-head">
                           <Link className="lux-users-avatar" to={`/admin/users/${encodeURIComponent(user.id)}`} tabIndex={-1} aria-hidden="true">{avatarInitial(user)}</Link>
                           <div className="lux-users-account-copy">
                             <Link className="lux-users-account-name" to={`/admin/users/${encodeURIComponent(user.id)}`}>{user.displayName || user.usernameNormalized}</Link>
-                            <span className="lux-users-account-meta">@{user.usernameNormalized}</span>
+                            <span className="lux-users-account-meta"><Link className="lux-users-account-username" to={`/admin/users/${encodeURIComponent(user.id)}`} tabIndex={-1} aria-hidden="true">@{user.usernameNormalized}</Link>{user.email ? ` · ${user.email}` : ""}</span>
                           </div>
                           <span className="lux-user-badge is-warn">回收站</span>
                         </div>
@@ -423,14 +477,15 @@ export function AdminUsersPage() {
                             user={user}
                             graceDays={deletionGraceDays}
                             isCurrentUser={isCurrentUser(user)}
-                            open={openMenuId === user.id}
+                            open={openMenuId === `card:${user.id}`}
                             disabled={actionsDisabled}
-                            onToggle={() => setOpenMenuId((current) => current === user.id ? null : user.id)}
+                            onToggle={() => setOpenMenuId((current) => current === `card:${user.id}` ? null : `card:${user.id}`)}
+                            onClose={() => setOpenMenuId(null)}
                             onDisable={() => confirmDisable(user)}
                             onEnable={() => confirmEnable(user)}
                             onDelete={() => confirmDelete(user)}
-                            onCopyPermission={() => openPermissionCopy(user)}
-                            onCopyPreference={() => openPreferenceCopy(user)}
+                            onCopyPermission={(trigger) => openPermissionCopy(user, trigger)}
+                            onCopyPreference={(trigger) => openPreferenceCopy(user, trigger)}
                           />
                         </div>
                         <div className="lux-users-tags">{accessTags(user)}</div>
@@ -471,6 +526,7 @@ export function AdminUsersPage() {
               <UserSelectionBar
                 selectedCount={selectedOnCurrentPage.length}
                 batchPanelHeadingRef={batchPanelHeadingRef}
+                preferenceCopyButtonRef={preferenceCopyButtonRef}
                 permissionCopyButtonRef={permissionCopyButtonRef}
                 batchActionPending={batchActionPending}
                 anyCopyDialogOpen={anyCopyDialogOpen}
@@ -484,10 +540,12 @@ export function AdminUsersPage() {
                 batchStatusError={batchStatusError}
                 onChangeBatchPresetId={setBatchPresetId}
                 onConfirmBatchStatus={confirmBatchUserStatus}
-                onOpenCopyPreference={() => setCopyTargets(selectedOnCurrentPage)}
-                onOpenCopyPermission={() => setPermissionCopyTargets(selectedOnCurrentPage)}
+                onOpenCopyPreference={() => setPreferenceCopyDialog({ targets: selectedOnCurrentPage, mode: "batch" })}
+                onOpenCopyPermission={() => setPermissionCopyDialog({ targets: selectedOnCurrentPage, mode: "batch" })}
                 onConfirmBatchPreset={confirmBatchPreset}
-                onClearSelection={() => setSelectedUserIds([])}
+                onClearSelection={() => {
+                  if (!batchActionPending && !anyCopyDialogOpen) setSelectedUserIds([]);
+                }}
               />
             ) : null}
           </>
@@ -504,19 +562,19 @@ export function AdminUsersPage() {
           onSubmit={submit}
         />
       ) : null}
-      {copyTargets ? <AdminUserPreferenceCopyDialog
-        targets={copyTargets.map((user) => ({ id: user.id, name: user.displayName || user.usernameNormalized }))}
-        onClose={() => setCopyTargets(null)}
+      {preferenceCopyDialog ? <AdminUserPreferenceCopyDialog
+        targets={preferenceCopyDialog.targets.map((user) => ({ id: user.id, name: user.displayName || user.usernameNormalized }))}
+        onClose={closePreferenceCopyDialog}
         onApplied={() => {
-          setSelectedUserIds([]);
+          if (preferenceCopyDialog.mode === "batch") setSelectedUserIds([]);
           void invalidateUsers();
         }}
       /> : null}
-      {permissionCopyTargets ? <AdminUserPermissionCopyDialog
-        targets={permissionCopyTargets.map((user) => ({ id: user.id, name: user.displayName || user.usernameNormalized }))}
+      {permissionCopyDialog ? <AdminUserPermissionCopyDialog
+        targets={permissionCopyDialog.targets.map((user) => ({ id: user.id, name: user.displayName || user.usernameNormalized }))}
         onClose={closePermissionCopyDialog}
         onApplied={() => {
-          setSelectedUserIds([]);
+          if (permissionCopyDialog.mode === "batch") setSelectedUserIds([]);
           void invalidateUsers();
         }}
       /> : null}

@@ -2,6 +2,14 @@ import { ApiError } from "../../../lib/api/client";
 import type { AdminUserAccessBlacklistRuleType } from "../../../lib/api/types";
 
 const CONTROL_CHARACTER_PATTERN = /[\u0000-\u001f\u007f-\u009f]/u;
+const CANONICAL_DECIMAL_PATTERN = /^(?:0|[1-9]\d*)$/u;
+
+export function isRetryableBlacklistMutationError(error: unknown): boolean {
+  if (error instanceof ApiError) {
+    return error.status === 408 || error.status === 429 || error.status >= 500;
+  }
+  return true;
+}
 
 export function accessBlacklistErrorMessage(
   error: unknown,
@@ -15,6 +23,10 @@ export function accessBlacklistErrorMessage(
     if (options.allowDuplicate) {
       return "相同范围和匹配值的规则已存在，请检查列表。";
     }
+  }
+  if (error instanceof ApiError && error.status === 400) {
+    const detail = error.message.trim();
+    if (detail) return detail;
   }
   return fallback;
 }
@@ -71,7 +83,7 @@ export function isValidIpCidr(value: string): boolean {
   const address = parseIpAddress(parts[0]);
   if (!address) return false;
   if (parts.length === 1) return true;
-  if (!/^\d+$/u.test(parts[1])) return false;
+  if (!CANONICAL_DECIMAL_PATTERN.test(parts[1])) return false;
   const prefix = Number(parts[1]);
   return Number.isSafeInteger(prefix) && prefix >= 0 && prefix <= address.bits;
 }
@@ -79,7 +91,7 @@ export function isValidIpCidr(value: string): boolean {
 function parseIpAddress(value: string): { bits: 32 | 128 } | null {
   if (value.includes(":")) return isValidIpv6(value) ? { bits: 128 } : null;
   const octets = value.split(".");
-  if (octets.length !== 4 || octets.some((octet) => !/^\d+$/u.test(octet))) return null;
+  if (octets.length !== 4 || octets.some((octet) => !CANONICAL_DECIMAL_PATTERN.test(octet))) return null;
   if (octets.some((octet) => Number(octet) > 255)) return null;
   return { bits: 32 };
 }
@@ -91,7 +103,7 @@ function isValidIpv6(value: string): boolean {
     const lastColon = address.lastIndexOf(":");
     if (lastColon < 0) return false;
     const octets = address.slice(lastColon + 1).split(".");
-    if (octets.length !== 4 || octets.some((octet) => !/^\d+$/u.test(octet) || Number(octet) > 255)) {
+    if (octets.length !== 4 || octets.some((octet) => !CANONICAL_DECIMAL_PATTERN.test(octet) || Number(octet) > 255)) {
       return false;
     }
     const ipv4Value = octets.reduce((acc, octet) => (acc << 8n) | BigInt(Number(octet)), 0n);

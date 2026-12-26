@@ -191,6 +191,7 @@ export function useAdminUsersActions({
 
   async function confirmDisable(user: AdminUser) {
     const displayName = user.displayName || user.usernameNormalized;
+    setOpenMenuId(null);
     if (actionsDisabled || user.isDisabled) return;
     if (currentUserId && user.id === currentUserId) {
       setActionError("不能禁用当前登录的管理员账号。");
@@ -203,6 +204,7 @@ export function useAdminUsersActions({
 
   async function confirmEnable(user: AdminUser) {
     const displayName = user.displayName || user.usernameNormalized;
+    setOpenMenuId(null);
     if (actionsDisabled || !user.isDisabled) return;
     if (!(await confirm(`确定要启用账户“${displayName}”吗？账户将恢复登录。`))) return;
     setActionError("");
@@ -212,6 +214,7 @@ export function useAdminUsersActions({
   async function confirmDelete(user: AdminUser) {
     const displayName = user.displayName || user.usernameNormalized;
     const retention = deletionGraceDays === undefined ? "按服务器当前配置的期限保留" : `保留 ${deletionGraceDays} 天`;
+    setOpenMenuId(null);
     if (actionsDisabled) return;
     if (currentUserId && user.id === currentUserId) {
       setActionError("不能将当前登录的管理员账号移入回收站。");

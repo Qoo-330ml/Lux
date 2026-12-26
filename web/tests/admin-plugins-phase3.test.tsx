@@ -174,4 +174,87 @@ describe("PluginCard Phase 3 permission approval & diagnostics UI", () => {
     expect(dialog?.textContent).toContain("双向 Host RPC");
     expect(dialog?.textContent).toContain("all workers healthy");
   });
+
+  it("blocks closing PluginPermissionApprovalDialog while approval mutation is in flight", async () => {
+    let resolveApproval: (() => void) | undefined;
+    const onToggleEnabled = vi.fn(
+      () => new Promise<void>((resolve) => { resolveApproval = resolve; }),
+    );
+    const { container } = mountCard(makeV2Plugin(), onToggleEnabled);
+
+    act(() => { container.querySelector<HTMLButtonElement>('button[role="switch"]')?.click(); });
+    const dialog = document.querySelector<HTMLElement>('[role="alertdialog"]');
+    expect(dialog).not.toBeNull();
+
+    act(() => { dialog?.querySelector<HTMLInputElement>('input[type="checkbox"]')?.click(); });
+    const confirmButton = Array.from(dialog?.querySelectorAll<HTMLButtonElement>("button") ?? []).find((btn) =>
+      btn.textContent?.includes("确认授权并启用"),
+    );
+    await act(async () => { confirmButton?.click(); });
+
+    // While pending: Escape, backdrop click, close button, and Cancel button must all be blocked
+    const cancelBtn = Array.from(dialog?.querySelectorAll<HTMLButtonElement>("button") ?? []).find((btn) => btn.textContent?.trim() === "取消");
+    const closeBtn = dialog?.querySelector<HTMLButtonElement>(".lux-admin-plugin-dialog-close");
+    expect(cancelBtn?.disabled).toBe(true);
+    expect(closeBtn?.disabled).toBe(true);
+
+    act(() => {
+      cancelBtn?.click();
+      closeBtn?.click();
+      document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
+      document.querySelector<HTMLElement>(".lux-admin-plugin-dialog-backdrop")?.dispatchEvent(new MouseEvent("mousedown", { bubbles: true }));
+    });
+    expect(document.querySelector('[role="alertdialog"]')).not.toBeNull();
+
+    await act(async () => {
+      resolveApproval?.();
+      await Promise.resolve();
+    });
+    expect(document.querySelector('[role="alertdialog"]')).toBeNull();
+  });
+
+  it("cleanly closes config modal and unlocks body scroll when uninstalling while config modal is open", () => {
+    const configurablePlugin = makeV2Plugin({
+      configurable: true,
+      configFields: [{ key: "apiKey", label: "API Key", type: "password", required: false, sensitive: true }],
+    });
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    container = document.createElement("div");
+    document.body.appendChild(container);
+    root = createRoot(container);
+
+    const renderWith = (plugin: AdminPlugin, uninstalling = false) => {
+      act(() => {
+        root?.render(
+          <QueryClientProvider client={queryClient}>
+            <PluginCard
+              plugin={plugin}
+              installing={false}
+              installedManagement={true}
+              toggling={false}
+              uninstalling={uninstalling}
+              updating={false}
+              onInstall={vi.fn()}
+              onToggleEnabled={vi.fn()}
+              onUninstall={vi.fn()}
+              onUpdate={vi.fn()}
+            />
+          </QueryClientProvider>,
+        );
+      });
+    };
+
+    document.body.style.overflow = "";
+    renderWith(configurablePlugin, false);
+    act(() => {
+      container?.querySelector<HTMLButtonElement>('[aria-label="配置 Watch Sync"]')?.click();
+    });
+    expect(document.querySelector('[role="dialog"]')).not.toBeNull();
+    expect(document.body.style.overflow).toBe("hidden");
+
+    // Uninstalling transitions plugin to uninstalled -> modal closes and body scroll is restored
+    renderWith({ ...configurablePlugin, installed: false }, false);
+    expect(document.querySelector('[role="dialog"]')).toBeNull();
+    expect(document.body.style.overflow).toBe("");
+  });
 });

@@ -1,5 +1,5 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { FormEvent, useState } from "react";
+import { FormEvent, useRef, useState } from "react";
 import { api } from "../../../../lib/api/client";
 import { queryKeys } from "../../../../lib/api/query-keys";
 import type { AdminUserLibraryAccessMode, AdminUserPermissionPreset, AdminUserPermissionPresetInput, NewUserPermissions } from "../../../../lib/api/types";
@@ -13,26 +13,42 @@ export function AdminUserPermissionPresetsSettings() {
   const presetsQuery = useQuery({ queryKey, queryFn: () => api.adminUserPermissionPresets() });
   const librariesQuery = useQuery({ queryKey: queryKeys.adminLibraries, queryFn: () => api.adminLibraries() });
   const [editingPreset, setEditingPreset] = useState<AdminUserPermissionPreset | null>(null);
+  const editingPresetRef = useRef<AdminUserPermissionPreset | null>(null);
+  editingPresetRef.current = editingPreset;
   const [draft, setDraft] = useState<AdminUserPermissionPresetInput | null>(null);
   const [limitDraft, setLimitDraft] = useState("2");
+  const [touched, setTouched] = useState({ name: false, description: false, limit: false });
+  const [submitted, setSubmitted] = useState(false);
   const [notice, setNotice] = useState("");
   const [error, setError] = useState("");
   const presets = presetsQuery.data?.presets ?? [];
-  const enabledLibraries = (librariesQuery.data?.libraries ?? []).filter((library) => library.isEnabled);
+  const libraries = librariesQuery.data?.libraries ?? [];
+  const enabledLibraries = libraries.filter((library) => library.isEnabled);
   const enabledLibraryIds = new Set(enabledLibraries.map((library) => library.id));
   const selectedLibraryIds = draft?.permissions.libraryIds.filter((id) => enabledLibraryIds.has(id)) ?? [];
+  const unavailableLibraryNames = draft?.permissions.libraryIds
+    .filter((id) => !enabledLibraryIds.has(id))
+    .map((id) => libraries.find((library) => library.id === id)?.name ?? id) ?? [];
   const limit = Number(limitDraft);
   const validLimit = limitDraft.trim() !== "" && Number.isSafeInteger(limit) && limit >= 0;
   const validName = Boolean(draft?.name.trim()) && (draft?.name.trim().length ?? 0) <= 80;
   const validDescription = (draft?.description?.length ?? 0) <= 500;
+  const showNameError = (touched.name || submitted) && !validName;
+  const showDescriptionError = (touched.description || submitted) && !validDescription;
+  const showLimitError = (touched.limit || submitted) && !validLimit;
   const modeForSave: AdminUserLibraryAccessMode = draft?.permissions.libraryAccessMode === "SELECTED" && selectedLibraryIds.length === 0
     ? "NONE"
     : draft?.permissions.libraryAccessMode ?? "NONE";
   const canSave = Boolean(draft && validName && validDescription && validLimit);
 
+  const resetValidation = () => {
+    setTouched({ name: false, description: false, limit: false });
+    setSubmitted(false);
+  };
   const finishMutation = (message: string) => {
     setDraft(null);
     setEditingPreset(null);
+    resetValidation();
     setError("");
     setNotice(message);
     void queryClient.invalidateQueries({ queryKey });
@@ -55,7 +71,16 @@ export function AdminUserPermissionPresetsSettings() {
   const remove = useMutation({
     mutationFn: ({ presetId, version }: { presetId: string; version: number }) =>
       api.deleteAdminUserPermissionPreset(presetId, version),
-    onSuccess: () => finishMutation("角色预设已删除。"),
+    onSuccess: (_result, variables) => {
+      if (editingPresetRef.current?.id === variables.presetId) {
+        setDraft(null);
+        setEditingPreset(null);
+        resetValidation();
+      }
+      setError("");
+      setNotice("角色预设已删除。");
+      void queryClient.invalidateQueries({ queryKey });
+    },
     onError: showMutationError,
   });
   const busy = create.isPending || update.isPending || remove.isPending;
@@ -79,6 +104,7 @@ export function AdminUserPermissionPresetsSettings() {
       },
     });
     setLimitDraft("2");
+    resetValidation();
     setError("");
     setNotice("");
   }
@@ -93,6 +119,7 @@ export function AdminUserPermissionPresetsSettings() {
       permissions: { ...preset.permissions, libraryIds: [...preset.permissions.libraryIds] },
     });
     setLimitDraft(String(preset.permissions.maxSimultaneousPlaybacks));
+    resetValidation();
     setError("");
     setNotice("");
   }
@@ -117,14 +144,19 @@ export function AdminUserPermissionPresetsSettings() {
   }
 
   function toggleLibrary(libraryId: string, checked: boolean) {
-    const next = new Set(selectedLibraryIds);
+    if (!draft) return;
+    const currentIds = draft.permissions.libraryIds;
+    const next = new Set(currentIds);
     if (checked) next.add(libraryId);
     else next.delete(libraryId);
-    updatePermissionDraft({ libraryIds: [...next] });
+    const enabledIds = enabledLibraries.map((library) => library.id).filter((id) => next.has(id));
+    const preservedUnavailableIds = currentIds.filter((id) => !enabledLibraryIds.has(id));
+    updatePermissionDraft({ libraryIds: [...enabledIds, ...preservedUnavailableIds] });
   }
 
   function save(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
+    setSubmitted(true);
     if (!draft || !canSave || busy) return;
     const permissions: NewUserPermissions = {
       ...draft.permissions,
@@ -158,13 +190,31 @@ export function AdminUserPermissionPresetsSettings() {
   }
 
   if (presetsQuery.isPending || librariesQuery.isPending) {
-    return <AdminUserManagementState label="正在读取角色预设…" />;
+    return <AdminUserManagementState variant="panel" title="角色预设" label="正在读取角色预设…" />;
   }
   if (presetsQuery.error) {
-    return <AdminUserManagementState label={`读取角色预设失败：${presetsQuery.error.message}`} error />;
+    return (
+      <AdminUserManagementState
+        variant="panel"
+        title="角色预设"
+        label={`读取角色预设失败：${presetsQuery.error.message}`}
+        error
+        onRetry={() => void presetsQuery.refetch()}
+        retryDisabled={presetsQuery.isFetching}
+      />
+    );
   }
   if (librariesQuery.error) {
-    return <AdminUserManagementState label={`读取媒体库列表失败：${librariesQuery.error.message}`} error />;
+    return (
+      <AdminUserManagementState
+        variant="panel"
+        title="角色预设"
+        label={`读取媒体库列表失败：${librariesQuery.error.message}`}
+        error
+        onRetry={() => void librariesQuery.refetch()}
+        retryDisabled={librariesQuery.isFetching}
+      />
+    );
   }
 
   return (
@@ -199,8 +249,8 @@ export function AdminUserPermissionPresetsSettings() {
       {draft ? (
         <form className="lux-admin-form lux-admin-user-defaults-form" onSubmit={save}>
           <div className="lux-admin-panel-heading"><div><h3>{editingPreset ? `编辑预设：${editingPreset.name}` : "新建角色预设"}</h3></div></div>
-          <label>预设名称<LuxTextField aria-label="预设名称" maxLength={80} value={draft.name} disabled={busy} onChange={(event) => updateDraft({ name: event.currentTarget.value })} /></label>
-          <label>说明<LuxTextField aria-label="预设说明" maxLength={500} value={draft.description ?? ""} disabled={busy} onChange={(event) => updateDraft({ description: event.currentTarget.value || null })} /></label>
+          <label>预设名称<LuxTextField aria-label="预设名称" aria-invalid={showNameError || undefined} maxLength={80} value={draft.name} disabled={busy} onBlur={() => setTouched((current) => ({ ...current, name: true }))} onChange={(event) => { setTouched((current) => ({ ...current, name: true })); updateDraft({ name: event.currentTarget.value }); }} /></label>
+          <label>说明<LuxTextField aria-label="预设说明" aria-invalid={showDescriptionError || undefined} maxLength={500} value={draft.description ?? ""} disabled={busy} onBlur={() => setTouched((current) => ({ ...current, description: true }))} onChange={(event) => { setTouched((current) => ({ ...current, description: true })); updateDraft({ description: event.currentTarget.value || null }); }} /></label>
           <fieldset className="lux-admin-user-defaults-policy-options">
             <legend>账号角色</legend>
             <LuxCheckbox aria-label="管理员角色" checked={draft.isAdmin} disabled={busy} onChange={(event) => updateDraft({ isAdmin: event.currentTarget.checked })} label="管理员角色" />
@@ -213,11 +263,14 @@ export function AdminUserPermissionPresetsSettings() {
               ["SELECTED", "指定媒体库"],
               ["NONE", "无媒体库权限"],
             ] as const).map(([mode, title]) => (
-              <LuxRadio key={mode} name="preset-library-access" value={mode} checked={draft.permissions.libraryAccessMode === mode} disabled={busy} onChange={() => updatePermissionDraft({ libraryAccessMode: mode, libraryIds: mode === "SELECTED" ? draft.permissions.libraryIds : [] })} label=<><strong>{title}</strong></> />
+              <LuxRadio key={mode} name="preset-library-access" value={mode} checked={draft.permissions.libraryAccessMode === mode} disabled={busy} onChange={() => updatePermissionDraft({ libraryAccessMode: mode })} label=<><strong>{title}</strong></> />
             ))}
           </fieldset>
           {draft.permissions.libraryAccessMode === "SELECTED" ? (
             <>
+              {unavailableLibraryNames.length ? (
+                <p className="lux-admin-muted" role="status">已停用或不可用媒体库当前不可访问，保存指定范围时会移除：{unavailableLibraryNames.join("、")}。</p>
+              ) : null}
               {enabledLibraries.length ? (
                 <div className="lux-admin-library-access">
                   {enabledLibraries.map((library) => (
@@ -236,14 +289,14 @@ export function AdminUserPermissionPresetsSettings() {
             <LuxCheckbox aria-label="允许音频转码" checked={draft.permissions.allowAudioTranscode} disabled={busy} onChange={(event) => updatePermissionDraft({ allowAudioTranscode: event.currentTarget.checked })} label="允许音频转码" />
             <LuxCheckbox aria-label="允许视频转码" checked={draft.permissions.allowVideoTranscode} disabled={busy} onChange={(event) => updatePermissionDraft({ allowVideoTranscode: event.currentTarget.checked })} label="允许视频转码" />
           </fieldset>
-          <label className="lux-admin-user-playback-limit">同时播放上限（0 表示不限）<LuxTextField type="number" aria-label="预设同时播放上限" min={0} step={1} value={limitDraft} disabled={busy} onChange={(event) => { setLimitDraft(event.currentTarget.value); setError(""); setNotice(""); }} /></label>
-          {!validName ? <p className="lux-admin-user-playback-validation">请输入 1–80 个字符的预设名称。</p> : null}
-          {!validDescription ? <p className="lux-admin-user-playback-validation">说明不能超过 500 个字符。</p> : null}
-          {!validLimit ? <p className="lux-admin-user-playback-validation">请输入大于或等于 0 的整数。</p> : null}
+          <label className="lux-admin-user-playback-limit">同时播放上限（0 表示不限）<LuxTextField type="number" aria-label="预设同时播放上限" aria-invalid={showLimitError || undefined} min={0} step={1} value={limitDraft} disabled={busy} onBlur={() => setTouched((current) => ({ ...current, limit: true }))} onChange={(event) => { setTouched((current) => ({ ...current, limit: true })); setLimitDraft(event.currentTarget.value); setError(""); setNotice(""); }} /></label>
+          {showNameError ? <p className="lux-admin-user-playback-validation" role="alert">请输入 1–80 个字符的预设名称。</p> : null}
+          {showDescriptionError ? <p className="lux-admin-user-playback-validation" role="alert">说明不能超过 500 个字符。</p> : null}
+          {showLimitError ? <p className="lux-admin-user-playback-validation" role="alert">请输入大于或等于 0 的整数。</p> : null}
           <p className="lux-admin-muted">应用预设时会复制权限快照；以后修改预设不会自动改变已有用户。</p>
           <div className="lux-admin-user-profile-actions">
-            <LuxButton tone="primary" type="submit" disabled={!canSave || busy}>{busy ? "保存中…" : "保存预设"}</LuxButton>
-            <LuxButton tone="secondary" type="button" disabled={busy} onClick={() => { setDraft(null); setEditingPreset(null); setError(""); }}>取消</LuxButton>
+            <LuxButton tone="primary" type="submit" disabled={busy}>{busy ? "保存中…" : "保存预设"}</LuxButton>
+            <LuxButton tone="secondary" type="button" disabled={busy} onClick={() => { setDraft(null); setEditingPreset(null); resetValidation(); setError(""); }}>取消</LuxButton>
             {error ? <span role="alert">{error}</span> : notice ? <span role="status">{notice}</span> : null}
           </div>
         </form>

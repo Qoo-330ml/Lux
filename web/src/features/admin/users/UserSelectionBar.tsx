@@ -5,6 +5,7 @@ import type { AdminUserPermissionPreset } from "../../../lib/api/types";
 type UserSelectionBarProps = {
   selectedCount: number;
   batchPanelHeadingRef: RefObject<HTMLHeadingElement | null>;
+  preferenceCopyButtonRef?: RefObject<HTMLButtonElement | null>;
   permissionCopyButtonRef: RefObject<HTMLButtonElement | null>;
   batchActionPending: boolean;
   anyCopyDialogOpen: boolean;
@@ -27,6 +28,7 @@ type UserSelectionBarProps = {
 export function UserSelectionBar({
   selectedCount,
   batchPanelHeadingRef,
+  preferenceCopyButtonRef,
   permissionCopyButtonRef,
   batchActionPending,
   anyCopyDialogOpen,
@@ -59,7 +61,7 @@ export function UserSelectionBar({
       <LuxButton tone="secondary" size="compact" type="button" aria-label="批量禁用用户" onClick={() => onConfirmBatchStatus(true)} disabled={controlsDisabled}>
         {updatingStatusTo === true ? "禁用中…" : "批量禁用"}
       </LuxButton>
-      <LuxButton tone="secondary" size="compact" type="button" aria-label="复制偏好" onClick={onOpenCopyPreference} disabled={controlsDisabled}>
+      <LuxButton tone="secondary" size="compact" ref={preferenceCopyButtonRef} type="button" aria-label="复制偏好" onClick={onOpenCopyPreference} disabled={controlsDisabled}>
         复制偏好
       </LuxButton>
       <LuxButton tone="secondary" size="compact" ref={permissionCopyButtonRef} type="button" aria-label="复制权限" onClick={onOpenCopyPermission} disabled={controlsDisabled}>
@@ -80,7 +82,7 @@ export function UserSelectionBar({
         {applyingPreset ? "应用中…" : "应用预设"}
       </LuxButton>
       <span className="lux-users-selection-spacer" />
-      <LuxButton tone="secondary" size="compact" type="button" onClick={onClearSelection}>清除选择</LuxButton>
+      <LuxButton tone="secondary" size="compact" type="button" onClick={onClearSelection} disabled={controlsDisabled}>清除选择</LuxButton>
       {presetsErrorMessage ? <p className="lux-error-copy" role="alert" style={{ flexBasis: "100%" }}>角色预设加载失败：{presetsErrorMessage}</p> : null}
       {batchError ? <p className="lux-error-copy" role="alert" style={{ flexBasis: "100%" }}>批量应用失败：{batchError}</p> : null}
       {batchStatusError ? <p className="lux-error-copy" role="alert" style={{ flexBasis: "100%" }}>批量状态更新失败：{batchStatusError}</p> : null}

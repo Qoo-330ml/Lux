@@ -1,10 +1,12 @@
-import { useMutation } from "@tanstack/react-query";
-import { Check, Copy, RotateCcw, X } from "lucide-react";
+import { useMutation, useQueryClient } from "@tanstack/react-query";
+import { Check, Copy, RefreshCw, RotateCcw, X } from "lucide-react";
 import { useState } from "react";
 import { api } from "../../../lib/api/client";
+import { queryKeys } from "../../../lib/api/query-keys";
 import { copyTextToClipboard } from "../../../lib/clipboard";
 import type { AdminWebhookDelivery, AdminWebhookDestination } from "../../../lib/api/types";
 import { LuxButton, LuxIconButton, LuxSelectField } from "../../../components/ui";
+import { useAdminRealtimeConnectionState } from "../useAdminEvents";
 import { DELIVERY_STATUS_FILTERS, deliveryStatusLabel, eventLabel, formatDeliveryTime } from "./helpers";
 
 export type DeliveryListProps = {
@@ -16,16 +18,21 @@ export type DeliveryListProps = {
   destinationId: string;
   destinations: AdminWebhookDestination[];
   loading: boolean;
+  refreshing?: boolean;
   error?: string;
   onPage: (page: number) => void;
   onStatus: (status: string) => void;
   onDestination: (id: string) => void;
+  onRefresh?: () => void;
   onRetry: () => void;
 };
 
-export function DeliveryList({ deliveries, total, page, pageSize, status, destinationId, destinations, loading, error, onPage, onStatus, onDestination, onRetry }: DeliveryListProps) {
+export function DeliveryList({ deliveries, total, page, pageSize, status, destinationId, destinations, loading, refreshing = false, error, onPage, onStatus, onDestination, onRefresh, onRetry }: DeliveryListProps) {
+  const queryClient = useQueryClient();
+  useAdminRealtimeConnectionState();
   const retry = useMutation({ mutationFn: (deliveryId: string) => api.retryAdminWebhookDelivery(deliveryId), onSuccess: onRetry });
   const pageCount = Math.max(1, Math.ceil(total / pageSize));
+  const handleRefresh = onRefresh ?? (() => void queryClient.invalidateQueries({ queryKey: queryKeys.adminWebhookDeliveries }));
   return (
     <section className="lux-admin-panel lux-notification-deliveries" aria-labelledby="notification-deliveries-title">
       <div className="lux-admin-panel-heading">
@@ -34,7 +41,20 @@ export function DeliveryList({ deliveries, total, page, pageSize, status, destin
           <h2 id="notification-deliveries-title">最近发送</h2>
           <p>失败发送会按退避策略自动重试；确认通知器恢复后可手动重试。</p>
         </div>
-        <span className="lux-status-pill">共 {total} 条</span>
+        <div className="lux-notifications-panel-actions">
+          <span className="lux-status-pill">共 {total} 条</span>
+          <LuxButton
+            tone="secondary"
+            size="compact"
+            type="button"
+            aria-label="刷新投递记录"
+            disabled={loading || refreshing}
+            onClick={handleRefresh}
+          >
+            <RefreshCw size={14} className={refreshing ? "lux-spin" : undefined} aria-hidden="true" />
+            {refreshing ? "刷新中…" : "刷新"}
+          </LuxButton>
+        </div>
       </div>
       <div className="lux-notification-delivery-toolbar">
         <div className="lux-notification-status-filter" role="group" aria-label="按状态筛选">

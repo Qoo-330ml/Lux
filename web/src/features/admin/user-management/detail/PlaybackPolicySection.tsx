@@ -30,9 +30,31 @@ function AdminUserPlaybackPolicyEditor({ user, resetToken = 0 }: { user: AdminUs
     submit,
   } = usePlaybackPolicyForm(user, resetToken);
 
-  if (policyQuery.isPending) return <AdminUserManagementState label="正在读取播放策略…" />;
-  if (policyQuery.error) return <AdminUserManagementState label={policyQuery.error.message || "暂时无法读取播放策略。"} error />;
-  if (!currentDraft) return <AdminUserManagementState label="暂时无法读取播放策略。" error />;
+  if (policyQuery.isPending) return <AdminUserManagementState variant="panel" title="播放与转码" label="正在读取播放策略…" />;
+  if (policyQuery.error) {
+    return (
+      <AdminUserManagementState
+        variant="panel"
+        title="播放与转码"
+        label={policyQuery.error.message || "暂时无法读取播放策略。"}
+        error
+        onRetry={() => void policyQuery.refetch()}
+        retryDisabled={policyQuery.isFetching}
+      />
+    );
+  }
+  if (!currentDraft) {
+    return (
+      <AdminUserManagementState
+        variant="panel"
+        title="播放与转码"
+        label="暂时无法读取播放策略。"
+        error
+        onRetry={() => void policyQuery.refetch()}
+        retryDisabled={policyQuery.isFetching}
+      />
+    );
+  }
 
   return (
     <section className="lux-admin-panel lux-admin-user-profile-panel" aria-labelledby="lux-admin-user-playback-title">

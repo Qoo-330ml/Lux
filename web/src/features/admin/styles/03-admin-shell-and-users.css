@@ -230,15 +230,23 @@
 
 .lux-admin-scraper-field select { min-width: 0; min-height: 42px; padding: 0 var(--lux-control-padding-x); border: 1px solid var(--lux-line-soft); border-radius: 8px; outline: 0; color: var(--lux-text); background: var(--lux-bg-pill); }
 
-.lux-admin-scraper-field select:focus { border-color: rgba(255,255,255,.46); box-shadow: 0 0 0 3px rgba(255,255,255,.06); }
+.lux-admin-scraper-field select:focus { border-color: var(--lux-accent); box-shadow: 0 0 0 3px color-mix(in srgb, var(--lux-accent) 18%, transparent); }
 
 .lux-admin-scraper-list-field > small { color: var(--lux-muted); line-height: 1.45; }
 
 .lux-admin-scraper-list { display: grid; gap: 6px; }
 
-.lux-admin-scraper-row { display: grid; grid-template-columns: 24px minmax(0, 1fr) auto auto; align-items: center; gap: 6px; min-height: 44px; padding: 5px 6px; border: 1px solid var(--lux-line-soft); border-radius: 8px; background: rgba(255,255,255,.025); cursor: grab; }
+.lux-admin-scraper-row { display: grid; grid-template-columns: 24px minmax(0, 1fr) auto auto; align-items: center; gap: 6px; min-height: 44px; padding: 5px 6px; border: 1px solid var(--lux-line-soft); border-radius: 8px; background: var(--lux-surface-tint); cursor: grab; transition: border-color .16s ease, background .16s ease; }
+
+.lux-admin-scraper-row:hover { border-color: var(--lux-line); background: var(--lux-surface-hover); }
+
+.lux-admin-scraper-row.is-dragging { opacity: .65; border-color: var(--lux-accent); }
+
+.lux-admin-scraper-row:focus-within { border-color: color-mix(in srgb, var(--lux-accent) 55%, var(--lux-line)); }
 
 .lux-admin-scraper-row:active { cursor: grabbing; }
+
+.lux-admin-scraper-actions button:focus-visible, .lux-admin-scraper-clear:focus-visible { outline: 2px solid var(--lux-focus-ring); outline-offset: 2px; }
 
 .lux-admin-scraper-position { color: var(--lux-muted); text-align: center; font-variant-numeric: tabular-nums; }
 
@@ -611,7 +619,7 @@ html[data-lux-theme="light"] .lux-admin-job-details { background: rgba(28,28,34,
 
 .lux-library-settings-form .lux-admin-scraper-field, .lux-library-settings-form .lux-admin-schedule-field { color: var(--lux-muted); }
 
-.lux-library-settings-form .lux-admin-scraper-field select, .lux-library-settings-form .lux-admin-schedule-field input { color: var(--lux-text); background: rgba(255,255,255,.05); }
+.lux-library-settings-form .lux-admin-scraper-field select, .lux-library-settings-form .lux-admin-schedule-field input { color: var(--lux-text); background: var(--lux-bg-pill); }
 
 .lux-library-settings-form .lux-admin-schedule-field > div { display: flex; gap: 7px; }
 

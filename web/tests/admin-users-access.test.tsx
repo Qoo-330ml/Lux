@@ -201,16 +201,26 @@ describe("AdminUserDetailPage library access scope", () => {
     expect(luxSelectValue(container, "选择角色预设")).toBe("preset-family");
   });
 
-  it("does not show default controls when the access list fails to load", async () => {
+  it("does not show default controls when the access list fails to load and offers a compact panel retry", async () => {
     mockAdminData("ALL", []);
-    vi.spyOn(api, "adminUserLibraryAccess").mockRejectedValue(new Error("网络错误"));
+    const access = vi.spyOn(api, "adminUserLibraryAccess")
+      .mockRejectedValueOnce(new Error("网络错误"))
+      .mockResolvedValueOnce({ libraryAccessMode: "ALL", libraryIds: [] });
     renderPermissions();
     await act(async () => {
       await vi.waitFor(() => expect(container.querySelector('[role="alert"]')).toBeTruthy());
     });
 
     expect(container.querySelector(".lux-admin-user-permissions")).toBeNull();
+    expect(container.querySelector(".lux-admin-page-state")).toBeNull();
+    expect(container.querySelector(".lux-admin-user-panel-state h3")?.textContent).toBe("权限");
     expect(container.textContent).toContain("读取媒体库权限失败：网络错误");
+
+    await act(async () => {
+      findButton("重试").click();
+      await vi.waitFor(() => expect(access).toHaveBeenCalledTimes(2));
+      await vi.waitFor(() => expect(container.querySelector(".lux-admin-user-permissions")).toBeTruthy());
+    });
   });
 
   it("toggles remote access via updateAdminUser and preserves cached profile fields", async () => {

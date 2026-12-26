@@ -412,6 +412,10 @@ describe("global user access blacklist settings", () => {
     await act(async () => button("重新加载访问规则").click());
     await act(async () => button("重试读取设备").click());
     await waitForText("当前没有此用户的访问规则");
+    await vi.waitFor(() => {
+      const deviceSelect = container.querySelector<HTMLButtonElement>('[role="combobox"][aria-label="已记录设备"]');
+      expect(deviceSelect?.disabled).toBe(false);
+    });
     await vi.waitFor(async () => expect((await luxOptions(container, "已记录设备")).some((option) => option.label.includes("客厅电视"))).toBe(true));
     expect(api.adminUserAccessBlacklistRules).toHaveBeenCalledTimes(2);
     expect(api.adminUserDevices).toHaveBeenCalledTimes(2);
@@ -453,5 +457,48 @@ describe("global user access blacklist settings", () => {
     await act(async () => button("启用规则 rule-user-1").click());
     await waitForText("该规则会阻断当前管理员入口，或无法安全确认其影响，无法启用。");
     expect(Array.from(container.querySelectorAll("button")).some((candidate) => candidate.textContent?.trim() === "重试上次失败操作")).toBe(false);
+  });
+
+  it("surfaces 400 validation details without retry, disables global form during row mutations, and uses semantic success notices", async () => {
+    vi.mocked(api.adminUserAccessBlacklistRules).mockResolvedValue(page());
+    vi.mocked(api.createAdminUserAccessBlacklistRule).mockRejectedValueOnce(
+      new ApiError("设备不属于当前账号", { status: 400 }),
+    );
+    await renderUserPanel("user-42");
+    await waitForText("当前没有此用户的访问规则");
+    await chooseDevice("device-42");
+    await submitRule();
+    await waitForText("设备不属于当前账号");
+    expect(Array.from(container.querySelectorAll("button")).some((candidate) => candidate.textContent?.trim() === "重试上次失败操作")).toBe(false);
+
+    vi.mocked(api.createAdminUserAccessBlacklistRule).mockResolvedValueOnce(userRule);
+    await submitRule();
+    await waitForText("规则已创建");
+    const userNotice = container.querySelector<HTMLElement>('[role="status"].lux-admin-user-access-notice');
+    expect(userNotice?.textContent).toContain("规则已创建");
+    expect(container.querySelector(".lux-account-notice")).toBeNull();
+
+    act(() => root.unmount());
+    queryClient.clear();
+    container.remove();
+    container = document.createElement("div");
+    document.body.append(container);
+    root = createRoot(container);
+
+    const toggleRequest = deferred<{ id: string; isEnabled: boolean }>();
+    vi.mocked(api.adminGlobalAccessBlacklistRules).mockResolvedValue(page([ipRule]));
+    vi.mocked(api.setAdminGlobalAccessBlacklistRuleEnabled).mockReturnValueOnce(toggleRequest.promise);
+    await render();
+    await waitForText("192.0.2.0/24");
+
+    await act(async () => button("启用规则 rule-ip-1").click());
+    expect(container.querySelector<HTMLInputElement>('[aria-label="匹配值"]')?.disabled).toBe(true);
+    expect(button("添加全站规则").disabled).toBe(true);
+
+    await act(async () => toggleRequest.resolve({ id: ipRule.id, isEnabled: true }));
+    await waitForText("规则已启用");
+    expect(container.querySelector<HTMLElement>('[role="status"].lux-admin-user-access-notice')).toBeTruthy();
+    expect(container.querySelector(".lux-account-notice")).toBeNull();
+    expect(button("添加全站规则").disabled).toBe(false);
   });
 });

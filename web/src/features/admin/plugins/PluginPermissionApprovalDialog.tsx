@@ -26,22 +26,25 @@ export function PluginPermissionApprovalDialog({
 
   useEffect(() => {
     cancelRef.current?.focus();
+  }, []);
+
+  useEffect(() => {
     const closeOnEscape = (event: KeyboardEvent) => {
       if (event.key === "Escape") {
         event.preventDefault();
-        onCancel();
+        if (!submitting) onCancel();
       }
     };
     document.addEventListener("keydown", closeOnEscape);
     return () => document.removeEventListener("keydown", closeOnEscape);
-  }, [onCancel]);
+  }, [onCancel, submitting]);
 
   return (
     <div
       className="lux-admin-plugin-dialog-backdrop"
       role="presentation"
       onMouseDown={(event) => {
-        if (event.target === event.currentTarget) onCancel();
+        if (event.target === event.currentTarget && !submitting) onCancel();
       }}
     >
       <section
@@ -66,7 +69,10 @@ export function PluginPermissionApprovalDialog({
             className="lux-admin-plugin-dialog-close"
             type="button"
             aria-label={`关闭 ${plugin.name} 权限确认`}
-            onClick={onCancel}
+            disabled={submitting}
+            onClick={() => {
+              if (!submitting) onCancel();
+            }}
           >
             <X size={17} />
           </LuxIconButton>
@@ -122,6 +128,7 @@ export function PluginPermissionApprovalDialog({
           <input
             type="checkbox"
             checked={acknowledged}
+            disabled={submitting}
             onChange={(event) => setAcknowledged(event.target.checked)}
           />
           <span>我已审查上述 Host API 权限范围，确认授权并启用 {plugin.name}</span>
@@ -130,7 +137,15 @@ export function PluginPermissionApprovalDialog({
         {error ? <p className="lux-error-copy" role="alert">{error}</p> : null}
 
         <div className="lux-admin-plugin-dialog-actions">
-          <LuxButton tone="secondary" ref={cancelRef} type="button" onClick={onCancel}>
+          <LuxButton
+            tone="secondary"
+            ref={cancelRef}
+            type="button"
+            disabled={submitting}
+            onClick={() => {
+              if (!submitting) onCancel();
+            }}
+          >
             取消
           </LuxButton>
           <LuxButton

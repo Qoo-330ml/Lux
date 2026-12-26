@@ -9,7 +9,28 @@ import { PluginConfigForm } from "./PluginConfigForm";
 import { PluginDiagnosticsDialog } from "./PluginDiagnosticsDialog";
 import { PluginPermissionApprovalDialog } from "./PluginPermissionApprovalDialog";
 
-export function PluginCard({ plugin, installing, installedManagement, toggling, uninstalling, updating, onInstall, onToggleEnabled, onUninstall, onUpdate }: {
+let pluginDialogScrollLockCount = 0;
+let savedPluginDialogBodyOverflow: string | null = null;
+
+function lockPluginDialogBodyScroll() {
+  if (typeof document === "undefined") return;
+  if (pluginDialogScrollLockCount === 0) {
+    savedPluginDialogBodyOverflow = document.body.style.overflow;
+    document.body.style.overflow = "hidden";
+  }
+  pluginDialogScrollLockCount += 1;
+}
+
+function unlockPluginDialogBodyScroll() {
+  if (typeof document === "undefined" || pluginDialogScrollLockCount === 0) return;
+  pluginDialogScrollLockCount -= 1;
+  if (pluginDialogScrollLockCount === 0) {
+    document.body.style.overflow = savedPluginDialogBodyOverflow ?? "";
+    savedPluginDialogBodyOverflow = null;
+  }
+}
+
+export function PluginCard({ plugin, installing, installedManagement, toggling, uninstalling, updating, onInstall, onToggleEnabled, onUninstall, onUpdate, onDismissPermissionError }: {
   plugin: AdminPlugin;
   installing: boolean;
   installedManagement: boolean;
@@ -20,10 +41,12 @@ export function PluginCard({ plugin, installing, installedManagement, toggling, 
   onToggleEnabled: (enabled: boolean, approveHostApi?: string[]) => Promise<unknown> | void;
   onUninstall: () => void;
   onUpdate: () => void;
+  onDismissPermissionError?: () => void;
 }) {
   const [open, setOpen] = useState(false);
   const [uninstallDialogOpen, setUninstallDialogOpen] = useState(false);
   const [permissionDialogOpen, setPermissionDialogOpen] = useState(false);
+  const [permissionSubmitting, setPermissionSubmitting] = useState(false);
   const [permissionError, setPermissionError] = useState<string | null>(null);
   const [diagnosticsOpen, setDiagnosticsOpen] = useState(false);
   const closeRef = useRef<HTMLButtonElement>(null);
@@ -35,6 +58,8 @@ export function PluginCard({ plugin, installing, installedManagement, toggling, 
   const isEmbyMigration = plugin.capabilities?.includes("migration.emby") === true;
   const isNotification = plugin.category.trim().toUpperCase() === "NOTIFICATION" || plugin.capabilities?.includes("notification.send") === true;
   const canConfigure = plugin.installed && plugin.configurable && !isNotification && plugin.configFields.length > 0;
+  const configDialogOpen = open && canConfigure;
+  const approvalSubmitting = toggling || permissionSubmitting;
   const toggleBlockedByProvider = plugin.unavailableReason === "OTHER_IP_LOCATION_PLUGIN_INSTALLED";
   const declaredHostApi = plugin.permissions?.hostApi ?? [];
   const needsApproval = Boolean(plugin.requiresPermissionApproval && declaredHostApi.length > 0);
@@ -47,19 +72,30 @@ export function PluginCard({ plugin, installing, installedManagement, toggling, 
     uninstallTriggerRef.current?.focus();
   }, []);
   const closePermissionDialog = useCallback(() => {
+    if (approvalSubmitting) return;
     setPermissionError(null);
     setPermissionDialogOpen(false);
+    onDismissPermissionError?.();
     enableSwitchRef.current?.focus();
-  }, []);
+  }, [approvalSubmitting, onDismissPermissionError]);
   const closeDiagnosticsDialog = useCallback(() => {
     setDiagnosticsOpen(false);
     diagnosticsTriggerRef.current?.focus();
   }, []);
 
   useEffect(() => {
-    if (!open) return;
-    const previousOverflow = document.body.style.overflow;
-    document.body.style.overflow = "hidden";
+    if (!plugin.installed || uninstalling) {
+      setOpen(false);
+      setDiagnosticsOpen(false);
+      setPermissionDialogOpen(false);
+      setPermissionSubmitting(false);
+      setPermissionError(null);
+    }
+  }, [plugin.installed, uninstalling]);
+
+  useEffect(() => {
+    if (!configDialogOpen) return;
+    lockPluginDialogBodyScroll();
     closeRef.current?.focus();
     const closeOnEscape = (event: KeyboardEvent) => {
       if (event.key === "Escape" && !event.defaultPrevented) {
@@ -69,15 +105,14 @@ export function PluginCard({ plugin, installing, installedManagement, toggling, 
     };
     document.addEventListener("keydown", closeOnEscape);
     return () => {
-      document.body.style.overflow = previousOverflow;
+      unlockPluginDialogBodyScroll();
       document.removeEventListener("keydown", closeOnEscape);
     };
-  }, [closeDialog, open]);
+  }, [closeDialog, configDialogOpen]);
 
   useEffect(() => {
     if (!uninstallDialogOpen) return;
-    const previousOverflow = document.body.style.overflow;
-    document.body.style.overflow = "hidden";
+    lockPluginDialogBodyScroll();
     uninstallCancelRef.current?.focus();
     const closeOnEscape = (event: KeyboardEvent) => {
       if (event.key === "Escape" && !event.defaultPrevented) {
@@ -87,10 +122,22 @@ export function PluginCard({ plugin, installing, installedManagement, toggling, 
     };
     document.addEventListener("keydown", closeOnEscape);
     return () => {
-      document.body.style.overflow = previousOverflow;
+      unlockPluginDialogBodyScroll();
       document.removeEventListener("keydown", closeOnEscape);
     };
   }, [closeUninstallDialog, uninstallDialogOpen]);
+
+  useEffect(() => {
+    if (!permissionDialogOpen) return;
+    lockPluginDialogBodyScroll();
+    return () => unlockPluginDialogBodyScroll();
+  }, [permissionDialogOpen]);
+
+  useEffect(() => {
+    if (!diagnosticsOpen || !plugin.installed) return;
+    lockPluginDialogBodyScroll();
+    return () => unlockPluginDialogBodyScroll();
+  }, [diagnosticsOpen, plugin.installed]);
 
   const portalTarget = typeof document !== "undefined" ? document.body : null;
 
@@ -143,7 +190,7 @@ export function PluginCard({ plugin, installing, installedManagement, toggling, 
         )}
         {canConfigure ? <button ref={configTriggerRef} className="lux-admin-plugin-config-button" type="button" aria-label={`配置 ${plugin.name}`} onClick={() => setOpen(true)}><Settings2 size={15} /> 配置</button> : null}
       </div>
-      {open && canConfigure && portalTarget ? createPortal(
+      {configDialogOpen && portalTarget ? createPortal(
         <div className="lux-admin-plugin-dialog-backdrop" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) closeDialog(); }}>
           <section className={`lux-admin-plugin-dialog${isEmbyMigration ? " lux-admin-plugin-migration-dialog" : ""}`} role="dialog" aria-modal="true" aria-labelledby={`plugin-config-title-${plugin.id}`}>
             <div className="lux-admin-plugin-dialog-heading">
@@ -163,7 +210,7 @@ export function PluginCard({ plugin, installing, installedManagement, toggling, 
             </div>
             <div className="lux-admin-plugin-dialog-actions">
               <LuxButton tone="secondary" ref={uninstallCancelRef} type="button" onClick={closeUninstallDialog}>取消</LuxButton>
-              <LuxButton tone="danger" className="lux-admin-plugin-uninstall-confirm" type="button" aria-label={`确认卸载 ${plugin.name}`} disabled={uninstalling} onClick={() => { setUninstallDialogOpen(false); onUninstall(); }}>{uninstalling ? "卸载中…" : "确认卸载"}</LuxButton>
+              <LuxButton tone="danger" className="lux-admin-plugin-uninstall-confirm" type="button" aria-label={`确认卸载 ${plugin.name}`} disabled={uninstalling} onClick={() => { setUninstallDialogOpen(false); setOpen(false); setDiagnosticsOpen(false); setPermissionDialogOpen(false); setPermissionError(null); onUninstall(); }}>{uninstalling ? "卸载中…" : "确认卸载"}</LuxButton>
             </div>
           </section>
         </div>,
@@ -172,16 +219,24 @@ export function PluginCard({ plugin, installing, installedManagement, toggling, 
       {permissionDialogOpen && portalTarget ? createPortal(
         <PluginPermissionApprovalDialog
           plugin={plugin}
-          submitting={toggling}
+          submitting={approvalSubmitting}
           error={permissionError}
           onCancel={closePermissionDialog}
           onApprove={(approvedHostApi) => {
+            if (approvalSubmitting) return;
             setPermissionError(null);
             const result = onToggleEnabled(true, approvedHostApi);
             if (result && typeof (result as Promise<unknown>).then === "function") {
+              setPermissionSubmitting(true);
               void (result as Promise<unknown>).then(
-                () => setPermissionDialogOpen(false),
-                (error: unknown) => setPermissionError(error instanceof Error ? error.message : "启用插件失败"),
+                () => {
+                  setPermissionSubmitting(false);
+                  setPermissionDialogOpen(false);
+                },
+                (error: unknown) => {
+                  setPermissionSubmitting(false);
+                  setPermissionError(error instanceof Error ? error.message : "启用插件失败");
+                },
               );
             } else {
               setPermissionDialogOpen(false);

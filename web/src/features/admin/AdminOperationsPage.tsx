@@ -70,51 +70,89 @@ export function AdminOperationsPage() {
     queryKey: queryKeys.adminLibraries,
     queryFn: () => api.adminLibraries(),
   });
-  const jobs = useQuery({
-    queryKey: queryKeys.adminJobs(status),
-    queryFn: () => status === "COMPLETED_WITH_ISSUES"
-      ? api.adminJobs(undefined, { hasPostprocessingIssues: true })
-      : api.adminJobs(status || undefined),
-    enabled: status !== "DEFERRED",
-    refetchInterval: realtimeJobsFallbackInterval,
-  });
+  const hasStatusFilter = status !== "";
   // The pending aggregation only feeds the "低匹配 N 项" link on the runtime records rows, so it is
   // requested only while that tab is on screen; the badge counts need no pending number.
   const includePendingMetadataJobs = tab === "runs";
-  const metadataJobs = useQuery({
-    queryKey: queryKeys.adminMetadataJobs(status, includePendingMetadataJobs),
+  const allJobs = useQuery({
+    queryKey: queryKeys.adminJobs(""),
+    queryFn: () => api.adminJobs(undefined),
+    refetchInterval: realtimeJobsFallbackInterval,
+  });
+  const allMetadataJobs = useQuery({
+    queryKey: queryKeys.adminMetadataJobs("", includePendingMetadataJobs && !hasStatusFilter),
+    queryFn: () =>
+      api.adminMetadataReidentifyJobs(undefined, {
+        includePending: includePendingMetadataJobs && !hasStatusFilter,
+      }),
+    // Switching to the runtime records keeps the rows already on screen while the pending
+    // counts arrive, instead of replacing them with a full loading state.
+    placeholderData: includePendingMetadataJobs && !hasStatusFilter ? keepPreviousData : undefined,
+    refetchInterval: realtimeJobsFallbackInterval,
+  });
+  const allStrmJobs = useQuery({
+    queryKey: queryKeys.adminStrmProbeJobs(""),
+    queryFn: () => api.adminStrmProbeJobs(undefined),
+    refetchInterval: jobsFallbackInterval,
+  });
+  const allChapterJobs = useQuery({
+    queryKey: queryKeys.adminChapterDetectionJobs(""),
+    queryFn: () => api.adminChapterDetectionJobs(undefined),
+    refetchInterval: jobsFallbackInterval,
+  });
+  const allDanmakuJobs = useQuery({
+    queryKey: queryKeys.adminDanmakuMatchJobs(""),
+    queryFn: () => api.adminDanmakuMatchJobs(undefined),
+    refetchInterval: jobsFallbackInterval,
+  });
+  const allLibraryCoverJobs = useQuery({
+    queryKey: queryKeys.adminLibraryCoverJobs(""),
+    queryFn: () => api.adminLibraryCoverJobs(undefined),
+    refetchInterval: jobsFallbackInterval,
+  });
+  const filteredJobs = useQuery({
+    queryKey: hasStatusFilter ? queryKeys.adminJobs(status) : ["admin", "jobs", "filtered-idle"],
+    queryFn: () => status === "COMPLETED_WITH_ISSUES"
+      ? api.adminJobs(undefined, { hasPostprocessingIssues: true })
+      : api.adminJobs(status || undefined),
+    enabled: hasStatusFilter && status !== "DEFERRED",
+    refetchInterval: hasStatusFilter ? realtimeJobsFallbackInterval : false,
+  });
+  const filteredMetadataJobs = useQuery({
+    queryKey: hasStatusFilter
+      ? queryKeys.adminMetadataJobs(status, includePendingMetadataJobs)
+      : ["admin", "metadata-jobs", "filtered-idle"],
     queryFn: () =>
       api.adminMetadataReidentifyJobs(metadataStatusFilter(status), {
         includePending: includePendingMetadataJobs,
       }),
-    // Switching to the runtime records keeps the rows already on screen while the pending
-    // counts arrive, instead of replacing them with a full loading state.
-    placeholderData: includePendingMetadataJobs ? keepPreviousData : undefined,
-    refetchInterval: realtimeJobsFallbackInterval,
+    placeholderData: hasStatusFilter && includePendingMetadataJobs ? keepPreviousData : undefined,
+    enabled: hasStatusFilter,
+    refetchInterval: hasStatusFilter ? realtimeJobsFallbackInterval : false,
   });
-  const strmJobs = useQuery({
-    queryKey: queryKeys.adminStrmProbeJobs(status),
+  const filteredStrmJobs = useQuery({
+    queryKey: hasStatusFilter ? queryKeys.adminStrmProbeJobs(status) : ["admin", "strm-probe-jobs", "filtered-idle"],
     queryFn: () => api.adminStrmProbeJobs(status || undefined),
-    enabled: !isMetadataOnlyJobStatus(status),
-    refetchInterval: jobsFallbackInterval,
+    enabled: hasStatusFilter && !isMetadataOnlyJobStatus(status),
+    refetchInterval: hasStatusFilter ? jobsFallbackInterval : false,
   });
-  const chapterJobs = useQuery({
-    queryKey: queryKeys.adminChapterDetectionJobs(status),
+  const filteredChapterJobs = useQuery({
+    queryKey: hasStatusFilter ? queryKeys.adminChapterDetectionJobs(status) : ["admin", "chapter-detection-jobs", "filtered-idle"],
     queryFn: () => api.adminChapterDetectionJobs(status || undefined),
-    enabled: !isMetadataOnlyJobStatus(status),
-    refetchInterval: jobsFallbackInterval,
+    enabled: hasStatusFilter && !isMetadataOnlyJobStatus(status),
+    refetchInterval: hasStatusFilter ? jobsFallbackInterval : false,
   });
-  const danmakuJobs = useQuery({
-    queryKey: queryKeys.adminDanmakuMatchJobs(status),
+  const filteredDanmakuJobs = useQuery({
+    queryKey: hasStatusFilter ? queryKeys.adminDanmakuMatchJobs(status) : ["admin", "danmaku-match-jobs", "filtered-idle"],
     queryFn: () => api.adminDanmakuMatchJobs(status || undefined),
-    enabled: !isMetadataOnlyJobStatus(status),
-    refetchInterval: jobsFallbackInterval,
+    enabled: hasStatusFilter && !isMetadataOnlyJobStatus(status),
+    refetchInterval: hasStatusFilter ? jobsFallbackInterval : false,
   });
-  const libraryCoverJobs = useQuery({
-    queryKey: queryKeys.adminLibraryCoverJobs(status),
+  const filteredLibraryCoverJobs = useQuery({
+    queryKey: hasStatusFilter ? queryKeys.adminLibraryCoverJobs(status) : ["admin", "library-cover-jobs", "filtered-idle"],
     queryFn: () => api.adminLibraryCoverJobs(status || undefined),
-    enabled: !isMetadataOnlyJobStatus(status),
-    refetchInterval: jobsFallbackInterval,
+    enabled: hasStatusFilter && !isMetadataOnlyJobStatus(status),
+    refetchInterval: hasStatusFilter ? jobsFallbackInterval : false,
   });
   const logs = useQuery({ queryKey: queryKeys.adminLogs, queryFn: () => api.adminLogs() });
   const cancel = useMutation({
@@ -164,34 +202,24 @@ export function AdminOperationsPage() {
     onSuccess: () => void queryClient.invalidateQueries({ queryKey: queryKeys.adminDanmakuMatchJobsRoot }),
   });
 
-  const jobItems: OperationsJob[] = [
-    ...(jobs.data?.jobs ?? []).map((job): OperationsJob => ({ ...job, kind: "scan", jobType: job.jobType })),
-    ...(metadataJobs.data?.jobs ?? []).map((job): OperationsJob => ({
-      ...job,
-      kind: "metadata",
-      jobType: jobTypeForMetadataJob(job),
-    })),
-    ...(strmJobs.data?.jobs ?? []).map((job): OperationsJob => ({
-      ...job,
-      kind: "strm",
-      jobType: "STRM_MEDIA_INFO",
-    })),
-    ...(chapterJobs.data?.jobs ?? []).map((job): OperationsJob => ({
-      ...job,
-      kind: "chapter",
-      jobType: "CHAPTER_DETECTION",
-    })),
-    ...(danmakuJobs.data?.jobs ?? []).map((job): OperationsJob => ({
-      ...job,
-      kind: "danmaku",
-      jobType: "DANMAKU_MATCH",
-    })),
-    ...(libraryCoverJobs.data?.jobs ?? []).map((job): OperationsJob => ({
-      ...job,
-      kind: "cover",
-      jobType: "AUTO_LIBRARY_COVER",
-    })),
-  ].sort(compareOperationsJobs);
+  const allJobItems: OperationsJob[] = combineOperationsJobs({
+    scan: allJobs.data?.jobs,
+    metadata: allMetadataJobs.data?.jobs,
+    strm: allStrmJobs.data?.jobs,
+    chapter: allChapterJobs.data?.jobs,
+    danmaku: allDanmakuJobs.data?.jobs,
+    cover: allLibraryCoverJobs.data?.jobs,
+  });
+  const visibleJobItems: OperationsJob[] = hasStatusFilter
+    ? combineOperationsJobs({
+        scan: status !== "DEFERRED" ? filteredJobs.data?.jobs : undefined,
+        metadata: filteredMetadataJobs.data?.jobs,
+        strm: !isMetadataOnlyJobStatus(status) ? filteredStrmJobs.data?.jobs : undefined,
+        chapter: !isMetadataOnlyJobStatus(status) ? filteredChapterJobs.data?.jobs : undefined,
+        danmaku: !isMetadataOnlyJobStatus(status) ? filteredDanmakuJobs.data?.jobs : undefined,
+        cover: !isMetadataOnlyJobStatus(status) ? filteredLibraryCoverJobs.data?.jobs : undefined,
+      })
+    : allJobItems;
   const registeredTasks = tasks.data?.scheduledTasks ?? [];
   const allRegisteredPlans = taskPlans.data?.plans ?? [];
   const registeredPlans = allRegisteredPlans.filter((plan) => !isEmptyDefaultLibraryPlan(plan));
@@ -238,14 +266,19 @@ export function AdminOperationsPage() {
   if (!usingPlans && !taskPlans.isLoading && tasks.error && !tasks.data) return <AdminOperationsState label={tasks.error.message || "注册任务加载失败"} error />;
   if (!usingPlans && tasks.isLoading) return <AdminOperationsState label="正在读取注册任务…" />;
 
-  const runningCount = jobItems.filter(isActiveJob).length;
-  const failedCount = jobItems.filter((job) => job.status === "FAILED").length;
+  const runningCount = allJobItems.filter(isActiveJob).length;
+  const failedCount = allJobItems.filter((job) => job.status === "FAILED").length;
   const enabledCount = usingPlans
     ? registeredPlans.filter((plan) => plan.isEnabled && Boolean(plan.schedule)).length
     : registeredTasks.filter((task) => task.isEnabled && Boolean(task.schedule)).length;
   const libraryKinds = new Map((libraries.data?.libraries ?? []).map((library) => [library.id, library.kind]));
-  const runtimeLoading = jobs.isLoading || metadataJobs.isLoading || strmJobs.isLoading || chapterJobs.isLoading || danmakuJobs.isLoading || libraryCoverJobs.isLoading;
-  const runtimeError = jobs.error || metadataJobs.error || strmJobs.error || chapterJobs.error || danmakuJobs.error || libraryCoverJobs.error;
+  const runtimeLoading = hasStatusFilter
+    ? (filteredJobs.isLoading || filteredMetadataJobs.isLoading || filteredStrmJobs.isLoading || filteredChapterJobs.isLoading || filteredDanmakuJobs.isLoading || filteredLibraryCoverJobs.isLoading)
+    : (allJobs.isLoading || allMetadataJobs.isLoading || allStrmJobs.isLoading || allChapterJobs.isLoading || allDanmakuJobs.isLoading || allLibraryCoverJobs.isLoading);
+  const runtimeError = (hasStatusFilter
+    ? (filteredJobs.error || filteredMetadataJobs.error || filteredStrmJobs.error || filteredChapterJobs.error || filteredDanmakuJobs.error || filteredLibraryCoverJobs.error)
+    : null)
+    || allJobs.error || allMetadataJobs.error || allStrmJobs.error || allChapterJobs.error || allDanmakuJobs.error || allLibraryCoverJobs.error;
   const jobActionError = cancel.error || cancelMetadata.error || cancelStrm.error || cancelChapter.error || cancelDanmaku.error || retry.error || retryMetadata.error || retryStrm.error || retryChapter.error || retryDanmaku.error;
   const logsLoading = logs.isLoading;
   async function exportLogs() {
@@ -294,7 +327,7 @@ export function AdminOperationsPage() {
 
       <nav className="lux-operations-tabs" aria-label="任务与日志分区" role="tablist">
         <OperationsTabButton active={tab === "registered"} onClick={() => setTab("registered")} label="已注册任务" count={usingPlans ? registeredPlanTotal : tasks.data?.total ?? 0} />
-        <OperationsTabButton active={tab === "runs"} onClick={() => setTab("runs")} label="运行记录" count={jobItems.length} />
+        <OperationsTabButton active={tab === "runs"} onClick={() => setTab("runs")} label="运行记录" count={allJobItems.length} />
         <OperationsTabButton active={tab === "logs"} onClick={() => setTab("logs")} label="系统日志" count={logItems.length} />
       </nav>
 
@@ -310,7 +343,10 @@ export function AdminOperationsPage() {
           search={taskPlanSearch}
           onSearchChange={(value) => { setTaskPlanSearch(value); setTaskPlanPage(1); }}
           onPageChange={setTaskPlanPage}
-          onRefresh={() => { void taskPlans.refetch(); void baseTaskPlans.refetch(); void tasks.refetch(); }}
+          onRefresh={() => {
+            void queryClient.invalidateQueries({ queryKey: queryKeys.adminScheduledTaskPlansRoot });
+            void queryClient.invalidateQueries({ queryKey: queryKeys.adminScheduledTasksRoot });
+          }}
           onOpenRunsTab={() => setTab("runs")}
           taskLabel={taskLabel}
           pagination={<Pagination page={taskPlanPage} pageSize={taskPlans.data?.pageSize ?? 50} total={registeredPlanTotal} onPageChange={setTaskPlanPage} />}
@@ -327,7 +363,7 @@ export function AdminOperationsPage() {
         runtimeLoading ? <AdminOperationsState label="正在读取运行记录…" /> : <>
         {jobActionError ? <p className="lux-error-copy" role="alert">任务操作失败：{jobActionError.message}</p> : null}
         <RunsSection
-          jobs={jobItems}
+          jobs={visibleJobItems}
           libraryNames={libraryNames}
           libraryKinds={libraryKinds}
           status={status}
@@ -366,6 +402,51 @@ function OperationsStat({ label, value, detail, icon, tone = "default" }: { labe
 
 function OperationsTabButton({ active, label, count, onClick }: { active: boolean; label: string; count: number; onClick: () => void }) {
   return <button className={`lux-operations-tab${active ? " is-active" : ""}`} type="button" role="tab" aria-selected={active} onClick={onClick}><span>{label}</span><small>{count}</small></button>;
+}
+
+function combineOperationsJobs({
+  scan,
+  metadata,
+  strm,
+  chapter,
+  danmaku,
+  cover,
+}: {
+  scan?: Array<Extract<OperationsJob, { kind: "scan" }> extends infer T ? Omit<T, "kind" | "jobType"> & { jobType: string } : never>;
+  metadata?: Array<Omit<Extract<OperationsJob, { kind: "metadata" }>, "kind" | "jobType">>;
+  strm?: Array<Omit<Extract<OperationsJob, { kind: "strm" }>, "kind" | "jobType">>;
+  chapter?: Array<Omit<Extract<OperationsJob, { kind: "chapter" }>, "kind" | "jobType">>;
+  danmaku?: Array<Omit<Extract<OperationsJob, { kind: "danmaku" }>, "kind" | "jobType">>;
+  cover?: Array<Omit<Extract<OperationsJob, { kind: "cover" }>, "kind" | "jobType">>;
+}): OperationsJob[] {
+  return [
+    ...(scan ?? []).map((job): OperationsJob => ({ ...job, kind: "scan", jobType: job.jobType })),
+    ...(metadata ?? []).map((job): OperationsJob => ({
+      ...job,
+      kind: "metadata",
+      jobType: jobTypeForMetadataJob(job),
+    })),
+    ...(strm ?? []).map((job): OperationsJob => ({
+      ...job,
+      kind: "strm",
+      jobType: "STRM_MEDIA_INFO",
+    })),
+    ...(chapter ?? []).map((job): OperationsJob => ({
+      ...job,
+      kind: "chapter",
+      jobType: "CHAPTER_DETECTION",
+    })),
+    ...(danmaku ?? []).map((job): OperationsJob => ({
+      ...job,
+      kind: "danmaku",
+      jobType: "DANMAKU_MATCH",
+    })),
+    ...(cover ?? []).map((job): OperationsJob => ({
+      ...job,
+      kind: "cover",
+      jobType: "AUTO_LIBRARY_COVER",
+    })),
+  ].sort(compareOperationsJobs);
 }
 
 function AdminOperationsState({ label, error = false }: { label: string; error?: boolean }) {

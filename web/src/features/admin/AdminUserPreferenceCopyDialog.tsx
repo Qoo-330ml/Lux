@@ -31,6 +31,7 @@ const DEFAULT_GROUPS: AdminAccountPreferenceCopyGroups = {
 
 export function AdminUserPreferenceCopyDialog({ targets, onClose, onApplied }: Props) {
   const dialogRef = useRef<HTMLDivElement>(null);
+  const previousFocusRef = useRef<Element | null>(typeof document === "undefined" ? null : document.activeElement);
   const [sourceSearchInput, setSourceSearchInput] = useState("");
   const sourceSearch = useDebouncedValue(sourceSearchInput.trim(), 250);
   const [sourceUserId, setSourceUserId] = useState("");
@@ -73,6 +74,7 @@ export function AdminUserPreferenceCopyDialog({ targets, onClose, onApplied }: P
         ...result,
         name: names.get(result.userId) ?? result.userId,
       })));
+      setCopyError("");
       onApplied();
     },
     onError: (error) => {
@@ -80,10 +82,37 @@ export function AdminUserPreferenceCopyDialog({ targets, onClose, onApplied }: P
       preview.reset();
     },
   });
+  const previewResetRef = useRef(preview.reset);
+  previewResetRef.current = preview.reset;
+  const applyResetRef = useRef(apply.reset);
+  applyResetRef.current = apply.reset;
+  const selectedSourceInLoadedCandidates = Boolean(
+    sourceUserId
+    && !targetIds.includes(sourceUserId)
+    && (sourceUsers.data?.users ?? []).some((user) => user.id === sourceUserId),
+  );
 
   useEffect(() => {
-    dialogRef.current?.querySelector<HTMLButtonElement>("[data-dialog-close]")?.focus();
+    const dialog = dialogRef.current;
+    const previous = previousFocusRef.current;
+    dialog?.querySelector<HTMLButtonElement>("[data-dialog-close]")?.focus();
+    return () => {
+      if (previous instanceof HTMLElement && previous.isConnected && !dialog?.contains(previous)) {
+        previous.focus();
+      }
+    };
   }, []);
+
+  useEffect(() => {
+    if (!sourceUserId || !sourceUsers.data || sourceUsers.isError) return;
+    if (!selectedSourceInLoadedCandidates) {
+      setSourceUserId("");
+      previewResetRef.current();
+      applyResetRef.current();
+      setResults(null);
+      setCopyError("");
+    }
+  }, [sourceUserId, sourceUsers.data, sourceUsers.isError, selectedSourceInLoadedCandidates]);
 
   function resetPreview() {
     preview.reset();
@@ -103,10 +132,11 @@ export function AdminUserPreferenceCopyDialog({ targets, onClose, onApplied }: P
   }
 
   function previewCopy() {
-    if (!sourceUserId || !targetSnapshot.length || !Object.values(groups).some(Boolean) || preview.isPending || apply.isPending) return;
+    if (!selectedSourceIsValid || !targetSnapshot.length || !Object.values(groups).some(Boolean) || preview.isPending || apply.isPending) return;
     setResults(null);
     setCopyError("");
     apply.reset();
+    preview.reset();
     preview.mutate({ sourceUserId, targetUserIds: targetIds, groups });
   }
 
@@ -123,7 +153,7 @@ export function AdminUserPreferenceCopyDialog({ targets, onClose, onApplied }: P
     if (!focusable?.length) return;
     const first = focusable[0];
     const last = focusable[focusable.length - 1];
-    if (event.shiftKey && document.activeElement === first) {
+    if (event.shiftKey && (document.activeElement === first || document.activeElement === dialogRef.current)) {
       event.preventDefault();
       last.focus();
     } else if (!event.shiftKey && document.activeElement === last) {
@@ -199,7 +229,7 @@ export function AdminUserPreferenceCopyDialog({ targets, onClose, onApplied }: P
         </div>
 
         {preview.error ? <p className="lux-error-copy" role="alert">预览失败：{preview.error.message}</p> : null}
-        {preview.data ? (
+        {preview.data && selectedSourceIsValid && preview.data.sourceUserId === sourceUserId ? (
           <section className="lux-admin-user-preference-copy-preview" aria-label="偏好复制预览">
             <h3>复制预览</h3>
             <p>来源版本 {preview.data.sourceVersion} · 复制项目：{selectedGroups.join("、")}</p>

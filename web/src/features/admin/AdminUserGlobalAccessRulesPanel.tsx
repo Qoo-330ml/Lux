@@ -79,11 +79,17 @@ export function AdminUserGlobalAccessRulesPanel() {
       if (page > lastPage) setPage(lastPage);
       void queryClient.invalidateQueries({ queryKey: globalRulesQueryKey });
     },
-    onError: () => setNotice({ kind: "error", message: "规则删除失败，请重试。" }),
+    onError: (error) => setNotice({
+      kind: "error",
+      message: accessBlacklistErrorMessage(error, "规则删除失败，请重试。"),
+    }),
   });
+
+  const mutationPending = createRule.isPending || setRuleEnabled.isPending || deleteRule.isPending;
 
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
+    if (mutationPending) return;
     const validation = validateRuleValue(ruleType, matchValue);
     if (validation) {
       setValidationError(validation);
@@ -99,6 +105,7 @@ export function AdminUserGlobalAccessRulesPanel() {
   }
 
   async function toggleRule(rule: AdminUserAccessBlacklistRule) {
+    if (mutationPending) return;
     const isEnabled = !rule.isEnabled;
     if (isEnabled && !(await confirm(ruleEffectConfirmation(rule.ruleType, "global")))) return;
     setNotice(null);
@@ -106,41 +113,40 @@ export function AdminUserGlobalAccessRulesPanel() {
   }
 
   async function confirmDelete(rule: AdminUserAccessBlacklistRule) {
+    if (mutationPending) return;
     if (!(await confirm(`确认删除这条${ruleTypeLabel(rule.ruleType)}规则？删除后该匹配值不再阻止登录、已有会话或播放授权。`))) return;
     setNotice(null);
     deleteRule.mutate(rule.id);
   }
 
-  const mutationPending = createRule.isPending || setRuleEnabled.isPending || deleteRule.isPending;
-
   return (
-    <section className="lux-admin-panel lux-admin-user-profile-panel lux-admin-global-access-rules" aria-labelledby="lux-admin-global-access-rules-title">
+    <section className="lux-admin-panel lux-admin-user-profile-panel lux-admin-global-access-rules" aria-labelledby="lux-admin-global-access-rules-title" aria-busy={mutationPending}>
       <div className="lux-admin-panel-heading">
         <div><h2 id="lux-admin-global-access-rules-title">全站黑名单</h2></div>
       </div>
       <p className="lux-admin-muted">规则命中时会阻止登录、撤销或拒绝已有会话，并阻止播放授权；全站规则适用于所有用户。</p>
       <p className="lux-admin-muted">IP/CIDR 只依据连接 peer 或已配置的可信代理链判定，不直接信任客户端提交的转发头。保存的地址和网段由服务器校验并规范化。</p>
 
-      <form className="lux-admin-form lux-admin-user-profile-form lux-admin-global-access-form" onSubmit={submit} aria-busy={createRule.isPending}>
+      <form className="lux-admin-form lux-admin-user-profile-form lux-admin-global-access-form" onSubmit={submit} aria-busy={mutationPending}>
         <label>规则类型
-          <LuxSelectField aria-label="规则类型" value={ruleType} disabled={createRule.isPending} onChange={(event) => { setRuleType(event.target.value as AdminUserAccessBlacklistRuleType); setValidationError(""); setNotice(null); }}>
+          <LuxSelectField aria-label="规则类型" value={ruleType} disabled={mutationPending} onChange={(event) => { setRuleType(event.target.value as AdminUserAccessBlacklistRuleType); setValidationError(""); setNotice(null); }}>
             <option value="DEVICE">设备 ID</option>
             <option value="CLIENT">客户端名称</option>
             <option value="IP_CIDR">IP/CIDR</option>
           </LuxSelectField>
         </label>
         <label>匹配值
-          <LuxTextField aria-label="匹配值" value={matchValue} maxLength={256} disabled={createRule.isPending} onChange={(event) => { setMatchValue(event.target.value); setValidationError(""); setNotice(null); }} placeholder={ruleType === "DEVICE" ? "输入设备 ID" : ruleType === "CLIENT" ? "输入客户端名称" : "例如 192.0.2.0/24 或 2001:db8::/32"} />
+          <LuxTextField aria-label="匹配值" value={matchValue} maxLength={256} disabled={mutationPending} onChange={(event) => { setMatchValue(event.target.value); setValidationError(""); setNotice(null); }} placeholder={ruleType === "DEVICE" ? "输入设备 ID" : ruleType === "CLIENT" ? "输入客户端名称" : "例如 192.0.2.0/24 或 2001:db8::/32"} />
         </label>
-        <LuxSwitch className="lux-admin-toggle" checked={createEnabled} disabled={createRule.isPending} onChange={(event) => setCreateEnabled(event.target.checked)} label="创建后立即启用" />
+        <LuxSwitch className="lux-admin-toggle" checked={createEnabled} disabled={mutationPending} onChange={(event) => setCreateEnabled(event.target.checked)} label="创建后立即启用" />
         <div className="lux-admin-user-profile-actions">
-          <LuxButton tone="primary" type="submit" disabled={createRule.isPending}>{createRule.isPending ? "正在保存…" : "添加全站规则"}</LuxButton>
+          <LuxButton tone="primary" type="submit" disabled={mutationPending}>{createRule.isPending ? "正在保存…" : "添加全站规则"}</LuxButton>
         </div>
         <p className="lux-admin-muted">设备 ID 精确匹配；客户端名称忽略大小写并折叠连续空白；IP/CIDR 由服务器转换为规范的网络地址。</p>
         {validationError ? <p className="lux-error-copy" role="alert">{validationError}</p> : null}
       </form>
 
-      {notice ? <p className={notice.kind === "error" ? "lux-error-copy" : "lux-account-notice"} role={notice.kind === "error" ? "alert" : "status"}>{notice.message}</p> : null}
+      {notice ? <p className={notice.kind === "error" ? "lux-error-copy" : "lux-admin-user-access-notice"} role={notice.kind === "error" ? "alert" : "status"}>{notice.message}</p> : null}
 
       {rules.isPending ? <p className="lux-admin-muted" role="status">正在读取全站规则…</p> : null}
       {rules.isError ? (

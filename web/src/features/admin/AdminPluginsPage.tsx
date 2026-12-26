@@ -141,6 +141,8 @@ export function AdminPluginsPage() {
   const items = activePlugins.data?.plugins ?? [];
   const auxiliaryLoading = (mode === "store" ? installedPlugins.isPending : plugins.isPending) || store.isPending;
   const auxiliaryError = (mode === "store" ? installedPlugins.error : plugins.error) || store.error;
+  const pageToggleError = toggleEnabled.variables?.approveHostApi === undefined ? toggleEnabled.error : null;
+  const pageActionError = install.error || uninstall.error || pageToggleError || update.error || checkUpdates.error;
   return (
     <div className="lux-admin-page">
       <header className="lux-admin-page-heading">
@@ -216,9 +218,11 @@ export function AdminPluginsPage() {
           if (approveHostApi !== undefined) return toggleEnabled.mutateAsync({ pluginId: plugin.id, enabled, approveHostApi });
           toggleEnabled.mutate({ pluginId: plugin.id, enabled });
           return undefined;
+        }} onDismissPermissionError={() => {
+          if (toggleEnabled.variables?.approveHostApi !== undefined) toggleEnabled.reset();
         }} onUninstall={() => uninstall.mutate(plugin.id)} onUpdate={() => update.mutate(plugin.id)} />)}
       </section>
-      {install.error || uninstall.error || toggleEnabled.error || update.error || checkUpdates.error ? <p className="lux-error-copy" role="alert">{install.error?.message || uninstall.error?.message || toggleEnabled.error?.message || update.error?.message || checkUpdates.error?.message}</p> : null}
+      {pageActionError ? <p className="lux-error-copy" role="alert">{pageActionError.message}</p> : null}
     </div>
   );
 }

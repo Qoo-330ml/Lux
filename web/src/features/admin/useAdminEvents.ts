@@ -22,6 +22,7 @@ const queryKeysByScope: Record<Exclude<AdminEventScope, "all">, QueryKey[]> = {
   dashboard: [
     queryKeys.adminDashboard,
     queryKeys.adminLogs,
+    queryKeys.adminWebhookDeliveries,
   ],
   jobs: [
     queryKeys.adminJobsRoot,
@@ -30,14 +31,20 @@ const queryKeysByScope: Record<Exclude<AdminEventScope, "all">, QueryKey[]> = {
     queryKeys.adminChapterDetectionJobsRoot,
     queryKeys.adminDanmakuMatchJobsRoot,
     queryKeys.adminLibraryCoverJobsRoot,
+    queryKeys.adminLibraryDeletionJobsRoot,
     queryKeys.adminTaskActivity,
     queryKeys.adminScheduledTasksRoot,
+    queryKeys.adminWebhookDeliveries,
     queryKeys.adminDashboard,
     queryKeys.adminLogs,
   ],
   libraries: [
     queryKeys.adminLibraries,
     queryKeys.libraries,
+    queryKeys.libraryOrder,
+    queryKeys.adminLibraryDeletionJobsRoot,
+    queryKeys.adminLibraryCoverJobsRoot,
+    queryKeys.adminTaskActivity,
     queryKeys.adminScheduledTasksRoot,
     queryKeys.adminScheduledTaskPlansRoot,
     queryKeys.adminDashboard,
@@ -46,8 +53,11 @@ const queryKeysByScope: Record<Exclude<AdminEventScope, "all">, QueryKey[]> = {
   plugins: [
     queryKeys.adminPlugins,
     queryKeys.adminInstalledPlugins,
+    queryKeys.adminPluginStore,
     queryKeys.adminLibraries,
     queryKeys.adminNotificationProviders,
+    queryKeys.adminWebhookDestinations,
+    queryKeys.adminWebhookDeliveries,
     queryKeys.adminChapterSources,
     queryKeys.adminScheduledTaskPlansRoot,
     queryKeys.adminScheduledTasksRoot,
@@ -63,6 +73,7 @@ const queryKeysByScope: Record<Exclude<AdminEventScope, "all">, QueryKey[]> = {
   ],
   metadata: [
     queryKeys.adminLogs,
+    queryKeys.adminWebhookDeliveries,
   ],
   settings: [
     queryKeys.adminSettings,
@@ -152,7 +163,9 @@ function flushInvalidations() {
 }
 
 function invalidateScope(scope: AdminEventScope) {
-  const keys = scope === "all" ? [queryKeys.adminRoot] : queryKeysByScope[scope];
+  const keys = scope === "all"
+    ? [queryKeys.adminRoot, queryKeys.libraries, queryKeys.libraryOrder]
+    : queryKeysByScope[scope];
   for (const queryKey of keys) {
     pendingKeys.set(JSON.stringify(queryKey), queryKey);
   }

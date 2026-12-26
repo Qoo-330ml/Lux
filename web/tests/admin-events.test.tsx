@@ -7,6 +7,7 @@ import { MemoryRouter, Route, Routes } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { LuxShell } from "../src/components/layout/LuxShell";
 import { AdminLayout } from "../src/features/admin/AdminLayout";
+import { queryKeys } from "../src/lib/api/query-keys";
 import { FakeWebSocket, installFakeWebSocket } from "./support/fake-websocket";
 
 globalThis.IS_REACT_ACT_ENVIRONMENT = true;
@@ -342,5 +343,67 @@ describe("admin realtime events", () => {
     act(() => pluginsLink?.dispatchEvent(new Event("pointerdown", { bubbles: true })));
 
     expect(prefetch).toHaveBeenCalledWith(expect.objectContaining({ queryKey: ["admin", "plugins"] }));
+  });
+
+  it("invalidates plugin store, library order, library deletion/cover jobs, task activity, and webhook deliveries on matching scopes", async () => {
+    function ExtendedAdminQueries() {
+      useQuery({ queryKey: queryKeys.adminPluginStore, queryFn: () => new Promise<never>(() => {}) });
+      useQuery({ queryKey: queryKeys.adminLibraryDeletionJobs("OPEN", 1), queryFn: () => new Promise<never>(() => {}) });
+      useQuery({ queryKey: queryKeys.adminLibraryCoverJobs(""), queryFn: () => new Promise<never>(() => {}) });
+      useQuery({ queryKey: queryKeys.libraryOrder, queryFn: () => new Promise<never>(() => {}) });
+      useQuery({ queryKey: queryKeys.adminTaskActivity, queryFn: () => new Promise<never>(() => {}) });
+      useQuery({ queryKey: [...queryKeys.adminWebhookDeliveries, { page: 1 }], queryFn: () => new Promise<never>(() => {}) });
+      return null;
+    }
+
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const invalidate = vi.spyOn(queryClient, "invalidateQueries").mockResolvedValue();
+    act(() => {
+      root = createRoot(container);
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <MemoryRouter initialEntries={["/admin"]}>
+            <Routes>
+              <Route path="/admin" element={<AdminLayout />}>
+                <Route index element={<ExtendedAdminQueries />} />
+              </Route>
+            </Routes>
+          </MemoryRouter>
+        </QueryClientProvider>,
+      );
+    });
+    await act(async () => await Promise.resolve());
+
+    act(() => socket().ready());
+    act(() => vi.advanceTimersByTime(250));
+    expect(invalidate.mock.calls.map(([options]) => options?.queryKey)).toContainEqual(queryKeys.libraryOrder);
+
+    invalidate.mockClear();
+    act(() => socket().message({ type: "invalidate", channel: "admin", scope: "plugins" }));
+    act(() => vi.advanceTimersByTime(250));
+    expect(invalidate.mock.calls.map(([options]) => options?.queryKey)).toEqual(expect.arrayContaining([
+      queryKeys.adminPluginStore,
+      [...queryKeys.adminWebhookDeliveries, { page: 1 }],
+    ]));
+
+    invalidate.mockClear();
+    act(() => socket().message({ type: "invalidate", channel: "admin", scope: "libraries" }));
+    act(() => vi.advanceTimersByTime(250));
+    expect(invalidate.mock.calls.map(([options]) => options?.queryKey)).toEqual(expect.arrayContaining([
+      queryKeys.libraryOrder,
+      queryKeys.adminLibraryDeletionJobs("OPEN", 1),
+      queryKeys.adminLibraryCoverJobs(""),
+      queryKeys.adminTaskActivity,
+    ]));
+
+    invalidate.mockClear();
+    act(() => socket().message({ type: "invalidate", channel: "admin", scope: "jobs" }));
+    act(() => vi.advanceTimersByTime(250));
+    expect(invalidate.mock.calls.map(([options]) => options?.queryKey)).toEqual(expect.arrayContaining([
+      queryKeys.adminLibraryDeletionJobs("OPEN", 1),
+      queryKeys.adminLibraryCoverJobs(""),
+      queryKeys.adminTaskActivity,
+      [...queryKeys.adminWebhookDeliveries, { page: 1 }],
+    ]));
   });
 });

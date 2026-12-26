@@ -64,12 +64,26 @@ export function ScraperListEditor({ value, plugins, onChange }: { value: AdminLi
     <LuxSelect id="library-scraper-add" value="" options={options} placeholder={value.length ? "添加刮削器" : "选择首个刮削器"} disabled={options.length === 0} onChange={add} aria-label="刮削器" />
     {value.length > 0 ? <div className="lux-admin-scraper-list" aria-label="已选刮削器列表">
       {value.map((scraper, index) => <div
-        className="lux-admin-scraper-row"
+        className={`lux-admin-scraper-row${dragging === index ? " is-dragging" : ""}`}
         key={scraper.scraperId}
         draggable
-        onDragStart={() => setDragging(index)}
-        onDragOver={(event: DragEvent<HTMLDivElement>) => event.preventDefault()}
-        onDrop={() => { if (dragging !== null) reorder(dragging, index); setDragging(null); }}
+        onDragStart={(event: DragEvent<HTMLDivElement>) => {
+          if (event.dataTransfer) {
+            event.dataTransfer.effectAllowed = "move";
+            event.dataTransfer.setData("text/plain", scraper.scraperId);
+          }
+          setDragging(index);
+        }}
+        onDragOver={(event: DragEvent<HTMLDivElement>) => {
+          event.preventDefault();
+          if (event.dataTransfer) event.dataTransfer.dropEffect = "move";
+        }}
+        onDrop={(event: DragEvent<HTMLDivElement>) => {
+          event.preventDefault();
+          if (dragging !== null) reorder(dragging, index);
+          setDragging(null);
+        }}
+        onDragEnd={() => setDragging(null)}
       >
         <span className="lux-admin-scraper-position">{index + 1}</span>
         <span className="lux-admin-scraper-name" title={scraper.scraperId}>{pluginName(scraper.scraperId)}</span>

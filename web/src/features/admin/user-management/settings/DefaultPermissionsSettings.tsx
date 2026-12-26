@@ -64,16 +64,43 @@ export function AdminUserDefaultPermissionsSettings() {
   }, [current]);
 
   if (settings.isPending || librariesQuery.isPending) {
-    return <AdminUserManagementState label="正在读取新用户默认权限…" />;
+    return <AdminUserManagementState variant="panel" title="新用户默认权限" label="正在读取新用户默认权限…" />;
   }
   if (settings.error) {
-    return <AdminUserManagementState label={`读取新用户默认权限失败：${settings.error.message}`} error />;
+    return (
+      <AdminUserManagementState
+        variant="panel"
+        title="新用户默认权限"
+        label={`读取新用户默认权限失败：${settings.error.message}`}
+        error
+        onRetry={() => void settings.refetch()}
+        retryDisabled={settings.isFetching}
+      />
+    );
   }
   if (librariesQuery.error) {
-    return <AdminUserManagementState label={`读取媒体库列表失败：${librariesQuery.error.message}`} error />;
+    return (
+      <AdminUserManagementState
+        variant="panel"
+        title="新用户默认权限"
+        label={`读取媒体库列表失败：${librariesQuery.error.message}`}
+        error
+        onRetry={() => void librariesQuery.refetch()}
+        retryDisabled={librariesQuery.isFetching}
+      />
+    );
   }
   if (!current || !currentDraft) {
-    return <AdminUserManagementState label="服务端没有返回新用户默认权限，未展示本地默认值。" error />;
+    return (
+      <AdminUserManagementState
+        variant="panel"
+        title="新用户默认权限"
+        label="服务端没有返回新用户默认权限，未展示本地默认值。"
+        error
+        onRetry={() => void settings.refetch()}
+        retryDisabled={settings.isFetching}
+      />
+    );
   }
 
   function updateDraft(change: Partial<NewUserPermissions>) {

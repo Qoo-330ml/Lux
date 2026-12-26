@@ -1,6 +1,6 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Clock3, Cpu, Database, MemoryStick, Pencil, Users, X } from "lucide-react";
-import { useEffect, useRef, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import { AdminDashboardActivity } from "./AdminDashboardActivity";
 import { AdminDashboardNowPlaying } from "./AdminDashboardNowPlaying";
 import { api } from "../../lib/api/client";
@@ -40,26 +40,6 @@ export function AdminDashboardPage() {
     if (name) document.title = `${name} - Lux`;
   }, [dashboard.data?.server.name, serverName]);
 
-  const openServerNameEditor = () => {
-    setDraftServerName((serverName ?? dashboard.data?.server.name ?? "").trim());
-    setNameEditorOpen(true);
-  };
-
-  const closeServerNameEditor = () => {
-    setNameEditorOpen(false);
-    nameEditorTriggerRef.current?.focus();
-  };
-
-  useEffect(() => {
-    if (!nameEditorOpen) return;
-    nameEditorInputRef.current?.focus();
-    const closeOnEscape = (event: KeyboardEvent) => {
-      if (event.key === "Escape") closeServerNameEditor();
-    };
-    document.addEventListener("keydown", closeOnEscape);
-    return () => document.removeEventListener("keydown", closeOnEscape);
-  }, [nameEditorOpen]);
-
   const saveServerName = useMutation({
     mutationFn: () => api.updateAdminSettings({ serverName: draftServerName.trim() }),
     onSuccess: (settings) => {
@@ -69,9 +49,37 @@ export function AdminDashboardPage() {
         ? { ...current, server: { ...current.server, name: nextName } }
         : current);
       void queryClient.invalidateQueries({ queryKey: queryKeys.adminSettings });
-      closeServerNameEditor();
+      setNameEditorOpen(false);
+      nameEditorTriggerRef.current?.focus();
     },
   });
+  const resetSaveServerName = saveServerName.reset;
+
+  const openServerNameEditor = () => {
+    resetSaveServerName();
+    setDraftServerName((serverName ?? dashboard.data?.server.name ?? "").trim());
+    setNameEditorOpen(true);
+  };
+
+  const closeServerNameEditor = useCallback(() => {
+    if (saveServerName.isPending) return;
+    resetSaveServerName();
+    setNameEditorOpen(false);
+    nameEditorTriggerRef.current?.focus();
+  }, [resetSaveServerName, saveServerName.isPending]);
+
+  useEffect(() => {
+    if (nameEditorOpen) nameEditorInputRef.current?.focus();
+  }, [nameEditorOpen]);
+
+  useEffect(() => {
+    if (!nameEditorOpen) return;
+    const closeOnEscape = (event: KeyboardEvent) => {
+      if (event.key === "Escape") closeServerNameEditor();
+    };
+    document.addEventListener("keydown", closeOnEscape);
+    return () => document.removeEventListener("keydown", closeOnEscape);
+  }, [closeServerNameEditor, nameEditorOpen]);
 
   if (dashboard.isPending) return <AdminState label="正在读取服务器状态…" />;
   if (dashboard.error) return <AdminState label={dashboard.error.message} error />;
@@ -204,12 +212,11 @@ export function AdminDashboardPage() {
           />
         </div>
       </section>
-      {saveServerName.error ? <p className="lux-error-copy lux-dashboard-inline-error">{saveServerName.error.message}</p> : null}
 
       {nameEditorOpen ? (
         <div className="lux-server-name-dialog-backdrop" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) closeServerNameEditor(); }}>
           <section className="lux-server-name-dialog" role="dialog" aria-modal="true" aria-labelledby="server-name-dialog-title">
-            <button className="lux-server-name-dialog-close" type="button" aria-label="关闭服务器名称编辑" onClick={closeServerNameEditor}><X size={20} /></button>
+            <button className="lux-server-name-dialog-close" type="button" aria-label="关闭服务器名称编辑" disabled={saveServerName.isPending} onClick={closeServerNameEditor}><X size={20} /></button>
             <form className="lux-server-name-dialog-form" onSubmit={(event) => { event.preventDefault(); if (draftServerName.trim()) saveServerName.mutate(); }}>
               <label id="server-name-dialog-title" htmlFor="server-name-dialog-input">服务器名称</label>
               <LuxTextField ref={nameEditorInputRef} id="server-name-dialog-input" name="serverName" value={draftServerName} maxLength={80} aria-describedby="server-name-dialog-help" onChange={(event) => setDraftServerName(event.target.value)} />

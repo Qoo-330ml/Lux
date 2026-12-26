@@ -67,20 +67,35 @@ export function AdminUserEmbySessionsPanel({ user }: { user: AdminUser }) {
   const totalSessionCount = sessionPage?.totalCount ?? 0;
   const isRevoking = revokeSession.isPending || revokeAllSessions.isPending;
 
+  const retrySessions = () => void sessionsQuery.refetch();
+  const retryingSessions = sessionsQuery.isFetching;
+
   if (sessionsQuery.isPending) {
-    return <AdminUserManagementState label="正在读取 Emby 登录凭证…" />;
+    return <AdminUserManagementState variant="panel" title="Emby 登录" label="正在读取 Emby 登录凭证…" />;
   }
   if (sessionsQuery.error) {
     return (
-      <section className="lux-admin-panel lux-admin-user-sessions" aria-labelledby="lux-admin-user-emby-sessions-title">
-        <div className="lux-admin-panel-heading"><div><h2 id="lux-admin-user-emby-sessions-title">Emby 登录</h2></div></div>
-        <p role="alert">读取 Emby 登录失败：{sessionsQuery.error.message}</p>
-        <LuxButton tone="secondary" type="button" onClick={() => void sessionsQuery.refetch()}>重试</LuxButton>
-      </section>
+      <AdminUserManagementState
+        variant="panel"
+        title="Emby 登录"
+        label={`读取 Emby 登录失败：${sessionsQuery.error.message}`}
+        error
+        onRetry={retrySessions}
+        retryDisabled={retryingSessions}
+      />
     );
   }
   if (!sessionPage) {
-    return <AdminUserManagementState label="暂时无法读取 Emby 登录凭证。" error />;
+    return (
+      <AdminUserManagementState
+        variant="panel"
+        title="Emby 登录"
+        label="暂时无法读取 Emby 登录凭证。"
+        error
+        onRetry={retrySessions}
+        retryDisabled={retryingSessions}
+      />
+    );
   }
 
   async function requestRevoke(session: AdminUserEmbySession) {

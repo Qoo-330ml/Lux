@@ -53,7 +53,16 @@ export function AdminUserDetailPage() {
   const user = userQuery.data?.user;
 
   if (userQuery.isPending) return <AdminUserManagementState label="正在读取账户资料…" />;
-  if (userQuery.error) return <AdminUserManagementState label={userQuery.error.message || "暂时无法读取账户资料。"} error />;
+  if (userQuery.error) {
+    return (
+      <AdminUserManagementState
+        label={userQuery.error.message || "暂时无法读取账户资料。"}
+        error
+        onRetry={() => void userQuery.refetch()}
+        retryDisabled={userQuery.isFetching}
+      />
+    );
+  }
   if (!user) return <AdminUserManagementState label="找不到此账户，或账户已不存在。" error />;
 
   const displayName = user.displayName || user.usernameNormalized;

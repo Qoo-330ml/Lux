@@ -18,22 +18,35 @@ export function AdminUserDevicePanel({ user }: { user: AdminUser }) {
     ? Math.max(1, Math.ceil(devicePage.totalCount / devicePage.pageSize))
     : 1;
 
+  const retryDevices = () => void devicesQuery.refetch();
+  const retryingDevices = devicesQuery.isFetching;
+
   if (devicesQuery.isPending) {
-    return <AdminUserManagementState label="正在读取设备清单…" />;
+    return <AdminUserManagementState variant="panel" title="设备清单" label="正在读取设备清单…" />;
   }
   if (devicesQuery.error) {
     return (
-      <section className="lux-admin-panel lux-admin-user-sessions" aria-labelledby="lux-admin-user-devices-title">
-        <div className="lux-admin-panel-heading">
-          <div><h2 id="lux-admin-user-devices-title">设备清单</h2></div>
-        </div>
-        <p role="alert">读取设备清单失败：{devicesQuery.error.message}</p>
-        <LuxButton tone="secondary" type="button" onClick={() => void devicesQuery.refetch()}>重试</LuxButton>
-      </section>
+      <AdminUserManagementState
+        variant="panel"
+        title="设备清单"
+        label={`读取设备清单失败：${devicesQuery.error.message}`}
+        error
+        onRetry={retryDevices}
+        retryDisabled={retryingDevices}
+      />
     );
   }
   if (!devicePage) {
-    return <AdminUserManagementState label="正在读取设备清单…" />;
+    return (
+      <AdminUserManagementState
+        variant="panel"
+        title="设备清单"
+        label="暂时无法读取设备清单。"
+        error
+        onRetry={retryDevices}
+        retryDisabled={retryingDevices}
+      />
+    );
   }
 
   return (

@@ -1567,4 +1567,126 @@ describe("AdminLibrariesPage library cards", () => {
     });
     expect(updateLibrary).not.toHaveBeenCalled();
   });
+
+  it("sets text/plain drag data for Firefox and resets dragging state on dragend in ScraperListEditor", async () => {
+    vi.mocked(api.adminLibraries).mockResolvedValue({
+      libraries: [{
+        ...library,
+        scrapers: [
+          { scraperId: configuredScraper.id, position: 0, role: "PRIMARY" },
+          { scraperId: backupScraper.id, position: 1, role: "BACKUP" },
+        ],
+      }],
+    });
+    vi.mocked(api.adminPlugins).mockResolvedValue({ plugins: [configuredScraper, backupScraper] });
+    const update = vi.spyOn(api, "updateAdminLibrary").mockResolvedValue({ library });
+    await renderPage();
+
+    await act(async () => container.querySelector<HTMLButtonElement>("[aria-label='编辑 01每日更新 媒体库']")?.click());
+    const rows = document.querySelectorAll<HTMLDivElement>(".lux-admin-scraper-row");
+    expect(rows).toHaveLength(2);
+
+    // Start dragging row 0 with dataTransfer mock, then cancel via dragend
+    const setData = vi.fn();
+    const dragStartEvent = new Event("dragstart", { bubbles: true, cancelable: true }) as DragEvent;
+    Object.defineProperty(dragStartEvent, "dataTransfer", {
+      value: { setData, effectAllowed: "", dropEffect: "" },
+    });
+    await act(async () => { rows[0].dispatchEvent(dragStartEvent); });
+    expect(setData).toHaveBeenCalledWith("text/plain", configuredScraper.id);
+    expect(rows[0].classList.contains("is-dragging")).toBe(true);
+
+    // Cancel drag -> dragging state clears so subsequent unrelated drop on row 1 does NOT reorder
+    await act(async () => { rows[0].dispatchEvent(new Event("dragend", { bubbles: true })); });
+    expect(rows[0].classList.contains("is-dragging")).toBe(false);
+    await act(async () => { rows[1].dispatchEvent(new Event("drop", { bubbles: true, cancelable: true })); });
+    expect(update).not.toHaveBeenCalled();
+
+    // Actual drag from row 0 and drop onto row 1 reorders properly
+    const dragStartEvent2 = new Event("dragstart", { bubbles: true, cancelable: true }) as DragEvent;
+    Object.defineProperty(dragStartEvent2, "dataTransfer", {
+      value: { setData, effectAllowed: "", dropEffect: "" },
+    });
+    await act(async () => { rows[0].dispatchEvent(dragStartEvent2); });
+    await act(async () => { rows[1].dispatchEvent(new Event("drop", { bubbles: true, cancelable: true })); });
+    expect(update).toHaveBeenCalledWith("library-1", {
+      scrapers: [
+        { scraperId: backupScraper.id, role: "PRIMARY" },
+        { scraperId: configuredScraper.id, role: "BACKUP" },
+      ],
+    });
+  });
+
+  it("disables DirectoryPicker load-more and retry buttons while loading and deduplicates double-clicks", async () => {
+    let resolvePage2: ((res: Response) => void) | undefined;
+    let resolveRetry: ((res: Response) => void) | undefined;
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce(new Response(JSON.stringify({
+        path: "/",
+        parentPath: null,
+        directories: [{ name: "media", path: "/media" }],
+        page: 1,
+        pageSize: 50,
+        hasMore: true,
+      }), { status: 200, headers: { "content-type": "application/json" } }))
+      .mockImplementationOnce(() => new Promise<Response>((resolve) => { resolvePage2 = resolve; }))
+      .mockImplementationOnce(() => new Promise<Response>((resolve) => { resolveRetry = resolve; }));
+    vi.stubGlobal("fetch", fetchMock);
+    await renderPage();
+
+    await act(async () => container.querySelector<HTMLButtonElement>("[aria-label='编辑 01每日更新 媒体库']")?.click());
+    const dialog = document.querySelector('[role="dialog"]');
+    await act(async () => {
+      dialog?.querySelector<HTMLButtonElement>('[aria-label="浏览服务器目录"]')?.click();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+
+    const loadMoreBtn = dialog?.querySelector<HTMLButtonElement>('button[aria-label="加载更多目录"]');
+    expect(loadMoreBtn).toBeTruthy();
+    expect(loadMoreBtn?.disabled).toBe(false);
+
+    // Double-click load-more before page 2 resolves: only one request should fire and button becomes disabled
+    await act(async () => {
+      loadMoreBtn!.click();
+      loadMoreBtn!.click();
+    });
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(dialog?.querySelector<HTMLButtonElement>('button[aria-label="加载更多目录"]')?.disabled).toBe(true);
+
+    // Reject page 2 so retry button appears, then double-click retry
+    await act(async () => {
+      resolvePage2?.(new Response(JSON.stringify({ error: { message: "读取失败" } }), { status: 500, headers: { "content-type": "application/json" } }));
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    const retryBtn = [...(dialog?.querySelectorAll<HTMLButtonElement>(".lux-directory-tree-state.is-error button") ?? [])][0];
+    expect(retryBtn?.textContent).toBe("重试");
+    await act(async () => {
+      retryBtn!.click();
+      retryBtn!.click();
+    });
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+
+    await act(async () => {
+      resolveRetry?.(new Response(JSON.stringify({
+        path: "/",
+        parentPath: null,
+        directories: [{ name: "shows", path: "/shows" }],
+        page: 2,
+        pageSize: 50,
+        hasMore: false,
+      }), { status: 200, headers: { "content-type": "application/json" } }));
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    expect(dialog?.textContent).toContain("shows");
+  });
+
+  it("uses theme-aware surfaces, selection highlights, and focus rings for DirectoryPicker, EmbyMigration, and ScraperListEditor in light mode", () => {
+    expect(allStyles).toMatch(/\.lux-directory-picker\s*\{[^}]*background:\s*var\(--lux-surface-tint\)/s);
+    expect(allStyles).toMatch(/\.lux-directory-tree-row\.is-selected\s*\{[^}]*background:\s*color-mix\(/s);
+    expect(allStyles).toMatch(/\.lux-admin-scraper-field select:focus\s*\{[^}]*border-color:\s*var\(--lux-accent\)/s);
+    expect(allStyles).toMatch(/\.lux-admin-scraper-row\s*\{[^}]*background:\s*var\(--lux-surface-tint\)/s);
+    expect(allStyles).toMatch(/html\[data-lux-theme="light"\] \.lux-directory-tree-row\.is-selected\s*\{/s);
+    expect(allStyles).toMatch(/html\[data-lux-theme="light"\] \.lux-emby-user-option[\s\S]*?background:\s*var\(--lux-surface-tint\)/s);
+    expect(allStyles).toMatch(/html\[data-lux-theme="light"\] \.lux-admin-scraper-row\s*\{[^}]*background:\s*var\(--lux-surface-tint\)/s);
+  });
 });

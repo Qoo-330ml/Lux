@@ -2,10 +2,11 @@ import { keepPreviousData, useMutation, useQuery, useQueryClient } from "@tansta
 import { BellRing, Link2, Plus, Search, X } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { api } from "../../lib/api/client";
-import { queryKeys } from "../../lib/api/query-keys";
+import { queryKeys, queryRefreshIntervals } from "../../lib/api/query-keys";
 import type { AdminWebhookDestination } from "../../lib/api/types";
 import "./notifications.css";
 import { LuxButton, LuxCheckbox, LuxIconButton, LuxSelectField, LuxSwitch, LuxTextField } from "../../components/ui";
+import { useAdminRealtimeConnectionState } from "./useAdminEvents";
 import { DeliveryList, SecretNotice } from "./notifications/DeliveryList";
 import { DestinationEditDialog } from "./notifications/DestinationEditDialog";
 import { DestinationRow } from "./notifications/DestinationRow";
@@ -27,6 +28,7 @@ import { NotificationConfigFields } from "./notifications/NotificationConfigFiel
 
 export function AdminNotificationsPage() {
   const queryClient = useQueryClient();
+  const adminRealtimeState = useAdminRealtimeConnectionState();
   const providers = useQuery({ queryKey: queryKeys.adminNotificationProviders, queryFn: () => api.adminNotificationProviders() });
   const destinations = useQuery({ queryKey: queryKeys.adminWebhookDestinations, queryFn: () => api.adminWebhookDestinations() });
   const [tab, setTab] = useState<"destinations" | "deliveries">("destinations");
@@ -48,6 +50,9 @@ export function AdminNotificationsPage() {
     queryFn: () => api.adminWebhookDeliveries(deliveryParams),
     placeholderData: keepPreviousData,
     enabled: tab === "deliveries",
+    refetchInterval: tab === "deliveries" && adminRealtimeState !== "connected"
+      ? queryRefreshIntervals.adminJobs
+      : false,
   });
   const [form, setForm] = useState<NotificationForm>(EMPTY_FORM);
   const [createOpen, setCreateOpen] = useState(false);
@@ -61,11 +66,37 @@ export function AdminNotificationsPage() {
   const selectedProvider = providerItems.find((plugin) => plugin.id === form.providerPluginId) ?? null;
   const createSecretField = selectedProvider ? providerSecretField(selectedProvider) : null;
   const createNeedsTargetUrl = providerNeedsTargetUrl(form.providerPluginId, selectedProvider);
+  const defaultCreateForm = useCallback((): NotificationForm => {
+    const provider = providerItems[0] ?? null;
+    return {
+      ...EMPTY_FORM,
+      providerPluginId: provider?.id ?? "",
+      providerConfig: provider ? defaultProviderConfig(provider) : {},
+    };
+  }, [providerItems]);
 
   useEffect(() => {
-    if (providerItems.length === 0 || providerItems.some((plugin) => plugin.id === form.providerPluginId)) return;
+    if (providerItems.length === 0) {
+      if (form.providerPluginId !== "") {
+        setForm((current) => ({
+          ...current,
+          providerPluginId: "",
+          providerConfig: {},
+          secret: "",
+          url: "",
+        }));
+      }
+      return;
+    }
+    if (providerItems.some((plugin) => plugin.id === form.providerPluginId)) return;
     const provider = providerItems[0];
-    setForm((current) => ({ ...current, providerPluginId: provider.id, providerConfig: defaultProviderConfig(provider) }));
+    setForm((current) => ({
+      ...current,
+      providerPluginId: provider.id,
+      providerConfig: defaultProviderConfig(provider),
+      secret: "",
+      url: "",
+    }));
   }, [form.providerPluginId, providerItems]);
 
   const create = useMutation({
@@ -90,8 +121,9 @@ export function AdminNotificationsPage() {
   const resetCreateMutation = create.reset;
   const closeCreateDialog = useCallback(() => {
     setCreateOpen(false);
+    setForm(defaultCreateForm());
     resetCreateMutation();
-  }, [resetCreateMutation]);
+  }, [defaultCreateForm, resetCreateMutation]);
 
   useEffect(() => {
     if (!createOpen) return;
@@ -206,7 +238,7 @@ export function AdminNotificationsPage() {
                       id={`event-${value}`}
                       name={`event-${value}`}
                       checked={form.eventTypes.includes(value)}
-                      onChange={() => setForm({ ...form, eventTypes: toggleEvent(form.eventTypes, value) })}
+                      onChange={() => setForm((current) => ({ ...current, eventTypes: toggleEvent(current.eventTypes, value) }))}
                       label={<>{label}</>}
                     />
                   ))}
@@ -233,13 +265,13 @@ export function AdminNotificationsPage() {
                       value={form.providerPluginId}
                       onChange={(event) => {
                         const provider = providerItems.find((item) => item.id === event.target.value);
-                        setForm({
-                          ...form,
+                        setForm((current) => ({
+                          ...current,
                           providerPluginId: event.target.value,
                           providerConfig: provider ? defaultProviderConfig(provider) : {},
                           secret: "",
                           url: "",
-                        });
+                        }));
                       }}
                     >
                       {providerItems.map((provider) => (
@@ -254,7 +286,7 @@ export function AdminNotificationsPage() {
                 <NotificationConfigFields
                   plugin={selectedProvider}
                   values={form.providerConfig}
-                  onChange={(providerConfig) => setForm({ ...form, providerConfig })}
+                  onChange={(providerConfig) => setForm((current) => ({ ...current, providerConfig }))}
                 />
               ) : null}
               <fieldset className="lux-notification-section">
@@ -262,7 +294,7 @@ export function AdminNotificationsPage() {
                 <div className="lux-notification-target-grid">
                   <label htmlFor="notification-name">
                     名称
-                    <LuxTextField id="notification-name" value={form.name} onChange={(event) => setForm({ ...form, name: event.target.value })} maxLength={128} required />
+                    <LuxTextField id="notification-name" value={form.name} onChange={(event) => setForm((current) => ({ ...current, name: event.target.value }))} maxLength={128} required />
                   </label>
                   {createNeedsTargetUrl ? (
                     <label htmlFor="notification-url">
@@ -272,7 +304,7 @@ export function AdminNotificationsPage() {
                         name="notification-url"
                         type="url"
                         value={form.url}
-                        onChange={(event) => setForm({ ...form, url: event.target.value })}
+                        onChange={(event) => setForm((current) => ({ ...current, url: event.target.value }))}
                         placeholder="https://example.com/lux-hook"
                         maxLength={2048}
                         required
@@ -287,7 +319,7 @@ export function AdminNotificationsPage() {
                         name="notification-secret"
                         type="password"
                         value={form.secret}
-                        onChange={(event) => setForm({ ...form, secret: event.target.value })}
+                        onChange={(event) => setForm((current) => ({ ...current, secret: event.target.value }))}
                         autoComplete="new-password"
                         required
                       />
@@ -298,13 +330,13 @@ export function AdminNotificationsPage() {
                 <LuxSwitch
                   className="lux-admin-toggle"
                   checked={form.allowPrivateNetwork}
-                  onChange={(event) => setForm({ ...form, allowPrivateNetwork: event.target.checked })}
+                  onChange={(event) => setForm((current) => ({ ...current, allowPrivateNetwork: event.target.checked }))}
                   label="允许私有网络地址（仅限可信本地接收器）"
                 />
                 <LuxSwitch
                   className="lux-admin-toggle"
                   checked={form.enabled}
-                  onChange={(event) => setForm({ ...form, enabled: event.target.checked })}
+                  onChange={(event) => setForm((current) => ({ ...current, enabled: event.target.checked }))}
                   label="创建后立即启用"
                 />
               </fieldset>
@@ -475,6 +507,7 @@ export function AdminNotificationsPage() {
             destinationId={deliveryDestination}
             destinations={destinationItems}
             loading={deliveries.isPending}
+            refreshing={deliveries.isFetching}
             error={deliveries.error?.message}
             onPage={setDeliveryPage}
             onStatus={(value) => {
@@ -485,6 +518,7 @@ export function AdminNotificationsPage() {
               setDeliveryDestination(value);
               setDeliveryPage(1);
             }}
+            onRefresh={() => void deliveries.refetch()}
             onRetry={() => void invalidateNotificationQueries(queryClient)}
           />
         )}

@@ -104,6 +104,47 @@ describe("admin user management page composition", () => {
     expect(source).toMatch(/^\s*import\s+["']\.\/user-management\.css["'];/m);
   });
 
+  it("includes light-theme overrides and mobile single-column rules for copy dialogs in user-management.css", () => {
+    const css = readFileSync(
+      resolve(__dirname, "../src/features/admin/user-management.css"),
+      "utf8",
+    );
+    expect(css).toContain('html[data-lux-theme="light"] .lux-admin-user-preference-copy');
+    expect(css).toContain('html[data-lux-theme="light"] .lux-admin-user-permission-copy');
+    expect(css).toContain('html[data-lux-theme="light"] .lux-admin-user-preference-copy-targets');
+    expect(css).toContain(".lux-admin-user-access-notice");
+    expect(css).toMatch(/@media\s*\(max-width:\s*600px\)[\s\S]*\.lux-admin-user-preference-copy-snapshot/);
+  });
+
+  it("renders compact panel states instead of page-level h1 state blocks while sub-panels load", async () => {
+    mockDetailApis();
+    vi.spyOn(api, "adminUserWebSessions").mockReturnValue(new Promise(() => {}));
+    vi.spyOn(api, "adminUserEmbySessions").mockReturnValue(new Promise(() => {}));
+    vi.spyOn(api, "adminUserPlaybackSessions").mockReturnValue(new Promise(() => {}));
+    vi.spyOn(api, "adminUserDevices").mockReturnValue(new Promise(() => {}));
+    container = document.createElement("div");
+    document.body.append(container);
+    root = createRoot(container);
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    act(() => root.render(
+      <QueryClientProvider client={queryClient}>
+        <MemoryRouter initialEntries={["/admin/users/user-1?section=devices"]}>
+          <Routes>
+            <Route path="/admin/users" element={<div />} />
+            <Route path="/admin/users/:userId" element={<AdminUserDetailPage />} />
+          </Routes>
+        </MemoryRouter>
+      </QueryClientProvider>,
+    ));
+
+    await act(async () => {
+      await vi.waitFor(() => expect(container.querySelectorAll(".lux-admin-user-panel-state").length).toBeGreaterThanOrEqual(4));
+    });
+    expect(container.querySelector(".lux-admin-page-state")).toBeNull();
+    expect(container.querySelectorAll("h1")).toHaveLength(1);
+    expect(container.textContent).not.toContain("正在加载用户详情");
+  });
+
   function detailHeadings() {
     return [...container.querySelectorAll<HTMLElement>(".lux-users-detail-body h2")].map((heading) => heading.textContent ?? "");
   }

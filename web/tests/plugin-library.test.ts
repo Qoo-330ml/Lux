@@ -1426,4 +1426,53 @@ describe("AdminPluginsPage plugin cards", () => {
       endpointPreset: "custom",
     });
   });
+
+  it("scopes permission approval errors inside the approval dialog so they do not linger on the main plugin page after dismissal", async () => {
+    currentPlugin = {
+      ...configuredPlugin,
+      id: "org.example.watch-sync",
+      name: "Watch Sync",
+      enabled: false,
+      available: false,
+      apiVersion: 2,
+      permissions: { hostApi: ["kv.self", "playback.write"] },
+      grantedHostApi: [],
+      requiresPermissionApproval: true,
+    };
+    vi.mocked(api.updateAdminPluginEnabled).mockRejectedValueOnce(new Error("权限授权校验失败"));
+    await renderPage();
+
+    await act(async () => {
+      container.querySelector<HTMLButtonElement>('[aria-pressed="false"]')?.click();
+    });
+    await act(async () => {
+      container.querySelector<HTMLButtonElement>('button[role="switch"]')?.click();
+    });
+
+    const dialog = document.querySelector<HTMLElement>('[role="alertdialog"]');
+    expect(dialog).not.toBeNull();
+    await act(async () => {
+      dialog?.querySelector<HTMLInputElement>('input[type="checkbox"]')?.click();
+    });
+    const confirmBtn = Array.from(dialog?.querySelectorAll<HTMLButtonElement>("button") ?? [])
+      .find((btn) => btn.textContent?.includes("确认授权并启用"));
+    await act(async () => {
+      confirmBtn?.click();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+
+    // Error shows inside the approval dialog, NOT on the main plugin page container
+    expect(dialog?.querySelector('[role="alert"]')?.textContent).toContain("权限授权校验失败");
+    expect(container.querySelector('[role="alert"]')).toBeNull();
+
+    // Dismissing the dialog leaves no lingering error anywhere
+    const cancelBtn = Array.from(dialog?.querySelectorAll<HTMLButtonElement>("button") ?? [])
+      .find((btn) => btn.textContent?.trim() === "取消");
+    await act(async () => {
+      cancelBtn?.click();
+    });
+    expect(document.querySelector('[role="alertdialog"]')).toBeNull();
+    expect(container.querySelector('[role="alert"]')).toBeNull();
+    expect(container.textContent).not.toContain("权限授权校验失败");
+  });
 });

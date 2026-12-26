@@ -64,31 +64,33 @@ export function RegisteredPlansWorkbench({
   const [emptiedPlanNotice, setEmptiedPlanNotice] = useState<{ id: string; name: string } | null>(null);
   const [assignError, setAssignError] = useState<string>("");
 
+  const mergedPlans = useMemo(() => {
+    const byId = new Map<string, AdminScheduledTaskPlan>();
+    for (const plan of baselinePlans) byId.set(plan.id, plan);
+    for (const plan of allPlans) byId.set(plan.id, plan);
+    for (const plan of plans) byId.set(plan.id, plan);
+    return [...byId.values()];
+  }, [allPlans, baselinePlans, plans]);
+
   const taskGroups = useMemo<TaskGroupSummary[]>(() => {
     const libraryNameMap = new Map(libraries.map((lib) => [lib.id, lib.name]));
     const visibleByType = new Map<string, AdminScheduledTaskPlan[]>();
-    const allByType = new Map<string, AdminScheduledTaskPlan[]>();
-    const baselineByType = new Map<string, AdminScheduledTaskPlan[]>();
+    const mergedByType = new Map<string, AdminScheduledTaskPlan[]>();
 
     for (const plan of plans) {
       const list = visibleByType.get(plan.taskType) ?? [];
       list.push(plan);
       visibleByType.set(plan.taskType, list);
     }
-    for (const plan of allPlans) {
-      const list = allByType.get(plan.taskType) ?? [];
+    for (const plan of mergedPlans) {
+      const list = mergedByType.get(plan.taskType) ?? [];
       list.push(plan);
-      allByType.set(plan.taskType, list);
-    }
-    for (const plan of baselinePlans) {
-      const list = baselineByType.get(plan.taskType) ?? [];
-      list.push(plan);
-      baselineByType.set(plan.taskType, list);
+      mergedByType.set(plan.taskType, list);
     }
 
     const groups: TaskGroupSummary[] = [];
     for (const [taskType, visiblePlans] of visibleByType.entries()) {
-      const allTaskPlans = baselineByType.get(taskType) ?? allByType.get(taskType) ?? visiblePlans;
+      const allTaskPlans = mergedByType.get(taskType) ?? visiblePlans;
       const representative = visiblePlans[0] ?? allTaskPlans[0];
       const scopeType = representative?.scopeType === "GLOBAL" ? "GLOBAL" : "LIBRARY";
       const supportedMap = new Map<string, string>();
@@ -111,17 +113,17 @@ export function RegisteredPlansWorkbench({
       });
     }
     return groups;
-  }, [allPlans, baselinePlans, libraries, plans, taskLabel]);
+  }, [libraries, mergedPlans, plans, taskLabel]);
 
   const creatableTaskTypeOptions = useMemo(() => {
     const registeredLibraryTaskTypes = new Set<string>();
-    for (const plan of baselinePlans) {
+    for (const plan of mergedPlans) {
       if (plan.scopeType !== "GLOBAL" && (plan.libraries?.length ?? plan.libraryCount ?? 0) > 0) {
         registeredLibraryTaskTypes.add(plan.taskType);
       }
     }
     return SCHEDULE_TASK_TYPE_OPTIONS.filter(([type]) => registeredLibraryTaskTypes.has(type));
-  }, [baselinePlans]);
+  }, [mergedPlans]);
 
   const activeGroup = useMemo(() => {
     if (taskGroups.length === 0) return null;
@@ -145,14 +147,32 @@ export function RegisteredPlansWorkbench({
   const queryClient = useQueryClient();
   const quickAssign = useMutation({
     mutationFn: async ({ targetPlanId, libraryId, taskType }: { targetPlanId: string; libraryId: string; taskType: string }) => {
-      const pool = baselinePlans.length >= allPlans.length ? baselinePlans : allPlans;
-      const targetPlan = pool.find((plan) => plan.id === targetPlanId);
-      if (!targetPlan) throw new Error("目标执行计划不存在");
-      const sourcePlan = pool.find((plan) =>
+      const poolById = new Map(mergedPlans.map((plan) => [plan.id, plan]));
+      const findTarget = () => poolById.get(targetPlanId);
+      const findSource = () => [...poolById.values()].find((plan) =>
         plan.taskType === taskType
         && plan.id !== targetPlanId
         && (plan.libraries ?? []).some((lib) => lib.id === libraryId),
       );
+      let targetPlan = findTarget();
+      let sourcePlan = findSource();
+      if (!targetPlan || (!sourcePlan && total > poolById.size)) {
+        let nextPage = 1;
+        let maxPages = 1;
+        while (nextPage <= maxPages && (!targetPlan || !sourcePlan)) {
+          const response = await api.adminScheduledTaskPlans(nextPage, taskType);
+          const batch = response.plans ?? [];
+          for (const plan of batch) poolById.set(plan.id, plan);
+          targetPlan = findTarget();
+          sourcePlan = findSource();
+          const batchPageSize = response.pageSize || pageSize || 50;
+          const batchTotal = response.total ?? batch.length;
+          maxPages = Math.max(1, Math.ceil(batchTotal / batchPageSize));
+          if (batch.length === 0) break;
+          nextPage += 1;
+        }
+      }
+      if (!targetPlan) throw new Error("目标执行计划不存在");
       const currentIds = (targetPlan.libraries ?? []).map((lib) => lib.id);
       const nextIds = currentIds.includes(libraryId) ? currentIds : [...currentIds, libraryId];
       await api.updateAdminScheduledTaskPlan(targetPlanId, { libraryIds: nextIds });
@@ -390,8 +410,12 @@ export function RegisteredPlansWorkbench({
                       plan={plan}
                       libraries={libraries}
                       onEdit={() => setDialogState({ mode: "edit", plan })}
-                      onSaved={onRefresh}
+                      onSaved={() => {
+                        setEmptiedPlanNotice(null);
+                        onRefresh();
+                      }}
                       onDeleted={() => {
+                        setEmptiedPlanNotice(null);
                         const remainingTotal = Math.max(0, total - 1);
                         const lastAvailablePage = Math.max(1, Math.ceil(remainingTotal / pageSize));
                         onPageChange(Math.min(page, lastAvailablePage));
@@ -481,12 +505,13 @@ export function RegisteredPlansWorkbench({
       {dialogState ? (
         <PlanEditorDialog
           dialogState={dialogState}
-          allPlans={baselinePlans}
+          allPlans={mergedPlans}
           creatableTaskTypeOptions={creatableTaskTypeOptions}
           libraries={libraries}
           taskLabel={taskLabel}
           onClose={() => setDialogState(null)}
           onSaved={() => {
+            setEmptiedPlanNotice(null);
             setDialogState(null);
             onRefresh();
           }}
