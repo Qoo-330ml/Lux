@@ -127,7 +127,8 @@ impl Database {
             0,
         );
 
-        let mut changed_sidecar_paths = Vec::new();
+        let mut file_change_events = Vec::new();
+        let mut legacy_changed_sidecar_paths = Vec::new();
         let mut existing_updates = Vec::new();
         let mut unresolved_files_to_materialize = Vec::new();
         let positive_change_application_started = Instant::now();
@@ -138,6 +139,8 @@ impl Database {
                     if !claimed_add_paths.contains(&positive.relative_path) {
                         continue;
                     }
+                    let file_change_only_sidecar =
+                        is_file_change_only_sidecar_path(&positive.relative_path);
                     match &positive.file {
                         NewScanManifestIndexedFile::Movie(_)
                         | NewScanManifestIndexedFile::Episode(_) => {}
@@ -146,10 +149,17 @@ impl Database {
                             result.created_items = result.created_items.saturating_add(1);
                         }
                         NewScanManifestIndexedFile::Sidecar(_) => {
-                            changed_sidecar_paths.push(positive.relative_path.clone());
+                            if file_change_only_sidecar {
+                                file_change_events.push((
+                                    positive.relative_path.as_str(),
+                                    manifest_sidecar_file_change_kind(&positive.delta_kind),
+                                ));
+                            } else {
+                                legacy_changed_sidecar_paths.push(positive.relative_path.as_str());
+                            }
                         }
                     }
-                    if is_file_change_only_sidecar_path(&positive.relative_path) {
+                    if file_change_only_sidecar {
                         record_manifest_file_change_applied(&mut result, positive);
                     } else {
                         record_manifest_positive_applied(&mut result, positive);
@@ -249,10 +259,15 @@ impl Database {
                                 )
                                 .await?;
                             if applied {
-                                changed_sidecar_paths.push(positive.relative_path.clone());
                                 if is_file_change_only_sidecar_path(&positive.relative_path) {
+                                    file_change_events.push((
+                                        positive.relative_path.as_str(),
+                                        manifest_sidecar_file_change_kind(&positive.delta_kind),
+                                    ));
                                     record_manifest_file_change_applied(&mut result, positive);
                                 } else {
+                                    legacy_changed_sidecar_paths
+                                        .push(positive.relative_path.as_str());
                                     record_manifest_positive_applied(&mut result, positive);
                                 }
                             }
@@ -298,26 +313,6 @@ impl Database {
             0,
         );
 
-        let mut file_change_events = Vec::new();
-        for path in &changed_sidecar_paths {
-            if !is_file_change_only_sidecar_path(path) {
-                continue;
-            }
-            let positive = positives
-                .iter()
-                .find(|positive| positive.relative_path == *path)
-                .ok_or_else(|| {
-                    StorageError::Conflict(
-                        "manifest sidecar event has no matching positive index".to_owned(),
-                    )
-                })?;
-            let change_kind = if matches!(positive.delta_kind.as_str(), "ADD" | "REAPPEARED") {
-                "ADD"
-            } else {
-                "CHANGE"
-            };
-            file_change_events.push((path.as_str(), change_kind));
-        }
         self.record_manifest_file_changes_in_transaction(
             transaction,
             job_id,
@@ -326,13 +321,9 @@ impl Database {
         )
         .await?;
 
-        let legacy_changed_sidecar_paths = changed_sidecar_paths
-            .iter()
-            .filter(|path| !is_file_change_only_sidecar_path(path))
-            .collect::<Vec<_>>();
         let sidecar_directories = prune_sidecar_directories(
             legacy_changed_sidecar_paths
-                .iter()
+                .into_iter()
                 .filter_map(|path| {
                     Path::new(path)
                         .parent()
@@ -457,6 +448,14 @@ pub(super) fn is_file_change_only_sidecar_path(relative_path: &str) -> bool {
         || is_unconsumed_edl
 }
 
+fn manifest_sidecar_file_change_kind(delta_kind: &str) -> &'static str {
+    if matches!(delta_kind, "ADD" | "REAPPEARED") {
+        "ADD"
+    } else {
+        "CHANGE"
+    }
+}
+
 fn record_manifest_file_change_applied<'a>(
     result: &mut ManifestDiscoveryPositiveIndexResult<'a>,
     positive: &'a NewScanManifestPositiveIndex,
@@ -468,5 +467,248 @@ fn record_manifest_file_change_applied<'a>(
         "CHANGE" => result.change_count = result.change_count.saturating_add(1),
         "REAPPEARED" => result.reappeared_count = result.reappeared_count.saturating_add(1),
         _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::storage::test_database;
+
+    fn sidecar_entry(relative_path: String, fingerprint: Vec<u8>) -> NewScanManifestEntry {
+        NewScanManifestEntry {
+            relative_path,
+            entry_kind: "FILE".to_owned(),
+            size: 128,
+            modified_at: 1_700_000_000,
+            device: Some(1),
+            inode: Some(1),
+            fingerprint,
+            fingerprint_pending: false,
+            is_symlink: false,
+            resolved_path: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn large_sidecar_batch_records_exact_file_change_events_and_skips_unapplied_entries()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (_temp, database) = test_database().await?;
+        database
+            .query("INSERT INTO libraries (id, name, kind) VALUES ('sc-lib', 'Movies', 'MOVIE')")
+            .execute(database.pool())
+            .await?;
+        database
+            .query(
+                "INSERT INTO library_roots (
+                     id, library_id, canonical_path, display_path, is_available, is_writable
+                 ) VALUES ('sc-root', 'sc-lib', '/media/sc', '/media/sc', 1, 0)",
+            )
+            .execute(database.pool())
+            .await?;
+        database
+            .query(
+                "INSERT INTO scan_jobs (id, library_id, job_type, status, generation)
+                 VALUES ('sc-job', 'sc-lib', 'RECONCILE_LIBRARY', 'RUNNING', 'gen-2')",
+            )
+            .execute(database.pool())
+            .await?;
+
+        let add_count = 1_200usize;
+        let change_count = 400usize;
+        let reappeared_count = 400usize;
+
+        let mut positives = Vec::with_capacity(add_count + change_count + reappeared_count + 4);
+        let mut observations = Vec::with_capacity(positives.len());
+        let mut expected_events = Vec::with_capacity(add_count + change_count + reappeared_count);
+
+        // Existing path that collides with an ADD and must not produce a file_change_event.
+        let existing_add_path = "existing/already-claimed.nfo".to_owned();
+        database
+            .query(
+                "INSERT INTO filesystem_entries (
+                     id, library_root_id, relative_path, entry_kind, size, modified_at,
+                     fingerprint, last_seen_generation, last_seen_change_kind, is_missing
+                 ) VALUES ('fe-existing-add', 'sc-root', ?, 'FILE', 64, 1, ?, 'gen-1', 'SIDECAR', 0)",
+            )
+            .bind(&existing_add_path)
+            .bind(vec![1_u8, 2, 3])
+            .execute(database.pool())
+            .await?;
+        positives.push(NewScanManifestPositiveIndex {
+            relative_path: existing_add_path.clone(),
+            delta_kind: "ADD".to_owned(),
+            base_filesystem_entry_id: None,
+            base_fingerprint: None,
+            file: NewScanManifestIndexedFile::Sidecar(NewScanManifestSidecarEntry {
+                filesystem_entry_id: "fe-new-collision".to_owned(),
+                relative_path: existing_add_path.clone(),
+            }),
+        });
+        observations.push(sidecar_entry(existing_add_path, vec![9_u8, 9, 9]));
+
+        // Stale-fingerprint CHANGE that must not apply and must not produce a file_change_event.
+        let stale_change_path = "stale/subtitle.srt".to_owned();
+        database
+            .query(
+                "INSERT INTO filesystem_entries (
+                     id, library_root_id, relative_path, entry_kind, size, modified_at,
+                     fingerprint, last_seen_generation, last_seen_change_kind, is_missing
+                 ) VALUES ('fe-stale-change', 'sc-root', ?, 'FILE', 64, 1, ?, 'gen-1', 'SIDECAR', 0)",
+            )
+            .bind(&stale_change_path)
+            .bind(vec![10_u8, 11])
+            .execute(database.pool())
+            .await?;
+        positives.push(NewScanManifestPositiveIndex {
+            relative_path: stale_change_path.clone(),
+            delta_kind: "CHANGE".to_owned(),
+            base_filesystem_entry_id: Some("fe-stale-change".to_owned()),
+            base_fingerprint: Some(vec![99_u8, 99]),
+            file: NewScanManifestIndexedFile::Sidecar(NewScanManifestSidecarEntry {
+                filesystem_entry_id: "fe-stale-change".to_owned(),
+                relative_path: stale_change_path.clone(),
+            }),
+        });
+        observations.push(sidecar_entry(stale_change_path, vec![12_u8, 13]));
+
+        // Legacy non-file-change-only sidecar (e.g. .txt) must stay out of scan_job_file_changes.
+        let legacy_path = "legacy/notes.txt".to_owned();
+        positives.push(NewScanManifestPositiveIndex {
+            relative_path: legacy_path.clone(),
+            delta_kind: "ADD".to_owned(),
+            base_filesystem_entry_id: None,
+            base_fingerprint: None,
+            file: NewScanManifestIndexedFile::Sidecar(NewScanManifestSidecarEntry {
+                filesystem_entry_id: "fe-legacy-txt".to_owned(),
+                relative_path: legacy_path.clone(),
+            }),
+        });
+        observations.push(sidecar_entry(legacy_path.clone(), vec![7_u8]));
+
+        // Large batch of ADD file-change-only sidecars.
+        for idx in 0..add_count {
+            let ext = match idx % 3 {
+                0 => "nfo",
+                1 => "srt",
+                _ => "jpg",
+            };
+            let path = format!("batch/add-{idx:04}.{ext}");
+            positives.push(NewScanManifestPositiveIndex {
+                relative_path: path.clone(),
+                delta_kind: "ADD".to_owned(),
+                base_filesystem_entry_id: None,
+                base_fingerprint: None,
+                file: NewScanManifestIndexedFile::Sidecar(NewScanManifestSidecarEntry {
+                    filesystem_entry_id: format!("fe-add-{idx:04}"),
+                    relative_path: path.clone(),
+                }),
+            });
+            observations.push(sidecar_entry(path.clone(), vec![1_u8, (idx % 251) as u8]));
+            expected_events.push((path, "ADD".to_owned()));
+        }
+
+        // Seed existing filesystem_entries for CHANGE and REAPPEARED batches in one transaction.
+        let mut seed_tx = database.begin_scan_write_transaction().await?;
+        for idx in 0..change_count {
+            let path = format!("batch/change-{idx:04}.srt");
+            let fe_id = format!("fe-change-{idx:04}");
+            let base_fp = vec![2_u8, (idx % 251) as u8];
+            database
+                .query(
+                    "INSERT INTO filesystem_entries (
+                         id, library_root_id, relative_path, entry_kind, size, modified_at,
+                         fingerprint, last_seen_generation, last_seen_change_kind, is_missing
+                     ) VALUES (?, 'sc-root', ?, 'FILE', 64, 1, ?, 'gen-1', 'SIDECAR', 0)",
+                )
+                .bind(&fe_id)
+                .bind(&path)
+                .bind(&base_fp)
+                .execute(&mut *seed_tx)
+                .await?;
+            positives.push(NewScanManifestPositiveIndex {
+                relative_path: path.clone(),
+                delta_kind: "CHANGE".to_owned(),
+                base_filesystem_entry_id: Some(fe_id.clone()),
+                base_fingerprint: Some(base_fp),
+                file: NewScanManifestIndexedFile::Sidecar(NewScanManifestSidecarEntry {
+                    filesystem_entry_id: fe_id,
+                    relative_path: path.clone(),
+                }),
+            });
+            observations.push(sidecar_entry(path.clone(), vec![3_u8, (idx % 251) as u8]));
+            expected_events.push((path, "CHANGE".to_owned()));
+        }
+        for idx in 0..reappeared_count {
+            let path = format!("batch/reappeared-{idx:04}.nfo");
+            let fe_id = format!("fe-reappeared-{idx:04}");
+            database
+                .query(
+                    "INSERT INTO filesystem_entries (
+                         id, library_root_id, relative_path, entry_kind, size, modified_at,
+                         fingerprint, last_seen_generation, last_seen_change_kind, is_missing
+                     ) VALUES (?, 'sc-root', ?, 'FILE', 64, 1, NULL, 'gen-1', 'SIDECAR', 1)",
+                )
+                .bind(&fe_id)
+                .bind(&path)
+                .execute(&mut *seed_tx)
+                .await?;
+            positives.push(NewScanManifestPositiveIndex {
+                relative_path: path.clone(),
+                delta_kind: "REAPPEARED".to_owned(),
+                base_filesystem_entry_id: Some(fe_id.clone()),
+                base_fingerprint: None,
+                file: NewScanManifestIndexedFile::Sidecar(NewScanManifestSidecarEntry {
+                    filesystem_entry_id: fe_id,
+                    relative_path: path.clone(),
+                }),
+            });
+            observations.push(sidecar_entry(path.clone(), vec![5_u8, (idx % 251) as u8]));
+            expected_events.push((path, "ADD".to_owned()));
+        }
+        seed_tx.commit().await?;
+
+        let positive_refs = positives.iter().collect::<Vec<_>>();
+        let observation_refs = observations.iter().collect::<Vec<_>>();
+        let mut tx = database.begin_scan_write_transaction().await?;
+        let result = database
+            .apply_scan_manifest_discovery_positive_indexes_in_transaction(
+                &mut tx,
+                ManifestDiscoveryPositiveIndexCommit {
+                    job_id: "sc-job",
+                    library_id: "sc-lib",
+                    library_root_id: "sc-root",
+                    generation: "gen-2",
+                    positives: &positive_refs,
+                    observations: &observation_refs,
+                },
+            )
+            .await?;
+        tx.commit().await?;
+
+        assert_eq!(result.add_count, i64::try_from(add_count + 1)?);
+        assert_eq!(result.change_count, i64::try_from(change_count)?);
+        assert_eq!(result.reappeared_count, i64::try_from(reappeared_count)?);
+        assert_eq!(
+            result.applied_count,
+            i64::try_from(add_count + change_count + reappeared_count + 1)?
+        );
+        assert_eq!(
+            result.local_metadata_refs,
+            vec![(legacy_path.as_str(), "fe-legacy-txt")]
+        );
+
+        let actual_events: Vec<(String, String)> = database
+            .query_as(
+                "SELECT relative_path, change_kind
+                 FROM scan_job_file_changes
+                 WHERE job_id = 'sc-job'
+                 ORDER BY relative_path",
+            )
+            .fetch_all(database.pool())
+            .await?;
+        expected_events.sort_unstable();
+        assert_eq!(actual_events, expected_events);
+        Ok(())
     }
 }

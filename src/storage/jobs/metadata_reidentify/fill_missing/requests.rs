@@ -119,7 +119,7 @@ impl Database {
                           CASE WHEN job_items.status = 'RUNNING' THEN 0 ELSE 1 END,
                           jobs.created_at, jobs.id{lock_clause}"
             );
-            let mut statement = self.query(sqlx::AssertSqlSafe(query));
+            let mut statement = self.query_dynamic(sqlx::AssertSqlSafe(query));
             for request in batch {
                 statement = statement.bind(&request.item_id);
             }
@@ -314,7 +314,7 @@ impl Database {
                    AND status = 'FAILED' AND error = 'SCRAPER_UNAVAILABLE'
                    AND (job_id, item_id) IN ({values})"
             );
-            let mut statement = self.query(sqlx::AssertSqlSafe(query));
+            let mut statement = self.query_dynamic(sqlx::AssertSqlSafe(query));
             for (job_id, item_id) in batch {
                 statement = statement.bind(job_id).bind(item_id);
             }
@@ -349,7 +349,7 @@ impl Database {
                      WHERE job_id = ? AND status IN ('PENDING', 'RUNNING', 'COMPLETED')
                        AND item_id IN ({placeholders})"
                 );
-                let mut statement = self.query(sqlx::AssertSqlSafe(query));
+                let mut statement = self.query_dynamic(sqlx::AssertSqlSafe(query));
                 for request in batch {
                     statement = statement
                         .bind(&request.item_id)

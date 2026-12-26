@@ -12,6 +12,7 @@ use super::Config;
 
 const DATABASE_CONFIG_FILE: &str = "database.json";
 const DATABASE_SELECTION_MARKER_FILE: &str = ".database-selection-required";
+const POSTGRES_STATEMENT_CACHE_CAPACITY: usize = 512;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
@@ -131,7 +132,10 @@ impl DatabaseConfiguration {
         url.set_password(Some(&connection.password))
             .map_err(|_| DatabaseConfigurationError::Invalid("PostgreSQL 密码无效".to_owned()))?;
         url.set_path(&format!("/{}", connection.database));
-        url.set_query(Some(&format!("sslmode={}", connection.ssl_mode)));
+        url.set_query(Some(&format!(
+            "sslmode={}&statement-cache-capacity={POSTGRES_STATEMENT_CACHE_CAPACITY}",
+            connection.ssl_mode
+        )));
         Ok(Some(url.to_string()))
     }
 }
@@ -471,11 +475,14 @@ impl std::error::Error for DatabaseConfigurationError {
 mod tests {
     #[cfg(unix)]
     use std::path::Path;
+    use std::str::FromStr;
 
+    use sqlx::ConnectOptions;
     use tempfile::tempdir;
 
     use super::{
-        INJECTED_FAILURE, InjectedFailure, prepare_private_config_directory,
+        DatabaseConfiguration, INJECTED_FAILURE, InjectedFailure,
+        POSTGRES_STATEMENT_CACHE_CAPACITY, PostgresConnection, prepare_private_config_directory,
         write_private_file_atomically,
     };
 
@@ -626,6 +633,58 @@ mod tests {
         prepare_private_config_directory(&config_dir)?;
 
         assert_eq!(permissions(&config_dir)?, 0o755);
+        Ok(())
+    }
+
+    #[test]
+    fn postgres_url_sets_ssl_mode_and_statement_cache_capacity()
+    -> Result<(), Box<dyn std::error::Error>> {
+        assert_eq!(DatabaseConfiguration::Sqlite.postgres_url()?, None);
+
+        let configuration = DatabaseConfiguration::Postgres(PostgresConnection {
+            host: "db.internal".to_owned(),
+            port: 5432,
+            database: "lux".to_owned(),
+            username: "lux_user".to_owned(),
+            password: "secret".to_owned(),
+            ssl_mode: "require".to_owned(),
+        });
+        let raw_url = configuration
+            .postgres_url()?
+            .ok_or("expected PostgreSQL URL")?;
+        let parsed_url = url::Url::parse(&raw_url)?;
+        let query_pairs = parsed_url
+            .query_pairs()
+            .map(|(k, v)| (k.into_owned(), v.into_owned()))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            query_pairs,
+            vec![
+                ("sslmode".to_owned(), "require".to_owned()),
+                (
+                    "statement-cache-capacity".to_owned(),
+                    POSTGRES_STATEMENT_CACHE_CAPACITY.to_string(),
+                ),
+            ]
+        );
+
+        let pg_options = sqlx::postgres::PgConnectOptions::from_str(&raw_url)?;
+        let normalized_url = pg_options.to_url_lossy();
+        let parsed_pairs = normalized_url
+            .query_pairs()
+            .map(|(k, v)| (k.into_owned(), v.into_owned()))
+            .collect::<Vec<_>>();
+        assert!(
+            parsed_pairs.contains(&(
+                "statement-cache-capacity".to_owned(),
+                POSTGRES_STATEMENT_CACHE_CAPACITY.to_string(),
+            )),
+            "sqlx PgConnectOptions must retain statement-cache-capacity=512: {parsed_pairs:?}"
+        );
+        assert!(
+            parsed_pairs.contains(&("sslmode".to_owned(), "require".to_owned())),
+            "sqlx PgConnectOptions must retain sslmode: {parsed_pairs:?}"
+        );
         Ok(())
     }
 

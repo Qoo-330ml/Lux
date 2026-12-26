@@ -321,15 +321,25 @@ impl Database {
         }
 
         let library_placeholders = sql_placeholders(library_ids.len());
-        let favorite_filter = is_favorite.map_or(String::new(), |_| {
-            " AND COALESCE(
-                (SELECT state_filter.is_favorite
-                 FROM user_item_state state_filter
-                 WHERE state_filter.user_id = ? AND state_filter.item_id = mi.id),
-                0
-            ) = ?"
-                .to_owned()
-        });
+        let favorite_filter = match is_favorite {
+            Some(true) => {
+                " AND mi.id IN (
+                    SELECT state_filter.item_id
+                    FROM user_item_state state_filter
+                    WHERE state_filter.user_id = ? AND state_filter.is_favorite = ?
+                )"
+            }
+            Some(false) => {
+                " AND NOT EXISTS (
+                    SELECT 1
+                    FROM user_item_state state_filter
+                    WHERE state_filter.user_id = ?
+                      AND state_filter.item_id = mi.id
+                      AND state_filter.is_favorite = ?
+                )"
+            }
+            None => "",
+        };
         let mut content_restriction_predicate = String::new();
         let mut content_restriction_binds = Vec::new();
         append_content_restriction_predicate(
@@ -397,8 +407,8 @@ impl Database {
             statement = statement.bind(library_id);
         }
         statement = bind_catalog_values(statement, visible_collection_content_binds);
-        if let Some(is_favorite) = is_favorite {
-            statement = statement.bind(user_id).bind(database_flag(is_favorite));
+        if is_favorite.is_some() {
+            statement = statement.bind(user_id).bind(1_i64);
         }
         statement
             .fetch_one(&self.pool)
@@ -414,15 +424,25 @@ impl Database {
         is_favorite: Option<bool>,
         content_restrictions: Option<&UserContentRestrictions>,
     ) -> Result<i64, StorageError> {
-        let favorite_filter = is_favorite.map_or(String::new(), |_| {
-            " AND COALESCE(
-                (SELECT state_filter.is_favorite
-                 FROM user_item_state state_filter
-                 WHERE state_filter.user_id = ? AND state_filter.item_id = collection_item.id),
-                0
-            ) = ?"
-                .to_owned()
-        });
+        let favorite_filter = match is_favorite {
+            Some(true) => {
+                " AND collection_item.id IN (
+                    SELECT state_filter.item_id
+                    FROM user_item_state state_filter
+                    WHERE state_filter.user_id = ? AND state_filter.is_favorite = ?
+                )"
+            }
+            Some(false) => {
+                " AND NOT EXISTS (
+                    SELECT 1
+                    FROM user_item_state state_filter
+                    WHERE state_filter.user_id = ?
+                      AND state_filter.item_id = collection_item.id
+                      AND state_filter.is_favorite = ?
+                )"
+            }
+            None => "",
+        };
         let library_access_filter = user_library_access_filter("source_item.library_id", true);
         let mut content_restriction_predicate = String::new();
         let mut content_restriction_binds = Vec::new();
@@ -463,8 +483,8 @@ impl Database {
             .bind(database_flag(is_admin))
             .bind(user_id);
         statement = bind_catalog_values(statement, content_restriction_binds.iter().copied());
-        if let Some(is_favorite) = is_favorite {
-            statement = statement.bind(user_id).bind(database_flag(is_favorite));
+        if is_favorite.is_some() {
+            statement = statement.bind(user_id).bind(1_i64);
         }
         statement
             .fetch_one(&self.pool)
@@ -493,7 +513,8 @@ impl Database {
                     (SELECT COUNT(*) FROM users WHERE is_disabled = 0) AS user_count
                  FROM media_items mi
                  JOIN libraries l ON l.id = mi.library_id AND l.is_enabled = 1
-                 WHERE mi.removed_at IS NULL",
+                 WHERE mi.removed_at IS NULL
+                   AND mi.item_type IN ('MOVIE', 'SERIES')",
             )
             .fetch_one(&self.pool)
             .await
@@ -1835,6 +1856,241 @@ mod thumbnail_scraper_retry_tests {
             _ = identity.as_mut() => panic!("thumbnail retry claim must not wake identity outbox"),
             _ = tokio::time::sleep(Duration::from_millis(80)) => {}
         }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod catalog_counts_and_dashboard_tests {
+    use super::*;
+    use crate::storage::test_database;
+
+    #[tokio::test]
+    async fn favorite_filters_in_item_and_collection_counts_match_true_zero_and_missing_rows()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (_temp, database) = test_database().await?;
+        database
+            .insert_user("fav-user", "fav-user", "Fav User", "hash", false, true)
+            .await?;
+        database
+            .insert_user(
+                "other-user",
+                "other-user",
+                "Other User",
+                "hash",
+                false,
+                true,
+            )
+            .await?;
+        database
+            .query(
+                "INSERT OR IGNORE INTO libraries (id, name, kind)
+                 VALUES (?, 'Global', 'MOVIE')",
+            )
+            .bind(GLOBAL_COLLECTION_LIBRARY_ID)
+            .execute(database.pool())
+            .await?;
+        database
+            .query("INSERT INTO libraries (id, name, kind) VALUES ('fav-lib', 'Movies', 'MOVIE')")
+            .execute(database.pool())
+            .await?;
+        database
+            .query(
+                "INSERT INTO media_items (
+                     id, library_id, item_type, title, sort_title,
+                     identification_status, has_available_source
+                 ) VALUES
+                     ('fav-m1', 'fav-lib', 'MOVIE', 'Movie 1', 'movie 1', 'LOCAL_CONFIRMED', 1),
+                     ('fav-m2', 'fav-lib', 'MOVIE', 'Movie 2', 'movie 2', 'LOCAL_CONFIRMED', 1),
+                     ('fav-m3', 'fav-lib', 'MOVIE', 'Movie 3', 'movie 3', 'LOCAL_CONFIRMED', 1),
+                     ('fav-box-1', ?, 'BOX_SET', 'Box 1', 'box 1', 'LOCAL_CONFIRMED', 1),
+                     ('fav-box-2', ?, 'BOX_SET', 'Box 2', 'box 2', 'LOCAL_CONFIRMED', 1),
+                     ('fav-box-3', ?, 'BOX_SET', 'Box 3', 'box 3', 'LOCAL_CONFIRMED', 1)",
+            )
+            .bind(GLOBAL_COLLECTION_LIBRARY_ID)
+            .bind(GLOBAL_COLLECTION_LIBRARY_ID)
+            .bind(GLOBAL_COLLECTION_LIBRARY_ID)
+            .execute(database.pool())
+            .await?;
+        database
+            .query(
+                "INSERT INTO collections (id, item_id, library_id, provider, provider_id, title)
+                 VALUES
+                     ('fav-coll-1', 'fav-box-1', ?, 'tmdb', '1', 'Box 1'),
+                     ('fav-coll-2', 'fav-box-2', ?, 'tmdb', '2', 'Box 2'),
+                     ('fav-coll-3', 'fav-box-3', ?, 'tmdb', '3', 'Box 3')",
+            )
+            .bind(GLOBAL_COLLECTION_LIBRARY_ID)
+            .bind(GLOBAL_COLLECTION_LIBRARY_ID)
+            .bind(GLOBAL_COLLECTION_LIBRARY_ID)
+            .execute(database.pool())
+            .await?;
+        database
+            .query(
+                "INSERT INTO collection_items (collection_id, item_id, sort_order) VALUES
+                     ('fav-coll-1', 'fav-m1', 0),
+                     ('fav-coll-2', 'fav-m2', 0),
+                     ('fav-coll-3', 'fav-m3', 0)",
+            )
+            .execute(database.pool())
+            .await?;
+        database
+            .query(
+                "INSERT INTO collection_work_items (work_item_id, movie_provider, movie_provider_id)
+                 VALUES
+                     ('fav-m1', 'tmdb', '101'),
+                     ('fav-m2', 'tmdb', '102'),
+                     ('fav-m3', 'tmdb', '103')",
+            )
+            .execute(database.pool())
+            .await?;
+        database
+            .query(
+                "INSERT INTO collection_work_sources (work_item_id, source_item_id, sort_order)
+                 VALUES
+                     ('fav-m1', 'fav-m1', 0),
+                     ('fav-m2', 'fav-m2', 0),
+                     ('fav-m3', 'fav-m3', 0)",
+            )
+            .execute(database.pool())
+            .await?;
+        database
+            .query(
+                "INSERT INTO user_item_state (user_id, item_id, is_favorite) VALUES
+                     ('fav-user', 'fav-m1', 1),
+                     ('fav-user', 'fav-m2', 0),
+                     ('other-user', 'fav-m3', 1),
+                     ('fav-user', 'fav-box-1', 1),
+                     ('fav-user', 'fav-box-2', 0),
+                     ('other-user', 'fav-box-3', 1)",
+            )
+            .execute(database.pool())
+            .await?;
+
+        let libs = vec!["fav-lib".to_owned()];
+        let all_counts = database
+            .count_catalog_item_types(&libs, "fav-user", None, None)
+            .await?;
+        assert_eq!(all_counts.movie_count, 3);
+        let fav_counts = database
+            .count_catalog_item_types(&libs, "fav-user", Some(true), None)
+            .await?;
+        assert_eq!(fav_counts.movie_count, 1);
+        let non_fav_counts = database
+            .count_catalog_item_types(&libs, "fav-user", Some(false), None)
+            .await?;
+        assert_eq!(non_fav_counts.movie_count, 2);
+
+        assert_eq!(
+            database
+                .count_visible_global_collections_with_restrictions("fav-user", true, None, None)
+                .await?,
+            3
+        );
+        assert_eq!(
+            database
+                .count_visible_global_collections_with_restrictions(
+                    "fav-user",
+                    true,
+                    Some(true),
+                    None,
+                )
+                .await?,
+            1
+        );
+        assert_eq!(
+            database
+                .count_visible_global_collections_with_restrictions(
+                    "fav-user",
+                    true,
+                    Some(false),
+                    None,
+                )
+                .await?,
+            2
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn dashboard_stats_counts_enabled_movies_series_and_active_users_with_type_index()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (_temp, database) = test_database().await?;
+        database
+            .insert_user("dash-active", "dash-active", "Active", "hash", false, true)
+            .await?;
+        database
+            .insert_user(
+                "dash-disabled",
+                "dash-disabled",
+                "Disabled",
+                "hash",
+                false,
+                true,
+            )
+            .await?;
+        database
+            .query("UPDATE users SET is_disabled = 1 WHERE id = 'dash-disabled'")
+            .execute(database.pool())
+            .await?;
+        database
+            .query(
+                "INSERT INTO libraries (id, name, kind, is_enabled) VALUES
+                     ('dash-enabled', 'Enabled', 'MIXED', 1),
+                     ('dash-disabled-lib', 'Disabled', 'MOVIE', 0)",
+            )
+            .execute(database.pool())
+            .await?;
+        database
+            .query(
+                "INSERT INTO media_items (
+                     id, library_id, item_type, parent_id, series_id, title, sort_title,
+                     identification_status, removed_at
+                 ) VALUES
+                     ('dash-movie-1', 'dash-enabled', 'MOVIE', NULL, NULL, 'M1', 'm1', 'LOCAL_CONFIRMED', NULL),
+                     ('dash-movie-2', 'dash-enabled', 'MOVIE', NULL, NULL, 'M2', 'm2', 'LOCAL_CONFIRMED', NULL),
+                     ('dash-movie-removed', 'dash-enabled', 'MOVIE', NULL, NULL, 'MR', 'mr', 'LOCAL_CONFIRMED', 100),
+                     ('dash-movie-disabled', 'dash-disabled-lib', 'MOVIE', NULL, NULL, 'MD', 'md', 'LOCAL_CONFIRMED', NULL),
+                     ('dash-series-1', 'dash-enabled', 'SERIES', NULL, NULL, 'S1', 's1', 'LOCAL_CONFIRMED', NULL),
+                     ('dash-season-1', 'dash-enabled', 'SEASON', 'dash-series-1', 'dash-series-1', 'Se1', 'se1', 'LOCAL_CONFIRMED', NULL),
+                     ('dash-ep-1', 'dash-enabled', 'EPISODE', 'dash-season-1', 'dash-series-1', 'Ep1', 'ep1', 'LOCAL_CONFIRMED', NULL),
+                     ('dash-folder-1', 'dash-enabled', 'FOLDER', NULL, NULL, 'F1', 'f1', 'LOCAL_CONFIRMED', NULL)",
+            )
+            .execute(database.pool())
+            .await?;
+
+        let stats = database.dashboard_stats().await?;
+        assert_eq!(
+            stats,
+            DashboardStats {
+                movie_count: 2,
+                series_count: 1,
+                user_count: 1,
+            }
+        );
+
+        let plan = database
+            .query(
+                "EXPLAIN QUERY PLAN
+                 SELECT
+                    COUNT(CASE WHEN mi.item_type = 'MOVIE' THEN 1 END) AS movie_count,
+                    COUNT(CASE WHEN mi.item_type = 'SERIES' THEN 1 END) AS series_count,
+                    (SELECT COUNT(*) FROM users WHERE is_disabled = 0) AS user_count
+                 FROM media_items mi
+                 JOIN libraries l ON l.id = mi.library_id AND l.is_enabled = 1
+                 WHERE mi.removed_at IS NULL
+                   AND mi.item_type IN ('MOVIE', 'SERIES')",
+            )
+            .fetch_all(database.pool())
+            .await?
+            .into_iter()
+            .map(|row| row.get::<String, _>("detail"))
+            .collect::<Vec<_>>();
+        assert!(
+            plan.iter()
+                .any(|detail| detail.contains("SEARCH mi USING") && detail.contains("item_type=?")),
+            "dashboard_stats query did not use an item_type index search on media_items: {plan:?}"
+        );
         Ok(())
     }
 }

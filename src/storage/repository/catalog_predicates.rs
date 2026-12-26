@@ -262,16 +262,27 @@ pub(in crate::storage::repository) fn catalog_filter_where_clause<'a>(
         binds.extend(keys.iter().map(|key| CatalogBind::Text(key.as_str())));
     }
     if let Some(is_played) = is_played {
-        where_clause.push_str(
-            " AND COALESCE(
-                (SELECT state_filter.is_played
-                 FROM user_item_state state_filter
-                 WHERE state_filter.user_id = ? AND state_filter.item_id = mi.id),
-                0
-            ) = ?",
-        );
+        if is_played {
+            where_clause.push_str(
+                " AND mi.id IN (
+                    SELECT state_filter.item_id
+                    FROM user_item_state state_filter
+                    WHERE state_filter.user_id = ? AND state_filter.is_played = ?
+                )",
+            );
+        } else {
+            where_clause.push_str(
+                " AND NOT EXISTS (
+                    SELECT 1
+                    FROM user_item_state state_filter
+                    WHERE state_filter.user_id = ?
+                      AND state_filter.item_id = mi.id
+                      AND state_filter.is_played = ?
+                )",
+            );
+        }
         binds.push(CatalogBind::Text(user_id));
-        binds.push(CatalogBind::Integer(i64::from(is_played)));
+        binds.push(CatalogBind::Integer(1));
     }
     if let Some(is_favorite) = is_favorite {
         if is_favorite {
@@ -284,16 +295,17 @@ pub(in crate::storage::repository) fn catalog_filter_where_clause<'a>(
             );
         } else {
             where_clause.push_str(
-                " AND COALESCE(
-                    (SELECT state_filter.is_favorite
-                     FROM user_item_state state_filter
-                     WHERE state_filter.user_id = ? AND state_filter.item_id = mi.id),
-                    0
-                ) = ?",
+                " AND NOT EXISTS (
+                    SELECT 1
+                    FROM user_item_state state_filter
+                    WHERE state_filter.user_id = ?
+                      AND state_filter.item_id = mi.id
+                      AND state_filter.is_favorite = ?
+                )",
             );
         }
         binds.push(CatalogBind::Text(user_id));
-        binds.push(CatalogBind::Integer(i64::from(is_favorite)));
+        binds.push(CatalogBind::Integer(1));
     }
     if let Some(resume) = is_resumable {
         // Same decision as `Items/Resume`, expressed as a correlated existence check so the list
@@ -711,8 +723,12 @@ pub(in crate::storage) fn sql_placeholders(count: usize) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::CATALOG_VISIBLE_PREDICATE;
+    use super::{
+        CATALOG_VISIBLE_PREDICATE, CatalogBind, CatalogFilterQuery, CatalogSort,
+        bind_catalog_values, catalog_filter_where_clause,
+    };
     use crate::storage::test_database;
+    use sqlx::Row;
 
     #[test]
     fn catalog_visible_predicate_splits_child_exists_and_guards_collection_items() {
@@ -810,6 +826,170 @@ mod tests {
                 "vis-series-ok",
             ]
         );
+        Ok(())
+    }
+
+    fn user_state_filter_query<'a>(
+        library_ids: &'a [String],
+        user_id: &'a str,
+        is_played: Option<bool>,
+        is_favorite: Option<bool>,
+    ) -> CatalogFilterQuery<'a> {
+        CatalogFilterQuery {
+            library_ids,
+            user_id,
+            item_types: &[],
+            excluded_item_types: &[],
+            item_ids: None,
+            person_id: None,
+            media_source_ids: None,
+            provider_id_equals: None,
+            years: &[],
+            genre_keys: &[],
+            studio_keys: &[],
+            is_played,
+            is_favorite,
+            is_resumable: None,
+            min_date_last_saved: None,
+            metadata_pending: false,
+            parent_id_scope: None,
+            content_restrictions: None,
+            sort_by: CatalogSort::DateCreated,
+            descending: true,
+            offset: 0,
+            limit: 50,
+            include_total: true,
+        }
+    }
+
+    #[test]
+    fn is_played_and_is_favorite_use_semi_join_and_not_exists_without_coalesce() {
+        let library_ids = vec!["lib-1".to_owned()];
+
+        for (is_played, is_favorite, expected_fragment) in [
+            (Some(true), None, "mi.id IN ("),
+            (Some(false), None, "AND NOT EXISTS ("),
+            (None, Some(true), "mi.id IN ("),
+            (None, Some(false), "AND NOT EXISTS ("),
+        ] {
+            let filter = user_state_filter_query(&library_ids, "user-1", is_played, is_favorite);
+            let (where_clause, binds) = catalog_filter_where_clause(&filter);
+            assert!(
+                where_clause.contains(expected_fragment),
+                "expected {expected_fragment:?} in {where_clause}"
+            );
+            assert!(
+                !where_clause.contains("COALESCE("),
+                "user state filter must not use scalar COALESCE subquery: {where_clause}"
+            );
+            assert_eq!(binds.len(), 3);
+            assert!(matches!(binds[1], CatalogBind::Text("user-1")));
+            assert!(matches!(binds[2], CatalogBind::Integer(1)));
+        }
+    }
+
+    #[tokio::test]
+    async fn is_played_and_is_favorite_predicates_match_true_zero_and_missing_state_rows()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (_temp, database) = test_database().await?;
+        database
+            .insert_user(
+                "state-user",
+                "state-user",
+                "State User",
+                "hash",
+                false,
+                true,
+            )
+            .await?;
+        database
+            .insert_user(
+                "other-user",
+                "other-user",
+                "Other User",
+                "hash",
+                false,
+                true,
+            )
+            .await?;
+        database
+            .query("INSERT INTO libraries (id, name, kind) VALUES ('state-lib', 'Movies', 'MOVIE')")
+            .execute(database.pool())
+            .await?;
+        database
+            .query(
+                "INSERT INTO media_items (
+                     id, library_id, item_type, title, sort_title,
+                     identification_status, has_available_source
+                 ) VALUES
+                     ('m-both', 'state-lib', 'MOVIE', 'Both', 'both', 'LOCAL_CONFIRMED', 1),
+                     ('m-played', 'state-lib', 'MOVIE', 'Played', 'played', 'LOCAL_CONFIRMED', 1),
+                     ('m-fav', 'state-lib', 'MOVIE', 'Fav', 'fav', 'LOCAL_CONFIRMED', 1),
+                     ('m-zero', 'state-lib', 'MOVIE', 'Zero', 'zero', 'LOCAL_CONFIRMED', 1),
+                     ('m-missing', 'state-lib', 'MOVIE', 'Missing', 'missing', 'LOCAL_CONFIRMED', 1)",
+            )
+            .execute(database.pool())
+            .await?;
+        database
+            .query(
+                "INSERT INTO user_item_state (user_id, item_id, is_played, is_favorite) VALUES
+                     ('state-user', 'm-both', 1, 1),
+                     ('state-user', 'm-played', 1, 0),
+                     ('state-user', 'm-fav', 0, 1),
+                     ('state-user', 'm-zero', 0, 0),
+                     ('other-user', 'm-missing', 1, 1)",
+            )
+            .execute(database.pool())
+            .await?;
+
+        let library_ids = vec!["state-lib".to_owned()];
+        for (is_played, is_favorite, expected) in [
+            (Some(true), None, vec!["m-both", "m-played"]),
+            (Some(false), None, vec!["m-fav", "m-missing", "m-zero"]),
+            (None, Some(true), vec!["m-both", "m-fav"]),
+            (None, Some(false), vec!["m-missing", "m-played", "m-zero"]),
+            (Some(true), Some(true), vec!["m-both"]),
+            (Some(false), Some(false), vec!["m-missing", "m-zero"]),
+        ] {
+            let filter =
+                user_state_filter_query(&library_ids, "state-user", is_played, is_favorite);
+            let (where_clause, binds) = catalog_filter_where_clause(&filter);
+            let sql = format!("SELECT mi.id FROM media_items mi {where_clause} ORDER BY mi.id");
+            let statement = bind_catalog_values(
+                database.query_scalar_dynamic::<String>(sqlx::AssertSqlSafe(sql)),
+                binds,
+            );
+            let actual = statement.fetch_all(database.pool()).await?;
+            assert_eq!(
+                actual, expected,
+                "mismatch for is_played={is_played:?}, is_favorite={is_favorite:?}"
+            );
+        }
+
+        // Verify the played semi-join uses the played index in SQLite.
+        let played_filter = user_state_filter_query(&library_ids, "state-user", Some(true), None);
+        let (where_clause, binds) = catalog_filter_where_clause(&played_filter);
+        let explain_sql = format!(
+            "EXPLAIN QUERY PLAN
+             SELECT COUNT(*) FROM media_items mi
+             JOIN libraries l ON l.id = mi.library_id AND l.is_enabled = 1
+             {where_clause}"
+        );
+        let plan = bind_catalog_values(
+            database.query_dynamic(sqlx::AssertSqlSafe(explain_sql)),
+            binds,
+        )
+        .fetch_all(database.pool())
+        .await?
+        .into_iter()
+        .map(|row| row.get::<String, _>("detail"))
+        .collect::<Vec<_>>();
+        assert!(
+            plan.iter()
+                .any(|detail| detail.contains("idx_user_item_state_next_up")),
+            "played query did not use idx_user_item_state_next_up: {plan:?}"
+        );
+
         Ok(())
     }
 }

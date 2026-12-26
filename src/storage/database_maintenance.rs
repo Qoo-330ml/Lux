@@ -81,6 +81,16 @@ const QUERY_STATISTICS_EXTENSION_TIMEOUT: Duration = Duration::from_secs(10);
 const SQLITE_VACUUM_TIMEOUT_ENV: &str = "LUX_SQLITE_VACUUM_TIMEOUT_SECONDS";
 const DEFAULT_SQLITE_VACUUM_TIMEOUT_SECONDS: u64 = 120;
 
+const POSTGRES_MAINTENANCE_CANDIDATES_SQL: &str = "SELECT relname::TEXT AS table_name,
+                        n_live_tup::BIGINT AS live_tuples,
+                        n_dead_tup::BIGINT AS dead_tuples,
+                        (autoanalyze_count + analyze_count)::BIGINT AS analyze_count,
+                        (autovacuum_count + vacuum_count)::BIGINT AS vacuum_count
+                 FROM pg_stat_user_tables
+                 WHERE n_dead_tup > 0
+                 ORDER BY n_dead_tup DESC
+                 LIMIT 100";
+
 static MAINTENANCE_RUNNING: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
@@ -350,17 +360,7 @@ impl Database {
         &self,
     ) -> Result<Vec<MaintenanceCandidate>, StorageError> {
         let rows = self
-            .query(
-                "SELECT relname::TEXT AS table_name,
-                        n_live_tup::BIGINT AS live_tuples,
-                        n_dead_tup::BIGINT AS dead_tuples,
-                        autoanalyze_count::BIGINT AS analyze_count,
-                        autovacuum_count::BIGINT AS vacuum_count
-                 FROM pg_stat_user_tables
-                 WHERE n_dead_tup > 0
-                 ORDER BY n_dead_tup DESC
-                 LIMIT 100",
-            )
+            .query(POSTGRES_MAINTENANCE_CANDIDATES_SQL)
             .fetch_all(&self.pool)
             .await
             .map_err(self.sqlx_err())?;
@@ -797,6 +797,9 @@ pub enum SqliteStatisticsRefresh {
 /// `ANALYZE` reads every indexed row. A library that needs much longer than this is better served
 /// by a partial sample than by holding the write lock for minutes.
 const SQLITE_ANALYZE_TIMEOUT: Duration = Duration::from_secs(120);
+/// `PRAGMA optimize` is bounded by `analysis_limit` on each connection, yet a busy writer or a
+/// large index check must still yield promptly instead of stalling the statistics worker.
+const SQLITE_OPTIMIZE_TIMEOUT: Duration = Duration::from_secs(10);
 /// Statistics refresh cadence. `PRAGMA optimize` is usually a no-op, so this stays cheap enough
 /// to run far more often than the daily maintenance round that reclaims space.
 const STATISTICS_REFRESH_INTERVAL: Duration = Duration::from_secs(900);
@@ -845,11 +848,27 @@ impl Database {
             self.analyze_catalog().await?;
             return Ok(SqliteStatisticsRefresh::Analyzed);
         }
-        self.query("PRAGMA optimize")
-            .execute(&self.pool)
-            .await
-            .map_err(self.sqlx_err())?;
+        self.run_sqlite_optimize_with_timeout(SQLITE_OPTIMIZE_TIMEOUT)
+            .await?;
         Ok(SqliteStatisticsRefresh::Optimized)
+    }
+
+    async fn run_sqlite_optimize_with_timeout(
+        &self,
+        timeout: Duration,
+    ) -> Result<bool, StorageError> {
+        match tokio::time::timeout(timeout, self.query("PRAGMA optimize").execute(&self.pool)).await
+        {
+            Ok(Ok(_)) => Ok(true),
+            Ok(Err(source)) => Err(self.storage_error(source)),
+            Err(_) => {
+                tracing::warn!(
+                    timeout_ms = u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX),
+                    "sqlite PRAGMA optimize timed out; continuing with existing statistics"
+                );
+                Ok(false)
+            }
+        }
     }
 
     /// Re-describes the catalog after a bulk change such as a completed scan or import.
@@ -1660,6 +1679,48 @@ mod tests {
         assert_eq!(
             observed, expected,
             "analyze_catalog must restore the acquired connection's analysis_limit without leaking 0 or 1000"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn postgres_maintenance_candidates_sql_counts_manual_and_auto_analyze_and_vacuum() {
+        assert!(
+            POSTGRES_MAINTENANCE_CANDIDATES_SQL
+                .contains("(autoanalyze_count + analyze_count)::BIGINT AS analyze_count"),
+            "candidate query must include manual analyze_count: {POSTGRES_MAINTENANCE_CANDIDATES_SQL}"
+        );
+        assert!(
+            POSTGRES_MAINTENANCE_CANDIDATES_SQL
+                .contains("(autovacuum_count + vacuum_count)::BIGINT AS vacuum_count"),
+            "candidate query must include manual vacuum_count: {POSTGRES_MAINTENANCE_CANDIDATES_SQL}"
+        );
+    }
+
+    #[tokio::test]
+    async fn sqlite_optimize_respects_timeout_when_pool_is_exhausted()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (_dir, db) = crate::storage::test_database().await?;
+        assert!(
+            db.run_sqlite_optimize_with_timeout(SQLITE_OPTIMIZE_TIMEOUT)
+                .await?,
+            "PRAGMA optimize should complete on an idle pool"
+        );
+
+        let pool_capacity = usize::try_from(db.pool_max_connections)?;
+        let mut held = Vec::with_capacity(pool_capacity);
+        for _ in 0..pool_capacity {
+            held.push(db.pool().acquire().await?);
+        }
+
+        let completed = db
+            .run_sqlite_optimize_with_timeout(Duration::from_millis(20))
+            .await?;
+        drop(held);
+
+        assert!(
+            !completed,
+            "PRAGMA optimize must time out cleanly rather than hanging when the pool is saturated"
         );
         Ok(())
     }

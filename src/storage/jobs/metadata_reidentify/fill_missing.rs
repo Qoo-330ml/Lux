@@ -241,7 +241,7 @@ impl Database {
             .await?;
         let placeholders = crate::storage::repository::sql_placeholders(item_ids.len());
         let mut statement = self
-            .query(sqlx::AssertSqlSafe(format!(
+            .query_dynamic(sqlx::AssertSqlSafe(format!(
                 "SELECT jobs.id, job_items.item_id
              FROM metadata_reidentify_job_items job_items
              JOIN metadata_reidentify_jobs jobs ON jobs.id = job_items.job_id
@@ -326,7 +326,7 @@ impl Database {
                   request_capabilities_json, automatic_retry_count)
              VALUES {values}"
         );
-        let mut statement = self.query(sqlx::AssertSqlSafe(query));
+        let mut statement = self.query_dynamic(sqlx::AssertSqlSafe(query));
         for request in requests {
             statement = statement
                 .bind(job_id)

@@ -463,9 +463,19 @@ fn sqlite_after_connect_sql(synchronous: SqliteSynchronous) -> String {
          PRAGMA synchronous = {}; PRAGMA busy_timeout = 5000;
          PRAGMA journal_size_limit = 67108864;
          PRAGMA cache_size = -16384; PRAGMA temp_store = MEMORY;
-         PRAGMA mmap_size = 268435456;",
+         PRAGMA mmap_size = 268435456; PRAGMA analysis_limit = 1000;",
         synchronous.pragma_name()
     )
+}
+
+fn postgres_after_connect_sql() -> &'static str {
+    "SET TIME ZONE 'UTC';
+     SET application_name = 'lux';
+     SET idle_in_transaction_session_timeout = '60s';
+     SET work_mem = '16MB';
+     SET jit = off;
+     SET max_parallel_workers_per_gather = 1;
+     SET statement_timeout = '1800s'"
 }
 
 /// SQLite only honors `auto_vacuum` when it is set before the first table exists, so
@@ -507,6 +517,9 @@ const WAL_TRUNCATE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs
 const WRITE_LOCK_WAIT_LOG_THRESHOLD: Duration = Duration::from_secs(1);
 const DATABASE_POOL_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(600);
 const DATABASE_POOL_MAX_LIFETIME: std::time::Duration = std::time::Duration::from_secs(1800);
+/// Idle PostgreSQL connections older than this are pinged before checkout so half-closed sockets
+/// behind firewalls or server restarts are recycled without paying a ping on every hot acquire.
+const POSTGRES_BEFORE_ACQUIRE_PING_IDLE_THRESHOLD: Duration = Duration::from_secs(30);
 
 /// Acquires one of the process-wide write locks, reporting a wait that stops being negligible.
 ///
@@ -619,6 +632,26 @@ fn database_pool_options(max_connections: u32) -> AnyPoolOptions {
         .acquire_timeout(DATABASE_POOL_ACQUIRE_TIMEOUT)
         .idle_timeout(Some(DATABASE_POOL_IDLE_TIMEOUT))
         .max_lifetime(Some(DATABASE_POOL_MAX_LIFETIME))
+        .test_before_acquire(false)
+}
+
+fn database_pool_options_for_backend(
+    backend: DatabaseBackend,
+    max_connections: u32,
+) -> AnyPoolOptions {
+    let options = database_pool_options(max_connections);
+    if is_postgres_backend(backend) {
+        options.before_acquire(|connection, meta| {
+            Box::pin(async move {
+                if meta.idle_for > POSTGRES_BEFORE_ACQUIRE_PING_IDLE_THRESHOLD {
+                    sqlx::Connection::ping(connection).await?;
+                }
+                Ok(true)
+            })
+        })
+    } else {
+        options
+    }
 }
 
 fn resolve_database_pool_max_connections(
@@ -834,15 +867,9 @@ impl Database {
             );
             sqlite_after_connect_sql(sqlite_synchronous)
         } else {
-            "SET TIME ZONE 'UTC';
-                 SET idle_in_transaction_session_timeout = '60s';
-                 SET work_mem = '16MB';
-                 SET jit = off;
-                 SET max_parallel_workers_per_gather = 1;
-                 SET statement_timeout = '1800s'"
-                .to_owned()
+            postgres_after_connect_sql().to_owned()
         };
-        let pool = database_pool_options(pool_max_connections)
+        let pool = database_pool_options_for_backend(backend, pool_max_connections)
             .after_connect(move |connection, _| {
                 // The only interpolated value is the pragma keyword from `SqliteSynchronous`.
                 let after_connect_sql = after_connect_sql.clone();
@@ -854,9 +881,6 @@ impl Database {
                     connection
                         .execute(sqlx::raw_sql(sqlx::AssertSqlSafe(after_connect_sql)))
                         .await?;
-                    if is_postgres_backend(backend) {
-                        connection.execute("SET application_name = 'lux'").await?;
-                    }
                     Ok(())
                 })
             })
@@ -1169,11 +1193,14 @@ impl Database {
                 path: PathBuf::from("external PostgreSQL"),
                 source,
             })?;
-        let pool = database_pool_options(1)
+        let pool = database_pool_options_for_backend(configuration.backend(), 1)
             .after_connect(|connection, _| {
                 Box::pin(async move {
-                    connection.execute("SET TIME ZONE 'UTC'").await?;
-                    connection.execute("SET application_name = 'lux'").await?;
+                    connection
+                        .execute(sqlx::raw_sql(
+                            "SET TIME ZONE 'UTC'; SET application_name = 'lux'",
+                        ))
+                        .await?;
                     Ok(())
                 })
             })
@@ -1733,5 +1760,67 @@ mod outbox_lock_tests {
         tokio::time::timeout(Duration::from_secs(1), identity)
             .await
             .expect("signalling lock must wake identity merge consumer");
+    }
+}
+
+#[cfg(test)]
+mod pool_and_session_config_tests {
+    use super::*;
+    use crate::config::PostgresConnection;
+    use crate::storage::test_database;
+
+    #[test]
+    fn pool_options_disable_unconditional_test_before_acquire() {
+        assert!(!database_pool_options(4).get_test_before_acquire());
+        assert!(
+            !database_pool_options_for_backend(DatabaseConfiguration::Sqlite.backend(), 4)
+                .get_test_before_acquire()
+        );
+        let postgres = DatabaseConfiguration::Postgres(PostgresConnection {
+            host: "127.0.0.1".to_owned(),
+            port: 5432,
+            database: "lux".to_owned(),
+            username: "lux".to_owned(),
+            password: "secret".to_owned(),
+            ssl_mode: "disable".to_owned(),
+        });
+        assert!(
+            !database_pool_options_for_backend(postgres.backend(), 4).get_test_before_acquire()
+        );
+    }
+
+    #[test]
+    fn postgres_after_connect_sql_batches_application_name_with_session_settings() {
+        let sql = postgres_after_connect_sql();
+        for expected in [
+            "SET TIME ZONE 'UTC';",
+            "SET application_name = 'lux';",
+            "SET idle_in_transaction_session_timeout = '60s';",
+            "SET work_mem = '16MB';",
+            "SET jit = off;",
+            "SET max_parallel_workers_per_gather = 1;",
+            "SET statement_timeout = '1800s'",
+        ] {
+            assert!(
+                sql.contains(expected),
+                "postgres_after_connect_sql missing {expected:?}: {sql}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn sqlite_after_connect_applies_bounded_analysis_limit()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let sql = sqlite_after_connect_sql(SqliteSynchronous::Full);
+        assert!(
+            sql.contains("PRAGMA analysis_limit = 1000;"),
+            "sqlite_after_connect_sql missing analysis_limit pragma: {sql}"
+        );
+        let (_temp, database) = test_database().await?;
+        let analysis_limit: i64 = sqlx::query_scalar("PRAGMA analysis_limit")
+            .fetch_one(database.pool())
+            .await?;
+        assert_eq!(analysis_limit, 1000);
+        Ok(())
     }
 }
