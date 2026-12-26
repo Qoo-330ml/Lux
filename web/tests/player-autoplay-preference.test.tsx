@@ -403,4 +403,51 @@ describe("LuxPlayer auto play next preference hook", () => {
     expect(readAccountSettings().autoPlayNextEpisode).toBe(false);
     expect(preferences).not.toHaveBeenCalled();
   });
+
+  it("syncs the stored per-user preference when /auth/me resolves after a cold refresh", async () => {
+    saveAccountSettings({ ...DEFAULT_ACCOUNT_SETTINGS, autoPlayNextEpisode: false }, "user-1");
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+
+    container = document.createElement("div");
+    document.body.append(container);
+    root = createRoot(container);
+    await act(async () => root?.render(
+      <QueryClientProvider client={queryClient}>
+        <Probe />
+      </QueryClientProvider>,
+    ));
+
+    const toggle = container.querySelector<HTMLButtonElement>("[data-testid='toggle']");
+    expect(toggle?.dataset.enabled).toBe("true");
+
+    await act(async () => {
+      queryClient.setQueryData(queryKeys.me, session("user-1"));
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    expect(toggle?.dataset.enabled).toBe("false");
+  });
+
+  it("preserves an explicit toggle made before /auth/me settles on cold refresh", async () => {
+    saveAccountSettings({ ...DEFAULT_ACCOUNT_SETTINGS, autoPlayNextEpisode: true }, "user-1");
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+
+    container = document.createElement("div");
+    document.body.append(container);
+    root = createRoot(container);
+    await act(async () => root?.render(
+      <QueryClientProvider client={queryClient}>
+        <Probe />
+      </QueryClientProvider>,
+    ));
+
+    const toggle = container.querySelector<HTMLButtonElement>("[data-testid='toggle']");
+    await act(async () => toggle?.click());
+    expect(toggle?.dataset.enabled).toBe("false");
+
+    await act(async () => {
+      queryClient.setQueryData(queryKeys.me, session("user-1"));
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    expect(toggle?.dataset.enabled).toBe("false");
+  });
 });

@@ -11,6 +11,35 @@ export const PLAYBACK_HEARTBEAT_INTERVAL_MS = 60_000;
 type VideoRef = { current: HTMLVideoElement | null };
 type SessionIdRef = { current: string | null };
 
+export type PlaybackClockSnapshot = {
+  currentTime: number;
+  duration: number | null;
+};
+
+type PlaybackClockSnapshotRef = { current: PlaybackClockSnapshot | null };
+
+export function capturePlaybackClockSnapshot(
+  video: HTMLVideoElement | null | undefined,
+): PlaybackClockSnapshot | null {
+  if (!video) return null;
+  const currentTime = Number.isFinite(video.currentTime) ? Math.max(0, video.currentTime) : 0;
+  const duration = Number.isFinite(video.duration) && video.duration >= 0 ? video.duration : null;
+  return { currentTime, duration };
+}
+
+function matchesStoppedBootstrap(
+  query: { queryKey: readonly unknown[]; state: { data?: unknown } },
+  targetSessionId: string,
+): boolean {
+  return query.queryKey[0] === "playback-bootstrap"
+    && (query.state.data as { session?: { sessionId?: string } } | undefined)?.session?.sessionId === targetSessionId;
+}
+
+export type StopActiveSessionOptions = {
+  /** Reset inactive `playback-bootstrap` entries instead of only marking them stale. */
+  resetBootstrap?: boolean;
+};
+
 export type PlaybackReporting = {
   reportPlayback: (
     state: PlaybackEventState,
@@ -19,7 +48,12 @@ export type PlaybackReporting = {
     videoOverride?: HTMLVideoElement | null,
     sessionIdOverride?: string | null,
   ) => Promise<unknown> | undefined;
-  stopActiveSession: (sessionId: string | null, keepalive?: boolean) => Promise<void>;
+  stopActiveSession: (
+    sessionId: string | null,
+    keepalive?: boolean,
+    options?: StopActiveSessionOptions,
+  ) => Promise<void>;
+  resetStoppedBootstrapCache: (sessionId: string | null) => void;
   markStarted: () => void;
   resetReportingClock: () => void;
   resetSequence: () => void;
@@ -29,6 +63,8 @@ type PlaybackReportingOptions = {
   sessionIdRef: SessionIdRef;
   videoRef: VideoRef;
   lastVideoRef: VideoRef;
+  /** Snapshot captured immediately before `runtime.destroy()` resets `<video>`. */
+  lastPlaybackSnapshotRef?: PlaybackClockSnapshotRef;
   /** Current session id; only used to drive the 60s heartbeat. */
   sessionId: string | null;
 };
@@ -45,12 +81,53 @@ export function usePlaybackReporting({
   sessionIdRef,
   videoRef,
   lastVideoRef,
+  lastPlaybackSnapshotRef,
   sessionId,
 }: PlaybackReportingOptions): PlaybackReporting {
   const queryClient = useQueryClient();
   const lastProgressReportRef = useRef(0);
   const hasStartedRef = useRef(false);
   const playbackSequenceRef = useRef(0);
+
+  const resetStoppedBootstrapCache = useCallback((targetSessionId: string | null) => {
+    if (!targetSessionId) return;
+    const inactiveBootstraps = queryClient.getQueryCache().findAll({
+      predicate: (query) => matchesStoppedBootstrap(query, targetSessionId) && query.getObserversCount() === 0,
+    });
+    if (inactiveBootstraps.length === 0) return;
+    // Inactive bootstrap entries stay registered in the cache (so variant
+    // bookkeeping remains intact) while dropping the stopped session payload
+    // so reopening the same item immediately creates a new session.
+    void queryClient.resetQueries({
+      predicate: (query) => matchesStoppedBootstrap(query, targetSessionId) && query.getObserversCount() === 0,
+    });
+  }, [queryClient]);
+
+  const clearPlaybackSessionCaches = useCallback((targetSessionId: string, resetBootstrap = false) => {
+    queryClient.removeQueries({
+      predicate: (query) => query.queryKey[0] === "web-playback-session"
+        && (query.state.data as { sessionId?: string } | undefined)?.sessionId === targetSessionId,
+    });
+    const matchingBootstraps = queryClient.getQueryCache().findAll({
+      predicate: (query) => matchesStoppedBootstrap(query, targetSessionId),
+    });
+    if (matchingBootstraps.length === 0) return;
+    if (resetBootstrap && matchingBootstraps.some((query) => query.getObserversCount() === 0)) {
+      resetStoppedBootstrapCache(targetSessionId);
+    }
+    const remainingToInvalidate = resetBootstrap
+      ? matchingBootstraps.some((query) => query.getObserversCount() > 0)
+      : true;
+    if (remainingToInvalidate) {
+      // Keep cached data intact while a mounted switch relies on `placeholderData`,
+      // and avoid spawning a ghost session while sitting on ENDED or pagehide.
+      void queryClient.invalidateQueries({
+        predicate: (query) => matchesStoppedBootstrap(query, targetSessionId)
+          && (!resetBootstrap || query.getObserversCount() > 0),
+        refetchType: "none",
+      });
+    }
+  }, [queryClient, resetStoppedBootstrapCache]);
 
   const reportPlayback = useCallback(
     (
@@ -61,27 +138,26 @@ export function usePlaybackReporting({
       sessionIdOverride?: string | null,
     ) => {
       const video = videoOverride ?? videoRef.current;
-      if (!video || (state === "STOPPED" && !hasStartedRef.current)) return undefined;
+      const snapshot = state === "STOPPED" ? lastPlaybackSnapshotRef?.current ?? null : null;
+      if ((!video && !snapshot) || (state === "STOPPED" && !hasStartedRef.current)) return undefined;
       const now = Date.now();
       if (!force && now - lastProgressReportRef.current < PROGRESS_REPORT_INTERVAL_MS) return undefined;
-      const positionTicks = Math.max(
-        0,
-        Math.round(
-          (Number.isFinite(video.currentTime) ? video.currentTime : 0) * TICKS_PER_SECOND,
-        ),
-      );
-      const durationTicks =
-        Number.isFinite(video.duration) && video.duration >= 0
-          ? Math.round(video.duration * TICKS_PER_SECOND)
-          : null;
+      const currentTimeSeconds = snapshot
+        ? snapshot.currentTime
+        : (video && Number.isFinite(video.currentTime) ? video.currentTime : 0);
+      const durationSeconds = snapshot
+        ? snapshot.duration
+        : (video && Number.isFinite(video.duration) && video.duration >= 0 ? video.duration : null);
+      const positionTicks = Math.max(0, Math.round(currentTimeSeconds * TICKS_PER_SECOND));
+      const durationTicks = durationSeconds !== null ? Math.round(durationSeconds * TICKS_PER_SECOND) : null;
       lastProgressReportRef.current = now;
-      const sessionId = sessionIdOverride ?? sessionIdRef.current;
-      if (!sessionId) return undefined;
+      const targetSessionId = sessionIdOverride ?? sessionIdRef.current;
+      if (!targetSessionId) return undefined;
       const sequence = ++playbackSequenceRef.current;
       const request = api.webPlaybackEvent(
-        sessionId,
+        targetSessionId,
         {
-          eventId: `web-${sessionId}-${sequence}-${now}`,
+          eventId: `web-${targetSessionId}-${sequence}-${now}`,
           sequence,
           state,
           positionTicks,
@@ -92,11 +168,9 @@ export function usePlaybackReporting({
       if (state === "STOPPED") {
         return request
           .then(() => {
-            queryClient.removeQueries({
-              predicate: (query) => query.queryKey[0] === "web-playback-session"
-                && (query.state.data as { sessionId?: string } | undefined)?.sessionId === sessionId,
-            });
+            clearPlaybackSessionCaches(targetSessionId);
             void queryClient.invalidateQueries({ queryKey: queryKeys.home });
+            void queryClient.invalidateQueries({ queryKey: queryKeys.watchHistory });
           })
           .catch(() => undefined);
       } else {
@@ -104,20 +178,23 @@ export function usePlaybackReporting({
         return request;
       }
     },
-    [queryClient, sessionIdRef, videoRef],
+    [clearPlaybackSessionCaches, lastPlaybackSnapshotRef, queryClient, sessionIdRef, videoRef],
   );
 
-  const stopActiveSession = useCallback((sessionId: string | null, keepalive = false) => {
-    if (!sessionId) return Promise.resolve();
-    return api.stopWebPlaybackSession(sessionId, keepalive)
+  const stopActiveSession = useCallback((
+    targetSessionId: string | null,
+    keepalive = false,
+    options?: StopActiveSessionOptions,
+  ) => {
+    if (!targetSessionId) return Promise.resolve();
+    const resetBootstrap = options?.resetBootstrap === true;
+    clearPlaybackSessionCaches(targetSessionId, resetBootstrap);
+    return api.stopWebPlaybackSession(targetSessionId, keepalive)
       .then(() => {
-        queryClient.removeQueries({
-          predicate: (query) => query.queryKey[0] === "web-playback-session"
-            && (query.state.data as { sessionId?: string } | undefined)?.sessionId === sessionId,
-        });
+        clearPlaybackSessionCaches(targetSessionId, resetBootstrap);
       })
       .catch(() => undefined);
-  }, [queryClient]);
+  }, [clearPlaybackSessionCaches]);
 
   const markStarted = useCallback(() => {
     hasStartedRef.current = true;
@@ -151,13 +228,14 @@ export function usePlaybackReporting({
       window.removeEventListener("pagehide", handlePageHide);
       const currentSessionId = sessionIdRef.current;
       void reportPlayback("STOPPED", true, false, lastVideoRef.current, currentSessionId);
-      void stopActiveSession(currentSessionId);
+      void stopActiveSession(currentSessionId, false, { resetBootstrap: true });
     };
   }, [lastVideoRef, reportPlayback, sessionIdRef, stopActiveSession]);
 
   return {
     reportPlayback,
     stopActiveSession,
+    resetStoppedBootstrapCache,
     markStarted,
     resetReportingClock,
     resetSequence,

@@ -8,6 +8,7 @@ type PlayerControlsVisibilityOptions = {
   trackMenuOpen?: boolean;
   showShortcutHelp?: boolean;
   isPointerInteracting: boolean;
+  containerRef?: { current: HTMLElement | null };
 };
 
 /**
@@ -21,6 +22,7 @@ export function usePlayerControlsVisibility({
   trackMenuOpen = false,
   showShortcutHelp = false,
   isPointerInteracting,
+  containerRef,
 }: PlayerControlsVisibilityOptions) {
   const [controlsVisible, setControlsVisible] = useState(true);
   const [controlActivity, setControlActivity] = useState(0);
@@ -29,6 +31,20 @@ export function usePlayerControlsVisibility({
     setControlsVisible(true);
     setControlActivity((activity) => activity + 1);
   }, []);
+
+  useEffect(() => {
+    if (controlsVisible) return;
+    const container = containerRef?.current;
+    const active = document.activeElement;
+    if (
+      container
+      && active instanceof HTMLElement
+      && active !== container
+      && container.contains(active)
+    ) {
+      active.blur();
+    }
+  }, [containerRef, controlsVisible]);
 
   useEffect(() => {
     if (

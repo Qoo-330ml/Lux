@@ -2,10 +2,12 @@ import { useCallback, useState, type Dispatch, type SetStateAction } from "react
 import { NativeVideoEngine, type PlaybackEngine } from "./playback-engine";
 import type { LuxPlayerRuntime } from "./core/player-runtime";
 import type { PlayerRuntimeCaptionTrack } from "./components/player-captions";
+import { capturePlaybackClockSnapshot, type PlaybackClockSnapshot } from "./usePlaybackReporting";
 
 type PlayerVideoElementOptions = {
   videoRef: { current: HTMLVideoElement | null };
   lastVideoRef: { current: HTMLVideoElement | null };
+  lastPlaybackSnapshotRef?: { current: PlaybackClockSnapshot | null };
   engineRef: { current: PlaybackEngine | null };
   runtimeRef: { current: LuxPlayerRuntime | null };
   setAirPlayVideo: (video: HTMLVideoElement | null) => void;
@@ -33,6 +35,7 @@ export type BoundPlayerVideoElement = {
 export function usePlayerVideoElement({
   videoRef,
   lastVideoRef,
+  lastPlaybackSnapshotRef,
   engineRef,
   runtimeRef,
   setAirPlayVideo,
@@ -45,6 +48,11 @@ export function usePlayerVideoElement({
     setVideoElement(video);
     if (!video) {
       const runtime = runtimeRef.current;
+      if (lastPlaybackSnapshotRef && lastPlaybackSnapshotRef.current === null) {
+        lastPlaybackSnapshotRef.current = capturePlaybackClockSnapshot(
+          runtime?.element ?? engineRef.current?.element ?? videoRef.current,
+        );
+      }
       runtimeRef.current = null;
       if (runtime?.element) {
         runtime.destroy();
@@ -57,10 +65,11 @@ export function usePlayerVideoElement({
       setAirPlayVideo(null);
       return;
     }
+    if (lastPlaybackSnapshotRef) lastPlaybackSnapshotRef.current = null;
     videoRef.current = video;
     lastVideoRef.current = video;
     setAirPlayVideo(video);
     engineRef.current = new NativeVideoEngine(video);
-  }, [engineRef, lastVideoRef, runtimeRef, setAirPlayVideo, setNativeCaptionTracks, videoRef]);
+  }, [engineRef, lastPlaybackSnapshotRef, lastVideoRef, runtimeRef, setAirPlayVideo, setNativeCaptionTracks, videoRef]);
   return { setVideoRef, videoElement };
 }

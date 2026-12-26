@@ -68,16 +68,28 @@ export function encodedVideoDurationTicks(durationUs: number | undefined, fallba
 
 export function toAnnexB(data: Uint8Array) {
   if (startsWithStartCode(data)) return data;
-  const output: number[] = [];
+  const view = new DataView(data.buffer, data.byteOffset, data.byteLength);
   let offset = 0;
   while (offset + 4 <= data.byteLength) {
-    const size = new DataView(data.buffer, data.byteOffset + offset, 4).getUint32(0);
+    const size = view.getUint32(offset);
     offset += 4;
     if (size <= 0 || offset + size > data.byteLength) return data;
-    output.push(0, 0, 0, 1, ...data.subarray(offset, offset + size));
     offset += size;
   }
-  return offset === data.byteLength ? Uint8Array.from(output) : data;
+  if (offset !== data.byteLength) return data;
+  const output = new Uint8Array(data.byteLength);
+  offset = 0;
+  while (offset + 4 <= data.byteLength) {
+    const size = view.getUint32(offset);
+    output[offset] = 0;
+    output[offset + 1] = 0;
+    output[offset + 2] = 0;
+    output[offset + 3] = 1;
+    offset += 4;
+    output.set(data.subarray(offset, offset + size), offset);
+    offset += size;
+  }
+  return output;
 }
 
 function parseAc3Config(data: Uint8Array) {

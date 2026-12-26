@@ -32,6 +32,7 @@ const engineState = vi.hoisted(() => ({
   hlsEngines: 0,
   /** Every URL handed to the HLS engine, in order. */
   hlsSources: [] as string[],
+  hlsSeeks: [] as number[],
   hlsPlays: 0,
 }));
 
@@ -45,7 +46,10 @@ vi.mock("../src/features/player/mkv-playback-engine", () => ({
     destroy() {}
     play() { return Promise.resolve(); }
     pause() {}
-    seek() {}
+    seek(seconds: number) {
+      engineState.hlsSeeks.push(seconds);
+      this.element.currentTime = seconds;
+    }
     snapshot() { return { currentTime: 0, duration: 8, ended: false }; }
   },
 }));
@@ -60,7 +64,10 @@ vi.mock("../src/features/player/hevc-playback-engine", () => ({
     destroy() {}
     play() { return Promise.resolve(); }
     pause() {}
-    seek() {}
+    seek(seconds: number) {
+      engineState.hlsSeeks.push(seconds);
+      this.element.currentTime = seconds;
+    }
     snapshot() { return { currentTime: 0, duration: 8, ended: false }; }
   },
 }));
@@ -81,7 +88,10 @@ vi.mock("../src/features/player/hls-playback-engine", () => ({
       return Promise.resolve();
     }
     pause() {}
-    seek() {}
+    seek(seconds: number) {
+      engineState.hlsSeeks.push(seconds);
+      this.element.currentTime = seconds;
+    }
     snapshot() { return { currentTime: 0, duration: 8, ended: false }; }
   },
 }));
@@ -120,6 +130,7 @@ describe("PlayerPage native Direct Play fallback reload", () => {
     engineState.hevcEngines = 0;
     engineState.hlsEngines = 0;
     engineState.hlsSources = [];
+    engineState.hlsSeeks = [];
     engineState.hlsPlays = 0;
     mockPlaybackBootstrap();
     warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
@@ -342,5 +353,56 @@ describe("PlayerPage native Direct Play fallback reload", () => {
 
     expectHlsRestarted(session);
     expect(warn).toHaveBeenCalledWith(expect.stringContaining("direct play produced no frame"));
+  });
+
+  it("does not trigger the 20s native stall fallback when preload=metadata stays paused after loadedmetadata", async () => {
+    vi.useFakeTimers();
+    const session = directThenServerHls();
+    stubItem({
+      id: "movie-paused-preload",
+      title: "已加载元数据但未起播",
+      itemType: "MOVIE",
+      mediaSources: [dtsMatroska()],
+    });
+
+    const video = await renderPlayer("movie-paused-preload");
+    Object.defineProperty(video, "paused", { configurable: true, get: () => true });
+    Object.defineProperty(video, "readyState", { configurable: true, get: () => 1 });
+    await act(async () => {
+      video.dispatchEvent(new Event("loadedmetadata"));
+    });
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(DIRECT_FIRST_FRAME_TIMEOUT_MS + 10_000);
+    });
+    await flush(4);
+
+    // Paused video with metadata loaded must stay on Direct Play until user actually presses Play.
+    expect(session).toHaveBeenCalledTimes(1);
+    expect(engineState.hlsEngines).toBe(0);
+  });
+
+  it("preserves live playback position when falling back from Direct Play to SERVER_HLS", async () => {
+    vi.useFakeTimers();
+    const session = directThenServerHls();
+    stubItem({
+      id: "movie-preserve-pos",
+      title: "降级保留当前进度",
+      itemType: "MOVIE",
+      mediaSources: [dtsMatroska()],
+    });
+
+    const video = await renderPlayer("movie-preserve-pos");
+    const media = fakePlayingElement(video, { videoWidth: 1920, audioDecodedBytes: 0 });
+    media.currentTime = 42;
+    await act(async () => {
+      video.dispatchEvent(new Event("loadedmetadata"));
+    });
+
+    await playFor(media, NATIVE_SILENT_AUDIO_MS + NATIVE_SILENT_POLL_MS * 2);
+    await flush();
+
+    expectHlsRestarted(session);
+    expect(engineState.hlsSeeks.some((seconds) => seconds >= 42)).toBe(true);
   });
 });

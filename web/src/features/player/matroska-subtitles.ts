@@ -97,13 +97,32 @@ function parseAssHeader(codecPrivate?: Uint8Array): AssHeader {
 }
 
 function parseDialogue(value: string) {
-  const fields = value.split(",");
-  if (fields.length < 10) return null;
-  const layer = boundedInteger(fields[0], 0, 10_000) ?? 0;
-  const style = fields[3]?.trim() || "Default";
-  const text = fields.slice(9).join(",");
+  const trimmed = value.trimStart();
+  const hasDialoguePrefix = /^Dialogue\s*:/iu.test(trimmed);
+  const body = hasDialoguePrefix ? trimmed.slice(trimmed.indexOf(":") + 1).trimStart() : value;
+  const fields = body.split(",");
+  let layer = 0;
+  let style = "Default";
+  let text = "";
+  const isAssTimestamp = (field: string | undefined) =>
+    Boolean(field && /^\d+:\d{1,2}:\d{1,2}\.\d{2}$/u.test(field.trim()));
+
+  if (hasDialoguePrefix || (fields.length >= 10 && isAssTimestamp(fields[1]))) {
+    if (fields.length < 10) return null;
+    layer = boundedInteger(fields[0]?.trim(), 0, 10_000) ?? 0;
+    style = fields[3]?.trim() || "Default";
+    text = fields.slice(9).join(",");
+  } else {
+    // Standard Matroska S_TEXT/ASS block: ReadOrder,Layer,Style,Name,MarginL,MarginR,MarginV,Effect,Text
+    if (fields.length < 9) return null;
+    layer = boundedInteger(fields[1]?.trim(), 0, 10_000) ?? 0;
+    style = fields[2]?.trim() || "Default";
+    text = fields.slice(8).join(",");
+  }
   let drawing = false;
-  for (const match of text.matchAll(/\\p(\d+)/gi)) drawing = Number(match[1]) > 0;
+  for (const match of text.matchAll(/\{([^{}]{0,512})\}/gu)) {
+    for (const pMatch of match[1].matchAll(/\\p(\d+)/gi)) drawing = Number(pMatch[1]) > 0;
+  }
   return { layer, style, text, drawing };
 }
 
@@ -114,34 +133,85 @@ function parseStyledText(text: string, header: AssHeader, styleName: string) {
   let position: { x: number; y: number } | undefined;
   const runs: Array<{ text: string; color?: string; bold?: boolean; italic?: boolean }> = [];
   let plain = "";
-  const append = (value: string) => {
+  const append = (rawValue: string) => {
+    if (!rawValue) return;
+    const value = rawValue.replace(/\\N|\\n/gu, "\n").replace(/\\h/gu, " ");
     if (!value) return;
     plain += value;
     const previous = runs[runs.length - 1];
     if (previous && previous.color === current.color && previous.bold === current.bold && previous.italic === current.italic) previous.text += value;
-    else if (runs.length < MAX_RUNS) runs.push({ text: value, ...current });
+    else if (runs.length < MAX_RUNS) runs.push({ text: value, color: current.color, bold: current.bold, italic: current.italic });
   };
   const tagPattern = /\{([^{}]{0,512})\}/gu;
   let cursor = 0;
   for (const match of text.matchAll(tagPattern)) {
     append(text.slice(cursor, match.index));
-    for (const tag of match[1].matchAll(/\\([bi]|(?:alpha|1?[ca])|an[1-9]|pos\([^)]*\)|r(?:\s+[^\\]+)?)/giu)) {
-      const value = tag[1];
-      if (/^b$/i.test(value)) current = { ...current, bold: true };
-      else if (/^i$/i.test(value)) current = { ...current, italic: true };
-      else if (/^1?c/i.test(value)) current = { ...current, color: assColor(value.slice(value.indexOf("c") + 1)) };
-      else if (/^(?:alpha|1?a)/i.test(value)) current = { ...current, color: applyAlpha(current.color, /^alpha/i.test(value) ? value.slice(5) : value.slice(value.indexOf("a") + 1)) };
-      else if (/^an[1-9]$/i.test(value)) alignment = Number(value.slice(2));
-      else if (/^pos\(/i.test(value) && header.playResX && header.playResY) {
-        const values = value.slice(4, -1).split(",").map(Number);
-        if (values.length === 2 && values.every(Number.isFinite)) position = { x: clamp(values[0] / header.playResX * 100, 0, 100), y: clamp(values[1] / header.playResY * 100, 0, 100) };
-      } else if (/^r/i.test(value)) current = { color: base.color, bold: base.bold, italic: base.italic, marginL: base.marginL, marginR: base.marginR, marginV: base.marginV };
+    for (const tag of match[1].matchAll(/\\([^\\]+)/gu)) {
+      const value = tag[1].trim();
+      const boldMatch = /^b(\d+)$/iu.exec(value);
+      if (boldMatch) {
+        current = { ...current, bold: Number(boldMatch[1]) > 0 };
+        continue;
+      }
+      const italicMatch = /^i(\d+)$/iu.exec(value);
+      if (italicMatch) {
+        current = { ...current, italic: Number(italicMatch[1]) > 0 };
+        continue;
+      }
+      const colorMatch = /^1?c(&H[0-9a-f]{6,8}&?)$/iu.exec(value);
+      if (colorMatch) {
+        const parsedColor = assColor(colorMatch[1]);
+        if (parsedColor) current = { ...current, color: parsedColor };
+        continue;
+      }
+      if (/^1?c$/iu.test(value)) {
+        current = { ...current, color: base.color };
+        continue;
+      }
+      const alphaMatch = /^(?:alpha|1a)(&H[0-9a-f]{1,2}&?)$/iu.exec(value);
+      if (alphaMatch) {
+        current = { ...current, color: applyAlpha(current.color, alphaMatch[1]) };
+        continue;
+      }
+      const alignmentMatch = /^an([1-9])$/iu.exec(value);
+      if (alignmentMatch) {
+        alignment = Number(alignmentMatch[1]);
+        continue;
+      }
+      const posMatch = /^pos\(\s*([+-]?\d+(?:\.\d+)?)\s*,\s*([+-]?\d+(?:\.\d+)?)\s*\)$/iu.exec(value);
+      if (posMatch && header.playResX && header.playResY) {
+        const x = Number(posMatch[1]);
+        const y = Number(posMatch[2]);
+        if (Number.isFinite(x) && Number.isFinite(y)) {
+          position = { x: clamp(x / header.playResX * 100, 0, 100), y: clamp(y / header.playResY * 100, 0, 100) };
+        }
+        continue;
+      }
+      if (/^r$/iu.test(value)) {
+        current = { color: base.color, bold: base.bold, italic: base.italic, marginL: base.marginL, marginR: base.marginR, marginV: base.marginV };
+        continue;
+      }
+      if (/^r\s+.+$/iu.test(value) || (/^r.+$/iu.test(value) && header.styles.has(value.slice(1).trim().toLowerCase()))) {
+        const targetStyle = header.styles.get(value.slice(1).trim().toLowerCase()) ?? base;
+        current = { color: targetStyle.color, bold: targetStyle.bold, italic: targetStyle.italic, marginL: targetStyle.marginL, marginR: targetStyle.marginR, marginV: targetStyle.marginV };
+      }
     }
     cursor = (match.index ?? cursor) + match[0].length;
   }
   append(text.slice(cursor));
-  plain = plain.replace(/\\N|\\n/gu, "\n").replace(/\\h/gu, " ").trim();
+  plain = plain.trim();
   if (!plain) return { text: "", runs: [] as typeof runs };
+  while (runs.length > 0) {
+    runs[0].text = runs[0].text.replace(/^\s+/u, "");
+    if (runs[0].text.length === 0) runs.shift();
+    else break;
+  }
+  while (runs.length > 0) {
+    const last = runs[runs.length - 1];
+    last.text = last.text.replace(/\s+$/u, "");
+    if (last.text.length === 0) runs.pop();
+    else break;
+  }
   return { text: plain, runs, style: current, alignment, position };
 }
 
@@ -155,7 +225,16 @@ function assColor(value?: string) {
   const red = parseInt(digits.slice(-2), 16);
   return `rgba(${red}, ${green}, ${blue}, ${(alpha / 255).toFixed(3)})`;
 }
-function applyAlpha(color: string | undefined, value: string) { return color ? color.replace(/, [^)]*\)$/u, `, ${(255 - parseInt(value.replace(/&H/iu, "").slice(-2), 16)) / 255})`) : undefined; }
+function applyAlpha(color: string | undefined, value: string) {
+  const hex = value.match(/&H([0-9a-f]{1,2})/iu)?.[1];
+  if (!hex) return color;
+  const parsed = parseInt(hex, 16);
+  if (Number.isNaN(parsed)) return color;
+  const alpha = ((255 - parsed) / 255).toFixed(3);
+  return color
+    ? color.replace(/,\s*[^,)]+\)$/u, `, ${alpha})`)
+    : `rgba(255, 255, 255, ${alpha})`;
+}
 function assBoolean(value?: string) { return value === "1" ? true : value === "0" ? false : undefined; }
 function positiveNumber(value: string) { const number = Number(value); return Number.isFinite(number) && number > 0 ? number : null; }
 function boundedInteger(value: string | undefined, min: number, max: number) { const number = Number(value); return Number.isInteger(number) && number >= min && number <= max ? number : undefined; }

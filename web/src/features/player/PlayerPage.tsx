@@ -154,7 +154,7 @@ export function PlayerPage() {
     handleToggleDanmu,
   } = usePlayerController();
 
-  if (playbackBootstrap.isPending || (useLegacyPlaybackQueries && item.isPending)) {
+  if ((!useLegacyPlaybackQueries && playbackBootstrap.isPending) || (useLegacyPlaybackQueries && item.isPending)) {
     return <PlayerLoadingState message="正在准备播放器…" />;
   }
 
@@ -383,6 +383,7 @@ export function PlayerPage() {
         onTimelinePointerMove={handleScrubberPointerMove}
         onTimelinePointerUp={(event) => finishScrubberPointer(event, true)}
         onTimelinePointerCancel={(event) => finishScrubberPointer(event, false)}
+        onTimelineLostPointerCapture={(event) => finishScrubberPointer(event, false)}
         onTimelineMouseMove={handleScrubberMouseMove}
         onTimelineMouseLeave={handleScrubberMouseLeave}
         onTimelineKeyDown={handleTimelineKeyDown}

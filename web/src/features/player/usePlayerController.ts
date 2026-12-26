@@ -21,7 +21,8 @@ import { usePlayerNavigation } from "./usePlayerNavigation";
 import { usePlaybackSessionGate } from "./usePlaybackSessionGate";
 import { usePlayerControlsVisibility } from "./usePlayerControlsVisibility";
 import { usePlayerPresentationState } from "./usePlayerPresentationState";
-import { usePlayerFallbackState } from "./usePlayerFallbackState";
+import { usePlayerFallbackState, type PlaybackFallbackHandoff } from "./usePlayerFallbackState";
+import { parseMaxHeightParam } from "./playback-quality";
 import { resolveSurfaceStatus } from "./player-session-status";
 import type { PlaybackEngine } from "./playback-engine";
 import { canUseRemoteMkvCaptionSidecar, isRemoteHttpStrmSource } from "./playback-selection";
@@ -31,7 +32,7 @@ import { normalizePlayerChapters } from "./player-chapters";
 import { creditsSkipAction, creditsStartSeconds } from "./player-autoplay";
 import { requestsAutoStartPlayback } from "./player-autostart";
 import { usePlayerPlatform } from "./components/player-platform";
-import { usePlaybackReporting } from "./usePlaybackReporting";
+import { usePlaybackReporting, type PlaybackClockSnapshot } from "./usePlaybackReporting";
 import { useCaptionSelection } from "./useCaptionSelection";
 import { useRuntimeCaptionReader } from "./useRuntimeCaptionReader";
 import { usePlaybackRuntime } from "./usePlaybackRuntime";
@@ -87,8 +88,10 @@ export function usePlayerController() {
   const playerContainerRef = useRef<HTMLDivElement>(null);
   const videoRef = useRef<HTMLVideoElement>(null);
   const lastVideoRef = useRef<HTMLVideoElement | null>(null);
+  const lastPlaybackSnapshotRef = useRef<PlaybackClockSnapshot | null>(null);
   const runtimeRef = useRef<LuxPlayerRuntime | null>(null);
   const hasRestoredPositionRef = useRef(false);
+  const fallbackHandoffRef = useRef<PlaybackFallbackHandoff | null>(null);
   const progressBarRef = useRef<HTMLDivElement>(null);
 
   // The automatic episode jumps carry a one-shot marker. It is stripped right
@@ -103,15 +106,41 @@ export function usePlayerController() {
   const requestedAudioStreamIndex = searchParams.get("audioStreamIndex");
   const requestedSubtitleStreamIndex = searchParams.get("subtitleStreamIndex");
   const requestedMaxHeight = searchParams.get("maxHeight");
+  const variantSelectionKey = `${itemId}:${requestedSourceId ?? ""}:${requestedAudioStreamIndex?.trim() ?? ""}:${parseMaxHeightParam(requestedMaxHeight) ?? ""}`;
 
-  const [playbackAttempt, setPlaybackAttempt] = useState(0);
+  // Scope attempt/audio-transcode fallback flags to the current variant selection so switching
+  // audio tracks or quality from a fallen-back session (`attempt === 1`) immediately renders with
+  // `attempt === 0` instead of leaking one stale `attempt === 1` frame into the new selection.
+  const [attemptState, setAttemptState] = useState(() => ({
+    key: variantSelectionKey,
+    attempt: 0,
+    forceAudioTranscode: false,
+  }));
+  const playbackAttempt = attemptState.key === variantSelectionKey ? attemptState.attempt : 0;
   // Set when the native element decoded no audio frame: the fallback session must re-encode audio.
-  const [forceAudioTranscode, setForceAudioTranscode] = useState(false);
+  const forceAudioTranscode = attemptState.key === variantSelectionKey
+    ? attemptState.forceAudioTranscode
+    : false;
+  const setPlaybackAttempt = useCallback((value: number) => {
+    setAttemptState((current) => {
+      const nextForce = current.key === variantSelectionKey ? current.forceAudioTranscode : false;
+      if (current.key === variantSelectionKey && current.attempt === value) return current;
+      return { key: variantSelectionKey, attempt: value, forceAudioTranscode: nextForce };
+    });
+  }, [variantSelectionKey]);
+  const setForceAudioTranscode = useCallback((value: boolean) => {
+    setAttemptState((current) => {
+      const nextAttempt = current.key === variantSelectionKey ? current.attempt : 0;
+      if (current.key === variantSelectionKey && current.forceAudioTranscode === value) return current;
+      return { key: variantSelectionKey, attempt: nextAttempt, forceAudioTranscode: value };
+    });
+  }, [variantSelectionKey]);
 
   const {
     playbackBootstrap,
     item,
     webPlaybackSession,
+    playbackData,
     playbackDataRef,
     media,
     source,
@@ -138,6 +167,7 @@ export function usePlayerController() {
   const {
     reportPlayback,
     stopActiveSession,
+    resetStoppedBootstrapCache,
     markStarted,
     resetReportingClock,
     resetSequence,
@@ -145,7 +175,25 @@ export function usePlayerController() {
     sessionIdRef: playbackSessionIdRef,
     videoRef,
     lastVideoRef,
+    lastPlaybackSnapshotRef,
     sessionId: playbackSession?.sessionId ?? null,
+  });
+
+  // Must run before `usePlayerFallbackState`, which clears `hasStartedRef` when
+  // switching items/sources, so session replacement still flushes `STOPPED`.
+  usePlaybackSessionGate({
+    playbackKey,
+    sessionGateKey,
+    setSessionGateKey,
+    playbackSession,
+    playbackSessionIdRef,
+    sessionStartedRef,
+    lastVideoRef,
+    lastPlaybackSnapshotRef,
+    reportPlayback,
+    stopActiveSession,
+    resetStoppedBootstrapCache,
+    resetSequence,
   });
 
   const remoteHttpSource = Boolean(source && isRemoteHttpStrmSource(source));
@@ -171,12 +219,15 @@ export function usePlayerController() {
     requestedSourceId,
     requestedAudioStreamIndex,
     requestedMaxHeight,
+    selectionKey: variantSelectionKey,
     playbackAttempt,
     setPlaybackAttempt,
     setForceAudioTranscode,
     playbackPlan,
     source,
     remoteHttpSource,
+    videoRef,
+    fallbackHandoffRef,
     playbackSessionIdRef,
     hasRestoredPositionRef,
     currentTimeRef,
@@ -203,6 +254,7 @@ export function usePlayerController() {
     trackMenuOpen: trackMenu !== null,
     showShortcutHelp,
     isPointerInteracting,
+    containerRef: playerContainerRef,
   });
   const {
     captionOptions,
@@ -258,6 +310,7 @@ export function usePlayerController() {
   const { setVideoRef, videoElement } = usePlayerVideoElement({
     videoRef,
     lastVideoRef,
+    lastPlaybackSnapshotRef,
     engineRef,
     runtimeRef,
     setAirPlayVideo,
@@ -316,6 +369,7 @@ export function usePlayerController() {
   } = useAudioTrackSwitch({
     itemId,
     playbackKey,
+    selectionKey: variantSelectionKey,
     source,
     requestedAudioStreamIndex,
     playbackPlan,
@@ -339,6 +393,7 @@ export function usePlayerController() {
   } = useQualitySwitch({
     itemId,
     playbackKey,
+    selectionKey: variantSelectionKey,
     source,
     requestedMaxHeight,
     playbackResolution: playbackSession?.resolution,
@@ -439,19 +494,9 @@ export function usePlayerController() {
     setShortcutHelpOpen: setShowShortcutHelp,
   });
 
-  usePlaybackSessionGate({
-    playbackKey,
-    sessionGateKey,
-    setSessionGateKey,
-    playbackSession,
-    playbackSessionIdRef,
-    sessionStartedRef,
-    stopActiveSession,
-    resetSequence,
-  });
-
   usePlaybackRuntime({
     playbackKey,
+    selectionKey: variantSelectionKey,
     source,
     playbackPlan,
     streamUrl,
@@ -461,9 +506,12 @@ export function usePlayerController() {
     hasNextCandidate,
     remoteHttpSource,
     clientMkvSourceUrl,
+    playbackData,
     playbackDataRef,
     hasRestoredPositionRef,
+    fallbackHandoffRef,
     videoRef,
+    lastPlaybackSnapshotRef,
     videoElement,
     engineRef,
     runtimeRef,

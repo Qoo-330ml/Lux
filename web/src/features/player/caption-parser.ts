@@ -65,49 +65,91 @@ export function activeCaptionCues(cues: readonly LuxCaptionCue[], time: number) 
     .sort((left, right) => (left.layer ?? 0) - (right.layer ?? 0) || left.start - right.start || left.id.localeCompare(right.id));
 }
 
+function isRecoverableCueError(error: unknown): error is CaptionParseError {
+  return error instanceof CaptionParseError
+    && (error.code === "INVALID_CUE" || error.code === "INVALID_TIME");
+}
+
 function parseSrt(input: string): LuxCaptionCue[] {
   const cues: LuxCaptionCue[] = [];
+  let firstError: CaptionParseError | null = null;
   for (const block of nonEmptyBlocks(input)) {
-    const lines = block.split("\n");
-    const timeLineIndex = lines.findIndex((line) => line.includes("-->"));
-    if (timeLineIndex < 0) throw invalidCue();
-    const [startValue, endValue] = splitTimeLine(lines[timeLineIndex]);
-    const { start, end } = parseRange(startValue, endValue, "srt");
-    const text = lines.slice(timeLineIndex + 1).join("\n").trim();
-    appendCue(cues, makeCue(start, end, text));
+    try {
+      const lines = block.split("\n");
+      const timeLineIndex = lines.findIndex((line) => line.includes("-->"));
+      if (timeLineIndex < 0) throw invalidCue();
+      const [startValue, endValue] = splitTimeLine(lines[timeLineIndex]);
+      const { start, end } = parseRange(startValue, endValue.split(/\s+/, 1)[0], "srt");
+      const text = lines.slice(timeLineIndex + 1).join("\n").trim();
+      appendCue(cues, makeCue(start, end, text));
+    } catch (error) {
+      if (isRecoverableCueError(error)) {
+        firstError ??= error;
+        continue;
+      }
+      throw error;
+    }
   }
+  if (cues.length === 0 && firstError) throw firstError;
   return cues;
 }
 
 function parseVtt(input: string): LuxCaptionCue[] {
   const cues: LuxCaptionCue[] = [];
+  let firstError: CaptionParseError | null = null;
   for (const block of nonEmptyBlocks(input)) {
     const lines = block.split("\n");
     if (/^(WEBVTT|NOTE|STYLE|REGION)(?:\s|$)/i.test(lines[0])) continue;
     const timeLineIndex = lines.findIndex((line) => line.includes("-->"));
     if (timeLineIndex < 0) continue;
-    const [startValue, endValue] = splitTimeLine(lines[timeLineIndex]);
-    const { start, end } = parseRange(startValue, endValue.split(/\s+/, 1)[0], "vtt");
-    const text = lines.slice(timeLineIndex + 1).join("\n").trim();
-    appendCue(cues, makeCue(start, end, text));
+    try {
+      const [startValue, endValue] = splitTimeLine(lines[timeLineIndex]);
+      const { start, end } = parseRange(startValue, endValue.split(/\s+/, 1)[0], "vtt");
+      const text = lines.slice(timeLineIndex + 1).join("\n").trim();
+      appendCue(cues, makeCue(start, end, text));
+    } catch (error) {
+      if (isRecoverableCueError(error)) {
+        firstError ??= error;
+        continue;
+      }
+      throw error;
+    }
   }
+  if (cues.length === 0 && firstError) throw firstError;
   return cues;
 }
 
 function parseAss(input: string): LuxCaptionCue[] {
   const cues: LuxCaptionCue[] = [];
+  let firstError: CaptionParseError | null = null;
   for (const line of input.split("\n")) {
     if (!/^Dialogue\s*:/i.test(line)) continue;
-    const fields = line.slice(line.indexOf(":") + 1).trim().split(",");
-    if (fields.length < 10) throw invalidCue();
-    const { start, end } = parseRange(fields[1], fields[2], "ass");
-    const text = fields.slice(9).join(",")
-      .replace(/\{[^{}\n]{0,256}\}/g, "")
-      .replace(/\\N|\\n/g, "\n")
-      .replace(/\\h/g, " ")
-      .trim();
-    appendCue(cues, makeCue(start, end, text));
+    try {
+      const fields = line.slice(line.indexOf(":") + 1).trim().split(",");
+      if (fields.length < 10) throw invalidCue();
+      const { start, end } = parseRange(fields[1].trim(), fields[2].trim(), "ass");
+      const rawText = fields.slice(9).join(",");
+      let drawing = false;
+      for (const match of rawText.matchAll(/\{([^{}\n]{0,512})\}/g)) {
+        for (const pMatch of match[1].matchAll(/\\p(\d+)/gi)) drawing = Number(pMatch[1]) > 0;
+      }
+      if (drawing) continue;
+      const text = rawText
+        .replace(/\{[^{}\n]{0,512}\}/g, "")
+        .replace(/\\N|\\n/g, "\n")
+        .replace(/\\h/g, " ")
+        .trim();
+      if (!text) continue;
+      appendCue(cues, makeCue(start, end, text));
+    } catch (error) {
+      if (isRecoverableCueError(error)) {
+        firstError ??= error;
+        continue;
+      }
+      throw error;
+    }
   }
+  if (cues.length === 0 && firstError) throw firstError;
   return cues;
 }
 

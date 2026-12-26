@@ -68,6 +68,7 @@ export class ClientMkvEngine implements PlaybackEngine {
     this.element.load();
 
     const openPromise = waitForMediaSourceOpen(mediaSource, "MKV MediaSource 初始化失败");
+    openPromise.catch(() => undefined);
     const worker = new Worker(new URL("./mkv-transcode-worker.ts", import.meta.url), { type: "module" });
     this.worker = worker;
     let resolveReady: () => void = () => undefined;
@@ -77,14 +78,47 @@ export class ClientMkvEngine implements PlaybackEngine {
     let rejectPlayback: (error: unknown) => void = () => undefined;
     const playbackReady = new Promise<void>((resolve, reject) => { resolvePlayback = resolve; rejectPlayback = reject; });
     let playbackStarted = false;
+    let workerMessageChain = Promise.resolve();
+    const failPlayback = (cause: unknown) => {
+      if (generation !== this.generation) return;
+      const error = cause instanceof Error ? cause : new Error(String(cause));
+      this.error = error;
+      abortController.abort();
+      rejectReady(error);
+      if (!playbackStarted) {
+        rejectPlayback(error);
+      } else {
+        this.element.dispatchEvent(new Event("error"));
+      }
+    };
     worker.onmessage = (event: MessageEvent<WorkerResponse>) => {
-      void this.handleWorkerMessage(event.data, mediaSource, openPromise, resolveReady, resolvePlayback, () => playbackStarted, (value) => { playbackStarted = value; }, rejectPlayback);
+      if (generation !== this.generation) return;
+      const message = event.data;
+      if (message.type === "ready") {
+        resolveReady();
+        return;
+      }
+      if (message.type === "error") {
+        failPlayback(new Error(message.message));
+        return;
+      }
+      workerMessageChain = workerMessageChain.then(() => {
+        if (generation !== this.generation) return;
+        return this.handleWorkerMessage(
+          message,
+          generation,
+          mediaSource,
+          openPromise,
+          resolvePlayback,
+          () => playbackStarted,
+          (value) => { playbackStarted = value; },
+          failPlayback,
+        );
+      });
     };
     worker.onerror = (event) => {
-      const error = new Error(event.message || "MKV Worker 发生错误");
-      this.error = error;
-      rejectReady(error);
-      rejectPlayback(error);
+      if (generation !== this.generation) return;
+      failPlayback(new Error(event.message || "MKV Worker 发生错误"));
     };
     worker.postMessage({
       type: "init",
@@ -95,12 +129,43 @@ export class ClientMkvEngine implements PlaybackEngine {
 
     try {
       await ready;
+      if (generation !== this.generation) return;
+      void this.consumeSource(
+        source,
+        worker,
+        generation,
+        abortController.signal,
+        () => playbackStarted,
+        failPlayback,
+      );
+      await playbackReady;
+    } catch (error) {
+      const normalized = error instanceof Error ? error : new Error(String(error));
+      rejectReady(normalized);
+      rejectPlayback(normalized);
+      if (generation === this.generation) {
+        this.destroy();
+        this.error = normalized;
+      }
+      throw normalized;
+    }
+  }
+
+  private async consumeSource(
+    source: string,
+    worker: Worker,
+    generation: number,
+    signal: AbortSignal,
+    playbackStarted: () => boolean,
+    onError: (error: unknown) => void,
+  ) {
+    try {
       const rangeReader = new MatroskaRangeReader(source);
       let firstRange = true;
-      for await (const chunk of rangeReader.chunks(abortController.signal)) {
+      for await (const chunk of rangeReader.chunks(signal)) {
         if (generation !== this.generation) return;
-        if (!firstRange && playbackStarted) {
-          await waitForBufferDrain(this.element, abortController.signal);
+        if (!firstRange && playbackStarted()) {
+          await waitForBufferDrain(this.element, signal);
           if (generation !== this.generation) return;
         }
         if (firstRange && !hasMatroskaSeekHead(chunk.data, chunk.range.total)) {
@@ -110,14 +175,11 @@ export class ClientMkvEngine implements PlaybackEngine {
         const copy = chunk.data.slice();
         worker.postMessage({ type: "data", data: copy.buffer }, [copy.buffer]);
       }
+      if (generation !== this.generation) return;
       worker.postMessage({ type: "flush" });
-      await playbackReady;
     } catch (error) {
-      this.error = error instanceof Error ? error : new Error(String(error));
-      rejectReady(error);
-      rejectPlayback(error);
-      this.destroy();
-      throw this.error;
+      if (generation !== this.generation || signal.aborted) return;
+      onError(error);
     }
   }
 
@@ -129,20 +191,20 @@ export class ClientMkvEngine implements PlaybackEngine {
   }
 
   private async handleWorkerMessage(
-    message: WorkerResponse,
+    message: Exclude<WorkerResponse, { type: "ready" } | { type: "error" }>,
+    generation: number,
     mediaSource: MediaSource,
     openPromise: Promise<void>,
-    resolveReady: () => void,
     resolvePlayback: () => void,
     playbackStarted: () => boolean,
     setPlaybackStarted: (value: boolean) => void,
-    rejectPlayback: (error: unknown) => void,
+    failPlayback: (error: unknown) => void,
   ) {
     try {
-      if (message.type === "ready") {
-        resolveReady();
-      } else if (message.type === "init") {
+      if (generation !== this.generation) return;
+      if (message.type === "init") {
         await openPromise;
+        if (generation !== this.generation) return;
         const mime = `video/mp4; codecs="${message.codec}"`;
         if (typeof MediaSource.isTypeSupported === "function" && !MediaSource.isTypeSupported(mime)) {
           throw new Error(`客户端 MSE 不支持当前编码组合：${message.codec}`);
@@ -152,7 +214,9 @@ export class ClientMkvEngine implements PlaybackEngine {
       } else if (message.type === "segment") {
         if (!this.sourceBuffer) throw new Error("MKV fallback 缺少 MSE 初始化片段");
         await this.sourceBuffer.append(message.mediaSegment);
+        if (generation !== this.generation) return;
         await this.sourceBuffer.trimBefore(this.element.currentTime);
+        if (generation !== this.generation) return;
         this.transcodedMediaDurationMs += message.mediaDurationMs;
         this.transcodedProcessingDurationMs = message.processingDurationMs;
         this.performance = summarizePlaybackPerformance(this.transcodedMediaDurationMs, this.transcodedProcessingDurationMs);
@@ -204,15 +268,12 @@ export class ClientMkvEngine implements PlaybackEngine {
         }
       } else if (message.type === "done") {
         if (mediaSource.readyState === "open") mediaSource.endOfStream();
-      } else if (message.type === "error") {
-        const error = new Error(message.message);
-        this.error = error;
-        if (playbackStarted()) this.element.dispatchEvent(new Event("error"));
-        else rejectPlayback(error);
+        if (!playbackStarted()) {
+          throw new Error("MKV 流已结束，但未产生可播放媒体片段");
+        }
       }
     } catch (error) {
-      this.error = error instanceof Error ? error : new Error(String(error));
-      rejectPlayback(this.error);
+      failPlayback(error);
     }
   }
 

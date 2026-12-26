@@ -108,7 +108,13 @@ export function usePlayerSurfaceGestures(options: PlayerSurfaceGestureOptions) {
     tapTimerRef.current = null;
   }, []);
 
-  useEffect(() => () => clearTapTimer(), [clearTapTimer]);
+  useEffect(() => () => {
+    clearTapTimer();
+    if (sessionRef.current) {
+      sessionRef.current = null;
+      optionsRef.current.onInteractionChange(false);
+    }
+  }, [clearTapTimer]);
 
   const onPointerDown = useCallback((event: ReactPointerEvent<HTMLVideoElement>) => {
     const current = optionsRef.current;
@@ -196,6 +202,7 @@ export function usePlayerSurfaceGestures(options: PlayerSurfaceGestureOptions) {
     onPointerMove,
     onPointerUp: (event: ReactPointerEvent<HTMLVideoElement>) => finishPointer(event, false),
     onPointerCancel: (event: ReactPointerEvent<HTMLVideoElement>) => finishPointer(event, true),
+    onLostPointerCapture: (event: ReactPointerEvent<HTMLVideoElement>) => finishPointer(event, true),
     consumeSuppressedClick,
   };
 }

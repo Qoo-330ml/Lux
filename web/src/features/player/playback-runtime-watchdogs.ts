@@ -92,14 +92,76 @@ export function createPlaybackWatchdogController({
   // The silent-failure clock only counts playback after metadata, so a slow first byte cannot look
   // like a source the element fails to decode.
   let silentClock = startNativeSilentPlaybackClock();
+  const shouldUseNativeStallWatchdog =
+    playbackPlan?.type === "DIRECT" && !hasNextCandidate && !remoteHttpSource;
+  let nativeWatchdog: ClientDecodeWatchdog | null = shouldUseNativeStallWatchdog
+    ? startClientDecodeWatchdog(Date.now())
+    : null;
+  let nativeStallTimeout: number | undefined;
+
+  const clearNativeStallTimeout = () => {
+    if (nativeStallTimeout !== undefined) {
+      window.clearTimeout(nativeStallTimeout);
+      nativeStallTimeout = undefined;
+    }
+  };
+
+  const armNativeStallTimeout = () => {
+    clearNativeStallTimeout();
+    if (!shouldUseNativeStallWatchdog || isCancelled() || fallbackRequested) return;
+    if (initialEngine.element.readyState >= 2) return;
+    const watchdog = startClientDecodeWatchdog(Date.now());
+    nativeWatchdog = watchdog;
+    nativeStallTimeout = window.setTimeout(() => {
+      nativeStallTimeout = undefined;
+      if (isCancelled() || fallbackRequested || getActiveEngine().kind !== "native") return;
+      const element = initialEngine.element;
+      if (element.readyState >= 2) return;
+      // With `preload="metadata"`, a healthy local video loads metadata (`readyState === 1`) and
+      // intentionally stops downloading frames until the user clicks Play. Never kick a paused
+      // video into server transcoding; the `play` listener re-arms the watchdog once playback starts.
+      if (element.paused && (metadataLoaded || element.readyState >= 1)) return;
+      if (!nativeWatchdog || !evaluateDirectPlayWatchdog(nativeWatchdog, Date.now())) return;
+      fallbackRequested = true;
+      console.warn(clientDecodeFallbackDiagnostic("stalled", "direct play produced no frame"));
+      requestAutoStartForFallback(element);
+      void requestServerFallback(new Error("direct play produced no frame"), "stalled")
+        .then((reloadPending) => {
+          if (!isCancelled()) settleAutoStartPlaybackAfterFailure(autoStartGate, reloadPending);
+        })
+        .catch(() => undefined);
+    }, DIRECT_FIRST_FRAME_TIMEOUT_MS);
+  };
+
   const handleLoadedMetadata = () => {
     metadataLoaded = true;
     silentClock = startNativeSilentPlaybackClock();
+    if (initialEngine.element.paused) {
+      clearNativeStallTimeout();
+    }
     if (!isCancelled() && ladderKind && getActiveEngine().kind === "native") {
       rememberCandidate(ladderKind);
     }
   };
+  const handleNativePlay = () => {
+    if (shouldUseNativeStallWatchdog && initialEngine.element.readyState < 2 && nativeStallTimeout === undefined) {
+      armNativeStallTimeout();
+    }
+  };
+  const handleNativePause = () => {
+    if (metadataLoaded || initialEngine.element.readyState >= 1) {
+      clearNativeStallTimeout();
+    }
+  };
+  const handleNativeFrameReady = () => {
+    clearNativeStallTimeout();
+  };
   initialEngine.element.addEventListener("loadedmetadata", handleLoadedMetadata);
+  initialEngine.element.addEventListener("play", handleNativePlay);
+  initialEngine.element.addEventListener("pause", handleNativePause);
+  initialEngine.element.addEventListener("loadeddata", handleNativeFrameReady);
+  initialEngine.element.addEventListener("canplay", handleNativeFrameReady);
+  initialEngine.element.addEventListener("playing", handleNativeFrameReady);
 
   const candidateTimeout = ladderKind && hasNextCandidate
     ? window.setTimeout(() => {
@@ -140,7 +202,7 @@ export function createPlaybackWatchdogController({
     if (isCancelled() || fallbackRequested) return false;
     fallbackRequested = true;
     window.clearTimeout(firstSegmentTimeout);
-    window.clearTimeout(nativeStallTimeout);
+    clearNativeStallTimeout();
     const message = detail ?? playbackFailureDetail(cause);
     // Web Inspector has no other trace of this decision; the copy never carries media URLs. Remote
     // `.strm` sources only rotate Direct Play candidates, so they must not claim a transcode.
@@ -174,7 +236,7 @@ export function createPlaybackWatchdogController({
     // The browser cannot decode what the server planned to send, so ask the server for a
     // transcoding session instead of waiting for an element that will never play.
     fallbackRequested = true;
-    window.clearTimeout(nativeStallTimeout);
+    clearNativeStallTimeout();
     console.warn(clientDecodeFallbackDiagnostic("unviable", rejected));
     const reloadPending = await requestServerFallback(
       new Error(`client decode unavailable: ${rejected}`),
@@ -216,24 +278,9 @@ export function createPlaybackWatchdogController({
   // Matroska whose video codec it cannot decode without firing `error` or `loadedmetadata`. Remote
   // `.strm` sources are exempt: they have no server transcoding to fall back to, so a slow download
   // must keep buffering instead of turning into a failure.
-  const nativeWatchdog = playbackPlan?.type === "DIRECT" && !hasNextCandidate && !remoteHttpSource
-    ? startClientDecodeWatchdog(Date.now())
-    : null;
-  const nativeStallTimeout = nativeWatchdog === null
-    ? undefined
-    : window.setTimeout(() => {
-      if (isCancelled() || fallbackRequested || getActiveEngine().kind !== "native") return;
-      if (initialEngine.element.readyState >= 2) return;
-      if (!evaluateDirectPlayWatchdog(nativeWatchdog, Date.now())) return;
-      fallbackRequested = true;
-      console.warn(clientDecodeFallbackDiagnostic("stalled", "direct play produced no frame"));
-      requestAutoStartForFallback(initialEngine.element);
-      void requestServerFallback(new Error("direct play produced no frame"), "stalled")
-        .then((reloadPending) => {
-          if (!isCancelled()) settleAutoStartPlaybackAfterFailure(autoStartGate, reloadPending);
-        })
-        .catch(() => undefined);
-    }, DIRECT_FIRST_FRAME_TIMEOUT_MS);
+  if (shouldUseNativeStallWatchdog) {
+    armNativeStallTimeout();
+  }
 
   // Native playback can fail *silently*: a Chromium element opens a Matroska whose video codec it
   // cannot decode and plays only the audio track (`currentTime` advances, `readyState` reaches 4,
@@ -284,9 +331,14 @@ export function createPlaybackWatchdogController({
     dispose: () => {
       window.clearTimeout(candidateTimeout);
       window.clearTimeout(firstSegmentTimeout);
-      window.clearTimeout(nativeStallTimeout);
+      clearNativeStallTimeout();
       window.clearInterval(silentWatchdogInterval);
       initialEngine.element.removeEventListener("loadedmetadata", handleLoadedMetadata);
+      initialEngine.element.removeEventListener("play", handleNativePlay);
+      initialEngine.element.removeEventListener("pause", handleNativePause);
+      initialEngine.element.removeEventListener("loadeddata", handleNativeFrameReady);
+      initialEngine.element.removeEventListener("canplay", handleNativeFrameReady);
+      initialEngine.element.removeEventListener("playing", handleNativeFrameReady);
     },
   };
 }

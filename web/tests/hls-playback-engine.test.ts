@@ -96,9 +96,55 @@ describe("HlsVideoEngine", () => {
 
     expect(mockHls.state.loadedSource).toBe(source);
     expect(mockHls.state.attachedMedia).toBe(video);
-    expect(mockHls.state.listeners.size).toBe(0);
+    // MANIFEST_PARSED is detached once startup settles, while ERROR stays attached for
+    // mid-playback fatal errors until destroy() tears down the engine.
+    expect(mockHls.state.listeners.has(mockHls.FakeHls.Events.MANIFEST_PARSED)).toBe(false);
+    expect(mockHls.state.listeners.has(mockHls.FakeHls.Events.ERROR)).toBe(true);
     engine.destroy();
+    expect(mockHls.state.listeners.size).toBe(0);
     expect(mockHls.state.destroyed).toBe(true);
+  });
+
+  it("dispatches a video error event when a fatal HLS error occurs mid-playback", async () => {
+    const video = document.createElement("video");
+    vi.spyOn(video, "canPlayType").mockReturnValue("");
+    vi.spyOn(video, "pause").mockImplementation(() => undefined);
+    vi.spyOn(video, "load").mockImplementation(() => undefined);
+    const engine = new HlsVideoEngine(video);
+    const onError = vi.fn();
+    video.addEventListener("error", onError);
+
+    await engine.setSource("/hls/index.m3u8");
+    const errorListener = mockHls.state.listeners.get(mockHls.FakeHls.Events.ERROR);
+    expect(errorListener).toBeTypeOf("function");
+
+    // Non-fatal error should not destroy the engine or dispatch a fatal video error.
+    errorListener?.("hlsError", { fatal: false, details: "fragLoadTimeOut" });
+    expect(onError).not.toHaveBeenCalled();
+    expect(mockHls.state.destroyed).toBe(false);
+
+    // Fatal mid-playback error destroys HLS, stores error, and notifies the video element.
+    errorListener?.("hlsError", { fatal: true, details: "bufferStalledError" });
+    expect(engine.error?.message).toBe("HLS 加载失败：bufferStalledError");
+    expect(mockHls.state.destroyed).toBe(true);
+    expect(mockHls.state.listeners.size).toBe(0);
+    expect(onError).toHaveBeenCalledTimes(1);
+  });
+
+  it("aborts cleanly if destroy() runs while HLS.js is still loading asynchronously", async () => {
+    const video = document.createElement("video");
+    vi.spyOn(video, "canPlayType").mockReturnValue("");
+    vi.spyOn(video, "pause").mockImplementation(() => undefined);
+    vi.spyOn(video, "load").mockImplementation(() => undefined);
+    const engine = new HlsVideoEngine(video);
+
+    const pending = engine.setSource("/hls/index.m3u8");
+    engine.destroy();
+    await pending;
+
+    expect(mockHls.state.loadedSource).toBeNull();
+    expect(mockHls.state.attachedMedia).toBeNull();
+    expect(mockHls.state.listeners.size).toBe(0);
   });
 
   it("reports fatal errors from the light HLS.js engine", async () => {

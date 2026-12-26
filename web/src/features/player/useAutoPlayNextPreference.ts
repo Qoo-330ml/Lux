@@ -38,6 +38,23 @@ export function useAutoPlayNextPreference(): {
   // set the same value the server reports, and that equality must not revive the
   // stale response.
   const toggleSequenceRef = useRef(0);
+  const previousUserIdRef = useRef<string | undefined>(userId);
+
+  useEffect(() => {
+    const previousUserId = previousUserIdRef.current;
+    previousUserIdRef.current = userId;
+    if (!userId || previousUserId === userId) return;
+    const switchedAccount = previousUserId !== undefined;
+    if (switchedAccount) {
+      toggleSequenceRef.current = 0;
+    } else if (toggleSequenceRef.current > 0) {
+      // Preserve an explicit toggle made while `/auth/me` was still settling.
+      return;
+    }
+    if (hasStoredPlaybackPreferences(userId) || switchedAccount) {
+      setAutoPlayEnabledState(readAutoPlayNextEpisodePreference(userId));
+    }
+  }, [userId]);
 
   const needsAccountPreference = Boolean(userId) && !hasStoredPlaybackPreferences(userId);
   useEffect(() => {

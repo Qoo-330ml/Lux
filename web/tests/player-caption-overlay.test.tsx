@@ -135,4 +135,34 @@ describe("LuxPlayer caption overlay timing", () => {
     expect(container.querySelector(".lux-player-caption-text")?.textContent).toBe("即时销毁测试");
     expect(terminateSpy).toHaveBeenCalledTimes(1);
   });
+
+  it("positions ASS top/middle/bottom alignments independently across the full overlay frame", async () => {
+    container = document.createElement("div");
+    document.body.append(container);
+    root = createRoot(container);
+
+    await act(async () => {
+      root?.render(
+        <PlayerCaptionOverlay
+          source={null}
+          currentTime={1}
+          runtimeCues={[
+            { id: "top", start: 0, end: 2, text: "顶部字幕", alignment: 8 },
+            { id: "mid", start: 0, end: 2, text: "中部字幕", alignment: 5 },
+            { id: "bot-left", start: 0, end: 2, text: "左下字幕", alignment: 1 },
+          ]}
+        />,
+      );
+    });
+
+    const items = Array.from(container.querySelectorAll<HTMLElement>(".lux-player-caption-text"));
+    expect(items).toHaveLength(3);
+    const byText = new Map(items.map((el) => [el.textContent, el]));
+    expect(byText.get("顶部字幕")?.style.position).toBe("absolute");
+    expect(byText.get("顶部字幕")?.style.top).toContain("6%");
+    expect(byText.get("中部字幕")?.style.position).toBe("absolute");
+    expect(byText.get("中部字幕")?.style.top).toBe("50%");
+    expect(byText.get("左下字幕")?.style.alignSelf).toBe("flex-start");
+    expect(byText.get("左下字幕")?.style.textAlign).toBe("left");
+  });
 });

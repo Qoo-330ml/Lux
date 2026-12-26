@@ -78,4 +78,36 @@ describe("LuxPlayer safe caption parser", () => {
     expect(activeCaptionCue(cues, 6)?.text).toBe("two");
     expect(activeCaptionCue(cues, 9)).toBeNull();
   });
+
+  it("skips individual malformed, empty, or drawing cues when valid cues exist", () => {
+    expect(parseCaptionText(
+      [
+        "1\n00:00:01,000 --> 00:00:02,000 X1:0 X2:100\n第一行",
+        "2\n00:00:03,000 --> 00:00:03,000\n零时长条目",
+        "3\n00:00:04,000 --> 00:00:05,000\n",
+        "4",
+        "5\n00:00:06,000 --> 00:00:08,000\n第二行",
+      ].join("\n\n"),
+      "srt",
+    )).toEqual([
+      { id: "cue-0", start: 1, end: 2, text: "第一行" },
+      { id: "cue-1", start: 6, end: 8, text: "第二行" },
+    ]);
+
+    expect(parseCaptionText(
+      [
+        "[Events]",
+        "Dialogue: 0,0:00:01.00,0:00:02.00,Default,,,,,,{\\an8}",
+        "Dialogue: 0,0:00:02.00,0:00:03.00,Default,,,,,,{\\p1}m 0 0 l 10 10",
+        "Dialogue: 0,0:00:03.00,0:00:03.00,Default,,,,,,零时长",
+        "Dialogue: 0,0:00:04.00,0:00:06.00,Default,,,,,,有效台词",
+      ].join("\n"),
+      "ass",
+    )).toEqual([{ id: "cue-0", start: 4, end: 6, text: "有效台词" }]);
+
+    expect(parseCaptionText(
+      "WEBVTT\n\n00:00.000 --> 00:00.000\nbad\n\n00:01.000 --> 00:02.000\nvalid",
+      "vtt",
+    )).toEqual([{ id: "cue-0", start: 1, end: 2, text: "valid" }]);
+  });
 });

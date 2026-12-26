@@ -271,4 +271,31 @@ describe("LuxPlayer touch gestures", () => {
     expect(onSeekRelative).not.toHaveBeenCalled();
     expect(onSingleTap).not.toHaveBeenCalled();
   });
+
+  it("clears interaction lock on lostpointercapture and on unmount mid-gesture", () => {
+    const { video, onInteractionChange, onSeekTo } = renderGestureSurface();
+
+    dispatchPointer(video, "pointerdown", { pointerId: 4, pointerType: "touch", clientX: 200, clientY: 120 });
+    expect(onInteractionChange).toHaveBeenLastCalledWith(true);
+
+    const lostEvent = new Event("lostpointercapture", { bubbles: true, cancelable: true });
+    Object.defineProperties(lostEvent, {
+      pointerId: { value: 4 },
+      pointerType: { value: "touch" },
+      clientX: { value: 200 },
+      clientY: { value: 120 },
+    });
+    act(() => video.dispatchEvent(lostEvent));
+    expect(onInteractionChange).toHaveBeenLastCalledWith(false);
+
+    // Subsequent touch must not stay stuck behind the old pointer session.
+    dispatchPointer(video, "pointerdown", { pointerId: 5, pointerType: "touch", clientX: 200, clientY: 120 });
+    dispatchPointer(video, "pointermove", { pointerId: 5, pointerType: "touch", clientX: 300, clientY: 120 });
+    expect(onSeekTo).toHaveBeenLastCalledWith(60);
+
+    // Unmounting mid-drag must also release the interaction lock.
+    act(() => root?.unmount());
+    root = undefined;
+    expect(onInteractionChange).toHaveBeenLastCalledWith(false);
+  });
 });

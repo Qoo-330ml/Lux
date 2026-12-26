@@ -16,6 +16,7 @@ import type { PlaybackReporting } from "./usePlaybackReporting";
 type QualitySwitchOptions = {
   itemId: string;
   playbackKey: string;
+  selectionKey?: string;
   source: MediaSource | undefined;
   /** Raw `maxHeight` URL value; the URL is the single source of truth. */
   requestedMaxHeight: string | null;
@@ -62,6 +63,7 @@ const QUALITY_SWITCH_MESSAGES = {
 export function useQualitySwitch({
   itemId,
   playbackKey,
+  selectionKey,
   source,
   requestedMaxHeight,
   playbackResolution,
@@ -84,6 +86,7 @@ export function useQualitySwitch({
   const { switching, notice, beginSwitch } = usePlaybackVariantSwitch({
     itemId,
     playbackKey,
+    selectionKey,
     param: "maxHeight",
     // Query keys store the parsed pixel height, so every cache predicate must
     // compare against the same canonical text instead of the raw URL value.

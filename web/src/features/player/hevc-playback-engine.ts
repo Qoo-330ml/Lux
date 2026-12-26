@@ -86,8 +86,12 @@ export class ClientHevcEngine implements PlaybackEngine {
   private audioMediaSource: MediaSource | null = null;
   private audioObjectUrl: string | null = null;
   private audioPlayHandler: (() => void) | null = null;
+  private audioPlayingHandler: (() => void) | null = null;
   private audioPauseHandler: (() => void) | null = null;
+  private audioWaitingHandler: (() => void) | null = null;
   private audioSeekHandler: (() => void) | null = null;
+  private audioVolumeHandler: (() => void) | null = null;
+  private audioRateHandler: (() => void) | null = null;
   private durationSeconds: number | null = null;
   private transcodedMediaDurationMs = 0;
   private transcodedProcessingDurationMs = 0;
@@ -164,6 +168,7 @@ export class ClientHevcEngine implements PlaybackEngine {
         rejectTracksReady = reject;
       });
       let playbackReady = false;
+      let fatalReported = false;
       let resolvePlaybackReady: () => void = () => undefined;
       let rejectPlaybackReady: (error: unknown) => void = () => undefined;
       const playbackReadyPromise = new Promise<void>((resolve, reject) => {
@@ -173,20 +178,39 @@ export class ClientHevcEngine implements PlaybackEngine {
         };
         rejectPlaybackReady = reject;
       });
+      const reportFatalError = (cause: unknown) => {
+        if (generation !== this.generation || fatalReported) return;
+        fatalReported = true;
+        const normalized = cause instanceof Error ? cause : new Error(String(cause));
+        this.error = normalized;
+        this.abortController?.abort();
+        if (!playbackReady) {
+          rejectPlaybackReady(normalized);
+        } else {
+          this.element.dispatchEvent(new Event("error"));
+        }
+      };
       file.onError = (error: unknown) => {
         const failure = new Error(`MP4 解封装失败：${String(error)}`);
         rejectInitialization(failure);
         rejectTracksReady(failure);
-        if (!playbackReady) rejectPlaybackReady(failure);
+        reportFatalError(failure);
       };
       file.onSegment = (id: number, _user: unknown, buffer: ArrayBuffer, sampleNumber?: number) => {
+        if (generation !== this.generation || fatalReported) return;
         if (typeof sampleNumber === "number") {
           file.releaseUsedSamples?.(id, sampleNumber);
         }
         inFlightSegments += 1;
         const previous = segmentChains.get(id) ?? Promise.resolve();
         const next = previous
-          .then(() => this.processSegment(id, buffer, trackKinds, initialization, resolvePlaybackReady))
+          .then(() => {
+            if (generation !== this.generation || fatalReported) return;
+            return this.processSegment(id, buffer, trackKinds, initialization, resolvePlaybackReady, generation);
+          })
+          .catch((error) => {
+            reportFatalError(error);
+          })
           .finally(() => {
             inFlightSegments = Math.max(0, inFlightSegments - 1);
             if (segmentChains.get(id) === next) {
@@ -197,13 +221,14 @@ export class ClientHevcEngine implements PlaybackEngine {
         segmentChains.set(id, next);
       };
       file.onReady = (info) => {
+        if (generation !== this.generation) return;
         for (const track of info.tracks) trackKinds.set(track.id, track.type);
-        void this.configureTracks(info.tracks, file, mediaSource, openPromise, worker)
+        void this.configureTracks(info.tracks, file, mediaSource, openPromise, worker, generation)
           .then(() => resolveInitialization())
           .catch((error) => {
             rejectInitialization(error);
             rejectTracksReady(error);
-            if (!playbackReady) rejectPlaybackReady(error);
+            reportFatalError(error);
           });
         resolveTracksReady();
       };
@@ -219,11 +244,13 @@ export class ClientHevcEngine implements PlaybackEngine {
         this.abortController.signal,
         waitForSegmentSlot,
         () => playbackReady,
-        rejectPlaybackReady,
+        reportFatalError,
       );
       await playbackReadyPromise;
     } catch (error) {
+      const normalized = error instanceof Error ? error : new Error(String(error));
       this.destroy();
+      this.error = normalized;
       throw error;
     }
   }
@@ -239,7 +266,7 @@ export class ClientHevcEngine implements PlaybackEngine {
     signal: AbortSignal,
     waitForSegmentSlot: (signal: AbortSignal) => Promise<void>,
     isPlaybackReady: () => boolean,
-    rejectPlaybackReady: (error: unknown) => void,
+    reportFatalError: (error: unknown) => void,
   ) {
     try {
       const reader = body.getReader();
@@ -262,6 +289,7 @@ export class ClientHevcEngine implements PlaybackEngine {
       await initialization;
       file.flush();
       await Promise.all(segmentChains.values());
+      if (generation !== this.generation) return;
       if (mediaSource.readyState === "open") {
         setMediaSourceDuration(mediaSource, this.durationSeconds);
         mediaSource.endOfStream();
@@ -272,12 +300,7 @@ export class ClientHevcEngine implements PlaybackEngine {
       }
     } catch (error) {
       if (generation !== this.generation) return;
-      this.error = error instanceof Error ? error : new Error(String(error));
-      if (!isPlaybackReady()) {
-        rejectPlaybackReady(error);
-      } else {
-        this.element.dispatchEvent(new Event("error"));
-      }
+      reportFatalError(error);
     }
   }
 
@@ -287,6 +310,7 @@ export class ClientHevcEngine implements PlaybackEngine {
     mediaSource: MediaSource,
     openPromise: Promise<void>,
     worker: TranscodeWorkerClient,
+    generation: number,
   ) {
     const video = tracks.find((track) => track.type === "video" && isHevcCodec(track.codec));
     if (!video) throw new Error("客户端 fallback 只支持包含 HEVC 视频轨的 MP4");
@@ -303,20 +327,29 @@ export class ClientHevcEngine implements PlaybackEngine {
     const audioInitBytes = audioInit ? copySegmentBytes(audioInit) : null;
     file.start();
     const transcodedInit = await worker.prepareInit(videoInitBytes);
+    if (generation !== this.generation) return;
     await openPromise;
+    if (generation !== this.generation) return;
     this.videoQueue = new SourceBufferQueue(mediaSource.addSourceBuffer(`video/mp4; codecs="${transcodedInit.codec}"`));
     await this.videoQueue.append(transcodedInit.initSegment);
+    if (generation !== this.generation) return;
     if (audio) {
       if (!audioInitBytes) throw new Error("客户端 fallback 缺少 AAC 初始化片段");
-      await this.configureAudioTrack(audio.codec, audioInitBytes);
+      await this.configureAudioTrack(audio.codec, audioInitBytes, generation);
     }
   }
 
-  private async configureAudioTrack(codec: string, initSegment: Uint8Array) {
+  private async configureAudioTrack(codec: string, initSegment: Uint8Array, generation: number) {
+    if (generation !== this.generation) return;
     const audio = document.createElement("audio");
     audio.preload = "auto";
     audio.setAttribute("aria-hidden", "true");
     audio.style.display = "none";
+    audio.volume = Number.isFinite(this.element.volume) ? Math.max(0, Math.min(1, this.element.volume)) : 1;
+    audio.muted = this.element.muted;
+    audio.playbackRate = Number.isFinite(this.element.playbackRate) && this.element.playbackRate > 0
+      ? this.element.playbackRate
+      : 1;
     document.body.append(audio);
     const mediaSource = new MediaSource();
     const objectUrl = URL.createObjectURL(mediaSource);
@@ -325,20 +358,54 @@ export class ClientHevcEngine implements PlaybackEngine {
     this.audioElement = audio;
     this.audioMediaSource = mediaSource;
     this.audioObjectUrl = objectUrl;
-    this.audioPlayHandler = () => {
-      audio.currentTime = Number.isFinite(this.element.currentTime) ? this.element.currentTime : 0;
+    const syncAudioClockAndPlay = () => {
+      if (generation !== this.generation || this.audioElement !== audio) return;
+      if (Number.isFinite(this.element.currentTime)) audio.currentTime = this.element.currentTime;
+      audio.volume = Number.isFinite(this.element.volume) ? Math.max(0, Math.min(1, this.element.volume)) : 1;
+      audio.muted = this.element.muted;
+      audio.playbackRate = Number.isFinite(this.element.playbackRate) && this.element.playbackRate > 0
+        ? this.element.playbackRate
+        : 1;
       void audio.play().catch(() => undefined);
     };
+    this.audioPlayHandler = syncAudioClockAndPlay;
+    this.audioPlayingHandler = syncAudioClockAndPlay;
     this.audioPauseHandler = () => audio.pause();
+    this.audioWaitingHandler = () => audio.pause();
     this.audioSeekHandler = () => {
       if (Number.isFinite(this.element.currentTime)) audio.currentTime = this.element.currentTime;
     };
+    this.audioVolumeHandler = () => {
+      audio.volume = Number.isFinite(this.element.volume) ? Math.max(0, Math.min(1, this.element.volume)) : 1;
+      audio.muted = this.element.muted;
+    };
+    this.audioRateHandler = () => {
+      if (Number.isFinite(this.element.playbackRate) && this.element.playbackRate > 0) {
+        audio.playbackRate = this.element.playbackRate;
+      }
+    };
     this.element.addEventListener("play", this.audioPlayHandler);
+    this.element.addEventListener("playing", this.audioPlayingHandler);
     this.element.addEventListener("pause", this.audioPauseHandler);
+    this.element.addEventListener("waiting", this.audioWaitingHandler);
     this.element.addEventListener("seeking", this.audioSeekHandler);
+    this.element.addEventListener("volumechange", this.audioVolumeHandler);
+    this.element.addEventListener("ratechange", this.audioRateHandler);
     await waitForMediaSourceOpen(mediaSource);
+    if (generation !== this.generation || this.audioElement !== audio) {
+      audio.pause();
+      audio.removeAttribute("src");
+      audio.load();
+      audio.remove();
+      URL.revokeObjectURL(objectUrl);
+      return;
+    }
     this.audioQueue = new SourceBufferQueue(mediaSource.addSourceBuffer(`audio/mp4; codecs="${codec}"`));
     await this.audioQueue.append(initSegment);
+    if (generation !== this.generation || this.audioElement !== audio) return;
+    if (!this.element.paused && !this.element.ended) {
+      syncAudioClockAndPlay();
+    }
   }
 
   private async processSegment(
@@ -347,17 +414,21 @@ export class ClientHevcEngine implements PlaybackEngine {
     trackKinds: Map<number, Mp4Track["type"]>,
     initialization: Promise<void>,
     resolvePlaybackReady: () => void,
+    generation: number,
   ) {
     await initialization;
+    if (generation !== this.generation) return;
     if (trackKinds.get(id) === "audio") {
       if (this.audioQueue) {
         await this.audioQueue.append(normalizeFragmentCompositionOffsets(buffer));
+        if (generation !== this.generation) return;
         await this.audioQueue.trimBefore(this.element.currentTime);
       }
       return;
     }
     if (!this.worker || !this.videoQueue) throw new Error("客户端 fallback 尚未初始化");
     const transcoded = await this.worker.processMediaSegment(normalizeFragmentCompositionOffsets(buffer));
+    if (generation !== this.generation) return;
     const stats = this.worker.lastPerfStats;
     if (stats) {
       this.transcodedMediaDurationMs += stats.segDurMs;
@@ -367,6 +438,7 @@ export class ClientHevcEngine implements PlaybackEngine {
     }
     if (transcoded) {
       await this.videoQueue.append(transcoded);
+      if (generation !== this.generation) return;
       await this.videoQueue.trimBefore(this.element.currentTime);
       resolvePlaybackReady();
     }
@@ -409,11 +481,19 @@ export class ClientHevcEngine implements PlaybackEngine {
     this.videoQueue = null;
     this.audioQueue = null;
     if (this.audioPlayHandler) this.element.removeEventListener("play", this.audioPlayHandler);
+    if (this.audioPlayingHandler) this.element.removeEventListener("playing", this.audioPlayingHandler);
     if (this.audioPauseHandler) this.element.removeEventListener("pause", this.audioPauseHandler);
+    if (this.audioWaitingHandler) this.element.removeEventListener("waiting", this.audioWaitingHandler);
     if (this.audioSeekHandler) this.element.removeEventListener("seeking", this.audioSeekHandler);
+    if (this.audioVolumeHandler) this.element.removeEventListener("volumechange", this.audioVolumeHandler);
+    if (this.audioRateHandler) this.element.removeEventListener("ratechange", this.audioRateHandler);
     this.audioPlayHandler = null;
+    this.audioPlayingHandler = null;
     this.audioPauseHandler = null;
+    this.audioWaitingHandler = null;
     this.audioSeekHandler = null;
+    this.audioVolumeHandler = null;
+    this.audioRateHandler = null;
     this.audioElement?.pause();
     this.audioElement?.removeAttribute("src");
     this.audioElement?.load();

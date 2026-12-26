@@ -9,10 +9,15 @@ export class HlsVideoEngine implements PlaybackEngine {
   readonly performance: PlaybackPerformance | null = null;
   error: Error | null = null;
   private hls: Hls | null = null;
+  private generation = 0;
+  private detachListeners: (() => void) | null = null;
+  private cancelPendingLoad: (() => void) | null = null;
 
   constructor(readonly element: HTMLVideoElement) {}
 
   async setSource(source: string, poster?: string | null) {
+    this.cleanupActiveHls();
+    const generation = ++this.generation;
     this.error = null;
     this.element.poster = poster ?? "";
     if (this.element.canPlayType(HLS_MIME) !== "") {
@@ -21,6 +26,7 @@ export class HlsVideoEngine implements PlaybackEngine {
       return;
     }
     const { default: Hls } = await import("hls.js/light");
+    if (generation !== this.generation) return;
     if (Hls.isSupported()) {
       const hls = new Hls({
         enableWorker: true,
@@ -30,21 +36,51 @@ export class HlsVideoEngine implements PlaybackEngine {
       this.hls = hls;
       await new Promise<void>((resolve, reject) => {
         let settled = false;
-        const finish = (cause?: Error) => {
-          if (settled) return;
+        const onManifest = () => {
+          if (settled || generation !== this.generation) return;
           settled = true;
+          this.cancelPendingLoad = null;
+          hls.off(Hls.Events.MANIFEST_PARSED, onManifest);
+          // Keep the ERROR listener active for the lifetime of the HLS instance so mid-playback
+          // fatal network/media failures surface to the runtime instead of hanging silently.
+          this.detachListeners = () => {
+            hls.off(Hls.Events.ERROR, onError);
+          };
+          resolve();
+        };
+        const onError = (_event: string, data: { fatal?: boolean; details?: string }) => {
+          if (!data.fatal || generation !== this.generation) return;
+          const cause = new Error(`HLS 加载失败${data.details ? `：${data.details}` : ""}`);
+          this.error = cause;
+          if (!settled) {
+            settled = true;
+            this.cancelPendingLoad = null;
+            this.detachListeners?.();
+            this.detachListeners = null;
+            reject(cause);
+            return;
+          }
+          // Mid-playback fatal failure: tear down the broken HLS worker/instance and notify the
+          // video element so `LegacyPlaybackEngineAdapter` transitions the runtime into ERROR.
+          this.detachListeners?.();
+          this.detachListeners = null;
+          if (this.hls === hls) {
+            this.hls = null;
+          }
+          hls.destroy();
+          this.element.dispatchEvent(new Event("error"));
+        };
+        this.detachListeners = () => {
           hls.off(Hls.Events.MANIFEST_PARSED, onManifest);
           hls.off(Hls.Events.ERROR, onError);
-          if (cause) {
-            this.error = cause;
-            reject(cause);
-          } else {
-            resolve();
-          }
         };
-        const onManifest = () => finish();
-        const onError = (_event: string, data: { fatal?: boolean; details?: string }) => {
-          if (data.fatal) finish(new Error(`HLS 加载失败${data.details ? `：${data.details}` : ""}`));
+        this.cancelPendingLoad = () => {
+          if (settled) return;
+          settled = true;
+          this.cancelPendingLoad = null;
+          this.detachListeners?.();
+          this.detachListeners = null;
+          resolve();
         };
         hls.on(Hls.Events.MANIFEST_PARSED, onManifest);
         hls.on(Hls.Events.ERROR, onError);
@@ -54,6 +90,15 @@ export class HlsVideoEngine implements PlaybackEngine {
       return;
     }
     throw new Error("当前浏览器不支持 HLS");
+  }
+
+  private cleanupActiveHls() {
+    this.cancelPendingLoad?.();
+    this.cancelPendingLoad = null;
+    this.detachListeners?.();
+    this.detachListeners = null;
+    this.hls?.destroy();
+    this.hls = null;
   }
 
   play() {
@@ -89,8 +134,8 @@ export class HlsVideoEngine implements PlaybackEngine {
   }
 
   destroy() {
-    this.hls?.destroy();
-    this.hls = null;
+    this.generation += 1;
+    this.cleanupActiveHls();
     this.element.pause();
     this.element.removeAttribute("src");
     this.element.removeAttribute("poster");

@@ -103,4 +103,29 @@ describe("webPlaybackCapabilities", () => {
     expect(capabilities.directPlay).toBe(true);
     expect(capabilities.audioCopyToFmp4).toBe(true);
   });
+
+  it("probes the explicitly requested audioStreamIndex instead of always probing the first audio track", () => {
+    const video = document.createElement("video");
+    vi.spyOn(video, "canPlayType").mockImplementation((mime) => {
+      if (mime.includes("avc1") || mime.includes("h264")) return "probably";
+      if (mime.includes("mp4a") || mime.includes("aac")) return "probably";
+      return "";
+    });
+    const multiAudioSource = {
+      id: "source-multi-audio",
+      streams: [
+        { index: 0, type: "VIDEO", codec: "h264" },
+        { index: 1, type: "AUDIO", codec: "dts" },
+        { index: 2, type: "AUDIO", codec: "aac" },
+      ],
+    };
+
+    const firstTrack = webPlaybackCapabilities(multiAudioSource, 0, video, { audioStreamIndex: 1 });
+    expect(firstTrack.videoCopyToFmp4).toBe(true);
+    expect(firstTrack.audioCopyToFmp4).toBe(false);
+
+    const secondTrack = webPlaybackCapabilities(multiAudioSource, 0, video, { audioStreamIndex: 2 });
+    expect(secondTrack.videoCopyToFmp4).toBe(true);
+    expect(secondTrack.audioCopyToFmp4).toBe(true);
+  });
 });

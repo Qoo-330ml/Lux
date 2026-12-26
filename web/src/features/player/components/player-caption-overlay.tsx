@@ -139,11 +139,44 @@ function captionPositionStyle(cue: { alignment?: number; position?: { x: number;
     style.top = `${Math.max(0, Math.min(100, cue.position.y))}%`;
     style.transform = "translate(-50%, -50%)";
   } else if (cue.alignment && cue.alignment >= 1 && cue.alignment <= 9) {
-    style.alignSelf = cue.alignment <= 3 ? "flex-end" : cue.alignment <= 6 ? "center" : "flex-start";
+    const column = (cue.alignment - 1) % 3;
+    style.alignSelf = column === 0 ? "flex-start" : column === 2 ? "flex-end" : "center";
+    style.textAlign = column === 0 ? "left" : column === 2 ? "right" : "center";
+    if (cue.alignment >= 7) {
+      style.position = "absolute";
+      style.top = "calc(6% + env(safe-area-inset-top))";
+      if (column === 0) {
+        style.left = "calc(8% + env(safe-area-inset-left))";
+      } else if (column === 2) {
+        style.right = "calc(8% + env(safe-area-inset-right))";
+      } else {
+        style.left = "50%";
+        style.transform = "translateX(-50%)";
+      }
+    } else if (cue.alignment >= 4) {
+      style.position = "absolute";
+      style.top = "50%";
+      if (column === 0) {
+        style.left = "calc(8% + env(safe-area-inset-left))";
+        style.transform = "translateY(-50%)";
+      } else if (column === 2) {
+        style.right = "calc(8% + env(safe-area-inset-right))";
+        style.transform = "translateY(-50%)";
+      } else {
+        style.left = "50%";
+        style.transform = "translate(-50%, -50%)";
+      }
+    }
   }
   if (cue.style?.marginL !== undefined) style.marginLeft = `${Math.max(0, Math.min(10_000, cue.style.marginL))}px`;
   if (cue.style?.marginR !== undefined) style.marginRight = `${Math.max(0, Math.min(10_000, cue.style.marginR))}px`;
-  if (!cue.position && cue.style?.marginV !== undefined) style.marginBottom = `${Math.max(0, Math.min(10_000, cue.style.marginV))}px`;
+  if (!cue.position && cue.style?.marginV !== undefined) {
+    if (cue.alignment && cue.alignment >= 7) {
+      style.marginTop = `${Math.max(0, Math.min(10_000, cue.style.marginV))}px`;
+    } else if (!cue.alignment || cue.alignment <= 3) {
+      style.marginBottom = `${Math.max(0, Math.min(10_000, cue.style.marginV))}px`;
+    }
+  }
   return style;
 }
 

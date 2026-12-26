@@ -14,6 +14,7 @@ import {
   usePlayerTimelineScrubber,
   type PlayerTimelineScrubber,
 } from "../src/features/player/usePlayerTimelineScrubber";
+import { usePlayerControlsVisibility } from "../src/features/player/usePlayerControlsVisibility";
 import type { LuxPlayerRuntime } from "../src/features/player/core/player-runtime";
 
 (globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -270,6 +271,89 @@ describe("usePlayerPlaybackControls", () => {
     await act(async () => state.controls?.togglePictureInPicture());
     expect(exitPictureInPicture).toHaveBeenCalledTimes(1);
   });
+
+  it("supports WebKit container and iOS video fullscreen fallbacks without throwing", async () => {
+    const video = fakeVideo();
+    const { state } = mountHarness({ video });
+    const containerEl = container as HTMLDivElement & {
+      requestFullscreen?: () => Promise<void>;
+      webkitRequestFullscreen?: () => void;
+    };
+    const webkitDoc = document as Document & {
+      webkitFullscreenElement?: Element | null;
+      webkitExitFullscreen?: () => void;
+    };
+    const origRequest = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "requestFullscreen");
+    const origExit = Object.getOwnPropertyDescriptor(document, "exitFullscreen");
+
+    try {
+      Object.defineProperty(HTMLElement.prototype, "requestFullscreen", { configurable: true, value: undefined });
+      Object.defineProperty(document, "exitFullscreen", { configurable: true, value: undefined });
+      let webkitEl: Element | null = null;
+      Object.defineProperty(webkitDoc, "webkitFullscreenElement", {
+        configurable: true,
+        get: () => webkitEl,
+      });
+      const webkitEnter = vi.fn(() => {
+        webkitEl = containerEl;
+        document.dispatchEvent(new Event("webkitfullscreenchange"));
+      });
+      const webkitExit = vi.fn(() => {
+        webkitEl = null;
+        document.dispatchEvent(new Event("webkitfullscreenchange"));
+      });
+      containerEl.webkitRequestFullscreen = webkitEnter;
+      webkitDoc.webkitExitFullscreen = webkitExit;
+
+      await act(async () => state.controls?.toggleFullscreen());
+      expect(webkitEnter).toHaveBeenCalledTimes(1);
+      expect(state.controls?.isFullscreen).toBe(true);
+
+      await act(async () => state.controls?.toggleFullscreen());
+      expect(webkitExit).toHaveBeenCalledTimes(1);
+      expect(state.controls?.isFullscreen).toBe(false);
+
+      // iOS Safari fallback when container lacks both standard and webkit requestFullscreen.
+      containerEl.webkitRequestFullscreen = undefined;
+      const webkitVideo = video as HTMLVideoElement & {
+        webkitDisplayingFullscreen?: boolean;
+        webkitEnterFullscreen?: () => void;
+        webkitExitFullscreen?: () => void;
+      };
+      let iosFullscreen = false;
+      Object.defineProperty(webkitVideo, "webkitDisplayingFullscreen", {
+        configurable: true,
+        get: () => iosFullscreen,
+      });
+      const iosEnter = vi.fn(() => {
+        iosFullscreen = true;
+        video.dispatchEvent(new Event("webkitbeginfullscreen"));
+      });
+      const iosExit = vi.fn(() => {
+        iosFullscreen = false;
+        video.dispatchEvent(new Event("webkitendfullscreen"));
+      });
+      webkitVideo.webkitEnterFullscreen = iosEnter;
+      webkitVideo.webkitExitFullscreen = iosExit;
+
+      await act(async () => state.controls?.toggleFullscreen());
+      expect(iosEnter).toHaveBeenCalledTimes(1);
+      expect(state.controls?.isFullscreen).toBe(true);
+
+      await act(async () => state.controls?.toggleFullscreen());
+      expect(iosExit).toHaveBeenCalledTimes(1);
+      expect(state.controls?.isFullscreen).toBe(false);
+
+      // Unsupported browser with no fullscreen API at all must be a safe no-op.
+      webkitVideo.webkitEnterFullscreen = undefined;
+      expect(() => act(() => state.controls?.toggleFullscreen())).not.toThrow();
+    } finally {
+      if (origRequest) Object.defineProperty(HTMLElement.prototype, "requestFullscreen", origRequest);
+      if (origExit) Object.defineProperty(document, "exitFullscreen", origExit);
+      delete webkitDoc.webkitFullscreenElement;
+      delete webkitDoc.webkitExitFullscreen;
+    }
+  });
 });
 
 describe("usePlayerKeyboardShortcuts", () => {
@@ -345,6 +429,70 @@ describe("usePlayerKeyboardShortcuts", () => {
     });
     expect(state.setShowSettings).toHaveBeenCalledWith(false);
     input.remove();
+  });
+
+  it("allows Space on timeline sliders and range inputs while letting range inputs keep Arrow keys", () => {
+    const video = fakeVideo({ paused: true, currentTime: 20 });
+    const seek = vi.fn();
+    const { state } = mountHarness({ video, runtime: { seek } });
+
+    const slider = document.createElement("div");
+    slider.setAttribute("role", "slider");
+    document.body.append(slider);
+    act(() => {
+      slider.dispatchEvent(new KeyboardEvent("keydown", { key: " ", bubbles: true, cancelable: true }));
+    });
+    expect(video.play).toHaveBeenCalledTimes(1);
+    slider.remove();
+
+    const range = document.createElement("input");
+    range.type = "range";
+    document.body.append(range);
+    act(() => {
+      range.dispatchEvent(new KeyboardEvent("keydown", { key: " ", bubbles: true, cancelable: true }));
+      range.dispatchEvent(new KeyboardEvent("keydown", { key: "m", bubbles: true, cancelable: true }));
+      range.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowLeft", bubbles: true, cancelable: true }));
+      range.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowUp", bubbles: true, cancelable: true }));
+    });
+    expect(video.play).toHaveBeenCalledTimes(2);
+    expect(state.controls?.isMuted).toBe(true);
+    expect(seek).not.toHaveBeenCalled();
+    range.remove();
+  });
+
+  it("blurs focused controls inside the player container when controls auto-hide", () => {
+    vi.useFakeTimers();
+    const host = document.createElement("div");
+    document.body.append(host);
+    const localRoot = createRoot(host);
+    let innerBtn: HTMLButtonElement | null = null;
+
+    function VisibilityProbe() {
+      const boxRef = { current: null as HTMLDivElement | null };
+      const { controlsVisible } = usePlayerControlsVisibility({
+        playing: true,
+        showSettings: false,
+        isPointerInteracting: false,
+        containerRef: boxRef,
+      });
+      return (
+        <div ref={(node) => { boxRef.current = node; }} data-visible={controlsVisible ? "true" : "false"}>
+          <button ref={(node) => { innerBtn = node; }} type="button">静音</button>
+        </div>
+      );
+    }
+
+    try {
+      act(() => localRoot.render(<VisibilityProbe />));
+      innerBtn?.focus();
+      expect(document.activeElement).toBe(innerBtn);
+
+      act(() => vi.advanceTimersByTime(3_000));
+      expect(document.activeElement).not.toBe(innerBtn);
+    } finally {
+      act(() => localRoot.unmount());
+      host.remove();
+    }
   });
 });
 
@@ -520,5 +668,29 @@ describe("usePlayerTimelineScrubber", () => {
     expect(seek).toHaveBeenLastCalledWith(0);
     act(() => scrubber.handleTimelineKeyDown({ key: "End", preventDefault: vi.fn() } as never));
     expect(seek).toHaveBeenLastCalledWith(100);
+  });
+
+  it("resets drag interaction state on unmount when a scrub is still active", () => {
+    const video = fakeVideo();
+    const { bar } = progressBar();
+    const { state } = mountHarness({ video, progressBar: bar });
+    const scrubber = state.scrubber;
+    if (!scrubber) throw new Error("scrubber was not mounted");
+
+    act(() => {
+      scrubber.handleScrubberPointerDown({
+        pointerId: 9,
+        pointerType: "mouse",
+        button: 0,
+        clientX: 40,
+      } as never);
+    });
+    expect(state.isDraggingScrubberRef?.current).toBe(true);
+    expect(state.setIsPointerInteracting).toHaveBeenLastCalledWith(true);
+
+    act(() => root?.unmount());
+    root = undefined;
+    expect(state.isDraggingScrubberRef?.current).toBe(false);
+    expect(state.setIsPointerInteracting).toHaveBeenLastCalledWith(false);
   });
 });

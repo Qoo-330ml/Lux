@@ -7,6 +7,11 @@ export type WebPlaybackCapabilityOptions = {
    * browser claimed to support, so the retry must re-encode the audio track.
    */
   forceAudioTranscode?: boolean;
+  /**
+   * Explicit source audio stream index requested by the user. When present, codec copy probing
+   * targets that stream instead of always assuming the first audio track.
+   */
+  audioStreamIndex?: number | null;
 };
 
 /**
@@ -41,7 +46,11 @@ export function webPlaybackCapabilities(
   const streams = source?.streams ?? [];
   const video = videoOverride ?? (typeof document === "undefined" ? null : document.createElement("video"));
   const videoCodec = (streams.find((stream) => stream.type?.toUpperCase() === "VIDEO")?.codec ?? "").toLowerCase();
-  const audioCodec = (streams.find((stream) => stream.type?.toUpperCase() === "AUDIO")?.codec ?? "").toLowerCase();
+  const audioStreams = streams.filter((stream) => stream.type?.toUpperCase() === "AUDIO");
+  const selectedAudioStream = typeof options.audioStreamIndex === "number" && Number.isInteger(options.audioStreamIndex)
+    ? audioStreams.find((stream) => stream.index === options.audioStreamIndex) ?? audioStreams[0]
+    : audioStreams[0];
+  const audioCodec = (selectedAudioStream?.codec ?? "").toLowerCase();
   // A retry re-requests the same source after a Direct Play failure, so a claim the browser already
   // disproved (`ac-3`, `eac3`, `mpeg4`, `vc1`, ...) must not be offered as a copy again.
   const distrustClaims = attempt > 0;

@@ -155,19 +155,32 @@ const INTERACTIVE_SPACE_TARGET_SELECTOR = [
   '[role="tab"]',
   '[role="menuitem"]',
   '[role="radio"]',
-  '[role="slider"]',
   '[role="combobox"]',
   '[role="option"]',
 ].join(", ");
 
+function isRangeInput(target: EventTarget | null): boolean {
+  return (
+    typeof HTMLInputElement !== "undefined"
+    && target instanceof HTMLInputElement
+    && target.type.toLowerCase() === "range"
+  );
+}
+
 function isTypingTarget(target: HTMLElement | null): boolean {
   if (!target) return false;
+  if (isRangeInput(target)) return false;
   return (
     target.tagName === "INPUT"
     || target.tagName === "TEXTAREA"
     || target.tagName === "SELECT"
     || target.isContentEditable
   );
+}
+
+function isDocumentFullscreen(): boolean {
+  const webkitDoc = document as Document & { webkitFullscreenElement?: Element | null };
+  return Boolean(document.fullscreenElement ?? webkitDoc.webkitFullscreenElement);
 }
 
 function isInteractiveSpaceTarget(target: EventTarget | null): boolean {
@@ -255,8 +268,11 @@ export function usePlayerKeyboardShortcuts(options: PlayerKeyboardShortcutOption
         return;
       }
 
-      // Let focused buttons/tabs/switches/sliders handle Space natively instead
-      // of hijacking it for play/pause.
+      // Let focused buttons/tabs/switches handle Space natively instead of
+      // hijacking it for play/pause, and let native range inputs keep Arrow keys.
+      if (isRangeInput(target) && e.key.startsWith("Arrow")) {
+        return;
+      }
       if (e.key === " " && isInteractiveSpaceTarget(target)) {
         return;
       }
@@ -308,7 +324,7 @@ export function usePlayerKeyboardShortcuts(options: PlayerKeyboardShortcutOption
           } else if (showSettings) {
             e.preventDefault();
             setShowSettings(false);
-          } else if (!document.fullscreenElement) {
+          } else if (!isDocumentFullscreen()) {
             e.preventDefault();
             if (window.history.length > 1) {
               navigate(-1);

@@ -14,6 +14,7 @@ import type { PlaybackReporting } from "./usePlaybackReporting";
 type AudioTrackSwitchOptions = {
   itemId: string;
   playbackKey: string;
+  selectionKey?: string;
   source: MediaSource | undefined;
   requestedAudioStreamIndex: string | null;
   /** The plan of the current session: it decides who owns the audible track. */
@@ -54,6 +55,7 @@ const AUDIO_SWITCH_MESSAGES = {
 export function useAudioTrackSwitch({
   itemId,
   playbackKey,
+  selectionKey,
   source,
   requestedAudioStreamIndex,
   playbackPlan,
@@ -90,6 +92,7 @@ export function useAudioTrackSwitch({
   const { switching, notice, beginSwitch } = usePlaybackVariantSwitch({
     itemId,
     playbackKey,
+    selectionKey,
     param: "audioStreamIndex",
     requestedValue: requestedAudioStreamIndex,
     queryVariant: audioParamFromQueryKey,

@@ -10,6 +10,7 @@ import {
   PLAYBACK_HEARTBEAT_INTERVAL_MS,
   PROGRESS_REPORT_INTERVAL_MS,
   usePlaybackReporting,
+  type PlaybackClockSnapshot,
   type PlaybackReporting,
 } from "../src/features/player/usePlaybackReporting";
 
@@ -44,14 +45,21 @@ type HarnessRefs = {
   reporting: PlaybackReporting;
   video: { current: HTMLVideoElement | null };
   lastVideo: { current: HTMLVideoElement | null };
+  lastSnapshot: { current: PlaybackClockSnapshot | null };
   sessionId: { current: string | null };
 };
 
-function mountHarness(initialSessionId: string | null, video: HTMLVideoElement, lastVideo: HTMLVideoElement) {
+function mountHarness(
+  initialSessionId: string | null,
+  video: HTMLVideoElement,
+  lastVideo: HTMLVideoElement,
+  initialSnapshot: PlaybackClockSnapshot | null = null,
+) {
   const refs: HarnessRefs = {
     reporting: null as unknown as PlaybackReporting,
     video: { current: video },
     lastVideo: { current: lastVideo },
+    lastSnapshot: { current: initialSnapshot },
     sessionId: { current: initialSessionId },
   };
   function Harness() {
@@ -59,6 +67,7 @@ function mountHarness(initialSessionId: string | null, video: HTMLVideoElement, 
       sessionIdRef: refs.sessionId,
       videoRef: refs.video,
       lastVideoRef: refs.lastVideo,
+      lastPlaybackSnapshotRef: refs.lastSnapshot,
       sessionId: initialSessionId,
     });
     return null;
@@ -202,6 +211,7 @@ describe("usePlaybackReporting", () => {
     });
 
     expect(invalidateQueries).toHaveBeenCalledWith({ queryKey: queryKeys.home });
+    expect(invalidateQueries).toHaveBeenCalledWith({ queryKey: queryKeys.watchHistory });
     expect(removeQueries).toHaveBeenCalledTimes(1);
     const filters = removeQueries.mock.calls[0][0] as unknown as {
       predicate: (query: { queryKey: readonly unknown[]; state: { data?: unknown } }) => boolean;
@@ -292,5 +302,58 @@ describe("usePlaybackReporting", () => {
       false,
     );
     expect(api.stopWebPlaybackSession).toHaveBeenCalledWith("session-1", false);
+  });
+
+  it("falls back to lastPlaybackSnapshotRef for STOPPED when video.load() reset the element clock", async () => {
+    const resetVideo = fakeVideo(0, null);
+    const { refs } = mountHarness("session-1", resetVideo, resetVideo, { currentTime: 42.5, duration: 120 });
+    act(() => {
+      refs.reporting.markStarted();
+    });
+
+    await act(async () => {
+      await refs.reporting.reportPlayback("PLAYING", true);
+      await refs.reporting.reportPlayback("STOPPED", true);
+    });
+
+    expect(api.webPlaybackEvent).toHaveBeenNthCalledWith(
+      1,
+      "session-1",
+      expect.objectContaining({ state: "PLAYING", positionTicks: 0, durationTicks: null }),
+      false,
+    );
+    expect(api.webPlaybackEvent).toHaveBeenNthCalledWith(
+      2,
+      "session-1",
+      expect.objectContaining({ state: "STOPPED", positionTicks: 425_000_000, durationTicks: 1_200_000_000 }),
+      false,
+    );
+  });
+
+  it("resets inactive playback-bootstrap data when requested while keeping mounted switch placeholderData alive", async () => {
+    const video = fakeVideo(5, 120);
+    const { refs, queryClient } = mountHarness("session-1", video, video);
+    const bootstrapKey = queryKeys.playbackBootstrap("movie-1", "src-1", null, null);
+    queryClient.setQueryData(bootstrapKey, {
+      session: { sessionId: "session-1", sourceId: "src-1", tier: 0 },
+    });
+
+    // During a mounted switch, resetBootstrap is false: data stays available for placeholderData,
+    // while the query is marked invalidated without triggering an inactive refetch.
+    await act(async () => {
+      await refs.reporting.stopActiveSession("session-1", false);
+    });
+    const afterMountedStop = queryClient.getQueryCache().find({ queryKey: bootstrapKey });
+    expect(afterMountedStop?.state.data).toBeDefined();
+    expect(afterMountedStop?.state.isInvalidated).toBe(true);
+
+    // Once the replacement session resolves or the player unmounts, resetStoppedBootstrapCache clears data
+    // while keeping the cache entry intact.
+    act(() => {
+      refs.reporting.resetStoppedBootstrapCache("session-1");
+    });
+    const afterReset = queryClient.getQueryCache().find({ queryKey: bootstrapKey });
+    expect(afterReset).toBeDefined();
+    expect(afterReset?.state.data).toBeUndefined();
   });
 });

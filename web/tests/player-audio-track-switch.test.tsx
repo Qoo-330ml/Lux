@@ -719,4 +719,68 @@ describe("PlayerPage audio track switching", () => {
     expect(vi.mocked(api.createWebPlaybackBootstrap).mock.calls
       .filter((call) => call[4]?.audioStreamIndex === 2)).toHaveLength(1);
   });
+
+  it("advertises videoCopyToFmp4 and probes the target audio codec when switching audio tracks", async () => {
+    vi.spyOn(HTMLMediaElement.prototype, "canPlayType").mockImplementation((mime) => {
+      if (mime.includes("hvc1") || mime.includes("hevc") || mime.includes("mp4a") || mime.includes("aac")) {
+        return "probably";
+      }
+      if (mime === "application/vnd.apple.mpegurl") return "maybe";
+      return "";
+    });
+    await renderPlayer("/watch/movie-audio");
+
+    const settings = container?.querySelector<HTMLButtonElement>('[aria-label="音轨"]');
+    if (!settings) throw new Error("settings control was not rendered");
+    await act(async () => settings.click());
+
+    await chooseLuxOptionByValue(container!, "选择音轨", "2");
+    await settleReplacement("web-source-audio-2");
+
+    const switchCall = vi.mocked(api.createWebPlaybackBootstrap).mock.calls
+      .find((call) => call[4]?.audioStreamIndex === 2);
+    expect(switchCall?.[2]).toMatchObject({
+      directPlay: true,
+      videoCopyToFmp4: true,
+      audioCopyToFmp4: false,
+    });
+  });
+
+  it("preserves position and completes audio switching when triggered from a fallen-back session", async () => {
+    await renderPlayer("/watch/movie-audio");
+
+    const firstVideo = container?.querySelector<HTMLVideoElement>("video");
+    if (!firstVideo) throw new Error("video element was not rendered");
+    primeVideo(firstVideo);
+    firstVideo.currentTime = 35;
+
+    // Trigger Direct Play error to force server fallback (playbackAttempt 0 -> 1).
+    vi.mocked(api.createWebPlaybackSession).mockImplementationOnce(async (_itemId, sourceId) => ({
+      sessionId: "web-fallback-1",
+      playSessionId: "lux-web:web-fallback-1",
+      sourceId,
+      tier: 2,
+      expiresAt: 1_900_000_000,
+      plan: {
+        type: "SERVER_HLS",
+        manifestUrl: "/api/v1/playback/sessions/web-fallback-1/manifest.m3u8?expires=1900000000&signature=test",
+        tier: 2,
+      },
+    }));
+    await act(async () => firstVideo.dispatchEvent(new Event("error")));
+    const fallbackVideo = await settleReplacement("web-fallback-1");
+    fallbackVideo.currentTime = 64;
+    await act(async () => fallbackVideo.dispatchEvent(new Event("play")));
+
+    const settings = container?.querySelector<HTMLButtonElement>('[aria-label="音轨"]');
+    if (!settings) throw new Error("settings control was not rendered");
+    await act(async () => settings.click());
+
+    await chooseLuxOptionByValue(container!, "选择音轨", "2");
+    const switchedVideo = await settleReplacement("web-source-audio-2");
+
+    expect(container?.querySelector('[data-testid="current-location"]')?.textContent)
+      .toBe("/watch/movie-audio?audioStreamIndex=2");
+    expect(switchedVideo.currentTime).toBe(64);
+  });
 });

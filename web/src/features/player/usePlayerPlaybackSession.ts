@@ -1,11 +1,12 @@
 import { useMemo, useRef, useState } from "react";
-import { useQuery } from "@tanstack/react-query";
+import { useQuery, useQueryClient, type QueryClient } from "@tanstack/react-query";
 import { api } from "../../lib/api/client";
 import { queryKeys } from "../../lib/api/query-keys";
 import type {
   MediaItem,
   MediaSource,
   PlaybackState,
+  WebPlaybackBootstrap,
   WebPlaybackRequestSelection,
   WebPlaybackSession,
 } from "../../lib/api/types";
@@ -78,8 +79,18 @@ export function usePlayerPlaybackSession({
       }
       : undefined;
   }, [maxHeight, requestedAudioStreamIndex, requestedSubtitleStreamIndex]);
+  const queryClient = useQueryClient();
+  const coldAudioProbeKeysRef = useRef(new Set<string>());
+  const lastResolvedBootstrapRef = useRef<WebPlaybackBootstrap | undefined>(undefined);
   const bootstrapKey = `${itemId}:${requestedSourceId ?? ""}:${requestedAudioStreamIndex ?? ""}:${maxHeight ?? ""}:${playbackAttempt}`;
   const [sessionGateKey, setSessionGateKey] = useState(bootstrapKey);
+  const cachedSource = findCachedMediaSource(queryClient, itemId, requestedSourceId);
+  const needsColdAudioProbe = playbackAttempt === 0
+    && requestSelection?.audioStreamIndex !== undefined
+    && (coldAudioProbeKeysRef.current.has(bootstrapKey) || !cachedSource);
+  if (needsColdAudioProbe) {
+    coldAudioProbeKeysRef.current.add(bootstrapKey);
+  }
 
   const playbackBootstrap = usePlaybackBootstrapQuery({
     itemId,
@@ -91,8 +102,11 @@ export function usePlayerPlaybackSession({
     requestSelection,
     bootstrapKey,
     sessionGateKey,
+    skipForColdAudioProbe: needsColdAudioProbe,
+    queryClient,
+    lastResolvedBootstrapRef,
   });
-  const useLegacyPlaybackQueries = playbackAttempt !== 0 || playbackBootstrap.isError;
+  const useLegacyPlaybackQueries = playbackAttempt !== 0 || playbackBootstrap.isError || needsColdAudioProbe;
   const item = useItemQuery(itemId, useLegacyPlaybackQueries);
   const playback = usePlaybackQuery(itemId, useLegacyPlaybackQueries);
   const playbackData = playbackBootstrap.isPlaceholderData
@@ -103,7 +117,7 @@ export function usePlayerPlaybackSession({
 
   const media = playbackBootstrap.data?.item ?? item.data;
   const episodeSiblings = useQuery({
-    queryKey: queryKeys.children(media?.seriesId ?? "", "EPISODE", media?.parentId ?? undefined),
+    queryKey: queryKeys.episodeSiblings(media?.seriesId ?? "", media?.parentId ?? undefined),
     queryFn: () => api.children(media?.seriesId ?? "", {
       itemType: "EPISODE",
       seasonId: media?.parentId ?? undefined,
@@ -149,6 +163,13 @@ export function usePlayerPlaybackSession({
     : playbackBootstrap.data?.session ?? webPlaybackSession.data;
   const playbackPlan = playbackSession?.plan;
   const playbackSessionId = playbackSession?.sessionId ?? null;
+  if (media && playbackSession && media.id === itemId) {
+    lastResolvedBootstrapRef.current = {
+      item: media,
+      playback: playbackData ?? { positionTicks: 0, isPlayed: false, isPaused: false },
+      session: playbackSession,
+    };
+  }
 
   return {
     playbackBootstrap,
@@ -177,7 +198,36 @@ type BootstrapQueryOptions = Omit<PlayerPlaybackSessionOptions, "requestedMaxHei
   requestSelection: WebPlaybackRequestSelection | undefined;
   bootstrapKey: string;
   sessionGateKey: string;
+  skipForColdAudioProbe: boolean;
+  queryClient: QueryClient;
+  lastResolvedBootstrapRef: { current: WebPlaybackBootstrap | undefined };
 };
+
+function selectMediaSource(media: MediaItem | undefined, requestedSourceId: string | null): MediaSource | undefined {
+  return media?.mediaSources?.find((entry) => entry.id === requestedSourceId)
+    ?? media?.mediaSources?.find((entry) => entry.isDefault)
+    ?? media?.mediaSources?.[0];
+}
+
+function findCachedMediaSource(
+  queryClient: QueryClient,
+  itemId: string,
+  requestedSourceId: string | null,
+): MediaSource | undefined {
+  if (!itemId) return undefined;
+  const cachedItem = queryClient.getQueryData<MediaItem>(queryKeys.item(itemId));
+  const fromItem = selectMediaSource(cachedItem, requestedSourceId);
+  if (fromItem) return fromItem;
+  const bootstrapEntries = queryClient.getQueriesData<WebPlaybackBootstrap>({
+    queryKey: ["playback-bootstrap", itemId],
+  });
+  for (const [, entry] of bootstrapEntries) {
+    if (entry?.item?.id !== itemId) continue;
+    const matched = selectMediaSource(entry.item, requestedSourceId);
+    if (matched) return matched;
+  }
+  return undefined;
+}
 
 function usePlaybackBootstrapQuery({
   itemId,
@@ -189,8 +239,10 @@ function usePlaybackBootstrapQuery({
   requestSelection,
   bootstrapKey,
   sessionGateKey,
+  skipForColdAudioProbe,
+  queryClient,
+  lastResolvedBootstrapRef,
 }: BootstrapQueryOptions) {
-  const bootstrapCapabilities = webPlaybackCapabilities(undefined, playbackAttempt);
   return useQuery({
     queryKey: queryKeys.playbackBootstrap(
       itemId,
@@ -200,17 +252,29 @@ function usePlaybackBootstrapQuery({
       requestedSubtitleStreamIndex,
       maxHeight,
     ),
-    queryFn: ({ signal }) => api.createWebPlaybackBootstrap(
-      itemId,
-      requestedSourceId ?? undefined,
-      bootstrapCapabilities,
-      signal,
-      requestSelection,
-    ),
-    enabled: Boolean(itemId) && playbackAttempt === 0 && sessionGateKey === bootstrapKey,
+    queryFn: ({ signal }) => {
+      const knownSource = findCachedMediaSource(queryClient, itemId, requestedSourceId);
+      const bootstrapCapabilities = webPlaybackCapabilities(
+        knownSource,
+        playbackAttempt,
+        undefined,
+        { audioStreamIndex: requestSelection?.audioStreamIndex },
+      );
+      return api.createWebPlaybackBootstrap(
+        itemId,
+        requestedSourceId ?? undefined,
+        bootstrapCapabilities,
+        signal,
+        requestSelection,
+      );
+    },
+    enabled: Boolean(itemId) && playbackAttempt === 0 && !skipForColdAudioProbe && sessionGateKey === bootstrapKey,
     retry: false,
     staleTime: Number.POSITIVE_INFINITY,
-    placeholderData: (previous) => previous,
+    placeholderData: (previous) => previous
+      ?? (lastResolvedBootstrapRef.current?.item.id === itemId
+        ? lastResolvedBootstrapRef.current
+        : undefined),
   });
 }
 
@@ -263,7 +327,10 @@ function useWebPlaybackSessionQuery({
 }: WebPlaybackSessionQueryOptions) {
   // A retry that follows a silent native track declares the audio track non-copyable, so the
   // server's existing capabilities decision picks the audio-transcode tier.
-  const capabilities = webPlaybackCapabilities(source, playbackAttempt, undefined, { forceAudioTranscode });
+  const capabilities = webPlaybackCapabilities(source, playbackAttempt, undefined, {
+    forceAudioTranscode,
+    audioStreamIndex: requestSelection?.audioStreamIndex,
+  });
   return useQuery({
     queryKey: queryKeys.webPlaybackSession(
       itemId,

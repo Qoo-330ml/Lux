@@ -22,7 +22,12 @@ import {
 import { TICKS_PER_SECOND, useClientEngine } from "./player-page-helpers";
 import { resolvePlaybackEngine } from "./playback-runtime-engine";
 import { createPlaybackWatchdogController } from "./playback-runtime-watchdogs";
-import type { PlaybackReporting } from "./usePlaybackReporting";
+import {
+  capturePlaybackClockSnapshot,
+  type PlaybackClockSnapshot,
+  type PlaybackReporting,
+} from "./usePlaybackReporting";
+import type { PlaybackFallbackHandoff } from "./usePlayerFallbackState";
 
 export const TIMELINE_UI_UPDATE_INTERVAL_MS = 100;
 
@@ -37,6 +42,7 @@ type Ref<T> = { current: T };
 
 type PlaybackRuntimeOptions = {
   playbackKey: string;
+  selectionKey?: string;
   source: MediaSource | undefined;
   playbackPlan: WebPlaybackPlan | undefined;
   streamUrl: string;
@@ -46,9 +52,12 @@ type PlaybackRuntimeOptions = {
   hasNextCandidate: boolean;
   remoteHttpSource: boolean;
   clientMkvSourceUrl: string | null;
+  playbackData?: PlaybackState;
   playbackDataRef: Ref<PlaybackState | undefined>;
   hasRestoredPositionRef: Ref<boolean>;
+  fallbackHandoffRef?: Ref<PlaybackFallbackHandoff | null>;
   videoRef: Ref<HTMLVideoElement | null>;
+  lastPlaybackSnapshotRef?: Ref<PlaybackClockSnapshot | null>;
   /**
    * The mounted `<video>`, mirrored into React state (see `usePlayerVideoElement`).
    *
@@ -101,6 +110,7 @@ type PlaybackRuntimeOptions = {
  */
 export function usePlaybackRuntime({
   playbackKey,
+  selectionKey,
   source,
   playbackPlan,
   streamUrl,
@@ -110,9 +120,12 @@ export function usePlaybackRuntime({
   hasNextCandidate,
   remoteHttpSource,
   clientMkvSourceUrl,
+  playbackData,
   playbackDataRef,
   hasRestoredPositionRef,
+  fallbackHandoffRef,
   videoRef,
+  lastPlaybackSnapshotRef,
   videoElement,
   engineRef,
   runtimeRef,
@@ -178,7 +191,7 @@ export function usePlaybackRuntime({
 
   useEffect(() => {
     restorePlaybackPosition();
-  }, [restorePlaybackPosition]);
+  }, [playbackData, restorePlaybackPosition]);
 
   useEffect(() => {
     // `videoElement` is the reactive copy of the mounted element. The fallback path unmounts the
@@ -188,12 +201,14 @@ export function usePlaybackRuntime({
     // must therefore test the element itself, not `engineRef` (which the ref callback fills in one
     // render earlier) so one plan is loaded exactly once.
     if (!videoElement || !streamUrl) return;
+    if (lastPlaybackSnapshotRef) lastPlaybackSnapshotRef.current = null;
     const initialEngine = engineRef.current ?? new NativeVideoEngine(videoElement);
     const runtime = runtimeRef.current ?? new LuxPlayerRuntime();
     runtimeRef.current = runtime;
     engineRef.current = initialEngine;
     let activeEngine: PlaybackEngine = initialEngine;
     let performanceElement: HTMLVideoElement | null = null;
+    let pendingHandoffSeekTime: number | null = null;
     let cancelled = false;
 
     const timelineScheduler = createPlaybackTimelineScheduler(
@@ -224,24 +239,69 @@ export function usePlaybackRuntime({
       timelineScheduler.schedule(next, immediate);
     };
 
-    const restoreEngineHandoff = async () => {
-      const handoff = playbackEngineHandoffRef.current;
+    const hasPendingEngineHandoff = () => {
+      const sourceId = source?.id ?? "";
+      const fallbackHandoff = fallbackHandoffRef?.current;
       if (
-        !handoff
-        || handoff.playbackKey !== playbackKey
-        || handoff.sourceId !== (source?.id ?? "")
+        fallbackHandoff
+        && selectionKey !== undefined
+        && fallbackHandoff.selectionKey === selectionKey
+        && fallbackHandoff.sourceId === sourceId
       ) {
-        return;
+        return true;
       }
-      playbackEngineHandoffRef.current = null;
+      const engineHandoff = playbackEngineHandoffRef.current;
+      return Boolean(
+        engineHandoff
+        && engineHandoff.playbackKey === playbackKey
+        && engineHandoff.sourceId === sourceId,
+      );
+    };
+
+    const restoreEngineHandoff = async () => {
+      const sourceId = source?.id ?? "";
+      const fallbackHandoff = fallbackHandoffRef?.current;
+      const matchedFallback = fallbackHandoff
+        && selectionKey !== undefined
+        && fallbackHandoff.selectionKey === selectionKey
+        && fallbackHandoff.sourceId === sourceId
+        ? fallbackHandoff
+        : null;
+      const engineHandoff = playbackEngineHandoffRef.current;
+      const matchedEngine = engineHandoff
+        && engineHandoff.playbackKey === playbackKey
+        && engineHandoff.sourceId === sourceId
+        ? engineHandoff
+        : null;
+      const handoff = matchedFallback ?? matchedEngine;
+      if (!handoff) return;
+
+      if (matchedFallback && fallbackHandoffRef) {
+        fallbackHandoffRef.current = null;
+      }
+      if (matchedEngine) {
+        playbackEngineHandoffRef.current = null;
+      }
+
       if (Number.isFinite(handoff.currentTime) && handoff.currentTime >= 0) {
+        if (handoff.currentTime > 0) {
+          hasRestoredPositionRef.current = true;
+        }
         currentTimeRef.current = handoff.currentTime;
         setCurrentTime(handoff.currentTime);
         activeEngine.seek(handoff.currentTime);
+        if (
+          handoff.currentTime > 0
+          && activeEngine.element.readyState < 1
+          && !Number.isFinite(activeEngine.element.duration)
+        ) {
+          pendingHandoffSeekTime = handoff.currentTime;
+        }
       }
       if (handoff.playing) {
+        autoStartGateRef.current.consume();
         await activeEngine.play().catch(() => undefined);
-      } else {
+      } else if (!autoStartGateRef.current.peek()) {
         activeEngine.pause();
       }
     };
@@ -265,7 +325,15 @@ export function usePlaybackRuntime({
       switch (event.type) {
         case "SOURCE_READY":
           syncSnapshot(event.snapshot, true);
-          restorePlaybackPosition();
+          if (pendingHandoffSeekTime !== null) {
+            const targetTime = pendingHandoffSeekTime;
+            pendingHandoffSeekTime = null;
+            currentTimeRef.current = targetTime;
+            setCurrentTime(targetTime);
+            activeEngine.seek(targetTime);
+          } else if (!hasPendingEngineHandoff()) {
+            restorePlaybackPosition();
+          }
           void restoreEngineHandoff();
           break;
         case "PLAYING":
@@ -315,8 +383,14 @@ export function usePlaybackRuntime({
           }
           setPlaying(false);
           const sessionId = playbackSessionIdRef.current;
-          void reportPlayback("STOPPED", true, false, initialEngine.element, sessionId);
-          void stopActiveSession(sessionId);
+          const stopEvent = reportPlayback("STOPPED", true, false, initialEngine.element, sessionId);
+          if (stopEvent) {
+            void stopEvent.finally(() => {
+              void stopActiveSession(sessionId);
+            });
+          } else {
+            void stopActiveSession(sessionId);
+          }
           onPlaybackEndedRef.current?.();
           break;
         }
@@ -451,9 +525,12 @@ export function usePlaybackRuntime({
       initialEngine.element.removeEventListener("durationchange", handleDurationChange);
       performanceElement?.removeEventListener(PLAYBACK_PERFORMANCE_EVENT, watchdogs.handlePerformance);
       removeRuntimeSubscription();
+      if (lastPlaybackSnapshotRef && lastPlaybackSnapshotRef.current === null) {
+        lastPlaybackSnapshotRef.current = capturePlaybackClockSnapshot(activeEngine.element);
+      }
       runtime.destroy();
       if (runtimeRef.current === runtime) runtimeRef.current = null;
       if (engineRef.current === activeEngine) engineRef.current = null;
     };
-  }, [candidate?.kind, candidates.length, hasNextCandidate, playbackKey, playbackPlan?.type, poster, remoteHttpSource, requestServerFallback, source, streamUrl, videoElement]);
+  }, [candidate?.kind, candidates.length, fallbackHandoffRef, hasNextCandidate, playbackKey, playbackPlan?.type, poster, remoteHttpSource, requestServerFallback, selectionKey, source, streamUrl, videoElement]);
 }

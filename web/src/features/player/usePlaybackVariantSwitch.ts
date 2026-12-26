@@ -20,8 +20,8 @@ type PendingResume = {
   previousParam: string | null;
   /** Stream URL when the switch started; used to ignore the old media. */
   originStreamUrl: string;
-  /** Set once the URL has switched to the target; later key changes cancel. */
-  appliedPlaybackKey: string | null;
+  /** Set once the URL has switched to the target; later selection changes cancel. */
+  appliedSelectionKey: string | null;
 };
 
 /** Copy shown to the user when a switch is abandoned; supplied per variant. */
@@ -34,6 +34,12 @@ export type PlaybackVariantSwitchMessages = {
 export type PlaybackVariantSwitchOptions = {
   itemId: string;
   playbackKey: string;
+  /**
+   * Stable URL-selection key independent of `playbackAttempt`, so resetting from
+   * a fallen-back attempt (`1 -> 0`) or falling back (`0 -> 1`) while switching
+   * does not self-cancel the pending resume/rollback.
+   */
+  selectionKey?: string;
   /** URL parameter selecting this variant, e.g. `audioStreamIndex` or `maxHeight`. */
   param: string;
   /** Current URL value of `param` (raw, may be whitespace); `null` when absent. */
@@ -99,6 +105,7 @@ function isPlaybackQueryFor(
 export function usePlaybackVariantSwitch({
   itemId,
   playbackKey,
+  selectionKey,
   param,
   requestedValue,
   canonicalValue,
@@ -114,6 +121,7 @@ export function usePlaybackVariantSwitch({
   resetControlsTimeout,
   messages,
 }: PlaybackVariantSwitchOptions): PlaybackVariantSwitch {
+  const effectiveSelectionKey = selectionKey ?? playbackKey;
   const queryClient = useQueryClient();
   const canonicalize = canonicalValue ?? normalizeParam;
   const [switching, setSwitching] = useState(false);
@@ -188,7 +196,7 @@ export function usePlaybackVariantSwitch({
       playing,
       previousParam: currentParam,
       originStreamUrl: streamUrl,
-      appliedPlaybackKey: null,
+      appliedSelectionKey: null,
     };
     setNotice(null);
     setSwitching(true);
@@ -231,24 +239,27 @@ export function usePlaybackVariantSwitch({
       cancelSwitch();
       return;
     }
-    if (canonicalize(requestedValue) !== pending.targetParam) {
-      // The URL moved away from this switch (source/episode change), so the
-      // captured position and rollback parameters belong to another media.
-      cancelSwitch();
+    const currentRequested = canonicalize(requestedValue);
+    if (pending.appliedSelectionKey === null) {
+      if (currentRequested === pending.targetParam) {
+        pending.appliedSelectionKey = effectiveSelectionKey;
+      } else if (currentRequested !== pending.previousParam) {
+        cancelSwitch();
+      }
       return;
     }
-    if (pending.appliedPlaybackKey === null) {
-      pending.appliedPlaybackKey = playbackKey;
-    } else if (pending.appliedPlaybackKey !== playbackKey) {
+    if (currentRequested !== pending.targetParam || pending.appliedSelectionKey !== effectiveSelectionKey) {
+      // The URL moved away from this switch (source/episode/other-variant change),
+      // so the captured position and rollback parameters belong to another media.
       cancelSwitch();
     }
-  }, [cancelSwitch, canonicalize, itemId, playbackKey, requestedValue]);
+  }, [cancelSwitch, canonicalize, effectiveSelectionKey, itemId, requestedValue]);
 
   useEffect(() => {
     const pending = pendingRef.current;
     if (!pending || sessionFailed) return undefined;
     if (pending.itemId !== itemId) return undefined;
-    if (pending.appliedPlaybackKey !== playbackKey) return undefined;
+    if (pending.appliedSelectionKey !== effectiveSelectionKey) return undefined;
     if (canonicalize(requestedValue) !== pending.targetParam) return undefined;
     // Wait until the replacement session actually produced a different stream;
     // a legacy placeholder can still expose the previous URL for one render.
@@ -299,9 +310,9 @@ export function usePlaybackVariantSwitch({
     };
   }, [
     canonicalize,
+    effectiveSelectionKey,
     itemId,
     messages.autoplayBlocked,
-    playbackKey,
     requestedValue,
     sessionFailed,
     streamUrl,

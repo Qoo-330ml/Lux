@@ -283,7 +283,7 @@ export function PlayerVideoSurface({
         captionOffsetControllerRef.current = null;
       }
     };
-  }, [captionLifecycleKey, captionTrack?.id, captionTrack?.src]);
+  }, [captionLifecycleKey, captionTrack?.id, captionTrack?.src, keepVideoMounted, streamUrl]);
 
   useEffect(() => {
     captionOffsetControllerRef.current?.apply(captionOffset, captionDuration);
@@ -312,6 +312,7 @@ export function PlayerVideoSurface({
           onPointerMove={gestures.onPointerMove}
           onPointerUp={gestures.onPointerUp}
           onPointerCancel={gestures.onPointerCancel}
+          onLostPointerCapture={gestures.onLostPointerCapture}
           onError={onError}
           onLoadStart={() => setMediaBuffering(true)}
           onWaiting={() => setMediaBuffering(true)}

@@ -3,6 +3,31 @@ import type { LuxPlayerRuntime } from "./core/player-runtime";
 
 type VideoRef = { current: HTMLVideoElement | null };
 
+type WebKitFullscreenDocument = Document & {
+  webkitFullscreenElement?: Element | null;
+  webkitExitFullscreen?: () => Promise<void> | void;
+};
+
+type WebKitFullscreenContainer = HTMLDivElement & {
+  webkitRequestFullscreen?: () => Promise<void> | void;
+};
+
+type WebKitFullscreenVideo = HTMLVideoElement & {
+  webkitDisplayingFullscreen?: boolean;
+  webkitEnterFullscreen?: () => void;
+  webkitExitFullscreen?: () => void;
+};
+
+function readFullscreenState(video: HTMLVideoElement | null): boolean {
+  const webkitDoc = document as WebKitFullscreenDocument;
+  const webkitVideo = video as WebKitFullscreenVideo | null;
+  return Boolean(
+    document.fullscreenElement
+    ?? webkitDoc.webkitFullscreenElement
+    ?? webkitVideo?.webkitDisplayingFullscreen,
+  );
+}
+
 export type PlayerPlaybackControls = {
   volume: number;
   isMuted: boolean;
@@ -76,14 +101,22 @@ export function usePlayerPlaybackControls({
   }, [playbackKey, streamUrl, videoElement, videoRef]);
 
   useEffect(() => {
+    const video = videoElement ?? videoRef.current;
     const handleFullscreenChange = () => {
-      setIsFullscreen(Boolean(document.fullscreenElement));
+      setIsFullscreen(readFullscreenState(videoRef.current));
     };
+    handleFullscreenChange();
     document.addEventListener("fullscreenchange", handleFullscreenChange);
+    document.addEventListener("webkitfullscreenchange", handleFullscreenChange);
+    video?.addEventListener("webkitbeginfullscreen", handleFullscreenChange);
+    video?.addEventListener("webkitendfullscreen", handleFullscreenChange);
     return () => {
       document.removeEventListener("fullscreenchange", handleFullscreenChange);
+      document.removeEventListener("webkitfullscreenchange", handleFullscreenChange);
+      video?.removeEventListener("webkitbeginfullscreen", handleFullscreenChange);
+      video?.removeEventListener("webkitendfullscreen", handleFullscreenChange);
     };
-  }, []);
+  }, [videoElement, videoRef]);
 
   const togglePlayPause = useCallback(() => {
     const video = videoRef.current;
@@ -132,14 +165,44 @@ export function usePlayerPlaybackControls({
   }, [videoRef]);
 
   const toggleFullscreen = useCallback(() => {
-    const container = playerContainerRef.current;
-    if (!container) return;
-    if (!document.fullscreenElement) {
-      void container.requestFullscreen().catch(() => undefined);
-    } else {
-      void document.exitFullscreen().catch(() => undefined);
+    const container = playerContainerRef.current as WebKitFullscreenContainer | null;
+    const video = videoRef.current as WebKitFullscreenVideo | null;
+    const webkitDoc = document as WebKitFullscreenDocument;
+    const inDocumentFullscreen = Boolean(
+      document.fullscreenElement ?? webkitDoc.webkitFullscreenElement,
+    );
+    const inVideoFullscreen = Boolean(video?.webkitDisplayingFullscreen);
+
+    if (inDocumentFullscreen) {
+      if (typeof document.exitFullscreen === "function") {
+        void Promise.resolve(document.exitFullscreen()).catch(() => undefined);
+      } else if (typeof webkitDoc.webkitExitFullscreen === "function") {
+        void Promise.resolve(webkitDoc.webkitExitFullscreen()).catch(() => undefined);
+      }
+      return;
     }
-  }, [playerContainerRef]);
+
+    if (inVideoFullscreen) {
+      try {
+        video?.webkitExitFullscreen?.();
+      } catch {
+        // iOS Safari may reject exit when native fullscreen is already dismissing.
+      }
+      return;
+    }
+
+    if (container && typeof container.requestFullscreen === "function") {
+      void Promise.resolve(container.requestFullscreen()).catch(() => undefined);
+    } else if (container && typeof container.webkitRequestFullscreen === "function") {
+      void Promise.resolve(container.webkitRequestFullscreen()).catch(() => undefined);
+    } else if (video && typeof video.webkitEnterFullscreen === "function") {
+      try {
+        video.webkitEnterFullscreen();
+      } catch {
+        // iOS Safari requires loaded media metadata before native fullscreen.
+      }
+    }
+  }, [playerContainerRef, videoRef]);
 
   const togglePictureInPicture = useCallback(() => {
     const video = videoRef.current;

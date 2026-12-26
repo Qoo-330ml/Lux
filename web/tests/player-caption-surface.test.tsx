@@ -150,4 +150,73 @@ describe("LuxPlayer native caption lifecycle", () => {
     root = undefined;
     expect(nativeTrack.mode).toBe("disabled");
   });
+
+  it("activates the external track when streamUrl arrives after the initial render", async () => {
+    const first = { startTime: 2, endTime: 4 };
+    const cues: Array<typeof first> = [first];
+    const nativeTrack = {
+      mode: "disabled" as TextTrackMode,
+      cues,
+      addCue(cue: typeof first) {
+        if (!cues.includes(cue)) cues.push(cue);
+      },
+      removeCue(cue: typeof first) {
+        const index = cues.indexOf(cue);
+        if (index >= 0) cues.splice(index, 1);
+      },
+    } as unknown as TextTrack;
+    trackDescriptor = Object.getOwnPropertyDescriptor(HTMLTrackElement.prototype, "track");
+    Object.defineProperty(HTMLTrackElement.prototype, "track", {
+      configurable: true,
+      get: () => nativeTrack,
+    });
+
+    container = document.createElement("div");
+    document.body.append(container);
+    root = createRoot(container);
+    await act(async () => {
+      root?.render(
+        <PlayerVideoSurface
+          streamUrl=""
+          title="延迟流地址字幕"
+          videoRef={() => undefined}
+          onClick={() => undefined}
+          onDoubleClick={() => undefined}
+          captionTrack={{ id: "caption-late", label: "中文", src: "/caption.vtt" }}
+          captionOffset={0.5}
+          captionDuration={10}
+          fallbackLoading={false}
+          fallbackSpeedX={null}
+          errorMessage={null}
+          showError={false}
+          onRetry={() => undefined}
+          onBack={() => undefined}
+        />,
+      );
+    });
+    expect(nativeTrack.mode).toBe("disabled");
+
+    await act(async () => {
+      root?.render(
+        <PlayerVideoSurface
+          streamUrl="/video-ready"
+          title="延迟流地址字幕"
+          videoRef={() => undefined}
+          onClick={() => undefined}
+          onDoubleClick={() => undefined}
+          captionTrack={{ id: "caption-late", label: "中文", src: "/caption.vtt" }}
+          captionOffset={0.5}
+          captionDuration={10}
+          fallbackLoading={false}
+          fallbackSpeedX={null}
+          errorMessage={null}
+          showError={false}
+          onRetry={() => undefined}
+          onBack={() => undefined}
+        />,
+      );
+    });
+    expect(nativeTrack.mode).toBe("showing");
+    expect(first).toMatchObject({ startTime: 2.5, endTime: 4.5 });
+  });
 });

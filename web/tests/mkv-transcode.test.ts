@@ -67,6 +67,20 @@ describe("MKV transcode input", () => {
     expect([...toAnnexB(lengthPrefixed)]).toEqual([0, 0, 0, 1, 0x26, 0x01, 0, 0, 0, 1, 0x02]);
   });
 
+  it("converts large >200KB length-prefixed keyframes to Annex-B without overflowing the call stack", () => {
+    const nalPayloadSize = 262_144;
+    const sample = new Uint8Array(4 + nalPayloadSize);
+    const view = new DataView(sample.buffer);
+    view.setUint32(0, nalPayloadSize, false);
+    sample[4] = 0x26;
+    sample[sample.length - 1] = 0x7f;
+
+    const annexB = toAnnexB(sample);
+    expect(annexB.byteLength).toBe(4 + nalPayloadSize);
+    expect([...annexB.slice(0, 5)]).toEqual([0, 0, 0, 1, 0x26]);
+    expect(annexB[annexB.length - 1]).toBe(0x7f);
+  });
+
   it("converts WebCodecs microsecond durations to the 90 kHz MP4 video timescale", () => {
     expect(encodedVideoDurationTicks(40_000, 40)).toBe(3_600);
     expect(encodedVideoDurationTicks(undefined, 40)).toBe(3_600);

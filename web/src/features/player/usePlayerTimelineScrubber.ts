@@ -1,4 +1,4 @@
-import { useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type MouseEvent as ReactMouseEvent, type PointerEvent as ReactPointerEvent } from "react";
+import { useEffect, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type MouseEvent as ReactMouseEvent, type PointerEvent as ReactPointerEvent } from "react";
 import { timelinePosition } from "./player-page-helpers";
 
 type ProgressBarRef = { current: HTMLDivElement | null };
@@ -41,6 +41,16 @@ export function usePlayerTimelineScrubber({
   const [hoverPercent, setHoverPercent] = useState<number | null>(null);
   const isDraggingScrubberRef = useRef(false);
   const scrubberPointerIdRef = useRef<number | null>(null);
+  const setIsPointerInteractingRef = useRef(setIsPointerInteracting);
+  setIsPointerInteractingRef.current = setIsPointerInteracting;
+
+  useEffect(() => () => {
+    if (isDraggingScrubberRef.current || scrubberPointerIdRef.current !== null) {
+      isDraggingScrubberRef.current = false;
+      scrubberPointerIdRef.current = null;
+      setIsPointerInteractingRef.current(false);
+    }
+  }, []);
 
   const handleScrubberPointerDown = (e: ReactPointerEvent<HTMLDivElement>) => {
     const bar = progressBarRef.current;
@@ -74,8 +84,8 @@ export function usePlayerTimelineScrubber({
     event: ReactPointerEvent<HTMLDivElement>,
     commitPosition: boolean,
   ) => {
+    if (scrubberPointerIdRef.current !== event.pointerId) return;
     const bar = progressBarRef.current;
-    if (!bar || scrubberPointerIdRef.current !== event.pointerId) return;
     try {
       if (event.currentTarget.hasPointerCapture?.(event.pointerId)) {
         event.currentTarget.releasePointerCapture?.(event.pointerId);
@@ -86,7 +96,7 @@ export function usePlayerTimelineScrubber({
     isDraggingScrubberRef.current = false;
     scrubberPointerIdRef.current = null;
     setIsPointerInteracting(false);
-    if (commitPosition) seekTo(timelinePosition(bar, event.clientX, duration));
+    if (commitPosition && bar) seekTo(timelinePosition(bar, event.clientX, duration));
     resetControlsTimeout();
   };
 

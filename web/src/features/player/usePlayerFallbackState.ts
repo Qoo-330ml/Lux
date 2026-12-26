@@ -9,17 +9,27 @@ import {
   rememberedCandidate,
 } from "./direct-candidates";
 
+export type PlaybackFallbackHandoff = {
+  selectionKey: string;
+  sourceId: string;
+  currentTime: number;
+  playing: boolean;
+};
+
 export function usePlayerFallbackState({
   itemId,
   requestedSourceId,
   requestedAudioStreamIndex,
   requestedMaxHeight,
+  selectionKey,
   playbackAttempt,
   setPlaybackAttempt,
   setForceAudioTranscode,
   playbackPlan,
   source,
   remoteHttpSource,
+  videoRef,
+  fallbackHandoffRef,
   playbackSessionIdRef,
   hasRestoredPositionRef,
   currentTimeRef,
@@ -36,12 +46,15 @@ export function usePlayerFallbackState({
   requestedSourceId: string | null;
   requestedAudioStreamIndex: string | null;
   requestedMaxHeight: string | null;
+  selectionKey?: string;
   playbackAttempt: number;
   setPlaybackAttempt: (value: number) => void;
   setForceAudioTranscode: (value: boolean) => void;
   playbackPlan: WebPlaybackPlan | undefined;
   source: MediaSource | undefined;
   remoteHttpSource: boolean;
+  videoRef?: MutableRefObject<HTMLVideoElement | null>;
+  fallbackHandoffRef?: MutableRefObject<PlaybackFallbackHandoff | null>;
   playbackSessionIdRef: MutableRefObject<string | null>;
   hasRestoredPositionRef: MutableRefObject<boolean>;
   currentTimeRef: MutableRefObject<number>;
@@ -54,6 +67,8 @@ export function usePlayerFallbackState({
   setDuration: (value: number) => void;
   setBufferedEnd: (value: number) => void;
 }) {
+  const effectiveSelectionKey = selectionKey
+    ?? `${itemId}:${requestedSourceId ?? ""}:${requestedAudioStreamIndex ?? ""}:${requestedMaxHeight ?? ""}`;
   const [candidateOffset, setCandidateOffset] = useState(0);
   const [failedStreamUrl, setFailedStreamUrl] = useState<string | null>(null);
   const [playbackFailure, setPlaybackFailure] = useState<PlayerFailure | null>(null);
@@ -78,6 +93,32 @@ export function usePlayerFallbackState({
       ? playbackPlan.manifestUrl
       : "";
 
+  const captureFallbackPosition = useCallback(() => {
+    // Allow the replacement session to restore either the captured live position or the server
+    // resume offset if Direct Play failed before the initial restore ever ran.
+    hasRestoredPositionRef.current = false;
+    if (!fallbackHandoffRef || !source?.id) return;
+    const video = videoRef?.current;
+    const videoCurrentTime = video && Number.isFinite(video.currentTime) && video.currentTime > 0
+      ? video.currentTime
+      : 0;
+    const livePosition = videoCurrentTime > 0
+      ? videoCurrentTime
+      : (Number.isFinite(currentTimeRef.current) && currentTimeRef.current > 0
+        ? currentTimeRef.current
+        : 0);
+    if (livePosition <= 0) {
+      fallbackHandoffRef.current = null;
+      return;
+    }
+    fallbackHandoffRef.current = {
+      selectionKey: effectiveSelectionKey,
+      sourceId: source.id,
+      currentTime: livePosition,
+      playing: Boolean(video && !video.paused && !video.ended),
+    };
+  }, [currentTimeRef, effectiveSelectionKey, fallbackHandoffRef, hasRestoredPositionRef, source?.id, videoRef]);
+
   /**
    * Reacts to a failed Direct Play attempt. Returns true only when this same
    * episode is reloaded (next candidate, or the server fallback session); every
@@ -94,6 +135,7 @@ export function usePlayerFallbackState({
     // the audio track even when the browser claims to decode it.
     if (options?.forceAudioTranscode) setForceAudioTranscode(true);
     if (playbackPlan?.type === "DIRECT" && hasNextCandidate) {
+      captureFallbackPosition();
       if (candidate && candidate.kind === rememberedCandidate()) clearRememberedCandidate();
       setCandidateOffset((offset) => offset + 1);
       setFailedStreamUrl(null);
@@ -115,6 +157,7 @@ export function usePlayerFallbackState({
       return false;
     }
     fallbackRequestedRef.current = true;
+    captureFallbackPosition();
     const sessionId = playbackSessionIdRef.current;
     const fallbackGeneration = fallbackGenerationRef.current;
     if (sessionId) await stopActiveSession(sessionId);
@@ -127,12 +170,13 @@ export function usePlayerFallbackState({
     setFailedStreamUrl(null);
     setPlaybackAttempt(1);
     return true;
-  }, [candidate, hasNextCandidate, playbackAttempt, playbackPlan?.type, playbackSessionIdRef, remoteHttpSource, resetSequence, stopActiveSession, streamUrl]);
+  }, [candidate, captureFallbackPosition, hasNextCandidate, playbackAttempt, playbackPlan?.type, playbackSessionIdRef, remoteHttpSource, resetSequence, setForceAudioTranscode, setPlaybackAttempt, stopActiveSession, streamUrl]);
 
   useEffect(() => {
     fallbackGenerationRef.current += 1;
     resetReportingClock();
     hasRestoredPositionRef.current = false;
+    if (fallbackHandoffRef) fallbackHandoffRef.current = null;
     fallbackRequestedRef.current = false;
     setPlaybackAttempt(0);
     setCandidateOffset(0);
@@ -149,7 +193,7 @@ export function usePlayerFallbackState({
     setCurrentTime(0);
     setDuration(0);
     setBufferedEnd(0);
-  }, [bufferedEndRef, currentTimeRef, durationRef, hasRestoredPositionRef, itemId, requestedAudioStreamIndex, requestedMaxHeight, requestedSourceId, resetReportingClock, setBufferedEnd, setCurrentTime, setDuration]);
+  }, [bufferedEndRef, currentTimeRef, durationRef, fallbackHandoffRef, hasRestoredPositionRef, itemId, requestedAudioStreamIndex, requestedMaxHeight, requestedSourceId, resetReportingClock, setBufferedEnd, setCurrentTime, setDuration, setForceAudioTranscode, setPlaybackAttempt]);
 
   return {
     candidates,

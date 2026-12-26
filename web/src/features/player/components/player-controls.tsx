@@ -76,6 +76,7 @@ export type PlayerControlsProps = {
   onTimelinePointerMove: (event: ReactPointerEvent<HTMLDivElement>) => void;
   onTimelinePointerUp: (event: ReactPointerEvent<HTMLDivElement>) => void;
   onTimelinePointerCancel: (event: ReactPointerEvent<HTMLDivElement>) => void;
+  onTimelineLostPointerCapture?: (event: ReactPointerEvent<HTMLDivElement>) => void;
   onTimelineMouseMove: (event: ReactMouseEvent<HTMLDivElement>) => void;
   onTimelineMouseLeave: () => void;
   onTimelineKeyDown: (event: ReactKeyboardEvent<HTMLDivElement>) => void;
@@ -149,6 +150,7 @@ export function PlayerControls({
   onTimelinePointerMove,
   onTimelinePointerUp,
   onTimelinePointerCancel,
+  onTimelineLostPointerCapture,
   onTimelineMouseMove,
   onTimelineMouseLeave,
   onTimelineKeyDown,
@@ -314,6 +316,7 @@ export function PlayerControls({
             onPointerMove={onTimelinePointerMove}
             onPointerUp={onTimelinePointerUp}
             onPointerCancel={onTimelinePointerCancel}
+            onLostPointerCapture={onTimelineLostPointerCapture ?? onTimelinePointerCancel}
             onMouseMove={onTimelineMouseMove}
             onMouseLeave={onTimelineMouseLeave}
             onKeyDown={onTimelineKeyDown}
