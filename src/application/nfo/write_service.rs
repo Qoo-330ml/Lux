@@ -60,6 +60,87 @@ impl NfoWriteService {
             .unwrap_or(false))
     }
 
+    /// Resolves an existing regular sidecar NFO target for ratings sync without re-canonicalizing
+    /// already-canonical library roots or parent directories.
+    ///
+    /// Returns `Ok(None)` when the item kind has no rating-bearing NFO, has no media source, or
+    /// does not currently have a regular sidecar file on disk. Returns the file size and mtime
+    /// alongside the path so callers can check freshness without an extra `stat`.
+    pub(crate) async fn resolve_existing_ratings_nfo_target(
+        &self,
+        context: &StoredMediaWritebackContext,
+        canonical_roots: &HashMap<String, PathBuf>,
+    ) -> Result<Option<(PathBuf, u64, u128)>, NfoWriteError> {
+        if !matches!(context.item_type.as_str(), "MOVIE" | "SERIES" | "EPISODE") {
+            return Ok(None);
+        }
+        let Some(source) = context.source.as_ref() else {
+            return Ok(None);
+        };
+        let owned_root;
+        let root = match canonical_roots.get(&source.root_path) {
+            Some(root) => root.as_path(),
+            None => {
+                owned_root = fs::canonicalize(&source.root_path)
+                    .await
+                    .map_err(|error| io_error(Path::new(&source.root_path), error))?;
+                owned_root.as_path()
+            }
+        };
+        let joined_media = root.join(&source.relative_path);
+        let media_path = fs::canonicalize(&joined_media)
+            .await
+            .map_err(|error| io_error(&joined_media, error))?;
+        if !media_path.starts_with(root) {
+            return Err(NfoWriteError::PathOutsideRoot(media_path));
+        }
+        let directory = media_path
+            .parent()
+            .ok_or_else(|| NfoWriteError::PathOutsideRoot(media_path.clone()))?;
+        if !directory.starts_with(root) {
+            return Err(NfoWriteError::PathOutsideRoot(directory.to_path_buf()));
+        }
+        match context.item_type.as_str() {
+            "MOVIE" => {
+                let Some(target) = find_nfo_path(&media_path).await else {
+                    return Ok(None);
+                };
+                Ok(existing_regular_nfo_target(target).await)
+            }
+            "EPISODE" => {
+                let same_name = media_path.with_extension("nfo");
+                match fs::metadata(&same_name).await {
+                    Ok(metadata) => {
+                        if !metadata.is_file() {
+                            return Ok(None);
+                        }
+                        let stamp = file_stamp_from_metadata(&metadata);
+                        Ok(Some((same_name, stamp.size, stamp.modified_at)))
+                    }
+                    Err(_) => Ok(existing_regular_nfo_target(directory.join("episode.nfo")).await),
+                }
+            }
+            "SERIES" => {
+                let target = if let Some(series_dir) = series_directory(root, &source.relative_path)
+                {
+                    let series_dir = fs::canonicalize(&series_dir)
+                        .await
+                        .map_err(|error| io_error(&series_dir, error))?;
+                    if !series_dir.starts_with(root) {
+                        return Err(NfoWriteError::PathOutsideRoot(series_dir));
+                    }
+                    series_dir.join("tvshow.nfo")
+                } else if directory != root {
+                    directory.join("tvshow.nfo")
+                } else {
+                    return Ok(None);
+                };
+                Ok(existing_regular_nfo_target(target).await)
+            }
+            _ => Ok(None),
+        }
+    }
+
     pub(crate) async fn read_item_projection_with_writeback_context_cached(
         &self,
         season_number: Option<i64>,
@@ -738,6 +819,47 @@ pub(super) async fn write_nfo_atomically_with_hook(
     .await
 }
 
+async fn existing_regular_nfo_target(target: PathBuf) -> Option<(PathBuf, u64, u128)> {
+    let metadata = fs::metadata(&target).await.ok()?;
+    if !metadata.is_file() {
+        return None;
+    }
+    let stamp = file_stamp_from_metadata(&metadata);
+    Some((target, stamp.size, stamp.modified_at))
+}
+
+#[derive(Debug)]
+pub(super) enum ExistingNfoRewrite<S> {
+    Rewritten(Vec<u8>),
+    Unchanged,
+    Skip(S),
+}
+
+#[derive(Debug)]
+pub(super) enum ExistingNfoWrite<S> {
+    Written(NfoFileWrite),
+    Unchanged,
+    Missing,
+    Skipped(S),
+}
+
+async fn read_nfo_file_bounded(target: &Path) -> Result<Option<Vec<u8>>, NfoWriteError> {
+    let file = match fs::File::open(target).await {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(source) => return Err(io_error(target, source)),
+    };
+    let mut bytes = Vec::new();
+    file.take(MAX_LOCAL_NFO_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)
+        .await
+        .map_err(|source| io_error(target, source))?;
+    if bytes.len() > MAX_LOCAL_NFO_BYTES {
+        return Err(NfoWriteError::TooLarge(target.to_owned()));
+    }
+    Ok(Some(bytes))
+}
+
 /// Reads an NFO file with a hard size bound and without opening non-regular files.
 ///
 /// `fs::read` on a FIFO blocks until a writer appears, and an unbounded read can exhaust memory
@@ -757,18 +879,74 @@ pub(super) async fn read_nfo_bounded(target: &Path) -> Result<Option<Vec<u8>>, N
     if metadata.len() > MAX_LOCAL_NFO_BYTES as u64 {
         return Err(NfoWriteError::TooLarge(target.to_owned()));
     }
-    let file = fs::File::open(target)
-        .await
-        .map_err(|source| io_error(target, source))?;
-    let mut bytes = Vec::new();
-    file.take(MAX_LOCAL_NFO_BYTES as u64 + 1)
-        .read_to_end(&mut bytes)
-        .await
-        .map_err(|source| io_error(target, source))?;
-    if bytes.len() > MAX_LOCAL_NFO_BYTES {
+    read_nfo_file_bounded(target).await
+}
+
+/// Performs a single-pass locked read-modify-write on an existing NFO file without creating one.
+///
+/// The target is read once under the per-target write lock and rewritten once; unchanged or
+/// skipped outcomes return immediately without writing a temporary file.
+pub(super) async fn write_existing_nfo_atomically<F, S>(
+    target: &Path,
+    rewrite: F,
+    before_replace: Option<fn(&Path) -> std::io::Result<()>>,
+) -> Result<ExistingNfoWrite<S>, NfoWriteError>
+where
+    F: FnOnce(&[u8]) -> Result<ExistingNfoRewrite<S>, NfoWriteError>,
+{
+    let _write_guard = acquire_nfo_target_write_lock(target).await;
+    let parent = target.parent().unwrap_or_else(|| Path::new("."));
+    let metadata = match fs::symlink_metadata(target).await {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(ExistingNfoWrite::Missing);
+        }
+        Err(source) => return Err(io_error(target, source)),
+    };
+    if metadata.file_type().is_symlink() {
+        return Err(NfoWriteError::SymlinkTarget(target.to_owned()));
+    }
+    if !metadata.file_type().is_file() {
+        return Err(NfoWriteError::Io {
+            path: target.to_owned(),
+            source: std::io::Error::other("NFO target is not a regular file"),
+        });
+    }
+    if metadata.len() > MAX_LOCAL_NFO_BYTES as u64 {
         return Err(NfoWriteError::TooLarge(target.to_owned()));
     }
-    Ok(Some(bytes))
+    let before = file_stamp_from_metadata(&metadata);
+    let Some(original) = read_nfo_file_bounded(target).await? else {
+        return Ok(ExistingNfoWrite::Missing);
+    };
+    let rewritten = match rewrite(&original)? {
+        ExistingNfoRewrite::Rewritten(bytes) if bytes != original => bytes,
+        ExistingNfoRewrite::Rewritten(_) | ExistingNfoRewrite::Unchanged => {
+            return Ok(ExistingNfoWrite::Unchanged);
+        }
+        ExistingNfoRewrite::Skip(reason) => return Ok(ExistingNfoWrite::Skipped(reason)),
+    };
+    let file_fingerprint = Some(nfo_fingerprint_from_stamp(
+        target,
+        before.size,
+        before.modified_at,
+    ));
+    let write = NfoFileWrite {
+        content_fingerprint: nfo_content_fingerprint(&rewritten),
+        content: rewritten.clone(),
+        changed: true,
+        file_fingerprint,
+    };
+    replace_nfo_atomically(
+        target,
+        parent,
+        Some(before),
+        &original,
+        &rewritten,
+        before_replace,
+    )
+    .await?;
+    Ok(ExistingNfoWrite::Written(write))
 }
 
 pub(super) async fn write_nfo_atomically_with_rewriter<F>(
@@ -802,6 +980,26 @@ where
     if !write.changed {
         return Ok(write);
     }
+    replace_nfo_atomically(
+        target,
+        parent,
+        before,
+        &original,
+        &rewritten,
+        before_replace,
+    )
+    .await?;
+    Ok(write)
+}
+
+async fn replace_nfo_atomically(
+    target: &Path,
+    parent: &Path,
+    before: Option<FileStamp>,
+    original: &[u8],
+    rewritten: &[u8],
+    before_replace: Option<fn(&Path) -> std::io::Result<()>>,
+) -> Result<(), NfoWriteError> {
     let temporary = parent.join(format!(".lux-{}.nfo.tmp", Uuid::now_v7()));
     crate::application::internal_write::register(&temporary);
     let result = async {
@@ -811,7 +1009,7 @@ where
             .open(&temporary)
             .await
             .map_err(|source| io_error(&temporary, source))?;
-        file.write_all(&rewritten)
+        file.write_all(rewritten)
             .await
             .map_err(|source| io_error(&temporary, source))?;
         file.sync_all()
@@ -825,7 +1023,7 @@ where
         let current_content = read_nfo_bounded(target).await?;
         let unchanged = match (&before, current_content.as_ref()) {
             (None, None) => true,
-            (Some(before), Some(current)) => current == &original && current_stamp == Some(*before),
+            (Some(before), Some(current)) => current == original && current_stamp == Some(*before),
             _ => false,
         };
         if !unchanged {
@@ -848,7 +1046,7 @@ where
                 .await
                 .ok()
                 .flatten(),
-            &rewritten,
+            rewritten,
         );
         Ok(())
     }
@@ -856,7 +1054,7 @@ where
     if result.is_err() {
         let _ = fs::remove_file(&temporary).await;
     }
-    result.map(|_| write)
+    result
 }
 
 pub(super) fn new_nfo(patch: &NfoMetadata, root_tag: &str) -> Result<Vec<u8>, NfoWriteError> {
@@ -990,22 +1188,26 @@ pub(super) struct FileStamp {
     pub(super) modified_at: u128,
 }
 
-pub(super) async fn file_stamp(path: &Path) -> Result<Option<FileStamp>, NfoWriteError> {
-    let metadata = match fs::metadata(path).await {
-        Ok(metadata) => metadata,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(source) => return Err(io_error(path, source)),
-    };
+fn file_stamp_from_metadata(metadata: &std::fs::Metadata) -> FileStamp {
     let modified_at = metadata
         .modified()
         .ok()
         .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
         .map(|duration| duration.as_nanos())
         .unwrap_or_default();
-    Ok(Some(FileStamp {
+    FileStamp {
         size: metadata.len(),
         modified_at,
-    }))
+    }
+}
+
+pub(super) async fn file_stamp(path: &Path) -> Result<Option<FileStamp>, NfoWriteError> {
+    let metadata = match fs::metadata(path).await {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(source) => return Err(io_error(path, source)),
+    };
+    Ok(Some(file_stamp_from_metadata(&metadata)))
 }
 
 pub(super) fn io_error(path: &Path, source: std::io::Error) -> NfoWriteError {

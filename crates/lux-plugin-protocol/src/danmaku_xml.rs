@@ -76,7 +76,7 @@ pub fn inspect_danmaku_xml(bytes: &[u8]) -> Result<DanmakuXmlStats, DanmakuXmlEr
 pub fn inspect_danmaku_xml_reader<R: BufRead>(
     reader: R,
 ) -> Result<DanmakuXmlStats, DanmakuXmlError> {
-    let stats = walk_danmaku_xml(reader, |_| {})?;
+    let stats = walk_danmaku_xml_inner(reader, WalkMode::ValidateOnly)?;
     if stats.valid_entries == 0 {
         return Err(DanmakuXmlError::MissingDanmaku);
     }
@@ -176,21 +176,24 @@ pub fn parse_danmaku_document(bytes: &[u8]) -> Result<ParsedDanmakuDocument, Dan
     }
 
     let mut document = ParsedDanmakuDocument::default();
-    let stats = walk_danmaku_xml(Cursor::new(bytes), |parsed| {
-        document.entries.push(parsed);
-    })?;
+    let stats = walk_danmaku_xml_inner(Cursor::new(bytes), WalkMode::Parse(&mut document.entries))?;
     document.dropped_entries = stats.dropped_entries;
     Ok(document)
 }
 
-fn walk_danmaku_xml<R, F>(input: R, mut on_valid: F) -> Result<DanmakuXmlStats, DanmakuXmlError>
-where
-    R: BufRead,
-    F: FnMut(ParsedDanmakuEntry),
-{
+enum WalkMode<'a> {
+    ValidateOnly,
+    Parse(&'a mut Vec<ParsedDanmakuEntry>),
+}
+
+fn walk_danmaku_xml_inner<R: BufRead>(
+    input: R,
+    mut mode: WalkMode<'_>,
+) -> Result<DanmakuXmlStats, DanmakuXmlError> {
     let mut reader = Reader::from_reader(BoundedBufReader::new(input, MAX_DANMAKU_XML_BYTES));
     reader.config_mut().trim_text(false);
     let mut buffer = Vec::new();
+    let mut text_buf = String::new();
     let mut depth = 0_usize;
     let mut saw_root = false;
     let mut stats = DanmakuXmlStats::default();
@@ -199,21 +202,39 @@ where
         match reader.read_event_into(&mut buffer) {
             Ok(Event::Eof) => break,
             Ok(Event::Start(event)) => {
-                let name = local_name(event.name().as_ref()).to_vec();
+                let qname = event.name();
+                let name = local_name(qname.as_ref());
                 if depth == 0 {
                     if saw_root || name != b"i" {
                         return Err(DanmakuXmlError::InvalidRoot);
                     }
                     saw_root = true;
                 } else if depth == 1 && name == b"d" {
-                    entry = Some(EntryState::new(&event, depth));
+                    text_buf.clear();
+                    entry = Some(match mode {
+                        WalkMode::ValidateOnly => EntryState {
+                            start_depth: depth,
+                            attribute: None,
+                            invalid: !danmaku_p_attribute_valid(&event),
+                        },
+                        WalkMode::Parse(_) => {
+                            let attribute = danmaku_p_attribute(&event);
+                            let invalid = attribute.is_none();
+                            EntryState {
+                                start_depth: depth,
+                                attribute,
+                                invalid,
+                            }
+                        }
+                    });
                 } else if let Some(state) = entry.as_mut() {
                     state.invalid = true;
                 }
                 depth = depth.saturating_add(1);
             }
             Ok(Event::Empty(event)) => {
-                let name = local_name(event.name().as_ref()).to_vec();
+                let qname = event.name();
+                let name = local_name(qname.as_ref());
                 if depth == 0 {
                     if saw_root || name != b"i" {
                         return Err(DanmakuXmlError::InvalidRoot);
@@ -237,20 +258,37 @@ where
                     .is_some_and(|state| state.start_depth == depth)
                     && let Some(state) = entry.take()
                 {
-                    match state.finish() {
-                        Some(parsed) => {
-                            stats.valid_entries += 1;
-                            on_valid(parsed);
+                    match &mut mode {
+                        WalkMode::ValidateOnly => {
+                            if !state.invalid && validate_entry_text(&text_buf) {
+                                stats.valid_entries += 1;
+                            } else {
+                                stats.dropped_entries += 1;
+                            }
                         }
-                        None => stats.dropped_entries += 1,
+                        WalkMode::Parse(entries) => {
+                            let parsed = (!state.invalid)
+                                .then_some(state.attribute)
+                                .flatten()
+                                .and_then(|attribute| normalize_entry(attribute, &text_buf));
+                            match parsed {
+                                Some(parsed) => {
+                                    stats.valid_entries += 1;
+                                    entries.push(parsed);
+                                }
+                                None => stats.dropped_entries += 1,
+                            }
+                        }
                     }
                 }
             }
             Ok(Event::Text(event)) => {
-                if let Some(state) = entry.as_mut() {
+                if let Some(state) = entry.as_mut()
+                    && !state.invalid
+                {
                     if depth == state.start_depth + 1 {
                         match event.decode() {
-                            Ok(text) => state.text.push_str(text.as_ref()),
+                            Ok(text) => text_buf.push_str(text.as_ref()),
                             Err(_) => state.invalid = true,
                         }
                     } else {
@@ -259,10 +297,12 @@ where
                 }
             }
             Ok(Event::GeneralRef(event)) => {
-                if let Some(state) = entry.as_mut() {
+                if let Some(state) = entry.as_mut()
+                    && !state.invalid
+                {
                     if depth == state.start_depth + 1 {
                         match event.decode() {
-                            Ok(reference) => state.push_reference(reference.as_ref()),
+                            Ok(reference) => push_reference(&mut text_buf, reference.as_ref()),
                             Err(_) => state.invalid = true,
                         }
                     } else {
@@ -306,58 +346,45 @@ where
 struct EntryState {
     start_depth: usize,
     attribute: Option<String>,
-    text: String,
     invalid: bool,
 }
 
-impl EntryState {
-    fn new(event: &BytesStart<'_>, start_depth: usize) -> Self {
-        Self {
-            start_depth,
-            attribute: danmaku_p_attribute(event),
-            text: String::new(),
-            invalid: false,
-        }
-    }
-
-    fn push_reference(&mut self, reference: &str) {
-        let lowered = reference.to_ascii_lowercase();
-        match lowered.as_str() {
-            "lt" => self.text.push('<'),
-            "gt" => self.text.push('>'),
-            "amp" => self.text.push('&'),
-            "quot" => self.text.push('"'),
-            "apos" => self.text.push('\''),
-            _ => match decode_numeric_reference(&lowered) {
-                Some(character) => self.text.push(character),
-                None => {
-                    self.text.push('&');
-                    self.text.push_str(reference);
-                    self.text.push(';');
-                }
-            },
-        }
-    }
-
-    fn finish(self) -> Option<ParsedDanmakuEntry> {
-        if self.invalid {
-            return None;
-        }
-        let attribute = self.attribute?;
-        normalize_entry(attribute, &self.text)
+fn push_reference(out: &mut String, reference: &str) {
+    if reference.eq_ignore_ascii_case("lt") {
+        out.push('<');
+    } else if reference.eq_ignore_ascii_case("gt") {
+        out.push('>');
+    } else if reference.eq_ignore_ascii_case("amp") {
+        out.push('&');
+    } else if reference.eq_ignore_ascii_case("quot") {
+        out.push('"');
+    } else if reference.eq_ignore_ascii_case("apos") {
+        out.push('\'');
+    } else if let Some(character) = decode_numeric_reference(reference) {
+        out.push(character);
+    } else {
+        out.push('&');
+        out.push_str(reference);
+        out.push(';');
     }
 }
 
-fn decode_numeric_reference(lowered: &str) -> Option<char> {
-    let digits = if let Some(hex) = lowered.strip_prefix("#x") {
+fn decode_numeric_reference(reference: &str) -> Option<char> {
+    if let Some(hex) = reference
+        .strip_prefix("#x")
+        .or_else(|| reference.strip_prefix("#X"))
+    {
         return u32::from_str_radix(hex, 16)
             .ok()
             .filter(|value| *value <= 0x10_FFFF)
             .and_then(char::from_u32);
-    } else {
-        lowered.strip_prefix('#')?
-    };
-    let digits: String = digits.chars().take_while(char::is_ascii_digit).collect();
+    }
+    let rest = reference.strip_prefix('#')?;
+    let end = rest
+        .bytes()
+        .position(|byte| !byte.is_ascii_digit())
+        .unwrap_or(rest.len());
+    let digits = &rest[..end];
     if digits.is_empty() {
         return None;
     }
@@ -366,6 +393,23 @@ fn decode_numeric_reference(lowered: &str) -> Option<char> {
         .ok()
         .filter(|value| *value <= 0x10_FFFF)
         .and_then(char::from_u32)
+}
+
+fn danmaku_p_attribute_valid(event: &BytesStart<'_>) -> bool {
+    for attribute in event.attributes().flatten() {
+        if !attribute
+            .key
+            .local_name()
+            .as_ref()
+            .eq_ignore_ascii_case(b"p")
+        {
+            continue;
+        }
+        return std::str::from_utf8(attribute.value.as_ref())
+            .ok()
+            .is_some_and(validate_p_attribute);
+    }
+    false
 }
 
 fn danmaku_p_attribute(event: &BytesStart<'_>) -> Option<String> {
@@ -384,6 +428,67 @@ fn danmaku_p_attribute(event: &BytesStart<'_>) -> Option<String> {
             .map(str::to_owned);
     }
     None
+}
+
+/// Zero-allocation `p` attribute validator matching [`normalize_entry`] field for field.
+fn validate_p_attribute(attribute: &str) -> bool {
+    let mut fields = attribute.split(',');
+    let (Some(f0), Some(f1), Some(f2), Some(f3)) =
+        (fields.next(), fields.next(), fields.next(), fields.next())
+    else {
+        return false;
+    };
+    let Some(time) = parse_danmaku_number(f0) else {
+        return false;
+    };
+    if !(0.0..=MAX_DANMAKU_TIME_SECONDS).contains(&time) {
+        return false;
+    }
+    let Some(mode) = parse_danmaku_number(f1) else {
+        return false;
+    };
+    if mode.fract() != 0.0 || !(MIN_DANMAKU_MODE..=MAX_DANMAKU_MODE).contains(&mode) {
+        return false;
+    }
+    if parse_danmaku_number(f2).is_none() {
+        return false;
+    }
+    let Some(color) = parse_danmaku_number(f3) else {
+        return false;
+    };
+    color.fract() == 0.0 && (0.0..=MAX_DANMAKU_COLOR).contains(&color)
+}
+
+/// Zero-allocation text validator matching [`normalize_entry`]'s `\r\n`/`\r` normalization,
+/// JavaScript whitespace trimming, Unicode code-point ceiling, and control-character rejection.
+fn validate_entry_text(raw_text: &str) -> bool {
+    let trimmed = trim_danmaku_text(raw_text);
+    if trimmed.is_empty() {
+        return false;
+    }
+    let mut char_count = 0_usize;
+    let mut prev_cr = false;
+    for ch in trimmed.chars() {
+        if is_control_character(ch) {
+            return false;
+        }
+        if prev_cr && ch == '\n' {
+            // `\r\n` collapses to a single `\n` in `normalize_entry`.
+            prev_cr = false;
+            continue;
+        }
+        prev_cr = ch == '\r';
+        char_count += 1;
+        if char_count > MAX_DANMAKU_TEXT_CHARS {
+            return false;
+        }
+    }
+    true
+}
+
+#[cfg(test)]
+fn validate_entry(attribute: &str, raw_text: &str) -> bool {
+    validate_p_attribute(attribute) && validate_entry_text(raw_text)
 }
 
 fn normalize_entry(attribute: String, raw_text: &str) -> Option<ParsedDanmakuEntry> {
@@ -498,3 +603,116 @@ impl fmt::Display for DanmakuXmlError {
 }
 
 impl std::error::Error for DanmakuXmlError {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validate_entry_matches_normalize_entry_across_valid_and_malformed_inputs() {
+        let len_200 = "弹".repeat(200);
+        let len_201 = "弹".repeat(201);
+        let crlf_200 = format!("{}\r\nb", "a".repeat(198));
+        let crlf_201 = format!("{}\r\nb", "a".repeat(199));
+        let cr_cr_lf_200 = format!("{}\r\r\nb", "a".repeat(197));
+        let cr_cr_lf_201 = format!("{}\r\r\nb", "a".repeat(198));
+        let padded_200 = format!(" \u{feff}\r\n{len_200}\r\n ");
+        let leading_vt = "\u{000B}hello\u{000C}";
+        let internal_vt = "hel\u{000B}lo";
+
+        let cases: &[(&str, &str)] = &[
+            ("1.5,1,25,16777215,0,0,0,0", "hello"),
+            ("0,1,25,0", "min bounds"),
+            ("86400,6,64,16777215", "max bounds"),
+            ("0x10,0x1,0x19,0xFFFFFF", "hex numbers"),
+            (",1,,", "empty numeric fields default to zero"),
+            ("1,1,1,16777215", "small font size clamped"),
+            ("1,1,999,16777215", "large font size clamped"),
+            ("1,1,-5,16777215", "negative font size clamped"),
+            ("1,1,25", "too few fields"),
+            ("", "empty attr"),
+            ("-0.001,1,25,16777215", "negative time"),
+            ("86400.1,1,25,16777215", "time past day"),
+            ("NaN,1,25,16777215", "nan time"),
+            ("inf,1,25,16777215", "inf time"),
+            ("1,0,25,16777215", "mode below min"),
+            ("1,7,25,16777215", "mode above max"),
+            ("1,1.5,25,16777215", "fractional mode"),
+            ("1,1,NaN,16777215", "nan font size"),
+            ("1,1,25,-1", "negative color"),
+            ("1,1,25,16777216", "color above max"),
+            ("1,1,25,12.5", "fractional color"),
+            ("1,1,25,16777215", ""),
+            ("1,1,25,16777215", "  \t\r\n\u{feff} "),
+            ("1,1,25,16777215", &len_200),
+            ("1,1,25,16777215", &len_201),
+            ("1,1,25,16777215", &crlf_200),
+            ("1,1,25,16777215", &crlf_201),
+            ("1,1,25,16777215", &cr_cr_lf_200),
+            ("1,1,25,16777215", &cr_cr_lf_201),
+            ("1,1,25,16777215", &padded_200),
+            ("1,1,25,16777215", leading_vt),
+            ("1,1,25,16777215", internal_vt),
+            ("1,1,25,16777215", "bad\u{0001}ctrl"),
+            ("1,1,25,16777215", "bad\u{007F}del"),
+            ("1,1,25,16777215", "ok\twith\ttab\nand\r\nlines"),
+        ];
+
+        for &(attribute, raw_text) in cases {
+            let fast = validate_entry(attribute, raw_text);
+            let normalized = normalize_entry(attribute.to_owned(), raw_text).is_some();
+            assert_eq!(
+                fast, normalized,
+                "parity mismatch for attribute={attribute:?} text={raw_text:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn inspect_danmaku_xml_matches_parse_danmaku_document_on_mixed_and_malformed_xml() {
+        let documents: &[&[u8]] = &[
+            br#"<i>
+                <d p="1.5,1,25,16777215,0,0,0,0">hello &amp; &LT;world&gt; &#65; &#x42; &#X43; &#68xyz; &unknown;</d>
+                <d p="2,1,25,16777215">&#1;control</d>
+                <d p="3,7,25,16777215">advanced</d>
+                <d p="4,1,25,16777215"/>
+                <d p="5,1,25,16777215"><b>nested</b></d>
+                <d p="6,1,25,16777215"><!--comment-->text</d>
+                <d p="7,1,25,16777215"><![CDATA[cdata]]></d>
+                <d p="8,1,5,16777215">  padded &#38; clamped  </d>
+                <d>missing p</d>
+            </i>"#,
+            br#"<i><d p="1,1,25,16777215">a&#13;&#10;b</d></i>"#,
+            br#"<i><d p="1,7,25,16777215">all dropped</d></i>"#,
+            b"",
+            b"<html>not danmaku</html>",
+            b"<i><d p=\"1,1,25,16777215\">unclosed",
+            b"<!DOCTYPE i><i><d p=\"1,1,25,16777215\">x</d></i>",
+        ];
+
+        for &xml in documents {
+            let parsed = parse_danmaku_document(xml);
+            let inspected = inspect_danmaku_xml(xml);
+            let chunked = inspect_danmaku_xml_reader(BufReader::with_capacity(5, Cursor::new(xml)));
+            assert_eq!(inspected, chunked, "chunked reader mismatch for {xml:?}");
+            match parsed {
+                Ok(doc) if doc.entries.is_empty() => {
+                    assert_eq!(inspected, Err(DanmakuXmlError::MissingDanmaku));
+                }
+                Ok(doc) => {
+                    assert_eq!(
+                        inspected,
+                        Ok(DanmakuXmlStats {
+                            valid_entries: doc.entries.len(),
+                            dropped_entries: doc.dropped_entries,
+                        }),
+                        "stats mismatch for {xml:?}"
+                    );
+                }
+                Err(error) => {
+                    assert_eq!(inspected, Err(error), "error mismatch for {xml:?}");
+                }
+            }
+        }
+    }
+}

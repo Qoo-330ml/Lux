@@ -2,10 +2,10 @@
 //! the bounded worker pool that turns a stored source into a sidecar track.
 
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     path::{Path, PathBuf},
     sync::Arc,
-    time::Duration,
+    time::{Duration, UNIX_EPOCH},
 };
 
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
@@ -19,10 +19,14 @@ use tokio::{
 use uuid::Uuid;
 
 use super::{
-    DanmakuService, danmaku_sidecar_path,
+    DanmakuService, MAX_DANMAKU_XML_BYTES, danmaku_sidecar_path,
     matching::{danmaku_plugin_error_code, match_file_name_candidates},
     path::safe_danmaku_source_paths,
-    sidecar::{atomic_write_danmaku_xml, fingerprint, read_danmaku_file},
+    sidecar::{
+        DanmakuValidationCache, DanmakuValidationKey, SidecarFileInspection,
+        atomic_write_validated_danmaku_xml, fingerprint, inspect_and_fingerprint_sidecar_file,
+        record_written_sidecar_valid,
+    },
     validate_danmaku_xml,
 };
 use crate::{
@@ -48,7 +52,8 @@ const NO_MATCH_COOLDOWN_SECONDS: i64 = 7 * 24 * 60 * 60;
 const UPSTREAM_BACKOFF_FAILURE_THRESHOLD: u32 = 3;
 const UPSTREAM_BACKOFF_BASE: Duration = Duration::from_secs(2);
 const UPSTREAM_BACKOFF_MAX: Duration = Duration::from_secs(30);
-const WORK_PAGE_SIZE: i64 = 100;
+const WORK_BATCH_SIZE: i64 = 16;
+const DANMAKU_COMMIT_BATCH_SIZE: usize = 16;
 const DANMAKU_CANCEL_CHECK_INTERVAL: usize = 8;
 
 pub(super) struct DanmakuUpstreamBackoff {
@@ -441,16 +446,35 @@ impl DanmakuService {
             .resources
             .background_concurrency(effective_danmaku_concurrency(job.concurrency))
             .await;
-        let mut workers: BoundedTaskPool<Result<Option<WorkerResult>, StorageError>> =
-            BoundedTaskPool::new(concurrency);
+        let mut workers: BoundedTaskPool<WorkerResult> = BoundedTaskPool::new(concurrency);
         let mut cancelled = false;
         let mut cancel_check = ProgressThrottle::count_only_due(DANMAKU_CANCEL_CHECK_INTERVAL);
-        let mut progress = DanmakuProgressBatch::default();
+        let mut commit_batch = DanmakuCommitBatch::default();
 
         loop {
+            if cancel_token.is_cancelled() {
+                cancelled = true;
+                break;
+            }
+            if cancel_check.should_flush() {
+                if self
+                    .database
+                    .danmaku_match_job_cancel_requested(&job.id)
+                    .await?
+                {
+                    cancelled = true;
+                    break;
+                }
+                cancel_check.mark_flushed();
+            }
+            let mut ready_tracks = HashMap::new();
             let items = self
                 .database
-                .list_pending_danmaku_match_items(&job.id, WORK_PAGE_SIZE)
+                .claim_danmaku_match_items_batch(
+                    &job.id,
+                    WORK_BATCH_SIZE,
+                    (!job.overwrite).then_some(&mut ready_tracks),
+                )
                 .await?;
             if items.is_empty() {
                 break;
@@ -458,14 +482,19 @@ impl DanmakuService {
             let recent_no_match = if !manual_job && !job.overwrite && job.total_count > 1 {
                 let source_ids = items
                     .iter()
+                    .filter(|item| !ready_tracks.contains_key(&item.media_source_id))
                     .map(|item| item.media_source_id.clone())
                     .collect::<Vec<_>>();
-                let cutoff = OffsetDateTime::now_utc()
-                    .unix_timestamp()
-                    .saturating_sub(NO_MATCH_COOLDOWN_SECONDS);
-                self.database
-                    .list_recently_no_match_danmaku_sources(&job.id, &source_ids, cutoff)
-                    .await?
+                if source_ids.is_empty() {
+                    HashSet::new()
+                } else {
+                    let cutoff = OffsetDateTime::now_utc()
+                        .unix_timestamp()
+                        .saturating_sub(NO_MATCH_COOLDOWN_SECONDS);
+                    self.database
+                        .list_recently_no_match_danmaku_sources(&job.id, &source_ids, cutoff)
+                        .await?
+                }
             } else {
                 HashSet::new()
             };
@@ -486,9 +515,17 @@ impl DanmakuService {
                     cancel_check.mark_flushed();
                 }
                 while let Some(result) = workers.wait_for_slot().await {
-                    self.finish_worker(&job.id, result, &mut progress).await?;
+                    self.collect_worker_result(&job.id, result, &mut commit_batch)
+                        .await?;
                 }
                 let in_no_match_cooldown = recent_no_match.contains(&item.media_source_id);
+                let existing_track = ready_tracks.remove(&item.media_source_id).map(
+                    |(relative_path, fingerprint, checked_at)| ExistingReadyTrack {
+                        relative_path,
+                        fingerprint,
+                        checked_at,
+                    },
+                );
                 let source = match (item.root_path, item.relative_path) {
                     (Some(root_path), Some(relative_path)) => Some(StoredDanmakuSource {
                         source_id: item.media_source_id,
@@ -511,27 +548,30 @@ impl DanmakuService {
                     provider_anime_id: item.provider_anime_id.clone(),
                     episode_id: item.provider_episode_id.clone(),
                 });
-                let database = self.database.clone();
                 let plugins = plugins.clone();
                 let settings = settings.clone();
+                let validation_cache = self.validation_cache.clone();
                 let plugin_concurrency = self.plugin_concurrency.clone();
                 let upstream_backoff = self.upstream_backoff.clone();
                 let overwrite = job.overwrite;
                 workers.spawn(async move {
-                    if !database.claim_danmaku_match_item(&item.id).await? {
-                        return Ok::<_, StorageError>(None);
-                    }
                     let Some(source) = source else {
-                        return Ok(Some(WorkerResult::failed(
+                        return WorkerResult::failed(
                             item.id,
                             "SOURCE_NOT_FOUND",
                             "media source is no longer available",
-                        )));
+                        );
                     };
-                    let result = match manual {
+                    match manual {
                         Some(manual) => {
                             process_manual_danmaku_source(
-                                source, plugins, manual, overwrite, item.id,
+                                source,
+                                plugins,
+                                manual,
+                                existing_track,
+                                validation_cache,
+                                overwrite,
+                                item.id,
                             )
                             .await
                         }
@@ -540,6 +580,8 @@ impl DanmakuService {
                                 source,
                                 plugins,
                                 settings,
+                                existing_track,
+                                validation_cache,
                                 overwrite,
                                 item.id,
                                 in_no_match_cooldown,
@@ -548,20 +590,22 @@ impl DanmakuService {
                             )
                             .await
                         }
-                    };
-                    Ok(Some(result))
+                    }
                 });
                 cancel_check.record();
             }
             while let Some(result) = workers.join_next().await {
-                self.finish_worker(&job.id, result, &mut progress).await?;
+                self.collect_worker_result(&job.id, result, &mut commit_batch)
+                    .await?;
             }
-            self.flush_danmaku_progress(&job.id, &mut progress).await?;
+            self.flush_danmaku_commit_batch(&job.id, &mut commit_batch)
+                .await?;
             if cancelled {
                 break;
             }
         }
-        self.flush_danmaku_progress(&job.id, &mut progress).await?;
+        self.flush_danmaku_commit_batch(&job.id, &mut commit_batch)
+            .await?;
         if cancelled
             || cancel_token.is_cancelled()
             || self
@@ -594,53 +638,16 @@ impl DanmakuService {
         Ok(())
     }
 
-    async fn finish_worker(
+    async fn collect_worker_result(
         &self,
         job_id: &str,
-        result: Result<Result<Option<WorkerResult>, StorageError>, tokio::task::JoinError>,
-        progress: &mut DanmakuProgressBatch,
+        result: Result<WorkerResult, tokio::task::JoinError>,
+        batch: &mut DanmakuCommitBatch,
     ) -> Result<(), DanmakuServiceError> {
-        let result = match result {
-            Ok(Ok(Some(result))) => result,
-            Ok(Ok(None)) => return Ok(()),
-            Ok(Err(error)) => return Err(DanmakuServiceError::Storage(error)),
-            Err(_) => {
-                return Err(DanmakuServiceError::WorkerFailed);
-            }
-        };
-        if let Some(track) = result.track.as_ref() {
-            self.database
-                .upsert_danmaku_track(NewDanmakuTrack {
-                    id: &track.id,
-                    media_source_id: &track.media_source_id,
-                    relative_path: &track.relative_path,
-                    provider: track.provider.as_deref(),
-                    provider_anime_id: track.provider_anime_id.as_deref(),
-                    provider_episode_id: track.provider_episode_id.as_deref(),
-                    fingerprint: Some(&track.fingerprint),
-                    status: "READY",
-                    error_code: None,
-                })
-                .await
-                .map_err(DanmakuServiceError::Storage)?;
-        }
-        self.database
-            .finish_danmaku_match_item(
-                &result.item_id,
-                result.status,
-                result.provider_anime_id.as_deref(),
-                result.provider_episode_id.as_deref(),
-                result.error_code,
-                result.error_message,
-            )
-            .await?;
-        progress.record(
-            result.success,
-            result.skipped,
-            !result.success && !result.skipped,
-        );
-        if progress.should_flush() {
-            self.flush_danmaku_progress(job_id, progress).await?;
+        let result = result.map_err(|_| DanmakuServiceError::WorkerFailed)?;
+        batch.push(result);
+        if batch.should_flush() {
+            self.flush_danmaku_commit_batch(job_id, batch).await?;
         }
         Ok(())
     }
@@ -672,65 +679,87 @@ impl DanmakuService {
         }
     }
 
-    async fn flush_danmaku_progress(
+    async fn flush_danmaku_commit_batch(
         &self,
         job_id: &str,
-        progress: &mut DanmakuProgressBatch,
+        batch: &mut DanmakuCommitBatch,
     ) -> Result<(), DanmakuServiceError> {
-        if !progress.has_pending() {
+        if batch.is_empty() {
             return Ok(());
         }
-        let (success, skipped, failed) = progress.take_counts();
+        let tracks: Vec<NewDanmakuTrack<'_>> = batch
+            .results
+            .iter()
+            .filter_map(|result| result.track.as_ref())
+            .map(|track| NewDanmakuTrack {
+                id: &track.id,
+                media_source_id: &track.media_source_id,
+                relative_path: &track.relative_path,
+                provider: track.provider.as_deref(),
+                provider_anime_id: track.provider_anime_id.as_deref(),
+                provider_episode_id: track.provider_episode_id.as_deref(),
+                fingerprint: Some(&track.fingerprint),
+                status: "READY",
+                error_code: None,
+            })
+            .collect();
+        let items: Vec<_> = batch
+            .results
+            .iter()
+            .map(|result| {
+                (
+                    result.item_id.as_str(),
+                    result.status,
+                    result.provider_anime_id.as_deref(),
+                    result.provider_episode_id.as_deref(),
+                    result.error_code,
+                    result.error_message,
+                )
+            })
+            .collect();
         self.database
-            .increment_danmaku_match_progress_batch(job_id, success, skipped, failed)
+            .commit_danmaku_match_batch(
+                job_id,
+                &tracks,
+                &items,
+                (batch.success, batch.skipped, batch.failed),
+            )
             .await?;
+        batch.clear();
         Ok(())
     }
 }
 
-const DANMAKU_PROGRESS_FLUSH_BATCH: usize = 16;
-
-struct DanmakuProgressBatch {
+#[derive(Default)]
+struct DanmakuCommitBatch {
+    results: Vec<WorkerResult>,
     success: i64,
     skipped: i64,
     failed: i64,
-    throttle: ProgressThrottle,
 }
 
-impl Default for DanmakuProgressBatch {
-    fn default() -> Self {
-        Self {
-            success: 0,
-            skipped: 0,
-            failed: 0,
-            throttle: ProgressThrottle::count_only(DANMAKU_PROGRESS_FLUSH_BATCH),
-        }
-    }
-}
-
-impl DanmakuProgressBatch {
-    fn record(&mut self, success: bool, skipped: bool, failed: bool) {
-        self.success = self.success.saturating_add(i64::from(success));
-        self.skipped = self.skipped.saturating_add(i64::from(skipped));
+impl DanmakuCommitBatch {
+    fn push(&mut self, result: WorkerResult) {
+        self.success = self.success.saturating_add(i64::from(result.success));
+        self.skipped = self.skipped.saturating_add(i64::from(result.skipped));
+        let failed = !result.success && !result.skipped;
         self.failed = self.failed.saturating_add(i64::from(failed));
-        self.throttle.record();
+        self.results.push(result);
     }
 
-    fn has_pending(&self) -> bool {
-        self.throttle.has_pending()
+    fn is_empty(&self) -> bool {
+        self.results.is_empty()
     }
 
     fn should_flush(&self) -> bool {
-        self.throttle.should_flush()
+        self.results.len() >= DANMAKU_COMMIT_BATCH_SIZE
     }
 
-    fn take_counts(&mut self) -> (i64, i64, i64) {
-        let counts = (self.success, self.skipped, self.failed);
+    fn clear(&mut self) {
+        self.results.clear();
         self.success = 0;
         self.skipped = 0;
         self.failed = 0;
-        self.throttle.mark_flushed();
-        counts
     }
 }
 
@@ -947,6 +976,36 @@ async fn prepare_worker_source(
     })
 }
 
+/// Already-registered `READY` track state loaded alongside a claimed batch item.
+struct ExistingReadyTrack {
+    relative_path: String,
+    fingerprint: Vec<u8>,
+    checked_at: i64,
+}
+
+fn file_mtime_secs(metadata: &std::fs::Metadata) -> Option<i64> {
+    let duration = metadata.modified().ok()?.duration_since(UNIX_EPOCH).ok()?;
+    i64::try_from(duration.as_secs()).ok()
+}
+
+fn skipped_worker_result(
+    item_id: &str,
+    identity: &TrackIdentity<'_>,
+    track: Option<TrackWrite>,
+) -> WorkerResult {
+    WorkerResult {
+        item_id: item_id.to_owned(),
+        status: "SKIPPED",
+        success: false,
+        skipped: true,
+        provider_anime_id: identity.provider_anime_id.map(str::to_owned),
+        provider_episode_id: identity.provider_episode_id.map(str::to_owned),
+        error_code: None,
+        error_message: None,
+        track,
+    }
+}
+
 /// Applies the "an existing sidecar wins unless the caller asked to overwrite" rule.
 ///
 /// `None` means the worker may fetch and write; `Some(result)` is the final answer for the item, so
@@ -955,6 +1014,8 @@ async fn existing_sidecar_result(
     prepared: &PreparedSource,
     source: &StoredDanmakuSource,
     identity: &TrackIdentity<'_>,
+    existing_track: Option<&ExistingReadyTrack>,
+    validation_cache: &DanmakuValidationCache,
     overwrite: bool,
     item_id: &str,
 ) -> Option<WorkerResult> {
@@ -966,47 +1027,79 @@ async fn existing_sidecar_result(
             "danmaku sidecar is not a regular file",
         ));
     }
-    match read_danmaku_file(&prepared.target_path).await {
-        Ok(bytes) if !overwrite && validate_danmaku_xml(&bytes).is_ok() => Some(WorkerResult {
-            item_id: item_id.to_owned(),
-            status: "SKIPPED",
-            success: false,
-            skipped: true,
-            provider_anime_id: identity.provider_anime_id.map(str::to_owned),
-            provider_episode_id: identity.provider_episode_id.map(str::to_owned),
-            error_code: None,
-            error_message: None,
-            track: Some(TrackWrite {
-                id: Uuid::now_v7().to_string(),
-                media_source_id: source.source_id.clone(),
-                relative_path: prepared.relative_sidecar_path.clone(),
-                // A skipped item did not write the file, so the registration must not claim it for
-                // Lux: no provider, so a user's own sidecar still needs `confirmUserSidecar` to be
-                // deleted (ADR-052 P5).
-                provider: None,
-                provider_anime_id: None,
-                provider_episode_id: None,
-                fingerprint: fingerprint(&bytes),
-            }),
-        }),
-        Ok(_) if !overwrite => Some(WorkerResult::failed(
+    if overwrite {
+        return None;
+    }
+    let key = DanmakuValidationKey::from_metadata(prepared.target_path.clone(), &metadata);
+    let track_matches_path =
+        existing_track.is_some_and(|track| track.relative_path == prepared.relative_sidecar_path);
+    if let Some(valid) = validation_cache.get(&key) {
+        if !valid {
+            return Some(WorkerResult::failed(
+                item_id.to_owned(),
+                "INVALID_SIDECAR",
+                "existing danmaku sidecar is invalid",
+            ));
+        }
+        if track_matches_path {
+            return Some(skipped_worker_result(item_id, identity, None));
+        }
+    }
+    if track_matches_path
+        && metadata.len() > 0
+        && metadata.len() <= MAX_DANMAKU_XML_BYTES as u64
+        && existing_track.is_some_and(|track| {
+            file_mtime_secs(&metadata).is_some_and(|mtime| mtime < track.checked_at)
+        })
+    {
+        return Some(skipped_worker_result(item_id, identity, None));
+    }
+    match inspect_and_fingerprint_sidecar_file(prepared.target_path.clone(), key, validation_cache)
+        .await
+    {
+        SidecarFileInspection::Valid {
+            fingerprint: digest,
+        } => {
+            let track = if existing_track.is_some_and(|track| {
+                track.relative_path == prepared.relative_sidecar_path && track.fingerprint == digest
+            }) {
+                None
+            } else {
+                Some(TrackWrite {
+                    id: Uuid::now_v7().to_string(),
+                    media_source_id: source.source_id.clone(),
+                    relative_path: prepared.relative_sidecar_path.clone(),
+                    // A skipped item did not write the file, so the registration must not claim it
+                    // for Lux: no provider, so a user's own sidecar still needs
+                    // `confirmUserSidecar` to be deleted (ADR-052 P5).
+                    provider: None,
+                    provider_anime_id: None,
+                    provider_episode_id: None,
+                    fingerprint: digest,
+                })
+            };
+            Some(skipped_worker_result(item_id, identity, track))
+        }
+        SidecarFileInspection::InvalidXml => Some(WorkerResult::failed(
             item_id.to_owned(),
             "INVALID_SIDECAR",
             "existing danmaku sidecar is invalid",
         )),
-        Ok(_) | Err(_) => None,
+        SidecarFileInspection::TooLarge | SidecarFileInspection::Io => None,
     }
 }
 
-async fn write_worker_sidecar(
+async fn write_worker_sidecar_validated(
     source: &StoredDanmakuSource,
     prepared: &PreparedSource,
     identity: &TrackIdentity<'_>,
-    xml: &[u8],
+    validated_xml: (&[u8], Vec<u8>),
+    validation_cache: &DanmakuValidationCache,
     overwrite: bool,
     item_id: String,
 ) -> WorkerResult {
-    if atomic_write_danmaku_xml(&prepared.target_path, xml, overwrite)
+    let (xml, digest) = validated_xml;
+    if atomic_write_validated_danmaku_xml(&prepared.target_path, xml, overwrite)
         .await
         .is_err()
     {
@@ -1016,6 +1109,7 @@ async fn write_worker_sidecar(
             "danmaku sidecar could not be written",
         );
     }
+    record_written_sidecar_valid(&prepared.target_path, validation_cache).await;
     WorkerResult {
         item_id,
         status: "WRITTEN",
@@ -1032,7 +1126,7 @@ async fn write_worker_sidecar(
             provider: identity.provider.map(str::to_owned),
             provider_anime_id: identity.provider_anime_id.map(str::to_owned),
             provider_episode_id: identity.provider_episode_id.map(str::to_owned),
-            fingerprint: fingerprint(xml),
+            fingerprint: digest,
         }),
     }
 }
@@ -1042,6 +1136,8 @@ async fn process_danmaku_source_with_plugin(
     source: StoredDanmakuSource,
     plugins: PluginService,
     settings: DanmakuSettings,
+    existing_track: Option<ExistingReadyTrack>,
+    validation_cache: Arc<DanmakuValidationCache>,
     overwrite: bool,
     item_id: String,
     in_no_match_cooldown: bool,
@@ -1057,8 +1153,16 @@ async fn process_danmaku_source_with_plugin(
         Ok(prepared) => prepared,
         Err(result) => return *result,
     };
-    if let Some(result) =
-        existing_sidecar_result(&prepared, &source, &identity, overwrite, &item_id).await
+    if let Some(result) = existing_sidecar_result(
+        &prepared,
+        &source,
+        &identity,
+        existing_track.as_ref(),
+        &validation_cache,
+        overwrite,
+        &item_id,
+    )
+    .await
     {
         return result;
     }
@@ -1135,47 +1239,65 @@ async fn process_danmaku_source_with_plugin(
             "danmaku plugin response has no episode",
         );
     };
-    let Some(xml_base64) = matched.xml_base64.as_deref() else {
+    let Some(xml_base64) = matched.xml_base64 else {
         return WorkerResult::failed(
             item_id,
             "PLUGIN_INVALID_RESPONSE",
             "danmaku plugin response has no XML",
         );
     };
-    let xml = match BASE64.decode(xml_base64) {
-        Ok(bytes) => bytes,
-        Err(_) => {
+    let decoded = tokio::task::spawn_blocking(move || {
+        let xml = BASE64.decode(&xml_base64).map_err(|_| "base64")?;
+        validate_danmaku_xml(&xml).map_err(|_| "xml")?;
+        let digest = fingerprint(&xml);
+        Ok::<_, &'static str>((xml, digest))
+    })
+    .await;
+    let (xml, digest) = match decoded {
+        Ok(Ok(pair)) => pair,
+        Ok(Err("base64")) => {
             return WorkerResult::failed(
                 item_id,
                 "PLUGIN_INVALID_RESPONSE",
                 "danmaku plugin XML is not valid base64",
             );
         }
+        Ok(Err(_)) | Err(_) => {
+            return WorkerResult::failed(
+                item_id,
+                "PLUGIN_INVALID_RESPONSE",
+                "danmaku plugin XML is invalid",
+            );
+        }
     };
-    if validate_danmaku_xml(&xml).is_err() {
-        return WorkerResult::failed(
-            item_id,
-            "PLUGIN_INVALID_RESPONSE",
-            "danmaku plugin XML is invalid",
-        );
-    }
     let identity = TrackIdentity {
         provider: matched.provider.as_deref(),
         provider_anime_id: matched.anime_id.as_deref(),
         provider_episode_id: Some(episode_id),
     };
-    write_worker_sidecar(&source, &prepared, &identity, &xml, overwrite, item_id).await
+    write_worker_sidecar_validated(
+        &source,
+        &prepared,
+        &identity,
+        (&xml, digest),
+        &validation_cache,
+        overwrite,
+        item_id,
+    )
+    .await
 }
 
 /// Runs one administrator-selected episode: no `danmaku.match`, only `danmaku.fetch`.
 ///
 /// The chosen provider, anime and episode are stored on the job item, so a queued job keeps its
-/// target across restarts and never depends on a `danmaku_tracks` row. The XML still goes through the same host decode,
-/// `validate_danmaku_xml` and atomic write as the automatic path.
+/// target across restarts and never depends on a `danmaku_tracks` row. The XML still goes through
+/// one host decode, `validate_danmaku_xml`, fingerprint, and atomic write on a blocking worker.
 async fn process_manual_danmaku_source(
     source: StoredDanmakuSource,
     plugins: PluginService,
     manual: ManualItemTarget,
+    existing_track: Option<ExistingReadyTrack>,
+    validation_cache: Arc<DanmakuValidationCache>,
     overwrite: bool,
     item_id: String,
 ) -> WorkerResult {
@@ -1195,13 +1317,24 @@ async fn process_manual_danmaku_source(
         Ok(prepared) => prepared,
         Err(result) => return *result,
     };
-    if let Some(result) =
-        existing_sidecar_result(&prepared, &source, &identity, overwrite, &item_id).await
+    if let Some(result) = existing_sidecar_result(
+        &prepared,
+        &source,
+        &identity,
+        existing_track.as_ref(),
+        &validation_cache,
+        overwrite,
+        &item_id,
+    )
+    .await
     {
         return result;
     }
-    let fetched = match plugins.fetch_danmaku(identity.provider, episode_id).await {
-        Ok(value) => value,
+    let (xml, digest) = match plugins
+        .fetch_danmaku_xml_and_fingerprint(identity.provider, episode_id)
+        .await
+    {
+        Ok(pair) => pair,
         Err(error) => {
             return WorkerResult::failed(
                 item_id,
@@ -1210,17 +1343,16 @@ async fn process_manual_danmaku_source(
             );
         }
     };
-    let xml = match fetched.decode_xml() {
-        Ok(bytes) => bytes,
-        Err(_) => {
-            return WorkerResult::failed(
-                item_id,
-                "PLUGIN_INVALID_RESPONSE",
-                "danmaku plugin XML is invalid",
-            );
-        }
-    };
-    write_worker_sidecar(&source, &prepared, &identity, &xml, overwrite, item_id).await
+    write_worker_sidecar_validated(
+        &source,
+        &prepared,
+        &identity,
+        (&xml, digest),
+        &validation_cache,
+        overwrite,
+        item_id,
+    )
+    .await
 }
 
 #[cfg(test)]
@@ -1359,6 +1491,129 @@ mod tests {
         // `has_available_danmaku` (served from the cached plugin availability state), and 7 per
         // library.
         assert_eq!(database.query_count(), 17);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn non_overwrite_sidecar_skip_reuses_validation_cache_and_ready_track_state()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use super::{
+            DanmakuValidationCache, ExistingReadyTrack, PreparedSource, TrackIdentity,
+            existing_sidecar_result, fingerprint,
+        };
+        use crate::storage::StoredDanmakuSource;
+
+        let dir = tempfile::tempdir()?;
+        let media_path = dir.path().join("Episode.01.mkv");
+        let sidecar_path = dir.path().join("Episode.01.xml");
+        let valid_xml = br#"<i><d p="1.5,1,25,16777215,0,0,0,0">hello</d></i>"#;
+        tokio::fs::write(&media_path, b"video").await?;
+        tokio::fs::write(&sidecar_path, valid_xml).await?;
+
+        let source = StoredDanmakuSource {
+            source_id: "src-1".to_owned(),
+            root_path: dir.path().to_string_lossy().into_owned(),
+            relative_path: "Episode.01.mkv".to_owned(),
+            item_type: Some("EPISODE".to_owned()),
+            season_number: Some(1),
+            episode_number: Some(1),
+            title: Some("Ep 1".to_owned()),
+            original_title: None,
+            series_title: None,
+            series_original_title: None,
+        };
+        let prepared = PreparedSource {
+            media_path,
+            target_path: sidecar_path.clone(),
+            relative_sidecar_path: "Episode.01.xml".to_owned(),
+        };
+        let identity = TrackIdentity {
+            provider: None,
+            provider_anime_id: None,
+            provider_episode_id: None,
+        };
+        let cache = DanmakuValidationCache::default();
+
+        // 1. Unregistered user sidecar: validates once on blocking worker and emits a user track
+        //    write (`provider: None`).
+        let first =
+            existing_sidecar_result(&prepared, &source, &identity, None, &cache, false, "item-1")
+                .await
+                .expect("existing sidecar skipped");
+        assert_eq!(first.status, "SKIPPED");
+        assert_eq!(cache.validation_pass_count(), 1);
+        let registered = first.track.expect("unregistered sidecar registers track");
+        assert_eq!(registered.provider, None);
+        assert_eq!(registered.fingerprint, fingerprint(valid_xml));
+
+        // 2. Warm cache + matching READY track: skips without re-validating or rewriting the track.
+        let ready_track = ExistingReadyTrack {
+            relative_path: "Episode.01.xml".to_owned(),
+            fingerprint: fingerprint(valid_xml),
+            checked_at: 0,
+        };
+        let cached_skip = existing_sidecar_result(
+            &prepared,
+            &source,
+            &identity,
+            Some(&ready_track),
+            &cache,
+            false,
+            "item-1",
+        )
+        .await
+        .expect("cached sidecar skipped");
+        assert_eq!(cached_skip.status, "SKIPPED");
+        assert!(
+            cached_skip.track.is_none(),
+            "unchanged READY track must not be rewritten"
+        );
+        assert_eq!(
+            cache.validation_pass_count(),
+            1,
+            "warm validation cache must not re-parse unchanged sidecar"
+        );
+
+        // 3. Cold cache + READY track whose `checked_at` is strictly newer than file mtime: skips
+        //    without reading or hashing the file at all.
+        let cold_cache = DanmakuValidationCache::default();
+        let future_track = ExistingReadyTrack {
+            relative_path: "Episode.01.xml".to_owned(),
+            fingerprint: fingerprint(valid_xml),
+            checked_at: i64::MAX,
+        };
+        let cold_skip = existing_sidecar_result(
+            &prepared,
+            &source,
+            &identity,
+            Some(&future_track),
+            &cold_cache,
+            false,
+            "item-1",
+        )
+        .await
+        .expect("cold-cache READY sidecar skipped");
+        assert_eq!(cold_skip.status, "SKIPPED");
+        assert!(cold_skip.track.is_none());
+        assert_eq!(cold_cache.validation_pass_count(), 0);
+
+        // 4. Overwriting the file with invalid XML invalidates the cached key and reports
+        //    `INVALID_SIDECAR`.
+        tokio::fs::write(&sidecar_path, b"<html>broken</html>").await?;
+        let invalid = existing_sidecar_result(
+            &prepared,
+            &source,
+            &identity,
+            Some(&ready_track),
+            &cache,
+            false,
+            "item-1",
+        )
+        .await
+        .expect("invalid sidecar reported");
+        assert_eq!(invalid.status, "FAILED");
+        assert_eq!(invalid.error_code, Some("INVALID_SIDECAR"));
+        assert_eq!(cache.validation_pass_count(), 2);
         Ok(())
     }
 }

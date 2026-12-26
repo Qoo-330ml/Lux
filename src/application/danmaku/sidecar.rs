@@ -3,6 +3,7 @@
 
 use std::{
     collections::VecDeque,
+    io::{BufReader, Read},
     path::{Path, PathBuf},
     sync::Mutex,
     time::SystemTime,
@@ -23,26 +24,12 @@ use crate::storage::StoredDanmakuSource;
 /// Bounded LRU of recent sidecar XML validation verdicts so the playback info endpoint followed by
 /// the raw XML stream endpoint validates an unchanged sidecar once instead of twice.
 const DANMAKU_VALIDATION_CACHE_CAPACITY: usize = 128;
+const SIDECAR_INSPECT_BUFFER_BYTES: usize = 64 * 1024;
 
-pub async fn atomic_write_danmaku_xml(
-    target: &Path,
-    bytes: &[u8],
-    overwrite: bool,
-) -> Result<(), DanmakuWriteError> {
-    validate_danmaku_xml(bytes).map_err(DanmakuWriteError::InvalidXml)?;
-    crate::application::fs_atomic::write_file_atomically(
-        target,
-        bytes,
-        crate::application::fs_atomic::AtomicWriteOptions {
-            temp_suffix: "danmaku.xml.tmp",
-            reject_symlink_target: true,
-            overwrite,
-            private_mode_0600: false,
-            require_parent_and_name: false,
-        },
-    )
-    .await
-    .map_err(|error| match error {
+fn map_atomic_write_error(
+    error: crate::application::fs_atomic::AtomicWriteError,
+) -> DanmakuWriteError {
+    match error {
         crate::application::fs_atomic::AtomicWriteError::SymlinkTarget(_) => {
             DanmakuWriteError::SymlinkTarget
         }
@@ -55,7 +42,43 @@ pub async fn atomic_write_danmaku_xml(
         crate::application::fs_atomic::AtomicWriteError::Io { source, .. } => {
             DanmakuWriteError::Io(source.to_string())
         }
-    })
+    }
+}
+
+/// Writes an already-validated danmaku XML payload atomically without re-parsing it.
+pub(super) async fn atomic_write_validated_danmaku_xml(
+    target: &Path,
+    bytes: &[u8],
+    overwrite: bool,
+) -> Result<(), DanmakuWriteError> {
+    crate::application::fs_atomic::write_file_atomically(
+        target,
+        bytes,
+        crate::application::fs_atomic::AtomicWriteOptions {
+            temp_suffix: "danmaku.xml.tmp",
+            reject_symlink_target: true,
+            overwrite,
+            private_mode_0600: false,
+            require_parent_and_name: false,
+        },
+    )
+    .await
+    .map_err(map_atomic_write_error)
+}
+
+pub async fn atomic_write_danmaku_xml(
+    target: &Path,
+    bytes: &[u8],
+    overwrite: bool,
+) -> Result<(), DanmakuWriteError> {
+    let owned = bytes.to_vec();
+    tokio::task::spawn_blocking(move || validate_danmaku_xml(&owned))
+        .await
+        .map_err(|error| {
+            DanmakuWriteError::Io(format!("danmaku XML validation task failed: {error}"))
+        })?
+        .map_err(DanmakuWriteError::InvalidXml)?;
+    atomic_write_validated_danmaku_xml(target, bytes, overwrite).await
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -141,7 +164,7 @@ pub struct DanmakuPlaybackStream {
 }
 
 #[derive(Clone, Eq, PartialEq)]
-struct DanmakuValidationKey {
+pub(super) struct DanmakuValidationKey {
     path: PathBuf,
     len: u64,
     modified: Option<SystemTime>,
@@ -150,7 +173,7 @@ struct DanmakuValidationKey {
 }
 
 impl DanmakuValidationKey {
-    fn from_metadata(path: PathBuf, metadata: &std::fs::Metadata) -> Self {
+    pub(super) fn from_metadata(path: PathBuf, metadata: &std::fs::Metadata) -> Self {
         #[cfg(unix)]
         let inode = {
             use std::os::unix::fs::MetadataExt;
@@ -174,7 +197,7 @@ pub(super) struct DanmakuValidationCache {
 }
 
 impl DanmakuValidationCache {
-    fn get(&self, key: &DanmakuValidationKey) -> Option<bool> {
+    pub(super) fn get(&self, key: &DanmakuValidationKey) -> Option<bool> {
         let mut entries = self
             .entries
             .lock()
@@ -186,7 +209,7 @@ impl DanmakuValidationCache {
         Some(valid)
     }
 
-    fn insert(&self, key: DanmakuValidationKey, valid: bool) {
+    pub(super) fn insert(&self, key: DanmakuValidationKey, valid: bool) {
         let mut entries = self
             .entries
             .lock()
@@ -198,6 +221,101 @@ impl DanmakuValidationCache {
         }
         entries.push_back((key, valid));
     }
+
+    #[cfg(test)]
+    pub(super) fn validation_pass_count(&self) -> usize {
+        self.validation_passes
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+}
+
+struct HashingReader<R> {
+    inner: R,
+    hasher: Sha256,
+}
+
+impl<R: Read> Read for HashingReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let read = self.inner.read(buf)?;
+        if read > 0 {
+            self.hasher.update(&buf[..read]);
+        }
+        Ok(read)
+    }
+}
+
+pub(super) enum SidecarFileInspection {
+    Valid { fingerprint: Vec<u8> },
+    InvalidXml,
+    TooLarge,
+    Io,
+}
+
+/// Validates and SHA-256 hashes a sidecar file in a single streaming `spawn_blocking` pass using
+/// constant memory, recording the validation verdict in `cache`.
+pub(super) async fn inspect_and_fingerprint_sidecar_file(
+    path: PathBuf,
+    key: DanmakuValidationKey,
+    cache: &DanmakuValidationCache,
+) -> SidecarFileInspection {
+    let outcome = tokio::task::spawn_blocking(move || {
+        let Ok(file) = std::fs::File::open(&path) else {
+            return SidecarFileInspection::Io;
+        };
+        let Ok(metadata) = file.metadata() else {
+            return SidecarFileInspection::Io;
+        };
+        if metadata.len() > MAX_DANMAKU_XML_BYTES as u64 {
+            return SidecarFileInspection::TooLarge;
+        }
+        if metadata.len() == 0 {
+            return SidecarFileInspection::InvalidXml;
+        }
+        let hashing = HashingReader {
+            inner: file,
+            hasher: Sha256::new(),
+        };
+        let mut reader = BufReader::with_capacity(SIDECAR_INSPECT_BUFFER_BYTES, hashing);
+        match lux_plugin_protocol::danmaku_xml::inspect_danmaku_xml_reader(&mut reader) {
+            Ok(_) => SidecarFileInspection::Valid {
+                fingerprint: reader.into_inner().hasher.finalize().to_vec(),
+            },
+            Err(DanmakuXmlError::TooLarge) => SidecarFileInspection::TooLarge,
+            Err(_) => SidecarFileInspection::InvalidXml,
+        }
+    })
+    .await
+    .unwrap_or(SidecarFileInspection::Io);
+    #[cfg(test)]
+    if matches!(
+        outcome,
+        SidecarFileInspection::Valid { .. } | SidecarFileInspection::InvalidXml
+    ) {
+        cache
+            .validation_passes
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    }
+    match &outcome {
+        SidecarFileInspection::Valid { .. } => cache.insert(key, true),
+        SidecarFileInspection::InvalidXml => cache.insert(key, false),
+        SidecarFileInspection::TooLarge | SidecarFileInspection::Io => {}
+    }
+    outcome
+}
+
+/// Caches a freshly written, already-validated sidecar file so immediately following playback or
+/// non-overwrite scans skip re-parsing it.
+pub(super) async fn record_written_sidecar_valid(path: &Path, cache: &DanmakuValidationCache) {
+    let Ok(metadata) = fs::symlink_metadata(path).await else {
+        return;
+    };
+    if metadata.file_type().is_symlink() || !metadata.file_type().is_file() {
+        return;
+    }
+    cache.insert(
+        DanmakuValidationKey::from_metadata(path.to_path_buf(), &metadata),
+        true,
+    );
 }
 
 impl DanmakuService {

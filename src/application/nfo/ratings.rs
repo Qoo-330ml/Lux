@@ -26,8 +26,8 @@ use quick_xml::{
 };
 
 use super::{
-    MAX_MOVIE_NFO_DETAILS_ID_BYTES, MAX_NFO_RATING_ENTRIES, NfoWriteError, NfoWriteService,
-    is_valid_xml_character, read_nfo_bounded, write_nfo_atomically_with_rewriter,
+    ExistingNfoRewrite, ExistingNfoWrite, MAX_MOVIE_NFO_DETAILS_ID_BYTES, MAX_NFO_RATING_ENTRIES,
+    NfoWriteError, NfoWriteService, is_valid_xml_character, write_existing_nfo_atomically,
 };
 
 /// Highest score Lux stores; every rating is normalized to the 0-10 scale on read.
@@ -115,6 +115,9 @@ pub(super) fn rewrite_ratings_nfo(
             "unsupported NFO root tag for a rating write: {root_tag}"
         )));
     }
+    if let Some(outcome) = try_rewrite_single_root(original, patch, root_tag, episode)? {
+        return Ok(outcome);
+    }
     let blocks = scan_root_blocks(original)?;
     let target = match select_rating_block(&blocks, root_tag, episode) {
         BlockSelection::Target(index) => index,
@@ -126,6 +129,222 @@ pub(super) fn rewrite_ratings_nfo(
         Ok(RatingsRewrite::Unchanged)
     } else {
         Ok(RatingsRewrite::Rewritten(rewritten))
+    }
+}
+
+/// Fast single-pass XML parse + rewrite for documents with zero or one matching root block.
+///
+/// Returns `Ok(None)` as soon as a second root element matching `root_tag` is seen (for example a
+/// Kodi multi-episode file), signalling the caller to fall back to the multi-block selector.
+fn try_rewrite_single_root(
+    original: &[u8],
+    patch: &RatingsNfoPatch,
+    root_tag: &str,
+    episode: Option<EpisodeNumbers>,
+) -> Result<Option<RatingsRewrite>, NfoWriteError> {
+    let mut reader = Reader::from_reader(original);
+    reader.config_mut().trim_text(false);
+    let mut writer = Writer::new(Vec::with_capacity(original.len().saturating_add(512)));
+    let mut buffer = Vec::new();
+    let mut depth = 0_usize;
+    let mut matching_roots = 0_usize;
+    let mut matched_block = NfoRootBlock {
+        tag: String::new(),
+        season: None,
+        episode: None,
+    };
+    let mut patching = false;
+    let mut skip_depth: Option<usize> = None;
+    let mut pending_whitespace: Option<Vec<u8>> = None;
+    let mut child_indent = String::new();
+    let mut active_field: Option<EpisodeField> = None;
+    let mut field_text = String::new();
+
+    loop {
+        match reader.read_event_into(&mut buffer) {
+            Ok(Event::Eof) => {
+                if depth != 0 {
+                    return Err(NfoWriteError::InvalidXml(
+                        "NFO document does not contain a complete root element".to_owned(),
+                    ));
+                }
+                break;
+            }
+            Ok(Event::Start(event)) => {
+                if skip_depth.is_some() {
+                    depth += 1;
+                    buffer.clear();
+                    continue;
+                }
+                if depth == 0 {
+                    let name = root_name(&event)?;
+                    if name == root_tag {
+                        matching_roots += 1;
+                        if matching_roots > 1 {
+                            return Ok(None);
+                        }
+                        matched_block = NfoRootBlock {
+                            tag: name,
+                            season: None,
+                            episode: None,
+                        };
+                        patching = true;
+                    } else {
+                        patching = false;
+                    }
+                } else if depth == 1 {
+                    if patching && is_rating_child(event.name().as_ref()) {
+                        pending_whitespace = None;
+                        depth += 1;
+                        skip_depth = Some(depth);
+                        buffer.clear();
+                        continue;
+                    }
+                    active_field = episode_field(event.name().as_ref());
+                    field_text.clear();
+                }
+                flush_whitespace(&mut writer, &mut pending_whitespace, &mut child_indent);
+                writer
+                    .write_event(Event::Start(event.to_owned()))
+                    .map_err(|error| NfoWriteError::InvalidXml(error.to_string()))?;
+                depth += 1;
+            }
+            Ok(Event::Empty(event)) => {
+                if skip_depth.is_some() {
+                    buffer.clear();
+                    continue;
+                }
+                if depth == 0 {
+                    let name = root_name(&event)?;
+                    patching = false;
+                    if name == root_tag {
+                        matching_roots += 1;
+                        if matching_roots > 1 {
+                            return Ok(None);
+                        }
+                        matched_block = NfoRootBlock {
+                            tag: name.clone(),
+                            season: None,
+                            episode: None,
+                        };
+                        let mut start = BytesStart::new(name.as_str());
+                        for attribute in event.attributes().with_checks(false) {
+                            let attribute = attribute
+                                .map_err(|error| NfoWriteError::InvalidXml(error.to_string()))?;
+                            start.push_attribute(attribute);
+                        }
+                        writer
+                            .write_event(Event::Start(start))
+                            .map_err(|error| NfoWriteError::InvalidXml(error.to_string()))?;
+                        append_rating_elements(&mut writer, patch, &child_indent);
+                        writer
+                            .write_event(Event::End(BytesEnd::new(name)))
+                            .map_err(|error| NfoWriteError::InvalidXml(error.to_string()))?;
+                    } else {
+                        writer
+                            .write_event(Event::Empty(event.to_owned()))
+                            .map_err(|error| NfoWriteError::InvalidXml(error.to_string()))?;
+                    }
+                } else if patching && depth == 1 && is_rating_child(event.name().as_ref()) {
+                    pending_whitespace = None;
+                } else {
+                    flush_whitespace(&mut writer, &mut pending_whitespace, &mut child_indent);
+                    writer
+                        .write_event(Event::Empty(event.to_owned()))
+                        .map_err(|error| NfoWriteError::InvalidXml(error.to_string()))?;
+                }
+            }
+            Ok(Event::End(event)) => {
+                if skip_depth.is_some() {
+                    if skip_depth == Some(depth) {
+                        skip_depth = None;
+                    }
+                    depth = depth.saturating_sub(1);
+                    buffer.clear();
+                    continue;
+                }
+                if depth == 0 {
+                    return Err(NfoWriteError::InvalidXml(
+                        "NFO document contains an unbalanced end tag".to_owned(),
+                    ));
+                }
+                if depth == 2
+                    && let Some(field) = active_field.take()
+                    && patching
+                {
+                    let number = field_text.trim().parse::<i64>().ok();
+                    match field {
+                        EpisodeField::Season => matched_block.season = number,
+                        EpisodeField::Episode => matched_block.episode = number,
+                    }
+                }
+                if depth == 1 && patching {
+                    pending_whitespace = None;
+                    append_rating_elements(&mut writer, patch, &child_indent);
+                    patching = false;
+                } else if depth == 1 {
+                    flush_whitespace(&mut writer, &mut pending_whitespace, &mut child_indent);
+                }
+                writer
+                    .write_event(Event::End(event.to_owned()))
+                    .map_err(|error| NfoWriteError::InvalidXml(error.to_string()))?;
+                depth = depth.saturating_sub(1);
+            }
+            Ok(Event::Text(event)) => {
+                if skip_depth.is_some() {
+                    buffer.clear();
+                    continue;
+                }
+                if depth == 2 && active_field.is_some() {
+                    let decoded = event
+                        .decode()
+                        .map_err(|error| NfoWriteError::InvalidXml(error.to_string()))?;
+                    let value = unescape(decoded.as_ref())
+                        .map_err(|error| NfoWriteError::InvalidXml(error.to_string()))?;
+                    field_text.push_str(value.as_ref());
+                }
+                if depth == 1 && is_whitespace_bytes(&event) {
+                    pending_whitespace
+                        .get_or_insert_with(Vec::new)
+                        .extend_from_slice(&event);
+                } else {
+                    flush_whitespace(&mut writer, &mut pending_whitespace, &mut child_indent);
+                    writer
+                        .write_event(Event::Text(event.to_owned()))
+                        .map_err(|error| NfoWriteError::InvalidXml(error.to_string()))?;
+                }
+            }
+            Ok(Event::DocType(_)) => {
+                return Err(NfoWriteError::InvalidXml(
+                    "NFO document type declarations are not supported".to_owned(),
+                ));
+            }
+            Ok(event) => {
+                if skip_depth.is_some() {
+                    buffer.clear();
+                    continue;
+                }
+                flush_whitespace(&mut writer, &mut pending_whitespace, &mut child_indent);
+                writer
+                    .write_event(event.to_owned())
+                    .map_err(|error| NfoWriteError::InvalidXml(error.to_string()))?;
+            }
+            Err(error) => return Err(NfoWriteError::InvalidXml(error.to_string())),
+        }
+        buffer.clear();
+    }
+
+    if matching_roots == 0 {
+        return Ok(Some(RatingsRewrite::NoNfo));
+    }
+    if episode.is_some_and(|selector| matched_block.conflicts(selector)) {
+        return Ok(Some(RatingsRewrite::Ambiguous));
+    }
+    let rewritten = writer.into_inner();
+    if rewritten == original {
+        Ok(Some(RatingsRewrite::Unchanged))
+    } else {
+        Ok(Some(RatingsRewrite::Rewritten(rewritten)))
     }
 }
 
@@ -635,6 +854,12 @@ fn append_rating_elements(writer: &mut Writer<Vec<u8>>, patch: &RatingsNfoPatch,
     writer.get_mut().extend_from_slice(fragment.as_bytes());
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum RatingsSkipReason {
+    NoNfo,
+    Ambiguous,
+}
+
 impl NfoWriteService {
     /// Replaces only the rating fields of an existing sidecar NFO for `item_id`.
     ///
@@ -656,12 +881,9 @@ impl NfoWriteService {
         else {
             return Err(NfoWriteError::ItemNotFound);
         };
-        let root_tag = match item_type.as_str() {
-            "MOVIE" => "movie",
-            "SERIES" => "tvshow",
-            "EPISODE" => "episodedetails",
-            _ => return Ok(RatingsWriteOutcome::SkippedNoNfo),
-        };
+        if !matches!(item_type.as_str(), "MOVIE" | "SERIES" | "EPISODE") {
+            return Ok(RatingsWriteOutcome::SkippedNoNfo);
+        }
         let Some(source) = source else {
             return Ok(RatingsWriteOutcome::SkippedNoNfo);
         };
@@ -671,45 +893,68 @@ impl NfoWriteService {
                 .find_media_item_season_episode_numbers(item_id)
                 .await?
                 .ok_or(NfoWriteError::ItemNotFound)?;
-            Some(EpisodeNumbers {
-                season_number,
-                episode_number,
-            })
+            Some((season_number, episode_number))
         } else {
             None
         };
         let target = self
             .item_nfo_target_from_source(&item_type, season_number, &source)
             .await?;
-        let Some(original) = read_nfo_bounded(&target).await? else {
-            return Ok(RatingsWriteOutcome::SkippedNoNfo);
+        self.write_item_ratings_at_target(item_id, &item_type, target, episode, patch)
+            .await
+    }
+
+    /// Replaces rating fields at a pre-resolved sidecar NFO path in a single locked read-modify-write
+    /// pass, avoiding redundant DB lookups and path canonicalizations when the caller already
+    /// resolved the target.
+    pub(crate) async fn write_item_ratings_at_target(
+        &self,
+        item_id: &str,
+        item_type: &str,
+        target: PathBuf,
+        episode_numbers: Option<(Option<i64>, Option<i64>)>,
+        patch: &RatingsNfoPatch,
+    ) -> Result<RatingsWriteOutcome, NfoWriteError> {
+        validate_ratings_patch(patch)?;
+        let root_tag = match item_type {
+            "MOVIE" => "movie",
+            "SERIES" => "tvshow",
+            "EPISODE" => "episodedetails",
+            _ => return Ok(RatingsWriteOutcome::SkippedNoNfo),
         };
-        match rewrite_ratings_nfo(&original, patch, root_tag, episode)? {
-            RatingsRewrite::NoNfo => return Ok(RatingsWriteOutcome::SkippedNoNfo),
-            RatingsRewrite::Ambiguous => return Ok(RatingsWriteOutcome::SkippedAmbiguous),
-            RatingsRewrite::Unchanged => return Ok(RatingsWriteOutcome::Unchanged),
-            RatingsRewrite::Rewritten(_) => {}
-        }
-        let write = write_nfo_atomically_with_rewriter(
+        let episode = episode_numbers.map(|(season_number, episode_number)| EpisodeNumbers {
+            season_number,
+            episode_number,
+        });
+        let outcome = write_existing_nfo_atomically(
             &target,
-            |current| {
-                match rewrite_ratings_nfo(current, patch, root_tag, episode)? {
-                    RatingsRewrite::Rewritten(bytes) => Ok(bytes),
-                    // The file changed between planning and the atomic replace. Leave it alone
-                    // instead of writing ratings computed from content that no longer exists.
-                    RatingsRewrite::Unchanged
-                    | RatingsRewrite::NoNfo
-                    | RatingsRewrite::Ambiguous => Ok(current.to_vec()),
+            |current| match rewrite_ratings_nfo(current, patch, root_tag, episode)? {
+                RatingsRewrite::Rewritten(bytes) => Ok(ExistingNfoRewrite::Rewritten(bytes)),
+                RatingsRewrite::Unchanged => Ok(ExistingNfoRewrite::Unchanged),
+                RatingsRewrite::NoNfo => Ok(ExistingNfoRewrite::Skip(RatingsSkipReason::NoNfo)),
+                RatingsRewrite::Ambiguous => {
+                    Ok(ExistingNfoRewrite::Skip(RatingsSkipReason::Ambiguous))
                 }
             },
             None,
         )
         .await?;
-        let report = self.finish_item_write(item_id, target, write).await?;
-        if report.changed {
-            Ok(RatingsWriteOutcome::Written { path: report.path })
-        } else {
-            Ok(RatingsWriteOutcome::Unchanged)
+        match outcome {
+            ExistingNfoWrite::Written(write) => {
+                let report = self.finish_item_write(item_id, target, write).await?;
+                if report.changed {
+                    Ok(RatingsWriteOutcome::Written { path: report.path })
+                } else {
+                    Ok(RatingsWriteOutcome::Unchanged)
+                }
+            }
+            ExistingNfoWrite::Unchanged => Ok(RatingsWriteOutcome::Unchanged),
+            ExistingNfoWrite::Missing | ExistingNfoWrite::Skipped(RatingsSkipReason::NoNfo) => {
+                Ok(RatingsWriteOutcome::SkippedNoNfo)
+            }
+            ExistingNfoWrite::Skipped(RatingsSkipReason::Ambiguous) => {
+                Ok(RatingsWriteOutcome::SkippedAmbiguous)
+            }
         }
     }
 }
@@ -1606,6 +1851,52 @@ mod tests {
                 .await
                 .expect("season ratings"),
             RatingsWriteOutcome::SkippedNoNfo
+        );
+    }
+
+    #[tokio::test]
+    async fn single_pass_existing_nfo_write_rewrites_once_and_skips_db_lookup_when_unchanged() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let scanned = scan_movie_library(Some(MOVIE_WITH_EXTRAS)).await;
+        let target = scanned.root.join("Example.Movie.2020.nfo");
+        let calls = AtomicUsize::new(0);
+        let outcome = write_existing_nfo_atomically(
+            &target,
+            |current| {
+                calls.fetch_add(1, Ordering::SeqCst);
+                match rewrite_ratings_nfo(current, &sample_patch(), "movie", None)? {
+                    RatingsRewrite::Rewritten(bytes) => Ok(ExistingNfoRewrite::Rewritten(bytes)),
+                    RatingsRewrite::Unchanged => Ok(ExistingNfoRewrite::Unchanged),
+                    RatingsRewrite::NoNfo => Ok(ExistingNfoRewrite::Skip(RatingsSkipReason::NoNfo)),
+                    RatingsRewrite::Ambiguous => {
+                        Ok(ExistingNfoRewrite::Skip(RatingsSkipReason::Ambiguous))
+                    }
+                }
+            },
+            None,
+        )
+        .await
+        .expect("single-pass write");
+        assert!(matches!(outcome, ExistingNfoWrite::Written(_)));
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "single-pass atomic write must invoke the rewriter exactly once"
+        );
+
+        let writer = NfoWriteService::new(scanned.database.clone());
+        let movie_id = item_id(&scanned.database, "MOVIE").await;
+        scanned.database.reset_query_count();
+        let unchanged = writer
+            .write_item_ratings_at_target(&movie_id, "MOVIE", target, None, &sample_patch())
+            .await
+            .expect("pre-resolved unchanged write");
+        assert_eq!(unchanged, RatingsWriteOutcome::Unchanged);
+        assert_eq!(
+            scanned.database.query_count(),
+            0,
+            "pre-resolved unchanged rating write must not query the database"
         );
     }
 }
