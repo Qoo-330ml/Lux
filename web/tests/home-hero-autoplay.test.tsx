@@ -8,6 +8,7 @@ import {
   nextCarouselIndex,
   useDocumentHidden,
   useHeroCarouselAutoplay,
+  usePrefersReducedMotion,
 } from "../src/features/home/hero-carousel-autoplay";
 
 (globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -33,6 +34,10 @@ function AutoplayProbe({
 
 function HiddenProbe() {
   return <span data-testid="hidden-probe" data-hidden={useDocumentHidden() ? "yes" : "no"} />;
+}
+
+function ReducedMotionProbe() {
+  return <span data-testid="reduced-motion-probe" data-reduced={usePrefersReducedMotion() ? "yes" : "no"} />;
 }
 
 describe("nextCarouselIndex", () => {
@@ -185,3 +190,52 @@ describe("useDocumentHidden", () => {
 function setVisibility(state: "visible" | "hidden") {
   Object.defineProperty(document, "visibilityState", { configurable: true, get: () => state });
 }
+
+describe("usePrefersReducedMotion", () => {
+  let container: HTMLDivElement | undefined;
+  let root: Root | undefined;
+
+  beforeEach(() => {
+    container = document.createElement("div");
+    document.body.append(container);
+    root = createRoot(container);
+  });
+
+  afterEach(() => {
+    if (root) act(() => root?.unmount());
+    container?.remove();
+    root = undefined;
+    container = undefined;
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+  });
+
+  it("tracks prefers-reduced-motion media query initial state and change events", () => {
+    let matches = true;
+    const listeners = new Set<() => void>();
+    const mediaQueryList = {
+      get matches() {
+        return matches;
+      },
+      media: "(prefers-reduced-motion: reduce)",
+      addEventListener: (_event: string, listener: () => void) => listeners.add(listener),
+      removeEventListener: (_event: string, listener: () => void) => listeners.delete(listener),
+    };
+    vi.stubGlobal("matchMedia", vi.fn(() => mediaQueryList));
+
+    act(() => root?.render(<ReducedMotionProbe />));
+    expect(container?.querySelector("[data-testid='reduced-motion-probe']")?.getAttribute("data-reduced")).toBe("yes");
+
+    act(() => {
+      matches = false;
+      for (const listener of listeners) listener();
+    });
+    expect(container?.querySelector("[data-testid='reduced-motion-probe']")?.getAttribute("data-reduced")).toBe("no");
+
+    act(() => {
+      matches = true;
+      for (const listener of listeners) listener();
+    });
+    expect(container?.querySelector("[data-testid='reduced-motion-probe']")?.getAttribute("data-reduced")).toBe("yes");
+  });
+});

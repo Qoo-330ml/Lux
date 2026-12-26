@@ -162,6 +162,9 @@ describe("MediaDetailPage series hierarchy", () => {
 
   it("presents HomeVideos entries as regular videos with playback, NFO, and manual metadata editing", async () => {
     const addedAt = Date.parse("2026-09-24T01:35:00+08:00") / 1000;
+    vi.spyOn(api, "me").mockResolvedValue({
+      user: { id: "admin-1", usernameNormalized: "admin", canManageServer: true, canDownload: true },
+    });
     vi.spyOn(api, "item").mockResolvedValue(Object.assign({
       id: "video-1",
       title: "家庭聚会",
@@ -1048,6 +1051,9 @@ describe("MediaDetailPage series hierarchy", () => {
   });
 
   it("uses the server playback state for an icon-only watched indicator", async () => {
+    vi.spyOn(api, "me").mockResolvedValue({
+      user: { id: "admin-1", usernameNormalized: "admin", canManageServer: true, canDownload: true },
+    });
     vi.spyOn(api, "item").mockResolvedValue({
       id: "movie-1",
       title: "示例电影",
@@ -1670,6 +1676,9 @@ describe("MediaDetailPage series hierarchy", () => {
   });
 
   it("offers the next pending metadata item when opened from the pending filter", async () => {
+    vi.spyOn(api, "me").mockResolvedValue({
+      user: { id: "admin-1", usernameNormalized: "admin", canManageServer: true, canDownload: true },
+    });
     vi.spyOn(api, "item").mockResolvedValue({
       id: "movie-1",
       libraryId: "library-1",
@@ -1718,6 +1727,9 @@ describe("MediaDetailPage series hierarchy", () => {
   });
 
   it("offers a single-item confirmation action for pending metadata", async () => {
+    vi.spyOn(api, "me").mockResolvedValue({
+      user: { id: "admin-1", usernameNormalized: "admin", canManageServer: true, canDownload: true },
+    });
     vi.spyOn(api, "item").mockResolvedValue({
       id: "movie-1",
       libraryId: "library-1",
@@ -1981,5 +1993,255 @@ describe("MediaDetailPage series hierarchy", () => {
     expect(invalidatedKeys).toContainEqual(["collection"]);
     expect(invalidatedKeys).toContainEqual(["person"]);
     expect(invalidatedKeys).toContainEqual(["children"]);
+  });
+
+  it("fails closed for admin/download actions while session is loading or missing and blocks non-admin pending review queries", async () => {
+    vi.spyOn(api, "me").mockReturnValue(new Promise(() => {}));
+    const libraryItemsSpy = vi.spyOn(api, "libraryItems").mockResolvedValue({
+      items: [{ id: "movie-2", title: "待确认电影二", itemType: "MOVIE" }],
+      page: 1,
+      pageSize: 100,
+      total: 1,
+    });
+    const pendingRendered = await renderDetail(
+      {
+        ...detailItem("movie-pending-loading", "MOVIE"),
+        libraryId: "lib-1",
+        metadataPending: true,
+      },
+      [],
+      "/items/movie-pending-loading?metadataStatus=pending",
+    );
+    expect(pendingRendered.querySelector("[data-action='confirm-metadata']")).toBeNull();
+    expect(pendingRendered.querySelector("[data-action='next-pending']")).toBeNull();
+    expect(pendingRendered.querySelector("[data-action='scrape-danmaku']")).toBeNull();
+    expect(pendingRendered.querySelector(".lux-detail-inline-menu .lux-media-actions-trigger")).toBeNull();
+    expect(libraryItemsSpy).not.toHaveBeenCalled();
+
+    vi.mocked(api.me).mockResolvedValue({
+      user: { id: "viewer-1", usernameNormalized: "viewer", canManageServer: false, canDownload: false },
+    });
+    const viewerRendered = await renderDetail(
+      {
+        ...detailItem("movie-pending-viewer", "MOVIE"),
+        libraryId: "lib-1",
+        metadataPending: true,
+      },
+      [],
+      "/items/movie-pending-viewer?metadataStatus=pending",
+    );
+    expect(viewerRendered.querySelector("[data-action='confirm-metadata']")).toBeNull();
+    expect(viewerRendered.querySelector("[data-action='next-pending']")).toBeNull();
+    expect(libraryItemsSpy).not.toHaveBeenCalled();
+  });
+
+  it("toggles favorite and played using item.userData when playback query fails or is still pending", async () => {
+    let serverFavorite = true;
+    let serverPlayed = false;
+    vi.spyOn(api, "item").mockImplementation(async () => ({
+      id: "movie-fallback",
+      title: "回退电影",
+      itemType: "MOVIE",
+      mediaSources: [{ id: "src-1", isDefault: true }],
+      userData: { isFavorite: serverFavorite, isPlayed: serverPlayed },
+    }));
+    vi.spyOn(api, "playback").mockRejectedValue(new Error("playback unavailable"));
+    const setFavorite = vi.spyOn(api, "setFavorite").mockImplementation(async (_id, favorite) => {
+      serverFavorite = favorite;
+    });
+    const setPlayed = vi.spyOn(api, "setPlayed").mockImplementation(async (_id, played) => {
+      serverPlayed = played;
+    });
+
+    container = document.createElement("div");
+    document.body.append(container);
+    root = createRoot(container);
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+
+    await act(async () => {
+      root?.render(
+        <QueryClientProvider client={queryClient}>
+          <MemoryRouter initialEntries={["/items/movie-fallback"]}>
+            <Routes>
+              <Route path="items/:itemId" element={<MediaDetailPage />} />
+            </Routes>
+          </MemoryRouter>
+        </QueryClientProvider>,
+      );
+    });
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
+
+    const favoriteBtn = container.querySelector<HTMLButtonElement>("[data-action='toggle-favorite']");
+    const playedBtn = container.querySelector<HTMLButtonElement>("[data-action='toggle-played']");
+    expect(favoriteBtn?.getAttribute("aria-pressed")).toBe("true");
+    expect(playedBtn?.getAttribute("aria-pressed")).toBe("false");
+
+    await act(async () => favoriteBtn?.click());
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
+    expect(setFavorite).toHaveBeenCalledWith("movie-fallback", false);
+    expect(container.querySelector("[data-action='toggle-favorite']")?.getAttribute("aria-pressed")).toBe("false");
+
+    await act(async () => playedBtn?.click());
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
+    expect(setPlayed).toHaveBeenCalledWith("movie-fallback", true);
+    expect(container.querySelector("[data-action='toggle-played']")?.getAttribute("aria-pressed")).toBe("true");
+
+    // Also verify toggling works while playback query is still pending.
+    vi.mocked(api.playback).mockReturnValue(new Promise(() => {}));
+    const pendingClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    if (root) act(() => root?.unmount());
+    container?.remove();
+    container = document.createElement("div");
+    document.body.append(container);
+    root = createRoot(container);
+    await act(async () => {
+      root?.render(
+        <QueryClientProvider client={pendingClient}>
+          <MemoryRouter initialEntries={["/items/movie-fallback"]}>
+            <Routes>
+              <Route path="items/:itemId" element={<MediaDetailPage />} />
+            </Routes>
+          </MemoryRouter>
+        </QueryClientProvider>,
+      );
+    });
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
+    await act(async () => container.querySelector<HTMLButtonElement>("[data-action='toggle-favorite']")?.click());
+    expect(setFavorite).toHaveBeenLastCalledWith("movie-fallback", true);
+  });
+
+  it("finds unplayed resume episodes across later seasons and later pages, and shows a movie-appropriate notice when a movie has no sources", async () => {
+    const noSourceMovieRendered = await renderDetail({
+      id: "movie-no-source",
+      title: "无源电影",
+      itemType: "MOVIE",
+      mediaSources: [],
+    });
+    await act(async () => {
+      noSourceMovieRendered.querySelector<HTMLButtonElement>(".lux-detail-copy button.lux-button-primary")?.click();
+    });
+    expect(noSourceMovieRendered.textContent).toContain("暂无可播放的媒体源。");
+    expect(noSourceMovieRendered.textContent).not.toContain("没有可播放的单集");
+
+    vi.spyOn(api, "item").mockResolvedValue({
+      id: "series-multi-resume",
+      title: "多季剧集",
+      itemType: "SERIES",
+      mediaSources: [],
+    });
+    vi.spyOn(api, "playback").mockResolvedValue({});
+    vi.spyOn(api, "children").mockImplementation(async (_itemId, options) => {
+      if (options?.itemType === "SEASON") {
+        return {
+          items: [
+            { id: "s1", title: "第一季", itemType: "SEASON", parentIndexNumber: 1 },
+            { id: "s2", title: "第二季", itemType: "SEASON", parentIndexNumber: 2 },
+          ],
+          total: 2,
+          page: 1,
+          pageSize: 100,
+        };
+      }
+      if (options?.seasonId === "s1") {
+        return {
+          items: [
+            { id: "s1-e1", title: "S1E1", itemType: "EPISODE", mediaSources: [{ id: "src-1" }], userData: { isPlayed: true } },
+          ],
+          total: 1,
+          page: 1,
+          pageSize: 100,
+        };
+      }
+      return {
+        items: [
+          {
+            id: "s2-e1",
+            title: "S2E1",
+            itemType: "EPISODE",
+            mediaSources: [{ id: "src-2" }],
+            userData: { isPlayed: false, positionTicks: 500_000_000 },
+          },
+        ],
+        total: 1,
+        page: 1,
+        pageSize: 100,
+      };
+    });
+
+    if (root) act(() => root?.unmount());
+    container?.remove();
+    container = document.createElement("div");
+    document.body.append(container);
+    root = createRoot(container);
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+
+    await act(async () => {
+      root?.render(
+        <QueryClientProvider client={queryClient}>
+          <MemoryRouter initialEntries={["/items/series-multi-resume"]}>
+            <Routes>
+              <Route path="items/:itemId" element={<MediaDetailPage />} />
+            </Routes>
+          </MemoryRouter>
+        </QueryClientProvider>,
+      );
+    });
+    await vi.waitFor(() => {
+      const link = container?.querySelector<HTMLAnchorElement>(".lux-detail-copy a.lux-button-primary");
+      expect(link?.getAttribute("href")).toBe("/watch/s2-e1");
+      expect(link?.textContent).toContain("继续播放");
+    });
+
+    // Long single season: page 1 all played, page 2 has unplayed episode.
+    vi.mocked(api.item).mockResolvedValue({
+      id: "season-long",
+      title: "长篇季",
+      itemType: "SEASON",
+      parentId: "series-long",
+      mediaSources: [],
+    });
+    vi.mocked(api.children).mockImplementation(async (_itemId, options) => {
+      if ((options?.page ?? 1) === 1) {
+        return {
+          items: [
+            { id: "ep-1", title: "第1集", itemType: "EPISODE", mediaSources: [{ id: "src-ep1" }], userData: { isPlayed: true } },
+          ],
+          total: 2,
+          page: 1,
+          pageSize: 1,
+        };
+      }
+      return {
+        items: [
+          { id: "ep-2", title: "第2集", itemType: "EPISODE", mediaSources: [{ id: "src-ep2" }], userData: { isPlayed: false } },
+        ],
+        total: 2,
+        page: 2,
+        pageSize: 1,
+      };
+    });
+
+    if (root) act(() => root?.unmount());
+    container?.remove();
+    container = document.createElement("div");
+    document.body.append(container);
+    root = createRoot(container);
+    const seasonClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+
+    await act(async () => {
+      root?.render(
+        <QueryClientProvider client={seasonClient}>
+          <MemoryRouter initialEntries={["/items/season-long"]}>
+            <Routes>
+              <Route path="items/:itemId" element={<MediaDetailPage />} />
+            </Routes>
+          </MemoryRouter>
+        </QueryClientProvider>,
+      );
+    });
+    await vi.waitFor(() => {
+      const link = container?.querySelector<HTMLAnchorElement>(".lux-detail-copy a.lux-button-primary");
+      expect(link?.getAttribute("href")).toBe("/watch/ep-2");
+    });
   });
 });

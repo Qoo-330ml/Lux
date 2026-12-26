@@ -105,10 +105,41 @@ export function MediaSubtitleEditor({
   const [searching, setSearching] = useState(false);
   const [hasSearched, setHasSearched] = useState(false);
   const [candidates, setCandidates] = useState<ItemSubtitleSearchCandidate[]>([]);
+  const [candidatesPluginId, setCandidatesPluginId] = useState("");
   const [searchError, setSearchError] = useState<string>();
   const [overwriteExisting, setOverwriteExisting] = useState(false);
   const [downloadingId, setDownloadingId] = useState<string | null>(null);
   const [downloadNotice, setDownloadNotice] = useState<string>();
+  const pluginsRequestIdRef = useRef(0);
+  const searchRequestIdRef = useRef(0);
+  const isBusy = saving || downloadingId !== null;
+  const busyRef = useRef(isBusy);
+  busyRef.current = isBusy;
+
+  const handleClose = useCallback(() => {
+    if (!busyRef.current) onCloseRef.current();
+  }, []);
+
+  useEffect(() => {
+    pluginsRequestIdRef.current += 1;
+    searchRequestIdRef.current += 1;
+    setPluginsLoaded(false);
+    setPluginsLoading(false);
+    setPluginsError(undefined);
+    setSubtitlePlugins([]);
+    setSelectedPluginId("");
+    setSearchQuery(mediaTitle(item));
+    setSearching(false);
+    setHasSearched(false);
+    setCandidates([]);
+    setCandidatesPluginId("");
+    setSearchError(undefined);
+    setDownloadNotice(undefined);
+    return () => {
+      pluginsRequestIdRef.current += 1;
+      searchRequestIdRef.current += 1;
+    };
+  }, [item.id]);
 
   useEffect(() => {
     const trigger = document.activeElement instanceof HTMLElement ? document.activeElement : undefined;
@@ -116,7 +147,7 @@ export function MediaSubtitleEditor({
     const previousOverflow = document.body.style.overflow;
     document.body.style.overflow = "hidden";
     const closeOnEscape = (event: KeyboardEvent) => {
-      if (event.key === "Escape") onCloseRef.current();
+      if (event.key === "Escape" && !busyRef.current) onCloseRef.current();
     };
     document.addEventListener("keydown", closeOnEscape);
     return () => {
@@ -144,10 +175,12 @@ export function MediaSubtitleEditor({
   }, [selectedIndex, subtitles]);
 
   const loadSubtitlePlugins = useCallback(async () => {
+    const requestId = ++pluginsRequestIdRef.current;
     setPluginsLoading(true);
     setPluginsError(undefined);
     try {
       const response = await api.itemSubtitlePlugins(item.id);
+      if (requestId !== pluginsRequestIdRef.current) return;
       const list = response.plugins ?? [];
       setSubtitlePlugins(list);
       setSelectedPluginId((current) =>
@@ -155,9 +188,10 @@ export function MediaSubtitleEditor({
       );
       setPluginsLoaded(true);
     } catch (cause) {
+      if (requestId !== pluginsRequestIdRef.current) return;
       setPluginsError(cause instanceof Error ? cause.message : "加载字幕插件列表失败，请重试。");
     } finally {
-      setPluginsLoading(false);
+      if (requestId === pluginsRequestIdRef.current) setPluginsLoading(false);
     }
   }, [item.id]);
 
@@ -176,7 +210,7 @@ export function MediaSubtitleEditor({
 
   async function save(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (!source || !activeStream || !draft) return;
+    if (!source || !activeStream || !draft || saving || downloadingId) return;
     setSaving(true);
     setError(undefined);
     try {
@@ -189,7 +223,7 @@ export function MediaSubtitleEditor({
       });
       dirtyRef.current = false;
       onSaved?.();
-      onClose();
+      onCloseRef.current();
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : "字幕属性保存失败，请重试。");
     } finally {
@@ -199,7 +233,9 @@ export function MediaSubtitleEditor({
 
   async function runSubtitleSearch(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (!selectedPluginId) return;
+    if (!selectedPluginId || downloadingId) return;
+    const requestId = ++searchRequestIdRef.current;
+    const requestedPluginId = selectedPluginId;
     setSearching(true);
     setSearchError(undefined);
     setDownloadNotice(undefined);
@@ -210,27 +246,31 @@ export function MediaSubtitleEditor({
         .filter(Boolean)
         .slice(0, 8);
       const response = await api.searchItemSubtitles(item.id, {
-        pluginId: selectedPluginId,
+        pluginId: requestedPluginId,
         query: searchQuery.trim() || undefined,
         languages,
       });
+      if (requestId !== searchRequestIdRef.current) return;
       setCandidates(response.candidates ?? []);
+      setCandidatesPluginId(response.pluginId || requestedPluginId);
       setHasSearched(true);
     } catch (cause) {
+      if (requestId !== searchRequestIdRef.current) return;
       setSearchError(cause instanceof Error ? cause.message : "搜索在线字幕失败，请重试。");
     } finally {
-      setSearching(false);
+      if (requestId === searchRequestIdRef.current) setSearching(false);
     }
   }
 
   async function downloadCandidate(candidate: ItemSubtitleSearchCandidate) {
-    if (!selectedPluginId || downloadingId) return;
+    const targetPluginId = candidatesPluginId || selectedPluginId;
+    if (!targetPluginId || downloadingId || saving) return;
     setDownloadingId(candidate.id);
     setSearchError(undefined);
     setDownloadNotice(undefined);
     try {
       const result = await api.downloadItemSubtitle(item.id, {
-        pluginId: selectedPluginId,
+        pluginId: targetPluginId,
         candidateId: candidate.id,
         sourceId: source?.id,
         language: candidate.language,
@@ -251,14 +291,14 @@ export function MediaSubtitleEditor({
   }
 
   return (
-    <div className="lux-media-editor-backdrop" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) onClose(); }}>
+    <div className="lux-media-editor-backdrop" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) handleClose(); }}>
       <section className="lux-media-editor lux-subtitle-editor" role="dialog" aria-modal="true" aria-labelledby="lux-subtitle-editor-title">
         <header className="lux-media-editor-header">
           <div>
             <h2 id="lux-subtitle-editor-title">编辑字幕</h2>
             <p>{mediaTitle(item)} · 管理外挂字幕属性或通过字幕插件在线下载</p>
           </div>
-          <button ref={closeRef} className="lux-media-editor-close" type="button" aria-label="关闭字幕编辑" onClick={onClose}><X size={18} /></button>
+          <button ref={closeRef} className="lux-media-editor-close" type="button" aria-label="关闭字幕编辑" disabled={isBusy} onClick={handleClose}><X size={18} /></button>
         </header>
         <div className="lux-subtitle-editor-tabs" role="tablist" aria-label="字幕管理视图">
           <button
@@ -266,6 +306,7 @@ export function MediaSubtitleEditor({
             type="button"
             role="tab"
             aria-selected={tab === "manage"}
+            disabled={isBusy}
             onClick={() => setTab("manage")}
           >
             <Subtitles size={15} /> 已索引字幕 ({subtitles.length})
@@ -275,6 +316,7 @@ export function MediaSubtitleEditor({
             type="button"
             role="tab"
             aria-selected={tab === "search"}
+            disabled={isBusy}
             onClick={() => setTab("search")}
           >
             <Search size={15} /> 在线搜索字幕
@@ -325,7 +367,7 @@ export function MediaSubtitleEditor({
                   <footer className="lux-media-editor-footer">
                     <span>{saving ? "正在保存…" : "外挂字幕来自媒体文件同目录"}</span>
                     <div>
-                      <LuxButton tone="secondary" size="touch" type="button" onClick={onClose}>取消</LuxButton>
+                      <LuxButton tone="secondary" size="touch" type="button" disabled={isBusy} onClick={handleClose}>取消</LuxButton>
                       <LuxButton tone="primary" size="touch" type="submit" disabled={saving}><Save size={16} /> {saving ? "保存中…" : "保存"}</LuxButton>
                     </div>
                   </footer>
@@ -354,9 +396,13 @@ export function MediaSubtitleEditor({
                         <LuxSelectField
                           id="subtitle-plugin-select"
                           value={selectedPluginId}
+                          disabled={isBusy}
                           onChange={(event) => {
+                            searchRequestIdRef.current += 1;
+                            setSearching(false);
                             setSelectedPluginId(event.target.value);
                             setCandidates([]);
+                            setCandidatesPluginId("");
                             setHasSearched(false);
                             setSearchError(undefined);
                             setDownloadNotice(undefined);

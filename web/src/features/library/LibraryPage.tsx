@@ -2,12 +2,12 @@ import "./libraries-and-favorites.css";
 import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { ArrowDownWideNarrow, ArrowLeft, ArrowUpNarrowWide, ListChecks } from "lucide-react";
 import { Link, useParams, useSearchParams } from "react-router-dom";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { BrowsePageHeader } from "../../components/layout/BrowsePageHeader";
 import { LuxButton, LuxSelect } from "../../components/ui";
 import { api, type LibrarySortBy, type LibrarySortOrder } from "../../lib/api/client";
 import { queryKeys } from "../../lib/api/query-keys";
-import { GLOBAL_COLLECTION_LIBRARY_ID } from "../../lib/api/types";
+import { GLOBAL_COLLECTION_LIBRARY_ID, type MediaItem } from "../../lib/api/types";
 import { MediaCard } from "../home/media";
 import { LibraryGrid } from "./LibraryGrid";
 import {
@@ -130,10 +130,11 @@ export function LibraryPage({ serverName }: { serverName?: string | null } = {})
   const requestItemTypes = filters.itemType ?? itemTypes;
   const activeLibraryIdRef = useRef(libraryId);
   activeLibraryIdRef.current = libraryId;
+  const liveSelectedIdsRef = useRef<string[]>([]);
   const confirmMetadata = useMutation({
     mutationFn: async (targetLibraryId: string) => ({
       targetLibraryId,
-      result: await api.confirmAdminMetadata([...selectedIds]),
+      result: await api.confirmAdminMetadata([...liveSelectedIdsRef.current]),
     }),
     onSuccess: ({ targetLibraryId, result }) => {
       if (activeLibraryIdRef.current === targetLibraryId) {
@@ -155,7 +156,7 @@ export function LibraryPage({ serverName }: { serverName?: string | null } = {})
       if (!mergePrimaryId) throw new Error("请选择主条目");
       return {
         targetLibraryId,
-        result: await api.mergeAdminItems({ itemIds: [...selectedIds], primaryItemId: mergePrimaryId }),
+        result: await api.mergeAdminItems({ itemIds: [...liveSelectedIdsRef.current], primaryItemId: mergePrimaryId }),
       };
     },
     onSuccess: ({ targetLibraryId, result }) => {
@@ -258,25 +259,72 @@ export function LibraryPage({ serverName }: { serverName?: string | null } = {})
     return () => observer.disconnect();
   }, [pages.fetchNextPage, pages.hasNextPage, pages.isFetchingNextPage, pages.isFetchNextPageError, pages.isPlaceholderData]);
 
+  const loadedItems = useMemo(() => {
+    const seen = new Set<string>();
+    const items: MediaItem[] = [];
+    for (const page of pages.data?.pages ?? []) {
+      for (const item of page.items ?? []) {
+        if (seen.has(item.id)) continue;
+        seen.add(item.id);
+        items.push(item);
+      }
+    }
+    return items;
+  }, [pages.data?.pages]);
+
+  const loadedItemIds = useMemo(() => new Set(loadedItems.map((item) => item.id)), [loadedItems]);
+
+  const selectedItems = useMemo(
+    () => loadedItems.filter((item) => selectedIds.has(item.id)),
+    [loadedItems, selectedIds],
+  );
+  liveSelectedIdsRef.current = selectedItems.map((item) => item.id);
+
+  // Prune ghost selections if selected items disappear after deletion or background refresh.
+  useEffect(() => {
+    if (!pages.data || pages.isPlaceholderData) return;
+    setSelectedIds((current) => {
+      if (current.size === 0) return current;
+      let changed = false;
+      const next = new Set<string>();
+      for (const id of current) {
+        if (loadedItemIds.has(id)) {
+          next.add(id);
+        } else {
+          changed = true;
+        }
+      }
+      return changed ? next : current;
+    });
+  }, [loadedItemIds, pages.data, pages.isPlaceholderData]);
+
+  useEffect(() => {
+    if (!mergeOpen) return;
+    if (selectedItems.length < 2) {
+      setMergeOpen(false);
+      setMergePrimaryId(undefined);
+      return;
+    }
+    if (!mergePrimaryId || !selectedItems.some((item) => item.id === mergePrimaryId)) {
+      setMergePrimaryId(selectedItems[0]?.id);
+    }
+  }, [mergeOpen, mergePrimaryId, selectedItems]);
+
   if (pages.error && !pages.data) return <section className="lux-page-state"><h1>媒体库加载失败</h1><p>{pages.error.message}</p></section>;
   if (!library && !libraries.isPending) return <section className="lux-page-state"><h1>媒体库不存在</h1><p>这个媒体库可能已被删除或你没有访问权限。</p></section>;
   if (pages.isPending) return <LibraryPageLoadingState libraryName={library?.name} />;
 
-  const loadedItems = pages.data?.pages.flatMap((page) => page.items ?? []) ?? [];
   const total = pages.data?.pages[0]?.total;
   const sortOrderLabel = formatLibrarySortOrderLabel(sortBy, sortOrder);
   const activeFilterChips = showFilters
     ? collectActiveLibraryFilterChips(filters, metadataStatus)
     : collectActiveLibraryFilterChips(EMPTY_LIBRARY_FILTERS, metadataStatus);
-  const selectedItems = loadedItems.filter((item) => selectedIds.has(item.id));
   const firstSelectedType = selectedItems[0]?.itemType;
   const canMergeSelectedItems = !isHomeVideos
     && selectedItems.length >= 2
-    && selectedItems.length === selectedIds.size
     && (firstSelectedType === "MOVIE" || firstSelectedType === "SERIES")
     && selectedItems.every((item) => item.itemType === firstSelectedType);
-  const allSelectedPending = selectedIds.size > 0
-    && selectedItems.length === selectedIds.size
+  const allSelectedPending = selectedItems.length > 0
     && selectedItems.every((item) => item.metadataPending === true);
 
   function updateSortPreference(preference: LibrarySortPreference) {
@@ -377,14 +425,17 @@ export function LibraryPage({ serverName }: { serverName?: string | null } = {})
     setSearchParams(next);
   }
 
-  const itemCount = total ?? library?.itemCount;
+  const isFilteredView = filtersActive || metadataStatus === "PENDING";
+  const itemCount = total ?? (isFilteredView ? undefined : library?.itemCount);
   const headerMeta = isGlobalCollectionLibrary
     ? "按默认上映顺序"
     : isHomeVideos && folderPath.length > 0
       ? folderPath.at(-1)?.title
       : typeof itemCount === "number" && itemCount >= 0
         ? `共 ${itemCount.toLocaleString("zh-CN")} 项`
-        : undefined;
+        : isFilteredView && !pages.hasNextPage
+          ? `共 ${loadedItems.length.toLocaleString("zh-CN")} 项`
+          : undefined;
   const showSelectionBar = !isGlobalCollectionLibrary
     && canManageServer
     && (selectionMode || Boolean(confirmNotice) || Boolean(confirmMetadata.error));
@@ -547,7 +598,7 @@ export function LibraryPage({ serverName }: { serverName?: string | null } = {})
         {showSelectionBar ? (
           <LibrarySelectionToolbar
             selectionMode={selectionMode}
-            selectedCount={selectedIds.size}
+            selectedCount={selectedItems.length}
             confirmNotice={confirmNotice}
             confirmErrorMessage={confirmMetadata.error?.message}
             canMergeSelectedItems={canMergeSelectedItems}

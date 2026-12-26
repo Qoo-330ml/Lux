@@ -7,6 +7,7 @@ import { Link, MemoryRouter, Route, Routes, useLocation } from "react-router-dom
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { LibraryPage } from "../src/features/library/LibraryPage";
 import { api } from "../src/lib/api/client";
+import { queryKeys } from "../src/lib/api/query-keys";
 import type { LibrariesResponse, MediaItem, PageResponse } from "../src/lib/api/types";
 
 (globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -797,5 +798,258 @@ describe("LibraryPage filters", () => {
     });
     expect(container?.textContent).toContain("点击海报勾选条目");
     expect(container?.querySelector<HTMLInputElement>(".lux-media-selection-checkbox")?.checked).toBe(false);
+  });
+
+  it("prunes ghost selections after a refresh removes an item and disambiguates same-named merge candidates", async () => {
+    let fetchCount = 0;
+    vi.spyOn(api, "libraries").mockResolvedValue({
+      libraries: [{ id: "library-1", name: "电影库", kind: "MOVIE", itemCount: 3 }],
+    });
+    vi.spyOn(api, "libraryItems").mockImplementation(async () => {
+      fetchCount += 1;
+      if (fetchCount === 1) {
+        return {
+          items: [
+            {
+              id: "movie-1",
+              title: "沙丘",
+              itemType: "MOVIE",
+              productionYear: 2021,
+              metadataPending: true,
+              mediaSources: [{ id: "s1", qualityLabel: "4K", container: "mkv", isDefault: true }],
+            },
+            {
+              id: "movie-2",
+              title: "沙丘",
+              itemType: "MOVIE",
+              productionYear: 1984,
+              metadataPending: true,
+              mediaSources: [{ id: "s2", qualityLabel: "1080p", container: "mp4", isDefault: true }],
+            },
+            {
+              id: "movie-3",
+              title: "将被删除",
+              itemType: "MOVIE",
+              productionYear: 2020,
+              metadataPending: false,
+            },
+          ],
+          page: 1,
+          pageSize: 24,
+          total: 3,
+        };
+      }
+      return {
+        items: [
+          {
+            id: "movie-1",
+            title: "沙丘",
+            itemType: "MOVIE",
+            productionYear: 2021,
+            metadataPending: true,
+            mediaSources: [{ id: "s1", qualityLabel: "4K", container: "mkv", isDefault: true }],
+          },
+          {
+            id: "movie-2",
+            title: "沙丘",
+            itemType: "MOVIE",
+            productionYear: 1984,
+            metadataPending: true,
+            mediaSources: [{ id: "s2", qualityLabel: "1080p", container: "mp4", isDefault: true }],
+          },
+        ],
+        page: 1,
+        pageSize: 24,
+        total: 2,
+      };
+    });
+
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    container = document.createElement("div");
+    document.body.append(container);
+    root = createRoot(container);
+    await act(async () => {
+      root?.render(
+        createElement(
+          QueryClientProvider,
+          { client: queryClient },
+          createElement(
+            MemoryRouter,
+            { initialEntries: ["/libraries/library-1"] },
+            createElement(
+              Routes,
+              null,
+              createElement(Route, { path: "/libraries/:libraryId", element: createElement(LibraryPage) }),
+            ),
+          ),
+        ),
+      );
+    });
+    await waitForCards(3);
+
+    await act(async () => {
+      container?.querySelector<HTMLButtonElement>('button[aria-label="开启媒体库多选"]')?.click();
+    });
+    await act(async () => {
+      container?.querySelectorAll<HTMLButtonElement>("button.lux-media-card-select-toggle").forEach((btn) => btn.click());
+    });
+    expect(container?.textContent).toContain("已选 3 项");
+    expect(container?.querySelector<HTMLButtonElement>('button[data-action="batch-confirm-metadata"]')).toBeNull();
+
+    // Refresh drops movie-3: ghost selection must be pruned so the remaining 2 pending items unlock batch actions.
+    await act(async () => {
+      await queryClient.invalidateQueries({ queryKey: queryKeys.libraryPrefix("library-1") });
+    });
+    await waitForCards(2);
+    expect(container?.textContent).toContain("已选 2 项");
+    expect(container?.querySelector<HTMLButtonElement>('button[data-action="batch-confirm-metadata"]')).not.toBeNull();
+    expect(container?.querySelector<HTMLButtonElement>('button[data-action="batch-confirm-metadata"]')?.disabled).toBe(false);
+
+    // Open merge dialog and verify same-named candidates show disambiguating year and source metadata.
+    await act(async () => {
+      container?.querySelector<HTMLButtonElement>('button[data-action="merge-items"]')?.click();
+    });
+    const mergeDialog = document.body.querySelector<HTMLElement>('[role="dialog"][aria-labelledby="lux-merge-items-title"]');
+    expect(mergeDialog).not.toBeNull();
+    expect(mergeDialog?.textContent).toContain("2021 · 电影 · 4K / MKV");
+    expect(mergeDialog?.textContent).toContain("1984 · 电影 · 1080p / MP4");
+  });
+
+  it("does not fall back to unfiltered library itemCount in header when filters are active", async () => {
+    vi.spyOn(api, "libraries").mockResolvedValue({
+      libraries: [{ id: "library-1", name: "电影库", kind: "MOVIE", itemCount: 500 }],
+    });
+    vi.spyOn(api, "libraryItems").mockImplementation(async (_libraryId, _page, _types, options) => {
+      if (options?.year === 2024) {
+        return {
+          items: [{ id: "movie-1", title: "2024 电影", itemType: "MOVIE" }],
+          page: 1,
+          pageSize: 24,
+          hasNext: true,
+        };
+      }
+      return {
+        items: [{ id: "movie-2", title: "2023 电影", itemType: "MOVIE" }],
+        page: 1,
+        pageSize: 24,
+        hasNext: false,
+      };
+    });
+
+    await renderLibraryPage("/libraries/library-1?year=2024");
+    await waitForCards(1);
+    // With active filter + hasNext=true + no server total, header must NOT show unfiltered 500.
+    expect(container?.querySelector(".lux-browse-header")?.textContent).not.toContain("500");
+
+    // When hasNext=false and no server total, filtered count (1) is shown instead of 500.
+    await openFilterPopover();
+    const yearInput = container?.querySelector<HTMLInputElement>("input[aria-label='年份']")!;
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set?.call(yearInput, "2023");
+      yearInput.dispatchEvent(new Event("input", { bubbles: true }));
+      yearInput.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+    });
+    await act(async () => {
+      await vi.waitFor(() => expect(container?.textContent).toContain("2023 电影"));
+    });
+    expect(container?.querySelector(".lux-browse-meta")?.textContent).toBe("共 1 项");
+    expect(container?.querySelector(".lux-browse-header")?.textContent).not.toContain("500");
+  });
+
+  it("discards uncommitted year draft and restores focus to trigger on Escape, and clamps narrow-desktop popover", async () => {
+    vi.spyOn(api, "libraries").mockResolvedValue({
+      libraries: [{ id: "library-1", name: "电影库", kind: "MOVIE" }],
+    });
+    const libraryItems = vi.spyOn(api, "libraryItems").mockResolvedValue({
+      items: [{ id: "movie-1", title: "示例电影", itemType: "MOVIE" }],
+      page: 1,
+      pageSize: 24,
+      total: 1,
+    });
+
+    Object.defineProperty(window, "innerWidth", { configurable: true, value: 960 });
+    Object.defineProperty(window, "innerHeight", { configurable: true, value: 700 });
+    const origRect = HTMLElement.prototype.getBoundingClientRect;
+    vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (this: HTMLElement) {
+      if (this.classList.contains("lux-filter-anchor")) {
+        return { left: 100, right: 170, top: 80, bottom: 114, width: 70, height: 34, x: 100, y: 80, toJSON: () => ({}) } as DOMRect;
+      }
+      if (this.classList.contains("lux-library-filter-toolbar")) {
+        return { left: -278, right: 170, top: 124, bottom: 520, width: 448, height: 396, x: -278, y: 124, toJSON: () => ({}) } as DOMRect;
+      }
+      return origRect.call(this);
+    });
+
+    await renderLibraryPage("/libraries/library-1?year=2024");
+    await waitForCards(1);
+    expect(libraryItems).toHaveBeenCalledTimes(1);
+
+    await openFilterPopover();
+    const popover = container?.querySelector<HTMLElement>(".lux-library-filter-toolbar")!;
+    expect(popover).not.toBeNull();
+    // Narrow-desktop left clipping must flip/clamp to left: 0px; right: auto so it stays onscreen.
+    expect(popover.style.right).toBe("auto");
+    expect(popover.style.left).toBe("0px");
+
+    const yearInput = container?.querySelector<HTMLInputElement>("input[aria-label='年份']")!;
+    act(() => yearInput.focus());
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set?.call(yearInput, "2020");
+      yearInput.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    expect(yearInput.value).toBe("2020");
+
+    // Pressing Escape must discard "2020", NOT commit it on blur, and restore focus to the filter trigger.
+    await act(async () => {
+      document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
+    });
+    expect(container?.querySelector(".lux-library-filter-toolbar")).toBeNull();
+    expect(locationSearch()).toBe("?year=2024");
+    expect(libraryItems).toHaveBeenCalledTimes(1);
+    const trigger = container?.querySelector<HTMLButtonElement>("button[data-action='toggle-library-filters']");
+    expect(document.activeElement).toBe(trigger);
+
+    // Reopening shows active filter 2024 rather than discarded draft 2020.
+    await openFilterPopover();
+    expect(container?.querySelector<HTMLInputElement>("input[aria-label='年份']")?.value).toBe("2024");
+  });
+
+  it("deduplicates offset-paginated items by item.id across loaded pages", async () => {
+    stubIntersectionObserver();
+    vi.spyOn(api, "libraries").mockResolvedValue({
+      libraries: [{ id: "library-1", name: "电影库", kind: "MOVIE" }],
+    });
+    vi.spyOn(api, "libraryItems").mockImplementation(async (_libraryId, page) => {
+      if (page === 1) {
+        return {
+          items: [
+            { id: "movie-1", title: "电影一", itemType: "MOVIE" },
+            { id: "movie-2", title: "电影二", itemType: "MOVIE" },
+          ],
+          page: 1,
+          pageSize: 2,
+          hasNext: true,
+        };
+      }
+      return {
+        items: [
+          { id: "movie-2", title: "电影二", itemType: "MOVIE" },
+          { id: "movie-3", title: "电影三", itemType: "MOVIE" },
+        ],
+        page: 2,
+        pageSize: 2,
+        hasNext: false,
+      };
+    });
+
+    await renderLibraryPage("/libraries/library-1");
+    await waitForCards(2);
+
+    await act(async () => {
+      triggerIntersection?.();
+      await vi.waitFor(() => expect(container?.querySelectorAll(".lux-media-card")).toHaveLength(3));
+    });
+    const titles = [...(container?.querySelectorAll(".lux-media-copy strong") ?? [])].map((el) => el.textContent);
+    expect(titles).toEqual(["电影一", "电影二", "电影三"]);
   });
 });

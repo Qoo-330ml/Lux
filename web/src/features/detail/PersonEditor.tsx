@@ -2,6 +2,9 @@ import type { FormEvent } from "react";
 import type { PersonDetail } from "../../lib/api/types";
 import { LuxTextField, LuxTextarea } from "../../components/ui";
 
+export const PERSON_YEAR_MIN = 1800;
+export const PERSON_YEAR_MAX = 2200;
+
 export type PersonDraft = {
   name: string;
   biography: string;
@@ -29,10 +32,19 @@ export function PersonEditor({
   onSubmit: (event: FormEvent<HTMLFormElement>) => void;
   error?: string;
 }) {
-  const field = (key: keyof PersonDraft, label: string, multiline = false) => (
+  const field = (
+    key: keyof PersonDraft,
+    label: string,
+    options: {
+      multiline?: boolean;
+      required?: boolean;
+      inputMode?: "numeric";
+      ariaLabel?: string;
+    } = {},
+  ) => (
     <label className="lux-person-editor-field" htmlFor={`person-${key}`}>
       <span>{label}</span>
-      {multiline ? (
+      {options.multiline ? (
         <LuxTextarea
           id={`person-${key}`}
           value={draft[key]}
@@ -43,28 +55,32 @@ export function PersonEditor({
         <LuxTextField
           id={`person-${key}`}
           value={draft[key]}
+          required={options.required}
+          inputMode={options.inputMode}
+          aria-label={options.ariaLabel}
           onChange={(event) => setDraft({ ...draft, [key]: event.target.value })}
         />
       )}
     </label>
   );
   return (
-    <form id="person-editor" className="lux-person-editor" onSubmit={onSubmit}>
-      {field("biography", "简介", true)}
+    <form id="person-editor" className="lux-person-editor" onSubmit={onSubmit} noValidate>
+      {field("name", "姓名", { required: true, ariaLabel: "人物姓名" })}
+      {field("biography", "简介", { multiline: true })}
       <div className="lux-person-editor-grid">
         {field("birthday", "出生日期")}
         {field("deathday", "去世日期")}
         {field("knownForDepartment", "职业领域")}
         {field("placeOfBirth", "出生地")}
         {field("premiereDate", "首次记录日期")}
-        {field("productionYear", "年份")}
+        {field("productionYear", "年份", { inputMode: "numeric" })}
       </div>
       <p className="lux-person-editor-help">列表字段每行填写一项；外部 ID 使用 provider=id 格式。</p>
-      {field("providerIds", "外部 ID", true)}
-      {field("genres", "类型", true)}
-      {field("tags", "标签", true)}
-      {field("productionLocations", "地区", true)}
-      {field("taglines", "标语", true)}
+      {field("providerIds", "外部 ID", { multiline: true })}
+      {field("genres", "类型", { multiline: true })}
+      {field("tags", "标签", { multiline: true })}
+      {field("productionLocations", "地区", { multiline: true })}
+      {field("taglines", "标语", { multiline: true })}
       {error ? <p className="lux-error-copy" role="alert">{error}</p> : null}
     </form>
   );
@@ -92,12 +108,29 @@ export function parseLines(value: string): string[] {
   return value.split(/\r?\n/).map((item) => item.trim()).filter(Boolean);
 }
 
-export function parseProviderIds(value: string): Record<string, string> {
-  return Object.fromEntries(parseLines(value).flatMap((line) => {
+export function parseProviderIdsWithValidation(value: string): {
+  providerIds: Record<string, string>;
+  invalidLines: string[];
+} {
+  const providerIds: Record<string, string> = {};
+  const invalidLines: string[] = [];
+  for (const line of parseLines(value)) {
     const separator = line.indexOf("=");
-    if (separator <= 0) return [];
+    if (separator <= 0) {
+      invalidLines.push(line);
+      continue;
+    }
     const provider = line.slice(0, separator).trim();
     const id = line.slice(separator + 1).trim();
-    return provider && id ? [[provider, id]] : [];
-  }));
+    if (!provider || !id) {
+      invalidLines.push(line);
+      continue;
+    }
+    providerIds[provider] = id;
+  }
+  return { providerIds, invalidLines };
+}
+
+export function parseProviderIds(value: string): Record<string, string> {
+  return parseProviderIdsWithValidation(value).providerIds;
 }

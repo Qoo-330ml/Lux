@@ -9,6 +9,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { LuxShell } from "../src/components/layout/LuxShell";
 import { useAvatar } from "../src/lib/auth/avatar-context";
 import { HomePage } from "../src/features/home/HomePage";
+import { loadRecentSearches } from "../src/features/search/recent-searches";
 import { api } from "../src/lib/api/client";
 import { queryKeys } from "../src/lib/api/query-keys";
 import { FakeWebSocket, installFakeWebSocket } from "./support/fake-websocket";
@@ -50,6 +51,7 @@ describe("LuxShell user control", () => {
   afterEach(() => {
     act(() => root.unmount());
     container.remove();
+    localStorage.clear();
     document.title = "Lux";
     vi.restoreAllMocks();
     vi.unstubAllGlobals();
@@ -319,6 +321,8 @@ describe("LuxShell user control", () => {
     });
 
     expect(container.querySelector("[data-testid=location-search]")?.textContent).toBe("/search?q=%E6%B2%99%E4%B8%98");
+    expect(loadRecentSearches("user-1")).toEqual(["沙丘"]);
+    expect(loadRecentSearches("user-2")).toEqual([]);
   });
 
   it("switches the unified sidebar to admin navigation on /admin without double sidebars or mobile tabbar collision", () => {
@@ -696,17 +700,19 @@ describe("LuxShell user control", () => {
 
     act(() => container.querySelector<HTMLButtonElement>(".lux-scan-activity-trigger")?.click());
 
-    expect(container.textContent).toContain("电影库");
-    expect(container.textContent).toContain("全量校验");
-    expect(container.textContent).toContain("已处理 3 部电影");
-    expect(container.textContent).not.toContain("12/40");
-    expect(container.textContent).toContain("处理文件 · Safe.Movie.mkv");
-    expect(container.querySelector('[role="progressbar"]')?.getAttribute("aria-valuenow")).toBeNull();
-    expect(container.textContent).not.toContain("/media/");
-    expect(container.textContent).not.toContain("token=");
+    const popover = document.body.querySelector<HTMLElement>(".lux-scan-activity-popover");
+    expect(popover).not.toBeNull();
+    expect(popover?.textContent).toContain("电影库");
+    expect(popover?.textContent).toContain("全量校验");
+    expect(popover?.textContent).toContain("已处理 3 部电影");
+    expect(popover?.textContent).not.toContain("12/40");
+    expect(popover?.textContent).toContain("处理文件 · Safe.Movie.mkv");
+    expect(popover?.querySelector('[role="progressbar"]')?.getAttribute("aria-valuenow")).toBeNull();
+    expect(popover?.textContent).not.toContain("/media/");
+    expect(popover?.textContent).not.toContain("token=");
   });
 
-  it("persists topbar theme toggle to account preferences and marks collapsed sidebar inert", async () => {
+  it("persists topbar theme toggle to account preferences without sending stale libraryOrder and marks collapsed sidebar inert", async () => {
     const serverPrefs = {
       theme: "dark" as const,
       accentColor: "silver" as const,
@@ -715,7 +721,7 @@ describe("LuxShell user control", () => {
       audioLanguage: "原始音轨",
       subtitleLanguage: "简体中文",
       autoPlayNextEpisode: true,
-      libraryOrder: [],
+      libraryOrder: ["deleted-library"],
       playedPercent: 95,
       version: 2,
       updatedAt: 1_792_382_400,
@@ -746,6 +752,7 @@ describe("LuxShell user control", () => {
       expectedVersion: 2,
       theme: "light",
     })));
+    expect(updatePrefs.mock.calls[0]?.[0]).not.toHaveProperty("libraryOrder");
     expect(fetchPrefs).toHaveBeenCalledOnce();
     expect(queryClient!.getQueryData(queryKeys.accountPreferences("user-1"))).toMatchObject({
       theme: "light",
@@ -758,5 +765,60 @@ describe("LuxShell user control", () => {
     const sidebar = container.querySelector<HTMLElement>(".lux-sidebar");
     expect(sidebar?.getAttribute("aria-hidden")).toBe("true");
     expect(sidebar?.hasAttribute("inert")).toBe(true);
+  });
+
+  it("handles malformed percent-encoded library routes without crashing the shell", () => {
+    container = document.createElement("div");
+    document.body.append(container);
+    root = createRoot(container);
+
+    act(() => {
+      renderWithProviders(root,
+        <MemoryRouter initialEntries={["/libraries/%"]}>
+          <LuxShell user={{ id: "user-1", usernameNormalized: "test" }} />
+        </MemoryRouter>,
+      );
+    });
+
+    expect(container.querySelector(".lux-topbar-collapsed-title")?.textContent).toBe("媒体库");
+  });
+
+  it("ignores Cmd/Ctrl+K search shortcut while a modal dialog is open", () => {
+    container = document.createElement("div");
+    document.body.append(container);
+    root = createRoot(container);
+
+    act(() => {
+      renderWithProviders(root,
+        <MemoryRouter initialEntries={["/"]}>
+          <Routes>
+            <Route element={<LuxShell user={{ id: "user-1", usernameNormalized: "test" }} />}>
+              <Route
+                index
+                element={
+                  <div role="dialog" aria-modal="true">
+                    <button type="button" data-testid="modal-btn">弹窗按钮</button>
+                  </div>
+                }
+              />
+              <Route path="search" element={<LocationFixture />} />
+            </Route>
+          </Routes>
+        </MemoryRouter>,
+      );
+    });
+
+    const modalBtn = container.querySelector<HTMLButtonElement>('[data-testid="modal-btn"]')!;
+    const searchInput = container.querySelector<HTMLInputElement>(".lux-sidebar-search input")!;
+    modalBtn.focus();
+    expect(document.activeElement).toBe(modalBtn);
+
+    act(() => {
+      window.dispatchEvent(new KeyboardEvent("keydown", { key: "k", metaKey: true, bubbles: true, cancelable: true }));
+      window.dispatchEvent(new KeyboardEvent("keydown", { key: "k", ctrlKey: true, bubbles: true, cancelable: true }));
+    });
+
+    expect(document.activeElement).toBe(modalBtn);
+    expect(document.activeElement).not.toBe(searchInput);
   });
 });

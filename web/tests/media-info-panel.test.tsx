@@ -147,4 +147,37 @@ describe("MediaInfoPanel stream details", () => {
       document.execCommand = originalExecCommand;
     }
   });
+
+  it("renders compact summary and metadata rows with valid HTML without nesting divs inside spans", () => {
+    container = document.createElement("div");
+    document.body.append(container);
+    root = createRoot(container);
+
+    act(() => {
+      root.render(
+        <MediaInfoPanel
+          itemType="SERIES"
+          lastAirDate="2025-05-25"
+          status="Ended"
+          originalLanguage="en"
+          addedAtLabel="2026/01/01"
+          source={{
+            id: "source-valid-html",
+            sourceKind: "LOCAL_FILE",
+            qualityLabel: "1080p",
+          }}
+        />,
+      );
+    });
+
+    const summary = container.querySelector<HTMLElement>("#media-source-pill");
+    expect(summary?.tagName).toBe("DIV");
+    expect(container.querySelector("span div")).toBeNull();
+    const directChildren = Array.from(summary?.children ?? []);
+    expect(directChildren.length).toBeGreaterThanOrEqual(4);
+    expect(directChildren.every((child) => child.tagName === "SPAN")).toBe(true);
+    expect(summary?.textContent).toContain("最后播出2025-05-25");
+    expect(summary?.textContent).toContain("状态Ended");
+    expect(summary?.textContent).toContain("原始语言英语");
+  });
 });

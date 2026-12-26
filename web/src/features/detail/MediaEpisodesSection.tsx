@@ -8,6 +8,7 @@ import {
   episodeCardImageUrl,
   episodeTitle,
   mediaTitle,
+  playbackPositionTicks,
   playbackProgress,
   posterUrlWithFallback,
   runtimeLabel,
@@ -100,31 +101,46 @@ export const MediaEpisodesSection = memo(function MediaEpisodesSection({ item: m
 });
 
 export function MediaEpisodePlayButton({ item, onNotice }: { item: MediaItem; onNotice: (notice: string) => void }) {
-  const { episodeItems, pending } = useEpisodeData();
+  const { nextPlayableEpisode, nextPlayablePending } = useEpisodeData();
   const navigate = useNavigate();
   const [playRequested, setPlayRequested] = useState(false);
-  const nextId = item.itemType === "SERIES" || item.itemType === "SEASON"
-    ? selectNextPlayableEpisode(episodeItems)?.id : undefined;
+  const isContainer = item.itemType === "SERIES" || item.itemType === "SEASON";
+  const nextEpisode = isContainer ? nextPlayableEpisode : undefined;
+  const nextId = nextEpisode?.id;
+  const hasResumeProgress = Boolean(
+    nextEpisode
+    && !nextEpisode.userData?.isPlayed
+    && playbackPositionTicks(nextEpisode) > 0,
+  );
+
   useEffect(() => {
-    if (!playRequested || pending) return;
+    setPlayRequested(false);
+  }, [item.id]);
+
+  useEffect(() => {
+    if (!playRequested || nextPlayablePending) return;
     if (nextId) navigate(`/watch/${nextId}`);
     else {
       setPlayRequested(false);
-      onNotice("没有可播放的单集。");
+      onNotice(isContainer ? "没有可播放的单集。" : "暂无可播放的媒体源。");
     }
-  }, [navigate, nextId, onNotice, pending, playRequested]);
-  if (nextId) return <Link className={luxButtonClass({ tone: "primary", size: "large" })} to={`/watch/${nextId}`}><Play size={17} fill="currentColor" /> 播放</Link>;
-  return <LuxButton tone="primary" size="large" type="button" onClick={() => {
-      setPlayRequested(pending);
-      onNotice(pending ? "正在查找可播放单集，请稍候。" : "没有可播放的单集。");
-    }}><Play size={17} fill="currentColor" /> 播放</LuxButton>;
-}
+  }, [isContainer, navigate, nextId, nextPlayablePending, onNotice, playRequested]);
 
-function selectNextPlayableEpisode(episodes: MediaItem[]) {
-  const playableEpisodes = episodes.filter((episode) =>
-    episode.itemType === "EPISODE" && (episode.mediaSources?.length ?? 0) > 0,
-  );
-  return playableEpisodes.find((episode) => !episode.userData?.isPlayed) ?? playableEpisodes[0];
+  if (nextId) {
+    return (
+      <Link className={luxButtonClass({ tone: "primary", size: "large" })} to={`/watch/${nextId}`}>
+        <Play size={17} fill="currentColor" /> {hasResumeProgress ? "继续播放" : "播放"}
+      </Link>
+    );
+  }
+  return <LuxButton tone="primary" size="large" type="button" onClick={() => {
+      if (!isContainer) {
+        onNotice("暂无可播放的媒体源。");
+        return;
+      }
+      setPlayRequested(nextPlayablePending);
+      onNotice(nextPlayablePending ? "正在查找可播放单集，请稍候。" : "没有可播放的单集。");
+    }}><Play size={17} fill="currentColor" /> 播放</LuxButton>;
 }
 
 function SeriesChildren({

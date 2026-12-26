@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState, type CSSProperties } from "react";
 import { SlidersHorizontal, X } from "lucide-react";
 import { LuxButton, LuxTextField } from "../../components/ui";
 import { LIBRARY_FILTER_YEAR_MAX, LIBRARY_FILTER_YEAR_MIN, type LibraryFilterState } from "./libraryFilters";
@@ -77,11 +77,73 @@ export function LibraryFilterPopover({
   onClearAll,
 }: LibraryFilterPopoverProps) {
   const [open, setOpen] = useState(false);
+  const [popoverStyle, setPopoverStyle] = useState<CSSProperties | undefined>(undefined);
   const rootRef = useRef<HTMLDivElement>(null);
+  const triggerRef = useRef<HTMLButtonElement>(null);
+  const popoverRef = useRef<HTMLDivElement>(null);
+  const skipYearCommitOnBlurRef = useRef(false);
   const activeCount = collectActiveLibraryFilterChips(filters, metadataStatus).length;
   const playedValue = filters.played === true ? "PLAYED" : filters.played === false ? "UNPLAYED" : "ALL";
   const currentYearValue = filters.year != null ? String(filters.year) : "";
   const yearPresets = recentYearPresets();
+
+  useLayoutEffect(() => {
+    if (!open) {
+      setPopoverStyle(undefined);
+      return;
+    }
+    skipYearCommitOnBlurRef.current = false;
+
+    const updatePosition = () => {
+      const root = rootRef.current;
+      const popover = popoverRef.current;
+      if (!root || !popover || typeof window === "undefined") return;
+      if (getComputedStyle(root).position === "static") {
+        setPopoverStyle(undefined);
+        return;
+      }
+      const rootRect = root.getBoundingClientRect();
+      const popoverRect = popover.getBoundingClientRect();
+      if (!(popoverRect.width > 0)) return;
+      const edge = 16;
+      const viewportWidth = window.innerWidth || 0;
+      const viewportHeight = window.innerHeight || 0;
+      const nextStyle: CSSProperties = {};
+
+      if (viewportWidth > 0) {
+        const sidebar = document.querySelector<HTMLElement>(".lux-sidebar");
+        const sidebarVisible = sidebar
+          && sidebar.getAttribute("aria-hidden") !== "true"
+          && getComputedStyle(sidebar).display !== "none";
+        const sidebarRight = sidebarVisible ? sidebar.getBoundingClientRect().right : 0;
+        const preferredMinLeft = sidebarRight > 0 && viewportWidth - sidebarRight - edge * 2 >= popoverRect.width
+          ? sidebarRight + edge
+          : edge;
+        const defaultLeft = rootRect.right - popoverRect.width;
+        const maxLeft = Math.max(edge, viewportWidth - popoverRect.width - edge);
+        if (defaultLeft < preferredMinLeft || rootRect.right > viewportWidth - edge) {
+          const desiredLeft = rootRect.left >= preferredMinLeft && rootRect.left + popoverRect.width <= viewportWidth - edge
+            ? rootRect.left
+            : Math.min(Math.max(preferredMinLeft, rootRect.left), maxLeft);
+          nextStyle.left = `${Math.round(desiredLeft - rootRect.left)}px`;
+          nextStyle.right = "auto";
+        }
+      }
+
+      if (viewportHeight > 0 && popoverRect.top > 0) {
+        const availableHeight = Math.floor(viewportHeight - popoverRect.top - edge);
+        if (availableHeight > 0) {
+          nextStyle.maxHeight = `${Math.max(180, availableHeight)}px`;
+        }
+      }
+
+      setPopoverStyle(Object.keys(nextStyle).length > 0 ? nextStyle : undefined);
+    };
+
+    updatePosition();
+    window.addEventListener("resize", updatePosition);
+    return () => window.removeEventListener("resize", updatePosition);
+  }, [open]);
 
   useEffect(() => {
     if (!open) return;
@@ -91,7 +153,12 @@ export function LibraryFilterPopover({
       setOpen(false);
     };
     const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape") setOpen(false);
+      if (event.key !== "Escape") return;
+      event.preventDefault();
+      skipYearCommitOnBlurRef.current = true;
+      onYearDraftChange(currentYearValue);
+      setOpen(false);
+      triggerRef.current?.focus();
     };
     document.addEventListener("pointerdown", handlePointerDown);
     document.addEventListener("keydown", handleKeyDown);
@@ -99,11 +166,12 @@ export function LibraryFilterPopover({
       document.removeEventListener("pointerdown", handlePointerDown);
       document.removeEventListener("keydown", handleKeyDown);
     };
-  }, [open]);
+  }, [currentYearValue, onYearDraftChange, open]);
 
   return (
     <div ref={rootRef} className="lux-filter-anchor">
       <button
+        ref={triggerRef}
         type="button"
         className={`lux-browse-pill${open || activeCount > 0 ? " is-active" : ""}`}
         data-action="toggle-library-filters"
@@ -118,7 +186,13 @@ export function LibraryFilterPopover({
       </button>
 
       {open ? (
-        <div className="lux-library-filter-toolbar" role="dialog" aria-label="媒体库筛选">
+        <div
+          ref={popoverRef}
+          className="lux-library-filter-toolbar"
+          role="dialog"
+          aria-label="媒体库筛选"
+          style={popoverStyle}
+        >
           {showTypeFilter ? (
             <div className="lux-filter-group">
               <span className="lux-filter-group-label">媒体类型</span>
@@ -213,8 +287,17 @@ export function LibraryFilterPopover({
                 placeholder="自定义年份"
                 aria-label="年份"
                 value={yearDraft}
+                onFocus={() => {
+                  skipYearCommitOnBlurRef.current = false;
+                }}
                 onChange={(event) => onYearDraftChange(event.target.value)}
-                onBlur={onCommitYear}
+                onBlur={() => {
+                  if (skipYearCommitOnBlurRef.current) {
+                    skipYearCommitOnBlurRef.current = false;
+                    return;
+                  }
+                  onCommitYear();
+                }}
                 onKeyDown={(event) => {
                   if (event.key !== "Enter") return;
                   event.preventDefault();

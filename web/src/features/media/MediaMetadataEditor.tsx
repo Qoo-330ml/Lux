@@ -36,6 +36,12 @@ export function MediaMetadataEditor({ item, onClose, onSaved }: MediaMetadataEdi
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string>();
   const loadRequestIdRef = useRef(0);
+  const busyRef = useRef(saving);
+  busyRef.current = saving;
+
+  const handleClose = useCallback(() => {
+    if (!busyRef.current) onCloseRef.current();
+  }, []);
 
   const loadMetadata = useCallback(() => {
     const requestId = ++loadRequestIdRef.current;
@@ -64,7 +70,7 @@ export function MediaMetadataEditor({ item, onClose, onSaved }: MediaMetadataEdi
     const previousOverflow = document.body.style.overflow;
     document.body.style.overflow = "hidden";
     const closeOnEscape = (event: KeyboardEvent) => {
-      if (event.key === "Escape") onCloseRef.current();
+      if (event.key === "Escape" && !busyRef.current) onCloseRef.current();
     };
     document.addEventListener("keydown", closeOnEscape);
     loadMetadata();
@@ -88,7 +94,7 @@ export function MediaMetadataEditor({ item, onClose, onSaved }: MediaMetadataEdi
 
   async function save(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (loading || loadFailed) return;
+    if (loading || loadFailed || saving) return;
     let productionYear: number | undefined;
     const trimmedYear = draft.productionYear.trim();
     if (trimmedYear) {
@@ -110,7 +116,7 @@ export function MediaMetadataEditor({ item, onClose, onSaved }: MediaMetadataEdi
         lockedFields,
       });
       onSaved?.(metadata);
-      onClose();
+      onCloseRef.current();
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : "元数据保存失败，请重试。");
     } finally {
@@ -123,7 +129,7 @@ export function MediaMetadataEditor({ item, onClose, onSaved }: MediaMetadataEdi
       className="lux-media-editor-backdrop"
       role="presentation"
       onMouseDown={(event) => {
-        if (event.target === event.currentTarget) onClose();
+        if (event.target === event.currentTarget) handleClose();
       }}
     >
       <section className="lux-media-editor lux-metadata-editor" role="dialog" aria-modal="true" aria-labelledby="lux-metadata-editor-title">
@@ -132,7 +138,7 @@ export function MediaMetadataEditor({ item, onClose, onSaved }: MediaMetadataEdi
             <h2 id="lux-metadata-editor-title">编辑元数据</h2>
             <p>{mediaTitle(item)}</p>
           </div>
-          <button ref={closeRef} className="lux-media-editor-close" type="button" aria-label="关闭元数据编辑" onClick={onClose}><X size={18} /></button>
+          <button ref={closeRef} className="lux-media-editor-close" type="button" aria-label="关闭元数据编辑" disabled={saving} onClick={handleClose}><X size={18} /></button>
         </header>
         <form className="lux-metadata-editor-form" onSubmit={save}>
           {fields.map(({ key, label }) => {
@@ -171,7 +177,7 @@ export function MediaMetadataEditor({ item, onClose, onSaved }: MediaMetadataEdi
               {loadFailed ? (
                 <LuxButton tone="secondary" size="touch" type="button" onClick={loadMetadata}>重试读取</LuxButton>
               ) : null}
-              <LuxButton tone="secondary" size="touch" type="button" onClick={onClose}>取消</LuxButton>
+              <LuxButton tone="secondary" size="touch" type="button" disabled={saving} onClick={handleClose}>取消</LuxButton>
               <LuxButton tone="primary" size="touch" type="submit" disabled={saving || loading || loadFailed}><Save size={16} /> {saving ? "保存中…" : "保存"}</LuxButton>
             </div>
           </footer>

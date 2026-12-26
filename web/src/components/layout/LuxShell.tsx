@@ -26,7 +26,7 @@ import { adminNav } from "../../features/admin/admin-nav-items";
 import { adminEntryPath, prefetchAdminPage } from "../../features/admin/admin-navigation";
 import { api } from "../../lib/api/client";
 import { queryKeys } from "../../lib/api/query-keys";
-import { GLOBAL_COLLECTION_LIBRARY_ID, type AccountPreferences, type Library as LuxLibrary, type LuxUser } from "../../lib/api/types";
+import { GLOBAL_COLLECTION_LIBRARY_ID, type AccountPreferences, type AccountPreferencesUpdate, type Library as LuxLibrary, type LuxUser } from "../../lib/api/types";
 import {
   applyAccountAccent,
   applyAccountTheme,
@@ -42,6 +42,7 @@ import {
 import { ScanActivityPopover } from "../../features/activity/ScanActivityPopover";
 import { useUserEvents } from "../../features/activity/useUserEvents";
 import { prefetchLibraryPage } from "../../features/library/prefetchLibrary";
+import { recordRecentSearch } from "../../features/search/recent-searches";
 import { AvatarContext } from "../../lib/auth/avatar-context";
 import { RealtimeConnectionContext } from "../../lib/realtime/connection-context";
 import { LuxLogo } from "../LuxLogo";
@@ -216,6 +217,7 @@ export function LuxShell({ user, serverName }: LuxShellProps) {
     if (typeof window === "undefined") return;
     const onKeyDown = (event: KeyboardEvent) => {
       if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "k") {
+        if (event.defaultPrevented || event.isComposing || hasOpenModalDialog()) return;
         event.preventDefault();
         preloadShellRoute("/search");
         const isNarrow = typeof window.matchMedia === "function" && window.matchMedia("(max-width: 900px)").matches;
@@ -268,6 +270,9 @@ export function LuxShell({ user, serverName }: LuxShellProps) {
   const handleSidebarSearchSubmit = (event: FormEvent) => {
     event.preventDefault();
     const trimmed = sidebarQuery.trim();
+    if (trimmed) {
+      recordRecentSearch(trimmed, user.id);
+    }
     navigate(trimmed ? `/search?q=${encodeURIComponent(trimmed)}` : "/search");
   };
 
@@ -298,7 +303,7 @@ export function LuxShell({ user, serverName }: LuxShellProps) {
       const base = cached ?? await api.accountPreferences();
       const knownVersion = getKnownAccountPreferencesVersion(queryClient, user.id);
       const expectedVersion = knownVersion !== null ? Math.max(knownVersion, base.version) : base.version;
-      const saved = await api.updateAccountPreferences({
+      const update: Omit<AccountPreferencesUpdate, "libraryOrder"> = {
         expectedVersion,
         theme: nextTheme,
         accentColor: base.accentColor,
@@ -307,9 +312,9 @@ export function LuxShell({ user, serverName }: LuxShellProps) {
         audioLanguage: base.audioLanguage,
         subtitleLanguage: base.subtitleLanguage,
         autoPlayNextEpisode: base.autoPlayNextEpisode,
-        libraryOrder: base.libraryOrder,
         playedPercent: base.playedPercent,
-      });
+      };
+      const saved = await api.updateAccountPreferences(update as AccountPreferencesUpdate);
       advanceKnownAccountPreferencesVersion(queryClient, user.id, saved.version);
       queryClient.setQueryData(prefKey, saved);
       if (themeToggleSeqRef.current === seq) {
@@ -637,7 +642,8 @@ function resolveRouteCollapsedTitle(pathname: string, libraries: LuxLibrary[]): 
   if (pathname === "/search") return "搜索";
   if (pathname.startsWith("/account")) return "账户与偏好";
   if (pathname.startsWith("/libraries/")) {
-    const id = decodeURIComponent(pathname.slice("/libraries/".length).split("/")[0] ?? "");
+    const rawSegment = pathname.slice("/libraries/".length).split("/")[0] ?? "";
+    const id = safeDecodeURIComponent(rawSegment);
     const match = libraries.find((entry) => entry.id === id);
     return match ? match.name : "媒体库";
   }
@@ -646,6 +652,21 @@ function resolveRouteCollapsedTitle(pathname: string, libraries: LuxLibrary[]): 
     return match ? match.label : "控制台";
   }
   return "";
+}
+
+function safeDecodeURIComponent(value: string): string {
+  try {
+    return decodeURIComponent(value);
+  } catch {
+    return value;
+  }
+}
+
+function hasOpenModalDialog(): boolean {
+  if (typeof document === "undefined") return false;
+  return Boolean(
+    document.querySelector('[role="dialog"][aria-modal="true"], [role="alertdialog"][aria-modal="true"], dialog[open]'),
+  );
 }
 
 function readSearchQuery(pathname: string, search: string): string {

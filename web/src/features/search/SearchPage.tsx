@@ -3,7 +3,7 @@ import { useInfiniteQuery, useQuery } from "@tanstack/react-query";
 import { ArrowRight, Clock, Search, UserRound, X } from "lucide-react";
 import { FormEvent, useEffect, useMemo, useRef, useState } from "react";
 import { Link, useSearchParams } from "react-router-dom";
-import { api } from "../../lib/api/client";
+import { api, ApiError } from "../../lib/api/client";
 import { queryKeys } from "../../lib/api/query-keys";
 import {
   GLOBAL_COLLECTION_LIBRARY_ID,
@@ -31,6 +31,23 @@ const FILTER_ORDER: Array<{ id: Exclude<SearchFilterKind, "all" | "people">; lab
   { id: "EPISODE", label: "单集" },
   { id: "OTHER", label: "其他" },
 ];
+
+const CONTROL_CHARS_RE = /[\u0000-\u001f\u007f-\u009f]/;
+
+/**
+ * Mirrors backend `is_valid_person_lookup` so searching media titles like `Fate/Zero`
+ * does not send guaranteed-400 people queries, waste retries, or mask empty states.
+ */
+export function isValidPeopleSearchQuery(raw: string): boolean {
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed === "." || trimmed === "..") return false;
+  if (trimmed.includes("/") || trimmed.includes("\\")) return false;
+  if (CONTROL_CHARS_RE.test(trimmed)) return false;
+  const byteLength = typeof TextEncoder !== "undefined"
+    ? new TextEncoder().encode(trimmed).length
+    : trimmed.length;
+  return byteLength <= 128;
+}
 
 function classifyMediaItem(item: MediaItem): Exclude<SearchFilterKind, "all" | "people"> {
   switch (item.itemType) {
@@ -66,9 +83,16 @@ export function SearchPage() {
   const [params, setParams] = useSearchParams();
   const initial = params.get("q") ?? "";
   const trimmedInitial = initial.trim();
+  const session = useQuery({
+    queryKey: queryKeys.me,
+    queryFn: () => api.me(),
+    enabled: false,
+  });
+  const userId = session.data?.user?.id;
+  const prevUserIdRef = useRef<string | undefined>(userId);
   const [query, setQuery] = useState(initial);
   const [activeFilter, setActiveFilter] = useState<SearchFilterKind>("all");
-  const [recentTerms, setRecentTerms] = useState<string[]>(() => loadRecentSearches());
+  const [recentTerms, setRecentTerms] = useState<string[]>(() => loadRecentSearches(userId));
   const inputRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
@@ -76,23 +100,58 @@ export function SearchPage() {
     setActiveFilter("all");
   }, [initial]);
 
+  useEffect(() => {
+    const userChanged = prevUserIdRef.current !== userId;
+    prevUserIdRef.current = userId;
+    if (userChanged || userId) {
+      setRecentTerms(loadRecentSearches(userId));
+    }
+  }, [initial, userId]);
+
+  const peopleSearchEnabled = trimmedInitial.length > 0 && isValidPeopleSearchQuery(trimmedInitial);
+
   const result = useInfiniteQuery({
     queryKey: queryKeys.search(initial),
     queryFn: ({ pageParam }) => api.search(initial, pageParam),
     initialPageParam: 1,
     enabled: trimmedInitial.length > 0,
-    getNextPageParam: (lastPage) => {
-      const page = lastPage.page ?? 1;
+    getNextPageParam: (lastPage, allPages) => {
+      if (typeof lastPage.hasNext === "boolean") {
+        return lastPage.hasNext ? (lastPage.page ?? allPages.length) + 1 : undefined;
+      }
+      const page = lastPage.page ?? allPages.length;
       const pageSize = lastPage.pageSize ?? 24;
       const total = lastPage.total ?? 0;
-      return page * pageSize < total ? page + 1 : undefined;
+      return (lastPage.items?.length ?? 0) > 0 && page * pageSize < total ? page + 1 : undefined;
     },
   });
 
-  const people = useQuery({
+  const people = useInfiniteQuery({
     queryKey: queryKeys.peopleSearch(initial),
-    queryFn: () => api.searchPeople(initial),
-    enabled: trimmedInitial.length > 0,
+    queryFn: async ({ pageParam }) => {
+      try {
+        return await api.searchPeople(initial, pageParam);
+      } catch (error) {
+        if (error instanceof ApiError && error.status === 400) {
+          return { items: [], total: 0, page: pageParam, pageSize: 12, hasNext: false };
+        }
+        throw error;
+      }
+    },
+    initialPageParam: 1,
+    enabled: peopleSearchEnabled,
+    getNextPageParam: (lastPage, allPages) => {
+      if (typeof lastPage.hasNext === "boolean") {
+        return lastPage.hasNext ? (lastPage.page ?? allPages.length) + 1 : undefined;
+      }
+      const page = lastPage.page ?? allPages.length;
+      const pageSize = lastPage.pageSize ?? 12;
+      const total = lastPage.total ?? 0;
+      const loadedCount = allPages.reduce((sum, entry) => sum + (entry.items?.length ?? 0), 0);
+      return (lastPage.items?.length ?? 0) > 0 && loadedCount < total && page * pageSize < total
+        ? page + 1
+        : undefined;
+    },
   });
 
   const libraries = useQuery({
@@ -103,14 +162,48 @@ export function SearchPage() {
     retry: false,
   });
 
-  const mediaItems = useMemo(
-    () => result.data?.pages.flatMap((page) => page.items ?? []) ?? [],
-    [result.data],
-  );
-  const peopleItems = useMemo(() => people.data?.items ?? [], [people.data]);
-  const mediaTotal = result.data?.pages[0]?.total ?? mediaItems.length;
-  const peopleTotal = people.data?.total ?? peopleItems.length;
-  const isSearching = trimmedInitial.length > 0 && (result.isPending || people.isPending);
+  const mediaItems = useMemo(() => {
+    const seen = new Set<string>();
+    const items: MediaItem[] = [];
+    for (const page of result.data?.pages ?? []) {
+      for (const item of page.items ?? []) {
+        if (seen.has(item.id)) continue;
+        seen.add(item.id);
+        items.push(item);
+      }
+    }
+    return items;
+  }, [result.data]);
+
+  const peopleItems = useMemo(() => {
+    if (!peopleSearchEnabled) return [];
+    const seen = new Set<string>();
+    const items: MediaActor[] = [];
+    for (const page of people.data?.pages ?? []) {
+      for (const person of page.items ?? []) {
+        const key = `${person.provider ?? "local"}-${person.id}`;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        items.push(person);
+      }
+    }
+    return items;
+  }, [people.data, peopleSearchEnabled]);
+
+  const mediaTotal = Math.max(result.data?.pages[0]?.total ?? mediaItems.length, mediaItems.length);
+  const peopleTotal = peopleSearchEnabled
+    ? Math.max(people.data?.pages[0]?.total ?? peopleItems.length, peopleItems.length)
+    : 0;
+  const hasMoreMedia = Boolean(result.hasNextPage) || mediaItems.length < mediaTotal;
+  const hasMorePeople = peopleSearchEnabled && (Boolean(people.hasNextPage) || peopleItems.length < peopleTotal);
+
+  const peopleInvalidQueryError = people.error instanceof ApiError && people.error.status === 400;
+  const hasPeopleError = peopleSearchEnabled && Boolean(people.error) && !peopleInvalidQueryError;
+  const mediaPending = trimmedInitial.length > 0 && result.isPending;
+  const peoplePending = peopleSearchEnabled && people.isPending;
+  const isAnyPending = mediaPending || peoplePending;
+  const hasAnyResults = peopleItems.length > 0 || mediaItems.length > 0;
+  const showSkeleton = isAnyPending && !hasAnyResults;
 
   const filterPills = useMemo(() => {
     const counts = new Map<Exclude<SearchFilterKind, "all" | "people">, number>();
@@ -119,19 +212,27 @@ export function SearchPage() {
       counts.set(bucket, (counts.get(bucket) ?? 0) + 1);
     }
 
-    const categories: Array<{ id: SearchFilterKind; label: string; count: number }> = [];
+    const categories: Array<{ id: SearchFilterKind; label: string; countText: string; title?: string }> = [];
     if (peopleItems.length > 0) {
-      categories.push({ id: "people", label: "人物", count: peopleTotal });
+      categories.push({ id: "people", label: "人物", countText: String(peopleTotal) });
     }
     for (const entry of FILTER_ORDER) {
       const count = counts.get(entry.id) ?? 0;
       if (count > 0) {
-        categories.push({ id: entry.id, label: entry.label, count });
+        categories.push({
+          id: entry.id,
+          label: entry.label,
+          countText: hasMoreMedia ? `${count}+` : String(count),
+          title: hasMoreMedia ? `${entry.label}：当前已加载 ${count} 项，加载更多可查看全部结果` : undefined,
+        });
       }
     }
     if (categories.length < 2) return [];
-    return [{ id: "all" as const, label: "全部", count: peopleTotal + mediaTotal }, ...categories];
-  }, [mediaItems, mediaTotal, peopleItems.length, peopleTotal]);
+    return [
+      { id: "all" as const, label: "全部", countText: String(peopleTotal + mediaTotal) },
+      ...categories,
+    ];
+  }, [hasMoreMedia, mediaItems, mediaTotal, peopleItems.length, peopleTotal]);
 
   const effectiveFilter = filterPills.some((pill) => pill.id === activeFilter) ? activeFilter : "all";
   const showPeople = peopleItems.length > 0 && (effectiveFilter === "all" || effectiveFilter === "people");
@@ -141,13 +242,12 @@ export function SearchPage() {
     return mediaItems.filter((item) => classifyMediaItem(item) === effectiveFilter);
   }, [effectiveFilter, mediaItems]);
 
-  const hasAnyResults = peopleItems.length > 0 || mediaItems.length > 0;
   const showNoMatches =
-    !isSearching
+    !isAnyPending
     && trimmedInitial.length > 0
     && !hasAnyResults
     && !result.error
-    && !people.error;
+    && !hasPeopleError;
 
   const quickLibraries = libraries.data?.libraries ?? [];
 
@@ -157,7 +257,7 @@ export function SearchPage() {
       resetSearch();
       return;
     }
-    setRecentTerms((current) => addRecentSearch(current, value));
+    setRecentTerms((current) => addRecentSearch(current, value, userId));
     setQuery(value);
     setActiveFilter("all");
     setParams({ q: value });
@@ -177,11 +277,15 @@ export function SearchPage() {
 
   const headerMeta = trimmedInitial.length === 0
     ? "支持片名、别名与人物"
-    : isSearching
+    : showSkeleton
       ? "正在检索…"
       : hasAnyResults
         ? `找到 ${peopleTotal + mediaTotal} 项结果`
         : "0 项结果";
+
+  const mediaSectionCountLabel = effectiveFilter === "all"
+    ? (hasMoreMedia ? `已加载 ${mediaItems.length} / ${mediaTotal} 项` : `${mediaTotal} 项`)
+    : (hasMoreMedia ? `已加载 ${visibleMedia.length} 项（共 ${mediaTotal} 项媒体）` : `${visibleMedia.length} 项`);
 
   return (
     <section className="lux-page lux-page-narrow">
@@ -211,11 +315,15 @@ export function SearchPage() {
         </form>
       </div>
 
-      {isSearching ? <SearchLoadingSkeleton /> : null}
-      {result.error ? <p className="lux-error-copy">媒体搜索失败：{result.error.message}</p> : null}
-      {people.error ? <p className="lux-error-copy">人物搜索失败：{people.error.message}</p> : null}
+      {showSkeleton ? <SearchLoadingSkeleton /> : null}
+      {result.error && !result.isFetchNextPageError && mediaItems.length === 0 ? (
+        <p className="lux-error-copy" role="alert">媒体搜索失败：{result.error.message}</p>
+      ) : null}
+      {hasPeopleError && !people.isFetchNextPageError && peopleItems.length === 0 ? (
+        <p className="lux-error-copy" role="alert">人物搜索失败：{people.error?.message}</p>
+      ) : null}
 
-      {trimmedInitial.length > 0 && !isSearching && filterPills.length > 0 ? (
+      {trimmedInitial.length > 0 && !showSkeleton && filterPills.length > 0 ? (
         <div className="lux-search-filter-strip" role="tablist" aria-label="结果类型筛选">
           {filterPills.map((pill) => (
             <button
@@ -223,11 +331,12 @@ export function SearchPage() {
               type="button"
               role="tab"
               aria-selected={effectiveFilter === pill.id}
+              title={pill.title}
               className={`lux-search-filter-pill${effectiveFilter === pill.id ? " is-active" : ""}`}
               onClick={() => setActiveFilter(pill.id)}
             >
               <span>{pill.label}</span>
-              <span className="lux-search-filter-count">{pill.count}</span>
+              <span className="lux-search-filter-count">{pill.countText}</span>
             </button>
           ))}
         </div>
@@ -237,7 +346,9 @@ export function SearchPage() {
         <section className="lux-search-results-section" aria-labelledby="people-search-heading">
           <header className="lux-search-section-header">
             <h2 id="people-search-heading">人物</h2>
-            <span className="lux-search-section-count">{peopleTotal} 位</span>
+            <span className="lux-search-section-count">
+              {hasMorePeople ? `已加载 ${peopleItems.length} / ${peopleTotal} 位` : `${peopleTotal} 位`}
+            </span>
             <span className="lux-search-section-rule" aria-hidden="true" />
           </header>
           <div className="lux-person-search-grid">
@@ -245,6 +356,26 @@ export function SearchPage() {
               <PersonSearchCard key={`${person.provider ?? "local"}-${person.id}`} person={person} />
             ))}
           </div>
+          {people.hasNextPage || (hasPeopleError && people.isFetchNextPageError) ? (
+            <div className="lux-load-more-row" style={{ flexDirection: "column", alignItems: "center", gap: "8px" }}>
+              {hasPeopleError && people.isFetchNextPageError ? (
+                <p className="lux-error-copy" role="alert" style={{ margin: 0 }}>
+                  加载更多人物失败：{people.error?.message || "请稍后重试"}
+                </p>
+              ) : null}
+              {people.hasNextPage ? (
+                <button
+                  type="button"
+                  className="lux-browse-pill"
+                  data-search-load-more-people
+                  disabled={people.isFetchingNextPage}
+                  onClick={() => void people.fetchNextPage()}
+                >
+                  {people.isFetchingNextPage ? "正在加载…" : people.isFetchNextPageError ? "重试加载人物" : "加载更多人物"}
+                </button>
+              ) : null}
+            </div>
+          ) : null}
         </section>
       ) : null}
 
@@ -253,21 +384,34 @@ export function SearchPage() {
           <header className="lux-search-section-header">
             <h2 id="media-search-heading">媒体</h2>
             <span className="lux-search-section-count">
-              {effectiveFilter === "all" ? mediaTotal : visibleMedia.length} 项
+              {mediaSectionCountLabel}
             </span>
             <span className="lux-search-section-rule" aria-hidden="true" />
           </header>
-          <LibraryGrid items={visibleMedia} renderItem={(item) => <MediaCard item={item} key={item.id} />} />
-          {result.hasNextPage ? (
-            <div className="lux-load-more-row">
-              <button
-                type="button"
-                className="lux-browse-pill"
-                disabled={result.isFetchingNextPage}
-                onClick={() => void result.fetchNextPage()}
-              >
-                {result.isFetchingNextPage ? "正在加载…" : "加载更多"}
-              </button>
+          <LibraryGrid
+            key={`${trimmedInitial}:${effectiveFilter}`}
+            layoutKey={showPeople ? peopleItems.length : 0}
+            items={visibleMedia}
+            renderItem={(item) => <MediaCard item={item} key={item.id} />}
+          />
+          {result.hasNextPage || result.isFetchNextPageError ? (
+            <div className="lux-load-more-row" style={{ flexDirection: "column", alignItems: "center", gap: "8px" }}>
+              {result.isFetchNextPageError ? (
+                <p className="lux-error-copy" role="alert" style={{ margin: 0 }}>
+                  加载更多媒体失败：{result.error?.message || "请稍后重试"}
+                </p>
+              ) : null}
+              {result.hasNextPage ? (
+                <button
+                  type="button"
+                  className="lux-browse-pill"
+                  data-search-load-more-media
+                  disabled={result.isFetchingNextPage}
+                  onClick={() => void result.fetchNextPage()}
+                >
+                  {result.isFetchingNextPage ? "正在加载…" : result.isFetchNextPageError ? "重试加载更多" : "加载更多"}
+                </button>
+              ) : null}
             </div>
           ) : null}
         </section>
@@ -298,7 +442,7 @@ export function SearchPage() {
                 <button
                   type="button"
                   className="lux-search-recent-clear"
-                  onClick={() => setRecentTerms(clearRecentSearches())}
+                  onClick={() => setRecentTerms(clearRecentSearches(userId))}
                 >
                   清空历史
                 </button>
@@ -317,7 +461,7 @@ export function SearchPage() {
                       type="button"
                       className="lux-search-recent-remove"
                       aria-label={`移除最近搜索 ${term}`}
-                      onClick={() => setRecentTerms((current) => removeRecentSearch(current, term))}
+                      onClick={() => setRecentTerms((current) => removeRecentSearch(current, term, userId))}
                     >
                       <X size={12} aria-hidden="true" />
                     </button>
@@ -412,6 +556,9 @@ function SearchLoadingSkeleton() {
 }
 
 function PersonSearchCard({ person }: { person: MediaActor }) {
+  const [failedImageUrl, setFailedImageUrl] = useState<string | null>(null);
+  const showImage = Boolean(person.imageUrl) && failedImageUrl !== person.imageUrl;
+
   return (
     <Link
       className="lux-person-search-card"
@@ -419,7 +566,17 @@ function PersonSearchCard({ person }: { person: MediaActor }) {
       aria-label={`查看${person.name}的人物详情`}
     >
       <span className="lux-person-search-avatar">
-        {person.imageUrl ? <img src={person.imageUrl} alt="" loading="lazy" decoding="async" /> : <UserRound size={24} aria-hidden="true" />}
+        {showImage ? (
+          <img
+            src={person.imageUrl!}
+            alt=""
+            loading="lazy"
+            decoding="async"
+            onError={() => setFailedImageUrl(person.imageUrl ?? null)}
+          />
+        ) : (
+          <UserRound size={24} aria-hidden="true" />
+        )}
       </span>
       <span className="lux-person-search-copy">
         <strong>{person.name}</strong>

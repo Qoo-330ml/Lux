@@ -12,12 +12,20 @@ const stillImageTypeOrder: Record<string, number> = {
   WALLPAPER: 2,
 };
 
+function versionedStillUrl(image: ItemImage): string {
+  const tag = image.contentTag?.trim();
+  if (!tag || /[?&]tag=/.test(image.url)) return image.url;
+  const separator = image.url.includes("?") ? "&" : "?";
+  return `${image.url}${separator}tag=${encodeURIComponent(tag)}`;
+}
+
 export function MediaStills({ images, title }: { images: ItemImage[]; title: string }) {
   const { enabled } = useImageVariants();
   const [activeIndex, setActiveIndex] = useState<number | null>(null);
-  const triggerRefs = useRef<Array<HTMLButtonElement | null>>([]);
+  const triggerRefsById = useRef<Map<string, HTMLButtonElement>>(new Map());
   const closeButtonRef = useRef<HTMLButtonElement>(null);
-  const lastOpenedIndexRef = useRef<number | null>(null);
+  const lastViewedRef = useRef<{ id: string; index: number } | null>(null);
+  const wasOpenRef = useRef(false);
 
   const stills = images
     .filter((image) => Object.hasOwn(stillImageTypeOrder, image.imageType.trim().toUpperCase()))
@@ -30,20 +38,51 @@ export function MediaStills({ images, title }: { images: ItemImage[]; title: str
     });
 
   const clampedIndex = activeIndex != null && stills.length > 0
-    ? Math.min(activeIndex, stills.length - 1)
+    ? Math.min(Math.max(0, activeIndex), stills.length - 1)
     : null;
+  const activeStill = clampedIndex != null ? stills[clampedIndex] : undefined;
+  const isOpen = clampedIndex != null;
 
   useEffect(() => {
-    if (clampedIndex == null) {
-      if (lastOpenedIndexRef.current != null) {
-        triggerRefs.current[lastOpenedIndexRef.current]?.focus();
-        lastOpenedIndexRef.current = null;
+    if (activeIndex == null) return;
+    if (stills.length === 0) {
+      setActiveIndex(null);
+    } else if (activeIndex >= stills.length) {
+      setActiveIndex(stills.length - 1);
+    }
+  }, [activeIndex, stills.length]);
+
+  useEffect(() => {
+    if (activeStill && clampedIndex != null) {
+      lastViewedRef.current = { id: activeStill.id, index: clampedIndex };
+    }
+  }, [activeStill, clampedIndex]);
+
+  useEffect(() => {
+    if (!isOpen) {
+      if (wasOpenRef.current && lastViewedRef.current) {
+        const lastViewed = lastViewedRef.current;
+        const exactButton = triggerRefsById.current.get(lastViewed.id);
+        const fallbackStill = stills.length > 0
+          ? stills[Math.min(lastViewed.index, stills.length - 1)]
+          : undefined;
+        const fallbackButton = fallbackStill
+          ? triggerRefsById.current.get(fallbackStill.id)
+          : undefined;
+        const target = exactButton?.isConnected ? exactButton : fallbackButton;
+        if (target?.isConnected) {
+          target.focus();
+        }
       }
+      wasOpenRef.current = false;
+      lastViewedRef.current = null;
       return undefined;
     }
 
-    lastOpenedIndexRef.current = clampedIndex;
-    closeButtonRef.current?.focus();
+    if (!wasOpenRef.current) {
+      closeButtonRef.current?.focus();
+    }
+    wasOpenRef.current = true;
     const previousOverflow = document.body.style.overflow;
     document.body.style.overflow = "hidden";
 
@@ -51,9 +90,17 @@ export function MediaStills({ images, title }: { images: ItemImage[]; title: str
       if (event.key === "Escape") {
         setActiveIndex(null);
       } else if (event.key === "ArrowLeft" && stills.length > 1) {
-        setActiveIndex((current) => current == null ? null : (current - 1 + stills.length) % stills.length);
+        setActiveIndex((current) => {
+          if (current == null) return null;
+          const base = Math.min(Math.max(0, current), stills.length - 1);
+          return (base - 1 + stills.length) % stills.length;
+        });
       } else if (event.key === "ArrowRight" && stills.length > 1) {
-        setActiveIndex((current) => current == null ? null : (current + 1) % stills.length);
+        setActiveIndex((current) => {
+          if (current == null) return null;
+          const base = Math.min(Math.max(0, current), stills.length - 1);
+          return (base + 1) % stills.length;
+        });
       }
     };
     document.addEventListener("keydown", handleKeyDown);
@@ -61,11 +108,9 @@ export function MediaStills({ images, title }: { images: ItemImage[]; title: str
       document.removeEventListener("keydown", handleKeyDown);
       document.body.style.overflow = previousOverflow;
     };
-  }, [clampedIndex != null, stills.length]);
+  }, [isOpen, stills.length]);
 
   if (stills.length === 0) return null;
-
-  const activeStill = clampedIndex != null ? stills[clampedIndex] : undefined;
 
   return (
     <section className="lux-detail-stills" aria-labelledby="media-stills-heading">
@@ -80,7 +125,10 @@ export function MediaStills({ images, title }: { images: ItemImage[]; title: str
           {stills.map((image, index) => (
             <li className="lux-media-stills-card" key={image.id}>
               <button
-                ref={(node) => { triggerRefs.current[index] = node; }}
+                ref={(node) => {
+                  if (node) triggerRefsById.current.set(image.id, node);
+                  else triggerRefsById.current.delete(image.id);
+                }}
                 type="button"
                 className="lux-media-stills-trigger"
                 aria-label={`预览 ${title} 剧照 ${index + 1}`}
@@ -88,7 +136,7 @@ export function MediaStills({ images, title }: { images: ItemImage[]; title: str
                 onClick={() => setActiveIndex(index)}
               >
                 <img
-                  src={stillImageUrl(image.url, enabled ? 720 : undefined)}
+                  src={stillImageUrl(versionedStillUrl(image), enabled ? 720 : undefined)}
                   alt={`${title} 剧照 ${index + 1}`}
                   loading="lazy"
                   decoding="async"
@@ -116,7 +164,8 @@ export function MediaStills({ images, title }: { images: ItemImage[]; title: str
           >
             <header className="lux-stills-lightbox-bar">
               <span className="lux-stills-lightbox-counter">
-                {title} · {clampedIndex + 1} / {stills.length}
+                <span className="lux-stills-lightbox-title">{title}</span>
+                <span className="lux-stills-lightbox-index"> · {clampedIndex + 1} / {stills.length}</span>
               </span>
               <button
                 ref={closeButtonRef}
@@ -141,7 +190,7 @@ export function MediaStills({ images, title }: { images: ItemImage[]; title: str
               ) : null}
               <img
                 className="lux-stills-lightbox-image"
-                src={activeStill.url}
+                src={versionedStillUrl(activeStill)}
                 alt={`${title} 剧照 ${clampedIndex + 1}`}
               />
               {stills.length > 1 ? (

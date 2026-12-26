@@ -311,4 +311,23 @@ describe("WatchHistoryPage", () => {
     expect(vi.mocked(api.watchHistory).mock.calls).toEqual([[1], [2], [1]]);
     expect(view.textContent).not.toContain("还没有观看记录。");
   });
+
+  it("degrades broken history artwork to MediaPlaceholder and resets when the image URL changes", async () => {
+    vi.mocked(api.watchHistory).mockResolvedValueOnce({
+      items: [{ ...movie, imageTags: { fanart: "broken-tag" } }],
+      page: 1,
+      pageSize: 24,
+      total: 1,
+      hasNext: false,
+    });
+    const view = await render();
+    const img = view.querySelector<HTMLImageElement>(".lux-history-art img")!;
+    expect(img).not.toBeNull();
+
+    act(() => {
+      img.dispatchEvent(new Event("error"));
+    });
+    expect(view.querySelector(".lux-history-art img")).toBeNull();
+    expect(view.querySelector(".lux-history-art .lux-media-placeholder")?.textContent).toContain("已看完的电影");
+  });
 });

@@ -447,4 +447,47 @@ describe("ContinueWatchingRail", () => {
     expect(container.querySelector(".lux-library-tile-overlay")).toBeNull();
     expect(container.querySelector(".lux-global-collection-library-cover-title strong")?.textContent).toBe("合集");
   });
+
+  it("degrades broken card posters and continue-watching thumbs to MediaPlaceholder and resets on URL change", () => {
+    container = document.createElement("div");
+    document.body.append(container);
+    root = createRoot(container);
+
+    const renderCards = (tag: string) => {
+      act(() => {
+        root.render(
+          <TestQueryProvider>
+            <MemoryRouter>
+              <MediaCard item={{ id: "movie-err", title: "破损海报电影", itemType: "MOVIE", imageTags: { poster: tag } }} />
+              <ContinueWatchingRail
+                items={[{ id: "cw-err", title: "破损缩略图剧集", itemType: "MOVIE", imageTags: { fanart: tag } }]}
+              />
+            </MemoryRouter>
+          </TestQueryProvider>,
+        );
+      });
+    };
+
+    renderCards("broken-v1");
+    const posterImg = container.querySelector<HTMLImageElement>(".lux-media-card .lux-media-art img")!;
+    const continueImg = container.querySelector<HTMLImageElement>(".lux-continue-card .lux-media-art img")!;
+    expect(posterImg).not.toBeNull();
+    expect(continueImg).not.toBeNull();
+
+    act(() => {
+      posterImg.dispatchEvent(new Event("error"));
+      continueImg.dispatchEvent(new Event("error"));
+    });
+    expect(container.querySelector(".lux-media-card .lux-media-art img")).toBeNull();
+    expect(container.querySelector(".lux-media-card .lux-media-placeholder")?.textContent).toContain("破损海报电影");
+    expect(container.querySelector(".lux-continue-card .lux-media-art img")).toBeNull();
+    expect(container.querySelector(".lux-continue-card .lux-media-placeholder")?.textContent).toContain("破损缩略图剧集");
+
+    // Updating the image URL resets error state and retries the new image.
+    renderCards("fresh-v2");
+    expect(container.querySelector<HTMLImageElement>(".lux-media-card .lux-media-art img")?.getAttribute("src"))
+      .toContain("tag=fresh-v2");
+    expect(container.querySelector<HTMLImageElement>(".lux-continue-card .lux-media-art img")?.getAttribute("src"))
+      .toContain("tag=fresh-v2");
+  });
 });

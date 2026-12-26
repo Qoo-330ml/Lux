@@ -1,5 +1,5 @@
 import { Image as ImageIcon, LoaderCircle, Search, X } from "lucide-react";
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { LuxSelect } from "../../components/ui";
 import { api } from "../../lib/api/client";
 import type { ImageSearchResult, ItemImage, MediaItem } from "../../lib/api/types";
@@ -41,6 +41,8 @@ function currentImageUrl(image: ItemImage): string {
 
 export function MediaImageEditor({ item, onClose, onSaved }: MediaImageEditorProps) {
   const closeRef = useRef<HTMLButtonElement>(null);
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
   const [imageType, setImageType] = useState("POSTER");
   const [language, setLanguage] = useState("zh-CN");
   const [source, setSource] = useState("");
@@ -56,22 +58,58 @@ export function MediaImageEditor({ item, onClose, onSaved }: MediaImageEditorPro
   const [selecting, setSelecting] = useState<string>();
   const [error, setError] = useState<string>();
   const searchGeneration = useRef(0);
+  const imagesRequestIdRef = useRef(0);
+  const isBusy = Boolean(selecting);
+  const busyRef = useRef(isBusy);
+  busyRef.current = isBusy;
+
+  const handleClose = useCallback(() => {
+    if (!busyRef.current) onCloseRef.current();
+  }, []);
 
   useEffect(() => {
+    const trigger = document.activeElement instanceof HTMLElement ? document.activeElement : undefined;
     closeRef.current?.focus();
     const previousOverflow = document.body.style.overflow;
     document.body.style.overflow = "hidden";
     const closeOnEscape = (event: KeyboardEvent) => {
-      if (event.key === "Escape") onClose();
+      if (event.key === "Escape" && !busyRef.current) onCloseRef.current();
     };
     document.addEventListener("keydown", closeOnEscape);
-    void api.itemImages(item.id)
-      .then((response) => setImages(response.images ?? []))
-      .catch(() => setError("现有图片读取失败。"))
-      .finally(() => setLoading(false));
     return () => {
       document.removeEventListener("keydown", closeOnEscape);
       document.body.style.overflow = previousOverflow;
+      if (trigger?.isConnected) trigger.focus({ preventScroll: true });
+    };
+  }, []);
+
+  useEffect(() => {
+    const requestId = ++imagesRequestIdRef.current;
+    searchGeneration.current += 1;
+    setLoading(true);
+    setSearching(false);
+    setResults([]);
+    setSearched(undefined);
+    setAvailableLanguages([]);
+    setAvailableImageTypes([]);
+    setSearchedSource(undefined);
+    setFilteredByLanguage(0);
+    setError(undefined);
+    void api.itemImages(item.id)
+      .then((response) => {
+        if (requestId !== imagesRequestIdRef.current) return;
+        setImages(response.images ?? []);
+      })
+      .catch(() => {
+        if (requestId !== imagesRequestIdRef.current) return;
+        setError("现有图片读取失败。");
+      })
+      .finally(() => {
+        if (requestId === imagesRequestIdRef.current) setLoading(false);
+      });
+    return () => {
+      imagesRequestIdRef.current += 1;
+      searchGeneration.current += 1;
     };
   }, [item.id]);
 
@@ -80,13 +118,14 @@ export function MediaImageEditor({ item, onClose, onSaved }: MediaImageEditorPro
   }
 
   async function searchWithFilters(nextLanguage: string, nextSource: string) {
+    if (busyRef.current) return;
     const generation = ++searchGeneration.current;
     const requestedImageType = imageType;
     setSearching(true);
     setError(undefined);
     try {
-      const response = await api.searchItemImages(item.id, { imageType, language: nextLanguage, source: nextSource });
-      if (generation === searchGeneration.current && requestedImageType === imageType) {
+      const response = await api.searchItemImages(item.id, { imageType: requestedImageType, language: nextLanguage, source: nextSource });
+      if (generation === searchGeneration.current) {
         setResults(response.images ?? []);
         setAvailableLanguages(response.availableLanguages ?? []);
         setAvailableImageTypes(response.availableImageTypes ?? []);
@@ -105,6 +144,7 @@ export function MediaImageEditor({ item, onClose, onSaved }: MediaImageEditorPro
   }
 
   async function select(result: ImageSearchResult) {
+    if (selecting) return;
     const selectedImageType = imageType;
     setSelecting(result.id);
     setError(undefined);
@@ -126,29 +166,29 @@ export function MediaImageEditor({ item, onClose, onSaved }: MediaImageEditorPro
   const selectedLabel = imageTypes.find((entry) => entry.value === imageType)?.label ?? "图片";
 
   return (
-    <div className="lux-media-editor-backdrop" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) onClose(); }}>
+    <div className="lux-media-editor-backdrop" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) handleClose(); }}>
       <section className="lux-media-editor lux-image-editor" role="dialog" aria-modal="true" aria-labelledby="lux-image-editor-title">
         <header className="lux-media-editor-header">
           <div>
             <h2 id="lux-image-editor-title">编辑图像</h2>
             <p>{mediaTitle(item)} · {selectedLabel}</p>
           </div>
-          <button ref={closeRef} className="lux-media-editor-close" type="button" aria-label="关闭图像编辑" onClick={onClose}><X size={18} /></button>
+          <button ref={closeRef} className="lux-media-editor-close" type="button" aria-label="关闭图像编辑" disabled={isBusy} onClick={handleClose}><X size={18} /></button>
         </header>
         <div className="lux-image-editor-body">
           <div className="lux-image-type-tabs" role="tablist" aria-label="图像类型">
             {imageTypes.map((entry) => (
-              <button key={entry.value} className={entry.value === imageType ? "is-active" : ""} type="button" role="tab" aria-selected={entry.value === imageType} onClick={() => { searchGeneration.current += 1; setImageType(entry.value); setResults([]); setSearched(undefined); setAvailableLanguages([]); setAvailableImageTypes([]); setSearchedSource(undefined); setFilteredByLanguage(0); setSearching(false); }}>
+              <button key={entry.value} className={entry.value === imageType ? "is-active" : ""} type="button" role="tab" aria-selected={entry.value === imageType} disabled={isBusy} onClick={() => { if (isBusy) return; searchGeneration.current += 1; setImageType(entry.value); setResults([]); setSearched(undefined); setAvailableLanguages([]); setAvailableImageTypes([]); setSearchedSource(undefined); setFilteredByLanguage(0); setSearching(false); }}>
                 <ImageIcon size={15} /> {entry.label}
               </button>
             ))}
           </div>
           <div className="lux-image-editor-toolbar">
-            <label><span>语言</span><LuxSelect value={language} options={languageOptions} onChange={(value) => { setLanguage(value); if (searched?.imageType === imageType) void searchWithFilters(value, source); }} aria-label="图片语言" /></label>
+            <label><span>语言</span><LuxSelect value={language} options={languageOptions} disabled={isBusy} onChange={(value) => { setLanguage(value); if (searched?.imageType === imageType) { void searchWithFilters(value, source); } else { searchGeneration.current += 1; setSearching(false); } }} aria-label="图片语言" /></label>
             {sourceOptions.length > 1 ? (
-              <label><span>来源</span><LuxSelect value={source} options={sourceOptions} onChange={(value) => { setSource(value); if (searched?.imageType === imageType) void searchWithFilters(language, value); }} aria-label="图片来源" /></label>
+              <label><span>来源</span><LuxSelect value={source} options={sourceOptions} disabled={isBusy} onChange={(value) => { setSource(value); if (searched?.imageType === imageType) { void searchWithFilters(language, value); } else { searchGeneration.current += 1; setSearching(false); } }} aria-label="图片来源" /></label>
             ) : null}
-            <LuxButton tone="primary" type="button" disabled={searching} onClick={() => void search()}><Search size={16} /> {searching ? "搜索中…" : "搜索"}</LuxButton>
+            <LuxButton tone="primary" type="button" disabled={searching || isBusy} onClick={() => void search()}><Search size={16} /> {searching ? "搜索中…" : "搜索"}</LuxButton>
           </div>
           {error ? <p className="lux-editor-error" role="alert">{error}</p> : null}
           <div className="lux-image-editor-current">

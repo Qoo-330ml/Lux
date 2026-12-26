@@ -164,6 +164,8 @@ function WatchHistoryCard({ item }: { item: MediaItem }) {
   const image = imageUrl(item, "fanart", enabled ? 720 : undefined)
     ?? imageUrl(item, "thumb", enabled ? 720 : undefined)
     ?? imageUrl(item, "poster", enabled ? 360 : undefined);
+  const [failedImageUrl, setFailedImageUrl] = useState<string | null>(null);
+  const showImage = Boolean(image) && failedImageUrl !== image;
   const detailHref = `/items/${item.id}`;
   const title = watchHistoryTitle(item);
   const subtitle = watchHistorySubtitle(item);
@@ -180,7 +182,15 @@ function WatchHistoryCard({ item }: { item: MediaItem }) {
     <li className="lux-history-card">
       <div className="lux-history-poster-shell">
         <Link className="lux-history-art" to={detailHref} aria-label={`查看 ${title} 详情`}>
-          {image ? <img src={image} alt="" loading="lazy" decoding="async" /> : <MediaPlaceholder item={item} />}
+          {showImage ? (
+            <img
+              src={image}
+              alt=""
+              loading="lazy"
+              decoding="async"
+              onError={() => setFailedImageUrl(image ?? null)}
+            />
+          ) : <MediaPlaceholder item={item} />}
         </Link>
         {!isFinished && progress > 0 ? (
           <span className="lux-progress lux-history-progress" aria-hidden="true">

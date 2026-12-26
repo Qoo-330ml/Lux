@@ -1,8 +1,38 @@
 import type { QueryClient } from "@tanstack/react-query";
 import { queryKeys } from "./query-keys";
+import type { AuthSession } from "./types";
 import { csrfCookie, writeClientCookie, writeStoredCsrfToken } from "./transport";
 
 export const SESSION_LOGOUT_STORAGE_KEY = "lux_session_logout_at";
+export const LEGACY_RECENT_SEARCHES_KEY = "lux.search.recent.v1";
+export const RECENT_SEARCHES_STORAGE_PREFIX = "lux.search.recent.v2:";
+
+export function recentSearchesStorageKey(userId: string): string {
+  return `${RECENT_SEARCHES_STORAGE_PREFIX}${encodeURIComponent(userId)}`;
+}
+
+/**
+ * Removes stored recent searches for a specific user (or all users when `userId` is omitted),
+ * plus any legacy unscoped key so search history never leaks across accounts after logout.
+ */
+export function clearStoredRecentSearches(userId?: string | null) {
+  if (typeof window === "undefined") return;
+  try {
+    window.localStorage.removeItem(LEGACY_RECENT_SEARCHES_KEY);
+    if (userId && userId.trim()) {
+      window.localStorage.removeItem(recentSearchesStorageKey(userId.trim()));
+      return;
+    }
+    for (let index = window.localStorage.length - 1; index >= 0; index -= 1) {
+      const key = window.localStorage.key(index);
+      if (key && key.startsWith(RECENT_SEARCHES_STORAGE_PREFIX)) {
+        window.localStorage.removeItem(key);
+      }
+    }
+  } catch {
+    // Restricted storage policies should not prevent logout.
+  }
+}
 
 /**
  * Query roots that outlive a session.
@@ -36,6 +66,8 @@ const SESSION_SURVIVING_ROOTS: readonly string[] = [
  * `401` would just repeat it.
  */
 export function clearUserCaches(queryClient: QueryClient) {
+  const userId = queryClient.getQueryData<AuthSession>(queryKeys.me)?.user?.id;
+  clearStoredRecentSearches(userId);
   queryClient.removeQueries({
     predicate: (query) => !SESSION_SURVIVING_ROOTS.includes(String(query.queryKey[0])),
   });

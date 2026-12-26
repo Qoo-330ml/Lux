@@ -373,4 +373,135 @@ describe("person detail", () => {
     expect(container?.querySelector("#person-name")).toBeNull();
     expect(container?.querySelector("h1")?.textContent).toBe("演员乙");
   });
+
+  it("keeps the name input inside the editor form and validates malformed providerIds and out-of-range years", async () => {
+    vi.spyOn(api, "person").mockResolvedValue({
+      id: "person-validate",
+      name: "演员戊",
+      providerIds: { Tmdb: "42" },
+    });
+    vi.spyOn(api, "personItems").mockResolvedValue({ items: [], total: 0, page: 1, pageSize: 24 });
+    const updatePerson = vi.spyOn(api, "updatePerson").mockResolvedValue({ id: "person-validate", name: "演员戊" });
+    root = createRoot(container!);
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+
+    await act(async () => {
+      root?.render(
+        <QueryClientProvider client={queryClient}>
+          <MemoryRouter initialEntries={["/people/person-validate"]}>
+            <Routes>
+              <Route path="people/:personId" element={<PersonDetailPage user={{ id: "admin", canManageServer: true }} />} />
+            </Routes>
+          </MemoryRouter>
+        </QueryClientProvider>,
+      );
+    });
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
+
+    await act(async () => {
+      container?.querySelector<HTMLButtonElement>("[aria-label='编辑人物资料']")?.click();
+    });
+
+    const form = container?.querySelector<HTMLFormElement>("#person-editor");
+    const nameInput = container?.querySelector<HTMLInputElement>("#person-name");
+    expect(form).not.toBeNull();
+    expect(nameInput?.closest("form")).toBe(form);
+
+    // Out-of-range / i32-overflow year must be rejected.
+    const yearInput = container?.querySelector<HTMLInputElement>("#person-productionYear");
+    const inputSetter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set;
+    const textareaSetter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")?.set;
+    await act(async () => {
+      if (yearInput) {
+        inputSetter?.call(yearInput, "9999999999");
+        yearInput.dispatchEvent(new Event("input", { bubbles: true }));
+        yearInput.dispatchEvent(new Event("change", { bubbles: true }));
+      }
+      form?.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+    });
+    expect(updatePerson).not.toHaveBeenCalled();
+    expect(container?.querySelector("[role='alert']")?.textContent).toContain("1800 到 2200 之间的整数");
+
+    // Valid year + malformed providerIds line must surface validation error instead of silently dropping it.
+    const providerIdsInput = container?.querySelector<HTMLTextAreaElement>("#person-providerIds");
+    await act(async () => {
+      if (yearInput) {
+        inputSetter?.call(yearInput, "1995");
+        yearInput.dispatchEvent(new Event("input", { bubbles: true }));
+        yearInput.dispatchEvent(new Event("change", { bubbles: true }));
+      }
+      if (providerIdsInput) {
+        textareaSetter?.call(providerIdsInput, "Tmdb=42\ninvalid-line-without-equals");
+        providerIdsInput.dispatchEvent(new Event("input", { bubbles: true }));
+        providerIdsInput.dispatchEvent(new Event("change", { bubbles: true }));
+      }
+      form?.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+    });
+    expect(updatePerson).not.toHaveBeenCalled();
+    expect(container?.querySelector("[role='alert']")?.textContent).toContain("外部 ID 格式无效");
+    expect(container?.querySelector("[role='alert']")?.textContent).toContain("invalid-line-without-equals");
+  });
+
+  it("ignores stale favorite and save rejections after navigating to another person", async () => {
+    vi.spyOn(api, "person").mockImplementation(async (id) => ({
+      id,
+      name: id === "person-a" ? "演员甲" : "演员乙",
+      isFavorite: false,
+    }));
+    vi.spyOn(api, "personItems").mockResolvedValue({ items: [], total: 0, page: 1, pageSize: 24 });
+    let rejectFavoriteA!: (reason: Error) => void;
+    vi.spyOn(api, "setPersonFavorite").mockImplementationOnce(
+      () => new Promise((_resolve, reject) => { rejectFavoriteA = reject; }),
+    );
+    let resolveUpdateA!: (value: { id: string; name: string }) => void;
+    vi.spyOn(api, "updatePerson").mockImplementationOnce(
+      () => new Promise((resolve) => { resolveUpdateA = resolve; }),
+    );
+
+    root = createRoot(container!);
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+
+    await act(async () => {
+      root?.render(
+        <QueryClientProvider client={queryClient}>
+          <MemoryRouter initialEntries={["/people/person-a"]}>
+            <Link data-switch-person="" to="/people/person-b">切换人物</Link>
+            <Routes>
+              <Route path="people/:personId" element={<PersonDetailPage user={{ id: "admin", canManageServer: true }} />} />
+            </Routes>
+          </MemoryRouter>
+        </QueryClientProvider>,
+      );
+    });
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
+
+    // Trigger favorite and save on person-a, then immediately switch to person-b and open editor on person-b.
+    await act(async () => {
+      container?.querySelector<HTMLButtonElement>("[aria-label='收藏演员']")?.click();
+    });
+    await act(async () => {
+      container?.querySelector<HTMLButtonElement>("[aria-label='编辑人物资料']")?.click();
+    });
+    await act(async () => {
+      container?.querySelector<HTMLButtonElement>("[aria-label='保存人物资料']")?.click();
+    });
+    await act(async () => {
+      container?.querySelector<HTMLAnchorElement>("[data-switch-person]")?.click();
+    });
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
+    await act(async () => {
+      container?.querySelector<HTMLButtonElement>("[aria-label='编辑人物资料']")?.click();
+    });
+
+    // Now person-a's async requests settle: neither should corrupt person-b's error or edit state.
+    await act(async () => {
+      rejectFavoriteA(new Error("person-a 收藏失败"));
+      resolveUpdateA({ id: "person-a", name: "演员甲（新）" });
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+
+    expect(container?.querySelector("[role='alert']")).toBeNull();
+    expect(container?.querySelector("#person-name")).not.toBeNull();
+    expect(container?.querySelector<HTMLInputElement>("#person-name")?.value).toBe("演员乙");
+  });
 });

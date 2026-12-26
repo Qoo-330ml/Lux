@@ -149,6 +149,9 @@ export function FavoritesPage() {
       setNotice({ kind: "status", message: `已将「${title}」移出收藏` });
       void queryClient.invalidateQueries({ queryKey: queryKeys.favorites });
       void queryClient.invalidateQueries({ queryKey: queryKeys.item(item.id) });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.playback(item.id) });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.home });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.libraryRoot });
     } catch (cause) {
       setRemovedIds((current) => {
         const next = new Set(current);
@@ -168,6 +171,27 @@ export function FavoritesPage() {
     }
   }, [queryClient]);
 
+  useEffect(() => {
+    if (
+      allLoadedItems.length === 0
+      && favorites.hasNextPage
+      && pendingUnfavIds.size === 0
+      && !favorites.isFetching
+      && !favorites.isFetchingNextPage
+      && !favorites.isFetchNextPageError
+    ) {
+      void favorites.fetchNextPage();
+    }
+  }, [
+    allLoadedItems.length,
+    favorites.fetchNextPage,
+    favorites.hasNextPage,
+    favorites.isFetchNextPageError,
+    favorites.isFetching,
+    favorites.isFetchingNextPage,
+    pendingUnfavIds.size,
+  ]);
+
   if (favorites.isPending) return <FavoritesLoadingSkeleton />;
   if (favorites.error && !favorites.data) {
     return (
@@ -184,7 +208,11 @@ export function FavoritesPage() {
   }
 
   const remainingCount = Math.max(0, effectiveTotal - allLoadedItems.length);
+  const hasMoreFavorites = Boolean(favorites.hasNextPage) || favorites.isFetchNextPageError;
   const showControls = filterTabs.length > 0 || allLoadedItems.length >= 2;
+  const showFooter = allLoadedItems.length > 0 || hasMoreFavorites;
+  const isWaitingNextFavoritesPage = allLoadedItems.length === 0
+    && (favorites.isFetchingNextPage || (Boolean(favorites.hasNextPage) && (favorites.isFetching || pendingUnfavIds.size > 0)));
 
   return (
     <section className="lux-page lux-page-narrow lux-favorites-page">
@@ -236,12 +264,26 @@ export function FavoritesPage() {
         </p>
       ) : null}
 
-      {allLoadedItems.length === 0 ? (
+      {allLoadedItems.length === 0 && !hasMoreFavorites ? (
         <div className="lux-browse-empty-stage">
           <div className="lux-browse-empty-icon is-favorite" aria-hidden="true"><Heart size={24} /></div>
           <h2>还没有收藏内容</h2>
           <p>在电影、剧集或合集详情页点击「收藏」，把想重温的作品收纳到这里。</p>
           <Link className="lux-browse-empty-cta" to="/libraries">去媒体库逛逛</Link>
+        </div>
+      ) : allLoadedItems.length === 0 ? (
+        <div className="lux-browse-empty-stage" role="status">
+          <div className="lux-browse-empty-icon is-favorite" aria-hidden="true">
+            {isWaitingNextFavoritesPage
+              ? <Loader2 size={24} className="lux-favorites-spinner" />
+              : <Heart size={24} />}
+          </div>
+          <h2>{isWaitingNextFavoritesPage ? "正在加载剩余收藏…" : "当前页的收藏已全部移出"}</h2>
+          <p>
+            {remainingCount > 0
+              ? `还有 ${remainingCount} 项收藏未加载，可继续加载下一页。`
+              : "还有更多收藏项可加载。"}
+          </p>
         </div>
       ) : visibleItems.length === 0 ? (
         <div className="lux-browse-empty-stage">
@@ -257,70 +299,70 @@ export function FavoritesPage() {
           </button>
         </div>
       ) : (
-        <>
-          <LibraryGrid
-            items={visibleItems}
-            renderItem={(item) => (
-              <MediaCard
-                item={item}
-                key={item.id}
-                artOverlay={(
-                  <button
-                    type="button"
-                    className="lux-favorite-card-toggle"
-                    data-unfavorite-item={item.id}
-                    aria-label={`取消收藏 ${mediaTitle(item)}`}
-                    title="取消收藏"
-                    disabled={pendingUnfavIds.has(item.id)}
-                    onClick={(event) => {
-                      event.preventDefault();
-                      event.stopPropagation();
-                      void handleUnfavorite(item);
-                    }}
-                  >
-                    <Heart size={14} fill="currentColor" aria-hidden="true" />
-                  </button>
-                )}
-              />
-            )}
-          />
-
-          <div className="lux-favorites-footer">
-            {favorites.isFetchNextPageError ? (
-              <p className="lux-favorites-feedback is-error" role="alert">
-                加载更多收藏失败：{favorites.error?.message || "请稍后重试"}{" "}
-                <LuxButton tone="secondary" size="compact" type="button" onClick={() => void favorites.fetchNextPage()}>
-                  重试
-                </LuxButton>
-              </p>
-            ) : null}
-            {favorites.hasNextPage ? (
-              <>
+        <LibraryGrid
+          items={visibleItems}
+          renderItem={(item) => (
+            <MediaCard
+              item={item}
+              key={item.id}
+              artOverlay={(
                 <button
                   type="button"
-                  className="lux-favorites-load-more"
-                  data-favorites-load-more
-                  disabled={favorites.isFetchingNextPage}
-                  onClick={() => void favorites.fetchNextPage()}
+                  className="lux-favorite-card-toggle"
+                  data-unfavorite-item={item.id}
+                  aria-label={`取消收藏 ${mediaTitle(item)}`}
+                  title="取消收藏"
+                  disabled={pendingUnfavIds.has(item.id)}
+                  onClick={(event) => {
+                    event.preventDefault();
+                    event.stopPropagation();
+                    void handleUnfavorite(item);
+                  }}
                 >
-                  {favorites.isFetchingNextPage ? (
-                    <><Loader2 size={15} className="lux-favorites-spinner" aria-hidden="true" />正在加载更多…</>
-                  ) : (
-                    <>加载更多收藏{remainingCount > 0 ? `（剩余 ${remainingCount} 项）` : ""}</>
-                  )}
+                  <Heart size={14} fill="currentColor" aria-hidden="true" />
                 </button>
-                <span className="lux-favorites-footer-hint">
-                  已加载 {allLoadedItems.length} / {effectiveTotal}
-                </span>
-              </>
-            ) : effectiveTotal > 0 ? (
-              <span className="lux-favorites-footer-hint">
-                已展示全部 {effectiveTotal} 项收藏
-              </span>
-            ) : null}
-          </div>
-        </>
+              )}
+            />
+          )}
+        />
       )}
+
+      {showFooter ? (
+        <div className="lux-favorites-footer">
+          {favorites.isFetchNextPageError ? (
+            <p className="lux-favorites-feedback is-error" role="alert">
+              加载更多收藏失败：{favorites.error?.message || "请稍后重试"}{" "}
+              <LuxButton tone="secondary" size="compact" type="button" onClick={() => void favorites.fetchNextPage()}>
+                重试
+              </LuxButton>
+            </p>
+          ) : null}
+          {favorites.hasNextPage ? (
+            <>
+              <button
+                type="button"
+                className="lux-favorites-load-more"
+                data-favorites-load-more
+                disabled={favorites.isFetchingNextPage}
+                onClick={() => void favorites.fetchNextPage()}
+              >
+                {favorites.isFetchingNextPage ? (
+                  <><Loader2 size={15} className="lux-favorites-spinner" aria-hidden="true" />正在加载更多…</>
+                ) : (
+                  <>加载更多收藏{remainingCount > 0 ? `（剩余 ${remainingCount} 项）` : ""}</>
+                )}
+              </button>
+              <span className="lux-favorites-footer-hint">
+                已加载 {allLoadedItems.length} / {effectiveTotal}
+              </span>
+            </>
+          ) : effectiveTotal > 0 ? (
+            <span className="lux-favorites-footer-hint">
+              已展示全部 {effectiveTotal} 项收藏
+            </span>
+          ) : null}
+        </div>
+      ) : null}
     </section>
   );
 }

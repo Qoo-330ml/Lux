@@ -176,4 +176,41 @@ describe("usePopoverPosition", () => {
     expect(menu?.style.left).toBe("140px");
     expect(menu?.style.top).toBe("90px");
   });
+
+  it("ignores scroll events originating inside the popover menu itself", () => {
+    const getPosition = vi.fn(() => ({ left: 20, top: 30 }));
+    function ScrollableMenuHarness() {
+      const { menuRef, position } = usePopoverPosition({
+        open: true,
+        onClose: () => undefined,
+        fallbackMenuSize: { width: 80, height: 120 },
+        getPosition,
+      });
+      return createPortal(
+        <div ref={menuRef} role="menu" style={{ left: position.left, top: position.top }}>
+          <div data-inner-scroll />
+        </div>,
+        document.body,
+      );
+    }
+
+    container = document.createElement("div");
+    document.body.append(container);
+    root = createRoot(container);
+    act(() => root.render(<ScrollableMenuHarness />));
+    const initialCalls = getPosition.mock.calls.length;
+
+    const menu = document.body.querySelector<HTMLElement>("[role=menu]");
+    const inner = menu?.querySelector<HTMLElement>("[data-inner-scroll]");
+    act(() => {
+      menu?.dispatchEvent(new Event("scroll", { bubbles: false }));
+      inner?.dispatchEvent(new Event("scroll", { bubbles: false }));
+    });
+    expect(getPosition).toHaveBeenCalledTimes(initialCalls);
+
+    act(() => {
+      window.dispatchEvent(new Event("scroll"));
+    });
+    expect(getPosition).toHaveBeenCalledTimes(initialCalls + 1);
+  });
 });

@@ -7,6 +7,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { MemoryRouter } from "react-router-dom";
 import { FavoritesPage } from "../src/features/favorites/FavoritesPage";
 import { api } from "../src/lib/api/client";
+import { queryKeys } from "../src/lib/api/query-keys";
 
 (globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -249,5 +250,76 @@ describe("FavoritesPage", () => {
         expect(container.textContent).toContain("共 4 项");
       });
     });
+  });
+
+  it("invalidates playback, home, and libraryRoot caches on unfavorite", async () => {
+    vi.spyOn(api, "setFavorite").mockResolvedValue({ isFavorite: false });
+    const { container, queryClient } = renderFavorites();
+    const invalidateSpy = vi.spyOn(queryClient, "invalidateQueries");
+
+    await act(async () => {
+      await vi.waitFor(() => {
+        expect(container.querySelector(".lux-media-copy strong")?.textContent).toBe("收藏电影");
+      });
+    });
+
+    await act(async () => {
+      container.querySelector<HTMLButtonElement>('[data-unfavorite-item="movie-1"]')?.click();
+    });
+
+    await act(async () => {
+      await vi.waitFor(() => {
+        expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: queryKeys.favorites });
+        expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: queryKeys.item("movie-1") });
+        expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: queryKeys.playback("movie-1") });
+        expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: queryKeys.home });
+        expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: queryKeys.libraryRoot });
+      });
+    });
+  });
+
+  it("auto-fetches the next page and does not falsely show the empty state when all items on page 1 are unfavorited while hasNextPage is true", async () => {
+    let page2Calls = 0;
+    const favoritesSpy = vi.spyOn(api, "favorites").mockImplementation(async (page = 1) => {
+      if (page === 1) {
+        return {
+          items: [{ id: "movie-1", title: "第一页唯一收藏", itemType: "MOVIE" }],
+          page: 1,
+          pageSize: 1,
+          total: 2,
+          hasNext: true,
+        };
+      }
+      page2Calls += 1;
+      return {
+        items: [{ id: "movie-2", title: "第二页收藏", itemType: "MOVIE" }],
+        page: 2,
+        pageSize: 1,
+        total: 2,
+        hasNext: false,
+      };
+    });
+    vi.spyOn(api, "setFavorite").mockResolvedValue({ isFavorite: false });
+
+    const { container } = renderFavorites();
+    await act(async () => {
+      await vi.waitFor(() => {
+        expect(container.querySelector(".lux-media-copy strong")?.textContent).toBe("第一页唯一收藏");
+      });
+    });
+
+    await act(async () => {
+      container.querySelector<HTMLButtonElement>('[data-unfavorite-item="movie-1"]')?.click();
+    });
+
+    // Must not falsely show "还没有收藏内容" and should load page 2 automatically.
+    await act(async () => {
+      await vi.waitFor(() => {
+        expect(page2Calls).toBe(1);
+        expect(container.querySelector(".lux-media-copy strong")?.textContent).toBe("第二页收藏");
+      });
+    });
+    expect(favoritesSpy).toHaveBeenCalledWith(2);
+    expect(container.textContent).not.toContain("还没有收藏内容");
   });
 });

@@ -1415,4 +1415,42 @@ describe("HomePage shelves", () => {
       expect(container?.querySelector('[role="alert"]')?.textContent).toContain("网络异常");
     });
   });
+
+  it("pauses hero autoplay when prefers-reduced-motion: reduce is active and reacts to media changes", async () => {
+    let reduced = true;
+    const listeners = new Set<() => void>();
+    vi.stubGlobal("matchMedia", vi.fn((query: string) => ({
+      get matches() {
+        return query === "(prefers-reduced-motion: reduce)" ? reduced : false;
+      },
+      media: query,
+      addEventListener: (_event: string, listener: () => void) => listeners.add(listener),
+      removeEventListener: (_event: string, listener: () => void) => listeners.delete(listener),
+    })));
+
+    try {
+      const element = await mountCarousel();
+      vi.useFakeTimers({ now: Date.now() });
+      expect(progressIsPaused(element)).toBe(true);
+
+      act(() => vi.advanceTimersByTime(HERO_CAROUSEL_INTERVAL_MS * 3));
+      expect(activeSlideLabel(element)).toContain("第 1 条精选");
+
+      act(() => {
+        reduced = false;
+        for (const listener of listeners) listener();
+      });
+      expect(progressIsPaused(element)).toBe(false);
+
+      act(() => vi.advanceTimersByTime(HERO_CAROUSEL_INTERVAL_MS));
+      expect(activeSlideLabel(element)).toContain("第 2 条精选");
+    } finally {
+      if (vi.isFakeTimers()) {
+        act(() => root?.unmount());
+        root = undefined;
+      }
+      vi.useRealTimers();
+      vi.unstubAllGlobals();
+    }
+  });
 });

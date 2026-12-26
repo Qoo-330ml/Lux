@@ -1,5 +1,5 @@
 import { Heart, Play } from "lucide-react";
-import { memo, type ReactNode } from "react";
+import { memo, useState, type ReactNode } from "react";
 import { Link } from "react-router-dom";
 import type { MediaItem } from "../../lib/api/types";
 import { EpisodeCount, MediaPlaceholder, Rating, imageUrl, mediaTitle, mediaTypeLabel, playbackProgress } from "../../lib/media/display";
@@ -55,13 +55,23 @@ export const MediaCardVisual = memo(function MediaCardVisual({
   const { enabled } = useImageVariants();
   const image = imageUrl(item, landscape ? "fanart" : "poster", enabled ? 360 : undefined)
     ?? imageUrl(item, "poster", enabled ? 360 : undefined);
+  const [failedImageUrl, setFailedImageUrl] = useState<string | null>(null);
+  const showImage = Boolean(image) && failedImageUrl !== image;
   const progress = playbackProgress(item);
   const isFolder = item.itemType === "FOLDER";
   const isFavorite = Boolean(item.userData?.isFavorite);
   return (
     <MediaCardLink item={item} href={href} onActivate={onActivate} selectionToggle={selectionToggle}>
       <div className="lux-media-art">
-        {image ? <img src={image} alt="" loading="lazy" decoding="async" /> : <MediaPlaceholder item={item} />}
+        {showImage ? (
+          <img
+            src={image}
+            alt=""
+            loading="lazy"
+            decoding="async"
+            onError={() => setFailedImageUrl(image ?? null)}
+          />
+        ) : <MediaPlaceholder item={item} />}
         {!isFolder ? <Rating value={item.rating} placement="card" /> : null}
         {!isFolder && isFavorite ? (
           <span className="lux-card-favorite-badge" aria-label="已收藏">

@@ -29,6 +29,7 @@ import type {
   UserPlaybackSettingsUpdate,
 } from "../types";
 import { ApiError, LuxApiTransport, csrfCookie, publicAuthEndpointPath, writeClientCookie, writeStoredCsrfToken } from "../transport";
+import { clearStoredRecentSearches } from "../session";
 
 export class AuthApiClient extends LuxApiTransport {
   setupStatus(options: { signal?: AbortSignal } = {}) {
@@ -183,6 +184,7 @@ export class AuthApiClient extends LuxApiTransport {
       .then(() => {
         writeStoredCsrfToken(null);
         writeClientCookie(csrfCookie, "", 0);
+        clearStoredRecentSearches();
       });
   }
 

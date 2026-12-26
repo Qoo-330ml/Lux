@@ -18,6 +18,7 @@ import { MediaDetailArtwork } from "./MediaDetailHero";
 import { LuxButton } from "../../components/ui";
 
 const COLLECTION_PAGE_SIZE = 24;
+const MAX_DESC_AUTO_PAGES = 20;
 
 type CollectionSourceChoice = {
   value: string;
@@ -58,7 +59,8 @@ export function CollectionDetailPage() {
     getNextPageParam: (lastPage) => {
       const page = lastPage.page ?? 1;
       const pageSize = lastPage.pageSize ?? COLLECTION_PAGE_SIZE;
-      return page * pageSize < lastPage.total ? page + 1 : undefined;
+      const itemsLength = lastPage.items?.length ?? 0;
+      return itemsLength > 0 && page * pageSize < lastPage.total ? page + 1 : undefined;
     },
   });
 
@@ -67,11 +69,41 @@ export function CollectionDetailPage() {
     setChoosingMemberId(undefined);
   }, [collectionId]);
 
+  const loadedPageCount = collectionQuery.data?.pages.length ?? 0;
+
+  useEffect(() => {
+    if (
+      order !== "desc"
+      || !collectionQuery.hasNextPage
+      || collectionQuery.isFetchingNextPage
+      || collectionQuery.isFetchNextPageError
+      || loadedPageCount >= MAX_DESC_AUTO_PAGES
+    ) {
+      return;
+    }
+    void collectionQuery.fetchNextPage();
+  }, [
+    collectionQuery.fetchNextPage,
+    collectionQuery.hasNextPage,
+    collectionQuery.isFetchingNextPage,
+    collectionQuery.isFetchNextPageError,
+    loadedPageCount,
+    order,
+  ]);
+
   const firstPage = collectionQuery.data?.pages[0];
-  const members = useMemo(
-    () => collectionQuery.data?.pages.flatMap((page) => page.items ?? []) ?? [],
-    [collectionQuery.data],
-  );
+  const members = useMemo(() => {
+    const seen = new Set<string>();
+    const list: CollectionMember[] = [];
+    for (const page of collectionQuery.data?.pages ?? []) {
+      for (const item of page.items ?? []) {
+        if (seen.has(item.id)) continue;
+        seen.add(item.id);
+        list.push(item);
+      }
+    }
+    return list;
+  }, [collectionQuery.data]);
   const indexedMembers = useMemo(
     () => members.map((member, index) => ({ member, orderNumber: index + 1 })),
     [members],
@@ -205,6 +237,13 @@ export function CollectionDetailPage() {
               </div>
             ) : null}
           </div>
+          {order === "desc" && collectionQuery.hasNextPage ? (
+            <p className="lux-muted-copy" role="status">
+              {collectionQuery.isFetchingNextPage
+                ? `正在加载剩余影片以按最新优先排序（已加载 ${members.length} / ${firstPage.total} 部）…`
+                : `当前仅对已加载的 ${members.length} / ${firstPage.total} 部影片倒序，点击“加载更多影片”补全最新条目。`}
+            </p>
+          ) : null}
           {displayedMembers.length ? (
             <ol className="lux-poster-grid lux-collection-work-grid" aria-label={`${title} 影片列表`}>
               {displayedMembers.map(({ member, orderNumber }) => (

@@ -3,11 +3,12 @@ import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react
 export type PopoverPosition = { left: number; top: number };
 export type PopoverSize = { width: number; height: number };
 export type PopoverViewport = { width: number; height: number };
+export type PopoverCloseReason = "escape" | "outside-pointer" | "outside-contextmenu" | "resize";
 
 type UsePopoverPositionOptions = {
   open: boolean;
   repositionKey?: unknown;
-  onClose: () => void;
+  onClose: (reason?: PopoverCloseReason) => void;
   isInside?: (target: Node) => boolean;
   closeOnResize?: boolean;
   closeOnContextMenu?: boolean;
@@ -42,17 +43,25 @@ export function usePopoverPosition(options: UsePopoverPositionOptions) {
 
     const handleResize = () => {
       if (optionsRef.current.closeOnResize) {
-        optionsRef.current.onClose();
+        optionsRef.current.onClose("resize");
       } else {
         updatePosition();
       }
     };
 
+    const handleScroll = (event: Event) => {
+      const target = event.target;
+      if (target instanceof Node && menuRef.current?.contains(target)) {
+        return;
+      }
+      updatePosition();
+    };
+
     window.addEventListener("resize", handleResize);
-    window.addEventListener("scroll", updatePosition, true);
+    window.addEventListener("scroll", handleScroll, true);
     return () => {
       window.removeEventListener("resize", handleResize);
-      window.removeEventListener("scroll", updatePosition, true);
+      window.removeEventListener("scroll", handleScroll, true);
     };
   }, [options.open, options.repositionKey, updatePosition]);
 
@@ -64,15 +73,15 @@ export function usePopoverPosition(options: UsePopoverPositionOptions) {
       return Boolean(menuRef.current?.contains(target) || optionsRef.current.isInside?.(target));
     };
     const closeOnOutsidePointer = (event: PointerEvent) => {
-      if (!isInside(event.target)) optionsRef.current.onClose();
+      if (!isInside(event.target)) optionsRef.current.onClose("outside-pointer");
     };
     const closeOnOutsideContextMenu = (event: MouseEvent) => {
       if (optionsRef.current.closeOnContextMenu && !isInside(event.target)) {
-        optionsRef.current.onClose();
+        optionsRef.current.onClose("outside-contextmenu");
       }
     };
     const closeOnEscape = (event: KeyboardEvent) => {
-      if (event.key === "Escape") optionsRef.current.onClose();
+      if (event.key === "Escape") optionsRef.current.onClose("escape");
     };
     const closeOnContextMenu = optionsRef.current.closeOnContextMenu;
 

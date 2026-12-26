@@ -1,5 +1,5 @@
 import { Check, Image as ImageIcon, LoaderCircle, Search, X } from "lucide-react";
-import { FormEvent, useEffect, useRef, useState } from "react";
+import { FormEvent, useCallback, useEffect, useRef, useState } from "react";
 import "./MediaIdentifier.css";
 import { api } from "../../lib/api/client";
 import type { AdminMetadataCandidate, MediaItem } from "../../lib/api/types";
@@ -14,6 +14,9 @@ type MediaIdentifierProps = {
 
 export function MediaIdentifier({ item, onClose, onSaved }: MediaIdentifierProps) {
   const closeRef = useRef<HTMLButtonElement>(null);
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
+  const requestIdRef = useRef(0);
   const [query, setQuery] = useState(item.title || item.name || "");
   const [year, setYear] = useState(item.productionYear ? String(item.productionYear) : "");
   const [candidates, setCandidates] = useState<AdminMetadataCandidate[]>([]);
@@ -21,27 +24,58 @@ export function MediaIdentifier({ item, onClose, onSaved }: MediaIdentifierProps
   const [searching, setSearching] = useState(false);
   const [selecting, setSelecting] = useState<string>();
   const [error, setError] = useState<string>();
+  const isBusy = Boolean(selecting);
+  const busyRef = useRef(isBusy);
+  busyRef.current = isBusy;
+
+  const handleClose = useCallback(() => {
+    if (!busyRef.current) onCloseRef.current();
+  }, []);
 
   useEffect(() => {
+    const trigger = document.activeElement instanceof HTMLElement ? document.activeElement : undefined;
     closeRef.current?.focus();
     const previousOverflow = document.body.style.overflow;
     document.body.style.overflow = "hidden";
     const closeOnEscape = (event: KeyboardEvent) => {
-      if (event.key === "Escape") onClose();
+      if (event.key === "Escape" && !busyRef.current) onCloseRef.current();
     };
     document.addEventListener("keydown", closeOnEscape);
-    void api.adminItemCandidates(item.id)
-      .then((response) => setCandidates(response.items ?? []))
-      .catch((cause) => setError(cause instanceof Error ? cause.message : "候选读取失败，请重试。"))
-      .finally(() => setLoading(false));
     return () => {
       document.removeEventListener("keydown", closeOnEscape);
       document.body.style.overflow = previousOverflow;
+      if (trigger?.isConnected) trigger.focus({ preventScroll: true });
+    };
+  }, []);
+
+  useEffect(() => {
+    const requestId = ++requestIdRef.current;
+    setQuery(item.title || item.name || "");
+    setYear(item.productionYear ? String(item.productionYear) : "");
+    setCandidates([]);
+    setLoading(true);
+    setSearching(false);
+    setError(undefined);
+    void api.adminItemCandidates(item.id)
+      .then((response) => {
+        if (requestId !== requestIdRef.current) return;
+        setCandidates(response.items ?? []);
+      })
+      .catch((cause) => {
+        if (requestId !== requestIdRef.current) return;
+        setError(cause instanceof Error ? cause.message : "候选读取失败，请重试。");
+      })
+      .finally(() => {
+        if (requestId === requestIdRef.current) setLoading(false);
+      });
+    return () => {
+      requestIdRef.current += 1;
     };
   }, [item.id]);
 
   async function search(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
+    if (busyRef.current) return;
     const trimmedQuery = query.trim();
     if (!trimmedQuery) {
       setError("请输入影视名称。");
@@ -57,6 +91,8 @@ export function MediaIdentifier({ item, onClose, onSaved }: MediaIdentifierProps
       }
       parsedYear = candidateYear;
     }
+    const requestId = ++requestIdRef.current;
+    setLoading(false);
     setSearching(true);
     setError(undefined);
     try {
@@ -65,21 +101,26 @@ export function MediaIdentifier({ item, onClose, onSaved }: MediaIdentifierProps
         trimmedQuery,
         parsedYear,
       );
+      if (requestId !== requestIdRef.current) return;
       setCandidates(response.items ?? []);
     } catch (cause) {
+      if (requestId !== requestIdRef.current) return;
       setError(cause instanceof Error ? cause.message : "候选搜索失败，请重试。");
     } finally {
-      setSearching(false);
+      if (requestId === requestIdRef.current) setSearching(false);
     }
   }
 
   async function select(candidate: AdminMetadataCandidate, mode: "fillMissing" | "refreshUnlocked") {
+    if (selecting) return;
+    requestIdRef.current += 1;
+    setSearching(false);
     setSelecting(`${candidate.id}:${mode}`);
     setError(undefined);
     try {
       await api.selectAdminMetadata(item.id, candidate.id, mode);
       onSaved?.();
-      onClose();
+      onCloseRef.current();
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : "元数据匹配结果应用失败，请重试。");
     } finally {
@@ -96,19 +137,19 @@ export function MediaIdentifier({ item, onClose, onSaved }: MediaIdentifierProps
   }
 
   return (
-    <div className="lux-media-editor-backdrop" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) onClose(); }}>
+    <div className="lux-media-editor-backdrop" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) handleClose(); }}>
       <section className="lux-media-editor lux-identifier-editor" role="dialog" aria-modal="true" aria-labelledby="lux-identifier-title">
         <header className="lux-media-editor-header">
           <div>
             <h2 id="lux-identifier-title">匹配元数据</h2>
             <p>{mediaTitle(item)} · 从刮削器候选中选择正确条目</p>
           </div>
-          <button ref={closeRef} className="lux-media-editor-close" type="button" aria-label="关闭元数据匹配" onClick={onClose}><X size={18} /></button>
+          <button ref={closeRef} className="lux-media-editor-close" type="button" aria-label="关闭元数据匹配" disabled={isBusy} onClick={handleClose}><X size={18} /></button>
         </header>
         <form className="lux-identifier-search" onSubmit={search}>
-          <label htmlFor="identify-query">名称<LuxTextField id="identify-query" value={query} onChange={(event) => setQuery(event.target.value)} /></label>
-          <label htmlFor="identify-year">年份<LuxTextField id="identify-year" type="number" min="1800" max="2200" step="1" value={year} onChange={(event) => setYear(event.target.value)} /></label>
-          <LuxButton tone="primary" data-action="identify-search" type="submit" disabled={searching}><Search size={16} /> {searching ? "搜索中…" : "搜索候选"}</LuxButton>
+          <label htmlFor="identify-query">名称<LuxTextField id="identify-query" value={query} disabled={isBusy} onChange={(event) => setQuery(event.target.value)} /></label>
+          <label htmlFor="identify-year">年份<LuxTextField id="identify-year" type="number" min="1800" max="2200" step="1" value={year} disabled={isBusy} onChange={(event) => setYear(event.target.value)} /></label>
+          <LuxButton tone="primary" data-action="identify-search" type="submit" disabled={searching || isBusy}><Search size={16} /> {searching ? "搜索中…" : "搜索候选"}</LuxButton>
         </form>
         {error ? <p className="lux-editor-error" role="alert">{error}</p> : null}
         <div className="lux-identifier-results" aria-busy={loading || searching}>

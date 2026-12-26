@@ -15,7 +15,7 @@ import {
   type LuxRgb,
 } from "../../lib/media/poster-tint";
 import { MediaCard, mediaTypeLabel } from "../home/media";
-import { LuxButton, LuxTextField } from "../../components/ui";
+import { LuxButton } from "../../components/ui";
 import {
   PersonDossierDialog,
   PersonLoadingSkeleton,
@@ -25,7 +25,9 @@ import {
 import {
   draftFromPerson,
   parseLines,
-  parseProviderIds,
+  parseProviderIdsWithValidation,
+  PERSON_YEAR_MAX,
+  PERSON_YEAR_MIN,
   PersonEditor,
   type PersonDraft,
 } from "./PersonEditor";
@@ -78,6 +80,10 @@ export function PersonDetailPage({ user }: PersonDetailPageProps) {
   const [worksSort, setWorksSort] = useState<PersonWorksSort>("year");
   const dossierDialogRef = useRef<HTMLDialogElement>(null);
   const portraitRef = useRef<HTMLImageElement>(null);
+  const activePersonIdRef = useRef(personId);
+  activePersonIdRef.current = personId;
+  const favoriteRequestIdRef = useRef(0);
+  const saveRequestIdRef = useRef(0);
   const theme = useDocumentTheme();
   const [tintState, setTintState] = useState<{ personId: string; tint?: LuxRgb }>(() => ({
     personId,
@@ -93,6 +99,8 @@ export function PersonDetailPage({ user }: PersonDetailPageProps) {
   }, [personTint, theme]);
 
   useEffect(() => {
+    favoriteRequestIdRef.current += 1;
+    saveRequestIdRef.current += 1;
     setImageFailed(false);
     setEditing(false);
     setDraft(undefined);
@@ -107,6 +115,10 @@ export function PersonDetailPage({ user }: PersonDetailPageProps) {
     if (dossierDialogRef.current?.open) {
       dossierDialogRef.current.close();
     }
+    return () => {
+      favoriteRequestIdRef.current += 1;
+      saveRequestIdRef.current += 1;
+    };
   }, [personId]);
 
   const portraitUrl = person.data?.imageUrl;
@@ -163,8 +175,9 @@ export function PersonDetailPage({ user }: PersonDetailPageProps) {
       src={detail.imageUrl}
       alt={`${detail.name} 照片`}
       onLoad={(event) => {
-        if (detail.imageUrl) {
-          setTintState({ personId, tint: sampleImageElementTint(event.currentTarget, detail.imageUrl) });
+        const targetPersonId = personId;
+        if (detail.imageUrl && activePersonIdRef.current === targetPersonId) {
+          setTintState({ personId: targetPersonId, tint: sampleImageElementTint(event.currentTarget, detail.imageUrl) });
         }
       }}
       onError={() => setImageFailed(true)}
@@ -217,59 +230,97 @@ export function PersonDetailPage({ user }: PersonDetailPageProps) {
   }
 
   async function toggleFavorite() {
+    if (favoriteSaving) return;
+    const targetPersonId = personId;
+    const requestId = ++favoriteRequestIdRef.current;
     const favorite = !Boolean(detail.isFavorite);
     setFavoriteSaving(true);
     setFavoriteError(undefined);
     try {
-      await api.setPersonFavorite(personId, favorite);
-      queryClient.setQueryData<PersonDetail>(queryKeys.person(personId), (current) =>
+      await api.setPersonFavorite(targetPersonId, favorite);
+      queryClient.setQueryData<PersonDetail>(queryKeys.person(targetPersonId), (current) =>
         current ? { ...current, isFavorite: favorite } : current,
       );
     } catch (cause) {
-      setFavoriteError(cause instanceof Error ? cause.message : "演员收藏状态保存失败，请重试。");
+      if (activePersonIdRef.current === targetPersonId && favoriteRequestIdRef.current === requestId) {
+        setFavoriteError(cause instanceof Error ? cause.message : "演员收藏状态保存失败，请重试。");
+      }
     } finally {
-      setFavoriteSaving(false);
+      if (activePersonIdRef.current === targetPersonId && favoriteRequestIdRef.current === requestId) {
+        setFavoriteSaving(false);
+      }
     }
   }
 
   async function save(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (!draft) return;
-    const productionYear = draft.productionYear.trim();
-    if (productionYear && (!/^\d+$/.test(productionYear) || !Number.isSafeInteger(Number(productionYear)))) {
-      setSaveError("年份必须是有效整数。");
+    if (!draft || saving) return;
+    const trimmedName = draft.name.trim();
+    if (!trimmedName) {
+      setSaveError("人物姓名不能为空。");
       return;
     }
+    if (trimmedName.length > 128) {
+      setSaveError("人物姓名不能超过 128 个字符。");
+      return;
+    }
+    const productionYear = draft.productionYear.trim();
+    let parsedYear: number | undefined;
+    if (productionYear) {
+      if (!/^\d+$/.test(productionYear)) {
+        setSaveError(`年份必须是 ${PERSON_YEAR_MIN} 到 ${PERSON_YEAR_MAX} 之间的整数。`);
+        return;
+      }
+      const numericYear = Number(productionYear);
+      if (!Number.isInteger(numericYear) || numericYear < PERSON_YEAR_MIN || numericYear > PERSON_YEAR_MAX) {
+        setSaveError(`年份必须是 ${PERSON_YEAR_MIN} 到 ${PERSON_YEAR_MAX} 之间的整数。`);
+        return;
+      }
+      parsedYear = numericYear;
+    }
+    const { providerIds: parsedProviderIds, invalidLines } = parseProviderIdsWithValidation(draft.providerIds);
+    if (invalidLines.length > 0) {
+      setSaveError(`外部 ID 格式无效，请使用 provider=id 格式：${invalidLines[0]}`);
+      return;
+    }
+    const targetPersonId = personId;
+    const requestId = ++saveRequestIdRef.current;
     setSaving(true);
     setSaveError(undefined);
     try {
-      const updated = await api.updatePerson(personId, {
-        name: draft.name.trim(),
+      const updated = await api.updatePerson(targetPersonId, {
+        name: trimmedName,
         biography: draft.biography,
         birthday: draft.birthday,
         deathday: draft.deathday,
         knownForDepartment: draft.knownForDepartment,
         placeOfBirth: draft.placeOfBirth,
-        providerIds: parseProviderIds(draft.providerIds),
+        providerIds: parsedProviderIds,
         genres: parseLines(draft.genres),
         tags: parseLines(draft.tags),
         productionLocations: parseLines(draft.productionLocations),
         premiereDate: draft.premiereDate,
-        productionYear: productionYear ? Number(productionYear) : undefined,
+        productionYear: parsedYear,
         taglines: parseLines(draft.taglines),
       });
-      queryClient.setQueryData<PersonDetail>(queryKeys.person(personId), (current) => ({
+      queryClient.setQueryData<PersonDetail>(queryKeys.person(targetPersonId), (current) => ({
         ...updated,
         isFavorite: updated.isFavorite ?? current?.isFavorite,
       }));
       void queryClient.invalidateQueries({ queryKey: queryKeys.peopleSearchRoot });
       void queryClient.invalidateQueries({ queryKey: queryKeys.itemRoot });
-      setEditing(false);
-      setDraft(undefined);
+      if (activePersonIdRef.current === targetPersonId && saveRequestIdRef.current === requestId) {
+        setEditing(false);
+        setDraft(undefined);
+      }
     } catch (cause) {
-      setSaveError(cause instanceof Error ? cause.message : "人物资料保存失败，请重试。");
+      if (activePersonIdRef.current === targetPersonId && saveRequestIdRef.current === requestId) {
+        setSaveError(cause instanceof Error ? cause.message : "人物资料保存失败，请重试。");
+      }
     } finally {
-      setSaving(false);
+      if (activePersonIdRef.current === targetPersonId && saveRequestIdRef.current === requestId) {
+        setSaving(false);
+      }
     }
   }
 
@@ -286,17 +337,7 @@ export function PersonDetailPage({ user }: PersonDetailPageProps) {
 
         <div className="lux-person-detail-copy">
           <div className="lux-person-title-row">
-            {editing && draft ? (
-              <LuxTextField
-                id="person-name"
-                className="lux-person-title-input"
-                value={draft.name}
-                onChange={(event) => setDraft({ ...draft, name: event.target.value })}
-                aria-label="人物姓名"
-              />
-            ) : (
-              <h1>{detail.name}</h1>
-            )}
+            <h1>{editing && draft ? (draft.name.trim() || detail.name) : detail.name}</h1>
 
             <div className="lux-person-hero-actions">
               <button

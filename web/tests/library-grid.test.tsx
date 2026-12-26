@@ -1,8 +1,9 @@
 // @vitest-environment jsdom
 import { act, useState } from "react";
+import { createPortal } from "react-dom";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { LibraryGrid } from "../src/features/library/LibraryGrid";
+import { LibraryGrid, useLibraryGridKeepAlive } from "../src/features/library/LibraryGrid";
 import type { MediaItem } from "../src/lib/api/types";
 
 (globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -129,5 +130,87 @@ describe("LibraryGrid", () => {
     expect(container.querySelector('[aria-posinset="1"]')).toBeNull();
     scrollTo(0);
     expect(container.querySelector("button")?.getAttribute("aria-pressed")).toBe("true");
+  });
+
+  it("keeps a card and its portaled editor draft mounted across blur, scroll, and responsive column resize", () => {
+    function PortaledEditorCard({ item }: { item: MediaItem }) {
+      const [open, setOpen] = useState(false);
+      useLibraryGridKeepAlive(item.id, open);
+      return (
+        <>
+          <button type="button" onClick={() => setOpen(true)}>{item.title}</button>
+          {open ? createPortal(
+            <div role="dialog" aria-modal="true" data-testid={`portal-${item.id}`}>
+              <input aria-label={`Draft ${item.id}`} defaultValue="unsaved draft" />
+              <button type="button" data-close-portal onClick={() => setOpen(false)}>关闭</button>
+            </div>,
+            document.body,
+          ) : null}
+        </>
+      );
+    }
+
+    act(() => root.render(<LibraryGrid items={items} renderItem={(item) => <PortaledEditorCard item={item} />} />));
+    const trigger = container.querySelectorAll("button")[8]!;
+    act(() => {
+      trigger.focus();
+      trigger.click();
+    });
+
+    const portalInput = document.body.querySelector<HTMLInputElement>('input[aria-label="Draft item-8"]')!;
+    expect(portalInput).not.toBeNull();
+    act(() => {
+      portalInput.focus();
+      portalInput.value = "edited in modal";
+    });
+    // Blur focus completely out to document.body (e.g. clicking non-focusable dialog chrome).
+    act(() => portalInput.blur());
+
+    // Resize columns and scroll far down: pinned card and portaled modal draft must stay mounted.
+    act(() => {
+      columns = 2;
+      window.dispatchEvent(new Event("resize"));
+    });
+    scrollTo(10_000);
+    expect(document.body.querySelector<HTMLInputElement>('input[aria-label="Draft item-8"]')).toBe(portalInput);
+    expect(portalInput.value).toBe("edited in modal");
+
+    // Closing the portaled dialog releases keep-alive so virtualization reclaims the offscreen row.
+    act(() => {
+      document.body.querySelector<HTMLButtonElement>("[data-close-portal]")?.click();
+    });
+    expect(document.body.querySelector('[data-testid="portal-item-8"]')).toBeNull();
+    expect(container.textContent).not.toContain("Movie 8");
+  });
+
+  it("preserves keep-alive when focus moves from a card into a portaled dialog without explicit hook", () => {
+    function PlainPortaledCard({ item }: { item: MediaItem }) {
+      const [open, setOpen] = useState(false);
+      return (
+        <>
+          <button type="button" onClick={() => setOpen(true)}>{item.title}</button>
+          {open ? createPortal(
+            <div role="dialog" aria-modal="true">
+              <input aria-label={`Plain draft ${item.id}`} defaultValue="keep me" />
+            </div>,
+            document.body,
+          ) : null}
+        </>
+      );
+    }
+
+    act(() => root.render(<LibraryGrid items={items} renderItem={(item) => <PlainPortaledCard item={item} />} />));
+    const trigger = container.querySelectorAll("button")[6]!;
+    act(() => {
+      trigger.focus();
+      trigger.click();
+    });
+    const portalInput = document.body.querySelector<HTMLInputElement>('input[aria-label="Plain draft item-6"]')!;
+    act(() => portalInput.focus());
+    act(() => {
+      columns = 2;
+      window.dispatchEvent(new Event("resize"));
+    });
+    expect(document.body.querySelector('input[aria-label="Plain draft item-6"]')).toBe(portalInput);
   });
 });

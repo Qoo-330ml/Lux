@@ -357,4 +357,73 @@ describe("CollectionDetailPage", () => {
     expect(rendered.querySelector(".lux-collection-detail")).not.toBeNull();
     expect(rendered.textContent).toContain("飞驰人生 1");
   });
+
+  it("loads remaining pages when switching a multi-page collection to newest-first order", async () => {
+    const page1Items = Array.from({ length: 24 }, (_, index) => ({
+      id: `work-${index + 1}`,
+      title: `系列电影 ${index + 1}`,
+      itemType: "MOVIE",
+      productionYear: 2000 + index,
+      sources: [{
+        itemId: `movie-${index + 1}`,
+        libraryId: "movies",
+        libraryName: "电影",
+        title: `系列电影 ${index + 1}`,
+        versions: [],
+      }],
+    }));
+    const page2Items = [25, 26].map((num) => ({
+      id: `work-${num}`,
+      title: `系列电影 ${num}`,
+      itemType: "MOVIE",
+      productionYear: 2000 + num - 1,
+      sources: [{
+        itemId: `movie-${num}`,
+        libraryId: "movies",
+        libraryName: "电影",
+        title: `系列电影 ${num}`,
+        versions: [],
+      }],
+    }));
+    const collectionSpy = vi.spyOn(api, "collection").mockImplementation(async (_id, page = 1) => ({
+      collection: { id: "collection-long", title: "超长系列", itemType: "BOX_SET" },
+      items: page === 1 ? page1Items : page2Items,
+      page,
+      pageSize: 24,
+      total: 26,
+    }));
+
+    const rendered = document.createElement("div");
+    container = rendered;
+    document.body.append(rendered);
+    root = createRoot(rendered);
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+
+    await act(async () => {
+      root?.render(
+        <QueryClientProvider client={queryClient}>
+          <MemoryRouter initialEntries={["/collections/collection-long"]}>
+            <Routes>
+              <Route path="/collections/:collectionId" element={<CollectionDetailPage />} />
+            </Routes>
+          </MemoryRouter>
+        </QueryClientProvider>,
+      );
+    });
+    await vi.waitFor(() => expect(rendered.querySelectorAll(".lux-collection-work")).toHaveLength(24));
+    expect(collectionSpy).toHaveBeenCalledTimes(1);
+
+    await act(async () => {
+      rendered.querySelector<HTMLButtonElement>("[data-collection-order='desc']")?.click();
+    });
+    await vi.waitFor(() => expect(rendered.querySelectorAll(".lux-collection-work")).toHaveLength(26));
+    expect(collectionSpy).toHaveBeenCalledWith("collection-long", 2, 24);
+    const orderedTitles = Array.from(
+      rendered.querySelectorAll(".lux-collection-work-grid .lux-media-copy strong"),
+      (node) => node.textContent,
+    );
+    expect(orderedTitles[0]).toBe("系列电影 26");
+    expect(orderedTitles[1]).toBe("系列电影 25");
+    expect(orderedTitles[orderedTitles.length - 1]).toBe("系列电影 1");
+  });
 });

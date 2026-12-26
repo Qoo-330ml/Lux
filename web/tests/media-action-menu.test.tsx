@@ -439,4 +439,86 @@ describe("MediaActionMenu", () => {
     });
     expect(container.querySelector(".lux-media-actions-trigger")).toBeNull();
   });
+
+  it("clamps menu top inside the viewport when the trigger is scrolled above the viewport", () => {
+    const position = positionMediaActionMenu(
+      { top: -120, bottom: -86, left: 20, right: 54 },
+      { width: 246, height: 360 },
+      { width: 464, height: 804 },
+    );
+
+    expect(position.top).toBe(16);
+    expect(position.left).toBe(16);
+  });
+
+  it("supports ArrowDown/ArrowUp/Home/End keyboard navigation and restores focus to the trigger on Escape and selection", async () => {
+    const onEditMetadata = vi.fn();
+    container = document.createElement("div");
+    document.body.append(container);
+    root = createRoot(container);
+
+    act(() => {
+      root.render(
+        <MemoryRouter>
+          <MediaActionMenu
+            item={{ id: "item-1", title: "二毛", itemType: "MOVIE" }}
+            onEditMetadata={onEditMetadata}
+            onEditImages={() => undefined}
+            onDelete={() => undefined}
+          />
+        </MemoryRouter>,
+      );
+    });
+
+    const trigger = container.querySelector<HTMLButtonElement>(".lux-media-actions-trigger");
+    expect(trigger).not.toBeNull();
+    await act(async () => {
+      trigger?.focus();
+      trigger?.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true, cancelable: true }));
+    });
+
+    const menu = document.body.querySelector<HTMLElement>("[role=menu]");
+    const items = [...(menu?.querySelectorAll<HTMLElement>("[role=menuitem]") ?? [])];
+    expect(items.length).toBe(4);
+    expect(document.activeElement).toBe(items[0]);
+
+    await act(async () => {
+      menu?.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true, cancelable: true }));
+    });
+    expect(document.activeElement).toBe(items[1]);
+
+    await act(async () => {
+      menu?.dispatchEvent(new KeyboardEvent("keydown", { key: "End", bubbles: true, cancelable: true }));
+    });
+    expect(document.activeElement).toBe(items[items.length - 1]);
+
+    await act(async () => {
+      menu?.dispatchEvent(new KeyboardEvent("keydown", { key: "Home", bubbles: true, cancelable: true }));
+    });
+    expect(document.activeElement).toBe(items[0]);
+
+    await act(async () => {
+      menu?.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowUp", bubbles: true, cancelable: true }));
+    });
+    expect(document.activeElement).toBe(items[items.length - 1]);
+
+    await act(async () => {
+      document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+    });
+    expect(document.body.querySelector("[role=menu]")).toBeNull();
+    expect(document.activeElement).toBe(trigger);
+
+    await act(async () => {
+      trigger?.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowUp", bubbles: true, cancelable: true }));
+    });
+    const reopenedItems = [...document.body.querySelectorAll<HTMLElement>("[role=menuitem]")];
+    expect(document.activeElement).toBe(reopenedItems[reopenedItems.length - 1]);
+
+    await act(async () => {
+      document.body.querySelector<HTMLButtonElement>("[data-action=edit-metadata]")?.click();
+    });
+    expect(onEditMetadata).toHaveBeenCalledOnce();
+    expect(document.body.querySelector("[role=menu]")).toBeNull();
+    expect(document.activeElement).toBe(trigger);
+  });
 });

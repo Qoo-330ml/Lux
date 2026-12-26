@@ -15,7 +15,7 @@ import {
 import type { MediaItem } from "../../lib/api/types";
 import { useImageVariants } from "../../lib/media/image-variants";
 import { heroTitleScale } from "./carousel";
-import { nextCarouselIndex, useDocumentHidden, useHeroCarouselAutoplay } from "./hero-carousel-autoplay";
+import { nextCarouselIndex, useDocumentHidden, useHeroCarouselAutoplay, usePrefersReducedMotion } from "./hero-carousel-autoplay";
 import { useHeroOrientation } from "./hero-orientation";
 import { heroBackdropUrl, useHeroBackdropPreload } from "./hero-preload";
 import {
@@ -31,7 +31,6 @@ import {
 import {
   cachedHeroTint,
   heroDotDiameterPx,
-  lerpRgb,
   sampleImageElementTint,
   type HeroTintBlend,
   type LuxRgb,
@@ -83,6 +82,7 @@ export const HeroCarousel = memo(function HeroCarousel({
   const [focusWithin, setFocusWithin] = useState(false);
   const [pausedByDot, setPausedByDot] = useState(false);
   const [failedLogos, setFailedLogos] = useState<ReadonlySet<string>>(() => new Set());
+  const [failedBackdrops, setFailedBackdrops] = useState<ReadonlySet<string>>(() => new Set());
   const [activeTint, setActiveTint] = useState<LuxRgb | undefined>(undefined);
   const [incomingTint, setIncomingTint] = useState<LuxRgb | undefined>(undefined);
   const [dragSeam, setDragSeam] = useState<DragSeamState | null>(null);
@@ -90,6 +90,7 @@ export const HeroCarousel = memo(function HeroCarousel({
   const [settledBackdropId, setSettledBackdropId] = useState<string | null>(null);
   const [settledCopyId, setSettledCopyId] = useState<string | null>(null);
   const documentHidden = useDocumentHidden();
+  const reducedMotion = usePrefersReducedMotion();
   const slideKey = useMemo(() => items.map((item) => item.id).join("|"), [items]);
   const [slideKeyState, setSlideKeyState] = useState(slideKey);
   // Adjust the index during render when the slide list changes: React re-renders before
@@ -117,10 +118,21 @@ export const HeroCarousel = memo(function HeroCarousel({
   const suppressClickTimerRef = useRef<number | null>(null);
   const wipeTokenRef = useRef(0);
   const orientation = useHeroOrientation(heroRef);
-  const image = orientation ? heroBackdropUrl(item, enabled, orientation) : undefined;
+  const rawImage = orientation ? heroBackdropUrl(item, enabled, orientation) : undefined;
+  const image = rawImage && !failedBackdrops.has(rawImage) ? rawImage : undefined;
   const incomingItem = dragSeam && items.length > 1 ? items[dragSeam.targetIndex] : undefined;
-  const incomingImage = incomingItem && orientation ? heroBackdropUrl(incomingItem, enabled, orientation) : undefined;
+  const rawIncomingImage = incomingItem && orientation ? heroBackdropUrl(incomingItem, enabled, orientation) : undefined;
+  const incomingImage = rawIncomingImage && !failedBackdrops.has(rawIncomingImage) ? rawIncomingImage : undefined;
   useHeroBackdropPreload({ items, activeIndex: safeIndex, variantsEnabled: enabled, orientation });
+
+  const markBackdropFailed = useCallback((url: string) => {
+    setFailedBackdrops((current) => {
+      if (current.has(url)) return current;
+      const next = new Set(current);
+      next.add(url);
+      return next;
+    });
+  }, []);
 
   const clearSuppressClickTimer = useCallback(() => {
     if (suppressClickTimerRef.current !== null) {
@@ -164,8 +176,8 @@ export const HeroCarousel = memo(function HeroCarousel({
   }, [image, item?.id, items, safeIndex]);
 
   // WCAG 2.2.2: moving content stops while the user points at it, reads it with the keyboard,
-  // pauses on the active dot, drags a slide, or switches to another tab.
-  const paused = hovered || focusWithin || documentHidden || pausedByDot || dragSeam !== null;
+  // pauses on the active dot, prefers reduced motion, drags a slide, or switches to another tab.
+  const paused = hovered || focusWithin || documentHidden || pausedByDot || reducedMotion || dragSeam !== null;
 
   useHeroCarouselAutoplay({
     slideCount: items.length,
@@ -198,7 +210,7 @@ export const HeroCarousel = memo(function HeroCarousel({
       return;
     }
     const element = backdropRef.current;
-    if (element && element.complete && element.naturalWidth > 0) {
+    if (element && element.complete && element.naturalWidth > 0 && imageElementMatchesUrl(element, image)) {
       const sampled = sampleImageElementTint(element, image);
       setActiveTint(sampled);
       onTintChange(sampled);
@@ -226,10 +238,7 @@ export const HeroCarousel = memo(function HeroCarousel({
       progress: dragSeam.progress,
       dragging: true,
     });
-    if (activeTint && incomingTint) {
-      onTintChange(lerpRgb(activeTint, incomingTint, dragSeam.progress));
-    }
-  }, [activeTint, dragSeam, incomingTint, onTintBlendChange, onTintChange]);
+  }, [activeTint, dragSeam, incomingTint, onTintBlendChange]);
 
   const title = item ? mediaTitle(item) : "你的私人影院";
   const titleClassName = logo
@@ -268,7 +277,6 @@ export const HeroCarousel = memo(function HeroCarousel({
     dragRef.current = null;
     releaseDrag(target, pointerId);
     setDragSeam(null);
-    onTintChange(activeTint);
     if (hadHorizontalDrag || suppressCardClickRef.current) {
       scheduleClearSuppressClick();
     }
@@ -362,7 +370,6 @@ export const HeroCarousel = memo(function HeroCarousel({
       commitSlideChange(targetIndex, direction, startProgress);
       scheduleClearSuppressClick();
     } else if (tracker.lock === "horizontal") {
-      onTintChange(activeTint);
       scheduleClearSuppressClick();
     }
   };
@@ -473,19 +480,24 @@ export const HeroCarousel = memo(function HeroCarousel({
     >
       <div className="lux-hero-art-stage" aria-hidden="true">
         {activeSeamMode ? (
-          <img
-            key={`prev-${activeSeamMode.fromId}-${activeSeamMode.token}`}
-            className={previousBackdropClassName}
-            src={activeSeamMode.fromImage}
-            alt=""
-            aria-hidden="true"
-            decoding="async"
-          />
+          !failedBackdrops.has(activeSeamMode.fromImage) ? (
+            <img
+              key={`prev-${activeSeamMode.fromId}-${activeSeamMode.token}`}
+              className={previousBackdropClassName}
+              src={activeSeamMode.fromImage}
+              alt=""
+              aria-hidden="true"
+              decoding="async"
+              onError={() => markBackdropFailed(activeSeamMode.fromImage)}
+            />
+          ) : (
+            <div className={`${previousBackdropClassName} lux-hero-backdrop-empty`} aria-hidden="true" />
+          )
         ) : null}
         {image ? (
           <img
             ref={backdropRef}
-            key={`backdrop-${item?.id}`}
+            key={`backdrop-${item?.id ?? "empty"}-${image}`}
             className={activeBackdropClassName}
             style={activeBackdropStyle}
             src={image}
@@ -498,28 +510,45 @@ export const HeroCarousel = memo(function HeroCarousel({
               }
             }}
             onLoad={(event) => {
+              if (!imageElementMatchesUrl(event.currentTarget, image)) return;
               const sampled = sampleImageElementTint(event.currentTarget, image);
               setActiveTint(sampled);
-              if (!dragSeam) {
-                onTintChange(sampled);
-              }
+              onTintChange(sampled);
+            }}
+            onError={() => {
+              markBackdropFailed(image);
+              setActiveTint(undefined);
+              onTintChange(undefined);
             }}
           />
         ) : <div className="lux-hero-backdrop lux-hero-backdrop-empty" />}
-        {dragSeam && incomingImage ? (
-          <img
-            key={`incoming-${incomingItem?.id ?? dragSeam.targetIndex}`}
-            className={incomingBackdropClassName}
-            style={{ clipPath: seamIncomingClipPath(dragSeam.direction, dragSeam.progress) }}
-            src={incomingImage}
-            alt=""
-            aria-hidden="true"
-            decoding="async"
-            onLoad={(event) => {
-              const sampled = sampleImageElementTint(event.currentTarget, incomingImage);
-              setIncomingTint(sampled);
-            }}
-          />
+        {dragSeam ? (
+          incomingImage ? (
+            <img
+              key={`incoming-${incomingItem?.id ?? dragSeam.targetIndex}-${incomingImage}`}
+              className={incomingBackdropClassName}
+              style={{ clipPath: seamIncomingClipPath(dragSeam.direction, dragSeam.progress) }}
+              src={incomingImage}
+              alt=""
+              aria-hidden="true"
+              decoding="async"
+              onLoad={(event) => {
+                if (!imageElementMatchesUrl(event.currentTarget, incomingImage)) return;
+                const sampled = sampleImageElementTint(event.currentTarget, incomingImage);
+                setIncomingTint(sampled);
+              }}
+              onError={() => {
+                markBackdropFailed(incomingImage);
+                setIncomingTint(undefined);
+              }}
+            />
+          ) : (
+            <div
+              className={`${incomingBackdropClassName} lux-hero-backdrop-empty`}
+              style={{ clipPath: seamIncomingClipPath(dragSeam.direction, dragSeam.progress) }}
+              aria-hidden="true"
+            />
+          )
         ) : null}
         {dragSeam ? (
           <div
@@ -648,5 +677,18 @@ function isKeyboardFocus(target: EventTarget | null) {
     return target.matches(":focus-visible");
   } catch {
     return true;
+  }
+}
+
+/** Ensures a loaded image element actually corresponds to `expectedUrl` before caching its tint. */
+function imageElementMatchesUrl(element: HTMLImageElement, expectedUrl: string): boolean {
+  if (element.getAttribute("src") !== expectedUrl) return false;
+  const currentSrc = element.currentSrc;
+  if (!currentSrc) return true;
+  if (currentSrc === expectedUrl || currentSrc === element.src) return true;
+  try {
+    return currentSrc === new URL(expectedUrl, window.location.href).href;
+  } catch {
+    return false;
   }
 }

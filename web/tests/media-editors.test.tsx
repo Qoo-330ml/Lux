@@ -591,4 +591,191 @@ describe("media editors", () => {
     });
     expect(document.activeElement).toBe(container.querySelector<HTMLInputElement>("#subtitle-title"));
   });
+
+  it("ignores stale subtitle search responses after switching plugins and blocks closing while downloading or saving", async () => {
+    vi.spyOn(api, "itemSubtitlePlugins").mockResolvedValue({
+      plugins: [
+        { id: "plugin-a", name: "字幕源 A", version: "1.0.0" },
+        { id: "plugin-b", name: "字幕源 B", version: "1.0.0" },
+      ],
+    });
+    let resolveSearchA!: (value: { pluginId: string; candidates: Array<{ id: string; title: string; language: string; format: string }> }) => void;
+    let resolveSearchB!: (value: { pluginId: string; candidates: Array<{ id: string; title: string; language: string; format: string }> }) => void;
+    vi.spyOn(api, "searchItemSubtitles")
+      .mockImplementationOnce(() => new Promise((resolve) => { resolveSearchA = resolve; }))
+      .mockImplementationOnce(() => new Promise((resolve) => { resolveSearchB = resolve; }));
+
+    let resolveDownload!: (value: {
+      pluginId: string;
+      itemId: string;
+      sourceId: string;
+      streamIndex: number;
+      language: string;
+      format: string;
+      bytes: number;
+      title: string;
+      isDefault: boolean;
+      isForced: boolean;
+    }) => void;
+    const downloadSpy = vi.spyOn(api, "downloadItemSubtitle").mockImplementation(
+      () => new Promise((resolve) => { resolveDownload = resolve; }),
+    );
+    const onClose = vi.fn();
+
+    container = document.createElement("div");
+    document.body.append(container);
+    root = createRoot(container);
+
+    await act(async () => {
+      root.render(
+        <MediaSubtitleEditor
+          item={{ id: "item-1", title: "示例电影", mediaSources: [{ id: "source-1", isDefault: true, streams: [] }] }}
+          onClose={onClose}
+        />,
+      );
+    });
+    const searchTab = [...container.querySelectorAll<HTMLButtonElement>('[role="tab"]')]
+      .find((button) => button.textContent?.includes("在线搜索字幕"));
+    await act(async () => searchTab?.click());
+    await act(async () => await Promise.resolve());
+
+    // Start search on plugin-a, then switch to plugin-b and search there.
+    await act(async () => {
+      container.querySelector<HTMLFormElement>("#subtitle-search-form")?.requestSubmit();
+    });
+    await act(async () => {
+      container.querySelector<HTMLButtonElement>("#subtitle-plugin-select")?.click();
+    });
+    await act(async () => {
+      document.querySelector<HTMLButtonElement>("[role=option][data-value='plugin-b']")?.click();
+    });
+    await act(async () => {
+      container.querySelector<HTMLFormElement>("#subtitle-search-form")?.requestSubmit();
+    });
+
+    // Stale plugin-a response arrives after plugin-b search started; must be ignored.
+    await act(async () => {
+      resolveSearchA({
+        pluginId: "plugin-a",
+        candidates: [{ id: "cand-a", title: "旧插件A字幕", language: "zh-CN", format: "srt" }],
+      });
+      await Promise.resolve();
+    });
+    expect(container.textContent).not.toContain("旧插件A字幕");
+
+    await act(async () => {
+      resolveSearchB({
+        pluginId: "plugin-b",
+        candidates: [{ id: "cand-b", title: "新插件B字幕", language: "zh-CN", format: "srt" }],
+      });
+      await Promise.resolve();
+    });
+    expect(container.textContent).toContain("新插件B字幕");
+
+    // Start download and verify backdrop, close button, and Escape are all blocked while in flight.
+    const downloadButton = [...container.querySelectorAll<HTMLButtonElement>("button")]
+      .find((button) => button.textContent?.includes("下载并保存"));
+    await act(async () => downloadButton?.click());
+    expect(downloadSpy).toHaveBeenCalledWith("item-1", expect.objectContaining({ pluginId: "plugin-b", candidateId: "cand-b" }));
+
+    const closeButton = container.querySelector<HTMLButtonElement>(".lux-media-editor-close");
+    expect(closeButton?.disabled).toBe(true);
+    await act(async () => {
+      closeButton?.click();
+      container.querySelector<HTMLElement>(".lux-media-editor-backdrop")?.dispatchEvent(new MouseEvent("mousedown", { bubbles: true }));
+      document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+    });
+    expect(onClose).not.toHaveBeenCalled();
+
+    await act(async () => {
+      resolveDownload({
+        pluginId: "plugin-b",
+        itemId: "item-1",
+        sourceId: "source-1",
+        streamIndex: 2,
+        language: "zh-CN",
+        format: "srt",
+        bytes: 42,
+        title: "新插件B字幕",
+        isDefault: false,
+        isForced: false,
+      });
+      await Promise.resolve();
+    });
+    await act(async () => {
+      document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+    });
+    expect(onClose).toHaveBeenCalledOnce();
+  });
+
+  it("blocks closing MediaMetadataEditor and MediaImageEditor while a save or image selection mutation is pending", async () => {
+    vi.spyOn(api, "itemMetadata").mockResolvedValue({
+      title: "原标题",
+      lockedFields: [],
+    });
+    let resolveMetaSave!: (value: { title: string; lockedFields: [] }) => void;
+    vi.spyOn(api, "updateItemMetadata").mockImplementation(
+      () => new Promise((resolve) => { resolveMetaSave = resolve; }),
+    );
+    const onCloseMeta = vi.fn();
+    container = document.createElement("div");
+    document.body.append(container);
+    root = createRoot(container);
+
+    await act(async () => {
+      root.render(<MediaMetadataEditor item={{ id: "item-1", title: "原标题" }} onClose={onCloseMeta} />);
+    });
+    await act(async () => await Promise.resolve());
+
+    await act(async () => {
+      container.querySelector<HTMLButtonElement>(".lux-metadata-editor-form button[type='submit']")?.click();
+    });
+    expect(container.querySelector<HTMLButtonElement>(".lux-media-editor-close")?.disabled).toBe(true);
+    await act(async () => {
+      container.querySelector<HTMLElement>(".lux-media-editor-backdrop")?.dispatchEvent(new MouseEvent("mousedown", { bubbles: true }));
+      document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+    });
+    expect(onCloseMeta).not.toHaveBeenCalled();
+
+    await act(async () => {
+      resolveMetaSave({ title: "原标题", lockedFields: [] });
+      await Promise.resolve();
+    });
+    expect(onCloseMeta).toHaveBeenCalledOnce();
+
+    // Now verify MediaImageEditor blocks closing while selectItemImage is pending.
+    vi.spyOn(api, "itemImages").mockResolvedValue({ images: [] });
+    vi.spyOn(api, "searchItemImages").mockResolvedValue({
+      images: [{ id: "poster-1", imageType: "POSTER", imageIndex: 0, source: "TMDB", url: "https://image.tmdb.org/p.jpg" }],
+    });
+    let resolveSelectImage!: (value: { image: { id: string; itemId: string; imageType: string; imageIndex: number; source: string; url: string } }) => void;
+    vi.spyOn(api, "selectItemImage").mockImplementation(
+      () => new Promise((resolve) => { resolveSelectImage = resolve; }),
+    );
+    const onCloseImage = vi.fn();
+    await act(async () => {
+      root.render(<MediaImageEditor item={{ id: "item-1", title: "原标题" }} onClose={onCloseImage} />);
+    });
+    await act(async () => await Promise.resolve());
+    await act(async () => container.querySelector<HTMLButtonElement>(".lux-image-editor-toolbar .lux-button")?.click());
+    await act(async () => container.querySelector<HTMLButtonElement>(".lux-image-result")?.click());
+
+    expect(container.querySelector<HTMLButtonElement>(".lux-media-editor-close")?.disabled).toBe(true);
+    await act(async () => {
+      container.querySelector<HTMLElement>(".lux-media-editor-backdrop")?.dispatchEvent(new MouseEvent("mousedown", { bubbles: true }));
+      document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+    });
+    expect(onCloseImage).not.toHaveBeenCalled();
+
+    await act(async () => {
+      resolveSelectImage({
+        image: { id: "img-1", itemId: "item-1", imageType: "POSTER", imageIndex: 0, source: "TMDB", url: "/poster.jpg" },
+      });
+      await Promise.resolve();
+    });
+    await act(async () => {
+      document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+    });
+    expect(onCloseImage).toHaveBeenCalledOnce();
+  });
 });

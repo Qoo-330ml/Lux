@@ -138,9 +138,11 @@ export function MediaInfoContent({
               <h3 id="media-file-heading">媒体文件</h3>
             </div>
             <span className="lux-section-heading-sub">MEDIA FILES</span>
-            {compactSummaryValues.length ? (
-              <span id="media-source-pill" className="lux-media-file-summary is-compact">
-                {compactSummaryValues.join(" · ")}
+            {compactSummaryValues.length || (includeMetadataRows && (lastAirDate || status || (includeOriginalLanguage && originalLanguage))) ? (
+              <div id="media-source-pill" className="lux-media-file-summary is-compact">
+                {compactSummaryValues.map((value, index) => (
+                  <span key={`${value}-${index}`}>{value}</span>
+                ))}
                 {includeMetadataRows ? (
                   <>
                     <InfoRow label="最后播出" value={lastAirDate ?? undefined} />
@@ -148,7 +150,7 @@ export function MediaInfoContent({
                     {includeOriginalLanguage ? <InfoRow label="原始语言" value={originalLanguage ? languageLabel(originalLanguage) : undefined} /> : null}
                   </>
                 ) : null}
-              </span>
+              </div>
             ) : null}
           </div>
           <span id="media-stream-count-badge" className="lux-media-info-stream-count">
@@ -597,5 +599,5 @@ function stripTrailingZeros(value: number) {
 
 function InfoRow({ label, value }: { label: string; value?: string }) {
   if (!value) return null;
-  return <div className="lux-media-nfo-row"><span>{label}</span><strong>{value}</strong></div>;
+  return <span className="lux-media-nfo-row lux-media-file-summary-meta"><span>{label}</span><strong>{value}</strong></span>;
 }

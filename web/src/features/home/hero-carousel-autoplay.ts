@@ -85,3 +85,33 @@ export function useDocumentHidden() {
 function isDocumentHidden() {
   return typeof document !== "undefined" && document.visibilityState === "hidden";
 }
+
+const REDUCED_MOTION_QUERY = "(prefers-reduced-motion: reduce)";
+
+/** Track `prefers-reduced-motion: reduce`, so autoplay disables when reduced motion is enabled. */
+export function usePrefersReducedMotion() {
+  const [reduced, setReduced] = useState(isReducedMotionPreferred);
+
+  useEffect(() => {
+    if (typeof window === "undefined" || typeof window.matchMedia !== "function") return undefined;
+    const media = window.matchMedia(REDUCED_MOTION_QUERY);
+    const update = () => setReduced(media.matches);
+    update();
+    if (typeof media.addEventListener === "function") {
+      media.addEventListener("change", update);
+      return () => media.removeEventListener("change", update);
+    }
+    if (typeof media.addListener === "function") {
+      media.addListener(update);
+      return () => media.removeListener(update);
+    }
+    return undefined;
+  }, []);
+
+  return reduced;
+}
+
+function isReducedMotionPreferred() {
+  if (typeof window === "undefined" || typeof window.matchMedia !== "function") return false;
+  return window.matchMedia(REDUCED_MOTION_QUERY).matches;
+}

@@ -1,6 +1,8 @@
 // @vitest-environment jsdom
 
 import { act } from "react";
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
 import { createRoot, type Root } from "react-dom/client";
 import { QueryClient, QueryClientProvider, notifyManager } from "@tanstack/react-query";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -271,5 +273,87 @@ describe("MediaDetailPage restrained refinements", () => {
     expect(childrenSpy).toHaveBeenCalledWith("series-multi", { page: 1, itemType: "EPISODE", seasonId: "season-2" });
     expect(rendered.querySelector(".lux-season-episode-list")?.textContent).toContain("潮汐之誓");
     expect(rendered.querySelector(".lux-season-tab.is-active")?.textContent).toContain("第二季");
+  });
+
+  it("returns focus to the viewed still trigger on close, handles shrinking stills cleanly, and appends contentTag to still URLs", async () => {
+    const initialImages: ItemImage[] = [
+      { id: "st-1", itemId: "movie-stills-tag", imageType: "FANART", imageIndex: 0, contentTag: "v1-a", source: "TMDB", url: "/api/v1/items/movie-stills-tag/images/st-1" },
+      { id: "st-2", itemId: "movie-stills-tag", imageType: "FANART", imageIndex: 1, contentTag: "v1-b", source: "TMDB", url: "/api/v1/items/movie-stills-tag/images/st-2" },
+      { id: "st-3", itemId: "movie-stills-tag", imageType: "THUMB", imageIndex: 0, contentTag: "v1-c", source: "TMDB", url: "/api/v1/items/movie-stills-tag/images/st-3" },
+    ];
+    vi.spyOn(api, "item").mockResolvedValue({
+      id: "movie-stills-tag",
+      title: "这是一部标题非常非常非常长的电影用于验证关闭按钮不会被挤压",
+      itemType: "MOVIE",
+      mediaSources: [{ id: "src-1", isDefault: true, container: "mkv" }],
+    });
+    vi.mocked(api.itemImages).mockResolvedValue({ images: initialImages });
+
+    const rendered = await mountDetail("/items/movie-stills-tag");
+    await flush();
+
+    const thumbImgs = [...rendered.querySelectorAll<HTMLImageElement>(".lux-media-stills-trigger img")];
+    expect(thumbImgs.map((img) => img.getAttribute("src"))).toEqual([
+      "/api/v1/items/movie-stills-tag/images/st-1?tag=v1-a",
+      "/api/v1/items/movie-stills-tag/images/st-2?tag=v1-b",
+      "/api/v1/items/movie-stills-tag/images/st-3?tag=v1-c",
+    ]);
+
+    const triggers = rendered.querySelectorAll<HTMLButtonElement>(".lux-media-stills-trigger");
+    await act(async () => triggers[0]?.click());
+
+    // Navigate right to still #2 and close -> focus must return to trigger #2 (index 1).
+    await act(async () => {
+      document.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowRight", bubbles: true }));
+    });
+    expect(document.body.querySelector<HTMLImageElement>(".lux-stills-lightbox-image")?.getAttribute("src"))
+      .toBe("/api/v1/items/movie-stills-tag/images/st-2?tag=v1-b");
+    expect(document.body.querySelector(".lux-stills-lightbox-title")).not.toBeNull();
+    expect(document.body.querySelector(".lux-stills-lightbox-index")?.textContent).toContain("2 / 3");
+
+    await act(async () => {
+      document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+    });
+    expect(document.activeElement).toBe(triggers[1]);
+
+    // Open still #3 (index 2), shrink the list to 2 stills, then press ArrowLeft -> should cleanly land on index 0 ("1 / 2").
+    await act(async () => triggers[2]?.click());
+    expect(document.body.querySelector(".lux-stills-lightbox")?.textContent).toContain("3 / 3");
+
+    vi.mocked(api.itemImages).mockResolvedValue({ images: initialImages.slice(0, 2) });
+    // Re-render directly with MediaStills or refetch via query invalidation:
+    const { MediaStills } = await import("../src/features/detail/MediaStills");
+    const shrinkHost = document.createElement("div");
+    document.body.append(shrinkHost);
+    const shrinkRoot = createRoot(shrinkHost);
+    try {
+      await act(async () => {
+        shrinkRoot.render(<MediaStills images={initialImages} title="缩减剧照测试" />);
+      });
+      const shrinkTriggers = shrinkHost.querySelectorAll<HTMLButtonElement>(".lux-media-stills-trigger");
+      await act(async () => shrinkTriggers[2]?.click());
+      expect(document.body.querySelectorAll(".lux-stills-lightbox").length).toBeGreaterThanOrEqual(1);
+
+      await act(async () => {
+        shrinkRoot.render(<MediaStills images={initialImages.slice(0, 2)} title="缩减剧照测试" />);
+      });
+      const latestLightbox = [...document.body.querySelectorAll(".lux-stills-lightbox")].at(-1);
+      expect(latestLightbox?.textContent).toContain("2 / 2");
+
+      await act(async () => {
+        document.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowLeft", bubbles: true }));
+      });
+      const afterLeft = [...document.body.querySelectorAll(".lux-stills-lightbox")].at(-1);
+      expect(afterLeft?.textContent).toContain("1 / 2");
+    } finally {
+      act(() => shrinkRoot.unmount());
+      shrinkHost.remove();
+    }
+
+    const detailCss = readFileSync(resolve(process.cwd(), "src/features/detail/detail.css"), "utf8");
+    const closeRule = detailCss.match(/\.lux-stills-lightbox-close\s*\{([^}]*)\}/)?.[1] ?? "";
+    const titleRule = detailCss.match(/\.lux-stills-lightbox-title\s*\{([^}]*)\}/)?.[1] ?? "";
+    expect(closeRule).toMatch(/flex-shrink:\s*0/);
+    expect(titleRule).toMatch(/min-width:\s*0/);
   });
 });

@@ -14,6 +14,7 @@ import { useImageVariants } from "../../lib/media/image-variants";
 import { MediaCardOverlay } from "./media-card-overlay";
 import { useItemMetadataRefreshMode } from "../media/useItemMetadataRefreshMode";
 import { usePopoverPosition } from "../media/usePopoverPosition";
+import { useLibraryGridKeepAlive } from "../library/LibraryGrid";
 import type { MediaCardEditor } from "./media-card-editors";
 import { EpisodeCount, MediaPlaceholder, Rating, episodeTitle, imageUrl, mediaTitle, mediaTypeLabel, playbackProgress, playbackPositionTicks, remainingRuntimeLabel } from "../../lib/media/display";
 export { EpisodeCount, Rating, episodeTitle, imageUrl, mediaTitle, mediaTypeLabel, playbackPositionTicks, playbackProgress, posterUrlWithFallback, remainingRuntimeLabel, runtimeLabel } from "../../lib/media/display";
@@ -38,6 +39,8 @@ export const MediaCard = memo(function MediaCard({ item, landscape = false, meta
   const [actionNotice, setActionNotice] = useState<string>();
   const [deleteOpen, setDeleteOpen] = useState(false);
   const [deleted, setDeleted] = useState(false);
+
+  useLibraryGridKeepAlive(item.id, Boolean(editor) || deleteOpen);
 
   const setMetadataLock = useCallback(async (locked: boolean) => {
     setActionError(undefined);
@@ -187,6 +190,8 @@ function ContinueWatchingCard({
   const { enabled } = useImageVariants();
   const image = imageUrl(item, "fanart", enabled ? 360 : undefined)
     ?? imageUrl(item, "poster", enabled ? 360 : undefined);
+  const [failedImageUrl, setFailedImageUrl] = useState<string | null>(null);
+  const showImage = Boolean(image) && failedImageUrl !== image;
   const progress = playbackProgress(item);
   const remaining = remainingRuntimeLabel(item);
   const title = item.itemType === "EPISODE" && item.seriesName
@@ -204,7 +209,15 @@ function ContinueWatchingCard({
     <div className="lux-continue-card-shell">
       <Link className="lux-continue-card" to={`/watch/${item.id}`} aria-label={accessibleLabel}>
         <div className="lux-media-art">
-          {image ? <img src={image} alt="" loading="lazy" decoding="async" /> : <MediaPlaceholder item={item} />}
+          {showImage ? (
+            <img
+              src={image}
+              alt=""
+              loading="lazy"
+              decoding="async"
+              onError={() => setFailedImageUrl(image ?? null)}
+            />
+          ) : <MediaPlaceholder item={item} />}
           {item.rating != null ? <Rating value={item.rating} placement="card" /> : null}
           <EpisodeCount item={item} />
           <span className="lux-media-hover-play" aria-hidden="true"><Play size={14} fill="currentColor" /></span>
@@ -309,6 +322,12 @@ type LibraryMenuPosition = {
   top: number;
 };
 
+type LibraryContextAnchor = {
+  offsetX: number;
+  offsetY: number;
+  fallback: LibraryMenuPosition;
+};
+
 export function positionLibraryActionMenu(
   point: { left: number; top: number },
   menu: { width: number; height: number },
@@ -316,15 +335,32 @@ export function positionLibraryActionMenu(
 ): LibraryMenuPosition {
   const edge = 12;
   const gap = 8;
-  const left = Math.min(
-    Math.max(edge, point.left),
-    Math.max(edge, viewport.width - menu.width - edge),
-  );
+  const maxLeft = Math.max(edge, viewport.width - menu.width - edge);
+  const maxTop = Math.max(edge, viewport.height - menu.height - edge);
+  const left = Math.min(Math.max(edge, point.left), maxLeft);
   const below = point.top + gap;
   const above = point.top - menu.height - gap;
   const top = below + menu.height + edge <= viewport.height || above < edge
-    ? Math.min(below, Math.max(edge, viewport.height - menu.height - edge))
-    : Math.max(edge, above);
+    ? Math.min(Math.max(edge, below), maxTop)
+    : Math.min(Math.max(edge, above), maxTop);
+  return { left, top };
+}
+
+export function positionLibraryActionMenuForTrigger(
+  trigger: Pick<DOMRect, "top" | "bottom" | "left" | "right">,
+  menu: { width: number; height: number },
+  viewport: { width: number; height: number },
+): LibraryMenuPosition {
+  const edge = 12;
+  const gap = 8;
+  const maxLeft = Math.max(edge, viewport.width - menu.width - edge);
+  const maxTop = Math.max(edge, viewport.height - menu.height - edge);
+  const left = Math.min(Math.max(edge, trigger.right - menu.width), maxLeft);
+  const below = trigger.bottom + gap;
+  const above = trigger.top - menu.height - gap;
+  const top = below + menu.height + edge <= viewport.height || above < edge
+    ? Math.min(Math.max(edge, below), maxTop)
+    : Math.min(Math.max(edge, above), maxTop);
   return { left, top };
 }
 
@@ -388,33 +424,59 @@ export function LibraryCard({
   const cardRef = useRef<HTMLElement>(null);
   const menuTriggerRef = useRef<HTMLButtonElement>(null);
   const [menuOpen, setMenuOpen] = useState(false);
-  const [menuAnchor, setMenuAnchor] = useState<LibraryMenuPosition>({ left: 12, top: 12 });
+  const [contextAnchor, setContextAnchor] = useState<LibraryContextAnchor | null>(null);
+  const [failedCoverUrl, setFailedCoverUrl] = useState<string | null>(null);
   const [pendingAction, setPendingAction] = useState<LibraryAction>();
   const [actionNotice, setActionNotice] = useState<string>();
   const [actionError, setActionError] = useState<string>();
 
   const { menuRef, position: menuPosition } = usePopoverPosition({
     open: menuOpen && canOpenMenu,
-    repositionKey: `${menuAnchor.left},${menuAnchor.top}`,
-    onClose: () => setMenuOpen(false),
+    repositionKey: contextAnchor
+      ? `ctx:${contextAnchor.fallback.left},${contextAnchor.fallback.top}`
+      : "trigger",
+    onClose: (reason) => {
+      setMenuOpen(false);
+      setContextAnchor(null);
+      if (reason === "escape") {
+        menuTriggerRef.current?.focus();
+      }
+    },
     isInside: (target) => Boolean(cardRef.current?.contains(target)),
     closeOnResize: true,
     closeOnContextMenu: true,
     fallbackMenuSize: { width: 240, height: 160 },
-    getPosition: (menu, viewport) => positionLibraryActionMenu(menuAnchor, menu, viewport),
+    getPosition: (menu, viewport) => {
+      if (contextAnchor) {
+        const cardRect = cardRef.current?.getBoundingClientRect();
+        const point = cardRect
+          ? { left: cardRect.left + contextAnchor.offsetX, top: cardRect.top + contextAnchor.offsetY }
+          : contextAnchor.fallback;
+        return positionLibraryActionMenu(point, menu, viewport);
+      }
+      const triggerRect = menuTriggerRef.current?.getBoundingClientRect();
+      return triggerRect
+        ? positionLibraryActionMenuForTrigger(triggerRect, menu, viewport)
+        : { left: 12, top: 12 };
+    },
   });
 
-  function openMenu(point: LibraryMenuPosition) {
+  function openContextMenu(event: MouseEvent<HTMLElement>) {
     setActionError(undefined);
     setActionNotice(undefined);
-    setMenuAnchor(point);
+    const cardRect = cardRef.current?.getBoundingClientRect();
+    setContextAnchor({
+      offsetX: cardRect ? event.clientX - cardRect.left : event.clientX,
+      offsetY: cardRect ? event.clientY - cardRect.top : event.clientY,
+      fallback: { left: event.clientX, top: event.clientY },
+    });
     setMenuOpen(true);
   }
 
   function handleContextMenu(event: MouseEvent<HTMLElement>) {
     if (!canOpenMenu) return;
     event.preventDefault();
-    openMenu({ left: event.clientX, top: event.clientY });
+    openContextMenu(event);
   }
 
   function handleTriggerClick(event: MouseEvent<HTMLButtonElement>) {
@@ -423,10 +485,13 @@ export function LibraryCard({
     if (!canOpenMenu) return;
     if (menuOpen) {
       setMenuOpen(false);
+      setContextAnchor(null);
       return;
     }
-    const rect = menuTriggerRef.current?.getBoundingClientRect();
-    openMenu({ left: rect?.right ?? event.clientX, top: rect?.bottom ?? event.clientY });
+    setActionError(undefined);
+    setActionNotice(undefined);
+    setContextAnchor(null);
+    setMenuOpen(true);
   }
 
   async function runAction(action: LibraryAction) {
@@ -453,7 +518,10 @@ export function LibraryCard({
     }
   }
 
-  const hasCoverMosaic = !library.coverImageUrl && (isSystemCollection || (isGallery && Boolean(coverItems?.length)));
+  const coverImageUrl = library.coverImageUrl && failedCoverUrl !== library.coverImageUrl
+    ? library.coverImageUrl
+    : undefined;
+  const hasCoverMosaic = !coverImageUrl && (isSystemCollection || (isGallery && Boolean(coverItems?.length)));
   const kindBadgeLabel = libraryKindBadgeLabel(library, isSystemCollection);
   const mosaicMeta = libraryMosaicMeta(library, isSystemCollection);
 
@@ -470,8 +538,15 @@ export function LibraryCard({
       <div className="lux-library-card-cover-shell">
         <Link className={isGallery ? "lux-library-card-cover-link" : "lux-library-card-cover-link lux-library-card-copy-link"} to={`/libraries/${library.id}`} onMouseEnter={isSystemCollection ? undefined : onPrefetch} onFocus={isSystemCollection ? undefined : onPrefetch}>
           <span className="lux-library-card-cover">
-            {library.coverImageUrl ? (
-              <img className="lux-library-cover lux-library-cover-full" src={library.coverImageUrl} alt="" loading="lazy" decoding="async" />
+            {coverImageUrl ? (
+              <img
+                className="lux-library-cover lux-library-cover-full"
+                src={coverImageUrl}
+                alt=""
+                loading="lazy"
+                decoding="async"
+                onError={() => setFailedCoverUrl(coverImageUrl)}
+              />
             ) : hasCoverMosaic ? (
               <LibraryPosterMosaicCover
                 items={coverItems ?? []}
@@ -537,7 +612,11 @@ export function LibraryCard({
           } as CSSProperties}
         >
           <div className="lux-library-action-menu-heading">
-            {library.coverImageUrl ? <img src={library.coverImageUrl} alt="" /> : <span aria-hidden="true"><Database size={16} /></span>}
+            {coverImageUrl ? (
+              <img src={coverImageUrl} alt="" onError={() => setFailedCoverUrl(coverImageUrl)} />
+            ) : (
+              <span aria-hidden="true"><Database size={16} /></span>
+            )}
             <strong>{library.name}</strong>
           </div>
           <button type="button" role="menuitem" data-library-action="reidentify" disabled={Boolean(pendingAction)} onClick={() => void runAction("reidentify")}>
@@ -575,13 +654,14 @@ function LibraryPosterMosaicCover({
   showTitle?: boolean;
 }) {
   const { enabled } = useImageVariants();
+  const [failedPosters, setFailedPosters] = useState<ReadonlySet<string>>(() => new Set());
   const posterItems = [
     ...items.filter((item) => item.posterItemId === item.id),
     ...items.filter((item) => item.posterItemId !== item.id),
   ];
   const posters = posterItems
     .map((item) => ({ id: item.id, src: imageUrl(item, "poster", enabled ? 360 : undefined) }))
-    .filter((poster): poster is { id: string; src: string } => Boolean(poster.src))
+    .filter((poster): poster is { id: string; src: string } => typeof poster.src === "string" && poster.src.length > 0 && !failedPosters.has(poster.src))
     .slice(0, 5);
 
   return (
@@ -601,6 +681,14 @@ function LibraryPosterMosaicCover({
             alt=""
             loading="lazy"
             decoding="async"
+            onError={() => {
+              setFailedPosters((current) => {
+                if (current.has(poster.src)) return current;
+                const next = new Set(current);
+                next.add(poster.src);
+                return next;
+              });
+            }}
           />
         )) : showFallbackCards ? Array.from({ length: 5 }, (_, index) => (
           <span key={index} className={`lux-global-collection-library-poster is-${index} is-fallback`} />

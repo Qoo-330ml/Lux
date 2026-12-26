@@ -1,10 +1,20 @@
-const RECENT_SEARCHES_KEY = "lux.search.recent.v1";
+import {
+  clearStoredRecentSearches,
+  recentSearchesStorageKey,
+} from "../../lib/api/session";
+
 const MAX_RECENT_SEARCHES = 8;
 
-export function loadRecentSearches(): string[] {
-  if (typeof window === "undefined") return [];
+function normalizedUserId(userId?: string | null): string | null {
+  const trimmed = userId?.trim();
+  return trimmed ? trimmed : null;
+}
+
+export function loadRecentSearches(userId?: string | null): string[] {
+  const scopedUser = normalizedUserId(userId);
+  if (!scopedUser || typeof window === "undefined") return [];
   try {
-    const raw = window.localStorage.getItem(RECENT_SEARCHES_KEY);
+    const raw = window.localStorage.getItem(recentSearchesStorageKey(scopedUser));
     if (!raw) return [];
     const parsed: unknown = JSON.parse(raw);
     if (!Array.isArray(parsed)) return [];
@@ -16,14 +26,16 @@ export function loadRecentSearches(): string[] {
   }
 }
 
-function persistRecentSearches(terms: string[]): string[] {
+function persistRecentSearches(terms: string[], userId?: string | null): string[] {
   const next = terms.slice(0, MAX_RECENT_SEARCHES);
-  if (typeof window !== "undefined") {
+  const scopedUser = normalizedUserId(userId);
+  if (scopedUser && typeof window !== "undefined") {
     try {
+      const storageKey = recentSearchesStorageKey(scopedUser);
       if (next.length) {
-        window.localStorage.setItem(RECENT_SEARCHES_KEY, JSON.stringify(next));
+        window.localStorage.setItem(storageKey, JSON.stringify(next));
       } else {
-        window.localStorage.removeItem(RECENT_SEARCHES_KEY);
+        window.localStorage.removeItem(storageKey);
       }
     } catch {
       // Storage may be unavailable in private browsing or restricted contexts.
@@ -32,16 +44,26 @@ function persistRecentSearches(terms: string[]): string[] {
   return next;
 }
 
-export function addRecentSearch(current: string[], term: string): string[] {
+export function addRecentSearch(current: string[], term: string, userId?: string | null): string[] {
   const trimmed = term.trim();
   if (!trimmed) return current;
-  return persistRecentSearches([trimmed, ...current.filter((entry) => entry !== trimmed)]);
+  return persistRecentSearches([trimmed, ...current.filter((entry) => entry !== trimmed)], userId);
 }
 
-export function removeRecentSearch(current: string[], term: string): string[] {
-  return persistRecentSearches(current.filter((entry) => entry !== term));
+export function recordRecentSearch(term: string, userId?: string | null): string[] {
+  const trimmed = term.trim();
+  if (!trimmed) return loadRecentSearches(userId);
+  return addRecentSearch(loadRecentSearches(userId), trimmed, userId);
 }
 
-export function clearRecentSearches(): string[] {
-  return persistRecentSearches([]);
+export function removeRecentSearch(current: string[], term: string, userId?: string | null): string[] {
+  return persistRecentSearches(current.filter((entry) => entry !== term), userId);
+}
+
+export function clearRecentSearches(userId?: string | null): string[] {
+  const scopedUser = normalizedUserId(userId);
+  if (scopedUser) {
+    clearStoredRecentSearches(scopedUser);
+  }
+  return [];
 }

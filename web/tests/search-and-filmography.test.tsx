@@ -6,8 +6,11 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { MemoryRouter, Route, Routes } from "react-router-dom";
 import { PersonDetailPage } from "../src/features/detail/PersonDetailPage";
-import { SearchPage } from "../src/features/search/SearchPage";
-import { api } from "../src/lib/api/client";
+import { isValidPeopleSearchQuery, SearchPage } from "../src/features/search/SearchPage";
+import { addRecentSearch, loadRecentSearches } from "../src/features/search/recent-searches";
+import { api, ApiError } from "../src/lib/api/client";
+import { queryKeys } from "../src/lib/api/query-keys";
+import { clearSessionCaches } from "../src/lib/api/session";
 
 (globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -327,5 +330,263 @@ describe("actor search and filmography", () => {
 
     expect(container?.textContent).toContain("演员甲第二部剧集");
     expect(personItems).toHaveBeenNthCalledWith(2, "42", 2);
+  });
+
+  it("skips invalid people search queries like Fate/Zero, avoids overlaying media results, and keeps empty state working", async () => {
+    expect(isValidPeopleSearchQuery("Fate/Zero")).toBe(false);
+    expect(isValidPeopleSearchQuery("a\\b")).toBe(false);
+    expect(isValidPeopleSearchQuery("..")).toBe(false);
+    expect(isValidPeopleSearchQuery("诺兰")).toBe(true);
+
+    const searchPeople = vi.spyOn(api, "searchPeople").mockResolvedValue({ items: [], total: 0, page: 1, pageSize: 12 });
+    const search = vi.spyOn(api, "search")
+      .mockResolvedValueOnce({
+        items: [{ id: "anime-1", title: "Fate/Zero", itemType: "SERIES" }],
+        total: 1,
+        page: 1,
+        pageSize: 24,
+      })
+      .mockResolvedValueOnce({
+        items: [],
+        total: 0,
+        page: 1,
+        pageSize: 24,
+      });
+
+    root = createRoot(container!);
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+
+    await act(async () => {
+      root?.render(
+        <QueryClientProvider client={queryClient}>
+          <MemoryRouter initialEntries={["/search?q=Fate/Zero"]}>
+            <Routes><Route path="search" element={<SearchPage />} /></Routes>
+          </MemoryRouter>
+        </QueryClientProvider>,
+      );
+    });
+    await flushReact();
+    await flushReact();
+
+    expect(search).toHaveBeenCalledWith("Fate/Zero", 1);
+    expect(searchPeople).not.toHaveBeenCalled();
+    expect(container?.querySelector(".lux-search-skeleton")).toBeNull();
+    expect(container?.querySelector(".lux-error-copy")).toBeNull();
+    expect(container?.textContent).toContain("Fate/Zero");
+
+    // Empty media results for a slash query still render the empty panel.
+    await act(async () => {
+      root?.render(
+        <QueryClientProvider key="missing" client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}>
+          <MemoryRouter key="missing" initialEntries={["/search?q=Missing/Title"]}>
+            <Routes><Route path="search" element={<SearchPage />} /></Routes>
+          </MemoryRouter>
+        </QueryClientProvider>,
+      );
+    });
+    await flushReact();
+    await flushReact();
+    expect(searchPeople).not.toHaveBeenCalled();
+    expect(container?.querySelector(".lux-search-empty-panel")?.textContent)
+      .toContain("没有找到与“Missing/Title”相关的内容");
+
+    // Defense-in-depth: a 400 from people search does not render an error banner or block empty state.
+    searchPeople.mockRejectedValueOnce(new ApiError("人物搜索关键词无效", { status: 400 }));
+    search.mockResolvedValueOnce({ items: [], total: 0, page: 1, pageSize: 24 });
+    await act(async () => {
+      root?.render(
+        <QueryClientProvider key="bad-people" client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}>
+          <MemoryRouter key="bad-people" initialEntries={["/search?q=普通词"]}>
+            <Routes><Route path="search" element={<SearchPage />} /></Routes>
+          </MemoryRouter>
+        </QueryClientProvider>,
+      );
+    });
+    await flushReact();
+    await flushReact();
+    expect(container?.querySelector(".lux-error-copy")).toBeNull();
+    expect(container?.querySelector(".lux-search-empty-panel")).not.toBeNull();
+
+    // Media results must not be overlaid with skeleton while people search is still pending.
+    search.mockResolvedValueOnce({
+      items: [{ id: "m-fast", title: "快速命中的影片", itemType: "MOVIE" }],
+      total: 1,
+      page: 1,
+      pageSize: 24,
+    });
+    searchPeople.mockImplementationOnce(() => new Promise(() => {}));
+    await act(async () => {
+      root?.render(
+        <QueryClientProvider key="slow-people" client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}>
+          <MemoryRouter key="slow-people" initialEntries={["/search?q=快速命中"]}>
+            <Routes><Route path="search" element={<SearchPage />} /></Routes>
+          </MemoryRouter>
+        </QueryClientProvider>,
+      );
+    });
+    await flushReact();
+    await flushReact();
+    expect(container?.textContent).toContain("快速命中的影片");
+    expect(container?.querySelector(".lux-search-skeleton")).toBeNull();
+  });
+
+  it("paginates people results, deduplicates offset media pages, shows accurate multi-page stats, and places load-more errors next to the button", async () => {
+    const searchPeople = vi.spyOn(api, "searchPeople").mockImplementation(async (_q, page = 1) => {
+      if (page === 1) {
+        return {
+          items: Array.from({ length: 12 }, (_, idx) => ({
+            id: `p-${idx + 1}`,
+            name: `演员 ${idx + 1}`,
+            imageUrl: idx === 0 ? "/api/v1/people/tmdb/1/image" : undefined,
+          })),
+          total: 14,
+          page: 1,
+          pageSize: 12,
+          hasNext: true,
+        };
+      }
+      return {
+        items: [
+          { id: "p-12", name: "演员 12" },
+          { id: "p-13", name: "演员 13" },
+          { id: "p-14", name: "演员 14" },
+        ],
+        total: 14,
+        page: 2,
+        pageSize: 12,
+        hasNext: false,
+      };
+    });
+
+    let mediaPage2Attempts = 0;
+    vi.spyOn(api, "search").mockImplementation(async (_q, page = 1) => {
+      if (page === 1) {
+        return {
+          items: [
+            { id: "m-1", title: "电影一", itemType: "MOVIE" },
+            { id: "s-1", title: "剧集一", itemType: "SERIES" },
+          ],
+          total: 4,
+          page: 1,
+          pageSize: 2,
+          hasNext: true,
+        };
+      }
+      mediaPage2Attempts += 1;
+      if (mediaPage2Attempts === 1) throw new Error("分页请求超时");
+      return {
+        items: [
+          { id: "s-1", title: "剧集一", itemType: "SERIES" },
+          { id: "m-2", title: "电影二", itemType: "MOVIE" },
+        ],
+        total: 4,
+        page: 2,
+        pageSize: 2,
+        hasNext: false,
+      };
+    });
+
+    root = createRoot(container!);
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    await act(async () => {
+      root?.render(
+        <QueryClientProvider client={queryClient}>
+          <MemoryRouter initialEntries={["/search?q=演员"]}>
+            <Routes><Route path="search" element={<SearchPage />} /></Routes>
+          </MemoryRouter>
+        </QueryClientProvider>,
+      );
+    });
+    await flushReact();
+    await flushReact();
+
+    // Person avatar onError degrades cleanly to UserRound SVG placeholder.
+    const avatarImg = container?.querySelector<HTMLImageElement>(".lux-person-search-avatar img")!;
+    expect(avatarImg).not.toBeNull();
+    act(() => avatarImg.dispatchEvent(new Event("error")));
+    expect(container?.querySelector(".lux-person-search-avatar img")).toBeNull();
+    expect(container?.querySelector(".lux-person-search-avatar svg")).not.toBeNull();
+
+    // Multi-page category stats show 1+ on media category pills when more media pages remain.
+    const pills = [...(container?.querySelectorAll<HTMLButtonElement>(".lux-search-filter-pill") ?? [])];
+    expect(pills.find((p) => p.textContent?.includes("电影"))?.textContent).toContain("1+");
+    expect(container?.querySelector("section[aria-labelledby='people-search-heading']")?.textContent).toContain("已加载 12 / 14 位");
+
+    // Load page 2 of people beyond the 12-item cap (deduplicating p-12).
+    const loadMorePeopleBtn = container?.querySelector<HTMLButtonElement>("[data-search-load-more-people]")!;
+    expect(loadMorePeopleBtn).not.toBeNull();
+    await act(async () => loadMorePeopleBtn.click());
+    await flushReact();
+    await flushReact();
+    expect(searchPeople).toHaveBeenCalledWith("演员", 2);
+    expect(container?.querySelectorAll(".lux-person-search-card")).toHaveLength(14);
+
+    // Triggering media load-more error places alert inside .lux-load-more-row right next to the button.
+    const loadMoreMediaBtn = container?.querySelector<HTMLButtonElement>("[data-search-load-more-media]")!;
+    await act(async () => loadMoreMediaBtn.click());
+    await flushReact();
+    await flushReact();
+    const mediaLoadMoreRow = container?.querySelector("section[aria-labelledby='media-search-heading'] .lux-load-more-row");
+    expect(mediaLoadMoreRow?.querySelector('[role="alert"]')?.textContent).toContain("分页请求超时");
+    expect(mediaLoadMoreRow?.querySelector("[data-search-load-more-media]")?.textContent).toContain("重试加载更多");
+
+    // Retrying succeeds and deduplicates overlapping s-1.
+    await act(async () => mediaLoadMoreRow?.querySelector<HTMLButtonElement>("[data-search-load-more-media]")?.click());
+    await flushReact();
+    await flushReact();
+    const mediaTitles = [...(container?.querySelectorAll(".lux-media-copy strong") ?? [])].map((el) => el.textContent);
+    expect(mediaTitles).toEqual(["电影一", "剧集一", "电影二"]);
+
+    // Switching category tabs resets/remounts LibraryGrid so scrollMargin recalculates without people section.
+    const gridBefore = container?.querySelector(".lux-library-virtual-grid");
+    const movieTab = [...(container?.querySelectorAll<HTMLButtonElement>(".lux-search-filter-pill") ?? [])]
+      .find((btn) => btn.textContent?.includes("电影"));
+    await act(async () => movieTab?.click());
+    const gridAfter = container?.querySelector(".lux-library-virtual-grid");
+    expect(gridAfter).not.toBeNull();
+    expect(gridAfter).not.toBe(gridBefore);
+    expect([...(container?.querySelectorAll(".lux-media-copy strong") ?? [])].map((el) => el.textContent))
+      .toEqual(["电影一", "电影二"]);
+  });
+
+  it("isolates recent searches per userId and clears them on logout", async () => {
+    addRecentSearch([], "用户甲的搜索", "user-a");
+    addRecentSearch([], "用户乙的搜索", "user-b");
+    expect(loadRecentSearches("user-a")).toEqual(["用户甲的搜索"]);
+    expect(loadRecentSearches("user-b")).toEqual(["用户乙的搜索"]);
+    expect(loadRecentSearches(undefined)).toEqual([]);
+
+    // No-user calls must not persist into localStorage.
+    const keysBefore = Object.keys(window.localStorage).sort();
+    addRecentSearch([], "匿名搜索", undefined);
+    expect(Object.keys(window.localStorage).sort()).toEqual(keysBefore);
+
+    // SearchPage reads user-a's recent searches from queryKeys.me.
+    vi.spyOn(api, "libraries").mockResolvedValue({ libraries: [] });
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    queryClient.setQueryData(queryKeys.me, { user: { id: "user-a", usernameNormalized: "a" } });
+    root = createRoot(container!);
+    await act(async () => {
+      root?.render(
+        <QueryClientProvider client={queryClient}>
+          <MemoryRouter initialEntries={["/search"]}>
+            <Routes><Route path="search" element={<SearchPage />} /></Routes>
+          </MemoryRouter>
+        </QueryClientProvider>,
+      );
+    });
+    await flushReact();
+    expect(container?.textContent).toContain("用户甲的搜索");
+    expect(container?.textContent).not.toContain("用户乙的搜索");
+
+    // Session clear wipes user-a's stored recent searches while keeping user-b isolated.
+    clearSessionCaches(queryClient, { broadcast: false });
+    expect(loadRecentSearches("user-a")).toEqual([]);
+    expect(loadRecentSearches("user-b")).toEqual(["用户乙的搜索"]);
+
+    // Direct api.logout clears remaining stored recent searches.
+    vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(new Response(null, { status: 204 }));
+    await api.logout();
+    expect(loadRecentSearches("user-b")).toEqual([]);
   });
 });

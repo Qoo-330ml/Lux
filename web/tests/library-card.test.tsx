@@ -5,7 +5,7 @@ import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { MemoryRouter } from "react-router-dom";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { LibraryCard } from "../src/features/home/media";
+import { LibraryCard, positionLibraryActionMenu, positionLibraryActionMenuForTrigger } from "../src/features/home/media";
 import { api } from "../src/lib/api/client";
 import { queryKeys } from "../src/lib/api/query-keys";
 import { GLOBAL_COLLECTION_LIBRARY_ID } from "../src/lib/api/types";
@@ -282,5 +282,116 @@ describe("LibraryCard", () => {
     });
     expect(scan).toHaveBeenCalledWith("library-1");
     expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: queryKeys.adminTaskActivity });
+  });
+
+  it("right-aligns trigger menus beneath the button, tracks scroll dynamically, and clamps inside viewport", async () => {
+    expect(positionLibraryActionMenuForTrigger(
+      { top: 100, bottom: 144, left: 260, right: 304 },
+      { width: 240, height: 160 },
+      { width: 1200, height: 800 },
+    )).toEqual({ left: 64, top: 152 });
+
+    // Clamps to viewport top when trigger scrolls above the top edge instead of producing negative top.
+    expect(positionLibraryActionMenuForTrigger(
+      { top: -120, bottom: -76, left: 260, right: 304 },
+      { width: 240, height: 160 },
+      { width: 1200, height: 800 },
+    )).toEqual({ left: 64, top: 12 });
+
+    expect(positionLibraryActionMenu(
+      { left: 200, top: -90 },
+      { width: 240, height: 160 },
+      { width: 1200, height: 800 },
+    )).toEqual({ left: 200, top: 12 });
+
+    Object.defineProperty(window, "innerWidth", { configurable: true, value: 1200 });
+    Object.defineProperty(window, "innerHeight", { configurable: true, value: 800 });
+
+    let triggerTop = 180;
+    const origRect = HTMLElement.prototype.getBoundingClientRect;
+    vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (this: HTMLElement) {
+      if (this.classList.contains("lux-library-card-menu-trigger")) {
+        return {
+          left: 260,
+          right: 304,
+          top: triggerTop,
+          bottom: triggerTop + 44,
+          width: 44,
+          height: 44,
+          x: 260,
+          y: triggerTop,
+          toJSON: () => ({}),
+        } as DOMRect;
+      }
+      if (this.classList.contains("lux-library-action-menu")) {
+        return {
+          left: 0,
+          right: 240,
+          top: 0,
+          bottom: 160,
+          width: 240,
+          height: 160,
+          x: 0,
+          y: 0,
+          toJSON: () => ({}),
+        } as DOMRect;
+      }
+      return origRect.call(this);
+    });
+
+    container = document.createElement("div");
+    document.body.append(container);
+    root = createRoot(container);
+
+    act(() => {
+      root.render(
+        <MemoryRouter>
+          <LibraryCard library={{ id: "library-1", name: "电影", kind: "MOVIE" }} />
+        </MemoryRouter>,
+      );
+    });
+
+    await act(async () => {
+      container.querySelector<HTMLButtonElement>(".lux-library-card-menu-trigger")?.click();
+    });
+    const menu = document.body.querySelector<HTMLElement>("[role=menu]");
+    expect(menu?.style.getPropertyValue("--lux-menu-left")).toBe("64px");
+    expect(menu?.style.getPropertyValue("--lux-menu-top")).toBe("232px");
+
+    // Scrolling updates the menu position live from the trigger instead of remaining detached.
+    triggerTop = 300;
+    await act(async () => {
+      window.dispatchEvent(new Event("scroll"));
+    });
+    expect(menu?.style.getPropertyValue("--lux-menu-top")).toBe("352px");
+  });
+
+  it("falls back cleanly when a library cover image fails to load and recovers on URL change", () => {
+    container = document.createElement("div");
+    document.body.append(container);
+    root = createRoot(container);
+
+    const renderCard = (coverImageUrl: string) => {
+      act(() => {
+        root.render(
+          <MemoryRouter>
+            <LibraryCard library={{ id: "library-1", name: "电影", kind: "MOVIE", coverImageUrl }} />
+          </MemoryRouter>,
+        );
+      });
+    };
+
+    renderCard("/covers/broken.jpg");
+    const coverImg = container.querySelector<HTMLImageElement>(".lux-library-cover")!;
+    expect(coverImg).not.toBeNull();
+
+    act(() => {
+      coverImg.dispatchEvent(new Event("error"));
+    });
+    expect(container.querySelector(".lux-library-cover")).toBeNull();
+    expect(container.querySelector(".lux-library-tile-glow")).not.toBeNull();
+
+    renderCard("/covers/fresh.jpg");
+    expect(container.querySelector<HTMLImageElement>(".lux-library-cover")?.getAttribute("src")).toBe("/covers/fresh.jpg");
   });
 });

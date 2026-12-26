@@ -162,7 +162,7 @@ describe("HeroCarousel seam-wipe interaction", () => {
     expect(incoming?.style.clipPath).toBe("inset(0 0 0 75.00%)");
     expect(parseFloat(hero.querySelector<HTMLElement>(".lux-hero-seam-divider")?.style.left ?? "")).toBeCloseTo(75, 2);
 
-    // Live tint blend reported with progress 0.25 and dragging=true
+    // Live tint blend reported via onTintBlendChange without clobbering base onTintChange.
     const latestBlend = onTintBlendChange.mock.calls.at(-1)?.[0];
     expect(latestBlend).toEqual({
       from: tint1,
@@ -170,13 +170,14 @@ describe("HeroCarousel seam-wipe interaction", () => {
       progress: 0.25,
       dragging: true,
     });
-    const latestTint = onTintChange.mock.calls.at(-1)?.[0];
-    expect(latestTint?.r).toBeCloseTo(0.7, 3);
-    expect(latestTint?.b).toBeCloseTo(0.3, 3);
+    expect(onTintChange.mock.calls.at(-1)?.[0]).toEqual(tint1);
 
     act(() => {
       dispatchPointer(hero, "pointerup", { clientX: 350, clientY: 224 });
     });
+
+    expect(onTintBlendChange.mock.calls.at(-1)?.[0]).toBeUndefined();
+    expect(onTintChange.mock.calls.at(-1)?.[0]).toEqual(tint2);
 
     expect(hero.classList.contains("is-dragging")).toBe(false);
     expect(hero.querySelector(".lux-hero-backdrop-incoming")).toBeNull();
@@ -356,5 +357,98 @@ describe("HeroCarousel seam-wipe interaction", () => {
       link.click();
     });
     expect(container!.querySelector('[data-testid="hero-detail"]')?.textContent).toBe("detail");
+  });
+
+  it("preserves base heroTint when a drag is cancelled and clears the blend override", () => {
+    const tint1: LuxRgb = { r: 0.9, g: 0.2, b: 0.1 };
+    const tint2: LuxRgb = { r: 0.1, g: 0.6, b: 0.9 };
+    rememberPosterTint("/api/v1/items/movie-1/images/fanart?tag=f1", tint1);
+    rememberPosterTint("/api/v1/items/movie-2/images/fanart?tag=f2", tint2);
+
+    const onTintChange = vi.fn<(tint: LuxRgb | undefined) => void>();
+    const onTintBlendChange = vi.fn<(blend: HeroTintBlend | undefined) => void>();
+
+    act(() => {
+      root?.render(
+        <MemoryRouter>
+          <HeroCarousel
+            items={slides}
+            isLoading={false}
+            showEmptyState={false}
+            onTintChange={onTintChange}
+            onTintBlendChange={onTintBlendChange}
+          />
+        </MemoryRouter>,
+      );
+    });
+
+    const hero = container!.querySelector<HTMLElement>(".lux-hero")!;
+    onTintChange.mockClear();
+
+    act(() => {
+      dispatchPointer(hero, "pointerdown", { clientX: 500, clientY: 200 });
+      dispatchPointer(hero, "pointermove", { clientX: 470, clientY: 202 });
+    });
+    expect(onTintBlendChange.mock.calls.at(-1)?.[0]).toMatchObject({
+      from: tint1,
+      to: tint2,
+      dragging: true,
+    });
+    // Base tint callback must never be overwritten mid-drag.
+    expect(onTintChange).not.toHaveBeenCalled();
+
+    act(() => {
+      dispatchPointer(hero, "pointercancel", { clientX: 470, clientY: 202 });
+    });
+    expect(onTintBlendChange.mock.calls.at(-1)?.[0]).toBeUndefined();
+    expect(onTintChange).not.toHaveBeenCalled();
+  });
+
+  it("ignores stale backdrop load events with mismatched currentSrc and falls back cleanly on backdrop error", () => {
+    const onTintChange = vi.fn<(tint: LuxRgb | undefined) => void>();
+
+    act(() => {
+      root?.render(
+        <MemoryRouter>
+          <HeroCarousel
+            items={slides}
+            isLoading={false}
+            showEmptyState={false}
+            onTintChange={onTintChange}
+          />
+        </MemoryRouter>,
+      );
+    });
+
+    const hero = container!.querySelector<HTMLElement>(".lux-hero")!;
+    const backdrop = hero.querySelector<HTMLImageElement>(".lux-hero-backdrop")!;
+    expect(backdrop.getAttribute("src")).toBe("/api/v1/items/movie-1/images/fanart?tag=f1");
+
+    // Simulate a stale element whose currentSrc still points at a different image URL.
+    Object.defineProperty(backdrop, "complete", { configurable: true, value: true });
+    Object.defineProperty(backdrop, "naturalWidth", { configurable: true, value: 640 });
+    Object.defineProperty(backdrop, "naturalHeight", { configurable: true, value: 360 });
+    Object.defineProperty(backdrop, "currentSrc", {
+      configurable: true,
+      value: `${window.location.origin}/api/v1/items/movie-old/images/fanart?tag=old`,
+    });
+    const drawImage = vi.fn();
+    vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue({
+      drawImage,
+      getImageData: () => ({ data: new Uint8ClampedArray(32 * 32 * 4).fill(200) }),
+    } as unknown as CanvasRenderingContext2D);
+
+    act(() => {
+      backdrop.dispatchEvent(new Event("load"));
+    });
+    expect(drawImage).not.toHaveBeenCalled();
+
+    // Triggering onError replaces the broken <img> with the clean empty backdrop and clears tint.
+    act(() => {
+      backdrop.dispatchEvent(new Event("error"));
+    });
+    expect(hero.querySelector("img.lux-hero-backdrop")).toBeNull();
+    expect(hero.querySelector(".lux-hero-backdrop-empty")).not.toBeNull();
+    expect(onTintChange.mock.calls.at(-1)?.[0]).toBeUndefined();
   });
 });

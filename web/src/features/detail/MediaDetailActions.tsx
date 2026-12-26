@@ -73,12 +73,6 @@ export function MediaDetailActions({ item, pendingReview, children }: {
     refetchInterval,
     refetchIntervalInBackground: false,
   });
-  const pendingItemsQueryKey = queryKeys.library(item.libraryId ?? "", 1, undefined, "Name", "Ascending", "PENDING", 100);
-  const pendingItems = useQuery({
-    queryKey: pendingItemsQueryKey,
-    queryFn: () => api.libraryItems(item.libraryId ?? "", 1, undefined, { metadataStatus: "PENDING", pageSize: 100 }),
-    enabled: pendingReview && Boolean(item.libraryId),
-  });
   const session = useQuery({
     queryKey: queryKeys.me,
     queryFn: () => api.me(),
@@ -86,9 +80,16 @@ export function MediaDetailActions({ item, pendingReview, children }: {
     staleTime: 5 * 60 * 1000,
   });
   const currentUser = session.data?.user;
-  const canManageMedia = currentUser ? currentUser.canManageServer === true : true;
-  const canDownloadMedia = currentUser ? currentUser.canDownload !== false : true;
-  const canManageMerges = currentUser?.canManageServer === true
+  const canManageMedia = Boolean(currentUser?.canManageServer);
+  const canDownloadMedia = Boolean(currentUser && currentUser.canDownload !== false);
+  const canManagePendingReview = canManageMedia && pendingReview;
+  const pendingItemsQueryKey = queryKeys.library(item.libraryId ?? "", 1, undefined, "Name", "Ascending", "PENDING", 100);
+  const pendingItems = useQuery({
+    queryKey: pendingItemsQueryKey,
+    queryFn: () => api.libraryItems(item.libraryId ?? "", 1, undefined, { metadataStatus: "PENDING", pageSize: 100 }),
+    enabled: canManagePendingReview && Boolean(item.libraryId),
+  });
+  const canManageMerges = canManageMedia
     && MERGEABLE_ITEM_TYPES.has(item.itemType ?? "");
   const mergeRecords = useQuery({
     queryKey: queryKeys.adminItemMerges(item.id),
@@ -98,16 +99,18 @@ export function MediaDetailActions({ item, pendingReview, children }: {
   });
   const activeMergeCount = (mergeRecords.data?.records ?? []).filter((record) => record.undoneAt == null).length;
   const showMergeSourcesAction = canManageMerges && (activeMergeCount > 0 || mergeRecords.isError);
-  const metadataRefreshMode = useItemMetadataRefreshMode(item);
+  const metadataRefreshMode = useItemMetadataRefreshMode(item, canManageMedia);
   const [editor, setEditor] = useState<EditorKind>();
   const [deleteOpen, setDeleteOpen] = useState(false);
   const [error, setError] = useState<string>();
   const [notice, setNotice] = useState<string>();
   const [confirmingMetadata, setConfirmingMetadata] = useState(false);
   const [pendingPlaybackAction, setPendingPlaybackAction] = useState<"favorite" | "played">();
-  const pendingReviewItems = pendingItems.data?.items ?? [];
+  const pendingReviewItems = canManagePendingReview ? (pendingItems.data?.items ?? []) : [];
   const pendingIndex = pendingReviewItems.findIndex((entry) => entry.id === item.id);
-  const nextPendingItem = pendingReviewItems[pendingIndex >= 0 ? pendingIndex + 1 : 0];
+  const nextPendingItem = canManagePendingReview
+    ? pendingReviewItems[pendingIndex >= 0 ? pendingIndex + 1 : 0]
+    : undefined;
   const watchQuery = source ? new URLSearchParams({ sourceId: source.id }) : undefined;
   const defaultAudioStreamIndex = defaultStreamIndex(source, "AUDIO");
   if (
@@ -186,17 +189,27 @@ export function MediaDetailActions({ item, pendingReview, children }: {
   }
 
   async function updatePlaybackFlag(kind: "favorite" | "played") {
-    if (!playback.data || pendingPlaybackAction) return;
+    if (pendingPlaybackAction) return;
+    const currentFavorite = Boolean(playback.data?.isFavorite ?? item.userData?.isFavorite);
+    const currentPlayed = Boolean(playback.data?.isPlayed ?? item.userData?.isPlayed);
     setError(undefined);
     setNotice(undefined);
     setPendingPlaybackAction(kind);
     try {
       if (kind === "favorite") {
-        await api.setFavorite(item.id, !playback.data.isFavorite);
-        setNotice(playback.data.isFavorite ? "已移出收藏。" : "已加入收藏。");
+        const nextFavorite = !currentFavorite;
+        await api.setFavorite(item.id, nextFavorite);
+        queryClient.setQueryData<MediaItem>(queryKeys.item(item.id), (current) => (
+          current ? { ...current, userData: { ...current.userData, isFavorite: nextFavorite } } : current
+        ));
+        setNotice(nextFavorite ? "已加入收藏。" : "已移出收藏。");
       } else {
-        await api.setPlayed(item.id, !playback.data.isPlayed);
-        setNotice(playback.data.isPlayed ? "已取消已看标记。" : "已标记为已看。");
+        const nextPlayed = !currentPlayed;
+        await api.setPlayed(item.id, nextPlayed);
+        queryClient.setQueryData<MediaItem>(queryKeys.item(item.id), (current) => (
+          current ? { ...current, userData: { ...current.userData, isPlayed: nextPlayed } } : current
+        ));
+        setNotice(nextPlayed ? "已标记为已看。" : "已取消已看标记。");
       }
       await Promise.all([
         queryClient.invalidateQueries({ queryKey: queryKeys.playback(item.id) }),
@@ -231,8 +244,8 @@ export function MediaDetailActions({ item, pendingReview, children }: {
     updatePlaybackFlag,
   };
 
-  const favorite = Boolean(playback.data?.isFavorite);
-  const played = Boolean(playback.data?.isPlayed);
+  const favorite = Boolean(playback.data?.isFavorite ?? item.userData?.isFavorite);
+  const played = Boolean(playback.data?.isPlayed ?? item.userData?.isPlayed);
   const resumeTicks = playback.data?.positionTicks ?? item.userData?.positionTicks ?? 0;
   const hasResumeProgress = !played && resumeTicks > 0;
   const pending = pendingPlaybackAction !== undefined;
@@ -244,7 +257,7 @@ export function MediaDetailActions({ item, pendingReview, children }: {
     canDownloadMedia,
     sourceId,
     watchHref,
-    pendingReview,
+    pendingReview: canManagePendingReview,
     nextPendingItem,
     favorite,
     played,
@@ -270,7 +283,7 @@ export function MediaDetailActions({ item, pendingReview, children }: {
     canDownloadMedia,
     sourceId,
     watchHref,
-    pendingReview,
+    canManagePendingReview,
     nextPendingItem,
     favorite,
     played,
@@ -429,6 +442,7 @@ export const MediaDetailActionMenu = memo(function MediaDetailActionMenu({ class
 
 export const MediaDetailActionControls = memo(function MediaDetailActionControls() {
   const actions = useDetailActions();
+  const isEpisodeContainer = actions.item.itemType === "SERIES" || actions.item.itemType === "SEASON";
   const showDanmakuAction = actions.canManageMedia
     && (actions.item.itemType === "MOVIE" || actions.item.itemType === "EPISODE");
   return <>
@@ -437,7 +451,18 @@ export const MediaDetailActionControls = memo(function MediaDetailActionControls
         <Link className={luxButtonClass({ tone: "primary", size: "large" })} to={actions.watchHref}>
           <Play size={17} fill="currentColor" /> {actions.hasResumeProgress ? "继续播放" : "播放"}
         </Link>
-      ) : <MediaEpisodePlayButton item={actions.item} onNotice={actions.setNotice} />}
+      ) : isEpisodeContainer ? (
+        <MediaEpisodePlayButton item={actions.item} onNotice={actions.setNotice} />
+      ) : (
+        <LuxButton
+          tone="primary"
+          size="large"
+          type="button"
+          onClick={() => actions.setNotice("暂无可播放的媒体源。")}
+        >
+          <Play size={17} fill="currentColor" /> 播放
+        </LuxButton>
+      )}
       <LuxButton tone="glass" size="large" className="lux-detail-action-control" type="button" data-action="toggle-favorite" aria-pressed={actions.favorite} disabled={actions.pending} onClick={() => actions.updatePlaybackFlag("favorite")}>
         <span className="lux-detail-action-icon"><Heart size={17} fill={actions.favorite ? "currentColor" : "none"} /></span>
         <span className="lux-detail-action-label">{actions.favorite ? "已收藏" : "收藏"}</span>
@@ -456,7 +481,7 @@ export const MediaDetailActionControls = memo(function MediaDetailActionControls
         </LuxButton>
       ) : null}
       <MediaDetailActionMenu className="lux-detail-inline-menu" showLabel />
-      {actions.pendingReview && actions.nextPendingItem ? <Link className={luxButtonClass({ tone: "glass", size: "large", className: "lux-detail-next-pending" })} data-action="next-pending" to={`/items/${actions.nextPendingItem.id}?metadataStatus=pending`}>下一个待确认</Link> : null}
+      {actions.canManageMedia && actions.pendingReview && actions.nextPendingItem ? <Link className={luxButtonClass({ tone: "glass", size: "large", className: "lux-detail-next-pending" })} data-action="next-pending" to={`/items/${actions.nextPendingItem.id}?metadataStatus=pending`}>下一个待确认</Link> : null}
     </div>
     {actions.error ? <p className="lux-editor-error lux-detail-action-error" role="alert">{actions.error}</p> : null}
     {actions.notice ? <p className="lux-muted-copy lux-detail-action-error" role="status">{actions.notice}</p> : null}
