@@ -1,3 +1,5 @@
+use serde::ser::SerializeSeq;
+
 use super::*;
 
 const LUX_SEARCH_ITEM_TYPES: [&str; 3] = ["MOVIE", "SERIES", "VIDEO"];
@@ -55,7 +57,7 @@ pub(in super::super) async fn lux_search(
     WebUser(user): WebUser,
     Query(query): Query<LuxSearchQuery>,
     State(state): State<ReadyAppState>,
-) -> JsonResult {
+) -> ApiResult {
     let raw_query = query.q.as_deref().ok_or(StatusCode::BAD_REQUEST)?;
     let search_query = normalize_search_query(raw_query).ok_or(StatusCode::BAD_REQUEST)?;
     let like_query = normalize_search_like_query(raw_query).ok_or(StatusCode::BAD_REQUEST)?;
@@ -80,37 +82,128 @@ pub(in super::super) async fn lux_search(
             CatalogError::Storage(_) => StatusCode::SERVICE_UNAVAILABLE,
             CatalogError::LibraryNotFound | CatalogError::AccessDenied => StatusCode::FORBIDDEN,
         })?;
-    let body = lux_catalog_page_json_for_user(catalog, &user.id.to_string(), &page)
+    let response = lux_catalog_page_response_for_user(catalog, &user.id.to_string(), &page)
         .await
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-    Ok(Json(body))
+    Ok(response)
 }
 
-fn lux_catalog_item_value_with_projection_state(
-    item: &CatalogItem,
-    projection: crate::application::catalog::CatalogItemProjection,
-    user_state: Option<&crate::storage::StoredUserItemState>,
-    metadata_pending: bool,
-    local_metadata_pending: bool,
-) -> Value {
-    let mut value = match projection {
-        crate::application::catalog::CatalogItemProjection::Full => {
-            lux_catalog_item_json_with_user_state(item, user_state)
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct LuxHomeLibraryView<'a> {
+    cover_image_url: Option<String>,
+    id: crate::domain::ids::LibraryId,
+    kind: &'static str,
+    latest: LuxCatalogItemRefsListView<'a>,
+    name: &'a str,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct LuxHomeResponseView<'a> {
+    continue_watching: LuxCatalogItemsListView<'a>,
+    continue_watching_total: i64,
+    libraries: Vec<LuxHomeLibraryView<'a>>,
+    recently_added: LuxCatalogItemsListView<'a>,
+    recently_added_total: i64,
+    recommended: LuxCatalogItemsListView<'a>,
+}
+
+#[derive(Serialize)]
+struct LuxHomeCarouselItemView<'a> {
+    #[serde(flatten)]
+    item: LuxCatalogItemView<'a>,
+    genres: &'a [String],
+}
+
+struct LuxHomeCarouselItemsView<'a> {
+    items: &'a [CatalogItem],
+    projection_state: &'a LuxCatalogProjectionState,
+    nfo_by_id: &'a HashMap<String, LocalNfoDetails>,
+}
+
+impl Serialize for LuxHomeCarouselItemsView<'_> {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        let mut seq = serializer.serialize_seq(Some(self.items.len()))?;
+        for item in self.items {
+            let genres = self
+                .nfo_by_id
+                .get(&item.id)
+                .map(|details| details.genres.as_slice())
+                .unwrap_or(&[]);
+            let view = LuxHomeCarouselItemView {
+                item: LuxCatalogItemView::for_list(item, self.projection_state),
+                genres,
+            };
+            seq.serialize_element(&view)?;
         }
-        crate::application::catalog::CatalogItemProjection::Card => {
-            lux_catalog_card_json_with_user_state(item, user_state)
-        }
-    };
-    if let Value::Object(object) = &mut value {
-        object.insert("metadataPending".to_owned(), Value::Bool(metadata_pending));
-        object.insert(
-            "localMetadataPending".to_owned(),
-            Value::Bool(local_metadata_pending),
-        );
+        seq.end()
     }
-    value
 }
 
+#[derive(Serialize)]
+struct LuxHomeCarouselResponseView<'a> {
+    recommended: LuxHomeCarouselItemsView<'a>,
+}
+
+#[derive(Serialize)]
+#[serde(untagged)]
+enum LuxHomeLibraryLatestItemsView<'a> {
+    Regular(LuxCatalogItemRefsListView<'a>),
+    GlobalCollections(LuxGlobalCollectionCardsListView<'a>),
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct LuxHomeLibraryLatestGroupView<'a> {
+    items: LuxHomeLibraryLatestItemsView<'a>,
+    library_id: &'a str,
+}
+
+#[derive(Serialize)]
+struct LuxHomeLibraryLatestResponseView<'a> {
+    libraries: Vec<LuxHomeLibraryLatestGroupView<'a>>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct LuxLibraryLatestResponseView<'a> {
+    has_next: bool,
+    items: LuxCatalogItemsListView<'a>,
+    page: i64,
+    page_size: i64,
+    total: i64,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct LuxLibrarySummaryView {
+    cover_image_url: Option<String>,
+    id: String,
+    kind: &'static str,
+    name: String,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct LuxLibrariesResponseView {
+    libraries: Vec<LuxLibrarySummaryView>,
+    show_metadata_pending: bool,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct LuxGlobalCollectionPageView<'a> {
+    items: LuxGlobalCollectionCardsListView<'a>,
+    page: i64,
+    page_size: i64,
+    total: i64,
+}
+
+#[cfg(test)]
 async fn lux_catalog_item_values_by_id_from_refs(
     catalog: &CatalogService,
     user_id: &str,
@@ -120,33 +213,25 @@ async fn lux_catalog_item_values_by_id_from_refs(
     if items.is_empty() {
         return Ok(HashMap::new());
     }
-    let mut item_ids = Vec::with_capacity(items.len());
     let mut latest_by_id = HashMap::with_capacity(items.len());
     for &item in items {
-        if latest_by_id.insert(item.id.as_str(), item).is_none() {
-            item_ids.push(item.id.clone());
-        }
+        latest_by_id.insert(item.id.as_str(), item);
     }
-    let (states, pending_item_ids, local_metadata_pending_item_ids) = catalog
-        .load_user_item_projection_state(user_id, &item_ids)
-        .await?;
+    let projection_state =
+        load_lux_catalog_projection_state_for_refs(catalog, user_id, items).await?;
     Ok(latest_by_id
         .into_values()
         .map(|item| {
+            let view = LuxCatalogProjectedItemView::for_list(item, &projection_state, projection);
             (
                 item.id.clone(),
-                lux_catalog_item_value_with_projection_state(
-                    item,
-                    projection,
-                    states.get(&item.id),
-                    pending_item_ids.contains(&item.id),
-                    local_metadata_pending_item_ids.contains(&item.id),
-                ),
+                serde_json::to_value(view).unwrap_or(Value::Null),
             )
         })
         .collect())
 }
 
+#[cfg(test)]
 async fn lux_catalog_items_json_for_user_refs(
     catalog: &CatalogService,
     user_id: &str,
@@ -156,26 +241,13 @@ async fn lux_catalog_items_json_for_user_refs(
     if items.is_empty() {
         return Ok(Vec::new());
     }
-    let mut item_ids = Vec::with_capacity(items.len());
-    let mut seen = HashSet::with_capacity(items.len());
-    for &item in items {
-        if seen.insert(item.id.as_str()) {
-            item_ids.push(item.id.clone());
-        }
-    }
-    let (states, pending_item_ids, local_metadata_pending_item_ids) = catalog
-        .load_user_item_projection_state(user_id, &item_ids)
-        .await?;
+    let projection_state =
+        load_lux_catalog_projection_state_for_refs(catalog, user_id, items).await?;
     Ok(items
         .iter()
         .map(|item| {
-            lux_catalog_item_value_with_projection_state(
-                item,
-                projection,
-                states.get(&item.id),
-                pending_item_ids.contains(&item.id),
-                local_metadata_pending_item_ids.contains(&item.id),
-            )
+            let view = LuxCatalogProjectedItemView::for_list(item, &projection_state, projection);
+            serde_json::to_value(view).unwrap_or(Value::Null)
         })
         .collect())
 }
@@ -183,7 +255,7 @@ async fn lux_catalog_items_json_for_user_refs(
 pub(in super::super) async fn lux_home(
     WebUser(user): WebUser,
     State(state): State<ReadyAppState>,
-) -> JsonResult {
+) -> ApiResult {
     let home = state.home();
     let catalog = state.catalog();
     let access = state.access();
@@ -214,58 +286,59 @@ pub(in super::super) async fn lux_home(
         .chain(snapshot.recommended.iter())
         .chain(latest_item_refs.iter().copied())
         .collect::<Vec<_>>();
-    let user_values = lux_catalog_item_values_by_id_from_refs(
-        catalog,
-        &user_id,
-        &all_item_refs,
-        crate::application::catalog::CatalogItemProjection::Full,
-    )
-    .await
-    .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-    let continue_watching_items =
-        lux_catalog_items_from_values(&snapshot.continue_watching.items, &user_values);
-    let recently_added_items =
-        lux_catalog_items_from_values(&snapshot.recently_added.items, &user_values);
-    let recommended_items = lux_catalog_items_from_values(&snapshot.recommended, &user_values);
-    let mut latest_by_library = BTreeMap::<&str, Vec<Value>>::new();
+    let projection_state =
+        load_lux_catalog_projection_state_for_refs(catalog, &user_id, &all_item_refs)
+            .await
+            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    let mut latest_by_library = HashMap::<&str, Vec<&CatalogItem>>::new();
     for item in latest_item_refs {
-        if let Some(value) = user_values.get(&item.id) {
-            latest_by_library
-                .entry(item.library_id.as_str())
-                .or_default()
-                .push(value.clone());
-        }
+        latest_by_library
+            .entry(item.library_id.as_str())
+            .or_default()
+            .push(item);
     }
-    let mut visible = Vec::new();
+    let full = crate::application::catalog::CatalogItemProjection::Full;
+    let mut visible = Vec::with_capacity(snapshot.views.len());
     for view in &snapshot.views {
         let library_id = view.library.id.to_string();
         if !accessible_library_ids.contains(&library_id) {
             continue;
         }
-        visible.push(json!({
-            "id": view.library.id,
-            "name": view.library.name,
-            "kind": view.library.kind.as_str(),
-            "coverImageUrl": library_cover_url(&view.library),
-            "latest": latest_by_library
-                .remove(library_id.as_str())
-                .unwrap_or_default(),
-        }));
+        let latest = latest_by_library
+            .get(library_id.as_str())
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        visible.push(LuxHomeLibraryView {
+            cover_image_url: library_cover_url(&view.library),
+            id: view.library.id,
+            kind: view.library.kind.as_str(),
+            latest: LuxCatalogItemRefsListView::new(latest, &projection_state, full),
+            name: &view.library.name,
+        });
     }
-    Ok(Json(json!({
-        "continueWatching": continue_watching_items,
-        "continueWatchingTotal": snapshot.continue_watching.total,
-        "recentlyAdded": recently_added_items,
-        "recentlyAddedTotal": snapshot.recently_added.total,
-        "recommended": recommended_items,
-        "libraries": visible,
-    })))
+    let response = LuxHomeResponseView {
+        continue_watching: LuxCatalogItemsListView::new(
+            &snapshot.continue_watching.items,
+            &projection_state,
+            full,
+        ),
+        continue_watching_total: snapshot.continue_watching.total,
+        libraries: visible,
+        recently_added: LuxCatalogItemsListView::new(
+            &snapshot.recently_added.items,
+            &projection_state,
+            full,
+        ),
+        recently_added_total: snapshot.recently_added.total,
+        recommended: LuxCatalogItemsListView::new(&snapshot.recommended, &projection_state, full),
+    };
+    Ok(Json(response).into_response())
 }
 
 pub(in super::super) async fn lux_home_carousel(
     WebUser(user): WebUser,
     State(state): State<ReadyAppState>,
-) -> JsonResult {
+) -> ApiResult {
     let home = state.home();
     let catalog = state.catalog();
     let access = state.access();
@@ -282,17 +355,26 @@ pub(in super::super) async fn lux_home_carousel(
             HomeError::Catalog(_) | HomeError::Libraries(_) => StatusCode::SERVICE_UNAVAILABLE,
         })?;
     if recommended.is_empty() {
-        return Ok(Json(json!({ "recommended": [] })));
+        let empty_state = LuxCatalogProjectionState::default();
+        let empty_nfo = HashMap::new();
+        let response = LuxHomeCarouselResponseView {
+            recommended: LuxHomeCarouselItemsView {
+                items: &[],
+                projection_state: &empty_state,
+                nfo_by_id: &empty_nfo,
+            },
+        };
+        return Ok(Json(response).into_response());
     }
     let item_ids = recommended
         .iter()
         .map(|item| item.id.clone())
         .collect::<Vec<_>>();
-    let (values_result, nfo_result) = tokio::join!(
-        lux_catalog_item_values_by_id(catalog, &user_id, &recommended),
+    let (projection_result, nfo_result) = tokio::join!(
+        load_lux_catalog_projection_state(catalog, &user_id, &recommended),
         state.local_nfo().read_items(&item_ids),
     );
-    let mut values_by_id = values_result.map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    let projection_state = projection_result.map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
     let nfo_by_id = match nfo_result {
         Ok(nfo_by_id) => nfo_by_id,
         Err(error) => {
@@ -303,21 +385,14 @@ pub(in super::super) async fn lux_home_carousel(
             HashMap::new()
         }
     };
-    let mut items = Vec::with_capacity(recommended.len());
-    for item in &recommended {
-        let Some(mut value) = values_by_id.remove(&item.id) else {
-            continue;
-        };
-        if let Value::Object(object) = &mut value {
-            let genres = nfo_by_id
-                .get(&item.id)
-                .map(|details| details.genres.as_slice())
-                .unwrap_or(&[]);
-            object.insert("genres".to_owned(), json!(genres));
-        }
-        items.push(value);
-    }
-    Ok(Json(json!({ "recommended": items })))
+    let response = LuxHomeCarouselResponseView {
+        recommended: LuxHomeCarouselItemsView {
+            items: &recommended,
+            projection_state: &projection_state,
+            nfo_by_id: &nfo_by_id,
+        },
+    };
+    Ok(Json(response).into_response())
 }
 
 pub(in super::super) async fn lux_list_home_library_latest(
@@ -325,7 +400,7 @@ pub(in super::super) async fn lux_list_home_library_latest(
     headers: HeaderMap,
     raw_query: RawQuery,
     State(state): State<ReadyAppState>,
-) -> JsonResult {
+) -> ApiResult {
     let mut requested_library_ids = Vec::new();
     if let Some(query) = raw_query.0 {
         for (name, value) in url::form_urlencoded::parse(query.as_bytes()) {
@@ -434,61 +509,66 @@ pub(in super::super) async fn lux_list_home_library_latest(
         },
     )?;
 
-    let mut latest_items = Vec::new();
-    latest_items.extend(regular_groups.into_iter().flat_map(|(library_id, items)| {
-        items
-            .into_iter()
-            .map(move |item| (library_id.clone(), item))
-    }));
-
-    let mut collection_card_fields = HashMap::new();
-    if let Some(collection_page) = collection_page {
+    if let Some(collection_page) = collection_page.as_ref() {
         if collection_page.total == 0 {
             return Err(StatusCode::FORBIDDEN.into());
         }
-        for card in collection_page.cards {
-            collection_card_fields.insert(
-                card.item.id.clone(),
-                (card.member_count, card.poster_item_id.clone()),
-            );
-            latest_items.push((
-                crate::storage::GLOBAL_COLLECTION_LIBRARY_ID.to_owned(),
-                card.item,
-            ));
-        }
     }
 
-    let catalog_item_refs = latest_items
+    let collection_cards = collection_page
+        .as_ref()
+        .map(|page| page.cards.as_slice())
+        .unwrap_or(&[]);
+    let catalog_item_refs = regular_groups
         .iter()
-        .map(|(_, item)| item)
+        .flat_map(|(_, items)| items.iter())
+        .chain(collection_cards.iter().map(|card| &card.item))
         .collect::<Vec<_>>();
-    let item_values = lux_catalog_items_json_for_user_refs(
+    let projection_state = load_lux_catalog_projection_state_for_refs(
         catalog,
         &user.id.to_string(),
         &catalog_item_refs,
-        crate::application::catalog::CatalogItemProjection::Full,
     )
     .await
     .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-    let mut values_by_library = HashMap::<String, Vec<Value>>::new();
-    for ((library_id, item), mut value) in latest_items.into_iter().zip(item_values) {
-        if library_id == crate::storage::GLOBAL_COLLECTION_LIBRARY_ID
-            && let Some((member_count, poster_item_id)) = collection_card_fields.get(&item.id)
-        {
-            add_global_collection_card_fields(&mut value, *member_count, poster_item_id.as_deref());
-        }
-        values_by_library.entry(library_id).or_default().push(value);
+    let mut regular_by_library = HashMap::<&str, Vec<&CatalogItem>>::new();
+    for (library_id, items) in &regular_groups {
+        regular_by_library
+            .entry(library_id.as_str())
+            .or_default()
+            .extend(items.iter());
     }
+    let full = crate::application::catalog::CatalogItemProjection::Full;
     let libraries = library_ids
-        .into_iter()
+        .iter()
         .map(|library_id| {
-            json!({
-                "libraryId": library_id,
-                "items": values_by_library.remove(&library_id).unwrap_or_default(),
-            })
+            let items = if library_id == crate::storage::GLOBAL_COLLECTION_LIBRARY_ID {
+                LuxHomeLibraryLatestItemsView::GlobalCollections(
+                    LuxGlobalCollectionCardsListView::new(
+                        collection_cards,
+                        &projection_state,
+                        full,
+                    ),
+                )
+            } else {
+                let items = regular_by_library
+                    .get(library_id.as_str())
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[]);
+                LuxHomeLibraryLatestItemsView::Regular(LuxCatalogItemRefsListView::new(
+                    items,
+                    &projection_state,
+                    full,
+                ))
+            };
+            LuxHomeLibraryLatestGroupView {
+                items,
+                library_id: library_id.as_str(),
+            }
         })
         .collect::<Vec<_>>();
-    Ok(Json(json!({ "libraries": libraries })))
+    let response = LuxHomeLibraryLatestResponseView { libraries };
+    Ok(Json(response).into_response())
 }
 
 pub(in super::super) async fn lux_list_continue_watching(
@@ -496,7 +576,7 @@ pub(in super::super) async fn lux_list_continue_watching(
     headers: HeaderMap,
     Query(query): Query<LuxPageQuery>,
     State(state): State<ReadyAppState>,
-) -> JsonResult {
+) -> ApiResult {
     let (offset, limit) = page_params(
         Some(query.page.unwrap_or(1)),
         Some(query.page_size.unwrap_or(10)),
@@ -515,10 +595,10 @@ pub(in super::super) async fn lux_list_continue_watching(
             CatalogError::Storage(_) => StatusCode::SERVICE_UNAVAILABLE,
             CatalogError::LibraryNotFound | CatalogError::AccessDenied => StatusCode::FORBIDDEN,
         })?;
-    let body = lux_catalog_page_json_for_user(catalog, &user.id.to_string(), &page)
+    let response = lux_catalog_page_response_for_user(catalog, &user.id.to_string(), &page)
         .await
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-    Ok(Json(body))
+    Ok(response)
 }
 
 pub(in super::super) async fn lux_list_watch_history(
@@ -526,7 +606,7 @@ pub(in super::super) async fn lux_list_watch_history(
     headers: HeaderMap,
     Query(query): Query<LuxPageQuery>,
     State(state): State<ReadyAppState>,
-) -> JsonResult {
+) -> ApiResult {
     let (offset, limit) = page_params(
         Some(query.page.unwrap_or(1)),
         Some(query.page_size.unwrap_or(24)),
@@ -545,10 +625,10 @@ pub(in super::super) async fn lux_list_watch_history(
             CatalogError::Storage(_) => StatusCode::SERVICE_UNAVAILABLE,
             CatalogError::LibraryNotFound | CatalogError::AccessDenied => StatusCode::FORBIDDEN,
         })?;
-    let body = lux_catalog_page_json_for_user(catalog, &user.id.to_string(), &page)
+    let response = lux_catalog_page_response_for_user(catalog, &user.id.to_string(), &page)
         .await
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-    Ok(Json(body))
+    Ok(response)
 }
 
 pub(in super::super) async fn lux_list_library_latest(
@@ -556,7 +636,7 @@ pub(in super::super) async fn lux_list_library_latest(
     headers: HeaderMap,
     Path(library_id): Path<String>,
     State(state): State<ReadyAppState>,
-) -> JsonResult {
+) -> ApiResult {
     let library_id = library_id
         .parse::<crate::domain::ids::LibraryId>()
         .map_err(|_| ApiError::bad_request(&headers, "媒体库 ID 无效"))?
@@ -596,21 +676,21 @@ pub(in super::super) async fn lux_list_library_latest(
         .into_iter()
         .flat_map(|(_, items)| items)
         .collect::<Vec<_>>();
-    let items = if items.is_empty() {
-        Vec::new()
-    } else {
-        lux_catalog_items_json_for_user(catalog, &user.id.to_string(), &items)
-            .await
-            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
+    let projection_state = load_lux_catalog_projection_state(catalog, &user.id.to_string(), &items)
+        .await
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    let response = LuxLibraryLatestResponseView {
+        has_next: false,
+        items: LuxCatalogItemsListView::new(
+            &items,
+            &projection_state,
+            crate::application::catalog::CatalogItemProjection::Full,
+        ),
+        page: 1,
+        page_size: HOME_LATEST_ITEMS_PER_LIBRARY,
+        total: items.len() as i64,
     };
-    let total = items.len() as i64;
-    Ok(Json(json!({
-        "items": items,
-        "total": total,
-        "page": 1,
-        "pageSize": HOME_LATEST_ITEMS_PER_LIBRARY,
-        "hasNext": false,
-    })))
+    Ok(Json(response).into_response())
 }
 
 #[derive(Deserialize, Default)]
@@ -725,7 +805,7 @@ pub(in super::super) async fn lux_list_libraries(
     WebUser(user): WebUser,
     headers: HeaderMap,
     State(state): State<ReadyAppState>,
-) -> JsonResult {
+) -> ApiResult {
     let libraries = state.libraries();
     let access = state.access();
     let catalog = state.catalog();
@@ -773,37 +853,32 @@ pub(in super::super) async fn lux_list_libraries(
     )?;
     let mut visible = Vec::with_capacity(views.len() + usize::from(collection_count > 0));
     for view in views {
-        visible.push(json!({
-            "id": view.library.id.to_string(),
-            "name": view.library.name,
-            "kind": view.library.kind.as_str(),
-            "coverImageUrl": library_cover_url(&view.library),
-        }));
+        visible.push(LuxLibrarySummaryView {
+            cover_image_url: library_cover_url(&view.library),
+            id: view.library.id.to_string(),
+            kind: view.library.kind.as_str(),
+            name: view.library.name,
+        });
     }
     if collection_count > 0 {
-        visible.push(json!({
-            "id": crate::storage::GLOBAL_COLLECTION_LIBRARY_ID,
-            "name": "合集",
-            "kind": "MIXED",
-            "coverImageUrl": null,
-        }));
+        visible.push(LuxLibrarySummaryView {
+            cover_image_url: None,
+            id: crate::storage::GLOBAL_COLLECTION_LIBRARY_ID.to_owned(),
+            kind: "MIXED",
+            name: "合集".to_owned(),
+        });
     }
     let order_index = order
         .into_iter()
         .enumerate()
         .map(|(index, library_id)| (library_id, index))
         .collect::<HashMap<_, _>>();
-    visible.sort_by_key(|library| {
-        library["id"]
-            .as_str()
-            .and_then(|library_id| order_index.get(library_id))
-            .copied()
-            .unwrap_or(usize::MAX)
-    });
-    Ok(Json(json!({
-        "libraries": visible,
-        "showMetadataPending": show_metadata_pending,
-    })))
+    visible.sort_by_key(|library| order_index.get(&library.id).copied().unwrap_or(usize::MAX));
+    let response = LuxLibrariesResponseView {
+        libraries: visible,
+        show_metadata_pending,
+    };
+    Ok(Json(response).into_response())
 }
 
 pub(in super::super) async fn lux_library_cover(
@@ -868,7 +943,7 @@ pub(in super::super) async fn lux_list_favorites(
     headers: HeaderMap,
     Query(query): Query<LuxPageQuery>,
     State(state): State<ReadyAppState>,
-) -> JsonResult {
+) -> ApiResult {
     let (offset, limit) = lux_page_params(&query).api_err(&headers)?;
     let catalog = state.catalog();
     let filter = CatalogFilter {
@@ -889,10 +964,10 @@ pub(in super::super) async fn lux_list_favorites(
             CatalogError::Storage(_) => StatusCode::SERVICE_UNAVAILABLE,
             CatalogError::LibraryNotFound | CatalogError::AccessDenied => StatusCode::FORBIDDEN,
         })?;
-    let body = lux_catalog_page_json_for_user(catalog, &user.id.to_string(), &page)
+    let response = lux_catalog_page_response_for_user(catalog, &user.id.to_string(), &page)
         .await
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-    Ok(Json(body))
+    Ok(response)
 }
 
 pub(in super::super) async fn lux_list_library_items(
@@ -901,7 +976,7 @@ pub(in super::super) async fn lux_list_library_items(
     Path(library_id): Path<String>,
     Query(query): Query<LuxPageQuery>,
     State(state): State<ReadyAppState>,
-) -> JsonResult {
+) -> ApiResult {
     let principal = AccessPrincipal::new(user.id, user.is_admin);
     let library_id = library_id
         .parse::<crate::domain::ids::LibraryId>()
@@ -928,12 +1003,14 @@ pub(in super::super) async fn lux_list_library_items(
                 .any(|item_type| item_type.trim().eq_ignore_ascii_case("BOX_SET"))
         });
         if query.parent_id.is_some() || !item_type_matches {
-            return Ok(Json(json!({
-                "items": [],
-                "total": 0,
-                "page": offset / limit + 1,
-                "pageSize": limit,
-            })));
+            let empty_state = LuxCatalogProjectionState::default();
+            let response = LuxGlobalCollectionPageView {
+                items: LuxGlobalCollectionCardsListView::new(&[], &empty_state, projection),
+                page: offset / limit + 1,
+                page_size: limit,
+                total: 0,
+            };
+            return Ok(Json(response).into_response());
         }
         let page = catalog
             .list_global_collection_cards(principal, offset, limit)
@@ -943,27 +1020,21 @@ pub(in super::super) async fn lux_list_library_items(
                 CatalogError::AccessDenied | CatalogError::LibraryNotFound => StatusCode::NOT_FOUND,
             })?;
         let item_refs = page.cards.iter().map(|card| &card.item).collect::<Vec<_>>();
-        let mut values = lux_catalog_items_json_for_user_refs(
-            catalog,
-            &user.id.to_string(),
-            &item_refs,
-            projection,
-        )
-        .await
-        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-        for (value, card) in values.iter_mut().zip(&page.cards) {
-            add_global_collection_card_fields(
-                value,
-                card.member_count,
-                card.poster_item_id.as_deref(),
-            );
-        }
-        return Ok(Json(json!({
-            "items": values,
-            "total": page.total,
-            "page": offset / limit + 1,
-            "pageSize": limit,
-        })));
+        let projection_state =
+            load_lux_catalog_projection_state_for_refs(catalog, &user.id.to_string(), &item_refs)
+                .await
+                .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+        let response = LuxGlobalCollectionPageView {
+            items: LuxGlobalCollectionCardsListView::new(
+                &page.cards,
+                &projection_state,
+                projection,
+            ),
+            page: offset / limit + 1,
+            page_size: limit,
+            total: page.total,
+        };
+        return Ok(Json(response).into_response());
     }
     let mut filter = catalog_filter_from_values(
         query.item_type.as_deref(),
@@ -1035,7 +1106,7 @@ pub(in super::super) async fn lux_list_library_items(
             ),
             CatalogError::Storage(_) => ApiError::service_unavailable(&headers, "数据库暂时不可用"),
         })?;
-    let body = lux_catalog_page_json_for_user_with_projection(
+    let response = lux_catalog_page_response_for_user_with_projection(
         catalog,
         &user.id.to_string(),
         &page,
@@ -1043,7 +1114,7 @@ pub(in super::super) async fn lux_list_library_items(
     )
     .await
     .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-    Ok(Json(body))
+    Ok(response)
 }
 
 #[cfg(test)]
@@ -1234,6 +1305,212 @@ mod tests {
             .await
             .is_err()
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn borrowed_catalog_and_home_views_match_value_helpers_across_rails_and_projections()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::collections::HashMap;
+
+        use serde_json::{Value, json};
+
+        use super::{
+            LuxCatalogItemRefsListView, LuxCatalogItemsListView, LuxGlobalCollectionCardsListView,
+            LuxGlobalCollectionPageView, LuxHomeCarouselItemsView, LuxHomeCarouselResponseView,
+            LuxHomeLibraryView, LuxHomeResponseView, add_global_collection_card_fields,
+            load_lux_catalog_projection_state_for_refs, lux_catalog_items_from_values,
+            lux_catalog_page_json_for_user_with_projection,
+            lux_catalog_page_response_for_user_with_projection,
+        };
+        use crate::application::{
+            catalog::{CatalogPage, GlobalCollectionCard},
+            nfo::LocalNfoDetails,
+        };
+
+        let (_temp_dir, database) = test_database().await?;
+        let users = UserStore::new(database.clone())?;
+        let user = users
+            .create_user("views-test", "Views Test", "password-for-tests", true)
+            .await?;
+        let user_id = user.id.to_string();
+        let library = LibraryService::new(database.clone())
+            .create_library("Movies", LibraryKind::Movie, false)
+            .await?;
+        let library_id = library.id.to_string();
+        let item_shared_id = uuid::Uuid::now_v7().to_string();
+        let item_other_id = uuid::Uuid::now_v7().to_string();
+        for (id, title) in [(&item_shared_id, "Shared"), (&item_other_id, "Other")] {
+            sqlx::query(
+                "INSERT INTO media_items (
+                     id, library_id, item_type, title, sort_title, identification_status
+                 ) VALUES (?, ?, 'MOVIE', ?, ?, 'LOCAL_CONFIRMED')",
+            )
+            .bind(id)
+            .bind(&library_id)
+            .bind(title)
+            .bind(title)
+            .execute(database.pool())
+            .await?;
+        }
+        database
+            .set_user_item_favorite(&user_id, &item_shared_id, true)
+            .await?;
+        database
+            .set_user_item_played(&user_id, &item_shared_id, true)
+            .await?;
+
+        let catalog =
+            CatalogService::new(database.clone(), MediaAccessService::new(database.clone()));
+        let item_shared = sample_catalog_item(&item_shared_id, &library_id, "Shared");
+        let item_other = sample_catalog_item(&item_other_id, &library_id, "Other");
+
+        // Verify page response matches legacy Value helper across Full and Card projections,
+        // both with and without user_state (item_shared has state, item_other does not).
+        let page = CatalogPage::new(vec![item_shared.clone(), item_other.clone()], 2, 0, 50);
+        for projection in [CatalogItemProjection::Full, CatalogItemProjection::Card] {
+            let expected = lux_catalog_page_json_for_user_with_projection(
+                &catalog, &user_id, &page, projection,
+            )
+            .await?;
+            let response = lux_catalog_page_response_for_user_with_projection(
+                &catalog, &user_id, &page, projection,
+            )
+            .await?;
+            let body_bytes = axum::body::to_bytes(response.into_body(), usize::MAX).await?;
+            let actual: Value = serde_json::from_slice(&body_bytes)?;
+            assert_eq!(actual, expected);
+        }
+
+        // Verify LuxHomeResponseView matches legacy HashMap<String, Value> assembly when multiple
+        // rails share the exact same item ID.
+        let continue_items = vec![item_shared.clone()];
+        let recently_added = vec![item_shared.clone(), item_other.clone()];
+        let recommended = vec![item_other.clone(), item_shared.clone()];
+        let latest_refs = vec![&item_shared, &item_other];
+        let all_refs = continue_items
+            .iter()
+            .chain(recently_added.iter())
+            .chain(recommended.iter())
+            .chain(latest_refs.iter().copied())
+            .collect::<Vec<_>>();
+        let legacy_values = lux_catalog_item_values_by_id_from_refs(
+            &catalog,
+            &user_id,
+            &all_refs,
+            CatalogItemProjection::Full,
+        )
+        .await?;
+        let expected_home = json!({
+            "continueWatching": lux_catalog_items_from_values(&continue_items, &legacy_values),
+            "continueWatchingTotal": 1,
+            "recentlyAdded": lux_catalog_items_from_values(&recently_added, &legacy_values),
+            "recentlyAddedTotal": 2,
+            "recommended": lux_catalog_items_from_values(&recommended, &legacy_values),
+            "libraries": [{
+                "id": library.id,
+                "name": library.name,
+                "kind": library.kind.as_str(),
+                "coverImageUrl": Value::Null,
+                "latest": [
+                    &legacy_values[&item_shared.id],
+                    &legacy_values[&item_other.id],
+                ],
+            }],
+        });
+
+        let projection_state =
+            load_lux_catalog_projection_state_for_refs(&catalog, &user_id, &all_refs).await?;
+        let home_view = LuxHomeResponseView {
+            continue_watching: LuxCatalogItemsListView::new(
+                &continue_items,
+                &projection_state,
+                CatalogItemProjection::Full,
+            ),
+            continue_watching_total: 1,
+            libraries: vec![LuxHomeLibraryView {
+                cover_image_url: None,
+                id: library.id,
+                kind: library.kind.as_str(),
+                latest: LuxCatalogItemRefsListView::new(
+                    &latest_refs,
+                    &projection_state,
+                    CatalogItemProjection::Full,
+                ),
+                name: &library.name,
+            }],
+            recently_added: LuxCatalogItemsListView::new(
+                &recently_added,
+                &projection_state,
+                CatalogItemProjection::Full,
+            ),
+            recently_added_total: 2,
+            recommended: LuxCatalogItemsListView::new(
+                &recommended,
+                &projection_state,
+                CatalogItemProjection::Full,
+            ),
+        };
+        let actual_home: Value = serde_json::from_str(&serde_json::to_string(&home_view)?)?;
+        assert_eq!(actual_home, expected_home);
+
+        // Verify LuxHomeCarouselResponseView matches Value helper with and without NFO genres.
+        let nfo_by_id = HashMap::from([(
+            item_shared.id.clone(),
+            LocalNfoDetails {
+                genres: vec!["Sci-Fi".to_owned(), "Drama".to_owned()],
+                ..LocalNfoDetails::default()
+            },
+        )]);
+        let carousel_view = LuxHomeCarouselResponseView {
+            recommended: LuxHomeCarouselItemsView {
+                items: &recently_added,
+                projection_state: &projection_state,
+                nfo_by_id: &nfo_by_id,
+            },
+        };
+        let actual_carousel: Value = serde_json::from_str(&serde_json::to_string(&carousel_view)?)?;
+        let mut expected_carousel_items =
+            lux_catalog_items_from_values(&recently_added, &legacy_values);
+        expected_carousel_items[0]["genres"] = json!(["Sci-Fi", "Drama"]);
+        expected_carousel_items[1]["genres"] = json!([]);
+        assert_eq!(
+            actual_carousel,
+            json!({ "recommended": expected_carousel_items })
+        );
+
+        // Verify LuxGlobalCollectionPageView matches Value helper for Full and Card projections.
+        let cards = vec![GlobalCollectionCard {
+            item: item_shared.clone(),
+            member_count: 4,
+            poster_item_id: Some("poster-item".to_owned()),
+        }];
+        for projection in [CatalogItemProjection::Full, CatalogItemProjection::Card] {
+            let mut expected_items = lux_catalog_items_json_for_user_refs(
+                &catalog,
+                &user_id,
+                &[&item_shared],
+                projection,
+            )
+            .await?;
+            add_global_collection_card_fields(&mut expected_items[0], 4, Some("poster-item"));
+            let expected_collection_page = json!({
+                "items": expected_items,
+                "total": 1,
+                "page": 1,
+                "pageSize": 50,
+            });
+            let collection_page_view = LuxGlobalCollectionPageView {
+                items: LuxGlobalCollectionCardsListView::new(&cards, &projection_state, projection),
+                page: 1,
+                page_size: 50,
+                total: 1,
+            };
+            let actual_collection_page: Value =
+                serde_json::from_str(&serde_json::to_string(&collection_page_view)?)?;
+            assert_eq!(actual_collection_page, expected_collection_page);
+        }
+
         Ok(())
     }
 }
