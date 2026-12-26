@@ -6,10 +6,10 @@ ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 source "$ROOT_DIR/scripts/lux-env.sh"
 cd "$ROOT_DIR"
 
-cargo build --locked
-cargo test --locked --all-targets
+cargo build --workspace --locked
+cargo test --workspace --locked --all-targets
 cargo fmt --all -- --check
-cargo clippy --locked --all-targets --all-features -- -D warnings
+cargo clippy --workspace --locked --all-targets --all-features -- -D warnings
 bash -n scripts/*.sh
 bash -n scripts/lib/*.sh
 scripts/check-api-types.sh

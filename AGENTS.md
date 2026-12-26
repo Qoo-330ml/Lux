@@ -2,55 +2,74 @@
 
 ## Source of truth
 
-- `docs/LUX-DEVELOPMENT.md` is the product specification, architecture boundary, task list, and
-  acceptance criteria.
-- Work on one `LUX-*` task at a time and do not implement later tasks early.
-- If the specification and existing code disagree, stop and report the exact conflict before
-  changing the public model, database relationships, framework, or core dependency set.
+- Live code, automated quality gates (`scripts/check-all.sh`), and ADRs (`docs/decisions/`) are the
+  authoritative engineering contract.
+- `docs/LUX-DEVELOPMENT.md` holds the current product specification, architecture overview, and
+  completion standard. Historical `LUX-000`–`LUX-919` task logs are archived in
+  `docs/archive/LUX-DEVELOPMENT-TASKS-HISTORY.md` and do not need to be read or updated for routine
+  work.
+- When a specific task or plan is assigned, stay within its scope. Routine bug fixes, refactors,
+  and performance improvements do not require inventing a `LUX-*` ID or editing the spec beforehand.
+- Stop and align with the project owner before changing verified Emby compatibility contracts,
+  core database relationships, NFO write-back format, framework choices, or adding major core
+  dependencies.
 
-## Required workflow
+## Workflow
 
-1. Read this file, the global completion standard in `docs/LUX-DEVELOPMENT.md`, and the assigned
-   task before editing code.
-2. Inspect the current implementation and tests, then write a short task plan with the exact files
-   expected to change.
-3. Use test-driven development for behavior changes: write a failing test, implement the smallest
-   passing change, then refactor only when the tests remain green.
-4. Keep increments small, compilable, and independently revertible. Run the narrowest relevant
-   checks after every increment and commit each completed increment atomically. For Rust behavior
-   changes, run the related integration test group with
-   `cargo test --locked --test <group> <module>::` (see `docs/TEST-TARGETS.md` for the former
-   per-file target → group mapping), or `cargo test --locked --lib <module-or-test-filter>` for
-   library tests. Do not run
-   `cargo test --locked --all-targets` during routine increments; reserve it for task completion,
-   a documented phase gate, cross-cutting changes, or an explicit project-owner request.
-5. Report changed files, acceptance results, test results, and remaining risks at the end of a task.
+1. Inspect the relevant implementation and tests first; for multi-file or non-trivial work, state a
+   short plan with the affected areas before editing.
+2. Match verification style to the change instead of forcing one rigid ritual on every edit:
+   - **Behavior changes, protocol/API work, bug fixes**: add or update automated tests (prefer
+     red→green TDD when practical).
+   - **Internal refactors**: keep behavior unchanged and rely on existing regression tests plus
+     boundary checks.
+   - **Performance work**: verify with benchmarks, query-budget assertions, or reproducible
+     measurements.
+   - **UI/style polish**: verify `pnpm --dir web build` and relevant component tests without adding
+     brittle style snapshots.
+3. Keep increments compilable and logically scoped (split by cohesive slice, not an arbitrary file
+   count). Run the narrowest relevant test target during iteration; reserve `--all-targets` or
+   `./scripts/check-all.sh` for task completion, cross-cutting changes, or release gates.
+4. Report changed files, verification results, and remaining risks when finished.
 
-## Engineering boundaries
+## Architecture and engineering boundaries
 
-- Rust is the core service language. The initial Web decision is React + TypeScript as documented
-  by ADR-006; changing it requires an explicit ADR update.
-- Keep the first release as one Rust process with SQLite and bounded background workers.
-- HTTP handlers parse and validate protocol data, call application services, and map DTOs. They do
-  not contain SQL, full-library scans, `ffprobe`, or TMDb calls.
-- SQL stays in `storage`; paths use `Path`/`PathBuf`; domain IDs use distinct newtypes.
-- SQLite schema changes require migrations that run from an empty database.
-- Emby routes/DTOs remain separate from Lux API routes/DTOs and domain types.
-- All lists are paginated and have a server-side upper bound.
+- **Workspace**: Cargo workspace containing `luxd` (root crate), `crates/lux-plugin-protocol`, and
+  `crates/lux-plugin-cli`. The Web client is React + TypeScript + Vite (`web/`, ADR-006).
+- **Runtime & storage**: Modular Rust monolith with bounded background workers, external supervised
+  plugin subprocesses (ADR-055 Plugin Platform v2), and dual database backends — embedded SQLite
+  (WAL, default) and external PostgreSQL (ADR-013).
+- **Layering** (enforced by `scripts/check-arch-boundaries.py`):
+  - HTTP handlers (`src/api/`) parse and validate protocol input, call `src/application/` services,
+    and map DTOs. Do not import `sqlx` in `src/api/`, do not trigger full-library scans, and never
+    increase the `.database()` ratchet ceiling.
+  - SQL stays in `src/storage/`; `src/domain/` stays a pure leaf; paths use `Path`/`PathBuf`;
+    domain IDs use distinct newtypes.
+  - Emby routes and DTOs stay separate from Lux `/api/v1` routes, DTOs, and domain types.
+  - Web code respects `web/src/lib/`, `web/src/components/ui/`, and feature boundaries with zero
+    import cycles.
+- **Dual-backend migrations** (enforced by `scripts/check-migration-parity.py` and
+  `scripts/check-backend-branches.py`): schema changes must update both `migrations/` and
+  `migrations-postgres/`, register in `docs/migration-map.json`, run cleanly from an empty
+  database, and keep backend branching inside `src/storage/` (within `docs/backend-branches.json`).
+- **API type sync** (enforced by `scripts/check-api-types.sh`): changes to `#[ts(export)]` Rust
+  DTOs must regenerate `web/src/lib/api/generated/` via `scripts/generate-api-types.sh`.
+- **Pagination**: all list endpoints are paginated with a server-side upper bound, except Emby
+  `/Persons` which intentionally accepts arbitrary positive `Limit` per compatibility contract.
 
 ## Build output location
 
 This checkout lives on the external drive (`/Volumes/Toshiba/mywork/Lux`) with ample free space.
 The internal SSD is small, and heavy writes to built-in-disk paths repeatedly froze this machine.
 
-- Write every build artifact, cache, test fixture, benchmark work directory, log and screenshot
+- Write every build artifact, cache, test fixture, benchmark work directory, log, and screenshot
   inside this project directory: Rust to `target/`, Web to `web/node_modules/` and `web/dist/`,
   temporary data to `.tmp/`.
-- Never use `/tmp`, `/private/tmp`, `/var/tmp`, `/var/folders`, `~/Library/Caches` or `~/.cache`
-  as a project build, test, benchmark or scratch location, and never copy the repo or `target/`
+- Never use `/tmp`, `/private/tmp`, `/var/tmp`, `/var/folders`, `~/Library/Caches`, or `~/.cache`
+  as a project build, test, benchmark, or scratch location, and never copy the repo or `target/`
   onto the internal disk to compile or compare.
 - Before any build or test command, run `source scripts/lux-env.sh`; it points
-  `CARGO_TARGET_DIR`, `TMPDIR`, `SQLITE_TMPDIR`, `XDG_CACHE_HOME`, `PNPM_HOME` and
+  `CARGO_TARGET_DIR`, `TMPDIR`, `SQLITE_TMPDIR`, `XDG_CACHE_HOME`, `PNPM_HOME`, and
   `PLAYWRIGHT_BROWSERS_PATH` at project directories.
 - New scripts create scratch space with
   `mktemp -d "${LUX_ROOT}/.tmp/<purpose>.XXXXXX"`, not bare `mktemp -d`.
@@ -61,62 +80,65 @@ The internal SSD is small, and heavy writes to built-in-disk paths repeatedly fr
 
 ## Security and reliability rules
 
-- Never commit passwords, user tokens, cookies, real `.strm` URLs, or user data. The project owner has explicitly approved the fixed third-party TMDb fallback key embedded in the built-in TMDb implementation; it must never be returned by an API or written to logs.
+- Never commit passwords, user tokens, cookies, API keys, real `.strm` URLs, or user data.
+  Third-party provider credentials belong exclusively in protected plugin configuration
+  (`LUX_PLUGIN_CONFIG_PATH`), never in core code, API responses, or logs.
 - Never log credentials, access tokens, cookies, full query strings, or complete external URLs.
-- Validate every external input, canonicalize media paths, and enforce the configured library root.
-- Lux may use `X-Forwarded-For` for IP/CIDR blacklist decisions only through the access-IP
+- Validate every external input, canonicalize media paths, and enforce the configured library root
+  (local-path `.strm` targets may sit outside a library root only when canonicalized as an existing
+  readable regular file, never a directory or chained `.strm`).
+- Lux uses `X-Forwarded-For` for IP/CIDR ACL and remote-access decisions only through the access-IP
   resolver: it starts from the connection peer attached by server middleware, consults explicitly
   configured trusted-proxy CIDRs plus the single container default gateway detected from
-  `/proc/net/route` when the process runs inside a container, and walks the complete chain from
-  right to left. The implicit gateway trust is limited to one host address, never the bridge
-  subnet, and is disabled outside containers. Raw forwarded values and untrusted peers must never
-  be used for ACL decisions. `X-Forwarded-Proto` remains display/transport metadata only and must
-  not be used for authentication, authorization, or ACLs.
-- Do not use `unwrap`, `expect`, or `panic` in production paths without a task-specific justification.
+  `/proc/net/route` when running inside a container, and walks the complete chain from right to
+  left (failing closed on malformed chains). Implicit gateway trust is limited to one host address,
+  never the bridge subnet, and is disabled outside containers. Raw forwarded headers and untrusted
+  peers must never be used for ACL decisions. `X-Forwarded-Proto` remains transport/display metadata
+  only (e.g., Cookie `Secure`) and must not be used for auth or ACLs.
+- Production code (`src/**`, enforced by `scripts/check-arch-boundaries.py`) must not use `unwrap`,
+  `expect`, `panic!`, `todo!`, or `unimplemented!`.
 - Do not execute blocking filesystem or process work on Tokio core workers.
-- Do not scan a whole library, call TMDb, parse NFO, or run `ffprobe` in a user request.
-- Do not add transcoding beyond the bounded 0–4 tier Web playback defined by ADR-004/ADR-026,
-  proxying for `.strm` (which stays Direct-only), public registration, backup/restore, or unrelated
-  Emby endpoints outside the assigned task.
+- Do not run full-library scans, external scraper calls, or NFO parsing in a user request. Do not
+  run `ffprobe` in a user request except the documented single-source first-play probe for
+  `LOCAL_FILE` sources with `probe_status = PENDING` in `PlaybackInfo` (bounded by probe admission
+  and single-flight coalescing; never for `.strm`, streaming, or HLS endpoints).
+- Scope red lines (require explicit ADR and owner approval to change):
+  - `.strm` stays Direct-only (tier 0): never proxy `.strm` media bytes, never run server-side
+    Remux/transcoding/HLS on `.strm`, and never probe remote `.strm` in user requests.
+  - Local media transcoding stays bounded by ADR-004/ADR-026 (Web 0–4 tier fMP4/CMAF HLS and Emby
+    negotiated MPEG-TS/fMP4 HLS, session-scoped ephemeral segments only, bounded FFmpeg quotas).
+  - Public registration remains opt-in (disabled by default, requiring email verification and admin
+    approval); no built-in backup/restore; do not add unrelated Emby endpoints beyond verified
+    client needs.
 
 ## Required checks
 
-### AI test selection
+Always run `source scripts/lux-env.sh` in the same shell before Cargo, pnpm, or script checks.
 
-- Before testing, identify the narrowest Rust target named by the assigned task's acceptance
-  criteria or the changed behavior. Integration tests are grouped by domain: select one explicit
-  `--test <group>` flag, then narrow it with a module prefix (`--test <group> <module>::`).
-  `docs/TEST-TARGETS.md` maps every former per-file target to its group; do not use a broad
-  test-name filter as a substitute for selecting the target.
-- For a library-only change, prefer `cargo test --locked --lib <module-or-test-filter>`.
-- Run `cargo test --locked --all-targets` only at the completion or phase-gate conditions stated
-  above. It remains part of the full Rust completion gate and is not waived by targeted tests.
+### Narrowest test selection during iteration
 
-Run checks relevant to the changed surface. The baseline Rust checks are:
+- **Integration tests**: pick one explicit `--test <group>` and narrow by module prefix:
+  `cargo test --locked --test <group> <module>::` (see `docs/TEST-TARGETS.md` for group mapping
+  and standalone binaries; `tests/<group>/main.rs` is authoritative for module names).
+- **Root library unit tests**: `cargo test --locked --lib <module-or-filter>`.
+- **Workspace plugin crates**:
+  `cargo test --locked -p lux-plugin-protocol -p lux-plugin-cli --all-targets`.
+- **Web tests**: `pnpm --dir web exec vitest run <path>` or `pnpm --dir web test`.
 
-```bash
-cargo build --locked
-cargo test --locked --all-targets
-cargo fmt --all -- --check
-cargo clippy --locked --all-targets --all-features -- -D warnings
-python3 scripts/check-migration-parity.py
-python3 scripts/check-backend-branches.py
-```
+### Completion and cross-cutting gates
 
-For Web changes also run:
+Run checks relevant to the changed surface, or `./scripts/check-all.sh` for the complete gate.
+`scripts/check-all.sh` covers:
 
-```bash
-pnpm --dir web install --frozen-lockfile
-pnpm --dir web test
-pnpm --dir web build
-```
+- Rust workspace: `cargo build --workspace --locked`, `cargo test --workspace --locked --all-targets`,
+  `cargo fmt --all -- --check`,
+  `cargo clippy --workspace --locked --all-targets --all-features -- -D warnings`.
+- Shell & contracts: `bash -n scripts/*.sh scripts/lib/*.sh`, `scripts/check-api-types.sh`,
+  `scripts/check-proxy-config.sh`.
+- Architecture & dual-backend invariants: `scripts/check-migration-parity.py`,
+  `scripts/check-backend-branches.py`, `scripts/check-arch-boundaries.py`, and the Python tool unit
+  test suites under `tools/`.
+- Web: `pnpm --dir web install --frozen-lockfile`, `pnpm --dir web test`, `pnpm --dir web build`.
 
-Use `./scripts/check-all.sh` for the complete project check once LUX-002 makes it available. On
-this development machine, record ARM validation using `uname -m`; the expected native target is
-`arm64`/`aarch64-apple-darwin`. Do not claim NAS/x86 performance from a local ARM run.
-
-## Stage gates
-
-At the end of each documented phase, run that phase's checks, update compatibility or performance
-records as required, and stop for project-owner confirmation before entering the next phase. Never
-silently expand a task because a later feature appears convenient.
+On this development machine, record native ARM validation using `uname -m` (`arm64` /
+`aarch64-apple-darwin`). Never claim NAS/x86_64 performance from a local ARM run.
