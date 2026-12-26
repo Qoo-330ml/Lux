@@ -24,6 +24,8 @@ type AudioTrackSwitchOptions = {
   streamUrl: string;
   playing: boolean;
   playbackRate: number;
+  volume?: number;
+  muted?: boolean;
   sessionFailed: boolean;
   videoRef: { current: HTMLVideoElement | null };
   reportPlayback: PlaybackReporting["reportPlayback"];
@@ -64,6 +66,8 @@ export function useAudioTrackSwitch({
   streamUrl,
   playing,
   playbackRate,
+  volume,
+  muted,
   sessionFailed,
   videoRef,
   reportPlayback,
@@ -101,6 +105,8 @@ export function useAudioTrackSwitch({
     streamUrl,
     playing,
     playbackRate,
+    volume,
+    muted,
     sessionFailed,
     videoRef,
     reportPlayback,

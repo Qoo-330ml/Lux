@@ -203,6 +203,22 @@ describe("LuxPlayer danmaku parser", () => {
       new AbortController().signal,
       budget,
     )).resolves.toBeInstanceOf(ArrayBuffer);
+
+    // Cancels the underlying ReadableStream when streamed bytes exceed the budget.
+    let cancelled = false;
+    const oversizedStream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(new Uint8Array(40));
+        controller.enqueue(new Uint8Array(40));
+      },
+      cancel() {
+        cancelled = true;
+      },
+    });
+    await expect(
+      readDanmakuResponse(new Response(oversizedStream), new AbortController().signal, budget),
+    ).rejects.toThrowError(new Error("弹幕文件过大"));
+    expect(cancelled).toBe(true);
   });
 
   it("decodes and parses bytes off the Worker path and rejects invalid UTF-8", async () => {

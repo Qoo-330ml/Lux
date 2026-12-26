@@ -165,4 +165,55 @@ describe("LuxPlayer caption overlay timing", () => {
     expect(byText.get("左下字幕")?.style.alignSelf).toBe("flex-start");
     expect(byText.get("左下字幕")?.style.textAlign).toBe("left");
   });
+
+  it("does not construct or leak a parser worker when unmounted while caption fetch is pending", async () => {
+    let resolveFetch!: (response: unknown) => void;
+    vi.stubGlobal("fetch", vi.fn(() => new Promise((resolve) => {
+      resolveFetch = resolve;
+    })));
+    const workerConstructed = vi.fn();
+    const workerTerminated = vi.fn();
+    class SpyWorker {
+      onmessage: ((event: MessageEvent) => void) | null = null;
+      onerror: ((event: ErrorEvent) => void) | null = null;
+      constructor() {
+        workerConstructed();
+      }
+      postMessage() {}
+      terminate = workerTerminated;
+    }
+    vi.stubGlobal("Worker", SpyWorker);
+
+    const onStatusChange = vi.fn();
+    container = document.createElement("div");
+    document.body.append(container);
+    root = createRoot(container);
+
+    await act(async () => {
+      root?.render(
+        <PlayerCaptionOverlay
+          source={{ id: "caption-unmount", label: "中文", format: "srt", src: "/caption-slow.srt" }}
+          currentTime={1}
+          onStatusChange={onStatusChange}
+        />,
+      );
+    });
+
+    // Unmount before fetch resolves.
+    await act(async () => root?.unmount());
+    root = undefined;
+
+    await act(async () => {
+      resolveFetch({
+        ok: true,
+        headers: new Headers({ "content-length": "42" }),
+        body: null,
+        text: async () => "1\n00:00:01,000 --> 00:00:03,000\n延迟返回",
+      });
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+
+    expect(workerConstructed).not.toHaveBeenCalled();
+    expect(workerTerminated).not.toHaveBeenCalled();
+  });
 });

@@ -330,7 +330,11 @@ export class ClientHevcEngine implements PlaybackEngine {
     if (generation !== this.generation) return;
     await openPromise;
     if (generation !== this.generation) return;
-    this.videoQueue = new SourceBufferQueue(mediaSource.addSourceBuffer(`video/mp4; codecs="${transcodedInit.codec}"`));
+    this.videoQueue = new SourceBufferQueue(
+      mediaSource.addSourceBuffer(`video/mp4; codecs="${transcodedInit.codec}"`),
+      "MSE SourceBuffer",
+      () => this.element.currentTime,
+    );
     await this.videoQueue.append(transcodedInit.initSegment);
     if (generation !== this.generation) return;
     if (audio) {
@@ -400,7 +404,11 @@ export class ClientHevcEngine implements PlaybackEngine {
       URL.revokeObjectURL(objectUrl);
       return;
     }
-    this.audioQueue = new SourceBufferQueue(mediaSource.addSourceBuffer(`audio/mp4; codecs="${codec}"`));
+    this.audioQueue = new SourceBufferQueue(
+      mediaSource.addSourceBuffer(`audio/mp4; codecs="${codec}"`),
+      "MSE SourceBuffer",
+      () => this.element.currentTime,
+    );
     await this.audioQueue.append(initSegment);
     if (generation !== this.generation || this.audioElement !== audio) return;
     if (!this.element.paused && !this.element.ended) {

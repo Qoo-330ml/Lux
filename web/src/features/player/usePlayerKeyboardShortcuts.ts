@@ -203,7 +203,15 @@ export function usePlayerKeyboardShortcuts(options: PlayerKeyboardShortcutOption
 
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.defaultPrevented || e.ctrlKey || e.metaKey || e.altKey) return;
+      if (
+        e.defaultPrevented
+        || e.isComposing
+        || e.keyCode === 229
+        || e.key === "Process"
+        || e.ctrlKey
+        || e.metaKey
+        || e.altKey
+      ) return;
 
       const target = e.target as HTMLElement | null;
       const {

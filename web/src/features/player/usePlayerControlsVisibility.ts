@@ -4,6 +4,7 @@ const AUTO_HIDE_DELAY_MS = 3_000;
 
 type PlayerControlsVisibilityOptions = {
   playing: boolean;
+  buffering?: boolean;
   showSettings: boolean;
   trackMenuOpen?: boolean;
   showShortcutHelp?: boolean;
@@ -18,6 +19,7 @@ type PlayerControlsVisibilityOptions = {
  */
 export function usePlayerControlsVisibility({
   playing,
+  buffering = false,
   showSettings,
   trackMenuOpen = false,
   showShortcutHelp = false,
@@ -49,6 +51,7 @@ export function usePlayerControlsVisibility({
   useEffect(() => {
     if (
       !playing
+      || buffering
       || !controlsVisible
       || showSettings
       || trackMenuOpen
@@ -59,7 +62,7 @@ export function usePlayerControlsVisibility({
     }
     const timeout = window.setTimeout(() => setControlsVisible(false), AUTO_HIDE_DELAY_MS);
     return () => window.clearTimeout(timeout);
-  }, [controlActivity, controlsVisible, isPointerInteracting, playing, showSettings, showShortcutHelp, trackMenuOpen]);
+  }, [buffering, controlActivity, controlsVisible, isPointerInteracting, playing, showSettings, showShortcutHelp, trackMenuOpen]);
 
   return {
     controlsVisible,

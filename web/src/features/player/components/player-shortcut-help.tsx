@@ -76,6 +76,7 @@ export function PlayerShortcutHelp({ onClose, shortcuts = PLAYER_SHORTCUTS }: Pl
   }, []);
 
   const handleKeyDown = (event: ReactKeyboardEvent<HTMLDivElement>) => {
+    if (event.nativeEvent.isComposing || event.keyCode === 229 || event.key === "Process") return;
     if (event.key === "Escape") {
       event.preventDefault();
       event.stopPropagation();

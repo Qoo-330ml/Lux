@@ -7,6 +7,7 @@ import { parseMatroskaSubtitleSample } from "./matroska-subtitles";
 const INITIAL_RANGE_BYTES = 1 * 1024 * 1024;
 const MAX_CUES_RANGE_BYTES = 8 * 1024 * 1024;
 const MAX_CLUSTER_RANGE_BYTES = 32 * 1024 * 1024;
+const MAX_SINGLE_CLUSTER_BYTES = 128 * 1024 * 1024;
 const LOOKAHEAD_SECONDS = 45;
 
 export type RemoteMkvCaptionSelection = {
@@ -24,6 +25,10 @@ export type RemoteMkvCaptionReaderOptions = {
   onCue: (cue: LuxCaptionCue & { trackId: string }) => void;
   onReady?: () => void;
   onError?: (error: Error) => void;
+  /** Optional override for single HTTP Range size cap (defaults to 32 MiB). */
+  maxRangeBytes?: number;
+  /** Optional upper bound for streaming one oversized MKV Cluster (defaults to 128 MiB). */
+  maxClusterBytes?: number;
 };
 
 /**
@@ -36,6 +41,8 @@ export type RemoteMkvCaptionReaderOptions = {
 export class RemoteMkvCaptionReader {
   private readonly abortController = new AbortController();
   private readonly reader: MatroskaRangeReader;
+  private readonly maxRangeBytes: number;
+  private readonly maxClusterBytes: number;
   private readonly selection: RemoteMkvCaptionSelection;
   private readonly currentTime: () => number;
   private readonly onCue: RemoteMkvCaptionReaderOptions["onCue"];
@@ -52,9 +59,11 @@ export class RemoteMkvCaptionReader {
   private stopped = false;
 
   constructor(options: RemoteMkvCaptionReaderOptions) {
+    this.maxRangeBytes = options.maxRangeBytes ?? MAX_CLUSTER_RANGE_BYTES;
+    this.maxClusterBytes = Math.max(this.maxRangeBytes, options.maxClusterBytes ?? MAX_SINGLE_CLUSTER_BYTES);
     this.reader = new MatroskaRangeReader(options.source, {
-      initialBytes: INITIAL_RANGE_BYTES,
-      maxRangeBytes: MAX_CLUSTER_RANGE_BYTES,
+      initialBytes: Math.min(INITIAL_RANGE_BYTES, this.maxRangeBytes),
+      maxRangeBytes: this.maxRangeBytes,
     });
     this.selection = options.selection;
     this.currentTime = options.currentTime;
@@ -65,13 +74,17 @@ export class RemoteMkvCaptionReader {
 
   async start() {
     try {
-      const first = await this.reader.readRange(0, INITIAL_RANGE_BYTES - 1, this.abortController.signal);
+      const initialReadEnd = Math.min(INITIAL_RANGE_BYTES, this.maxRangeBytes) - 1;
+      const first = await this.reader.readRange(0, initialReadEnd, this.abortController.signal);
       const parsedHeader = parseMatroska(first.data);
       this.timecodeScale = parsedHeader.timecodeScale;
       this.selectedTrack = selectSubtitleTrack(parsedHeader.subtitleTracks, this.selection);
       if (!this.selectedTrack) throw new Error("未找到所选远程内嵌字幕轨道");
       const metadata = locateMatroskaIndex(first.data, first.range.total);
-      const cuesEnd = Math.min(first.range.total - 1, metadata.cuesOffset + MAX_CUES_RANGE_BYTES - 1);
+      const cuesEnd = Math.min(
+        first.range.total - 1,
+        metadata.cuesOffset + Math.min(MAX_CUES_RANGE_BYTES, this.maxRangeBytes) - 1,
+      );
       const cuesRange = await this.reader.readRange(metadata.cuesOffset, cuesEnd, this.abortController.signal);
       const index = parseMatroskaCuesRange(
         cuesRange.data,
@@ -114,10 +127,16 @@ export class RemoteMkvCaptionReader {
   }
 
   private async loadWindows() {
-    while (!this.stopped) {
-      const target = this.requestedTime;
-      await this.loadWindow(target);
-      if (target === this.requestedTime) return;
+    try {
+      while (!this.stopped) {
+        const target = this.requestedTime;
+        await this.loadWindow(target);
+        if (target === this.requestedTime) return;
+      }
+    } catch (error) {
+      if (!this.stopped && !this.abortController.signal.aborted) {
+        this.fail(error instanceof Error ? error : new Error(String(error)));
+      }
     }
   }
 
@@ -142,16 +161,37 @@ export class RemoteMkvCaptionReader {
   }
 
   private async loadCluster(clusterOffset: number) {
-    const nextOffset = this.cues.find((cue) => cue.clusterOffset > clusterOffset)?.clusterOffset;
-    const end = Math.min(
-      (this.reader.total ?? Number.MAX_SAFE_INTEGER) - 1,
-      nextOffset !== undefined ? nextOffset - 1 : clusterOffset + MAX_CLUSTER_RANGE_BYTES - 1,
+    let nextOffset: number | undefined;
+    for (const cue of this.cues) {
+      if (cue.clusterOffset > clusterOffset && (nextOffset === undefined || cue.clusterOffset < nextOffset)) {
+        nextOffset = cue.clusterOffset;
+      }
+    }
+    const totalEnd = (this.reader.total ?? Number.MAX_SAFE_INTEGER) - 1;
+    const clusterEnd = Math.min(
+      totalEnd,
+      nextOffset !== undefined ? nextOffset - 1 : clusterOffset + this.maxClusterBytes - 1,
     );
-    if (end < clusterOffset) return;
-    const result = await this.reader.readRange(clusterOffset, end, this.abortController.signal);
-    if (this.stopped || !this.demuxer) return;
-    this.loadedClusters.add(clusterOffset);
-    this.demuxer.write(result.data);
+    if (clusterEnd < clusterOffset) return;
+    // Skip pathologically huge clusters instead of overflowing memory or corrupting demuxer state.
+    if (clusterEnd - clusterOffset + 1 > this.maxClusterBytes) {
+      this.loadedClusters.add(clusterOffset);
+      return;
+    }
+    let cursor = clusterOffset;
+    while (cursor <= clusterEnd) {
+      if (this.stopped || !this.demuxer) return;
+      const chunkEnd = Math.min(clusterEnd, cursor + this.maxRangeBytes - 1);
+      const result = await this.reader.readRange(cursor, chunkEnd, this.abortController.signal);
+      if (this.stopped || !this.demuxer) return;
+      this.demuxer.write(result.data);
+      const nextCursor = result.range.end + 1;
+      if (nextCursor <= cursor) break;
+      cursor = nextCursor;
+    }
+    if (!this.stopped) {
+      this.loadedClusters.add(clusterOffset);
+    }
   }
 
   private handleSample(sample: MatroskaSample) {

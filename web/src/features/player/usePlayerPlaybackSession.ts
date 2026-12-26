@@ -42,6 +42,8 @@ export type PlayerPlaybackSession = {
   playbackSession: WebPlaybackSession | undefined;
   playbackPlan: WebPlaybackSession["plan"] | undefined;
   playbackSessionId: string | null;
+  playbackSessionUpdatedAt: number;
+  sessionLoading: boolean;
   playbackKey: string;
   sessionGateKey: string;
   setSessionGateKey: (key: string) => void;
@@ -163,6 +165,26 @@ export function usePlayerPlaybackSession({
     : playbackBootstrap.data?.session ?? webPlaybackSession.data;
   const playbackPlan = playbackSession?.plan;
   const playbackSessionId = playbackSession?.sessionId ?? null;
+  const playbackSessionUpdatedAt = playbackBootstrap.isPlaceholderData
+    ? webPlaybackSession.dataUpdatedAt
+    : playbackBootstrap.data?.session
+      ? playbackBootstrap.dataUpdatedAt
+      : webPlaybackSession.dataUpdatedAt;
+  const bootstrapTransitionLoading = !useLegacyPlaybackQueries
+    && (playbackBootstrap.isPending
+      || (!playbackSession && !playbackBootstrap.error
+        && (playbackBootstrap.isFetching
+          || playbackBootstrap.isPlaceholderData
+          || sessionGateKey !== playbackKey)));
+  const legacyTransitionLoading = useLegacyPlaybackQueries
+    && (item.isPending
+      || (!playbackSession && !item.error && !webPlaybackSession.error
+        && ((webPlaybackSession.isPending && Boolean(source?.id))
+          || webPlaybackSession.isFetching
+          || sessionGateKey !== playbackKey)));
+  const sessionLoading = bootstrapTransitionLoading
+    || legacyTransitionLoading
+    || Boolean(media && media.id !== itemId);
   if (media && playbackSession && media.id === itemId) {
     lastResolvedBootstrapRef.current = {
       item: media,
@@ -184,6 +206,8 @@ export function usePlayerPlaybackSession({
     playbackSession,
     playbackPlan,
     playbackSessionId,
+    playbackSessionUpdatedAt,
+    sessionLoading,
     playbackKey,
     sessionGateKey,
     setSessionGateKey,
@@ -271,7 +295,7 @@ function usePlaybackBootstrapQuery({
     enabled: Boolean(itemId) && playbackAttempt === 0 && !skipForColdAudioProbe && sessionGateKey === bootstrapKey,
     retry: false,
     staleTime: Number.POSITIVE_INFINITY,
-    placeholderData: (previous) => previous
+    placeholderData: (previous) => (previous?.item.id === itemId ? previous : undefined)
       ?? (lastResolvedBootstrapRef.current?.item.id === itemId
         ? lastResolvedBootstrapRef.current
         : undefined),

@@ -32,10 +32,101 @@ describe("MKV transcode input", () => {
     expect(isSupportedMatroskaAudio({ codecId: "A_AC3", codecPrivate: new Uint8Array() })).toBe(true);
     expect(matroskaAudioConfig({ codecId: "A_AC3", codecPrivate: ac3Frame, sampleRate: 48_000, channels: 2 })).toEqual({
       codec: "ac-3",
-      dac3: new Uint8Array([0x10, 0x12, 0x20]),
+      dac3: new Uint8Array([0x10, 0x10, 0x40]),
       sampleRate: 48_000,
       channels: 2,
     });
+  });
+
+  it("packs ETSI TS 102 366 dac3 bit_rate_code and lfeon accurately for 384/448/640 kbps and all acmod modes", () => {
+    const buildAc3Frame = (options: {
+      fscod: number;
+      frmsizecod: number;
+      bsid: number;
+      bsmod: number;
+      acmod: number;
+      lfeon: number;
+    }) => {
+      const frame = new Uint8Array(8);
+      frame[0] = 0x0b;
+      frame[1] = 0x77;
+      frame[4] = ((options.fscod & 0x3) << 6) | (options.frmsizecod & 0x3f);
+      frame[5] = ((options.bsid & 0x1f) << 3) | (options.bsmod & 0x7);
+      let bitOffset = 48;
+      writeBits(frame, bitOffset, options.acmod, 3);
+      bitOffset += 3;
+      if ((options.acmod & 1) !== 0 && options.acmod !== 1) bitOffset += 2; // cmixlev
+      if ((options.acmod & 4) !== 0) bitOffset += 2; // surmixlev
+      if (options.acmod === 2) bitOffset += 2; // dsurmod
+      writeBits(frame, bitOffset, options.lfeon, 1);
+      return frame;
+    };
+
+    const unpackDac3 = (dac3: Uint8Array) => {
+      const value = (dac3[0] << 16) | (dac3[1] << 8) | dac3[2];
+      return {
+        fscod: (value >>> 22) & 0x3,
+        bsid: (value >>> 17) & 0x1f,
+        bsmod: (value >>> 14) & 0x7,
+        acmod: (value >>> 11) & 0x7,
+        lfeon: (value >>> 10) & 0x1,
+        bitRateCode: (value >>> 5) & 0x1f,
+        reserved: value & 0x1f,
+      };
+    };
+
+    // 384 kbps 5.1 (frmsizecod=28 -> bit_rate_code=14, acmod=7, lfeon=1)
+    const ac384 = matroskaAudioConfig({
+      codecId: "A_AC3",
+      codecPrivate: buildAc3Frame({ fscod: 0, frmsizecod: 28, bsid: 8, bsmod: 0, acmod: 7, lfeon: 1 }),
+      sampleRate: 48_000,
+      channels: 6,
+    });
+    expect(ac384?.codec === "ac-3" ? ac384.dac3 : null).toEqual(new Uint8Array([0x10, 0x3d, 0xc0]));
+    expect(unpackDac3(ac384?.codec === "ac-3" ? ac384.dac3 : new Uint8Array(3))).toEqual({
+      fscod: 0,
+      bsid: 8,
+      bsmod: 0,
+      acmod: 7,
+      lfeon: 1,
+      bitRateCode: 14,
+      reserved: 0,
+    });
+
+    // 448 kbps 5.1 (frmsizecod=30 -> bit_rate_code=15, acmod=7, lfeon=1)
+    const ac448 = matroskaAudioConfig({
+      codecId: "A_AC3",
+      codecPrivate: buildAc3Frame({ fscod: 0, frmsizecod: 30, bsid: 8, bsmod: 0, acmod: 7, lfeon: 1 }),
+      sampleRate: 48_000,
+      channels: 6,
+    });
+    expect(ac448?.codec === "ac-3" ? ac448.dac3 : null).toEqual(new Uint8Array([0x10, 0x3d, 0xe0]));
+    expect(unpackDac3(ac448?.codec === "ac-3" ? ac448.dac3 : new Uint8Array(3)).bitRateCode).toBe(15);
+
+    // 640 kbps 5.1 (frmsizecod=36 -> bit_rate_code=18, top bit of 5-bit bit_rate_code set)
+    const ac640 = matroskaAudioConfig({
+      codecId: "A_AC3",
+      codecPrivate: buildAc3Frame({ fscod: 0, frmsizecod: 36, bsid: 8, bsmod: 0, acmod: 7, lfeon: 1 }),
+      sampleRate: 48_000,
+      channels: 6,
+    });
+    expect(ac640?.codec === "ac-3" ? ac640.dac3 : null).toEqual(new Uint8Array([0x10, 0x3e, 0x40]));
+    expect(unpackDac3(ac640?.codec === "ac-3" ? ac640.dac3 : new Uint8Array(3)).bitRateCode).toBe(18);
+
+    // Dual-mono (acmod=0) and 1/0 mono (acmod=1) have 0 mix-level bits before lfeon.
+    for (const acmod of [0, 1]) {
+      const cfg = matroskaAudioConfig({
+        codecId: "A_AC3",
+        codecPrivate: buildAc3Frame({ fscod: 0, frmsizecod: 12, bsid: 8, bsmod: 0, acmod, lfeon: 1 }),
+        sampleRate: 48_000,
+        channels: acmod === 0 ? 2 : 1,
+      });
+      expect(unpackDac3(cfg?.codec === "ac-3" ? cfg.dac3 : new Uint8Array(3))).toMatchObject({
+        acmod,
+        lfeon: 1,
+        bitRateCode: 6,
+      });
+    }
   });
 
   it("recognizes E-AC-3 syncframes and exposes an MP4 dec3 configuration", () => {

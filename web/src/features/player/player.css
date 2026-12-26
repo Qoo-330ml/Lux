@@ -68,8 +68,8 @@
 
 .lux-player-center-control.is-loading svg { animation: lux-center-breathe 1.2s ease-in-out infinite; }
 
-/* While playing the pause bars follow the control bar: they fade out with it. */
-.lux-player-page.controls-hidden .lux-player-center-control.is-playing { opacity: 0; pointer-events: none; }
+/* While playing the pause bars follow the control bar: they fade out with it, except while buffering. */
+.lux-player-page.controls-hidden .lux-player-center-control.is-playing:not(.is-loading) { opacity: 0; pointer-events: none; }
 
 @keyframes lux-center-breathe { 0%, 100% { transform: scale(.92); opacity: .7; } 50% { transform: scale(1.04); opacity: 1; } }
 
@@ -225,6 +225,8 @@
    per frame and the safe-area inset above keeps danmaku out of the title and control zones. */
 .lux-player-danmaku-text { position: absolute; top: 0; left: 0; display: block; max-width: 90%; overflow: hidden; font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; font-weight: 600; line-height: 1.2; text-shadow: 0 1px 2px rgba(0,0,0,.95), 1px 0 2px rgba(0,0,0,.7), -1px 0 2px rgba(0,0,0,.7); white-space: pre-line; will-change: transform; }
 
+.lux-player-danmaku-scroll { max-width: none; white-space: nowrap; }
+
 .lux-player-danmaku-top, .lux-player-danmaku-bottom { max-width: min(90%, 72rem); text-align: center; }
 
 /* Load outcome for the danmaku track, mirroring the caption status: it must stay outside the
@@ -333,6 +335,9 @@
 .lux-player-danmaku-keyword { display: flex; align-items: center; gap: 4px; padding: 2px 4px 2px 8px; border-radius: 999px; background: rgba(255,255,255,.08); font-size: .74rem; }
 .lux-player-danmaku-keyword-remove { display: inline-flex; align-items: center; justify-content: center; width: 18px; height: 18px; padding: 0; border: 0; border-radius: 50%; background: transparent; color: var(--lux-muted); cursor: pointer; }
 .lux-player-danmaku-keyword-remove:hover, .lux-player-danmaku-keyword-remove:focus-visible { color: #fff; background: rgba(255,255,255,.14); }
+.lux-player-danmaku-reset { display: inline-flex; align-items: center; justify-content: center; gap: 8px; width: 100%; margin-top: 10px; padding: 9px 12px; border: 1px solid var(--lux-line-soft); border-radius: 8px; color: var(--lux-text); background: rgba(255,255,255,.04); font: inherit; font-size: .8rem; cursor: pointer; transition: background .15s ease, border-color .15s ease, color .15s ease; }
+.lux-player-danmaku-reset:hover { background: rgba(255,255,255,.1); border-color: rgba(255,255,255,.22); color: #fff; }
+.lux-player-danmaku-reset:focus-visible { outline: 2px solid rgba(255,255,255,.82); outline-offset: 2px; }
 
 .lux-player-speed-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 6px; }
 

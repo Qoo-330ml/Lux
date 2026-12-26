@@ -13,6 +13,8 @@ import {
   type PlaybackClockSnapshot,
   type PlaybackReporting,
 } from "../src/features/player/usePlaybackReporting";
+import { usePlaybackSessionGate } from "../src/features/player/usePlaybackSessionGate";
+import type { WebPlaybackSession } from "../src/lib/api/types";
 
 (globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -355,5 +357,119 @@ describe("usePlaybackReporting", () => {
     const afterReset = queryClient.getQueryCache().find({ queryKey: bootstrapKey });
     expect(afterReset).toBeDefined();
     expect(afterReset?.state.data).toBeUndefined();
+  });
+
+  it("clears sessionIdRef and stops the heartbeat timer immediately when stopActiveSession tears down the session", async () => {
+    vi.useFakeTimers();
+    const video = fakeVideo(120, 120);
+    const { refs } = mountHarness("session-1", video, video);
+
+    await act(async () => {
+      await refs.reporting.stopActiveSession("session-1", false);
+    });
+    expect(refs.sessionId.current).toBeNull();
+
+    act(() => {
+      vi.advanceTimersByTime(PLAYBACK_HEARTBEAT_INTERVAL_MS * 2);
+    });
+    expect(api.webPlaybackHeartbeat).not.toHaveBeenCalled();
+  });
+
+  it("never re-activates a session currently being DELETEd during a fast A -> B -> A gate switch", async () => {
+    let releaseDeleteA!: () => void;
+    const stopActiveSession = vi.fn((sessionId: string | null) => {
+      if (sessionId === "sess-A") {
+        return new Promise<void>((resolve) => {
+          releaseDeleteA = resolve;
+        });
+      }
+      return Promise.resolve();
+    });
+    const reportPlayback = vi.fn(() => Promise.resolve());
+    const resetStoppedBootstrapCache = vi.fn();
+    const recoverRetiredSessionCache = vi.fn();
+    const resetSequence = vi.fn();
+    const playbackSessionIdRef = { current: "sess-A" as string | null };
+    const sessionStartedRef = { current: true };
+    const lastVideoRef = { current: fakeVideo(10, 100) };
+
+    type GateProps = {
+      playbackKey: string;
+      sessionGateKey: string;
+      session: WebPlaybackSession | undefined;
+      updatedAt: number;
+    };
+    let setGateKeyFn!: (key: string) => void;
+    let renderGate!: (props: GateProps) => void;
+
+    function GateHarness({ initial }: { initial: GateProps }) {
+      const [props, setProps] = [initial, (next: GateProps) => { renderGate(next); }];
+      void setProps;
+      setGateKeyFn = vi.fn();
+      usePlaybackSessionGate({
+        playbackKey: props.playbackKey,
+        sessionGateKey: props.sessionGateKey,
+        setSessionGateKey: setGateKeyFn,
+        playbackSession: props.session,
+        sessionUpdatedAt: props.updatedAt,
+        playbackSessionIdRef,
+        sessionStartedRef,
+        lastVideoRef,
+        reportPlayback,
+        stopActiveSession,
+        resetStoppedBootstrapCache,
+        recoverRetiredSessionCache,
+        resetSequence,
+      });
+      return null;
+    }
+
+    const sessionA: WebPlaybackSession = {
+      sessionId: "sess-A",
+      playSessionId: "lux-web:sess-A",
+      sourceId: "src-A",
+      tier: 0,
+      expiresAt: 1_900_000_000,
+      plan: { type: "DIRECT", url: "/a" },
+    };
+
+    container = document.createElement("div");
+    document.body.append(container);
+    root = createRoot(container);
+    renderGate = (props: GateProps) => {
+      act(() => {
+        root?.render(<GateHarness initial={props} />);
+      });
+    };
+
+    // 1. Start on A with active session sess-A.
+    renderGate({ playbackKey: "A", sessionGateKey: "A", session: sessionA, updatedAt: 100 });
+    expect(playbackSessionIdRef.current).toBe("sess-A");
+
+    // 2. Switch A -> B: kicks off STOPPED + DELETE(sess-A) while sessionGateKey stays "A".
+    renderGate({ playbackKey: "B", sessionGateKey: "A", session: undefined, updatedAt: 100 });
+    expect(playbackSessionIdRef.current).toBeNull();
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(stopActiveSession).toHaveBeenCalledWith("sess-A");
+
+    // 3. Before DELETE(sess-A) finishes, switch back B -> A with stale cached sess-A.
+    renderGate({ playbackKey: "A", sessionGateKey: "A", session: sessionA, updatedAt: 100 });
+    // Must NEVER re-activate the dying sess-A!
+    expect(playbackSessionIdRef.current).toBeNull();
+
+    // 4. Once DELETE(sess-A) settles, gate triggers cache recovery so A creates a fresh session.
+    await act(async () => {
+      releaseDeleteA();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    expect(recoverRetiredSessionCache).toHaveBeenCalledWith("sess-A");
+    expect(playbackSessionIdRef.current).toBeNull();
+
+    // 5. Fresh session sess-A2 arrives and activates cleanly.
+    const sessionA2: WebPlaybackSession = { ...sessionA, sessionId: "sess-A2", playSessionId: "lux-web:sess-A2" };
+    renderGate({ playbackKey: "A", sessionGateKey: "A", session: sessionA2, updatedAt: 200 });
+    expect(playbackSessionIdRef.current).toBe("sess-A2");
   });
 });

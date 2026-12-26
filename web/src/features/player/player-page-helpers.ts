@@ -28,7 +28,7 @@ export function screenshotFileName(title: string) {
 
 export function timelinePosition(bar: HTMLDivElement, clientX: number, duration: number) {
   const rect = bar.getBoundingClientRect();
-  if (rect.width <= 0 || duration <= 0) return 0;
+  if (!Number.isFinite(rect.width) || rect.width <= 0 || !Number.isFinite(duration) || duration <= 0) return 0;
   const progress = Math.max(0, Math.min(1, (clientX - rect.left) / rect.width));
   return progress * duration;
 }

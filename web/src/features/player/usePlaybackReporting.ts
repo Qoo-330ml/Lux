@@ -35,6 +35,14 @@ function matchesStoppedBootstrap(
     && (query.state.data as { session?: { sessionId?: string } } | undefined)?.session?.sessionId === targetSessionId;
 }
 
+function matchesStoppedSession(
+  query: { queryKey: readonly unknown[]; state: { data?: unknown } },
+  targetSessionId: string,
+): boolean {
+  return query.queryKey[0] === "web-playback-session"
+    && (query.state.data as { sessionId?: string } | undefined)?.sessionId === targetSessionId;
+}
+
 export type StopActiveSessionOptions = {
   /** Reset inactive `playback-bootstrap` entries instead of only marking them stale. */
   resetBootstrap?: boolean;
@@ -53,7 +61,9 @@ export type PlaybackReporting = {
     keepalive?: boolean,
     options?: StopActiveSessionOptions,
   ) => Promise<void>;
+  stopSessionHeartbeat: (sessionId?: string | null) => void;
   resetStoppedBootstrapCache: (sessionId: string | null) => void;
+  recoverRetiredSessionCache: (sessionId: string | null) => void;
   markStarted: () => void;
   resetReportingClock: () => void;
   resetSequence: () => void;
@@ -67,6 +77,8 @@ type PlaybackReportingOptions = {
   lastPlaybackSnapshotRef?: PlaybackClockSnapshotRef;
   /** Current session id; only used to drive the 60s heartbeat. */
   sessionId: string | null;
+  /** Monotonic query update timestamp so a newly recreated session restarts the heartbeat. */
+  sessionUpdatedAt?: number;
 };
 
 /**
@@ -83,11 +95,28 @@ export function usePlaybackReporting({
   lastVideoRef,
   lastPlaybackSnapshotRef,
   sessionId,
+  sessionUpdatedAt = 0,
 }: PlaybackReportingOptions): PlaybackReporting {
   const queryClient = useQueryClient();
   const lastProgressReportRef = useRef(0);
   const hasStartedRef = useRef(false);
   const playbackSequenceRef = useRef(0);
+  const heartbeatIntervalRef = useRef<number | null>(null);
+  const stoppedHeartbeatRef = useRef<{ sessionId: string; updatedAt: number } | null>(null);
+  const activeSessionRef = useRef({ sessionId, updatedAt: sessionUpdatedAt });
+  activeSessionRef.current = { sessionId, updatedAt: sessionUpdatedAt };
+
+  const stopSessionHeartbeat = useCallback((targetSessionId?: string | null) => {
+    const active = activeSessionRef.current;
+    const target = targetSessionId ?? active.sessionId;
+    if (target && target === active.sessionId) {
+      stoppedHeartbeatRef.current = { sessionId: target, updatedAt: active.updatedAt };
+      if (heartbeatIntervalRef.current !== null) {
+        window.clearInterval(heartbeatIntervalRef.current);
+        heartbeatIntervalRef.current = null;
+      }
+    }
+  }, []);
 
   const resetStoppedBootstrapCache = useCallback((targetSessionId: string | null) => {
     if (!targetSessionId) return;
@@ -103,10 +132,24 @@ export function usePlaybackReporting({
     });
   }, [queryClient]);
 
+  const recoverRetiredSessionCache = useCallback((targetSessionId: string | null) => {
+    if (!targetSessionId) return;
+    queryClient.removeQueries({
+      predicate: (query) => matchesStoppedSession(query, targetSessionId),
+    });
+    const matchingBootstraps = queryClient.getQueryCache().findAll({
+      predicate: (query) => matchesStoppedBootstrap(query, targetSessionId),
+    });
+    if (matchingBootstraps.length > 0) {
+      void queryClient.resetQueries({
+        predicate: (query) => matchesStoppedBootstrap(query, targetSessionId),
+      });
+    }
+  }, [queryClient]);
+
   const clearPlaybackSessionCaches = useCallback((targetSessionId: string, resetBootstrap = false) => {
     queryClient.removeQueries({
-      predicate: (query) => query.queryKey[0] === "web-playback-session"
-        && (query.state.data as { sessionId?: string } | undefined)?.sessionId === targetSessionId,
+      predicate: (query) => matchesStoppedSession(query, targetSessionId),
     });
     const matchingBootstraps = queryClient.getQueryCache().findAll({
       predicate: (query) => matchesStoppedBootstrap(query, targetSessionId),
@@ -187,6 +230,10 @@ export function usePlaybackReporting({
     options?: StopActiveSessionOptions,
   ) => {
     if (!targetSessionId) return Promise.resolve();
+    if (sessionIdRef.current === targetSessionId) {
+      sessionIdRef.current = null;
+    }
+    stopSessionHeartbeat(targetSessionId);
     const resetBootstrap = options?.resetBootstrap === true;
     clearPlaybackSessionCaches(targetSessionId, resetBootstrap);
     return api.stopWebPlaybackSession(targetSessionId, keepalive)
@@ -194,7 +241,7 @@ export function usePlaybackReporting({
         clearPlaybackSessionCaches(targetSessionId, resetBootstrap);
       })
       .catch(() => undefined);
-  }, [clearPlaybackSessionCaches]);
+  }, [clearPlaybackSessionCaches, sessionIdRef, stopSessionHeartbeat]);
 
   const markStarted = useCallback(() => {
     hasStartedRef.current = true;
@@ -211,11 +258,29 @@ export function usePlaybackReporting({
 
   useEffect(() => {
     if (!sessionId) return undefined;
+    const stopped = stoppedHeartbeatRef.current;
+    if (stopped && stopped.sessionId === sessionId && stopped.updatedAt === sessionUpdatedAt) {
+      return undefined;
+    }
+    stoppedHeartbeatRef.current = null;
     const heartbeat = window.setInterval(() => {
+      if (sessionIdRef.current !== sessionId) {
+        if (heartbeatIntervalRef.current === heartbeat) {
+          window.clearInterval(heartbeat);
+          heartbeatIntervalRef.current = null;
+        }
+        return;
+      }
       void api.webPlaybackHeartbeat(sessionId).catch(() => undefined);
     }, PLAYBACK_HEARTBEAT_INTERVAL_MS);
-    return () => window.clearInterval(heartbeat);
-  }, [sessionId]);
+    heartbeatIntervalRef.current = heartbeat;
+    return () => {
+      window.clearInterval(heartbeat);
+      if (heartbeatIntervalRef.current === heartbeat) {
+        heartbeatIntervalRef.current = null;
+      }
+    };
+  }, [sessionId, sessionIdRef, sessionUpdatedAt]);
 
   useEffect(() => {
     const handlePageHide = () => {
@@ -235,7 +300,9 @@ export function usePlaybackReporting({
   return {
     reportPlayback,
     stopActiveSession,
+    stopSessionHeartbeat,
     resetStoppedBootstrapCache,
+    recoverRetiredSessionCache,
     markStarted,
     resetReportingClock,
     resetSequence,

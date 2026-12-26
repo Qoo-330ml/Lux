@@ -215,6 +215,110 @@ describe("control bar popovers and speed (DOM)", () => {
     expect(onSeekBy).toHaveBeenNthCalledWith(1, -10);
     expect(onSeekBy).toHaveBeenNthCalledWith(2, 10);
   });
+
+  it("ignores Escape during IME composition while a track popover is open", async () => {
+    const host = await mount();
+    await act(async () => button(host, "字幕").click());
+    expect(host.querySelector('[data-testid="subs"]')).not.toBeNull();
+
+    const composingEsc = new KeyboardEvent("keydown", {
+      key: "Escape",
+      bubbles: true,
+      cancelable: true,
+      isComposing: true,
+    });
+    await act(async () => {
+      document.dispatchEvent(composingEsc);
+    });
+    expect(host.querySelector('[data-testid="subs"]')).not.toBeNull();
+
+    const keyCode229Esc = new KeyboardEvent("keydown", {
+      key: "Escape",
+      bubbles: true,
+      cancelable: true,
+    });
+    Object.defineProperty(keyCode229Esc, "keyCode", { value: 229 });
+    await act(async () => {
+      document.dispatchEvent(keyCode229Esc);
+    });
+    expect(host.querySelector('[data-testid="subs"]')).not.toBeNull();
+  });
+
+  it("suppresses the fall-through video click when closing a popover by clicking the video surface", async () => {
+    const host = await mount();
+    const video = document.createElement("video");
+    video.className = "lux-video";
+    const onVideoClick = vi.fn();
+    video.addEventListener("click", onVideoClick);
+    document.body.append(video);
+    try {
+      await act(async () => button(host, "字幕").click());
+      expect(host.querySelector('[data-testid="subs"]')).not.toBeNull();
+
+      await act(async () => {
+        video.dispatchEvent(new MouseEvent("pointerdown", { bubbles: true, button: 0 }));
+        video.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true }));
+      });
+      expect(host.querySelector('[data-testid="subs"]')).toBeNull();
+      expect(onVideoClick).not.toHaveBeenCalled();
+
+      // Next click after the popover is closed reaches the video normally.
+      await act(async () => {
+        video.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true }));
+      });
+      expect(onVideoClick).toHaveBeenCalledTimes(1);
+    } finally {
+      video.remove();
+    }
+  });
+
+  it("auto-closes an open track popover when its track menu becomes unavailable", async () => {
+    const onTrackMenuChange = vi.fn();
+    const host = await mount({
+      trackMenu: "audio",
+      onTrackMenuChange,
+      audioMenu: <div>音轨菜单</div>,
+    });
+    expect(host.querySelector('.lux-player-track-popover.is-audio')).not.toBeNull();
+
+    await act(async () => {
+      root?.render(
+        <PlayerControls
+          {...controlProps({
+            trackMenu: "audio",
+            onTrackMenuChange,
+            audioMenu: undefined,
+            subtitleMenu: <div data-testid="subs">字幕菜单</div>,
+          })}
+        />,
+      );
+    });
+    expect(onTrackMenuChange).toHaveBeenCalledWith(null);
+  });
+
+  it("clamps progress/buffered bar widths and ARIA slider bounds for out-of-range and non-finite values", () => {
+    const overflow = renderToStaticMarkup(
+      <PlayerControls {...controlProps({ currentTime: 180, bufferedEnd: 240, duration: 120 })} />,
+    );
+    expect(overflow).toContain('class="lux-player-timeline-buffered" style="width:100%"');
+    expect(overflow).toContain('class="lux-player-timeline-played" style="width:100%"');
+    expect(overflow).toContain('aria-valuemax="120"');
+    expect(overflow).toContain('aria-valuenow="120"');
+
+    const nonFinite = renderToStaticMarkup(
+      <PlayerControls
+        {...controlProps({
+          currentTime: Number.NaN,
+          bufferedEnd: -50,
+          duration: Number.POSITIVE_INFINITY,
+        })}
+      />,
+    );
+    expect(nonFinite).toContain('class="lux-player-timeline-buffered" style="width:0%"');
+    expect(nonFinite).toContain('class="lux-player-timeline-played" style="width:0%"');
+    expect(nonFinite).toContain('aria-valuemax="0"');
+    expect(nonFinite).toContain('aria-valuenow="0"');
+  });
 });
 
 describe("settings panel and subtitle menu", () => {

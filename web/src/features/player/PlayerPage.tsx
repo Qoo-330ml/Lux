@@ -42,6 +42,7 @@ export function PlayerPage() {
     item,
     webPlaybackSession,
     useLegacyPlaybackQueries,
+    sessionLoading,
     media,
     source,
     episodeNavigation,
@@ -60,6 +61,7 @@ export function PlayerPage() {
     progressBarRef,
     setVideoRef,
     playing,
+    buffering,
     currentTime,
     duration,
     bufferedEnd,
@@ -154,7 +156,11 @@ export function PlayerPage() {
     handleToggleDanmu,
   } = usePlayerController();
 
-  if ((!useLegacyPlaybackQueries && playbackBootstrap.isPending) || (useLegacyPlaybackQueries && item.isPending)) {
+  if (
+    (!useLegacyPlaybackQueries && playbackBootstrap.isPending)
+    || (useLegacyPlaybackQueries && item.isPending)
+    || (!switchingSession && sessionLoading && !useLegacyPlaybackQueries)
+  ) {
     return <PlayerLoadingState message="正在准备播放器…" />;
   }
 
@@ -174,7 +180,7 @@ export function PlayerPage() {
     );
   }
 
-  if (useLegacyPlaybackQueries && webPlaybackSession.isPending) {
+  if (useLegacyPlaybackQueries && (webPlaybackSession.isPending || (!switchingSession && sessionLoading))) {
     return <PlayerLoadingState message="正在创建播放会话…" />;
   }
 
@@ -209,6 +215,7 @@ export function PlayerPage() {
         onClick={handleVideoClick}
         onDoubleClick={handleVideoDoubleClick}
         playing={playing}
+        buffering={buffering}
         onTogglePlayback={togglePlayPause}
         gestureOptions={{
           currentTime,
@@ -236,7 +243,7 @@ export function PlayerPage() {
         failure={surfaceFailure}
         notice={playbackNotice}
         noticeLifecycleKey={playbackKey}
-        showError={!switchingSession && (failedStreamUrl === streamUrl || !streamUrl)}
+        showError={!switchingSession && !sessionLoading && (failedStreamUrl === streamUrl || !streamUrl)}
         onRetry={handleReload}
         onBack={handleBack}
       />
@@ -257,6 +264,7 @@ export function PlayerPage() {
         playbackRate={playbackRate}
         lifecycleKey={playbackKey}
         playing={playing}
+        buffering={buffering || fallbackLoading}
         settings={danmakuSettings}
         onStatusChange={setDanmakuStatus}
       />

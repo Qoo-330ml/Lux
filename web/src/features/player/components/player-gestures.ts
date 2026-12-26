@@ -2,6 +2,8 @@ import { useCallback, useEffect, useRef } from "react";
 import type { MouseEvent as ReactMouseEvent, PointerEvent as ReactPointerEvent } from "react";
 import { clamp } from "../../../lib/format/media";
 
+export type PlayerGestureAxis = "horizontal" | "vertical";
+
 export type PlayerGestureInput = {
   startX: number;
   startY: number;
@@ -12,6 +14,8 @@ export type PlayerGestureInput = {
   currentTime: number;
   duration: number;
   volume: number;
+  /** Once a drag crosses the swipe threshold, lock its axis so seek and volume never cross-talk. */
+  lockedAxis?: PlayerGestureAxis | null;
 };
 
 export type PlayerGesture =
@@ -33,9 +37,13 @@ export function resolvePlayerGesture(input: PlayerGestureInput): PlayerGesture |
 
   const deltaX = input.currentX - input.startX;
   const deltaY = input.currentY - input.startY;
-  if (Math.max(Math.abs(deltaX), Math.abs(deltaY)) < MIN_SWIPE_DISTANCE_PX) return null;
+  let axis = input.lockedAxis ?? null;
+  if (axis === null) {
+    if (Math.max(Math.abs(deltaX), Math.abs(deltaY)) < MIN_SWIPE_DISTANCE_PX) return null;
+    axis = Math.abs(deltaX) >= Math.abs(deltaY) ? "horizontal" : "vertical";
+  }
 
-  if (Math.abs(deltaX) >= Math.abs(deltaY)) {
+  if (axis === "horizontal") {
     if (!Number.isFinite(input.duration) || input.duration <= 0) return null;
     return {
       type: "SEEK",
@@ -83,6 +91,7 @@ type GestureSession = PlayerGestureInput & {
   pointerId: number;
   left: number;
   moved: boolean;
+  axis: PlayerGestureAxis | null;
 };
 
 type Tap = {
@@ -135,6 +144,7 @@ export function usePlayerSurfaceGestures(options: PlayerSurfaceGestureOptions) {
       duration: current.duration,
       volume: current.volume,
       moved: false,
+      axis: null,
     };
     current.onInteractionChange(true);
     current.onActivity();
@@ -143,20 +153,31 @@ export function usePlayerSurfaceGestures(options: PlayerSurfaceGestureOptions) {
   const onPointerMove = useCallback((event: ReactPointerEvent<HTMLVideoElement>) => {
     const session = sessionRef.current;
     if (!session || session.pointerId !== event.pointerId) return;
+    const deltaX = event.clientX - session.startX;
+    const deltaY = event.clientY - session.startY;
+    if (session.axis === null && Math.max(Math.abs(deltaX), Math.abs(deltaY)) >= MIN_SWIPE_DISTANCE_PX) {
+      session.axis = Math.abs(deltaX) >= Math.abs(deltaY) ? "horizontal" : "vertical";
+      session.moved = true;
+      clearTapTimer();
+      tapRef.current = null;
+    }
     const gesture = resolvePlayerGesture({
       ...session,
       currentX: event.clientX,
       currentY: event.clientY,
+      lockedAxis: session.axis,
     });
     if (!gesture) return;
     session.moved = true;
+    clearTapTimer();
+    tapRef.current = null;
     const current = optionsRef.current;
     current.onInteractionChange(true);
     current.onActivity();
     if (event.cancelable) event.preventDefault();
     if (gesture.type === "SEEK") current.onSeekTo(gesture.position);
     else current.onVolumeChange(gesture.volume);
-  }, []);
+  }, [clearTapTimer]);
 
   const finishPointer = useCallback((event: ReactPointerEvent<HTMLVideoElement>, cancelled: boolean) => {
     const session = sessionRef.current;
@@ -167,7 +188,11 @@ export function usePlayerSurfaceGestures(options: PlayerSurfaceGestureOptions) {
     current.onInteractionChange(false);
     current.onActivity();
     suppressClickUntilRef.current = Date.now() + CLICK_SUPPRESSION_DELAY_MS;
-    if (cancelled || session.moved) return;
+    if (cancelled || session.moved) {
+      clearTapTimer();
+      tapRef.current = null;
+      return;
+    }
 
     const previousTap = tapRef.current;
     const now = Date.now();
@@ -185,6 +210,8 @@ export function usePlayerSurfaceGestures(options: PlayerSurfaceGestureOptions) {
     clearTapTimer();
     tapRef.current = { timestamp: now, x: event.clientX };
     tapTimerRef.current = setTimeout(() => {
+      tapTimerRef.current = null;
+      if (sessionRef.current) return;
       tapRef.current = null;
       optionsRef.current.onSingleTap();
     }, DOUBLE_TAP_DELAY_MS);

@@ -198,6 +198,61 @@ describe("usePlayerPlaybackControls", () => {
     expect(video.muted).toBe(true);
   });
 
+  it("restores the last non-zero volume when unmuting from volume 0 and avoids float drift", () => {
+    const video = fakeVideo();
+    const { state } = mountHarness({ video });
+
+    act(() => state.controls?.changeVolume(0.6));
+    expect(state.controls?.volume).toBe(0.6);
+    act(() => state.controls?.changeVolume(0));
+    expect(state.controls?.volume).toBe(0);
+    expect(state.controls?.isMuted).toBe(true);
+
+    // Unmuting from 0 restores the previous audible volume instead of staying silent at 0.
+    act(() => state.controls?.toggleMute());
+    expect(state.controls?.isMuted).toBe(false);
+    expect(state.controls?.volume).toBe(0.6);
+    expect(video.volume).toBe(0.6);
+    expect(video.muted).toBe(false);
+
+    // Repeated 0.05 steps must land cleanly on exact decimals and reach exact 0 to mute.
+    act(() => state.controls?.changeVolume(0.3));
+    for (let step = 0; step < 6; step += 1) {
+      act(() => state.controls?.changeVolume((state.controls?.volume ?? 0) - 0.05));
+    }
+    expect(state.controls?.volume).toBe(0);
+    expect(state.controls?.isMuted).toBe(true);
+  });
+
+  it("ignores seekTo when duration is non-finite or zero instead of jumping to 0", () => {
+    const video = fakeVideo({ currentTime: 24, duration: Number.POSITIVE_INFINITY });
+    const seek = vi.fn();
+    let controls: PlayerPlaybackControls | undefined;
+    const videoRef = { current: video };
+    const runtimeRef = { current: { seek } as unknown as LuxPlayerRuntime };
+
+    function UnknownDurationHarness() {
+      controls = usePlayerPlaybackControls({
+        videoRef,
+        runtimeRef,
+        playerContainerRef: { current: container ?? null },
+        duration: Number.NaN,
+        setCurrentTime: () => undefined,
+      });
+      return null;
+    }
+
+    container = document.createElement("div");
+    document.body.append(container);
+    root = createRoot(container);
+    act(() => root?.render(<UnknownDurationHarness />));
+
+    act(() => controls?.seekTo(34));
+    act(() => controls?.seekRelative(10));
+    expect(seek).not.toHaveBeenCalled();
+    expect(video.currentTime).toBe(24);
+  });
+
   it("applies the playback rate to the element and reapplies speed/volume/mute on media reload", () => {
     const video = fakeVideo();
     const { state } = mountHarness({ video });
@@ -429,6 +484,83 @@ describe("usePlayerKeyboardShortcuts", () => {
     });
     expect(state.setShowSettings).toHaveBeenCalledWith(false);
     input.remove();
+  });
+
+  it("ignores Escape and shortcuts during IME composition", () => {
+    const video = fakeVideo({ paused: true });
+    const { state } = mountHarness({ video, showSettings: true });
+    const input = document.createElement("input");
+    document.body.append(input);
+
+    const composingEscape = new KeyboardEvent("keydown", {
+      key: "Escape",
+      bubbles: true,
+      cancelable: true,
+      isComposing: true,
+    });
+    act(() => {
+      input.dispatchEvent(composingEscape);
+    });
+    expect(state.setShowSettings).not.toHaveBeenCalled();
+
+    const keyCode229Escape = new KeyboardEvent("keydown", {
+      key: "Escape",
+      bubbles: true,
+      cancelable: true,
+    });
+    Object.defineProperty(keyCode229Escape, "keyCode", { value: 229 });
+    act(() => {
+      input.dispatchEvent(keyCode229Escape);
+    });
+    expect(state.setShowSettings).not.toHaveBeenCalled();
+
+    const composingSpace = new KeyboardEvent("keydown", {
+      key: " ",
+      bubbles: true,
+      cancelable: true,
+      isComposing: true,
+    });
+    act(() => {
+      window.dispatchEvent(composingSpace);
+    });
+    expect(video.play).not.toHaveBeenCalled();
+    input.remove();
+  });
+
+  it("pauses controls auto-hide while buffering and resumes auto-hide after buffering clears", () => {
+    vi.useFakeTimers();
+    const host = document.createElement("div");
+    document.body.append(host);
+    const localRoot = createRoot(host);
+    let setBufferingState: (next: boolean) => void = () => undefined;
+
+    function BufferingVisibilityProbe() {
+      const [buffering, setBuffering] = useState(true);
+      setBufferingState = setBuffering;
+      const { controlsVisible } = usePlayerControlsVisibility({
+        playing: true,
+        buffering,
+        showSettings: false,
+        isPointerInteracting: false,
+      });
+      return <output data-visible={controlsVisible ? "true" : "false"} />;
+    }
+
+    try {
+      act(() => localRoot.render(<BufferingVisibilityProbe />));
+      act(() => vi.advanceTimersByTime(10_000));
+      expect(host.querySelector("output")?.getAttribute("data-visible")).toBe("true");
+
+      act(() => setBufferingState(false));
+      act(() => vi.advanceTimersByTime(2_999));
+      expect(host.querySelector("output")?.getAttribute("data-visible")).toBe("true");
+
+      act(() => vi.advanceTimersByTime(1));
+      expect(host.querySelector("output")?.getAttribute("data-visible")).toBe("false");
+    } finally {
+      act(() => localRoot.unmount());
+      host.remove();
+    }
   });
 
   it("allows Space on timeline sliders and range inputs while letting range inputs keep Arrow keys", () => {
@@ -692,5 +824,40 @@ describe("usePlayerTimelineScrubber", () => {
     root = undefined;
     expect(state.isDraggingScrubberRef?.current).toBe(false);
     expect(state.setIsPointerInteracting).toHaveBeenLastCalledWith(false);
+  });
+
+  it("guards zero-width scrubber geometry against NaN or zero seeks", () => {
+    const video = fakeVideo({ currentTime: 25, duration: 100 });
+    const seek = vi.fn();
+    const zeroBar = document.createElement("div");
+    vi.spyOn(zeroBar, "getBoundingClientRect").mockReturnValue({
+      left: 0,
+      top: 0,
+      width: 0,
+      height: 20,
+      right: 0,
+      bottom: 20,
+      x: 0,
+      y: 0,
+      toJSON: () => ({}),
+    });
+    const { state } = mountHarness({ video, progressBar: zeroBar, runtime: { seek } });
+    const scrubber = state.scrubber;
+    if (!scrubber) throw new Error("scrubber was not mounted");
+
+    act(() => scrubber.handleScrubberMouseMove({ clientX: 50 } as never));
+    expect(state.scrubber?.hoverPercent).toBeNull();
+    expect(state.scrubber?.hoverTime).toBeNull();
+
+    act(() => {
+      scrubber.handleScrubberPointerDown({
+        pointerId: 1,
+        pointerType: "mouse",
+        button: 0,
+        clientX: 50,
+      } as never);
+    });
+    expect(seek).not.toHaveBeenCalled();
+    expect(state.isDraggingScrubberRef?.current).toBe(false);
   });
 });

@@ -135,6 +135,10 @@ export function useCaptionSelection({
   const selectCaption = useCallback((id: string | null) => {
     captionSelectionTouchedRef.current = true;
     if (id === null) {
+      if (captionSourceId === (source?.id ?? null) && selectedCaptionId === null) {
+        resetControlsTimeout();
+        return;
+      }
       setCaptionSourceId(source?.id ?? null);
       setSelectedCaptionId(null);
       setCaptionOffset(0);
@@ -144,12 +148,17 @@ export function useCaptionSelection({
     }
     const option = captionOptions.find((caption) => caption.id === id);
     if (!option?.available) return;
+    if (selectedCaptionOption && selectedCaptionOption.id === option.id) {
+      if (selectedCaptionId !== option.id) setSelectedCaptionId(option.id);
+      resetControlsTimeout();
+      return;
+    }
     setCaptionSourceId(source?.id ?? null);
     setSelectedCaptionId(option.id);
     setCaptionOffset(0);
     setCaptionStatus(option.renderMode === "native-inband" ? null : "字幕加载中…");
     resetControlsTimeout();
-  }, [captionOptions, resetControlsTimeout, source]);
+  }, [captionOptions, captionSourceId, resetControlsTimeout, selectedCaptionId, selectedCaptionOption, source]);
 
   const handleRuntimeCaptionCue = useCallback((cue: RuntimeCaptionCueInput) => {
     setCaptionStatus(null);

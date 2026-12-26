@@ -1,5 +1,6 @@
 import { summarizePlaybackPerformance, type PlaybackCaptionController, type PlaybackCaptionCue, type PlaybackCaptionTrack, type PlaybackEngine, type PlaybackPerformance, type PlaybackSnapshot } from "./playback-engine";
 import { hasClientMkvHevcRuntime } from "./playback-selection";
+import { videoStreamFacts, type VideoStreamFacts } from "./client-decode-caps";
 import { isHevcCodec } from "./media-codec";
 import type { HevcRuntimeAssets } from "./hevc-playback-engine";
 import { MatroskaRangeReader } from "./matroska-range-reader";
@@ -39,6 +40,7 @@ export class ClientMkvEngine implements PlaybackEngine {
     readonly element: HTMLVideoElement,
     private readonly assets: HevcRuntimeAssets,
     private readonly inputCodec = "",
+    private readonly videoFacts?: VideoStreamFacts,
   ) {
     this.captionController = {
       tracks: () => [...this.captionTrackMetadata.values()],
@@ -83,14 +85,19 @@ export class ClientMkvEngine implements PlaybackEngine {
       if (generation !== this.generation) return;
       const error = cause instanceof Error ? cause : new Error(String(cause));
       this.error = error;
-      abortController.abort();
       rejectReady(error);
       if (!playbackStarted) {
         rejectPlayback(error);
       } else {
         this.element.dispatchEvent(new Event("error"));
       }
+      abortController.abort();
     };
+    abortController.signal.addEventListener("abort", () => {
+      // Unblock `setSource()` cleanly if `destroy()` cancels before worker ready/first segment.
+      resolveReady();
+      resolvePlayback();
+    }, { once: true });
     worker.onmessage = (event: MessageEvent<WorkerResponse>) => {
       if (generation !== this.generation) return;
       const message = event.data;
@@ -186,8 +193,16 @@ export class ClientMkvEngine implements PlaybackEngine {
   private sourceRequiresRemux(_source: string) {
     // The worker receives no ffprobe DTO. Non-HEVC Matroska tracks are already
     // browser-decodable in their Matroska-to-fMP4 form; HEVC alone needs the
-    // existing WASM -> H.264 fallback when HEVC MSE is unavailable.
-    return !isHevcCodec(this.inputCodec) || hasClientMkvHevcRuntime();
+    // existing WASM -> H.264 fallback when HEVC MSE is unavailable for the
+    // stream's real bit depth, profile, and level.
+    const effectiveCodec = this.videoFacts?.codec || this.inputCodec;
+    if (!isHevcCodec(effectiveCodec)) return true;
+    const facts = this.videoFacts ?? videoStreamFacts({
+      index: 0,
+      type: "VIDEO",
+      codec: this.inputCodec,
+    });
+    return hasClientMkvHevcRuntime(facts);
   }
 
   private async handleWorkerMessage(
@@ -209,7 +224,11 @@ export class ClientMkvEngine implements PlaybackEngine {
         if (typeof MediaSource.isTypeSupported === "function" && !MediaSource.isTypeSupported(mime)) {
           throw new Error(`客户端 MSE 不支持当前编码组合：${message.codec}`);
         }
-        this.sourceBuffer = new SourceBufferQueue(mediaSource.addSourceBuffer(mime), "MKV MSE SourceBuffer");
+        this.sourceBuffer = new SourceBufferQueue(
+          mediaSource.addSourceBuffer(mime),
+          "MKV MSE SourceBuffer",
+          () => this.element.currentTime,
+        );
         await this.sourceBuffer.append(message.initSegment);
       } else if (message.type === "segment") {
         if (!this.sourceBuffer) throw new Error("MKV fallback 缺少 MSE 初始化片段");

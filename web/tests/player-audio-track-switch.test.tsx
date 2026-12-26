@@ -783,4 +783,80 @@ describe("PlayerPage audio track switching", () => {
       .toBe("/watch/movie-audio?audioStreamIndex=2");
     expect(switchedVideo.currentTime).toBe(64);
   });
+
+  it("preserves volume, mute, and playbackRate edits made during an in-flight switch", async () => {
+    let releaseBootstrap!: () => void;
+    const bootstrapGate = new Promise<void>((resolve) => {
+      releaseBootstrap = resolve;
+    });
+    const originalBootstrap = vi.mocked(api.createWebPlaybackBootstrap).getMockImplementation();
+    vi.mocked(api.createWebPlaybackBootstrap).mockImplementation(async (
+      itemId,
+      sourceId,
+      capabilities,
+      signal,
+      selection,
+    ) => {
+      if (selection?.audioStreamIndex === 2) await bootstrapGate;
+      if (!originalBootstrap) throw new Error("bootstrap mock missing");
+      return originalBootstrap(itemId, sourceId, capabilities, signal, selection);
+    });
+
+    await renderPlayer("/watch/movie-audio");
+    const firstVideo = container?.querySelector<HTMLVideoElement>("video")!;
+    primeVideo(firstVideo);
+    firstVideo.currentTime = 20;
+
+    // Start switch at volume 1.0, unmuted, 1.0x speed.
+    await act(async () => trackMenuButton(container!, "音轨").click());
+    await chooseLuxOptionByValue(container!, "选择音轨", "2");
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    });
+
+    // While the replacement session is still loading, change speed to 1.25x and mute via controls.
+    await act(async () => speedButton(container!).click());
+    const muteBtn = container?.querySelector<HTMLButtonElement>('button[aria-label="静音"]');
+    await act(async () => muteBtn?.click());
+
+    releaseBootstrap();
+    const replacementVideo = await settleReplacement("web-source-audio-2");
+    expect(replacementVideo.playbackRate).toBe(1.25);
+    expect(replacementVideo.muted).toBe(true);
+  });
+
+  it("restores the prior playing state when a failed switch rolls back", async () => {
+    vi.mocked(api.createWebPlaybackSession).mockImplementation(async (
+      _itemId,
+      sourceId,
+      _capabilities,
+      _signal,
+      selection,
+    ) => {
+      if (selection?.audioStreamIndex === 2) throw new Error("audio switch boom");
+      return {
+        sessionId: `web-${sourceId}`,
+        playSessionId: `lux-web:web-${sourceId}`,
+        sourceId,
+        tier: 0,
+        expiresAt: 1_900_000_000,
+        plan: { type: "DIRECT", url: `/api/v1/playback/sessions/web-${sourceId}/direct?expires=1900000000&signature=test` },
+      };
+    });
+    await renderPlayer("/watch/movie-audio");
+
+    const firstVideo = container?.querySelector<HTMLVideoElement>("video")!;
+    primeVideo(firstVideo);
+    firstVideo.currentTime = 42;
+    await act(async () => firstVideo.dispatchEvent(new Event("play")));
+    play.mockClear();
+
+    await act(async () => trackMenuButton(container!, "音轨").click());
+    await chooseLuxOptionByValue(container!, "选择音轨", "2");
+    await settleReplacement("web-source-audio");
+
+    expect(container?.querySelector('[data-testid="current-location"]')?.textContent)
+      .toBe("/watch/movie-audio");
+    expect(play).toHaveBeenCalled();
+  });
 });

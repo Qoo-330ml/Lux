@@ -1,4 +1,5 @@
 import type { MediaSource, WebPlaybackPlan } from "../../lib/api/types";
+import { videoStreamFacts } from "./client-decode-caps";
 import type { PlaybackEngine } from "./playback-engine";
 import {
   clientDecodeRequiresServerFallback,
@@ -86,12 +87,14 @@ export async function resolvePlaybackEngine({
     if (decision.engine === "client-mkv") {
       const { ClientMkvEngine } = await import("./mkv-playback-engine");
       if (isCancelled()) return { status: "cancelled" };
-      const inputCodec = source?.streams?.find(
+      const videoStream = source?.streams?.find(
         (stream) => (stream.type ?? "").toUpperCase() === "VIDEO",
-      )?.codec ?? "";
+      );
+      const inputCodec = videoStream?.codec ?? "";
+      const facts = videoStreamFacts(videoStream);
       return {
         status: "ready",
-        engine: new ClientMkvEngine(initialEngine.element, HEVC_RUNTIME_ASSETS, inputCodec),
+        engine: new ClientMkvEngine(initialEngine.element, HEVC_RUNTIME_ASSETS, inputCodec, facts),
         isClientEngine: true,
       };
     }

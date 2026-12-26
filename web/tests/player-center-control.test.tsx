@@ -86,6 +86,15 @@ describe("PlayerCenterControl", () => {
     expect(markup).toContain("M445.0 185.0");
   });
 
+  it("keeps the loading indicator CSS rule visible even if controls are hidden", async () => {
+    const { readFileSync } = await import("node:fs");
+    const { resolve } = await import("node:path");
+    const css = readFileSync(resolve(process.cwd(), "src/features/player/player.css"), "utf8");
+    expect(css).toContain(".lux-player-page.controls-hidden .lux-player-center-control.is-playing:not(.is-loading)");
+    expect(css).toContain(".lux-player-danmaku-reset {");
+    expect(css).toContain(".lux-player-danmaku-scroll { max-width: none; white-space: nowrap; }");
+  });
+
   it("calls onClick", async () => {
     const onClick = vi.fn();
     const { host } = await mount({ playing: false, onClick });

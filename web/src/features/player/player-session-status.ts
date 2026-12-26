@@ -17,6 +17,7 @@ export function legacySessionErrorPresentation(error: unknown) {
 
 export function resolveSurfaceStatus({
   switchingSession,
+  sessionLoading = false,
   playbackPlan,
   playbackSession,
   bootstrapError,
@@ -27,6 +28,7 @@ export function resolveSurfaceStatus({
   streamUrl,
 }: {
   switchingSession: boolean;
+  sessionLoading?: boolean;
   playbackPlan: WebPlaybackPlan | null | undefined;
   playbackSession: WebPlaybackSession | null | undefined;
   bootstrapError: unknown;
@@ -36,12 +38,13 @@ export function resolveSurfaceStatus({
   playbackFailure: PlayerFailure | null;
   streamUrl: string;
 }) {
+  const suppressTransientFailure = switchingSession || sessionLoading;
   // A failed bootstrap or session only describes the current playback when no plan won; otherwise
   // a recovered second request would show a stale failure over a playable stream.
   const sessionError = playbackPlan ? null : bootstrapError ?? sessionQueryError;
   // One mapping for the plan, its UNSUPPORTED reason, the transcode tier and a rejected session;
-  // a track/quality switch clears the plan on purpose, so it must not flash a notice.
-  const playbackNotice = switchingSession
+  // a track/quality switch or active transition clears the plan on purpose, so it must not flash a notice.
+  const playbackNotice = suppressTransientFailure
     ? null
     : playbackNoticeFor({
       planType: playbackPlan?.type ?? null,
@@ -52,9 +55,9 @@ export function resolveSurfaceStatus({
       degraded: playbackAttempt !== 0,
       clientDecodeFallback,
     });
-  // A track switch intentionally clears the session plan while the replacement
-  // session starts; keep the existing surface mounted without a failure layer.
-  const surfaceFailure = switchingSession
+  // A track/source/episode switch intentionally clears the session plan while the replacement
+  // session starts; keep the surface free of a spurious SERVER_PLAN_FAILED flash.
+  const surfaceFailure = suppressTransientFailure
     ? null
     : playbackFailure
       ?? (!streamUrl && !playbackNotice?.blocking ? playerFailure("SERVER_PLAN_FAILED") : null);

@@ -27,6 +27,8 @@ type QualitySwitchOptions = {
   streamUrl: string;
   playing: boolean;
   playbackRate: number;
+  volume?: number;
+  muted?: boolean;
   sessionFailed: boolean;
   videoRef: { current: HTMLVideoElement | null };
   reportPlayback: PlaybackReporting["reportPlayback"];
@@ -72,6 +74,8 @@ export function useQualitySwitch({
   streamUrl,
   playing,
   playbackRate,
+  volume,
+  muted,
   sessionFailed,
   videoRef,
   reportPlayback,
@@ -98,6 +102,8 @@ export function useQualitySwitch({
     streamUrl,
     playing,
     playbackRate,
+    volume,
+    muted,
     sessionFailed,
     videoRef,
     reportPlayback,

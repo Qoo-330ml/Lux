@@ -258,7 +258,7 @@ export function PlayerDanmakuSettings({ settings, onChange, onReset }: PlayerDan
 
       <button
         type="button"
-        className="lux-player-settings-info-row"
+        className="lux-player-danmaku-reset"
         aria-label="恢复默认弹幕设置"
         onClick={onReset}
       >

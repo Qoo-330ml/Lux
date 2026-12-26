@@ -223,17 +223,9 @@ describe("PlayerPage playback synchronization", () => {
       }),
       false,
     );
-    expect(api.webPlaybackEvent).toHaveBeenNthCalledWith(
-      4,
-      "web-source-1",
-      expect.objectContaining({
-        sequence: 4,
-        positionTicks: 480_000_000,
-        durationTicks: 1_200_000_000,
-        state: "STOPPED",
-      }),
-      true,
-    );
+    // `ended` already tore down and cleared the active session, so a subsequent `pagehide`
+    // must not send a duplicate STOPPED event to the dead session.
+    expect(api.webPlaybackEvent).toHaveBeenCalledTimes(3);
     expect(invalidateQueries).toHaveBeenCalledWith({ queryKey: queryKeys.home });
   });
 
@@ -2045,5 +2037,321 @@ describe("PlayerPage playback synchronization", () => {
       "STOPPED:web-source-gate-1:550000000",
       "DELETE:web-source-gate-1",
     ]);
+  });
+
+  it("closes settings on video click without toggling playback and toggles playback info cleanly on right-click while keeping info text copyable", async () => {
+    vi.spyOn(api, "item").mockResolvedValue({
+      id: "movie-popover-ux",
+      title: "交互防穿透测试",
+      itemType: "MOVIE",
+      mediaSources: [{ id: "source-ux", isDefault: true, durationTicks: 1_200_000_000 }],
+    });
+    vi.spyOn(api, "playback").mockResolvedValue({ positionTicks: 0, isPlayed: false, state: null, isPaused: false });
+
+    container = document.createElement("div");
+    document.body.append(container);
+    root = createRoot(container);
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    await act(async () => {
+      root?.render(
+        <QueryClientProvider client={queryClient}>
+          <MemoryRouter initialEntries={["/watch/movie-popover-ux"]}>
+            <Routes>
+              <Route path="watch/:itemId" element={<PlayerPage />} />
+            </Routes>
+          </MemoryRouter>
+        </QueryClientProvider>,
+      );
+    });
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+
+    const video = container.querySelector<HTMLVideoElement>("video")!;
+    const settingsBtn = container.querySelector<HTMLButtonElement>('button[aria-label="播放器设置"]')!;
+    vi.mocked(HTMLMediaElement.prototype.play).mockClear();
+
+    // Open settings drawer, then click on the video surface -> closes drawer WITHOUT playing video.
+    await act(async () => settingsBtn.click());
+    expect(container.querySelector(".lux-player-settings-drawer")).not.toBeNull();
+    await act(async () => {
+      video.dispatchEvent(new MouseEvent("pointerdown", { bubbles: true, button: 0 }));
+      video.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true }));
+    });
+    expect(container.querySelector(".lux-player-settings-drawer")).toBeNull();
+    expect(HTMLMediaElement.prototype.play).not.toHaveBeenCalled();
+
+    // Right-click video opens info panel; right-click inside info section keeps browser menu (not prevented)
+    // and keeps info panel open; right-click video again (with pointerdown button=2 first) closes info panel.
+    await act(async () => {
+      video.dispatchEvent(new MouseEvent("pointerdown", { bubbles: true, button: 2 }));
+      video.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true }));
+    });
+    const infoSection = container.querySelector<HTMLElement>(".lux-player-info-section");
+    expect(infoSection).not.toBeNull();
+
+    const copyContextEvent = new MouseEvent("contextmenu", { bubbles: true, cancelable: true });
+    await act(async () => {
+      infoSection!.dispatchEvent(copyContextEvent);
+    });
+    expect(copyContextEvent.defaultPrevented).toBe(false);
+    expect(container.querySelector(".lux-player-info-section")).not.toBeNull();
+
+    await act(async () => {
+      video.dispatchEvent(new MouseEvent("pointerdown", { bubbles: true, button: 2 }));
+      video.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true }));
+    });
+    expect(container.querySelector(".lux-player-info-section")).toBeNull();
+  });
+
+  it("reports PAUSED instead of PLAYING on timeupdate while the video is paused", async () => {
+    vi.spyOn(api, "item").mockResolvedValue({
+      id: "movie-paused-seek",
+      title: "暂停拖进度测试",
+      itemType: "MOVIE",
+      mediaSources: [{ id: "source-paused-seek", isDefault: true, durationTicks: 1_200_000_000 }],
+    });
+    vi.spyOn(api, "playback").mockResolvedValue({ positionTicks: 0, isPlayed: false, state: null, isPaused: false });
+
+    container = document.createElement("div");
+    document.body.append(container);
+    root = createRoot(container);
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    await act(async () => {
+      root?.render(
+        <QueryClientProvider client={queryClient}>
+          <MemoryRouter initialEntries={["/watch/movie-paused-seek"]}>
+            <Routes>
+              <Route path="watch/:itemId" element={<PlayerPage />} />
+            </Routes>
+          </MemoryRouter>
+        </QueryClientProvider>,
+      );
+    });
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+
+    const video = container.querySelector<HTMLVideoElement>("video")!;
+    Object.defineProperty(video, "duration", { configurable: true, value: 120 });
+    Object.defineProperty(video, "currentTime", { configurable: true, writable: true, value: 35 });
+    Object.defineProperty(video, "paused", { configurable: true, value: true });
+
+    await act(async () => {
+      video.dispatchEvent(new Event("timeupdate"));
+    });
+
+    expect(api.webPlaybackEvent).toHaveBeenCalledWith(
+      "web-source-paused-seek",
+      expect.objectContaining({ state: "PAUSED", positionTicks: 350_000_000 }),
+      false,
+    );
+  });
+
+  it("recreates a fresh playback session when replaying after ENDED instead of reporting to the dead session", async () => {
+    let sessionSeq = 0;
+    const item = {
+      id: "movie-replay-ended",
+      title: "播完重放测试",
+      itemType: "MOVIE" as const,
+      mediaSources: [{ id: "source-replay", isDefault: true, durationTicks: 1_200_000_000 }],
+    };
+    vi.spyOn(api, "item").mockResolvedValue(item);
+    vi.spyOn(api, "playback").mockResolvedValue({ positionTicks: 0, isPlayed: false, state: null, isPaused: false });
+    vi.mocked(api.createWebPlaybackBootstrap).mockImplementation(async () => {
+      sessionSeq += 1;
+      const sessionId = `web-replay-${sessionSeq}`;
+      return {
+        item,
+        playback: { positionTicks: 0, isPlayed: false, state: null, isPaused: false },
+        session: {
+          sessionId,
+          playSessionId: `lux-web:${sessionId}`,
+          sourceId: "source-replay",
+          tier: 0,
+          expiresAt: 1_900_000_000,
+          plan: { type: "DIRECT", url: `/api/v1/playback/sessions/${sessionId}/direct?expires=1900000000&signature=test` },
+        },
+        chapters: [],
+        markers: [],
+        subtitles: [],
+      };
+    });
+
+    container = document.createElement("div");
+    document.body.append(container);
+    root = createRoot(container);
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    await act(async () => {
+      root?.render(
+        <QueryClientProvider client={queryClient}>
+          <MemoryRouter initialEntries={["/watch/movie-replay-ended"]}>
+            <Routes>
+              <Route path="watch/:itemId" element={<PlayerPage />} />
+            </Routes>
+          </MemoryRouter>
+        </QueryClientProvider>,
+      );
+    });
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+
+    const video = container.querySelector<HTMLVideoElement>("video")!;
+    Object.defineProperty(video, "duration", { configurable: true, value: 120 });
+    Object.defineProperty(video, "currentTime", { configurable: true, writable: true, value: 120 });
+
+    await act(async () => video.dispatchEvent(new Event("play")));
+    await act(async () => video.dispatchEvent(new Event("ended")));
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    expect(api.stopWebPlaybackSession).toHaveBeenCalledWith("web-replay-1", false);
+    vi.mocked(api.webPlaybackEvent).mockClear();
+
+    // User replays after ENDED: must NOT report PLAYING to dead web-replay-1; must create web-replay-2.
+    video.currentTime = 0;
+    await act(async () => video.dispatchEvent(new Event("play")));
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    });
+    expect(sessionSeq).toBe(2);
+    expect(
+      vi.mocked(api.webPlaybackEvent).mock.calls.some(([sid]) => sid === "web-replay-1"),
+    ).toBe(false);
+  });
+
+  it("shows loading instead of flashing SERVER_PLAN_FAILED during episode and source switches", async () => {
+    let releaseEp2!: () => void;
+    const ep2Gate = new Promise<void>((resolve) => {
+      releaseEp2 = resolve;
+    });
+    const episodes = {
+      "ep-flash-1": {
+        id: "ep-flash-1",
+        title: "无闪烁第一集",
+        itemType: "EPISODE" as const,
+        seriesId: "series-flash",
+        parentId: "season-flash",
+        indexNumber: 1,
+        mediaSources: [{ id: "src-flash-1", isDefault: true, durationTicks: 1_200_000_000 }],
+      },
+      "ep-flash-2": {
+        id: "ep-flash-2",
+        title: "无闪烁第二集",
+        itemType: "EPISODE" as const,
+        seriesId: "series-flash",
+        parentId: "season-flash",
+        indexNumber: 2,
+        mediaSources: [{ id: "src-flash-2", isDefault: true, durationTicks: 1_200_000_000 }],
+      },
+    };
+    vi.spyOn(api, "item").mockImplementation(async (id) => episodes[id as keyof typeof episodes]);
+    vi.spyOn(api, "playback").mockResolvedValue({ positionTicks: 0, isPlayed: false, state: null, isPaused: false });
+    vi.spyOn(api, "children").mockResolvedValue({ items: Object.values(episodes) });
+    const origBootstrap = vi.mocked(api.createWebPlaybackBootstrap).getMockImplementation();
+    vi.mocked(api.createWebPlaybackBootstrap).mockImplementation(async (itemId, sourceId, caps, sig, sel) => {
+      if (itemId === "ep-flash-2") await ep2Gate;
+      return origBootstrap!(itemId, sourceId, caps, sig, sel);
+    });
+
+    container = document.createElement("div");
+    document.body.append(container);
+    root = createRoot(container);
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    await act(async () => {
+      root?.render(
+        <QueryClientProvider client={queryClient}>
+          <MemoryRouter initialEntries={["/watch/ep-flash-1"]}>
+            <Routes>
+              <Route path="watch/:itemId" element={<PlayerPage />} />
+            </Routes>
+          </MemoryRouter>
+        </QueryClientProvider>,
+      );
+    });
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+
+    const nextBtn = container.querySelector<HTMLButtonElement>('[aria-label="下一集"]')!;
+    await act(async () => {
+      nextBtn.click();
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    });
+
+    // While ep-flash-2 bootstrap is in flight, must show loading and NEVER SERVER_PLAN_FAILED.
+    expect(container.querySelector('[role="alert"]')).toBeNull();
+    expect(container.querySelector('[aria-busy="true"]')).not.toBeNull();
+
+    releaseEp2();
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    });
+    expect(container.querySelector<HTMLVideoElement>("video")?.getAttribute("src")).toContain("src-flash-2");
+  });
+
+  it("does not flash SERVER_PLAN_FAILED while switching sourceId on the same item", async () => {
+    let releaseSource2!: () => void;
+    const source2Gate = new Promise<void>((resolve) => {
+      releaseSource2 = resolve;
+    });
+    const multiSourceItem = {
+      id: "movie-src-switch",
+      title: "同片切源测试",
+      itemType: "MOVIE" as const,
+      mediaSources: [
+        { id: "src-a", isDefault: true, durationTicks: 1_200_000_000 },
+        { id: "src-b", isDefault: false, durationTicks: 1_200_000_000 },
+      ],
+    };
+    vi.spyOn(api, "item").mockResolvedValue(multiSourceItem);
+    vi.spyOn(api, "playback").mockResolvedValue({ positionTicks: 0, isPlayed: false, state: null, isPaused: false });
+    const origBootstrap = vi.mocked(api.createWebPlaybackBootstrap).getMockImplementation();
+    vi.mocked(api.createWebPlaybackBootstrap).mockImplementation(async (itemId, sourceId, caps, sig, sel) => {
+      if (sourceId === "src-b") await source2Gate;
+      return origBootstrap!(itemId, sourceId, caps, sig, sel);
+    });
+
+    const { useNavigate } = await import("react-router-dom");
+    let switchSource!: () => void;
+    function SwitchTrigger() {
+      const navigate = useNavigate();
+      switchSource = () => navigate("/watch/movie-src-switch?sourceId=src-b");
+      return null;
+    }
+
+    container = document.createElement("div");
+    document.body.append(container);
+    root = createRoot(container);
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    await act(async () => {
+      root?.render(
+        <QueryClientProvider client={queryClient}>
+          <MemoryRouter initialEntries={["/watch/movie-src-switch?sourceId=src-a"]}>
+            <Routes>
+              <Route path="watch/:itemId" element={<><PlayerPage /><SwitchTrigger /></>} />
+            </Routes>
+          </MemoryRouter>
+        </QueryClientProvider>,
+      );
+    });
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    expect(container.querySelector<HTMLVideoElement>("video")?.getAttribute("src")).toContain("src-a");
+
+    await act(async () => {
+      switchSource();
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    });
+    expect(container.querySelector('[role="alert"]')).toBeNull();
+    expect(container.querySelector('[aria-busy="true"]')).not.toBeNull();
+
+    releaseSource2();
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    });
+    expect(container.querySelector<HTMLVideoElement>("video")?.getAttribute("src")).toContain("src-b");
   });
 });

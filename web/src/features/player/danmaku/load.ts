@@ -71,6 +71,7 @@ export async function readDanmakuResponse(
   // The server serves up to 50 MiB, but the browser budget is 16 MiB (low-memory devices OOM well
   // before that); anything above it is refused before buffering it.
   if (declaredLength && Number(declaredLength) > maxBytes) {
+    await response.body?.cancel().catch(() => undefined);
     throw new Error("弹幕文件过大");
   }
   if (!response.body) {
@@ -92,6 +93,9 @@ export async function readDanmakuResponse(
       if (total > maxBytes) throw new Error("弹幕文件过大");
       chunks.push(result.value);
     }
+  } catch (error) {
+    await reader.cancel().catch(() => undefined);
+    throw error;
   } finally {
     reader.releaseLock();
   }

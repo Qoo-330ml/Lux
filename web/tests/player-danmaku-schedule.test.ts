@@ -512,4 +512,59 @@ describe("LuxPlayer danmaku lane pitch and display area", () => {
     scheduler.updateLayout({ keywords: ["弹幕"] });
     expect(onPrepare).toHaveBeenCalledTimes(3);
   });
+
+  it("places large bottom-anchored danmaku above lower lanes without overlapping them", () => {
+    const entries: LuxDanmakuEntry[] = [
+      { ...entry(0, 0, "底轨小字"), mode: "bottom", fontSize: 25 },
+      { ...entry(1, 0, "上方大字"), mode: "bottom", fontSize: 64 },
+    ];
+    // At 800px height `fixedLaneCount` is 4 (1 slot for 25px + 3 slots for 64px).
+    const scheduler = createDanmakuScheduler(entries, {
+      viewport: { width: 800, height: 800 },
+      measure,
+    });
+    const placements = scheduler.place(0.5);
+    const small = placements.find((item) => item.fontSize === 25)!;
+    const big = placements.find((item) => item.fontSize === 64)!;
+    expect(small).toBeDefined();
+    expect(big).toBeDefined();
+    // Large entry placed above lane 0 must finish at or above lane 0's top edge.
+    expect(big.y + big.lineHeight).toBeLessThanOrEqual(small.y);
+  });
+
+  it("clamps lane counts to non-negative bounds on tiny viewport heights", () => {
+    for (const height of [0, 1, 5, 12, 20]) {
+      for (const area of ["full", "half", "quarter"] as const) {
+        const geometry = laneGeometry(height, area);
+        expect(geometry.fixedLaneCount).toBeGreaterThanOrEqual(0);
+        expect(geometry.fixedBandHeight).toBeGreaterThanOrEqual(0);
+        expect(geometry.scrollLaneCount).toBeGreaterThanOrEqual(1);
+      }
+    }
+  });
+
+  it("measures full width for single-line scrolling danmaku and multi-line height for fixed danmaku", () => {
+    const longScroll = entry(0, 0, "长".repeat(60));
+    const scrollScheduler = createDanmakuScheduler([longScroll], {
+      viewport: { width: 800, height: 450 },
+      measure,
+    });
+    const scrollPlacement = scrollScheduler.place(0)[0]!;
+    // 60 chars * 20px + 8px padding = 1208px (not artificially truncated to 0.9 * 800 = 720px).
+    expect(scrollPlacement.width).toBe(1208);
+
+    const multiTop: LuxDanmakuEntry[] = [
+      { ...entry(0, 0, "第一行\n第二行"), mode: "top", fontSize: 25 },
+      { ...entry(1, 0, "下方单行"), mode: "top", fontSize: 25 },
+    ];
+    const topScheduler = createDanmakuScheduler(multiTop, {
+      viewport: { width: 800, height: 720 },
+      measure,
+    });
+    const topPlacements = topScheduler.place(0.5);
+    expect(topPlacements).toHaveLength(2);
+    const sorted = [...topPlacements].sort((a, b) => a.y - b.y);
+    expect(sorted[0]!.lineHeight).toBe(60);
+    expect(sorted[1]!.y).toBeGreaterThanOrEqual(sorted[0]!.y + sorted[0]!.lineHeight);
+  });
 });

@@ -79,6 +79,10 @@ type PlaybackRuntimeOptions = {
   markStarted: () => void;
   /** Playback reached the media end without looping; the page decides what is next. */
   onPlaybackEnded?: () => void;
+  /** Called right as `ENDED` tears down a session so heartbeat & gate retire it immediately. */
+  onSessionEnded?: (sessionId: string) => void;
+  /** Viewer replayed or sought back after `ENDED` tore down the session. */
+  onReplayAfterEnded?: (options: { currentTime: number; playing: boolean }) => void;
   /** One-shot request: start playing once this session finished loading. */
   autoStartPlayback?: boolean;
   /** The viewer resumed playback or moved the playhead inside this episode. */
@@ -93,6 +97,7 @@ type PlaybackRuntimeOptions = {
   setDuration: (value: number) => void;
   setBufferedEnd: (value: number) => void;
   setPlaying: (value: boolean) => void;
+  setBuffering?: (value: boolean) => void;
   setControlsVisible: (value: boolean) => void;
   setControlActivity: (updater: (activity: number) => number) => void;
   setFailedStreamUrl: (value: string | null) => void;
@@ -138,6 +143,8 @@ export function usePlaybackRuntime({
   stopActiveSession,
   markStarted,
   onPlaybackEnded,
+  onSessionEnded,
+  onReplayAfterEnded,
   autoStartPlayback,
   onPlaybackInterrupted,
   requestServerFallback,
@@ -145,6 +152,7 @@ export function usePlaybackRuntime({
   setDuration,
   setBufferedEnd,
   setPlaying,
+  setBuffering,
   setControlsVisible,
   setControlActivity,
   setFailedStreamUrl,
@@ -157,7 +165,10 @@ export function usePlaybackRuntime({
   // The ended callback is read through a ref so a changing page callback never
   // re-runs the engine loading effect below.
   const onPlaybackEndedRef = useRef(onPlaybackEnded);
+  const onSessionEndedRef = useRef(onSessionEnded);
+  const onReplayAfterEndedRef = useRef(onReplayAfterEnded);
   const onPlaybackInterruptedRef = useRef(onPlaybackInterrupted);
+  const setBufferingRef = useRef(setBuffering);
   // The auto start request survives the page stripping the router marker right
   // after mount, and is consumed once so a source switch does not replay it.
   const autoStartGateRef = useRef(createAutoStartPlaybackGate(autoStartPlayback === true));
@@ -167,8 +178,20 @@ export function usePlaybackRuntime({
   }, [onPlaybackEnded]);
 
   useEffect(() => {
+    onSessionEndedRef.current = onSessionEnded;
+  }, [onSessionEnded]);
+
+  useEffect(() => {
+    onReplayAfterEndedRef.current = onReplayAfterEnded;
+  }, [onReplayAfterEnded]);
+
+  useEffect(() => {
     onPlaybackInterruptedRef.current = onPlaybackInterrupted;
   }, [onPlaybackInterrupted]);
+
+  useEffect(() => {
+    setBufferingRef.current = setBuffering;
+  }, [setBuffering]);
 
   useEffect(() => {
     if (autoStartPlayback) autoStartGateRef.current.request();
@@ -209,7 +232,11 @@ export function usePlaybackRuntime({
     let activeEngine: PlaybackEngine = initialEngine;
     let performanceElement: HTMLVideoElement | null = null;
     let pendingHandoffSeekTime: number | null = null;
+    let endedSessionTornDown = false;
+    let waitingForBuffer = false;
+    let waitingAtTime = 0;
     let cancelled = false;
+    setBufferingRef.current?.(false);
 
     const timelineScheduler = createPlaybackTimelineScheduler(
       (snapshot) => {
@@ -284,9 +311,7 @@ export function usePlaybackRuntime({
       }
 
       if (Number.isFinite(handoff.currentTime) && handoff.currentTime >= 0) {
-        if (handoff.currentTime > 0) {
-          hasRestoredPositionRef.current = true;
-        }
+        hasRestoredPositionRef.current = true;
         currentTimeRef.current = handoff.currentTime;
         setCurrentTime(handoff.currentTime);
         activeEngine.seek(handoff.currentTime);
@@ -337,7 +362,19 @@ export function usePlaybackRuntime({
           void restoreEngineHandoff();
           break;
         case "PLAYING":
+          waitingForBuffer = false;
+          setBufferingRef.current?.(false);
           onPlaybackInterruptedRef.current?.();
+          if (endedSessionTornDown) {
+            endedSessionTornDown = false;
+            const video = initialEngine.element;
+            const mediaDuration = Number.isFinite(video.duration) && video.duration > 0
+              ? video.duration
+              : durationRef.current;
+            const rawPosition = Number.isFinite(video.currentTime) ? Math.max(0, video.currentTime) : 0;
+            const replayPosition = mediaDuration > 0 && rawPosition >= mediaDuration - 0.5 ? 0 : rawPosition;
+            onReplayAfterEndedRef.current?.({ currentTime: replayPosition, playing: true });
+          }
           markStarted();
           setPlaying(true);
           setControlsVisible(true);
@@ -345,6 +382,8 @@ export function usePlaybackRuntime({
           void reportPlayback("PLAYING", true, false, initialEngine.element);
           break;
         case "PAUSED":
+          waitingForBuffer = false;
+          setBufferingRef.current?.(false);
           if (event.snapshot) syncSnapshot(event.snapshot, true);
           setPlaying(false);
           setControlsVisible(true);
@@ -352,22 +391,55 @@ export function usePlaybackRuntime({
             void reportPlayback("PAUSED", true, false, initialEngine.element);
           }
           break;
-        case "WAITING":
+        case "WAITING": {
+          const snapshot = activeEngine.snapshot();
+          waitingForBuffer = true;
+          waitingAtTime = snapshot.currentTime;
+          syncSnapshot(snapshot, true);
+          setBufferingRef.current?.(true);
           setControlsVisible(true);
           break;
+        }
         case "SEEK_START":
           currentTimeRef.current = event.position;
           setCurrentTime(event.position);
+          if (endedSessionTornDown) {
+            endedSessionTornDown = false;
+            onReplayAfterEndedRef.current?.({
+              currentTime: Number.isFinite(event.position) ? Math.max(0, event.position) : 0,
+              playing: !initialEngine.element.paused,
+            });
+          }
           break;
         case "SEEKED":
           syncSnapshot(event.snapshot, true);
           onPlaybackInterruptedRef.current?.();
+          if (endedSessionTornDown) {
+            endedSessionTornDown = false;
+            onReplayAfterEndedRef.current?.({
+              currentTime: event.snapshot.currentTime,
+              playing: !initialEngine.element.paused,
+            });
+          }
           break;
         case "TIME_UPDATE":
           syncSnapshot(event.snapshot);
-          void reportPlayback("PLAYING", false, false, initialEngine.element);
+          if (waitingForBuffer && event.snapshot.currentTime > waitingAtTime + 0.01) {
+            waitingForBuffer = false;
+            setBufferingRef.current?.(false);
+          }
+          if (!initialEngine.element.ended) {
+            void reportPlayback(
+              initialEngine.element.paused ? "PAUSED" : "PLAYING",
+              false,
+              false,
+              initialEngine.element,
+            );
+          }
           break;
         case "ENDED": {
+          waitingForBuffer = false;
+          setBufferingRef.current?.(false);
           syncSnapshot(event.snapshot, true);
           if (initialEngine.element.loop) {
             runtime.seek(0);
@@ -383,18 +455,25 @@ export function usePlaybackRuntime({
           }
           setPlaying(false);
           const sessionId = playbackSessionIdRef.current;
-          const stopEvent = reportPlayback("STOPPED", true, false, initialEngine.element, sessionId);
-          if (stopEvent) {
-            void stopEvent.finally(() => {
+          if (sessionId) {
+            playbackSessionIdRef.current = null;
+            endedSessionTornDown = true;
+            onSessionEndedRef.current?.(sessionId);
+            const stopEvent = reportPlayback("STOPPED", true, false, initialEngine.element, sessionId);
+            if (stopEvent) {
+              void stopEvent.finally(() => {
+                void stopActiveSession(sessionId);
+              });
+            } else {
               void stopActiveSession(sessionId);
-            });
-          } else {
-            void stopActiveSession(sessionId);
+            }
           }
           onPlaybackEndedRef.current?.();
           break;
         }
         case "ERROR":
+          waitingForBuffer = false;
+          setBufferingRef.current?.(false);
           if (playbackPlan?.type === "DIRECT") {
             // Both engines land here: a native media error, and a client engine that reported a
             // failed MSE append or remux worker error after playback started.
@@ -408,6 +487,8 @@ export function usePlaybackRuntime({
           }
           break;
         case "CAN_PLAY":
+          waitingForBuffer = false;
+          setBufferingRef.current?.(false);
           syncSnapshot(activeEngine.snapshot(), true);
           break;
       }
@@ -416,7 +497,13 @@ export function usePlaybackRuntime({
     const handleDurationChange = () => {
       if (!cancelled) syncSnapshot(activeEngine.snapshot(), true);
     };
+    const handleNativePlaying = () => {
+      if (cancelled) return;
+      waitingForBuffer = false;
+      setBufferingRef.current?.(false);
+    };
     initialEngine.element.addEventListener("durationchange", handleDurationChange);
+    initialEngine.element.addEventListener("playing", handleNativePlaying);
 
     const load = async () => {
       try {
@@ -522,7 +609,9 @@ export function usePlaybackRuntime({
         }
       }
       timelineScheduler.dispose();
+      setBufferingRef.current?.(false);
       initialEngine.element.removeEventListener("durationchange", handleDurationChange);
+      initialEngine.element.removeEventListener("playing", handleNativePlaying);
       performanceElement?.removeEventListener(PLAYBACK_PERFORMANCE_EVENT, watchdogs.handlePerformance);
       removeRuntimeSubscription();
       if (lastPlaybackSnapshotRef && lastPlaybackSnapshotRef.current === null) {

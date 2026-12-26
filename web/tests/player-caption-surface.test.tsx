@@ -219,4 +219,112 @@ describe("LuxPlayer native caption lifecycle", () => {
     expect(nativeTrack.mode).toBe("showing");
     expect(first).toMatchObject({ startTime: 2.5, endTime: 4.5 });
   });
+
+  it("applies captionOffset without double-shifting and aligns runtimeCaptionIdsRef for native-inband tracks", async () => {
+    const first = { startTime: 4, endTime: 6 };
+    const lateCue = { startTime: 10, endTime: 12 };
+    const cues: Array<typeof first> = [first];
+    const listeners = new Map<string, Set<EventListener>>();
+    const nativeTrack = {
+      id: "",
+      kind: "subtitles",
+      label: "内嵌中文",
+      language: "zho",
+      mode: "disabled" as TextTrackMode,
+      cues,
+      addCue(cue: typeof first) {
+        if (!cues.includes(cue)) cues.push(cue);
+      },
+      removeCue(cue: typeof first) {
+        const index = cues.indexOf(cue);
+        if (index >= 0) cues.splice(index, 1);
+      },
+      addEventListener(type: string, fn: EventListener) {
+        let bucket = listeners.get(type);
+        if (!bucket) {
+          bucket = new Set();
+          listeners.set(type, bucket);
+        }
+        bucket.add(fn);
+      },
+      removeEventListener(type: string, fn: EventListener) {
+        listeners.get(type)?.delete(fn);
+      },
+      dispatchEvent(event: Event) {
+        listeners.get(event.type)?.forEach((fn) => fn(event));
+        return true;
+      },
+    } as unknown as TextTrack;
+    const textTrackList = {
+      0: nativeTrack,
+      length: 1,
+      addEventListener: () => undefined,
+      removeEventListener: () => undefined,
+    } as unknown as TextTrackList;
+    textTracksDescriptor = Object.getOwnPropertyDescriptor(HTMLVideoElement.prototype, "textTracks");
+    Object.defineProperty(HTMLVideoElement.prototype, "textTracks", {
+      configurable: true,
+      get: () => textTrackList,
+    });
+
+    let reported: Array<{ id: string }> = [];
+    container = document.createElement("div");
+    document.body.append(container);
+    root = createRoot(container);
+    const renderSurface = async (nativeCaptionTrackId: string | null, captionOffset: number) => {
+      await act(async () => {
+        root?.render(
+          <PlayerVideoSurface
+            streamUrl="/video-inband"
+            title="内嵌偏移测试"
+            videoRef={() => undefined}
+            onClick={() => undefined}
+            onDoubleClick={() => undefined}
+            nativeCaptionTrackId={nativeCaptionTrackId}
+            captionOffset={captionOffset}
+            captionDuration={60}
+            onNativeCaptionTracksChange={(tracks) => { reported = tracks; }}
+            fallbackLoading={false}
+            fallbackSpeedX={null}
+            errorMessage={null}
+            showError={false}
+            onRetry={() => undefined}
+            onBack={() => undefined}
+          />,
+        );
+      });
+    };
+
+    await renderSurface(null, 0);
+    const video = container.querySelector<HTMLVideoElement>("video")!;
+    // Remap ordinal 0 via lux:caption-track custom ID (stored in runtimeCaptionIdsRef).
+    await act(async () => {
+      video.dispatchEvent(new CustomEvent("lux:caption-track", {
+        detail: { ordinal: 0, trackId: "custom-inband-0" },
+      }));
+    });
+    expect(reported).toEqual([expect.objectContaining({ id: "custom-inband-0" })]);
+
+    await renderSurface("custom-inband-0", 1.5);
+    expect(nativeTrack.mode).toBe("showing");
+    expect(first).toMatchObject({ startTime: 5.5, endTime: 7.5 });
+
+    // Changing offset must calculate from original cue timestamps (never double-shift).
+    await renderSurface("custom-inband-0", -0.5);
+    expect(first).toMatchObject({ startTime: 3.5, endTime: 5.5 });
+
+    // Late-arriving cues shift once on cuechange without double-shifting existing cues.
+    cues.push(lateCue);
+    await act(async () => {
+      nativeTrack.dispatchEvent(new Event("cuechange"));
+    });
+    expect(first).toMatchObject({ startTime: 3.5, endTime: 5.5 });
+    expect(lateCue).toMatchObject({ startTime: 9.5, endTime: 11.5 });
+
+    // Disabling restores original cue timestamps before switching mode to disabled.
+    await renderSurface(null, -0.5);
+    expect(first).toMatchObject({ startTime: 4, endTime: 6 });
+    expect(lateCue).toMatchObject({ startTime: 10, endTime: 12 });
+    expect(nativeTrack.mode).toBe("disabled");
+  });
 });

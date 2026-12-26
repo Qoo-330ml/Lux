@@ -167,8 +167,24 @@ export function PlayerControls({
   onToggleSettings,
   onToggleFullscreen,
 }: PlayerControlsProps) {
-  const progressPercent = duration > 0 ? (currentTime / duration) * 100 : 0;
-  const bufferedPercent = duration > 0 ? (bufferedEnd / duration) * 100 : 0;
+  const safeDuration = Number.isFinite(duration) && duration > 0 ? duration : 0;
+  const safeCurrentTime = Number.isFinite(currentTime)
+    ? Math.max(0, safeDuration > 0 ? Math.min(safeDuration, currentTime) : currentTime)
+    : 0;
+  const safeBufferedEnd = Number.isFinite(bufferedEnd)
+    ? Math.max(0, safeDuration > 0 ? Math.min(safeDuration, bufferedEnd) : bufferedEnd)
+    : 0;
+  const progressPercent = safeDuration > 0
+    ? Math.max(0, Math.min(100, (safeCurrentTime / safeDuration) * 100))
+    : 0;
+  const bufferedPercent = safeDuration > 0
+    ? Math.max(0, Math.min(100, (safeBufferedEnd / safeDuration) * 100))
+    : 0;
+  const ariaMax = Math.max(0, Math.round(safeDuration));
+  const ariaNow = Math.max(0, Math.min(ariaMax, Math.round(safeCurrentTime)));
+  const clampedHoverPercent = hoverPercent !== null && Number.isFinite(hoverPercent)
+    ? Math.max(0, Math.min(100, hoverPercent))
+    : null;
   const normalizedVolume = Number.isFinite(volume) ? Math.max(0, Math.min(1, muted ? 0 : volume)) : 0;
   const volumePercent = `${normalizedVolume * 100}%`;
   const hoverChapterTitle = hoverTime === null
@@ -186,27 +202,70 @@ export function PlayerControls({
   const subtitleBtnRef = useRef<HTMLButtonElement>(null);
   const audioBtnRef = useRef<HTMLButtonElement>(null);
   const popoverRef = useRef<HTMLDivElement>(null);
+  const clickSuppressorCleanupRef = useRef<(() => void) | null>(null);
   const [popoverLeft, setPopoverLeft] = useState<number | null>(null);
+
+  useEffect(() => () => {
+    clickSuppressorCleanupRef.current?.();
+    clickSuppressorCleanupRef.current = null;
+  }, []);
+
+  useEffect(() => {
+    if (openMenu === "audio" && !audioMenu) {
+      setOpenMenu(null);
+    } else if (openMenu === "subtitle" && !subtitleMenu) {
+      setOpenMenu(null);
+    }
+  }, [audioMenu, openMenu, setOpenMenu, subtitleMenu]);
 
   useEffect(() => {
     if (openMenu === null) return undefined;
+    const armSurfaceClickSuppression = () => {
+      clickSuppressorCleanupRef.current?.();
+      const cleanup = () => {
+        document.removeEventListener("click", suppressSurfaceClick, true);
+        window.clearTimeout(timeout);
+        if (clickSuppressorCleanupRef.current === cleanup) {
+          clickSuppressorCleanupRef.current = null;
+        }
+      };
+      const suppressSurfaceClick = (clickEvent: MouseEvent) => {
+        cleanup();
+        if (
+          clickEvent.target instanceof Element
+          && clickEvent.target.closest(".lux-video, .lux-player-center-control")
+        ) {
+          clickEvent.preventDefault();
+          clickEvent.stopPropagation();
+        }
+      };
+      const timeout = window.setTimeout(cleanup, 500);
+      document.addEventListener("click", suppressSurfaceClick, true);
+      clickSuppressorCleanupRef.current = cleanup;
+    };
     const closeOnOutside = (event: PointerEvent) => {
+      if (event.button === 2) return;
       const target = event.target;
       if (target instanceof Node && wrapRef.current?.contains(target)) return;
       // LuxSelect renders its option list into document.body; picking an option is still inside the popover.
       if (target instanceof Element && target.closest(".lux-select-menu")) return;
+      if (target instanceof Element && target.closest(".lux-video, .lux-player-center-control")) {
+        event.stopPropagation();
+        armSurfaceClickSuppression();
+      }
       setOpenMenu(null);
     };
     const closeOnEscape = (event: KeyboardEvent) => {
+      if (event.isComposing || event.keyCode === 229 || event.key === "Process") return;
       if (event.key !== "Escape") return;
       event.preventDefault();
       event.stopPropagation();
       setOpenMenu(null);
     };
-    document.addEventListener("pointerdown", closeOnOutside);
+    document.addEventListener("pointerdown", closeOnOutside, true);
     document.addEventListener("keydown", closeOnEscape);
     return () => {
-      document.removeEventListener("pointerdown", closeOnOutside);
+      document.removeEventListener("pointerdown", closeOnOutside, true);
       document.removeEventListener("keydown", closeOnEscape);
     };
   }, [openMenu, setOpenMenu]);
@@ -285,13 +344,13 @@ export function PlayerControls({
             title="点击切换显示剩余时间"
             aria-label="切换剩余时间显示"
           >
-            {remainingTime ? `-${formatTime(Math.max(0, duration - currentTime))}` : formatTime(duration)}
+            {remainingTime ? `-${formatTime(Math.max(0, safeDuration - safeCurrentTime))}` : formatTime(safeDuration)}
           </button>
         </div>
 
         <div className="lux-player-timeline">
-          {hoverTime !== null && hoverPercent !== null ? (
-            <div className="lux-player-tooltip" style={{ left: `${hoverPercent}%` }} aria-hidden="true">
+          {hoverTime !== null && clampedHoverPercent !== null ? (
+            <div className="lux-player-tooltip" style={{ left: `${clampedHoverPercent}%` }} aria-hidden="true">
               {hoverChapterTitle ? `${hoverChapterTitle} · ` : ""}{formatTime(hoverTime)}
             </div>
           ) : null}
@@ -309,9 +368,9 @@ export function PlayerControls({
             tabIndex={0}
             aria-label="播放进度"
             aria-valuemin={0}
-            aria-valuemax={Math.max(0, Math.round(duration))}
-            aria-valuenow={Math.max(0, Math.round(currentTime))}
-            aria-valuetext={`${formatTime(currentTime)} / ${formatTime(duration)}`}
+            aria-valuemax={ariaMax}
+            aria-valuenow={ariaNow}
+            aria-valuetext={`${formatTime(safeCurrentTime)} / ${formatTime(safeDuration)}`}
             onPointerDown={onTimelinePointerDown}
             onPointerMove={onTimelinePointerMove}
             onPointerUp={onTimelinePointerUp}

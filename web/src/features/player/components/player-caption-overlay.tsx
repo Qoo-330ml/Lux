@@ -43,15 +43,22 @@ export function PlayerCaptionOverlay({
     const generation = ++generationRef.current;
     const controller = new AbortController();
     let worker: Worker | null = null;
+    let disposed = false;
     setCues([]);
     setLoading(false);
     if (!source) {
-      return () => controller.abort();
+      return () => {
+        disposed = true;
+        generationRef.current += 1;
+        controller.abort();
+      };
     }
     onStatusChange?.("字幕加载中…");
 
+    const isStale = () => disposed || controller.signal.aborted || generation !== generationRef.current;
+
     const fail = (message: string) => {
-      if (generation !== generationRef.current) return;
+      if (isStale()) return;
       setLoading(false);
       setCues([]);
       onStatusChange?.(message);
@@ -64,9 +71,10 @@ export function PlayerCaptionOverlay({
           credentials: "same-origin",
           signal: controller.signal,
         });
+        if (isStale()) return;
         if (!response.ok) throw new Error("subtitle-request-failed");
         const text = await readCaptionResponse(response, controller.signal);
-        if (generation !== generationRef.current) return;
+        if (isStale()) return;
         const request = {
           type: "PARSE" as const,
           requestId: generation,
@@ -74,7 +82,7 @@ export function PlayerCaptionOverlay({
           text,
         };
         const complete = (result: CaptionWorkerResponse) => {
-          if (generation !== generationRef.current || result.requestId !== generation) return;
+          if (isStale() || result.requestId !== generation) return;
           setLoading(false);
           if (result.type === "FAILED") {
             fail(result.message);
@@ -88,6 +96,10 @@ export function PlayerCaptionOverlay({
           return;
         }
         const activeWorker = new Worker(new URL("../caption-parser-worker.ts", import.meta.url), { type: "module" });
+        if (isStale()) {
+          activeWorker.terminate();
+          return;
+        }
         worker = activeWorker;
         activeWorker.onmessage = (event: MessageEvent<CaptionWorkerResponse>) => {
           activeWorker.terminate();
@@ -101,13 +113,16 @@ export function PlayerCaptionOverlay({
         };
         activeWorker.postMessage(request);
       } catch (error) {
-        if (!controller.signal.aborted) fail(error instanceof Error && error.message === "字幕文件过大" ? error.message : "字幕加载失败");
+        if (!isStale()) fail(error instanceof Error && error.message === "字幕文件过大" ? error.message : "字幕加载失败");
       }
     };
     void load();
     return () => {
+      disposed = true;
+      generationRef.current += 1;
       controller.abort();
       worker?.terminate();
+      worker = null;
     };
   }, [lifecycleKey, onStatusChange, source?.format, source?.id, source?.src]);
 

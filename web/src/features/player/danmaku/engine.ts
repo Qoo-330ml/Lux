@@ -27,12 +27,14 @@ export type DanmakuClockAnchor = {
   mediaTime: number;
   wallTime: number;
   playing: boolean;
+  buffering?: boolean;
   playbackRate: number;
 };
 
 export type DanmakuClockState = {
   mediaTime: number;
   playing: boolean;
+  buffering?: boolean;
   playbackRate: number;
 };
 
@@ -53,7 +55,7 @@ export type DanmakuEngine = {
 
 export function interpolateMediaTime(anchor: DanmakuClockAnchor, wallTime: number): number {
   if (!Number.isFinite(anchor.mediaTime)) return 0;
-  if (!anchor.playing) return anchor.mediaTime;
+  if (!anchor.playing || anchor.buffering) return anchor.mediaTime;
   const elapsed = wallTime - anchor.wallTime;
   if (!Number.isFinite(elapsed) || elapsed <= 0) return anchor.mediaTime;
   const rate = Number.isFinite(anchor.playbackRate) && anchor.playbackRate > 0 ? anchor.playbackRate : 1;
@@ -141,7 +143,7 @@ export function createDanmakuEngine({
   function tick() {
     frameHandle = null;
     if (destroyed || !anchor) return;
-    if (!anchor.playing) return;
+    if (!anchor.playing || anchor.buffering) return;
     render(interpolateMediaTime(anchor, clock()));
     startLoop();
   }
@@ -156,10 +158,12 @@ export function createDanmakuEngine({
       if (destroyed) return;
       const wallTime = clock();
       const previous = anchor;
+      const buffering = state.buffering === true;
       anchor = {
         mediaTime: Number.isFinite(state.mediaTime) ? state.mediaTime : 0,
         wallTime,
         playing: state.playing,
+        buffering,
         playbackRate: state.playbackRate,
       };
       const jump = previous
@@ -168,7 +172,7 @@ export function createDanmakuEngine({
       if (jump > DANMAKU_SEEK_THRESHOLD_SECONDS) resolveScheduler()?.resync();
       // Seek results are drawn at once instead of animating from the stale position.
       render(anchor.mediaTime);
-      if (anchor.playing) startLoop();
+      if (anchor.playing && !anchor.buffering) startLoop();
       else stopLoop();
     },
     destroy() {

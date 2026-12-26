@@ -33,17 +33,27 @@ export function usePlayerPresentationState() {
 
   // Playback information is the settings drawer's 播放信息 tab, so "info is open" is derived from it.
   const showInfo = showSettings && settingsTab === "info";
+  const showInfoRef = useRef(showInfo);
+  showInfoRef.current = showInfo;
+  const clickSuppressorCleanupRef = useRef<(() => void) | null>(null);
+
+  useEffect(() => () => {
+    clickSuppressorCleanupRef.current?.();
+    clickSuppressorCleanupRef.current = null;
+  }, []);
+
   const setShowInfo = useCallback((value: boolean | ((visible: boolean) => boolean)) => {
-    const next = typeof value === "function" ? value(showInfo) : value;
+    const current = showInfoRef.current;
+    const next = typeof value === "function" ? value(current) : value;
     if (next) {
       setSettingsTab("info");
       setShowSettingsState(true);
       setTrackMenuState(null);
       setShowShortcutHelpState(false);
-    } else if (showInfo) {
+    } else if (current) {
       setShowSettingsState(false);
     }
-  }, [showInfo]);
+  }, []);
 
   const setTrackMenu = useCallback((value: TrackMenu | null | ((current: TrackMenu | null) => TrackMenu | null)) => {
     const next = typeof value === "function" ? value(trackMenuRef.current) : value;
@@ -64,17 +74,46 @@ export function usePlayerPresentationState() {
   }, []);
 
   // A pointer press outside the settings panel closes it. The settings button toggles it itself, and
-  // LuxSelect renders its option list into document.body, so both count as inside.
+  // LuxSelect renders its option list into document.body, so both count as inside. Right-clicks are
+  // left to `contextmenu` so toggling the info panel on right-click does not immediately reopen it.
   useEffect(() => {
     if (!showSettings) return undefined;
+    const armSurfaceClickSuppression = () => {
+      clickSuppressorCleanupRef.current?.();
+      const cleanup = () => {
+        document.removeEventListener("click", suppressSurfaceClick, true);
+        window.clearTimeout(timeout);
+        if (clickSuppressorCleanupRef.current === cleanup) {
+          clickSuppressorCleanupRef.current = null;
+        }
+      };
+      const suppressSurfaceClick = (clickEvent: MouseEvent) => {
+        cleanup();
+        if (
+          clickEvent.target instanceof Element
+          && clickEvent.target.closest(".lux-video, .lux-player-center-control")
+        ) {
+          clickEvent.preventDefault();
+          clickEvent.stopPropagation();
+        }
+      };
+      const timeout = window.setTimeout(cleanup, 500);
+      document.addEventListener("click", suppressSurfaceClick, true);
+      clickSuppressorCleanupRef.current = cleanup;
+    };
     const closeOnOutside = (event: PointerEvent) => {
+      if (event.button === 2) return;
       const target = event.target;
       if (!(target instanceof Element)) return;
       if (target.closest('.lux-player-settings-drawer, .lux-select-menu, button[aria-label="播放器设置"]')) return;
+      if (target.closest(".lux-video, .lux-player-center-control")) {
+        event.stopPropagation();
+        armSurfaceClickSuppression();
+      }
       setShowSettingsState(false);
     };
-    document.addEventListener("pointerdown", closeOnOutside);
-    return () => document.removeEventListener("pointerdown", closeOnOutside);
+    document.addEventListener("pointerdown", closeOnOutside, true);
+    return () => document.removeEventListener("pointerdown", closeOnOutside, true);
   }, [showSettings]);
 
   return {

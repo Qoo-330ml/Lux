@@ -18,7 +18,8 @@ import { useAudioTrackSwitch } from "./useAudioTrackSwitch";
 import { useQualitySwitch } from "./useQualitySwitch";
 import { usePlayerVideoElement } from "./usePlayerVideoElement";
 import { usePlayerNavigation } from "./usePlayerNavigation";
-import { usePlaybackSessionGate } from "./usePlaybackSessionGate";
+import { usePlaybackSessionGate, type RetiredSessionMarker } from "./usePlaybackSessionGate";
+import { shouldShowAudioTrackSelector } from "./audio-track-selection";
 import { usePlayerControlsVisibility } from "./usePlayerControlsVisibility";
 import { usePlayerPresentationState } from "./usePlayerPresentationState";
 import { usePlayerFallbackState, type PlaybackFallbackHandoff } from "./usePlayerFallbackState";
@@ -51,6 +52,7 @@ export function usePlayerController() {
   const location = useLocation();
 
   const [playing, setPlaying] = useState(false);
+  const [buffering, setBuffering] = useState(false);
   const [currentTime, setCurrentTime] = useState(0);
   const [duration, setDuration] = useState(0);
   const [bufferedEnd, setBufferedEnd] = useState(0);
@@ -92,6 +94,7 @@ export function usePlayerController() {
   const runtimeRef = useRef<LuxPlayerRuntime | null>(null);
   const hasRestoredPositionRef = useRef(false);
   const fallbackHandoffRef = useRef<PlaybackFallbackHandoff | null>(null);
+  const endedRetiredSessionRef = useRef<RetiredSessionMarker | null>(null);
   const progressBarRef = useRef<HTMLDivElement>(null);
 
   // The automatic episode jumps carry a one-shot marker. It is stripped right
@@ -148,6 +151,8 @@ export function usePlayerController() {
     playbackSession,
     playbackPlan,
     playbackSessionId,
+    playbackSessionUpdatedAt,
+    sessionLoading,
     playbackKey,
     sessionGateKey,
     setSessionGateKey,
@@ -167,7 +172,9 @@ export function usePlayerController() {
   const {
     reportPlayback,
     stopActiveSession,
+    stopSessionHeartbeat,
     resetStoppedBootstrapCache,
+    recoverRetiredSessionCache,
     markStarted,
     resetReportingClock,
     resetSequence,
@@ -177,6 +184,7 @@ export function usePlayerController() {
     lastVideoRef,
     lastPlaybackSnapshotRef,
     sessionId: playbackSession?.sessionId ?? null,
+    sessionUpdatedAt: playbackSessionUpdatedAt,
   });
 
   // Must run before `usePlayerFallbackState`, which clears `hasStartedRef` when
@@ -186,13 +194,16 @@ export function usePlayerController() {
     sessionGateKey,
     setSessionGateKey,
     playbackSession,
+    sessionUpdatedAt: playbackSessionUpdatedAt,
     playbackSessionIdRef,
     sessionStartedRef,
+    endedRetiredSessionRef,
     lastVideoRef,
     lastPlaybackSnapshotRef,
     reportPlayback,
     stopActiveSession,
     resetStoppedBootstrapCache,
+    recoverRetiredSessionCache,
     resetSequence,
   });
 
@@ -250,6 +261,7 @@ export function usePlayerController() {
     resetControlsTimeout,
   } = usePlayerControlsVisibility({
     playing,
+    buffering: buffering || fallbackLoading,
     showSettings,
     trackMenuOpen: trackMenu !== null,
     showShortcutHelp,
@@ -378,6 +390,8 @@ export function usePlayerController() {
     streamUrl,
     playing,
     playbackRate,
+    volume,
+    muted: isMuted,
     sessionFailed: sessionFailed || playbackPlan?.type === "UNSUPPORTED",
     videoRef,
     reportPlayback,
@@ -402,6 +416,8 @@ export function usePlayerController() {
     streamUrl,
     playing,
     playbackRate,
+    volume,
+    muted: isMuted,
     sessionFailed: sessionFailed || playbackPlan?.type === "UNSUPPORTED",
     videoRef,
     reportPlayback,
@@ -410,6 +426,12 @@ export function usePlayerController() {
   // Both selectors rebuild the session, so each is locked while either switch
   // is in flight; otherwise the two URL rewrites could drop one another.
   const switchingSession = switchingAudioTrack || switchingQuality;
+  const audioMenuAvailable = shouldShowAudioTrackSelector(audioTracks);
+  useEffect(() => {
+    if (trackMenu === "audio" && !sessionLoading && !switchingSession && source && !audioMenuAvailable) {
+      setTrackMenu(null);
+    }
+  }, [audioMenuAvailable, sessionLoading, setTrackMenu, source, switchingSession, trackMenu]);
 
   const navigatePlayer = useCallback(
     (to: number | string, options?: { replace?: boolean; state?: unknown }) => {
@@ -494,6 +516,46 @@ export function usePlayerController() {
     setShortcutHelpOpen: setShowShortcutHelp,
   });
 
+  const playbackSessionUpdatedAtRef = useRef(playbackSessionUpdatedAt);
+  playbackSessionUpdatedAtRef.current = playbackSessionUpdatedAt;
+
+  const handleSessionEnded = useCallback((endedSessionId: string) => {
+    endedRetiredSessionRef.current = {
+      sessionId: endedSessionId,
+      updatedAt: playbackSessionUpdatedAtRef.current,
+    };
+    stopSessionHeartbeat(endedSessionId);
+  }, [stopSessionHeartbeat]);
+
+  const handleReplayAfterEnded = useCallback(({
+    currentTime: targetTime,
+    playing: shouldPlay,
+  }: { currentTime: number; playing: boolean }) => {
+    if (source?.id) {
+      fallbackHandoffRef.current = {
+        selectionKey: variantSelectionKey,
+        sourceId: source.id,
+        currentTime: targetTime,
+        playing: shouldPlay,
+      };
+    }
+    resetReportingClock();
+    resetSequence();
+    if (useLegacyPlaybackQueries) {
+      void webPlaybackSession.refetch();
+    } else {
+      void playbackBootstrap.refetch();
+    }
+  }, [
+    playbackBootstrap,
+    resetReportingClock,
+    resetSequence,
+    source?.id,
+    useLegacyPlaybackQueries,
+    variantSelectionKey,
+    webPlaybackSession,
+  ]);
+
   usePlaybackRuntime({
     playbackKey,
     selectionKey: variantSelectionKey,
@@ -524,6 +586,8 @@ export function usePlayerController() {
     stopActiveSession,
     markStarted,
     onPlaybackEnded: handlePlaybackEnded,
+    onSessionEnded: handleSessionEnded,
+    onReplayAfterEnded: handleReplayAfterEnded,
     onPlaybackInterrupted: interruptAutoPlayNext,
     autoStartPlayback,
     requestServerFallback,
@@ -531,6 +595,7 @@ export function usePlayerController() {
     setDuration,
     setBufferedEnd,
     setPlaying,
+    setBuffering,
     setControlsVisible,
     setControlActivity,
     setFailedStreamUrl,
@@ -584,6 +649,7 @@ export function usePlayerController() {
 
   const { playbackNotice, surfaceFailure } = resolveSurfaceStatus({
     switchingSession,
+    sessionLoading,
     playbackPlan,
     playbackSession,
     bootstrapError: playbackBootstrap.error,
@@ -601,16 +667,21 @@ export function usePlayerController() {
 
   const handleContextMenu = useCallback((event: MouseEvent<HTMLElement>) => {
     const target = event.target as HTMLElement | null;
-    // Text inputs keep their own context menu (paste).
-    if (target?.closest("input, textarea, select, [contenteditable='true']")) return;
+    // Text inputs and selectable playback diagnostics keep the browser context menu (copy/paste).
+    if (target?.closest("input, textarea, select, [contenteditable='true'], .lux-player-info-section")) return;
     event.preventDefault();
     setShowInfo((visible) => !visible);
   }, [setShowInfo]);
 
   const handleVideoClick = useCallback((event: MouseEvent<HTMLVideoElement>) => {
     event.stopPropagation();
+    if (showSettings || trackMenu !== null) {
+      setShowSettings(false);
+      setTrackMenu(null);
+      return;
+    }
     togglePlayPause();
-  }, [togglePlayPause]);
+  }, [setShowSettings, setTrackMenu, showSettings, togglePlayPause, trackMenu]);
 
   const handleVideoDoubleClick = useCallback((event: MouseEvent<HTMLVideoElement>) => {
     event.stopPropagation();
@@ -643,6 +714,7 @@ export function usePlayerController() {
     item,
     webPlaybackSession,
     useLegacyPlaybackQueries,
+    sessionLoading,
     media,
     source,
     episodeNavigation,
@@ -661,6 +733,7 @@ export function usePlayerController() {
     progressBarRef,
     setVideoRef,
     playing,
+    buffering,
     currentTime,
     duration,
     bufferedEnd,

@@ -121,17 +121,17 @@ export function laneGeometry(
   area: DanmakuArea = "full",
   lineHeight: number = DANMAKU_LANE_HEIGHT,
 ) {
-  const safeHeight = Math.max(1, height);
-  const pitch = Math.max(1, Math.ceil(lineHeight));
+  const safeHeight = Number.isFinite(height) ? Math.max(1, height) : 1;
+  const pitch = Number.isFinite(lineHeight) ? Math.max(1, Math.ceil(lineHeight)) : DANMAKU_LANE_HEIGHT;
   const bandHeight = Math.max(1, safeHeight * DANMAKU_AREA_FRACTIONS[area]);
   // Fixed (top) lanes: two tops with a 16%-of-band target, but never more than the band can hold.
-  const fixedCapacity = Math.floor((bandHeight - 8) / pitch);
+  const fixedCapacity = Math.max(0, Math.floor((bandHeight - 8) / pitch));
   const fixedTarget = Math.max(1, Math.floor((bandHeight * 0.16) / pitch));
-  const fixedLaneCount = Math.min(4, fixedCapacity, fixedTarget);
-  const fixedBandHeight = fixedLaneCount * pitch + 8;
+  const fixedLaneCount = Math.max(0, Math.min(4, fixedCapacity, fixedTarget));
+  const fixedBandHeight = fixedLaneCount > 0 ? fixedLaneCount * pitch + 8 : 0;
   // Scrolling lanes sit below the fixed band and must end before the band's bottom edge; they keep
   // at least one slot even when the capacity rounds down to zero.
-  const scrollCapacity = Math.floor((bandHeight - fixedBandHeight - 8) / pitch);
+  const scrollCapacity = Math.max(0, Math.floor((bandHeight - fixedBandHeight - 8) / pitch));
   const desiredScrollHeight = Math.max(pitch * 4, bandHeight - fixedBandHeight * 2);
   const scrollLaneCount = Math.max(
     1,
@@ -181,7 +181,8 @@ function laneY(
     return clampIntoBand(lane * areaGeometry.lineHeight + 8, areaGeometry.bandHeight, lineHeight);
   }
   if (mode === "bottom") {
-    const y = viewport.height - (lane + 1) * fullGeometry.lineHeight - 8;
+    const bottomEdge = viewport.height - lane * fullGeometry.lineHeight - 8;
+    const y = bottomEdge - lineHeight;
     return Math.max(0, Math.min(y, Math.max(0, viewport.height - lineHeight)));
   }
   const y = areaGeometry.fixedBandHeight + lane * areaGeometry.lineHeight + 8;
@@ -350,13 +351,32 @@ export function createDanmakuScheduler(
   function schedule(source: LuxDanmakuEntry) {
     const duration = durationFor(source.mode, layout.speed);
     const fontSize = renderedFontSize(source);
-    // This entry's own reservation: bigger entries span several pitch slots instead of forcing the
-    // whole file onto their pitch.
-    const lineHeight = Math.ceil(fontSize * DANMAKU_LINE_HEIGHT_RATIO);
-    const width = Math.min(
-      viewport.width * 0.9,
-      Math.max(24, measure(source.text, fontSize) + 8),
-    );
+    // This entry's own reservation: bigger or multi-line entries span several pitch slots instead
+    // of forcing the whole file onto their pitch.
+    const singleLineHeight = Math.ceil(fontSize * DANMAKU_LINE_HEIGHT_RATIO);
+    let width: number;
+    let lineHeight: number;
+    if (source.mode === "scroll") {
+      // Scrolling danmaku render single-line (`white-space: nowrap`), so measure full width
+      // without wrapping or capping at 90% of the viewport.
+      const singleLineText = source.text.includes("\n") || source.text.includes("\r")
+        ? source.text.replace(/\s*\r?\n\s*/g, " ")
+        : source.text;
+      width = Math.max(24, measure(singleLineText, fontSize) + 8);
+      lineHeight = singleLineHeight;
+    } else {
+      const maxFixedWidth = Math.max(24, viewport.width * 0.9);
+      const rawLines = source.text.split(/\r?\n/);
+      let maxLineWidth = 24;
+      let lineCount = 0;
+      for (const rawLine of rawLines) {
+        const measured = measure(rawLine, fontSize) + 8;
+        if (measured > maxLineWidth) maxLineWidth = measured;
+        lineCount += Math.max(1, Math.ceil(measured / maxFixedWidth));
+      }
+      width = Math.min(maxFixedWidth, maxLineWidth);
+      lineHeight = singleLineHeight * Math.max(1, lineCount);
+    }
     const candidate: ScheduledDanmaku = {
       ...source,
       fontSize,
@@ -447,7 +467,10 @@ export function createDanmakuScheduler(
 
   return {
     configure(next) {
-      viewport = { width: Math.max(1, next.width), height: Math.max(1, next.height) };
+      const width = Math.max(1, Number.isFinite(next.width) ? next.width : 1);
+      const height = Math.max(1, Number.isFinite(next.height) ? next.height : 1);
+      if (width === viewport.width && height === viewport.height) return;
+      viewport = { width, height };
       lastTime = Number.NEGATIVE_INFINITY;
     },
     updateLayout(next) {

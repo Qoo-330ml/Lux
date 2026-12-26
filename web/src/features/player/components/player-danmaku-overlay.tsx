@@ -35,6 +35,8 @@ type PlayerDanmakuOverlayProps = {
    * sparse `timeupdate` samples with this flag and `playbackRate`; paused danmaku stay still.
    */
   playing?: boolean;
+  /** Optional. Freezes danmaku interpolation immediately while the video is buffering/waiting. */
+  buffering?: boolean;
   /** Optional. Receives "弹幕加载失败" / "已截断" / "内容为空" style messages, `null` when fine. */
   onStatusChange?: (status: string | null) => void;
   /** Optional. Injects text measurement (tests, or a font probe). */
@@ -62,6 +64,7 @@ export function PlayerDanmakuOverlay({
   playbackRate,
   lifecycleKey,
   playing = false,
+  buffering = false,
   onStatusChange,
   measure,
   settings = DEFAULT_DANMAKU_SETTINGS,
@@ -69,9 +72,11 @@ export function PlayerDanmakuOverlay({
   const hostRef = useRef<HTMLDivElement>(null);
   const engineRef = useRef<DanmakuEngine | null>(null);
   const schedulerRef = useRef<DanmakuScheduler | null>(null);
-  const clockRef = useRef({ mediaTime: currentTime, playing, playbackRate });
+  const clockRef = useRef({ mediaTime: currentTime, playing, buffering, playbackRate });
   const measureRef = useRef(measure);
   const [viewport, setViewport] = useState(DEFAULT_VIEWPORT);
+  const viewportRef = useRef(viewport);
+  viewportRef.current = viewport;
   const layout = useMemo<DanmakuLayoutOptions>(
     () => danmakuLayoutFromSettings(settings),
     [settings],
@@ -91,7 +96,7 @@ export function PlayerDanmakuOverlay({
 
   // Refresh the clock/measurer refs before the effects below use them in this same commit.
   useEffect(() => {
-    clockRef.current = { mediaTime: currentTime, playing, playbackRate };
+    clockRef.current = { mediaTime: currentTime, playing, buffering, playbackRate };
     measureRef.current = measure;
   });
 
@@ -117,16 +122,25 @@ export function PlayerDanmakuOverlay({
     return () => window.removeEventListener("resize", updateViewport);
   }, [visible]);
 
-  // A fresh schedule per data/viewport change: lanes are assigned from the current window.
+  // Build the scheduler once per track/measurer change; viewport resizes reconfigure lanes in
+  // place via `scheduler.configure(viewport)` instead of re-indexing up to 50k entries.
   useEffect(() => {
     schedulerRef.current = createDanmakuScheduler(track.entries, {
-      viewport,
+      viewport: viewportRef.current,
       measure: measureRef.current,
       layout: layoutRef.current,
     });
     appliedLayoutRef.current = layoutRef.current;
     syncClock();
-  }, [measure, syncClock, track.entries, viewport]);
+  }, [measure, syncClock, track.entries]);
+
+  useEffect(() => {
+    viewportRef.current = viewport;
+    const scheduler = schedulerRef.current;
+    if (!scheduler) return;
+    scheduler.configure(viewport);
+    syncClock();
+  }, [syncClock, viewport]);
 
   // Settings changes are coalesced into one frame, then re-lane the current window and redraw;
   // existing nodes keep their identity, so a paused video updates without any reload.
@@ -172,7 +186,7 @@ export function PlayerDanmakuOverlay({
   // Every React sample re-anchors the clock; animation frames interpolate in between.
   useEffect(() => {
     syncClock();
-  }, [currentTime, playbackRate, playing, syncClock]);
+  }, [buffering, currentTime, playbackRate, playing, syncClock]);
 
   if (!visible) return null;
   return (

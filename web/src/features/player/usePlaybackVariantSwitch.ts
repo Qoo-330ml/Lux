@@ -12,9 +12,18 @@ type PendingResume = {
   /** URL value that should appear once the new session has been requested. */
   targetParam: string | null;
   position: number;
-  playbackRate: number;
-  volume: number;
-  muted: boolean;
+  originVideo: HTMLVideoElement | null;
+  originPlaybackRate: number;
+  originVolume: number;
+  originMuted: boolean;
+  initialPropPlaybackRate: number;
+  initialPropVolume: number | undefined;
+  initialPropMuted: boolean | undefined;
+  livePlaybackRate: number;
+  liveVolume: number;
+  liveMuted: boolean;
+  userUpdatedRate: boolean;
+  userUpdatedVolume: boolean;
   playing: boolean;
   /** URL value to restore when the new session cannot be created. */
   previousParam: string | null;
@@ -22,6 +31,14 @@ type PendingResume = {
   originStreamUrl: string;
   /** Set once the URL has switched to the target; later selection changes cancel. */
   appliedSelectionKey: string | null;
+};
+
+type PendingRollback = {
+  sequence: number;
+  itemId: string;
+  targetParam: string | null;
+  position: number;
+  playing: boolean;
 };
 
 /** Copy shown to the user when a switch is abandoned; supplied per variant. */
@@ -60,6 +77,8 @@ export type PlaybackVariantSwitchOptions = {
   streamUrl: string;
   playing: boolean;
   playbackRate: number;
+  volume?: number;
+  muted?: boolean;
   sessionFailed: boolean;
   videoRef: { current: HTMLVideoElement | null };
   reportPlayback: PlaybackReporting["reportPlayback"];
@@ -115,6 +134,8 @@ export function usePlaybackVariantSwitch({
   streamUrl,
   playing,
   playbackRate,
+  volume,
+  muted,
   sessionFailed,
   videoRef,
   reportPlayback,
@@ -126,17 +147,29 @@ export function usePlaybackVariantSwitch({
   const canonicalize = canonicalValue ?? normalizeParam;
   const [switching, setSwitching] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
+  const [rollbackVersion, setRollbackVersion] = useState(0);
   const pendingRef = useRef<PendingResume | null>(null);
+  const rollbackRef = useRef<PendingRollback | null>(null);
   const switchSequenceRef = useRef(0);
   const cancelSwitch = useCallback(() => {
     switchSequenceRef.current += 1;
     pendingRef.current = null;
+    rollbackRef.current = null;
     setSwitching(false);
     setNotice(null);
   }, []);
   const revertSwitch = useCallback((pending: PendingResume, message: string) => {
-    switchSequenceRef.current += 1;
+    const rollbackSequence = switchSequenceRef.current + 1;
+    switchSequenceRef.current = rollbackSequence;
     pendingRef.current = null;
+    rollbackRef.current = {
+      sequence: rollbackSequence,
+      itemId: pending.itemId,
+      targetParam: pending.previousParam,
+      position: pending.position,
+      playing: pending.playing,
+    };
+    setRollbackVersion((version) => version + 1);
     setSwitching(false);
     setNotice(message);
     const reverted = new URLSearchParams(searchParams);
@@ -166,6 +199,7 @@ export function usePlaybackVariantSwitch({
   }, [param, queryClient, queryVariant, searchParams, setSearchParams]);
   const beginSwitch = useCallback((nextParams: URLSearchParams) => {
     if (switching) return;
+    rollbackRef.current = null;
     const currentParam = canonicalize(searchParams.get(param));
     // Cached bootstrap/session entries for other variants reference sessions
     // that were stopped when this player left them. Dropping them forces a
@@ -181,8 +215,8 @@ export function usePlaybackVariantSwitch({
     });
     const video = videoRef.current;
     const position = video && Number.isFinite(video.currentTime) ? Math.max(0, video.currentTime) : 0;
-    const volume = video && Number.isFinite(video.volume) ? Math.max(0, Math.min(1, video.volume)) : 1;
-    const muted = video ? video.muted : false;
+    const capturedVolume = video && Number.isFinite(video.volume) ? Math.max(0, Math.min(1, video.volume)) : 1;
+    const capturedMuted = video ? video.muted : false;
     const sequence = switchSequenceRef.current + 1;
     switchSequenceRef.current = sequence;
     pendingRef.current = {
@@ -190,9 +224,18 @@ export function usePlaybackVariantSwitch({
       itemId,
       targetParam: canonicalize(nextParams.get(param)),
       position,
-      playbackRate,
-      volume,
-      muted,
+      originVideo: video,
+      originPlaybackRate: playbackRate,
+      originVolume: capturedVolume,
+      originMuted: capturedMuted,
+      initialPropPlaybackRate: playbackRate,
+      initialPropVolume: volume,
+      initialPropMuted: muted,
+      livePlaybackRate: playbackRate,
+      liveVolume: capturedVolume,
+      liveMuted: capturedMuted,
+      userUpdatedRate: false,
+      userUpdatedVolume: false,
       playing,
       previousParam: currentParam,
       originStreamUrl: streamUrl,
@@ -218,6 +261,7 @@ export function usePlaybackVariantSwitch({
   }, [
     canonicalize,
     itemId,
+    muted,
     param,
     playbackRate,
     playing,
@@ -230,9 +274,87 @@ export function usePlaybackVariantSwitch({
     streamUrl,
     switching,
     videoRef,
+    volume,
   ]);
 
+  // Keep live user volume/mute/speed edits made while a switch is in flight so
+  // `apply()` never overwrites them with the outdated pre-switch snapshot.
   useEffect(() => {
+    const pending = pendingRef.current;
+    if (!pending) return;
+    if (playbackRate !== pending.initialPropPlaybackRate) {
+      pending.livePlaybackRate = playbackRate;
+      pending.userUpdatedRate = true;
+    }
+    if (volume !== undefined && volume !== pending.initialPropVolume) {
+      pending.liveVolume = Math.max(0, Math.min(1, volume));
+      pending.userUpdatedVolume = true;
+    }
+    if (muted !== undefined && muted !== pending.initialPropMuted) {
+      pending.liveMuted = muted;
+      pending.userUpdatedVolume = true;
+    }
+  }, [muted, playbackRate, volume]);
+
+  useEffect(() => {
+    if (!switching) return undefined;
+    const video = videoRef.current;
+    if (!video) return undefined;
+    const handleVolumeChange = () => {
+      const pending = pendingRef.current;
+      if (!pending) return;
+      // Ignore `usePlayerPlaybackControls` re-syncing its unchanged initial prop values
+      // onto `<video>` when `playbackKey`/`streamUrl` changes during a switch.
+      if (
+        !pending.userUpdatedVolume
+        && pending.initialPropVolume !== undefined
+        && pending.initialPropMuted !== undefined
+      ) {
+        const volumeMatchesInitialProp = video.volume === pending.initialPropVolume;
+        const mutedMatchesInitialProp = video.muted === pending.initialPropMuted;
+        const volumeChangedToInitialProp = volumeMatchesInitialProp && video.volume !== pending.originVolume;
+        const mutedChangedToInitialProp = mutedMatchesInitialProp && video.muted !== pending.originMuted;
+        if (
+          (volumeChangedToInitialProp && (mutedMatchesInitialProp || video.muted === pending.originMuted))
+          || (mutedChangedToInitialProp && (volumeMatchesInitialProp || video.volume === pending.originVolume))
+        ) {
+          return;
+        }
+      }
+      if (Number.isFinite(video.volume)) {
+        pending.liveVolume = Math.max(0, Math.min(1, video.volume));
+      }
+      pending.liveMuted = video.muted;
+      pending.userUpdatedVolume = true;
+    };
+    const handleRateChange = () => {
+      const pending = pendingRef.current;
+      if (!pending) return;
+      if (
+        !pending.userUpdatedRate
+        && video.playbackRate === pending.initialPropPlaybackRate
+        && video.playbackRate !== pending.originPlaybackRate
+      ) {
+        return;
+      }
+      if (Number.isFinite(video.playbackRate) && video.playbackRate > 0) {
+        pending.livePlaybackRate = video.playbackRate;
+        pending.userUpdatedRate = true;
+      }
+    };
+    video.addEventListener("volumechange", handleVolumeChange);
+    video.addEventListener("ratechange", handleRateChange);
+    return () => {
+      video.removeEventListener("volumechange", handleVolumeChange);
+      video.removeEventListener("ratechange", handleRateChange);
+    };
+  }, [switching, videoRef]);
+
+  useEffect(() => {
+    const rollback = rollbackRef.current;
+    if (rollback && rollback.itemId !== itemId) {
+      rollbackRef.current = null;
+    }
     const pending = pendingRef.current;
     if (!pending) return;
     if (pending.itemId !== itemId) {
@@ -280,9 +402,33 @@ export function usePlaybackVariantSwitch({
         const target = Math.min(pending.position, maximum);
         if (Math.abs(video.currentTime - target) > 0.25) video.currentTime = target;
       }
-      video.playbackRate = pending.playbackRate;
-      video.volume = pending.volume;
-      video.muted = pending.muted;
+      const targetRate = pending.userUpdatedRate
+        ? pending.livePlaybackRate
+        : (video === pending.originVideo
+            && Number.isFinite(video.playbackRate)
+            && video.playbackRate > 0
+            && video.playbackRate !== pending.originPlaybackRate
+            && video.playbackRate !== 1)
+          ? video.playbackRate
+          : pending.livePlaybackRate;
+      const targetVolume = pending.userUpdatedVolume
+        ? pending.liveVolume
+        : (video === pending.originVideo
+            && Number.isFinite(video.volume)
+            && video.volume !== pending.originVolume
+            && video.volume !== 1)
+          ? Math.max(0, Math.min(1, video.volume))
+          : pending.liveVolume;
+      const targetMuted = pending.userUpdatedVolume
+        ? pending.liveMuted
+        : (video === pending.originVideo
+            && video.muted !== pending.originMuted
+            && video.muted !== false)
+          ? video.muted
+          : pending.liveMuted;
+      if (video.playbackRate !== targetRate) video.playbackRate = targetRate;
+      if (video.volume !== targetVolume) video.volume = targetVolume;
+      if (video.muted !== targetMuted) video.muted = targetMuted;
       if (pending.playing) {
         void video.play().catch(() => {
           if (!cancelled) setNotice(messages.autoplayBlocked);
@@ -314,6 +460,59 @@ export function usePlaybackVariantSwitch({
     itemId,
     messages.autoplayBlocked,
     requestedValue,
+    sessionFailed,
+    streamUrl,
+    videoRef,
+  ]);
+
+  // Restore position and playing/paused state after a failed or timed-out switch rolls back.
+  useEffect(() => {
+    const rollback = rollbackRef.current;
+    if (!rollback || sessionFailed) return undefined;
+    if (rollback.itemId !== itemId) return undefined;
+    if (canonicalize(requestedValue) !== rollback.targetParam) return undefined;
+    if (!streamUrl) return undefined;
+    const video = videoRef.current;
+    if (!video) return undefined;
+
+    let cancelled = false;
+    let applied = false;
+    const restoreRollbackState = () => {
+      if (cancelled || applied) return;
+      if (rollbackRef.current !== rollback || switchSequenceRef.current !== rollback.sequence) return;
+      applied = true;
+      if (Number.isFinite(rollback.position) && rollback.position > 0) {
+        const maximum = Number.isFinite(video.duration) && video.duration > 0
+          ? Math.max(0, video.duration - 0.25)
+          : rollback.position;
+        const target = Math.min(rollback.position, maximum);
+        if (Math.abs(video.currentTime - target) > 0.25) video.currentTime = target;
+      }
+      if (rollback.playing) {
+        void video.play().catch(() => {
+          if (!cancelled) setNotice(messages.autoplayBlocked);
+        });
+      } else {
+        video.pause();
+      }
+      rollbackRef.current = null;
+    };
+
+    video.addEventListener("canplay", restoreRollbackState);
+    video.addEventListener("loadeddata", restoreRollbackState);
+    if (video.readyState >= 3) restoreRollbackState();
+
+    return () => {
+      cancelled = true;
+      video.removeEventListener("canplay", restoreRollbackState);
+      video.removeEventListener("loadeddata", restoreRollbackState);
+    };
+  }, [
+    canonicalize,
+    itemId,
+    messages.autoplayBlocked,
+    requestedValue,
+    rollbackVersion,
     sessionFailed,
     streamUrl,
     videoRef,

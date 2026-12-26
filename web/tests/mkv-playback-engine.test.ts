@@ -283,4 +283,38 @@ describe("ClientMkvEngine", () => {
 
     engine.destroy();
   });
+
+  it("probes 10-bit HEVC accurately in sourceRequiresRemux instead of falling for 8-bit HEVC MSE", async () => {
+    const onlyChunk = buildMatroskaSeekHeadPrefix(64);
+    vi.stubGlobal("fetch", vi.fn(() => Promise.resolve(makeRangeResponse(onlyChunk, 0, 64))));
+    // Browser supports 8-bit HEVC Main (`hvc1.1.6.*`) ONLY, NOT 10-bit Main 10 (`hvc1.2.4.*`).
+    FakeMediaSource.isTypeSupported.mockImplementation((mime: string) => mime.includes("hvc1.1.6."));
+
+    const video = createVideo();
+    const tenBitFacts = {
+      codec: "hevc",
+      family: "hevc" as const,
+      width: 1920,
+      height: 1080,
+      bitDepth: 10,
+      profile: "Main 10",
+      level: 120,
+    };
+    const engine = new ClientMkvEngine(video, RUNTIME_ASSETS, "hevc", tenBitFacts);
+    const setSourcePromise = engine.setSource("/api/v1/items/movie-hevc10/stream");
+
+    const worker = FakeWorker.instances[0];
+    expect(worker.posted[0]).toMatchObject({ type: "init", mode: "sdr" });
+    engine.destroy();
+    await setSourcePromise.catch(() => undefined);
+
+    // When the browser DOES support 10-bit HEVC Main 10 MSE, it selects `hevc-remux`.
+    FakeMediaSource.isTypeSupported.mockImplementation((mime: string) => mime.includes("hvc1.2.4."));
+    const engineRemux = new ClientMkvEngine(video, RUNTIME_ASSETS, "hevc", tenBitFacts);
+    const remuxPromise = engineRemux.setSource("/api/v1/items/movie-hevc10-remux/stream");
+    const remuxWorker = FakeWorker.instances[1];
+    expect(remuxWorker.posted[0]).toMatchObject({ type: "init", mode: "hevc-remux" });
+    engineRemux.destroy();
+    await remuxPromise.catch(() => undefined);
+  });
 });

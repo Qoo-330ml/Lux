@@ -215,4 +215,19 @@ describe("useCaptionSelection", () => {
     act(() => harness.selection?.clearRuntimeCaptionCues());
     expect(harness.selection?.runtimeCaptionOverlayCues).toHaveLength(0);
   });
+
+  it("treats re-selecting the already-active subtitle track as a no-op without resetting offset or loading status", () => {
+    const harness = mountHarness({ source: VTT_SOURCE, nativeCaptionTracksSupported: true });
+    expect(harness.selection?.selectedCaptionId).toBe("2");
+    expect(harness.selection?.captionStatus).toBeNull();
+
+    act(() => harness.selection?.changeCaptionOffset(1.8));
+    expect(harness.selection?.captionOffset).toBe(1.8);
+
+    // Re-selecting the active track must preserve offset and not re-enter permanent loading state.
+    act(() => harness.selection?.selectCaption("2"));
+    expect(harness.selection?.selectedCaptionId).toBe("2");
+    expect(harness.selection?.captionOffset).toBe(1.8);
+    expect(harness.selection?.captionStatus).toBeNull();
+  });
 });

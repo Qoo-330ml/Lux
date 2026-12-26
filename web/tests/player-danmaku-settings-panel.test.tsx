@@ -181,7 +181,9 @@ describe("LuxPlayer danmaku settings panel", () => {
 
   it("resets every setting from the panel action", async () => {
     const { onReset } = await renderSettings({ ...DEFAULT_DANMAKU_SETTINGS, opacity: 0.3 });
-    await click(byAriaLabel<HTMLButtonElement>(container, "恢复默认弹幕设置", "button")!);
+    const resetButton = byAriaLabel<HTMLButtonElement>(container, "恢复默认弹幕设置", "button")!;
+    expect(resetButton.className).toBe("lux-player-danmaku-reset");
+    await click(resetButton);
     expect(onReset).toHaveBeenCalledTimes(1);
   });
 

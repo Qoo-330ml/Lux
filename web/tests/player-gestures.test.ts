@@ -298,4 +298,43 @@ describe("LuxPlayer touch gestures", () => {
     root = undefined;
     expect(onInteractionChange).toHaveBeenLastCalledWith(false);
   });
+
+  it("cancels a pending single-tap timer as soon as a drag gesture starts", () => {
+    vi.useFakeTimers();
+    const { video, onSeekTo, onSingleTap } = renderGestureSurface();
+
+    // Tap #1 arms the 280ms single-tap timer.
+    dispatchPointer(video, "pointerdown", { pointerId: 1, pointerType: "touch", clientX: 200, clientY: 100 });
+    dispatchPointer(video, "pointerup", { pointerId: 1, pointerType: "touch", clientX: 200, clientY: 100 });
+
+    // Before 280ms elapses, start dragging to seek.
+    act(() => vi.advanceTimersByTime(100));
+    dispatchPointer(video, "pointerdown", { pointerId: 2, pointerType: "touch", clientX: 200, clientY: 100 });
+    dispatchPointer(video, "pointermove", { pointerId: 2, pointerType: "touch", clientX: 260, clientY: 100 });
+    dispatchPointer(video, "pointerup", { pointerId: 2, pointerType: "touch", clientX: 260, clientY: 100 });
+
+    act(() => vi.advanceTimersByTime(500));
+    expect(onSeekTo).toHaveBeenCalled();
+    expect(onSingleTap).not.toHaveBeenCalled();
+  });
+
+  it("locks a gesture to its initial horizontal or vertical axis so seek and volume never cross-talk", () => {
+    const { video, onSeekTo, onVolumeChange } = renderGestureSurface();
+
+    // Start horizontally -> locks to SEEK even when vertical drift exceeds horizontal delta later.
+    dispatchPointer(video, "pointerdown", { pointerId: 10, pointerType: "touch", clientX: 200, clientY: 100 });
+    dispatchPointer(video, "pointermove", { pointerId: 10, pointerType: "touch", clientX: 240, clientY: 105 });
+    dispatchPointer(video, "pointermove", { pointerId: 10, pointerType: "touch", clientX: 250, clientY: 190 });
+    dispatchPointer(video, "pointerup", { pointerId: 10, pointerType: "touch", clientX: 250, clientY: 190 });
+    expect(onSeekTo).toHaveBeenCalledTimes(2);
+    expect(onVolumeChange).not.toHaveBeenCalled();
+
+    // Start vertically -> locks to VOLUME even when horizontal drift exceeds vertical delta later.
+    dispatchPointer(video, "pointerdown", { pointerId: 11, pointerType: "touch", clientX: 200, clientY: 140 });
+    dispatchPointer(video, "pointermove", { pointerId: 11, pointerType: "touch", clientX: 204, clientY: 100 });
+    dispatchPointer(video, "pointermove", { pointerId: 11, pointerType: "touch", clientX: 350, clientY: 90 });
+    dispatchPointer(video, "pointerup", { pointerId: 11, pointerType: "touch", clientX: 350, clientY: 90 });
+    expect(onVolumeChange).toHaveBeenCalledTimes(2);
+    expect(onSeekTo).toHaveBeenCalledTimes(2);
+  });
 });

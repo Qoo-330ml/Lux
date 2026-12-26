@@ -497,4 +497,56 @@ describe("LuxPlayer danmaku overlay", () => {
     expect(node?.textContent).toBe("顶部");
     expect(node?.style.transform).toContain("translate3d");
   });
+
+  it("reconfigures the existing scheduler on viewport resize without rebuilding and re-sorting entries", async () => {
+    mockDanmakuInfo();
+    vi.spyOn(globalThis, "fetch").mockResolvedValue(
+      new Response('<i><d p="0,1,25,16777215,0,0,0,0">缩放不重建</d></i>'),
+    );
+    let resizeCallback: (() => void) | null = null;
+    class FakeResizeObserver {
+      constructor(cb: ResizeObserverCallback) {
+        resizeCallback = () => cb([], this as unknown as ResizeObserver);
+      }
+      observe() {}
+      disconnect() {}
+    }
+    vi.stubGlobal("ResizeObserver", FakeResizeObserver);
+
+    let hostWidth = 800;
+    let hostHeight = 450;
+    const schedulerModule = await import("../src/features/player/danmaku/schedule");
+    const createSpy = vi.spyOn(schedulerModule, "createDanmakuScheduler");
+
+    await act(async () => {
+      root.render(
+        <PlayerDanmakuOverlay
+          itemId="item-resize"
+          sourceId="source-1"
+          visible
+          currentTime={0}
+          playbackRate={1}
+          lifecycleKey="session-1"
+        />,
+      );
+      await settlement();
+    });
+
+    const overlay = container.querySelector<HTMLElement>("[data-lux-danmaku-overlay]")!;
+    Object.defineProperty(overlay, "clientWidth", { configurable: true, get: () => hostWidth });
+    Object.defineProperty(overlay, "clientHeight", { configurable: true, get: () => hostHeight });
+
+    const createdBeforeResize = createSpy.mock.calls.length;
+    hostWidth = 1920;
+    hostHeight = 1080;
+    await act(async () => {
+      resizeCallback?.();
+      await settlement();
+    });
+
+    // Resizing must reuse the scheduler via `configure()` instead of calling `createDanmakuScheduler` again.
+    expect(createSpy.mock.calls.length).toBe(createdBeforeResize);
+    const node = container.querySelector<HTMLElement>(".lux-player-danmaku-text");
+    expect(node?.style.transform).toContain("translate3d(1920px");
+  });
 });

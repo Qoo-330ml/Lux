@@ -103,19 +103,29 @@ function parseAc3Config(data: Uint8Array) {
   const acmod = readBits(data, bitOffset, 3);
   if (acmod === null) return null;
   bitOffset += 3;
-  if (acmod === 0) bitOffset += 5;
-  else {
-    if (acmod & 1) bitOffset += 2;
-    if (acmod & 4) bitOffset += 2;
-    if (acmod === 2) bitOffset += 2;
-  }
+  // ETSI TS 102 366 Section 5.4.2.1 (bsi):
+  // cmixlev (2 bits) when 3 front channels (acmod = 3, 5, 7),
+  // surmixlev (2 bits) when surround channels exist (acmod = 4, 5, 6, 7),
+  // dsurmod (2 bits) when 2/0 stereo (acmod = 2).
+  if ((acmod & 1) !== 0 && acmod !== 1) bitOffset += 2;
+  if ((acmod & 4) !== 0) bitOffset += 2;
+  if (acmod === 2) bitOffset += 2;
   const lfeon = readBits(data, bitOffset, 1);
   if (lfeon === null) return null;
-  const dac3 = new Uint8Array(3);
-  dac3[0] = (fscod << 6) | (bsid << 1) | (bsmod >> 2);
-  dac3[1] = ((bsmod & 3) << 6) | (acmod << 3) | (lfeon << 2) | ((frameSizeCode >> 1) & 3);
-  dac3[2] = ((frameSizeCode >> 2) & 7) << 5;
-  return dac3;
+  // ETSI TS 102 366 Annex F.4.1 (AC3SpecificBox / dac3, 24 bits):
+  // fscod(2) | bsid(5) | bsmod(3) | acmod(3) | lfeon(1) | bit_rate_code(5) | reserved(5).
+  const bitRateCode = frameSizeCode >> 1;
+  const packed = (fscod << 22)
+    | (bsid << 17)
+    | (bsmod << 14)
+    | (acmod << 11)
+    | (lfeon << 10)
+    | (bitRateCode << 5);
+  return new Uint8Array([
+    (packed >>> 16) & 0xff,
+    (packed >>> 8) & 0xff,
+    packed & 0xff,
+  ]);
 }
 
 function parseEac3Config(data: Uint8Array) {

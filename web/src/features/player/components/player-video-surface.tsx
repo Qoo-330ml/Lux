@@ -55,6 +55,7 @@ type PlayerVideoSurfaceProps = {
   onCaptionTrackError?: () => void;
   presentation?: PlayerVideoPresentation;
   playing?: boolean;
+  buffering?: boolean;
   onTogglePlayback?: () => void;
   fallbackLoading: boolean;
   fallbackSpeedX: number | null;
@@ -107,6 +108,7 @@ export function PlayerVideoSurface({
   onCaptionTrackError,
   presentation = DEFAULT_VIDEO_PRESENTATION,
   playing = false,
+  buffering = false,
   onTogglePlayback = () => undefined,
   fallbackLoading,
   fallbackSpeedX,
@@ -124,7 +126,17 @@ export function PlayerVideoSurface({
   const videoElementRef = useRef<HTMLVideoElement | null>(null);
   const captionTrackRef = useRef<HTMLTrackElement>(null);
   const captionOffsetControllerRef = useRef<ReturnType<typeof createNativeCaptionOffsetController> | null>(null);
+  const inbandCaptionOffsetControllerRef = useRef<ReturnType<typeof createNativeCaptionOffsetController> | null>(null);
+  const captionOffsetRef = useRef(captionOffset);
+  captionOffsetRef.current = captionOffset;
+  const captionDurationRef = useRef(captionDuration);
+  captionDurationRef.current = captionDuration;
+  const onNativeCaptionTracksChangeRef = useRef(onNativeCaptionTracksChange);
+  onNativeCaptionTracksChangeRef.current = onNativeCaptionTracksChange;
+  const onRuntimeCaptionCueRef = useRef(onRuntimeCaptionCue);
+  onRuntimeCaptionCueRef.current = onRuntimeCaptionCue;
   const runtimeCaptionIdsRef = useRef(new Map<number, string>());
+  const [inbandTracksVersion, setInbandTracksVersion] = useState(0);
   const [presentationSize, setPresentationSize] = useState<ReturnType<typeof playerVideoPresentationSize>>(null);
   // True from the moment a stream is set until the media element has data, and again whenever it
   // stalls; the centre control breathes while this holds.
@@ -153,7 +165,7 @@ export function PlayerVideoSurface({
   useEffect(() => {
     const video = videoElementRef.current;
     if (!video) {
-      onNativeCaptionTracksChange?.([]);
+      onNativeCaptionTracksChangeRef.current?.([]);
       return;
     }
     const publishTracks = (event?: Event) => {
@@ -163,7 +175,8 @@ export function PlayerVideoSurface({
         ...track,
         id: runtimeCaptionIdsRef.current.get(ordinal) ?? track.id,
       }));
-      onNativeCaptionTracksChange?.(tracks);
+      onNativeCaptionTracksChangeRef.current?.(tracks);
+      if (event) setInbandTracksVersion((version) => version + 1);
     };
     const textTracks = video.textTracks;
     publishTracks();
@@ -171,7 +184,7 @@ export function PlayerVideoSurface({
     video.addEventListener("lux:caption-track", publishTracks);
     const publishCue = (event: Event) => {
       const detail = event instanceof CustomEvent ? event.detail : null;
-      if (detail?.trackId && Number.isFinite(detail.startMs) && Number.isFinite(detail.endMs)) onRuntimeCaptionCue?.(detail);
+      if (detail?.trackId && Number.isFinite(detail.startMs) && Number.isFinite(detail.endMs)) onRuntimeCaptionCueRef.current?.(detail);
     };
     video.addEventListener("lux:caption", publishCue);
     const supportsTrackEvents = typeof textTracks.addEventListener === "function";
@@ -187,10 +200,10 @@ export function PlayerVideoSurface({
         textTracks.removeEventListener("addtrack", publishTracks);
         textTracks.removeEventListener("removetrack", publishTracks);
       }
-      onNativeCaptionTracksChange?.([]);
+      onNativeCaptionTracksChangeRef.current?.([]);
       runtimeCaptionIdsRef.current.clear();
     };
-  }, [captionLifecycleKey, onNativeCaptionTracksChange, onRuntimeCaptionCue, streamUrl]);
+  }, [captionLifecycleKey, streamUrl]);
 
   useEffect(() => {
     const video = videoElementRef.current;
@@ -215,15 +228,52 @@ export function PlayerVideoSurface({
     } catch {
       return;
     }
+    let activeTrack: TextTrack | null = null;
     tracks.forEach((track, index) => {
-      track.mode = runtimeTracks[index]?.id === nativeCaptionTrackId ? "showing" : "disabled";
+      const resolvedId = runtimeCaptionIdsRef.current.get(index) ?? runtimeTracks[index]?.id;
+      const isSelected = Boolean(nativeCaptionTrackId) && resolvedId === nativeCaptionTrackId;
+      if (isSelected) {
+        activeTrack = track;
+        track.mode = "showing";
+      } else {
+        track.mode = "disabled";
+      }
     });
+    let inbandController: ReturnType<typeof createNativeCaptionOffsetController> | null = null;
+    let applyingInbandOffset = false;
+    const applyInbandOffset = () => {
+      if (!inbandController || applyingInbandOffset) return;
+      applyingInbandOffset = true;
+      try {
+        inbandController.apply(captionOffsetRef.current, captionDurationRef.current);
+      } finally {
+        applyingInbandOffset = false;
+      }
+    };
+    const selectedTrack = activeTrack as TextTrack | null;
+    if (selectedTrack) {
+      inbandController = createNativeCaptionOffsetController(selectedTrack);
+      inbandCaptionOffsetControllerRef.current = inbandController;
+      applyInbandOffset();
+      if (typeof selectedTrack.addEventListener === "function") {
+        selectedTrack.addEventListener("cuechange", applyInbandOffset);
+      }
+    }
     return () => {
+      if (selectedTrack && typeof selectedTrack.removeEventListener === "function") {
+        selectedTrack.removeEventListener("cuechange", applyInbandOffset);
+      }
+      if (inbandController) {
+        inbandController.restore();
+        if (inbandCaptionOffsetControllerRef.current === inbandController) {
+          inbandCaptionOffsetControllerRef.current = null;
+        }
+      }
       tracks.forEach((track) => {
         track.mode = "disabled";
       });
     };
-  }, [captionLifecycleKey, nativeCaptionTrackId, streamUrl]);
+  }, [captionLifecycleKey, inbandTracksVersion, nativeCaptionTrackId, streamUrl]);
 
   useEffect(() => {
     if (presentation.aspectRatio === "default") {
@@ -287,6 +337,7 @@ export function PlayerVideoSurface({
 
   useEffect(() => {
     captionOffsetControllerRef.current?.apply(captionOffset, captionDuration);
+    inbandCaptionOffsetControllerRef.current?.apply(captionOffset, captionDuration);
   }, [captionDuration, captionOffset]);
 
   const handleCaptionTrackLoad = () => {
@@ -348,7 +399,7 @@ export function PlayerVideoSurface({
       {streamUrl && !showError && !blockingNotice ? (
         <PlayerCenterControl
           playing={Boolean(playing)}
-          loading={fallbackLoading || mediaBuffering}
+          loading={fallbackLoading || mediaBuffering || buffering}
           onClick={() => onTogglePlayback?.()}
         />
       ) : null}

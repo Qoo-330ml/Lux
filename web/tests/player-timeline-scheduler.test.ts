@@ -118,4 +118,60 @@ describe("createPlaybackTimelineScheduler", () => {
       vi.unstubAllGlobals();
     }
   });
+
+  it("does not treat requestAnimationFrame DOMHighResTimeStamp as immediate and flushes trailing snapshots", () => {
+    vi.useFakeTimers();
+    const rafCallbacks: Array<(timestamp: number) => void> = [];
+    const updates: PlaybackTimelineSnapshot[] = [];
+    vi.stubGlobal("requestAnimationFrame", vi.fn((cb: FrameRequestCallback) => {
+      rafCallbacks.push(cb);
+      return rafCallbacks.length;
+    }));
+    vi.stubGlobal("cancelAnimationFrame", vi.fn());
+
+    try {
+      let now = 0;
+      const scheduler = createPlaybackTimelineScheduler(
+        (snapshot) => updates.push(snapshot),
+        undefined,
+        undefined,
+        { minIntervalMs: 100, now: () => now },
+      );
+
+      // First snapshot schedules rAF and flushes with a realistic truthy timestamp.
+      scheduler.schedule({ currentTime: 1, duration: 100, bufferedEnd: 4 });
+      expect(rafCallbacks).toHaveLength(1);
+      rafCallbacks.shift()?.(16.7);
+      expect(updates).toEqual([{ currentTime: 1, duration: 100, bufferedEnd: 4 }]);
+
+      // Second snapshot within minIntervalMs must stay throttled even if a rAF runs early,
+      // and must flush automatically as a trailing update once minIntervalMs elapses.
+      now = 40;
+      scheduler.schedule({ currentTime: 2, duration: 100, bufferedEnd: 5 });
+      expect(rafCallbacks).toHaveLength(0);
+      expect(updates).toHaveLength(1);
+
+      now = 100;
+      vi.advanceTimersByTime(60);
+      expect(rafCallbacks).toHaveLength(1);
+      // Even passing a truthy timestamp when elapsed < minIntervalMs must not bypass throttling.
+      now = 80;
+      rafCallbacks.shift()?.(1042.5);
+      expect(updates).toHaveLength(1);
+
+      now = 120;
+      vi.advanceTimersByTime(20);
+      expect(rafCallbacks).toHaveLength(1);
+      rafCallbacks.shift()?.(1062.5);
+      expect(updates).toEqual([
+        { currentTime: 1, duration: 100, bufferedEnd: 4 },
+        { currentTime: 2, duration: 100, bufferedEnd: 5 },
+      ]);
+
+      scheduler.dispose();
+    } finally {
+      vi.unstubAllGlobals();
+      vi.useRealTimers();
+    }
+  });
 });

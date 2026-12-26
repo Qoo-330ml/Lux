@@ -196,4 +196,27 @@ describe("LuxPlayer danmaku renderer", () => {
     expect(node!.style.color).toBe("rgb(255, 255, 255)");
     expect(node!.style.fontSize).toBe("25px");
   });
+
+  it("freezes interpolation and stops the frame loop immediately while buffering", () => {
+    const anchor = { mediaTime: 10, wallTime: 1_000, playing: true, buffering: true, playbackRate: 1 };
+    expect(interpolateMediaTime(anchor, 5_000)).toBe(10);
+
+    const { container, engine, driver } = createHarness();
+    engine.sync({ mediaTime: 0, playing: true, buffering: false, playbackRate: 1 });
+    driver.step(1_000);
+    const beforeStall = nodes(container)[0]!.style.transform;
+    expect(driver.pendingCount()).toBe(1);
+
+    // Enter buffering while `playing` stays true: frame loop stops and danmaku stay frozen.
+    engine.sync({ mediaTime: 1, playing: true, buffering: true, playbackRate: 1 });
+    expect(driver.pendingCount()).toBe(0);
+    driver.step(3_000);
+    expect(nodes(container)[0]!.style.transform).toBe(beforeStall);
+
+    // Leaving buffering resumes smooth scrolling from the frozen anchor without jumping back.
+    engine.sync({ mediaTime: 1, playing: true, buffering: false, playbackRate: 1 });
+    expect(driver.pendingCount()).toBe(1);
+    driver.step(1_000);
+    expect(nodes(container)[0]!.style.transform).not.toBe(beforeStall);
+  });
 });

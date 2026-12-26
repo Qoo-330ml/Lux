@@ -7,17 +7,22 @@ export const MSE_MIN_EVICTION_SPAN_SECONDS = 15;
 export function bufferedAheadSeconds(
   element: Pick<HTMLMediaElement, "buffered" | "currentTime">,
 ): number {
-  const buffered = element.buffered;
-  if (!buffered || buffered.length === 0) return 0;
-  const currentTime = Number.isFinite(element.currentTime)
-    ? Math.max(0, element.currentTime)
-    : 0;
-  for (let index = 0; index < buffered.length; index += 1) {
-    const start = buffered.start(index);
-    const end = buffered.end(index);
-    if (start <= currentTime + 1 && end > currentTime) {
-      return Math.max(0, end - currentTime);
+  let buffered: TimeRanges | null | undefined;
+  try {
+    buffered = element.buffered;
+    if (!buffered || buffered.length === 0) return 0;
+    const currentTime = Number.isFinite(element.currentTime)
+      ? Math.max(0, element.currentTime)
+      : 0;
+    for (let index = 0; index < buffered.length; index += 1) {
+      const start = buffered.start(index);
+      const end = buffered.end(index);
+      if (start <= currentTime + 1 && end > currentTime) {
+        return Math.max(0, end - currentTime);
+      }
     }
+  } catch {
+    return 0;
   }
   return 0;
 }
@@ -88,16 +93,23 @@ export function waitForBufferDrain(
   });
 }
 
+function isQuotaExceededError(error: unknown): boolean {
+  if (!error || typeof error !== "object") return false;
+  const candidate = error as { name?: unknown; code?: unknown };
+  return candidate.name === "QuotaExceededError" || candidate.code === 22;
+}
+
 export class SourceBufferQueue {
   private chain = Promise.resolve();
 
   constructor(
     private readonly sourceBuffer: SourceBuffer,
     private readonly errorPrefix = "MSE SourceBuffer",
+    private readonly getCurrentTime?: () => number,
   ) {}
 
   append(data: ArrayBuffer | Uint8Array) {
-    const next = this.chain.then(() => this.appendNow(data));
+    const next = this.chain.then(() => this.appendWithQuotaRetry(data));
     this.chain = next.catch(() => undefined);
     return next;
   }
@@ -108,19 +120,49 @@ export class SourceBufferQueue {
     return next;
   }
 
-  private appendNow(data: ArrayBuffer | Uint8Array) {
+  private async appendWithQuotaRetry(data: ArrayBuffer | Uint8Array) {
+    try {
+      await this.appendNow(data);
+    } catch (error) {
+      if (!isQuotaExceededError(error)) throw error;
+      const evicted = await this.evictForQuota();
+      if (!evicted) throw error;
+      await this.appendNow(data);
+    }
+  }
+
+  private waitForNotUpdating(): Promise<void> {
+    try {
+      if (this.sourceBuffer.updating !== true) return Promise.resolve();
+    } catch {
+      return Promise.resolve();
+    }
+    return new Promise<void>((resolve) => {
+      this.sourceBuffer.addEventListener("updateend", () => resolve(), { once: true });
+    });
+  }
+
+  private async appendNow(data: ArrayBuffer | Uint8Array) {
+    await this.waitForNotUpdating();
     return new Promise<void>((resolve, reject) => {
+      let failed = false;
       const cleanup = () => {
         this.sourceBuffer.removeEventListener("updateend", onUpdateEnd);
         this.sourceBuffer.removeEventListener("error", onError);
       };
       const onUpdateEnd = () => {
         cleanup();
-        resolve();
+        if (failed) reject(new Error(`${this.errorPrefix} append failed`));
+        else resolve();
       };
       const onError = () => {
-        cleanup();
-        reject(new Error(`${this.errorPrefix} append failed`));
+        failed = true;
+        // Per MSE spec, `error` fires before `updateend` while `updating` is still true.
+        // Wait for `updateend` so the next queued operation never collides with `updating`.
+        if (this.sourceBuffer.updating !== true) {
+          cleanup();
+          reject(new Error(`${this.errorPrefix} append failed`));
+        }
       };
       this.sourceBuffer.addEventListener("updateend", onUpdateEnd, { once: true });
       this.sourceBuffer.addEventListener("error", onError, { once: true });
@@ -134,36 +176,95 @@ export class SourceBufferQueue {
         }
       } catch (error) {
         cleanup();
-        reject(error instanceof Error ? error : new Error(String(error)));
+        if (
+          error instanceof Error
+          || (typeof DOMException !== "undefined" && error instanceof DOMException)
+          || isQuotaExceededError(error)
+        ) {
+          reject(error);
+        } else {
+          reject(new Error(String(error)));
+        }
       }
     });
   }
 
-  private trimBeforeNow(currentTime: number) {
-    if (typeof this.sourceBuffer.remove !== "function") {
-      return Promise.resolve();
+  private computeQuotaEvictionRange(): [number, number] | null {
+    let buffered: TimeRanges | null | undefined;
+    try {
+      buffered = this.sourceBuffer.buffered;
+      if (!buffered || buffered.length === 0) return null;
+      const firstStart = buffered.start(0);
+      const firstEnd = buffered.end(0);
+      const currentTime = this.getCurrentTime?.();
+      if (typeof currentTime === "number" && Number.isFinite(currentTime)) {
+        const behindEnd = currentTime - 5;
+        if (behindEnd > firstStart) return [firstStart, behindEnd];
+        if (currentTime > firstStart) return [firstStart, currentTime];
+      }
+      if (buffered.length > 1 && firstEnd > firstStart) {
+        return [firstStart, firstEnd];
+      }
+      if (firstEnd > firstStart) {
+        return [firstStart, firstStart + (firstEnd - firstStart) / 2];
+      }
+    } catch {
+      return null;
     }
-    const removeEnd = evictableBufferEnd(this.sourceBuffer.buffered, currentTime);
-    if (removeEnd === null) {
-      return Promise.resolve();
-    }
-    return new Promise<void>((resolve) => {
+    return null;
+  }
+
+  private async evictForQuota(): Promise<boolean> {
+    if (typeof this.sourceBuffer.remove !== "function") return false;
+    const range = this.computeQuotaEvictionRange();
+    if (!range) return false;
+    return this.removeRange(range[0], range[1]);
+  }
+
+  private async removeRange(start: number, end: number): Promise<boolean> {
+    if (!Number.isFinite(start) || !Number.isFinite(end) || end <= start) return false;
+    await this.waitForNotUpdating();
+    return new Promise<boolean>((resolve) => {
+      let failed = false;
       const cleanup = () => {
-        this.sourceBuffer.removeEventListener("updateend", onDone);
-        this.sourceBuffer.removeEventListener("error", onDone);
+        this.sourceBuffer.removeEventListener("updateend", onUpdateEnd);
+        this.sourceBuffer.removeEventListener("error", onError);
       };
-      const onDone = () => {
+      const onUpdateEnd = () => {
         cleanup();
-        resolve();
+        resolve(!failed);
       };
-      this.sourceBuffer.addEventListener("updateend", onDone, { once: true });
-      this.sourceBuffer.addEventListener("error", onDone, { once: true });
+      const onError = () => {
+        failed = true;
+        if (this.sourceBuffer.updating !== true) {
+          cleanup();
+          resolve(false);
+        }
+      };
+      this.sourceBuffer.addEventListener("updateend", onUpdateEnd, { once: true });
+      this.sourceBuffer.addEventListener("error", onError, { once: true });
       try {
-        this.sourceBuffer.remove(0, removeEnd);
+        this.sourceBuffer.remove(start, end);
       } catch {
         cleanup();
-        resolve();
+        resolve(false);
       }
     });
+  }
+
+  private async trimBeforeNow(currentTime: number) {
+    if (typeof this.sourceBuffer.remove !== "function") {
+      return;
+    }
+    let removeEnd: number | null;
+    try {
+      removeEnd = evictableBufferEnd(this.sourceBuffer.buffered, currentTime);
+    } catch {
+      return;
+    }
+    if (removeEnd === null) {
+      return;
+    }
+    await this.removeRange(0, removeEnd);
   }
 }

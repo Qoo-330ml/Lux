@@ -56,10 +56,13 @@ export function usePlayerTimelineScrubber({
     const bar = progressBarRef.current;
     if (
       !bar
-      || !duration
+      || !Number.isFinite(duration)
+      || duration <= 0
       || scrubberPointerIdRef.current !== null
       || (e.pointerType === "mouse" && e.button !== 0)
     ) return;
+    const rect = bar.getBoundingClientRect();
+    if (!Number.isFinite(rect.width) || rect.width <= 0) return;
 
     isDraggingScrubberRef.current = true;
     scrubberPointerIdRef.current = e.pointerId;
@@ -77,6 +80,9 @@ export function usePlayerTimelineScrubber({
   const handleScrubberPointerMove = (event: ReactPointerEvent<HTMLDivElement>) => {
     const bar = progressBarRef.current;
     if (!bar || scrubberPointerIdRef.current !== event.pointerId) return;
+    if (!Number.isFinite(duration) || duration <= 0) return;
+    const rect = bar.getBoundingClientRect();
+    if (!Number.isFinite(rect.width) || rect.width <= 0) return;
     seekTo(timelinePosition(bar, event.clientX, duration));
   };
 
@@ -96,14 +102,20 @@ export function usePlayerTimelineScrubber({
     isDraggingScrubberRef.current = false;
     scrubberPointerIdRef.current = null;
     setIsPointerInteracting(false);
-    if (commitPosition && bar) seekTo(timelinePosition(bar, event.clientX, duration));
+    if (commitPosition && bar && Number.isFinite(duration) && duration > 0) {
+      const rect = bar.getBoundingClientRect();
+      if (Number.isFinite(rect.width) && rect.width > 0) {
+        seekTo(timelinePosition(bar, event.clientX, duration));
+      }
+    }
     resetControlsTimeout();
   };
 
   const handleScrubberMouseMove = (e: ReactMouseEvent<HTMLDivElement>) => {
     const bar = progressBarRef.current;
-    if (!bar || !duration) return;
+    if (!bar || !Number.isFinite(duration) || duration <= 0) return;
     const rect = bar.getBoundingClientRect();
+    if (!Number.isFinite(rect.width) || rect.width <= 0) return;
     const pos = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
     setHoverPercent(pos * 100);
     setHoverTime(pos * duration);

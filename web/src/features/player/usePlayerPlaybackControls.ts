@@ -18,6 +18,12 @@ type WebKitFullscreenVideo = HTMLVideoElement & {
   webkitExitFullscreen?: () => void;
 };
 
+function normalizeVolume(value: number): number {
+  if (!Number.isFinite(value)) return 0;
+  const bounded = Math.max(0, Math.min(1, value));
+  return Math.round(bounded * 1000) / 1000;
+}
+
 function readFullscreenState(video: HTMLVideoElement | null): boolean {
   const webkitDoc = document as WebKitFullscreenDocument;
   const webkitVideo = video as WebKitFullscreenVideo | null;
@@ -76,6 +82,7 @@ export function usePlayerPlaybackControls({
 
   const volumeRef = useRef(volume);
   volumeRef.current = volume;
+  const lastNonZeroVolumeRef = useRef(1);
   const isMutedRef = useRef(isMuted);
   isMutedRef.current = isMuted;
   const playbackRateRef = useRef(playbackRate);
@@ -130,10 +137,11 @@ export function usePlayerPlaybackControls({
 
   const seekTo = useCallback((seconds: number) => {
     const video = videoRef.current;
-    if (!video) return;
-    const maximum = Number.isFinite(video.duration) && video.duration > 0
-      ? video.duration
-      : Math.max(0, duration);
+    if (!video || !Number.isFinite(seconds)) return;
+    const videoDuration = Number.isFinite(video.duration) && video.duration > 0 ? video.duration : null;
+    const fallbackDuration = Number.isFinite(duration) && duration > 0 ? duration : null;
+    const maximum = videoDuration ?? fallbackDuration;
+    if (maximum === null) return;
     const target = Math.max(0, Math.min(maximum, seconds));
     if (runtimeRef.current) runtimeRef.current.seek(target);
     else video.currentTime = target;
@@ -142,22 +150,34 @@ export function usePlayerPlaybackControls({
 
   const seekRelative = useCallback((seconds: number) => {
     const video = videoRef.current;
-    if (!video) return;
-    seekTo(video.currentTime + seconds);
+    if (!video || !Number.isFinite(seconds)) return;
+    const base = Number.isFinite(video.currentTime) ? video.currentTime : 0;
+    seekTo(base + seconds);
   }, [seekTo, videoRef]);
 
   const toggleMute = useCallback(() => {
     const video = videoRef.current;
     if (!video) return;
-    const nextMuted = !video.muted;
-    video.muted = nextMuted;
-    setIsMuted(nextMuted);
+    const currentlyMuted = video.muted || video.volume === 0;
+    if (currentlyMuted) {
+      const restored = lastNonZeroVolumeRef.current > 0 ? lastNonZeroVolumeRef.current : 1;
+      video.volume = restored;
+      video.muted = false;
+      setVolume(restored);
+      setIsMuted(false);
+    } else {
+      const currentVol = normalizeVolume(video.volume);
+      if (currentVol > 0) lastNonZeroVolumeRef.current = currentVol;
+      video.muted = true;
+      setIsMuted(true);
+    }
   }, [videoRef]);
 
   const changeVolume = useCallback((newVol: number) => {
     const video = videoRef.current;
-    if (!video) return;
-    const bounded = Math.max(0, Math.min(1, newVol));
+    if (!video || !Number.isFinite(newVol)) return;
+    const bounded = normalizeVolume(newVol);
+    if (bounded > 0) lastNonZeroVolumeRef.current = bounded;
     video.volume = bounded;
     video.muted = bounded === 0;
     setVolume(bounded);
