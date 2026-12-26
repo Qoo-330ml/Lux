@@ -142,7 +142,8 @@ pub(super) fn build_event_payload_for_format(
             json!(format!("{device} 上 {user} 已停止播放 {item}"))
         }
         (WebhookEventType::JobFailed, _, _, _) if is_test => json!("Test Notification"),
-        (WebhookEventType::MediaAdded, _, _, _) => {
+        (WebhookEventType::MediaAdded, _, _, Some(_)) => json!(text("title")),
+        (WebhookEventType::MediaAdded, _, _, None) => {
             match (
                 lux_payload.get("addedCount").and_then(Value::as_i64),
                 text("libraryName"),
@@ -205,6 +206,7 @@ pub(super) fn build_event_payload_for_format(
     }
     if let Some(item) = payload.get_mut("Item").and_then(Value::as_object_mut) {
         let emby_type = text("itemType").map(emby_item_type).unwrap_or_default();
+        item.insert("ServerId".to_owned(), json!(server_id));
         item.insert("Type".to_owned(), json!(emby_type));
         item.insert("Name".to_owned(), json!(item_name));
         item.insert(
@@ -230,7 +232,7 @@ pub(super) fn build_event_payload_for_format(
         );
         item.insert(
             "ProviderIds".to_owned(),
-            json!(lux_payload.get("providerIds")),
+            emby_provider_ids_value(lux_payload.get("providerIds")),
         );
         item.insert("Path".to_owned(), json!(text("itemPath")));
         item.insert(
@@ -238,22 +240,32 @@ pub(super) fn build_event_payload_for_format(
             json!(media_source.and_then(|source| source.get("MediaStreams"))),
         );
         item.insert("FileName".to_owned(), json!(text("fileName")));
+        if let Some(series_id) = text("seriesId") {
+            item.insert("SeriesId".to_owned(), json!(series_id));
+        }
+        if let Some(season_id) = text("seasonId") {
+            item.insert("SeasonId".to_owned(), json!(season_id));
+        }
         if let Some(series_name) = text("seriesTitle").or_else(|| text("itemNameGrandparent")) {
             item.insert("SeriesName".to_owned(), json!(series_name));
         }
-        if let Some(season_name) = text("itemNameParent").map(str::to_owned).or_else(|| {
-            lux_payload
-                .get("seasonNumber")
-                .and_then(Value::as_i64)
-                .filter(|number| *number >= 0)
-                .map(|number| {
-                    if number == 0 {
-                        "Specials".to_owned()
-                    } else {
-                        format!("Season {number}")
-                    }
-                })
-        }) {
+        if let Some(season_name) = text("seasonTitle")
+            .or_else(|| text("itemNameParent"))
+            .map(str::to_owned)
+            .or_else(|| {
+                lux_payload
+                    .get("seasonNumber")
+                    .and_then(Value::as_i64)
+                    .filter(|number| *number >= 0)
+                    .map(|number| {
+                        if number == 0 {
+                            "Specials".to_owned()
+                        } else {
+                            format!("Season {number}")
+                        }
+                    })
+            })
+        {
             item.insert("SeasonName".to_owned(), json!(season_name));
         }
         if !item.contains_key("IndexNumber")
@@ -363,6 +375,37 @@ pub(super) fn emby_item_type(value: &str) -> &str {
         "PERSON" => "Person",
         _ => value,
     }
+}
+
+fn emby_provider_ids_value(raw: Option<&Value>) -> Value {
+    let Some(Value::Object(entries)) = raw else {
+        return Value::Null;
+    };
+    let mut normalized = Map::new();
+    for (key, value) in entries {
+        let trimmed_key = key.trim();
+        let Some(trimmed_value) = value
+            .as_str()
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+            .map(str::to_owned)
+            .or_else(|| value.as_i64().map(|number| number.to_string()))
+        else {
+            continue;
+        };
+        if trimmed_key.is_empty() {
+            continue;
+        }
+        let emby_key = match trimmed_key.to_ascii_lowercase().as_str() {
+            "tmdb" => "Tmdb",
+            "tvdb" => "Tvdb",
+            "imdb" => "Imdb",
+            "douban" => "Douban",
+            _ => trimmed_key,
+        };
+        normalized.insert(emby_key.to_owned(), json!(trimmed_value));
+    }
+    Value::Object(normalized)
 }
 
 pub(super) fn plugin_event_from_payload(payload_json: &str) -> Result<Value, WebhookError> {

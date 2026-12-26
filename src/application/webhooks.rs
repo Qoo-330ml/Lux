@@ -39,6 +39,7 @@ use crate::storage::{
 };
 
 pub const BUILTIN_WEBHOOK_PROVIDER_ID: &str = "builtin.webhook";
+pub const WEBHOOK_PLUGIN_PROVIDER_ID: &str = "org.lux.webhook";
 
 pub const WEBHOOK_SECRET_FILE: &str = "lux_webhook_secrets.json";
 const MAX_NAME_LENGTH: usize = 128;
@@ -149,6 +150,7 @@ struct CachedEnabledDestination {
     event_types: Option<Vec<String>>,
     external: bool,
     payload_format: Option<WebhookPayloadFormat>,
+    emby_format: bool,
 }
 
 impl CachedEnabledDestination {
@@ -157,6 +159,26 @@ impl CachedEnabledDestination {
             event_types.is_empty() || event_types.iter().any(|value| value == event_type)
         })
     }
+
+    fn matches_audience(&self, audience: WebhookDeliveryAudience) -> bool {
+        match audience {
+            WebhookDeliveryAudience::All => true,
+            WebhookDeliveryAudience::EmbyOnly => self.emby_format,
+            WebhookDeliveryAudience::NonEmbyOnly => !self.emby_format,
+        }
+    }
+}
+
+fn provider_config_uses_emby_format(provider_config_json: &str) -> bool {
+    serde_json::from_str::<Value>(provider_config_json)
+        .ok()
+        .and_then(|value| {
+            value
+                .get("payloadFormat")
+                .and_then(Value::as_str)
+                .and_then(WebhookPayloadFormat::from_wire_name)
+        })
+        == Some(WebhookPayloadFormat::Emby)
 }
 
 #[derive(Clone, Debug, Default)]
@@ -189,11 +211,18 @@ impl CachedEnabledDestinations {
             } else {
                 WebhookPayloadFormat::from_wire_name(&destination.payload_format)
             };
+            let emby_format = if external {
+                destination.provider_plugin_id == WEBHOOK_PLUGIN_PROVIDER_ID
+                    && provider_config_uses_emby_format(&destination.provider_config_json)
+            } else {
+                payload_format == Some(WebhookPayloadFormat::Emby)
+            };
             destinations.push(CachedEnabledDestination {
                 id: destination.id,
                 event_types,
                 external,
                 payload_format,
+                emby_format,
             });
         }
         Self {
@@ -205,6 +234,13 @@ impl CachedEnabledDestinations {
 
     fn matches_any(&self, event_type: &str) -> bool {
         self.has_wildcard || self.subscribed_events.contains(event_type)
+    }
+
+    fn matches_audience(&self, event_type: &str, audience: WebhookDeliveryAudience) -> bool {
+        self.matches_any(event_type)
+            && self.destinations.iter().any(|destination| {
+                destination.matches_audience(audience) && destination.matches(event_type)
+            })
     }
 }
 
@@ -304,6 +340,38 @@ impl WebhookService {
     pub(crate) async fn has_subscribers(&self, event_type: &str) -> bool {
         match self.enabled_destinations_snapshot().await {
             Ok(snapshot) if snapshot.matches_any(event_type) => return true,
+            Ok(_) => {}
+            Err(_) => return true,
+        }
+        if let Some(plugins) = self.plugins.as_ref()
+            && plugins.has_event_subscribers(event_type).await
+        {
+            return true;
+        }
+        false
+    }
+
+    /// Returns `true` if at least one enabled Emby-formatted destination (either `builtin.webhook`
+    /// with `payloadFormat = EMBY` or `org.lux.webhook` with `providerConfig.payloadFormat = EMBY`)
+    /// subscribes to `event_type`.
+    pub(crate) async fn has_emby_subscribers(&self, event_type: &str) -> bool {
+        match self.enabled_destinations_snapshot().await {
+            Ok(snapshot) => {
+                snapshot.matches_audience(event_type, WebhookDeliveryAudience::EmbyOnly)
+            }
+            Err(_) => false,
+        }
+    }
+
+    /// Returns `true` if at least one enabled non-Emby notification destination or enabled v2
+    /// event-subscribing plugin subscribes to `event_type`.
+    pub(crate) async fn has_non_emby_subscribers(&self, event_type: &str) -> bool {
+        match self.enabled_destinations_snapshot().await {
+            Ok(snapshot)
+                if snapshot.matches_audience(event_type, WebhookDeliveryAudience::NonEmbyOnly) =>
+            {
+                return true;
+            }
             Ok(_) => {}
             Err(_) => return true,
         }
@@ -715,6 +783,24 @@ impl WebhookService {
         occurred_at: i64,
         data: Value,
     ) -> Result<Option<String>, WebhookError> {
+        self.publish_to_audience(
+            event_type,
+            dedupe_key,
+            occurred_at,
+            data,
+            WebhookDeliveryAudience::All,
+        )
+        .await
+    }
+
+    pub(crate) async fn publish_to_audience(
+        &self,
+        event_type: WebhookEventType,
+        dedupe_key: &str,
+        occurred_at: i64,
+        data: Value,
+        audience: WebhookDeliveryAudience,
+    ) -> Result<Option<String>, WebhookError> {
         let destinations = self.enabled_destinations_snapshot().await?;
         let event_name = event_type.as_str();
         // Keyed by payload format and whether the target is an external plugin: plugins receive
@@ -722,7 +808,7 @@ impl WebhookService {
         let mut destination_groups = BTreeMap::<(WebhookPayloadFormat, bool), Vec<String>>::new();
         if destinations.matches_any(event_name) {
             for destination in &destinations.destinations {
-                if !destination.matches(event_name) {
+                if !destination.matches_audience(audience) || !destination.matches(event_name) {
                     continue;
                 }
                 let payload_format = destination.payload_format.ok_or_else(|| {
@@ -810,7 +896,10 @@ impl WebhookService {
                 }
             }
         }
-        if (any_inserted || destination_groups_was_empty)
+        if matches!(
+            audience,
+            WebhookDeliveryAudience::All | WebhookDeliveryAudience::NonEmbyOnly
+        ) && (any_inserted || destination_groups_was_empty)
             && let Some(plugins) = self.plugins.as_ref()
             && plugins.has_event_subscribers(event_name).await
         {
@@ -1014,6 +1103,13 @@ impl WebhookService {
     fn secret_path(&self) -> PathBuf {
         self.config_dir.join(WEBHOOK_SECRET_FILE)
     }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum WebhookDeliveryAudience {
+    All,
+    EmbyOnly,
+    NonEmbyOnly,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

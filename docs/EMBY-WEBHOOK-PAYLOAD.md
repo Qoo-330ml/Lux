@@ -149,6 +149,8 @@ RFC 3339 UTC，小数部分 7 位，例如 `2026-11-02T08:17:51.7612127Z`。Lux 
 
 已补充（2026-12-20）：`Session.Id`、`Session.DeviceId`、`PlaybackInfo.PlayedToCompletion`、`playback.unpause`（暂停恢复播放）、`system.webhooktest`（测试通知）、`Severity` 错误级别映射（扫描/任务失败为 `Error`）、媒体库新增/移除 Emby 文案与清单摘要，以及剧集播放的 `Item.SeriesName`/`SeasonName`/`IndexNumber`/`ParentIndexNumber`/`Container`/`Size`/`Bitrate`/`CommunityRating`。
 
+已补充（2026-12-26）：Emby 格式目标（内置 Webhook `EMBY` 与 `org.lux.webhook` `payloadFormat=EMBY`）的逐条 `library.new` 事件，包含 `Item.ServerId`/`Id`/`Type`/`Name`/`MediaType`/`ProductionYear`/`Overview`/`RunTimeTicks`/`ProviderIds`（键名规范为 `Tmdb`/`Imdb`/`Tvdb`/`Douban`）、`Path`/`FileName`（`.strm` 仅给出本地 `.strm` 文件路径，不泄露外部 URL）、`Container`/`Size`/`Bitrate`/`CommunityRating`，以及单集的 `SeriesId`/`SeasonId`/`SeriesName`/`SeasonName`/`ParentIndexNumber`/`IndexNumber`（单集自身 `ProviderIds` 为空时回退父剧集 `SERIES` 的 `ProviderIds`）。单次扫描新增超过 50 个可播放条目时回退为 1 条汇总 `library.new`，`LUX` 原生格式与其他通知插件仍保持扫描级汇总通知。
+
 未完成：`TranscodingInfo`（依赖转码状态字段细化）。
 
 ## 文案来源（服务端资源，2026-11-02 核对）

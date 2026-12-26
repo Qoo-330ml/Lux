@@ -36,7 +36,62 @@ fn scan_idle_batch_backoff(consecutive_idle_rounds: usize) -> std::time::Duratio
 /// Incremental scans run on watcher events, so only a large batch is worth a full statistics pass.
 const INCREMENTAL_STATISTICS_REFRESH_MIN_CREATED_ITEMS: usize = 500;
 
+/// Maximum number of per-item Emby `library.new` notifications emitted for a single scan job.
+/// Larger batches (e.g. initial bulk imports) fall back to a single summary `library.new` event.
+const MAX_PER_ITEM_MEDIA_ADDED_NOTIFICATIONS: usize = 50;
+
 const MAX_CHANGED_LOCAL_IMAGE_BYTES: u64 = 128 * 1024 * 1024;
+
+fn safe_local_item_path(root: &str, relative_path: &str) -> (Option<String>, Option<String>) {
+    let root = root.trim();
+    let relative = relative_path.trim();
+    if root.is_empty() || relative.is_empty() {
+        return (None, None);
+    }
+    let relative_path = Path::new(relative);
+    if relative_path.is_absolute()
+        || relative_path.components().any(|component| {
+            matches!(
+                component,
+                std::path::Component::ParentDir
+                    | std::path::Component::RootDir
+                    | std::path::Component::Prefix(_)
+            )
+        })
+    {
+        return (None, None);
+    }
+    let path = Path::new(root).join(relative_path);
+    let file_name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .map(str::to_owned);
+    (path.to_str().map(str::to_owned), file_name)
+}
+
+fn media_added_item_provider_ids(
+    item: &crate::storage::StoredRecentLibraryAddedItem,
+) -> Option<serde_json::Map<String, Value>> {
+    let mut provider_ids = crate::application::metadata::parse_normalized_provider_ids_json(
+        item.provider_ids_json.as_deref(),
+    );
+    if provider_ids.is_empty() && item.item_type == "EPISODE" {
+        provider_ids = crate::application::metadata::parse_normalized_provider_ids_json(
+            item.series_provider_ids_json.as_deref(),
+        );
+    }
+    (!provider_ids.is_empty()).then(|| {
+        provider_ids
+            .into_iter()
+            .map(|(key, value)| (key, json!(value)))
+            .collect()
+    })
+}
+
+fn non_empty_bounded_text(value: Option<&str>) -> Option<String> {
+    let text = value.map(crate::application::notification_template::bounded_display_text)?;
+    (!text.is_empty()).then_some(text)
+}
 
 fn media_info_sidecar_source_stem(path: &Path) -> Option<&str> {
     let extension = path.extension()?.to_str()?;
@@ -236,27 +291,201 @@ impl ScanJobService {
     }
 
     async fn publish_media_added_event(&self, job: &StoredScanJob, added_count: usize) {
-        if added_count == 0
-            || !self
-                .has_webhook_subscribers(WebhookEventType::MediaAdded)
-                .await
-        {
+        if added_count == 0 {
+            return;
+        }
+        let Some(webhooks) = self.webhooks.as_ref() else {
+            return;
+        };
+        let event_name = WebhookEventType::MediaAdded.as_str();
+        if !webhooks.has_subscribers(event_name).await {
             return;
         }
         let since = job.started_at.unwrap_or(job.created_at).saturating_sub(1);
-        let sample_titles = self
+        let has_emby = webhooks.has_emby_subscribers(event_name).await;
+        if !has_emby {
+            let sample_titles = self
+                .database
+                .list_recent_library_added_titles(&job.library_id, since, 10)
+                .await
+                .unwrap_or_default();
+            let mut extra = json!({ "addedCount": added_count });
+            if !sample_titles.is_empty()
+                && let Some(object) = extra.as_object_mut()
+            {
+                object.insert("sampleTitles".to_owned(), json!(sample_titles));
+            }
+            self.publish_webhook_event_with_data(job, WebhookEventType::MediaAdded, None, extra)
+                .await;
+            return;
+        }
+
+        let query_limit =
+            i64::try_from(MAX_PER_ITEM_MEDIA_ADDED_NOTIFICATIONS.saturating_add(1)).unwrap_or(51);
+        let mut added_items = self
             .database
-            .list_recent_library_added_titles(&job.library_id, since, 10)
+            .list_recent_library_added_items(&job.library_id, since, query_limit)
             .await
             .unwrap_or_default();
-        let mut extra = json!({ "addedCount": added_count });
+        let sample_titles = added_items
+            .iter()
+            .filter_map(|item| item.display_label.clone())
+            .take(10)
+            .collect::<Vec<_>>();
+        let mut summary_extra = json!({ "addedCount": added_count });
         if !sample_titles.is_empty()
-            && let Some(object) = extra.as_object_mut()
+            && let Some(object) = summary_extra.as_object_mut()
         {
             object.insert("sampleTitles".to_owned(), json!(sample_titles));
         }
-        self.publish_webhook_event_with_data(job, WebhookEventType::MediaAdded, None, extra)
+
+        if added_items.is_empty() || added_items.len() > MAX_PER_ITEM_MEDIA_ADDED_NOTIFICATIONS {
+            self.publish_webhook_event_with_data(
+                job,
+                WebhookEventType::MediaAdded,
+                None,
+                summary_extra,
+            )
             .await;
+            return;
+        }
+
+        if webhooks.has_non_emby_subscribers(event_name).await {
+            self.publish_webhook_event_with_data_to_audience(
+                job,
+                WebhookEventType::MediaAdded,
+                None,
+                summary_extra,
+                crate::application::webhooks::WebhookDeliveryAudience::NonEmbyOnly,
+            )
+            .await;
+        }
+
+        // Emit oldest-to-newest so multi-episode additions arrive in natural order.
+        added_items.reverse();
+        let occurred_at = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .ok()
+            .and_then(|duration| i64::try_from(duration.as_secs()).ok())
+            .unwrap_or(0);
+        let library_name = self
+            .database
+            .find_library(&job.library_id)
+            .await
+            .ok()
+            .flatten()
+            .map(|library| library.name);
+        let server_name = self
+            .database
+            .server_name()
+            .await
+            .ok()
+            .flatten()
+            .filter(|name| !name.trim().is_empty());
+        let duration_seconds = job
+            .started_at
+            .map(|started_at| occurred_at.saturating_sub(started_at));
+
+        for item in added_items {
+            let (item_path, file_name) = match (
+                item.root_canonical_path.as_deref(),
+                item.relative_path.as_deref(),
+            ) {
+                (Some(root), Some(relative_path)) => safe_local_item_path(root, relative_path),
+                _ => (None, None),
+            };
+            let provider_ids = media_added_item_provider_ids(&item);
+            let mut data = json!({
+                "jobId": job.id,
+                "libraryId": job.library_id,
+                "libraryName": library_name,
+                "serverName": server_name,
+                "jobType": job.job_type,
+                "status": job.status,
+                "processedCount": job.processed_count,
+                "totalCount": job.total_count,
+                "durationSeconds": duration_seconds,
+                "addedCount": 1,
+                "itemId": item.item_id,
+                "itemType": item.item_type,
+                "itemName": item.title,
+                "itemTitle": item.title,
+            });
+            if let Some(object) = data.as_object_mut() {
+                if let Some(label) = item.display_label.as_deref() {
+                    object.insert("sampleTitles".to_owned(), json!([label]));
+                }
+                if let Some(year) = item.production_year.filter(|value| *value > 0) {
+                    object.insert("productionYear".to_owned(), json!(year));
+                }
+                if let Some(overview) = non_empty_bounded_text(item.overview.as_deref()) {
+                    object.insert("overview".to_owned(), json!(overview));
+                }
+                if let Some(rating) = item
+                    .rating
+                    .filter(|value| value.is_finite() && *value > 0.0)
+                {
+                    object.insert("rating".to_owned(), json!(rating));
+                }
+                if let Some(runtime_ticks) = item.runtime_ticks.filter(|value| *value >= 0) {
+                    object.insert("runtimeTicks".to_owned(), json!(runtime_ticks));
+                }
+                if let Some(provider_ids) = provider_ids {
+                    object.insert("providerIds".to_owned(), Value::Object(provider_ids));
+                }
+                if let Some(series_id) = item.series_id.as_deref() {
+                    object.insert("seriesId".to_owned(), json!(series_id));
+                }
+                if let Some(series_title) = non_empty_bounded_text(item.series_title.as_deref()) {
+                    object.insert("seriesTitle".to_owned(), json!(series_title));
+                }
+                if let Some(season_id) = item.season_id.as_deref() {
+                    object.insert("seasonId".to_owned(), json!(season_id));
+                }
+                if let Some(season_title) = non_empty_bounded_text(item.season_title.as_deref()) {
+                    object.insert("seasonTitle".to_owned(), json!(season_title));
+                }
+                if let Some(season_number) = item.season_number.filter(|value| *value >= 0) {
+                    object.insert("seasonNumber".to_owned(), json!(season_number));
+                }
+                if let Some(episode_number) = item.episode_number.filter(|value| *value > 0) {
+                    object.insert("episodeNumber".to_owned(), json!(episode_number));
+                }
+                if let Some(item_path) = item_path {
+                    object.insert("itemPath".to_owned(), json!(item_path));
+                }
+                if let Some(file_name) = file_name {
+                    object.insert("fileName".to_owned(), json!(file_name));
+                }
+                if let Some(container) = non_empty_bounded_text(item.container.as_deref()) {
+                    object.insert("container".to_owned(), json!(container));
+                }
+                if let Some(size) = item.size.filter(|value| *value >= 0) {
+                    object.insert("size".to_owned(), json!(size));
+                }
+                if let Some(bitrate) = item.bitrate.filter(|value| *value >= 0) {
+                    object.insert("bitrate".to_owned(), json!(bitrate));
+                }
+            }
+            let dedupe_key = format!("scan:{}:{}:item:{}", job.id, event_name, item.item_id);
+            let result = webhooks
+                .publish_to_audience(
+                    WebhookEventType::MediaAdded,
+                    &dedupe_key,
+                    occurred_at,
+                    data,
+                    crate::application::webhooks::WebhookDeliveryAudience::EmbyOnly,
+                )
+                .await;
+            if result.is_err() {
+                tracing::warn!(
+                    job_id = %job.id,
+                    item_id = %item.item_id,
+                    event_type = event_name,
+                    "failed to enqueue per-item media added webhook event"
+                );
+            }
+        }
     }
 
     pub(in crate::application::scanner) async fn publish_media_removed_event(
@@ -296,6 +525,24 @@ impl ScanJobService {
         event_type: WebhookEventType,
         error_code: Option<&str>,
         extra: Value,
+    ) {
+        self.publish_webhook_event_with_data_to_audience(
+            job,
+            event_type,
+            error_code,
+            extra,
+            crate::application::webhooks::WebhookDeliveryAudience::All,
+        )
+        .await;
+    }
+
+    async fn publish_webhook_event_with_data_to_audience(
+        &self,
+        job: &StoredScanJob,
+        event_type: WebhookEventType,
+        error_code: Option<&str>,
+        extra: Value,
+        audience: crate::application::webhooks::WebhookDeliveryAudience,
     ) {
         let Some(webhooks) = self.webhooks.as_ref() else {
             return;
@@ -342,7 +589,7 @@ impl ScanJobService {
             data.extend(extra);
         }
         let result = webhooks
-            .publish(event_type, &dedupe_key, occurred_at, data)
+            .publish_to_audience(event_type, &dedupe_key, occurred_at, data, audience)
             .await;
         if result.is_err() {
             tracing::warn!(job_id = %job.id, event_type = event_type.as_str(), "failed to enqueue webhook event");

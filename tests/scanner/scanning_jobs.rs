@@ -5642,6 +5642,312 @@ async fn completed_scan_enqueues_new_media_once_for_webhook_destinations()
 }
 
 #[tokio::test]
+async fn completed_scan_enqueues_per_item_emby_library_new_while_keeping_lux_summary()
+-> Result<(), Box<dyn std::error::Error>> {
+    let temp_dir = tempfile::tempdir()?;
+    let config = Config {
+        http_addr: "127.0.0.1:8097".parse()?,
+        config_dir: temp_dir.path().join("config"),
+    };
+    let database = Database::connect(&config).await?;
+    let libraries = LibraryService::new(database.clone());
+    let library = libraries
+        .create_library("Movies", LibraryKind::Movie, false)
+        .await?;
+    let root = temp_dir.path().join("Movies");
+    let local_dir = root.join("Inception (2010)");
+    let strm_dir = root.join("Interstellar (2014)");
+    tokio::fs::create_dir_all(&local_dir).await?;
+    tokio::fs::create_dir_all(&strm_dir).await?;
+    tokio::fs::write(local_dir.join("Inception.2010.mkv"), b"fixture").await?;
+    tokio::fs::write(
+        local_dir.join("Inception.2010.nfo"),
+        r#"<?xml version="1.0" encoding="utf-8"?>
+<movie>
+  <title>盗梦空间</title>
+  <year>2010</year>
+  <plot>梦境盗窃</plot>
+  <tmdbid>27205</tmdbid>
+  <imdbid>tt1375666</imdbid>
+</movie>"#,
+    )
+    .await?;
+    tokio::fs::write(
+        strm_dir.join("Interstellar.2014.strm"),
+        "https://cdn.example.invalid/secret/interstellar.mkv?token=abc123\n",
+    )
+    .await?;
+    tokio::fs::write(
+        strm_dir.join("Interstellar.2014.nfo"),
+        r#"<?xml version="1.0" encoding="utf-8"?>
+<movie>
+  <title>星际穿越</title>
+  <year>2014</year>
+  <tmdbid>157336</tmdbid>
+</movie>"#,
+    )
+    .await?;
+    libraries
+        .add_root(library.id, root.to_str().ok_or("non-utf8 path")?)
+        .await?;
+
+    let webhooks = WebhookService::new(database.clone(), config.config_dir.clone())?;
+    let event_types = vec!["MEDIA_ADDED".to_owned()];
+    let (lux_dest, _) = webhooks
+        .create_destination_with_format(
+            "Lux summary",
+            "https://example.com/lux-hook",
+            true,
+            false,
+            &event_types,
+            Some("webhook-test-secret-1234"),
+            "LUX",
+        )
+        .await?;
+    let (emby_dest, _) = webhooks
+        .create_destination_with_format(
+            "MoviePilot Emby",
+            "https://example.com/mp-hook",
+            true,
+            false,
+            &event_types,
+            Some("webhook-test-secret-5678"),
+            "EMBY",
+        )
+        .await?;
+
+    let jobs = ScanJobService::new(database.clone()).with_webhooks(webhooks);
+    let scan = jobs.create_movie_scan_job(library.id).await?;
+    jobs.run_to_completion(&scan.id, 100, None).await?;
+
+    let lux_payloads: Vec<String> = sqlx::query_scalar(
+        "SELECT e.payload_json
+         FROM notification_deliveries d
+         JOIN notification_events e ON e.id = d.event_id
+         WHERE d.destination_id = ? AND e.event_type = 'MEDIA_ADDED'
+         ORDER BY d.id ASC",
+    )
+    .bind(&lux_dest.id)
+    .fetch_all(database.pool())
+    .await?;
+    assert_eq!(lux_payloads.len(), 1);
+    let lux_json: serde_json::Value = serde_json::from_str(&lux_payloads[0])?;
+    assert_eq!(lux_json["addedCount"], 2);
+    assert!(lux_json.get("itemPath").is_none());
+    assert!(!lux_payloads[0].contains("cdn.example.invalid"));
+
+    let emby_payloads: Vec<String> = sqlx::query_scalar(
+        "SELECT e.payload_json
+         FROM notification_deliveries d
+         JOIN notification_events e ON e.id = d.event_id
+         WHERE d.destination_id = ? AND e.event_type = 'MEDIA_ADDED'
+         ORDER BY d.id ASC",
+    )
+    .bind(&emby_dest.id)
+    .fetch_all(database.pool())
+    .await?;
+    assert_eq!(emby_payloads.len(), 2);
+    let parsed_emby: Vec<serde_json::Value> = emby_payloads
+        .iter()
+        .map(|raw| serde_json::from_str(raw))
+        .collect::<Result<_, _>>()?;
+    for raw in &emby_payloads {
+        assert!(!raw.contains("cdn.example.invalid"));
+        assert!(!raw.contains("token=abc123"));
+    }
+    let inception = parsed_emby
+        .iter()
+        .find(|payload| payload["Item"]["ProviderIds"]["Tmdb"] == "27205")
+        .ok_or("expected Inception per-item library.new payload")?;
+    assert_eq!(inception["Event"], "library.new");
+    assert_eq!(inception["Item"]["Type"], "Movie");
+    assert_eq!(inception["Item"]["Name"], "盗梦空间");
+    assert_eq!(inception["Item"]["ProductionYear"], 2010);
+    assert_eq!(inception["Item"]["ProviderIds"]["Imdb"], "tt1375666");
+    assert_eq!(inception["Item"]["FileName"], "Inception.2010.mkv");
+    assert!(
+        inception["Item"]["Path"]
+            .as_str()
+            .is_some_and(|path| path.ends_with("Inception.2010.mkv"))
+    );
+
+    let interstellar = parsed_emby
+        .iter()
+        .find(|payload| payload["Item"]["ProviderIds"]["Tmdb"] == "157336")
+        .ok_or("expected Interstellar .strm per-item library.new payload")?;
+    assert_eq!(interstellar["Event"], "library.new");
+    assert_eq!(interstellar["Item"]["Type"], "Movie");
+    assert_eq!(interstellar["Item"]["Name"], "星际穿越");
+    assert_eq!(interstellar["Item"]["FileName"], "Interstellar.2014.strm");
+    assert!(
+        interstellar["Item"]["Path"]
+            .as_str()
+            .is_some_and(|path| path.ends_with("Interstellar.2014.strm"))
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn completed_series_scan_enqueues_episode_library_new_with_series_provider_ids_fallback()
+-> Result<(), Box<dyn std::error::Error>> {
+    let temp_dir = tempfile::tempdir()?;
+    let config = Config {
+        http_addr: "127.0.0.1:8097".parse()?,
+        config_dir: temp_dir.path().join("config"),
+    };
+    let database = Database::connect(&config).await?;
+    let libraries = LibraryService::new(database.clone());
+    let library = libraries
+        .create_library("TV Shows", LibraryKind::Series, false)
+        .await?;
+    let root = temp_dir.path().join("TV");
+    let show_dir = root.join("Breaking Bad (2008)");
+    let season_dir = show_dir.join("Season 01");
+    tokio::fs::create_dir_all(&season_dir).await?;
+    tokio::fs::write(
+        show_dir.join("tvshow.nfo"),
+        r#"<?xml version="1.0" encoding="utf-8"?>
+<tvshow>
+  <title>绝命毒师</title>
+  <year>2008</year>
+  <tmdbid>1396</tmdbid>
+  <tvdbid>81189</tvdbid>
+</tvshow>"#,
+    )
+    .await?;
+    tokio::fs::write(season_dir.join("Breaking.Bad.S01E01.mkv"), b"ep1").await?;
+    tokio::fs::write(season_dir.join("Breaking.Bad.S01E02.mkv"), b"ep2").await?;
+    libraries
+        .add_root(library.id, root.to_str().ok_or("non-utf8 path")?)
+        .await?;
+
+    let webhooks = WebhookService::new(database.clone(), config.config_dir.clone())?;
+    let event_types = vec!["MEDIA_ADDED".to_owned()];
+    let (emby_dest, _) = webhooks
+        .create_destination_with_format(
+            "MoviePilot TV",
+            "https://example.com/mp-tv-hook",
+            true,
+            false,
+            &event_types,
+            Some("webhook-test-secret-9999"),
+            "EMBY",
+        )
+        .await?;
+
+    let jobs = ScanJobService::new(database.clone()).with_webhooks(webhooks);
+    let scan = jobs.create_movie_scan_job(library.id).await?;
+    jobs.run_to_completion(&scan.id, 100, None).await?;
+
+    let emby_payloads: Vec<String> = sqlx::query_scalar(
+        "SELECT e.payload_json
+         FROM notification_deliveries d
+         JOIN notification_events e ON e.id = d.event_id
+         WHERE d.destination_id = ? AND e.event_type = 'MEDIA_ADDED'
+         ORDER BY d.id ASC",
+    )
+    .bind(&emby_dest.id)
+    .fetch_all(database.pool())
+    .await?;
+    assert_eq!(emby_payloads.len(), 2);
+    let mut episode_numbers = Vec::new();
+    for raw in emby_payloads {
+        let payload: serde_json::Value = serde_json::from_str(&raw)?;
+        assert_eq!(payload["Event"], "library.new");
+        assert_eq!(payload["Item"]["Type"], "Episode");
+        assert_eq!(payload["Item"]["SeriesName"], "绝命毒师");
+        assert!(
+            payload["Item"]["SeriesId"]
+                .as_str()
+                .is_some_and(|v| !v.is_empty())
+        );
+        assert!(
+            payload["Item"]["SeasonId"]
+                .as_str()
+                .is_some_and(|v| !v.is_empty())
+        );
+        assert_eq!(payload["Item"]["ParentIndexNumber"], 1);
+        assert_eq!(payload["Item"]["ProviderIds"]["Tmdb"], "1396");
+        assert_eq!(payload["Item"]["ProviderIds"]["Tvdb"], "81189");
+        assert!(
+            payload["Item"]["FileName"]
+                .as_str()
+                .is_some_and(|name| name.starts_with("Breaking.Bad.S01E0"))
+        );
+        episode_numbers.push(payload["Item"]["IndexNumber"].as_i64());
+    }
+    episode_numbers.sort();
+    assert_eq!(episode_numbers, vec![Some(1), Some(2)]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn completed_scan_falls_back_to_summary_library_new_above_per_item_cap()
+-> Result<(), Box<dyn std::error::Error>> {
+    let temp_dir = tempfile::tempdir()?;
+    let config = Config {
+        http_addr: "127.0.0.1:8097".parse()?,
+        config_dir: temp_dir.path().join("config"),
+    };
+    let database = Database::connect(&config).await?;
+    let libraries = LibraryService::new(database.clone());
+    let library = libraries
+        .create_library("Bulk Movies", LibraryKind::Movie, false)
+        .await?;
+    let root = temp_dir.path().join("BulkMovies");
+    tokio::fs::create_dir_all(&root).await?;
+    for index in 1..=51 {
+        tokio::fs::write(
+            root.join(format!("Bulk.Movie.{index:03}.2024.mkv")),
+            b"fixture",
+        )
+        .await?;
+    }
+    libraries
+        .add_root(library.id, root.to_str().ok_or("non-utf8 path")?)
+        .await?;
+
+    let webhooks = WebhookService::new(database.clone(), config.config_dir.clone())?;
+    let event_types = vec!["MEDIA_ADDED".to_owned()];
+    let (emby_dest, _) = webhooks
+        .create_destination_with_format(
+            "MoviePilot Bulk",
+            "https://example.com/mp-bulk-hook",
+            true,
+            false,
+            &event_types,
+            Some("webhook-test-secret-bulk"),
+            "EMBY",
+        )
+        .await?;
+
+    let jobs = ScanJobService::new(database.clone()).with_webhooks(webhooks);
+    let scan = jobs.create_movie_scan_job(library.id).await?;
+    jobs.run_to_completion(&scan.id, 100, None).await?;
+
+    let emby_payloads: Vec<String> = sqlx::query_scalar(
+        "SELECT e.payload_json
+         FROM notification_deliveries d
+         JOIN notification_events e ON e.id = d.event_id
+         WHERE d.destination_id = ? AND e.event_type = 'MEDIA_ADDED'
+         ORDER BY d.id ASC",
+    )
+    .bind(&emby_dest.id)
+    .fetch_all(database.pool())
+    .await?;
+    assert_eq!(emby_payloads.len(), 1);
+    let summary: serde_json::Value = serde_json::from_str(&emby_payloads[0])?;
+    assert_eq!(summary["Event"], "library.new");
+    assert!(summary.get("Item").is_none());
+    assert!(
+        summary["Title"]
+            .as_str()
+            .is_some_and(|title| title.contains("51"))
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn unchanged_reconciliation_skips_index_targets() -> Result<(), Box<dyn std::error::Error>> {
     let temp_dir = tempfile::tempdir()?;
     let config = Config {

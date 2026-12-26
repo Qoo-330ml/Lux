@@ -639,6 +639,108 @@ impl Database {
             .collect())
     }
 
+    pub(crate) async fn list_recent_library_added_items(
+        &self,
+        library_id: &str,
+        since_unix: i64,
+        limit: i64,
+    ) -> Result<Vec<StoredRecentLibraryAddedItem>, StorageError> {
+        let rows = self
+            .query(
+                "SELECT mi.id AS item_id,
+                        mi.item_type,
+                        mi.title,
+                        mi.production_year,
+                        mi.overview,
+                        mi.rating,
+                        COALESCE(mi.runtime_ticks, ms.duration_ticks) AS runtime_ticks,
+                        mi.provider_ids_json,
+                        mi.series_id,
+                        series.title AS series_title,
+                        series.provider_ids_json AS series_provider_ids_json,
+                        season.id AS season_id,
+                        season.title AS season_title,
+                        mi.season_number,
+                        mi.episode_number,
+                        root.canonical_path AS root_canonical_path,
+                        fe.relative_path AS relative_path,
+                        ms.container,
+                        ms.size,
+                        ms.bitrate
+                 FROM media_items mi
+                 LEFT JOIN media_items series ON series.id = mi.series_id
+                 LEFT JOIN media_items season
+                   ON season.id = mi.parent_id AND season.item_type = 'SEASON'
+                 LEFT JOIN media_sources ms ON ms.id = (
+                     SELECT preferred.id
+                     FROM media_sources preferred
+                     JOIN filesystem_entries preferred_fe
+                       ON preferred_fe.id = preferred.filesystem_entry_id
+                      AND preferred_fe.is_missing = 0
+                     WHERE preferred.item_id = mi.id
+                     ORDER BY preferred.is_default DESC, preferred.id ASC
+                     LIMIT 1
+                 )
+                 LEFT JOIN filesystem_entries fe ON fe.id = ms.filesystem_entry_id
+                 LEFT JOIN library_roots root ON root.id = fe.library_root_id
+                 WHERE mi.library_id = ?
+                   AND mi.removed_at IS NULL
+                   AND mi.merged_into_item_id IS NULL
+                   AND mi.item_type IN ('MOVIE', 'EPISODE')
+                   AND mi.added_at >= ?
+                 ORDER BY mi.added_at DESC, mi.id DESC
+                 LIMIT ?",
+            )
+            .bind(library_id)
+            .bind(since_unix)
+            .bind(limit.clamp(1, 100))
+            .fetch_all(&self.pool)
+            .await
+            .map_err(self.sqlx_err())?;
+        Ok(rows
+            .into_iter()
+            .map(|row| {
+                let item_type: String = row.get("item_type");
+                let title: String = row.get("title");
+                let production_year: Option<i64> = row.get("production_year");
+                let series_title: Option<String> = row.get("series_title");
+                let season_number: Option<i64> = row.get("season_number");
+                let episode_number: Option<i64> = row.get("episode_number");
+                let display_label = format_notification_media_label(
+                    &item_type,
+                    &title,
+                    production_year,
+                    series_title.as_deref(),
+                    season_number,
+                    episode_number,
+                );
+                StoredRecentLibraryAddedItem {
+                    item_id: row.get("item_id"),
+                    item_type,
+                    title,
+                    display_label,
+                    production_year,
+                    overview: row.get("overview"),
+                    rating: row.get("rating"),
+                    runtime_ticks: row.get("runtime_ticks"),
+                    provider_ids_json: row.get("provider_ids_json"),
+                    series_id: row.get("series_id"),
+                    series_title,
+                    series_provider_ids_json: row.get("series_provider_ids_json"),
+                    season_id: row.get("season_id"),
+                    season_title: row.get("season_title"),
+                    season_number,
+                    episode_number,
+                    root_canonical_path: row.get("root_canonical_path"),
+                    relative_path: row.get("relative_path"),
+                    container: row.get("container"),
+                    size: row.get("size"),
+                    bitrate: row.get("bitrate"),
+                }
+            })
+            .collect())
+    }
+
     pub(crate) async fn list_recent_library_removed_titles(
         &self,
         library_id: &str,

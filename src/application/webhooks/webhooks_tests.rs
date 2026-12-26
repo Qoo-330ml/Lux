@@ -1697,3 +1697,302 @@ async fn webhook_http_clients_pool_pinned_and_literal_targets_and_stay_bounded()
     );
     Ok(())
 }
+
+#[test]
+fn emby_library_new_single_item_payload_includes_provider_ids_series_and_path() {
+    let movie_data = json!({
+        "serverName": "Lux 主服",
+        "libraryId": "lib-movies",
+        "libraryName": "电影库",
+        "addedCount": 1,
+        "sampleTitles": ["盗梦空间（2010）"],
+        "itemId": "movie-1",
+        "itemType": "MOVIE",
+        "itemName": "盗梦空间",
+        "itemTitle": "盗梦空间",
+        "productionYear": 2010,
+        "overview": "梦境盗窃故事",
+        "rating": 8.8,
+        "runtimeTicks": 88_800_000_000_i64,
+        "providerIds": {"tmdb": "27205", "imdb": "tt1375666"},
+        "itemPath": "/media/movies/Inception (2010)/Inception (2010).mkv",
+        "fileName": "Inception (2010).mkv",
+        "container": "mkv",
+        "size": 12_345_678,
+        "bitrate": 8_000_000,
+    });
+    let emby_movie = build_event_payload_for_format(
+        "server-1",
+        "event-movie-new",
+        WebhookEventType::MediaAdded,
+        1_700_000_000,
+        WebhookPayloadFormat::Emby,
+        movie_data.clone(),
+    )
+    .expect("Emby movie library.new payload should build");
+    assert_eq!(emby_movie["Event"], "library.new");
+    assert_eq!(emby_movie["Title"], "电影库新增媒体：盗梦空间（2010）");
+    assert_eq!(emby_movie["Item"]["ServerId"], "server-1");
+    assert_eq!(emby_movie["Item"]["Id"], "movie-1");
+    assert_eq!(emby_movie["Item"]["Type"], "Movie");
+    assert_eq!(emby_movie["Item"]["MediaType"], "Video");
+    assert_eq!(emby_movie["Item"]["Name"], "盗梦空间");
+    assert_eq!(emby_movie["Item"]["ProductionYear"], 2010);
+    assert_eq!(emby_movie["Item"]["RunTimeTicks"], 88_800_000_000_i64);
+    assert_eq!(emby_movie["Item"]["ProviderIds"]["Tmdb"], "27205");
+    assert_eq!(emby_movie["Item"]["ProviderIds"]["Imdb"], "tt1375666");
+    assert_eq!(
+        emby_movie["Item"]["Path"],
+        "/media/movies/Inception (2010)/Inception (2010).mkv"
+    );
+    assert_eq!(emby_movie["Item"]["FileName"], "Inception (2010).mkv");
+    assert_eq!(emby_movie["Item"]["Container"], "mkv");
+    assert_eq!(emby_movie["Item"]["Size"], 12_345_678);
+    assert_eq!(emby_movie["Item"]["Bitrate"], 8_000_000);
+    assert_eq!(emby_movie["Item"]["CommunityRating"], 8.8);
+
+    let plugin_movie = external_event_payload(
+        "server-1",
+        "event-movie-plugin",
+        WebhookEventType::MediaAdded,
+        1_700_000_000,
+        movie_data.clone(),
+    )
+    .expect("plugin payload should include host-built Emby object");
+    assert_eq!(plugin_movie["emby"]["Event"], "library.new");
+    assert_eq!(plugin_movie["emby"]["Item"]["ProviderIds"]["Tmdb"], "27205");
+    assert!(plugin_movie.get("itemPath").is_none());
+    assert!(plugin_movie.get("providerIds").is_none());
+
+    let lux_movie = build_event_payload_for_format(
+        "server-1",
+        "event-movie-lux",
+        WebhookEventType::MediaAdded,
+        1_700_000_000,
+        WebhookPayloadFormat::Lux,
+        movie_data,
+    )
+    .expect("Lux payload should keep allow-list");
+    assert!(lux_movie.get("itemPath").is_none());
+    assert!(lux_movie.get("fileName").is_none());
+    assert!(lux_movie.get("providerIds").is_none());
+    assert!(lux_movie.get("emby").is_none());
+
+    let episode_data = json!({
+        "serverName": "Lux 主服",
+        "libraryId": "lib-tv",
+        "libraryName": "剧集库",
+        "addedCount": 1,
+        "sampleTitles": ["绝命毒师 · 第1季 第2集 · Cat's in the Bag"],
+        "itemId": "ep-2",
+        "itemType": "EPISODE",
+        "itemName": "Cat's in the Bag",
+        "itemTitle": "Cat's in the Bag",
+        "seriesId": "series-1",
+        "seriesTitle": "绝命毒师",
+        "seasonId": "season-1",
+        "seasonTitle": "第 1 季",
+        "seasonNumber": 1,
+        "episodeNumber": 2,
+        "providerIds": {"tmdb": "1396", "tvdb": "81189"},
+        "itemPath": "/media/tv/Breaking Bad/Season 01/S01E02.mkv",
+        "fileName": "S01E02.mkv",
+    });
+    let emby_episode = build_event_payload_for_format(
+        "server-1",
+        "event-ep-new",
+        WebhookEventType::MediaAdded,
+        1_700_000_000,
+        WebhookPayloadFormat::Emby,
+        episode_data,
+    )
+    .expect("Emby episode library.new payload should build");
+    assert_eq!(emby_episode["Event"], "library.new");
+    assert_eq!(emby_episode["Item"]["Type"], "Episode");
+    assert_eq!(emby_episode["Item"]["SeriesId"], "series-1");
+    assert_eq!(emby_episode["Item"]["SeasonId"], "season-1");
+    assert_eq!(emby_episode["Item"]["SeriesName"], "绝命毒师");
+    assert_eq!(emby_episode["Item"]["SeasonName"], "第 1 季");
+    assert_eq!(emby_episode["Item"]["ParentIndexNumber"], 1);
+    assert_eq!(emby_episode["Item"]["IndexNumber"], 2);
+    assert_eq!(emby_episode["Item"]["ProviderIds"]["Tmdb"], "1396");
+    assert_eq!(emby_episode["Item"]["ProviderIds"]["Tvdb"], "81189");
+}
+
+#[tokio::test]
+async fn emby_audience_routing_separates_emby_and_non_emby_subscribers()
+-> Result<(), Box<dyn std::error::Error>> {
+    let temp_dir = tempfile::tempdir()?;
+    let config_dir = test_config_dir(&temp_dir);
+    let plugin_dir = config_dir.join("plugins/org.lux.webhook/binaries");
+    tokio::fs::create_dir_all(&plugin_dir).await?;
+    tokio::fs::write(plugin_dir.join("plugin"), b"placeholder").await?;
+    tokio::fs::write(
+        config_dir.join("plugins/org.lux.webhook/manifest.json"),
+        serde_json::to_vec_pretty(&json!({
+            "formatVersion": 1,
+            "id": "org.lux.webhook",
+            "name": "Webhook",
+            "version": "0.1.6",
+            "apiVersion": 1,
+            "runtime": {"kind": "process", "entrypoint": "binaries/plugin"},
+            "type": "notification",
+            "category": "NOTIFICATION",
+            "capabilities": ["notification.send"],
+            "configFields": [
+                {
+                    "key": "payloadFormat",
+                    "label": "载荷格式",
+                    "type": "select",
+                    "required": false,
+                    "options": [
+                        {"value": "LUX", "label": "Lux"},
+                        {"value": "EMBY", "label": "Emby"}
+                    ],
+                    "default": "LUX"
+                }
+            ],
+            "permissions": {"network": [], "filesystem": []},
+            "files": []
+        }))?,
+    )
+    .await?;
+
+    let database = test_database(&temp_dir).await?;
+    database.install_plugin("org.lux.webhook").await?;
+    let plugins =
+        crate::application::plugins::PluginService::new_without_login_background_worker_for_test(
+            database.clone(),
+            config_dir.clone(),
+        );
+    let service = super::WebhookService::new(database.clone(), config_dir)?.with_plugins(plugins);
+
+    let events = vec!["MEDIA_ADDED".to_owned()];
+    let (builtin_lux, _) = service
+        .create_destination_with_format(
+            "builtin-lux",
+            "http://127.0.0.1:8787/lux",
+            true,
+            true,
+            &events,
+            None,
+            "LUX",
+        )
+        .await?;
+    let (builtin_emby, _) = service
+        .create_destination_with_format(
+            "builtin-emby",
+            "http://127.0.0.1:8787/emby",
+            true,
+            true,
+            &events,
+            None,
+            "EMBY",
+        )
+        .await?;
+    let (plugin_lux, _) = service
+        .create_destination_with_provider(
+            "plugin-lux",
+            "http://127.0.0.1:8787/plugin-lux",
+            true,
+            true,
+            &events,
+            None,
+            "LUX",
+            "org.lux.webhook",
+            &json!({"payloadFormat": "LUX"}),
+        )
+        .await?;
+    let (plugin_emby, _) = service
+        .create_destination_with_provider(
+            "plugin-emby",
+            "http://127.0.0.1:8787/plugin-emby",
+            true,
+            true,
+            &events,
+            None,
+            "LUX",
+            "org.lux.webhook",
+            &json!({"payloadFormat": "EMBY"}),
+        )
+        .await?;
+
+    assert!(service.has_emby_subscribers("MEDIA_ADDED").await);
+    assert!(service.has_non_emby_subscribers("MEDIA_ADDED").await);
+    database.reset_query_count();
+    assert!(service.has_emby_subscribers("MEDIA_ADDED").await);
+    assert!(service.has_non_emby_subscribers("MEDIA_ADDED").await);
+    assert_eq!(database.query_count(), 0);
+
+    service
+        .publish_to_audience(
+            WebhookEventType::MediaAdded,
+            "scan:job-1:MEDIA_ADDED",
+            1_700_000_000,
+            json!({"addedCount": 2, "libraryName": "电影库"}),
+            super::WebhookDeliveryAudience::NonEmbyOnly,
+        )
+        .await?;
+    service
+        .publish_to_audience(
+            WebhookEventType::MediaAdded,
+            "scan:job-1:MEDIA_ADDED:item:movie-1",
+            1_700_000_000,
+            json!({
+                "addedCount": 1,
+                "libraryName": "电影库",
+                "itemId": "movie-1",
+                "itemType": "MOVIE",
+                "itemTitle": "盗梦空间",
+                "providerIds": {"tmdb": "27205"},
+            }),
+            super::WebhookDeliveryAudience::EmbyOnly,
+        )
+        .await?;
+
+    let (deliveries, total) = service.list_deliveries(0, 20, None, None).await?;
+    assert_eq!(total, 4);
+    let mut by_destination = std::collections::BTreeMap::new();
+    for delivery in deliveries {
+        by_destination
+            .entry(delivery.destination_id)
+            .or_insert_with(Vec::new)
+            .push(delivery.event_id);
+    }
+    assert_eq!(by_destination.get(&builtin_lux.id).map(Vec::len), Some(1));
+    assert_eq!(by_destination.get(&plugin_lux.id).map(Vec::len), Some(1));
+    assert_eq!(by_destination.get(&builtin_emby.id).map(Vec::len), Some(1));
+    assert_eq!(by_destination.get(&plugin_emby.id).map(Vec::len), Some(1));
+
+    // Verify plugin_emby got the per-item payload while plugin_lux got the summary payload.
+    let plugin_emby_payload: String = sqlx::query_scalar(
+        "SELECT e.payload_json
+         FROM notification_deliveries d
+         JOIN notification_events e ON e.id = d.event_id
+         WHERE d.destination_id = ?",
+    )
+    .bind(&plugin_emby.id)
+    .fetch_one(database.pool())
+    .await?;
+    let plugin_emby_json: serde_json::Value = serde_json::from_str(&plugin_emby_payload)?;
+    assert_eq!(plugin_emby_json["emby"]["Event"], "library.new");
+    assert_eq!(plugin_emby_json["emby"]["Item"]["Id"], "movie-1");
+    assert_eq!(
+        plugin_emby_json["emby"]["Item"]["ProviderIds"]["Tmdb"],
+        "27205"
+    );
+
+    let plugin_lux_payload: String = sqlx::query_scalar(
+        "SELECT e.payload_json
+         FROM notification_deliveries d
+         JOIN notification_events e ON e.id = d.event_id
+         WHERE d.destination_id = ?",
+    )
+    .bind(&plugin_lux.id)
+    .fetch_one(database.pool())
+    .await?;
+    let plugin_lux_json: serde_json::Value = serde_json::from_str(&plugin_lux_payload)?;
+    assert_eq!(plugin_lux_json["addedCount"], 2);
+    assert!(plugin_lux_json.get("itemId").is_none());
+    Ok(())
+}

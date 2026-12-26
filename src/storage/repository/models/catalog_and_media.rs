@@ -315,6 +315,31 @@ pub(crate) struct StoredMovieIdentity {
     pub(crate) provider_id: String,
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct StoredRecentLibraryAddedItem {
+    pub(crate) item_id: String,
+    pub(crate) item_type: String,
+    pub(crate) title: String,
+    pub(crate) display_label: Option<String>,
+    pub(crate) production_year: Option<i64>,
+    pub(crate) overview: Option<String>,
+    pub(crate) rating: Option<f64>,
+    pub(crate) runtime_ticks: Option<i64>,
+    pub(crate) provider_ids_json: Option<String>,
+    pub(crate) series_id: Option<String>,
+    pub(crate) series_title: Option<String>,
+    pub(crate) series_provider_ids_json: Option<String>,
+    pub(crate) season_id: Option<String>,
+    pub(crate) season_title: Option<String>,
+    pub(crate) season_number: Option<i64>,
+    pub(crate) episode_number: Option<i64>,
+    pub(crate) root_canonical_path: Option<String>,
+    pub(crate) relative_path: Option<String>,
+    pub(crate) container: Option<String>,
+    pub(crate) size: Option<i64>,
+    pub(crate) bitrate: Option<i64>,
+}
+
 /// Row of every [`StoredDanmakuMatchJob`] projection.
 ///
 /// `overwrite` and `cancel_requested` stay `i64` because both backends store the flags as

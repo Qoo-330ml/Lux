@@ -355,7 +355,7 @@ impl WebhookService {
         // Only the Emby-compatible webhook plugin consumes `data.emby` (which carries Emby-format
         // fields such as `Item.Path` and `MediaStreams`). Strip it before sending to text/channel
         // notifier plugins so local paths, client endpoints, and bloated stream arrays never leak.
-        if provider_plugin_id != "org.lux.webhook"
+        if provider_plugin_id != WEBHOOK_PLUGIN_PROVIDER_ID
             && let Some(data) = event.get_mut("data").and_then(Value::as_object_mut)
         {
             data.remove("emby");

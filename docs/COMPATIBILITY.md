@@ -1472,7 +1472,8 @@ Lux 原生 `schemaVersion: 1` 合同不变，原生白名单仍生效。
 
 `Item.Path` 为库根与库内相对路径拼接出的本地绝对路径，`Item.FileName` 为其文件名；`.strm` 条目给出本地 `.strm` 文件路径。
 `Item.MediaStreams` 与 `PlaybackInfo.MediaSource`（含 `Container`、`Size`、`Bitrate`、`RunTimeTicks`、`Path` 与流详情）来自与 Emby API 相同的流 DTO，不含任何外部地址或签名 URL。
-仍未对齐：`Session.Id`；播放继续、进度的 `Title` 文案；媒体新增/移除、扫描、元数据和后台任务事件的 Emby 文案。`.strm` 的外部 URL 不发送。
+Emby 风格 `Item.ProviderIds` 统一输出 Emby 约定大小写（`Tmdb`、`Imdb`、`Tvdb`、`Douban`）。对于订阅了 `MEDIA_ADDED` 的 Emby 格式目标（内置 Webhook `EMBY` 与 `org.lux.webhook` 的 `EMBY` 模式），扫描完成后单次新增不超过 50 个可播放条目时逐条发送带 `Item`、`ProviderIds`、`Path`（`.strm` 仍仅给本地路径）以及剧集 `SeriesId`/`SeasonId`/`SeriesName`/季集号的 `library.new`（单集自身缺少 `ProviderIds` 时回退父剧集的 `ProviderIds`）；超过 50 条的大批量导入回退为 1 条汇总 `library.new`，而 `LUX` 格式与其他通知插件始终保持扫描级汇总。自动化测试已在本机覆盖电影、`.strm`、剧集回退、受众隔离与防洪回退；真实 MoviePilot 部署联调待后续实测。
+仍未对齐：播放进度的 `Title` 文案；扫描、元数据和后台任务事件的 Emby 文案。`.strm` 的外部 URL 不发送。
 
 渠道以插件形式提供，见 docs/PLUGIN-SDK.md。
 
