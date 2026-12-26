@@ -884,6 +884,60 @@ impl Database {
         self.list_users_with_disabled(true).await
     }
 
+    fn admin_user_select_columns(&self) -> String {
+        let max_function = self.scalar_max_function();
+        let activity_expression = format!(
+            "NULLIF({max_function}(
+                COALESCE(users.last_login_at, 0),
+                COALESCE((SELECT MAX(COALESCE(at.last_seen_at, at.created_at))
+                          FROM access_tokens at WHERE at.user_id = users.id), 0),
+                COALESCE((SELECT MAX(COALESCE(ws.last_seen_at, ws.created_at))
+                          FROM web_sessions ws WHERE ws.user_id = users.id), 0),
+                COALESCE((SELECT MAX(ps.last_event_at)
+                          FROM playback_sessions ps WHERE ps.user_id = users.id), 0),
+                COALESCE((SELECT MAX(wps.last_heartbeat_at)
+                          FROM web_playback_sessions wps WHERE wps.user_id = users.id), 0)
+            ), 0)"
+        );
+        format!(
+            "id, username_normalized, display_name, has_password,
+             is_disabled, is_admin, can_manage_server, can_remote_access,
+             can_download, email, email_verified_at, deleted_at,
+             deletion_purge_at, last_login_at,
+             {activity_expression} AS last_activity_at,
+             created_at,
+             (SELECT COUNT(*) FROM (
+                 SELECT ps.play_session_id
+                 FROM playback_sessions ps
+                 WHERE ps.user_id = users.id
+                   AND ps.state IN ('PLAYING', 'PAUSED')
+                   AND ps.last_event_at > unixepoch() - {PLAYBACK_SESSION_STALE_AFTER_SECONDS}
+                 UNION
+                 SELECT wps.play_session_id
+                 FROM web_playback_sessions wps
+                 WHERE wps.user_id = users.id AND wps.state = 'ACTIVE'
+                   AND wps.last_heartbeat_at > unixepoch() - {PLAYBACK_SESSION_STALE_AFTER_SECONDS}
+                   AND wps.expires_at >= unixepoch()
+             ) active_playback_sessions) AS current_playback_count"
+        )
+    }
+
+    pub(crate) async fn find_admin_user_by_id(
+        &self,
+        user_id: &str,
+    ) -> Result<Option<StoredAdminUserListItem>, StorageError> {
+        let columns = self.admin_user_select_columns();
+        let query = format!("SELECT {columns} FROM users WHERE id = ?");
+        self.query(sqlx::AssertSqlSafe(query))
+            .bind(user_id)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(self.sqlx_err())?
+            .map(stored_admin_user_list_item)
+            .transpose()
+            .map_err(self.sqlx_err())
+    }
+
     pub(crate) async fn query_admin_users(
         &self,
         status: AdminUserStatusFilter,
@@ -930,20 +984,7 @@ impl Database {
             .await
             .map_err(self.sqlx_err())?;
 
-        let max_function = self.scalar_max_function();
-        let activity_expression = format!(
-            "NULLIF({max_function}(
-                COALESCE(users.last_login_at, 0),
-                COALESCE((SELECT MAX(COALESCE(at.last_seen_at, at.created_at))
-                          FROM access_tokens at WHERE at.user_id = users.id), 0),
-                COALESCE((SELECT MAX(COALESCE(ws.last_seen_at, ws.created_at))
-                          FROM web_sessions ws WHERE ws.user_id = users.id), 0),
-                COALESCE((SELECT MAX(ps.last_event_at)
-                          FROM playback_sessions ps WHERE ps.user_id = users.id), 0),
-                COALESCE((SELECT MAX(wps.last_heartbeat_at)
-                          FROM web_playback_sessions wps WHERE wps.user_id = users.id), 0)
-            ), 0)"
-        );
+        let columns = self.admin_user_select_columns();
         let sort_column = match sort_by {
             AdminUserSortField::Created => "created_at",
             AdminUserSortField::LastLogin => "last_login_at",
@@ -951,25 +992,7 @@ impl Database {
         };
         let direction = if descending { "DESC" } else { "ASC" };
         let list_query = format!(
-            "SELECT id, username_normalized, display_name, has_password,
-                    is_disabled, is_admin, can_manage_server, can_remote_access,
-                    can_download, email, email_verified_at, deleted_at,
-                    deletion_purge_at, last_login_at,
-                    {activity_expression} AS last_activity_at,
-                    created_at,
-                    (SELECT COUNT(*) FROM (
-                        SELECT ps.play_session_id
-                        FROM playback_sessions ps
-                        WHERE ps.user_id = users.id
-                          AND ps.state IN ('PLAYING', 'PAUSED')
-                          AND ps.last_event_at > unixepoch() - {PLAYBACK_SESSION_STALE_AFTER_SECONDS}
-                        UNION
-                        SELECT wps.play_session_id
-                        FROM web_playback_sessions wps
-                        WHERE wps.user_id = users.id AND wps.state = 'ACTIVE'
-                          AND wps.last_heartbeat_at > unixepoch() - {PLAYBACK_SESSION_STALE_AFTER_SECONDS}
-                          AND wps.expires_at >= unixepoch()
-                    ) active_playback_sessions) AS current_playback_count
+            "SELECT {columns}
              FROM users
              WHERE {where_clause}
              ORDER BY {sort_column} {direction} NULLS LAST,

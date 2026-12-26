@@ -103,13 +103,13 @@ pub(crate) async fn admin_get_user(
     let user_id = user_id
         .parse::<crate::domain::ids::UserId>()
         .map_err(|_| ApiError::bad_request(&headers, "用户 ID 无效"))?;
-    let profile = state
+    let entry = state
         .user_store()
-        .find_admin_profile_by_id(&user_id.to_string())
+        .find_admin_user_by_id(&user_id.to_string())
         .await
         .api_err(&headers)?
         .ok_or_else(|| ApiError::not_found(&headers, "用户不存在"))?;
-    Ok(Json(json!({ "user": admin_user_profile_json(&profile) })))
+    Ok(Json(json!({ "user": admin_user_list_entry_json(&entry) })))
 }
 
 pub(crate) async fn admin_get_user_account_preferences(
@@ -178,9 +178,9 @@ pub(crate) async fn admin_update_user_profile(
     State(state): State<ReadyAppState>,
     Json(request): Json<UpdateUserProfileRequest>,
 ) -> JsonResult {
-    let profile = state
+    let entry = state
         .user_store()
-        .update_profile(
+        .update_admin_user_profile(
             &user_id,
             request.display_name.as_deref(),
             request.email.as_deref().map(|email| {
@@ -194,7 +194,7 @@ pub(crate) async fn admin_update_user_profile(
         .await
         .api_err(&headers)?
         .ok_or_else(|| ApiError::not_found(&headers, "用户不存在"))?;
-    Ok(Json(json!({ "user": admin_user_profile_json(&profile) })))
+    Ok(Json(json!({ "user": admin_user_list_entry_json(&entry) })))
 }
 
 #[derive(Deserialize)]
@@ -520,16 +520,6 @@ pub(crate) async fn admin_create_user(
     ))
 }
 
-pub(super) fn admin_user_profile_json(profile: &crate::auth::users::AdminUserProfile) -> Value {
-    let mut user = user_json(&profile.user);
-    user["email"] = json!(profile.email);
-    user["emailVerifiedAt"] = json!(profile.email_verified_at);
-    user["deletedAt"] = json!(profile.deleted_at);
-    user["deletionPurgeAt"] = json!(profile.deletion_purge_at);
-    admin_user_permission_preset_source_fields(&mut user, profile.preset_source.as_ref());
-    user
-}
-
 pub(super) fn admin_user_playback_policy_json(policy: crate::storage::UserPlaybackPolicy) -> Value {
     json!({
         "canPlay": policy.can_play,
@@ -613,8 +603,8 @@ pub(crate) async fn admin_delete_user(
         .web_playback()
         .stop_server_hls_sessions(&hls_session_ids)
         .await;
-    let profile = users
-        .find_admin_profile_by_id(&user_id)
+    let entry = users
+        .find_admin_user_by_id(&user_id)
         .await
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
         .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
@@ -624,10 +614,10 @@ pub(crate) async fn admin_delete_user(
         "USER_DELETED",
         Some("user"),
         Some(&user_id),
-        &json!({ "deletionPurgeAt": profile.deletion_purge_at }).to_string(),
+        &json!({ "deletionPurgeAt": entry.deletion_purge_at }).to_string(),
     )
     .await;
-    Ok(Json(json!({ "user": admin_user_profile_json(&profile) })))
+    Ok(Json(json!({ "user": admin_user_list_entry_json(&entry) })))
 }
 
 pub(crate) async fn admin_restore_user(
@@ -644,8 +634,8 @@ pub(crate) async fn admin_restore_user(
     {
         return Err(ApiError::not_found(&headers, "已删除用户不存在"));
     }
-    let profile = users
-        .find_admin_profile_by_id(&user_id)
+    let entry = users
+        .find_admin_user_by_id(&user_id)
         .await
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
         .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
@@ -658,7 +648,7 @@ pub(crate) async fn admin_restore_user(
         "{}",
     )
     .await;
-    Ok(Json(json!({ "user": admin_user_profile_json(&profile) })))
+    Ok(Json(json!({ "user": admin_user_list_entry_json(&entry) })))
 }
 
 pub(crate) async fn admin_purge_user(

@@ -4108,6 +4108,201 @@ async fn admin_user_profile_api_normalizes_email_and_preserves_verification_stat
 }
 
 #[tokio::test]
+async fn admin_user_detail_and_lifecycle_endpoints_return_activity_created_and_playback_fields()
+-> Result<(), Box<dyn std::error::Error>> {
+    let temp_dir = tempfile::tempdir()?;
+    let config = Config {
+        http_addr: "127.0.0.1:8097".parse()?,
+        config_dir: temp_dir.path().join("config"),
+    };
+    let database = Database::connect(&config).await?;
+    let setup = SetupService::new(database.clone())?;
+    setup.complete("Admin", "Admin", "correct password").await?;
+    let web_auth = WebAuthService::new(database.clone())?;
+    let emby_auth = EmbyAuthService::new(database.clone())?;
+    let app = app_with_state(AppState::ready(
+        config,
+        database.clone(),
+        setup,
+        web_auth,
+        emby_auth,
+    ));
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let address = listener.local_addr()?;
+    let server = tokio::spawn(async move { axum::serve(listener, app).await });
+    let base_url = format!("http://{address}");
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .build()
+        .expect("test client");
+    let login = client
+        .post(format!("{base_url}/api/v1/auth/login"))
+        .json(&json!({ "username": "admin", "password": "correct password" }))
+        .send()
+        .await?;
+    assert_eq!(login.status(), reqwest::StatusCode::OK);
+    let cookie = cookie_pair(login.headers());
+    let csrf = cookie_value(login.headers(), "lux_csrf");
+
+    let created = client
+        .post(format!("{base_url}/api/v1/admin/users"))
+        .header(COOKIE, &cookie)
+        .header("x-csrf-token", &csrf)
+        .json(&json!({
+            "username": "detail-viewer",
+            "displayName": "Detail Viewer",
+            "password": "viewer password",
+            "email": "detail@example.com"
+        }))
+        .send()
+        .await?;
+    assert_eq!(created.status(), reqwest::StatusCode::CREATED);
+    let user_id = created.json::<Value>().await?["user"]["id"]
+        .as_str()
+        .ok_or("missing created user id")?
+        .to_owned();
+
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)?
+        .as_secs() as i64;
+    let latest_heartbeat = now - 5;
+    sqlx::query(
+        "UPDATE users
+         SET created_at = 1700000000, last_login_at = 1700000100
+         WHERE id = ?",
+    )
+    .bind(&user_id)
+    .execute(database.pool())
+    .await?;
+    sqlx::query("INSERT INTO libraries (id, name, kind) VALUES ('detail-lib', 'Detail', 'MOVIE')")
+        .execute(database.pool())
+        .await?;
+    sqlx::query(
+        "INSERT INTO media_items (
+             id, library_id, item_type, title, sort_title, identification_status
+         ) VALUES (
+             'detail-movie', 'detail-lib', 'MOVIE', 'Detail Movie',
+             'detail movie', 'LOCAL_CONFIRMED'
+         )",
+    )
+    .execute(database.pool())
+    .await?;
+    for (id, play_session_id, state, last_event_at) in [
+        ("ps-shared", "shared-session", "PLAYING", now - 30),
+        ("ps-emby", "emby-session", "PAUSED", now - 20),
+        ("ps-stopped", "stopped-session", "STOPPED", now - 15),
+    ] {
+        sqlx::query(
+            "INSERT INTO playback_sessions (
+                 id, user_id, item_id, play_session_id, device_id,
+                 state, last_event_at
+             ) VALUES (?, ?, 'detail-movie', ?, ?, ?, ?)",
+        )
+        .bind(id)
+        .bind(&user_id)
+        .bind(play_session_id)
+        .bind(format!("device-{id}"))
+        .bind(state)
+        .bind(last_event_at)
+        .execute(database.pool())
+        .await?;
+    }
+    sqlx::query(
+        "INSERT INTO web_playback_sessions (
+             id, user_id, item_id, play_session_id, tier, plan, state,
+             is_admin, expires_at, last_heartbeat_at
+         ) VALUES (
+             'wps-shared', ?, 'detail-movie', 'shared-session', 2, 'SERVER_HLS',
+             'ACTIVE', 0, ?, ?
+         )",
+    )
+    .bind(&user_id)
+    .bind(now + 900)
+    .bind(latest_heartbeat)
+    .execute(database.pool())
+    .await?;
+
+    let detail_response = client
+        .get(format!("{base_url}/api/v1/admin/users/{user_id}"))
+        .header(COOKIE, &cookie)
+        .send()
+        .await?;
+    assert_eq!(detail_response.status(), reqwest::StatusCode::OK);
+    let detail_user = detail_response.json::<Value>().await?["user"].clone();
+    assert_eq!(detail_user["createdAt"], 1_700_000_000);
+    assert_eq!(detail_user["lastLoginAt"], 1_700_000_100);
+    assert_eq!(detail_user["lastActivityAt"], latest_heartbeat);
+    assert_eq!(detail_user["currentPlaybackCount"], 2);
+
+    let list_response = client
+        .get(format!(
+            "{base_url}/api/v1/admin/users?search=detail-viewer"
+        ))
+        .header(COOKIE, &cookie)
+        .send()
+        .await?;
+    assert_eq!(list_response.status(), reqwest::StatusCode::OK);
+    let listed_user = list_response.json::<Value>().await?["users"][0].clone();
+    assert_eq!(detail_user, listed_user);
+
+    let profile_response = client
+        .patch(format!("{base_url}/api/v1/admin/users/{user_id}/profile"))
+        .header(COOKIE, &cookie)
+        .header("x-csrf-token", &csrf)
+        .json(&json!({ "displayName": "Detail Viewer Updated" }))
+        .send()
+        .await?;
+    assert_eq!(profile_response.status(), reqwest::StatusCode::OK);
+    let updated_user = profile_response.json::<Value>().await?["user"].clone();
+    assert_eq!(updated_user["displayName"], "Detail Viewer Updated");
+    assert_eq!(updated_user["createdAt"], 1_700_000_000);
+    assert_eq!(updated_user["lastLoginAt"], 1_700_000_100);
+    assert_eq!(updated_user["lastActivityAt"], latest_heartbeat);
+    assert_eq!(updated_user["currentPlaybackCount"], 2);
+
+    let delete_response = client
+        .delete(format!("{base_url}/api/v1/admin/users/{user_id}"))
+        .header(COOKIE, &cookie)
+        .header("x-csrf-token", &csrf)
+        .send()
+        .await?;
+    assert_eq!(delete_response.status(), reqwest::StatusCode::OK);
+    let deleted_user = delete_response.json::<Value>().await?["user"].clone();
+    assert!(deleted_user["deletedAt"].as_i64().is_some());
+    assert!(deleted_user["deletionPurgeAt"].as_i64().is_some());
+    assert_eq!(deleted_user["createdAt"], 1_700_000_000);
+    assert_eq!(deleted_user["lastLoginAt"], 1_700_000_100);
+    assert!(
+        deleted_user["lastActivityAt"]
+            .as_i64()
+            .is_some_and(|timestamp| timestamp >= latest_heartbeat)
+    );
+    assert_eq!(deleted_user["currentPlaybackCount"], 0);
+
+    let restore_response = client
+        .post(format!("{base_url}/api/v1/admin/users/{user_id}/restore"))
+        .header(COOKIE, &cookie)
+        .header("x-csrf-token", &csrf)
+        .send()
+        .await?;
+    assert_eq!(restore_response.status(), reqwest::StatusCode::OK);
+    let restored_user = restore_response.json::<Value>().await?["user"].clone();
+    assert_eq!(restored_user["deletedAt"], Value::Null);
+    assert_eq!(restored_user["deletionPurgeAt"], Value::Null);
+    assert_eq!(restored_user["createdAt"], 1_700_000_000);
+    assert_eq!(restored_user["lastLoginAt"], 1_700_000_100);
+    assert!(
+        restored_user["lastActivityAt"]
+            .as_i64()
+            .is_some_and(|timestamp| timestamp >= latest_heartbeat)
+    );
+    assert_eq!(restored_user["currentPlaybackCount"], 0);
+
+    server.abort();
+    Ok(())
+}
+
+#[tokio::test]
 async fn auth_account_profile_can_clear_email_and_revoke_pending_change()
 -> Result<(), Box<dyn std::error::Error>> {
     let temp_dir = tempfile::tempdir()?;

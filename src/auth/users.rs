@@ -31,7 +31,6 @@ pub struct AdminUserProfile {
     pub email_verified_at: Option<i64>,
     pub deleted_at: Option<i64>,
     pub deletion_purge_at: Option<i64>,
-    pub(crate) preset_source: Option<StoredUserPermissionPresetSource>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -365,6 +364,20 @@ impl UserStore {
             .transpose()
     }
 
+    pub(crate) async fn find_admin_user_by_id(
+        &self,
+        user_id: &str,
+    ) -> Result<Option<AdminUserListEntry>, UserStoreError> {
+        if user_id.parse::<UserId>().is_err() {
+            return Err(UserStoreError::InvalidUserId(user_id.to_owned()));
+        }
+        let Some(stored) = self.database.find_admin_user_by_id(user_id).await? else {
+            return Ok(None);
+        };
+        let preset_source = self.database.user_permission_preset_source(user_id).await?;
+        admin_user_list_entry(stored, preset_source).map(Some)
+    }
+
     pub async fn find_admin_profile_by_id(
         &self,
         user_id: &str,
@@ -375,8 +388,7 @@ impl UserStore {
         let Some(stored) = self.database.find_user_by_id(user_id).await? else {
             return Ok(None);
         };
-        let preset_source = self.database.user_permission_preset_source(user_id).await?;
-        admin_user_profile(stored, preset_source).map(Some)
+        admin_user_profile(stored).map(Some)
     }
 
     pub(crate) async fn get_playback_policy(
@@ -522,8 +534,23 @@ impl UserStore {
         else {
             return Ok(None);
         };
-        let preset_source = self.database.user_permission_preset_source(user_id).await?;
-        admin_user_profile(stored, preset_source).map(Some)
+        admin_user_profile(stored).map(Some)
+    }
+
+    pub(crate) async fn update_admin_user_profile(
+        &self,
+        user_id: &str,
+        display_name: Option<&str>,
+        email: Option<Option<&str>>,
+    ) -> Result<Option<AdminUserListEntry>, UserStoreError> {
+        if self
+            .update_profile(user_id, display_name, email)
+            .await?
+            .is_none()
+        {
+            return Ok(None);
+        }
+        self.find_admin_user_by_id(user_id).await
     }
 
     pub async fn change_password(
@@ -940,7 +967,6 @@ fn admin_user_list_entry(
 
 fn admin_user_profile(
     stored: crate::storage::StoredUser,
-    preset_source: Option<StoredUserPermissionPresetSource>,
 ) -> Result<AdminUserProfile, UserStoreError> {
     let email = stored.email.clone();
     let email_verified_at = stored.email_verified_at;
@@ -953,7 +979,6 @@ fn admin_user_profile(
         email_verified_at,
         deleted_at,
         deletion_purge_at,
-        preset_source,
     })
 }
 

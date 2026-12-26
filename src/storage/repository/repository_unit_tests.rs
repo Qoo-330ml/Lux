@@ -596,6 +596,155 @@ mod stored_row_decoding_tests {
     }
 
     #[tokio::test]
+    async fn find_admin_user_by_id_aggregates_activity_and_active_playbacks()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (_temp_dir, database) = test_database().await?;
+        assert!(
+            database
+                .find_admin_user_by_id("missing-user")
+                .await?
+                .is_none()
+        );
+
+        database
+            .insert_user("user-detail", "detail", "Detail", "hash", false, true)
+            .await?;
+        sqlx::query(
+            "UPDATE users
+             SET created_at = 1700000000, last_login_at = 1700000100
+             WHERE id = 'user-detail'",
+        )
+        .execute(database.pool())
+        .await?;
+
+        let initial = database
+            .find_admin_user_by_id("user-detail")
+            .await?
+            .expect("user should exist");
+        assert_eq!(initial.created_at, 1_700_000_000);
+        assert_eq!(initial.last_login_at, Some(1_700_000_100));
+        assert_eq!(initial.last_activity_at, Some(1_700_000_100));
+        assert_eq!(initial.current_playback_count, 0);
+
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_secs() as i64;
+        let latest_heartbeat = now - 10;
+        sqlx::query("INSERT INTO libraries (id, name, kind) VALUES ('detail-lib', 'D', 'MOVIE')")
+            .execute(database.pool())
+            .await?;
+        sqlx::query(
+            "INSERT INTO media_items (
+                 id, library_id, item_type, title, sort_title, identification_status
+             ) VALUES (
+                 'detail-item', 'detail-lib', 'MOVIE', 'Detail Movie',
+                 'detail movie', 'LOCAL_CONFIRMED'
+             )",
+        )
+        .execute(database.pool())
+        .await?;
+        sqlx::query(
+            "INSERT INTO access_tokens (
+                 id, token_hash, user_id, device_id, client_name, device_name,
+                 client_version, created_at, updated_at, last_seen_at
+             ) VALUES (
+                 'detail-token', X'61', 'user-detail', 'dev-1', 'Emby', 'Phone',
+                 '1.0', ?, ?, ?
+             )",
+        )
+        .bind(now - 300)
+        .bind(now - 300)
+        .bind(now - 300)
+        .execute(database.pool())
+        .await?;
+        sqlx::query(
+            "INSERT INTO web_sessions (
+                 id, user_id, session_token_hash, csrf_token_hash,
+                 expires_at, created_at, last_seen_at
+             ) VALUES (
+                 'detail-web-session', 'user-detail', X'62', X'63', ?, ?, ?
+             )",
+        )
+        .bind(now + 3600)
+        .bind(now - 200)
+        .bind(now - 200)
+        .execute(database.pool())
+        .await?;
+        for (id, play_session_id, state, last_event_at) in [
+            ("ps-shared", "shared-play", "PLAYING", now - 50),
+            ("ps-emby", "emby-only", "PAUSED", now - 40),
+            ("ps-stopped", "stopped-play", "STOPPED", now - 30),
+            ("ps-stale", "stale-play", "PLAYING", now - 86_400),
+        ] {
+            sqlx::query(
+                "INSERT INTO playback_sessions (
+                     id, user_id, item_id, play_session_id, device_id,
+                     state, last_event_at
+                 ) VALUES (?, 'user-detail', 'detail-item', ?, ?, ?, ?)",
+            )
+            .bind(id)
+            .bind(play_session_id)
+            .bind(format!("dev-{id}"))
+            .bind(state)
+            .bind(last_event_at)
+            .execute(database.pool())
+            .await?;
+        }
+        for (id, play_session_id, last_heartbeat_at, expires_at) in [
+            ("wps-shared", "shared-play", latest_heartbeat, now + 900),
+            ("wps-web", "web-only", now - 20, now + 900),
+            ("wps-expired", "expired-web", now - 15, now - 1),
+        ] {
+            sqlx::query(
+                "INSERT INTO web_playback_sessions (
+                     id, user_id, item_id, play_session_id, tier, plan, state,
+                     is_admin, expires_at, last_heartbeat_at
+                 ) VALUES (
+                     ?, 'user-detail', 'detail-item', ?, 2, 'SERVER_HLS', 'ACTIVE',
+                     0, ?, ?
+                 )",
+            )
+            .bind(id)
+            .bind(play_session_id)
+            .bind(expires_at)
+            .bind(last_heartbeat_at)
+            .execute(database.pool())
+            .await?;
+        }
+
+        let detail = database
+            .find_admin_user_by_id("user-detail")
+            .await?
+            .expect("user should exist");
+        assert_eq!(detail.created_at, 1_700_000_000);
+        assert_eq!(detail.last_login_at, Some(1_700_000_100));
+        assert_eq!(detail.last_activity_at, Some(latest_heartbeat));
+        assert_eq!(detail.current_playback_count, 3);
+
+        let (listed, total) = database
+            .query_admin_users(
+                AdminUserStatusFilter::All,
+                Some("detail"),
+                AdminUserSortField::LastActivity,
+                true,
+                10,
+                0,
+            )
+            .await?;
+        assert_eq!(total, 1);
+        let listed_detail = listed.first().expect("detail user should be listed");
+        assert_eq!(listed_detail.id, detail.id);
+        assert_eq!(listed_detail.created_at, detail.created_at);
+        assert_eq!(listed_detail.last_login_at, detail.last_login_at);
+        assert_eq!(listed_detail.last_activity_at, detail.last_activity_at);
+        assert_eq!(
+            listed_detail.current_playback_count,
+            detail.current_playback_count
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn stored_scheduled_task_rows_decode_configs_and_plans()
     -> Result<(), Box<dyn std::error::Error>> {
         let (_temp_dir, database) = test_database().await?;
