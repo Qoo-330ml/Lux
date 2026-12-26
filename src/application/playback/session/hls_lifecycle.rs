@@ -159,12 +159,14 @@ impl WebPlaybackSessionService {
         }
     }
 
-    /// Cheap liveness check right after a hardware start: a dead child means the GPU path failed.
-    pub(crate) async fn hls_start_healthy(&self, session_id: &str) -> bool {
-        if self.hls.process_alive(session_id).await.unwrap_or(false) {
-            return true;
-        }
-        self.hls.manifest_ready(session_id).await
+    /// Event-driven startup health wait bounded by `max_wait`, waking immediately on early exit
+    /// or initial manifest/frame readiness instead of sleeping a fixed duration.
+    pub(crate) async fn wait_for_hls_start_health(
+        &self,
+        session_id: &str,
+        max_wait: std::time::Duration,
+    ) -> bool {
+        self.hls.wait_for_startup_health(session_id, max_wait).await
     }
 
     /// Restarts a failed Web HLS start as software transcoding, when the policy allows it.

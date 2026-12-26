@@ -90,6 +90,7 @@ impl HlsManager {
         }
         let runtime = RuntimeTranscodeConfig::from_settings(settings);
         let encoder_changed = previous_encoder != runtime.hardware_encoder;
+        let next_encoder = runtime.hardware_encoder.clone();
         *self.runtime_write() = runtime;
         if encoder_changed {
             let mut status = self
@@ -97,7 +98,7 @@ impl HlsManager {
                 .write()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             *status = HardwareEncoderStatus {
-                encoder: self.runtime_read().hardware_encoder.clone(),
+                encoder: next_encoder,
                 available: false,
                 checked_at_ms: 0,
                 error: None,
@@ -121,7 +122,8 @@ impl HlsManager {
 
     /// A configured encoder only counts as available once the self-test has passed.
     pub(crate) fn hardware_transcode_available(&self) -> bool {
-        self.runtime_read().hardware_encoder.is_some() && self.hardware_status().available
+        let has_encoder = self.runtime_read().hardware_encoder.is_some();
+        has_encoder && self.hardware_status().available
     }
 
     /// Runs a one-frame encode with the configured hardware encoder and records the result.
@@ -330,6 +332,7 @@ impl HlsManager {
             generation,
             ..HlsProgressSnapshot::default()
         }));
+        let state_notify = Arc::new(Notify::new());
         let init = hls_init_path(
             &directory,
             specification.emby_vod,
@@ -348,6 +351,7 @@ impl HlsManager {
                     start_time_ticks,
                 },
                 Arc::clone(&progress),
+                Arc::clone(&state_notify),
             ) {
                 Ok(child) => Some(child),
                 Err(error) => {
@@ -371,10 +375,15 @@ impl HlsManager {
                 manifest,
                 permit,
                 segment_start_number,
+                started: spawn_immediately,
+                stopping: false,
+                stopped: false,
             }),
             restart: Mutex::new(()),
             quota: Mutex::new(SessionQuotaCache::default()),
             progress,
+            state_notify,
+            restarting: Arc::new(AtomicBool::new(false)),
         });
         let previous = self
             .processes
@@ -382,7 +391,7 @@ impl HlsManager {
             .await
             .insert(session_id.to_owned(), process);
         if let Some(previous) = previous {
-            stop_process(previous).await;
+            stop_hls_process(previous).await;
         }
         Ok(())
     }
@@ -392,6 +401,7 @@ impl HlsManager {
         specification: &HlsProcessSpecification,
         request: HlsChildRequest<'_>,
         progress: Arc<Mutex<HlsProgressSnapshot>>,
+        state_notify: Arc<Notify>,
     ) -> Result<Child, HlsError> {
         let HlsChildRequest {
             directory,
@@ -466,6 +476,7 @@ impl HlsManager {
             .spawn()
             .map_err(|error| HlsError::Spawn(format!("failed to start HLS process: {error}")))?;
         if let Some(mut stderr) = child.stderr.take() {
+            let notify = Arc::clone(&state_notify);
             tokio::spawn(async move {
                 let mut buffer = [0_u8; 4096];
                 loop {
@@ -474,9 +485,11 @@ impl HlsManager {
                         Ok(_) => {}
                     }
                 }
+                notify.notify_waiters();
             });
         }
         if let Some(stdout) = child.stdout.take() {
+            let notify = Arc::clone(&state_notify);
             tokio::spawn(async move {
                 let mut reader = BufReader::new(stdout);
                 let mut line = Vec::new();
@@ -499,21 +512,34 @@ impl HlsManager {
                         continue;
                     };
                     let now_ms = unix_millis();
-                    let mut snapshot = progress.lock().await;
-                    if snapshot.generation != generation {
-                        *snapshot = HlsProgressSnapshot {
-                            generation,
-                            ..HlsProgressSnapshot::default()
-                        };
+                    let is_block_end = text.trim_start().starts_with("progress=");
+                    let should_notify = {
+                        let mut snapshot = progress.lock().await;
+                        if snapshot.generation != generation {
+                            *snapshot = HlsProgressSnapshot {
+                                generation,
+                                ..HlsProgressSnapshot::default()
+                            };
+                        }
+                        let had_progress = snapshot.updated_at_ms > 0;
+                        let had_frame = snapshot.frame.is_some_and(|frames| frames > 0);
+                        let changed = snapshot.apply_line(text, now_ms);
+                        let gained_frame =
+                            !had_frame && snapshot.frame.is_some_and(|frames| frames > 0);
+                        changed && (!had_progress || gained_frame || is_block_end)
+                    };
+                    if should_notify {
+                        notify.notify_waiters();
                     }
-                    snapshot.apply_line(text, now_ms);
                 }
+                notify.notify_waiters();
             });
         }
         Ok(child)
     }
 
     /// Whether the session's FFmpeg child is still running.
+    #[cfg(test)]
     pub(crate) async fn process_alive(&self, session_id: &str) -> Result<bool, HlsError> {
         let process = self
             .processes
@@ -523,20 +549,96 @@ impl HlsManager {
             .cloned()
             .ok_or(HlsError::NotFound)?;
         let mut state = process.state.lock().await;
+        if state.stopping || state.stopped {
+            return Ok(false);
+        }
+        if process.restarting.load(Ordering::Acquire) {
+            return Ok(true);
+        }
         match state.child.as_mut() {
             Some(child) => Ok(child.try_wait().map_err(HlsError::Io)?.is_none()),
             None => Ok(false),
         }
     }
 
-    /// Whether the initial manifest already exists (a tiny input can finish encoding instantly).
-    pub(crate) async fn manifest_ready(&self, session_id: &str) -> bool {
-        let process = self.processes.read().await.get(session_id).cloned();
-        match process {
-            Some(process) => fs::metadata(&process.initial_manifest)
+    /// Waits up to `max_wait` for an HLS startup to prove healthy or fail early.
+    ///
+    /// Returns `true` immediately as soon as the initial manifest appears on disk or FFmpeg
+    /// reports encoded frames while still running, `false` immediately if the child exits before
+    /// producing a manifest or the session stops, and `true` if the child is still running when
+    /// `max_wait` elapses.
+    pub(crate) async fn wait_for_startup_health(
+        &self,
+        session_id: &str,
+        max_wait: Duration,
+    ) -> bool {
+        let Some(process) = self.processes.read().await.get(session_id).cloned() else {
+            return false;
+        };
+        let manifest = process.initial_manifest.clone();
+        let deadline = Instant::now() + max_wait;
+        let mut poll_interval = HLS_INITIAL_POLL_INTERVAL;
+        loop {
+            let notified = process.state_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+
+            if fs::metadata(&manifest)
                 .await
-                .is_ok_and(|metadata| metadata.is_file()),
-            None => false,
+                .is_ok_and(|metadata| metadata.is_file())
+            {
+                return true;
+            }
+            let is_current = self
+                .processes
+                .read()
+                .await
+                .get(session_id)
+                .is_some_and(|current| Arc::ptr_eq(current, &process));
+            if !is_current {
+                return false;
+            }
+            let alive = {
+                let mut state = process.state.lock().await;
+                if state.stopping || state.stopped {
+                    false
+                } else if process.restarting.load(Ordering::Acquire) {
+                    true
+                } else {
+                    match state.child.as_mut() {
+                        Some(child) => child.try_wait().ok().flatten().is_none(),
+                        None => false,
+                    }
+                }
+            };
+            if !alive {
+                return fs::metadata(&manifest)
+                    .await
+                    .is_ok_and(|metadata| metadata.is_file());
+            }
+            let has_encoded_frame = {
+                let snapshot = process.progress.lock().await;
+                snapshot.frame.is_some_and(|frames| frames > 0) && !snapshot.finished
+            };
+            if has_encoded_frame {
+                return true;
+            }
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                return true;
+            };
+            if remaining.is_zero() {
+                return true;
+            }
+            let wait_for = poll_interval.min(remaining);
+            tokio::select! {
+                biased;
+                _ = &mut notified => {
+                    poll_interval = HLS_NOTIFY_RECHECK_INTERVAL;
+                }
+                _ = sleep(wait_for) => {
+                    poll_interval = next_poll_interval(poll_interval);
+                }
+            }
         }
     }
 
@@ -564,8 +666,15 @@ impl HlsManager {
         {
             return Err(HlsError::InvalidAsset);
         }
-        if process.state.lock().await.child.is_some() {
-            return Ok(());
+        {
+            let state = process.state.lock().await;
+            if state.stopping || state.stopped {
+                return Err(HlsError::NotFound);
+            }
+            if state.started || state.child.is_some() || process.restarting.load(Ordering::Acquire)
+            {
+                return Ok(());
+            }
         }
         let requested_segment = match asset {
             Some(asset) if asset_segment_number(asset)?.is_some() => {
@@ -617,23 +726,62 @@ impl HlsManager {
             self.restart_for_segment(session_id, &process, initial_segment, &initial_segment_path)
                 .await?;
         }
-        for _ in 0..MANIFEST_WAIT_ATTEMPTS {
-            if fs::metadata(&manifest).await.is_ok() {
+        let deadline = Instant::now() + MANIFEST_WAIT_TIMEOUT;
+        let mut poll_interval = HLS_INITIAL_POLL_INTERVAL;
+        loop {
+            let notified = process.state_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+
+            if fs::metadata(&manifest)
+                .await
+                .is_ok_and(|metadata| metadata.is_file())
+            {
                 return Ok(manifest);
             }
-            let finished = {
+            let (stopping, finished) = {
                 let mut state = process.state.lock().await;
-                match state.child.as_mut() {
-                    Some(child) => child.try_wait().map_err(HlsError::Io)?.is_some(),
-                    None => true,
+                if state.stopping || state.stopped {
+                    (true, true)
+                } else if process.restarting.load(Ordering::Acquire) {
+                    (false, false)
+                } else {
+                    let finished = match state.child.as_mut() {
+                        Some(child) => child.try_wait().map_err(HlsError::Io)?.is_some(),
+                        None => true,
+                    };
+                    (false, finished)
                 }
             };
-            if finished {
+            if stopping {
                 return Err(HlsError::Failed);
             }
-            sleep(Duration::from_millis(100)).await;
+            if finished {
+                if fs::metadata(&manifest)
+                    .await
+                    .is_ok_and(|metadata| metadata.is_file())
+                {
+                    return Ok(manifest);
+                }
+                return Err(HlsError::Failed);
+            }
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                return Err(HlsError::Failed);
+            };
+            if remaining.is_zero() {
+                return Err(HlsError::Failed);
+            }
+            let wait_for = poll_interval.min(remaining);
+            tokio::select! {
+                biased;
+                _ = &mut notified => {
+                    poll_interval = HLS_NOTIFY_RECHECK_INTERVAL;
+                }
+                _ = sleep(wait_for) => {
+                    poll_interval = next_poll_interval(poll_interval);
+                }
+            }
         }
-        Err(HlsError::Failed)
     }
 
     pub(crate) async fn asset_path(
@@ -707,7 +855,13 @@ impl HlsManager {
         } else {
             None
         };
-        for _ in 0..HLS_ASSET_WAIT_ATTEMPTS {
+        let deadline = Instant::now() + HLS_ASSET_WAIT_TIMEOUT;
+        let mut poll_interval = HLS_INITIAL_POLL_INTERVAL;
+        loop {
+            let notified = process.state_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+
             let path = if let Some(schedule) = schedule.as_ref() {
                 emby_asset_path_for_generation(&process, asset, schedule.generation)
             } else {
@@ -729,14 +883,23 @@ impl HlsManager {
             if !Arc::ptr_eq(&current_process, &process) {
                 return Err(HlsError::NotFound);
             }
-            let (generation, finished) = {
+            let (generation, stopping, finished) = {
                 let mut state = process.state.lock().await;
-                let finished = match state.child.as_mut() {
-                    Some(child) => child.try_wait().map_err(HlsError::Io)?.is_some(),
-                    None => true,
-                };
-                (state.generation, finished)
+                if state.stopping || state.stopped {
+                    (state.generation, true, true)
+                } else if process.restarting.load(Ordering::Acquire) {
+                    (state.generation, false, false)
+                } else {
+                    let finished = match state.child.as_mut() {
+                        Some(child) => child.try_wait().map_err(HlsError::Io)?.is_some(),
+                        None => true,
+                    };
+                    (state.generation, false, finished)
+                }
             };
+            if stopping {
+                return Err(HlsError::NotFound);
+            }
             if generation_segment.is_some()
                 && schedule
                     .as_ref()
@@ -745,27 +908,45 @@ impl HlsManager {
                 return Err(HlsError::Superseded);
             }
             if finished {
+                if fs::metadata(&path)
+                    .await
+                    .is_ok_and(|metadata| metadata.is_file())
+                {
+                    return Ok(path);
+                }
                 if let Some(segment_number) = generation_segment
                     && schedule
                         .as_ref()
                         .is_some_and(|scheduled| !scheduled.restarted)
                 {
-                    let path = emby_asset_path_for_generation(
-                        &process,
-                        asset,
-                        process.state.lock().await.generation,
-                    );
+                    let current_generation = process.state.lock().await.generation;
+                    let path = emby_asset_path_for_generation(&process, asset, current_generation);
                     schedule = Some(
                         self.restart_for_segment(session_id, &process, segment_number, &path)
                             .await?,
                     );
+                    poll_interval = HLS_INITIAL_POLL_INTERVAL;
                     continue;
                 }
                 return Err(HlsError::Failed);
             }
-            sleep(Duration::from_millis(100)).await;
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                return Err(HlsError::Failed);
+            };
+            if remaining.is_zero() {
+                return Err(HlsError::Failed);
+            }
+            let wait_for = poll_interval.min(remaining);
+            tokio::select! {
+                biased;
+                _ = &mut notified => {
+                    poll_interval = HLS_NOTIFY_RECHECK_INTERVAL;
+                }
+                _ = sleep(wait_for) => {
+                    poll_interval = next_poll_interval(poll_interval);
+                }
+            }
         }
-        Err(HlsError::Failed)
     }
 
     async fn restart_for_segment(
@@ -785,15 +966,40 @@ impl HlsManager {
         if !is_current_process {
             return Err(HlsError::NotFound);
         }
-        let mut state = process.state.lock().await;
-        let initial_start = state.child.is_none();
-        let latest_segment = latest_manifest_segment_number(&state.manifest).await?;
-        let finished = match state.child.as_mut() {
-            Some(child) => child.try_wait().map_err(HlsError::Io)?.is_some(),
-            None => true,
+        let snapshot = {
+            let mut state = process.state.lock().await;
+            if state.stopping || state.stopped {
+                return Err(HlsError::NotFound);
+            }
+            let initial_start = !state.started && state.child.is_none();
+            let needs_permit = state.permit.is_none();
+            let finished = match state.child.as_mut() {
+                Some(child) => child.try_wait().map_err(HlsError::Io)?.is_some(),
+                None => true,
+            };
+            let bound_generation = if process.specification.emby_vod {
+                state
+                    .emby_segment_generations
+                    .get(&requested_segment)
+                    .copied()
+            } else {
+                None
+            };
+            RestartStateSnapshot {
+                initial_start,
+                needs_permit,
+                finished,
+                generation: state.generation,
+                manifest: state.manifest.clone(),
+                init: state.init.clone(),
+                segment_start_number: state.segment_start_number,
+                bound_generation,
+            }
         };
+
+        let latest_segment = latest_manifest_segment_number(&snapshot.manifest).await?;
         let current_segment =
-            latest_segment.unwrap_or_else(|| state.segment_start_number.saturating_sub(1));
+            latest_segment.unwrap_or_else(|| snapshot.segment_start_number.saturating_sub(1));
         if process.specification.emby_vod {
             let is_init_asset = process
                 .specification
@@ -803,18 +1009,14 @@ impl HlsManager {
                     .file_name()
                     .and_then(|value| value.to_str())
                     .is_some_and(|value| value.ends_with("_init.mp4") || value == "init.mp4");
-            if let Some(bound_generation) = state
-                .emby_segment_generations
-                .get(&requested_segment)
-                .copied()
-            {
-                if bound_generation == state.generation && !finished {
+            if let Some(bound_generation) = snapshot.bound_generation {
+                if bound_generation == snapshot.generation && !snapshot.finished {
                     return Ok(SegmentSchedule {
                         generation: bound_generation,
                         restarted: false,
                     });
                 }
-                if bound_generation != state.generation {
+                if bound_generation != snapshot.generation {
                     let bound_path = emby_generation_asset_path(
                         process,
                         bound_generation,
@@ -832,10 +1034,14 @@ impl HlsManager {
                     }
                     return Err(HlsError::Superseded);
                 }
+                let mut state = process.state.lock().await;
+                if state.stopping || state.stopped {
+                    return Err(HlsError::NotFound);
+                }
                 state.emby_segment_generations.remove(&requested_segment);
             }
         }
-        let request_is_near_current_generation = requested_segment >= state.segment_start_number
+        let request_is_near_current_generation = requested_segment >= snapshot.segment_start_number
             && requested_segment.saturating_sub(current_segment) <= HLS_SEGMENT_RESTART_GAP;
         if request_is_near_current_generation
             && fs::metadata(requested_path)
@@ -843,19 +1049,22 @@ impl HlsManager {
                 .is_ok_and(|metadata| metadata.is_file())
         {
             if process.specification.emby_vod {
-                let generation = state.generation;
-                remember_segment_generation(&mut state, requested_segment, generation);
+                let mut state = process.state.lock().await;
+                if state.stopping || state.stopped {
+                    return Err(HlsError::NotFound);
+                }
+                remember_segment_generation(&mut state, requested_segment, snapshot.generation);
             }
             return Ok(SegmentSchedule {
-                generation: state.generation,
+                generation: snapshot.generation,
                 restarted: false,
             });
         }
-        let restart_reason = if initial_start {
+        let restart_reason = if snapshot.initial_start {
             Some("initial_request")
-        } else if finished {
+        } else if snapshot.finished {
             Some("process_finished")
-        } else if requested_segment < state.segment_start_number {
+        } else if requested_segment < snapshot.segment_start_number {
             Some("backward_seek")
         } else if requested_segment.saturating_sub(current_segment) > HLS_SEGMENT_RESTART_GAP {
             Some("forward_seek")
@@ -864,50 +1073,95 @@ impl HlsManager {
         };
         let Some(restart_reason) = restart_reason else {
             if process.specification.emby_vod {
-                let generation = state.generation;
-                remember_segment_generation(&mut state, requested_segment, generation);
+                let mut state = process.state.lock().await;
+                if state.stopping || state.stopped {
+                    return Err(HlsError::NotFound);
+                }
+                remember_segment_generation(&mut state, requested_segment, snapshot.generation);
             }
             return Ok(SegmentSchedule {
-                generation: state.generation,
+                generation: snapshot.generation,
                 restarted: false,
             });
         };
 
-        let previous_init = state.init.clone();
-        let wait_for_previous_init = process.specification.emby_vod && !initial_start && !finished;
+        let wait_for_previous_init =
+            process.specification.emby_vod && !snapshot.initial_start && !snapshot.finished;
         if wait_for_previous_init {
-            drop(state);
-            let _ = wait_for_file(&previous_init, 20).await;
-            state = process.state.lock().await;
+            let _ =
+                wait_for_previous_init_file(&snapshot.init, process, PREVIOUS_INIT_WAIT_TIMEOUT)
+                    .await;
+        }
+        {
+            let state = process.state.lock().await;
+            if state.stopping || state.stopped {
+                return Err(HlsError::NotFound);
+            }
         }
 
         self.check_restart_resources(process).await?;
-        let permit = if initial_start {
+        let start_time_ticks = requested_segment
+            .checked_mul(HLS_SEGMENT_DURATION_TICKS)
+            .ok_or(HlsError::InvalidAsset)?;
+        let permit = if snapshot.needs_permit {
             Some(self.acquire_permit(process.specification.tier)?)
         } else {
             None
         };
-        stop_child(&mut state.child).await;
-        let start_time_ticks = requested_segment
-            .checked_mul(HLS_SEGMENT_DURATION_TICKS)
-            .ok_or(HlsError::InvalidAsset)?;
-        let generation = if initial_start {
-            state.generation
-        } else {
-            state.generation.saturating_add(1)
+        let is_current_process = self
+            .processes
+            .read()
+            .await
+            .get(session_id)
+            .is_some_and(|current| Arc::ptr_eq(current, process));
+        if !is_current_process {
+            return Err(HlsError::NotFound);
+        }
+
+        let (restarting_guard, mut previous_child, generation, manifest, init) = {
+            let mut state = process.state.lock().await;
+            if state.stopping || state.stopped {
+                return Err(HlsError::NotFound);
+            }
+            let generation = if snapshot.initial_start {
+                state.generation
+            } else {
+                state.generation.saturating_add(1)
+            };
+            let manifest = if snapshot.initial_start {
+                state.manifest.clone()
+            } else {
+                hls_manifest_path(&process.directory, true, generation)
+            };
+            let init = hls_init_path(
+                &process.directory,
+                true,
+                generation,
+                process.specification.segment_container,
+            );
+            let guard = RestartingGuard::acquire(process);
+            let previous_child = state.child.take();
+            if !snapshot.initial_start {
+                // Publish the new generation before dropping the lock so superseded waiters wake
+                // up and report `Superseded` instead of racing with the old child disappearing.
+                state.generation = generation;
+                state.init = init.clone();
+                state.manifest = manifest.clone();
+                state.segment_start_number = requested_segment;
+            }
+            (guard, previous_child, generation, manifest, init)
         };
-        let manifest = if initial_start {
-            state.manifest.clone()
-        } else {
-            hls_manifest_path(&process.directory, true, generation)
-        };
-        let init = hls_init_path(
-            &process.directory,
-            true,
-            generation,
-            process.specification.segment_container,
-        );
-        let child = self.spawn_child(
+        if previous_child.is_some() {
+            process.state_notify.notify_waiters();
+            stop_child(&mut previous_child).await;
+        }
+        {
+            let state = process.state.lock().await;
+            if state.stopping || state.stopped {
+                return Err(HlsError::NotFound);
+            }
+        }
+        let mut child = Some(self.spawn_child(
             &process.specification,
             HlsChildRequest {
                 directory: &process.directory,
@@ -917,7 +1171,8 @@ impl HlsManager {
                 start_time_ticks: Some(start_time_ticks),
             },
             Arc::clone(&process.progress),
-        )?;
+            Arc::clone(&process.state_notify),
+        )?);
         tracing::info!(
             event = "emby_hls_segment_restart",
             session_id_prefix = %session_id.chars().take(8).collect::<String>(),
@@ -926,18 +1181,32 @@ impl HlsManager {
             reason = restart_reason,
             "started Emby HLS transcoding at requested segment"
         );
-        state.child = Some(child);
-        state.generation = generation;
-        state.init = init;
-        state.manifest = manifest;
-        if let Some(permit) = permit {
-            state.permit = Some(permit);
-        }
-        state.segment_start_number = requested_segment;
-        if process.specification.emby_vod {
-            state
-                .emby_segment_generations
-                .insert(requested_segment, generation);
+        let aborted_by_stop = {
+            let mut state = process.state.lock().await;
+            if state.stopping || state.stopped {
+                process.restarting.store(false, Ordering::Release);
+                true
+            } else {
+                state.child = child.take();
+                state.generation = generation;
+                state.init = init;
+                state.manifest = manifest;
+                if let Some(permit) = permit {
+                    state.permit = Some(permit);
+                }
+                state.segment_start_number = requested_segment;
+                state.started = true;
+                if process.specification.emby_vod {
+                    remember_segment_generation(&mut state, requested_segment, generation);
+                }
+                process.restarting.store(false, Ordering::Release);
+                false
+            }
+        };
+        drop(restarting_guard);
+        if aborted_by_stop {
+            stop_child(&mut child).await;
+            return Err(HlsError::NotFound);
         }
         Ok(SegmentSchedule {
             generation,
@@ -997,7 +1266,9 @@ impl HlsManager {
             .get(session_id)
             .cloned()
             .ok_or(HlsError::NotFound)?;
-        let started = process.state.lock().await.child.is_some();
+        let state = process.state.lock().await;
+        let started =
+            state.started || state.child.is_some() || process.restarting.load(Ordering::Acquire);
         Ok(started)
     }
 
@@ -1056,20 +1327,25 @@ impl HlsManager {
 
     async fn cached_session_bytes(&self, process: &HlsProcess) -> Result<u64, HlsError> {
         let limit = self.runtime_snapshot().session_quota_bytes;
-        let mut quota = process.quota.lock().await;
-        if quota.is_fresh(Instant::now()) {
-            return Ok(quota.total_bytes);
-        }
-        let total = match session_directory_bytes(&process.directory, limit).await {
-            Ok(total) => total,
-            Err(error) => {
-                quota.checked_at = None;
-                return Err(error);
+        {
+            let quota = process.quota.lock().await;
+            if quota.is_fresh(Instant::now()) {
+                return Ok(quota.total_bytes);
             }
-        };
-        quota.total_bytes = total;
-        quota.checked_at = Some(Instant::now());
-        Ok(total)
+        }
+        match session_directory_bytes(&process.directory, limit).await {
+            Ok(total) => {
+                let mut quota = process.quota.lock().await;
+                quota.total_bytes = total;
+                quota.checked_at = Some(Instant::now());
+                Ok(total)
+            }
+            Err(error) => {
+                let mut quota = process.quota.lock().await;
+                quota.checked_at = None;
+                Err(error)
+            }
+        }
     }
 
     /// The output height cap the running session was started with; `0` means no scaling.
@@ -1147,7 +1423,7 @@ impl HlsManager {
         let directory = self.validated_session_directory(session_id)?;
         let process = self.processes.write().await.remove(session_id);
         if let Some(process) = process {
-            stop_process(process).await;
+            stop_hls_process(process).await;
         } else if fs::metadata(&directory).await.is_ok() {
             fs::remove_dir_all(directory).await.map_err(HlsError::Io)?;
         }
@@ -1265,6 +1541,9 @@ impl HlsManager {
         &self,
         tier: ServerTier,
     ) -> Result<OwnedSemaphorePermit, HlsError> {
+        if tier == ServerTier::HardwareTranscode && self.runtime_read().hardware_encoder.is_none() {
+            return Err(HlsError::Limit);
+        }
         let semaphore = {
             let slots = self
                 .slots
@@ -1272,18 +1551,73 @@ impl HlsManager {
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             match tier {
                 ServerTier::Remux | ServerTier::AudioTranscode => Arc::clone(&slots.remux),
-                ServerTier::HardwareTranscode => {
-                    if self.runtime_read().hardware_encoder.is_none() {
-                        return Err(HlsError::Limit);
-                    }
-                    Arc::clone(&slots.hardware)
-                }
+                ServerTier::HardwareTranscode => Arc::clone(&slots.hardware),
                 ServerTier::SoftwareTranscode => Arc::clone(&slots.software),
                 ServerTier::Direct => return Err(HlsError::InvalidAsset),
             }
         };
         semaphore.try_acquire_owned().map_err(|_| HlsError::Limit)
     }
+}
+
+struct RestartStateSnapshot {
+    initial_start: bool,
+    needs_permit: bool,
+    finished: bool,
+    generation: u64,
+    manifest: PathBuf,
+    init: PathBuf,
+    segment_start_number: i64,
+    bound_generation: Option<u64>,
+}
+
+struct RestartingGuard {
+    flag: Arc<AtomicBool>,
+    notify: Arc<Notify>,
+}
+
+impl RestartingGuard {
+    fn acquire(process: &HlsProcess) -> Self {
+        process.restarting.store(true, Ordering::Release);
+        Self {
+            flag: Arc::clone(&process.restarting),
+            notify: Arc::clone(&process.state_notify),
+        }
+    }
+}
+
+impl Drop for RestartingGuard {
+    fn drop(&mut self) {
+        self.flag.store(false, Ordering::Release);
+        self.notify.notify_waiters();
+    }
+}
+
+fn next_poll_interval(current: Duration) -> Duration {
+    current.saturating_mul(2).min(HLS_MAX_POLL_INTERVAL)
+}
+
+pub(super) async fn stop_hls_process(process: Arc<HlsProcess>) {
+    {
+        let mut state = process.state.lock().await;
+        state.stopping = true;
+    }
+    // Wake startup/manifest/asset waiters and any in-flight restart before taking `_restart`.
+    process.state_notify.notify_waiters();
+
+    let (mut child, permit) = {
+        let _restart = process.restart.lock().await;
+        let mut state = process.state.lock().await;
+        state.stopping = true;
+        state.stopped = true;
+        (state.child.take(), state.permit.take())
+    };
+    process.state_notify.notify_waiters();
+
+    stop_child(&mut child).await;
+    // Release the concurrency slot only once the FFmpeg child has actually terminated.
+    drop(permit);
+    let _ = fs::remove_dir_all(&process.directory).await;
 }
 
 pub(super) async fn session_directory_bytes(directory: &Path, limit: u64) -> Result<u64, HlsError> {
@@ -1309,17 +1643,57 @@ pub(super) async fn session_directory_bytes(directory: &Path, limit: u64) -> Res
     Ok(total)
 }
 
-pub(super) async fn wait_for_file(path: &Path, attempts: usize) -> bool {
-    for _ in 0..attempts {
+pub(super) async fn wait_for_previous_init_file(
+    path: &Path,
+    process: &HlsProcess,
+    timeout: Duration,
+) -> bool {
+    let deadline = Instant::now() + timeout;
+    let mut poll_interval = HLS_INITIAL_POLL_INTERVAL;
+    loop {
+        let notified = process.state_notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+
         if fs::metadata(path)
             .await
             .is_ok_and(|metadata| metadata.is_file())
         {
             return true;
         }
-        sleep(Duration::from_millis(100)).await;
+        let stop_waiting = {
+            let mut state = process.state.lock().await;
+            if state.stopping || state.stopped {
+                true
+            } else {
+                match state.child.as_mut() {
+                    Some(child) => child.try_wait().ok().flatten().is_some(),
+                    None => true,
+                }
+            }
+        };
+        if stop_waiting {
+            return fs::metadata(path)
+                .await
+                .is_ok_and(|metadata| metadata.is_file());
+        }
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            return false;
+        };
+        if remaining.is_zero() {
+            return false;
+        }
+        let wait_for = poll_interval.min(remaining);
+        tokio::select! {
+            biased;
+            _ = &mut notified => {
+                poll_interval = HLS_NOTIFY_RECHECK_INTERVAL;
+            }
+            _ = sleep(wait_for) => {
+                poll_interval = next_poll_interval(poll_interval);
+            }
+        }
     }
-    false
 }
 
 pub(super) async fn latest_manifest_segment_number(

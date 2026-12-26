@@ -16,14 +16,11 @@ pub(in super::super) async fn lux_get_playback(
     }
     let database = state.database();
     let user_id = user.id.to_string();
-    let user_state = database
-        .find_user_item_state(&user_id, &item_id)
-        .await
-        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-    let active_session = database
-        .find_active_playback_session(&user_id, &item_id)
-        .await
-        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    let (user_state, active_session) = tokio::try_join!(
+        database.find_user_item_state(&user_id, &item_id),
+        database.find_active_playback_session(&user_id, &item_id),
+    )
+    .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
     Ok(Json(json!({
         "itemId": item_id,
         "positionTicks": user_state.as_ref().map(|value| value.position_ticks).unwrap_or_default(),
@@ -314,6 +311,7 @@ struct WebPlaybackAuthorizationContext {
     client_name: Option<String>,
     device_name: Option<String>,
     client_version: Option<String>,
+    client_ip: Option<std::net::IpAddr>,
     is_token_client: bool,
 }
 
@@ -362,6 +360,7 @@ async fn web_playback_authorization_context(
                 .client_version
                 .as_deref()
                 .and_then(bounded_emby_device_field),
+            client_ip,
             is_token_client: true,
         });
     }
@@ -389,6 +388,7 @@ async fn web_playback_authorization_context(
             client_name: Some("Lux Web".to_owned()),
             device_name: Some("Browser".to_owned()),
             client_version: Some("1".to_owned()),
+            client_ip,
             is_token_client: false,
         });
     }
@@ -558,6 +558,8 @@ pub(super) async fn admit_web_playback_hls_request(
     }
 }
 
+const HARDWARE_START_HEALTH_WINDOW: std::time::Duration = std::time::Duration::from_millis(500);
+
 #[allow(clippy::too_many_arguments)]
 async fn create_web_playback_session_json(
     headers: &HeaderMap,
@@ -576,14 +578,18 @@ async fn create_web_playback_session_json(
         _ => return Err(Box::new(StatusCode::NOT_IMPLEMENTED.into_response())),
     };
     let service = state.web_playback();
-    check_web_playback_admission(headers, service, &user.id.to_string()).await?;
+    let user_id = user.id.to_string();
+    let (admission_result, transcoding_settings) = tokio::join!(
+        check_web_playback_admission(headers, service, &user_id),
+        service.transcoding_settings(),
+    );
+    admission_result?;
     if source_kind == PlaybackSourceKind::LocalFile && audio_stream_index.is_some() {
         // Direct Play cannot select a non-first source audio stream. Reuse
         // the existing HLS plan so the selected track is fixed in the
         // server-side playback session.
         capabilities.direct_play = false;
     }
-    let user_id = user.id.to_string();
     // The ceilings apply to the measured container bitrate and picture of the source this request
     // plays; an unprobed source simply leaves both sides unknown and changes nothing.
     let bitrate = PlaybackBitrateLimit {
@@ -594,7 +600,6 @@ async fn create_web_playback_session_json(
         source_height: source.video_height,
         max_height,
     };
-    let transcoding_settings = service.transcoding_settings().await;
     // The administrator cap is applied by the encoder itself; the response must report the same
     // number, so both sides read it from the snapshot that is passed to the HLS start.
     let admin_video_bitrate_cap = transcoding_settings
@@ -684,10 +689,14 @@ async fn create_web_playback_session_json(
             .await
         {
             Ok(()) if effective_tier == ServerTier::HardwareTranscode => {
-                // Give a broken hardware encoder a moment to fail, then verify the process is
-                // alive. Playback must degrade to software transcoding instead of erroring out.
-                tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-                (!service.hls_start_healthy(&created.id).await).then_some(
+                // Wait on the HLS process's event-driven Notify signal up to the short grace
+                // window: returns immediately as soon as the encoder produces its first frame or
+                // manifest, and fails fast on early GPU init exit so software fallback starts
+                // without waiting out the full window.
+                let healthy = service
+                    .wait_for_hls_start_health(&created.id, HARDWARE_START_HEALTH_WINDOW)
+                    .await;
+                (!healthy).then_some(
                     crate::application::playback::session::WebPlaybackSessionError::Hls(
                         crate::application::playback::hls::HlsError::Failed,
                     ),
@@ -772,7 +781,6 @@ async fn create_web_playback_session_json(
                 web_playback_resource_expiry(),
             );
             let candidates = web_direct_candidates(
-                headers,
                 state,
                 service,
                 user,
@@ -865,7 +873,6 @@ fn output_scale_height(target_video_height: Option<i64>) -> Option<u32> {
 /// A candidate that cannot be built (no token service, blacklisted client) is simply left out.
 #[allow(clippy::too_many_arguments)]
 async fn web_direct_candidates(
-    headers: &HeaderMap,
     state: &ReadyAppState,
     service: &crate::application::playback::session::WebPlaybackSessionService,
     user: &UserRecord,
@@ -881,7 +888,6 @@ async fn web_direct_candidates(
         && !created.id.is_empty()
         && let Some(authorization_context) = authorization_context
         && let Some(url) = web_proxy_candidate_url(
-            headers,
             state,
             service,
             user,
@@ -907,7 +913,6 @@ async fn web_direct_candidates(
 
 #[allow(clippy::too_many_arguments)]
 async fn web_proxy_candidate_url(
-    headers: &HeaderMap,
     state: &ReadyAppState,
     service: &crate::application::playback::session::WebPlaybackSessionService,
     user: &UserRecord,
@@ -917,7 +922,7 @@ async fn web_proxy_candidate_url(
     authorization_context: &WebPlaybackAuthorizationContext,
 ) -> Option<String> {
     let auth = state.emby_auth();
-    let client_ip = super::request_access_ip(headers, state).await.ok()?;
+    let client_ip = authorization_context.client_ip;
     if service
         .direct_ticket_missing_context_blocked(
             &user.id.to_string(),
@@ -1066,6 +1071,35 @@ fn web_playback_max_height(
     Ok(Some(value))
 }
 
+fn validate_web_audio_stream_for_item(
+    item: &crate::application::catalog::CatalogItem,
+    source_id: &str,
+    requested: Option<i64>,
+) -> Result<Option<i64>, Box<Response>> {
+    let Some(index) = requested else {
+        return Ok(None);
+    };
+    if index < 0 {
+        return Err(Box::new(StatusCode::BAD_REQUEST.into_response()));
+    }
+    let Some(source) = item
+        .media_sources
+        .iter()
+        .find(|source| source.id == source_id)
+    else {
+        return Err(Box::new(StatusCode::NOT_FOUND.into_response()));
+    };
+    if source
+        .streams
+        .iter()
+        .any(|stream| stream.index == index && stream.stream_type.eq_ignore_ascii_case("AUDIO"))
+    {
+        Ok(Some(index))
+    } else {
+        Err(Box::new(StatusCode::BAD_REQUEST.into_response()))
+    }
+}
+
 async fn validate_web_audio_stream(
     state: &ReadyAppState,
     principal: AccessPrincipal,
@@ -1090,22 +1124,7 @@ async fn validate_web_audio_stream(
             return Err(Box::new(StatusCode::NOT_FOUND.into_response()));
         }
     };
-    let Some(source) = item
-        .media_sources
-        .iter()
-        .find(|source| source.id == source_id)
-    else {
-        return Err(Box::new(StatusCode::NOT_FOUND.into_response()));
-    };
-    if source
-        .streams
-        .iter()
-        .any(|stream| stream.index == index && stream.stream_type.eq_ignore_ascii_case("AUDIO"))
-    {
-        Ok(Some(index))
-    } else {
-        Err(Box::new(StatusCode::BAD_REQUEST.into_response()))
-    }
+    validate_web_audio_stream_for_item(&item, source_id, Some(index))
 }
 
 pub(in super::super) async fn lux_create_web_playback_session(
@@ -1115,22 +1134,26 @@ pub(in super::super) async fn lux_create_web_playback_session(
     Json(request): Json<WebPlaybackSessionRequest>,
 ) -> JsonResult {
     let principal = AccessPrincipal::new(user.id, user.is_admin);
-    let source = state
-        .access()
-        .authorized_playback_source(principal, &request.item_id, Some(&request.source_id))
-        .await
+    let (source_result, audio_stream_result) = tokio::join!(
+        state.access().authorized_playback_source(
+            principal,
+            &request.item_id,
+            Some(&request.source_id)
+        ),
+        validate_web_audio_stream(
+            &state,
+            principal,
+            &request.item_id,
+            &request.source_id,
+            request.audio_stream_index,
+        ),
+    );
+    let source = source_result
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
         .ok_or(StatusCode::NOT_FOUND)?;
     let max_bitrate_bps = web_playback_max_bitrate(&headers, request.max_bitrate)?;
     let max_height = web_playback_max_height(&headers, request.max_height)?;
-    let audio_stream_index = validate_web_audio_stream(
-        &state,
-        principal,
-        &request.item_id,
-        &request.source_id,
-        request.audio_stream_index,
-    )
-    .await?;
+    let audio_stream_index = audio_stream_result?;
     let session = create_web_playback_session_json(
         &headers,
         &state,
@@ -1199,14 +1222,8 @@ pub(in super::super) async fn lux_create_web_playback_bootstrap(
     let active_session = active_session_result.map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
     let max_bitrate_bps = web_playback_max_bitrate(&headers, request.max_bitrate)?;
     let max_height = web_playback_max_height(&headers, request.max_height)?;
-    let audio_stream_index = validate_web_audio_stream(
-        &state,
-        principal,
-        &request.item_id,
-        &source.source_id,
-        request.audio_stream_index,
-    )
-    .await?;
+    let audio_stream_index =
+        validate_web_audio_stream_for_item(&item, &source.source_id, request.audio_stream_index)?;
     let session = create_web_playback_session_json(
         &headers,
         &state,
@@ -1518,7 +1535,9 @@ pub(in super::super) async fn lux_web_playback_hls(
             return web_playback_error(&headers, error);
         }
     };
-    match service.hls_within_quota(&session_id).await {
+    let (quota_result, metadata_result) =
+        tokio::join!(service.hls_within_quota(&session_id), fs::metadata(&path));
+    match quota_result {
         Ok(true) => {}
         Ok(false) => {
             let _ = service.stop(&session_id, &session.user_id).await;
@@ -1526,7 +1545,7 @@ pub(in super::super) async fn lux_web_playback_hls(
         }
         Err(error) => return web_playback_error(&headers, error),
     }
-    let metadata = match fs::metadata(&path).await {
+    let metadata = match metadata_result {
         Ok(metadata) if metadata.is_file() => metadata,
         _ => {
             if method == Method::GET {
@@ -1639,11 +1658,23 @@ pub(in super::super) async fn lux_web_playback_event(
     if claim == WebPlaybackEventClaim::Accepted {
         let database = state.database();
         let user_id = user.id.to_string();
-        let previous_session = state
-            .playback_progress()
-            .find_session(&user_id, &session.play_session_id)
-            .await
-            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+        let (previous_session, remote_ip, identity, played_percent) = tokio::try_join!(
+            async {
+                state
+                    .playback_progress()
+                    .find_session(&user_id, &session.play_session_id)
+                    .await
+                    .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)
+            },
+            async { Ok::<_, StatusCode>(request_client_ip(&headers, &state).await) },
+            resolve_web_playback_client_identity(&headers, &state),
+            async {
+                database
+                    .user_played_percent(&user_id)
+                    .await
+                    .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)
+            },
+        )?;
         let activity_event =
             playback_activity_event_type(previous_session.as_ref(), request.state.as_str());
         let resumed = playback_resumed(previous_session.as_ref(), request.state.as_str());
@@ -1657,17 +1688,11 @@ pub(in super::super) async fn lux_web_playback_event(
                 occurred_at,
             ),
         );
-        let remote_ip = request_client_ip(&headers, &state).await;
         let activity_remote_ip = remote_ip.as_deref().or_else(|| {
             previous_session
                 .as_ref()
                 .and_then(|session| session.remote_ip.as_deref())
         });
-        let identity = resolve_web_playback_client_identity(&headers, &state).await?;
-        let played_percent = database
-            .user_played_percent(&user_id)
-            .await
-            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
         let effects = state
             .playback_progress()
             .record(NewPlaybackEvent {
@@ -1967,11 +1992,23 @@ pub(in super::super) async fn lux_post_progress(
     let user_id = user.id.to_string();
     let play_session_id = format!("lux-web:{user_id}:{item_id}");
     let playback_state = request.state;
-    let previous_session = state
-        .playback_progress()
-        .find_session(&user_id, &play_session_id)
-        .await
-        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    let (previous_session, remote_ip, identity, played_percent) = tokio::try_join!(
+        async {
+            state
+                .playback_progress()
+                .find_session(&user_id, &play_session_id)
+                .await
+                .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)
+        },
+        async { Ok::<_, StatusCode>(request_client_ip(&headers, &state).await) },
+        resolve_web_playback_client_identity(&headers, &state),
+        async {
+            database
+                .user_played_percent(&user_id)
+                .await
+                .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)
+        },
+    )?;
     let activity_event =
         playback_activity_event_type(previous_session.as_ref(), playback_state.as_str());
     let resumed = playback_resumed(previous_session.as_ref(), playback_state.as_str());
@@ -1985,17 +2022,11 @@ pub(in super::super) async fn lux_post_progress(
             occurred_at,
         ),
     );
-    let remote_ip = request_client_ip(&headers, &state).await;
     let activity_remote_ip = remote_ip.as_deref().or_else(|| {
         previous_session
             .as_ref()
             .and_then(|session| session.remote_ip.as_deref())
     });
-    let identity = resolve_web_playback_client_identity(&headers, &state).await?;
-    let played_percent = database
-        .user_played_percent(&user_id)
-        .await
-        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
     let effects = state
         .playback_progress()
         .record(NewPlaybackEvent {
@@ -2078,4 +2109,217 @@ pub(in super::super) async fn lux_post_progress(
         .await;
     }
     Ok(StatusCode::NO_CONTENT)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use axum::{
+        extract::{Path, State},
+        http::StatusCode,
+    };
+
+    use super::{WebUser, lux_get_playback, validate_web_audio_stream_for_item};
+    use crate::{
+        api::AppState,
+        application::{
+            catalog::{CatalogItem, CatalogSource, CatalogStream},
+            libraries::LibraryService,
+            setup::SetupService,
+        },
+        auth::{emby::EmbyAuthService, sessions::WebAuthService},
+        config::Config,
+        library::LibraryKind,
+        storage::Database,
+    };
+
+    fn sample_item_with_streams() -> CatalogItem {
+        CatalogItem {
+            id: "item-audio".to_owned(),
+            library_id: "lib-1".to_owned(),
+            item_type: "MOVIE".to_owned(),
+            parent_id: None,
+            series_id: None,
+            series_name: None,
+            season_number: None,
+            episode_number: None,
+            title: "Sample".to_owned(),
+            sort_title: "Sample".to_owned(),
+            original_title: None,
+            overview: None,
+            premiere_date: None,
+            last_air_date: None,
+            status: None,
+            original_language: None,
+            provider_ids: BTreeMap::new(),
+            season_count: None,
+            episode_count: None,
+            production_year: None,
+            rating: None,
+            rating_source: None,
+            runtime_ticks: None,
+            added_at: 0,
+            updated_at: 0,
+            poster_image_tag: None,
+            series_primary_image_tag: None,
+            series_fanart_image_tags: Vec::new(),
+            series_logo_image_tag: None,
+            series_thumb_image_tag: None,
+            fanart_image_tag: None,
+            fanart_image_tags: Vec::new(),
+            thumb_image_tag: None,
+            logo_image_tag: None,
+            banner_image_tag: None,
+            disc_image_tag: None,
+            art_image_tag: None,
+            wallpaper_image_tag: None,
+            media_sources: vec![CatalogSource {
+                id: "source-1".to_owned(),
+                source_kind: "LOCAL_FILE".to_owned(),
+                file_name: Some("sample.mkv".to_owned()),
+                container: Some("mkv".to_owned()),
+                size: Some(1_000),
+                external_url: None,
+                edition_name: None,
+                quality_label: None,
+                bitrate: None,
+                duration_ticks: None,
+                is_default: true,
+                probe_status: "READY".to_owned(),
+                streams: vec![
+                    CatalogStream {
+                        index: 0,
+                        stream_type: "VIDEO".to_owned(),
+                        codec: Some("h264".to_owned()),
+                        language: None,
+                        title: None,
+                        is_external: false,
+                        is_default: true,
+                        is_forced: false,
+                        details: BTreeMap::new(),
+                    },
+                    CatalogStream {
+                        index: 1,
+                        stream_type: "AUDIO".to_owned(),
+                        codec: Some("aac".to_owned()),
+                        language: Some("eng".to_owned()),
+                        title: None,
+                        is_external: false,
+                        is_default: true,
+                        is_forced: false,
+                        details: BTreeMap::new(),
+                    },
+                ],
+                chapters: Vec::new(),
+            }],
+            has_recent_playback: false,
+            recent_arrival_rank: None,
+        }
+    }
+
+    #[test]
+    fn validate_web_audio_stream_for_item_matches_stream_and_error_statuses() {
+        let item = sample_item_with_streams();
+
+        assert_eq!(
+            validate_web_audio_stream_for_item(&item, "source-1", None).ok(),
+            Some(None)
+        );
+        assert_eq!(
+            validate_web_audio_stream_for_item(&item, "source-1", Some(1)).ok(),
+            Some(Some(1))
+        );
+        assert_eq!(
+            validate_web_audio_stream_for_item(&item, "source-1", Some(-1))
+                .expect_err("negative audio index")
+                .status(),
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            validate_web_audio_stream_for_item(&item, "source-1", Some(0))
+                .expect_err("video stream index")
+                .status(),
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            validate_web_audio_stream_for_item(&item, "source-1", Some(9))
+                .expect_err("missing audio stream index")
+                .status(),
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            validate_web_audio_stream_for_item(&item, "missing-source", Some(1))
+                .expect_err("missing source")
+                .status(),
+            StatusCode::NOT_FOUND
+        );
+    }
+
+    #[tokio::test]
+    async fn lux_get_playback_reads_user_state_and_active_session_concurrently()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let temp_dir = tempfile::tempdir()?;
+        let config = Config {
+            http_addr: "127.0.0.1:8097".parse()?,
+            config_dir: temp_dir.path().join("config"),
+        };
+        let database = Database::connect(&config).await?;
+        let setup = SetupService::new(database.clone())?;
+        let user = setup.complete("Admin", "Admin", "correct password").await?;
+        let app_state = AppState::ready(
+            config,
+            database.clone(),
+            setup,
+            WebAuthService::new(database.clone())?,
+            EmbyAuthService::new(database.clone())?,
+        );
+        let state = app_state.as_ready().ok_or("test state is not ready")?;
+        let library = LibraryService::new(database.clone())
+            .create_library("Movies", LibraryKind::Movie, false)
+            .await?;
+        let item_id = uuid::Uuid::now_v7().to_string();
+        sqlx::query(
+            "INSERT INTO media_items (
+                 id, library_id, item_type, title, sort_title, identification_status
+             ) VALUES (?, ?, 'MOVIE', 'Concurrent Playback', 'concurrent playback', 'LOCAL_CONFIRMED')",
+        )
+        .bind(&item_id)
+        .bind(library.id.to_string())
+        .execute(database.pool())
+        .await?;
+        let user_id = user.id.to_string();
+        database
+            .set_user_item_favorite(&user_id, &item_id, true)
+            .await?;
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_secs() as i64)
+            .unwrap_or(1_700_000_123);
+        sqlx::query(
+            "INSERT INTO playback_sessions (
+                 id, user_id, item_id, play_session_id, device_id, state, position_ticks,
+                 is_paused, started_at, last_event_at
+             ) VALUES ('ps-1', ?, ?, 'play-1', 'dev-1', 'PAUSED', 42000, 1, ?, ?)",
+        )
+        .bind(&user_id)
+        .bind(&item_id)
+        .bind(now - 10)
+        .bind(now)
+        .execute(database.pool())
+        .await?;
+
+        let response = lux_get_playback(WebUser(user), Path(item_id.clone()), State(state))
+            .await
+            .map_err(|_| "lux_get_playback failed")?;
+        let body = response.0;
+        assert_eq!(body["itemId"], item_id);
+        assert_eq!(body["isFavorite"], true);
+        assert_eq!(body["state"], "PAUSED");
+        assert_eq!(body["isPaused"], true);
+        assert_eq!(body["lastEventAt"], now);
+
+        app_state.shutdown_background_workers().await;
+        Ok(())
+    }
 }

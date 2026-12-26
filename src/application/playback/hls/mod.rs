@@ -4,7 +4,10 @@ use std::{
     fmt::Write as _,
     path::{Component, Path, PathBuf},
     process::Stdio,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
@@ -15,7 +18,7 @@ use tokio::{
     fs,
     io::{AsyncBufReadExt, AsyncReadExt, BufReader},
     process::{Child, Command},
-    sync::{Mutex, OwnedSemaphorePermit, RwLock, Semaphore},
+    sync::{Mutex, Notify, OwnedSemaphorePermit, RwLock, Semaphore},
     time::sleep,
 };
 
@@ -41,6 +44,16 @@ const DEFAULT_MAX_GLOBAL_SESSION_BYTES: u64 = 8 * 1024 * 1024 * 1024;
 /// exits early still fails the start immediately.
 const MANIFEST_WAIT_ATTEMPTS: usize = 300;
 const HLS_ASSET_WAIT_ATTEMPTS: usize = 600;
+const MANIFEST_WAIT_TIMEOUT: Duration = Duration::from_millis(MANIFEST_WAIT_ATTEMPTS as u64 * 100);
+const HLS_ASSET_WAIT_TIMEOUT: Duration =
+    Duration::from_millis(HLS_ASSET_WAIT_ATTEMPTS as u64 * 100);
+const PREVIOUS_INIT_WAIT_TIMEOUT: Duration = Duration::from_secs(2);
+/// Short re-check delay after a `Notify` wakeup in case a pipe EOF raced ahead of `waitpid`.
+const HLS_NOTIFY_RECHECK_INTERVAL: Duration = Duration::from_millis(10);
+/// Initial filesystem poll cadence while waiting for FFmpeg to write a playlist or segment.
+const HLS_INITIAL_POLL_INTERVAL: Duration = Duration::from_millis(20);
+/// Upper bound on adaptive filesystem polling while waiting for FFmpeg output.
+const HLS_MAX_POLL_INTERVAL: Duration = Duration::from_millis(100);
 const HLS_SEGMENT_DURATION_TICKS: i64 = 4 * 10_000_000;
 const HLS_SEGMENT_RESTART_GAP: i64 = 6;
 /// Upper bound for the per-session segment-to-generation map.
@@ -267,6 +280,8 @@ struct HlsProcess {
     restart: Mutex<()>,
     quota: Mutex<SessionQuotaCache>,
     progress: Arc<Mutex<HlsProgressSnapshot>>,
+    state_notify: Arc<Notify>,
+    restarting: Arc<AtomicBool>,
 }
 
 struct HlsChildRequest<'a> {
@@ -385,6 +400,9 @@ struct HlsProcessState {
     manifest: PathBuf,
     permit: Option<OwnedSemaphorePermit>,
     segment_start_number: i64,
+    started: bool,
+    stopping: bool,
+    stopped: bool,
 }
 
 struct SegmentSchedule {

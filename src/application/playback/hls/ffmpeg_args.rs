@@ -119,15 +119,6 @@ pub(super) fn hls_segment_path(
     }
 }
 
-pub(super) async fn stop_process(process: Arc<HlsProcess>) {
-    let _restart = process.restart.lock().await;
-    let mut state = process.state.lock().await;
-    stop_child(&mut state.child).await;
-    state.permit.take();
-    drop(state);
-    let _ = fs::remove_dir_all(&process.directory).await;
-}
-
 pub(super) async fn stop_child(child: &mut Option<Child>) {
     if let Some(mut child) = child.take() {
         #[cfg(unix)]

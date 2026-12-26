@@ -54,6 +54,9 @@ mod tests {
                 manifest: directory.join("index.m3u8"),
                 permit: None,
                 segment_start_number: 0,
+                started: false,
+                stopping: false,
+                stopped: false,
             }),
             restart: Mutex::new(()),
             quota: Mutex::new(super::SessionQuotaCache {
@@ -61,6 +64,8 @@ mod tests {
                 total_bytes: total_bytes.unwrap_or_default(),
             }),
             progress: Arc::new(Mutex::new(super::HlsProgressSnapshot::default())),
+            state_notify: Arc::new(tokio::sync::Notify::new()),
+            restarting: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         }
     }
 
@@ -287,6 +292,9 @@ mod tests {
             manifest: std::path::PathBuf::new(),
             permit: None,
             segment_start_number: 0,
+            started: false,
+            stopping: false,
+            stopped: false,
         };
         for segment in 0..super::HLS_MAX_TRACKED_SEGMENTS as i64 {
             super::remember_segment_generation(&mut state, segment, 1);
@@ -2258,5 +2266,515 @@ while :; do sleep 1; done
         assert_eq!(snapshot.generation, 0);
         assert!(manager.progress("missing-session").await.is_none());
         let _ = manager.stop("progress").await;
+    }
+
+    #[cfg(unix)]
+    fn write_executable_script(directory: &Path, name: &str, body: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+
+        let script = directory.join(name);
+        std::fs::write(&script, body).expect("write fake ffmpeg script");
+        let mut permissions = std::fs::metadata(&script)
+            .expect("script metadata")
+            .permissions();
+        permissions.set_mode(0o700);
+        std::fs::set_permissions(&script, permissions).expect("make script executable");
+        script
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn startup_health_and_manifest_wait_wake_immediately_on_early_exit() {
+        let temp_dir = tempfile::tempdir().expect("temporary directory");
+        let script = write_executable_script(
+            temp_dir.path(),
+            "fake-ffmpeg-early-exit",
+            "#!/bin/sh\nsleep 0.02\nexit 1\n",
+        );
+        let manager = super::HlsManager::new_for_tests(
+            temp_dir.path().join("config"),
+            script.to_string_lossy().into_owned(),
+        );
+
+        manager
+            .start(
+                "early-exit-health",
+                ServerTier::Remux,
+                Path::new("input.mkv"),
+                None,
+                None,
+                None,
+            )
+            .await
+            .expect("start health session");
+        let started = Instant::now();
+        let healthy = manager
+            .wait_for_startup_health("early-exit-health", Duration::from_secs(5))
+            .await;
+        let elapsed = started.elapsed();
+        assert!(!healthy, "an early-exiting process must report unhealthy");
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "early exit must wake promptly via Notify instead of waiting out the 5s window: {elapsed:?}"
+        );
+        manager.stop("early-exit-health").await.expect("stop");
+
+        manager
+            .start(
+                "early-exit-manifest",
+                ServerTier::Remux,
+                Path::new("input.mkv"),
+                None,
+                None,
+                None,
+            )
+            .await
+            .expect("start manifest session");
+        let started = Instant::now();
+        let result = manager.wait_for_manifest("early-exit-manifest").await;
+        let elapsed = started.elapsed();
+        assert!(matches!(result, Err(HlsError::Failed)));
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "wait_for_manifest must fail promptly when ffmpeg exits early: {elapsed:?}"
+        );
+        manager.stop("early-exit-manifest").await.expect("stop");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn startup_health_wakes_promptly_on_manifest_or_progress_readiness() {
+        let temp_dir = tempfile::tempdir().expect("temporary directory");
+
+        // 1. Manifest appears shortly after start while child keeps running.
+        let manifest_script = write_executable_script(
+            temp_dir.path(),
+            "fake-ffmpeg-fast-manifest",
+            r##"#!/bin/sh
+set -eu
+manifest=""
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    *.m3u8) manifest="$1"; shift ;;
+    *) shift ;;
+  esac
+done
+sleep 0.03
+mkdir -p "$(dirname "$manifest")"
+printf '#EXTM3U\n' > "$manifest"
+while :; do sleep 1; done
+"##,
+        );
+        let manifest_manager = super::HlsManager::new_for_tests(
+            temp_dir.path().join("config-manifest"),
+            manifest_script.to_string_lossy().into_owned(),
+        );
+        manifest_manager
+            .start(
+                "fast-manifest",
+                ServerTier::Remux,
+                Path::new("input.mkv"),
+                None,
+                None,
+                None,
+            )
+            .await
+            .expect("start fast manifest session");
+        let started = Instant::now();
+        assert!(
+            manifest_manager
+                .wait_for_startup_health("fast-manifest", Duration::from_secs(5))
+                .await,
+            "manifest landing on disk must prove startup healthy"
+        );
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "manifest readiness must return well below the 5s window: {elapsed:?}"
+        );
+        manifest_manager
+            .stop("fast-manifest")
+            .await
+            .expect("stop fast manifest");
+
+        // 2. FFmpeg emits encoded-frame progress before the first manifest lands.
+        let progress_script = write_executable_script(
+            temp_dir.path(),
+            "fake-ffmpeg-fast-progress",
+            "#!/bin/sh\nsleep 0.03\nprintf 'frame=1\\nprogress=continue\\n'\nwhile :; do sleep 1; done\n",
+        );
+        let progress_manager = super::HlsManager::new_for_tests(
+            temp_dir.path().join("config-progress"),
+            progress_script.to_string_lossy().into_owned(),
+        );
+        progress_manager
+            .start(
+                "fast-progress",
+                ServerTier::Remux,
+                Path::new("input.mkv"),
+                None,
+                None,
+                None,
+            )
+            .await
+            .expect("start fast progress session");
+        let started = Instant::now();
+        assert!(
+            progress_manager
+                .wait_for_startup_health("fast-progress", Duration::from_secs(5))
+                .await,
+            "encoded frame progress must prove startup healthy"
+        );
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "progress readiness must wake via Notify well below the 5s window: {elapsed:?}"
+        );
+        progress_manager
+            .stop("fast-progress")
+            .await
+            .expect("stop fast progress");
+
+        // 3. Tiny input writes manifest and exits cleanly before wait_for_manifest finishes.
+        let instant_script = write_executable_script(
+            temp_dir.path(),
+            "fake-ffmpeg-instant-complete",
+            r##"#!/bin/sh
+set -eu
+manifest=""
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    *.m3u8) manifest="$1"; shift ;;
+    *) shift ;;
+  esac
+done
+mkdir -p "$(dirname "$manifest")"
+printf '#EXTM3U\n#EXT-X-ENDLIST\n' > "$manifest"
+exit 0
+"##,
+        );
+        let instant_manager = super::HlsManager::new_for_tests(
+            temp_dir.path().join("config-instant"),
+            instant_script.to_string_lossy().into_owned(),
+        );
+        instant_manager
+            .start(
+                "instant-complete",
+                ServerTier::Remux,
+                Path::new("input.mkv"),
+                None,
+                None,
+                None,
+            )
+            .await
+            .expect("start instant session");
+        assert!(
+            instant_manager
+                .wait_for_manifest("instant-complete")
+                .await
+                .is_ok(),
+            "manifest written right before clean exit must succeed"
+        );
+        assert!(
+            instant_manager
+                .wait_for_startup_health("instant-complete", Duration::from_millis(200))
+                .await,
+            "completed session with manifest must report healthy"
+        );
+        instant_manager
+            .stop("instant-complete")
+            .await
+            .expect("stop instant");
+
+        // 4. Slow-starting healthy child still alive when max_wait elapses reports healthy.
+        let slow_script = write_executable_script(
+            temp_dir.path(),
+            "fake-ffmpeg-slow-healthy",
+            "#!/bin/sh\nwhile :; do sleep 1; done\n",
+        );
+        let slow_manager = super::HlsManager::new_for_tests(
+            temp_dir.path().join("config-slow"),
+            slow_script.to_string_lossy().into_owned(),
+        );
+        slow_manager
+            .start(
+                "slow-healthy",
+                ServerTier::Remux,
+                Path::new("input.mkv"),
+                None,
+                None,
+                None,
+            )
+            .await
+            .expect("start slow session");
+        assert!(
+            slow_manager
+                .wait_for_startup_health("slow-healthy", Duration::from_millis(80))
+                .await,
+            "a still-running child at max_wait must report healthy"
+        );
+        slow_manager.stop("slow-healthy").await.expect("stop slow");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn stop_wakes_waiting_manifest_caller_immediately() {
+        let temp_dir = tempfile::tempdir().expect("temporary directory");
+        let script = write_executable_script(
+            temp_dir.path(),
+            "fake-ffmpeg-sleep",
+            "#!/bin/sh\nwhile :; do sleep 1; done\n",
+        );
+        let manager = super::HlsManager::new_for_tests(
+            temp_dir.path().join("config"),
+            script.to_string_lossy().into_owned(),
+        );
+        manager
+            .start(
+                "stop-wakes",
+                ServerTier::Remux,
+                Path::new("input.mkv"),
+                None,
+                None,
+                None,
+            )
+            .await
+            .expect("start");
+
+        let waiter_manager = manager.clone();
+        let waiter =
+            tokio::spawn(async move { waiter_manager.wait_for_manifest("stop-wakes").await });
+        tokio::time::sleep(Duration::from_millis(30)).await;
+
+        let stopped_at = Instant::now();
+        manager.stop("stop-wakes").await.expect("stop");
+        let result = waiter.await.expect("join waiter");
+        let elapsed = stopped_at.elapsed();
+        assert!(matches!(result, Err(HlsError::Failed)));
+        assert!(
+            elapsed < Duration::from_millis(250),
+            "stop must wake wait_for_manifest immediately via Notify: {elapsed:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn stop_hls_process_marks_stopping_and_releases_state_lock_before_teardown() {
+        let temp_dir = tempfile::tempdir().expect("temporary directory");
+        let config_dir = temp_dir.path().join("config");
+        let script = write_executable_script(
+            temp_dir.path(),
+            "fake-ffmpeg-teardown",
+            "#!/bin/sh\nwhile :; do sleep 1; done\n",
+        );
+        let manager = super::HlsManager::new_for_tests(
+            config_dir.clone(),
+            script.to_string_lossy().into_owned(),
+        );
+        manager
+            .start(
+                "teardown-lock",
+                ServerTier::Remux,
+                Path::new("input.mkv"),
+                None,
+                None,
+                None,
+            )
+            .await
+            .expect("start");
+        let process = manager
+            .processes
+            .read()
+            .await
+            .get("teardown-lock")
+            .cloned()
+            .expect("registered process");
+        // Populate the session directory so cleanup performs real disk removal.
+        for index in 0..32 {
+            tokio::fs::write(
+                process.directory.join(format!("segment_{index:06}.m4s")),
+                vec![0_u8; 4096],
+            )
+            .await
+            .expect("write segment");
+        }
+
+        // Hold `restart` to simulate an in-flight restart while `stop_hls_process` starts.
+        // `stop_hls_process` must mark `stopping`, release `state`, and notify waiters BEFORE
+        // blocking on `restart`, and release both locks before killing the child / deleting files.
+        let restart_guard = process.restart.lock().await;
+        let notified = process.state_notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+
+        let stopping_process = Arc::clone(&process);
+        let stop_task = tokio::spawn(async move {
+            super::stop_hls_process(stopping_process).await;
+        });
+
+        tokio::time::timeout(Duration::from_millis(250), &mut notified)
+            .await
+            .expect("stop_hls_process must notify waiters before waiting on restart");
+        {
+            let state = process
+                .state
+                .try_lock()
+                .expect("process.state must not be held while waiting on restart");
+            assert!(state.stopping);
+            assert!(!state.stopped);
+        }
+
+        // Release `restart` and verify concurrent state readers can acquire `process.state`
+        // promptly throughout child termination and directory removal.
+        drop(restart_guard);
+        let mut max_lock_wait = Duration::ZERO;
+        let reader_process = Arc::clone(&process);
+        let reader_task = tokio::spawn(async move {
+            let mut max_wait = Duration::ZERO;
+            for _ in 0..40 {
+                let start = Instant::now();
+                let state = reader_process.state.lock().await;
+                max_wait = max_wait.max(start.elapsed());
+                let done = state.stopped && state.child.is_none();
+                drop(state);
+                if done {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+            max_wait
+        });
+        stop_task.await.expect("stop task");
+        max_lock_wait = max_lock_wait.max(reader_task.await.expect("reader task"));
+        assert!(
+            max_lock_wait < Duration::from_millis(50),
+            "process.state lock remained responsive during teardown: {max_lock_wait:?}"
+        );
+        let state = process.state.lock().await;
+        assert!(state.stopped);
+        assert!(state.child.is_none());
+        assert!(state.permit.is_none());
+        drop(state);
+        assert!(
+            !process.directory.exists(),
+            "session directory must be deleted"
+        );
+        // Clean map entry so the test drops cleanly.
+        manager.processes.write().await.remove("teardown-lock");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn restart_for_segment_does_not_hold_state_lock_across_disk_io_or_child_stop() {
+        let temp_dir = tempfile::tempdir().expect("temporary directory");
+        let script = write_executable_script(
+            temp_dir.path(),
+            "fake-ffmpeg-restart-lock",
+            r##"#!/bin/sh
+set -eu
+manifest=""
+segment=""
+init="init.mp4"
+start_number=0
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    -hls_segment_filename) segment="$2"; shift 2 ;;
+    -hls_fmp4_init_filename) init="$2"; shift 2 ;;
+    -start_number) start_number="$2"; shift 2 ;;
+    *.m3u8) manifest="$1"; shift ;;
+    *) shift ;;
+  esac
+done
+directory=$(dirname "$manifest")
+mkdir -p "$directory"
+if [ "$start_number" -eq 100 ]; then
+  sleep 0.25
+fi
+printf '#EXTM3U\n#EXT-X-MAP:URI="%s"\n#EXTINF:4,\nsegment_%06d.m4s\n' "$init" "$start_number" > "$manifest"
+printf 'init-%s' "$start_number" > "$directory/$init"
+segment_path=$(printf '%s' "$segment" | sed "s/%06d/$(printf '%06d' "$start_number")/")
+printf 'segment-%s' "$start_number" > "$segment_path"
+while :; do sleep 1; done
+"##,
+        );
+        let manager = super::HlsManager::new_for_tests(
+            temp_dir.path().join("config"),
+            script.to_string_lossy().into_owned(),
+        );
+        manager
+            .start_emby_vod(
+                "restart-lock-test",
+                ServerTier::SoftwareTranscode,
+                Path::new("input.mkv"),
+                Some(1_000_000),
+                HlsStartOptions {
+                    segment_container: HlsSegmentContainer::FragmentedMp4,
+                    start_time_ticks: Some(100 * HLS_SEGMENT_DURATION_TICKS),
+                    runtime_ticks: Some(600 * 10_000_000),
+                },
+            )
+            .await
+            .expect("start emby vod");
+
+        // Kick off generation 0 (takes ~250ms before writing generation_000000_init.mp4).
+        manager
+            .start_for_initial_asset("restart-lock-test", Some("segment_000100.m4s"))
+            .await
+            .expect("initial start");
+        let process = manager
+            .processes
+            .read()
+            .await
+            .get("restart-lock-test")
+            .cloned()
+            .expect("process");
+
+        // Trigger a seek restart while generation 0 is still running and writing init.
+        let seek_manager = manager.clone();
+        let seek_task = tokio::spawn(async move {
+            seek_manager
+                .wait_for_asset("restart-lock-test", "segment_000050.m4s")
+                .await
+        });
+
+        // Probe `process.state` and `process_alive` continuously while `restart_for_segment`
+        // performs manifest reads, metadata checks, `wait_for_previous_init_file`, quota walk,
+        // `stop_child`, and `spawn_child`.
+        let mut max_lock_wait = Duration::ZERO;
+        let mut samples = 0usize;
+        while !seek_task.is_finished() {
+            let start = Instant::now();
+            let _state = process.state.lock().await;
+            max_lock_wait = max_lock_wait.max(start.elapsed());
+            drop(_state);
+            let alive = manager
+                .process_alive("restart-lock-test")
+                .await
+                .expect("process_alive");
+            assert!(
+                alive,
+                "process must remain alive/restarting across seek restart"
+            );
+            samples += 1;
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let segment_path = seek_task
+            .await
+            .expect("join seek")
+            .expect("seek segment ready");
+        assert_eq!(
+            tokio::fs::read(segment_path).await.expect("read segment"),
+            b"segment-50"
+        );
+        assert!(
+            samples >= 5,
+            "expected multiple concurrent lock probes during restart, got {samples}"
+        );
+        assert!(
+            max_lock_wait < Duration::from_millis(50),
+            "process.state lock was held too long during restart disk I/O / child stop: {max_lock_wait:?}"
+        );
+
+        manager.stop("restart-lock-test").await.expect("stop");
     }
 }
