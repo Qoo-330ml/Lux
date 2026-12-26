@@ -133,7 +133,13 @@ fn facets_from_details(
     facets
 }
 
-const CONTENT_RESTRICTION_INDEX_IDLE_RETRY: Duration = Duration::from_secs(10);
+/// Idle fallback poll interval when no write signal arrives.
+///
+/// In-process authoritative writes wake the worker immediately via `OutboxSignals`, so SQLite
+/// single-process deployments only need a slow safety net while PostgreSQL keeps a shorter
+/// interval for cross-process visibility.
+const CONTENT_RESTRICTION_INDEX_IDLE_FALLBACK_SQLITE: Duration = Duration::from_secs(300);
+const CONTENT_RESTRICTION_INDEX_IDLE_FALLBACK_POSTGRES: Duration = Duration::from_secs(60);
 const CONTENT_RESTRICTION_INDEX_ERROR_RETRY: Duration = Duration::from_secs(1);
 const CONTENT_RESTRICTION_INDEX_BATCH_YIELD: Duration = Duration::from_millis(10);
 
@@ -144,10 +150,21 @@ pub(crate) struct ContentRestrictionIndexWorker {
 
 impl ContentRestrictionIndexWorker {
     pub(crate) fn start(database: Database) -> Self {
+        let idle_fallback = if database.is_postgres() {
+            CONTENT_RESTRICTION_INDEX_IDLE_FALLBACK_POSTGRES
+        } else {
+            CONTENT_RESTRICTION_INDEX_IDLE_FALLBACK_SQLITE
+        };
+        Self::start_with_idle_fallback(database, idle_fallback)
+    }
+
+    fn start_with_idle_fallback(database: Database, idle_fallback: Duration) -> Self {
         Self {
             worker: BackgroundLoopHandle::try_spawn("content_restriction_index", move |shutdown| {
                 let database = database.clone();
-                async move { run_content_restriction_index_worker(database, shutdown).await }
+                async move {
+                    run_content_restriction_index_worker(database, idle_fallback, shutdown).await
+                }
             }),
         }
     }
@@ -159,8 +176,10 @@ impl ContentRestrictionIndexWorker {
 
 async fn run_content_restriction_index_worker(
     database: Database,
+    idle_fallback: Duration,
     mut shutdown_receiver: watch::Receiver<bool>,
 ) {
+    let signals = database.outbox_signals();
     let indexer = ContentRestrictionIndexService::new(database);
     let mut cursor: Option<String> = None;
     loop {
@@ -200,10 +219,14 @@ async fn run_content_restriction_index_worker(
             }
             Ok(_) => {
                 cursor = None;
-                if wait_or_shutdown(&mut shutdown_receiver, CONTENT_RESTRICTION_INDEX_IDLE_RETRY)
-                    .await
-                {
-                    return;
+                tokio::select! {
+                    () = signals.notified_content_restriction() => {}
+                    () = tokio::time::sleep(idle_fallback) => {}
+                    changed = shutdown_receiver.changed() => {
+                        if changed.is_err() || *shutdown_receiver.borrow() {
+                            return;
+                        }
+                    }
                 }
             }
             Err(error) => {
@@ -690,6 +713,72 @@ mod tests {
         .fetch_all(database.pool())
         .await?;
         assert_eq!(tag_names, ["Director's Cut", "Sci-Fi"]);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn idle_worker_skips_polling_and_wakes_immediately_on_outbox_signal()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::time::Duration;
+
+        let (_temp_dir, database) = crate::storage::test_database().await?;
+        let library = LibraryService::new(database.clone())
+            .create_library("Signal Content Index", LibraryKind::Movie, false)
+            .await?;
+
+        let worker = ContentRestrictionIndexWorker::start_with_idle_fallback(
+            database.clone(),
+            Duration::from_secs(60),
+        );
+        // Let the initial startup sweep finish and enter the idle wait.
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        database.reset_query_count();
+
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        assert_eq!(
+            database.query_count(),
+            0,
+            "idle content restriction worker must wait on Notify instead of polling"
+        );
+
+        // Queue a new item and signal via the outbox handle: indexing must run immediately,
+        // long before the 60-second fallback.
+        sqlx::query(
+            "INSERT INTO media_items (
+                 id, library_id, item_type, title, sort_title, identification_status
+             ) VALUES ('signal-restriction-item', ?, 'MOVIE', 'Signal Movie', 'signal movie', 'LOCAL_CONFIRMED')",
+        )
+        .bind(library.id.to_string())
+        .execute(database.pool())
+        .await?;
+        sqlx::query(
+            "INSERT INTO media_item_nfo_cache (item_id, json, bytes)
+             VALUES ('signal-restriction-item', ?, length(CAST(? AS BLOB)))",
+        )
+        .bind(r#"{"certification":"PG-13","genres":["Action"]}"#)
+        .bind(r#"{"certification":"PG-13","genres":["Action"]}"#)
+        .execute(database.pool())
+        .await?;
+        database.outbox_signals().notify_content_restriction();
+
+        let indexed = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let count: i64 = sqlx::query_scalar(
+                    "SELECT COUNT(*) FROM media_content_restriction_index
+                     WHERE item_id = 'signal-restriction-item' AND certification_code = 'PG-13'",
+                )
+                .fetch_one(database.pool())
+                .await?;
+                if count == 1 {
+                    break Ok::<i64, sqlx::Error>(count);
+                }
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+        })
+        .await??;
+        assert_eq!(indexed, 1);
+
+        worker.shutdown().await;
         Ok(())
     }
 }

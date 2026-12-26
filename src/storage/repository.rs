@@ -1271,7 +1271,7 @@ impl Database {
     }
 
     #[inline]
-    pub(in crate::storage) fn is_postgres(&self) -> bool {
+    pub(crate) fn is_postgres(&self) -> bool {
         is_postgres_backend(self.backend)
     }
 
@@ -1547,13 +1547,67 @@ impl Database {
         move |source| self.storage_error(source)
     }
 
+    /// Probes the earliest due timestamp across thumbnail retries, automatic metadata retries,
+    /// and pending library deletions in one lightweight query so `ScheduledTaskService` can sleep
+    /// until the exact next deadline instead of polling on a fixed timer.
+    pub(crate) async fn next_scheduled_work_wakeup(
+        &self,
+    ) -> Result<(Option<i64>, Option<i64>, bool), StorageError> {
+        let row: ScheduledWorkWakeupRow = self
+            .query_as(
+                "SELECT
+                     (SELECT MIN(due_at) FROM (
+                         SELECT MIN(next_retry_at) AS due_at
+                         FROM thumbnail_scraper_retries
+                         WHERE status = 'PENDING' AND next_retry_at IS NOT NULL
+                         UNION ALL
+                         SELECT MIN(claimed_until) AS due_at
+                         FROM thumbnail_scraper_retries
+                         WHERE status = 'RUNNING' AND claimed_until IS NOT NULL
+                     ) AS thumb_due) AS next_thumbnail_retry_at,
+                     (SELECT MIN(COALESCE(
+                         items.automatic_retry_after,
+                         CASE WHEN items.automatic_retry_count = 0
+                              THEN CAST(legacy_retry.value AS BIGINT)
+                              ELSE NULL END
+                     ))
+                     FROM metadata_reidentify_jobs jobs
+                     JOIN metadata_reidentify_job_items items ON items.job_id = jobs.id
+                     LEFT JOIN server_settings legacy_retry
+                       ON legacy_retry.key = 'metadata_fill_missing_legacy_retry_after'
+                     WHERE jobs.library_id IS NOT NULL
+                       AND jobs.mode = 'FILL_MISSING'
+                       AND jobs.dispatch_source = 'AUTOMATIC'
+                       AND jobs.status IN ('DEFERRED', 'COMPLETED_WITH_ISSUES')
+                       AND jobs.cancel_requested = 0
+                       AND items.status = 'FAILED'
+                       AND items.error = 'SCRAPER_UNAVAILABLE'
+                       AND items.automatic_retry_consumed = 0
+                       AND items.request_fingerprint IS NOT NULL
+                     ) AS next_automatic_metadata_retry_at,
+                     CAST(CASE WHEN EXISTS (
+                         SELECT 1 FROM library_deletion_jobs WHERE status = 'PENDING'
+                     ) THEN 1 ELSE 0 END AS BIGINT) AS has_pending_library_deletion",
+            )
+            .fetch_one(&self.pool)
+            .await
+            .map_err(self.sqlx_err())?;
+        Ok((
+            row.next_thumbnail_retry_at,
+            row.next_automatic_metadata_retry_at,
+            row.has_pending_library_deletion != 0,
+        ))
+    }
+
     pub(in crate::storage) fn query(
         &self,
         sql: impl AdaptSqlText,
     ) -> sqlx::query::Query<'static, sqlx::Any, sqlx::any::AnyArguments> {
         #[cfg(test)]
         self.query_count.fetch_add(1, AtomicOrdering::Relaxed);
-        sqlx::query(adapt_sql_for_backend(self.backend, sql))
+        let adapted = adapt_sql_for_backend(self.backend, sql);
+        maybe_notify_scheduled_tasks_for_sql(&self.outbox_signals, adapted.as_str());
+        sqlx::query(adapted)
     }
 
     pub(in crate::storage) fn query_as<O>(
@@ -1658,6 +1712,45 @@ fn sqlite_migrator_with_legacy_timestamp_checksum() -> Option<Migrator> {
     Some(Migrator::with_migrations(migrations))
 }
 
+#[derive(Debug, FromRow)]
+struct ScheduledWorkWakeupRow {
+    next_thumbnail_retry_at: Option<i64>,
+    next_automatic_metadata_retry_at: Option<i64>,
+    has_pending_library_deletion: i64,
+}
+
+/// Wakes `ScheduledTaskService` after writes that enqueue pending library deletions, retryable
+/// thumbnail/metadata work, or scheduled task plan/config changes outside the service's own
+/// methods. Read queries reject immediately on their first keyword.
+fn maybe_notify_scheduled_tasks_for_sql(signals: &OutboxSignals, sql: &str) {
+    let trimmed = sql.trim_start();
+    let is_insert = trimmed.starts_with("INSERT");
+    let is_update = !is_insert && trimmed.starts_with("UPDATE");
+    let is_delete = !is_insert && !is_update && trimmed.starts_with("DELETE");
+    if !is_insert && !is_update && !is_delete {
+        return;
+    }
+    if trimmed.contains("scheduled_task_plans") || trimmed.contains("scheduled_task_configs") {
+        signals.notify_scheduled_tasks_deferred(true);
+        return;
+    }
+    if (is_insert && trimmed.contains("library_deletion_jobs"))
+        || (is_update
+            && trimmed.contains("library_deletion_jobs")
+            && trimmed.contains("status = 'PENDING'"))
+        || (is_insert && trimmed.contains("thumbnail_scraper_retries"))
+        || (is_update
+            && trimmed.contains("metadata_reidentify_job_items")
+            && trimmed.contains("automatic_retry_after = CASE"))
+        || (is_update
+            && trimmed.contains("metadata_reidentify_jobs")
+            && trimmed.contains("status = ?")
+            && trimmed.contains("finished_at"))
+    {
+        signals.notify_scheduled_tasks_deferred(false);
+    }
+}
+
 fn adapt_sql_for_backend(backend: DatabaseBackend, sql: impl AdaptSqlText) -> sqlx::SqlStr {
     if is_sqlite_backend(backend) {
         // SQLite accepts `?` as-is: the text is never rewritten and never enters the memo.
@@ -1714,6 +1807,11 @@ mod outbox_lock_tests {
             .await;
         let _ =
             tokio::time::timeout(Duration::from_millis(20), signals.notified_collections()).await;
+        let _ = tokio::time::timeout(
+            Duration::from_millis(20),
+            signals.notified_content_restriction(),
+        )
+        .await;
         let _ = tokio::time::timeout(Duration::from_millis(20), signals.notified_identity_merge())
             .await;
 
@@ -1726,6 +1824,9 @@ mod outbox_lock_tests {
         let collections = signals.notified_collections();
         tokio::pin!(collections);
         collections.as_mut().enable();
+        let content_restriction = signals.notified_content_restriction();
+        tokio::pin!(content_restriction);
+        content_restriction.as_mut().enable();
         let identity = signals.notified_identity_merge();
         tokio::pin!(identity);
         identity.as_mut().enable();
@@ -1740,6 +1841,7 @@ mod outbox_lock_tests {
             _ = catalog.as_mut() => panic!("non-outbox lock must not wake catalog consumer"),
             _ = search.as_mut() => panic!("non-outbox lock must not wake search consumer"),
             _ = collections.as_mut() => panic!("non-outbox lock must not wake collection consumer"),
+            _ = content_restriction.as_mut() => panic!("non-outbox lock must not wake content restriction consumer"),
             _ = identity.as_mut() => panic!("non-outbox lock must not wake identity merge consumer"),
             _ = tokio::time::sleep(Duration::from_millis(100)) => {}
         }
@@ -1757,6 +1859,9 @@ mod outbox_lock_tests {
         tokio::time::timeout(Duration::from_secs(1), collections)
             .await
             .expect("signalling lock must wake collection consumer");
+        tokio::time::timeout(Duration::from_secs(1), content_restriction)
+            .await
+            .expect("signalling lock must wake content restriction consumer");
         tokio::time::timeout(Duration::from_secs(1), identity)
             .await
             .expect("signalling lock must wake identity merge consumer");

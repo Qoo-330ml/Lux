@@ -225,9 +225,10 @@ const GLOBAL_COLLECTION_SYNC_RETRY_DELAY: Duration = Duration::from_secs(1);
 /// How long an idle worker sleeps before checking the outbox on its own.
 ///
 /// Completing a write signals the worker (see `storage::OutboxSignals`), so this is not the
-/// freshness path: it only covers rows this process cannot observe, such as another process
-/// sharing the database.
-const GLOBAL_COLLECTION_SYNC_IDLE_FALLBACK: Duration = Duration::from_secs(10);
+/// freshness path: SQLite single-process deployments use a 5-minute safety net while PostgreSQL
+/// keeps a 10-second fallback for cross-process writes.
+const GLOBAL_COLLECTION_SYNC_IDLE_FALLBACK_SQLITE: Duration = Duration::from_secs(300);
+const GLOBAL_COLLECTION_SYNC_IDLE_FALLBACK_POSTGRES: Duration = Duration::from_secs(10);
 
 #[derive(Clone)]
 pub struct GlobalCollectionSyncWorker {
@@ -238,10 +239,15 @@ const GLOBAL_COLLECTION_SYNC_COALESCE_DELAY: Duration = Duration::from_secs(1);
 
 impl GlobalCollectionSyncWorker {
     pub fn start(database: Database) -> Self {
+        let idle_fallback = if database.is_postgres() {
+            GLOBAL_COLLECTION_SYNC_IDLE_FALLBACK_POSTGRES
+        } else {
+            GLOBAL_COLLECTION_SYNC_IDLE_FALLBACK_SQLITE
+        };
         Self::start_with_coalesce(
             database,
             GLOBAL_COLLECTION_SYNC_RETRY_DELAY,
-            GLOBAL_COLLECTION_SYNC_IDLE_FALLBACK,
+            idle_fallback,
             GLOBAL_COLLECTION_SYNC_COALESCE_DELAY,
         )
     }
@@ -294,16 +300,17 @@ async fn run_global_collection_sync_worker(
         if *shutdown_receiver.borrow() {
             return;
         }
-        let reconciled = match reconcile_pending_movie_nfo_collection_references(&database).await {
-            Ok(reconciled) => reconciled,
-            Err(error) => {
-                tracing::warn!(%error, "failed to reconcile pending movie NFO collection identities; will retry");
-                if wait_or_shutdown(&mut shutdown_receiver, retry_delay).await {
-                    return;
+        let (reconciled, reconcile_had_failures) =
+            match reconcile_pending_movie_nfo_collection_references(&database).await {
+                Ok(result) => result,
+                Err(error) => {
+                    tracing::warn!(%error, "failed to reconcile pending movie NFO collection identities; will retry");
+                    if wait_or_shutdown(&mut shutdown_receiver, retry_delay).await {
+                        return;
+                    }
+                    continue;
                 }
-                continue;
-            }
-        };
+            };
         let pending = match database
             .list_pending_global_collection_syncs(GLOBAL_COLLECTION_SYNC_BATCH_SIZE)
             .await
@@ -319,6 +326,12 @@ async fn run_global_collection_sync_worker(
         };
         if pending.is_empty() {
             if reconciled > 0 {
+                continue;
+            }
+            if reconcile_had_failures {
+                if wait_or_shutdown(&mut shutdown_receiver, retry_delay).await {
+                    return;
+                }
                 continue;
             }
             // Nothing queued: wait for a write signal, not for a timer tick.
@@ -362,53 +375,92 @@ async fn run_global_collection_sync_worker(
 
 async fn reconcile_pending_movie_nfo_collection_references(
     database: &Database,
-) -> Result<usize, StorageError> {
+) -> Result<(usize, bool), StorageError> {
     let candidates = database
         .list_pending_movie_nfo_collection_reference_reconciliations(
             GLOBAL_COLLECTION_REFERENCE_RECONCILIATION_BATCH_SIZE,
         )
         .await?;
+    if candidates.is_empty() {
+        return Ok((0, false));
+    }
+
+    let prepared: Vec<(Option<GlobalMovieCollectionReference>, String)> = candidates
+        .iter()
+        .map(|candidate| {
+            let details = local_nfo_details_from_cache_json(&candidate.nfo_metadata_json);
+            let reference = details.as_ref().and_then(|details| {
+                let provider_ids = provider_ids_for_collection_reconciliation(
+                    candidate.provider_ids_json.as_deref(),
+                    &details.provider_ids,
+                );
+                GlobalMovieCollectionReference::from_nfo(
+                    &provider_ids,
+                    candidate
+                        .metadata_scraper_id
+                        .as_deref()
+                        .or(candidate.library_scraper_id.as_deref()),
+                    details.set_id.as_deref(),
+                    details.set_name.as_deref(),
+                    candidate.production_year,
+                )
+            });
+            let reference_key = reference
+                .as_ref()
+                .map(GlobalMovieCollectionReference::identity_key)
+                .unwrap_or_default();
+            (reference, reference_key)
+        })
+        .collect();
+
+    let batch_items: Vec<(
+        &crate::storage::StoredMovieNfoCollectionReferenceReconciliation,
+        Option<&GlobalMovieCollectionReference>,
+        &str,
+    )> = candidates
+        .iter()
+        .zip(prepared.iter())
+        .map(|(candidate, (reference, reference_key))| {
+            (candidate, reference.as_ref(), reference_key.as_str())
+        })
+        .collect();
+
+    match database
+        .commit_movie_nfo_collection_reference_reconciliations_batch(&batch_items)
+        .await
+    {
+        Ok(completed) => return Ok((completed, false)),
+        Err(error) => tracing::warn!(
+            batch_size = candidates.len(),
+            %error,
+            "batched movie NFO collection identity reconciliation failed; falling back to per-item commits"
+        ),
+    }
+
     let mut completed = 0;
-    for candidate in &candidates {
-        let details = local_nfo_details_from_cache_json(&candidate.nfo_metadata_json);
-        let reference = details.as_ref().and_then(|details| {
-            let provider_ids = provider_ids_for_collection_reconciliation(
-                candidate.provider_ids_json.as_deref(),
-                &details.provider_ids,
-            );
-            GlobalMovieCollectionReference::from_nfo(
-                &provider_ids,
-                candidate
-                    .metadata_scraper_id
-                    .as_deref()
-                    .or(candidate.library_scraper_id.as_deref()),
-                details.set_id.as_deref(),
-                details.set_name.as_deref(),
-                candidate.production_year,
-            )
-        });
-        let reference_key = reference
-            .as_ref()
-            .map(GlobalMovieCollectionReference::identity_key)
-            .unwrap_or_default();
+    let mut had_failures = false;
+    for (candidate, (reference, reference_key)) in candidates.iter().zip(prepared.iter()) {
         match database
             .commit_movie_nfo_collection_reference_reconciliation(
                 candidate,
                 reference.as_ref(),
-                &reference_key,
+                reference_key,
             )
             .await
         {
             Ok(true) => completed += 1,
             Ok(false) => {}
-            Err(error) => tracing::warn!(
-                item_id = candidate.item_id,
-                %error,
-                "movie NFO collection identity could not be reconciled; item remains retryable"
-            ),
+            Err(error) => {
+                had_failures = true;
+                tracing::warn!(
+                    item_id = candidate.item_id,
+                    %error,
+                    "movie NFO collection identity could not be reconciled; item remains retryable"
+                );
+            }
         }
     }
-    Ok(completed)
+    Ok((completed, had_failures))
 }
 
 fn provider_ids_for_collection_reconciliation(

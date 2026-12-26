@@ -5,14 +5,11 @@ use std::{
         Arc,
         atomic::{AtomicBool, AtomicI64, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use time::OffsetDateTime;
-use tokio::{
-    sync::{Mutex, Semaphore},
-    time::interval,
-};
+use tokio::sync::{Mutex, Semaphore};
 
 use crate::{
     application::{
@@ -50,7 +47,12 @@ use crate::{
 pub const RECONCILIATION_TASK_TYPE: &str = "RECONCILIATION_SCAN";
 pub const METADATA_TASK_TYPE: &str = "METADATA_PARSE";
 
-const POLL_INTERVAL: Duration = Duration::from_secs(15);
+const IDLE_MAX_SLEEP_SQLITE: Duration = Duration::from_secs(300);
+const IDLE_MAX_SLEEP_POSTGRES: Duration = Duration::from_secs(60);
+const POSTGRES_PLAN_CACHE_TTL: Duration = Duration::from_secs(60);
+const DEFERRED_WAKE_COALESCE_DELAY: Duration = Duration::from_millis(150);
+const BUSY_RETRY_SLEEP: Duration = Duration::from_secs(15);
+const MIN_WAKE_SLEEP: Duration = Duration::from_secs(1);
 const SCHEDULER_PAGE_SIZE: i64 = 100;
 const THUMBNAIL_SCRAPER_RETRY_BATCH_SIZE: i64 = 4;
 const THUMBNAIL_SCRAPER_RETRY_LEASE_SECONDS: i64 = 15 * 60;
@@ -71,6 +73,7 @@ pub struct ScheduledTaskService {
     danmaku: Option<DanmakuService>,
     ratings_sync: Option<RatingsSyncService>,
     cursors: Arc<Mutex<HashMap<String, TaskCursor>>>,
+    cached_schedules: Arc<Mutex<CachedScheduleSnapshot>>,
     last_checked_recommendation_batch_key: Arc<AtomicI64>,
     last_cron_minute: Arc<AtomicI64>,
     plans_dirty: Arc<AtomicBool>,
@@ -82,6 +85,28 @@ pub struct ScheduledTaskService {
 struct TaskCursor {
     schedule: String,
     last_run_minute: i64,
+}
+
+#[derive(Default)]
+struct CachedScheduleSnapshot {
+    loaded: bool,
+    loaded_at: Option<Instant>,
+    plans: Vec<CachedScheduledPlan>,
+    standalone_tasks: Vec<CachedStandaloneTask>,
+}
+
+struct CachedScheduledPlan {
+    key: String,
+    schedule_text: String,
+    schedule: CronSchedule,
+    plan: StoredScheduledTaskPlan,
+}
+
+struct CachedStandaloneTask {
+    key: String,
+    schedule_text: String,
+    schedule: CronSchedule,
+    task: StoredScheduledTaskConfig,
 }
 
 #[derive(Debug)]
@@ -178,20 +203,37 @@ async fn run_scheduled_task_worker(
     service: ScheduledTaskService,
     mut shutdown: tokio::sync::watch::Receiver<bool>,
 ) {
-    let mut ticker = interval(POLL_INTERVAL);
+    let signals = service.database.outbox_signals();
     loop {
-        tokio::select! {
-            _ = ticker.tick() => {}
+        if *shutdown.borrow() {
+            return;
+        }
+        let next_delay = service.run_once_and_next_delay().await;
+        if *shutdown.borrow() {
+            return;
+        }
+        let woken_by_signal = tokio::select! {
+            () = signals.notified_scheduled_tasks() => true,
+            () = tokio::time::sleep(next_delay) => false,
             result = shutdown.changed() => {
                 if result.is_err() || *shutdown.borrow() {
                     return;
                 }
+                false
+            }
+        };
+        if woken_by_signal && signals.take_scheduled_tasks_deferred() {
+            // Give an in-flight storage write (such as `request_library_deletion` or retry
+            // enqueue) a brief window to commit before the scheduler probes the database.
+            tokio::select! {
+                () = tokio::time::sleep(DEFERRED_WAKE_COALESCE_DELAY) => {}
+                result = shutdown.changed() => {
+                    if result.is_err() || *shutdown.borrow() {
+                        return;
+                    }
+                }
             }
         }
-        if *shutdown.borrow() {
-            return;
-        }
-        service.run_once().await;
     }
 }
 
@@ -215,6 +257,7 @@ impl ScheduledTaskService {
             danmaku: None,
             ratings_sync: None,
             cursors: Arc::new(Mutex::new(HashMap::new())),
+            cached_schedules: Arc::new(Mutex::new(CachedScheduleSnapshot::default())),
             last_checked_recommendation_batch_key: Arc::new(AtomicI64::new(i64::MIN)),
             last_cron_minute: Arc::new(AtomicI64::new(i64::MIN)),
             plans_dirty: Arc::new(AtomicBool::new(true)),
@@ -298,11 +341,21 @@ impl ScheduledTaskService {
 
     fn mark_plans_dirty(&self) {
         self.plans_dirty.store(true, Ordering::Release);
+        self.database.outbox_signals().notify_scheduled_tasks(true);
     }
 
     pub async fn run_once(&self) {
+        let _ = self.run_once_and_next_delay().await;
+    }
+
+    async fn run_once_and_next_delay(&self) -> Duration {
         let now = OffsetDateTime::now_utc();
         let now_unix = now.unix_timestamp();
+        let max_sleep = if self.database.is_postgres() {
+            IDLE_MAX_SLEEP_POSTGRES
+        } else {
+            IDLE_MAX_SLEEP_SQLITE
+        };
         let current_batch_key = crate::storage::recommendation_batch_key_at(now_unix);
         if self
             .last_checked_recommendation_batch_key
@@ -325,134 +378,263 @@ impl ScheduledTaskService {
                 }
             }
         }
+
         let current_minute = now_unix.div_euclid(60);
-        let was_dirty = self.plans_dirty.swap(false, Ordering::AcqRel);
+        let external_dirty = self
+            .database
+            .outbox_signals()
+            .take_scheduled_tasks_plans_dirty();
+        let was_dirty = self.plans_dirty.swap(false, Ordering::AcqRel) || external_dirty;
+        let need_reload = {
+            let cached = self.cached_schedules.lock().await;
+            !cached.loaded
+                || was_dirty
+                || (self.database.is_postgres()
+                    && cached
+                        .loaded_at
+                        .is_none_or(|at| at.elapsed() >= POSTGRES_PLAN_CACHE_TTL))
+        };
+        if need_reload && !self.reload_cached_schedules().await {
+            self.plans_dirty.store(true, Ordering::Release);
+            return BUSY_RETRY_SLEEP.min(max_sleep);
+        }
+
         let cron_check_due =
             was_dirty || self.last_cron_minute.load(Ordering::Acquire) != current_minute;
+        let mut due_plans: Vec<(StoredScheduledTaskPlan, String, String)> = Vec::new();
+        let mut due_tasks: Vec<(StoredScheduledTaskConfig, String, String)> = Vec::new();
+        let next_cron_unix: Option<i64>;
+        {
+            let cached = self.cached_schedules.lock().await;
+            if cron_check_due {
+                for entry in &cached.plans {
+                    if entry.schedule.matches(now) {
+                        due_plans.push((
+                            entry.plan.clone(),
+                            entry.key.clone(),
+                            entry.schedule_text.clone(),
+                        ));
+                    }
+                }
+                for entry in &cached.standalone_tasks {
+                    if entry.schedule.matches(now) {
+                        due_tasks.push((
+                            entry.task.clone(),
+                            entry.key.clone(),
+                            entry.schedule_text.clone(),
+                        ));
+                    }
+                }
+            }
+            next_cron_unix = next_cached_cron_unix(&cached, now_unix, max_sleep);
+        }
         if cron_check_due {
-            let mut offset = 0;
-            let mut active_keys = HashSet::new();
-            loop {
-                let (plans, total) = match self
-                    .database
-                    .list_scheduled_task_plans(offset, SCHEDULER_PAGE_SIZE, None, None)
+            for (plan, key, schedule_text) in due_plans {
+                if self
+                    .claim_minute(&key, &schedule_text, current_minute)
                     .await
                 {
-                    Ok(result) => result,
-                    Err(error) => {
-                        self.mark_plans_dirty();
-                        tracing::error!(%error, "failed to read scheduled task plans");
-                        return;
-                    }
-                };
-                let page_len = plans.len();
-                for plan in plans {
-                    let Some(schedule) = scheduler_plan_schedule(&plan) else {
-                        continue;
-                    };
-                    let key = plan_key(&plan);
-                    active_keys.insert(key.clone());
-                    if !schedule.matches(now)
-                        || !self
-                            .claim_minute(
-                                &key,
-                                plan.cron_or_interval.as_deref().unwrap_or_default(),
-                                current_minute,
-                            )
-                            .await
-                    {
-                        continue;
-                    }
                     self.dispatch_plan(&plan, &key).await;
                 }
-                let Some(next_offset) =
-                    next_scheduler_page_offset(offset, page_len, SCHEDULER_PAGE_SIZE, total)
-                else {
-                    break;
-                };
-                offset = next_offset;
             }
-            let mut offset = 0;
-            loop {
-                let (tasks, total) = match self
-                    .database
-                    .list_scheduled_task_configs(offset, SCHEDULER_PAGE_SIZE)
+            for (task, key, schedule_text) in due_tasks {
+                if !self
+                    .claim_minute(&key, &schedule_text, current_minute)
                     .await
                 {
-                    Ok(result) => result,
-                    Err(error) => {
-                        self.mark_plans_dirty();
-                        tracing::error!(%error, "failed to read scheduled tasks");
-                        return;
-                    }
-                };
-                let page_len = tasks.len();
-                for task in tasks {
-                    if task.plan_id.is_some() {
-                        continue;
-                    }
-                    let Some(schedule_text) = task.cron_or_interval.as_deref() else {
-                        continue;
-                    };
-                    let Some(schedule) = scheduler_schedule(&task) else {
-                        continue;
-                    };
-                    let key = task_key(&task);
-                    active_keys.insert(key.clone());
-                    if !schedule.matches(now)
-                        || !self.claim_minute(&key, schedule_text, current_minute).await
-                    {
-                        continue;
-                    }
-                    let result = match normalize_scheduled_task_request(
-                        &task.owner_type,
-                        &task.owner_id,
-                        &task.task_type,
-                    ) {
-                        Ok((owner_type, owner_id, task_type)) => {
-                            self.run_task_with_config(&owner_type, &owner_id, &task_type, &task)
-                                .await
-                        }
-                        Err(error) => Err(error),
-                    };
-                    if let Err(error) = result {
-                        match error {
-                            ScheduledTaskError::Scan(ScanJobError::AlreadyActive(_))
-                            | ScheduledTaskError::Strm(StrmProbeError::AlreadyActive)
-                            | ScheduledTaskError::RatingsSync(RatingsSyncError::AlreadyActive)
-                            | ScheduledTaskError::PluginTask(PluginTaskStartError::AlreadyActive) =>
-                                {}
-                            error => {
-                                tracing::warn!(task = %key, %error, "scheduled task did not start")
-                            }
-                        }
-                    }
+                    continue;
                 }
-                let Some(next_offset) =
-                    next_scheduler_page_offset(offset, page_len, SCHEDULER_PAGE_SIZE, total)
-                else {
-                    break;
+                let result = match normalize_scheduled_task_request(
+                    &task.owner_type,
+                    &task.owner_id,
+                    &task.task_type,
+                ) {
+                    Ok((owner_type, owner_id, task_type)) => {
+                        self.run_task_with_config(&owner_type, &owner_id, &task_type, &task)
+                            .await
+                    }
+                    Err(error) => Err(error),
                 };
-                offset = next_offset;
+                if let Err(error) = result {
+                    self.log_dispatch_error(&key, error);
+                }
             }
             self.last_cron_minute
                 .store(current_minute, Ordering::Release);
-            self.cursors
-                .lock()
+        }
+
+        let mut next_wakeup_unix = now_unix.saturating_add(max_sleep.as_secs() as i64);
+        let next_rec_batch_unix = current_batch_key
+            .saturating_add(1)
+            .saturating_mul(86_400)
+            .saturating_add(2 * 60 * 60);
+        if next_rec_batch_unix > now_unix {
+            next_wakeup_unix = next_wakeup_unix.min(next_rec_batch_unix);
+        }
+        if let Some(cron_unix) = next_cron_unix {
+            next_wakeup_unix = next_wakeup_unix.min(cron_unix);
+        }
+
+        let watches_metadata = self.metadata_reidentify.is_some();
+        let watches_thumbnails = self.metadata_reidentify.is_some() && self.thumbnails.is_some();
+        let watches_deletion = self.library_deletion.is_some();
+        if watches_metadata || watches_thumbnails || watches_deletion {
+            let mut ran_work = false;
+            match self.database.next_scheduled_work_wakeup().await {
+                Ok((next_thumb_at, next_meta_at, has_pending_deletion)) => {
+                    if watches_metadata {
+                        if next_meta_at.is_some_and(|at| at <= now_unix) {
+                            ran_work = true;
+                            if let Some(metadata) = self.metadata_reidentify.as_ref()
+                                && let Err(error) =
+                                    metadata.retry_due_automatic_fill_missing_jobs().await
+                            {
+                                tracing::warn!(
+                                    %error,
+                                    "due automatic metadata retries could not be scheduled"
+                                );
+                            }
+                        } else if let Some(at) = next_meta_at {
+                            next_wakeup_unix = next_wakeup_unix.min(at);
+                        }
+                    }
+                    if watches_thumbnails {
+                        if next_thumb_at.is_some_and(|at| at <= now_unix) {
+                            ran_work = true;
+                            self.run_due_thumbnail_scraper_retries().await;
+                        } else if let Some(at) = next_thumb_at {
+                            next_wakeup_unix = next_wakeup_unix.min(at);
+                        }
+                    }
+                    if watches_deletion && has_pending_deletion {
+                        ran_work = true;
+                        if let Some(deletion) = &self.library_deletion {
+                            deletion.drain_pending().await;
+                        }
+                    }
+                    if ran_work {
+                        next_wakeup_unix = next_wakeup_unix
+                            .min(now_unix.saturating_add(BUSY_RETRY_SLEEP.as_secs() as i64));
+                    }
+                }
+                Err(error) => {
+                    tracing::warn!(%error, "failed to probe scheduled work wakeup timestamps");
+                    if let Some(metadata) = self.metadata_reidentify.as_ref()
+                        && let Err(error) = metadata.retry_due_automatic_fill_missing_jobs().await
+                    {
+                        tracing::warn!(
+                            %error,
+                            "due automatic metadata retries could not be scheduled"
+                        );
+                    }
+                    self.run_due_thumbnail_scraper_retries().await;
+                    if let Some(deletion) = &self.library_deletion {
+                        deletion.drain_pending().await;
+                    }
+                    next_wakeup_unix = next_wakeup_unix
+                        .min(now_unix.saturating_add(BUSY_RETRY_SLEEP.as_secs() as i64));
+                }
+            }
+        }
+
+        let sleep_secs = u64::try_from(next_wakeup_unix.saturating_sub(now_unix)).unwrap_or(1);
+        Duration::from_secs(sleep_secs).clamp(MIN_WAKE_SLEEP, max_sleep)
+    }
+
+    async fn reload_cached_schedules(&self) -> bool {
+        let mut cached_plans = Vec::new();
+        let mut cached_standalone_tasks = Vec::new();
+        let mut active_keys = HashSet::new();
+
+        let mut offset = 0;
+        loop {
+            let (plans, total) = match self
+                .database
+                .list_scheduled_task_plans(offset, SCHEDULER_PAGE_SIZE, None, None)
                 .await
-                .retain(|key, _| active_keys.contains(key));
+            {
+                Ok(result) => result,
+                Err(error) => {
+                    tracing::error!(%error, "failed to read scheduled task plans");
+                    return false;
+                }
+            };
+            let page_len = plans.len();
+            for plan in plans {
+                let Some(schedule) = scheduler_plan_schedule(&plan) else {
+                    continue;
+                };
+                let key = plan_key(&plan);
+                let schedule_text = plan.cron_or_interval.clone().unwrap_or_default();
+                active_keys.insert(key.clone());
+                cached_plans.push(CachedScheduledPlan {
+                    key,
+                    schedule_text,
+                    schedule,
+                    plan,
+                });
+            }
+            let Some(next_offset) =
+                next_scheduler_page_offset(offset, page_len, SCHEDULER_PAGE_SIZE, total)
+            else {
+                break;
+            };
+            offset = next_offset;
         }
-        if let Some(metadata) = self.metadata_reidentify.as_ref()
-            && let Err(error) = metadata.retry_due_automatic_fill_missing_jobs().await
+
+        let mut offset = 0;
+        loop {
+            let (tasks, total) = match self
+                .database
+                .list_scheduled_task_configs(offset, SCHEDULER_PAGE_SIZE)
+                .await
+            {
+                Ok(result) => result,
+                Err(error) => {
+                    tracing::error!(%error, "failed to read scheduled tasks");
+                    return false;
+                }
+            };
+            let page_len = tasks.len();
+            for task in tasks {
+                if task.plan_id.is_some() {
+                    continue;
+                }
+                let Some(schedule_text) = task.cron_or_interval.clone() else {
+                    continue;
+                };
+                let Some(schedule) = scheduler_schedule(&task) else {
+                    continue;
+                };
+                let key = task_key(&task);
+                active_keys.insert(key.clone());
+                cached_standalone_tasks.push(CachedStandaloneTask {
+                    key,
+                    schedule_text,
+                    schedule,
+                    task,
+                });
+            }
+            let Some(next_offset) =
+                next_scheduler_page_offset(offset, page_len, SCHEDULER_PAGE_SIZE, total)
+            else {
+                break;
+            };
+            offset = next_offset;
+        }
+
         {
-            tracing::warn!(%error, "due automatic metadata retries could not be scheduled");
+            let mut cached = self.cached_schedules.lock().await;
+            cached.loaded = true;
+            cached.loaded_at = Some(Instant::now());
+            cached.plans = cached_plans;
+            cached.standalone_tasks = cached_standalone_tasks;
         }
-        self.run_due_thumbnail_scraper_retries().await;
-        // Library deletions are queued by the admin API and drained by this pass, so the
-        // request returns without touching the library's rows.
-        if let Some(deletion) = &self.library_deletion {
-            deletion.drain_pending().await;
-        }
+        self.cursors
+            .lock()
+            .await
+            .retain(|key, _| active_keys.contains(key));
+        true
     }
 
     async fn dispatch_plan(&self, plan: &StoredScheduledTaskPlan, key: &str) {
@@ -1025,11 +1207,18 @@ async fn finish_thumbnail_scraper_retry(
     next_retry_at: Option<i64>,
     now: i64,
 ) {
-    if let Err(error) = database
+    match database
         .finish_thumbnail_scraper_retry(&retry.item_id, attempt_count, next_retry_at, now)
         .await
     {
-        tracing::error!(item_id = %retry.item_id, %error, "thumbnail scraper retry state could not be updated");
+        Ok(_) => {
+            if next_retry_at.is_some() {
+                database.outbox_signals().notify_scheduled_tasks(false);
+            }
+        }
+        Err(error) => {
+            tracing::error!(item_id = %retry.item_id, %error, "thumbnail scraper retry state could not be updated");
+        }
     }
 }
 
@@ -1093,6 +1282,36 @@ fn scheduler_schedule_values(
             None
         }
     }
+}
+
+fn next_cached_cron_unix(
+    cached: &CachedScheduleSnapshot,
+    now_unix: i64,
+    max_sleep: Duration,
+) -> Option<i64> {
+    if cached.plans.is_empty() && cached.standalone_tasks.is_empty() {
+        return None;
+    }
+    let limit_unix = now_unix.saturating_add(max_sleep.as_secs() as i64);
+    let mut candidate_unix = now_unix.div_euclid(60).saturating_add(1).saturating_mul(60);
+    while candidate_unix < limit_unix {
+        let Ok(candidate_dt) = OffsetDateTime::from_unix_timestamp(candidate_unix) else {
+            break;
+        };
+        if cached
+            .plans
+            .iter()
+            .any(|entry| entry.schedule.matches(candidate_dt))
+            || cached
+                .standalone_tasks
+                .iter()
+                .any(|entry| entry.schedule.matches(candidate_dt))
+        {
+            return Some(candidate_unix);
+        }
+        candidate_unix = candidate_unix.saturating_add(60);
+    }
+    None
 }
 
 fn next_scheduler_page_offset(
@@ -1371,5 +1590,137 @@ mod tests {
             checked_batch
         );
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn cached_schedules_avoid_minute_boundary_reloads_and_worker_wakes_on_notify()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::{sync::atomic::Ordering, time::Duration};
+
+        let (temp, database) = crate::storage::test_database().await?;
+        let plugins = crate::application::plugins::PluginService::new(
+            database.clone(),
+            temp.path().join("config"),
+        );
+        let strm_probe = crate::application::strm_probe::StrmProbeService::new(
+            database.clone(),
+            plugins.clone(),
+        );
+        let deletion = crate::application::library_deletion::LibraryDeletionService::new(
+            database.clone(),
+            None,
+            None,
+            None,
+        );
+        let service = super::ScheduledTaskService::new(database.clone(), plugins, strm_probe, None)
+            .with_library_deletion(deletion.clone());
+
+        // Populate cache on initial run.
+        service.run_once().await;
+
+        // Even when the minute rolls over, cached plans/configs are evaluated purely in memory
+        // (1 lightweight wakeup probe, zero plan/config reloads).
+        service.last_cron_minute.store(i64::MIN, Ordering::Release);
+        database.reset_query_count();
+        let idle_delay = service.run_once_and_next_delay().await;
+        assert_eq!(
+            database.query_count(),
+            1,
+            "minute boundary with clean schedule cache must only run the single wakeup probe"
+        );
+        assert!(
+            idle_delay >= super::MIN_WAKE_SLEEP && idle_delay <= super::IDLE_MAX_SLEEP_SQLITE,
+            "idle scheduler delay must stay within bounds, got {idle_delay:?}"
+        );
+
+        // Spawn the background worker: while idle it executes zero queries, and requesting a
+        // library deletion wakes it promptly via Notify rather than waiting for the idle cap.
+        service.spawn().await;
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        database.reset_query_count();
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        assert_eq!(
+            database.query_count(),
+            0,
+            "idle scheduled task worker must not poll on a short timer"
+        );
+
+        let library_id: crate::domain::ids::LibraryId =
+            "018f0000-0000-7000-8000-0000000000aa".parse()?;
+        sqlx::query("INSERT INTO libraries (id, name, kind) VALUES (?, 'Notify Delete', 'MOVIE')")
+            .bind(library_id.to_string())
+            .execute(database.pool())
+            .await?;
+        let job = deletion.request(library_id).await?;
+        assert_eq!(job.status, "PENDING");
+
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let remaining: i64 =
+                    sqlx::query_scalar("SELECT COUNT(*) FROM libraries WHERE id = ?")
+                        .bind(library_id.to_string())
+                        .fetch_one(database.pool())
+                        .await?;
+                if remaining == 0 {
+                    break Ok::<(), sqlx::Error>(());
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await??;
+
+        service.shutdown().await;
+        Ok(())
+    }
+
+    #[test]
+    fn next_cached_cron_unix_finds_exact_next_minute_within_window() {
+        use std::time::Duration;
+        use time::{Date, Month, Time};
+
+        let base = Date::from_calendar_date(2026, Month::August, 10)
+            .expect("valid date")
+            .with_time(Time::from_hms(2, 57, 25).expect("valid time"))
+            .assume_utc()
+            .unix_timestamp();
+        let expected_3am = Date::from_calendar_date(2026, Month::August, 10)
+            .expect("valid date")
+            .with_time(Time::from_hms(3, 0, 0).expect("valid time"))
+            .assume_utc()
+            .unix_timestamp();
+
+        let mut snapshot = super::CachedScheduleSnapshot::default();
+        let schedule = crate::application::schedule::parse_cron("0 3 * * *").expect("valid cron");
+        snapshot.standalone_tasks.push(super::CachedStandaloneTask {
+            key: "GLOBAL:global:STRM_MEDIA_INFO".to_owned(),
+            schedule_text: "0 3 * * *".to_owned(),
+            schedule,
+            task: StoredScheduledTaskConfig {
+                owner_type: "GLOBAL".to_owned(),
+                owner_id: "global".to_owned(),
+                task_type: "STRM_MEDIA_INFO".to_owned(),
+                plan_id: None,
+                task_name: String::new(),
+                task_description: String::new(),
+                source_type: "SYSTEM".to_owned(),
+                plugin_id: None,
+                cron_or_interval: Some("0 3 * * *".to_owned()),
+                is_enabled: true,
+                resource_limit_json: "{}".to_owned(),
+                created_at: 0,
+                updated_at: 0,
+                library_name: None,
+            },
+        });
+
+        assert_eq!(
+            super::next_cached_cron_unix(&snapshot, base, Duration::from_secs(300)),
+            Some(expected_3am)
+        );
+        assert_eq!(
+            super::next_cached_cron_unix(&snapshot, base, Duration::from_secs(60)),
+            None,
+            "cron outside the sleep cap must not pull the deadline forward"
+        );
     }
 }

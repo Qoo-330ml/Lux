@@ -19,7 +19,21 @@
 //! Signals are coalesced by [`Notify`]: a burst of writes leaves at most one pending wake-up, and a
 //! consumer that is already draining keeps its permit for the pass after it catches up.
 
+use std::{
+    collections::HashSet,
+    sync::{
+        Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+};
+
 use tokio::sync::{Notify, futures::Notified};
+
+#[derive(Debug, Default)]
+struct DirtyIdentityMergeScope {
+    full_scan: bool,
+    libraries: HashSet<String>,
+}
 
 /// The wake-up handles shared by every `Database` clone of one process.
 #[derive(Debug, Default)]
@@ -27,7 +41,12 @@ pub(crate) struct OutboxSignals {
     catalog_items: Notify,
     search_reindex: Notify,
     collections: Notify,
+    content_restriction: Notify,
     identity_merge: Notify,
+    identity_merge_scope: Mutex<DirtyIdentityMergeScope>,
+    scheduled_tasks: Notify,
+    scheduled_tasks_plans_dirty: AtomicBool,
+    scheduled_tasks_deferred: AtomicBool,
 }
 
 impl OutboxSignals {
@@ -40,7 +59,106 @@ impl OutboxSignals {
         self.catalog_items.notify_one();
         self.search_reindex.notify_one();
         self.collections.notify_one();
+        self.notify_content_restriction();
+        self.notify_identity_merge(None);
+    }
+
+    /// Signals only the derived read-model, search, and content-restriction consumers.
+    ///
+    /// Used by derived writers such as `sync_global_collection` whose rows live in the system
+    /// collections library and never create collection-sync or identity-merge work.
+    pub(crate) fn notify_catalog_and_search(&self) {
+        self.catalog_items.notify_one();
+        self.search_reindex.notify_one();
+        self.notify_content_restriction();
+    }
+
+    /// Wakes the `catalog_items` incremental consumer directly (for example after startup rebuild
+    /// finishes recording its completion watermark).
+    pub(crate) fn notify_catalog_items(&self) {
+        self.catalog_items.notify_one();
+    }
+
+    /// Wakes the global collection sync worker directly.
+    pub(crate) fn notify_collections(&self) {
+        self.collections.notify_one();
+    }
+
+    /// Wakes the content-restriction / facet index worker directly.
+    pub(crate) fn notify_content_restriction(&self) {
+        self.content_restriction.notify_one();
+    }
+
+    /// Wakes the automatic identity merge worker, optionally scoped to one dirty library.
+    pub(crate) fn notify_identity_merge(&self, library_id: Option<&str>) {
+        {
+            let mut scope = self
+                .identity_merge_scope
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            match library_id {
+                Some(library_id) => {
+                    if !scope.full_scan {
+                        scope.libraries.insert(library_id.to_owned());
+                    }
+                }
+                None => {
+                    scope.full_scan = true;
+                    scope.libraries.clear();
+                }
+            }
+        }
         self.identity_merge.notify_one();
+    }
+
+    /// Drains the accumulated dirty identity-merge scope.
+    ///
+    /// Returns `None` when a full scan across all enabled libraries is required, or
+    /// `Some(library_ids)` when only specific libraries were dirtied since the last pass.
+    pub(crate) fn take_identity_merge_dirty_libraries(&self) -> Option<Vec<String>> {
+        let mut scope = self
+            .identity_merge_scope
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if scope.full_scan || scope.libraries.is_empty() {
+            scope.full_scan = false;
+            scope.libraries.clear();
+            return None;
+        }
+        let mut libraries = scope.libraries.drain().collect::<Vec<_>>();
+        libraries.sort_unstable();
+        Some(libraries)
+    }
+
+    /// Wakes `ScheduledTaskService` immediately after a committed plan/config or retry change.
+    pub(crate) fn notify_scheduled_tasks(&self, plans_dirty: bool) {
+        if plans_dirty {
+            self.scheduled_tasks_plans_dirty
+                .store(true, Ordering::Release);
+        }
+        self.scheduled_tasks.notify_one();
+    }
+
+    /// Wakes `ScheduledTaskService` with a short coalesce delay so an in-flight storage
+    /// transaction can commit before the scheduler probes the database.
+    pub(crate) fn notify_scheduled_tasks_deferred(&self, plans_dirty: bool) {
+        if plans_dirty {
+            self.scheduled_tasks_plans_dirty
+                .store(true, Ordering::Release);
+        }
+        self.scheduled_tasks_deferred.store(true, Ordering::Release);
+        self.scheduled_tasks.notify_one();
+    }
+
+    /// Returns and clears whether another path mutated scheduled task plans/configs.
+    pub(crate) fn take_scheduled_tasks_plans_dirty(&self) -> bool {
+        self.scheduled_tasks_plans_dirty
+            .swap(false, Ordering::AcqRel)
+    }
+
+    /// Returns and clears whether the scheduler wakeup came from an in-flight storage write.
+    pub(crate) fn take_scheduled_tasks_deferred(&self) -> bool {
+        self.scheduled_tasks_deferred.swap(false, Ordering::AcqRel)
     }
 
     /// Resolves once a write signalled the `catalog_items` consumer.
@@ -58,9 +176,19 @@ impl OutboxSignals {
         self.collections.notified()
     }
 
+    /// Resolves once a write signalled the content-restriction index worker.
+    pub(crate) fn notified_content_restriction(&self) -> Notified<'_> {
+        self.content_restriction.notified()
+    }
+
     /// Resolves once a write signalled the automatic identity merge worker.
     pub(crate) fn notified_identity_merge(&self) -> Notified<'_> {
         self.identity_merge.notified()
+    }
+
+    /// Resolves once a change signalled the scheduled task worker.
+    pub(crate) fn notified_scheduled_tasks(&self) -> Notified<'_> {
+        self.scheduled_tasks.notified()
     }
 }
 
@@ -321,6 +449,65 @@ mod tests {
             _ = search => panic!("sqlite query statistics refresh must not wake the search consumer"),
             _ = collections => panic!("sqlite query statistics refresh must not wake the collection consumer"),
             _ = tokio::time::sleep(Duration::from_millis(100)) => {}
+        }
+    }
+
+    #[tokio::test]
+    async fn identity_merge_scope_coalesces_libraries_and_escalates_to_full_scan() {
+        let signals = super::OutboxSignals::default();
+        signals.notify_identity_merge(Some("lib-b"));
+        signals.notify_identity_merge(Some("lib-a"));
+        signals.notify_identity_merge(Some("lib-b"));
+        assert_eq!(
+            signals.take_identity_merge_dirty_libraries(),
+            Some(vec!["lib-a".to_owned(), "lib-b".to_owned()])
+        );
+        assert_eq!(signals.take_identity_merge_dirty_libraries(), None);
+
+        signals.notify_identity_merge(Some("lib-a"));
+        signals.notify_identity_merge(None);
+        signals.notify_identity_merge(Some("lib-c"));
+        assert_eq!(
+            signals.take_identity_merge_dirty_libraries(),
+            None,
+            "a full-scan signal must subsume per-library scopes until consumed"
+        );
+    }
+
+    #[tokio::test]
+    async fn notify_catalog_and_search_skips_collections_and_identity_merge() {
+        let signals = super::OutboxSignals::default();
+        let catalog = signals.notified_catalog_items();
+        tokio::pin!(catalog);
+        catalog.as_mut().enable();
+        let search = signals.notified_search_reindex();
+        tokio::pin!(search);
+        search.as_mut().enable();
+        let content_restriction = signals.notified_content_restriction();
+        tokio::pin!(content_restriction);
+        content_restriction.as_mut().enable();
+        let collections = signals.notified_collections();
+        tokio::pin!(collections);
+        collections.as_mut().enable();
+        let identity = signals.notified_identity_merge();
+        tokio::pin!(identity);
+        identity.as_mut().enable();
+
+        signals.notify_catalog_and_search();
+
+        tokio::time::timeout(Duration::from_secs(1), catalog)
+            .await
+            .expect("catalog consumer must wake");
+        tokio::time::timeout(Duration::from_secs(1), search)
+            .await
+            .expect("search consumer must wake");
+        tokio::time::timeout(Duration::from_secs(1), content_restriction)
+            .await
+            .expect("content restriction consumer must wake");
+        tokio::select! {
+            _ = collections => panic!("notify_catalog_and_search must not wake collection sync"),
+            _ = identity => panic!("notify_catalog_and_search must not wake identity merge"),
+            _ = tokio::time::sleep(Duration::from_millis(80)) => {}
         }
     }
 }

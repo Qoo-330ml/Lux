@@ -490,9 +490,7 @@ impl Database {
         }
         let last = rows.last().cloned();
         let processed = rows.len() as u64;
-        let upsert_sql = format!(
-            "{CATALOG_ITEM_UPSERT_SELECT}mi.id > ? AND mi.id <= ?{CATALOG_ITEM_UPSERT_CONFLICT}"
-        );
+        let upsert_sql = catalog_item_upsert_sql("mi.id > ? AND mi.id <= ?");
         self.query(sqlx::AssertSqlSafe(upsert_sql))
             .bind(after)
             .bind(last.as_deref())
@@ -515,9 +513,7 @@ impl Database {
             return Ok(0);
         }
         let placeholders = sql_placeholders(item_ids.len());
-        let sql = format!(
-            "{CATALOG_ITEM_UPSERT_SELECT}mi.id IN ({placeholders}){CATALOG_ITEM_UPSERT_CONFLICT}"
-        );
+        let sql = catalog_item_upsert_sql(&format!("mi.id IN ({placeholders})"));
         let mut statement = self.query_dynamic(sqlx::AssertSqlSafe(sql));
         for item_id in item_ids {
             statement = statement.bind(item_id);
@@ -538,9 +534,7 @@ impl Database {
             return Ok(0);
         }
         let placeholders = sql_placeholders(item_ids.len());
-        let sql = format!(
-            "{CATALOG_ITEM_UPSERT_SELECT}mi.id IN ({placeholders}){CATALOG_ITEM_UPSERT_CONFLICT}"
-        );
+        let sql = catalog_item_upsert_sql(&format!("mi.id IN ({placeholders})"));
         let mut statement = self.query_dynamic(sqlx::AssertSqlSafe(sql));
         for item_id in item_ids {
             statement = statement.bind(item_id);
@@ -1432,76 +1426,91 @@ fn core_row_with_source_cloned(
     attach_source(core_row_without_source_cloned(core), source)
 }
 
-/// Shared `catalog_items` upsert body; callers append their own `WHERE` clause so the full rebuild
-/// (keyset) and the incremental consumer (explicit ids) derive rows with exactly the same columns.
-const CATALOG_ITEM_UPSERT_SELECT: &str = "INSERT INTO catalog_items (
-                     item_id, library_id, item_type, parent_id, series_id, season_number,
-                     episode_number, title, sort_title, original_title, production_year,
-                     rating, runtime_ticks, added_at, effective_added_at,
-                     removed_at, merged_into, has_available_source,
-                     poster_tag, backdrop_tag, thumb_tag, logo_tag,
-                     latest_added_at, recent_added_at
-                 )
-                 SELECT
-                     mi.id, mi.library_id, mi.item_type, mi.parent_id, mi.series_id,
-                     mi.season_number, mi.episode_number, mi.title, mi.sort_title,
-                     mi.original_title, mi.production_year, mi.rating, mi.runtime_ticks,
-                     mi.added_at, mi.added_at, mi.removed_at,
-                     mi.merged_into_item_id, mi.has_available_source,
-                     (SELECT ii.id FROM item_images ii
-                       WHERE ii.item_id = mi.id AND ii.image_type = 'POSTER'
-                       ORDER BY ii.image_index, ii.id LIMIT 1),
-                     (SELECT ii.id FROM item_images ii
-                       WHERE ii.item_id = mi.id AND ii.image_type = 'FANART'
-                       ORDER BY ii.image_index, ii.id LIMIT 1),
-                     (SELECT ii.id FROM item_images ii
-                       WHERE ii.item_id = mi.id AND ii.image_type = 'THUMB'
-                       ORDER BY ii.image_index, ii.id LIMIT 1),
-                     (SELECT ii.id FROM item_images ii
-                       WHERE ii.item_id = mi.id AND ii.image_type = 'LOGO'
-                       ORDER BY ii.image_index, ii.id LIMIT 1),
-                     CASE WHEN mi.item_type = 'SERIES' THEN COALESCE(
-                         (SELECT MAX(child.added_at) FROM media_items child
-                          WHERE child.item_type = 'EPISODE'
-                            AND child.removed_at IS NULL
-                            AND child.has_available_source = 1
-                            AND child.series_id IS NOT NULL
-                            AND child.series_id = mi.id
-                          UNION
-                          SELECT MAX(child.added_at) FROM media_items child
-                          WHERE child.item_type = 'EPISODE'
-                            AND child.removed_at IS NULL
-                            AND child.has_available_source = 1
-                            AND child.parent_id IS NOT NULL
-                            AND child.parent_id = mi.id
-                          ORDER BY 1 DESC NULLS LAST
-                          LIMIT 1),
-                         mi.added_at)
-                     ELSE mi.added_at END,
-                     CASE WHEN mi.item_type = 'SERIES' THEN COALESCE(
-                         (SELECT MAX(recent_episode.added_at)
-                          FROM media_items recent_episode
-                          WHERE recent_episode.item_type = 'EPISODE'
-                            AND recent_episode.removed_at IS NULL
-                            AND recent_episode.has_available_source = 1
-                            AND recent_episode.merged_into_item_id IS NULL
-                            AND recent_episode.series_id IS NOT NULL
-                            AND recent_episode.series_id = mi.id
-                          UNION
-                          SELECT MAX(recent_episode.added_at)
-                          FROM media_items recent_episode
-                          WHERE recent_episode.item_type = 'EPISODE'
-                            AND recent_episode.removed_at IS NULL
-                            AND recent_episode.has_available_source = 1
-                            AND recent_episode.merged_into_item_id IS NULL
-                            AND recent_episode.parent_id IS NOT NULL
-                            AND recent_episode.parent_id = mi.id
-                          ORDER BY 1 DESC NULLS LAST
-                          LIMIT 1),
-                         mi.added_at)
-                     ELSE mi.added_at END
-                 FROM media_items mi
-                 WHERE ";
+/// Builds the shared `catalog_items` upsert statement for the given `media_items` predicate.
+///
+/// Computes series `latest_added_at` and `recent_added_at` in one conditional-aggregation CTE
+/// over `idx_media_items_series_episode_latest` and `idx_media_items_parent_episode_latest`,
+/// replacing two separate `UNION` subqueries while producing identical values on both SQLite and
+/// PostgreSQL.
+fn catalog_item_upsert_sql(where_clause: &str) -> String {
+    format!(
+        "WITH target_items AS (
+             SELECT mi.id, mi.library_id, mi.item_type, mi.parent_id, mi.series_id,
+                    mi.season_number, mi.episode_number, mi.title, mi.sort_title,
+                    mi.original_title, mi.production_year, mi.rating, mi.runtime_ticks,
+                    mi.added_at, mi.removed_at, mi.merged_into_item_id, mi.has_available_source
+             FROM media_items mi
+             WHERE {where_clause}
+         ),
+         series_episode_added AS (
+             SELECT owner_series_id,
+                    MAX(added_at) AS latest_added_at,
+                    MAX(CASE WHEN merged_into_item_id IS NULL THEN added_at END)
+                        AS recent_added_at
+             FROM (
+                 SELECT child.series_id AS owner_series_id,
+                        child.added_at,
+                        child.merged_into_item_id
+                 FROM target_items t
+                 JOIN media_items child
+                   ON child.item_type = 'EPISODE'
+                  AND child.removed_at IS NULL
+                  AND child.has_available_source = 1
+                  AND child.series_id IS NOT NULL
+                  AND child.series_id = t.id
+                 WHERE t.item_type = 'SERIES'
+                 UNION ALL
+                 SELECT child.parent_id AS owner_series_id,
+                        child.added_at,
+                        child.merged_into_item_id
+                 FROM target_items t
+                 JOIN media_items child
+                   ON child.item_type = 'EPISODE'
+                  AND child.removed_at IS NULL
+                  AND child.has_available_source = 1
+                  AND child.parent_id IS NOT NULL
+                  AND child.parent_id = t.id
+                 WHERE t.item_type = 'SERIES'
+             ) AS series_episodes
+             GROUP BY owner_series_id
+         )
+         INSERT INTO catalog_items (
+             item_id, library_id, item_type, parent_id, series_id, season_number,
+             episode_number, title, sort_title, original_title, production_year,
+             rating, runtime_ticks, added_at, effective_added_at,
+             removed_at, merged_into, has_available_source,
+             poster_tag, backdrop_tag, thumb_tag, logo_tag,
+             latest_added_at, recent_added_at
+         )
+         SELECT
+             mi.id, mi.library_id, mi.item_type, mi.parent_id, mi.series_id,
+             mi.season_number, mi.episode_number, mi.title, mi.sort_title,
+             mi.original_title, mi.production_year, mi.rating, mi.runtime_ticks,
+             mi.added_at, mi.added_at, mi.removed_at,
+             mi.merged_into_item_id, mi.has_available_source,
+             (SELECT ii.id FROM item_images ii
+               WHERE ii.item_id = mi.id AND ii.image_type = 'POSTER'
+               ORDER BY ii.image_index, ii.id LIMIT 1),
+             (SELECT ii.id FROM item_images ii
+               WHERE ii.item_id = mi.id AND ii.image_type = 'FANART'
+               ORDER BY ii.image_index, ii.id LIMIT 1),
+             (SELECT ii.id FROM item_images ii
+               WHERE ii.item_id = mi.id AND ii.image_type = 'THUMB'
+               ORDER BY ii.image_index, ii.id LIMIT 1),
+             (SELECT ii.id FROM item_images ii
+               WHERE ii.item_id = mi.id AND ii.image_type = 'LOGO'
+               ORDER BY ii.image_index, ii.id LIMIT 1),
+             CASE WHEN mi.item_type = 'SERIES'
+                  THEN COALESCE(ep.latest_added_at, mi.added_at)
+                  ELSE mi.added_at END,
+             CASE WHEN mi.item_type = 'SERIES'
+                  THEN COALESCE(ep.recent_added_at, mi.added_at)
+                  ELSE mi.added_at END
+         FROM target_items mi
+         LEFT JOIN series_episode_added ep ON ep.owner_series_id = mi.id
+         WHERE true{CATALOG_ITEM_UPSERT_CONFLICT}"
+    )
+}
 
 /// Shared watermark-advance statement used by both standalone and in-transaction callers.
 const ADVANCE_CATALOG_CONSUMER_SQL: &str = "INSERT INTO catalog_consumers (name, applied_seq)
@@ -1897,5 +1906,76 @@ mod tests {
         assert_eq!(rows[4].item_id, "rm-one");
         assert_eq!(rows[4].source_relative_path.as_deref(), Some("one.mkv"));
         assert_eq!(rows[4].stream_id.as_deref(), Some("rm-st-1"));
+    }
+
+    #[tokio::test]
+    async fn single_pass_series_cte_computes_exact_latest_and_recent_added_at() {
+        let (_temp, database) = test_database().await.expect("test database");
+        sqlx::query(
+            "INSERT INTO libraries (id, name, kind, is_enabled)
+             VALUES ('series-cte-lib', 'Shows', 'SERIES', 1)",
+        )
+        .execute(database.pool())
+        .await
+        .expect("library");
+        sqlx::query(
+            "INSERT INTO media_items (
+                 id, library_id, item_type, parent_id, series_id, title, sort_title,
+                 added_at, identification_status, has_available_source, merged_into_item_id
+             ) VALUES
+                 ('cte-movie', 'series-cte-lib', 'MOVIE', NULL, NULL, 'Movie', 'movie',
+                  100, 'LOCAL_CONFIRMED', 1, NULL),
+                 ('cte-series-empty', 'series-cte-lib', 'SERIES', NULL, NULL, 'Empty Show', 'empty show',
+                  200, 'LOCAL_CONFIRMED', 0, NULL),
+                 ('cte-series-mixed', 'series-cte-lib', 'SERIES', NULL, NULL, 'Mixed Show', 'mixed show',
+                  250, 'LOCAL_CONFIRMED', 0, NULL),
+                 ('cte-season-1', 'series-cte-lib', 'SEASON', 'cte-series-mixed', 'cte-series-mixed',
+                  'Season 1', 'season 1', 260, 'LOCAL_CONFIRMED', 0, NULL),
+                 ('cte-ep-unmerged-series', 'series-cte-lib', 'EPISODE', 'cte-season-1', 'cte-series-mixed',
+                  'Ep 1', 'ep 1', 350, 'LOCAL_CONFIRMED', 1, NULL),
+                 ('cte-ep-unmerged-parent', 'series-cte-lib', 'EPISODE', 'cte-series-mixed', NULL,
+                  'Ep 2', 'ep 2', 420, 'LOCAL_CONFIRMED', 1, NULL),
+                 ('cte-ep-merged', 'series-cte-lib', 'EPISODE', 'cte-season-1', 'cte-series-mixed',
+                  'Ep Merged', 'ep merged', 500, 'LOCAL_CONFIRMED', 1, 'cte-ep-unmerged-series'),
+                 ('cte-ep-unavailable', 'series-cte-lib', 'EPISODE', 'cte-season-1', 'cte-series-mixed',
+                  'Ep Missing', 'ep missing', 900, 'LOCAL_CONFIRMED', 0, NULL),
+                 ('cte-series-only-merged', 'series-cte-lib', 'SERIES', NULL, NULL, 'Only Merged', 'only merged',
+                  300, 'LOCAL_CONFIRMED', 0, NULL),
+                 ('cte-ep-only-merged', 'series-cte-lib', 'EPISODE', 'cte-series-only-merged', 'cte-series-only-merged',
+                  'Ep Only Merged', 'ep only merged', 600, 'LOCAL_CONFIRMED', 1, 'cte-ep-unmerged-series')",
+        )
+        .execute(database.pool())
+        .await
+        .expect("series fixtures");
+
+        database
+            .upsert_catalog_items_by_ids(&[
+                "cte-movie".to_owned(),
+                "cte-series-empty".to_owned(),
+                "cte-series-mixed".to_owned(),
+                "cte-series-only-merged".to_owned(),
+            ])
+            .await
+            .expect("upsert catalog items");
+
+        let rows: Vec<(String, i64, i64)> = sqlx::query_as(
+            "SELECT item_id, latest_added_at, recent_added_at
+             FROM catalog_items
+             WHERE item_id IN ('cte-movie', 'cte-series-empty', 'cte-series-mixed', 'cte-series-only-merged')
+             ORDER BY item_id",
+        )
+        .fetch_all(database.pool())
+        .await
+        .expect("query catalog items");
+
+        assert_eq!(
+            rows,
+            vec![
+                ("cte-movie".to_owned(), 100, 100),
+                ("cte-series-empty".to_owned(), 200, 200),
+                ("cte-series-mixed".to_owned(), 500, 420),
+                ("cte-series-only-merged".to_owned(), 600, 300),
+            ]
+        );
     }
 }

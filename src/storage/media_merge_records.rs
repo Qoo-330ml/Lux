@@ -194,6 +194,21 @@ struct IdentityGroupSourcePathRow {
     relative_path: String,
 }
 
+/// Cheap per-library fingerprint of identity-merge-relevant columns across enabled user libraries.
+#[derive(Debug, sqlx::FromRow)]
+struct LibraryIdentityWatermarkRow {
+    library_id: String,
+    active_root_count: i64,
+    max_updated_at: i64,
+    updated_at_sum: i64,
+    provider_present_count: i64,
+    provider_len_sum: i64,
+    titled_year_sum: i64,
+    distinct_title_count: i64,
+    distinct_provider_json_count: i64,
+    suppression_count: i64,
+}
+
 impl Database {
     /// Records one merge record per merged root in a single pass: records, the hierarchy fields a
     /// merge is about to change, and the media sources it is about to move.
@@ -591,12 +606,121 @@ impl Database {
         })
     }
 
+    /// Returns a compact per-library fingerprint over `MOVIE`/`SERIES` identity columns and
+    /// `merge_suppressions` so `IdentityMergeWorker` skips expensive `GROUP BY` scans for
+    /// libraries whose mergeable root items did not change.
+    pub(crate) async fn list_library_identity_watermarks(
+        &self,
+        library_ids: Option<&[String]>,
+    ) -> Result<HashMap<String, [i64; 9]>, StorageError> {
+        let (library_filter, ids_to_bind): (String, &[String]) = match library_ids {
+            Some([]) => return Ok(HashMap::new()),
+            Some(ids) => (format!("AND id IN ({})", sql_placeholders(ids.len())), ids),
+            None => (String::new(), &[]),
+        };
+        let sql = format!(
+            "WITH target_libraries AS (
+                 SELECT id
+                 FROM libraries
+                 WHERE is_enabled = 1
+                   AND system_kind IS NULL
+                   {library_filter}
+             ),
+             items AS (
+                 SELECT mi.library_id,
+                        COUNT(*) AS active_root_count,
+                        MAX(mi.updated_at) AS max_updated_at,
+                        SUM(mi.updated_at) AS updated_at_sum,
+                        SUM(CASE WHEN mi.provider_ids_json IS NOT NULL THEN 1 ELSE 0 END)
+                            AS provider_present_count,
+                        SUM(COALESCE(length(mi.provider_ids_json), 0)) AS provider_len_sum,
+                        SUM(COALESCE(mi.production_year, 0)) AS titled_year_sum,
+                        COUNT(DISTINCT mi.sort_title) AS distinct_title_count,
+                        COUNT(DISTINCT mi.provider_ids_json) AS distinct_provider_json_count
+                 FROM target_libraries tl
+                 JOIN media_items mi ON mi.library_id = tl.id
+                 WHERE mi.item_type IN ('MOVIE', 'SERIES')
+                   AND mi.removed_at IS NULL
+                   AND mi.merged_into_item_id IS NULL
+                 GROUP BY mi.library_id
+             ),
+             suppressions AS (
+                 SELECT ms.library_id,
+                        COUNT(*) AS suppression_count
+                 FROM target_libraries tl
+                 JOIN merge_suppressions ms ON ms.library_id = tl.id
+                 GROUP BY ms.library_id
+             )
+             SELECT tl.id AS library_id,
+                    CAST(COALESCE(items.active_root_count, 0) AS BIGINT) AS active_root_count,
+                    CAST(COALESCE(items.max_updated_at, 0) AS BIGINT) AS max_updated_at,
+                    CAST(COALESCE(items.updated_at_sum, 0) AS BIGINT) AS updated_at_sum,
+                    CAST(COALESCE(items.provider_present_count, 0) AS BIGINT)
+                        AS provider_present_count,
+                    CAST(COALESCE(items.provider_len_sum, 0) AS BIGINT) AS provider_len_sum,
+                    CAST(COALESCE(items.titled_year_sum, 0) AS BIGINT) AS titled_year_sum,
+                    CAST(COALESCE(items.distinct_title_count, 0) AS BIGINT)
+                        AS distinct_title_count,
+                    CAST(COALESCE(items.distinct_provider_json_count, 0) AS BIGINT)
+                        AS distinct_provider_json_count,
+                    CAST(COALESCE(suppressions.suppression_count, 0) AS BIGINT)
+                        AS suppression_count
+             FROM target_libraries tl
+             LEFT JOIN items ON items.library_id = tl.id
+             LEFT JOIN suppressions ON suppressions.library_id = tl.id
+             ORDER BY tl.id"
+        );
+        let mut query = if ids_to_bind.is_empty() {
+            self.query_as::<LibraryIdentityWatermarkRow>(sqlx::AssertSqlSafe(sql))
+        } else {
+            self.query_as_dynamic::<LibraryIdentityWatermarkRow>(sqlx::AssertSqlSafe(sql))
+        };
+        for library_id in ids_to_bind {
+            query = query.bind(library_id);
+        }
+        let rows = query.fetch_all(&self.pool).await.map_err(self.sqlx_err())?;
+        Ok(rows
+            .into_iter()
+            .map(|row| {
+                (
+                    row.library_id,
+                    [
+                        row.active_root_count,
+                        row.max_updated_at,
+                        row.updated_at_sum,
+                        row.provider_present_count,
+                        row.provider_len_sum,
+                        row.titled_year_sum,
+                        row.distinct_title_count,
+                        row.distinct_provider_json_count,
+                        row.suppression_count,
+                    ],
+                )
+            })
+            .collect())
+    }
+
     pub(crate) async fn list_provider_identity_merge_keys(
         &self,
         after: Option<(&str, &str, &str, &str)>,
         limit: i64,
     ) -> Result<Vec<StoredIdentityMergeCandidateKey>, StorageError> {
+        self.list_provider_identity_merge_keys_for_library(None, after, limit)
+            .await
+    }
+
+    pub(crate) async fn list_provider_identity_merge_keys_for_library(
+        &self,
+        library_id: Option<&str>,
+        after: Option<(&str, &str, &str, &str)>,
+        limit: i64,
+    ) -> Result<Vec<StoredIdentityMergeCandidateKey>, StorageError> {
         let limit = limit.clamp(1, MAX_IDENTITY_MERGE_KEY_PAGE_SIZE);
+        let library_condition = if library_id.is_some() {
+            "AND mi.library_id = ?"
+        } else {
+            ""
+        };
         let condition = if after.is_some() {
             "AND (mi.library_id, mi.item_type, provider.provider, provider.provider_id)
                  > (?, ?, ?, ?)"
@@ -616,6 +740,7 @@ impl Database {
                -- Local sidecar NFOs frequently carry stale IMDb/TVDB IDs from another film.
                -- Only TMDb, which Lux resolves itself, may prove two items are the same title.
                AND provider.provider = 'tmdb'
+               {library_condition}
                AND NOT EXISTS (
                    SELECT 1 FROM merge_suppressions suppression
                    WHERE suppression.library_id = mi.library_id
@@ -629,6 +754,9 @@ impl Database {
              ORDER BY mi.library_id, mi.item_type, provider.provider, provider.provider_id
              LIMIT ?"
         )));
+        if let Some(library_id) = library_id {
+            query = query.bind(library_id);
+        }
         if let Some((library_id, item_type, provider, provider_id)) = after {
             query = query
                 .bind(library_id)
@@ -653,7 +781,22 @@ impl Database {
         after: Option<(&str, &str, &str, i64)>,
         limit: i64,
     ) -> Result<Vec<StoredIdentityMergeCandidateKey>, StorageError> {
+        self.list_title_identity_merge_keys_for_library(None, after, limit)
+            .await
+    }
+
+    pub(crate) async fn list_title_identity_merge_keys_for_library(
+        &self,
+        library_id: Option<&str>,
+        after: Option<(&str, &str, &str, i64)>,
+        limit: i64,
+    ) -> Result<Vec<StoredIdentityMergeCandidateKey>, StorageError> {
         let limit = limit.clamp(1, MAX_IDENTITY_MERGE_KEY_PAGE_SIZE);
+        let library_condition = if library_id.is_some() {
+            "AND mi.library_id = ?"
+        } else {
+            ""
+        };
         let condition = if after.is_some() {
             "AND (mi.library_id, mi.item_type, mi.sort_title, mi.production_year) > (?, ?, ?, ?)"
         } else {
@@ -668,6 +811,7 @@ impl Database {
                AND mi.merged_into_item_id IS NULL
                AND mi.removed_at IS NULL
                AND mi.production_year IS NOT NULL
+               {library_condition}
                {condition}
                AND NOT EXISTS (
                    SELECT 1 FROM media_item_provider_ids provider
@@ -685,6 +829,9 @@ impl Database {
              ORDER BY mi.library_id, mi.item_type, mi.sort_title, mi.production_year
              LIMIT ?"
         )));
+        if let Some(library_id) = library_id {
+            query = query.bind(library_id);
+        }
         if let Some((library_id, item_type, sort_title, production_year)) = after {
             query = query
                 .bind(library_id)

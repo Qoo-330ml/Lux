@@ -94,12 +94,15 @@ pub(crate) fn spawn_startup_catalog_read_model(database: Database) {
             let started = std::time::Instant::now();
             let resume_after = database.catalog_items_max_item_id().await.unwrap_or(None);
             match rebuild_catalog_read_model_from(&database, 1_000, resume_after).await {
-                Ok(report) => tracing::info!(
-                    items = report.items,
-                    checksum = %report.content_sha256,
-                    elapsed_ms = started.elapsed().as_millis(),
-                    "catalog read model rebuilt"
-                ),
+                Ok(report) => {
+                    database.outbox_signals().notify_catalog_items();
+                    tracing::info!(
+                        items = report.items,
+                        checksum = %report.content_sha256,
+                        elapsed_ms = started.elapsed().as_millis(),
+                        "catalog read model rebuilt"
+                    );
+                }
                 Err(error) => tracing::warn!(%error, "catalog read model rebuild failed"),
             }
         }
@@ -145,11 +148,17 @@ pub(crate) fn spawn_startup_user_series_next(database: Database) {
 
 /// How many queued events one consumer pass applies.
 const SEARCH_REINDEX_BATCH: i64 = 500;
-/// Applied queue rows are reclaimed in bounded batches on the same pass.
-const SEARCH_REINDEX_TRIM_BATCH: i64 = 2_000;
+/// Applied queue rows are reclaimed in bounded batches amortized across consecutive drain steps.
+const SEARCH_REINDEX_TRIM_BATCH: i64 = 4_000;
 
 const CATALOG_ITEMS_INCREMENTAL_BATCH: i64 = 500;
-const CATALOG_ITEMS_TRIM_BATCH: i64 = 2_000;
+const CATALOG_ITEMS_TRIM_BATCH: i64 = 4_000;
+/// Reclaim applied outbox rows once per this many consecutive full batches (and whenever the queue
+/// drains), avoiding a second WAL fsync on every 500-row step while keeping backlogs bounded.
+const OUTBOX_TRIM_EVERY_N_BATCHES: usize = 8;
+/// Minimum applied search items in one drain session before triggering a bounded SQLite FTS5 merge
+/// when no individual batch already crossed the per-batch threshold.
+const SEARCH_REINDEX_FTS_MERGE_THRESHOLD: usize = 64;
 /// Rows of the retired shared search stream still sitting in `catalog_outbox` are deleted in bounded
 /// batches, a few batches per pass, until none are left.
 const LEGACY_SEARCH_PURGE_BATCH: i64 = 2_000;
@@ -158,10 +167,10 @@ const LEGACY_SEARCH_PURGE_BATCHES_PER_PASS: usize = 10;
 /// How long an idle outbox consumer sleeps before it checks the queue on its own.
 ///
 /// Every in-process write signals the consumer on commit (see `storage::OutboxSignals`), so this
-/// timer is not the freshness path: it only covers writes this process cannot observe, such as a
-/// second process sharing the database or a database restored from a backup file. Ten seconds keeps
-/// that gap bounded without waking the process while it is idle.
-const OUTBOX_IDLE_FALLBACK: Duration = Duration::from_secs(10);
+/// timer is not the freshness path: on SQLite single-process deployments it only acts as a slow
+/// safety net (5 minutes), while PostgreSQL keeps a 10-second fallback for cross-process writes.
+const OUTBOX_IDLE_FALLBACK_SQLITE: Duration = Duration::from_secs(300);
+const OUTBOX_IDLE_FALLBACK_POSTGRES: Duration = Duration::from_secs(10);
 
 /// How long a consumer waits after a step failed before trying again.
 ///
@@ -181,7 +190,12 @@ pub(crate) struct CatalogOutboxWorkers {
 
 impl CatalogOutboxWorkers {
     pub(crate) fn start(database: Database) -> Self {
-        Self::start_with_fallback(database, OUTBOX_IDLE_FALLBACK)
+        let fallback = if database.is_postgres() {
+            OUTBOX_IDLE_FALLBACK_POSTGRES
+        } else {
+            OUTBOX_IDLE_FALLBACK_SQLITE
+        };
+        Self::start_with_fallback(database, fallback)
     }
 
     fn start_with_fallback(database: Database, fallback: Duration) -> Self {
@@ -224,6 +238,9 @@ async fn run_catalog_items_incremental_worker(
 ) {
     let signals = database.outbox_signals();
     let mut legacy_search_purged = false;
+    // Latched once the full rebuild watermark is observed so idle wakeups do not re-query
+    // `catalog_consumers` for the rebuild state on every pass.
+    let mut rebuild_complete = false;
     loop {
         if *shutdown.borrow() {
             return;
@@ -241,24 +258,53 @@ async fn run_catalog_items_incremental_worker(
         }
         // Only trust derived rows once the full rebuild watermark exists: the consumer must never
         // mix incremental rows into a half-built table.
-        let rebuilt = match database.catalog_consumer(&catalog_items_consumer()).await {
-            Ok(state) => state.is_some(),
-            Err(error) => {
-                tracing::warn!(%error, "catalog read model watermark read failed");
-                failed = true;
-                false
+        if !rebuild_complete {
+            match database.catalog_consumer(&catalog_items_consumer()).await {
+                Ok(Some(_)) => rebuild_complete = true,
+                Ok(None) => {}
+                Err(error) => {
+                    tracing::warn!(%error, "catalog read model watermark read failed");
+                    failed = true;
+                }
             }
-        };
-        if rebuilt {
+        }
+        if rebuild_complete {
+            let mut batches_since_trim: usize = 0;
+            let mut pending_trim = false;
             loop {
                 if *shutdown.borrow() {
+                    if pending_trim {
+                        trim_applied(
+                            &database,
+                            CATALOG_ITEMS_INCREMENTAL_CONSUMER,
+                            CATALOG_OUTBOX,
+                            CATALOG_ITEMS_TRIM_BATCH,
+                        )
+                        .await;
+                    }
                     return;
                 }
-                match catalog_items_step(&database).await {
+                match database
+                    .drain_catalog_items_incremental(CATALOG_ITEMS_INCREMENTAL_BATCH)
+                    .await
+                {
                     Ok(0) => break,
                     Ok(items) => {
                         worked = true;
+                        pending_trim = true;
+                        batches_since_trim += 1;
                         tracing::debug!(items, "catalog read model applied");
+                        if batches_since_trim >= OUTBOX_TRIM_EVERY_N_BATCHES {
+                            trim_applied(
+                                &database,
+                                CATALOG_ITEMS_INCREMENTAL_CONSUMER,
+                                CATALOG_OUTBOX,
+                                CATALOG_ITEMS_TRIM_BATCH,
+                            )
+                            .await;
+                            batches_since_trim = 0;
+                            pending_trim = false;
+                        }
                     }
                     Err(error) => {
                         tracing::warn!(%error, "catalog read model incremental apply failed");
@@ -272,6 +318,15 @@ async fn run_catalog_items_incremental_worker(
                         break;
                     }
                 }
+            }
+            if pending_trim {
+                trim_applied(
+                    &database,
+                    CATALOG_ITEMS_INCREMENTAL_CONSUMER,
+                    CATALOG_OUTBOX,
+                    CATALOG_ITEMS_TRIM_BATCH,
+                )
+                .await;
             }
         }
         if worked {
@@ -309,15 +364,43 @@ async fn run_search_reindex_worker(
         }
         let mut worked = false;
         let mut failed = false;
+        let mut batches_since_trim: usize = 0;
+        let mut pending_trim = false;
+        let mut drained_items_in_pass: usize = 0;
+        let mut max_batch_items: usize = 0;
         loop {
             if *shutdown.borrow() {
+                if pending_trim {
+                    trim_applied(
+                        &database,
+                        SEARCH_REINDEX_CONSUMER,
+                        SEARCH_OUTBOX,
+                        SEARCH_REINDEX_TRIM_BATCH,
+                    )
+                    .await;
+                }
                 return;
             }
-            match search_reindex_step(&database).await {
+            match database.drain_search_reindex(SEARCH_REINDEX_BATCH).await {
                 Ok(0) => break,
                 Ok(items) => {
                     worked = true;
+                    pending_trim = true;
+                    batches_since_trim += 1;
+                    drained_items_in_pass = drained_items_in_pass.saturating_add(items);
+                    max_batch_items = max_batch_items.max(items);
                     tracing::debug!(items, "search reindex applied");
+                    if batches_since_trim >= OUTBOX_TRIM_EVERY_N_BATCHES {
+                        trim_applied(
+                            &database,
+                            SEARCH_REINDEX_CONSUMER,
+                            SEARCH_OUTBOX,
+                            SEARCH_REINDEX_TRIM_BATCH,
+                        )
+                        .await;
+                        batches_since_trim = 0;
+                        pending_trim = false;
+                    }
                 }
                 Err(error) => {
                     tracing::warn!(%error, "search reindex failed");
@@ -328,6 +411,22 @@ async fn run_search_reindex_worker(
                     break;
                 }
             }
+        }
+        if pending_trim {
+            trim_applied(
+                &database,
+                SEARCH_REINDEX_CONSUMER,
+                SEARCH_OUTBOX,
+                SEARCH_REINDEX_TRIM_BATCH,
+            )
+            .await;
+        }
+        // Individual batches >= 64 writes already run the bounded FTS5 merge inside
+        // `drain_search_reindex`; also trigger one if several smaller batches accumulated >= 64.
+        if drained_items_in_pass >= SEARCH_REINDEX_FTS_MERGE_THRESHOLD
+            && max_batch_items < SEARCH_REINDEX_FTS_MERGE_THRESHOLD
+        {
+            database.merge_sqlite_search_index_bounded().await;
         }
         if worked {
             continue;
@@ -351,9 +450,9 @@ async fn run_search_reindex_worker(
 
 /// One bounded unit of catalog consumer work: apply a batch, then reclaim the rows it applied.
 ///
-/// The trim runs on every step instead of only once the queue is empty. A consumer that is
-/// permanently behind never sees an empty queue, so tying the trim to "drained" meant a backlog
-/// could only ever grow.
+/// The background workers amortize trimming across consecutive batches; this helper keeps one-step
+/// unit coverage of backlog trimming.
+#[cfg(test)]
 pub(crate) async fn catalog_items_step(database: &Database) -> Result<usize, StorageError> {
     let items = database
         .drain_catalog_items_incremental(CATALOG_ITEMS_INCREMENTAL_BATCH)
@@ -369,6 +468,7 @@ pub(crate) async fn catalog_items_step(database: &Database) -> Result<usize, Sto
 }
 
 /// One bounded unit of search consumer work; see [`catalog_items_step`].
+#[cfg(test)]
 pub(crate) async fn search_reindex_step(database: &Database) -> Result<usize, StorageError> {
     let items = database.drain_search_reindex(SEARCH_REINDEX_BATCH).await?;
     trim_applied(

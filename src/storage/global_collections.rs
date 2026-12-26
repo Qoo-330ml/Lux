@@ -1,7 +1,8 @@
 use super::catalog::user_library_access_filter;
 use super::*;
 use crate::storage::{
-    GlobalCollectionSourcePreference, global_collection_title_fallback,
+    GlobalCollectionSourcePreference, GlobalMovieCollectionReference,
+    StoredMovieNfoCollectionReferenceReconciliation, global_collection_title_fallback,
     global_collection_title_is_placeholder, sql_helpers::DEFAULT_SQL_IN_CHUNK_SIZE,
 };
 
@@ -60,6 +61,17 @@ struct ExistingWorkMediaItem {
     identification_status: String,
     has_available_source: i64,
     removed_at: Option<i64>,
+}
+
+#[derive(Debug, sqlx::FromRow)]
+struct PendingNfoReconciliationSnapshotRow {
+    item_id: String,
+    provider_ids_json: Option<String>,
+    metadata_scraper_id: Option<String>,
+    library_scraper_id: Option<String>,
+    production_year: Option<i64>,
+    nfo_metadata_json: Option<String>,
+    current_reference_key: Option<String>,
 }
 
 #[derive(Debug, sqlx::FromRow)]
@@ -700,6 +712,134 @@ impl Database {
         Ok(result.rows_affected() > 0)
     }
 
+    /// Commits up to one batch of pending movie NFO collection reference reconciliations inside a
+    /// single write transaction, validating each candidate's current snapshot under lock before
+    /// updating `media_items.nfo_collection_reference_key` and `collection_item_references`.
+    ///
+    /// Returns how many candidates were committed. Signals only the global collection sync worker
+    /// when at least one collection reference row was written.
+    pub(crate) async fn commit_movie_nfo_collection_reference_reconciliations_batch(
+        &self,
+        items: &[(
+            &StoredMovieNfoCollectionReferenceReconciliation,
+            Option<&GlobalMovieCollectionReference>,
+            &str,
+        )],
+    ) -> Result<usize, StorageError> {
+        if items.is_empty() {
+            return Ok(0);
+        }
+        let _write_guard = self
+            .acquire_metadata_write_lock_without_outbox_signal("nfo_collection_reconcile_batch")
+            .await;
+        let mut transaction = self.begin_metadata_write_transaction().await?;
+
+        let mut item_ids: Vec<String> = items
+            .iter()
+            .map(|(candidate, _, _)| candidate.item_id.clone())
+            .collect();
+        item_ids.sort_unstable();
+        item_ids.dedup();
+
+        let lock_clause = self.for_update_of_clause("item");
+        let snapshot_rows: Vec<PendingNfoReconciliationSnapshotRow> = self
+            .fetch_all_by_chunked_ids_in_transaction(
+                &mut transaction,
+                &item_ids,
+                DEFAULT_SQL_IN_CHUNK_SIZE,
+                &[],
+                |placeholders| {
+                    format!(
+                        "SELECT item.id AS item_id,
+                                item.provider_ids_json AS provider_ids_json,
+                                item.metadata_scraper_id AS metadata_scraper_id,
+                                library.scraper_id AS library_scraper_id,
+                                item.production_year AS production_year,
+                                cache.json AS nfo_metadata_json,
+                                item.nfo_collection_reference_key AS current_reference_key
+                         FROM media_items item
+                         JOIN libraries library ON library.id = item.library_id
+                         LEFT JOIN media_item_nfo_cache cache ON cache.item_id = item.id
+                         WHERE item.id IN ({placeholders})
+                           AND item.item_type = 'MOVIE'
+                           AND item.removed_at IS NULL
+                         ORDER BY item.id{lock_clause}"
+                    )
+                },
+            )
+            .await?;
+
+        let mut snapshots: HashMap<String, PendingNfoReconciliationSnapshotRow> =
+            HashMap::with_capacity(snapshot_rows.len());
+        for row in snapshot_rows {
+            snapshots.insert(row.item_id.clone(), row);
+        }
+
+        let mut matched: Vec<(&str, Option<&GlobalMovieCollectionReference>, &str)> = Vec::new();
+        for &(candidate, reference, reference_key) in items {
+            let Some(current) = snapshots.remove(&candidate.item_id) else {
+                continue;
+            };
+            if current.current_reference_key.is_some()
+                || current.provider_ids_json != candidate.provider_ids_json
+                || current.metadata_scraper_id != candidate.metadata_scraper_id
+                || current.library_scraper_id != candidate.library_scraper_id
+                || current.production_year != candidate.production_year
+                || current.nfo_metadata_json.as_deref()
+                    != Some(candidate.nfo_metadata_json.as_str())
+            {
+                continue;
+            }
+            matched.push((candidate.item_id.as_str(), reference, reference_key));
+        }
+
+        if matched.is_empty() {
+            transaction.commit().await.map_err(self.sqlx_err())?;
+            return Ok(0);
+        }
+
+        for chunk in matched.chunks(GLOBAL_COLLECTION_SYNC_CHUNK_SIZE) {
+            let values = std::iter::repeat_n("(CAST(? AS TEXT), CAST(? AS TEXT))", chunk.len())
+                .collect::<Vec<_>>()
+                .join(", ");
+            let mut mark_query = self.query_dynamic(sqlx::AssertSqlSafe(format!(
+                "WITH incoming(id, reference_key) AS (VALUES {values})
+                 UPDATE media_items
+                 SET nfo_collection_reference_key = incoming.reference_key
+                 FROM incoming
+                 WHERE media_items.id = incoming.id
+                   AND media_items.nfo_collection_reference_key IS NULL"
+            )));
+            for &(item_id, _, reference_key) in chunk {
+                mark_query = mark_query.bind(item_id).bind(reference_key);
+            }
+            mark_query
+                .execute(&mut *transaction)
+                .await
+                .map_err(self.sqlx_err())?;
+        }
+
+        let mut wrote_reference = false;
+        for &(item_id, reference, _) in &matched {
+            if let Some(reference) = reference {
+                self.replace_global_movie_collection_reference_in_transaction(
+                    &mut transaction,
+                    item_id,
+                    Some(reference),
+                    None,
+                )
+                .await?;
+                wrote_reference = true;
+            }
+        }
+
+        transaction.commit().await.map_err(self.sqlx_err())?;
+        if wrote_reference {
+            self.outbox_signals.notify_collections();
+        }
+        Ok(matched.len())
+    }
+
     /// Rebuild one global collection and its logical movie works in one transaction.
     /// The outbox generation lock prevents a concurrent reference change from being lost.
     pub(crate) async fn sync_global_collection(
@@ -708,7 +848,9 @@ impl Database {
         collection_provider_id: &str,
         expected_generation: i64,
     ) -> Result<bool, StorageError> {
-        let _write_guard = self.acquire_metadata_write_lock().await;
+        let _write_guard = self
+            .acquire_metadata_write_lock_without_outbox_signal("sync_global_collection")
+            .await;
         // One transaction on purpose: a collection's membership and references become visible
         // together. Batching the rows would expose half-synced collections and transient orphan
         // references to readers while the worker is running.
@@ -730,9 +872,10 @@ impl Database {
             return Ok(false);
         }
 
-        let old_work_keys = self
-            .query_as::<(String, String)>(
-                "SELECT movie_provider, movie_provider_id
+        let mut any_changed = false;
+        let old_work_ref_rows = self
+            .query_as::<(String, String, i64)>(
+                "SELECT movie_provider, movie_provider_id, sort_order
                  FROM global_collection_work_references
                  WHERE collection_provider = ? AND collection_provider_id = ?",
             )
@@ -741,6 +884,10 @@ impl Database {
             .fetch_all(&mut *transaction)
             .await
             .map_err(self.sqlx_err())?;
+        let old_work_refs: BTreeMap<(String, String), i64> = old_work_ref_rows
+            .into_iter()
+            .map(|(provider, provider_id, sort_order)| ((provider, provider_id), sort_order))
+            .collect();
         let reference_rows = self
             .query_as::<(
                 String,
@@ -793,47 +940,89 @@ impl Database {
                 });
         }
 
-        self.query(
-            "DELETE FROM global_collection_work_references
-             WHERE collection_provider = ? AND collection_provider_id = ?",
-        )
-        .bind(collection_provider)
-        .bind(collection_provider_id)
-        .execute(&mut *transaction)
-        .await
-        .map_err(self.sqlx_err())?;
+        let new_work_refs: BTreeMap<(String, String), i64> = members
+            .iter()
+            .map(|(key, member)| {
+                (
+                    key.clone(),
+                    member
+                        .sort_order
+                        .unwrap_or(member.production_year.unwrap_or(0)),
+                )
+            })
+            .collect();
 
-        let member_list: Vec<&GlobalCollectionSyncMember> = members.values().collect();
-        for chunk in member_list.chunks(GLOBAL_COLLECTION_SYNC_CHUNK_SIZE) {
-            let values = std::iter::repeat_n("(?, ?, ?, ?, ?)", chunk.len())
-                .collect::<Vec<_>>()
-                .join(", ");
-            let mut insert = self.query_dynamic(sqlx::AssertSqlSafe(format!(
-                "INSERT INTO global_collection_work_references (
-                     collection_provider, collection_provider_id,
-                     movie_provider, movie_provider_id, sort_order
-                 ) VALUES {values}
-                 ON CONFLICT DO NOTHING"
-            )));
-            for member in chunk {
-                insert = insert
+        if old_work_refs != new_work_refs {
+            let stale_work_refs: Vec<(&str, &str)> = old_work_refs
+                .keys()
+                .filter(|key| !new_work_refs.contains_key(*key))
+                .map(|(provider, provider_id)| (provider.as_str(), provider_id.as_str()))
+                .collect();
+            for chunk in stale_work_refs.chunks(GLOBAL_COLLECTION_SYNC_CHUNK_SIZE) {
+                let values = std::iter::repeat_n("(CAST(? AS TEXT), CAST(? AS TEXT))", chunk.len())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let mut delete = self.query_dynamic(sqlx::AssertSqlSafe(format!(
+                    "WITH stale(movie_provider, movie_provider_id) AS (VALUES {values})
+                     DELETE FROM global_collection_work_references
+                     WHERE collection_provider = ?
+                       AND collection_provider_id = ?
+                       AND EXISTS (
+                           SELECT 1 FROM stale
+                           WHERE stale.movie_provider = global_collection_work_references.movie_provider
+                             AND stale.movie_provider_id = global_collection_work_references.movie_provider_id
+                       )"
+                )));
+                for &(movie_provider, movie_provider_id) in chunk {
+                    delete = delete.bind(movie_provider).bind(movie_provider_id);
+                }
+                delete
                     .bind(collection_provider)
                     .bind(collection_provider_id)
-                    .bind(&member.movie_provider)
-                    .bind(&member.movie_provider_id)
-                    .bind(
-                        member
-                            .sort_order
-                            .unwrap_or(member.production_year.unwrap_or(0)),
-                    );
+                    .execute(&mut *transaction)
+                    .await
+                    .map_err(self.sqlx_err())?;
             }
-            insert
-                .execute(&mut *transaction)
-                .await
-                .map_err(self.sqlx_err())?;
+
+            let upsert_work_refs: Vec<(&str, &str, i64)> = new_work_refs
+                .iter()
+                .filter(|(key, sort_order)| old_work_refs.get(*key) != Some(*sort_order))
+                .map(|((provider, provider_id), sort_order)| {
+                    (provider.as_str(), provider_id.as_str(), *sort_order)
+                })
+                .collect();
+            for chunk in upsert_work_refs.chunks(GLOBAL_COLLECTION_SYNC_CHUNK_SIZE) {
+                let values = std::iter::repeat_n("(?, ?, ?, ?, ?)", chunk.len())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let mut insert = self.query_dynamic(sqlx::AssertSqlSafe(format!(
+                    "INSERT INTO global_collection_work_references (
+                         collection_provider, collection_provider_id,
+                         movie_provider, movie_provider_id, sort_order
+                     ) VALUES {values}
+                     ON CONFLICT (
+                         collection_provider, collection_provider_id,
+                         movie_provider, movie_provider_id
+                     ) DO UPDATE SET
+                         sort_order = excluded.sort_order
+                     WHERE global_collection_work_references.sort_order <> excluded.sort_order"
+                )));
+                for &(movie_provider, movie_provider_id, sort_order) in chunk {
+                    insert = insert
+                        .bind(collection_provider)
+                        .bind(collection_provider_id)
+                        .bind(movie_provider)
+                        .bind(movie_provider_id)
+                        .bind(sort_order);
+                }
+                insert
+                    .execute(&mut *transaction)
+                    .await
+                    .map_err(self.sqlx_err())?;
+            }
         }
 
-        let mut affected_work_keys = old_work_keys;
+        let mut affected_work_keys: Vec<(String, String)> = old_work_refs.into_keys().collect();
         affected_work_keys.extend(members.keys().cloned());
         affected_work_keys.sort();
         affected_work_keys.dedup();
@@ -881,19 +1070,32 @@ impl Database {
             }
         }
 
-        self.execute_by_chunked_ids_in_transaction(
-            &mut transaction,
-            &existing_movie_work_ids,
-            DEFAULT_SQL_IN_CHUNK_SIZE,
-            &[],
-            &[],
-            |placeholders| {
-                format!(
-                    "DELETE FROM collection_work_sources WHERE work_item_id IN ({placeholders})"
+        // Read existing `collection_work_sources` so unchanged mappings are left untouched
+        // (avoiding redundant writes and preserving `user_collection_source_preferences` FK rows).
+        let existing_work_source_rows: Vec<(String, String, i64)> =
+            if existing_movie_work_ids.is_empty() {
+                Vec::new()
+            } else {
+                self.fetch_all_by_chunked_ids_in_transaction(
+                    &mut transaction,
+                    &existing_movie_work_ids,
+                    DEFAULT_SQL_IN_CHUNK_SIZE,
+                    &[],
+                    |placeholders| {
+                        format!(
+                            "SELECT work_item_id, source_item_id, sort_order
+                         FROM collection_work_sources
+                         WHERE work_item_id IN ({placeholders})"
+                        )
+                    },
                 )
-            },
-        )
-        .await?;
+                .await?
+            };
+        let mut existing_work_sources: HashMap<String, (String, i64)> =
+            HashMap::with_capacity(existing_work_source_rows.len());
+        for (work_item_id, source_item_id, sort_order) in existing_work_source_rows {
+            existing_work_sources.insert(source_item_id, (work_item_id, sort_order));
+        }
 
         let mut sources_by_work_key: BTreeMap<(String, String), Vec<_>> = BTreeMap::new();
         for chunk in affected_work_keys.chunks(GLOBAL_COLLECTION_SYNC_CHUNK_SIZE) {
@@ -1025,26 +1227,32 @@ impl Database {
         }
 
         // Deactivate works that no longer have any active source references.
-        self.execute_by_chunked_ids_in_transaction(
-            &mut transaction,
-            &work_ids_to_deactivate,
-            DEFAULT_SQL_IN_CHUNK_SIZE,
-            &[],
-            &[],
-            |placeholders| {
-                format!(
-                    "UPDATE media_items
-                     SET has_available_source = 0,
-                         removed_at = COALESCE(removed_at, unixepoch()),
-                         updated_at = unixepoch()
-                     WHERE id IN ({placeholders})
-                       AND (has_available_source <> 0 OR removed_at IS NULL)"
-                )
-            },
-        )
-        .await?;
+        if !work_ids_to_deactivate.is_empty() {
+            any_changed = true;
+            self.execute_by_chunked_ids_in_transaction(
+                &mut transaction,
+                &work_ids_to_deactivate,
+                DEFAULT_SQL_IN_CHUNK_SIZE,
+                &[],
+                &[],
+                |placeholders| {
+                    format!(
+                        "UPDATE media_items
+                         SET has_available_source = 0,
+                             removed_at = COALESCE(removed_at, unixepoch()),
+                             updated_at = unixepoch()
+                         WHERE id IN ({placeholders})
+                           AND (has_available_source <> 0 OR removed_at IS NULL)"
+                    )
+                },
+            )
+            .await?;
+        }
 
         // Insert new generated work media items before linking `collection_work_items`.
+        if !work_items_to_insert.is_empty() {
+            any_changed = true;
+        }
         for chunk in work_items_to_insert.chunks(GLOBAL_COLLECTION_SYNC_CHUNK_SIZE) {
             let values = std::iter::repeat_n(
                 "(?, ?, 'MOVIE', ?, ?, ?, 'LOCAL_CONFIRMED', ?, 1)",
@@ -1074,6 +1282,9 @@ impl Database {
         }
 
         // Update only existing work media items whose derived fields actually changed.
+        if !work_items_to_update.is_empty() {
+            any_changed = true;
+        }
         for chunk in work_items_to_update.chunks(GLOBAL_COLLECTION_SYNC_CHUNK_SIZE) {
             let values = std::iter::repeat_n(
                 "(CAST(? AS TEXT), CAST(? AS TEXT), CAST(? AS TEXT), CAST(? AS TEXT))",
@@ -1132,14 +1343,67 @@ impl Database {
                     .bind(link.movie_provider)
                     .bind(link.movie_provider_id);
             }
-            upsert
+            let result = upsert
                 .execute(&mut *transaction)
                 .await
                 .map_err(self.sqlx_err())?;
+            if result.rows_affected() > 0 {
+                any_changed = true;
+            }
         }
 
-        // Upsert active work-to-source mappings.
-        for chunk in work_sources_to_upsert.chunks(GLOBAL_COLLECTION_SYNC_CHUNK_SIZE) {
+        // Diff `collection_work_sources`: only delete removed or reassigned sources and only
+        // upsert new or modified rows so unchanged mappings incur zero writes.
+        let desired_work_sources: HashMap<&str, (&str, i64)> = work_sources_to_upsert
+            .iter()
+            .map(|source| {
+                (
+                    source.source_item_id,
+                    (source.work_item_id.as_str(), source.sort_order),
+                )
+            })
+            .collect();
+        let stale_source_item_ids: Vec<String> =
+            existing_work_sources
+                .iter()
+                .filter(|(source_id, (existing_work_id, _))| {
+                    desired_work_sources.get(source_id.as_str()).is_none_or(
+                        |&(desired_work_id, _)| desired_work_id != existing_work_id.as_str(),
+                    )
+                })
+                .map(|(source_id, _)| source_id.clone())
+                .collect();
+        if !stale_source_item_ids.is_empty() {
+            any_changed = true;
+            self.execute_by_chunked_ids_in_transaction(
+                &mut transaction,
+                &stale_source_item_ids,
+                DEFAULT_SQL_IN_CHUNK_SIZE,
+                &[],
+                &[],
+                |placeholders| {
+                    format!(
+                        "DELETE FROM collection_work_sources
+                         WHERE source_item_id IN ({placeholders})"
+                    )
+                },
+            )
+            .await?;
+        }
+
+        let changed_work_sources: Vec<&WorkSourceUpsert<'_>> = work_sources_to_upsert
+            .iter()
+            .filter(|source| {
+                existing_work_sources.get(source.source_item_id).is_none_or(
+                    |(existing_work_id, existing_sort_order)| {
+                        existing_work_id.as_str() != source.work_item_id.as_str()
+                            || *existing_sort_order != source.sort_order
+                    },
+                )
+            })
+            .collect();
+        for chunk in changed_work_sources.chunks(GLOBAL_COLLECTION_SYNC_CHUNK_SIZE) {
+            any_changed = true;
             let values = std::iter::repeat_n("(?, ?, ?)", chunk.len())
                 .collect::<Vec<_>>()
                 .join(", ");
@@ -1149,7 +1413,9 @@ impl Database {
                  ) VALUES {values}
                  ON CONFLICT (source_item_id) DO UPDATE SET
                      work_item_id = excluded.work_item_id,
-                     sort_order = excluded.sort_order"
+                     sort_order = excluded.sort_order
+                 WHERE collection_work_sources.work_item_id <> excluded.work_item_id
+                    OR collection_work_sources.sort_order <> excluded.sort_order"
             )));
             for source in chunk {
                 upsert = upsert
@@ -1215,7 +1481,7 @@ impl Database {
                 collection_provider,
                 collection_provider_id,
             );
-            let collection_item_id = self
+            let (collection_item_id, box_changed) = self
                 .ensure_global_generated_media_item(
                     &mut transaction,
                     GlobalGeneratedMediaItem {
@@ -1228,41 +1494,69 @@ impl Database {
                     },
                 )
                 .await?;
-            self.query(
-                "INSERT INTO collections (
-                     id, item_id, library_id, provider, provider_id, title
-                 ) VALUES (?, ?, ?, ?, ?, ?)
-                 ON CONFLICT (library_id, provider, provider_id) DO UPDATE SET
-                     item_id = excluded.item_id,
-                     title = excluded.title,
-                     updated_at = unixepoch()",
-            )
-            .bind(Uuid::now_v7().to_string())
-            .bind(&collection_item_id)
-            .bind(GLOBAL_COLLECTION_LIBRARY_ID)
-            .bind(collection_provider)
-            .bind(collection_provider_id)
-            .bind(&collection_title)
-            .execute(&mut *transaction)
-            .await
-            .map_err(self.sqlx_err())?;
-            let collection_id = self
-                .query_scalar::<String>(
-                    "SELECT id FROM collections
-                     WHERE library_id = ? AND provider = ? AND provider_id = ?",
+            if box_changed {
+                any_changed = true;
+            }
+            let (collection_id, collection_existed) = match existing_collection {
+                Some((existing_id, existing_item_id, existing_title))
+                    if existing_item_id == collection_item_id
+                        && existing_title == collection_title =>
+                {
+                    (existing_id, true)
+                }
+                existing => {
+                    any_changed = true;
+                    self.query(
+                        "INSERT INTO collections (
+                             id, item_id, library_id, provider, provider_id, title
+                         ) VALUES (?, ?, ?, ?, ?, ?)
+                         ON CONFLICT (library_id, provider, provider_id) DO UPDATE SET
+                             item_id = excluded.item_id,
+                             title = excluded.title,
+                             updated_at = unixepoch()",
+                    )
+                    .bind(Uuid::now_v7().to_string())
+                    .bind(&collection_item_id)
+                    .bind(GLOBAL_COLLECTION_LIBRARY_ID)
+                    .bind(collection_provider)
+                    .bind(collection_provider_id)
+                    .bind(&collection_title)
+                    .execute(&mut *transaction)
+                    .await
+                    .map_err(self.sqlx_err())?;
+                    let id = match &existing {
+                        Some((existing_id, _, _)) => existing_id.clone(),
+                        None => self
+                            .query_scalar::<String>(
+                                "SELECT id FROM collections
+                                 WHERE library_id = ? AND provider = ? AND provider_id = ?",
+                            )
+                            .bind(GLOBAL_COLLECTION_LIBRARY_ID)
+                            .bind(collection_provider)
+                            .bind(collection_provider_id)
+                            .fetch_one(&mut *transaction)
+                            .await
+                            .map_err(self.sqlx_err())?,
+                    };
+                    (id, existing.is_some())
+                }
+            };
+
+            let existing_collection_items: HashMap<String, i64> = if collection_existed {
+                self.query_as::<(String, i64)>(
+                    "SELECT item_id, sort_order FROM collection_items WHERE collection_id = ?",
                 )
-                .bind(GLOBAL_COLLECTION_LIBRARY_ID)
-                .bind(collection_provider)
-                .bind(collection_provider_id)
-                .fetch_one(&mut *transaction)
-                .await
-                .map_err(self.sqlx_err())?;
-            self.query("DELETE FROM collection_items WHERE collection_id = ?")
                 .bind(&collection_id)
-                .execute(&mut *transaction)
+                .fetch_all(&mut *transaction)
                 .await
-                .map_err(self.sqlx_err())?;
-            if is_visible {
+                .map_err(self.sqlx_err())?
+                .into_iter()
+                .collect()
+            } else {
+                HashMap::new()
+            };
+
+            let collection_item_rows: Vec<(&str, i64)> = if is_visible {
                 let mut ordered_members = members.values().collect::<Vec<_>>();
                 ordered_members.sort_by(|left, right| {
                     left.sort_order
@@ -1276,7 +1570,7 @@ impl Database {
                         .then_with(|| left.movie_provider.cmp(&right.movie_provider))
                         .then_with(|| left.movie_provider_id.cmp(&right.movie_provider_id))
                 });
-                let collection_item_rows: Vec<(&str, i64)> = ordered_members
+                ordered_members
                     .into_iter()
                     .filter_map(|member| {
                         work_item_ids
@@ -1293,28 +1587,63 @@ impl Database {
                                 )
                             })
                     })
-                    .collect();
-                for chunk in collection_item_rows.chunks(GLOBAL_COLLECTION_SYNC_CHUNK_SIZE) {
-                    let values = std::iter::repeat_n("(?, ?, ?)", chunk.len())
-                        .collect::<Vec<_>>()
-                        .join(", ");
-                    let mut insert = self.query_dynamic(sqlx::AssertSqlSafe(format!(
-                        "INSERT INTO collection_items (collection_id, item_id, sort_order)
-                         VALUES {values}
-                         ON CONFLICT (collection_id, item_id) DO UPDATE SET
-                             sort_order = excluded.sort_order"
-                    )));
-                    for &(work_item_id, sort_order) in chunk {
-                        insert = insert
-                            .bind(&collection_id)
-                            .bind(work_item_id)
-                            .bind(sort_order);
-                    }
-                    insert
-                        .execute(&mut *transaction)
-                        .await
-                        .map_err(self.sqlx_err())?;
+                    .collect()
+            } else {
+                Vec::new()
+            };
+
+            let desired_members: HashMap<&str, i64> =
+                collection_item_rows.iter().copied().collect();
+            let stale_member_ids: Vec<String> = existing_collection_items
+                .keys()
+                .filter(|item_id| !desired_members.contains_key(item_id.as_str()))
+                .cloned()
+                .collect();
+            if !stale_member_ids.is_empty() {
+                any_changed = true;
+                self.execute_by_chunked_ids_in_transaction(
+                    &mut transaction,
+                    &stale_member_ids,
+                    DEFAULT_SQL_IN_CHUNK_SIZE,
+                    &[collection_id.as_str()],
+                    &[],
+                    |placeholders| {
+                        format!(
+                            "DELETE FROM collection_items
+                             WHERE collection_id = ? AND item_id IN ({placeholders})"
+                        )
+                    },
+                )
+                .await?;
+            }
+
+            let upsert_member_rows: Vec<(&str, i64)> = collection_item_rows
+                .into_iter()
+                .filter(|&(work_item_id, sort_order)| {
+                    existing_collection_items.get(work_item_id) != Some(&sort_order)
+                })
+                .collect();
+            for chunk in upsert_member_rows.chunks(GLOBAL_COLLECTION_SYNC_CHUNK_SIZE) {
+                any_changed = true;
+                let values = std::iter::repeat_n("(?, ?, ?)", chunk.len())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let mut insert = self.query_dynamic(sqlx::AssertSqlSafe(format!(
+                    "INSERT INTO collection_items (collection_id, item_id, sort_order)
+                     VALUES {values}
+                     ON CONFLICT (collection_id, item_id) DO UPDATE SET
+                         sort_order = excluded.sort_order"
+                )));
+                for &(work_item_id, sort_order) in chunk {
+                    insert = insert
+                        .bind(&collection_id)
+                        .bind(work_item_id)
+                        .bind(sort_order);
                 }
+                insert
+                    .execute(&mut *transaction)
+                    .await
+                    .map_err(self.sqlx_err())?;
             }
         }
 
@@ -1329,6 +1658,9 @@ impl Database {
         .await
         .map_err(self.sqlx_err())?;
         transaction.commit().await.map_err(self.sqlx_err())?;
+        if any_changed {
+            self.outbox_signals.notify_catalog_and_search();
+        }
         Ok(true)
     }
 
@@ -1336,7 +1668,7 @@ impl Database {
         &self,
         transaction: &mut sqlx::Transaction<'_, Any>,
         item: GlobalGeneratedMediaItem<'_>,
-    ) -> Result<String, StorageError> {
+    ) -> Result<(String, bool), StorageError> {
         let existing_id = self
             .query_scalar::<String>("SELECT id FROM media_items WHERE identity_key = ?")
             .bind(item.identity_key)
@@ -1347,7 +1679,7 @@ impl Database {
             Some(id) => (id, true),
             None => (Uuid::now_v7().to_string(), false),
         };
-        if already_exists {
+        let changed = if already_exists {
             // The work item of an unchanged collection member is re-derived on every resync of
             // that collection; the condition covers every column the statement assigns.
             self.query(
@@ -1381,7 +1713,9 @@ impl Database {
             .bind(database_flag(item.has_available_source))
             .execute(&mut **transaction)
             .await
-            .map_err(self.sqlx_err())?;
+            .map_err(self.sqlx_err())?
+            .rows_affected()
+                > 0
         } else {
             self.query(
                 "INSERT INTO media_items (
@@ -1400,8 +1734,9 @@ impl Database {
             .execute(&mut **transaction)
             .await
             .map_err(self.sqlx_err())?;
-        }
-        Ok(id)
+            true
+        };
+        Ok((id, changed))
     }
 }
 
@@ -1793,6 +2128,231 @@ mod global_collection_batch_tests {
         assert_eq!(
             admin_cards[1].poster_image_tag.as_deref(),
             Some("src-b2-hid-poster")
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn sync_global_collection_skips_rewrites_and_signals_when_membership_is_unchanged()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (_dir, database) = crate::storage::test_database().await?;
+        sqlx::query(
+            "INSERT INTO libraries (id, name, kind) VALUES ('gc-diff-lib', 'Movies', 'MOVIE')",
+        )
+        .execute(database.pool())
+        .await?;
+        for (item_id, movie_id, title) in [
+            ("diff-src-1", "diff-m1", "Diff Movie 1"),
+            ("diff-src-2", "diff-m2", "Diff Movie 2"),
+        ] {
+            sqlx::query(
+                "INSERT INTO media_items (
+                     id, library_id, item_type, title, sort_title,
+                     identification_status, has_available_source
+                 ) VALUES (?, 'gc-diff-lib', 'MOVIE', ?, ?, 'ONLINE_CONFIRMED', 1)",
+            )
+            .bind(item_id)
+            .bind(title)
+            .bind(title.to_lowercase())
+            .execute(database.pool())
+            .await?;
+            sqlx::query(
+                "INSERT INTO collection_item_references (
+                     item_id, movie_provider, movie_provider_id, collection_provider,
+                     collection_provider_id, collection_title, sort_order
+                 ) VALUES (?, 'tmdb', ?, 'tmdb', 'diff-col', 'Diff Saga', 1)",
+            )
+            .bind(item_id)
+            .bind(movie_id)
+            .execute(database.pool())
+            .await?;
+        }
+
+        let initial = database
+            .list_pending_global_collection_syncs(10)
+            .await?
+            .pop()
+            .ok_or("expected pending sync")?;
+        assert!(
+            database
+                .sync_global_collection("tmdb", "diff-col", initial.generation)
+                .await?
+        );
+
+        // Stamp collection.updated_at and install abort triggers on DELETE/INSERT for
+        // `collection_work_sources` and `collection_items` to prove a no-op resync skips both.
+        sqlx::query(
+            "UPDATE collections SET updated_at = 4242
+             WHERE library_id = ? AND provider = 'tmdb' AND provider_id = 'diff-col'",
+        )
+        .bind(GLOBAL_COLLECTION_LIBRARY_ID)
+        .execute(database.pool())
+        .await?;
+        for sql in [
+            "CREATE TRIGGER forbid_cws_delete BEFORE DELETE ON collection_work_sources
+             BEGIN SELECT RAISE(ABORT, 'unexpected collection_work_sources delete'); END",
+            "CREATE TRIGGER forbid_cws_insert BEFORE INSERT ON collection_work_sources
+             BEGIN SELECT RAISE(ABORT, 'unexpected collection_work_sources insert'); END",
+            "CREATE TRIGGER forbid_ci_delete BEFORE DELETE ON collection_items
+             BEGIN SELECT RAISE(ABORT, 'unexpected collection_items delete'); END",
+            "CREATE TRIGGER forbid_ci_insert BEFORE INSERT ON collection_items
+             BEGIN SELECT RAISE(ABORT, 'unexpected collection_items insert'); END",
+        ] {
+            sqlx::query(sql).execute(database.pool()).await?;
+        }
+
+        // Re-enqueue the unchanged collection sync and drain any prior outbox signal permits.
+        sqlx::query(
+            "INSERT INTO collection_sync_outbox (
+                 collection_provider, collection_provider_id, generation
+             ) VALUES ('tmdb', 'diff-col', 99)",
+        )
+        .execute(database.pool())
+        .await?;
+        let signals = database.outbox_signals();
+        let _ = tokio::time::timeout(
+            std::time::Duration::from_millis(20),
+            signals.notified_catalog_items(),
+        )
+        .await;
+        let _ = tokio::time::timeout(
+            std::time::Duration::from_millis(20),
+            signals.notified_search_reindex(),
+        )
+        .await;
+        let _ = tokio::time::timeout(
+            std::time::Duration::from_millis(20),
+            signals.notified_collections(),
+        )
+        .await;
+        let _ = tokio::time::timeout(
+            std::time::Duration::from_millis(20),
+            signals.notified_identity_merge(),
+        )
+        .await;
+
+        let catalog = signals.notified_catalog_items();
+        tokio::pin!(catalog);
+        catalog.as_mut().enable();
+        let search = signals.notified_search_reindex();
+        tokio::pin!(search);
+        search.as_mut().enable();
+        let collections = signals.notified_collections();
+        tokio::pin!(collections);
+        collections.as_mut().enable();
+        let identity = signals.notified_identity_merge();
+        tokio::pin!(identity);
+        identity.as_mut().enable();
+
+        assert!(
+            database
+                .sync_global_collection("tmdb", "diff-col", 99)
+                .await?
+        );
+
+        let updated_at: i64 = sqlx::query_scalar(
+            "SELECT updated_at FROM collections
+             WHERE library_id = ? AND provider = 'tmdb' AND provider_id = 'diff-col'",
+        )
+        .bind(GLOBAL_COLLECTION_LIBRARY_ID)
+        .fetch_one(database.pool())
+        .await?;
+        assert_eq!(
+            updated_at, 4242,
+            "unchanged collection metadata must not rewrite collections.updated_at"
+        );
+        tokio::select! {
+            _ = catalog => panic!("unchanged global collection sync must not wake catalog consumer"),
+            _ = search => panic!("unchanged global collection sync must not wake search consumer"),
+            _ = collections => panic!("unchanged global collection sync must not wake collection worker"),
+            _ = identity => panic!("unchanged global collection sync must not wake identity merge"),
+            _ = tokio::time::sleep(std::time::Duration::from_millis(80)) => {}
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn commit_movie_nfo_collection_reference_reconciliations_batch_uses_single_write_tx()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (_dir, database) = crate::storage::test_database().await?;
+        sqlx::query(
+            "INSERT INTO libraries (id, name, kind, scraper_id)
+             VALUES ('nfo-batch-lib', 'Movies', 'MOVIE', 'org.lux.scraper.tmdb')",
+        )
+        .execute(database.pool())
+        .await?;
+        for idx in 0..8 {
+            let item_id = format!("nfo-batch-{idx}");
+            let title = format!("Batch Movie {idx}");
+            sqlx::query(
+                "INSERT INTO media_items (
+                     id, library_id, item_type, title, sort_title,
+                     provider_ids_json, identification_status, has_available_source
+                 ) VALUES (?, 'nfo-batch-lib', 'MOVIE', ?, ?, ?, 'LOCAL_CONFIRMED', 1)",
+            )
+            .bind(&item_id)
+            .bind(&title)
+            .bind(title.to_lowercase())
+            .bind(format!("{{\"tmdb\":\"bm-{idx}\"}}"))
+            .execute(database.pool())
+            .await?;
+            sqlx::query(
+                "INSERT INTO media_item_nfo_cache (item_id, json, bytes)
+                 VALUES (?, '{\"setId\":\"9001\",\"setName\":\"Batch Col\"}', 38)",
+            )
+            .bind(&item_id)
+            .execute(database.pool())
+            .await?;
+        }
+
+        let pending = database
+            .list_pending_movie_nfo_collection_reference_reconciliations(32)
+            .await?;
+        assert_eq!(pending.len(), 8);
+        let prepared: Vec<(GlobalMovieCollectionReference, String)> = pending
+            .iter()
+            .map(|candidate| {
+                let suffix = candidate
+                    .item_id
+                    .strip_prefix("nfo-batch-")
+                    .expect("fixture item id prefix");
+                let reference = GlobalMovieCollectionReference::from_scraper(
+                    "tmdb",
+                    &format!("bm-{suffix}"),
+                    Some("9001"),
+                    Some("Batch Col"),
+                    None,
+                )
+                .expect("valid reference");
+                let key = reference.identity_key();
+                (reference, key)
+            })
+            .collect();
+        let batch_refs: Vec<(
+            &StoredMovieNfoCollectionReferenceReconciliation,
+            Option<&GlobalMovieCollectionReference>,
+            &str,
+        )> = pending
+            .iter()
+            .zip(prepared.iter())
+            .map(|(candidate, (reference, key))| (candidate, Some(reference), key.as_str()))
+            .collect();
+
+        database.reset_metadata_write_transaction_count();
+        let committed = database
+            .commit_movie_nfo_collection_reference_reconciliations_batch(&batch_refs)
+            .await?;
+        assert_eq!(committed, 8);
+        assert_eq!(
+            database.metadata_write_transaction_count(),
+            1,
+            "all 8 NFO collection reference reconciliations must commit in one write transaction"
+        );
+        assert!(
+            database
+                .list_pending_movie_nfo_collection_reference_reconciliations(32)
+                .await?
+                .is_empty()
         );
         Ok(())
     }

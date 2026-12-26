@@ -485,7 +485,7 @@ pub(crate) struct StoredLibraryScraper {
     pub(crate) role: String,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(crate) struct StoredScheduledTaskConfig {
     pub(crate) owner_type: String,
     pub(crate) owner_id: String,
@@ -503,7 +503,7 @@ pub(crate) struct StoredScheduledTaskConfig {
     pub(crate) library_name: Option<String>,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(crate) struct StoredScheduledTaskPlan {
     pub(crate) id: String,
     pub(crate) task_type: String,
@@ -522,7 +522,7 @@ pub(crate) struct StoredScheduledTaskPlan {
     pub(crate) libraries: Vec<StoredScheduledTaskPlanLibrary>,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(crate) struct StoredScheduledTaskPlanLibrary {
     pub(crate) id: String,
     pub(crate) name: String,
