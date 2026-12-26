@@ -969,6 +969,11 @@
       "name": "plugin_kv_and_permissions",
       "sqlite": 263,
       "postgres": 265
+    },
+    {
+      "name": "round3_scan_collection_and_recent_indexes",
+      "sqlite": 264,
+      "postgres": 267
     }
   ],
   "sqlite_only": [
@@ -1336,7 +1341,7 @@
     }
   ],
   "ordering": {
-    "shared_names": 194,
+    "shared_names": 195,
     "rank_mismatches": 84,
     "note": "Migration histories evolved with different SQLite-only/PostgreSQL-only interleaving, so the shared names are not in the same relative order. New migrations must keep a pair adjacent in both directories, which keeps this count from growing."
   }

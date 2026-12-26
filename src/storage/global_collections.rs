@@ -2,36 +2,119 @@ use super::catalog::user_library_access_filter;
 use super::*;
 use crate::storage::{
     GlobalCollectionSourcePreference, global_collection_title_fallback,
-    global_collection_title_is_placeholder,
+    global_collection_title_is_placeholder, sql_helpers::DEFAULT_SQL_IN_CHUNK_SIZE,
 };
 
-/// Row of `list_global_collection_cards_page_ordered`: one global collection card plus the two
-/// poster lookups the ordering query resolves in the same statement.
+// Six binds per row in `media_items` batch inserts keep 128 rows (768 binds) safely below
+// SQLite's historical 999-parameter limit and well below both backends' modern limits.
+const GLOBAL_COLLECTION_SYNC_CHUNK_SIZE: usize = 128;
+
+/// Row of `list_global_collection_cards_page_ordered`: one global collection card plus its
+/// collection-level poster tag (if any). Missing-poster fallbacks are resolved in one batched
+/// query only for cards on the page lacking a collection poster.
 #[derive(Debug, sqlx::FromRow)]
 pub(super) struct GlobalCollectionCardRow {
+    collection_id: String,
     item_id: String,
     title: String,
     member_count: i64,
     collection_poster_tag: Option<String>,
-    fallback_poster_item_id: Option<String>,
-    fallback_poster_image_tag: Option<String>,
 }
 
-impl From<GlobalCollectionCardRow> for StoredGlobalCollection {
-    fn from(row: GlobalCollectionCardRow) -> Self {
-        let poster_item_id = row
-            .collection_poster_tag
-            .as_ref()
-            .map(|_| row.item_id.clone())
-            .or(row.fallback_poster_item_id);
-        Self {
-            item_id: row.item_id,
-            title: row.title,
-            member_count: row.member_count,
+impl GlobalCollectionCardRow {
+    fn into_stored(self, fallback_poster: Option<(String, String)>) -> StoredGlobalCollection {
+        let (poster_item_id, poster_image_tag) = match self.collection_poster_tag {
+            Some(tag) => (Some(self.item_id.clone()), Some(tag)),
+            None => match fallback_poster {
+                Some((item_id, tag)) => (Some(item_id), Some(tag)),
+                None => (None, None),
+            },
+        };
+        StoredGlobalCollection {
+            item_id: self.item_id,
+            title: self.title,
+            member_count: self.member_count,
             poster_item_id,
-            poster_image_tag: row.collection_poster_tag.or(row.fallback_poster_image_tag),
+            poster_image_tag,
         }
     }
+}
+
+#[derive(Debug, sqlx::FromRow)]
+struct GlobalCollectionFallbackPosterRow {
+    collection_id: String,
+    poster_item_id: String,
+    poster_image_tag: String,
+}
+
+#[derive(Debug, sqlx::FromRow)]
+struct ExistingWorkMediaItem {
+    id: String,
+    identity_key: String,
+    library_id: String,
+    item_type: String,
+    title: String,
+    sort_title: String,
+    overview: Option<String>,
+    production_year: Option<i64>,
+    identification_status: String,
+    has_available_source: i64,
+    removed_at: Option<i64>,
+}
+
+#[derive(Debug, sqlx::FromRow)]
+struct GlobalCollectionWorkSourceRow {
+    movie_provider: String,
+    movie_provider_id: String,
+    item_id: String,
+    sort_order: i64,
+    title: String,
+    sort_title: String,
+    overview: Option<String>,
+}
+
+struct WorkMediaItemInsert<'a> {
+    id: String,
+    title: &'a str,
+    sort_title: &'a str,
+    overview: Option<&'a str>,
+    identity_key: String,
+}
+
+struct WorkMediaItemUpdate<'a> {
+    id: String,
+    title: &'a str,
+    sort_title: &'a str,
+    overview: Option<&'a str>,
+}
+
+struct WorkItemLink<'a> {
+    work_item_id: String,
+    movie_provider: &'a str,
+    movie_provider_id: &'a str,
+}
+
+struct WorkSourceUpsert<'a> {
+    work_item_id: String,
+    source_item_id: &'a str,
+    sort_order: i64,
+}
+
+fn work_media_item_needs_update(
+    existing: &ExistingWorkMediaItem,
+    title: &str,
+    sort_title: &str,
+    overview: Option<&str>,
+) -> bool {
+    existing.library_id != GLOBAL_COLLECTION_LIBRARY_ID
+        || existing.item_type != "MOVIE"
+        || existing.title != title
+        || existing.sort_title != sort_title
+        || existing.overview.as_deref() != overview
+        || existing.production_year.is_some()
+        || existing.identification_status != "LOCAL_CONFIRMED"
+        || existing.has_available_source != 1
+        || existing.removed_at.is_some()
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -198,58 +281,24 @@ impl Database {
                 )"
             )
         };
-        let visible_collection_filter = visible_source("visible_member.item_id");
-        let total = self
-            .count_visible_global_collections_with_restrictions(
-                user_id,
-                is_admin,
-                None,
-                content_restrictions,
-            )
-            .await?;
         let visible_member_count = visible_source("member.item_id");
-        let visible_fallback_poster = |poster_column: &str| {
-            format!(
-                "(
-                    SELECT {poster_column}
-                    FROM collection_items fallback_member
-                    JOIN collection_work_sources fallback_source
-                      ON fallback_source.work_item_id = fallback_member.item_id
-                    JOIN media_items source_item ON source_item.id = fallback_source.source_item_id
-                    JOIN libraries source_library
-                      ON source_library.id = source_item.library_id AND source_library.is_enabled = 1
-                    JOIN item_images poster
-                      ON poster.item_id = source_item.id AND poster.image_type = 'POSTER'
-                    JOIN media_items work_item ON work_item.id = fallback_member.item_id
-                    WHERE fallback_member.collection_id = collection.id
-                      AND source_item.item_type = 'MOVIE'
-                      AND source_item.removed_at IS NULL
-                      AND source_item.has_available_source = 1
-                      AND {library_access_filter}
-                      {content_restriction_predicate}
-                    ORDER BY fallback_member.sort_order, work_item.sort_title,
-                             work_item.id, source_library.name, source_item.id,
-                             poster.image_index, poster.id
-                    LIMIT 1
-                )"
-            )
-        };
+        let visible_collection_filter = visible_source("visible_member.item_id");
         let ordering = if recently_updated_first {
             "collection.updated_at DESC, collection_item.sort_title, collection.item_id"
         } else {
             "collection_item.sort_title, collection.item_id"
         };
         let query = format!(
-            "SELECT collection.item_id, collection_item.title,
+            "SELECT collection.id AS collection_id,
+                    collection.item_id,
+                    collection_item.title,
                     (SELECT COUNT(DISTINCT member.item_id)
                      FROM collection_items member
                      WHERE member.collection_id = collection.id
                        AND {visible_member_count}) AS member_count,
                     (SELECT id FROM item_images
                      WHERE item_id = collection.item_id AND image_type = 'POSTER'
-                     ORDER BY image_index, id LIMIT 1) AS collection_poster_tag,
-                    {} AS fallback_poster_item_id,
-                    {} AS fallback_poster_image_tag
+                     ORDER BY image_index, id LIMIT 1) AS collection_poster_tag
              FROM collections collection
              JOIN media_items collection_item ON collection_item.id = collection.item_id
              WHERE collection.library_id = ?
@@ -259,29 +308,105 @@ impl Database {
                AND EXISTS (
                    SELECT 1 FROM collection_items visible_member
                    WHERE visible_member.collection_id = collection.id
-                     AND {}
+                     AND {visible_collection_filter}
                )
              ORDER BY {ordering}
-             LIMIT ? OFFSET ?",
-            visible_fallback_poster("source_item.id"),
-            visible_fallback_poster("poster.id"),
-            visible_collection_filter,
+             LIMIT ? OFFSET ?"
         );
-        let mut rows = self
-            .query_as_dynamic::<GlobalCollectionCardRow>(sqlx::AssertSqlSafe(query))
-            .bind(database_flag(is_admin))
-            .bind(user_id);
-        rows = bind_catalog_values(rows, content_restriction_binds.iter().copied());
-        for _ in 0..2 {
+        let count_future = self.count_visible_global_collections_with_restrictions(
+            user_id,
+            is_admin,
+            None,
+            content_restrictions,
+        );
+        let rows_future = async {
+            let mut rows = self
+                .query_as_dynamic::<GlobalCollectionCardRow>(sqlx::AssertSqlSafe(query))
+                .bind(database_flag(is_admin))
+                .bind(user_id);
+            rows = bind_catalog_values(rows, content_restriction_binds.iter().copied());
+            rows = rows.bind(GLOBAL_COLLECTION_LIBRARY_ID);
             rows = rows.bind(database_flag(is_admin)).bind(user_id);
             rows = bind_catalog_values(rows, content_restriction_binds.iter().copied());
+            rows.bind(limit)
+                .bind(offset)
+                .fetch_all(&self.pool)
+                .await
+                .map_err(self.sqlx_err())
+        };
+        let (total, rows) = tokio::try_join!(count_future, rows_future)?;
+
+        let missing_poster_collection_ids: Vec<&str> = rows
+            .iter()
+            .filter(|row| row.collection_poster_tag.is_none())
+            .map(|row| row.collection_id.as_str())
+            .collect();
+        let mut fallback_posters: HashMap<String, (String, String)> =
+            HashMap::with_capacity(missing_poster_collection_ids.len());
+        if !missing_poster_collection_ids.is_empty() {
+            for chunk in missing_poster_collection_ids.chunks(DEFAULT_SQL_IN_CHUNK_SIZE) {
+                let placeholders = sql_placeholders(chunk.len());
+                let fallback_query = format!(
+                    "SELECT collection_id, poster_item_id, poster_image_tag
+                     FROM (
+                         SELECT fallback_member.collection_id AS collection_id,
+                                source_item.id AS poster_item_id,
+                                poster.id AS poster_image_tag,
+                                ROW_NUMBER() OVER (
+                                    PARTITION BY fallback_member.collection_id
+                                    ORDER BY fallback_member.sort_order, work_item.sort_title,
+                                             work_item.id, source_library.name, source_item.id,
+                                             poster.image_index, poster.id
+                                ) AS row_rank
+                         FROM collection_items fallback_member
+                         JOIN collection_work_sources fallback_source
+                           ON fallback_source.work_item_id = fallback_member.item_id
+                         JOIN media_items source_item
+                           ON source_item.id = fallback_source.source_item_id
+                         JOIN libraries source_library
+                           ON source_library.id = source_item.library_id
+                          AND source_library.is_enabled = 1
+                         JOIN item_images poster
+                           ON poster.item_id = source_item.id AND poster.image_type = 'POSTER'
+                         JOIN media_items work_item ON work_item.id = fallback_member.item_id
+                         WHERE fallback_member.collection_id IN ({placeholders})
+                           AND source_item.item_type = 'MOVIE'
+                           AND source_item.removed_at IS NULL
+                           AND source_item.has_available_source = 1
+                           AND {library_access_filter}
+                           {content_restriction_predicate}
+                     ) AS ranked_posters
+                     WHERE ranked_posters.row_rank = 1"
+                );
+                let mut statement = self.query_as_dynamic::<GlobalCollectionFallbackPosterRow>(
+                    sqlx::AssertSqlSafe(fallback_query),
+                );
+                for collection_id in chunk {
+                    statement = statement.bind(*collection_id);
+                }
+                statement = statement.bind(database_flag(is_admin)).bind(user_id);
+                statement =
+                    bind_catalog_values(statement, content_restriction_binds.iter().copied());
+                let poster_rows = statement
+                    .fetch_all(&self.pool)
+                    .await
+                    .map_err(self.sqlx_err())?;
+                for poster in poster_rows {
+                    fallback_posters.insert(
+                        poster.collection_id,
+                        (poster.poster_item_id, poster.poster_image_tag),
+                    );
+                }
+            }
         }
-        rows = rows.bind(GLOBAL_COLLECTION_LIBRARY_ID);
-        rows = rows.bind(database_flag(is_admin)).bind(user_id);
-        rows = bind_catalog_values(rows, content_restriction_binds.iter().copied());
-        rows = rows.bind(limit).bind(offset);
-        let rows = rows.fetch_all(&self.pool).await.map_err(self.sqlx_err())?;
-        let cards = rows.into_iter().map(StoredGlobalCollection::from).collect();
+
+        let cards = rows
+            .into_iter()
+            .map(|row| {
+                let fallback = fallback_posters.remove(&row.collection_id);
+                row.into_stored(fallback)
+            })
+            .collect();
         Ok((cards, total))
     }
 
@@ -677,156 +802,365 @@ impl Database {
         .execute(&mut *transaction)
         .await
         .map_err(self.sqlx_err())?;
-        for member in members.values() {
-            self.query(
+
+        let member_list: Vec<&GlobalCollectionSyncMember> = members.values().collect();
+        for chunk in member_list.chunks(GLOBAL_COLLECTION_SYNC_CHUNK_SIZE) {
+            let values = std::iter::repeat_n("(?, ?, ?, ?, ?)", chunk.len())
+                .collect::<Vec<_>>()
+                .join(", ");
+            let mut insert = self.query_dynamic(sqlx::AssertSqlSafe(format!(
                 "INSERT INTO global_collection_work_references (
                      collection_provider, collection_provider_id,
                      movie_provider, movie_provider_id, sort_order
-                 ) VALUES (?, ?, ?, ?, ?)",
-            )
-            .bind(collection_provider)
-            .bind(collection_provider_id)
-            .bind(&member.movie_provider)
-            .bind(&member.movie_provider_id)
-            .bind(
-                member
-                    .sort_order
-                    .unwrap_or(member.production_year.unwrap_or(0)),
-            )
-            .execute(&mut *transaction)
-            .await
-            .map_err(self.sqlx_err())?;
+                 ) VALUES {values}
+                 ON CONFLICT DO NOTHING"
+            )));
+            for member in chunk {
+                insert = insert
+                    .bind(collection_provider)
+                    .bind(collection_provider_id)
+                    .bind(&member.movie_provider)
+                    .bind(&member.movie_provider_id)
+                    .bind(
+                        member
+                            .sort_order
+                            .unwrap_or(member.production_year.unwrap_or(0)),
+                    );
+            }
+            insert
+                .execute(&mut *transaction)
+                .await
+                .map_err(self.sqlx_err())?;
         }
 
         let mut affected_work_keys = old_work_keys;
         affected_work_keys.extend(members.keys().cloned());
         affected_work_keys.sort();
         affected_work_keys.dedup();
-        let mut existing_work_ids = BTreeMap::new();
+
+        let mut work_identity_keys = Vec::with_capacity(affected_work_keys.len());
+        let mut identity_key_to_work_key: HashMap<String, (String, String)> =
+            HashMap::with_capacity(affected_work_keys.len());
         for (movie_provider, movie_provider_id) in &affected_work_keys {
             let identity_key =
                 global_generated_identity_key("work", movie_provider, movie_provider_id);
-            let work_item_id = self
-                .query_scalar::<String>(
-                    "SELECT id FROM media_items WHERE identity_key = ? AND item_type = 'MOVIE'",
-                )
-                .bind(&identity_key)
-                .fetch_optional(&mut *transaction)
-                .await
-                .map_err(self.sqlx_err())?;
-            if let Some(work_item_id) = work_item_id {
-                self.query("DELETE FROM collection_work_sources WHERE work_item_id = ?")
-                    .bind(&work_item_id)
-                    .execute(&mut *transaction)
-                    .await
-                    .map_err(self.sqlx_err())?;
-                existing_work_ids.insert(
-                    (movie_provider.clone(), movie_provider_id.clone()),
-                    work_item_id,
-                );
+            identity_key_to_work_key.insert(
+                identity_key.clone(),
+                (movie_provider.clone(), movie_provider_id.clone()),
+            );
+            work_identity_keys.push(identity_key);
+        }
+
+        let existing_work_rows: Vec<ExistingWorkMediaItem> = self
+            .fetch_all_by_chunked_ids_in_transaction(
+                &mut transaction,
+                &work_identity_keys,
+                DEFAULT_SQL_IN_CHUNK_SIZE,
+                &[],
+                |placeholders| {
+                    format!(
+                        "SELECT id, identity_key, library_id, item_type, title, sort_title,
+                                overview, production_year, identification_status,
+                                has_available_source, removed_at
+                         FROM media_items
+                         WHERE identity_key IN ({placeholders})"
+                    )
+                },
+            )
+            .await?;
+
+        let mut existing_work_items: HashMap<(String, String), ExistingWorkMediaItem> =
+            HashMap::with_capacity(existing_work_rows.len());
+        let mut existing_movie_work_ids = Vec::with_capacity(existing_work_rows.len());
+        for row in existing_work_rows {
+            if let Some(work_key) = identity_key_to_work_key.get(&row.identity_key) {
+                if row.item_type == "MOVIE" {
+                    existing_movie_work_ids.push(row.id.clone());
+                }
+                existing_work_items.insert(work_key.clone(), row);
             }
         }
 
-        let mut work_item_ids = BTreeMap::new();
-        for (movie_provider, movie_provider_id) in &affected_work_keys {
-            let source_rows = self
-                .query_as::<(String, i64, String, String, Option<String>)>(
-                    "SELECT item.id, MIN(COALESCE(reference.sort_order, item.production_year, 0)),
-                            item.title, item.sort_title, item.overview
-                     FROM collection_item_references reference
-                     JOIN media_items item ON item.id = reference.item_id
-                     JOIN libraries library ON library.id = item.library_id
-                     WHERE reference.movie_provider = ?
-                       AND reference.movie_provider_id = ?
-                       AND item.item_type = 'MOVIE'
-                       AND item.removed_at IS NULL
-                       AND item.has_available_source = 1
-                       AND library.is_enabled = 1
-                     GROUP BY item.id, item.title, item.sort_title, item.overview,
-                              item.production_year
-                     ORDER BY item.id",
+        self.execute_by_chunked_ids_in_transaction(
+            &mut transaction,
+            &existing_movie_work_ids,
+            DEFAULT_SQL_IN_CHUNK_SIZE,
+            &[],
+            &[],
+            |placeholders| {
+                format!(
+                    "DELETE FROM collection_work_sources WHERE work_item_id IN ({placeholders})"
                 )
-                .bind(movie_provider)
-                .bind(movie_provider_id)
+            },
+        )
+        .await?;
+
+        let mut sources_by_work_key: BTreeMap<(String, String), Vec<_>> = BTreeMap::new();
+        for chunk in affected_work_keys.chunks(GLOBAL_COLLECTION_SYNC_CHUNK_SIZE) {
+            let values = std::iter::repeat_n("(CAST(? AS TEXT), CAST(? AS TEXT))", chunk.len())
+                .collect::<Vec<_>>()
+                .join(", ");
+            let sql = format!(
+                "WITH requested(movie_provider, movie_provider_id) AS (VALUES {values})
+                 SELECT reference.movie_provider AS movie_provider,
+                        reference.movie_provider_id AS movie_provider_id,
+                        item.id AS item_id,
+                        MIN(COALESCE(reference.sort_order, item.production_year, 0)) AS sort_order,
+                        item.title AS title,
+                        item.sort_title AS sort_title,
+                        item.overview AS overview
+                 FROM requested
+                 JOIN collection_item_references reference
+                   ON reference.movie_provider = requested.movie_provider
+                  AND reference.movie_provider_id = requested.movie_provider_id
+                 JOIN media_items item ON item.id = reference.item_id
+                 JOIN libraries library ON library.id = item.library_id
+                 WHERE item.item_type = 'MOVIE'
+                   AND item.removed_at IS NULL
+                   AND item.has_available_source = 1
+                   AND library.is_enabled = 1
+                 GROUP BY reference.movie_provider,
+                          reference.movie_provider_id,
+                          item.id,
+                          item.title,
+                          item.sort_title,
+                          item.overview,
+                          item.production_year
+                 ORDER BY reference.movie_provider, reference.movie_provider_id, item.id"
+            );
+            let mut statement =
+                self.query_as_dynamic::<GlobalCollectionWorkSourceRow>(sqlx::AssertSqlSafe(sql));
+            for (movie_provider, movie_provider_id) in chunk {
+                statement = statement.bind(movie_provider).bind(movie_provider_id);
+            }
+            let rows = statement
                 .fetch_all(&mut *transaction)
                 .await
                 .map_err(self.sqlx_err())?;
-            let key = (movie_provider.clone(), movie_provider_id.clone());
-            let Some((_, _, title, sort_title, overview)) = source_rows.first() else {
-                if let Some(work_item_id) = existing_work_ids.get(&key) {
-                    self.query(
-                        // A resync of the same collection re-derives the same state for every
-                        // member; only the members whose availability actually changed are written.
-                        "UPDATE media_items
-                         SET has_available_source = 0,
-                             removed_at = COALESCE(removed_at, unixepoch()),
-                             updated_at = unixepoch()
-                         WHERE id = ?
-                           AND (has_available_source IS DISTINCT FROM 0 OR removed_at IS NULL)",
-                    )
-                    .bind(work_item_id)
-                    .execute(&mut *transaction)
-                    .await
-                    .map_err(self.sqlx_err())?;
+            for row in rows {
+                sources_by_work_key
+                    .entry((row.movie_provider.clone(), row.movie_provider_id.clone()))
+                    .or_default()
+                    .push(row);
+            }
+        }
+
+        let mut work_item_ids: BTreeMap<(String, String), String> = BTreeMap::new();
+        let mut work_ids_to_deactivate: Vec<String> = Vec::new();
+        let mut work_items_to_insert: Vec<WorkMediaItemInsert<'_>> = Vec::new();
+        let mut work_items_to_update: Vec<WorkMediaItemUpdate<'_>> = Vec::new();
+        let mut work_items_to_link: Vec<WorkItemLink<'_>> = Vec::new();
+        // Deduplicate by `source_item_id` keeping the last `(work_item_id, sort_order)` in sorted
+        // key order so PostgreSQL multi-row `ON CONFLICT (source_item_id) DO UPDATE` never targets
+        // the same row twice within one statement.
+        let mut work_sources_to_upsert: Vec<WorkSourceUpsert<'_>> = Vec::new();
+        let mut work_source_index_by_source_id: HashMap<&str, usize> = HashMap::new();
+
+        for key @ (movie_provider, movie_provider_id) in &affected_work_keys {
+            let Some(source_rows) = sources_by_work_key.get(key) else {
+                if let Some(existing) = existing_work_items.get(key)
+                    && existing.item_type == "MOVIE"
+                    && (existing.has_available_source != 0 || existing.removed_at.is_none())
+                {
+                    work_ids_to_deactivate.push(existing.id.clone());
                 }
                 continue;
             };
-            let identity_key =
-                global_generated_identity_key("work", movie_provider, movie_provider_id);
-            let work_item_id = self
-                .ensure_global_generated_media_item(
-                    &mut transaction,
-                    GlobalGeneratedMediaItem {
-                        item_type: "MOVIE",
-                        identity_key: &identity_key,
-                        title,
-                        sort_title,
-                        overview: overview.as_deref(),
-                        has_available_source: true,
-                    },
+            let Some(first) = source_rows.first() else {
+                continue;
+            };
+            let work_item_id = if let Some(existing) = existing_work_items.get(key) {
+                if work_media_item_needs_update(
+                    existing,
+                    &first.title,
+                    &first.sort_title,
+                    first.overview.as_deref(),
+                ) {
+                    work_items_to_update.push(WorkMediaItemUpdate {
+                        id: existing.id.clone(),
+                        title: first.title.as_str(),
+                        sort_title: first.sort_title.as_str(),
+                        overview: first.overview.as_deref(),
+                    });
+                }
+                existing.id.clone()
+            } else {
+                let id = Uuid::now_v7().to_string();
+                let identity_key =
+                    global_generated_identity_key("work", movie_provider, movie_provider_id);
+                work_items_to_insert.push(WorkMediaItemInsert {
+                    id: id.clone(),
+                    title: first.title.as_str(),
+                    sort_title: first.sort_title.as_str(),
+                    overview: first.overview.as_deref(),
+                    identity_key,
+                });
+                id
+            };
+
+            work_items_to_link.push(WorkItemLink {
+                work_item_id: work_item_id.clone(),
+                movie_provider: movie_provider.as_str(),
+                movie_provider_id: movie_provider_id.as_str(),
+            });
+            for source_row in source_rows {
+                let source_item_id = source_row.item_id.as_str();
+                if let Some(slot) = work_source_index_by_source_id
+                    .get(source_item_id)
+                    .and_then(|&index| work_sources_to_upsert.get_mut(index))
+                {
+                    slot.work_item_id = work_item_id.clone();
+                    slot.sort_order = source_row.sort_order;
+                } else {
+                    work_source_index_by_source_id
+                        .insert(source_item_id, work_sources_to_upsert.len());
+                    work_sources_to_upsert.push(WorkSourceUpsert {
+                        work_item_id: work_item_id.clone(),
+                        source_item_id,
+                        sort_order: source_row.sort_order,
+                    });
+                }
+            }
+            work_item_ids.insert(key.clone(), work_item_id);
+        }
+
+        // Deactivate works that no longer have any active source references.
+        self.execute_by_chunked_ids_in_transaction(
+            &mut transaction,
+            &work_ids_to_deactivate,
+            DEFAULT_SQL_IN_CHUNK_SIZE,
+            &[],
+            &[],
+            |placeholders| {
+                format!(
+                    "UPDATE media_items
+                     SET has_available_source = 0,
+                         removed_at = COALESCE(removed_at, unixepoch()),
+                         updated_at = unixepoch()
+                     WHERE id IN ({placeholders})
+                       AND (has_available_source <> 0 OR removed_at IS NULL)"
                 )
-                .await?;
-            self.query(
-                "INSERT INTO collection_work_items (
-                     work_item_id, movie_provider, movie_provider_id
-                 ) VALUES (?, ?, ?)
-                 ON CONFLICT (work_item_id) DO UPDATE SET
-                     movie_provider = excluded.movie_provider,
-                     movie_provider_id = excluded.movie_provider_id",
+            },
+        )
+        .await?;
+
+        // Insert new generated work media items before linking `collection_work_items`.
+        for chunk in work_items_to_insert.chunks(GLOBAL_COLLECTION_SYNC_CHUNK_SIZE) {
+            let values = std::iter::repeat_n(
+                "(?, ?, 'MOVIE', ?, ?, ?, 'LOCAL_CONFIRMED', ?, 1)",
+                chunk.len(),
             )
-            .bind(&work_item_id)
-            .bind(movie_provider)
-            .bind(movie_provider_id)
-            .execute(&mut *transaction)
-            .await
-            .map_err(self.sqlx_err())?;
-            for (source_item_id, sort_order, ..) in &source_rows {
-                self.query(
-                    "INSERT INTO collection_work_sources (
-                         work_item_id, source_item_id, sort_order
-                     ) VALUES (?, ?, ?)
-                     ON CONFLICT (source_item_id) DO UPDATE SET
-                         work_item_id = excluded.work_item_id,
-                         sort_order = excluded.sort_order",
-                )
-                .bind(&work_item_id)
-                .bind(source_item_id)
-                .bind(sort_order)
+            .collect::<Vec<_>>()
+            .join(", ");
+            let mut insert = self.query_dynamic(sqlx::AssertSqlSafe(format!(
+                "INSERT INTO media_items (
+                     id, library_id, item_type, title, sort_title, overview,
+                     identification_status, identity_key, has_available_source
+                 ) VALUES {values}"
+            )));
+            for item in chunk {
+                insert = insert
+                    .bind(&item.id)
+                    .bind(GLOBAL_COLLECTION_LIBRARY_ID)
+                    .bind(item.title)
+                    .bind(item.sort_title)
+                    .bind(item.overview)
+                    .bind(&item.identity_key);
+            }
+            insert
                 .execute(&mut *transaction)
                 .await
                 .map_err(self.sqlx_err())?;
-            }
-            self.query(
-                "UPDATE media_items
-                 SET has_available_source = 1, removed_at = NULL, updated_at = unixepoch()
-                 WHERE id = ?
-                   AND (has_available_source IS DISTINCT FROM 1 OR removed_at IS NOT NULL)",
+        }
+
+        // Update only existing work media items whose derived fields actually changed.
+        for chunk in work_items_to_update.chunks(GLOBAL_COLLECTION_SYNC_CHUNK_SIZE) {
+            let values = std::iter::repeat_n(
+                "(CAST(? AS TEXT), CAST(? AS TEXT), CAST(? AS TEXT), CAST(? AS TEXT))",
+                chunk.len(),
             )
-            .bind(&work_item_id)
-            .execute(&mut *transaction)
-            .await
-            .map_err(self.sqlx_err())?;
-            work_item_ids.insert(key, work_item_id);
+            .collect::<Vec<_>>()
+            .join(", ");
+            let mut update = self.query_dynamic(sqlx::AssertSqlSafe(format!(
+                "WITH incoming(id, title, sort_title, overview) AS (VALUES {values})
+                 UPDATE media_items
+                 SET library_id = ?,
+                     item_type = 'MOVIE',
+                     title = incoming.title,
+                     sort_title = incoming.sort_title,
+                     overview = incoming.overview,
+                     production_year = NULL,
+                     identification_status = 'LOCAL_CONFIRMED',
+                     has_available_source = 1,
+                     removed_at = NULL,
+                     updated_at = unixepoch()
+                 FROM incoming
+                 WHERE media_items.id = incoming.id"
+            )));
+            for item in chunk {
+                update = update
+                    .bind(&item.id)
+                    .bind(item.title)
+                    .bind(item.sort_title)
+                    .bind(item.overview);
+            }
+            update
+                .bind(GLOBAL_COLLECTION_LIBRARY_ID)
+                .execute(&mut *transaction)
+                .await
+                .map_err(self.sqlx_err())?;
+        }
+
+        // Upsert work-identity rows (the WHERE guard avoids rewriting unchanged rows).
+        for chunk in work_items_to_link.chunks(GLOBAL_COLLECTION_SYNC_CHUNK_SIZE) {
+            let values = std::iter::repeat_n("(?, ?, ?)", chunk.len())
+                .collect::<Vec<_>>()
+                .join(", ");
+            let mut upsert = self.query_dynamic(sqlx::AssertSqlSafe(format!(
+                "INSERT INTO collection_work_items (
+                     work_item_id, movie_provider, movie_provider_id
+                 ) VALUES {values}
+                 ON CONFLICT (work_item_id) DO UPDATE SET
+                     movie_provider = excluded.movie_provider,
+                     movie_provider_id = excluded.movie_provider_id
+                 WHERE collection_work_items.movie_provider <> excluded.movie_provider
+                    OR collection_work_items.movie_provider_id <> excluded.movie_provider_id"
+            )));
+            for link in chunk {
+                upsert = upsert
+                    .bind(&link.work_item_id)
+                    .bind(link.movie_provider)
+                    .bind(link.movie_provider_id);
+            }
+            upsert
+                .execute(&mut *transaction)
+                .await
+                .map_err(self.sqlx_err())?;
+        }
+
+        // Upsert active work-to-source mappings.
+        for chunk in work_sources_to_upsert.chunks(GLOBAL_COLLECTION_SYNC_CHUNK_SIZE) {
+            let values = std::iter::repeat_n("(?, ?, ?)", chunk.len())
+                .collect::<Vec<_>>()
+                .join(", ");
+            let mut upsert = self.query_dynamic(sqlx::AssertSqlSafe(format!(
+                "INSERT INTO collection_work_sources (
+                     work_item_id, source_item_id, sort_order
+                 ) VALUES {values}
+                 ON CONFLICT (source_item_id) DO UPDATE SET
+                     work_item_id = excluded.work_item_id,
+                     sort_order = excluded.sort_order"
+            )));
+            for source in chunk {
+                upsert = upsert
+                    .bind(&source.work_item_id)
+                    .bind(source.source_item_id)
+                    .bind(source.sort_order);
+            }
+            upsert
+                .execute(&mut *transaction)
+                .await
+                .map_err(self.sqlx_err())?;
         }
 
         let stored_collection_title = self
@@ -942,26 +1276,44 @@ impl Database {
                         .then_with(|| left.movie_provider.cmp(&right.movie_provider))
                         .then_with(|| left.movie_provider_id.cmp(&right.movie_provider_id))
                 });
-                for member in ordered_members {
-                    if let Some(work_item_id) = work_item_ids.get(&(
-                        member.movie_provider.clone(),
-                        member.movie_provider_id.clone(),
-                    )) {
-                        self.query(
-                            "INSERT INTO collection_items (collection_id, item_id, sort_order)
-                             VALUES (?, ?, ?)",
-                        )
-                        .bind(&collection_id)
-                        .bind(work_item_id)
-                        .bind(
-                            member
-                                .sort_order
-                                .unwrap_or(member.production_year.unwrap_or(0)),
-                        )
+                let collection_item_rows: Vec<(&str, i64)> = ordered_members
+                    .into_iter()
+                    .filter_map(|member| {
+                        work_item_ids
+                            .get(&(
+                                member.movie_provider.clone(),
+                                member.movie_provider_id.clone(),
+                            ))
+                            .map(|work_item_id| {
+                                (
+                                    work_item_id.as_str(),
+                                    member
+                                        .sort_order
+                                        .unwrap_or(member.production_year.unwrap_or(0)),
+                                )
+                            })
+                    })
+                    .collect();
+                for chunk in collection_item_rows.chunks(GLOBAL_COLLECTION_SYNC_CHUNK_SIZE) {
+                    let values = std::iter::repeat_n("(?, ?, ?)", chunk.len())
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    let mut insert = self.query_dynamic(sqlx::AssertSqlSafe(format!(
+                        "INSERT INTO collection_items (collection_id, item_id, sort_order)
+                         VALUES {values}
+                         ON CONFLICT (collection_id, item_id) DO UPDATE SET
+                             sort_order = excluded.sort_order"
+                    )));
+                    for &(work_item_id, sort_order) in chunk {
+                        insert = insert
+                            .bind(&collection_id)
+                            .bind(work_item_id)
+                            .bind(sort_order);
+                    }
+                    insert
                         .execute(&mut *transaction)
                         .await
                         .map_err(self.sqlx_err())?;
-                    }
                 }
             }
         }
@@ -1050,5 +1402,398 @@ impl Database {
             .map_err(self.sqlx_err())?;
         }
         Ok(id)
+    }
+}
+
+#[cfg(test)]
+mod global_collection_batch_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn sync_global_collection_batches_multi_movie_lifecycle_within_query_budget()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (_dir, database) = crate::storage::test_database().await?;
+        sqlx::query(
+            "INSERT INTO libraries (id, name, kind)
+             VALUES ('gc-sync-lib-a', 'Movies A', 'MOVIE'),
+                    ('gc-sync-lib-b', 'Movies B', 'MOVIE')",
+        )
+        .execute(database.pool())
+        .await?;
+
+        // Insert 12 distinct movies plus a second source copy of movie 00 across libraries.
+        for idx in 0..12_i64 {
+            let item_id = format!("gc-src-{idx:02}");
+            let movie_id = format!("movie-{idx:02}");
+            let title = format!("Saga Film {idx:02}");
+            let sort_title = format!("saga film {idx:02}");
+            sqlx::query(
+                "INSERT INTO media_items (
+                     id, library_id, item_type, title, sort_title, production_year,
+                     identification_status, has_available_source
+                 ) VALUES (?, 'gc-sync-lib-a', 'MOVIE', ?, ?, ?, 'ONLINE_CONFIRMED', 1)",
+            )
+            .bind(&item_id)
+            .bind(&title)
+            .bind(&sort_title)
+            .bind(2010 + idx)
+            .execute(database.pool())
+            .await?;
+            sqlx::query(
+                "INSERT INTO collection_item_references (
+                     item_id, movie_provider, movie_provider_id, collection_provider,
+                     collection_provider_id, collection_title, sort_order
+                 ) VALUES (?, 'tmdb', ?, 'tmdb', 'saga-batch', 'Batch Saga', ?)",
+            )
+            .bind(&item_id)
+            .bind(&movie_id)
+            .bind(12 - idx)
+            .execute(database.pool())
+            .await?;
+        }
+        sqlx::query(
+            "INSERT INTO media_items (
+                 id, library_id, item_type, title, sort_title, production_year,
+                 identification_status, has_available_source
+             ) VALUES ('gc-src-00-alt', 'gc-sync-lib-b', 'MOVIE', 'Saga Film 00 Alt',
+                       'saga film 00 alt', 2010, 'ONLINE_CONFIRMED', 1)",
+        )
+        .execute(database.pool())
+        .await?;
+        sqlx::query(
+            "INSERT INTO collection_item_references (
+                 item_id, movie_provider, movie_provider_id, collection_provider,
+                 collection_provider_id, collection_title, sort_order
+             ) VALUES ('gc-src-00-alt', 'tmdb', 'movie-00', 'tmdb', 'saga-batch', 'Batch Saga', 12)",
+        )
+        .execute(database.pool())
+        .await?;
+
+        let initial_job = database
+            .list_pending_global_collection_syncs(10)
+            .await?
+            .pop()
+            .ok_or("expected pending sync job for saga-batch")?;
+        database.reset_query_count();
+        assert!(
+            database
+                .sync_global_collection("tmdb", "saga-batch", initial_job.generation)
+                .await?
+        );
+        assert!(
+            database.query_count() <= 24,
+            "batched sync of 12 movies must stay within O(1) query budget, ran {}",
+            database.query_count()
+        );
+
+        let collection_id: String = sqlx::query_scalar(
+            "SELECT id FROM collections
+             WHERE library_id = ? AND provider = 'tmdb' AND provider_id = 'saga-batch'",
+        )
+        .bind(GLOBAL_COLLECTION_LIBRARY_ID)
+        .fetch_one(database.pool())
+        .await?;
+        let counts: (i64, i64, i64) = sqlx::query_as(
+            "SELECT
+                 (SELECT COUNT(*) FROM collection_items WHERE collection_id = ?),
+                 (SELECT COUNT(*) FROM collection_work_items),
+                 (SELECT COUNT(*) FROM collection_work_sources)",
+        )
+        .bind(&collection_id)
+        .fetch_one(database.pool())
+        .await?;
+        assert_eq!(counts, (12, 12, 13));
+
+        // Stamp an unchanged work item to confirm untouched works are not rewritten on partial update.
+        let unchanged_work_id: String = sqlx::query_scalar(
+            "SELECT work_item_id FROM collection_work_items WHERE movie_provider_id = 'movie-03'",
+        )
+        .fetch_one(database.pool())
+        .await?;
+        sqlx::query("UPDATE media_items SET updated_at = 12345 WHERE id = ?")
+            .bind(&unchanged_work_id)
+            .execute(database.pool())
+            .await?;
+
+        // Update movie-01 title, remove movie-10 & movie-11 references, add movie-12 with overview.
+        sqlx::query(
+            "UPDATE media_items SET title = 'Saga Film 01 Director Cut',
+                                    sort_title = 'saga film 01 director cut'
+             WHERE id = 'gc-src-01'",
+        )
+        .execute(database.pool())
+        .await?;
+        sqlx::query(
+            "DELETE FROM collection_item_references WHERE item_id IN ('gc-src-10', 'gc-src-11')",
+        )
+        .execute(database.pool())
+        .await?;
+        sqlx::query(
+            "INSERT INTO media_items (
+                 id, library_id, item_type, title, sort_title, overview, production_year,
+                 identification_status, has_available_source
+             ) VALUES ('gc-src-12', 'gc-sync-lib-a', 'MOVIE', 'Saga Film 12', 'saga film 12',
+                       'Finale overview', 2022, 'ONLINE_CONFIRMED', 1)",
+        )
+        .execute(database.pool())
+        .await?;
+        sqlx::query(
+            "INSERT INTO collection_item_references (
+                 item_id, movie_provider, movie_provider_id, collection_provider,
+                 collection_provider_id, collection_title, sort_order
+             ) VALUES ('gc-src-12', 'tmdb', 'movie-12', 'tmdb', 'saga-batch', 'Batch Saga', 1)",
+        )
+        .execute(database.pool())
+        .await?;
+
+        let update_job = database
+            .list_pending_global_collection_syncs(10)
+            .await?
+            .pop()
+            .ok_or("expected update sync job")?;
+        database.reset_query_count();
+        assert!(
+            database
+                .sync_global_collection("tmdb", "saga-batch", update_job.generation)
+                .await?
+        );
+        assert!(
+            database.query_count() <= 24,
+            "batched partial resync must stay within O(1) query budget, ran {}",
+            database.query_count()
+        );
+
+        let updated_counts: (i64, i64) = sqlx::query_as(
+            "SELECT
+                 (SELECT COUNT(*) FROM collection_items WHERE collection_id = ?),
+                 (SELECT COUNT(*) FROM collection_work_sources)",
+        )
+        .bind(&collection_id)
+        .fetch_one(database.pool())
+        .await?;
+        assert_eq!(updated_counts, (11, 12));
+
+        let unchanged_updated_at: i64 =
+            sqlx::query_scalar("SELECT updated_at FROM media_items WHERE id = ?")
+                .bind(&unchanged_work_id)
+                .fetch_one(database.pool())
+                .await?;
+        assert_eq!(
+            unchanged_updated_at, 12345,
+            "unchanged work item must not be rewritten during batched resync"
+        );
+
+        let renamed_title: String = sqlx::query_scalar(
+            "SELECT mi.title FROM media_items mi
+             JOIN collection_work_items cwi ON cwi.work_item_id = mi.id
+             WHERE cwi.movie_provider_id = 'movie-01'",
+        )
+        .fetch_one(database.pool())
+        .await?;
+        assert_eq!(renamed_title, "Saga Film 01 Director Cut");
+
+        let new_overview: Option<String> = sqlx::query_scalar(
+            "SELECT mi.overview FROM media_items mi
+             JOIN collection_work_items cwi ON cwi.work_item_id = mi.id
+             WHERE cwi.movie_provider_id = 'movie-12'",
+        )
+        .fetch_one(database.pool())
+        .await?;
+        assert_eq!(new_overview.as_deref(), Some("Finale overview"));
+
+        let deactivated_count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM media_items mi
+             JOIN collection_work_items cwi ON cwi.work_item_id = mi.id
+             WHERE cwi.movie_provider_id IN ('movie-10', 'movie-11')
+               AND mi.has_available_source = 0
+               AND mi.removed_at IS NOT NULL",
+        )
+        .fetch_one(database.pool())
+        .await?;
+        assert_eq!(deactivated_count, 2);
+
+        // Removing down to a single movie must hide the global collection (< 2 visible works).
+        sqlx::query("DELETE FROM collection_item_references WHERE movie_provider_id <> 'movie-12'")
+            .execute(database.pool())
+            .await?;
+        let hide_job = database
+            .list_pending_global_collection_syncs(10)
+            .await?
+            .pop()
+            .ok_or("expected hide sync job")?;
+        assert!(
+            database
+                .sync_global_collection("tmdb", "saga-batch", hide_job.generation)
+                .await?
+        );
+        let (remaining_members, box_available): (i64, i64) = sqlx::query_as(
+            "SELECT
+                 (SELECT COUNT(*) FROM collection_items WHERE collection_id = ?),
+                 (SELECT mi.has_available_source FROM collections c
+                  JOIN media_items mi ON mi.id = c.item_id
+                  WHERE c.id = ?)",
+        )
+        .bind(&collection_id)
+        .bind(&collection_id)
+        .fetch_one(database.pool())
+        .await?;
+        assert_eq!((remaining_members, box_available), (0, 0));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn list_global_collection_cards_skips_fallback_when_posters_exist_and_batches_missing()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (_dir, database) = crate::storage::test_database().await?;
+        sqlx::query(
+            "INSERT INTO libraries (id, name, kind)
+             VALUES ('gc-poster-hid', 'Alpha Hidden Library', 'MOVIE'),
+                    ('gc-poster-vis', 'Beta Visible Library', 'MOVIE')",
+        )
+        .execute(database.pool())
+        .await?;
+        database
+            .insert_user(
+                "gc-poster-user",
+                "gcposter",
+                "GC Poster",
+                "hash",
+                false,
+                false,
+            )
+            .await?;
+        database
+            .set_user_library_access("gc-poster-user", "gc-poster-vis", true)
+            .await?;
+
+        sqlx::query(
+            "INSERT INTO media_items (
+                 id, library_id, item_type, title, sort_title, identification_status,
+                 has_available_source
+             ) VALUES
+                 ('box-alpha', ?, 'BOX_SET', 'Alpha Saga', 'alpha saga', 'LOCAL_CONFIRMED', 1),
+                 ('box-beta', ?, 'BOX_SET', 'Beta Saga', 'beta saga', 'LOCAL_CONFIRMED', 1),
+                 ('work-a1', ?, 'MOVIE', 'Alpha 1', 'alpha 1', 'LOCAL_CONFIRMED', 1),
+                 ('work-b1', ?, 'MOVIE', 'Beta Late', 'beta late', 'LOCAL_CONFIRMED', 1),
+                 ('work-b2', ?, 'MOVIE', 'Beta Early', 'beta early', 'LOCAL_CONFIRMED', 1),
+                 ('src-a1', 'gc-poster-vis', 'MOVIE', 'Alpha 1', 'alpha 1', 'LOCAL_CONFIRMED', 1),
+                 ('src-b1', 'gc-poster-vis', 'MOVIE', 'Beta Late', 'beta late', 'LOCAL_CONFIRMED', 1),
+                 ('src-b2-hid', 'gc-poster-hid', 'MOVIE', 'Beta Early', 'beta early', 'LOCAL_CONFIRMED', 1),
+                 ('src-b2-vis', 'gc-poster-vis', 'MOVIE', 'Beta Early', 'beta early', 'LOCAL_CONFIRMED', 1)",
+        )
+        .bind(GLOBAL_COLLECTION_LIBRARY_ID)
+        .bind(GLOBAL_COLLECTION_LIBRARY_ID)
+        .bind(GLOBAL_COLLECTION_LIBRARY_ID)
+        .bind(GLOBAL_COLLECTION_LIBRARY_ID)
+        .bind(GLOBAL_COLLECTION_LIBRARY_ID)
+        .execute(database.pool())
+        .await?;
+        sqlx::query(
+            "INSERT INTO collections (id, item_id, library_id, provider, provider_id, title)
+             VALUES ('col-alpha', 'box-alpha', ?, 'tmdb', 'a', 'Alpha Saga'),
+                    ('col-beta', 'box-beta', ?, 'tmdb', 'b', 'Beta Saga')",
+        )
+        .bind(GLOBAL_COLLECTION_LIBRARY_ID)
+        .bind(GLOBAL_COLLECTION_LIBRARY_ID)
+        .execute(database.pool())
+        .await?;
+        sqlx::query(
+            "INSERT INTO collection_work_items (work_item_id, movie_provider, movie_provider_id)
+             VALUES ('work-a1', 'tmdb', 'a1'),
+                    ('work-b1', 'tmdb', 'b1'),
+                    ('work-b2', 'tmdb', 'b2')",
+        )
+        .execute(database.pool())
+        .await?;
+        sqlx::query(
+            "INSERT INTO collection_work_sources (work_item_id, source_item_id, sort_order)
+             VALUES ('work-a1', 'src-a1', 1),
+                    ('work-b1', 'src-b1', 2),
+                    ('work-b2', 'src-b2-hid', 1),
+                    ('work-b2', 'src-b2-vis', 1)",
+        )
+        .execute(database.pool())
+        .await?;
+        sqlx::query(
+            "INSERT INTO collection_items (collection_id, item_id, sort_order)
+             VALUES ('col-alpha', 'work-a1', 1),
+                    ('col-beta', 'work-b1', 2),
+                    ('col-beta', 'work-b2', 1)",
+        )
+        .execute(database.pool())
+        .await?;
+        sqlx::query(
+            "INSERT INTO item_images (id, item_id, image_type, image_index, local_path)
+             VALUES ('alpha-own-poster', 'box-alpha', 'POSTER', 0, '/alpha.jpg'),
+                    ('beta-own-poster', 'box-beta', 'POSTER', 0, '/beta.jpg'),
+                    ('src-b1-poster', 'src-b1', 'POSTER', 0, '/b1.jpg'),
+                    ('src-b2-hid-poster', 'src-b2-hid', 'POSTER', 0, '/b2-hid.jpg'),
+                    ('src-b2-vis-poster-1', 'src-b2-vis', 'POSTER', 1, '/b2-vis-1.jpg'),
+                    ('src-b2-vis-poster-0', 'src-b2-vis', 'POSTER', 0, '/b2-vis-0.jpg')",
+        )
+        .execute(database.pool())
+        .await?;
+
+        // When every card on the page has a collection poster, skip the fallback query entirely.
+        database.reset_query_count();
+        let (cards, total) = database
+            .list_global_collection_cards_page("gc-poster-user", false, 0, 10)
+            .await?;
+        assert_eq!(total, 2);
+        assert_eq!(cards.len(), 2);
+        assert_eq!(
+            database.query_count(),
+            2,
+            "count + page only when all cards already have a collection poster"
+        );
+        assert_eq!(cards[0].poster_item_id.as_deref(), Some("box-alpha"));
+        assert_eq!(
+            cards[0].poster_image_tag.as_deref(),
+            Some("alpha-own-poster")
+        );
+        assert_eq!(cards[1].poster_item_id.as_deref(), Some("box-beta"));
+        assert_eq!(
+            cards[1].poster_image_tag.as_deref(),
+            Some("beta-own-poster")
+        );
+
+        // Remove Beta Saga's collection poster: must resolve fallback in one batched query,
+        // respecting sort_order, library access, and poster image_index ordering.
+        sqlx::query("DELETE FROM item_images WHERE id = 'beta-own-poster'")
+            .execute(database.pool())
+            .await?;
+        database.reset_query_count();
+        let (cards, total) = database
+            .list_global_collection_cards_page("gc-poster-user", false, 0, 10)
+            .await?;
+        assert_eq!(total, 2);
+        assert_eq!(cards.len(), 2);
+        assert_eq!(
+            database.query_count(),
+            3,
+            "count + page + 1 batched fallback poster query"
+        );
+        assert_eq!(cards[0].poster_item_id.as_deref(), Some("box-alpha"));
+        assert_eq!(
+            cards[0].poster_image_tag.as_deref(),
+            Some("alpha-own-poster")
+        );
+        assert_eq!(cards[1].poster_item_id.as_deref(), Some("src-b2-vis"));
+        assert_eq!(
+            cards[1].poster_image_tag.as_deref(),
+            Some("src-b2-vis-poster-0")
+        );
+
+        // Admin can see Alpha Hidden Library, which sorts before Beta Visible Library by name.
+        let (admin_cards, admin_total) = database
+            .list_global_collection_cards_page("gc-poster-user", true, 0, 10)
+            .await?;
+        assert_eq!(admin_total, 2);
+        assert_eq!(admin_cards[1].poster_item_id.as_deref(), Some("src-b2-hid"));
+        assert_eq!(
+            admin_cards[1].poster_image_tag.as_deref(),
+            Some("src-b2-hid-poster")
+        );
+        Ok(())
     }
 }

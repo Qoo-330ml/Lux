@@ -189,7 +189,8 @@ pub(super) async fn migrate_sqlite_catalog_constraints(
              ON media_items(library_id, id)
              WHERE removed_at IS NULL",
             "CREATE INDEX IF NOT EXISTS idx_media_items_merged_into
-             ON media_items(merged_into_item_id)",
+             ON media_items(merged_into_item_id)
+             WHERE merged_into_item_id IS NOT NULL",
             MEDIA_CONTENT_RESTRICTION_INDEX_INVALIDATION_TRIGGER,
             MEDIA_CONTENT_RESTRICTION_INDEX_QUEUE_TRIGGER,
         ];
@@ -378,7 +379,8 @@ pub(super) async fn migrate_sqlite_catalog_constraints(
                AND item_type = 'SERIES'
                AND has_available_source = 0",
             "CREATE INDEX idx_media_items_merged_into
-             ON media_items(merged_into_item_id)",
+             ON media_items(merged_into_item_id)
+             WHERE merged_into_item_id IS NOT NULL",
             "CREATE INDEX idx_media_items_migration_title
              ON media_items(item_type, sort_title, production_year, library_id, id)
              WHERE removed_at IS NULL",

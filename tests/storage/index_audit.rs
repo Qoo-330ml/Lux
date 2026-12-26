@@ -390,3 +390,277 @@ async fn redundant_fingerprint_stat_and_person_lookup_indexes_stay_consolidated(
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn round3_scan_collection_recent_and_partial_merged_indexes_exist_and_guide_plans()
+-> Result<(), Box<dyn std::error::Error>> {
+    let _serial = INDEX_SERIAL.lock().await;
+    let temp_dir = tempfile::tempdir()?;
+    let database = test_database(&temp_dir).await?;
+
+    assert!(
+        database.schema_version().await? >= 264,
+        "round 3 index migration 0264 must be applied"
+    );
+
+    let normalize_sql = |sql: &str| {
+        sql.split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .to_ascii_lowercase()
+    };
+
+    // 1. `idx_media_items_merged_into` must remain partial after both migration 0264 and the
+    //    legacy SQLite catalog repair pass.
+    let merged_into_sql: String = sqlx::query_scalar(
+        "SELECT sql FROM sqlite_master
+         WHERE type = 'index' AND name = 'idx_media_items_merged_into'",
+    )
+    .fetch_one(database.pool())
+    .await?;
+    assert!(
+        normalize_sql(&merged_into_sql).contains("where merged_into_item_id is not null"),
+        "idx_media_items_merged_into must stay a partial index: {merged_into_sql}"
+    );
+
+    // 2. Verify the new indexes and updated column ordering exist after fresh Database::connect.
+    let device_inode_sql: String = sqlx::query_scalar(
+        "SELECT sql FROM sqlite_master
+         WHERE type = 'index' AND name = 'idx_filesystem_entries_device_inode'",
+    )
+    .fetch_one(database.pool())
+    .await?;
+    let normalized_device_inode = normalize_sql(&device_inode_sql);
+    assert!(
+        normalized_device_inode.contains("entry_kind = 'file'")
+            && normalized_device_inode.contains("device is not null")
+            && normalized_device_inode.contains("inode is not null"),
+        "idx_filesystem_entries_device_inode must carry the partial FILE/non-null predicate: {device_inode_sql}"
+    );
+
+    let collection_ref_cols: Vec<String> = sqlx::query_scalar(
+        "SELECT name FROM pragma_index_info('idx_collection_item_references_movie') ORDER BY seqno",
+    )
+    .fetch_all(database.pool())
+    .await?;
+    assert_eq!(
+        collection_ref_cols,
+        vec![
+            "movie_provider".to_owned(),
+            "movie_provider_id".to_owned(),
+            "item_id".to_owned(),
+        ]
+    );
+
+    let latest_added_sql: String = sqlx::query_scalar(
+        "SELECT sql FROM sqlite_master
+         WHERE type = 'index' AND name = 'idx_catalog_items_latest_added'",
+    )
+    .fetch_one(database.pool())
+    .await?;
+    assert!(
+        normalize_sql(&latest_added_sql).contains("sort_title"),
+        "idx_catalog_items_latest_added must include sort_title: {latest_added_sql}"
+    );
+    let latest_added_cols: Vec<String> = sqlx::query_scalar(
+        "SELECT name FROM pragma_index_info('idx_catalog_items_latest_added') ORDER BY seqno",
+    )
+    .fetch_all(database.pool())
+    .await?;
+    assert_eq!(
+        latest_added_cols,
+        vec![
+            "library_id".to_owned(),
+            "latest_added_at".to_owned(),
+            "sort_title".to_owned(),
+            "item_id".to_owned(),
+        ]
+    );
+
+    // 3. Populate representative rows + ANALYZE so SQLite exercises realistic cardinalities.
+    let mut transaction = database.pool().begin().await?;
+    sqlx::query("INSERT INTO libraries (id, name, kind) VALUES ('r3-lib', 'Round 3', 'MOVIE')")
+        .execute(&mut *transaction)
+        .await?;
+    sqlx::query(
+        "INSERT INTO library_roots (
+             id, library_id, canonical_path, display_path, is_available, is_writable
+         ) VALUES ('r3-root', 'r3-lib', '/media/r3', '/media/r3', 1, 0)",
+    )
+    .execute(&mut *transaction)
+    .await?;
+    for idx in 0..120_i64 {
+        let item_id = format!("r3-movie-{idx:03}");
+        let title = format!("Movie {idx:03}");
+        let sort_title = format!("movie {idx:03}");
+        let added_at = 1_700_000_000_i64 + idx;
+        sqlx::query(
+            "INSERT INTO media_items (
+                 id, library_id, item_type, title, sort_title,
+                 identification_status, added_at, has_available_source
+             ) VALUES (?, 'r3-lib', 'MOVIE', ?, ?, 'LOCAL_CONFIRMED', ?, 1)",
+        )
+        .bind(&item_id)
+        .bind(&title)
+        .bind(&sort_title)
+        .bind(added_at)
+        .execute(&mut *transaction)
+        .await?;
+        sqlx::query(
+            "INSERT INTO catalog_items (
+                 item_id, library_id, item_type, title, sort_title,
+                 added_at, effective_added_at, has_available_source,
+                 latest_added_at, recent_added_at
+             ) VALUES (?, 'r3-lib', 'MOVIE', ?, ?, ?, ?, 1, ?, ?)",
+        )
+        .bind(&item_id)
+        .bind(&title)
+        .bind(&sort_title)
+        .bind(added_at)
+        .bind(added_at)
+        .bind(added_at)
+        .bind(added_at)
+        .execute(&mut *transaction)
+        .await?;
+        sqlx::query(
+            "INSERT INTO filesystem_entries (
+                 id, library_root_id, relative_path, entry_kind, size, modified_at,
+                 device, inode, last_seen_generation, is_missing, is_symlink
+             ) VALUES (?, 'r3-root', ?, 'FILE', 4096, ?, 7, ?, 'gen-r3', 0, 0)",
+        )
+        .bind(format!("r3-fe-{idx:03}"))
+        .bind(format!("movies/movie-{idx:03}.mkv"))
+        .bind(added_at)
+        .bind(10_000 + idx)
+        .execute(&mut *transaction)
+        .await?;
+        sqlx::query(
+            "INSERT INTO collection_item_references (
+                 item_id, movie_provider, movie_provider_id,
+                 collection_provider, collection_provider_id, collection_title, sort_order
+             ) VALUES (?, 'tmdb', ?, 'tmdb', 'r3-col', 'Round 3 Collection', ?)",
+        )
+        .bind(&item_id)
+        .bind(format!("movie-{}", idx % 30))
+        .bind(idx)
+        .execute(&mut *transaction)
+        .await?;
+    }
+    transaction.commit().await?;
+    sqlx::query("ANALYZE").execute(database.pool()).await?;
+
+    // 4. `list_recent_read_model_ids_by_library` must avoid USE TEMP B-TREE via
+    //    `idx_catalog_items_latest_added`.
+    let recent_plan = explain(
+        &database,
+        "EXPLAIN QUERY PLAN
+         SELECT id, library_id FROM (
+             SELECT ci.item_id AS id, ci.library_id,
+                    ci.latest_added_at,
+                    ci.sort_title
+             FROM catalog_items ci
+             WHERE ci.library_id = 'r3-lib'
+               AND ci.removed_at IS NULL AND ci.merged_into IS NULL
+               AND ci.item_type IN ('MOVIE', 'SERIES')
+               AND (
+                   ci.has_available_source = 1
+                   OR (ci.item_type = 'SERIES' AND ci.has_available_source = 0 AND (
+                       EXISTS (
+                           SELECT 1 FROM catalog_items visible_child
+                           WHERE visible_child.removed_at IS NULL
+                             AND visible_child.merged_into IS NULL
+                             AND visible_child.has_available_source = 1
+                             AND visible_child.parent_id IS NOT NULL
+                             AND visible_child.parent_id = ci.item_id
+                       )
+                       OR EXISTS (
+                           SELECT 1 FROM catalog_items visible_child
+                           WHERE visible_child.removed_at IS NULL
+                             AND visible_child.merged_into IS NULL
+                             AND visible_child.has_available_source = 1
+                             AND visible_child.series_id IS NOT NULL
+                             AND visible_child.series_id = ci.item_id
+                       )
+                   ))
+               )
+             ORDER BY latest_added_at DESC, ci.sort_title, ci.item_id
+             LIMIT 12
+         )",
+    )
+    .await?;
+    assert!(
+        recent_plan
+            .iter()
+            .any(|detail| detail.contains("idx_catalog_items_latest_added")),
+        "list_recent_read_model_ids_by_library must use idx_catalog_items_latest_added: {recent_plan:?}"
+    );
+    assert!(
+        !recent_plan
+            .iter()
+            .any(|detail| detail.contains("USE TEMP B-TREE")),
+        "list_recent_read_model_ids_by_library must not build a temporary B-tree sort: {recent_plan:?}"
+    );
+
+    // 5. Symlink `(device, inode)` batched update must probe `idx_filesystem_entries_device_inode`.
+    let symlink_plan = explain(
+        &database,
+        "EXPLAIN QUERY PLAN
+         WITH incoming(device, inode, relative_path, resolved_path) AS (
+             VALUES (7, 10000, 'movies/movie-000.mkv', '/real/movie-000.mkv'),
+                    (7, 10001, 'movies/movie-001.mkv', '/real/movie-001.mkv')
+         )
+         UPDATE filesystem_entries
+         SET is_symlink = 1,
+             resolved_path = incoming.resolved_path
+         FROM incoming
+         WHERE filesystem_entries.entry_kind = 'FILE'
+           AND filesystem_entries.device IS NOT NULL
+           AND filesystem_entries.inode IS NOT NULL
+           AND filesystem_entries.device = incoming.device
+           AND filesystem_entries.inode = incoming.inode
+           AND filesystem_entries.relative_path = incoming.relative_path",
+    )
+    .await?;
+    assert!(
+        symlink_plan
+            .iter()
+            .any(|detail| detail.contains("idx_filesystem_entries_device_inode")),
+        "symlink (device, inode) update must use idx_filesystem_entries_device_inode: {symlink_plan:?}"
+    );
+    assert!(
+        !symlink_plan
+            .iter()
+            .any(|detail| detail.contains("SCAN filesystem_entries")),
+        "symlink (device, inode) update must never scan filesystem_entries: {symlink_plan:?}"
+    );
+
+    // 6. Batched `collection_item_references(movie_provider, movie_provider_id)` lookup must probe
+    //    `idx_collection_item_references_movie`.
+    let collection_ref_plan = explain(
+        &database,
+        "EXPLAIN QUERY PLAN
+         WITH requested(movie_provider, movie_provider_id) AS (
+             VALUES ('tmdb', 'movie-1'), ('tmdb', 'movie-2')
+         )
+         SELECT reference.movie_provider, reference.movie_provider_id, reference.item_id
+         FROM requested
+         JOIN collection_item_references reference
+           ON reference.movie_provider = requested.movie_provider
+          AND reference.movie_provider_id = requested.movie_provider_id",
+    )
+    .await?;
+    assert!(
+        collection_ref_plan
+            .iter()
+            .any(|detail| detail.contains("idx_collection_item_references_movie")),
+        "collection_item_references movie lookup must use idx_collection_item_references_movie: {collection_ref_plan:?}"
+    );
+    assert!(
+        !collection_ref_plan.iter().any(|detail| {
+            detail.contains("SCAN collection_item_references") || detail.contains("SCAN reference")
+        }),
+        "collection_item_references movie lookup must never table-scan: {collection_ref_plan:?}"
+    );
+
+    Ok(())
+}

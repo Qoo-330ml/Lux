@@ -3,6 +3,60 @@ use super::*;
 #[path = "state/transactions.rs"]
 mod transactions;
 
+// Statement 1 binds 4 values per row (512 binds/chunk); Statement 2 binds 3 values per row.
+const SYMLINK_ORIGIN_UPDATE_CHUNK_SIZE: usize = 128;
+
+const PROJECT_SCAN_MANIFEST_SYMLINK_SET_SQL: &str = "WITH latest_symlink_observations AS (
+    SELECT observation.library_root_id,
+           observation.relative_path,
+           observation.resolved_path
+    FROM scan_manifest_entries AS observation
+    JOIN (
+        SELECT library_root_id,
+               relative_path,
+               MAX(observation_sequence) AS max_observation_sequence
+        FROM scan_manifest_entries
+        WHERE manifest_id = ?
+          AND entry_kind = 'FILE'
+          AND is_symlink = 1
+        GROUP BY library_root_id, relative_path
+    ) AS latest
+      ON latest.library_root_id = observation.library_root_id
+     AND latest.relative_path = observation.relative_path
+     AND latest.max_observation_sequence = observation.observation_sequence
+    WHERE observation.manifest_id = ?
+      AND observation.entry_kind = 'FILE'
+      AND observation.is_symlink = 1
+)
+UPDATE filesystem_entries
+SET is_symlink = 1,
+    resolved_path = latest_symlink_observations.resolved_path
+FROM latest_symlink_observations
+WHERE filesystem_entries.library_root_id = latest_symlink_observations.library_root_id
+  AND filesystem_entries.relative_path = latest_symlink_observations.relative_path
+  AND (
+      filesystem_entries.is_symlink <> 1
+      OR (filesystem_entries.resolved_path IS NULL AND latest_symlink_observations.resolved_path IS NOT NULL)
+      OR (filesystem_entries.resolved_path IS NOT NULL AND latest_symlink_observations.resolved_path IS NULL)
+      OR filesystem_entries.resolved_path <> latest_symlink_observations.resolved_path
+  )";
+
+const PROJECT_SCAN_MANIFEST_SYMLINK_RESET_SQL: &str = "WITH non_symlink_observations AS (
+    SELECT observation.library_root_id, observation.relative_path
+    FROM scan_manifest_entries AS observation
+    WHERE observation.manifest_id = ?
+      AND observation.entry_kind = 'FILE'
+    GROUP BY observation.library_root_id, observation.relative_path
+    HAVING MAX(observation.is_symlink) = 0
+)
+UPDATE filesystem_entries
+SET is_symlink = 0,
+    resolved_path = NULL
+FROM non_symlink_observations
+WHERE filesystem_entries.library_root_id = non_symlink_observations.library_root_id
+  AND filesystem_entries.relative_path = non_symlink_observations.relative_path
+  AND filesystem_entries.is_symlink = 1";
+
 fn valid_scan_manifest_transition(expected: &str, next: &str) -> bool {
     matches!(
         (expected, next),
@@ -449,62 +503,17 @@ impl Database {
             return Ok(());
         }
         let mut transaction = self.begin_scan_write_transaction().await?;
-        self.query(
-            "UPDATE filesystem_entries
-             SET is_symlink = 1,
-                 resolved_path = (
-                     SELECT observation.resolved_path
-                     FROM scan_manifest_entries AS observation
-                     WHERE observation.manifest_id = ?
-                       AND observation.library_root_id = filesystem_entries.library_root_id
-                       AND observation.relative_path = filesystem_entries.relative_path
-                       AND observation.entry_kind = 'FILE'
-                       AND observation.is_symlink = 1
-                     ORDER BY observation.observation_sequence DESC
-                     LIMIT 1
-                 )
-             WHERE EXISTS (
-                 SELECT 1
-                 FROM scan_manifest_entries AS observation
-                 WHERE observation.manifest_id = ?
-                   AND observation.library_root_id = filesystem_entries.library_root_id
-                   AND observation.relative_path = filesystem_entries.relative_path
-                   AND observation.entry_kind = 'FILE'
-                   AND observation.is_symlink = 1
-             )",
-        )
-        .bind(manifest_id)
-        .bind(manifest_id)
-        .execute(&mut *transaction)
-        .await
-        .map_err(self.sqlx_err())?;
-        self.query(
-            "UPDATE filesystem_entries
-             SET is_symlink = 0, resolved_path = NULL
-             WHERE is_symlink = 1
-               AND EXISTS (
-                   SELECT 1
-                   FROM scan_manifest_entries AS observation
-                   WHERE observation.manifest_id = ?
-                     AND observation.library_root_id = filesystem_entries.library_root_id
-                     AND observation.relative_path = filesystem_entries.relative_path
-                     AND observation.entry_kind = 'FILE'
-               )
-               AND NOT EXISTS (
-                   SELECT 1
-                   FROM scan_manifest_entries AS observation
-                   WHERE observation.manifest_id = ?
-                     AND observation.library_root_id = filesystem_entries.library_root_id
-                     AND observation.relative_path = filesystem_entries.relative_path
-                     AND observation.entry_kind = 'FILE'
-                     AND observation.is_symlink = 1
-               )",
-        )
-        .bind(manifest_id)
-        .bind(manifest_id)
-        .execute(&mut *transaction)
-        .await
-        .map_err(self.sqlx_err())?;
+        self.query(PROJECT_SCAN_MANIFEST_SYMLINK_SET_SQL)
+            .bind(manifest_id)
+            .bind(manifest_id)
+            .execute(&mut *transaction)
+            .await
+            .map_err(self.sqlx_err())?;
+        self.query(PROJECT_SCAN_MANIFEST_SYMLINK_RESET_SQL)
+            .bind(manifest_id)
+            .execute(&mut *transaction)
+            .await
+            .map_err(self.sqlx_err())?;
         transaction.commit().await.map_err(self.sqlx_err())
     }
 
@@ -520,43 +529,104 @@ impl Database {
         if origins.is_empty() {
             return Ok(0);
         }
+        // Deduplicate identical `(device, inode, relative_path)` keys keeping the last
+        // `resolved_path` so PostgreSQL `UPDATE ... FROM` matches each target row at most once.
+        let mut deduped: Vec<(i64, i64, &str, &str)> = Vec::with_capacity(origins.len());
+        let mut seen: HashMap<(i64, i64, &str), usize> = HashMap::with_capacity(origins.len());
+        for (device, inode, relative_path, resolved_path) in origins {
+            let key = (*device, *inode, relative_path.as_str());
+            if let Some(slot) = seen.get(&key).and_then(|&index| deduped.get_mut(index)) {
+                slot.3 = resolved_path.as_str();
+            } else {
+                seen.insert(key, deduped.len());
+                deduped.push((
+                    *device,
+                    *inode,
+                    relative_path.as_str(),
+                    resolved_path.as_str(),
+                ));
+            }
+        }
         let mut transaction = self.begin_scan_write_transaction().await?;
         let mut updated = 0_u64;
-        for (device, inode, relative_path, resolved_path) in origins {
-            updated = updated.saturating_add(
-                self.query(
-                    "UPDATE filesystem_entries
-                     SET is_symlink = 1, resolved_path = ?
-                     WHERE device = ? AND inode = ? AND relative_path = ?
-                       AND entry_kind = 'FILE'",
-                )
-                .bind(resolved_path)
-                .bind(device)
-                .bind(inode)
-                .bind(relative_path)
-                .execute(&mut *transaction)
-                .await
-                .map_err(self.sqlx_err())?
-                .rows_affected(),
+        for chunk in deduped.chunks(SYMLINK_ORIGIN_UPDATE_CHUNK_SIZE) {
+            let mark_values = std::iter::repeat_n(
+                "(CAST(? AS BIGINT), CAST(? AS BIGINT), CAST(? AS TEXT), CAST(? AS TEXT))",
+                chunk.len(),
+            )
+            .collect::<Vec<_>>()
+            .join(", ");
+            let mark_sql = format!(
+                "WITH incoming(device, inode, relative_path, resolved_path) AS (VALUES {mark_values})
+                 UPDATE filesystem_entries
+                 SET is_symlink = 1,
+                     resolved_path = incoming.resolved_path
+                 FROM incoming
+                 WHERE filesystem_entries.entry_kind = 'FILE'
+                   AND filesystem_entries.device IS NOT NULL
+                   AND filesystem_entries.inode IS NOT NULL
+                   AND filesystem_entries.device = incoming.device
+                   AND filesystem_entries.inode = incoming.inode
+                   AND filesystem_entries.relative_path = incoming.relative_path
+                   AND (
+                       filesystem_entries.is_symlink <> 1
+                       OR (filesystem_entries.resolved_path IS NULL AND incoming.resolved_path IS NOT NULL)
+                       OR (filesystem_entries.resolved_path IS NOT NULL AND incoming.resolved_path IS NULL)
+                       OR filesystem_entries.resolved_path <> incoming.resolved_path
+                   )"
             );
+            let mut mark_statement = self.query_dynamic(sqlx::AssertSqlSafe(mark_sql));
+            for &(device, inode, relative_path, resolved_path) in chunk {
+                mark_statement = mark_statement
+                    .bind(device)
+                    .bind(inode)
+                    .bind(relative_path)
+                    .bind(resolved_path);
+            }
+            updated = updated.saturating_add(
+                mark_statement
+                    .execute(&mut *transaction)
+                    .await
+                    .map_err(self.sqlx_err())?
+                    .rows_affected(),
+            );
+
             // The same bytes may also be reachable through another path that the
             // scan happened to settle first, in a different directory or batch.
             // One identity keeps one entry, and the link path is the one the user
             // organised the library around.
+            let missing_values = std::iter::repeat_n(
+                "(CAST(? AS BIGINT), CAST(? AS BIGINT), CAST(? AS TEXT))",
+                chunk.len(),
+            )
+            .collect::<Vec<_>>()
+            .join(", ");
+            let missing_sql = format!(
+                "WITH incoming(device, inode, relative_path) AS (VALUES {missing_values})
+                 UPDATE filesystem_entries
+                 SET is_missing = 1
+                 FROM incoming
+                 WHERE filesystem_entries.entry_kind = 'FILE'
+                   AND filesystem_entries.device IS NOT NULL
+                   AND filesystem_entries.inode IS NOT NULL
+                   AND filesystem_entries.device = incoming.device
+                   AND filesystem_entries.inode = incoming.inode
+                   AND filesystem_entries.relative_path <> incoming.relative_path
+                   AND filesystem_entries.is_missing = 0"
+            );
+            let mut missing_statement = self.query_dynamic(sqlx::AssertSqlSafe(missing_sql));
+            for &(device, inode, relative_path, _) in chunk {
+                missing_statement = missing_statement
+                    .bind(device)
+                    .bind(inode)
+                    .bind(relative_path);
+            }
             updated = updated.saturating_add(
-                self.query(
-                    "UPDATE filesystem_entries
-                     SET is_missing = 1
-                     WHERE device = ? AND inode = ? AND relative_path <> ?
-                       AND entry_kind = 'FILE' AND is_missing = 0",
-                )
-                .bind(device)
-                .bind(inode)
-                .bind(relative_path)
-                .execute(&mut *transaction)
-                .await
-                .map_err(self.sqlx_err())?
-                .rows_affected(),
+                missing_statement
+                    .execute(&mut *transaction)
+                    .await
+                    .map_err(self.sqlx_err())?
+                    .rows_affected(),
             );
         }
         transaction.commit().await.map_err(self.sqlx_err())?;
@@ -820,5 +890,288 @@ impl Database {
         .await
         .map(|value: i64| value != 0)
         .map_err(self.sqlx_err())
+    }
+}
+
+#[cfg(test)]
+mod symlink_origin_tests {
+    use super::*;
+
+    async fn explain_plan(
+        database: &Database,
+        sql: &str,
+        binds: &[&str],
+    ) -> Result<Vec<String>, Box<dyn std::error::Error>> {
+        let mut statement = sqlx::query(sqlx::AssertSqlSafe(format!("EXPLAIN QUERY PLAN {sql}")));
+        for bind in binds {
+            statement = statement.bind(*bind);
+        }
+        Ok(statement
+            .fetch_all(database.pool())
+            .await?
+            .into_iter()
+            .filter_map(|row| row.try_get::<String, _>(3).ok())
+            .collect())
+    }
+
+    #[tokio::test]
+    async fn mark_filesystem_entry_symlink_origins_batches_across_chunks_and_skips_unchanged_rows()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (_dir, database) = crate::storage::test_database().await?;
+        sqlx::query("INSERT INTO libraries (id, name, kind) VALUES ('sym-lib', 'Sym', 'MOVIE')")
+            .execute(database.pool())
+            .await?;
+        sqlx::query(
+            "INSERT INTO library_roots (
+                 id, library_id, canonical_path, display_path, is_available, is_writable
+             ) VALUES ('sym-root', 'sym-lib', '/media/sym', '/media/sym', 1, 0)",
+        )
+        .execute(database.pool())
+        .await?;
+
+        let total_links = SYMLINK_ORIGIN_UPDATE_CHUNK_SIZE + 12;
+        let mut origins = Vec::with_capacity(total_links + 1);
+        let mut tx = database.pool().begin().await?;
+        for idx in 0..total_links {
+            let inode = 10_000 + idx as i64;
+            let rel_path = format!("links/movie-{idx:03}.mkv");
+            sqlx::query(
+                "INSERT INTO filesystem_entries (
+                     id, library_root_id, relative_path, entry_kind, size, modified_at,
+                     device, inode, last_seen_generation, is_missing, is_symlink, resolved_path
+                 ) VALUES (?, 'sym-root', ?, 'FILE', 1024, 1700000000, 42, ?, 'gen-1', 0, 0, NULL)",
+            )
+            .bind(format!("fe-link-{idx:03}"))
+            .bind(&rel_path)
+            .bind(inode)
+            .execute(&mut *tx)
+            .await?;
+            origins.push((42_i64, inode, rel_path, format!("/real/movie-{idx:03}.mkv")));
+        }
+        // Add a sibling path sharing (device=42, inode=10_000) that should be marked missing.
+        sqlx::query(
+            "INSERT INTO filesystem_entries (
+                 id, library_root_id, relative_path, entry_kind, size, modified_at,
+                 device, inode, last_seen_generation, is_missing, is_symlink, resolved_path
+             ) VALUES ('fe-dup-0', 'sym-root', 'other/movie-000.mkv', 'FILE', 1024, 1700000000,
+                       42, 10000, 'gen-1', 0, 0, NULL)",
+        )
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+
+        // Duplicate entry for index 0 with a newer resolved_path must deterministically take last.
+        origins.push((
+            42_i64,
+            10_000_i64,
+            "links/movie-000.mkv".to_owned(),
+            "/real/movie-000-final.mkv".to_owned(),
+        ));
+
+        database.reset_query_count();
+        let updated = database
+            .mark_filesystem_entry_symlink_origins(&origins)
+            .await?;
+        assert_eq!(
+            updated,
+            (total_links as u64) + 1,
+            "all symlink entries plus the colliding sibling path must be updated"
+        );
+        assert_eq!(
+            database.query_count(),
+            4,
+            "140 deduplicated symlinks across 2 chunks of 128 must take 4 statements, not 280"
+        );
+
+        let (is_symlink, resolved_path): (i64, Option<String>) = sqlx::query_as(
+            "SELECT is_symlink, resolved_path FROM filesystem_entries WHERE id = 'fe-link-000'",
+        )
+        .fetch_one(database.pool())
+        .await?;
+        assert_eq!(is_symlink, 1);
+        assert_eq!(resolved_path.as_deref(), Some("/real/movie-000-final.mkv"));
+
+        let sibling_missing: i64 =
+            sqlx::query_scalar("SELECT is_missing FROM filesystem_entries WHERE id = 'fe-dup-0'")
+                .fetch_one(database.pool())
+                .await?;
+        assert_eq!(sibling_missing, 1);
+
+        // Re-running with identical origins must be a no-op (0 rows rewritten).
+        let rescan_updated = database
+            .mark_filesystem_entry_symlink_origins(&origins)
+            .await?;
+        assert_eq!(
+            rescan_updated, 0,
+            "unchanged symlink rows must not be rewritten on rescan"
+        );
+
+        // Changing a resolved_path must still update that row.
+        let changed = vec![(
+            42_i64,
+            10_001_i64,
+            "links/movie-001.mkv".to_owned(),
+            "/real/movie-001-moved.mkv".to_owned(),
+        )];
+        assert_eq!(
+            database
+                .mark_filesystem_entry_symlink_origins(&changed)
+                .await?,
+            1
+        );
+        let moved_path: Option<String> = sqlx::query_scalar(
+            "SELECT resolved_path FROM filesystem_entries WHERE id = 'fe-link-001'",
+        )
+        .fetch_one(database.pool())
+        .await?;
+        assert_eq!(moved_path.as_deref(), Some("/real/movie-001-moved.mkv"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn project_scan_manifest_symlink_origin_drives_from_manifest_and_updates_and_resets()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (_dir, database) = crate::storage::test_database().await?;
+        sqlx::query(
+            "INSERT INTO libraries (id, name, kind)
+             VALUES ('proj-lib-1', 'Lib 1', 'MOVIE'), ('proj-lib-2', 'Lib 2', 'MOVIE')",
+        )
+        .execute(database.pool())
+        .await?;
+        sqlx::query(
+            "INSERT INTO library_roots (
+                 id, library_id, canonical_path, display_path, is_available, is_writable
+             ) VALUES
+                 ('proj-root-1', 'proj-lib-1', '/media/p1', '/media/p1', 1, 0),
+                 ('proj-root-2', 'proj-lib-2', '/media/p2', '/media/p2', 1, 0)",
+        )
+        .execute(database.pool())
+        .await?;
+        sqlx::query(
+            "INSERT INTO scan_jobs (id, library_id, job_type, status, generation)
+             VALUES ('proj-job', 'proj-lib-1', 'RECONCILE_LIBRARY', 'RUNNING', 'gen-proj')",
+        )
+        .execute(database.pool())
+        .await?;
+        sqlx::query(
+            "INSERT INTO scan_manifests (id, job_id, library_id, state)
+             VALUES ('proj-manifest', 'proj-job', 'proj-lib-1', 'INDEXED')",
+        )
+        .execute(database.pool())
+        .await?;
+        sqlx::query(
+            "INSERT INTO scan_manifest_roots (manifest_id, library_root_id, state)
+             VALUES ('proj-manifest', 'proj-root-1', 'COMPLETE')",
+        )
+        .execute(database.pool())
+        .await?;
+
+        // Populate enough rows across another root so SQLite planner exercises real cardinalities.
+        let mut tx = database.pool().begin().await?;
+        for idx in 0..200 {
+            sqlx::query(
+                "INSERT INTO filesystem_entries (
+                     id, library_root_id, relative_path, entry_kind, size, modified_at,
+                     device, inode, last_seen_generation, is_missing, is_symlink, resolved_path
+                 ) VALUES (?, 'proj-root-2', ?, 'FILE', 512, 1700000000, 9, ?, 'gen-other', 0, 1, '/other/link')",
+            )
+            .bind(format!("fe-other-{idx:03}"))
+            .bind(format!("other/file-{idx:03}.mkv"))
+            .bind(20_000 + idx as i64)
+            .execute(&mut *tx)
+            .await?;
+        }
+        sqlx::query(
+            "INSERT INTO filesystem_entries (
+                 id, library_root_id, relative_path, entry_kind, size, modified_at,
+                 device, inode, last_seen_generation, is_missing, is_symlink, resolved_path
+             ) VALUES
+                 ('fe-now-link', 'proj-root-1', 'a.mkv', 'FILE', 100, 1700000000, 1, 1, 'gen-proj', 0, 0, NULL),
+                 ('fe-no-longer-link', 'proj-root-1', 'b.mkv', 'FILE', 100, 1700000000, 1, 2, 'gen-proj', 0, 1, '/stale/b.mkv')",
+        )
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query(
+            "INSERT INTO scan_manifest_entries (
+                 manifest_id, library_root_id, relative_path, observation_sequence,
+                 entry_kind, size, modified_at, is_symlink, resolved_path
+             ) VALUES
+                 ('proj-manifest', 'proj-root-1', 'a.mkv', 1, 'FILE', 100, 1700000000, 1, '/target/v1.mkv'),
+                 ('proj-manifest', 'proj-root-1', 'a.mkv', 2, 'FILE', 100, 1700000000, 1, '/target/v2.mkv'),
+                 ('proj-manifest', 'proj-root-1', 'b.mkv', 1, 'FILE', 100, 1700000000, 0, NULL)",
+        )
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        sqlx::query("ANALYZE").execute(database.pool()).await?;
+
+        let set_plan = explain_plan(
+            &database,
+            PROJECT_SCAN_MANIFEST_SYMLINK_SET_SQL,
+            &["proj-manifest", "proj-manifest"],
+        )
+        .await?;
+        assert!(
+            !set_plan
+                .iter()
+                .any(|detail| detail.contains("SCAN filesystem_entries")),
+            "set projection must never scan filesystem_entries: {set_plan:?}"
+        );
+        assert!(
+            set_plan
+                .iter()
+                .any(|detail| detail.contains("SEARCH filesystem_entries USING")),
+            "set projection must probe filesystem_entries via index: {set_plan:?}"
+        );
+
+        let reset_plan = explain_plan(
+            &database,
+            PROJECT_SCAN_MANIFEST_SYMLINK_RESET_SQL,
+            &["proj-manifest"],
+        )
+        .await?;
+        assert!(
+            !reset_plan
+                .iter()
+                .any(|detail| detail.contains("SCAN filesystem_entries")),
+            "reset projection must never scan filesystem_entries: {reset_plan:?}"
+        );
+        assert!(
+            reset_plan
+                .iter()
+                .any(|detail| detail.contains("SEARCH filesystem_entries USING")),
+            "reset projection must probe filesystem_entries via index: {reset_plan:?}"
+        );
+
+        database
+            .project_scan_manifest_symlink_origin("proj-manifest")
+            .await?;
+
+        let (a_symlink, a_resolved): (i64, Option<String>) = sqlx::query_as(
+            "SELECT is_symlink, resolved_path FROM filesystem_entries WHERE id = 'fe-now-link'",
+        )
+        .fetch_one(database.pool())
+        .await?;
+        assert_eq!(a_symlink, 1);
+        assert_eq!(a_resolved.as_deref(), Some("/target/v2.mkv"));
+
+        let (b_symlink, b_resolved): (i64, Option<String>) = sqlx::query_as(
+            "SELECT is_symlink, resolved_path FROM filesystem_entries WHERE id = 'fe-no-longer-link'",
+        )
+        .fetch_one(database.pool())
+        .await?;
+        assert_eq!(b_symlink, 0);
+        assert_eq!(b_resolved, None);
+
+        let other_root_symlink: i64 = sqlx::query_scalar(
+            "SELECT is_symlink FROM filesystem_entries WHERE id = 'fe-other-000'",
+        )
+        .fetch_one(database.pool())
+        .await?;
+        assert_eq!(
+            other_root_symlink, 1,
+            "unrelated library roots must remain untouched"
+        );
+        Ok(())
     }
 }
