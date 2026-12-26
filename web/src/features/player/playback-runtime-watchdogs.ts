@@ -233,14 +233,19 @@ export function createPlaybackWatchdogController({
   };
 
   const requestUnviableClientFallback = async (rejected: string) => {
+    if (isCancelled() || fallbackRequested) return;
     // The browser cannot decode what the server planned to send, so ask the server for a
     // transcoding session instead of waiting for an element that will never play.
     fallbackRequested = true;
     clearNativeStallTimeout();
-    console.warn(clientDecodeFallbackDiagnostic("unviable", rejected));
+    // Remote `.strm` sources are Direct-only and never fall back to server transcoding.
+    if (!remoteHttpSource) {
+      console.warn(clientDecodeFallbackDiagnostic("unviable", rejected));
+    }
     const reloadPending = await requestServerFallback(
       new Error(`client decode unavailable: ${rejected}`),
       "unviable",
+      { skipCandidateRotation: true },
     );
     if (!isCancelled()) settleAutoStartPlaybackAfterFailure(autoStartGate, reloadPending);
   };

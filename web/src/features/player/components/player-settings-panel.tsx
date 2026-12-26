@@ -36,7 +36,7 @@ type PlayerSettingsPanelProps = {
   /** Browser-local danmaku settings; the 弹幕 tab is omitted when the page has no danmaku track. */
   danmaku?: PlayerDanmakuSettingsProps;
   /** Playback information shown in the 播放信息 tab. */
-  info?: { groups: PlayerInfoGroup[]; copyText: string };
+  info?: { groups: PlayerInfoGroup[]; copyText: string; lifecycleKey?: string };
   onClose: () => void;
 };
 
@@ -173,7 +173,13 @@ export function PlayerSettingsPanel({
         {tab === "danmaku" ? (danmaku ? <PlayerDanmakuSettings {...danmaku} /> : null) : null}
 
         {tab === "info" ? (
-          info ? <PlayerInfoSection groups={info.groups} copyText={info.copyText} /> : null
+          info ? (
+            <PlayerInfoSection
+              groups={info.groups}
+              copyText={info.copyText}
+              lifecycleKey={info.lifecycleKey}
+            />
+          ) : null
         ) : null}
       </div>
     </aside>

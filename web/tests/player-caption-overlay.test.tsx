@@ -216,4 +216,59 @@ describe("LuxPlayer caption overlay timing", () => {
     expect(workerConstructed).not.toHaveBeenCalled();
     expect(workerTerminated).not.toHaveBeenCalled();
   });
+
+  it("surfaces invalid non-UTF-8 caption encoding errors instead of swallowing them as generic load failures", async () => {
+    const invalidUtf8 = new Uint8Array([0xff, 0xfe, 0x80, 0x81]);
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(invalidUtf8);
+        controller.close();
+      },
+    });
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue({
+      ok: true,
+      headers: new Headers({ "content-length": String(invalidUtf8.byteLength) }),
+      body: stream,
+    }));
+
+    const statuses: Array<string | null> = [];
+    container = document.createElement("div");
+    document.body.append(container);
+    root = createRoot(container);
+
+    await act(async () => {
+      root?.render(
+        <PlayerCaptionOverlay
+          source={{ id: "caption-gbk", label: "GBK", format: "srt", src: "/caption-gbk.srt" }}
+          currentTime={1}
+          onStatusChange={(status) => statuses.push(status)}
+        />,
+      );
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    });
+
+    expect(statuses.at(-1)).toBe("字幕内容编码无效");
+
+    // Non-streaming response path with arrayBuffer() also surfaces decoding errors.
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue({
+      ok: true,
+      headers: new Headers({ "content-length": String(invalidUtf8.byteLength) }),
+      body: null,
+      arrayBuffer: async () => invalidUtf8.buffer.slice(0),
+    }));
+    statuses.length = 0;
+
+    await act(async () => {
+      root?.render(
+        <PlayerCaptionOverlay
+          source={{ id: "caption-gbk-2", label: "GBK2", format: "srt", src: "/caption-gbk-2.srt" }}
+          currentTime={1}
+          onStatusChange={(status) => statuses.push(status)}
+        />,
+      );
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    });
+
+    expect(statuses.at(-1)).toBe("字幕内容编码无效");
+  });
 });

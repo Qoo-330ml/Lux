@@ -221,4 +221,137 @@ describe("Matroska demuxer", () => {
 
     expect(parseMatroska(source).audioSamples.map((sample) => sample.durationMs)).toEqual([32, 32]);
   });
+
+  it("keeps audio and video BlockGroup frames that omit BlockDuration in both parseMatroska and MatroskaStreamDemuxer", () => {
+    const videoTrackWithDefault = element([0xae], concat(
+      element([0xd7], uint(1)),
+      element([0x83], uint(1)),
+      element([0x86], text("V_MPEG4/ISO/AVC")),
+      element([0x63, 0xa2], new Uint8Array([1, 0x64, 0, 0x28])),
+      element([0x23, 0xe3, 0x83], uint(40_000_000, 4)),
+      element([0xe0], concat(element([0xb0], uint(1920, 2)), element([0xba], uint(1080, 2)))),
+    ));
+    const audioTrackOpus = element([0xae], concat(
+      element([0xd7], uint(2)),
+      element([0x83], uint(2)),
+      element([0x86], text("A_OPUS")),
+      element([0xe1], concat(element([0xb5], float(48_000)), element([0x9f], uint(2)))),
+    ));
+    const subtitleTrack = element([0xae], concat(
+      element([0xd7], uint(3)),
+      element([0x83], uint(17)),
+      element([0x86], text("S_TEXT/UTF8")),
+    ));
+
+    // Video BlockGroup without BlockDuration (keyframe, no ReferenceBlock).
+    const videoGroupKey = element([0xa0], element(
+      [0xa1],
+      concat(new Uint8Array([0x81, 0, 0, 0]), new Uint8Array([0, 0, 0, 1, 0x65])),
+    ));
+    // Video BlockGroup without BlockDuration, with ReferenceBlock BEFORE Block.
+    const videoGroupRef = element([0xa0], concat(
+      element([0xfb], new Uint8Array([0xff])),
+      element([0xa1], concat(new Uint8Array([0x81, 0, 40, 0]), new Uint8Array([0, 0, 0, 1, 0x41]))),
+    ));
+    // Video BlockGroup WITH explicit BlockDuration (must preserve explicit duration).
+    const videoGroupExplicit = element([0xa0], concat(
+      element([0xa1], concat(new Uint8Array([0x81, 0, 80, 0]), new Uint8Array([0, 0, 0, 1, 0x41]))),
+      element([0x9b], uint(60)),
+      element([0xfb], new Uint8Array([0xff])),
+    ));
+    // Audio BlockGroup without BlockDuration, carrying DiscardPadding.
+    const audioGroup = element([0xa0], concat(
+      element([0xa1], concat(new Uint8Array([0x82, 0, 0, 0]), new Uint8Array([0xaa, 0xbb]))),
+      element([0x75, 0xa2], uint(1_000, 2)),
+    ));
+    // Subtitle BlockGroup without BlockDuration must still be dropped.
+    const subtitleGroupNoDuration = element([0xa0], element(
+      [0xa1],
+      concat(new Uint8Array([0x83, 0, 0, 0]), text("ignored")),
+    ));
+
+    const source = concat(
+      element([0x1a, 0x45, 0xdf, 0xa3], new Uint8Array()),
+      element([0x18, 0x53, 0x80, 0x67], concat(
+        element([0x15, 0x49, 0xa9, 0x66], element([0x2a, 0xd7, 0xb1], uint(1_000_000, 4))),
+        element([0x16, 0x54, 0xae, 0x6b], concat(videoTrackWithDefault, audioTrackOpus, subtitleTrack)),
+        element([0x1f, 0x43, 0xb6, 0x75], concat(
+          element([0xe7], uint(100)),
+          videoGroupKey,
+          videoGroupRef,
+          videoGroupExplicit,
+          audioGroup,
+          subtitleGroupNoDuration,
+        )),
+      )),
+    );
+
+    const parsed = parseMatroska(source);
+    expect(parsed.videoSamples.map((s) => ({
+      timestampMs: s.timestampMs,
+      durationMs: s.durationMs,
+      keyframe: s.keyframe,
+    }))).toEqual([
+      { timestampMs: 100, durationMs: 40, keyframe: true },
+      { timestampMs: 140, durationMs: 40, keyframe: false },
+      { timestampMs: 180, durationMs: 60, keyframe: false },
+    ]);
+    expect(parsed.audioSamples).toHaveLength(1);
+    expect(parsed.audioSamples[0]).toMatchObject({
+      timestampMs: 100,
+      durationMs: 20,
+      keyframe: true,
+      discardPaddingNs: 1_000,
+    });
+    expect(parsed.subtitleSamples).toHaveLength(0);
+
+    const streamed: Array<{ track: number; timestampMs: number; durationMs: number; keyframe: boolean; discardPaddingNs?: number }> = [];
+    const demuxer = new MatroskaStreamDemuxer({
+      onSample: (sample) => streamed.push({
+        track: sample.trackNumber,
+        timestampMs: sample.timestampMs,
+        durationMs: sample.durationMs,
+        keyframe: sample.keyframe,
+        discardPaddingNs: sample.discardPaddingNs,
+      }),
+    });
+    for (let offset = 0; offset < source.byteLength; offset += 7) {
+      demuxer.write(source.slice(offset, offset + 7));
+    }
+    demuxer.end();
+
+    expect(streamed).toEqual([
+      { track: 1, timestampMs: 100, durationMs: 40, keyframe: true, discardPaddingNs: undefined },
+      { track: 1, timestampMs: 140, durationMs: 40, keyframe: false, discardPaddingNs: undefined },
+      { track: 1, timestampMs: 180, durationMs: 60, keyframe: false, discardPaddingNs: undefined },
+      { track: 2, timestampMs: 100, durationMs: 20, keyframe: true, discardPaddingNs: 1_000 },
+    ]);
+
+    // Also verify video BlockGroup without Track DefaultDuration falls back to next timestamp delta in parseMatroska.
+    const videoTrackNoDefault = element([0xae], concat(
+      element([0xd7], uint(1)),
+      element([0x83], uint(1)),
+      element([0x86], text("V_MPEG4/ISO/AVC")),
+      element([0xe0], concat(element([0xb0], uint(640, 2)), element([0xba], uint(360, 2)))),
+    ));
+    const noDefaultSource = concat(
+      element([0x1a, 0x45, 0xdf, 0xa3], new Uint8Array()),
+      element([0x18, 0x53, 0x80, 0x67], concat(
+        element([0x16, 0x54, 0xae, 0x6b], videoTrackNoDefault),
+        element([0x1f, 0x43, 0xb6, 0x75], concat(
+          element([0xe7], uint(0)),
+          videoGroupKey,
+          videoGroupRef,
+        )),
+      )),
+    );
+    const noDefaultParsed = parseMatroska(noDefaultSource);
+    expect(noDefaultParsed.videoSamples.map((s) => ({
+      timestampMs: s.timestampMs,
+      durationMs: s.durationMs,
+    }))).toEqual([
+      { timestampMs: 0, durationMs: 40 },
+      { timestampMs: 40, durationMs: 0 },
+    ]);
+  });
 });

@@ -385,4 +385,62 @@ describe("PlayerPage client decode gate", () => {
     expect(container?.textContent).not.toContain("已切换为服务器转码");
     expect(warn).not.toHaveBeenCalledWith(expect.stringContaining("客户端解码"));
   });
+
+  it("stops on an unviable multi-candidate remote STRM without rotating candidates or logging server transcode", async () => {
+    // 4K HEVC remote STRM with multiple Direct Play candidates (proxy, lux, origin) on a browser
+    // without HEVC MSE: `.strm` is Direct-only, so it must fail cleanly once without re-visiting
+    // other candidates, without requesting server transcoding, and without logging transcode warnings.
+    vi.stubGlobal("MediaSource", { isTypeSupported: (mime: string) => mime.includes("avc1") });
+    vi.stubGlobal("Worker", class Worker {});
+    vi.stubGlobal("VideoEncoder", class VideoEncoder {
+      static isConfigSupported() { return Promise.resolve({ supported: true }); }
+    });
+    const session = vi.spyOn(api, "createWebPlaybackSession").mockResolvedValue({
+      sessionId: "web-remote-4k-hevc",
+      playSessionId: "lux-web:web-remote-4k-hevc",
+      sourceId: "source-remote-4k-hevc",
+      tier: 0,
+      expiresAt: 1_900_000_000,
+      plan: {
+        type: "DIRECT",
+        url: "/api/v1/playback/sessions/web-remote-4k-hevc/direct?expires=1900000000&signature=test",
+        proxyUrl: "/Videos/movie-remote-4k/stream.mkv?MediaSourceId=source-remote-4k-hevc",
+        candidates: [
+          { kind: "proxy", url: "/Videos/movie-remote-4k/stream.mkv?MediaSourceId=source-remote-4k-hevc" },
+          { kind: "lux", url: "/api/v1/playback/sessions/web-remote-4k-hevc/direct?expires=1900000000&signature=test" },
+          { kind: "origin", url: "https://media.example.test/4k-hevc.mkv" },
+        ],
+      },
+    });
+    vi.spyOn(api, "item").mockResolvedValue({
+      id: "movie-remote-4k",
+      title: "远程 4K HEVC STRM",
+      itemType: "MOVIE",
+      mediaSources: [{
+        id: "source-remote-4k-hevc",
+        isDefault: true,
+        sourceKind: "STRM_URL",
+        externalUrl: "https://media.example.test/4k-hevc.mkv",
+        container: "matroska,webm",
+        streams: [
+          { index: 0, type: "VIDEO", codec: "hevc", details: { Width: 3840, Height: 2160, PixelFormat: "yuv420p", Profile: "Main 10", Level: 153 } },
+          { index: 1, type: "AUDIO", codec: "AAC" },
+        ],
+      }],
+    });
+
+    await renderPlayer("movie-remote-4k");
+
+    expect(engineState.mkvEngines).toBe(0);
+    expect(engineState.hevcEngines).toBe(0);
+    expect(engineState.hlsEngines).toBe(0);
+    // Direct-only: never creates a second session asking for server transcoding.
+    expect(session).toHaveBeenCalledTimes(1);
+    // Must not rotate through `lux` / `origin` once the first candidate is already `unviable`.
+    expect(container?.querySelector<HTMLVideoElement>("video")?.getAttribute("src")).toContain("/Videos/movie-remote-4k/stream.mkv");
+    // Must never log a misleading "客户端解码回退为服务端转码" warning for `.strm`.
+    expect(warn).not.toHaveBeenCalledWith(expect.stringContaining("服务端转码"));
+    expect(container?.textContent).not.toContain("已切换为服务器转码");
+    expect(container?.textContent).toContain("播放器引擎失败");
+  });
 });

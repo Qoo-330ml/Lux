@@ -49,6 +49,42 @@ describe("LuxPlayer chapter controls", () => {
     expect(onSeek).toHaveBeenCalledWith(25);
   });
 
+  it("formats chapter timestamps of one hour or longer as H:MM:SS", async () => {
+    container = document.createElement("div");
+    document.body.append(container);
+    root = createRoot(container);
+
+    await act(async () => root?.render(
+      <PlayerChapterTimeline
+        duration={7_500}
+        segments={[
+          {
+            id: "chapter-1",
+            start: 3_900,
+            end: 5_000,
+            title: "终章",
+            markerType: "CHAPTER",
+            chapterIndex: 0,
+          },
+          {
+            id: "chapter-2",
+            start: 7_265,
+            end: 7_500,
+            title: "彩蛋",
+            markerType: "CHAPTER",
+            chapterIndex: 1,
+          },
+        ]}
+        onSeek={() => undefined}
+      />,
+    ));
+
+    const first = container.querySelector<HTMLButtonElement>("[aria-label='章节：终章']");
+    const second = container.querySelector<HTMLButtonElement>("[aria-label='章节：彩蛋']");
+    expect(first?.getAttribute("title")).toBe("终章 · 1:05:00");
+    expect(second?.getAttribute("title")).toBe("彩蛋 · 2:01:05");
+  });
+
   it("only shows skip intro while the current time is inside the explicit range", async () => {
     const onSkip = vi.fn();
     container = document.createElement("div");

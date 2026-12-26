@@ -135,9 +135,11 @@ type PlayerKeyboardShortcutOptions = {
   showInfo: boolean;
   showSettings: boolean;
   trackMenuOpen?: boolean;
+  autoPlayNextOpen?: boolean;
   setShowInfo: (value: boolean | ((visible: boolean) => boolean)) => void;
   setShowSettings: (value: boolean | ((visible: boolean) => boolean)) => void;
   closeTrackMenu?: () => void;
+  cancelAutoPlayNext?: () => void;
   navigate: (to: number | string) => void;
   /** 帮助浮层打开时其余快捷键让位，避免在浮层后面误触发播放。 */
   shortcutHelpOpen?: boolean;
@@ -221,6 +223,8 @@ export function usePlayerKeyboardShortcuts(options: PlayerKeyboardShortcutOption
         setShowInfo,
         setShowSettings,
         closeTrackMenu,
+        autoPlayNextOpen,
+        cancelAutoPlayNext,
         setShortcutHelpOpen,
         shortcutHelpOpen,
         showInfo,
@@ -239,6 +243,9 @@ export function usePlayerKeyboardShortcuts(options: PlayerKeyboardShortcutOption
           if (shortcutHelpOpen) {
             e.preventDefault();
             setShortcutHelpOpen?.(false);
+          } else if (autoPlayNextOpen) {
+            e.preventDefault();
+            cancelAutoPlayNext?.();
           } else if (trackMenuOpen) {
             e.preventDefault();
             closeTrackMenu?.();
@@ -323,7 +330,10 @@ export function usePlayerKeyboardShortcuts(options: PlayerKeyboardShortcutOption
           setShortcutHelpOpen?.((open) => !open);
           break;
         case "closeOverlay":
-          if (trackMenuOpen) {
+          if (autoPlayNextOpen) {
+            e.preventDefault();
+            cancelAutoPlayNext?.();
+          } else if (trackMenuOpen) {
             e.preventDefault();
             closeTrackMenu?.();
           } else if (showInfo) {

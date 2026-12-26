@@ -14,6 +14,7 @@ export function initialLuxPlayerState(): LuxPlayerState {
     source: null,
     snapshot: EMPTY_LUX_PLAYBACK_SNAPSHOT,
     error: null,
+    pendingPlay: false,
   };
 }
 
@@ -29,19 +30,35 @@ export function reduceLuxPlayerState(
         source: event.source,
         snapshot: EMPTY_LUX_PLAYBACK_SNAPSHOT,
         error: null,
+        pendingPlay: false,
       };
     case "SOURCE_READY":
       if (!matchesGeneration(state, event.generation) || state.status !== "PREPARING") {
         return state;
       }
+      if (state.pendingPlay) {
+        return activeState("PLAYING", state, { ...event.snapshot, ended: false });
+      }
       return activeState("READY", state, event.snapshot);
     case "PLAY":
-      if (!matchesGeneration(state, event.generation) || !canPlay(state.status)) {
+      if (!matchesGeneration(state, event.generation)) {
         return state;
       }
-      return activeState("PLAYING", state);
+      if (state.status === "PREPARING") {
+        return state.pendingPlay ? state : { ...state, pendingPlay: true };
+      }
+      if (!canPlay(state.status)) {
+        return state;
+      }
+      return activeState("PLAYING", state, { ...state.snapshot, ended: false });
     case "PAUSE":
-      if (!matchesGeneration(state, event.generation) || !canPause(state.status)) {
+      if (!matchesGeneration(state, event.generation)) {
+        return state;
+      }
+      if (state.status === "PREPARING") {
+        return state.pendingPlay ? { ...state, pendingPlay: false } : state;
+      }
+      if (!canPause(state.status)) {
         return state;
       }
       return activeState("PAUSED", state, event.snapshot);
@@ -73,7 +90,7 @@ export function reduceLuxPlayerState(
       if (!matchesGeneration(state, event.generation) || !isActive(state.status)) {
         return state;
       }
-      return activeState(state.status, state, event.snapshot);
+      return activeState(state.status, state, event.snapshot, state.pendingPlay);
     case "ENDED":
       if (!matchesGeneration(state, event.generation) || !isActive(state.status)) {
         return state;
@@ -87,6 +104,7 @@ export function reduceLuxPlayerState(
         ...state,
         status: "FAILED",
         error: event.error,
+        pendingPlay: false,
       };
     case "RESET":
       return {
@@ -95,6 +113,7 @@ export function reduceLuxPlayerState(
         source: null,
         snapshot: EMPTY_LUX_PLAYBACK_SNAPSHOT,
         error: null,
+        pendingPlay: false,
       };
   }
 }
@@ -107,12 +126,14 @@ function activeState(
   status: LuxPlayerState["status"],
   state: LuxPlayerState,
   snapshot = state.snapshot,
+  pendingPlay = false,
 ): LuxPlayerState {
   return {
     ...state,
     status,
     snapshot: normalizeSnapshot(snapshot),
     error: null,
+    pendingPlay,
   };
 }
 
@@ -142,7 +163,7 @@ function isActive(status: LuxPlayerState["status"]) {
 }
 
 function canPlay(status: LuxPlayerState["status"]) {
-  return status === "READY" || status === "PAUSED" || status === "BUFFERING";
+  return status === "READY" || status === "PAUSED" || status === "BUFFERING" || status === "ENDED";
 }
 
 function canPause(status: LuxPlayerState["status"]) {
@@ -154,5 +175,5 @@ function canBuffer(status: LuxPlayerState["status"]) {
 }
 
 function canSeek(status: LuxPlayerState["status"]) {
-  return status === "READY" || status === "PLAYING" || status === "PAUSED" || status === "BUFFERING";
+  return status === "READY" || status === "PLAYING" || status === "PAUSED" || status === "BUFFERING" || status === "ENDED";
 }

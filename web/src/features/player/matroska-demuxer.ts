@@ -154,8 +154,20 @@ export class MatroskaStreamDemuxer {
   private clusterTimecode = 0;
   private clusterOffset: number | null = null;
   private timecodeScale = 1_000_000;
-  private pendingBlocks: Array<{ data: Uint8Array; simple: boolean }> = [];
-  private pendingBlockGroup: { data: Uint8Array; durationMs: number | null; reference: boolean; discardPaddingNs?: number } | null = null;
+  private pendingBlocks: Array<{
+    data: Uint8Array;
+    simple: boolean;
+    durationOverrideMs: number | null;
+    keyframe: boolean;
+    discardPaddingNs?: number;
+    clusterOffset: number | null;
+  }> = [];
+  private pendingBlockGroup: {
+    data: Uint8Array | null;
+    durationMs: number | null;
+    reference: boolean;
+    discardPaddingNs?: number;
+  } | null = null;
   private readonly decodeOrders = new Map<number, number>();
 
   constructor(callbacks: MatroskaStreamCallbacks, options: MatroskaStreamOptions = {}) {
@@ -193,7 +205,9 @@ export class MatroskaStreamDemuxer {
         const start = (element as EbmlElement & { start?: number }).start;
         this.clusterOffset = typeof start === "number" ? start : null;
       }
-      if (element.name === "BlockGroup" && this.path.includes("Cluster")) this.pendingBlockGroup = null;
+      if (element.name === "BlockGroup" && this.path.includes("Cluster")) {
+        this.pendingBlockGroup = { data: null, durationMs: null, reference: false };
+      }
       return;
     }
     if (kind === "end") {
@@ -205,7 +219,7 @@ export class MatroskaStreamDemuxer {
       if (element.name === "BlockGroup" && this.pendingBlockGroup) {
         const block = this.pendingBlockGroup;
         this.pendingBlockGroup = null;
-        if (block.durationMs !== null) this.consumeBlock(
+        if (block.data !== null) this.consumeBlock(
           block.data,
           false,
           block.durationMs,
@@ -230,7 +244,11 @@ export class MatroskaStreamDemuxer {
     } else if (element.name === "SimpleBlock" && this.path.includes("Cluster")) {
       this.consumeBlock(bytes, true, null, true, undefined, this.clusterOffset);
     } else if (element.name === "Block" && this.path.includes("BlockGroup") && this.path.includes("Cluster")) {
-      this.pendingBlockGroup = { data: bytes.slice(), durationMs: null, reference: false };
+      if (!this.pendingBlockGroup) {
+        this.pendingBlockGroup = { data: bytes.slice(), durationMs: null, reference: false };
+      } else {
+        this.pendingBlockGroup.data = bytes.slice();
+      }
     } else if (element.name === "BlockDuration" && this.pendingBlockGroup) {
       const value = readUnsigned(bytes, 0, bytes.byteLength);
       this.pendingBlockGroup.durationMs = value === null ? null : value * this.timecodeScale / 1_000_000;
@@ -263,7 +281,14 @@ export class MatroskaStreamDemuxer {
     this.currentTrack = null;
     const pending = this.pendingBlocks;
     this.pendingBlocks = [];
-    pending.forEach((block) => this.consumeBlock(block.data, block.simple));
+    pending.forEach((block) => this.consumeBlock(
+      block.data,
+      block.simple,
+      block.durationOverrideMs,
+      block.keyframe,
+      block.discardPaddingNs,
+      block.clusterOffset,
+    ));
   }
 
   private consumeBlock(
@@ -278,18 +303,27 @@ export class MatroskaStreamDemuxer {
     if (!block) return;
     const track = this.tracks.get(block.trackNumber);
     if (!track) {
-      this.pendingBlocks.push({ data: copyBytes(data), simple });
+      this.pendingBlocks.push({
+        data: copyBytes(data),
+        simple,
+        durationOverrideMs,
+        keyframe,
+        discardPaddingNs,
+        clusterOffset,
+      });
       return;
     }
     const timestampMs = (this.clusterTimecode + block.timecode) * this.timecodeScale / 1_000_000;
-    const defaultDuration = durationOverrideMs ?? defaultSampleDurationMs(track);
-    if (track.type === "subtitle" && (defaultDuration <= 0 || block.laced)) return;
+    const frameDuration = durationOverrideMs !== null
+      ? (block.frames.length > 1 ? durationOverrideMs / block.frames.length : durationOverrideMs)
+      : defaultSampleDurationMs(track);
+    if (track.type === "subtitle" && (frameDuration <= 0 || block.laced)) return;
     const decodeOrder = this.decodeOrders.get(track.number) ?? 0;
     block.frames.forEach((frame, index) => this.callbacks.onSample?.({
       trackNumber: track.number,
-      timestampMs: timestampMs + index * defaultDuration,
-      ptsMs: timestampMs + index * defaultDuration,
-      durationMs: defaultDuration,
+      timestampMs: timestampMs + index * frameDuration,
+      ptsMs: timestampMs + index * frameDuration,
+      durationMs: frameDuration,
       keyframe: keyframe && (simple ? Boolean(block.flags & 0x80) : true),
       data: copyBytes(frame),
       decodeOrder: decodeOrder + index,
@@ -366,21 +400,22 @@ function parseBlockGroup(
     else if (element.id === IDS.discardPadding) discardPaddingNs = readSigned(data, element.dataStart, element.dataEnd) ?? undefined;
     offset = element.end;
   }
-  if (!block || durationMs === null) return;
+  if (!block) return;
   const parsed = parseSimpleBlockPayload(block);
   if (!parsed) return;
   const track = findTrack(result, parsed.trackNumber);
   if (!track) return;
   const timestampMs = (clusterTimecode + parsed.timecode) * scale / 1_000_000;
-  const duration = durationMs;
-  if (track.type === "subtitle" && (duration <= 0 || parsed.laced)) return;
-  const defaultDuration = duration;
+  const frameDuration = durationMs !== null
+    ? (parsed.frames.length > 1 ? durationMs / parsed.frames.length : durationMs)
+    : defaultSampleDurationMs(track);
+  if (track.type === "subtitle" && (frameDuration <= 0 || parsed.laced)) return;
   parsed.frames.forEach((frame, index) => {
     const sample: MatroskaSample = {
       trackNumber: track.number,
-      timestampMs: timestampMs + index * defaultDuration,
-      ptsMs: timestampMs + index * defaultDuration,
-      durationMs: defaultDuration,
+      timestampMs: timestampMs + index * frameDuration,
+      ptsMs: timestampMs + index * frameDuration,
+      durationMs: frameDuration,
       keyframe: !reference,
       data: frame,
       decodeOrder: samplesForTrack(result, track.number).length + index,
@@ -481,7 +516,10 @@ function readTrackFieldByName(name: string, data: Uint8Array, track: Partial<Mat
   else if (name === "FlagForced") track.isForced = (readUnsigned(data, 0, data.byteLength) ?? 0) !== 0;
   else if (name === "CodecDelay") track.codecDelayNs = readUnsigned(data, 0, data.byteLength);
   else if (name === "SeekPreRoll") track.seekPreRollNs = readUnsigned(data, 0, data.byteLength);
-  else if (name === "DefaultDuration") track.defaultDurationMs = (readUnsigned(data, 0, data.byteLength) ?? 0) / 1_000_000;
+  else if (name === "DefaultDuration") {
+    const value = readUnsigned(data, 0, data.byteLength);
+    track.defaultDurationMs = value === null ? null : value / 1_000_000;
+  }
   else if (name === "PixelWidth") track.width = readUnsigned(data, 0, data.byteLength);
   else if (name === "PixelHeight") track.height = readUnsigned(data, 0, data.byteLength);
   else if (name === "SamplingFrequency") track.sampleRate = readFloat(data, 0, data.byteLength);

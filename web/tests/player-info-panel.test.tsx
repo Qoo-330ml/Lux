@@ -80,4 +80,76 @@ describe("PlayerInfoSection", () => {
     });
     expect(writeText).toHaveBeenCalledWith("【播放】\n播放方式：服务端 HLS");
   });
+
+  it("resets copied feedback after timeout, on lifecycleKey switch, and clears timer on unmount", async () => {
+    vi.useFakeTimers();
+    const clearTimeoutSpy = vi.spyOn(window, "clearTimeout");
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText } });
+
+    container = document.createElement("div");
+    document.body.append(container);
+    root = createRoot(container);
+    try {
+      act(() => {
+        root?.render(
+          <PlayerInfoSection
+            groups={GROUPS}
+            copyText={"item-1"}
+            lifecycleKey="item-1:src-1"
+          />,
+        );
+      });
+
+      const button = () => container?.querySelector<HTMLButtonElement>('[aria-label="复制播放信息"]');
+      expect(button()?.getAttribute("data-copied")).toBe("false");
+      expect(button()?.getAttribute("title")).toBe("复制播放信息");
+
+      await act(async () => {
+        button()?.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+        await Promise.resolve();
+      });
+      expect(button()?.getAttribute("data-copied")).toBe("true");
+      expect(button()?.getAttribute("title")).toBe("已复制");
+
+      // Auto-resets after 2 seconds.
+      act(() => {
+        vi.advanceTimersByTime(2_000);
+      });
+      expect(button()?.getAttribute("data-copied")).toBe("false");
+      expect(button()?.getAttribute("title")).toBe("复制播放信息");
+
+      // Resets immediately when switching items / playback sessions.
+      await act(async () => {
+        button()?.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+        await Promise.resolve();
+      });
+      expect(button()?.getAttribute("data-copied")).toBe("true");
+
+      act(() => {
+        root?.render(
+          <PlayerInfoSection
+            groups={GROUPS}
+            copyText={"item-2"}
+            lifecycleKey="item-2:src-1"
+          />,
+        );
+      });
+      expect(button()?.getAttribute("data-copied")).toBe("false");
+
+      // Clears pending timer cleanly when the info panel closes/unmounts.
+      await act(async () => {
+        button()?.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+        await Promise.resolve();
+      });
+      expect(button()?.getAttribute("data-copied")).toBe("true");
+      clearTimeoutSpy.mockClear();
+
+      act(() => root?.unmount());
+      root = undefined;
+      expect(clearTimeoutSpy).toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

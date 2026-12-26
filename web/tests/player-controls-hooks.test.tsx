@@ -57,6 +57,8 @@ type HarnessOptions = {
   runtime?: Partial<LuxPlayerRuntime> | null;
   showInfo?: boolean;
   showSettings?: boolean;
+  trackMenuOpen?: boolean;
+  autoPlayNextOpen?: boolean;
   navigate?: (delta: number) => void;
 };
 
@@ -69,6 +71,8 @@ function mountHarness(options: HarnessOptions) {
     seekTo: (seconds: number) => void;
     setShowInfo: ReturnType<typeof vi.fn>;
     setShowSettings: ReturnType<typeof vi.fn>;
+    closeTrackMenu: ReturnType<typeof vi.fn>;
+    cancelAutoPlayNext: ReturnType<typeof vi.fn>;
     setIsPointerInteracting: ReturnType<typeof vi.fn>;
     isDraggingScrubberRef?: { current: boolean };
   } = {
@@ -77,6 +81,8 @@ function mountHarness(options: HarnessOptions) {
     seekTo: () => undefined,
     setShowInfo: vi.fn(),
     setShowSettings: vi.fn(),
+    closeTrackMenu: vi.fn(),
+    cancelAutoPlayNext: vi.fn(),
     setIsPointerInteracting: vi.fn(),
   };
   const videoRef = { current: options.video };
@@ -112,8 +118,12 @@ function mountHarness(options: HarnessOptions) {
       seekRelative: controls.seekRelative,
       setShowInfo: state.setShowInfo as never,
       setShowSettings: state.setShowSettings as never,
+      closeTrackMenu: state.closeTrackMenu as never,
+      cancelAutoPlayNext: state.cancelAutoPlayNext as never,
       showInfo: options.showInfo ?? false,
       showSettings: options.showSettings ?? false,
+      trackMenuOpen: options.trackMenuOpen ?? false,
+      autoPlayNextOpen: options.autoPlayNextOpen ?? false,
       toggleFullscreen: controls.toggleFullscreen,
       toggleMute: controls.toggleMute,
       togglePlayPause: controls.togglePlayPause,
@@ -149,6 +159,24 @@ describe("usePlayerPlaybackControls", () => {
     const second = mountHarness({ video: playing });
     act(() => second.state.controls?.togglePlayPause());
     expect(playing.pause).toHaveBeenCalledTimes(1);
+  });
+
+  it("swallows a rejected video.play() promise cleanly without unhandled rejections", async () => {
+    const video = fakeVideo({ paused: true });
+    vi.mocked(video.play).mockRejectedValueOnce(new DOMException("NotAllowed", "NotAllowedError"));
+    const unhandled = vi.fn();
+    process.on("unhandledRejection", unhandled);
+    try {
+      const { state } = mountHarness({ video });
+      await act(async () => {
+        state.controls?.togglePlayPause();
+        await Promise.resolve();
+      });
+      expect(video.play).toHaveBeenCalledTimes(1);
+      expect(unhandled).not.toHaveBeenCalled();
+    } finally {
+      process.off("unhandledRejection", unhandled);
+    }
   });
 
   it("seeks through the runtime when one is attached and clamps the target", () => {
@@ -457,6 +485,34 @@ describe("usePlayerKeyboardShortcuts", () => {
     const { state } = mountHarness({ video, showInfo: false, showSettings: true });
     keydown("Escape");
     expect(state.setShowSettings).toHaveBeenCalledWith(false);
+  });
+
+  it("cancels an open auto-play-next countdown card on Escape before closing other UI or leaving", () => {
+    const video = fakeVideo();
+    const navigate = vi.fn();
+    const { state } = mountHarness({
+      video,
+      autoPlayNextOpen: true,
+      trackMenuOpen: true,
+      showInfo: true,
+      showSettings: true,
+      navigate,
+    });
+    keydown("Escape");
+    expect(state.cancelAutoPlayNext).toHaveBeenCalledTimes(1);
+    expect(state.closeTrackMenu).not.toHaveBeenCalled();
+    expect(state.setShowInfo).not.toHaveBeenCalled();
+    expect(state.setShowSettings).not.toHaveBeenCalled();
+    expect(navigate).not.toHaveBeenCalled();
+
+    const input = document.createElement("input");
+    document.body.append(input);
+    act(() => {
+      input.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
+    });
+    expect(state.cancelAutoPlayNext).toHaveBeenCalledTimes(2);
+    expect(state.setShowSettings).not.toHaveBeenCalled();
+    input.remove();
   });
 
   it("ignores modifier-key shortcuts, respects Space on focused buttons, and lets Escape close overlays from inputs", () => {

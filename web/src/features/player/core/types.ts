@@ -97,6 +97,7 @@ export type LuxPlayerState = {
   source: LuxPlaybackSource | null;
   snapshot: LuxPlaybackSnapshot;
   error: LuxPlayerError | null;
+  pendingPlay: boolean;
 };
 
 export const EMPTY_LUX_PLAYBACK_SNAPSHOT: LuxPlaybackSnapshot = {

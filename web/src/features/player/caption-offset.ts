@@ -74,18 +74,15 @@ export function createNativeCaptionOffsetController(track: TextTrack) {
 
   const apply = (offset: number, duration?: number | null) => {
     const current = nativeCues(track);
+    const present = new Set(current);
     current.forEach(remember);
 
+    const toRemove: NativeCaptionCueRecord[] = [];
     for (const record of records.values()) {
       const next = offsetCaptionTimeRange(record.original, offset, duration);
       if (!next) {
-        if (!record.removed && typeof track.removeCue === "function" && nativeCues(track).includes(record.cue)) {
-          try {
-            track.removeCue(record.cue);
-            record.removed = true;
-          } catch {
-            // A browser may reject removal while the track is being replaced.
-          }
+        if (!record.removed && typeof track.removeCue === "function" && present.has(record.cue)) {
+          toRemove.push(record);
         }
         continue;
       }
@@ -94,25 +91,40 @@ export function createNativeCaptionOffsetController(track: TextTrack) {
         try {
           track.addCue(record.cue);
           record.removed = false;
+          present.add(record.cue);
         } catch {
           continue;
         }
       }
-      if (!record.removed) setCueTiming(record.cue, next);
+      if (!record.removed && present.has(record.cue)) setCueTiming(record.cue, next);
+    }
+
+    // Remove from the end backwards to avoid repeated O(N) cue-list shifts.
+    for (let index = toRemove.length - 1; index >= 0; index -= 1) {
+      const record = toRemove[index];
+      try {
+        track.removeCue(record.cue);
+        record.removed = true;
+        present.delete(record.cue);
+      } catch {
+        // A browser may reject removal while the track is being replaced.
+      }
     }
   };
 
   const restore = () => {
+    const present = new Set(nativeCues(track));
     for (const record of records.values()) {
       if (record.removed && typeof track.addCue === "function") {
         try {
           track.addCue(record.cue);
           record.removed = false;
+          present.add(record.cue);
         } catch {
           continue;
         }
       }
-      if (!record.removed && nativeCues(track).includes(record.cue)) {
+      if (!record.removed && present.has(record.cue)) {
         setCueTiming(record.cue, record.original);
       }
     }

@@ -3,6 +3,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import type {
   MouseEvent as ReactMouseEvent,
   PointerEvent as ReactPointerEvent,
+  ReactNode,
   RefCallback,
   SyntheticEvent,
 } from "react";
@@ -66,6 +67,8 @@ type PlayerVideoSurfaceProps = {
   notice?: PlaybackNotice | null;
   /** Changes per playback session so a dismissed banner does not leak into the next one. */
   noticeLifecycleKey?: string;
+  /** Additional non-blocking status banners (e.g. danmaku load status) stacked with surface notices. */
+  topBannerSlot?: ReactNode;
   onRetry: () => void;
   onBack: () => void;
   gestureOptions?: {
@@ -117,6 +120,7 @@ export function PlayerVideoSurface({
   showError,
   notice = null,
   noticeLifecycleKey = "",
+  topBannerSlot = null,
   onRetry,
   onBack,
   gestureOptions,
@@ -404,22 +408,28 @@ export function PlayerVideoSurface({
         />
       ) : null}
 
-      {fallbackLoading ? (
-        <div className="lux-player-status-badge" role="status">
-          <span className="lux-player-status">正在准备客户端解码…</span>
-        </div>
-      ) : null}
+      {fallbackLoading || fallbackSpeedX !== null || (!showError && notice && !notice.blocking) || topBannerSlot ? (
+        <div className="lux-player-top-banners">
+          {fallbackLoading ? (
+            <div className="lux-player-status-badge" role="status">
+              <span className="lux-player-status">正在准备客户端解码…</span>
+            </div>
+          ) : null}
 
-      {fallbackSpeedX !== null ? (
-        <div className="lux-player-speed-alert" role="status">
-          <p className="lux-player-status">
-            客户端解码速度低于实时（约 {fallbackSpeedX.toFixed(2)}×），当前已缓存后播放；建议使用原生客户端或降低清晰度。
-          </p>
-        </div>
-      ) : null}
+          {fallbackSpeedX !== null ? (
+            <div className="lux-player-speed-alert" role="status">
+              <p className="lux-player-status">
+                客户端解码速度低于实时（约 {fallbackSpeedX.toFixed(2)}×），当前已缓存后播放；建议使用原生客户端或降低清晰度。
+              </p>
+            </div>
+          ) : null}
 
-      {!showError && notice && !notice.blocking ? (
-        <PlayerPlaybackNoticeBanner notice={notice} lifecycleKey={noticeLifecycleKey} />
+          {!showError && notice && !notice.blocking ? (
+            <PlayerPlaybackNoticeBanner notice={notice} lifecycleKey={noticeLifecycleKey} />
+          ) : null}
+
+          {topBannerSlot}
+        </div>
       ) : null}
 
       {blockingNotice ? (

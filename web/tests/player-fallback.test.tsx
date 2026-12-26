@@ -628,6 +628,34 @@ describe("PlayerPage client fallback status", () => {
     expect(video.getAttribute("src")).toBe("https://media.example.test/video.mp4");
   });
 
+  it("never re-visits a failed remembered candidate when walking remote STRM candidates", async () => {
+    window.localStorage.setItem("lux.player.directCandidate", "lux");
+    const video = await renderRemoteNativeStrm("remote-no-revisit", {
+      url: "/api/v1/playback/sessions/web-remote-no-revisit/direct?expires=1900000000&signature=test",
+      proxyUrl: "/Videos/remote-no-revisit/stream.mp4?MediaSourceId=remote-no-revisit-source",
+    });
+    const visited: Array<string | null> = [video.getAttribute("src")];
+    expect(visited[0]).toContain("/api/v1/playback/sessions/web-remote-no-revisit/direct");
+
+    await act(async () => {
+      video.dispatchEvent(new Event("error"));
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    });
+    visited.push(video.getAttribute("src"));
+    expect(visited[1]).toContain("/Videos/remote-no-revisit/stream.mp4");
+    expect(window.localStorage.getItem("lux.player.directCandidate")).toBeNull();
+
+    await act(async () => {
+      video.dispatchEvent(new Event("error"));
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    });
+    visited.push(video.getAttribute("src"));
+    expect(visited[2]).toBe("https://media.example.test/video.mp4");
+
+    // All three candidates visited at most once each; `lux` was never re-visited.
+    expect(new Set(visited).size).toBe(3);
+  });
+
   const proxyPlan = (id: string) => ({
     url: `/api/v1/playback/sessions/web-${id}/direct?expires=1900000000&signature=test`,
     proxyUrl: `/Videos/${id}/stream.mp4?MediaSourceId=${id}-source`,

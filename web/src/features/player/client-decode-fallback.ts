@@ -36,6 +36,8 @@ export const CLIENT_DECODE_FALLBACK_NOTICE: Record<ClientDecodeFallbackReason, s
 export type PlaybackFallbackOptions = {
   /** The native element decoded no audio frame, so the retry must re-encode the audio track. */
   forceAudioTranscode?: boolean;
+  /** Skip remaining Direct Play candidates when the failure is codec/capability-level (`unviable`). */
+  skipCandidateRotation?: boolean;
 };
 
 /**

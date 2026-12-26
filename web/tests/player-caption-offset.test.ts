@@ -63,4 +63,43 @@ describe("LuxPlayer caption offset", () => {
     expect(first).toMatchObject({ startTime: 1, endTime: 3 });
     expect(second).toMatchObject({ startTime: 4, endTime: 6 });
   });
+
+  it("snapshots native cues once per apply/restore and removes clipped cues in reverse order (no O(N^2) scans)", () => {
+    const cues = Array.from({ length: 50 }, (_, index) => ({
+      id: index,
+      startTime: index * 0.1,
+      endTime: index * 0.1 + 0.05,
+    }));
+    let cueListReads = 0;
+    const removedIds: number[] = [];
+    const track = {
+      get cues() {
+        cueListReads += 1;
+        return cues;
+      },
+      addCue(cue: (typeof cues)[number]) {
+        if (!cues.includes(cue)) cues.push(cue);
+      },
+      removeCue(cue: (typeof cues)[number]) {
+        removedIds.push(cue.id);
+        const index = cues.indexOf(cue);
+        if (index >= 0) cues.splice(index, 1);
+      },
+    } as unknown as TextTrack;
+
+    const controller = createNativeCaptionOffsetController(track);
+
+    // Offset -10 clips every cue below 0 so all 50 are removed.
+    controller.apply(-10, 100);
+    expect(cueListReads).toBe(1);
+    expect(cues).toHaveLength(0);
+    // Removed from the end backwards so live TextTrackCueList shifts are avoided.
+    expect(removedIds[0]).toBe(49);
+    expect(removedIds[removedIds.length - 1]).toBe(0);
+
+    cueListReads = 0;
+    controller.restore();
+    expect(cueListReads).toBe(1);
+    expect(cues).toHaveLength(50);
+  });
 });

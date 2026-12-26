@@ -65,27 +65,63 @@ export class LegacyPlaybackEngineAdapter implements LuxPlaybackEngine {
   subscribe(listener: (event: LuxPlaybackEngineEvent) => void) {
     if (this.destroyed) return () => undefined;
     const subscriptions: Array<() => void> = [];
-    const on = (
-      eventName: MediaEventName,
-      createEvent: () => LuxPlaybackEngineEvent,
-    ) => {
+    const on = (eventName: MediaEventName, emit: () => void) => {
       const handler = () => {
-        if (!this.destroyed) listener(createEvent());
+        if (!this.destroyed) emit();
       };
       this.element.addEventListener(eventName, handler);
       subscriptions.push(() => this.element.removeEventListener(eventName, handler));
     };
 
-    on("loadedmetadata", () => ({ type: "SOURCE_READY", snapshot: this.snapshot() }));
-    on("play", () => ({ type: "PLAYING" }));
-    on("pause", () => ({ type: "PAUSED", snapshot: this.snapshot() }));
-    on("waiting", () => ({ type: "WAITING" }));
-    on("canplay", () => ({ type: "CAN_PLAY", playing: !this.element.paused }));
-    on("seeking", () => ({ type: "SEEK_START", position: this.element.currentTime }));
-    on("seeked", () => ({ type: "SEEKED", snapshot: this.snapshot(), playing: !this.element.paused }));
-    on("timeupdate", () => ({ type: "TIME_UPDATE", snapshot: this.snapshot() }));
-    on("ended", () => ({ type: "ENDED", snapshot: this.snapshot() }));
-    on("error", () => ({ type: "ERROR", error: playbackError(this.engine.error, this.element.error) }));
+    let playingEmitted = false;
+    on("loadedmetadata", () => {
+      listener({ type: "SOURCE_READY", snapshot: this.snapshot() });
+      if (!this.destroyed && !this.element.paused && !this.element.ended && !playingEmitted) {
+        playingEmitted = true;
+        listener({ type: "PLAYING" });
+      }
+    });
+    on("play", () => {
+      playingEmitted = true;
+      listener({ type: "PLAYING" });
+    });
+    on("playing", () => {
+      if (playingEmitted) return;
+      playingEmitted = true;
+      listener({ type: "PLAYING" });
+    });
+    on("pause", () => {
+      playingEmitted = false;
+      listener({ type: "PAUSED", snapshot: this.snapshot() });
+    });
+    on("waiting", () => {
+      playingEmitted = false;
+      listener({ type: "WAITING" });
+    });
+    on("canplay", () => {
+      const playing = !this.element.paused && !this.element.ended;
+      if (playing) playingEmitted = true;
+      listener({ type: "CAN_PLAY", playing });
+    });
+    on("seeking", () => {
+      listener({ type: "SEEK_START", position: this.element.currentTime });
+    });
+    on("seeked", () => {
+      const playing = !this.element.paused && !this.element.ended;
+      playingEmitted = playing;
+      listener({ type: "SEEKED", snapshot: this.snapshot(), playing });
+    });
+    on("timeupdate", () => {
+      listener({ type: "TIME_UPDATE", snapshot: this.snapshot() });
+    });
+    on("ended", () => {
+      playingEmitted = false;
+      listener({ type: "ENDED", snapshot: this.snapshot() });
+    });
+    on("error", () => {
+      playingEmitted = false;
+      listener({ type: "ERROR", error: playbackError(this.engine.error, this.element.error) });
+    });
 
     let active = true;
     const unsubscribe = () => {

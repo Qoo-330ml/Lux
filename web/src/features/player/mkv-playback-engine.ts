@@ -333,7 +333,11 @@ export class ClientMkvEngine implements PlaybackEngine {
     this.transcodedProcessingDurationMs = 0;
     this.captionTracks.forEach((track) => {
       track.mode = "disabled";
-      for (const cue of Array.from(track.cues ?? [])) track.removeCue(cue);
+      const cues = Array.from(track.cues ?? []);
+      for (let index = cues.length - 1; index >= 0; index -= 1) {
+        const cue = cues[index];
+        if (cue) track.removeCue(cue);
+      }
     });
     this.captionTracks.clear();
     this.captionTrackMetadata.clear();

@@ -54,3 +54,30 @@ test("LuxPlayer isolates dark-stage tokens, keeps blocking layers un-trapped, an
   assert.match(popoverRule, /overflow-y:\s*auto/);
   assert.match(styles, /\.lux-player-page\.controls-hidden \.lux-player-skip-intro/);
 });
+
+test("LuxPlayer stacks top banners with safe-area insets and compacts narrow control bars without duplicate CSS rules", () => {
+  const playerCss = readFileSync(new URL("../src/features/player/player.css", import.meta.url), "utf8");
+  const noticeCss = readFileSync(
+    new URL("../src/features/player/components/player-playback-notice.css", import.meta.url),
+    "utf8",
+  );
+
+  // Unified non-overlapping vertical banner stack with top + horizontal safe-area insets.
+  const stackRule = playerCss.match(/\.lux-player-top-banners \{([^}]*)\}/)?.[1] ?? "";
+  assert.match(stackRule, /flex-direction:\s*column/);
+  assert.match(stackRule, /safe-area-inset-top/);
+  assert.match(stackRule, /safe-area-inset-left/);
+  assert.match(stackRule, /safe-area-inset-right/);
+  assert.match(noticeCss, /\.lux-player-notice-banner \{[^}]*safe-area-inset-top/);
+  assert.match(noticeCss, /\.lux-player-top-banners > \.lux-player-notice-banner \{[^}]*position:\s*static/);
+
+  // Narrow screens compact action buttons and safely right-align the right strip.
+  assert.match(playerCss, /@media \(max-width: 720px\) \{[\s\S]*?\.lux-player-action-btn \{[^}]*clamp\(/);
+  assert.match(playerCss, /@media \(max-width: 560px\) \{[\s\S]*?\.lux-player-controls-right \{[^}]*safe flex-end/);
+  assert.match(playerCss, /@media \(max-width: 560px\) \{[\s\S]*?\.lux-player-action-btn \{[^}]*clamp\(/);
+
+  // Deduplicated base rules in player.css.
+  assert.equal((playerCss.match(/\.lux-player-settings-close \{/g) ?? []).length, 1);
+  assert.equal((playerCss.match(/\.lux-player-info-action \{/g) ?? []).length, 1);
+  assert.equal((playerCss.match(/\.lux-player-info-group \+ \.lux-player-info-group \{/g) ?? []).length, 1);
+});

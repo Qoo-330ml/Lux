@@ -235,4 +235,26 @@ describe("PlayerVideoSurface playback notices", () => {
     expect(markup).toContain("播放地址已过期");
     expect(markup).not.toContain("lux-player-notice-banner");
   });
+
+  it("groups simultaneous top status banners and danmaku status inside one vertical stack", () => {
+    const markup = renderToStaticMarkup(
+      <PlayerVideoSurface
+        {...surfaceProps({
+          fallbackLoading: true,
+          fallbackSpeedX: 0.6,
+          notice: notice({ planType: "SERVER_HLS", tier: 4, degraded: true }),
+          noticeLifecycleKey: "movie-1:source:4",
+          topBannerSlot: <p className="lux-player-danmaku-status" role="status">弹幕内容为空</p>,
+        })}
+      />,
+    );
+
+    const stackStart = markup.indexOf('<div class="lux-player-top-banners">');
+    expect(stackStart).toBeGreaterThan(-1);
+    const stackMarkup = markup.slice(stackStart);
+    expect(stackMarkup).toContain("lux-player-status-badge");
+    expect(stackMarkup).toContain("lux-player-speed-alert");
+    expect(stackMarkup).toContain("lux-player-notice-banner");
+    expect(stackMarkup).toContain("lux-player-danmaku-status");
+  });
 });

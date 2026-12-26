@@ -229,4 +229,73 @@ describe("LegacyPlaybackEngineAdapter", () => {
     expect(events).toEqual([]);
     expect(engine.destroy).toHaveBeenCalledTimes(1);
   });
+
+  it("transitions to PLAYING when play precedes loadedmetadata and recovers from ENDED on replay or seek", async () => {
+    const video = document.createElement("video");
+    let currentTime = 0;
+    let paused = true;
+    let ended = false;
+    Object.defineProperty(video, "currentTime", {
+      configurable: true,
+      get: () => currentTime,
+      set: (value: number) => { currentTime = value; },
+    });
+    Object.defineProperty(video, "paused", { configurable: true, get: () => paused });
+    Object.defineProperty(video, "ended", { configurable: true, get: () => ended });
+
+    const engine: PlaybackEngine = {
+      kind: "native",
+      element: video,
+      performance: null,
+      error: null,
+      setSource: vi.fn(async () => undefined),
+      play: vi.fn(async () => undefined),
+      pause: vi.fn(),
+      seek: vi.fn(),
+      snapshot: vi.fn(() => ({ currentTime, duration: 100, ended })),
+      destroy: vi.fn(),
+    };
+
+    const runtime = new LuxPlayerRuntime();
+    await runtime.load(new LegacyPlaybackEngineAdapter(engine), source);
+    expect(runtime.state.status).toBe("PREPARING");
+
+    // `play` arrives before `loadedmetadata`: queued until metadata settles.
+    paused = false;
+    video.dispatchEvent(new Event("play"));
+    expect(runtime.state.status).toBe("PREPARING");
+    expect(runtime.state.pendingPlay).toBe(true);
+
+    video.dispatchEvent(new Event("loadedmetadata"));
+    expect(runtime.state.status).toBe("PLAYING");
+    expect(runtime.state.pendingPlay).toBe(false);
+
+    // Reach ENDED, then recover via replay (`play`) and via seek (`seeking` -> `seeked`).
+    currentTime = 100;
+    paused = true;
+    ended = true;
+    video.dispatchEvent(new Event("ended"));
+    expect(runtime.state.status).toBe("ENDED");
+
+    currentTime = 0;
+    paused = false;
+    ended = false;
+    video.dispatchEvent(new Event("play"));
+    expect(runtime.state.status).toBe("PLAYING");
+
+    currentTime = 100;
+    paused = true;
+    ended = true;
+    video.dispatchEvent(new Event("ended"));
+    expect(runtime.state.status).toBe("ENDED");
+
+    currentTime = 30;
+    ended = false;
+    video.dispatchEvent(new Event("seeking"));
+    expect(runtime.state.status).toBe("SEEKING");
+    video.dispatchEvent(new Event("seeked"));
+    expect(runtime.state.status).toBe("PAUSED");
+
+    runtime.destroy();
+  });
 });

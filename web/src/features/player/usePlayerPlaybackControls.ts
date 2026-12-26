@@ -129,7 +129,7 @@ export function usePlayerPlaybackControls({
     const video = videoRef.current;
     if (!video) return;
     if (video.paused) {
-      void video.play();
+      void Promise.resolve(video.play()).catch(() => undefined);
     } else {
       video.pause();
     }

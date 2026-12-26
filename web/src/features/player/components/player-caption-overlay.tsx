@@ -113,7 +113,13 @@ export function PlayerCaptionOverlay({
         };
         activeWorker.postMessage(request);
       } catch (error) {
-        if (!isStale()) fail(error instanceof Error && error.message === "字幕文件过大" ? error.message : "字幕加载失败");
+        if (!isStale()) {
+          const message = error instanceof Error
+            && (error.message === "字幕文件过大" || error.message === "字幕内容编码无效")
+            ? error.message
+            : "字幕加载失败";
+          fail(message);
+        }
       }
     };
     void load();
@@ -209,6 +215,15 @@ async function readCaptionResponse(response: Response, signal: AbortSignal) {
     throw new Error("字幕文件过大");
   }
   if (!response.body) {
+    if (typeof response.arrayBuffer === "function") {
+      const bytes = new Uint8Array(await response.arrayBuffer());
+      if (bytes.byteLength > CAPTION_LIMITS.maxBytes) throw new Error("字幕文件过大");
+      try {
+        return new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+      } catch {
+        throw new Error("字幕内容编码无效");
+      }
+    }
     const text = await response.text();
     if (new TextEncoder().encode(text).byteLength > CAPTION_LIMITS.maxBytes) throw new Error("字幕文件过大");
     return text;

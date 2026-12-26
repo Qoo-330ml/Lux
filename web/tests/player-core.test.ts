@@ -117,6 +117,82 @@ describe("LuxPlayer core state", () => {
       }),
     ).toBe(failed);
   });
+
+  it("recovers from ENDED on PLAY or SEEK_START instead of getting stuck in ENDED", () => {
+    const preparing = reduceLuxPlayerState(initialLuxPlayerState(), { type: "LOAD", source });
+    const ready = reduceLuxPlayerState(preparing, {
+      type: "SOURCE_READY",
+      generation: preparing.generation,
+      snapshot,
+    });
+    const ended = reduceLuxPlayerState(ready, {
+      type: "ENDED",
+      generation: ready.generation,
+      snapshot: { ...snapshot, currentTime: 120, ended: true },
+    });
+    expect(ended.status).toBe("ENDED");
+    expect(ended.snapshot.ended).toBe(true);
+
+    // Replay directly from ENDED.
+    const replaying = reduceLuxPlayerState(ended, {
+      type: "PLAY",
+      generation: ended.generation,
+    });
+    expect(replaying.status).toBe("PLAYING");
+    expect(replaying.snapshot.ended).toBe(false);
+
+    // Seek back from ENDED and settle into PAUSED or PLAYING.
+    const seeking = reduceLuxPlayerState(ended, {
+      type: "SEEK_START",
+      generation: ended.generation,
+      position: 45,
+    });
+    expect(seeking.status).toBe("SEEKING");
+    expect(seeking.snapshot.currentTime).toBe(45);
+    expect(seeking.snapshot.ended).toBe(false);
+
+    const seekedPaused = reduceLuxPlayerState(seeking, {
+      type: "SEEKED",
+      generation: seeking.generation,
+      snapshot: { ...snapshot, currentTime: 45, ended: false },
+      playing: false,
+    });
+    expect(seekedPaused.status).toBe("PAUSED");
+  });
+
+  it("records a PLAY arriving before SOURCE_READY and enters PLAYING once SOURCE_READY arrives", () => {
+    const preparing = reduceLuxPlayerState(initialLuxPlayerState(), { type: "LOAD", source });
+    const queued = reduceLuxPlayerState(preparing, {
+      type: "PLAY",
+      generation: preparing.generation,
+    });
+    expect(queued.status).toBe("PREPARING");
+    expect(queued.pendingPlay).toBe(true);
+
+    const started = reduceLuxPlayerState(queued, {
+      type: "SOURCE_READY",
+      generation: queued.generation,
+      snapshot,
+    });
+    expect(started.status).toBe("PLAYING");
+    expect(started.pendingPlay).toBe(false);
+    expect(started.snapshot).toEqual(snapshot);
+
+    // A PAUSE arriving before SOURCE_READY cancels the pending play intent.
+    const cancelled = reduceLuxPlayerState(queued, {
+      type: "PAUSE",
+      generation: queued.generation,
+    });
+    expect(cancelled.status).toBe("PREPARING");
+    expect(cancelled.pendingPlay).toBe(false);
+
+    const ready = reduceLuxPlayerState(cancelled, {
+      type: "SOURCE_READY",
+      generation: cancelled.generation,
+      snapshot,
+    });
+    expect(ready.status).toBe("READY");
+  });
 });
 
 describe("LuxPlayer controller", () => {

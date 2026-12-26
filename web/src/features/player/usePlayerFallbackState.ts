@@ -7,6 +7,7 @@ import {
   directCandidates,
   orderCandidates,
   rememberedCandidate,
+  type DirectCandidateKind,
 } from "./direct-candidates";
 
 export type PlaybackFallbackHandoff = {
@@ -69,7 +70,10 @@ export function usePlayerFallbackState({
 }) {
   const effectiveSelectionKey = selectionKey
     ?? `${itemId}:${requestedSourceId ?? ""}:${requestedAudioStreamIndex ?? ""}:${requestedMaxHeight ?? ""}`;
-  const [candidateOffset, setCandidateOffset] = useState(0);
+  const [failedCandidates, setFailedCandidates] = useState<{
+    kinds: readonly DirectCandidateKind[];
+    urls: readonly string[];
+  }>({ kinds: [], urls: [] });
   const [failedStreamUrl, setFailedStreamUrl] = useState<string | null>(null);
   const [playbackFailure, setPlaybackFailure] = useState<PlayerFailure | null>(null);
   const [fallbackLoading, setFallbackLoading] = useState(false);
@@ -80,13 +84,20 @@ export function usePlayerFallbackState({
   const fallbackGenerationRef = useRef(0);
 
   // The remembered kind is read once per plan so recording a success below cannot reorder a ladder
-  // that is already being walked.
+  // that is already being walked. Already-failed candidates are tracked by kind and URL so clearing
+  // the remembered kind or recomputing the ladder never re-visits a checked candidate.
   const candidates = useMemo(
     () => orderCandidates(directCandidates(playbackPlan, source), rememberedCandidate()),
     [playbackPlan, source],
   );
-  const candidate = candidates[Math.min(candidateOffset, candidates.length - 1)];
-  const hasNextCandidate = candidateOffset + 1 < candidates.length;
+  const remainingCandidates = useMemo(
+    () => candidates.filter(
+      (entry) => !failedCandidates.kinds.includes(entry.kind) && !failedCandidates.urls.includes(entry.url),
+    ),
+    [candidates, failedCandidates],
+  );
+  const candidate = remainingCandidates[0] ?? candidates[candidates.length - 1];
+  const hasNextCandidate = remainingCandidates.length > 1;
   const streamUrl = playbackPlan?.type === "DIRECT"
     ? candidate?.url ?? playbackPlan.url
     : playbackPlan?.type === "SERVER_HLS"
@@ -130,14 +141,24 @@ export function usePlayerFallbackState({
     clientDecodeFallbackReason?: ClientDecodeFallbackReason,
     options?: PlaybackFallbackOptions,
   ): Promise<boolean> => {
-    if (clientDecodeFallbackReason) setClientDecodeFallback(clientDecodeFallbackReason);
+    if (clientDecodeFallbackReason && !remoteHttpSource) {
+      setClientDecodeFallback(clientDecodeFallbackReason);
+    }
     // A silent native audio track is not a container/codec guess any more: the retry must re-encode
     // the audio track even when the browser claims to decode it.
     if (options?.forceAudioTranscode) setForceAudioTranscode(true);
-    if (playbackPlan?.type === "DIRECT" && hasNextCandidate) {
+    const skipRotation = options?.skipCandidateRotation === true || clientDecodeFallbackReason === "unviable";
+    if (playbackPlan?.type === "DIRECT" && hasNextCandidate && !skipRotation) {
       captureFallbackPosition();
-      if (candidate && candidate.kind === rememberedCandidate()) clearRememberedCandidate();
-      setCandidateOffset((offset) => offset + 1);
+      if (candidate) {
+        if (candidate.kind === rememberedCandidate()) clearRememberedCandidate();
+        const failedKind = candidate.kind;
+        const failedUrl = candidate.url;
+        setFailedCandidates((current) => ({
+          kinds: current.kinds.includes(failedKind) ? current.kinds : [...current.kinds, failedKind],
+          urls: current.urls.includes(failedUrl) ? current.urls : [...current.urls, failedUrl],
+        }));
+      }
       setFailedStreamUrl(null);
       setPlaybackFailure(null);
       return true;
@@ -179,7 +200,7 @@ export function usePlayerFallbackState({
     if (fallbackHandoffRef) fallbackHandoffRef.current = null;
     fallbackRequestedRef.current = false;
     setPlaybackAttempt(0);
-    setCandidateOffset(0);
+    setFailedCandidates({ kinds: [], urls: [] });
     setFailedStreamUrl(null);
     setPlaybackFailure(null);
     setFallbackLoading(false);

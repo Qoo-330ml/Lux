@@ -24,7 +24,9 @@
 /* The banner keeps `pointer-events: none` so double-tap seeking and pinch gestures still reach the
    video; only the close button opts back in. It sits under the top bar and above the picture, so
    the control bar at the bottom of the frame is never covered. */
-.lux-player-notice-banner { position: absolute; top: 90px; left: 50%; transform: translateX(-50%); z-index: 12; display: flex; align-items: flex-start; gap: 10px; width: min(560px, calc(100% - 24px)); padding: 10px 10px 10px 14px; border: 1px solid rgba(255,255,255,.16); border-radius: 12px; background: rgba(18,18,24,.86); backdrop-filter: blur(16px); -webkit-backdrop-filter: blur(16px); box-shadow: 0 8px 24px rgba(0,0,0,.4); color: rgba(255,255,255,.92); pointer-events: none; animation: lux-player-notice-in .16s var(--lux-ease); }
+.lux-player-notice-banner { position: absolute; top: calc(88px + env(safe-area-inset-top, 0px)); left: 50%; transform: translateX(-50%); z-index: 12; display: flex; align-items: flex-start; gap: 10px; width: min(560px, calc(100% - 24px - env(safe-area-inset-left, 0px) - env(safe-area-inset-right, 0px))); padding: 10px 10px 10px 14px; border: 1px solid rgba(255,255,255,.16); border-radius: 12px; background: rgba(18,18,24,.86); backdrop-filter: blur(16px); -webkit-backdrop-filter: blur(16px); box-shadow: 0 8px 24px rgba(0,0,0,.4); color: rgba(255,255,255,.92); pointer-events: none; animation: lux-player-notice-in .16s var(--lux-ease); }
+
+.lux-player-top-banners > .lux-player-notice-banner { position: static; top: auto; left: auto; transform: none; width: min(560px, 100%); animation-name: lux-player-notice-stack-in; }
 
 .lux-player-notice-banner-body { display: flex; flex-direction: column; gap: 2px; flex: 1 1 auto; min-width: 0; }
 
@@ -44,7 +46,10 @@
 
 @keyframes lux-player-notice-in { from { opacity: 0; transform: translateX(-50%) translateY(-6px); } to { opacity: 1; transform: translateX(-50%); } }
 
+@keyframes lux-player-notice-stack-in { from { opacity: 0; transform: translateY(-6px); } to { opacity: 1; transform: none; } }
+
 @media (max-width: 720px) {
-  .lux-player-notice-banner { top: 74px; }
+  .lux-player-notice-banner { top: calc(74px + env(safe-area-inset-top, 0px)); }
+  .lux-player-top-banners > .lux-player-notice-banner { top: auto; }
   .lux-player-notice-card { padding: 24px; }
 }

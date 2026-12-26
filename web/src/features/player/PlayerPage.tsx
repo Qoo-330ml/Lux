@@ -243,6 +243,9 @@ export function PlayerPage() {
         failure={surfaceFailure}
         notice={playbackNotice}
         noticeLifecycleKey={playbackKey}
+        topBannerSlot={danmakuStatus ? (
+          <p className="lux-player-danmaku-status" role="status">{danmakuStatus}</p>
+        ) : null}
         showError={!switchingSession && !sessionLoading && (failedStreamUrl === streamUrl || !streamUrl)}
         onRetry={handleReload}
         onBack={handleBack}
@@ -268,9 +271,6 @@ export function PlayerPage() {
         settings={danmakuSettings}
         onStatusChange={setDanmakuStatus}
       />
-      {danmakuStatus ? (
-        <p className="lux-player-danmaku-status" role="status">{danmakuStatus}</p>
-      ) : null}
       <PlayerMiniProgressBar
         controlsVisible={controlsVisible}
         currentTime={currentTime}
@@ -297,7 +297,11 @@ export function PlayerPage() {
         <PlayerSettingsPanel
           tab={settingsTab}
           onTabChange={setSettingsTab}
-          info={{ groups: infoGroups, copyText: playerInfoCopyText(infoGroups) }}
+          info={{
+            groups: infoGroups,
+            copyText: playerInfoCopyText(infoGroups),
+            lifecycleKey: playbackKey,
+          }}
           quality={{
             options: qualityOptions,
             selectedValue: selectedQualityValue,
@@ -350,7 +354,6 @@ export function PlayerPage() {
         fullscreen={isFullscreen}
         danmuVisible={danmuVisible}
         episodeNavigation={episodeNavigation}
-        airPlayAvailable={airPlay.available}
         chapters={chapterTimeline.segments}
         introSkip={activeIntroRange}
         creditsStart={creditsStart}
@@ -401,7 +404,6 @@ export function PlayerPage() {
         onVolumeChange={changeVolume}
         onToggleRemainingTime={handleToggleRemainingTime}
         onToggleDanmu={handleToggleDanmu}
-        onAirPlay={airPlay.showPicker}
         onChapterSeek={seekTo}
         onSkipIntro={seekTo}
         onSkipCredits={handleSkipCredits}

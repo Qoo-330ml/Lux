@@ -508,9 +508,11 @@ export function usePlayerController() {
     showInfo,
     showSettings,
     trackMenuOpen: trackMenu !== null,
+    autoPlayNextOpen: autoPlayNextCountdown !== null,
     setShowInfo,
     setShowSettings,
     closeTrackMenu,
+    cancelAutoPlayNext,
     navigate: navigatePlayer,
     shortcutHelpOpen: showShortcutHelp,
     setShortcutHelpOpen: setShowShortcutHelp,
@@ -615,7 +617,7 @@ export function usePlayerController() {
     duration,
     onPlay: () => {
       const video = videoRef.current;
-      if (video?.paused) void video.play();
+      if (video?.paused) void Promise.resolve(video.play()).catch(() => undefined);
     },
     onPause: () => videoRef.current?.pause(),
     onSeekRelative: seekRelative,
