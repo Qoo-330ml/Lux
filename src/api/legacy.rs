@@ -96,9 +96,7 @@ use crate::{
         scraper::{ScraperProvider, ScraperResolver},
         strm_playback::{StrmPlaybackError, StrmPlaybackResolver},
         strm_probe::{StrmProbeError, StrmProbeService},
-        strm_target::{
-            StrmLocalPathError, StrmTargetKind, canonical_local_strm_target, classify_strm_target,
-        },
+        strm_target::{StrmLocalPathError, StrmTargetKind, classify_strm_target},
         thumbnails::ThumbnailService,
         user_avatars::{MAX_USER_AVATAR_BYTES, UserAvatarError, UserAvatarService},
         user_cleanup::UserCleanupWorker,
@@ -126,7 +124,7 @@ use crate::{
         StoredPlaybackSession, TrustedProxyCidrCache, WebPlaybackEventClaim,
     },
 };
-use tokio::io::{AsyncReadExt, AsyncSeekExt, SeekFrom};
+use tokio::io::{AsyncReadExt, SeekFrom};
 
 #[path = "extractors.rs"]
 mod extractors;

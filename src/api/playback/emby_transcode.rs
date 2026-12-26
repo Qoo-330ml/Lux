@@ -539,18 +539,17 @@ async fn serve_emby_transcoding_asset(
         return StatusCode::BAD_REQUEST.into_response();
     };
     let resource = emby_hls_resource(segment_container, asset);
-    if service
-        .verify_resource_signature(session_id, &resource, expires_at, signature)
-        .is_err()
-    {
+    let Ok(verified) =
+        service.verify_resource_signature(session_id, &resource, expires_at, signature)
+    else {
         return StatusCode::NOT_FOUND.into_response();
-    }
+    };
     let client_ip = match super::request_access_ip(headers, state).await {
         Ok(client_ip) => client_ip,
         Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
     };
     let authorized = match service
-        .authorize_resource_with_ip(session_id, &resource, expires_at, signature, client_ip)
+        .authorize_verified_resource_with_ip(verified, client_ip)
         .await
     {
         Ok(authorized) => authorized,
@@ -559,6 +558,7 @@ async fn serve_emby_transcoding_asset(
     let AuthorizedWebPlaybackResource {
         session,
         policy: admission_policy,
+        user: _,
     } = authorized;
     if session.plan != "SERVER_HLS"
         || emby_internal_id(public_item_id) != session.item_id
@@ -613,19 +613,7 @@ async fn serve_emby_transcoding_asset(
         }) else {
             return StatusCode::BAD_GATEWAY.into_response();
         };
-        let response = Response::builder()
-            .status(StatusCode::OK)
-            .header("Cache-Control", "private, no-store")
-            .header("Content-Type", "application/vnd.apple.mpegurl")
-            .header("Content-Length", manifest.len())
-            .body(if method == Method::HEAD {
-                Body::empty()
-            } else {
-                Body::from(manifest)
-            })
-            .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
         if method == Method::GET
-            && response.status().is_success()
             && let Err(response) = admit_web_playback_hls_request(
                 headers,
                 service,
@@ -636,23 +624,21 @@ async fn serve_emby_transcoding_asset(
         {
             return *response;
         }
-        return response;
+        return Response::builder()
+            .status(StatusCode::OK)
+            .header("Cache-Control", "private, no-store")
+            .header("Content-Type", "application/vnd.apple.mpegurl")
+            .header("Content-Length", manifest.len())
+            .body(if method == Method::HEAD {
+                Body::empty()
+            } else {
+                Body::from(manifest)
+            })
+            .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
     }
     let path = match service.wait_for_hls_asset(session_id, asset).await {
         Ok(path) => path,
         Err(error) => return emby_playback_session_error_status(error).into_response(),
-    };
-    match service.hls_within_quota(session_id).await {
-        Ok(true) => {}
-        Ok(false) => {
-            let _ = service.stop(session_id, &session.user_id).await;
-            return StatusCode::INSUFFICIENT_STORAGE.into_response();
-        }
-        Err(error) => return emby_playback_session_error_status(error).into_response(),
-    }
-    let metadata = match fs::metadata(&path).await {
-        Ok(metadata) if metadata.is_file() => metadata,
-        _ => return StatusCode::NOT_FOUND.into_response(),
     };
     let content_type = if asset.ends_with(".ts") {
         "video/mp2t"
@@ -661,34 +647,74 @@ async fn serve_emby_transcoding_asset(
     } else {
         "application/octet-stream"
     };
-    let body = if method == Method::HEAD {
-        Body::empty()
-    } else {
-        let Ok(file) = fs::File::open(path).await else {
-            return StatusCode::NOT_FOUND.into_response();
+    if method == Method::HEAD {
+        let (quota_result, metadata_result) =
+            tokio::join!(service.hls_within_quota(session_id), fs::metadata(&path));
+        match quota_result {
+            Ok(true) => {}
+            Ok(false) => {
+                let _ = service.stop(session_id, &session.user_id).await;
+                return StatusCode::INSUFFICIENT_STORAGE.into_response();
+            }
+            Err(error) => return emby_playback_session_error_status(error).into_response(),
+        }
+        let metadata = match metadata_result {
+            Ok(metadata) if metadata.is_file() => metadata,
+            _ => return StatusCode::NOT_FOUND.into_response(),
         };
-        crate::api::buffered_reader_body(
-            file,
-            metadata.len(),
-            crate::api::MEDIA_STREAM_BUFFER_BYTES,
-        )
-    };
-    let response = Response::builder()
-        .status(StatusCode::OK)
-        .header("Cache-Control", "private, no-store")
-        .header("Content-Type", content_type)
-        .header("Content-Length", metadata.len())
-        .body(body)
-        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
+        return Response::builder()
+            .status(StatusCode::OK)
+            .header("Cache-Control", "private, no-store")
+            .header("Content-Type", content_type)
+            .header("Content-Length", metadata.len())
+            .body(Body::empty())
+            .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
+    }
     if method == Method::GET
-        && response.status().is_success()
         && let Err(response) =
             admit_web_playback_hls_request(headers, service, &session, admission_policy.as_ref())
                 .await
     {
         return *response;
     }
-    response
+    let (quota_result, opened_result) = tokio::join!(
+        service.hls_within_quota(session_id),
+        tokio::task::spawn_blocking(move || -> std::io::Result<(std::fs::File, u64)> {
+            let file = std::fs::File::open(&path)?;
+            let metadata = file.metadata()?;
+            if !metadata.is_file() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    "HLS asset is not a regular file",
+                ));
+            }
+            Ok((file, metadata.len()))
+        })
+    );
+    match quota_result {
+        Ok(true) => {}
+        Ok(false) => {
+            let _ = service.stop(session_id, &session.user_id).await;
+            return StatusCode::INSUFFICIENT_STORAGE.into_response();
+        }
+        Err(error) => return emby_playback_session_error_status(error).into_response(),
+    }
+    let (file, content_length) = match opened_result {
+        Ok(Ok(opened)) => opened,
+        _ => return StatusCode::NOT_FOUND.into_response(),
+    };
+    let body = crate::api::buffered_reader_body(
+        fs::File::from_std(file),
+        content_length,
+        crate::api::MEDIA_STREAM_BUFFER_BYTES,
+    );
+    Response::builder()
+        .status(StatusCode::OK)
+        .header("Cache-Control", "private, no-store")
+        .header("Content-Type", content_type)
+        .header("Content-Length", content_length)
+        .body(body)
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
 
 pub(super) fn is_emby_generation_init_asset(asset: &str) -> bool {

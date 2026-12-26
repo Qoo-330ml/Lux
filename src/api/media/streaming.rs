@@ -2,6 +2,7 @@ use super::*;
 
 pub(in super::super) async fn lux_subtitle(
     WebUser(user): WebUser,
+    headers: HeaderMap,
     method: Method,
     Path((item_id, stream_index)): Path<(String, String)>,
     Query(query): Query<LuxStreamQuery>,
@@ -13,6 +14,7 @@ pub(in super::super) async fn lux_subtitle(
     Ok(serve_subtitle(
         &state,
         AccessPrincipal::new(user.id, user.is_admin),
+        &headers,
         &method,
         &item_id,
         query.source_id.as_deref(),
@@ -268,6 +270,7 @@ pub(in super::super) async fn emby_subtitle_with_source(
     serve_subtitle(
         &state,
         principal,
+        &headers,
         &method,
         &item_id,
         Some(&media_source_id),
@@ -315,7 +318,16 @@ pub(in super::super) async fn emby_subtitle_without_source(
         return StatusCode::BAD_REQUEST.into_response();
     };
     let item_id = emby_internal_id(&item_id);
-    serve_subtitle(&state, principal, &method, &item_id, None, stream_index).await
+    serve_subtitle(
+        &state,
+        principal,
+        &headers,
+        &method,
+        &item_id,
+        None,
+        stream_index,
+    )
+    .await
 }
 
 #[derive(Default)]
@@ -921,29 +933,14 @@ async fn serve_media_file_internal(
                 .await;
             }
             StrmTargetKind::Path => {
-                let path = match canonical_local_strm_target(
+                let response = serve_local_strm_media_file(
+                    headers,
+                    method,
                     &source.root_path,
                     &source.relative_path,
                     &external_url,
                 )
-                .await
-                {
-                    Ok(path) => path,
-                    Err(StrmLocalPathError::Missing) => {
-                        return StatusCode::NOT_FOUND.into_response();
-                    }
-                    Err(StrmLocalPathError::Forbidden) => {
-                        return StatusCode::FORBIDDEN.into_response();
-                    }
-                };
-                if path
-                    .extension()
-                    .and_then(|value| value.to_str())
-                    .is_some_and(|extension| extension.eq_ignore_ascii_case("strm"))
-                {
-                    return StatusCode::NOT_IMPLEMENTED.into_response();
-                }
-                let response = serve_media_path(headers, method, &path).await;
+                .await;
                 return admit_emby_media_response(
                     headers,
                     state,
@@ -984,12 +981,8 @@ async fn serve_media_file_internal(
     if source.source_kind != "LOCAL_FILE" {
         return StatusCode::NOT_IMPLEMENTED.into_response();
     }
-    let path = match canonical_local_media_path(&source.root_path, &source.relative_path).await {
-        Ok(path) => path,
-        Err(LocalPathError::Missing) => return StatusCode::NOT_FOUND.into_response(),
-        Err(LocalPathError::Forbidden) => return StatusCode::FORBIDDEN.into_response(),
-    };
-    let response = serve_media_path(headers, method, &path).await;
+    let response =
+        serve_local_media_file(headers, method, &source.root_path, &source.relative_path).await;
     admit_emby_media_response(
         headers,
         state,
@@ -1078,52 +1071,126 @@ pub(in super::super) fn download_error_response(error: DownloadError) -> Respons
     status.into_response()
 }
 
-pub(in super::super) async fn serve_media_path(
-    headers: &HeaderMap,
-    method: &Method,
-    path: &FsPath,
-) -> Response {
-    let extension = path
-        .extension()
-        .and_then(|value| value.to_str())
-        .map(|value| value.to_ascii_lowercase());
-    let metadata = match fs::metadata(&path).await {
-        Ok(metadata) if metadata.is_file() => metadata,
-        _ => return StatusCode::NOT_FOUND.into_response(),
-    };
-    let size = metadata.len();
-    let modified = metadata.modified().ok();
-    let etag = media_etag(size, modified);
-    let last_modified = modified.and_then(|value| {
+enum PreparedMedia {
+    NotModified {
+        etag: String,
+        last_modified: Option<String>,
+    },
+    Unsatisfiable {
+        size: u64,
+        etag: String,
+        last_modified: Option<String>,
+        extension: Option<String>,
+    },
+    Head {
+        status: StatusCode,
+        length: u64,
+        content_range: Option<String>,
+        etag: String,
+        last_modified: Option<String>,
+        extension: Option<String>,
+    },
+    Stream {
+        file: std::fs::File,
+        status: StatusCode,
+        length: u64,
+        content_range: Option<String>,
+        etag: String,
+        last_modified: Option<String>,
+        extension: Option<String>,
+    },
+}
+
+enum PreparedMediaError {
+    Missing,
+    Forbidden,
+    NotImplemented,
+}
+
+fn media_last_modified(modified: Option<std::time::SystemTime>) -> Option<String> {
+    modified.and_then(|value| {
         value
             .duration_since(UNIX_EPOCH)
             .ok()
             .map(|_| httpdate::fmt_http_date(value))
-    });
-    let range = match parse_single_range(
-        headers
-            .get("range")
-            .map(|value| value.to_str().unwrap_or("")),
-        size,
-    ) {
+    })
+}
+
+fn prepare_media_path_blocking(
+    path: &FsPath,
+    is_head: bool,
+    range_header: Option<&str>,
+    if_none_match: Option<&str>,
+) -> Result<PreparedMedia, PreparedMediaError> {
+    let extension = path
+        .extension()
+        .and_then(|value| value.to_str())
+        .map(|value| value.to_ascii_lowercase());
+
+    if is_head || if_none_match.is_some() {
+        let metadata = std::fs::metadata(path).map_err(|_| PreparedMediaError::Missing)?;
+        if !metadata.is_file() {
+            return Err(PreparedMediaError::Missing);
+        }
+        let size = metadata.len();
+        let modified = metadata.modified().ok();
+        let etag = media_etag(size, modified);
+        let last_modified = media_last_modified(modified);
+        if if_none_match.is_some_and(|value| if_none_match_value_matches(value, &etag)) {
+            return Ok(PreparedMedia::NotModified {
+                etag,
+                last_modified,
+            });
+        }
+        if is_head {
+            return Ok(match parse_single_range(range_header, size) {
+                Ok(ByteRange::Full) | Err(RangeError::Invalid) => PreparedMedia::Head {
+                    status: StatusCode::OK,
+                    length: size,
+                    content_range: None,
+                    etag,
+                    last_modified,
+                    extension,
+                },
+                Ok(ByteRange::Partial { start, end }) => PreparedMedia::Head {
+                    status: StatusCode::PARTIAL_CONTENT,
+                    length: end - start + 1,
+                    content_range: Some(format!("bytes {start}-{end}/{size}")),
+                    etag,
+                    last_modified,
+                    extension,
+                },
+                Err(RangeError::Unsatisfiable) => PreparedMedia::Unsatisfiable {
+                    size,
+                    etag,
+                    last_modified,
+                    extension,
+                },
+            });
+        }
+    }
+
+    let mut file = std::fs::File::open(path).map_err(|_| PreparedMediaError::Missing)?;
+    let metadata = file.metadata().map_err(|_| PreparedMediaError::Missing)?;
+    if !metadata.is_file() {
+        return Err(PreparedMediaError::Missing);
+    }
+    let size = metadata.len();
+    let modified = metadata.modified().ok();
+    let etag = media_etag(size, modified);
+    let last_modified = media_last_modified(modified);
+    let range = match parse_single_range(range_header, size) {
         Ok(range) => range,
-        // An unparseable Range header must be ignored (RFC 9113 §14.2 sends the full body);
+        // An unparseable Range header must be ignored (RFC 9110 §14.2 sends the full body);
         // only a syntactically valid but unsatisfiable range earns a 416.
         Err(RangeError::Invalid) => ByteRange::Full,
         Err(RangeError::Unsatisfiable) => {
-            let mut response = Response::builder()
-                .status(StatusCode::RANGE_NOT_SATISFIABLE)
-                .header("Accept-Ranges", "bytes")
-                .header("Content-Range", format!("bytes */{size}"))
-                .header("Content-Length", 0)
-                .header("ETag", &etag)
-                .header("Content-Type", media_content_type(extension.as_deref()));
-            if let Some(last_modified) = &last_modified {
-                response = response.header("Last-Modified", last_modified);
-            }
-            return response
-                .body(Body::empty())
-                .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
+            return Ok(PreparedMedia::Unsatisfiable {
+                size,
+                etag,
+                last_modified,
+                extension,
+            });
         }
     };
     let (status, start, length, content_range) = match range {
@@ -1135,36 +1202,283 @@ pub(in super::super) async fn serve_media_path(
             Some(format!("bytes {start}-{end}/{size}")),
         ),
     };
-    let body = if method == Method::HEAD {
-        Body::empty()
-    } else {
-        let Ok(mut file) = fs::File::open(&path).await else {
-            return StatusCode::NOT_FOUND.into_response();
-        };
-        if file.seek(SeekFrom::Start(start)).await.is_err() {
-            return StatusCode::NOT_FOUND.into_response();
+    if start > 0 && std::io::Seek::seek(&mut file, SeekFrom::Start(start)).is_err() {
+        return Err(PreparedMediaError::Missing);
+    }
+    Ok(PreparedMedia::Stream {
+        file,
+        status,
+        length,
+        content_range,
+        etag,
+        last_modified,
+        extension,
+    })
+}
+
+fn media_response_from_prepared(
+    prepared: Result<Result<PreparedMedia, PreparedMediaError>, tokio::task::JoinError>,
+) -> Response {
+    let prepared = match prepared {
+        Ok(Ok(prepared)) => prepared,
+        Ok(Err(PreparedMediaError::Missing)) => return StatusCode::NOT_FOUND.into_response(),
+        Ok(Err(PreparedMediaError::Forbidden)) => return StatusCode::FORBIDDEN.into_response(),
+        Ok(Err(PreparedMediaError::NotImplemented)) => {
+            return StatusCode::NOT_IMPLEMENTED.into_response();
         }
-        crate::api::buffered_reader_body(
-            file.take(length),
-            length,
-            crate::api::MEDIA_STREAM_BUFFER_BYTES,
-        )
+        Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
     };
-    let mut response = Response::builder()
-        .status(status)
-        .header("Accept-Ranges", "bytes")
-        .header("Content-Length", length)
-        .header("Content-Type", media_content_type(extension.as_deref()))
-        .header("ETag", &etag);
-    if let Some(content_range) = content_range {
-        response = response.header("Content-Range", content_range);
+    match prepared {
+        PreparedMedia::NotModified {
+            etag,
+            last_modified,
+        } => {
+            let mut response = Response::builder()
+                .status(StatusCode::NOT_MODIFIED)
+                .header("ETag", etag);
+            if let Some(last_modified) = last_modified {
+                response = response.header("Last-Modified", last_modified);
+            }
+            response
+                .body(Body::empty())
+                .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+        }
+        PreparedMedia::Unsatisfiable {
+            size,
+            etag,
+            last_modified,
+            extension,
+        } => {
+            let mut response = Response::builder()
+                .status(StatusCode::RANGE_NOT_SATISFIABLE)
+                .header("Accept-Ranges", "bytes")
+                .header("Content-Range", format!("bytes */{size}"))
+                .header("Content-Length", 0)
+                .header("ETag", etag)
+                .header("Content-Type", media_content_type(extension.as_deref()));
+            if let Some(last_modified) = last_modified {
+                response = response.header("Last-Modified", last_modified);
+            }
+            response
+                .body(Body::empty())
+                .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+        }
+        PreparedMedia::Head {
+            status,
+            length,
+            content_range,
+            etag,
+            last_modified,
+            extension,
+        } => {
+            let mut response = Response::builder()
+                .status(status)
+                .header("Accept-Ranges", "bytes")
+                .header("Content-Length", length)
+                .header("Content-Type", media_content_type(extension.as_deref()))
+                .header("ETag", etag);
+            if let Some(content_range) = content_range {
+                response = response.header("Content-Range", content_range);
+            }
+            if let Some(last_modified) = last_modified {
+                response = response.header("Last-Modified", last_modified);
+            }
+            response
+                .body(Body::empty())
+                .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+        }
+        PreparedMedia::Stream {
+            file,
+            status,
+            length,
+            content_range,
+            etag,
+            last_modified,
+            extension,
+        } => {
+            let body = crate::api::buffered_reader_body(
+                fs::File::from_std(file).take(length),
+                length,
+                crate::api::MEDIA_STREAM_BUFFER_BYTES,
+            );
+            let mut response = Response::builder()
+                .status(status)
+                .header("Accept-Ranges", "bytes")
+                .header("Content-Length", length)
+                .header("Content-Type", media_content_type(extension.as_deref()))
+                .header("ETag", etag);
+            if let Some(content_range) = content_range {
+                response = response.header("Content-Range", content_range);
+            }
+            if let Some(last_modified) = last_modified {
+                response = response.header("Last-Modified", last_modified);
+            }
+            response
+                .body(body)
+                .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+        }
     }
-    if let Some(last_modified) = &last_modified {
-        response = response.header("Last-Modified", last_modified);
+}
+
+fn canonical_local_media_path_blocking(
+    root_path: &str,
+    relative_path: &str,
+) -> Result<PathBuf, LocalPathError> {
+    let relative = FsPath::new(relative_path);
+    if relative.is_absolute()
+        || relative
+            .components()
+            .any(|component| matches!(component, Component::ParentDir))
+    {
+        return Err(LocalPathError::Forbidden);
     }
-    response
-        .body(body)
-        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+    let root = std::fs::canonicalize(root_path).map_err(|_| LocalPathError::Missing)?;
+    let path = std::fs::canonicalize(root.join(relative)).map_err(|_| LocalPathError::Missing)?;
+    if path == root
+        || (!path.starts_with(&root)
+            && !crate::application::scanner::symlink::path_is_allowed(&root, &path))
+    {
+        return Err(LocalPathError::Forbidden);
+    }
+    Ok(path)
+}
+
+fn canonical_local_strm_target_blocking(
+    root_path: &str,
+    strm_relative_path: &str,
+    target: &str,
+) -> Result<PathBuf, StrmLocalPathError> {
+    let root = std::fs::canonicalize(root_path).map_err(|_| StrmLocalPathError::Missing)?;
+    let strm_path = std::fs::canonicalize(root.join(strm_relative_path))
+        .map_err(|_| StrmLocalPathError::Missing)?;
+    if !strm_path.starts_with(&root) || strm_path == root {
+        return Err(StrmLocalPathError::Forbidden);
+    }
+    let target_path = FsPath::new(target);
+    let requested = if target_path.is_absolute() {
+        target_path.to_owned()
+    } else {
+        strm_path
+            .parent()
+            .unwrap_or(root.as_path())
+            .join(target_path)
+    };
+    std::fs::canonicalize(requested).map_err(|_| StrmLocalPathError::Missing)
+}
+
+async fn serve_local_media_file(
+    headers: &HeaderMap,
+    method: &Method,
+    root_path: &str,
+    relative_path: &str,
+) -> Response {
+    let relative = FsPath::new(relative_path);
+    if relative.is_absolute()
+        || relative
+            .components()
+            .any(|component| matches!(component, Component::ParentDir))
+    {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let is_head = method == Method::HEAD;
+    let range_header = headers
+        .get("range")
+        .map(|value| value.to_str().unwrap_or("").to_owned());
+    let if_none_match = headers
+        .get("if-none-match")
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_owned);
+    let root_path = root_path.to_owned();
+    let relative_path = relative_path.to_owned();
+    let prepared = tokio::task::spawn_blocking(move || {
+        let path =
+            canonical_local_media_path_blocking(&root_path, &relative_path).map_err(|error| {
+                match error {
+                    LocalPathError::Missing => PreparedMediaError::Missing,
+                    LocalPathError::Forbidden => PreparedMediaError::Forbidden,
+                }
+            })?;
+        prepare_media_path_blocking(
+            &path,
+            is_head,
+            range_header.as_deref(),
+            if_none_match.as_deref(),
+        )
+    })
+    .await;
+    media_response_from_prepared(prepared)
+}
+
+async fn serve_local_strm_media_file(
+    headers: &HeaderMap,
+    method: &Method,
+    root_path: &str,
+    strm_relative_path: &str,
+    target: &str,
+) -> Response {
+    let is_head = method == Method::HEAD;
+    let range_header = headers
+        .get("range")
+        .map(|value| value.to_str().unwrap_or("").to_owned());
+    let if_none_match = headers
+        .get("if-none-match")
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_owned);
+    let root_path = root_path.to_owned();
+    let strm_relative_path = strm_relative_path.to_owned();
+    let target = target.to_owned();
+    let prepared = tokio::task::spawn_blocking(move || {
+        let path = canonical_local_strm_target_blocking(&root_path, &strm_relative_path, &target)
+            .map_err(|error| match error {
+            StrmLocalPathError::Missing => PreparedMediaError::Missing,
+            StrmLocalPathError::Forbidden => PreparedMediaError::Forbidden,
+        })?;
+        if path
+            .extension()
+            .and_then(|value| value.to_str())
+            .is_some_and(|extension| extension.eq_ignore_ascii_case("strm"))
+        {
+            let metadata = std::fs::metadata(&path).map_err(|_| PreparedMediaError::Missing)?;
+            if !metadata.is_file() {
+                return Err(PreparedMediaError::Missing);
+            }
+            return Err(PreparedMediaError::NotImplemented);
+        }
+        prepare_media_path_blocking(
+            &path,
+            is_head,
+            range_header.as_deref(),
+            if_none_match.as_deref(),
+        )
+    })
+    .await;
+    media_response_from_prepared(prepared)
+}
+
+pub(in super::super) async fn serve_media_path(
+    headers: &HeaderMap,
+    method: &Method,
+    path: &FsPath,
+) -> Response {
+    let is_head = method == Method::HEAD;
+    let range_header = headers
+        .get("range")
+        .map(|value| value.to_str().unwrap_or("").to_owned());
+    let if_none_match = headers
+        .get("if-none-match")
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_owned);
+    let path = path.to_path_buf();
+    let prepared = tokio::task::spawn_blocking(move || {
+        prepare_media_path_blocking(
+            &path,
+            is_head,
+            range_header.as_deref(),
+            if_none_match.as_deref(),
+        )
+    })
+    .await;
+    media_response_from_prepared(prepared)
 }
 
 pub(in super::super) enum LocalPathError {
@@ -1184,19 +1498,13 @@ pub(in super::super) async fn canonical_local_media_path(
     {
         return Err(LocalPathError::Forbidden);
     }
-    let root = fs::canonicalize(root_path)
-        .await
-        .map_err(|_| LocalPathError::Missing)?;
-    let path = fs::canonicalize(root.join(relative))
-        .await
-        .map_err(|_| LocalPathError::Missing)?;
-    if path == root
-        || (!path.starts_with(&root)
-            && !crate::application::scanner::symlink::path_is_allowed(&root, &path))
-    {
-        return Err(LocalPathError::Forbidden);
-    }
-    Ok(path)
+    let root_path = root_path.to_owned();
+    let relative_path = relative_path.to_owned();
+    tokio::task::spawn_blocking(move || {
+        canonical_local_media_path_blocking(&root_path, &relative_path)
+    })
+    .await
+    .unwrap_or(Err(LocalPathError::Missing))
 }
 
 pub(in super::super) fn media_etag(size: u64, modified: Option<std::time::SystemTime>) -> String {
@@ -1220,9 +1528,181 @@ pub(in super::super) fn media_content_type(extension: Option<&str>) -> &'static 
     }
 }
 
+enum PreparedSubtitle {
+    NotModified {
+        etag: String,
+    },
+    Head {
+        content_type: &'static str,
+        content_length: u64,
+        etag: String,
+    },
+    Stream {
+        file: std::fs::File,
+        content_type: &'static str,
+        content_length: u64,
+        etag: String,
+    },
+}
+
+enum PreparedSubtitleError {
+    Missing,
+    Forbidden,
+    TooLarge,
+}
+
+async fn serve_external_subtitle_file(
+    headers: &HeaderMap,
+    method: &Method,
+    root_path: &str,
+    external_path: &str,
+    language: Option<String>,
+) -> Response {
+    let relative = std::path::Path::new(external_path);
+    if relative.is_absolute()
+        || relative
+            .components()
+            .any(|component| matches!(component, Component::ParentDir))
+    {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let is_head = method == Method::HEAD;
+    let if_none_match = headers
+        .get("if-none-match")
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_owned);
+    let root_path = root_path.to_owned();
+    let external_path = external_path.to_owned();
+    let prepared = tokio::task::spawn_blocking(move || {
+        let root = std::fs::canonicalize(&root_path).map_err(|_| PreparedSubtitleError::Missing)?;
+        let path = std::fs::canonicalize(root.join(&external_path))
+            .map_err(|_| PreparedSubtitleError::Missing)?;
+        if !path.starts_with(&root) || path == root {
+            return Err(PreparedSubtitleError::Forbidden);
+        }
+        let extension = path
+            .extension()
+            .and_then(|value| value.to_str())
+            .map(|value| value.to_ascii_lowercase());
+        let content_type = match extension.as_deref() {
+            Some("vtt") => "text/vtt; charset=utf-8",
+            Some("srt" | "ass" | "ssa" | "sub") => "text/plain; charset=utf-8",
+            _ => "application/octet-stream",
+        };
+        if is_head || if_none_match.is_some() {
+            let metadata = std::fs::metadata(&path).map_err(|_| PreparedSubtitleError::Missing)?;
+            if !metadata.is_file() {
+                return Err(PreparedSubtitleError::Missing);
+            }
+            if metadata.len() > 10 * 1024 * 1024 {
+                return Err(PreparedSubtitleError::TooLarge);
+            }
+            let etag = media_etag(metadata.len(), metadata.modified().ok());
+            if if_none_match
+                .as_deref()
+                .is_some_and(|value| if_none_match_value_matches(value, &etag))
+            {
+                return Ok(PreparedSubtitle::NotModified { etag });
+            }
+            if is_head {
+                return Ok(PreparedSubtitle::Head {
+                    content_type,
+                    content_length: metadata.len(),
+                    etag,
+                });
+            }
+        }
+        let file = std::fs::File::open(&path).map_err(|_| PreparedSubtitleError::Missing)?;
+        let metadata = file
+            .metadata()
+            .map_err(|_| PreparedSubtitleError::Missing)?;
+        if !metadata.is_file() {
+            return Err(PreparedSubtitleError::Missing);
+        }
+        if metadata.len() > 10 * 1024 * 1024 {
+            return Err(PreparedSubtitleError::TooLarge);
+        }
+        let etag = media_etag(metadata.len(), metadata.modified().ok());
+        Ok(PreparedSubtitle::Stream {
+            file,
+            content_type,
+            content_length: metadata.len(),
+            etag,
+        })
+    })
+    .await;
+
+    let prepared = match prepared {
+        Ok(Ok(prepared)) => prepared,
+        Ok(Err(PreparedSubtitleError::Missing)) => return StatusCode::NOT_FOUND.into_response(),
+        Ok(Err(PreparedSubtitleError::Forbidden)) => return StatusCode::FORBIDDEN.into_response(),
+        Ok(Err(PreparedSubtitleError::TooLarge)) => {
+            return StatusCode::PAYLOAD_TOO_LARGE.into_response();
+        }
+        Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+    };
+    match prepared {
+        PreparedSubtitle::NotModified { etag } => {
+            let mut builder = Response::builder()
+                .status(StatusCode::NOT_MODIFIED)
+                .header("ETag", etag)
+                .header("Cache-Control", "private, max-age=300");
+            if let Some(language) = language {
+                builder = builder.header("Content-Language", language);
+            }
+            builder
+                .body(Body::empty())
+                .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+        }
+        PreparedSubtitle::Head {
+            content_type,
+            content_length,
+            etag,
+        } => {
+            let mut builder = Response::builder()
+                .status(StatusCode::OK)
+                .header("Content-Type", content_type)
+                .header("Content-Length", content_length)
+                .header("ETag", etag)
+                .header("Cache-Control", "private, max-age=300");
+            if let Some(language) = language {
+                builder = builder.header("Content-Language", language);
+            }
+            builder
+                .body(Body::empty())
+                .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+        }
+        PreparedSubtitle::Stream {
+            file,
+            content_type,
+            content_length,
+            etag,
+        } => {
+            let body = crate::api::buffered_reader_body(
+                fs::File::from_std(file).take(content_length),
+                content_length,
+                crate::api::ASSET_STREAM_BUFFER_BYTES,
+            );
+            let mut builder = Response::builder()
+                .status(StatusCode::OK)
+                .header("Content-Type", content_type)
+                .header("Content-Length", content_length)
+                .header("ETag", etag)
+                .header("Cache-Control", "private, max-age=300");
+            if let Some(language) = language {
+                builder = builder.header("Content-Language", language);
+            }
+            builder
+                .body(body)
+                .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+        }
+    }
+}
+
 pub(in super::super) async fn serve_subtitle(
     state: &ReadyAppState,
     principal: AccessPrincipal,
+    headers: &HeaderMap,
     method: &Method,
     item_id: &str,
     media_source_id: Option<&str>,
@@ -1275,77 +1755,41 @@ pub(in super::super) async fn serve_subtitle(
                 Ok(result) => result,
                 Err(error) => return embedded_subtitle_error(error),
             };
+            if if_none_match_matches(headers, &result.etag) {
+                let mut response = Response::builder()
+                    .status(StatusCode::NOT_MODIFIED)
+                    .header("ETag", &result.etag)
+                    .header("Cache-Control", "private, max-age=300");
+                if let Some(language) = language {
+                    response = response.header("Content-Language", language);
+                }
+                return response
+                    .body(Body::empty())
+                    .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
+            }
             let mut response = Response::builder()
                 .status(StatusCode::OK)
                 .header("Content-Type", result.content_type)
-                .header("Content-Length", result.bytes.len());
+                .header("Content-Length", result.bytes.len())
+                .header("ETag", &result.etag)
+                .header("Cache-Control", "private, max-age=300");
             if let Some(language) = language {
                 response = response.header("Content-Language", language);
             }
             return response
-                .body(Body::from(result.bytes))
+                .body(Body::from(Bytes::from_owner(result.bytes)))
                 .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
         }
         Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
     };
-    let relative = std::path::Path::new(&subtitle.external_path);
-    if relative.is_absolute()
-        || relative
-            .components()
-            .any(|component| matches!(component, std::path::Component::ParentDir))
-    {
-        return StatusCode::FORBIDDEN.into_response();
-    }
-    let root = match tokio::fs::canonicalize(&subtitle.root_path).await {
-        Ok(root) => root,
-        Err(_) => return StatusCode::NOT_FOUND.into_response(),
-    };
-    let path = root.join(relative);
-    let path = match tokio::fs::canonicalize(&path).await {
-        Ok(path) => path,
-        Err(_) => return StatusCode::NOT_FOUND.into_response(),
-    };
-    if !path.starts_with(&root) || path == root {
-        return StatusCode::FORBIDDEN.into_response();
-    }
-    let metadata = match tokio::fs::metadata(&path).await {
-        Ok(metadata) if metadata.is_file() => metadata,
-        _ => return StatusCode::NOT_FOUND.into_response(),
-    };
-    if metadata.len() > 10 * 1024 * 1024 {
-        return StatusCode::PAYLOAD_TOO_LARGE.into_response();
-    }
-    let extension = path
-        .extension()
-        .and_then(|value| value.to_str())
-        .map(|value| value.to_ascii_lowercase());
-    let content_type = match extension.as_deref() {
-        Some("vtt") => "text/vtt; charset=utf-8",
-        Some("srt" | "ass" | "ssa" | "sub") => "text/plain; charset=utf-8",
-        _ => "application/octet-stream",
-    };
-    let body = if method == Method::HEAD {
-        Body::empty()
-    } else {
-        let Ok(file) = tokio::fs::File::open(&path).await else {
-            return StatusCode::NOT_FOUND.into_response();
-        };
-        crate::api::buffered_reader_body(
-            file,
-            metadata.len(),
-            crate::api::ASSET_STREAM_BUFFER_BYTES,
-        )
-    };
-    let mut builder = Response::builder()
-        .status(StatusCode::OK)
-        .header("Content-Type", content_type)
-        .header("Content-Length", metadata.len());
-    if let Some(language) = subtitle.language {
-        builder = builder.header("Content-Language", language);
-    }
-    builder
-        .body(body)
-        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+    serve_external_subtitle_file(
+        headers,
+        method,
+        &subtitle.root_path,
+        &subtitle.external_path,
+        subtitle.language,
+    )
+    .await
 }
 
 fn embedded_subtitle_content_type(codec: Option<&str>) -> Option<&'static str> {
@@ -1373,4 +1817,183 @@ fn embedded_subtitle_error(
         | EmbeddedSubtitleError::ProcessFailed => StatusCode::SERVICE_UNAVAILABLE,
     };
     status.into_response()
+}
+
+#[cfg(test)]
+mod streaming_tests {
+    use axum::{
+        body::to_bytes,
+        http::{HeaderMap, HeaderValue, Method, StatusCode},
+    };
+
+    use super::{serve_external_subtitle_file, serve_local_media_file, serve_media_path};
+
+    #[tokio::test]
+    async fn serve_media_path_handles_full_range_head_not_modified_and_invalid_range()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let directory = tempfile::tempdir()?;
+        let media = directory.path().join("sample.mp4");
+        let payload = b"0123456789abcdef";
+        std::fs::write(&media, payload)?;
+
+        // Full GET (start == 0, no seek).
+        let full = serve_media_path(&HeaderMap::new(), &Method::GET, &media).await;
+        assert_eq!(full.status(), StatusCode::OK);
+        assert_eq!(full.headers()["accept-ranges"], "bytes");
+        assert_eq!(full.headers()["content-type"], "video/mp4");
+        assert_eq!(full.headers()["content-length"], "16");
+        let etag = full.headers()["etag"].to_str()?.to_owned();
+        let full_body = to_bytes(full.into_body(), usize::MAX).await?;
+        assert_eq!(full_body.as_ref(), payload.as_slice());
+
+        // Partial GET with start > 0.
+        let mut range_headers = HeaderMap::new();
+        range_headers.insert("range", HeaderValue::from_static("bytes=4-9"));
+        let partial = serve_media_path(&range_headers, &Method::GET, &media).await;
+        assert_eq!(partial.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(partial.headers()["content-range"], "bytes 4-9/16");
+        assert_eq!(partial.headers()["content-length"], "6");
+        let partial_body = to_bytes(partial.into_body(), usize::MAX).await?;
+        assert_eq!(partial_body.as_ref(), b"456789".as_slice());
+
+        // HEAD returns metadata without body.
+        let head = serve_media_path(&HeaderMap::new(), &Method::HEAD, &media).await;
+        assert_eq!(head.status(), StatusCode::OK);
+        assert_eq!(head.headers()["content-length"], "16");
+        assert_eq!(head.headers()["etag"], etag.as_str());
+        assert!(to_bytes(head.into_body(), usize::MAX).await?.is_empty());
+
+        // If-None-Match short-circuits with 304 without opening body.
+        let mut inm_headers = HeaderMap::new();
+        inm_headers.insert("if-none-match", HeaderValue::from_str(&etag)?);
+        let not_modified = serve_media_path(&inm_headers, &Method::GET, &media).await;
+        assert_eq!(not_modified.status(), StatusCode::NOT_MODIFIED);
+        assert_eq!(not_modified.headers()["etag"], etag.as_str());
+        assert!(
+            to_bytes(not_modified.into_body(), usize::MAX)
+                .await?
+                .is_empty()
+        );
+
+        // Unsatisfiable range returns 416.
+        let mut bad_range = HeaderMap::new();
+        bad_range.insert("range", HeaderValue::from_static("bytes=100-200"));
+        let unsatisfiable = serve_media_path(&bad_range, &Method::GET, &media).await;
+        assert_eq!(unsatisfiable.status(), StatusCode::RANGE_NOT_SATISFIABLE);
+        assert_eq!(unsatisfiable.headers()["content-range"], "bytes */16");
+        assert_eq!(unsatisfiable.headers()["content-length"], "0");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn serve_local_media_file_enforces_root_confinement_and_streams_valid_file()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let directory = tempfile::tempdir()?;
+        let root = directory.path().join("library");
+        let outside = directory.path().join("outside");
+        std::fs::create_dir_all(&root)?;
+        std::fs::create_dir_all(&outside)?;
+        std::fs::write(root.join("movie.mkv"), b"inside-root")?;
+        std::fs::write(outside.join("secret.mkv"), b"outside-root")?;
+        let root_str = root.to_string_lossy().into_owned();
+
+        let traversal = serve_local_media_file(
+            &HeaderMap::new(),
+            &Method::GET,
+            &root_str,
+            "../outside/secret.mkv",
+        )
+        .await;
+        assert_eq!(traversal.status(), StatusCode::FORBIDDEN);
+
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(outside.join("secret.mkv"), root.join("escape.mkv"))?;
+            let symlink_escape =
+                serve_local_media_file(&HeaderMap::new(), &Method::GET, &root_str, "escape.mkv")
+                    .await;
+            assert_eq!(symlink_escape.status(), StatusCode::FORBIDDEN);
+        }
+
+        let allowed =
+            serve_local_media_file(&HeaderMap::new(), &Method::GET, &root_str, "movie.mkv").await;
+        assert_eq!(allowed.status(), StatusCode::OK);
+        assert_eq!(allowed.headers()["content-type"], "video/x-matroska");
+        let body = to_bytes(allowed.into_body(), usize::MAX).await?;
+        assert_eq!(body.as_ref(), b"inside-root".as_slice());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn serve_external_subtitle_file_handles_get_head_304_and_traversal()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let directory = tempfile::tempdir()?;
+        let root = directory.path().join("subs");
+        std::fs::create_dir_all(&root)?;
+        let content = b"WEBVTT\n\n00:00:00.000 --> 00:00:01.000\nHi\n";
+        std::fs::write(root.join("movie.vtt"), content)?;
+        let root_str = root.to_string_lossy().into_owned();
+
+        let traversal = serve_external_subtitle_file(
+            &HeaderMap::new(),
+            &Method::GET,
+            &root_str,
+            "../escape.vtt",
+            None,
+        )
+        .await;
+        assert_eq!(traversal.status(), StatusCode::FORBIDDEN);
+
+        let full = serve_external_subtitle_file(
+            &HeaderMap::new(),
+            &Method::GET,
+            &root_str,
+            "movie.vtt",
+            Some("eng".to_owned()),
+        )
+        .await;
+        assert_eq!(full.status(), StatusCode::OK);
+        assert_eq!(full.headers()["content-type"], "text/vtt; charset=utf-8");
+        assert_eq!(full.headers()["content-language"], "eng");
+        assert_eq!(full.headers()["cache-control"], "private, max-age=300");
+        let etag = full.headers()["etag"].to_str()?.to_owned();
+        assert_eq!(
+            to_bytes(full.into_body(), usize::MAX).await?.as_ref(),
+            content.as_slice()
+        );
+
+        let head = serve_external_subtitle_file(
+            &HeaderMap::new(),
+            &Method::HEAD,
+            &root_str,
+            "movie.vtt",
+            None,
+        )
+        .await;
+        assert_eq!(head.status(), StatusCode::OK);
+        assert_eq!(
+            head.headers()["content-length"],
+            content.len().to_string().as_str()
+        );
+        assert!(to_bytes(head.into_body(), usize::MAX).await?.is_empty());
+
+        let mut inm = HeaderMap::new();
+        inm.insert("if-none-match", HeaderValue::from_str(&etag)?);
+        let not_modified = serve_external_subtitle_file(
+            &inm,
+            &Method::GET,
+            &root_str,
+            "movie.vtt",
+            Some("eng".to_owned()),
+        )
+        .await;
+        assert_eq!(not_modified.status(), StatusCode::NOT_MODIFIED);
+        assert_eq!(not_modified.headers()["etag"], etag.as_str());
+        assert!(
+            to_bytes(not_modified.into_body(), usize::MAX)
+                .await?
+                .is_empty()
+        );
+        Ok(())
+    }
 }

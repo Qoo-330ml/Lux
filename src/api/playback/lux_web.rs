@@ -174,12 +174,13 @@ async fn authorize_web_playback_resource(
     expires_at: i64,
     signature: &str,
 ) -> Result<(AuthorizedWebPlaybackResource, Option<std::net::IpAddr>), WebPlaybackSessionError> {
-    service.verify_resource_signature(session_id, resource, expires_at, signature)?;
+    let verified =
+        service.verify_resource_signature(session_id, resource, expires_at, signature)?;
     let client_ip = super::request_access_ip(headers, state)
         .await
         .map_err(|_| WebPlaybackSessionError::AccessRulesUnavailable)?;
     let authorized = service
-        .authorize_resource_with_ip(session_id, resource, expires_at, signature, client_ip)
+        .authorize_verified_resource_with_ip(verified, client_ip)
         .await?;
     Ok((authorized, client_ip))
 }
@@ -1300,6 +1301,7 @@ pub(in super::super) async fn lux_web_playback_direct(
         AuthorizedWebPlaybackResource {
             session,
             policy: admission_policy,
+            user,
         },
         client_ip,
     ) = authorized;
@@ -1313,10 +1315,9 @@ pub(in super::super) async fn lux_web_playback_direct(
         return *response;
     }
     // A signature proves the URL was issued, not that its user may still reach this server from
-    // here: the live user policy is re-read on every asset request.
+    // here: the live user policy was read with the session row on every asset request.
     let is_remote = state.remote_access.is_remote_address(client_ip);
-    let principal = match playback_resource_principal(state.user_store(), &session, is_remote).await
-    {
+    let principal = match playback_resource_principal_from_state(&session, user, is_remote) {
         Ok(principal) => principal,
         Err(status) => return status.into_response(),
     };
@@ -1365,6 +1366,7 @@ pub(in super::super) async fn lux_web_playback_range(
         AuthorizedWebPlaybackResource {
             session,
             policy: admission_policy,
+            user,
         },
         client_ip,
     ) = authorized;
@@ -1378,10 +1380,9 @@ pub(in super::super) async fn lux_web_playback_range(
         return StatusCode::RANGE_NOT_SATISFIABLE.into_response();
     };
     // A signature proves the URL was issued, not that its user may still reach this server from
-    // here: the live user policy is re-read on every asset request.
+    // here: the live user policy was read with the session row on every asset request.
     let is_remote = state.remote_access.is_remote_address(client_ip);
-    let principal = match playback_resource_principal(state.user_store(), &session, is_remote).await
-    {
+    let principal = match playback_resource_principal_from_state(&session, user, is_remote) {
         Ok(principal) => principal,
         Err(status) => return status.into_response(),
     };
@@ -1485,6 +1486,7 @@ pub(in super::super) async fn lux_web_playback_hls(
         AuthorizedWebPlaybackResource {
             session,
             policy: admission_policy,
+            user,
         },
         client_ip,
     ) = authorized;
@@ -1492,11 +1494,10 @@ pub(in super::super) async fn lux_web_playback_hls(
         return StatusCode::NOT_FOUND.into_response();
     }
     // Manifests and segments are signed resources like the direct/range ones, so they enforce the
-    // same live user policy: a distracted disabled account or a withdrawn remote-access grant
-    // stops segment fetches without waiting for the playlist to expire.
+    // same live user policy: a disabled account or a withdrawn remote-access grant stops segment
+    // fetches without waiting for the playlist to expire.
     let is_remote = state.remote_access.is_remote_address(client_ip);
-    if let Err(status) = playback_resource_principal(state.user_store(), &session, is_remote).await
-    {
+    if let Err(status) = playback_resource_principal_from_state(&session, user, is_remote) {
         return status.into_response();
     }
     if matches!(asset.as_str(), "index.m3u8") {

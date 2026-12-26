@@ -36,13 +36,13 @@ impl WebPlaybackSessionService {
         })
     }
 
-    pub(crate) fn verify_resource_signature(
+    pub(crate) fn verify_resource_signature<'a>(
         &self,
-        session_id: &str,
+        session_id: &'a str,
         resource: &str,
         expires_at: i64,
         signature: &str,
-    ) -> Result<(), WebPlaybackSessionError> {
+    ) -> Result<VerifiedPlaybackResource<'a>, WebPlaybackSessionError> {
         if self.signer.verify(
             session_id,
             resource,
@@ -50,7 +50,7 @@ impl WebPlaybackSessionService {
             signature,
             unix_timestamp(),
         ) {
-            Ok(())
+            Ok(VerifiedPlaybackResource { session_id })
         } else {
             Err(WebPlaybackSessionError::NotFound)
         }

@@ -274,7 +274,10 @@ impl WebPlaybackSessionService {
                 .await?;
             return Err(WebPlaybackSessionError::AccessRulesUnavailable);
         };
-        match ip_blacklist_rules_match_address(client_ip, &ip_rules) {
+        match self
+            .ip_cidr_cache
+            .matches_address(client_ip, ip_rules.iter().map(String::as_str))
+        {
             Ok(true) => {
                 self.revoke_emby_direct_ticket_after_rule_hit(ticket, "IP")
                     .await?;
@@ -398,6 +401,7 @@ impl WebPlaybackSessionService {
         );
     }
 
+    #[cfg(test)]
     pub(crate) async fn authorize_resource_with_ip(
         &self,
         session_id: &str,
@@ -406,9 +410,20 @@ impl WebPlaybackSessionService {
         signature: &str,
         client_ip: Option<IpAddr>,
     ) -> Result<AuthorizedWebPlaybackResource, WebPlaybackSessionError> {
-        self.verify_resource_signature(session_id, resource, expires_at, signature)?;
+        let verified =
+            self.verify_resource_signature(session_id, resource, expires_at, signature)?;
+        self.authorize_verified_resource_with_ip(verified, client_ip)
+            .await
+    }
+
+    pub(crate) async fn authorize_verified_resource_with_ip(
+        &self,
+        verified: VerifiedPlaybackResource<'_>,
+        client_ip: Option<IpAddr>,
+    ) -> Result<AuthorizedWebPlaybackResource, WebPlaybackSessionError> {
+        let session_id = verified.session_id;
         let now = unix_timestamp();
-        let Some((session, access)) = self
+        let Some((session, access, live_user)) = self
             .database
             .find_web_playback_session_with_access_context(session_id)
             .await?
@@ -428,13 +443,19 @@ impl WebPlaybackSessionService {
             self.enforce_playback_access_rules(&session, &access, client_ip)
                 .await?;
         }
-        let mut policy = None;
+        let (user, policy) = match live_user {
+            Some((is_disabled, is_admin, can_remote_access, stored_policy)) => (
+                Some(PlaybackResourceUserState {
+                    is_disabled,
+                    is_admin,
+                    can_remote_access,
+                }),
+                Some(stored_policy),
+            ),
+            None => (None, None),
+        };
         if session.plan == "SERVER_HLS" {
-            let stored = self
-                .database
-                .get_user_playback_policy(&session.user_id)
-                .await?
-                .ok_or(WebPlaybackSessionError::NotFound)?;
+            let stored = policy.ok_or(WebPlaybackSessionError::NotFound)?;
             if !playback_policy_allows_hls_tier(stored, session.tier) {
                 if let Err(error) = self.stop(session_id, &session.user_id).await {
                     tracing::warn!(
@@ -445,9 +466,12 @@ impl WebPlaybackSessionService {
                 }
                 return Err(WebPlaybackSessionError::PlaybackPolicyDenied);
             }
-            policy = Some(stored);
         }
-        Ok(AuthorizedWebPlaybackResource { session, policy })
+        Ok(AuthorizedWebPlaybackResource {
+            session,
+            policy,
+            user,
+        })
     }
 
     async fn enforce_playback_access_rules(
@@ -482,35 +506,35 @@ impl WebPlaybackSessionService {
 
         let device_id = device_id.as_deref();
         let client_name = client_name.as_deref();
-        if self
+        let (ip_rules, device_or_client_matched) = self
             .database
-            .user_access_blacklist_matches(UserAccessBlacklistRuleMatchQuery {
-                user_id: &session.user_id,
+            .evaluate_user_access_blacklist_snapshot(
+                &session.user_id,
                 device_id,
                 client_name,
-            })
-            .await?
-        {
+                MAX_ACTIVE_IP_BLACKLIST_RULES_PER_REQUEST as i64 + 1,
+            )
+            .await
+            .map_err(|_| WebPlaybackSessionError::AccessRulesUnavailable)?;
+        if device_or_client_matched {
             self.stop_after_access_rule_rejection(session).await;
             return Err(WebPlaybackSessionError::NotActive);
         }
-
-        let ip_rules = self
-            .database
-            .list_user_access_ip_blacklist_rule_values(UserAccessBlacklistIpRuleQuery {
-                user_id: &session.user_id,
-                limit: MAX_ACTIVE_IP_BLACKLIST_RULES_PER_REQUEST as i64 + 1,
-            })
-            .await
-            .map_err(|_| WebPlaybackSessionError::AccessRulesUnavailable)?;
         if ip_rules.is_empty() {
             return Ok(());
+        }
+        if ip_rules.len() > MAX_ACTIVE_IP_BLACKLIST_RULES_PER_REQUEST {
+            self.stop_after_access_rule_rejection(session).await;
+            return Err(WebPlaybackSessionError::AccessRulesUnavailable);
         }
         let Some(client_ip) = client_ip else {
             self.stop_after_access_rule_rejection(session).await;
             return Err(WebPlaybackSessionError::AccessRulesUnavailable);
         };
-        let matched = match ip_blacklist_rules_match_address(client_ip, &ip_rules) {
+        let matched = match self
+            .ip_cidr_cache
+            .matches_address(client_ip, ip_rules.iter().map(String::as_str))
+        {
             Ok(matched) => matched,
             Err(
                 IpBlacklistEvaluationError::InvalidStoredRule

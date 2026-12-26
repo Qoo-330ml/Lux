@@ -1,8 +1,9 @@
 use std::{os::unix::fs::PermissionsExt, path::Path, sync::Arc};
 
 use super::{
-    EMBY_DIRECT_STREAM_TTL_SECONDS, PlaybackAssetAdmission, ResourceSigner, SessionStartLocks,
-    apply_server_capabilities, emby_hls_start_key, unix_timestamp,
+    EMBY_DIRECT_STREAM_TTL_SECONDS, PlaybackAssetAdmission, PlaybackResourceUserState,
+    ResourceSigner, SessionStartLocks, apply_server_capabilities, emby_hls_start_key,
+    unix_timestamp,
 };
 use crate::{
     application::{
@@ -674,6 +675,7 @@ async fn stopping_a_session_revokes_its_playback_tokens() -> Result<(), Box<dyn 
         hls: HlsManager::new_for_tests(config.config_dir.clone(), "/usr/bin/false".to_owned()),
         start_locks: SessionStartLocks::default(),
         cleanup: Default::default(),
+        ip_cidr_cache: Arc::new(crate::auth::cache::ParsedIpCidrCache::default()),
     };
     service.stop("session-a", &owner_id).await?;
 
@@ -765,6 +767,7 @@ async fn hls_resource_authorization_reads_the_session_row_once()
         hls: HlsManager::new_for_tests(config.config_dir.clone(), "/usr/bin/false".to_owned()),
         start_locks: SessionStartLocks::default(),
         cleanup: Default::default(),
+        ip_cidr_cache: Arc::new(crate::auth::cache::ParsedIpCidrCache::default()),
     };
 
     let resource = "hls:index.m3u8";
@@ -779,9 +782,17 @@ async fn hls_resource_authorization_reads_the_session_row_once()
         .await?;
     assert_eq!(authorized.session.user_id, owner_id);
     assert_eq!(
+        authorized.user,
+        Some(PlaybackResourceUserState {
+            is_disabled: false,
+            is_admin: true,
+            can_remote_access: false,
+        })
+    );
+    assert_eq!(
         database.query_count(),
-        4,
-        "the session row, the device/client blacklist match, the IP rules and the policy"
+        2,
+        "the session+user+policy join and the combined blacklist snapshot"
     );
 
     // Admission reuses the policy this request already read instead of reading `users` again.
@@ -845,6 +856,7 @@ async fn asset_admission_fixture(
         hls: HlsManager::new_for_tests(config.config_dir.clone(), "/usr/bin/false".to_owned()),
         start_locks: SessionStartLocks::default(),
         cleanup: Default::default(),
+        ip_cidr_cache: Arc::new(crate::auth::cache::ParsedIpCidrCache::default()),
     };
     Ok((temp_dir, database, service, user_id))
 }
@@ -1272,6 +1284,7 @@ async fn stop_refuses_sessions_owned_by_another_user() -> Result<(), Box<dyn std
         hls: HlsManager::new_for_tests(config.config_dir.clone(), "/usr/bin/false".to_owned()),
         start_locks: SessionStartLocks::default(),
         cleanup: Default::default(),
+        ip_cidr_cache: Arc::new(crate::auth::cache::ParsedIpCidrCache::default()),
     };
     let owner_id = owner.id.to_string();
     service
@@ -1340,6 +1353,7 @@ async fn stats_are_scoped_to_the_owning_user_and_live_sessions()
         hls: HlsManager::new_for_tests(config.config_dir.clone(), "/usr/bin/false".to_owned()),
         start_locks: SessionStartLocks::default(),
         cleanup: Default::default(),
+        ip_cidr_cache: Arc::new(crate::auth::cache::ParsedIpCidrCache::default()),
     };
     let owner_id = owner.id.to_string();
     let now = unix_timestamp();
@@ -1432,6 +1446,7 @@ async fn admin_transcoding_listing_costs_one_statement_regardless_of_session_cou
         hls: HlsManager::new_for_tests(config.config_dir.clone(), "/usr/bin/false".to_owned()),
         start_locks: SessionStartLocks::default(),
         cleanup: Default::default(),
+        ip_cidr_cache: Arc::new(crate::auth::cache::ParsedIpCidrCache::default()),
     };
     let owner_id = owner.id.to_string();
     let now = unix_timestamp();
@@ -1639,6 +1654,7 @@ async fn stopped_events_release_server_hls_resources() -> Result<(), Box<dyn std
         ),
         start_locks: SessionStartLocks::default(),
         cleanup: Default::default(),
+        ip_cidr_cache: Arc::new(crate::auth::cache::ParsedIpCidrCache::default()),
     };
     let user_id = user.id.to_string();
     service
@@ -1717,6 +1733,7 @@ async fn failed_hls_manifest_stops_session_and_removes_resources()
         hls: HlsManager::new_for_tests(config.config_dir.clone(), "/usr/bin/false".to_owned()),
         start_locks: SessionStartLocks::default(),
         cleanup: Default::default(),
+        ip_cidr_cache: Arc::new(crate::auth::cache::ParsedIpCidrCache::default()),
     };
     let user_id = user.id.to_string();
     let now = unix_timestamp();
@@ -1837,6 +1854,7 @@ while :; do sleep 1; done
         ),
         start_locks: SessionStartLocks::default(),
         cleanup: Default::default(),
+        ip_cidr_cache: Arc::new(crate::auth::cache::ParsedIpCidrCache::default()),
     };
     let user_id = user.id.to_string();
 
@@ -1955,6 +1973,7 @@ while :; do sleep 1; done
         ),
         start_locks: SessionStartLocks::default(),
         cleanup: Default::default(),
+        ip_cidr_cache: Arc::new(crate::auth::cache::ParsedIpCidrCache::default()),
     };
     let user_id = user.id.to_string();
     let created = service
@@ -2108,6 +2127,7 @@ while :; do sleep 1; done
         ),
         start_locks: SessionStartLocks::default(),
         cleanup: Default::default(),
+        ip_cidr_cache: Arc::new(crate::auth::cache::ParsedIpCidrCache::default()),
     };
     let user_id = user.id.to_string();
     let capabilities = PlaybackCapabilities {
@@ -2484,5 +2504,211 @@ async fn reaping_stale_session_revokes_direct_playback_ticket()
     tokio::time::timeout(std::time::Duration::from_secs(2), service.shutdown())
         .await
         .expect("shutdown must stop the reaper");
+    Ok(())
+}
+
+#[tokio::test]
+async fn playback_access_rules_use_single_blacklist_query_and_cached_cidr()
+-> Result<(), Box<dyn std::error::Error>> {
+    let (_temp_dir, config, database, user_id, item_id) = cleanup_fixture().await?;
+    let now = unix_timestamp();
+    database
+        .insert_web_playback_session(NewWebPlaybackSession {
+            id: "acl-session",
+            user_id: &user_id,
+            item_id: &item_id,
+            media_source_id: None,
+            play_session_id: "lux-web:acl-session",
+            tier: i64::from(ServerTier::Direct.number()),
+            plan: "DIRECT",
+            temp_dir: None,
+            is_admin: false,
+            expires_at: now + 900,
+            now,
+        })
+        .await?;
+    assert!(
+        database
+            .set_web_playback_access_context(
+                "acl-session",
+                &user_id,
+                Some("device-1"),
+                Some("Lux Web"),
+                now,
+            )
+            .await?
+    );
+    sqlx::query(
+        "INSERT INTO user_access_blacklist_rules (
+             id, user_id, rule_type, match_value, is_enabled, created_by
+         ) VALUES ('ip-rule-1', ?, 'IP_CIDR', '192.0.2.0/24', 1, ?)",
+    )
+    .bind(&user_id)
+    .bind(&user_id)
+    .execute(database.pool())
+    .await?;
+
+    let service = WebPlaybackSessionService {
+        database: database.clone(),
+        signer: Arc::new(ResourceSigner::random()),
+        hls: HlsManager::new_for_tests(config.config_dir.clone(), "/usr/bin/false".to_owned()),
+        start_locks: SessionStartLocks::default(),
+        cleanup: Default::default(),
+        ip_cidr_cache: Arc::new(crate::auth::cache::ParsedIpCidrCache::default()),
+    };
+    let expires_at = now + 60;
+    let signature = service
+        .signer
+        .sign("acl-session", "direct", expires_at)
+        .ok_or("signature")?;
+
+    let allowed_ip: std::net::IpAddr = "198.51.100.10".parse()?;
+    database.reset_query_count();
+    let verified =
+        service.verify_resource_signature("acl-session", "direct", expires_at, &signature)?;
+    let authorized = service
+        .authorize_verified_resource_with_ip(verified, Some(allowed_ip))
+        .await?;
+    assert_eq!(authorized.session.id, "acl-session");
+    assert_eq!(
+        database.query_count(),
+        2,
+        "1 session+user join + 1 merged blacklist snapshot query"
+    );
+    assert_eq!(service.ip_cidr_cache.len(), 1);
+
+    // Repeating with another non-matching IP reuses the cached parsed CIDR.
+    let verified =
+        service.verify_resource_signature("acl-session", "direct", expires_at, &signature)?;
+    service
+        .authorize_verified_resource_with_ip(verified, Some("198.51.100.11".parse()?))
+        .await?;
+    assert_eq!(service.ip_cidr_cache.len(), 1);
+
+    // A matching IP stops the session immediately and returns NotActive (410).
+    let blocked_ip: std::net::IpAddr = "192.0.2.42".parse()?;
+    let verified =
+        service.verify_resource_signature("acl-session", "direct", expires_at, &signature)?;
+    let denied = service
+        .authorize_verified_resource_with_ip(verified, Some(blocked_ip))
+        .await;
+    assert!(matches!(
+        denied,
+        Err(super::WebPlaybackSessionError::NotActive)
+    ));
+    assert_eq!(session_state(&database, "acl-session").await?, "STOPPED");
+    Ok(())
+}
+
+#[tokio::test]
+async fn resource_authorization_reflects_live_demotion_disable_and_policy_revocation()
+-> Result<(), Box<dyn std::error::Error>> {
+    let (_temp_dir, config, database, user_id, item_id) = cleanup_fixture().await?;
+    let now = unix_timestamp();
+    database
+        .insert_web_playback_session(NewWebPlaybackSession {
+            id: "live-user-session",
+            user_id: &user_id,
+            item_id: &item_id,
+            media_source_id: None,
+            play_session_id: "lux-web:live-user-session",
+            tier: i64::from(ServerTier::SoftwareTranscode.number()),
+            plan: "SERVER_HLS",
+            temp_dir: None,
+            is_admin: true,
+            expires_at: now + 900,
+            now,
+        })
+        .await?;
+    assert!(
+        database
+            .set_web_playback_access_context(
+                "live-user-session",
+                &user_id,
+                Some("device-1"),
+                Some("Lux Web"),
+                now,
+            )
+            .await?
+    );
+    let service = WebPlaybackSessionService {
+        database: database.clone(),
+        signer: Arc::new(ResourceSigner::random()),
+        hls: HlsManager::new_for_tests(config.config_dir.clone(), "/usr/bin/false".to_owned()),
+        start_locks: SessionStartLocks::default(),
+        cleanup: Default::default(),
+        ip_cidr_cache: Arc::new(crate::auth::cache::ParsedIpCidrCache::default()),
+    };
+    let expires_at = now + 60;
+    let signature = service
+        .signer
+        .sign("live-user-session", "hls:index.m3u8", expires_at)
+        .ok_or("signature")?;
+
+    // Live demotion and remote-access toggle take effect on the very next request.
+    sqlx::query("UPDATE users SET is_admin = 0, can_remote_access = 1 WHERE id = ?")
+        .bind(&user_id)
+        .execute(database.pool())
+        .await?;
+    let verified = service.verify_resource_signature(
+        "live-user-session",
+        "hls:index.m3u8",
+        expires_at,
+        &signature,
+    )?;
+    let authorized = service
+        .authorize_verified_resource_with_ip(verified, None)
+        .await?;
+    assert_eq!(
+        authorized.user,
+        Some(PlaybackResourceUserState {
+            is_disabled: false,
+            is_admin: false,
+            can_remote_access: true,
+        })
+    );
+
+    // Live account disablement is surfaced immediately.
+    sqlx::query("UPDATE users SET is_disabled = 1 WHERE id = ?")
+        .bind(&user_id)
+        .execute(database.pool())
+        .await?;
+    let verified = service.verify_resource_signature(
+        "live-user-session",
+        "hls:index.m3u8",
+        expires_at,
+        &signature,
+    )?;
+    let authorized = service
+        .authorize_verified_resource_with_ip(verified, None)
+        .await?;
+    assert_eq!(
+        authorized.user.map(|state| state.is_disabled),
+        Some(true),
+        "live disablement must not be cached"
+    );
+
+    // Revoking video transcode policy stops the active HLS session immediately.
+    sqlx::query("UPDATE users SET is_disabled = 0, allow_video_transcode = 0 WHERE id = ?")
+        .bind(&user_id)
+        .execute(database.pool())
+        .await?;
+    let verified = service.verify_resource_signature(
+        "live-user-session",
+        "hls:index.m3u8",
+        expires_at,
+        &signature,
+    )?;
+    let denied = service
+        .authorize_verified_resource_with_ip(verified, None)
+        .await;
+    assert!(matches!(
+        denied,
+        Err(super::WebPlaybackSessionError::PlaybackPolicyDenied)
+    ));
+    assert_eq!(
+        session_state(&database, "live-user-session").await?,
+        "STOPPED"
+    );
     Ok(())
 }

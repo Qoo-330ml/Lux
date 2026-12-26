@@ -841,11 +841,20 @@ impl Database {
                  SELECT parent_scope.id AS parent_id, episode.id AS episode_id
                  FROM parent_scope
                  JOIN media_items episode
-                   ON episode.item_type = 'EPISODE'
+                   ON parent_scope.item_type = 'SEASON'
+                  AND episode.parent_id = parent_scope.id
+                  AND episode.item_type = 'EPISODE'
                   AND episode.removed_at IS NULL
                   AND episode.has_available_source = 1
-                  AND ((parent_scope.item_type = 'SEASON' AND episode.parent_id = parent_scope.id)
-                    OR (parent_scope.item_type = 'SERIES' AND episode.series_id = parent_scope.id))
+                 UNION ALL
+                 SELECT parent_scope.id AS parent_id, episode.id AS episode_id
+                 FROM parent_scope
+                 JOIN media_items episode
+                   ON parent_scope.item_type = 'SERIES'
+                  AND episode.series_id = parent_scope.id
+                  AND episode.item_type = 'EPISODE'
+                  AND episode.removed_at IS NULL
+                  AND episode.has_available_source = 1
              ), parent_states AS (
                  SELECT eligible.parent_id,
                         CASE WHEN COUNT(*) > 0
@@ -1174,25 +1183,42 @@ impl Database {
         .map_err(self.sqlx_err())
     }
 
-    /// Reads one stored playback session together with the authorization device and client the
-    /// resource access-rule check needs.
+    /// Reads one stored playback session together with its authorization device/client and the
+    /// owning user's live access flags and playback policy in one query.
     ///
-    /// Both halves come from the same `web_playback_sessions` row, so serving an HLS manifest or
-    /// segment reads that row once instead of once for the session and once for its device/client.
+    /// Joining `users` here lets signed playback resource authorization enforce live demotion,
+    /// disablement, remote-access, and playback-policy changes without separate `users` reads.
+    #[allow(clippy::type_complexity)]
     pub(crate) async fn find_web_playback_session_with_access_context(
         &self,
         session_id: &str,
-    ) -> Result<Option<(StoredWebPlaybackSession, StoredWebPlaybackAccessContext)>, StorageError>
-    {
+    ) -> Result<
+        Option<(
+            StoredWebPlaybackSession,
+            StoredWebPlaybackAccessContext,
+            Option<(bool, bool, bool, crate::storage::UserPlaybackPolicy)>,
+        )>,
+        StorageError,
+    > {
         let Some(row) = self
             .query(
-                "SELECT id, user_id, item_id, media_source_id, play_session_id,
-                        tier, plan, state, temp_dir, is_admin, expires_at, last_heartbeat_at,
-                        last_sequence, video_codec, audio_codec, video_bitrate, audio_bitrate,
-                        transcoding_container, created_at, updated_at,
-                        authorization_device_id, authorization_client_name
-                 FROM web_playback_sessions
-                 WHERE id = ?",
+                "SELECT wps.id, wps.user_id, wps.item_id, wps.media_source_id, wps.play_session_id,
+                        wps.tier, wps.plan, wps.state, wps.temp_dir, wps.is_admin, wps.expires_at,
+                        wps.last_heartbeat_at, wps.last_sequence, wps.video_codec, wps.audio_codec,
+                        wps.video_bitrate, wps.audio_bitrate, wps.transcoding_container,
+                        wps.created_at, wps.updated_at,
+                        wps.authorization_device_id, wps.authorization_client_name,
+                        u.is_disabled AS live_is_disabled,
+                        u.is_admin AS live_is_admin,
+                        u.can_remote_access AS live_can_remote_access,
+                        u.can_play AS live_can_play,
+                        u.max_simultaneous_playbacks AS live_max_simultaneous_playbacks,
+                        u.allow_remux AS live_allow_remux,
+                        u.allow_audio_transcode AS live_allow_audio_transcode,
+                        u.allow_video_transcode AS live_allow_video_transcode
+                 FROM web_playback_sessions wps
+                 LEFT JOIN users u ON u.id = wps.user_id
+                 WHERE wps.id = ?",
             )
             .bind(session_id)
             .fetch_optional(&self.pool)
@@ -1205,13 +1231,62 @@ impl Database {
             sqlx::Row::try_get(&row, "authorization_device_id").map_err(self.sqlx_err())?;
         let client_name: Option<String> =
             sqlx::Row::try_get(&row, "authorization_client_name").map_err(self.sqlx_err())?;
+        let live_is_disabled: Option<i64> =
+            sqlx::Row::try_get(&row, "live_is_disabled").map_err(self.sqlx_err())?;
+        let live_is_admin: Option<i64> =
+            sqlx::Row::try_get(&row, "live_is_admin").map_err(self.sqlx_err())?;
+        let live_can_remote_access: Option<i64> =
+            sqlx::Row::try_get(&row, "live_can_remote_access").map_err(self.sqlx_err())?;
+        let live_can_play: Option<i64> =
+            sqlx::Row::try_get(&row, "live_can_play").map_err(self.sqlx_err())?;
+        let live_max_simultaneous_playbacks: Option<i64> =
+            sqlx::Row::try_get(&row, "live_max_simultaneous_playbacks").map_err(self.sqlx_err())?;
+        let live_allow_remux: Option<i64> =
+            sqlx::Row::try_get(&row, "live_allow_remux").map_err(self.sqlx_err())?;
+        let live_allow_audio_transcode: Option<i64> =
+            sqlx::Row::try_get(&row, "live_allow_audio_transcode").map_err(self.sqlx_err())?;
+        let live_allow_video_transcode: Option<i64> =
+            sqlx::Row::try_get(&row, "live_allow_video_transcode").map_err(self.sqlx_err())?;
         let session = stored_web_playback_session(row).map_err(self.sqlx_err())?;
         let access = StoredWebPlaybackAccessContext {
             user_id: session.user_id.clone(),
             device_id,
             client_name,
         };
-        Ok(Some((session, access)))
+        let live_user = match (
+            live_is_disabled,
+            live_is_admin,
+            live_can_remote_access,
+            live_can_play,
+            live_max_simultaneous_playbacks,
+            live_allow_remux,
+            live_allow_audio_transcode,
+            live_allow_video_transcode,
+        ) {
+            (
+                Some(is_disabled),
+                Some(is_admin),
+                Some(can_remote_access),
+                Some(can_play),
+                Some(max_simultaneous_playbacks),
+                Some(allow_remux),
+                Some(allow_audio_transcode),
+                Some(allow_video_transcode),
+            ) => Some((
+                is_disabled != 0,
+                is_admin != 0,
+                can_remote_access != 0,
+                crate::storage::UserPlaybackPolicy {
+                    can_play: can_play != 0,
+                    max_simultaneous_playbacks,
+                    allow_remux: allow_remux != 0,
+                    allow_audio_transcode: allow_audio_transcode != 0,
+                    allow_video_transcode: allow_video_transcode != 0,
+                },
+            )),
+            _ => None,
+        };
+        Ok(Some((session, access, live_user)))
     }
 
     /// Kept for the storage contract test that pins the `ACTIVE`-only access-context projection;
@@ -2210,6 +2285,129 @@ mod tests {
         assert!(
             matches!(error, sqlx::Error::ColumnNotFound(_)),
             "unexpected decode error: {error}"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn find_web_playback_session_with_access_context_joins_live_user_and_policy_in_one_query()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (_temp_dir, database) = test_database().await?;
+        insert_transcoding_fixtures(&database).await?;
+        sqlx::query(
+            "UPDATE users
+             SET is_disabled = 0, is_admin = 1, can_remote_access = 1,
+                 can_play = 1, max_simultaneous_playbacks = 3,
+                 allow_remux = 1, allow_audio_transcode = 0, allow_video_transcode = 0
+             WHERE id = 'user-a'",
+        )
+        .execute(database.pool())
+        .await?;
+        database
+            .insert_web_playback_session(NewWebPlaybackSession {
+                id: "joined-session",
+                user_id: "user-a",
+                item_id: "item-a",
+                media_source_id: None,
+                play_session_id: "lux-web:joined-session",
+                tier: 1,
+                plan: "SERVER_HLS",
+                temp_dir: None,
+                is_admin: false,
+                expires_at: 9_999,
+                now: 100,
+            })
+            .await?;
+        assert!(
+            database
+                .set_web_playback_access_context(
+                    "joined-session",
+                    "user-a",
+                    Some("dev-join"),
+                    Some("Lux Web"),
+                    101,
+                )
+                .await?
+        );
+
+        database.reset_query_count();
+        let (session, access, live_user) = database
+            .find_web_playback_session_with_access_context("joined-session")
+            .await?
+            .ok_or("joined playback session must exist")?;
+        assert_eq!(database.query_count(), 1);
+        assert_eq!(session.id, "joined-session");
+        assert!(!session.is_admin);
+        assert_eq!(access.device_id.as_deref(), Some("dev-join"));
+        assert_eq!(access.client_name.as_deref(), Some("Lux Web"));
+        assert_eq!(
+            live_user,
+            Some((
+                false,
+                true,
+                true,
+                crate::storage::UserPlaybackPolicy {
+                    can_play: true,
+                    max_simultaneous_playbacks: 3,
+                    allow_remux: true,
+                    allow_audio_transcode: false,
+                    allow_video_transcode: false,
+                },
+            ))
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn sync_played_container_states_for_scope_updates_season_and_series_without_or_scan()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (_temp_dir, database) = test_database().await?;
+        sqlx::query("INSERT INTO libraries (id, name, kind) VALUES ('lib-tv', 'TV', 'SERIES')")
+            .execute(database.pool())
+            .await?;
+        sqlx::query(
+            "INSERT INTO users (id, username_normalized, display_name, password_hash)
+             VALUES ('tv-user', 'tv-user', 'TV User', 'hash')",
+        )
+        .execute(database.pool())
+        .await?;
+        sqlx::query(
+            "INSERT INTO media_items (
+                 id, library_id, item_type, parent_id, series_id, title, sort_title,
+                 identification_status, has_available_source
+             ) VALUES
+               ('series-1', 'lib-tv', 'SERIES', NULL, NULL, 'Show', 'show', 'LOCAL_CONFIRMED', 0),
+               ('season-1', 'lib-tv', 'SEASON', 'series-1', 'series-1', 'S1', 's1', 'LOCAL_CONFIRMED', 0),
+               ('ep-1', 'lib-tv', 'EPISODE', 'season-1', 'series-1', 'E1', 'e1', 'LOCAL_CONFIRMED', 1),
+               ('ep-2', 'lib-tv', 'EPISODE', 'season-1', 'series-1', 'E2', 'e2', 'LOCAL_CONFIRMED', 1)",
+        )
+        .execute(database.pool())
+        .await?;
+        sqlx::query(
+            "INSERT INTO user_item_state (user_id, item_id, is_played, play_count)
+             VALUES ('tv-user', 'ep-1', 1, 1), ('tv-user', 'ep-2', 1, 1)",
+        )
+        .execute(database.pool())
+        .await?;
+
+        let scope = PlaybackContainerScope {
+            parent_id: Some("season-1".to_owned()),
+            series_id: Some("series-1".to_owned()),
+        };
+        database
+            .sync_played_container_states_for_scope("tv-user", &scope)
+            .await?;
+
+        let states: Vec<(String, i64)> = sqlx::query_as(
+            "SELECT item_id, is_played FROM user_item_state
+             WHERE user_id = 'tv-user' AND item_id IN ('season-1', 'series-1')
+             ORDER BY item_id",
+        )
+        .fetch_all(database.pool())
+        .await?;
+        assert_eq!(
+            states,
+            vec![("season-1".to_owned(), 1), ("series-1".to_owned(), 1)]
         );
         Ok(())
     }

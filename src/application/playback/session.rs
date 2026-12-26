@@ -19,9 +19,9 @@ use crate::storage::{
 use crate::application::transcoding::TranscodingSettings;
 use crate::application::user_access_rules::{
     IpBlacklistEvaluationError, MAX_ACTIVE_IP_BLACKLIST_RULES_PER_REQUEST,
-    UserAccessBlacklistRuleType, ip_blacklist_rules_match_address,
-    normalize_user_access_blacklist_value,
+    UserAccessBlacklistRuleType, normalize_user_access_blacklist_value,
 };
+use crate::auth::cache::ParsedIpCidrCache;
 
 use super::decision::{
     PlaybackBitrateLimit, PlaybackCapabilities, PlaybackDecisionInput, PlaybackPlan,
@@ -136,15 +136,31 @@ pub struct SignedResource {
     pub signature: String,
 }
 
+/// Live user access flags read alongside a playback session row.
+///
+/// Signed asset URLs stay valid for twelve hours, far longer than a login session, so every asset
+/// request checks the live `users` row instead of trusting the `is_admin` flag captured when the
+/// session was created.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct PlaybackResourceUserState {
+    pub(crate) is_disabled: bool,
+    pub(crate) is_admin: bool,
+    pub(crate) can_remote_access: bool,
+}
+
+/// Witness that a signed playback resource URL passed HMAC verification and expiry checks.
+pub(crate) struct VerifiedPlaybackResource<'a> {
+    session_id: &'a str,
+}
+
 /// A signed playback resource request that passed authorization.
 ///
-/// `session` is the row authorization already read, and `policy` is the playback policy the same
-/// request read to check the HLS tier. Admission reuses that snapshot instead of reading the
-/// `users` row a second time; direct-play resources carry none because authorization does not read
-/// one for them.
+/// `session`, `policy`, and `user` come from the same single-query join against `users`, so
+/// handlers build the live access principal and run admission without separate `users` reads.
 pub(crate) struct AuthorizedWebPlaybackResource {
     pub(crate) session: StoredWebPlaybackSession,
     pub(crate) policy: Option<UserPlaybackPolicy>,
+    pub(crate) user: Option<PlaybackResourceUserState>,
 }
 
 /// The outcome of the admission an HLS segment or manifest request performs.
@@ -269,6 +285,7 @@ pub struct WebPlaybackSessionService {
     hls: HlsManager,
     start_locks: SessionStartLocks,
     cleanup: WebPlaybackSessionCleanup,
+    ip_cidr_cache: Arc<ParsedIpCidrCache>,
 }
 
 impl WebPlaybackSessionService {
@@ -337,6 +354,7 @@ impl WebPlaybackSessionService {
             hls,
             start_locks: SessionStartLocks::default(),
             cleanup: WebPlaybackSessionCleanup { wake, worker },
+            ip_cidr_cache: Arc::new(ParsedIpCidrCache::default()),
         }
     }
 

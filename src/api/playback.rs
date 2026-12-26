@@ -13,7 +13,7 @@ use crate::application::playback::{
     hls::{HlsSegmentContainer, HlsStartOptions, HlsWebStartOptions, effective_video_bitrate},
     session::{
         AuthorizedWebPlaybackResource, CreatedWebPlaybackSession, PlaybackAssetAdmission,
-        WebPlaybackPlan,
+        PlaybackResourceUserState, WebPlaybackPlan,
     },
 };
 use crate::application::probe::PlaybackProbeOutcome;
@@ -23,17 +23,41 @@ use crate::storage::{
     WebPlaybackTranscodingDetails,
 };
 
-/// Resolves the privilege snapshot for a signed playback resource.
+/// Resolves the privilege snapshot for a signed playback resource directly from the live `users`
+/// columns joined alongside the playback session row.
 ///
 /// Signed asset URLs stay valid for twelve hours, far longer than a login session, so the
 /// `is_admin` column captured when the playback session was created must not outlive an
-/// administrator demotion. Read the user's current role instead: a demoted user loses the
-/// administrator bypass immediately and a disabled user loses the resource entirely.
+/// administrator demotion. A demoted user loses the administrator bypass immediately, a disabled
+/// or missing user loses the resource entirely (`404`), and a remote request without
+/// `can_remote_access` is rejected (`403`).
+fn playback_resource_principal_from_state(
+    session: &StoredWebPlaybackSession,
+    user: Option<PlaybackResourceUserState>,
+    is_remote: bool,
+) -> Result<AccessPrincipal, StatusCode> {
+    let Some(user) = user else {
+        return Err(StatusCode::NOT_FOUND);
+    };
+    let user_id = session
+        .user_id
+        .parse::<crate::domain::ids::UserId>()
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    if user.is_disabled {
+        return Err(StatusCode::NOT_FOUND);
+    }
+    if is_remote && !user.can_remote_access {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    Ok(AccessPrincipal::new(user_id, user.is_admin))
+}
+
+/// Resolves the privilege snapshot for a signed playback resource.
 ///
-/// `is_remote` is the remote-access answer for the request that is presenting the URL. A valid
-/// signature only proves the URL was issued: a playback URL carries no credentials of its own, so
-/// the live user policy is the gate. Withdrawing `can_remote_access` in the admin console, or
-/// carrying the URL to another network, blocks the next asset request without a new login.
+/// Kept for unit tests that exercise the `UserStore` path directly; production signed-asset
+/// handlers reuse the live user columns joined in `find_web_playback_session_with_access_context`
+/// through [`playback_resource_principal_from_state`].
+#[cfg(test)]
 async fn playback_resource_principal(
     users: &UserStore,
     session: &StoredWebPlaybackSession,
@@ -114,3 +138,128 @@ pub(super) use user_item_flags::{
     LuxFavoriteRequest, emby_mark_favorite, emby_mark_played, emby_unmark_favorite,
     emby_unmark_played, lux_remove_continue_watching, lux_set_favorite, lux_set_played,
 };
+
+#[cfg(test)]
+mod principal_state_tests {
+    use axum::http::StatusCode;
+
+    use crate::{
+        application::{access::AccessPrincipal, playback::session::PlaybackResourceUserState},
+        storage::StoredWebPlaybackSession,
+    };
+
+    use super::playback_resource_principal_from_state;
+
+    fn sample_session(user_id: &str, session_is_admin: bool) -> StoredWebPlaybackSession {
+        StoredWebPlaybackSession {
+            id: "session-1".to_owned(),
+            user_id: user_id.to_owned(),
+            item_id: "item-1".to_owned(),
+            media_source_id: None,
+            play_session_id: "lux-web:session-1".to_owned(),
+            tier: 0,
+            plan: "DIRECT".to_owned(),
+            state: "ACTIVE".to_owned(),
+            temp_dir: None,
+            is_admin: session_is_admin,
+            expires_at: 9_999,
+            last_heartbeat_at: 100,
+            last_sequence: -1,
+            video_codec: None,
+            audio_codec: None,
+            video_bitrate: None,
+            audio_bitrate: None,
+            transcoding_container: None,
+            created_at: 100,
+            updated_at: 100,
+        }
+    }
+
+    #[test]
+    fn playback_resource_principal_from_state_enforces_live_role_remote_and_disabled() {
+        let user_id = crate::domain::ids::UserId::new();
+        let session = sample_session(&user_id.to_string(), true);
+
+        let admin = playback_resource_principal_from_state(
+            &session,
+            Some(PlaybackResourceUserState {
+                is_disabled: false,
+                is_admin: true,
+                can_remote_access: false,
+            }),
+            false,
+        );
+        assert_eq!(admin, Ok(AccessPrincipal::new(user_id, true)));
+
+        // Demoted admin loses is_admin immediately even while session.is_admin is true.
+        let demoted = playback_resource_principal_from_state(
+            &session,
+            Some(PlaybackResourceUserState {
+                is_disabled: false,
+                is_admin: false,
+                can_remote_access: false,
+            }),
+            false,
+        );
+        assert_eq!(demoted, Ok(AccessPrincipal::new(user_id, false)));
+
+        // Remote request denied without can_remote_access, allowed when granted.
+        assert_eq!(
+            playback_resource_principal_from_state(
+                &session,
+                Some(PlaybackResourceUserState {
+                    is_disabled: false,
+                    is_admin: true,
+                    can_remote_access: false,
+                }),
+                true,
+            ),
+            Err(StatusCode::FORBIDDEN)
+        );
+        assert_eq!(
+            playback_resource_principal_from_state(
+                &session,
+                Some(PlaybackResourceUserState {
+                    is_disabled: false,
+                    is_admin: false,
+                    can_remote_access: true,
+                }),
+                true,
+            ),
+            Ok(AccessPrincipal::new(user_id, false))
+        );
+
+        // Disabled or missing user loses access with 404.
+        assert_eq!(
+            playback_resource_principal_from_state(
+                &session,
+                Some(PlaybackResourceUserState {
+                    is_disabled: true,
+                    is_admin: true,
+                    can_remote_access: true,
+                }),
+                false,
+            ),
+            Err(StatusCode::NOT_FOUND)
+        );
+        assert_eq!(
+            playback_resource_principal_from_state(&session, None, false),
+            Err(StatusCode::NOT_FOUND)
+        );
+
+        // Corrupt non-UUID user id fails closed with 503.
+        let bad_session = sample_session("not-a-uuid", false);
+        assert_eq!(
+            playback_resource_principal_from_state(
+                &bad_session,
+                Some(PlaybackResourceUserState {
+                    is_disabled: false,
+                    is_admin: false,
+                    can_remote_access: true,
+                }),
+                false,
+            ),
+            Err(StatusCode::SERVICE_UNAVAILABLE)
+        );
+    }
+}
