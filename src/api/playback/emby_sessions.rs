@@ -369,6 +369,17 @@ pub(in super::super) async fn handle_emby_playback_event(
             media_source_id = session.media_source_id.clone();
         }
     }
+    let activity_event = playback_activity_event_type(previous_session.as_ref(), state_name);
+    // A plain progress tick repeats the state the stored session already has. Start, pause,
+    // resume and stop are state changes and always re-read the catalog, so a runtime the catalog
+    // only gains mid-playback still replaces the value an earlier tick stored.
+    let plain_progress_tick = is_plain_progress_tick(previous_session.as_ref(), state_name);
+    let same_session_source = is_same_session_source_progress_tick(
+        previous_session.as_ref(),
+        state_name,
+        &internal_item_id,
+        media_source_id.as_deref(),
+    );
     if is_global_collection_work {
         match access
             .authorized_playback_source(principal, &internal_item_id, media_source_id.as_deref())
@@ -378,7 +389,9 @@ pub(in super::super) async fn handle_emby_playback_event(
             Ok(None) => return StatusCode::NOT_FOUND.into_response(),
             Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
         }
-    } else if let Some(media_source_id) = media_source_id.as_deref() {
+    } else if let Some(media_source_id) = media_source_id.as_deref()
+        && !same_session_source
+    {
         match database
             .media_source_belongs_to_item(media_source_id, &internal_item_id)
             .await
@@ -409,7 +422,10 @@ pub(in super::super) async fn handle_emby_playback_event(
             }
         }
     }
-    let playback_probe_source_id = if state_name == "PLAYING" && !request.is_paused {
+    let playback_probe_source_id = if !same_session_source
+        && state_name == "PLAYING"
+        && !request.is_paused
+    {
         match access
             .authorized_playback_source(principal, &internal_item_id, media_source_id.as_deref())
             .await
@@ -442,11 +458,6 @@ pub(in super::super) async fn handle_emby_playback_event(
         Ok(value) => value,
         Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
     };
-    let activity_event = playback_activity_event_type(previous_session.as_ref(), state_name);
-    // A plain progress tick repeats the state the stored session already has. Start, pause,
-    // resume and stop are state changes and always re-read the catalog, so a runtime the catalog
-    // only gains mid-playback still replaces the value an earlier tick stored.
-    let plain_progress_tick = is_plain_progress_tick(previous_session.as_ref(), state_name);
     // A client playing a growing HLS playlist may report the currently
     // available playlist length here. Prefer the canonical duration: on a
     // plain progress tick the one this play session already stored (it went
@@ -643,6 +654,24 @@ pub(super) fn is_plain_progress_tick(
     state_name: &str,
 ) -> bool {
     state_name != "STOPPED" && playback_activity_event_type(previous_session, state_name).is_none()
+}
+
+/// True when a plain progress tick continues the exact same `(item_id, media_source_id)` already
+/// validated and stored on `previous_session`.
+///
+/// Only in this case may a hot progress tick skip re-verifying `media_source_belongs_to_item` and
+/// re-checking `authorized_playback_source` for STRM probe scheduling. Any state transition
+/// (start, pause, resume, stop) or item/source switch still runs both checks.
+pub(super) fn is_same_session_source_progress_tick(
+    previous_session: Option<&StoredPlaybackSession>,
+    state_name: &str,
+    item_id: &str,
+    media_source_id: Option<&str>,
+) -> bool {
+    is_plain_progress_tick(previous_session, state_name)
+        && previous_session.is_some_and(|session| {
+            session.item_id == item_id && session.media_source_id.as_deref() == media_source_id
+        })
 }
 
 /// Duration recorded for one Emby playback callback.
@@ -1821,5 +1850,89 @@ mod notification_context_tests {
         assert_eq!(audio_codec.as_deref(), Some("TrueHD"));
         assert_eq!(audio_channels.as_deref(), Some("7.1"));
         assert_eq!(subtitle.as_deref(), Some("简中 (SRT)"));
+    }
+
+    #[test]
+    fn same_session_source_progress_tick_gates_redundant_checks_accurately() {
+        use super::is_same_session_source_progress_tick;
+        use crate::storage::StoredPlaybackSession;
+
+        let playing_session = StoredPlaybackSession {
+            id: "sess-1".to_owned(),
+            user_id: "user-1".to_owned(),
+            item_id: "item-1".to_owned(),
+            media_source_id: Some("src-1".to_owned()),
+            play_session_id: "play-1".to_owned(),
+            device_id: "dev-1".to_owned(),
+            client: Some("Infuse".to_owned()),
+            device_name: Some("Apple TV".to_owned()),
+            client_version: Some("1.0".to_owned()),
+            device_type: Some("tvOS".to_owned()),
+            remote_ip: None,
+            state: "PLAYING".to_owned(),
+            position_ticks: 100,
+            duration_ticks: Some(1_000),
+            is_paused: false,
+            started_at: 1,
+            last_event_at: 10,
+        };
+
+        // Start (no prior session): must run source ownership + STRM probe checks.
+        assert!(!is_same_session_source_progress_tick(
+            None,
+            "PLAYING",
+            "item-1",
+            Some("src-1"),
+        ));
+        // Plain PLAYING -> PLAYING tick for the exact same (item, source): may skip.
+        assert!(is_same_session_source_progress_tick(
+            Some(&playing_session),
+            "PLAYING",
+            "item-1",
+            Some("src-1"),
+        ));
+        // Source or item change within the same play_session_id: must NOT skip.
+        assert!(!is_same_session_source_progress_tick(
+            Some(&playing_session),
+            "PLAYING",
+            "item-1",
+            Some("src-2"),
+        ));
+        assert!(!is_same_session_source_progress_tick(
+            Some(&playing_session),
+            "PLAYING",
+            "item-2",
+            Some("src-1"),
+        ));
+        // Pause, resume, and stop state transitions: must NOT skip.
+        assert!(!is_same_session_source_progress_tick(
+            Some(&playing_session),
+            "PAUSED",
+            "item-1",
+            Some("src-1"),
+        ));
+        assert!(!is_same_session_source_progress_tick(
+            Some(&playing_session),
+            "STOPPED",
+            "item-1",
+            Some("src-1"),
+        ));
+        let paused_session = StoredPlaybackSession {
+            state: "PAUSED".to_owned(),
+            is_paused: true,
+            ..playing_session
+        };
+        assert!(!is_same_session_source_progress_tick(
+            Some(&paused_session),
+            "PLAYING",
+            "item-1",
+            Some("src-1"),
+        ));
+        assert!(is_same_session_source_progress_tick(
+            Some(&paused_session),
+            "PAUSED",
+            "item-1",
+            Some("src-1"),
+        ));
     }
 }
