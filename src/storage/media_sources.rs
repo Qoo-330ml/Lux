@@ -541,7 +541,8 @@ impl Database {
         if sources.is_empty() {
             return Ok(false);
         }
-        let mut transaction = self.pool.begin().await.map_err(self.sqlx_err())?;
+        let _write_guard = self.acquire_metadata_write_lock().await;
+        let mut transaction = self.begin_metadata_write_transaction().await?;
         for source_batch in sources.chunks(MAX_MEDIA_SOURCE_DELETE_BATCH_SIZE) {
             let source_pairs = source_batch
                 .iter()
@@ -551,6 +552,7 @@ impl Database {
                 .delete_media_sources_in_transaction(&mut transaction, &source_pairs)
                 .await?
             {
+                transaction.rollback().await.map_err(self.sqlx_err())?;
                 return Ok(false);
             }
         }

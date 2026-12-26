@@ -1249,7 +1249,8 @@ impl Database {
                 "invalid media info file update".to_owned(),
             ));
         }
-        let mut transaction = self.pool.begin().await.map_err(self.sqlx_err())?;
+        let _write_guard = self.acquire_metadata_write_lock().await;
+        let mut transaction = self.begin_metadata_write_transaction().await?;
         let current = self
             .query_scalar::<i64>(
                 "SELECT 1 FROM scan_job_file_changes
@@ -1266,6 +1267,7 @@ impl Database {
             .map_err(self.sqlx_err())?
             .is_some();
         if !current {
+            transaction.rollback().await.map_err(self.sqlx_err())?;
             return Ok(false);
         }
 
@@ -1333,10 +1335,10 @@ impl Database {
             .rows_affected()
             == 1;
         if !completed {
+            transaction.rollback().await.map_err(self.sqlx_err())?;
             return Ok(false);
         }
         transaction.commit().await.map_err(self.sqlx_err())?;
-        self.signal_outbox_consumers();
         Ok(true)
     }
 

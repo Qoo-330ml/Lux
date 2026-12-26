@@ -2269,6 +2269,83 @@ async fn deleting_media_sources_atomically_rolls_back_across_batches()
 }
 
 #[tokio::test]
+async fn deleting_media_sources_atomically_uses_immediate_write_lock_and_signals_outbox()
+-> Result<(), Box<dyn std::error::Error>> {
+    let temp_dir = tempfile::tempdir()?;
+    let database = Database::connect(&Config {
+        http_addr: "127.0.0.1:8097".parse()?,
+        config_dir: temp_dir.path().join("config"),
+    })
+    .await?;
+    database
+        .query("INSERT INTO libraries (id, name, kind) VALUES ('lib', 'Library', 'MOVIE')")
+        .execute(database.pool())
+        .await?;
+    database
+        .query(
+            "INSERT INTO media_items (
+                 id, library_id, item_type, title, sort_title, identification_status
+             ) VALUES ('item', 'lib', 'MOVIE', 'Item', 'item', 'LOCAL_CONFIRMED')",
+        )
+        .execute(database.pool())
+        .await?;
+    database
+        .query(
+            "INSERT INTO media_sources (id, item_id, source_kind, is_default, probe_status)
+             VALUES ('source-a', 'item', 'LOCAL_FILE', 1, 'PENDING')",
+        )
+        .execute(database.pool())
+        .await?;
+
+    let signals = database.outbox_signals();
+    let _ = tokio::time::timeout(
+        std::time::Duration::from_millis(20),
+        signals.notified_catalog_items(),
+    )
+    .await;
+    let catalog_wakeup = signals.notified_catalog_items();
+    tokio::pin!(catalog_wakeup);
+    catalog_wakeup.as_mut().enable();
+
+    database.reset_metadata_write_transaction_count();
+    let write_guard = database.acquire_metadata_write_lock().await;
+    let db_for_delete = database.clone();
+    let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+    let mut delete_task = tokio::spawn(async move {
+        let _ = started_tx.send(());
+        db_for_delete
+            .delete_media_sources_atomically(&[("item".to_owned(), "source-a".to_owned())])
+            .await
+    });
+    started_rx.await?;
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(120), &mut delete_task)
+            .await
+            .is_err(),
+        "delete_media_sources_atomically must serialize behind metadata_write_lock"
+    );
+
+    // Commit an unrelated write before dropping the lock; an unguarded deferred transaction would
+    // fail on SELECT->DELETE upgrade with SQLITE_BUSY_SNAPSHOT instead of waiting cleanly.
+    database
+        .query("UPDATE media_items SET updated_at = unixepoch() WHERE id = 'item'")
+        .execute(database.pool())
+        .await?;
+    drop(write_guard);
+
+    assert!(delete_task.await??);
+    assert_eq!(
+        database.metadata_write_transaction_count(),
+        1,
+        "delete_media_sources_atomically must open a BEGIN IMMEDIATE metadata write transaction"
+    );
+    tokio::time::timeout(std::time::Duration::from_secs(1), catalog_wakeup)
+        .await
+        .expect("delete_media_sources_atomically must wake outbox consumers after commit");
+    Ok(())
+}
+
+#[tokio::test]
 async fn reassigned_media_source_does_not_add_a_second_default_source()
 -> Result<(), Box<dyn std::error::Error>> {
     let temp_dir = tempfile::tempdir()?;
