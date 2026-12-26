@@ -46,6 +46,7 @@ mod helpers;
 use helpers::*;
 #[path = "assets.rs"]
 mod assets;
+use assets::{ProfileImageCache, ProfileImageCacheKey};
 #[path = "matching.rs"]
 mod matching;
 #[path = "metadata.rs"]
@@ -136,6 +137,9 @@ pub struct PeopleService {
     manifest_dir_index: Arc<AsyncMutex<Option<CachedManifestDirIndex>>>,
     manifest_dir_index_scan_lock: Arc<AsyncMutex<()>>,
     rebuild_coordinator: PersonIndexRebuildCoordinator,
+    profile_image_cache: Arc<ProfileImageCache>,
+    #[cfg(test)]
+    profile_image_blocking_batches: Arc<AtomicUsize>,
 }
 
 #[derive(Clone, Default)]
@@ -266,6 +270,26 @@ impl PeopleService {
         self.person_asset_locks.len().await
     }
 
+    #[cfg(test)]
+    pub(super) fn with_profile_image_cache_config(
+        mut self,
+        max_entries: usize,
+        ttl: Duration,
+    ) -> Self {
+        self.profile_image_cache = Arc::new(ProfileImageCache::new(max_entries, ttl));
+        self
+    }
+
+    #[cfg(test)]
+    pub(super) fn profile_image_blocking_batches(&self) -> usize {
+        self.profile_image_blocking_batches.load(Ordering::SeqCst)
+    }
+
+    #[cfg(test)]
+    pub(super) fn profile_image_cache_len(&self) -> usize {
+        self.profile_image_cache.len()
+    }
+
     fn with_proxy(config_dir: PathBuf, proxy_url: Option<String>) -> Self {
         Self::with_download_config(config_dir, ImageDownloadConfig::default(), proxy_url)
     }
@@ -303,6 +327,9 @@ impl PeopleService {
             manifest_dir_index: Arc::new(AsyncMutex::new(None)),
             manifest_dir_index_scan_lock: Arc::new(AsyncMutex::new(())),
             rebuild_coordinator: PersonIndexRebuildCoordinator::default(),
+            profile_image_cache: Arc::new(ProfileImageCache::default()),
+            #[cfg(test)]
+            profile_image_blocking_batches: Arc::new(AtomicUsize::new(0)),
         }
     }
 
@@ -578,17 +605,36 @@ impl PeopleService {
             },
         };
         let relation = parse_relation(&bytes)?;
-        let mut views = Vec::new();
-        for actor in relation
+        let actors = relation
             .actors
             .into_iter()
             .take(MAX_ACTORS)
             .filter(|actor| !actor.name.trim().is_empty())
-        {
-            let id = actor_id_from_stored_actor(&actor);
+            .collect::<Vec<_>>();
+        let actor_identities = actors
+            .iter()
+            .map(|actor| {
+                let id = actor_id_from_stored_actor(actor);
+                let provider = actor_provider_from_stored_actor(actor);
+                (provider, id)
+            })
+            .collect::<Vec<_>>();
+        let resolved_images = self
+            .resolve_profile_images_batch(actor_identities.iter().cloned())
+            .await;
+        let mut views = Vec::with_capacity(actors.len());
+        for (actor, (provider, id)) in actors.into_iter().zip(actor_identities) {
             let lookup_id = actor.lux_person_id.clone().unwrap_or_else(|| id.clone());
-            let provider = actor_provider_from_stored_actor(&actor);
-            let image_url = self.person_image_url(provider.as_deref(), &id).await;
+            let cache_key = ProfileImageCacheKey::for_provider(provider.as_deref(), &id);
+            let image_url = resolved_images
+                .get(&cache_key)
+                .is_some_and(Option::is_some)
+                .then(|| {
+                    provider
+                        .as_deref()
+                        .and_then(|provider| actor_image_url(provider, &id))
+                        .unwrap_or_else(|| format!("/api/v1/people/{id}/image"))
+                });
             views.push(ActorView {
                 id,
                 lookup_id,

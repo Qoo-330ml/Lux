@@ -10,6 +10,24 @@ pub(super) struct CatalogImageTagRow {
     image_index: i64,
 }
 
+/// Row of `list_item_images_with_metadata_by_ids`: indexed image metadata used by local image
+/// enrichment to safely short-circuit unchanged files without re-reading or re-hashing.
+#[derive(Debug, sqlx::FromRow)]
+struct LocalImageMetadataRow {
+    id: String,
+    item_id: String,
+    image_type: String,
+    image_index: i64,
+    local_path: String,
+    file_size: Option<i64>,
+    content_tag: Option<String>,
+    source: String,
+    width: Option<i64>,
+    height: Option<i64>,
+    source_url: Option<String>,
+    updated_at: i64,
+}
+
 impl From<CatalogImageTagRow> for StoredCatalogImageTag {
     fn from(row: CatalogImageTagRow) -> Self {
         Self {
@@ -629,6 +647,76 @@ impl Database {
                 .entry(image.item_id.clone())
                 .or_default()
                 .push(image);
+        }
+        Ok(images_by_item)
+    }
+
+    /// Lists indexed images for a page of items together with each row's stored dimensions,
+    /// `source_url`, and `updated_at` unix timestamp so local image enrichment can skip
+    /// re-reading and re-hashing unchanged files on disk.
+    pub(crate) async fn list_item_images_with_metadata_by_ids(
+        &self,
+        item_ids: &[String],
+    ) -> Result<
+        HashMap<
+            String,
+            Vec<(
+                StoredItemImage,
+                Option<i32>,
+                Option<i32>,
+                Option<String>,
+                i64,
+            )>,
+        >,
+        StorageError,
+    > {
+        let mut images_by_item = HashMap::<
+            String,
+            Vec<(
+                StoredItemImage,
+                Option<i32>,
+                Option<i32>,
+                Option<String>,
+                i64,
+            )>,
+        >::new();
+        let rows = self
+            .fetch_all_by_chunked_ids::<LocalImageMetadataRow, _>(
+                item_ids,
+                DEFAULT_SQL_IN_CHUNK_SIZE,
+                |placeholders| {
+                    format!(
+                        "SELECT id, item_id, image_type, image_index,
+                                local_path, file_size, content_tag, source,
+                                width, height, source_url, updated_at
+                         FROM item_images
+                         WHERE item_id IN ({placeholders})
+                         ORDER BY item_id, image_type, image_index, id"
+                    )
+                },
+            )
+            .await?;
+        for row in rows {
+            let width = row.width.and_then(|value| i32::try_from(value).ok());
+            let height = row.height.and_then(|value| i32::try_from(value).ok());
+            let source_url = row.source_url;
+            let updated_at = row.updated_at;
+            let item_id = row.item_id.clone();
+            let image = StoredItemImage {
+                id: row.id,
+                item_id: row.item_id,
+                image_type: row.image_type,
+                image_index: row.image_index,
+                local_path: row.local_path,
+                file_size: row.file_size,
+                content_tag: row.content_tag,
+                source: row.source,
+                root_path: None,
+            };
+            images_by_item
+                .entry(item_id)
+                .or_default()
+                .push((image, width, height, source_url, updated_at));
         }
         Ok(images_by_item)
     }

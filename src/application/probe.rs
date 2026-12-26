@@ -1188,34 +1188,17 @@ impl MediaProbeService {
         report: &mut ProbeReport,
         subtitle_cache: Arc<SubtitleDirectoryCache>,
     ) -> Result<Vec<(String, ProbeTargetState)>, ProbeServiceError> {
-        let mut states = Vec::new();
-        let mut local_inputs = VecDeque::new();
-        let mut sidecar_inputs = VecDeque::new();
-        for source in sources {
-            let path = safe_media_path(&source.root_path, &source.relative_path)?;
-            let Some(path) = confine_to_root(&source.root_path, path).await else {
-                // A symlink escaping the library root must never be probed.
-                report.skipped += 1;
-                states.push((source.source_id, ProbeTargetState::Skipped));
-                continue;
-            };
-            if is_strm_path(&path) {
-                if source.probe_status != "PENDING"
-                    && !(source.probe_status == "NOT_CONFIGURED" && has_strm_sidecar(&path).await)
-                {
-                    report.skipped += 1;
-                    states.push((source.source_id, ProbeTargetState::Skipped));
-                    continue;
-                }
-                report.attempted += 1;
-                sidecar_inputs.push_back((source, path));
-            } else if source.probe_status == "PENDING" {
-                report.attempted += 1;
-                local_inputs.push_back((source, path));
-            } else {
-                report.skipped += 1;
-                states.push((source.source_id, ProbeTargetState::Skipped));
-            }
+        let prepared = prepare_probe_page_inputs(sources, report).await?;
+        let mut states = prepared.states;
+        let mut local_inputs = prepared.local_inputs;
+        let mut sidecar_inputs = prepared.sidecar_inputs;
+
+        if local_inputs.is_empty() && sidecar_inputs.is_empty() {
+            let _ = self
+                .process_hard_cap
+                .as_ref()
+                .map_err(|error| ProbeServiceError::Worker(error.clone()))?;
+            return Ok(states);
         }
 
         let runtime = self.global_probe_runtime().await?;
@@ -1516,6 +1499,99 @@ pub(crate) async fn save_media_probe_result(
         .await
 }
 
+#[derive(Default)]
+struct CanonicalRootCache {
+    roots: HashMap<String, Option<PathBuf>>,
+    #[cfg(test)]
+    canonicalize_calls: usize,
+}
+
+impl CanonicalRootCache {
+    async fn resolve(&mut self, root_path: &str) -> Option<&Path> {
+        if !self.roots.contains_key(root_path) {
+            #[cfg(test)]
+            {
+                self.canonicalize_calls += 1;
+            }
+            let resolved = fs::canonicalize(root_path).await.ok();
+            self.roots.insert(root_path.to_owned(), resolved);
+        }
+        self.roots.get(root_path).and_then(Option::as_deref)
+    }
+}
+
+struct PreparedProbePageInputs {
+    states: Vec<(String, ProbeTargetState)>,
+    local_inputs: VecDeque<(StoredMediaSourcePath, PathBuf)>,
+    sidecar_inputs: VecDeque<(StoredMediaSourcePath, PathBuf)>,
+    #[cfg(test)]
+    root_canonicalize_calls: usize,
+    #[cfg(test)]
+    target_canonicalize_calls: usize,
+}
+
+fn source_needs_probe_check(probe_status: &str, path: &Path) -> bool {
+    probe_status == "PENDING" || (probe_status == "NOT_CONFIGURED" && is_strm_path(path))
+}
+
+async fn prepare_probe_page_inputs(
+    sources: Vec<StoredMediaSourcePath>,
+    report: &mut ProbeReport,
+) -> Result<PreparedProbePageInputs, ProbeServiceError> {
+    let mut canonical_roots = CanonicalRootCache::default();
+    #[cfg(test)]
+    let mut target_canonicalize_calls = 0_usize;
+    let mut states = Vec::new();
+    let mut local_inputs = VecDeque::new();
+    let mut sidecar_inputs = VecDeque::new();
+    for source in sources {
+        let path = safe_media_path(&source.root_path, &source.relative_path)?;
+        if !source_needs_probe_check(&source.probe_status, &path) {
+            report.skipped += 1;
+            states.push((source.source_id, ProbeTargetState::Skipped));
+            continue;
+        }
+        #[cfg(test)]
+        {
+            target_canonicalize_calls += 1;
+        }
+        let Some(path) =
+            confine_to_root_with_cache(&source.root_path, path, &mut canonical_roots).await
+        else {
+            // A symlink escaping the library root must never be probed.
+            report.skipped += 1;
+            states.push((source.source_id, ProbeTargetState::Skipped));
+            continue;
+        };
+        if is_strm_path(&path) {
+            if source.probe_status != "PENDING"
+                && !(source.probe_status == "NOT_CONFIGURED" && has_strm_sidecar(&path).await)
+            {
+                report.skipped += 1;
+                states.push((source.source_id, ProbeTargetState::Skipped));
+                continue;
+            }
+            report.attempted += 1;
+            sidecar_inputs.push_back((source, path));
+        } else if source.probe_status == "PENDING" {
+            report.attempted += 1;
+            local_inputs.push_back((source, path));
+        } else {
+            report.skipped += 1;
+            states.push((source.source_id, ProbeTargetState::Skipped));
+        }
+    }
+    Ok(PreparedProbePageInputs {
+        states,
+        local_inputs,
+        sidecar_inputs,
+        #[cfg(test)]
+        root_canonicalize_calls: canonical_roots.canonicalize_calls,
+        #[cfg(test)]
+        target_canonicalize_calls,
+    })
+}
+
 fn is_within_root_or_allowed_symlink(root: &Path, canonical: &Path) -> bool {
     canonical.starts_with(root)
         || crate::application::scanner::symlink::path_is_allowed(root, canonical)
@@ -1526,13 +1602,22 @@ fn is_within_root_or_allowed_symlink(root: &Path, canonical: &Path) -> bool {
 /// Unresolvable paths are returned unchanged so the probe still reports the I/O error the way it
 /// did before; only a confirmed escape is skipped.
 async fn confine_to_root(root_path: &str, path: PathBuf) -> Option<PathBuf> {
-    let (Ok(root), Ok(canonical)) = (
-        fs::canonicalize(root_path).await,
-        fs::canonicalize(&path).await,
-    ) else {
+    let mut canonical_roots = CanonicalRootCache::default();
+    confine_to_root_with_cache(root_path, path, &mut canonical_roots).await
+}
+
+async fn confine_to_root_with_cache(
+    root_path: &str,
+    path: PathBuf,
+    canonical_roots: &mut CanonicalRootCache,
+) -> Option<PathBuf> {
+    let Some(root) = canonical_roots.resolve(root_path).await else {
         return Some(path);
     };
-    if is_within_root_or_allowed_symlink(&root, &canonical) {
+    let Ok(canonical) = fs::canonicalize(&path).await else {
+        return Some(path);
+    };
+    if is_within_root_or_allowed_symlink(root, &canonical) {
         Some(canonical)
     } else {
         tracing::warn!(
@@ -2467,5 +2552,152 @@ mod tests {
         let all_noise = r#"{"AverageFrameRate":"0/0","ExtendedVideoType":"None","IsInterlaced":false,"Title":"  ","BitRate":"N/A"}"#;
         assert_eq!(compact_stream_details_json(all_noise), None);
         assert_eq!(compact_stream_details_json("{}"), None);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn probe_source_page_filters_ineligible_sources_before_canonicalize_and_caches_roots() {
+        use super::{ProbeReport, ProbeServiceError, ProbeTargetState, prepare_probe_page_inputs};
+        use crate::storage::StoredMediaSourcePath;
+
+        let root_a = tempfile::tempdir().expect("root a");
+        let root_b = tempfile::tempdir().expect("root b");
+        let outside = tempfile::tempdir().expect("outside");
+
+        let external = outside.path().join("outside.mkv");
+        tokio::fs::write(&external, b"x").await.expect("outside");
+
+        tokio::fs::write(root_a.path().join("ready.mkv"), b"x")
+            .await
+            .expect("ready");
+        tokio::fs::write(root_a.path().join("failed.mkv"), b"x")
+            .await
+            .expect("failed");
+        tokio::fs::write(root_a.path().join("not-configured.mkv"), b"x")
+            .await
+            .expect("not configured mkv");
+        std::os::unix::fs::symlink(&external, root_a.path().join("ready-escape.mkv"))
+            .expect("ready symlink");
+
+        tokio::fs::write(root_a.path().join("pending-a1.mkv"), b"x")
+            .await
+            .expect("pending a1");
+        tokio::fs::write(root_a.path().join("pending-a2.mkv"), b"x")
+            .await
+            .expect("pending a2");
+        std::os::unix::fs::symlink(&external, root_a.path().join("pending-escape.mkv"))
+            .expect("pending symlink");
+        tokio::fs::write(root_a.path().join("with-sidecar.strm"), b"https://example")
+            .await
+            .expect("strm with sidecar");
+        tokio::fs::write(root_a.path().join("with-sidecar-mediainfo.json"), b"{}")
+            .await
+            .expect("strm sidecar");
+        tokio::fs::write(
+            root_a.path().join("without-sidecar.strm"),
+            b"https://example",
+        )
+        .await
+        .expect("strm without sidecar");
+
+        tokio::fs::write(root_b.path().join("pending-b1.mkv"), b"x")
+            .await
+            .expect("pending b1");
+        tokio::fs::write(root_b.path().join("pending-b2.mkv"), b"x")
+            .await
+            .expect("pending b2");
+
+        let root_a_str = root_a.path().to_string_lossy().into_owned();
+        let root_b_str = root_b.path().to_string_lossy().into_owned();
+        let make_source = |id: &str, root: &str, rel: &str, status: &str| StoredMediaSourcePath {
+            source_id: id.to_owned(),
+            item_id: format!("item-{id}"),
+            probe_status: status.to_owned(),
+            root_path: root.to_owned(),
+            relative_path: rel.to_owned(),
+        };
+
+        let sources = vec![
+            make_source("s-ready", &root_a_str, "ready.mkv", "READY"),
+            make_source("s-failed", &root_a_str, "failed.mkv", "FAILED"),
+            make_source("s-ready-escape", &root_a_str, "ready-escape.mkv", "READY"),
+            make_source(
+                "s-nc-mkv",
+                &root_a_str,
+                "not-configured.mkv",
+                "NOT_CONFIGURED",
+            ),
+            make_source("s-pending-a1", &root_a_str, "pending-a1.mkv", "PENDING"),
+            make_source("s-pending-a2", &root_a_str, "pending-a2.mkv", "PENDING"),
+            make_source(
+                "s-pending-escape",
+                &root_a_str,
+                "pending-escape.mkv",
+                "PENDING",
+            ),
+            make_source(
+                "s-strm-sidecar",
+                &root_a_str,
+                "with-sidecar.strm",
+                "NOT_CONFIGURED",
+            ),
+            make_source(
+                "s-strm-no-sidecar",
+                &root_a_str,
+                "without-sidecar.strm",
+                "NOT_CONFIGURED",
+            ),
+            make_source("s-pending-b1", &root_b_str, "pending-b1.mkv", "PENDING"),
+            make_source("s-pending-b2", &root_b_str, "pending-b2.mkv", "PENDING"),
+        ];
+
+        let mut report = ProbeReport::default();
+        let prepared = prepare_probe_page_inputs(sources, &mut report)
+            .await
+            .expect("prepare page");
+
+        assert_eq!(
+            prepared.root_canonicalize_calls, 2,
+            "each unique library root must be canonicalized at most once per page"
+        );
+        assert_eq!(
+            prepared.target_canonicalize_calls, 7,
+            "only eligible PENDING and NOT_CONFIGURED .strm sources may touch canonicalize"
+        );
+        assert_eq!(prepared.local_inputs.len(), 4);
+        assert_eq!(prepared.sidecar_inputs.len(), 1);
+        assert_eq!(prepared.sidecar_inputs[0].0.source_id, "s-strm-sidecar");
+        assert_eq!(report.attempted, 5);
+        assert_eq!(report.skipped, 6);
+        assert!(
+            prepared
+                .states
+                .iter()
+                .any(|(id, state)| id == "s-pending-escape" && *state == ProbeTargetState::Skipped),
+            "a PENDING symlink escaping the library root must still be rejected"
+        );
+
+        // An all-READY page performs zero root or target canonicalize calls.
+        let ready_only = vec![
+            make_source("r1", &root_a_str, "ready.mkv", "READY"),
+            make_source("r2", &root_a_str, "failed.mkv", "FAILED"),
+            make_source("r3", &root_b_str, "pending-b1.mkv", "READY"),
+        ];
+        let mut ready_report = ProbeReport::default();
+        let prepared_ready = prepare_probe_page_inputs(ready_only, &mut ready_report)
+            .await
+            .expect("prepare ready page");
+        assert_eq!(prepared_ready.root_canonicalize_calls, 0);
+        assert_eq!(prepared_ready.target_canonicalize_calls, 0);
+        assert_eq!(ready_report.attempted, 0);
+        assert_eq!(ready_report.skipped, 3);
+
+        // Path traversal validation still rejects unsafe relative paths even on READY sources.
+        let traversal = vec![make_source("bad", &root_a_str, "../outside.mkv", "READY")];
+        let mut bad_report = ProbeReport::default();
+        assert!(matches!(
+            prepare_probe_page_inputs(traversal, &mut bad_report).await,
+            Err(ProbeServiceError::InvalidSourcePath { .. })
+        ));
     }
 }

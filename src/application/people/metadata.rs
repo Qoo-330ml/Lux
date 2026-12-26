@@ -494,27 +494,48 @@ impl PeopleService {
         .filter_map(|(item_id, relation)| relation.map(|relation| (item_id, relation)))
         .collect();
 
-        let service = self.clone();
-        let canonical_profiles = prefetch_values(plan.canonical_person_ids, move |person_id| {
-            let service = service.clone();
-            async move { matches!(service.profile_image(&person_id).await, Ok(Some(_))) }
-        })
-        .await
-        .into_iter()
-        .filter_map(|(person_id, available)| available.then_some(person_id))
-        .collect::<HashSet<_>>();
+        let canonical_profiles = self
+            .resolve_profile_images_batch(
+                plan.canonical_person_ids
+                    .iter()
+                    .map(|person_id| (None, person_id.clone())),
+            )
+            .await
+            .into_iter()
+            .filter_map(|(key, image)| match (key, image) {
+                (ProfileImageCacheKey::Provider { person_id, .. }, Some(_)) => Some(person_id),
+                _ => None,
+            })
+            .collect::<HashSet<_>>();
 
         let fallback_keys = actor_view_fallback_profile_keys(credits, &canonical_profiles);
-        let service = self.clone();
-        let fallback_profile_urls = prefetch_values(fallback_keys, move |lookup| {
-            let service = service.clone();
-            async move {
-                service
-                    .person_image_url(lookup.provider.as_deref(), &lookup.person_id)
-                    .await
-            }
-        })
-        .await;
+        let resolved_fallbacks = self
+            .resolve_profile_images_batch(
+                fallback_keys
+                    .iter()
+                    .map(|lookup| (lookup.provider.clone(), lookup.person_id.clone())),
+            )
+            .await;
+        let fallback_profile_urls = fallback_keys
+            .into_iter()
+            .map(|lookup| {
+                let cache_key = ProfileImageCacheKey::for_provider(
+                    lookup.provider.as_deref(),
+                    &lookup.person_id,
+                );
+                let url = resolved_fallbacks
+                    .get(&cache_key)
+                    .is_some_and(Option::is_some)
+                    .then(|| {
+                        lookup
+                            .provider
+                            .as_deref()
+                            .and_then(|provider| actor_image_url(provider, &lookup.person_id))
+                            .unwrap_or_else(|| format!("/api/v1/people/{}/image", lookup.person_id))
+                    });
+                (lookup, url)
+            })
+            .collect();
 
         (relations_by_item, canonical_profiles, fallback_profile_urls)
     }
@@ -614,26 +635,6 @@ impl PeopleService {
             });
         }
         views
-    }
-
-    pub(super) async fn person_image_url(
-        &self,
-        provider: Option<&str>,
-        person_id: &str,
-    ) -> Option<String> {
-        let image = match provider {
-            Some(provider) => {
-                self.profile_image_for_provider(Some(provider), person_id)
-                    .await
-            }
-            None => self.profile_image(person_id).await,
-        };
-        if !matches!(image, Ok(Some(_))) {
-            return None;
-        }
-        provider
-            .and_then(|provider| actor_image_url(provider, person_id))
-            .or_else(|| Some(format!("/api/v1/people/{person_id}/image")))
     }
 }
 

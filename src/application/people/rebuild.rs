@@ -1723,6 +1723,7 @@ impl PeopleService {
             }
         }
 
+        self.invalidate_profile_image_cache_all();
         Ok(())
     }
 }

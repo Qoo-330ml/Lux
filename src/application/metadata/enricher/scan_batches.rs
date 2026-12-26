@@ -242,33 +242,23 @@ impl MetadataEnricher {
         directory_cache: &mut DirectoryPathCache,
         report: &mut MetadataReport,
     ) -> Result<(), MetadataError> {
+        report.items_processed += sources.len();
         let item_ids = sources
             .iter()
             .map(|source| source.item_id.clone())
             .collect::<Vec<_>>();
-        let indexed_images = self.database.list_item_images_by_ids(&item_ids).await?;
-        let mut items = Vec::with_capacity(sources.len());
-        for source in sources {
-            report.items_processed += 1;
-            let indexed = indexed_images
-                .get(&source.item_id)
-                .map(Vec::as_slice)
-                .unwrap_or_default();
-            if let Some((item, skipped_image_count)) = prepare_scan_local_movie_image_batch_item(
-                source,
-                indexed,
-                directory_cache,
-                report,
-                true,
-            )
-            .await
-            {
-                if skipped_image_count > 0 {
-                    report.mark_item_image_skipped(&source.item_id);
-                }
-                items.push(item);
-            }
-        }
+        let indexed_images = self
+            .database
+            .list_item_images_with_metadata_by_ids(&item_ids)
+            .await?;
+        let items = super::local_images::prepare_scan_local_movie_image_page(
+            sources,
+            &indexed_images,
+            directory_cache,
+            report,
+            true,
+        )
+        .await;
         if !items.is_empty() {
             report.images_found += self
                 .database

@@ -221,42 +221,50 @@ impl MetadataEnricher {
                 .iter()
                 .map(|source| source.item_id.clone())
                 .collect::<Vec<_>>();
-            let page_indexed_images =
-                match self.database.list_item_images_by_ids(&page_item_ids).await {
-                    Ok(images) => images,
-                    Err(error) => {
-                        // Registration still avoids duplicate paths in storage; the allocator just
-                        // cannot keep an already registered index for a recognisable file.
-                        tracing::warn!(
-                            item_count = source_page.len(),
-                            %error,
-                            "local movie image page could not read existing images"
-                        );
-                        HashMap::new()
-                    }
-                };
-            let mut image_items = Vec::with_capacity(source_page.len());
-            for source in source_page {
-                let indexed = page_indexed_images
-                    .get(&source.item_id)
-                    .map(Vec::as_slice)
-                    .unwrap_or_default();
-                if let Some((item, skipped_image_count)) =
-                    prepare_scan_local_movie_image_batch_item(
-                        source,
-                        indexed,
+            let image_items = match self
+                .database
+                .list_item_images_with_metadata_by_ids(&page_item_ids)
+                .await
+            {
+                Ok(page_indexed_images) => {
+                    super::local_images::prepare_scan_local_movie_image_page(
+                        source_page,
+                        &page_indexed_images,
                         &mut directory_cache,
                         report,
                         background_cpu_budgeted,
                     )
                     .await
-                {
-                    if skipped_image_count > 0 {
-                        report.mark_item_image_skipped(&source.item_id);
-                    }
-                    image_items.push(item);
                 }
-            }
+                Err(error) => {
+                    // Registration still avoids duplicate paths in storage; the allocator just
+                    // cannot keep an already registered index for a recognisable file.
+                    tracing::warn!(
+                        item_count = source_page.len(),
+                        %error,
+                        "local movie image page could not read existing images"
+                    );
+                    let mut image_items = Vec::with_capacity(source_page.len());
+                    for source in source_page {
+                        if let Some((item, skipped_image_count)) =
+                            prepare_scan_local_movie_image_batch_item(
+                                source,
+                                &[],
+                                &mut directory_cache,
+                                report,
+                                background_cpu_budgeted,
+                            )
+                            .await
+                        {
+                            if skipped_image_count > 0 {
+                                report.mark_item_image_skipped(&source.item_id);
+                            }
+                            image_items.push(item);
+                        }
+                    }
+                    image_items
+                }
+            };
 
             if image_items.is_empty() {
                 continue;

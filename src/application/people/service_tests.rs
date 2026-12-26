@@ -3,6 +3,7 @@ use std::{
     path::Path,
     sync::Arc,
     sync::atomic::{AtomicUsize, Ordering},
+    time::Duration,
 };
 use tokio::sync::Semaphore;
 
@@ -3492,5 +3493,257 @@ async fn find_existing_person_manifest_path_finds_legacy_custom_dir_without_lux_
         .find_existing_person_manifest_path("lux-555555", "Custom Name")
         .await?;
     assert_eq!(found.as_deref(), Some(manifest_path.as_path()));
+    Ok(())
+}
+
+#[tokio::test]
+async fn list_item_actors_batches_fs_lookups_and_uses_avatar_cache()
+-> Result<(), Box<dyn std::error::Error>> {
+    let config = tempfile::tempdir()?;
+    let writer = PeopleService::new(config.path().to_owned());
+    let mut credits = Vec::with_capacity(50);
+    for index in 0..50 {
+        let person_id = (1000 + index).to_string();
+        let name = format!("Actor {index:02}");
+        if index % 2 == 0 {
+            let person_dir = people_directory(config.path(), &name, "tmdb", &person_id)?;
+            tokio::fs::create_dir_all(&person_dir).await?;
+            tokio::fs::write(person_dir.join("folder.png"), PNG_1X1).await?;
+        }
+        credits.push(ActorCredit {
+            id: person_id,
+            provider: Some("tmdb".to_owned()),
+            identities: Vec::new(),
+            name,
+            character: Some(format!("Role {index}")),
+            order: Some(index),
+            profile_url: None,
+            person: None,
+        });
+    }
+    writer
+        .persist_item_actors("item-50", "tmdb", &credits)
+        .await?;
+
+    let reader = PeopleService::new(config.path().to_owned());
+    assert_eq!(reader.profile_image_blocking_batches(), 0);
+
+    let first = reader.list_item_actors("item-50").await?;
+    assert_eq!(first.len(), 50);
+    assert_eq!(
+        reader.profile_image_blocking_batches(),
+        1,
+        "all 50 uncached actors must resolve in a single spawn_blocking batch"
+    );
+    assert_eq!(reader.profile_image_cache_len(), 50);
+    for (index, actor) in first.iter().enumerate() {
+        let expected_id = (1000 + index).to_string();
+        if index % 2 == 0 {
+            assert_eq!(
+                actor.image_url.as_deref(),
+                Some(format!("/api/v1/people/{expected_id}/image").as_str())
+            );
+        } else {
+            assert_eq!(actor.image_url, None);
+        }
+    }
+
+    let second = reader.list_item_actors("item-50").await?;
+    assert_eq!(second, first);
+    assert_eq!(
+        reader.profile_image_blocking_batches(),
+        1,
+        "repeat list_item_actors must hit the avatar cache without blocking FS calls"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn profile_image_cache_invalidates_on_update_person_image_and_persist()
+-> Result<(), Box<dyn std::error::Error>> {
+    let config = tempfile::tempdir()?;
+    let service = PeopleService::new(config.path().to_owned());
+    service
+        .persist_item_actors(
+            "item-cache",
+            "tmdb",
+            &[
+                ActorCredit {
+                    id: "42".to_owned(),
+                    provider: Some("tmdb".to_owned()),
+                    identities: Vec::new(),
+                    name: "Actor 42".to_owned(),
+                    character: None,
+                    order: Some(0),
+                    profile_url: None,
+                    person: None,
+                },
+                ActorCredit {
+                    id: "43".to_owned(),
+                    provider: Some("tmdb".to_owned()),
+                    identities: Vec::new(),
+                    name: "Actor 43".to_owned(),
+                    character: None,
+                    order: Some(1),
+                    profile_url: None,
+                    person: None,
+                },
+            ],
+        )
+        .await?;
+
+    // Warm negative cache entries for both actors.
+    let initial = service.list_item_actors("item-cache").await?;
+    assert_eq!(initial[0].image_url, None);
+    assert_eq!(initial[1].image_url, None);
+    let batches_after_initial = service.profile_image_blocking_batches();
+    assert_eq!(
+        service.list_item_actors("item-cache").await?[0].image_url,
+        None
+    );
+    assert_eq!(
+        service.profile_image_blocking_batches(),
+        batches_after_initial
+    );
+
+    // Upload a PNG avatar for actor 42: negative cache must be invalidated immediately.
+    service
+        .update_person_image("42", "Actor 42", Some("tmdb"), Some("image/png"), PNG_1X1)
+        .await?;
+    let after_upload = service.list_item_actors("item-cache").await?;
+    assert_eq!(
+        after_upload[0].image_url.as_deref(),
+        Some("/api/v1/people/42/image")
+    );
+    let png = service
+        .profile_image_for_provider(Some("tmdb"), "42")
+        .await?
+        .ok_or("expected uploaded PNG avatar")?;
+    assert_eq!(png.content_type, "image/png");
+    assert_eq!(png.content_length, PNG_1X1.len() as u64);
+
+    // Replace with a JPEG avatar: positive cache entry must be invalidated immediately.
+    let mut jpeg = vec![0xff, 0xd8, 0xff, 0xe0];
+    jpeg.extend_from_slice(&[0u8; 64]);
+    service
+        .update_person_image("42", "Actor 42", Some("tmdb"), Some("image/jpeg"), &jpeg)
+        .await?;
+    let updated = service
+        .profile_image_for_provider(Some("tmdb"), "42")
+        .await?
+        .ok_or("expected updated JPEG avatar")?;
+    assert_eq!(updated.content_type, "image/jpeg");
+    assert_eq!(updated.content_length, jpeg.len() as u64);
+
+    // Persist an avatar discovered for actor 43: negative cache must also invalidate.
+    let actor_43_dir = people_directory(config.path(), "Actor 43", "tmdb", "43")?;
+    tokio::fs::create_dir_all(&actor_43_dir).await?;
+    tokio::fs::write(actor_43_dir.join("folder.png"), PNG_1X1).await?;
+    service
+        .persist_item_actors(
+            "item-cache-2",
+            "tmdb",
+            &[ActorCredit {
+                id: "43".to_owned(),
+                provider: Some("tmdb".to_owned()),
+                identities: Vec::new(),
+                name: "Actor 43".to_owned(),
+                character: None,
+                order: Some(0),
+                profile_url: None,
+                person: None,
+            }],
+        )
+        .await?;
+    let after_persist = service.list_item_actors("item-cache").await?;
+    assert_eq!(
+        after_persist[1].image_url.as_deref(),
+        Some("/api/v1/people/43/image")
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn profile_image_cache_enforces_lru_capacity_ttl_and_never_caches_errors()
+-> Result<(), Box<dyn std::error::Error>> {
+    use std::os::unix::fs::symlink;
+
+    let config = tempfile::tempdir()?;
+    let bounded = PeopleService::new(config.path().to_owned())
+        .with_profile_image_cache_config(2, Duration::from_secs(60));
+
+    assert!(
+        bounded
+            .profile_image_for_provider(Some("tmdb"), "1")
+            .await?
+            .is_none()
+    );
+    assert!(
+        bounded
+            .profile_image_for_provider(Some("tmdb"), "2")
+            .await?
+            .is_none()
+    );
+    assert_eq!(bounded.profile_image_blocking_batches(), 2);
+    assert_eq!(bounded.profile_image_cache_len(), 2);
+
+    // Touch "1" so "2" becomes the least recently used entry, then insert "3".
+    assert!(
+        bounded
+            .profile_image_for_provider(Some("tmdb"), "1")
+            .await?
+            .is_none()
+    );
+    assert_eq!(bounded.profile_image_blocking_batches(), 2);
+    assert!(
+        bounded
+            .profile_image_for_provider(Some("tmdb"), "3")
+            .await?
+            .is_none()
+    );
+    assert_eq!(bounded.profile_image_blocking_batches(), 3);
+    assert_eq!(bounded.profile_image_cache_len(), 2);
+
+    // "1" is still cached, whereas evicted "2" must miss and trigger a blocking lookup.
+    assert!(
+        bounded
+            .profile_image_for_provider(Some("tmdb"), "1")
+            .await?
+            .is_none()
+    );
+    assert_eq!(bounded.profile_image_blocking_batches(), 3);
+    assert!(
+        bounded
+            .profile_image_for_provider(Some("tmdb"), "2")
+            .await?
+            .is_none()
+    );
+    assert_eq!(bounded.profile_image_blocking_batches(), 4);
+
+    // Short TTL expires cached entries cleanly.
+    let expiring = PeopleService::new(config.path().to_owned())
+        .with_profile_image_cache_config(16, Duration::from_millis(25));
+    assert!(expiring.profile_image("1").await?.is_none());
+    assert_eq!(expiring.profile_image_blocking_batches(), 1);
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    assert!(expiring.profile_image("1").await?.is_none());
+    assert_eq!(expiring.profile_image_blocking_batches(), 2);
+
+    // Symlink errors must never be cached.
+    let profiles = config.path().join("people/profiles");
+    tokio::fs::create_dir_all(&profiles).await?;
+    let outside = config.path().join("outside.png");
+    tokio::fs::write(&outside, PNG_1X1).await?;
+    symlink(&outside, profiles.join("99.png"))?;
+    let error_service = PeopleService::new(config.path().to_owned());
+    let err = error_service
+        .profile_image("99")
+        .await
+        .expect_err("symlink must be rejected");
+    assert!(matches!(err, PeopleError::Symlink(_)));
+    assert_eq!(error_service.profile_image_cache_len(), 0);
+    tokio::fs::remove_file(profiles.join("99.png")).await?;
+    tokio::fs::write(profiles.join("99.png"), PNG_1X1).await?;
+    assert!(error_service.profile_image("99").await?.is_some());
     Ok(())
 }

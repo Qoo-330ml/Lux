@@ -1606,6 +1606,15 @@ impl PeopleService {
                     pending_assets.push(PENDING_PERSON_INDEX.to_owned());
                 }
             }
+            let mut invalidated_ids = identities
+                .iter()
+                .map(|identity| identity.id.as_str())
+                .collect::<Vec<_>>();
+            invalidated_ids.push(provider_id);
+            if let Some(person_key) = person_key {
+                invalidated_ids.push(person_key);
+            }
+            self.invalidate_profile_image_cache_for(&invalidated_ids, Some(&person_dir));
         }
 
         PersonAssetResult {

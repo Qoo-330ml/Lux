@@ -1077,6 +1077,14 @@ impl PeopleService {
                 write_atomically_if_changed(&index_path, &index_bytes).await?;
                 restrict_permissions(&index_path, false).await?;
             }
+            let mut invalidated_ids = vec![
+                merged.target_person_id.as_str(),
+                merged.source_person_id.as_str(),
+            ];
+            for identity in &target_manifest.identities {
+                invalidated_ids.push(identity.id.as_str());
+            }
+            self.invalidate_profile_image_cache_for(&invalidated_ids, Some(target_dir));
         }
 
         Ok(())
