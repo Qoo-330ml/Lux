@@ -312,22 +312,21 @@ fn complete_pending_manifest_fingerprints_sync(
 }
 
 async fn complete_pending_manifest_fingerprints(
-    entries: &mut [NewScanManifestEntry],
-    baselines: &HashMap<String, crate::storage::StoredScanManifestFilesystemBaseline>,
-) -> Result<(), ScannerError> {
-    let mut owned_entries = entries.to_vec();
-    let owned_baselines = baselines.clone();
-    owned_entries = run_process_background_blocking(BackgroundWorkStage::Fingerprint, move || {
-        complete_pending_manifest_fingerprints_sync(&mut owned_entries, &owned_baselines);
-        owned_entries
+    mut entries: Vec<NewScanManifestEntry>,
+    baselines: Arc<HashMap<String, crate::storage::StoredScanManifestFilesystemBaseline>>,
+) -> Result<Vec<NewScanManifestEntry>, ScannerError> {
+    if !entries.iter().any(|entry| entry.fingerprint_pending) {
+        return Ok(entries);
+    }
+    run_process_background_blocking(BackgroundWorkStage::Fingerprint, move || {
+        complete_pending_manifest_fingerprints_sync(&mut entries, &baselines);
+        entries
     })
     .await
     .map_err(|source| ScannerError::Io {
         path: PathBuf::from("<manifest-fingerprint>"),
         source: std::io::Error::other(source.to_string()),
-    })?;
-    entries.clone_from_slice(&owned_entries);
-    Ok(())
+    })
 }
 
 #[path = "commit_batches.rs"]
@@ -405,14 +404,16 @@ impl ScanJobService {
                 .map(|entry| entry.relative_path.clone())
                 .collect::<Vec<_>>();
             let baseline_started = Instant::now();
-            let baselines = if !skip_baseline_queries && !file_paths.is_empty() {
+            let baselines = Arc::new(if !skip_baseline_queries && !file_paths.is_empty() {
                 self.database
                     .list_scan_manifest_filesystem_baselines(&root.id, &file_paths)
                     .await?
             } else {
                 HashMap::new()
-            };
-            complete_pending_manifest_fingerprints(&mut observations, &baselines).await?;
+            });
+            observations =
+                complete_pending_manifest_fingerprints(observations, Arc::clone(&baselines))
+                    .await?;
             record_manifest_scan_stage(
                 "baseline_query",
                 baseline_started,
@@ -970,7 +971,7 @@ impl ScanJobService {
             }
 
             match self
-                .commit_pending_manifest_directory_chunk_slice(context, &batch)
+                .commit_pending_manifest_directory_chunk_slice(context, batch)
                 .await
             {
                 Ok(Some((slice_result, slice_legacy_variant_paths))) => {
@@ -1060,7 +1061,7 @@ impl ScanJobService {
     async fn commit_pending_manifest_directory_chunk_slice(
         &self,
         context: ManifestRootDiscoveryContext<'_>,
-        chunks: &[PendingManifestDirectoryChunk],
+        mut chunks: Vec<PendingManifestDirectoryChunk>,
     ) -> Result<Option<(ManifestDiscoveryCommitResult, Vec<String>)>, ScannerError> {
         let ManifestRootDiscoveryContext {
             job_id,
@@ -1080,13 +1081,13 @@ impl ScanJobService {
             .map(|entry| entry.relative_path.clone())
             .collect::<Vec<_>>();
         let baseline_started = Instant::now();
-        let baselines = if !skip_baseline_queries && !file_paths.is_empty() {
+        let baselines = Arc::new(if !skip_baseline_queries && !file_paths.is_empty() {
             self.database
                 .list_scan_manifest_filesystem_baselines(&root.id, &file_paths)
                 .await?
         } else {
             HashMap::new()
-        };
+        });
         record_manifest_scan_stage(
             "baseline_query",
             baseline_started,
@@ -1097,13 +1098,13 @@ impl ScanJobService {
         let mut positive_indexes_by_chunk = Vec::with_capacity(chunks.len());
         let mut unchanged_paths_by_chunk = Vec::with_capacity(chunks.len());
         let mut seen_filesystem_entries_by_chunk = Vec::with_capacity(chunks.len());
-        let mut prepared_entries_by_chunk = Vec::with_capacity(chunks.len());
-        for chunk in chunks {
+        for chunk in &mut chunks {
             if cancellation.load(Ordering::Acquire) {
                 return Ok(None);
             }
-            let mut entries = chunk.entries.clone();
-            complete_pending_manifest_fingerprints(&mut entries, &baselines).await?;
+            let entries = std::mem::take(&mut chunk.entries);
+            chunk.entries =
+                complete_pending_manifest_fingerprints(entries, Arc::clone(&baselines)).await?;
             if stream_files_during_discovery {
                 let Some((positive_indexes, unchanged_paths, seen_filesystem_entries)) = self
                     .prepare_manifest_discovery_positive_indexes(
@@ -1116,7 +1117,7 @@ impl ScanJobService {
                             expected_root_identity,
                             expected_root_observation: &chunk.root_observation,
                             expected_directory_observation: &chunk.directory_observation,
-                            entries: &entries,
+                            entries: &chunk.entries,
                             cancellation,
                         },
                     )
@@ -1132,7 +1133,6 @@ impl ScanJobService {
                 unchanged_paths_by_chunk.push(Vec::new());
                 seen_filesystem_entries_by_chunk.push(Vec::new());
             }
-            prepared_entries_by_chunk.push(entries);
         }
         if stream_files_during_discovery {
             let observations = chunks
@@ -1162,18 +1162,14 @@ impl ScanJobService {
             .zip(&positive_indexes_by_chunk)
             .zip(&unchanged_paths_by_chunk)
             .zip(&seen_filesystem_entries_by_chunk)
-            .zip(&prepared_entries_by_chunk)
             .map(
-                |(
-                    (((chunk, positive_indexes), unchanged_paths), seen_filesystem_entries),
-                    entries,
-                )| {
+                |(((chunk, positive_indexes), unchanged_paths), seen_filesystem_entries)| {
                     NewScanManifestDiscoveryChunk {
                         manifest_id,
                         job_id,
                         library_root_id: &root.id,
                         child_directories: &chunk.child_directories,
-                        entries,
+                        entries: &chunk.entries,
                         positive_indexes,
                         unchanged_paths,
                         seen_filesystem_entries,

@@ -433,7 +433,11 @@ pub(super) async fn reject_unmatched_api_path(request: Request<Body>, next: Next
         return next.run(request).await;
     }
     let is_lux_api = request.uri().path().starts_with("/api/");
-    let request_headers = request.headers().clone();
+    let request_id = if is_lux_api {
+        request.headers().get("x-request-id").cloned()
+    } else {
+        None
+    };
     let response = next.run(request).await;
     let is_html_fallback = response.status().is_success()
         && response
@@ -452,8 +456,12 @@ pub(super) async fn reject_unmatched_api_path(request: Request<Body>, next: Next
         if !is_lux_api {
             return StatusCode::NOT_FOUND.into_response();
         }
+        let mut error_headers = HeaderMap::new();
+        if let Some(id) = request_id {
+            error_headers.insert("x-request-id", id);
+        }
         return api_error(
-            &request_headers,
+            &error_headers,
             StatusCode::NOT_FOUND,
             lux::ApiErrorCode::NotFound,
             "请求的资源不存在",

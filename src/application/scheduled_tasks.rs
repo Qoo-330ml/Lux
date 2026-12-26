@@ -313,6 +313,7 @@ impl ScheduledTaskService {
                     return;
                 }
             };
+            let page_len = plans.len();
             for plan in plans {
                 let Some(schedule) = scheduler_plan_schedule(&plan) else {
                     continue;
@@ -332,11 +333,12 @@ impl ScheduledTaskService {
                 }
                 self.dispatch_plan(&plan, &key).await;
             }
-            if offset < total {
-                offset += SCHEDULER_PAGE_SIZE;
-                continue;
-            }
-            break;
+            let Some(next_offset) =
+                next_scheduler_page_offset(offset, page_len, SCHEDULER_PAGE_SIZE, total)
+            else {
+                break;
+            };
+            offset = next_offset;
         }
         let mut offset = 0;
         loop {
@@ -351,6 +353,7 @@ impl ScheduledTaskService {
                     return;
                 }
             };
+            let page_len = tasks.len();
             for task in tasks {
                 if task.plan_id.is_some() {
                     continue;
@@ -391,10 +394,12 @@ impl ScheduledTaskService {
                     }
                 }
             }
-            offset += SCHEDULER_PAGE_SIZE;
-            if offset >= total || total == 0 {
+            let Some(next_offset) =
+                next_scheduler_page_offset(offset, page_len, SCHEDULER_PAGE_SIZE, total)
+            else {
                 break;
-            }
+            };
+            offset = next_offset;
         }
         if let Some(metadata) = self.metadata_reidentify.as_ref()
             && let Err(error) = metadata.retry_due_automatic_fill_missing_jobs().await
@@ -1050,6 +1055,19 @@ fn scheduler_schedule_values(
     }
 }
 
+fn next_scheduler_page_offset(
+    offset: i64,
+    page_len: usize,
+    page_size: i64,
+    total: i64,
+) -> Option<i64> {
+    if page_len == 0 || page_size <= 0 {
+        return None;
+    }
+    let next_offset = offset.saturating_add(page_size);
+    (next_offset < total).then_some(next_offset)
+}
+
 fn task_key(task: &StoredScheduledTaskConfig) -> String {
     format!("{}:{}:{}", task.owner_type, task.owner_id, task.task_type)
 }
@@ -1176,8 +1194,52 @@ impl ScheduledTaskService {
 
 #[cfg(test)]
 mod tests {
-    use super::task_key;
+    use super::{SCHEDULER_PAGE_SIZE, next_scheduler_page_offset, task_key};
     use crate::storage::StoredScheduledTaskConfig;
+
+    #[test]
+    fn scheduler_pagination_stops_without_extra_empty_page() {
+        assert_eq!(
+            next_scheduler_page_offset(0, 0, SCHEDULER_PAGE_SIZE, 0),
+            None
+        );
+        assert_eq!(
+            next_scheduler_page_offset(0, 3, SCHEDULER_PAGE_SIZE, 3),
+            None
+        );
+        assert_eq!(
+            next_scheduler_page_offset(
+                0,
+                usize::try_from(SCHEDULER_PAGE_SIZE).expect("page size fits usize"),
+                SCHEDULER_PAGE_SIZE,
+                SCHEDULER_PAGE_SIZE,
+            ),
+            None
+        );
+        assert_eq!(
+            next_scheduler_page_offset(
+                0,
+                usize::try_from(SCHEDULER_PAGE_SIZE).expect("page size fits usize"),
+                SCHEDULER_PAGE_SIZE,
+                SCHEDULER_PAGE_SIZE + 1,
+            ),
+            Some(SCHEDULER_PAGE_SIZE)
+        );
+        assert_eq!(
+            next_scheduler_page_offset(
+                SCHEDULER_PAGE_SIZE,
+                1,
+                SCHEDULER_PAGE_SIZE,
+                SCHEDULER_PAGE_SIZE + 1,
+            ),
+            None
+        );
+        // Empty page terminates even if `total` exceeded the next offset due to concurrent deletes.
+        assert_eq!(
+            next_scheduler_page_offset(0, 0, SCHEDULER_PAGE_SIZE, SCHEDULER_PAGE_SIZE + 10),
+            None
+        );
+    }
 
     #[test]
     fn task_key_contains_owner_and_type() {

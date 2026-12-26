@@ -5,7 +5,7 @@
 //! target width. Every failure path falls back to the original image.
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashMap,
     io::Cursor,
     path::{Path, PathBuf},
     sync::{
@@ -20,7 +20,7 @@ use image::{
     imageops::FilterType, metadata::Orientation,
 };
 use tokio::{
-    sync::{Semaphore, oneshot},
+    sync::{Notify, Semaphore, oneshot},
     time::timeout,
 };
 use uuid::Uuid;
@@ -126,13 +126,37 @@ struct VariantRuntimeSettings {
     semaphore: Arc<Semaphore>,
 }
 
+struct InflightGuard {
+    inflight: Arc<Mutex<HashMap<VariantKey, Arc<Notify>>>>,
+    key: VariantKey,
+    notify: Arc<Notify>,
+}
+
+impl Drop for InflightGuard {
+    fn drop(&mut self) {
+        {
+            let mut inflight = self
+                .inflight
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if inflight
+                .get(&self.key)
+                .is_some_and(|current| Arc::ptr_eq(current, &self.notify))
+            {
+                inflight.remove(&self.key);
+            }
+        }
+        self.notify.notify_waiters();
+    }
+}
+
 pub(crate) struct ImageVariantService {
     cache_root: PathBuf,
     response_budget: Duration,
     settings: RwLock<VariantRuntimeSettings>,
     initialized: AtomicBool,
     lru: Arc<Mutex<LruIndex>>,
-    inflight: Arc<Mutex<HashSet<VariantKey>>>,
+    inflight: Arc<Mutex<HashMap<VariantKey, Arc<Notify>>>>,
     failures: Arc<Mutex<HashMap<VariantKey, Instant>>>,
     generation_count: AtomicUsize,
 }
@@ -163,7 +187,7 @@ impl ImageVariantService {
             }),
             initialized: AtomicBool::new(false),
             lru: Arc::new(Mutex::new(LruIndex::default())),
-            inflight: Arc::new(Mutex::new(HashSet::new())),
+            inflight: Arc::new(Mutex::new(HashMap::new())),
             failures: Arc::new(Mutex::new(HashMap::new())),
             generation_count: AtomicUsize::new(0),
         }
@@ -266,6 +290,7 @@ impl ImageVariantService {
             return None;
         }
 
+        let started = Instant::now();
         let key = VariantKey {
             item_directory: item_relative_directory(item_id).ok()?,
             content_tag,
@@ -279,15 +304,34 @@ impl ImageVariantService {
             return None;
         }
 
-        {
+        let inflight_action = {
             let mut inflight = self
                 .inflight
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if !inflight.insert(key.clone()) {
+            if let Some(existing) = inflight.get(&key) {
+                let mut notified = Box::pin(Arc::clone(existing).notified_owned());
+                // Register in the waiter queue before releasing `inflight` so a concurrent
+                // `InflightGuard::drop` cannot fire `notify_waiters()` before we start waiting.
+                notified.as_mut().enable();
+                Err(notified)
+            } else {
+                let notify = Arc::new(Notify::new());
+                inflight.insert(key.clone(), Arc::clone(&notify));
+                Ok(notify)
+            }
+        };
+
+        let notify = match inflight_action {
+            Ok(notify) => notify,
+            Err(notified) => {
+                let remaining_budget = self.response_budget.saturating_sub(started.elapsed());
+                if timeout(remaining_budget, notified).await.is_ok() {
+                    return self.existing_variant(&key, &path).await;
+                }
                 return None;
             }
-        }
+        };
 
         let (sender, receiver) = oneshot::channel();
         let service = Arc::clone(self);
@@ -295,23 +339,29 @@ impl ImageVariantService {
         let generation_path = path.clone();
         let etag = key.etag();
         tokio::spawn(async move {
-            let result = service
-                .generate_for_key(&key, &source_path, &generation_path, semaphore, &settings)
-                .await;
+            let guard = InflightGuard {
+                inflight: Arc::clone(&service.inflight),
+                key: key.clone(),
+                notify,
+            };
+            let result = if let Some(existing) =
+                service.existing_variant(&key, &generation_path).await
             {
-                let mut inflight = service
-                    .inflight
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
-                inflight.remove(&key);
-            }
+                Ok(existing.content_length)
+            } else {
+                service
+                    .generate_for_key(&key, &source_path, &generation_path, semaphore, &settings)
+                    .await
+            };
             if result.is_err() {
                 service.record_failure(&key);
             }
+            drop(guard);
             let _ = sender.send(result);
         });
 
-        match timeout(self.response_budget, receiver).await {
+        let remaining_budget = self.response_budget.saturating_sub(started.elapsed());
+        match timeout(remaining_budget, receiver).await {
             Ok(Ok(Ok(content_length))) => Some(VariantFile {
                 path,
                 content_length,
@@ -1327,6 +1377,85 @@ mod tests {
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
         assert_eq!(service.generation_count(), 1);
+    }
+
+    #[tokio::test]
+    async fn concurrent_requests_coalesce_and_both_receive_generated_variant() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let source_path = temp.path().join("poster.jpg");
+        write_jpeg(&source_path, 1024, 1536);
+        let mut cfg = settings(true);
+        cfg.concurrency = 1;
+        let service = Arc::new(
+            ImageVariantService::new(&temp.path().join("config"), cfg)
+                .with_response_budget(Duration::from_secs(5)),
+        );
+        let image = Arc::new(source(source_path, 1024, 1536, "9".repeat(64)));
+
+        // Hold the sole generation permit so the first caller is guaranteed to stay in-flight
+        // while the second caller joins and registers on the coalescing Notify.
+        let semaphore = {
+            let runtime = service
+                .settings
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            Arc::clone(&runtime.semaphore)
+        };
+        let permit = semaphore.acquire_owned().await.expect("permit");
+
+        let first_service = Arc::clone(&service);
+        let first_image = Arc::clone(&image);
+        let first_task = tokio::spawn(async move {
+            first_service
+                .resolve_variant("media-item", &first_image, 360)
+                .await
+        });
+
+        // Wait until the first caller has registered its in-flight key.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while service
+            .inflight
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .is_empty()
+        {
+            assert!(
+                Instant::now() < deadline,
+                "first caller never entered inflight"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+
+        let second_service = Arc::clone(&service);
+        let second_image = Arc::clone(&image);
+        let second_task = tokio::spawn(async move {
+            second_service
+                .resolve_variant("media-item", &second_image, 360)
+                .await
+        });
+
+        // Give the second caller a moment to enter `notified.await`, then release generation.
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        drop(permit);
+
+        let first = first_task
+            .await
+            .expect("first task")
+            .expect("first caller should receive generated variant");
+        let second = second_task
+            .await
+            .expect("second task")
+            .expect("coalesced caller should receive generated variant");
+
+        assert_eq!(first, second);
+        assert_eq!(service.generation_count(), 1);
+        assert!(
+            service
+                .inflight
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .is_empty()
+        );
     }
 
     #[tokio::test]

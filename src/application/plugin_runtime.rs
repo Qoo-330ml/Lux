@@ -124,6 +124,7 @@ pub struct PluginDiscoveryFailure {
 pub struct PluginCatalog {
     pub plugins: Vec<DiscoveredPlugin>,
     pub failures: Vec<PluginDiscoveryFailure>,
+    shared_by_id: HashMap<String, Arc<DiscoveredPlugin>>,
 }
 
 impl PluginCatalog {
@@ -203,13 +204,33 @@ impl PluginCatalog {
         catalog
             .plugins
             .sort_by(|left, right| left.manifest.id.cmp(&right.manifest.id));
+        catalog.shared_by_id = catalog
+            .plugins
+            .iter()
+            .map(|plugin| (plugin.manifest.id.clone(), Arc::new(plugin.clone())))
+            .collect();
         catalog
     }
 
     pub fn get(&self, plugin_id: &str) -> Option<&DiscoveredPlugin> {
-        self.plugins
-            .iter()
-            .find(|plugin| plugin.manifest.id == plugin_id)
+        self.shared_by_id
+            .get(plugin_id)
+            .map(Arc::as_ref)
+            .or_else(|| {
+                self.plugins
+                    .iter()
+                    .find(|plugin| plugin.manifest.id == plugin_id)
+            })
+    }
+
+    pub(crate) fn get_shared(&self, plugin_id: &str) -> Option<Arc<DiscoveredPlugin>> {
+        self.shared_by_id.get(plugin_id).cloned().or_else(|| {
+            self.plugins
+                .iter()
+                .find(|plugin| plugin.manifest.id == plugin_id)
+                .cloned()
+                .map(Arc::new)
+        })
     }
 
     pub fn get_by_alias(&self, alias: &str) -> Option<&DiscoveredPlugin> {
@@ -257,10 +278,12 @@ impl_display_error! {
 
 const DEFAULT_PLUGIN_CALL_TIMEOUT: Duration = Duration::from_secs(30);
 
+type PluginProcessSlot = Arc<Mutex<Option<Arc<PluginProcess>>>>;
+
 #[derive(Clone)]
 pub struct PluginSupervisor {
     catalog: Arc<RwLock<PluginCatalog>>,
-    processes: Arc<Mutex<std::collections::HashMap<String, Arc<PluginProcess>>>>,
+    processes: Arc<RwLock<HashMap<String, PluginProcessSlot>>>,
     last_errors: Arc<Mutex<HashMap<String, String>>>,
     stderr_logs: PluginStderrLogStore,
     call_timeout: Duration,
@@ -279,7 +302,7 @@ impl PluginSupervisor {
     pub fn new_with_shared_catalog(catalog: Arc<RwLock<PluginCatalog>>) -> Self {
         Self {
             catalog,
-            processes: Arc::new(Mutex::new(std::collections::HashMap::new())),
+            processes: Arc::new(RwLock::new(HashMap::new())),
             last_errors: Arc::new(Mutex::new(HashMap::new())),
             stderr_logs: Arc::new(Mutex::new(HashMap::new())),
             call_timeout: DEFAULT_PLUGIN_CALL_TIMEOUT,
@@ -382,6 +405,72 @@ impl PluginSupervisor {
             .await
     }
 
+    async fn process_slot(&self, plugin_id: &str) -> PluginProcessSlot {
+        if let Some(slot) = self.processes.read().await.get(plugin_id) {
+            return Arc::clone(slot);
+        }
+        let mut processes = self.processes.write().await;
+        Arc::clone(
+            processes
+                .entry(plugin_id.to_owned())
+                .or_insert_with(|| Arc::new(Mutex::new(None))),
+        )
+    }
+
+    async fn get_or_spawn_process(
+        &self,
+        plugin: &DiscoveredPlugin,
+        allow_config_access: bool,
+    ) -> Result<Arc<PluginProcess>, PluginRuntimeError> {
+        let plugin_id = plugin.manifest.id.as_str();
+        let slot = self.process_slot(plugin_id).await;
+        let mut guard = slot.lock().await;
+        if let Some(process) = guard.as_ref()
+            && !process.is_terminated()
+        {
+            return Ok(Arc::clone(process));
+        }
+        *guard = None;
+        let process = match spawn_process(
+            plugin,
+            self.config_access(plugin, allow_config_access),
+            self.proxy_url_for(plugin_id),
+            self.bypasses_proxy(plugin_id),
+            Arc::clone(&self.stderr_logs),
+            self.current_host_rpc_handler(),
+        ) {
+            Ok(process) => process,
+            Err(error) => {
+                drop(guard);
+                self.record_error(plugin_id, &error).await;
+                return Err(error);
+            }
+        };
+        *guard = Some(Arc::clone(&process));
+        Ok(process)
+    }
+
+    async fn recycle_process(&self, plugin_id: &str, process: &Arc<PluginProcess>) {
+        let slot = self.processes.read().await.get(plugin_id).cloned();
+        let should_stop = if let Some(slot) = slot {
+            let mut guard = slot.lock().await;
+            if guard
+                .as_ref()
+                .is_some_and(|current| Arc::ptr_eq(current, process))
+            {
+                *guard = None;
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if should_stop {
+            process.stop().await;
+        }
+    }
+
     async fn call_with_config_access(
         &self,
         plugin_id: &str,
@@ -394,35 +483,11 @@ impl PluginSupervisor {
             .catalog
             .read()
             .await
-            .get(plugin_id)
-            .cloned()
+            .get_shared(plugin_id)
             .ok_or_else(|| PluginRuntimeError::UnknownPlugin(plugin_id.to_owned()))?;
-        let process = {
-            let mut processes = self.processes.lock().await;
-            if let Some(process) = processes.get(plugin_id).cloned()
-                && !process.is_terminated()
-            {
-                process
-            } else {
-                processes.remove(plugin_id);
-                let process = match spawn_process(
-                    &plugin,
-                    self.config_access(&plugin, allow_config_access),
-                    self.proxy_url_for(plugin_id),
-                    self.bypasses_proxy(plugin_id),
-                    Arc::clone(&self.stderr_logs),
-                    self.current_host_rpc_handler(),
-                ) {
-                    Ok(process) => process,
-                    Err(error) => {
-                        self.record_error(plugin_id, &error).await;
-                        return Err(error);
-                    }
-                };
-                processes.insert(plugin_id.to_owned(), process.clone());
-                process
-            }
-        };
+        let process = self
+            .get_or_spawn_process(&plugin, allow_config_access)
+            .await?;
         if plugin.manifest.api_version >= PLUGIN_API_VERSION_V2
             && method != PLUGIN_HELLO_METHOD
             && method != PLUGIN_SHUTDOWN_METHOD
@@ -437,21 +502,7 @@ impl PluginSupervisor {
                 other => is_process_failure(other),
             };
             if should_recycle {
-                let should_stop = {
-                    let mut processes = self.processes.lock().await;
-                    if processes
-                        .get(plugin_id)
-                        .is_some_and(|current| Arc::ptr_eq(current, &process))
-                    {
-                        processes.remove(plugin_id);
-                        true
-                    } else {
-                        false
-                    }
-                };
-                if should_stop {
-                    process.stop().await;
-                }
+                self.recycle_process(plugin_id, &process).await;
             }
             self.record_error(plugin_id, error).await;
         } else {
@@ -488,8 +539,7 @@ impl PluginSupervisor {
             .catalog
             .read()
             .await
-            .get(plugin_id)
-            .cloned()
+            .get_shared(plugin_id)
             .ok_or_else(|| PluginRuntimeError::UnknownPlugin(plugin_id.to_owned()))?;
         let process = match spawn_process(
             &plugin,
@@ -522,16 +572,19 @@ impl PluginSupervisor {
     }
 
     pub async fn status(&self, plugin_id: &str) -> PluginRuntimeStatus {
-        let running = {
-            let mut processes = self.processes.lock().await;
-            match processes.get(plugin_id).cloned() {
+        let slot = self.processes.read().await.get(plugin_id).cloned();
+        let running = if let Some(slot) = slot {
+            let mut guard = slot.lock().await;
+            match guard.as_ref() {
                 None => false,
                 Some(process) if process.is_terminated() => {
-                    processes.remove(plugin_id);
+                    *guard = None;
                     false
                 }
                 Some(_) => true,
             }
+        } else {
+            false
         };
         let last_error = self.last_errors.lock().await.get(plugin_id).cloned();
         PluginRuntimeStatus {
@@ -541,21 +594,27 @@ impl PluginSupervisor {
     }
 
     pub async fn stop_all(&self) {
-        let processes = std::mem::take(&mut *self.processes.lock().await);
+        let slots: Vec<PluginProcessSlot> = self.processes.read().await.values().cloned().collect();
         let mut join_set = JoinSet::new();
-        for process in processes.into_values() {
+        for slot in slots {
             join_set.spawn(async move {
-                process.stop_gracefully().await;
+                let process = slot.lock().await.take();
+                if let Some(process) = process {
+                    process.stop_gracefully().await;
+                }
             });
         }
         while join_set.join_next().await.is_some() {}
     }
 
     pub async fn stop(&self, plugin_id: &str) {
-        let Some(process) = self.processes.lock().await.remove(plugin_id) else {
+        let Some(slot) = self.processes.read().await.get(plugin_id).cloned() else {
             return;
         };
-        process.stop_gracefully().await;
+        let process = slot.lock().await.take();
+        if let Some(process) = process {
+            process.stop_gracefully().await;
+        }
     }
 
     /// Probes optional `plugin.hello` on a plugin process. Returns `Ok(None)` when a v1 plugin
@@ -650,39 +709,15 @@ impl PluginSupervisor {
             .catalog
             .read()
             .await
-            .get(plugin_id)
-            .cloned()
+            .get_shared(plugin_id)
             .ok_or_else(|| PluginRuntimeError::UnknownPlugin(plugin_id.to_owned()))?;
         let allow_config_access = !matches!(
             plugin.manifest.plugin_type.as_str(),
             PLUGIN_TYPE_NOTIFICATION | PLUGIN_TYPE_DATA_MIGRATION
         );
-        let process = {
-            let mut processes = self.processes.lock().await;
-            if let Some(process) = processes.get(plugin_id).cloned()
-                && !process.is_terminated()
-            {
-                process
-            } else {
-                processes.remove(plugin_id);
-                let process = match spawn_process(
-                    &plugin,
-                    self.config_access(&plugin, allow_config_access),
-                    self.proxy_url_for(plugin_id),
-                    self.bypasses_proxy(plugin_id),
-                    Arc::clone(&self.stderr_logs),
-                    self.current_host_rpc_handler(),
-                ) {
-                    Ok(process) => process,
-                    Err(error) => {
-                        self.record_error(plugin_id, &error).await;
-                        return Err(error);
-                    }
-                };
-                processes.insert(plugin_id.to_owned(), process.clone());
-                process
-            }
-        };
+        let process = self
+            .get_or_spawn_process(&plugin, allow_config_access)
+            .await?;
         let params = if method == PLUGIN_HELLO_METHOD
             && plugin.manifest.api_version >= PLUGIN_API_VERSION_V2
         {
@@ -723,21 +758,7 @@ impl PluginSupervisor {
                     other => is_process_failure(other),
                 };
                 if should_recycle {
-                    let should_stop = {
-                        let mut processes = self.processes.lock().await;
-                        if processes
-                            .get(plugin_id)
-                            .is_some_and(|current| Arc::ptr_eq(current, &process))
-                        {
-                            processes.remove(plugin_id);
-                            true
-                        } else {
-                            false
-                        }
-                    };
-                    if should_stop {
-                        process.stop().await;
-                    }
+                    self.recycle_process(plugin_id, &process).await;
                 }
                 self.record_error(plugin_id, &error).await;
                 Err(error)
@@ -750,11 +771,11 @@ impl PluginSupervisor {
     /// Returns `true` if the running process acknowledged `plugin.config_changed` (so no restart
     /// is needed), or `false` if the caller should fall back to restarting the plugin process.
     pub async fn notify_config_changed(&self, plugin_id: &str, revision: u64) -> bool {
-        let process = {
-            let processes = self.processes.lock().await;
-            processes.get(plugin_id).cloned()
+        let slot = self.processes.read().await.get(plugin_id).cloned();
+        let Some(slot) = slot else {
+            return false;
         };
-        let Some(process) = process else {
+        let Some(process) = slot.lock().await.clone() else {
             return false;
         };
         if process.is_terminated() || !process.supports_config_reload() {
@@ -2041,5 +2062,58 @@ mod tests {
                 .await
                 .is_empty()
         );
+    }
+
+    #[tokio::test]
+    async fn per_plugin_process_slots_do_not_serialize_other_plugins() {
+        let supervisor = PluginSupervisor::new(PluginCatalog::default());
+        let slot_a = supervisor.process_slot("org.example.alpha").await;
+        let _hold_alpha = slot_a.lock().await;
+
+        let slot_b = timeout(
+            Duration::from_secs(1),
+            supervisor.process_slot("org.example.beta"),
+        )
+        .await
+        .expect("locking alpha slot must not block beta slot lookup");
+        let _hold_beta = timeout(Duration::from_secs(1), slot_b.lock())
+            .await
+            .expect("locking alpha slot must not block locking beta slot");
+        assert!(!Arc::ptr_eq(&slot_a, &slot_b));
+    }
+
+    #[test]
+    fn discovered_catalog_shares_arc_plugin_handles_across_lookups() {
+        let root = tempfile::tempdir().expect("temp dir");
+        let plugin_dir = root.path().join("org.example.demo");
+        let binaries_dir = plugin_dir.join("binaries");
+        fs::create_dir_all(&binaries_dir).expect("create binaries dir");
+        fs::write(binaries_dir.join("plugin"), b"#!/bin/sh\n").expect("write entrypoint");
+        fs::write(
+            plugin_dir.join("manifest.json"),
+            serde_json::to_vec(&json!({
+                "formatVersion": 1,
+                "id": "org.example.demo",
+                "name": "Demo",
+                "version": "1.0.0",
+                "apiVersion": 1,
+                "runtime": {"kind": "process", "entrypoint": "binaries/plugin"},
+                "type": "metadata",
+                "category": "METADATA",
+                "capabilities": ["metadata.search"],
+                "files": []
+            }))
+            .expect("serialize manifest"),
+        )
+        .expect("write manifest");
+
+        let catalog = PluginCatalog::discover(root.path());
+        let first = catalog
+            .get_shared("org.example.demo")
+            .expect("first handle");
+        let second = catalog
+            .get_shared("org.example.demo")
+            .expect("second handle");
+        assert!(Arc::ptr_eq(&first, &second));
     }
 }

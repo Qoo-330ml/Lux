@@ -857,17 +857,32 @@ mod tests {
         );
         let client_cell = Arc::new(OnceCell::new());
         assert!(client_cell.set(cached_client).is_ok());
-        resolver
-            .client_cache
-            .write()
-            .await
-            .insert((revision, "missing-plugin".to_owned()), client_cell);
+        {
+            let mut cache = resolver.client_cache.write().await;
+            cache.revision = revision;
+            cache
+                .clients
+                .insert("missing-plugin".to_owned(), client_cell);
+        }
 
         let cached = resolver
             .client_for_scraper("missing-plugin")
             .await
             .expect("same-revision client should be reused");
         assert_eq!(cached.plugin_id(), "missing-plugin");
+
+        // Cache hits must stay on the shared read lock and never block behind another reader.
+        {
+            let _read_guard = resolver.client_cache.read().await;
+            let hit = tokio::time::timeout(
+                std::time::Duration::from_secs(1),
+                resolver.client_for_scraper("missing-plugin"),
+            )
+            .await
+            .expect("cache hit must not block on write lock while a read guard is held")
+            .expect("cached client should still be returned");
+            assert_eq!(hit.plugin_id(), "missing-plugin");
+        }
 
         plugins.invalidate_scraper_client_cache();
         assert_ne!(revision, plugins.scraper_client_revision());
@@ -1603,7 +1618,13 @@ pub struct ScraperResolver {
     client_cache: ScraperClientCache,
 }
 
-type ScraperClientCache = Arc<RwLock<HashMap<(u64, String), Arc<OnceCell<ScraperPluginClient>>>>>;
+#[derive(Default)]
+struct ScraperClientCacheInner {
+    revision: u64,
+    clients: HashMap<String, Arc<OnceCell<ScraperPluginClient>>>,
+}
+
+type ScraperClientCache = Arc<RwLock<ScraperClientCacheInner>>;
 
 #[derive(Clone)]
 pub struct ResolvedScraper {
@@ -1624,7 +1645,7 @@ impl ScraperResolver {
             database,
             plugins,
             resources: None,
-            client_cache: Arc::new(RwLock::new(HashMap::new())),
+            client_cache: Arc::new(RwLock::new(ScraperClientCacheInner::default())),
         }
     }
 
@@ -1648,14 +1669,35 @@ impl ScraperResolver {
     ) -> Result<ScraperPluginClient, ScraperError> {
         loop {
             let revision = self.plugins.scraper_client_revision();
-            let cell = {
-                let mut cache = self.client_cache.write().await;
-                cache.retain(|(cached_revision, _), _| *cached_revision == revision);
-                Arc::clone(
-                    cache
-                        .entry((revision, scraper_id.to_owned()))
-                        .or_insert_with(|| Arc::new(OnceCell::new())),
-                )
+            let cached_cell = {
+                let cache = self.client_cache.read().await;
+                if cache.revision == revision {
+                    cache.clients.get(scraper_id).cloned()
+                } else {
+                    None
+                }
+            };
+            let cell = match cached_cell {
+                Some(cell) => cell,
+                None => {
+                    let mut cache = self.client_cache.write().await;
+                    if cache.revision > revision {
+                        continue;
+                    }
+                    if cache.revision != revision {
+                        cache.clients.clear();
+                        cache.revision = revision;
+                    }
+                    if let Some(cell) = cache.clients.get(scraper_id) {
+                        Arc::clone(cell)
+                    } else {
+                        let cell = Arc::new(OnceCell::new());
+                        cache
+                            .clients
+                            .insert(scraper_id.to_owned(), Arc::clone(&cell));
+                        cell
+                    }
+                }
             };
             let result = cell
                 .get_or_try_init(|| async { self.plugins.scraper_client(scraper_id).await })
