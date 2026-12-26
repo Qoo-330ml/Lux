@@ -12,6 +12,53 @@ use crate::application::{
     job_runner::BoundedTaskPool,
 };
 
+const MIN_MANIFEST_DIRECTORY_READ_CONCURRENCY: usize = 4;
+const MAX_MANIFEST_DIRECTORY_READ_CONCURRENCY: usize = 8;
+
+fn manifest_directory_read_concurrency(
+    preparation_concurrency: usize,
+    directory_count: usize,
+) -> usize {
+    if directory_count <= 1 {
+        return 1;
+    }
+    preparation_concurrency
+        .clamp(
+            MIN_MANIFEST_DIRECTORY_READ_CONCURRENCY,
+            MAX_MANIFEST_DIRECTORY_READ_CONCURRENCY,
+        )
+        .min(directory_count)
+}
+
+fn is_isolatable_directory_error(error: &ScannerError) -> bool {
+    matches!(
+        error,
+        ScannerError::Io { .. } | ScannerError::RootIdentityChanged(_)
+    )
+}
+
+#[derive(Clone, Copy, Default)]
+struct ManifestDiscoveryBatchOptions<'a> {
+    isolate_directory_io_errors: bool,
+    job_generation: Option<&'a str>,
+}
+
+enum DirectoryInitialRead {
+    Completed {
+        root_observation: NewScanManifestEntry,
+        directory_observation: NewScanManifestEntry,
+        batch: ManifestDirectoryBatch,
+        open_duration: Duration,
+        batch_total_duration: Duration,
+    },
+    Partial {
+        reader: ManifestDirectoryReader,
+        batch: ManifestDirectoryBatch,
+        open_duration: Duration,
+        batch_total_duration: Duration,
+    },
+}
+
 fn validate_manifest_relative_directory(relative_directory: &str) -> Result<(), ScannerError> {
     let relative = Path::new(relative_directory);
     if relative.is_absolute()
@@ -32,16 +79,12 @@ fn validate_manifest_relative_directory(relative_directory: &str) -> Result<(), 
     Ok(())
 }
 
-async fn open_manifest_directory_reader(
+async fn open_manifest_root_handle(
     root_path: &Path,
-    relative_directory: &str,
     cancellation: &AtomicBool,
-) -> Result<Option<ManifestDirectoryReader>, ScannerError> {
-    validate_manifest_relative_directory(relative_directory)?;
+) -> Result<Option<Arc<ManifestRootHandle>>, ScannerError> {
     let open_root_path = root_path.to_owned();
-    let open_relative_directory = relative_directory.to_owned();
-    let open_started = Instant::now();
-    let open_permit = acquire_process_background_work(BackgroundWorkStage::Discovery)
+    let permit = acquire_process_background_work(BackgroundWorkStage::Discovery)
         .await
         .map_err(|source| ScannerError::Io {
             path: root_path.to_owned(),
@@ -50,18 +93,157 @@ async fn open_manifest_directory_reader(
     if cancellation.load(Ordering::Acquire) {
         return Ok(None);
     }
-    let reader = tokio::task::spawn_blocking(move || {
-        let _permit = open_permit;
-        ManifestDirectoryReader::open(&open_root_path, &open_relative_directory)
+    let handle = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        ManifestRootHandle::open(&open_root_path)
     })
     .await
     .map_err(|source| ScannerError::Io {
         path: root_path.to_owned(),
         source: std::io::Error::other(source.to_string()),
     })??;
+    Ok(Some(Arc::new(handle)))
+}
+
+async fn open_verified_commit_root_handle(
+    root_path: &Path,
+    cancellation: &AtomicBool,
+) -> Result<Option<Arc<ManifestRootHandle>>, ScannerError> {
+    let open_root_path = root_path.to_owned();
+    let permit = acquire_process_background_work(BackgroundWorkStage::ManifestPreparation)
+        .await
+        .map_err(|source| ScannerError::Io {
+            path: root_path.to_owned(),
+            source: std::io::Error::other(source.to_string()),
+        })?;
+    if cancellation.load(Ordering::Acquire) {
+        return Ok(None);
+    }
+    let handle = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        open_verified_manifest_root_handle(&open_root_path)
+    })
+    .await
+    .map_err(|source| ScannerError::Io {
+        path: root_path.to_owned(),
+        source: std::io::Error::other(source.to_string()),
+    })??;
+    Ok(Some(Arc::new(handle)))
+}
+
+async fn open_manifest_directory_reader_from_root(
+    root_handle: &Arc<ManifestRootHandle>,
+    relative_directory: &str,
+    cancellation: &AtomicBool,
+) -> Result<Option<ManifestDirectoryReader>, ScannerError> {
+    validate_manifest_relative_directory(relative_directory)?;
+    let root_handle = Arc::clone(root_handle);
+    let open_relative_directory = relative_directory.to_owned();
+    let open_started = Instant::now();
+    let open_permit = acquire_process_background_work(BackgroundWorkStage::Discovery)
+        .await
+        .map_err(|source| ScannerError::Io {
+            path: root_handle.root_path.clone(),
+            source: std::io::Error::other(source.to_string()),
+        })?;
+    if cancellation.load(Ordering::Acquire) {
+        return Ok(None);
+    }
+    let display_root_path = root_handle.root_path.clone();
+    let reader = tokio::task::spawn_blocking(move || {
+        let _permit = open_permit;
+        ManifestDirectoryReader::open_from_root(&root_handle, &open_relative_directory)
+    })
+    .await
+    .map_err(|source| ScannerError::Io {
+        path: display_root_path,
+        source: std::io::Error::other(source.to_string()),
+    })??;
     record_manifest_scan_stage("directory_open", open_started, 1, 0, 1);
     record_manifest_scan_activity(0, 1);
     Ok(Some(reader))
+}
+
+async fn open_and_read_first_manifest_directory_batch(
+    root_handle: Arc<ManifestRootHandle>,
+    relative_directory: String,
+    reader_batch_size: usize,
+) -> Result<DirectoryInitialRead, ScannerError> {
+    validate_manifest_relative_directory(&relative_directory)?;
+    let display_root_path = root_handle.root_path.clone();
+    let permit = acquire_process_background_work(BackgroundWorkStage::Discovery)
+        .await
+        .map_err(|source| ScannerError::Io {
+            path: display_root_path.clone(),
+            source: std::io::Error::other(source.to_string()),
+        })?;
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        let open_started = Instant::now();
+        let reader = ManifestDirectoryReader::open_from_root(&root_handle, &relative_directory)?;
+        let open_duration = open_started.elapsed();
+        let batch_started = Instant::now();
+        let (reader, batch) = reader.next_batch(reader_batch_size)?;
+        let batch_total_duration = batch_started.elapsed();
+        if batch.completed {
+            Ok(DirectoryInitialRead::Completed {
+                root_observation: reader.root_observation.clone(),
+                directory_observation: reader.directory_observation.clone(),
+                batch,
+                open_duration,
+                batch_total_duration,
+            })
+        } else {
+            Ok(DirectoryInitialRead::Partial {
+                reader,
+                batch,
+                open_duration,
+                batch_total_duration,
+            })
+        }
+    })
+    .await
+    .map_err(|source| ScannerError::Io {
+        path: display_root_path,
+        source: std::io::Error::other(source.to_string()),
+    })?
+}
+
+fn record_directory_batch_timings(
+    open_duration: Option<Duration>,
+    batch_total_duration: Duration,
+    batch: &ManifestDirectoryBatch,
+) -> usize {
+    let batch_file_count = batch
+        .entries
+        .iter()
+        .filter(|entry| entry.entry_kind == "FILE")
+        .count();
+    if let Some(open_duration) = open_duration {
+        record_manifest_scan_stage_duration("directory_open", open_duration, 1, 0, 1);
+    }
+    record_manifest_scan_stage_duration(
+        "directory_batch_total",
+        batch_total_duration,
+        u64::try_from(batch.entries.len()).unwrap_or(u64::MAX),
+        u64::try_from(batch_file_count).unwrap_or(u64::MAX),
+        u64::try_from(batch.child_directories.len()).unwrap_or(u64::MAX),
+    );
+    record_manifest_scan_stage_duration(
+        "directory_readdir",
+        batch.readdir_duration,
+        u64::try_from(batch.readdir_entry_count).unwrap_or(u64::MAX),
+        0,
+        0,
+    );
+    record_manifest_scan_stage_duration(
+        "directory_stat",
+        batch.stat_duration,
+        u64::try_from(batch.stat_entry_count).unwrap_or(u64::MAX),
+        u64::try_from(batch_file_count).unwrap_or(u64::MAX),
+        u64::try_from(batch.child_directories.len()).unwrap_or(u64::MAX),
+    );
+    batch_file_count
 }
 
 async fn read_next_manifest_directory_batch(
@@ -89,32 +271,7 @@ async fn read_next_manifest_directory_batch(
         path: root_path.to_owned(),
         source: std::io::Error::other(source.to_string()),
     })??;
-    let batch_file_count = batch
-        .entries
-        .iter()
-        .filter(|entry| entry.entry_kind == "FILE")
-        .count();
-    record_manifest_scan_stage(
-        "directory_batch_total",
-        read_started,
-        u64::try_from(batch.entries.len()).unwrap_or(u64::MAX),
-        u64::try_from(batch_file_count).unwrap_or(u64::MAX),
-        u64::try_from(batch.child_directories.len()).unwrap_or(u64::MAX),
-    );
-    record_manifest_scan_stage_duration(
-        "directory_readdir",
-        batch.readdir_duration,
-        u64::try_from(batch.readdir_entry_count).unwrap_or(u64::MAX),
-        0,
-        0,
-    );
-    record_manifest_scan_stage_duration(
-        "directory_stat",
-        batch.stat_duration,
-        u64::try_from(batch.stat_entry_count).unwrap_or(u64::MAX),
-        u64::try_from(batch_file_count).unwrap_or(u64::MAX),
-        u64::try_from(batch.child_directories.len()).unwrap_or(u64::MAX),
-    );
+    let batch_file_count = record_directory_batch_timings(None, read_started.elapsed(), &batch);
     if cancellation.load(Ordering::Acquire) {
         return Ok(None);
     }
@@ -123,6 +280,7 @@ async fn read_next_manifest_directory_batch(
 
 fn log_manifest_directory_read_budget(
     preparation_concurrency: usize,
+    directory_read_concurrency: usize,
     directory_count: usize,
     reader_batch_size: usize,
 ) {
@@ -131,7 +289,7 @@ fn log_manifest_directory_read_budget(
             target: "lux::scan_performance",
             phase = "directory_read_budget",
             preparation_concurrency = preparation_concurrency as u64,
-            directory_read_concurrency = 1_u64,
+            directory_read_concurrency = directory_read_concurrency as u64,
             directory_count = directory_count as u64,
             reader_batch_size = reader_batch_size as u64,
             "manifest directory reader concurrency budget"
@@ -343,10 +501,39 @@ use commit_batches::{
 };
 
 impl ScanJobService {
-    pub(in crate::application::scanner) async fn discover_scan_manifest_directory_batches(
+    fn take_lite_manifest_classification_cache(
+        &self,
+        manifest_id: &str,
+    ) -> MixedClassificationCache {
+        self.lite_manifest_discovery
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get_mut(manifest_id)
+            .map(|session| std::mem::take(&mut session.classification_cache))
+            .unwrap_or_default()
+    }
+
+    fn restore_lite_manifest_classification_cache(
+        &self,
+        manifest_id: &str,
+        cache: MixedClassificationCache,
+    ) {
+        if let Some(session) = self
+            .lite_manifest_discovery
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get_mut(manifest_id)
+        {
+            session.classification_cache = cache;
+        }
+    }
+
+    async fn discover_scan_manifest_directory_batches_with_options(
         &self,
         context: ManifestRootDiscoveryContext<'_>,
         relative_directory: &str,
+        job_generation: Option<&str>,
+        classification_cache: &mut MixedClassificationCache,
     ) -> Result<Option<ManifestDiscoveryDirectoryResult>, ScannerError> {
         let ManifestRootDiscoveryContext {
             job_id,
@@ -364,8 +551,15 @@ impl ScanJobService {
             return Ok(None);
         }
         let root_path = PathBuf::from(&root.canonical_path);
-        let Some(mut reader) =
-            open_manifest_directory_reader(&root_path, relative_directory, cancellation).await?
+        let Some(root_handle) = open_manifest_root_handle(&root_path, cancellation).await? else {
+            return Ok(None);
+        };
+        let Some(mut reader) = open_manifest_directory_reader_from_root(
+            &root_handle,
+            relative_directory,
+            cancellation,
+        )
+        .await?
         else {
             return Ok(None);
         };
@@ -377,7 +571,7 @@ impl ScanJobService {
         } else {
             DISCOVERY_ENTRY_BATCH_SIZE
         };
-        log_manifest_directory_read_budget(preparation_concurrency, 1, reader_batch_size);
+        log_manifest_directory_read_budget(preparation_concurrency, 1, 1, reader_batch_size);
         let mut is_first_batch = true;
         loop {
             let Some((next_reader, batch, _)) = read_next_manifest_directory_batch(
@@ -413,13 +607,40 @@ impl ScanJobService {
                 .map(|entry| entry.relative_path.clone())
                 .collect::<Vec<_>>();
             let baseline_started = Instant::now();
-            let baselines = Arc::new(if !skip_baseline_queries && !file_paths.is_empty() {
-                self.database
-                    .list_scan_manifest_filesystem_baselines(&root.id, &file_paths)
-                    .await?
-            } else {
-                HashMap::new()
-            });
+            let (baselines, baseline_generations) =
+                if !skip_baseline_queries && !file_paths.is_empty() {
+                    if let Some(generation) = job_generation {
+                        let (baselines, seen_in_generation) = self
+                            .database
+                            .list_scan_manifest_filesystem_baselines_with_generation(
+                                &root.id,
+                                &file_paths,
+                                generation,
+                            )
+                            .await?;
+                        let queried_paths = file_paths.iter().cloned().collect::<HashSet<_>>();
+                        (
+                            Arc::new(baselines),
+                            Some((
+                                root.id.as_str(),
+                                generation,
+                                queried_paths,
+                                seen_in_generation,
+                            )),
+                        )
+                    } else {
+                        (
+                            Arc::new(
+                                self.database
+                                    .list_scan_manifest_filesystem_baselines(&root.id, &file_paths)
+                                    .await?,
+                            ),
+                            None,
+                        )
+                    }
+                } else {
+                    (Arc::new(HashMap::new()), None)
+                };
             observations =
                 complete_pending_manifest_fingerprints(observations, Arc::clone(&baselines))
                     .await?;
@@ -455,8 +676,10 @@ impl ScanJobService {
                                 expected_directory_observation: &directory_observation,
                                 entries: &observations,
                                 sibling_regular_files: sibling_regular_files.as_ref(),
+                                root_handle: None,
                                 cancellation,
                             },
+                            classification_cache,
                         )
                         .await?
                     else {
@@ -468,7 +691,7 @@ impl ScanJobService {
                 };
             let completed_directory = completed.then_some(relative_directory);
             let Some(commit_result) = self
-                .commit_scan_manifest_discovery_chunk(
+                .commit_scan_manifest_discovery_chunk_with_baseline_generations(
                     &NewScanManifestDiscoveryChunk {
                         manifest_id,
                         job_id,
@@ -485,6 +708,7 @@ impl ScanJobService {
                     root_path.clone(),
                     root_observation.clone(),
                     directory_observation.clone(),
+                    baseline_generations,
                 )
                 .await?
             else {
@@ -500,6 +724,7 @@ impl ScanJobService {
     pub(in crate::application::scanner) async fn prepare_manifest_discovery_positive_indexes(
         &self,
         context: ManifestPositiveIndexPreparationContext<'_>,
+        classification_cache: &mut MixedClassificationCache,
     ) -> Result<
         Option<(
             Vec<NewScanManifestPositiveIndex>,
@@ -519,6 +744,7 @@ impl ScanJobService {
             expected_directory_observation,
             entries,
             sibling_regular_files,
+            root_handle,
             cancellation,
         } = context;
         let preparation_started = Instant::now();
@@ -551,7 +777,6 @@ impl ScanJobService {
         // The directory reader already captured and checked the root identity. Positive files
         // are re-statted through the secured directory handle below before they are committed,
         // so a second standalone stat(root) here only duplicates filesystem I/O.
-        let mut classification_cache = MixedClassificationCache::default();
         let sibling_lookup = match sibling_regular_files {
             Some(files) => MovieVariantSiblingLookup::FileNames(Arc::clone(files)),
             None => {
@@ -649,8 +874,7 @@ impl ScanJobService {
                 "SERIES" => ManifestFilenameInput::SeriesLibrary,
                 "HOMEVIDEOS" => ManifestFilenameInput::HomeVideos,
                 _ if is_media => ManifestFilenameInput::PreparedMixed(
-                    classify_mixed_manifest_file(&root_path, &path, &mut classification_cache)
-                        .await,
+                    classify_mixed_manifest_file(&root_path, &path, classification_cache).await,
                 ),
                 _ => ManifestFilenameInput::LegacyMixed(None),
             };
@@ -776,13 +1000,26 @@ impl ScanJobService {
                         })
                 })
                 .collect::<Result<Vec<_>, _>>()?;
-            let current_files = stat_manifest_directory_file_batch(
-                root_path.clone(),
-                expected_root_observation.clone(),
-                expected_directory_observation.clone(),
-                expected_files.clone(),
-            )
-            .await?;
+            let current_files = match root_handle {
+                Some(handle) => {
+                    stat_manifest_directory_file_batch_with_root(
+                        Arc::clone(handle),
+                        expected_root_observation.clone(),
+                        expected_directory_observation.clone(),
+                        expected_files.clone(),
+                    )
+                    .await?
+                }
+                None => {
+                    stat_manifest_directory_file_batch(
+                        root_path.clone(),
+                        expected_root_observation.clone(),
+                        expected_directory_observation.clone(),
+                        expected_files.clone(),
+                    )
+                    .await?
+                }
+            };
             positive_indexes = positive_indexes
                 .into_iter()
                 .zip(expected_files.iter())
@@ -820,11 +1057,17 @@ impl ScanJobService {
         )))
     }
 
-    pub(in crate::application::scanner) async fn discover_scan_manifest_directory_group_batches(
+    async fn discover_scan_manifest_directory_group_batches_with_options(
         &self,
         context: ManifestRootDiscoveryContext<'_>,
         relative_directories: &[String],
+        options: ManifestDiscoveryBatchOptions<'_>,
+        classification_cache: &mut MixedClassificationCache,
     ) -> Result<Option<ManifestDiscoveryDirectoryResult>, ScannerError> {
+        let mut result = ManifestDiscoveryDirectoryResult::default();
+        if relative_directories.is_empty() {
+            return Ok(Some(result));
+        }
         let root = context.root;
         let cancellation = context.cancellation;
         let stream_files_during_discovery = context.stream_files_during_discovery;
@@ -839,48 +1082,219 @@ impl ScanJobService {
         } else {
             DISCOVERY_ENTRY_BATCH_SIZE.saturating_add(1)
         };
+        let directory_read_concurrency = manifest_directory_read_concurrency(
+            context.preparation_concurrency,
+            relative_directories.len(),
+        );
         log_manifest_directory_read_budget(
             context.preparation_concurrency,
+            directory_read_concurrency,
             relative_directories.len(),
             reader_batch_size,
         );
 
-        let mut result = ManifestDiscoveryDirectoryResult::default();
+        let root_handle = match open_manifest_root_handle(&root_path, cancellation).await {
+            Ok(Some(handle)) => handle,
+            Ok(None) => return Ok(None),
+            Err(error)
+                if options.isolate_directory_io_errors && is_isolatable_directory_error(&error) =>
+            {
+                result
+                    .failed_directories
+                    .push((relative_directories[0].clone(), error));
+                return Ok(Some(result));
+            }
+            Err(error) => return Err(error),
+        };
+        if let Some((expected_device, expected_inode)) = context.expected_root_identity
+            && !manifest_root_identity_matches(
+                Some(expected_device),
+                Some(expected_inode),
+                &root_handle.root_observation,
+            )
+        {
+            let error = ScannerError::RootIdentityChanged(root_path.clone());
+            if options.isolate_directory_io_errors {
+                result
+                    .failed_directories
+                    .push((relative_directories[0].clone(), error));
+                return Ok(Some(result));
+            }
+            return Err(error);
+        }
+
         let mut pending_chunks = Vec::new();
+        let mut pending_directory_paths = HashSet::<String>::new();
         let mut complete_directory_regular_files = HashMap::<String, Arc<HashSet<OsString>>>::new();
         let mut pending_entry_count = 0_usize;
         let mut pending_file_count = 0_usize;
         let mut pending_child_count = 0_usize;
-        for relative_directory in relative_directories {
+
+        let mut next_to_spawn = 0_usize;
+        let mut next_to_consume = 0_usize;
+        let mut in_flight: JoinSet<(usize, Result<DirectoryInitialRead, ScannerError>)> =
+            JoinSet::new();
+        let mut ready: BTreeMap<usize, Result<DirectoryInitialRead, ScannerError>> =
+            BTreeMap::new();
+        let mut active_readers_peak = 0_usize;
+
+        while next_to_consume < relative_directories.len() {
             if cancellation.load(Ordering::Acquire) {
+                in_flight.abort_all();
                 return Ok(None);
             }
-            let Some(mut reader) =
-                open_manifest_directory_reader(&root_path, relative_directory, cancellation)
-                    .await?
-            else {
-                return Ok(None);
-            };
-            let root_observation = reader.root_observation.clone();
-            let directory_observation = reader.directory_observation.clone();
-            let mut is_first_batch = true;
-
-            loop {
+            while next_to_spawn < relative_directories.len()
+                && in_flight.len().saturating_add(ready.len()) < directory_read_concurrency
+            {
                 if cancellation.load(Ordering::Acquire) {
+                    in_flight.abort_all();
                     return Ok(None);
                 }
-                let Some((next_reader, batch, batch_file_count)) =
-                    read_next_manifest_directory_batch(
-                        &root_path,
-                        reader,
+                let index = next_to_spawn;
+                next_to_spawn = next_to_spawn.saturating_add(1);
+                let task_root_handle = Arc::clone(&root_handle);
+                let task_relative_directory = relative_directories[index].clone();
+                in_flight.spawn(async move {
+                    let read = open_and_read_first_manifest_directory_batch(
+                        task_root_handle,
+                        task_relative_directory,
                         reader_batch_size,
-                        cancellation,
                     )
-                    .await?
-                else {
+                    .await;
+                    (index, read)
+                });
+                if in_flight.len() > active_readers_peak {
+                    active_readers_peak = in_flight.len();
+                    record_manifest_scan_activity(0, active_readers_peak);
+                }
+            }
+
+            while !ready.contains_key(&next_to_consume) {
+                if cancellation.load(Ordering::Acquire) {
+                    in_flight.abort_all();
                     return Ok(None);
+                }
+                let Some(joined) = in_flight.join_next().await else {
+                    break;
                 };
-                reader = next_reader;
+                let (index, read) = joined.map_err(|source| ScannerError::Io {
+                    path: root_path.clone(),
+                    source: std::io::Error::other(source.to_string()),
+                })?;
+                ready.insert(index, read);
+            }
+
+            let relative_directory = &relative_directories[next_to_consume];
+            let Some(initial_read) = ready.remove(&next_to_consume) else {
+                in_flight.abort_all();
+                return Ok(None);
+            };
+            next_to_consume = next_to_consume.saturating_add(1);
+
+            let (root_observation, directory_observation, first_batch, mut remaining_reader) =
+                match initial_read {
+                    Ok(DirectoryInitialRead::Completed {
+                        root_observation,
+                        directory_observation,
+                        batch,
+                        open_duration,
+                        batch_total_duration,
+                    }) => {
+                        let batch_file_count = record_directory_batch_timings(
+                            Some(open_duration),
+                            batch_total_duration,
+                            &batch,
+                        );
+                        (
+                            root_observation,
+                            directory_observation,
+                            (batch, batch_file_count),
+                            None,
+                        )
+                    }
+                    Ok(DirectoryInitialRead::Partial {
+                        reader,
+                        batch,
+                        open_duration,
+                        batch_total_duration,
+                    }) => {
+                        let batch_file_count = record_directory_batch_timings(
+                            Some(open_duration),
+                            batch_total_duration,
+                            &batch,
+                        );
+                        let root_observation = reader.root_observation.clone();
+                        let directory_observation = reader.directory_observation.clone();
+                        (
+                            root_observation,
+                            directory_observation,
+                            (batch, batch_file_count),
+                            Some(reader),
+                        )
+                    }
+                    Err(error)
+                        if options.isolate_directory_io_errors
+                            && is_isolatable_directory_error(&error) =>
+                    {
+                        result
+                            .failed_directories
+                            .push((relative_directory.clone(), error));
+                        continue;
+                    }
+                    Err(error) => {
+                        in_flight.abort_all();
+                        return Err(error);
+                    }
+                };
+
+            let mut current_batch = Some(first_batch);
+            let mut is_first_batch = true;
+            loop {
+                if cancellation.load(Ordering::Acquire) {
+                    in_flight.abort_all();
+                    return Ok(None);
+                }
+                let (batch, batch_file_count) = match current_batch.take() {
+                    Some(first) => first,
+                    None => {
+                        let Some(reader) = remaining_reader.take() else {
+                            break;
+                        };
+                        match read_next_manifest_directory_batch(
+                            &root_path,
+                            reader,
+                            reader_batch_size,
+                            cancellation,
+                        )
+                        .await
+                        {
+                            Ok(Some((next_reader, batch, batch_file_count))) => {
+                                if !batch.completed {
+                                    remaining_reader = Some(next_reader);
+                                }
+                                (batch, batch_file_count)
+                            }
+                            Ok(None) => {
+                                in_flight.abort_all();
+                                return Ok(None);
+                            }
+                            Err(error)
+                                if options.isolate_directory_io_errors
+                                    && is_isolatable_directory_error(&error) =>
+                            {
+                                result
+                                    .failed_directories
+                                    .push((relative_directory.clone(), error));
+                                break;
+                            }
+                            Err(error) => {
+                                in_flight.abort_all();
+                                return Err(error);
+                            }
+                        }
+                    }
+                };
+
                 let batch_is_first = is_first_batch;
                 is_first_batch = false;
                 if !batch.completed
@@ -900,25 +1314,38 @@ impl ScanJobService {
                 child_directories.sort_unstable();
                 entries
                     .sort_unstable_by(|left, right| left.relative_path.cmp(&right.relative_path));
+
+                let overlaps_pending_directory = pending_directory_paths
+                    .contains(relative_directory.as_str())
+                    || entries.iter().any(|entry| {
+                        entry.entry_kind == "DIRECTORY"
+                            && pending_directory_paths.contains(entry.relative_path.as_str())
+                    });
                 let next_entry_count = pending_entry_count.saturating_add(entries.len());
                 let next_file_count = pending_file_count.saturating_add(batch_file_count);
                 let next_child_count = pending_child_count.saturating_add(child_directories.len());
                 if !pending_chunks.is_empty()
-                    && (next_entry_count > pending_entry_limit
+                    && (overlaps_pending_directory
+                        || next_entry_count > pending_entry_limit
                         || stream_files_during_discovery
                             && next_file_count > MANIFEST_STREAMED_INDEX_BATCH_SIZE
                         || next_child_count > DISCOVERY_CHILD_DIRECTORY_BATCH_SIZE)
                 {
                     let chunks = std::mem::take(&mut pending_chunks);
                     let sibling_files = std::mem::take(&mut complete_directory_regular_files);
+                    pending_directory_paths.clear();
                     let Some(commit_result) = self
-                        .commit_pending_manifest_directory_chunks_with_sibling_files(
+                        .commit_pending_manifest_directory_chunks_with_options(
                             context,
                             chunks,
                             &sibling_files,
+                            options,
+                            classification_cache,
+                            &mut result.failed_directories,
                         )
                         .await?
                     else {
+                        in_flight.abort_all();
                         return Ok(None);
                     };
                     accumulate_discovery_commit_result(&mut result, &commit_result);
@@ -937,6 +1364,13 @@ impl ScanJobService {
                     complete_directory_regular_files.insert(relative_directory.clone(), files);
                 }
 
+                pending_directory_paths.insert(relative_directory.clone());
+                for entry in entries
+                    .iter()
+                    .filter(|entry| entry.entry_kind == "DIRECTORY")
+                {
+                    pending_directory_paths.insert(entry.relative_path.clone());
+                }
                 pending_entry_count = pending_entry_count.saturating_add(entries.len());
                 pending_file_count = pending_file_count.saturating_add(batch_file_count);
                 pending_child_count = pending_child_count.saturating_add(child_directories.len());
@@ -955,14 +1389,19 @@ impl ScanJobService {
                 {
                     let chunks = std::mem::take(&mut pending_chunks);
                     let sibling_files = std::mem::take(&mut complete_directory_regular_files);
+                    pending_directory_paths.clear();
                     let Some(commit_result) = self
-                        .commit_pending_manifest_directory_chunks_with_sibling_files(
+                        .commit_pending_manifest_directory_chunks_with_options(
                             context,
                             chunks,
                             &sibling_files,
+                            options,
+                            classification_cache,
+                            &mut result.failed_directories,
                         )
                         .await?
                     else {
+                        in_flight.abort_all();
                         return Ok(None);
                     };
                     accumulate_discovery_commit_result(&mut result, &commit_result);
@@ -979,10 +1418,13 @@ impl ScanJobService {
             let chunks = std::mem::take(&mut pending_chunks);
             let sibling_files = std::mem::take(&mut complete_directory_regular_files);
             let Some(commit_result) = self
-                .commit_pending_manifest_directory_chunks_with_sibling_files(
+                .commit_pending_manifest_directory_chunks_with_options(
                     context,
                     chunks,
                     &sibling_files,
+                    options,
+                    classification_cache,
+                    &mut result.failed_directories,
                 )
                 .await?
             else {
@@ -1000,19 +1442,27 @@ impl ScanJobService {
         chunks: Vec<PendingManifestDirectoryChunk>,
     ) -> Result<Option<ManifestDiscoveryCommitResult>, ScannerError> {
         let empty_sibling_files = HashMap::new();
-        self.commit_pending_manifest_directory_chunks_with_sibling_files(
+        let mut classification_cache = MixedClassificationCache::default();
+        let mut failed_directories = Vec::new();
+        self.commit_pending_manifest_directory_chunks_with_options(
             context,
             chunks,
             &empty_sibling_files,
+            ManifestDiscoveryBatchOptions::default(),
+            &mut classification_cache,
+            &mut failed_directories,
         )
         .await
     }
 
-    async fn commit_pending_manifest_directory_chunks_with_sibling_files(
+    async fn commit_pending_manifest_directory_chunks_with_options(
         &self,
         context: ManifestRootDiscoveryContext<'_>,
         chunks: Vec<PendingManifestDirectoryChunk>,
         complete_directory_regular_files: &HashMap<String, Arc<HashSet<OsString>>>,
+        options: ManifestDiscoveryBatchOptions<'_>,
+        classification_cache: &mut MixedClassificationCache,
+        failed_directories: &mut Vec<(String, ScannerError)>,
     ) -> Result<Option<ManifestDiscoveryCommitResult>, ScannerError> {
         let batches = if !self.database.supports_concurrent_writers() {
             let budget = ManifestDiscoveryTransactionBudget::sqlite(
@@ -1051,6 +1501,9 @@ impl ScanJobService {
                     context,
                     batch,
                     complete_directory_regular_files,
+                    options,
+                    classification_cache,
+                    failed_directories,
                 )
                 .await
             {
@@ -1146,8 +1599,11 @@ impl ScanJobService {
     async fn commit_pending_manifest_directory_chunk_slice(
         &self,
         context: ManifestRootDiscoveryContext<'_>,
-        mut chunks: Vec<PendingManifestDirectoryChunk>,
+        chunks: Vec<PendingManifestDirectoryChunk>,
         complete_directory_regular_files: &HashMap<String, Arc<HashSet<OsString>>>,
+        options: ManifestDiscoveryBatchOptions<'_>,
+        classification_cache: &mut MixedClassificationCache,
+        failed_directories: &mut Vec<(String, ScannerError)>,
     ) -> Result<Option<(ManifestDiscoveryCommitResult, Vec<String>)>, ScannerError> {
         let ManifestRootDiscoveryContext {
             job_id,
@@ -1160,6 +1616,9 @@ impl ScanJobService {
             preparation_concurrency,
             expected_root_identity,
         } = context;
+        if chunks.is_empty() {
+            return Ok(Some((ManifestDiscoveryCommitResult::default(), Vec::new())));
+        }
         let file_paths = chunks
             .iter()
             .flat_map(|chunk| chunk.entries.iter())
@@ -1167,13 +1626,40 @@ impl ScanJobService {
             .map(|entry| entry.relative_path.clone())
             .collect::<Vec<_>>();
         let baseline_started = Instant::now();
-        let baselines = Arc::new(if !skip_baseline_queries && !file_paths.is_empty() {
-            self.database
-                .list_scan_manifest_filesystem_baselines(&root.id, &file_paths)
-                .await?
+        let (baselines, baseline_generations) = if !skip_baseline_queries && !file_paths.is_empty()
+        {
+            if let Some(generation) = options.job_generation {
+                let (baselines, seen_in_generation) = self
+                    .database
+                    .list_scan_manifest_filesystem_baselines_with_generation(
+                        &root.id,
+                        &file_paths,
+                        generation,
+                    )
+                    .await?;
+                let queried_paths = file_paths.iter().cloned().collect::<HashSet<_>>();
+                (
+                    Arc::new(baselines),
+                    Some((
+                        root.id.as_str(),
+                        generation,
+                        queried_paths,
+                        seen_in_generation,
+                    )),
+                )
+            } else {
+                (
+                    Arc::new(
+                        self.database
+                            .list_scan_manifest_filesystem_baselines(&root.id, &file_paths)
+                            .await?,
+                    ),
+                    None,
+                )
+            }
         } else {
-            HashMap::new()
-        });
+            (Arc::new(HashMap::new()), None)
+        };
         record_manifest_scan_stage(
             "baseline_query",
             baseline_started,
@@ -1181,10 +1667,30 @@ impl ScanJobService {
             u64::try_from(file_paths.len()).unwrap_or(u64::MAX),
             0,
         );
+
+        let root_path = PathBuf::from(&root.canonical_path);
+        let commit_root_handle = if stream_files_during_discovery {
+            match open_verified_commit_root_handle(&root_path, cancellation).await {
+                Ok(Some(handle)) => Some(handle),
+                Ok(None) => return Ok(None),
+                Err(error)
+                    if options.isolate_directory_io_errors
+                        && is_isolatable_directory_error(&error) =>
+                {
+                    failed_directories.push((chunks[0].relative_directory.clone(), error));
+                    return Ok(Some((ManifestDiscoveryCommitResult::default(), Vec::new())));
+                }
+                Err(error) => return Err(error),
+            }
+        } else {
+            None
+        };
+
+        let mut kept_chunks = Vec::with_capacity(chunks.len());
         let mut positive_indexes_by_chunk = Vec::with_capacity(chunks.len());
         let mut unchanged_paths_by_chunk = Vec::with_capacity(chunks.len());
         let mut seen_filesystem_entries_by_chunk = Vec::with_capacity(chunks.len());
-        for chunk in &mut chunks {
+        for mut chunk in chunks {
             if cancellation.load(Ordering::Acquire) {
                 return Ok(None);
             }
@@ -1194,7 +1700,7 @@ impl ScanJobService {
             if stream_files_during_discovery {
                 let sibling_regular_files =
                     complete_directory_regular_files.get(&chunk.relative_directory);
-                let Some((positive_indexes, unchanged_paths, seen_filesystem_entries)) = self
+                let prepared = self
                     .prepare_manifest_discovery_positive_indexes(
                         ManifestPositiveIndexPreparationContext {
                             root,
@@ -1207,46 +1713,115 @@ impl ScanJobService {
                             expected_directory_observation: &chunk.directory_observation,
                             entries: &chunk.entries,
                             sibling_regular_files,
+                            root_handle: commit_root_handle.as_ref(),
                             cancellation,
                         },
+                        classification_cache,
                     )
-                    .await?
-                else {
-                    return Ok(None);
-                };
-                positive_indexes_by_chunk.push(positive_indexes);
-                unchanged_paths_by_chunk.push(unchanged_paths);
-                seen_filesystem_entries_by_chunk.push(seen_filesystem_entries);
+                    .await;
+                match prepared {
+                    Ok(Some((positive_indexes, unchanged_paths, seen_filesystem_entries))) => {
+                        kept_chunks.push(chunk);
+                        positive_indexes_by_chunk.push(positive_indexes);
+                        unchanged_paths_by_chunk.push(unchanged_paths);
+                        seen_filesystem_entries_by_chunk.push(seen_filesystem_entries);
+                    }
+                    Ok(None) => return Ok(None),
+                    Err(error)
+                        if options.isolate_directory_io_errors
+                            && is_isolatable_directory_error(&error) =>
+                    {
+                        failed_directories.push((chunk.relative_directory, error));
+                    }
+                    Err(error) => return Err(error),
+                }
             } else {
+                kept_chunks.push(chunk);
                 positive_indexes_by_chunk.push(Vec::new());
                 unchanged_paths_by_chunk.push(Vec::new());
                 seen_filesystem_entries_by_chunk.push(Vec::new());
             }
         }
-        if stream_files_during_discovery {
-            let observations = chunks
+        if stream_files_during_discovery
+            && let Some(commit_root_handle) = commit_root_handle.as_ref()
+        {
+            let unchanged_indices = kept_chunks
                 .iter()
+                .enumerate()
                 .zip(&positive_indexes_by_chunk)
-                .filter(|(_, positive_indexes)| positive_indexes.is_empty())
-                .map(|(chunk, _)| {
-                    (
-                        chunk.root_observation.clone(),
-                        chunk.directory_observation.clone(),
-                    )
-                })
+                .filter(|((_, _), positive_indexes)| positive_indexes.is_empty())
+                .map(|((index, _), _)| index)
                 .collect::<Vec<_>>();
-            if !observations.is_empty() {
+            if !unchanged_indices.is_empty() {
                 if cancellation.load(Ordering::Acquire) {
                     return Ok(None);
                 }
-                verify_manifest_directory_observations(
-                    PathBuf::from(&root.canonical_path),
-                    observations,
-                )
-                .await?;
+                let observations = unchanged_indices
+                    .iter()
+                    .map(|&index| {
+                        let chunk = &kept_chunks[index];
+                        (
+                            chunk.root_observation.clone(),
+                            chunk.directory_observation.clone(),
+                        )
+                    })
+                    .collect::<Vec<_>>();
+                if options.isolate_directory_io_errors {
+                    let outcomes = verify_manifest_directory_observations_per_directory_with_root(
+                        Arc::clone(commit_root_handle),
+                        observations,
+                    )
+                    .await?;
+                    let mut dropped = vec![false; kept_chunks.len()];
+                    for (chunk_index, outcome) in unchanged_indices.into_iter().zip(outcomes) {
+                        if let Err(error) = outcome {
+                            if is_isolatable_directory_error(&error) {
+                                dropped[chunk_index] = true;
+                                failed_directories.push((
+                                    kept_chunks[chunk_index].relative_directory.clone(),
+                                    error,
+                                ));
+                            } else {
+                                return Err(error);
+                            }
+                        }
+                    }
+                    if dropped.iter().any(|&is_dropped| is_dropped) {
+                        let mut filtered_chunks = Vec::with_capacity(kept_chunks.len());
+                        let mut filtered_positives = Vec::with_capacity(kept_chunks.len());
+                        let mut filtered_unchanged = Vec::with_capacity(kept_chunks.len());
+                        let mut filtered_seen = Vec::with_capacity(kept_chunks.len());
+                        for (((chunk, positives), unchanged), seen) in kept_chunks
+                            .into_iter()
+                            .zip(positive_indexes_by_chunk)
+                            .zip(unchanged_paths_by_chunk)
+                            .zip(seen_filesystem_entries_by_chunk)
+                            .enumerate()
+                            .filter_map(|(index, item)| (!dropped[index]).then_some(item))
+                        {
+                            filtered_chunks.push(chunk);
+                            filtered_positives.push(positives);
+                            filtered_unchanged.push(unchanged);
+                            filtered_seen.push(seen);
+                        }
+                        kept_chunks = filtered_chunks;
+                        positive_indexes_by_chunk = filtered_positives;
+                        unchanged_paths_by_chunk = filtered_unchanged;
+                        seen_filesystem_entries_by_chunk = filtered_seen;
+                    }
+                } else {
+                    verify_manifest_directory_observations_with_root(
+                        Arc::clone(commit_root_handle),
+                        observations,
+                    )
+                    .await?;
+                }
             }
         }
-        let stored_chunks = chunks
+        if kept_chunks.is_empty() {
+            return Ok(Some((ManifestDiscoveryCommitResult::default(), Vec::new())));
+        }
+        let stored_chunks = kept_chunks
             .iter()
             .zip(&positive_indexes_by_chunk)
             .zip(&unchanged_paths_by_chunk)
@@ -1280,7 +1855,10 @@ impl ScanJobService {
         let transaction_started = Instant::now();
         let commit_result = self
             .database
-            .commit_scan_manifest_discovery_chunks(&stored_chunks)
+            .commit_scan_manifest_discovery_chunks_with_baseline_generations(
+                &stored_chunks,
+                baseline_generations,
+            )
             .await;
         if has_positive_indexes
             && tracing::enabled!(target: "lux::scan_performance", tracing::Level::DEBUG)
@@ -1385,6 +1963,7 @@ impl ScanJobService {
         Ok(movie_identity_reassigned)
     }
 
+    #[cfg(test)]
     pub(in crate::application::scanner) async fn commit_scan_manifest_discovery_chunk(
         &self,
         chunk: &NewScanManifestDiscoveryChunk<'_>,
@@ -1393,6 +1972,29 @@ impl ScanJobService {
         root_path: PathBuf,
         root_observation: NewScanManifestEntry,
         directory_observation: NewScanManifestEntry,
+    ) -> Result<Option<ManifestDiscoveryCommitResult>, ScannerError> {
+        self.commit_scan_manifest_discovery_chunk_with_baseline_generations(
+            chunk,
+            cancellation,
+            stream_files_during_discovery,
+            root_path,
+            root_observation,
+            directory_observation,
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn commit_scan_manifest_discovery_chunk_with_baseline_generations(
+        &self,
+        chunk: &NewScanManifestDiscoveryChunk<'_>,
+        cancellation: &AtomicBool,
+        stream_files_during_discovery: bool,
+        root_path: PathBuf,
+        root_observation: NewScanManifestEntry,
+        directory_observation: NewScanManifestEntry,
+        baseline_generations: Option<(&str, &str, HashSet<String>, HashSet<String>)>,
     ) -> Result<Option<ManifestDiscoveryCommitResult>, ScannerError> {
         if stream_files_during_discovery && chunk.positive_indexes.is_empty() {
             verify_manifest_directory_observation(
@@ -1409,7 +2011,10 @@ impl ScanJobService {
         let transaction_started = Instant::now();
         let commit_result = self
             .database
-            .commit_scan_manifest_discovery_chunks(std::slice::from_ref(chunk))
+            .commit_scan_manifest_discovery_chunks_with_baseline_generations(
+                std::slice::from_ref(chunk),
+                baseline_generations,
+            )
             .await;
         if has_positive_indexes
             && tracing::enabled!(target: "lux::scan_performance", tracing::Level::DEBUG)
@@ -1517,9 +2122,11 @@ impl ScanJobService {
             .await?;
         let mut discovered_count = job.total_count;
         let mut created_items = 0_usize;
+        let mut classification_cache = self.take_lite_manifest_classification_cache(manifest_id);
 
         for (root_id, (has_filesystem_entries, relative_directories)) in directories_by_root {
             if cancellation.load(Ordering::Acquire) {
+                self.restore_lite_manifest_classification_cache(manifest_id, classification_cache);
                 return self.cancel_running_job(&job.id).await;
             }
             // A root that hit an unreadable directory stays conservative for this pass: missing
@@ -1548,45 +2155,30 @@ impl ScanJobService {
                 preparation_concurrency,
                 expected_root_identity,
             };
-            for relative_directory in &relative_directories {
-                if cancellation.load(Ordering::Acquire) {
-                    return self.cancel_running_job(&job.id).await;
-                }
-                let discovery = self
-                    .discover_scan_manifest_directory_group_batches(
-                        context,
-                        std::slice::from_ref(relative_directory),
-                    )
-                    .await;
-                match discovery {
-                    Ok(Some(discovered)) => {
-                        discovered_count = discovered_count.saturating_add(
-                            i64::try_from(discovered.observed_file_count).unwrap_or(i64::MAX),
-                        );
-                        created_items = created_items.saturating_add(discovered.created_items);
-                        self.push_lite_manifest_directories(
-                            manifest_id,
-                            &root_id,
-                            has_filesystem_entries,
-                            discovered.child_directories,
-                        );
-                        if !root.is_available && !root_failed {
-                            self.database
-                                .update_library_root_availability(&root.id, true)
-                                .await?;
-                        }
-                    }
-                    Ok(None) => return self.cancel_running_job(&job.id).await,
-                    Err(_error)
-                        if self
-                            .cancellation_requested(&job.id, false, cancellation)
-                            .await? =>
-                    {
-                        return self.cancel_running_job(&job.id).await;
-                    }
-                    Err(
-                        error @ (ScannerError::Io { .. } | ScannerError::RootIdentityChanged(_)),
-                    ) => {
+            let discovery = self
+                .discover_scan_manifest_directory_group_batches_with_options(
+                    context,
+                    &relative_directories,
+                    ManifestDiscoveryBatchOptions {
+                        isolate_directory_io_errors: true,
+                        job_generation: Some(job.generation.as_str()),
+                    },
+                    &mut classification_cache,
+                )
+                .await;
+            match discovery {
+                Ok(Some(discovered)) => {
+                    discovered_count = discovered_count.saturating_add(
+                        i64::try_from(discovered.observed_file_count).unwrap_or(i64::MAX),
+                    );
+                    created_items = created_items.saturating_add(discovered.created_items);
+                    self.push_lite_manifest_directories(
+                        manifest_id,
+                        &root_id,
+                        has_filesystem_entries,
+                        discovered.child_directories,
+                    );
+                    for (relative_directory, error) in discovered.failed_directories {
                         root_failed = true;
                         tracing::warn!(
                             root_id = %root.id,
@@ -1608,13 +2200,39 @@ impl ScanJobService {
                             &details,
                         )
                         .await;
-                        continue;
                     }
-                    Err(error) => {
-                        return self
-                            .fail_reconciliation_job(job, error, &[], job.processed_count)
-                            .await;
+                    if !root.is_available && !root_failed {
+                        self.database
+                            .update_library_root_availability(&root.id, true)
+                            .await?;
                     }
+                }
+                Ok(None) => {
+                    self.restore_lite_manifest_classification_cache(
+                        manifest_id,
+                        classification_cache,
+                    );
+                    return self.cancel_running_job(&job.id).await;
+                }
+                Err(_error)
+                    if self
+                        .cancellation_requested(&job.id, false, cancellation)
+                        .await? =>
+                {
+                    self.restore_lite_manifest_classification_cache(
+                        manifest_id,
+                        classification_cache,
+                    );
+                    return self.cancel_running_job(&job.id).await;
+                }
+                Err(error) => {
+                    self.restore_lite_manifest_classification_cache(
+                        manifest_id,
+                        classification_cache,
+                    );
+                    return self
+                        .fail_reconciliation_job(job, error, &[], job.processed_count)
+                        .await;
                 }
             }
             if root_failed {
@@ -1629,6 +2247,7 @@ impl ScanJobService {
                 self.remove_lite_manifest_root(manifest_id, &root_id);
             }
         }
+        self.restore_lite_manifest_classification_cache(manifest_id, classification_cache);
 
         if self
             .cancellation_requested(&job.id, false, cancellation)
@@ -1733,6 +2352,7 @@ impl ScanJobService {
         let roots_by_id = self.database.list_library_roots_by_ids(&root_ids).await?;
         let mut discovered_count = job.total_count;
         let mut created_items = 0_usize;
+        let mut classification_cache = MixedClassificationCache::default();
         for (root_id, relative_directories) in directories_by_root {
             if cancellation.load(Ordering::Acquire) {
                 return self.cancel_running_job(&job.id).await;
@@ -1763,15 +2383,22 @@ impl ScanJobService {
                 expected_root_identity,
             };
             let discovered = if relative_directories.len() == 1 {
-                self.discover_scan_manifest_directory_batches(
+                self.discover_scan_manifest_directory_batches_with_options(
                     discovery_context,
                     &relative_directories[0],
+                    Some(job.generation.as_str()),
+                    &mut classification_cache,
                 )
                 .await
             } else {
-                self.discover_scan_manifest_directory_group_batches(
+                self.discover_scan_manifest_directory_group_batches_with_options(
                     discovery_context,
                     &relative_directories,
+                    ManifestDiscoveryBatchOptions {
+                        isolate_directory_io_errors: false,
+                        job_generation: Some(job.generation.as_str()),
+                    },
+                    &mut classification_cache,
                 )
                 .await
             };
@@ -1902,5 +2529,102 @@ impl ScanJobService {
             created_items: 0,
             completed: false,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        application::libraries::LibraryService, config::Config, library::LibraryKind,
+        storage::Database,
+    };
+
+    #[test]
+    fn directory_read_concurrency_stays_bounded_for_single_and_multi_directory_groups() {
+        assert_eq!(manifest_directory_read_concurrency(1, 0), 1);
+        assert_eq!(manifest_directory_read_concurrency(8, 1), 1);
+        assert_eq!(manifest_directory_read_concurrency(1, 2), 2);
+        assert_eq!(manifest_directory_read_concurrency(1, 16), 4);
+        assert_eq!(manifest_directory_read_concurrency(6, 16), 6);
+        assert_eq!(manifest_directory_read_concurrency(32, 80), 8);
+    }
+
+    #[tokio::test]
+    async fn lite_batched_discovery_commits_multiple_directories_and_hoists_mixed_cache()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let temp_dir = tempfile::tempdir()?;
+        let database = Database::connect(&Config {
+            http_addr: "127.0.0.1:8097".parse()?,
+            config_dir: temp_dir.path().join("config"),
+        })
+        .await?;
+        let libraries = LibraryService::new(database.clone());
+        let library = libraries
+            .create_library("Lite Mixed Batch", LibraryKind::Mixed, false)
+            .await?;
+        let root = temp_dir.path().join("Mixed");
+        let show = root.join("Epic Show");
+        tokio::fs::create_dir_all(&show).await?;
+        tokio::fs::write(show.join("tvshow.nfo"), b"<tvshow />").await?;
+        for season in 1..=6 {
+            let season_dir = show.join(format!("Season {season:02}"));
+            tokio::fs::create_dir_all(&season_dir).await?;
+            tokio::fs::write(
+                season_dir.join(format!("Epic.Show.S{season:02}E01.mkv")),
+                b"episode",
+            )
+            .await?;
+            tokio::fs::write(
+                season_dir.join(format!("Special.Clip.{season:02}.mkv")),
+                b"clip",
+            )
+            .await?;
+        }
+        libraries
+            .add_root(library.id, root.to_str().ok_or("non-utf8 root")?)
+            .await?;
+
+        let jobs = ScanJobService::new(database.clone());
+        let job = jobs.create_movie_scan_job(library.id).await?;
+        let manifest = database
+            .get_scan_manifest_by_job(&job.id)
+            .await?
+            .ok_or("manifest was not created")?;
+        // Walk the root, then the show directory, then 4 of the 6 seasons in one LITE batch.
+        jobs.run_batch(&job.id, 100).await?;
+        jobs.run_batch(&job.id, 100).await?;
+        jobs.run_batch(&job.id, 4).await?;
+
+        let cached_tvshow_probes = jobs
+            .lite_manifest_discovery
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&manifest.id)
+            .map(|session| session.classification_cache.nfo_roots.len())
+            .unwrap_or(0);
+        assert_eq!(
+            cached_tvshow_probes, 1,
+            "hoisted classification cache must probe tvshow.nfo exactly once across seasons"
+        );
+        jobs.run_to_completion(&job.id, 100, None).await?;
+
+        let episodes: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM media_items WHERE library_id = ? AND item_type = 'EPISODE'",
+        )
+        .bind(library.id.to_string())
+        .fetch_one(database.pool())
+        .await?;
+        assert_eq!(episodes, 6);
+        let unresolved: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM media_items WHERE library_id = ? AND item_type = 'UNRESOLVED'",
+        )
+        .bind(library.id.to_string())
+        .fetch_one(database.pool())
+        .await?;
+        assert_eq!(unresolved, 6);
+
+        database.close().await;
+        Ok(())
     }
 }

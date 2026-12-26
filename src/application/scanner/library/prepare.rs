@@ -453,6 +453,29 @@ impl LibraryScanner {
         .await
     }
 
+    pub(in crate::application::scanner) async fn scan_movie_file_with_cache(
+        &self,
+        library_id_text: &str,
+        root: &StoredLibraryRoot,
+        root_path: &Path,
+        path: &Path,
+        generation: &str,
+        regular_files_cache: &DirectoryRegularFilesCache,
+    ) -> Result<ScanReport, ScannerError> {
+        let inferred_suffix = regular_files_cache
+            .infer_sibling_movie_variant_suffix(path)
+            .await;
+        self.scan_movie_file_with_inferred_suffix(
+            library_id_text,
+            root,
+            root_path,
+            path,
+            generation,
+            inferred_suffix.as_deref(),
+        )
+        .await
+    }
+
     pub(in crate::application::scanner) async fn scan_movie_file_with_inferred_suffix(
         &self,
         library_id_text: &str,

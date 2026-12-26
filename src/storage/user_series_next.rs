@@ -221,37 +221,35 @@ macro_rules! rebuild_candidates_cte_sql {
     };
 }
 
-const REBUILD_USER_SERIES_NEXT_UPSERT_SQL: &str = concat!(
+const REBUILD_USER_SERIES_NEXT_CANDIDATES_SQL: &str = concat!(
     rebuild_candidates_cte_sql!(),
     "
-             INSERT INTO user_series_next (
-                 user_id, series_id, next_item_id, position_ticks, played, last_played_at,
-                 updated_at
-             )
-             SELECT user_id, series_id, id, position_ticks, 0, last_played_at, unixepoch()
+             SELECT user_id, series_id, id AS next_item_id, position_ticks, last_played_at
              FROM resume
-             WHERE resume_rank = 1
-             ON CONFLICT(user_id, series_id) DO UPDATE SET
-                 next_item_id = excluded.next_item_id,
-                 position_ticks = excluded.position_ticks,
-                 played = excluded.played,
-                 last_played_at = excluded.last_played_at,
-                 updated_at = unixepoch()
-             WHERE ",
-    pointer_changed_predicate_literal!()
+             WHERE resume_rank = 1"
 );
 
-const REBUILD_USER_SERIES_NEXT_DELETE_SQL: &str = concat!(
-    rebuild_candidates_cte_sql!(),
-    "
-             DELETE FROM user_series_next
-             WHERE NOT EXISTS (
-                 SELECT 1 FROM resume
-                 WHERE resume.resume_rank = 1
-                   AND resume.user_id = user_series_next.user_id
-                   AND resume.series_id = user_series_next.series_id
-             )"
-);
+const REBUILD_USER_SERIES_NEXT_UPSERT_CHUNK_SIZE: usize = 150;
+const REBUILD_USER_SERIES_NEXT_DELETE_CHUNK_SIZE: usize = 400;
+
+#[derive(Debug, sqlx::FromRow)]
+struct RebuildUserSeriesNextCandidateRow {
+    user_id: String,
+    series_id: String,
+    next_item_id: String,
+    position_ticks: i64,
+    last_played_at: Option<i64>,
+}
+
+#[derive(Debug, sqlx::FromRow)]
+struct ExistingUserSeriesNextRow {
+    user_id: String,
+    series_id: String,
+    next_item_id: String,
+    position_ticks: i64,
+    played: i64,
+    last_played_at: Option<i64>,
+}
 
 const WRITE_USER_SERIES_NEXT_CANDIDATE_SQL: &str = concat!(
     "WITH in_progress AS (
@@ -602,22 +600,114 @@ impl Database {
     /// is the highest episode number in that set, so the derived list returns the same item as the
     /// legacy aggregation.
     ///
-    /// Both writes share one transaction and one candidate set: the UPSERT keeps a pointer row in
-    /// place unless its value changed, and only the series without a candidate row lose theirs, so
-    /// a rebuild never leaves the table empty while a next episode exists.
+    /// Evaluates the candidate CTE exactly once inside one write transaction, diffs against the
+    /// current `user_series_next` table, upserts only new or changed pointers, and deletes only
+    /// stale pointers. Unchanged pointers are never touched (preserving `rowid` and `updated_at`).
     pub(crate) async fn rebuild_user_series_next(&self) -> Result<u64, StorageError> {
-        let mut transaction = self.pool.begin().await.map_err(self.sqlx_err())?;
-        let written = self
-            .query(REBUILD_USER_SERIES_NEXT_UPSERT_SQL)
-            .execute(&mut *transaction)
-            .await
-            .map_err(self.sqlx_err())?
-            .rows_affected();
-        // Only the series that the candidate set no longer covers lose their pointer.
-        self.query(REBUILD_USER_SERIES_NEXT_DELETE_SQL)
-            .execute(&mut *transaction)
+        let mut transaction = self.begin_immediate_write_transaction().await?;
+        let candidates: Vec<RebuildUserSeriesNextCandidateRow> = self
+            .query_as(REBUILD_USER_SERIES_NEXT_CANDIDATES_SQL)
+            .fetch_all(&mut *transaction)
             .await
             .map_err(self.sqlx_err())?;
+        let existing_rows: Vec<ExistingUserSeriesNextRow> = self
+            .query_as(
+                "SELECT user_id, series_id, next_item_id, position_ticks, played, last_played_at
+                 FROM user_series_next",
+            )
+            .fetch_all(&mut *transaction)
+            .await
+            .map_err(self.sqlx_err())?;
+
+        type ExistingSeriesNextState = (String, i64, i64, Option<i64>);
+        let mut existing_by_key: HashMap<(String, String), ExistingSeriesNextState> =
+            HashMap::with_capacity(existing_rows.len());
+        for row in existing_rows {
+            existing_by_key.insert(
+                (row.user_id, row.series_id),
+                (
+                    row.next_item_id,
+                    row.position_ticks,
+                    row.played,
+                    row.last_played_at,
+                ),
+            );
+        }
+
+        let mut to_upsert: Vec<&RebuildUserSeriesNextCandidateRow> = Vec::new();
+        for candidate in &candidates {
+            let key = (candidate.user_id.clone(), candidate.series_id.clone());
+            match existing_by_key.remove(&key) {
+                Some((next_item_id, position_ticks, played, last_played_at))
+                    if next_item_id == candidate.next_item_id
+                        && position_ticks == candidate.position_ticks
+                        && played == 0
+                        && last_played_at == candidate.last_played_at => {}
+                _ => to_upsert.push(candidate),
+            }
+        }
+        let to_delete: Vec<(String, String)> = existing_by_key.into_keys().collect();
+
+        let mut written: u64 = 0;
+        for chunk in to_upsert.chunks(REBUILD_USER_SERIES_NEXT_UPSERT_CHUNK_SIZE) {
+            let values = std::iter::repeat_n("(?, ?, ?, ?, 0, ?, unixepoch())", chunk.len())
+                .collect::<Vec<_>>()
+                .join(", ");
+            let sql = format!(
+                "INSERT INTO user_series_next (
+                     user_id, series_id, next_item_id, position_ticks, played, last_played_at,
+                     updated_at
+                 ) VALUES {values}
+                 ON CONFLICT(user_id, series_id) DO UPDATE SET
+                     next_item_id = excluded.next_item_id,
+                     position_ticks = excluded.position_ticks,
+                     played = excluded.played,
+                     last_played_at = excluded.last_played_at,
+                     updated_at = unixepoch()
+                 WHERE {}",
+                pointer_changed_predicate_literal!()
+            );
+            let mut query = self.query_dynamic(sqlx::AssertSqlSafe(sql));
+            for row in chunk {
+                query = query
+                    .bind(&row.user_id)
+                    .bind(&row.series_id)
+                    .bind(&row.next_item_id)
+                    .bind(row.position_ticks)
+                    .bind(row.last_played_at);
+            }
+            written = written.saturating_add(
+                query
+                    .execute(&mut *transaction)
+                    .await
+                    .map_err(self.sqlx_err())?
+                    .rows_affected(),
+            );
+        }
+
+        for chunk in to_delete.chunks(REBUILD_USER_SERIES_NEXT_DELETE_CHUNK_SIZE) {
+            let values = std::iter::repeat_n("(CAST(? AS TEXT), CAST(? AS TEXT))", chunk.len())
+                .collect::<Vec<_>>()
+                .join(", ");
+            let sql = format!(
+                "WITH stale(user_id, series_id) AS (VALUES {values})
+                 DELETE FROM user_series_next
+                 WHERE EXISTS (
+                     SELECT 1 FROM stale
+                     WHERE stale.user_id = user_series_next.user_id
+                       AND stale.series_id = user_series_next.series_id
+                 )"
+            );
+            let mut query = self.query_dynamic(sqlx::AssertSqlSafe(sql));
+            for (user_id, series_id) in chunk {
+                query = query.bind(user_id).bind(series_id);
+            }
+            query
+                .execute(&mut *transaction)
+                .await
+                .map_err(self.sqlx_err())?;
+        }
+
         transaction.commit().await.map_err(self.sqlx_err())?;
         Ok(written)
     }
@@ -917,6 +1007,98 @@ mod tests {
         assert_eq!(oob_total, 3);
         assert_eq!(database.query_count(), 2);
 
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn rebuild_user_series_next_uses_single_pass_cte_and_diffs_writes()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (_temp, database) = crate::storage::test_database().await?;
+        database
+            .query("INSERT INTO libraries (id, name, kind) VALUES ('sp-lib', 'Shows', 'SERIES')")
+            .execute(database.pool())
+            .await?;
+        database
+            .query(
+                "INSERT INTO users (id, username_normalized, display_name, password_hash)
+                 VALUES ('sp-user', 'spuser', 'SP User', 'hash')",
+            )
+            .execute(database.pool())
+            .await?;
+        database
+            .query(
+                "INSERT INTO media_items (
+                     id, library_id, item_type, parent_id, series_id,
+                     season_number, episode_number, title, sort_title,
+                     runtime_ticks, identification_status, has_available_source
+                 ) VALUES
+                     ('sp-series-a', 'sp-lib', 'SERIES', NULL, NULL, NULL, NULL,
+                      'Show A', 'show a', NULL, 'LOCAL_CONFIRMED', 0),
+                     ('sp-a-e1', 'sp-lib', 'EPISODE', 'sp-series-a', 'sp-series-a', 1, 1,
+                      'A E1', 'a e1', 10000000000, 'LOCAL_CONFIRMED', 1),
+                     ('sp-a-e2', 'sp-lib', 'EPISODE', 'sp-series-a', 'sp-series-a', 1, 2,
+                      'A E2', 'a e2', 10000000000, 'LOCAL_CONFIRMED', 1),
+                     ('sp-series-b', 'sp-lib', 'SERIES', NULL, NULL, NULL, NULL,
+                      'Show B', 'show b', NULL, 'LOCAL_CONFIRMED', 0),
+                     ('sp-b-e1', 'sp-lib', 'EPISODE', 'sp-series-b', 'sp-series-b', 1, 1,
+                      'B E1', 'b e1', 10000000000, 'LOCAL_CONFIRMED', 1),
+                     ('sp-b-e2', 'sp-lib', 'EPISODE', 'sp-series-b', 'sp-series-b', 1, 2,
+                      'B E2', 'b e2', 10000000000, 'LOCAL_CONFIRMED', 1)",
+            )
+            .execute(database.pool())
+            .await?;
+        database
+            .query(
+                "INSERT INTO user_item_state (
+                     user_id, item_id, is_played, play_count, position_ticks, last_played_at
+                 ) VALUES
+                     ('sp-user', 'sp-a-e1', 1, 1, 0, 100),
+                     ('sp-user', 'sp-b-e1', 1, 1, 0, 200)",
+            )
+            .execute(database.pool())
+            .await?;
+
+        // Initial rebuild: 1 CTE read + 1 existing read + 1 batch INSERT = 3 queries.
+        database.reset_query_count();
+        assert_eq!(database.rebuild_user_series_next().await?, 2);
+        assert_eq!(database.query_count(), 3);
+
+        // Stamp series B's updated_at to verify untouched rows are not rewritten.
+        sqlx::query(
+            "UPDATE user_series_next SET updated_at = 777
+             WHERE user_id = 'sp-user' AND series_id = 'sp-series-b'",
+        )
+        .execute(database.pool())
+        .await?;
+
+        // No-op rebuild: 1 CTE read + 1 existing read + 0 writes = 2 queries.
+        database.reset_query_count();
+        assert_eq!(database.rebuild_user_series_next().await?, 0);
+        assert_eq!(database.query_count(), 2);
+
+        // Finish series A (should delete A) and start progress on B E2 (should update B).
+        database
+            .query(
+                "INSERT INTO user_item_state (
+                     user_id, item_id, is_played, play_count, position_ticks, last_played_at
+                 ) VALUES
+                     ('sp-user', 'sp-a-e2', 1, 1, 0, 300),
+                     ('sp-user', 'sp-b-e2', 0, 0, 2500000000, 400)",
+            )
+            .execute(database.pool())
+            .await?;
+
+        // Mixed update + delete: 1 CTE + 1 existing + 1 upsert + 1 stale delete = 4 queries.
+        database.reset_query_count();
+        assert_eq!(database.rebuild_user_series_next().await?, 1);
+        assert_eq!(database.query_count(), 4);
+
+        let rows = database.list_user_series_next("sp-user", 0, 10).await?;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].series_id, "sp-series-b");
+        assert_eq!(rows[0].next_item_id, "sp-b-e2");
+        assert_eq!(rows[0].position_ticks, 2_500_000_000);
+        assert_ne!(rows[0].updated_at, 777);
         Ok(())
     }
 }

@@ -119,6 +119,9 @@ pub(super) fn prepare_manifest_filename_with_variant_suffix(
     }
 }
 
+const MAX_NFO_ROOT_PROBE_BYTES: u64 = 4_096;
+const MAX_MIXED_CLASSIFICATION_CACHE_ENTRIES: usize = 8_192;
+
 #[derive(Default)]
 pub(super) struct MixedClassificationCache {
     pub(super) nfo_exists: HashMap<PathBuf, bool>,
@@ -204,6 +207,9 @@ pub(super) async fn cached_nfo_exists(cache: &mut MixedClassificationCache, path
     let exists = fs::metadata(path)
         .await
         .is_ok_and(|metadata| metadata.is_file());
+    if cache.nfo_exists.len() >= MAX_MIXED_CLASSIFICATION_CACHE_ENTRIES {
+        cache.nfo_exists.clear();
+    }
     cache.nfo_exists.insert(path.to_owned(), exists);
     exists
 }
@@ -218,15 +224,33 @@ pub(super) async fn cached_nfo_root_is(
         return *is_expected;
     }
     let is_expected = nfo_root_is(path, expected).await;
+    if cache.nfo_roots.len() >= MAX_MIXED_CLASSIFICATION_CACHE_ENTRIES {
+        cache.nfo_roots.clear();
+    }
     cache.nfo_roots.insert(key, is_expected);
     is_expected
 }
 
 pub(super) async fn nfo_root_is(path: &Path, expected: &str) -> bool {
-    let Ok(bytes) = fs::read(path).await else {
+    let Ok(file) = fs::File::open(path).await else {
         return false;
     };
-    let mut reader = Reader::from_reader(bytes.as_slice());
+    let mut bytes = Vec::with_capacity(usize::try_from(MAX_NFO_ROOT_PROBE_BYTES).unwrap_or(4_096));
+    if file
+        .take(MAX_NFO_ROOT_PROBE_BYTES)
+        .read_to_end(&mut bytes)
+        .await
+        .is_err()
+    {
+        return false;
+    }
+    nfo_root_prefix_is(&bytes, expected)
+}
+
+fn nfo_root_prefix_is(bytes: &[u8], expected: &str) -> bool {
+    let text = String::from_utf8_lossy(bytes);
+    let trimmed = text.trim_start_matches('\u{FEFF}');
+    let mut reader = Reader::from_reader(trimmed.as_bytes());
     let mut buffer = Vec::new();
     loop {
         match reader.read_event_into(&mut buffer) {
@@ -640,6 +664,22 @@ pub(in crate::application::scanner) struct DirectoryRegularFilesCache {
 }
 
 impl DirectoryRegularFilesCache {
+    pub(in crate::application::scanner) async fn insert_directory_regular_files(
+        &self,
+        directory: PathBuf,
+        files: HashSet<OsString>,
+    ) {
+        let cell = {
+            let mut entries = self.entries.lock().await;
+            Arc::clone(
+                entries
+                    .entry(directory)
+                    .or_insert_with(|| Arc::new(tokio::sync::OnceCell::new())),
+            )
+        };
+        let _ = cell.set(Arc::new(files));
+    }
+
     pub(in crate::application::scanner) async fn regular_files_for(
         &self,
         directory: &Path,
@@ -872,6 +912,67 @@ mod tests {
                 &files,
             )
             .as_deref(),
+            Some("C")
+        );
+    }
+
+    #[tokio::test]
+    async fn nfo_root_is_reads_bounded_prefix_with_bom_comments_and_truncated_utf8()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let temp_dir = tempfile::tempdir()?;
+
+        // Large file (> 4 KiB) with UTF-8 BOM, XML declaration, comment, and a multi-byte UTF-8
+        // character straddling byte 4,096 followed by malformed trailing bytes well past 4 KiB.
+        let header = "\u{FEFF}  \n<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!-- header -->\n<TVShow><plot>";
+        let mut large_tvshow = header.as_bytes().to_vec();
+        // Pad so a 3-byte Chinese character ('中' = E4 B8 AD) crosses byte 4,096.
+        while large_tvshow.len() < 4_094 {
+            large_tvshow.push(b'a');
+        }
+        large_tvshow.extend_from_slice("中文中文".as_bytes());
+        large_tvshow.extend_from_slice(&vec![b'x'; 64 * 1024]);
+        let tvshow_nfo = temp_dir.path().join("tvshow.nfo");
+        tokio::fs::write(&tvshow_nfo, &large_tvshow).await?;
+
+        assert!(nfo_root_is(&tvshow_nfo, "tvshow").await);
+        assert!(!nfo_root_is(&tvshow_nfo, "movie").await);
+
+        // Self-closing tag with UTF-8 BOM and leading whitespace.
+        let movie_nfo = temp_dir.path().join("movie.nfo");
+        tokio::fs::write(&movie_nfo, "\u{FEFF}\r\n  <!-- ok -->\n<movie/>").await?;
+        assert!(nfo_root_is(&movie_nfo, "movie").await);
+
+        // Unterminated comment exceeding 4 KiB must return false without reading past 4 KiB.
+        let mut huge_comment = b"<!-- ".to_vec();
+        huge_comment.extend_from_slice(&vec![b'z'; 5_000]);
+        huge_comment.extend_from_slice(b" --><movie />");
+        let bounded_nfo = temp_dir.path().join("bounded.nfo");
+        tokio::fs::write(&bounded_nfo, &huge_comment).await?;
+        assert!(!nfo_root_is(&bounded_nfo, "movie").await);
+
+        // Missing file returns false cleanly.
+        assert!(!nfo_root_is(&temp_dir.path().join("missing.nfo"), "movie").await);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn directory_regular_files_cache_insert_prepopulates_without_reading_disk() {
+        let cache = DirectoryRegularFilesCache::default();
+        let virtual_dir = PathBuf::from("/nonexistent-virtual-dir-for-cache-test");
+        let files = HashSet::from([
+            OsString::from("ADN-610.mkv"),
+            OsString::from("ADN-610-C.mp4"),
+        ]);
+        cache
+            .insert_directory_regular_files(virtual_dir.clone(), files)
+            .await;
+
+        assert_eq!(cache.cached_directory_count().await, 1);
+        assert_eq!(
+            cache
+                .infer_sibling_movie_variant_suffix(&virtual_dir.join("ADN-610-C.mp4"))
+                .await
+                .as_deref(),
             Some("C")
         );
     }

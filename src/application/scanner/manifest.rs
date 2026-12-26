@@ -109,11 +109,13 @@ pub(super) struct ManifestDiscoveryDirectoryResult {
     pub(super) observed_file_count: usize,
     pub(super) created_items: usize,
     pub(super) child_directories: Vec<String>,
+    pub(super) failed_directories: Vec<(String, ScannerError)>,
 }
 
 #[derive(Default)]
 pub(super) struct LiteManifestDiscoverySession {
     pub(super) directories: VecDeque<(String, String, bool)>,
+    pub(super) classification_cache: super::MixedClassificationCache,
 }
 
 pub(super) enum PreparedManifestFile {
@@ -187,6 +189,7 @@ pub(super) struct ManifestPositiveIndexPreparationContext<'a> {
     pub(super) expected_directory_observation: &'a NewScanManifestEntry,
     pub(super) entries: &'a [NewScanManifestEntry],
     pub(super) sibling_regular_files: Option<&'a Arc<HashSet<OsString>>>,
+    pub(super) root_handle: Option<&'a Arc<ManifestRootHandle>>,
     pub(super) cancellation: &'a AtomicBool,
 }
 
@@ -323,6 +326,174 @@ impl PreparedManifestFile {
     target_os = "macos",
     target_os = "ios"
 ))]
+fn is_manifest_tracked_regular_file_name(name: &str) -> bool {
+    let path = Path::new(name);
+    is_supported_movie_file(path) || super::library::is_supported_incremental_sidecar_file(path)
+}
+
+#[cfg(any(
+    target_os = "linux",
+    target_os = "android",
+    target_os = "macos",
+    target_os = "ios"
+))]
+pub(super) struct ManifestRootHandle {
+    pub(super) root_path: PathBuf,
+    pub(super) canonical_root: PathBuf,
+    directory: std::fs::File,
+    pub(super) root_observation: NewScanManifestEntry,
+    pub(super) policy: SymlinkPolicy,
+}
+
+#[cfg(any(
+    target_os = "linux",
+    target_os = "android",
+    target_os = "macos",
+    target_os = "ios"
+))]
+impl ManifestRootHandle {
+    pub(super) fn open(root_path: &Path) -> Result<Self, ScannerError> {
+        Self::open_with_policy(root_path, SymlinkPolicy::current().clone())
+    }
+
+    pub(super) fn open_with_policy(
+        root_path: &Path,
+        policy: SymlinkPolicy,
+    ) -> Result<Self, ScannerError> {
+        if !root_path.is_absolute() {
+            return Err(ScannerError::InvalidRelativePath(
+                root_path.to_string_lossy().into_owned(),
+            ));
+        }
+        let mut directory = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open("/")
+            .map_err(|source| ScannerError::Io {
+                path: PathBuf::from("/"),
+                source,
+            })?;
+
+        for component in root_path.components() {
+            let Component::Normal(name) = component else {
+                if matches!(component, Component::RootDir) {
+                    continue;
+                }
+                return Err(ScannerError::InvalidRelativePath(
+                    root_path.to_string_lossy().into_owned(),
+                ));
+            };
+            directory =
+                open_manifest_directory_component(directory.as_raw_fd(), name, root_path, "")?;
+        }
+
+        let root_metadata = directory.metadata().map_err(|source| ScannerError::Io {
+            path: root_path.to_owned(),
+            source,
+        })?;
+        let root_observation =
+            manifest_entry_observation(String::new(), "DIRECTORY", &root_metadata, root_path)?;
+        let canonical_root =
+            std::fs::canonicalize(root_path).unwrap_or_else(|_| root_path.to_owned());
+
+        Ok(Self {
+            root_path: root_path.to_owned(),
+            canonical_root,
+            directory,
+            root_observation,
+            policy,
+        })
+    }
+
+    pub(super) fn open_directory(
+        &self,
+        relative_directory: &str,
+    ) -> Result<(std::fs::File, NewScanManifestEntry), ScannerError> {
+        let display_path = self.root_path.join(relative_directory);
+        if relative_directory.is_empty() {
+            // SAFETY: `self.directory` owns a valid directory descriptor and fcntl does not
+            // take ownership of it.
+            let dup_fd =
+                unsafe { libc::fcntl(self.directory.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 0) };
+            if dup_fd < 0 {
+                return Err(ScannerError::Io {
+                    path: display_path,
+                    source: std::io::Error::last_os_error(),
+                });
+            }
+            // SAFETY: `dup_fd` is newly duplicated and ownership transfers to `File`.
+            let directory = unsafe { std::fs::File::from_raw_fd(dup_fd) };
+            return Ok((directory, self.root_observation.clone()));
+        }
+
+        let at_root = !relative_directory.contains('/');
+        let mut current: Option<std::fs::File> = None;
+        for component in Path::new(relative_directory).components() {
+            let Component::Normal(name) = component else {
+                return Err(ScannerError::InvalidRelativePath(
+                    relative_directory.to_owned(),
+                ));
+            };
+            let parent_fd = current
+                .as_ref()
+                .map_or_else(|| self.directory.as_raw_fd(), AsRawFd::as_raw_fd);
+            match open_manifest_directory_component(
+                parent_fd,
+                name,
+                &display_path,
+                relative_directory,
+            ) {
+                Ok(next) => current = Some(next),
+                // A linked directory cannot be opened component by component: Linux
+                // reports ELOOP, macOS reports ENOTDIR for O_DIRECTORY. Fall back to
+                // the canonical target, which the policy must already allow.
+                Err(error)
+                    if self.policy.follows_directory_at(at_root)
+                        && manifest_error_is_link_redirect(&error) =>
+                {
+                    match open_allowed_linked_directory_with_canonical_root(
+                        &self.canonical_root,
+                        &display_path,
+                        &self.policy,
+                    ) {
+                        Some(linked) => {
+                            current = Some(linked);
+                            break;
+                        }
+                        // Keep the original error class: a link that is not allowed
+                        // must look like an absent directory, not a fatal scan error.
+                        None => return Err(error),
+                    }
+                }
+                Err(error) => return Err(error),
+            }
+        }
+
+        let Some(directory) = current else {
+            return Err(ScannerError::InvalidRelativePath(
+                relative_directory.to_owned(),
+            ));
+        };
+        let metadata = directory.metadata().map_err(|source| ScannerError::Io {
+            path: display_path.clone(),
+            source,
+        })?;
+        let directory_observation = manifest_entry_observation(
+            relative_directory.to_owned(),
+            "DIRECTORY",
+            &metadata,
+            &display_path,
+        )?;
+        Ok((directory, directory_observation))
+    }
+}
+
+#[cfg(any(
+    target_os = "linux",
+    target_os = "android",
+    target_os = "macos",
+    target_os = "ios"
+))]
 pub(super) struct ManifestDirectoryReader {
     pub(super) root_path: PathBuf,
     pub(super) relative_directory: String,
@@ -364,14 +535,19 @@ fn manifest_error_is_link_redirect(error: &ScannerError) -> bool {
 }
 
 /// Open a linked directory through its canonical target when the policy allows it.
-fn open_allowed_linked_directory(
-    root_path: &Path,
+#[cfg(any(
+    target_os = "linux",
+    target_os = "android",
+    target_os = "macos",
+    target_os = "ios"
+))]
+fn open_allowed_linked_directory_with_canonical_root(
+    canonical_root: &Path,
     display_path: &Path,
     policy: &SymlinkPolicy,
 ) -> Option<std::fs::File> {
-    let canonical_root = std::fs::canonicalize(root_path).unwrap_or_else(|_| root_path.to_owned());
     let canonical_target = std::fs::canonicalize(display_path).ok()?;
-    if !policy.allows_target(&canonical_root, &canonical_target) {
+    if !policy.allows_target(canonical_root, &canonical_target) {
         tracing::warn!(
             path = %display_path.display(),
             target = %canonical_target.display(),
@@ -386,96 +562,24 @@ fn open_allowed_linked_directory(
         .ok()
 }
 
+#[cfg(any(
+    target_os = "linux",
+    target_os = "android",
+    target_os = "macos",
+    target_os = "ios"
+))]
 pub(super) fn open_manifest_directory_identity(
     root_path: &Path,
     relative_directory: &str,
     policy: &SymlinkPolicy,
 ) -> Result<(std::fs::File, NewScanManifestEntry, NewScanManifestEntry), ScannerError> {
-    if !root_path.is_absolute() {
-        return Err(ScannerError::InvalidRelativePath(
-            root_path.to_string_lossy().into_owned(),
-        ));
-    }
-    let display_path = root_path.join(relative_directory);
-    let mut directory = std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
-        .open("/")
-        .map_err(|source| ScannerError::Io {
-            path: PathBuf::from("/"),
-            source,
-        })?;
-
-    for component in root_path.components() {
-        let Component::Normal(name) = component else {
-            if matches!(component, Component::RootDir) {
-                continue;
-            }
-            return Err(ScannerError::InvalidRelativePath(
-                relative_directory.to_owned(),
-            ));
-        };
-        directory = open_manifest_directory_component(
-            directory.as_raw_fd(),
-            name,
-            &display_path,
-            relative_directory,
-        )?;
-    }
-
-    let root_metadata = directory.metadata().map_err(|source| ScannerError::Io {
-        path: root_path.to_owned(),
-        source,
-    })?;
-    let root_observation =
-        manifest_entry_observation(String::new(), "DIRECTORY", &root_metadata, root_path)?;
-
-    let at_root = !relative_directory.contains('/');
-    for component in Path::new(relative_directory).components() {
-        let Component::Normal(name) = component else {
-            return Err(ScannerError::InvalidRelativePath(
-                relative_directory.to_owned(),
-            ));
-        };
-        match open_manifest_directory_component(
-            directory.as_raw_fd(),
-            name,
-            &display_path,
-            relative_directory,
-        ) {
-            Ok(next) => directory = next,
-            // A linked directory cannot be opened component by component: Linux
-            // reports ELOOP, macOS reports ENOTDIR for O_DIRECTORY. Fall back to
-            // the canonical target, which the policy must already allow.
-            Err(error)
-                if policy.follows_directory_at(at_root)
-                    && manifest_error_is_link_redirect(&error) =>
-            {
-                match open_allowed_linked_directory(root_path, &display_path, policy) {
-                    Some(linked) => {
-                        directory = linked;
-                        break;
-                    }
-                    // Keep the original error class: a link that is not allowed
-                    // must look like an absent directory, not a fatal scan error.
-                    None => return Err(error),
-                }
-            }
-            Err(error) => return Err(error),
-        }
-    }
-
-    let metadata = directory.metadata().map_err(|source| ScannerError::Io {
-        path: display_path.clone(),
-        source,
-    })?;
-    let directory_observation = manifest_entry_observation(
-        relative_directory.to_owned(),
-        "DIRECTORY",
-        &metadata,
-        &display_path,
-    )?;
-    Ok((directory, root_observation, directory_observation))
+    let root_handle = ManifestRootHandle::open_with_policy(root_path, policy.clone())?;
+    let (directory, directory_observation) = root_handle.open_directory(relative_directory)?;
+    Ok((
+        directory,
+        root_handle.root_observation,
+        directory_observation,
+    ))
 }
 
 #[cfg(any(
@@ -485,6 +589,7 @@ pub(super) fn open_manifest_directory_identity(
     target_os = "ios"
 ))]
 impl ManifestDirectoryReader {
+    #[cfg(test)]
     pub(super) fn open(root_path: &Path, relative_directory: &str) -> Result<Self, ScannerError> {
         Self::open_with_policy(
             root_path,
@@ -493,14 +598,22 @@ impl ManifestDirectoryReader {
         )
     }
 
+    #[cfg(test)]
     pub(super) fn open_with_policy(
         root_path: &Path,
         relative_directory: &str,
         policy: SymlinkPolicy,
     ) -> Result<Self, ScannerError> {
-        let display_path = root_path.join(relative_directory);
-        let (directory, root_observation, directory_observation) =
-            open_manifest_directory_identity(root_path, relative_directory, &policy)?;
+        let root_handle = ManifestRootHandle::open_with_policy(root_path, policy)?;
+        Self::open_from_root(&root_handle, relative_directory)
+    }
+
+    pub(super) fn open_from_root(
+        root_handle: &ManifestRootHandle,
+        relative_directory: &str,
+    ) -> Result<Self, ScannerError> {
+        let display_path = root_handle.root_path.join(relative_directory);
+        let (directory, directory_observation) = root_handle.open_directory(relative_directory)?;
         // SAFETY: directory owns a valid descriptor, and fcntl does not take ownership.
         let entries_fd = unsafe { libc::fcntl(directory.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 0) };
         if entries_fd < 0 {
@@ -523,16 +636,15 @@ impl ManifestDirectoryReader {
         }
 
         Ok(Self {
-            root_path: root_path.to_owned(),
+            root_path: root_handle.root_path.clone(),
             relative_directory: relative_directory.to_owned(),
             _directory: directory,
             entries,
-            root_observation,
+            root_observation: root_handle.root_observation.clone(),
             root_observation_emitted: false,
             directory_observation,
-            canonical_root: std::fs::canonicalize(root_path)
-                .unwrap_or_else(|_| root_path.to_owned()),
-            policy,
+            canonical_root: root_handle.canonical_root.clone(),
+            policy: root_handle.policy.clone(),
         })
     }
 
@@ -584,6 +696,14 @@ impl ManifestDirectoryReader {
             if name == "." || name == ".." {
                 continue;
             }
+            // SAFETY: `entry` is a valid non-null dirent returned by `readdir` for this iteration.
+            let entry_type = unsafe { (*entry).d_type };
+            // Avoid fstatat on regular files whose names cannot match any tracked media or
+            // sidecar extension. Directories (DT_DIR), symlinks (DT_LNK), and filesystems that
+            // report DT_UNKNOWN continue through fstatat unchanged.
+            if entry_type == libc::DT_REG && !is_manifest_tracked_regular_file_name(name) {
+                continue;
+            }
             let relative_path = Path::new(&self.relative_directory)
                 .join(name)
                 .to_str()
@@ -624,9 +744,7 @@ impl ManifestDirectoryReader {
             let stat = unsafe { stat.assume_init() };
             let file_type = stat.st_mode & libc::S_IFMT;
             if file_type == libc::S_IFLNK {
-                if is_supported_movie_file(Path::new(name))
-                    || super::library::is_supported_incremental_sidecar_file(Path::new(name))
-                {
+                if is_manifest_tracked_regular_file_name(name) {
                     if let Some(FollowedSymlink::File(observation)) = followed_symlink_observation(
                         &self.policy,
                         &self.canonical_root,
@@ -654,11 +772,7 @@ impl ManifestDirectoryReader {
             }
             let is_directory = file_type == libc::S_IFDIR;
             let is_regular_file = file_type == libc::S_IFREG;
-            if !(is_directory
-                || is_regular_file
-                    && (is_supported_movie_file(Path::new(name))
-                        || super::library::is_supported_incremental_sidecar_file(Path::new(name))))
-            {
+            if !(is_directory || is_regular_file && is_manifest_tracked_regular_file_name(name)) {
                 continue;
             }
             let entry_kind = if is_directory {
@@ -799,7 +913,7 @@ pub(super) async fn manifest_root_matches_identity(
 pub(super) fn stat_manifest_root_sync(
     root_path: &Path,
 ) -> Result<NewScanManifestEntry, ScannerError> {
-    ManifestDirectoryReader::open(root_path, "").map(|reader| reader.root_observation.clone())
+    ManifestRootHandle::open(root_path).map(|handle| handle.root_observation)
 }
 
 pub(super) fn manifest_root_identity_matches(
@@ -842,40 +956,33 @@ pub(super) fn stat_manifest_relative_file_sync(
         return Err(ScannerError::InvalidRelativePath(relative_path.to_owned()));
     };
     let parent = relative.parent().and_then(Path::to_str).unwrap_or_default();
-    let reader = match ManifestDirectoryReader::open(root_path, parent) {
-        Ok(reader) => reader,
+    let root_handle = ManifestRootHandle::open(root_path)?;
+    if !manifest_root_identity_matches(
+        expected_root_device,
+        expected_root_inode,
+        &root_handle.root_observation,
+    ) {
+        return Err(ScannerError::RootIdentityChanged(root_path.to_owned()));
+    }
+    let (directory, _) = match root_handle.open_directory(parent) {
+        Ok(opened) => opened,
         Err(ScannerError::Io { source, .. })
             if matches!(
                 source.kind(),
                 std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
             ) =>
         {
-            let root_observation = stat_manifest_root_sync(root_path)?;
-            if manifest_root_identity_matches(
-                expected_root_device,
-                expected_root_inode,
-                &root_observation,
-            ) {
-                return Ok(None);
-            }
-            return Err(ScannerError::RootIdentityChanged(root_path.to_owned()));
+            return Ok(None);
         }
         Err(error) => return Err(error),
     };
-    if !manifest_root_identity_matches(
-        expected_root_device,
-        expected_root_inode,
-        &reader.root_observation,
-    ) {
-        return Err(ScannerError::RootIdentityChanged(root_path.to_owned()));
-    }
     let file_name = std::ffi::CString::new(file_name.as_bytes())
         .map_err(|_| ScannerError::InvalidRelativePath(relative_path.to_owned()))?;
     let mut stat = std::mem::MaybeUninit::<libc::stat>::zeroed();
     // SAFETY: the parent descriptor is live and file_name/stat remain valid for the call.
     let result = unsafe {
         libc::fstatat(
-            reader._directory.as_raw_fd(),
+            directory.as_raw_fd(),
             file_name.as_ptr(),
             stat.as_mut_ptr(),
             libc::AT_SYMLINK_NOFOLLOW,
@@ -897,8 +1004,8 @@ pub(super) fn stat_manifest_relative_file_sync(
     if file_type == libc::S_IFLNK {
         return Ok(
             match followed_symlink_observation(
-                &reader.policy,
-                &reader.canonical_root,
+                &root_handle.policy,
+                &root_handle.canonical_root,
                 &root_path.join(relative_path),
                 relative_path,
                 false,
@@ -1197,18 +1304,18 @@ pub(super) async fn verify_manifest_directory_observation(
     })?
 }
 
-pub(super) async fn verify_manifest_directory_observations(
-    root_path: PathBuf,
+pub(super) async fn verify_manifest_directory_observations_with_root(
+    root_handle: Arc<ManifestRootHandle>,
     observations: Vec<(NewScanManifestEntry, NewScanManifestEntry)>,
 ) -> Result<(), ScannerError> {
-    let display_path = root_path.clone();
+    let display_path = root_handle.root_path.clone();
     let directory_count = observations.len();
     let started = Instant::now();
     let result =
         run_process_background_blocking(BackgroundWorkStage::ManifestPreparation, move || {
             for (expected_root_observation, expected_directory_observation) in observations {
-                verify_manifest_directory_observation_sync(
-                    &root_path,
+                verify_manifest_directory_observation_with_root_sync(
+                    &root_handle,
                     &expected_root_observation,
                     &expected_directory_observation,
                 )?;
@@ -1230,6 +1337,298 @@ pub(super) async fn verify_manifest_directory_observations(
     result
 }
 
+pub(super) async fn verify_manifest_directory_observations_per_directory_with_root(
+    root_handle: Arc<ManifestRootHandle>,
+    observations: Vec<(NewScanManifestEntry, NewScanManifestEntry)>,
+) -> Result<Vec<Result<(), ScannerError>>, ScannerError> {
+    let display_path = root_handle.root_path.clone();
+    let directory_count = observations.len();
+    let started = Instant::now();
+    let results =
+        run_process_background_blocking(BackgroundWorkStage::ManifestPreparation, move || {
+            observations
+                .into_iter()
+                .map(
+                    |(expected_root_observation, expected_directory_observation)| {
+                        verify_manifest_directory_observation_with_root_sync(
+                            &root_handle,
+                            &expected_root_observation,
+                            &expected_directory_observation,
+                        )
+                    },
+                )
+                .collect::<Vec<_>>()
+        })
+        .await
+        .map_err(|source| ScannerError::Io {
+            path: display_path,
+            source: std::io::Error::other(source.to_string()),
+        })?;
+    record_manifest_scan_stage(
+        "directory_identity_recheck",
+        started,
+        u64::try_from(directory_count).unwrap_or(u64::MAX),
+        0,
+        u64::try_from(directory_count).unwrap_or(u64::MAX),
+    );
+    Ok(results)
+}
+
+#[cfg(any(
+    target_os = "linux",
+    target_os = "android",
+    target_os = "macos",
+    target_os = "ios"
+))]
+pub(super) fn open_verified_manifest_root_handle(
+    root_path: &Path,
+) -> Result<ManifestRootHandle, ScannerError> {
+    let root_handle = match ManifestRootHandle::open(root_path) {
+        Ok(handle) => handle,
+        Err(error) if manifest_error_is_link_redirect(&error) => {
+            return Err(ScannerError::RootIdentityChanged(root_path.to_owned()));
+        }
+        Err(error) => return Err(error),
+    };
+    if root_handle.canonical_root != root_path {
+        return Err(ScannerError::RootIdentityChanged(root_path.to_owned()));
+    }
+    Ok(root_handle)
+}
+
+#[cfg(any(
+    target_os = "linux",
+    target_os = "android",
+    target_os = "macos",
+    target_os = "ios"
+))]
+fn verify_manifest_symlinked_directory_observation_sync(
+    root_handle: &ManifestRootHandle,
+    expected_directory_observation: &NewScanManifestEntry,
+    directory_path: &Path,
+) -> Result<(), ScannerError> {
+    let canonical_directory =
+        std::fs::canonicalize(directory_path).map_err(|source| ScannerError::Io {
+            path: directory_path.to_owned(),
+            source,
+        })?;
+    if !crate::application::scanner::symlink::path_is_allowed(
+        &root_handle.canonical_root,
+        &canonical_directory,
+    ) {
+        return Err(ScannerError::RootIdentityChanged(
+            root_handle.root_path.clone(),
+        ));
+    }
+    let directory_metadata =
+        std::fs::metadata(directory_path).map_err(|source| ScannerError::Io {
+            path: directory_path.to_owned(),
+            source,
+        })?;
+    if !directory_metadata.is_dir() {
+        return Err(ScannerError::RootIdentityChanged(
+            root_handle.root_path.clone(),
+        ));
+    }
+    let current_directory = manifest_entry_observation(
+        expected_directory_observation.relative_path.clone(),
+        "DIRECTORY",
+        &directory_metadata,
+        directory_path,
+    )?;
+    if !manifest_directory_observation_matches(expected_directory_observation, &current_directory) {
+        return Err(ScannerError::RootIdentityChanged(
+            root_handle.root_path.clone(),
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(any(
+    target_os = "linux",
+    target_os = "android",
+    target_os = "macos",
+    target_os = "ios"
+))]
+pub(super) fn verify_manifest_directory_observation_with_root_sync(
+    root_handle: &ManifestRootHandle,
+    expected_root_observation: &NewScanManifestEntry,
+    expected_directory_observation: &NewScanManifestEntry,
+) -> Result<(), ScannerError> {
+    if !manifest_root_identity_matches(
+        expected_root_observation.device,
+        expected_root_observation.inode,
+        &root_handle.root_observation,
+    ) {
+        return Err(ScannerError::RootIdentityChanged(
+            root_handle.root_path.clone(),
+        ));
+    }
+
+    let relative_directory = expected_directory_observation.relative_path.as_str();
+    if relative_directory.is_empty() {
+        if !manifest_directory_observation_matches(
+            expected_directory_observation,
+            &root_handle.root_observation,
+        ) {
+            return Err(ScannerError::RootIdentityChanged(
+                root_handle.root_path.clone(),
+            ));
+        }
+        return Ok(());
+    }
+
+    let directory_path = root_handle.root_path.join(relative_directory);
+    let mut components = Vec::new();
+    for component in Path::new(relative_directory).components() {
+        let Component::Normal(name) = component else {
+            return Err(ScannerError::RootIdentityChanged(
+                root_handle.root_path.clone(),
+            ));
+        };
+        components.push(name);
+    }
+    let Some((last_name, parent_names)) = components.split_last() else {
+        return Err(ScannerError::RootIdentityChanged(
+            root_handle.root_path.clone(),
+        ));
+    };
+
+    let mut current_parent: Option<std::fs::File> = None;
+    for parent_name in parent_names {
+        let parent_fd = current_parent
+            .as_ref()
+            .map_or_else(|| root_handle.directory.as_raw_fd(), AsRawFd::as_raw_fd);
+        match open_manifest_directory_component(
+            parent_fd,
+            parent_name,
+            &directory_path,
+            relative_directory,
+        ) {
+            Ok(next) => current_parent = Some(next),
+            Err(error) if manifest_error_is_link_redirect(&error) => {
+                return verify_manifest_symlinked_directory_observation_sync(
+                    root_handle,
+                    expected_directory_observation,
+                    &directory_path,
+                );
+            }
+            Err(error) => return Err(error),
+        }
+    }
+
+    let parent_fd = current_parent
+        .as_ref()
+        .map_or_else(|| root_handle.directory.as_raw_fd(), AsRawFd::as_raw_fd);
+    let last_name_c = std::ffi::CString::new(last_name.as_bytes())
+        .map_err(|_| ScannerError::RootIdentityChanged(root_handle.root_path.clone()))?;
+    let mut stat = std::mem::MaybeUninit::<libc::stat>::zeroed();
+    // SAFETY: `parent_fd` is open for this call, `last_name_c` is NUL-terminated, and `stat`
+    // points to writable storage.
+    let stat_result = unsafe {
+        libc::fstatat(
+            parent_fd,
+            last_name_c.as_ptr(),
+            stat.as_mut_ptr(),
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    };
+    if stat_result < 0 {
+        return Err(ScannerError::Io {
+            path: directory_path,
+            source: std::io::Error::last_os_error(),
+        });
+    }
+    // SAFETY: fstatat initialized `stat` on success.
+    let stat = unsafe { stat.assume_init() };
+    let file_type = stat.st_mode & libc::S_IFMT;
+    if file_type == libc::S_IFLNK {
+        return verify_manifest_symlinked_directory_observation_sync(
+            root_handle,
+            expected_directory_observation,
+            &directory_path,
+        );
+    }
+    if file_type != libc::S_IFDIR {
+        return Err(ScannerError::RootIdentityChanged(
+            root_handle.root_path.clone(),
+        ));
+    }
+    let current_directory = manifest_entry_observation_from_stat(
+        expected_directory_observation.relative_path.clone(),
+        "DIRECTORY",
+        &stat,
+        &directory_path,
+    )?;
+    if !manifest_directory_observation_matches(expected_directory_observation, &current_directory) {
+        return Err(ScannerError::RootIdentityChanged(
+            root_handle.root_path.clone(),
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(any(
+    target_os = "linux",
+    target_os = "android",
+    target_os = "macos",
+    target_os = "ios"
+))]
+pub(super) fn verify_manifest_directory_observation_sync(
+    root_path: &Path,
+    expected_root_observation: &NewScanManifestEntry,
+    expected_directory_observation: &NewScanManifestEntry,
+) -> Result<(), ScannerError> {
+    let root_handle = open_verified_manifest_root_handle(root_path)?;
+    verify_manifest_directory_observation_with_root_sync(
+        &root_handle,
+        expected_root_observation,
+        expected_directory_observation,
+    )
+}
+
+#[cfg(not(any(
+    target_os = "linux",
+    target_os = "android",
+    target_os = "macos",
+    target_os = "ios"
+)))]
+pub(super) fn open_verified_manifest_root_handle(
+    root_path: &Path,
+) -> Result<ManifestRootHandle, ScannerError> {
+    match ManifestRootHandle::open(root_path) {
+        Ok(handle) => Ok(handle),
+        Err(ScannerError::InvalidRelativePath(_)) => {
+            Err(ScannerError::RootIdentityChanged(root_path.to_owned()))
+        }
+        Err(error) => Err(error),
+    }
+}
+
+#[cfg(not(any(
+    target_os = "linux",
+    target_os = "android",
+    target_os = "macos",
+    target_os = "ios"
+)))]
+pub(super) fn verify_manifest_directory_observation_with_root_sync(
+    root_handle: &ManifestRootHandle,
+    expected_root_observation: &NewScanManifestEntry,
+    expected_directory_observation: &NewScanManifestEntry,
+) -> Result<(), ScannerError> {
+    verify_manifest_directory_observation_sync(
+        &root_handle.root_path,
+        expected_root_observation,
+        expected_directory_observation,
+    )
+}
+
+#[cfg(not(any(
+    target_os = "linux",
+    target_os = "android",
+    target_os = "macos",
+    target_os = "ios"
+)))]
 pub(super) fn verify_manifest_directory_observation_sync(
     root_path: &Path,
     expected_root_observation: &NewScanManifestEntry,
@@ -1332,6 +1731,107 @@ pub(super) async fn stat_manifest_directory_file_batch(
     result
 }
 
+pub(super) async fn stat_manifest_directory_file_batch_with_root(
+    root_handle: Arc<ManifestRootHandle>,
+    expected_root_observation: NewScanManifestEntry,
+    expected_directory_observation: NewScanManifestEntry,
+    expected_files: Vec<NewScanManifestEntry>,
+) -> Result<Vec<Option<NewScanManifestEntry>>, ScannerError> {
+    let display_path = root_handle.root_path.clone();
+    let file_count = expected_files.len();
+    let started = Instant::now();
+    let result =
+        run_process_background_blocking(BackgroundWorkStage::ManifestPreparation, move || {
+            stat_manifest_directory_file_batch_with_root_sync(
+                &root_handle,
+                &expected_root_observation,
+                &expected_directory_observation,
+                &expected_files,
+            )
+        })
+        .await
+        .map_err(|source| ScannerError::Io {
+            path: display_path,
+            source: std::io::Error::other(source.to_string()),
+        })?;
+    record_manifest_scan_stage(
+        "positive_file_recheck",
+        started,
+        u64::try_from(file_count).unwrap_or(u64::MAX),
+        u64::try_from(file_count).unwrap_or(u64::MAX),
+        0,
+    );
+    result
+}
+
+#[cfg(any(
+    target_os = "linux",
+    target_os = "android",
+    target_os = "macos",
+    target_os = "ios"
+))]
+pub(super) fn stat_manifest_directory_file_batch_with_root_sync(
+    root_handle: &ManifestRootHandle,
+    expected_root_observation: &NewScanManifestEntry,
+    expected_directory_observation: &NewScanManifestEntry,
+    expected_files: &[NewScanManifestEntry],
+) -> Result<Vec<Option<NewScanManifestEntry>>, ScannerError> {
+    if !manifest_root_identity_matches(
+        expected_root_observation.device,
+        expected_root_observation.inode,
+        &root_handle.root_observation,
+    ) {
+        return Err(ScannerError::RootIdentityChanged(
+            root_handle.root_path.clone(),
+        ));
+    }
+    let (directory, current_directory) =
+        match root_handle.open_directory(&expected_directory_observation.relative_path) {
+            Ok(opened) => opened,
+            Err(error) if manifest_error_is_link_redirect(&error) => {
+                return Err(ScannerError::RootIdentityChanged(
+                    root_handle.root_path.clone(),
+                ));
+            }
+            Err(error) => return Err(error),
+        };
+    if !manifest_directory_observation_matches(expected_directory_observation, &current_directory) {
+        return Err(ScannerError::RootIdentityChanged(
+            root_handle.root_path.clone(),
+        ));
+    }
+    let current_files = stat_manifest_directory_files_from_handle(
+        &root_handle.root_path,
+        &root_handle.canonical_root,
+        &root_handle.policy,
+        &directory,
+        &expected_directory_observation.relative_path,
+        expected_files,
+    )?;
+    // Reuse fstat on the already-open directory fd instead of discarding the fd only to
+    // immediately re-canonicalize and symlink_metadata the same path.
+    let display_path = root_handle
+        .root_path
+        .join(&expected_directory_observation.relative_path);
+    let rechecked_metadata = directory.metadata().map_err(|source| ScannerError::Io {
+        path: display_path.clone(),
+        source,
+    })?;
+    let rechecked_directory = manifest_entry_observation(
+        expected_directory_observation.relative_path.clone(),
+        "DIRECTORY",
+        &rechecked_metadata,
+        &display_path,
+    )?;
+    if !manifest_directory_observation_matches(expected_directory_observation, &rechecked_directory)
+    {
+        return Err(ScannerError::RootIdentityChanged(
+            root_handle.root_path.clone(),
+        ));
+    }
+    Ok(current_files)
+}
+
 #[cfg(any(
     target_os = "linux",
     target_os = "android",
@@ -1344,43 +1844,33 @@ pub(super) fn stat_manifest_directory_file_batch_sync(
     expected_directory_observation: &NewScanManifestEntry,
     expected_files: &[NewScanManifestEntry],
 ) -> Result<Vec<Option<NewScanManifestEntry>>, ScannerError> {
-    let (directory, current_root, current_directory) = match open_manifest_directory_identity(
-        root_path,
-        &expected_directory_observation.relative_path,
-        SymlinkPolicy::current(),
-    ) {
-        Ok(observations) => observations,
-        Err(ScannerError::InvalidRelativePath(_)) => {
-            return Err(ScannerError::RootIdentityChanged(root_path.to_owned()));
-        }
-        Err(error) => return Err(error),
-    };
-    if !manifest_root_identity_matches(
-        expected_root_observation.device,
-        expected_root_observation.inode,
-        &current_root,
-    ) || !manifest_directory_observation_matches(
-        expected_directory_observation,
-        &current_directory,
-    ) {
-        return Err(ScannerError::RootIdentityChanged(root_path.to_owned()));
-    }
-    let canonical_root = std::fs::canonicalize(root_path).unwrap_or_else(|_| root_path.to_owned());
-    let current_files = stat_manifest_directory_files_from_handle(
-        root_path,
-        &canonical_root,
-        SymlinkPolicy::current(),
-        &directory,
-        &expected_directory_observation.relative_path,
-        expected_files,
-    )?;
-    drop(directory);
-    verify_manifest_directory_observation_sync(
-        root_path,
+    let root_handle = open_verified_manifest_root_handle(root_path)?;
+    stat_manifest_directory_file_batch_with_root_sync(
+        &root_handle,
         expected_root_observation,
         expected_directory_observation,
-    )?;
-    Ok(current_files)
+        expected_files,
+    )
+}
+
+#[cfg(not(any(
+    target_os = "linux",
+    target_os = "android",
+    target_os = "macos",
+    target_os = "ios"
+)))]
+pub(super) fn stat_manifest_directory_file_batch_with_root_sync(
+    root_handle: &ManifestRootHandle,
+    expected_root_observation: &NewScanManifestEntry,
+    expected_directory_observation: &NewScanManifestEntry,
+    expected_files: &[NewScanManifestEntry],
+) -> Result<Vec<Option<NewScanManifestEntry>>, ScannerError> {
+    stat_manifest_directory_file_batch_sync(
+        &root_handle.root_path,
+        expected_root_observation,
+        expected_directory_observation,
+        expected_files,
+    )
 }
 
 #[cfg(not(any(
@@ -1549,12 +2039,10 @@ pub(super) fn read_manifest_strm_target_sync(
         return Err(ScannerError::InvalidRelativePath(relative_path.to_owned()));
     };
     let parent = relative.parent().and_then(Path::to_str).unwrap_or_default();
-    let reader = ManifestDirectoryReader::open(root_path, parent)?;
-    if !manifest_root_identity_matches(
-        expected_root_device,
-        expected_root_inode,
-        &reader.root_observation,
-    ) {
+    let (directory, root_observation, _) =
+        open_manifest_directory_identity(root_path, parent, SymlinkPolicy::current())?;
+    if !manifest_root_identity_matches(expected_root_device, expected_root_inode, &root_observation)
+    {
         return Err(ScannerError::RootIdentityChanged(root_path.to_owned()));
     }
     let file_name = std::ffi::CString::new(file_name.as_bytes())
@@ -1564,7 +2052,7 @@ pub(super) fn read_manifest_strm_target_sync(
     // SAFETY: the parent descriptor is live and file_name is a NUL-terminated C string.
     let descriptor = unsafe {
         libc::openat(
-            reader._directory.as_raw_fd(),
+            directory.as_raw_fd(),
             file_name.as_ptr(),
             libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK,
         )
@@ -1979,6 +2467,64 @@ pub(super) fn open_manifest_directory_component(
     target_os = "macos",
     target_os = "ios"
 )))]
+pub(super) struct ManifestRootHandle {
+    pub(super) root_path: PathBuf,
+    pub(super) canonical_root: PathBuf,
+    pub(super) root_observation: NewScanManifestEntry,
+    pub(super) policy: SymlinkPolicy,
+}
+
+#[cfg(not(any(
+    target_os = "linux",
+    target_os = "android",
+    target_os = "macos",
+    target_os = "ios"
+)))]
+impl ManifestRootHandle {
+    pub(super) fn open(root_path: &Path) -> Result<Self, ScannerError> {
+        Self::open_with_policy(root_path, SymlinkPolicy::current().clone())
+    }
+
+    pub(super) fn open_with_policy(
+        root_path: &Path,
+        policy: SymlinkPolicy,
+    ) -> Result<Self, ScannerError> {
+        let canonical_root_path =
+            std::fs::canonicalize(root_path).map_err(|source| ScannerError::Io {
+                path: root_path.to_owned(),
+                source,
+            })?;
+        if canonical_root_path != root_path {
+            return Err(ScannerError::InvalidRelativePath(
+                root_path.to_string_lossy().into_owned(),
+            ));
+        }
+        let root_metadata =
+            std::fs::metadata(&canonical_root_path).map_err(|source| ScannerError::Io {
+                path: canonical_root_path.clone(),
+                source,
+            })?;
+        let root_observation = manifest_entry_observation(
+            String::new(),
+            "DIRECTORY",
+            &root_metadata,
+            &canonical_root_path,
+        )?;
+        Ok(Self {
+            root_path: root_path.to_owned(),
+            canonical_root: canonical_root_path,
+            root_observation,
+            policy,
+        })
+    }
+}
+
+#[cfg(not(any(
+    target_os = "linux",
+    target_os = "android",
+    target_os = "macos",
+    target_os = "ios"
+)))]
 pub(super) struct ManifestDirectoryReader {
     pub(super) root_path: PathBuf,
     pub(super) relative_directory: String,
@@ -2011,34 +2557,21 @@ impl ManifestDirectoryReader {
         relative_directory: &str,
         policy: SymlinkPolicy,
     ) -> Result<Self, ScannerError> {
-        let canonical_root_path =
-            std::fs::canonicalize(root_path).map_err(|source| ScannerError::Io {
-                path: root_path.to_owned(),
-                source,
-            })?;
-        if canonical_root_path != root_path {
-            return Err(ScannerError::InvalidRelativePath(
-                root_path.to_string_lossy().into_owned(),
-            ));
-        }
-        let root_metadata =
-            std::fs::metadata(&canonical_root_path).map_err(|source| ScannerError::Io {
-                path: canonical_root_path.clone(),
-                source,
-            })?;
-        let root_observation = manifest_entry_observation(
-            String::new(),
-            "DIRECTORY",
-            &root_metadata,
-            &canonical_root_path,
-        )?;
-        let directory_path = root_path.join(relative_directory);
+        let root_handle = ManifestRootHandle::open_with_policy(root_path, policy)?;
+        Self::open_from_root(&root_handle, relative_directory)
+    }
+
+    pub(super) fn open_from_root(
+        root_handle: &ManifestRootHandle,
+        relative_directory: &str,
+    ) -> Result<Self, ScannerError> {
+        let directory_path = root_handle.root_path.join(relative_directory);
         let canonical_directory_path =
             std::fs::canonicalize(&directory_path).map_err(|source| ScannerError::Io {
                 path: directory_path.clone(),
                 source,
             })?;
-        if !canonical_directory_path.starts_with(root_path)
+        if !canonical_directory_path.starts_with(&root_handle.root_path)
             || canonical_directory_path != directory_path
         {
             return Err(ScannerError::InvalidRelativePath(
@@ -2062,15 +2595,15 @@ impl ManifestDirectoryReader {
                 source,
             })?;
         Ok(Self {
-            root_path: root_path.to_owned(),
+            root_path: root_handle.root_path.clone(),
             relative_directory: relative_directory.to_owned(),
-            directory_path: canonical_directory_path.clone(),
+            directory_path: canonical_directory_path,
             entries,
-            root_observation,
+            root_observation: root_handle.root_observation.clone(),
             root_observation_emitted: false,
             directory_observation,
-            canonical_root: canonical_root_path,
-            policy,
+            canonical_root: root_handle.canonical_root.clone(),
+            policy: root_handle.policy.clone(),
         })
     }
 
@@ -2201,5 +2734,159 @@ impl ManifestDirectoryReader {
                 stat_entry_count,
             },
         ))
+    }
+}
+
+#[cfg(all(
+    test,
+    any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "macos",
+        target_os = "ios"
+    )
+))]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+
+    #[test]
+    fn dt_reg_irrelevant_extensions_skip_fstatat_while_tracked_entries_and_links_remain()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let temp_dir = tempfile::tempdir()?;
+        let library_root = temp_dir.path().join("Library");
+        let movie_dir = library_root.join("Movie");
+        std::fs::create_dir_all(movie_dir.join("Extras"))?;
+        let root = std::fs::canonicalize(&library_root)?;
+        let movie_dir = root.join("Movie");
+
+        // Tracked media and sidecar regular files.
+        let tracked = [
+            "Film.2024.mkv",
+            "Film.2024.strm",
+            "Film.2024.nfo",
+            "poster.jpg",
+            "Film.2024.srt",
+            "Film.2024-mediainfo.json",
+            "Film.2024.xml",
+            "Film.2024.edl",
+        ];
+        for name in tracked {
+            std::fs::write(movie_dir.join(name), b"data")?;
+        }
+        // Irrelevant regular files that must NOT trigger fstatat on DT_REG filesystems.
+        let irrelevant = [
+            "notes.txt",
+            "metadata.json",
+            "Film.2024.mkv.part",
+            ".DS_Store",
+            "checksum.sha256",
+            "README",
+        ];
+        for name in irrelevant {
+            std::fs::write(movie_dir.join(name), b"noise")?;
+        }
+        // In-root media symlink and outside-root media symlink.
+        symlink(
+            movie_dir.join("Film.2024.mkv"),
+            movie_dir.join("Alias.2024.mp4"),
+        )?;
+        let outside_dir = temp_dir.path().join("Outside");
+        std::fs::create_dir_all(&outside_dir)?;
+        let outside_file = outside_dir.join("Escape.2024.mkv");
+        std::fs::write(&outside_file, b"outside")?;
+        symlink(&outside_file, movie_dir.join("Escape.2024.mkv"))?;
+
+        let root_handle = ManifestRootHandle::open_with_policy(&root, SymlinkPolicy::strict())?;
+        let reader = ManifestDirectoryReader::open_from_root(&root_handle, "Movie")?;
+        let (_reader, batch) = reader.next_batch(500)?;
+        assert!(batch.completed);
+        assert_eq!(batch.child_directories, vec!["Movie/Extras"]);
+
+        let observed_paths: HashSet<&str> = batch
+            .entries
+            .iter()
+            .map(|entry| entry.relative_path.as_str())
+            .collect();
+        // Alias.2024.mp4 points to Film.2024.mkv so retain_link_observations keeps the link path.
+        assert!(observed_paths.contains("Movie/Alias.2024.mp4"));
+        for name in &tracked[1..] {
+            let expected = format!("Movie/{name}");
+            assert!(
+                observed_paths.contains(expected.as_str()),
+                "tracked file {expected} must be preserved"
+            );
+        }
+        for name in irrelevant {
+            let unexpected = format!("Movie/{name}");
+            assert!(
+                !observed_paths.contains(unexpected.as_str()),
+                "irrelevant file {unexpected} must not be observed"
+            );
+        }
+        assert!(
+            !observed_paths.contains("Movie/Escape.2024.mkv"),
+            "file symlink escaping root must be rejected"
+        );
+        // Expected fstatat count = 8 tracked + 1 subdir (Extras) + 2 symlinks = 11 (NOT 17).
+        assert_eq!(
+            batch.stat_entry_count,
+            tracked.len() + 1 + 2,
+            "irrelevant DT_REG files must skip fstatat"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn cached_root_handle_opens_subdirectories_and_rejects_symlink_escapes_and_replacements()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let temp_dir = tempfile::tempdir()?;
+        let root_path = temp_dir.path().join("Library");
+        let outside_path = temp_dir.path().join("Outside");
+        std::fs::create_dir_all(root_path.join("Series/Season 01"))?;
+        std::fs::create_dir_all(&outside_path)?;
+        std::fs::write(outside_path.join("Secret.2024.mkv"), b"secret")?;
+        symlink(&outside_path, root_path.join("EscapedDir"))?;
+        let root = std::fs::canonicalize(&root_path)?;
+
+        let root_handle = ManifestRootHandle::open_with_policy(&root, SymlinkPolicy::strict())?;
+        let reader = ManifestDirectoryReader::open_from_root(&root_handle, "Series/Season 01")?;
+        let expected_root = reader.root_observation.clone();
+        let expected_dir = reader.directory_observation.clone();
+        drop(reader);
+
+        // Symlink escaping out of root must be rejected by open_from_root.
+        assert!(
+            ManifestDirectoryReader::open_from_root(&root_handle, "EscapedDir").is_err(),
+            "directory symlink escaping library root must be rejected"
+        );
+
+        // Parent directory traversal must be rejected.
+        assert!(matches!(
+            ManifestDirectoryReader::open_from_root(&root_handle, "../Outside"),
+            Err(ScannerError::InvalidRelativePath(_))
+        ));
+
+        // Verification succeeds while unchanged.
+        let verified_handle = open_verified_manifest_root_handle(&root)?;
+        verify_manifest_directory_observation_with_root_sync(
+            &verified_handle,
+            &expected_root,
+            &expected_dir,
+        )?;
+
+        // Replacing the directory must still be caught by verification.
+        let season_dir = root.join("Series/Season 01");
+        std::fs::rename(&season_dir, root.join("Series/Season 01.old"))?;
+        std::fs::create_dir(&season_dir)?;
+        assert!(matches!(
+            verify_manifest_directory_observation_with_root_sync(
+                &verified_handle,
+                &expected_root,
+                &expected_dir,
+            ),
+            Err(ScannerError::RootIdentityChanged(_))
+        ));
+        Ok(())
     }
 }
