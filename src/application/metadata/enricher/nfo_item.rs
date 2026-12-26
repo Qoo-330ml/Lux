@@ -12,12 +12,14 @@ pub(super) type PreloadedPersonIndexState = (Option<String>, i64, Option<String>
 pub(super) struct PreloadedNfoItemCheck {
     pub(super) cached_nfo: Option<Option<PreloadedCachedNfoEntry>>,
     pub(super) person_index_state: Option<Option<PreloadedPersonIndexState>>,
+    pub(super) complementary_nfo_path: Option<Option<PathBuf>>,
 }
 
 #[derive(Default)]
 pub(super) struct PreloadedNfoBatchChecks {
     pub(super) cached_nfo_by_item: Option<HashMap<String, PreloadedCachedNfoEntry>>,
     pub(super) person_index_states_by_item: Option<HashMap<String, PreloadedPersonIndexState>>,
+    pub(super) complementary_nfo_by_item: HashMap<String, Option<PathBuf>>,
 }
 
 impl PreloadedNfoBatchChecks {
@@ -31,6 +33,7 @@ impl PreloadedNfoBatchChecks {
                 .person_index_states_by_item
                 .as_mut()
                 .map(|map| map.remove(item_id)),
+            complementary_nfo_path: self.complementary_nfo_by_item.remove(item_id),
         }
     }
 }
@@ -61,30 +64,6 @@ impl MetadataEnricher {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(in crate::application::metadata) async fn enrich_nfo_item_best_effort_with_metadata_and_media_path(
-        &self,
-        report: &mut MetadataReport,
-        item_id: &str,
-        nfo_path: &Path,
-        media_path: Option<&Path>,
-        metadata: NfoMetadataLookup<'_>,
-        deferred_actor_credits: Option<DeferredNfoActorCredits>,
-        background_cpu_budgeted: bool,
-    ) {
-        self.enrich_nfo_item_best_effort_with_metadata_media_path_and_prefetch(
-            report,
-            item_id,
-            nfo_path,
-            media_path,
-            metadata,
-            deferred_actor_credits,
-            background_cpu_budgeted,
-            None,
-        )
-        .await;
-    }
-
-    #[allow(clippy::too_many_arguments)]
     pub(super) async fn enrich_nfo_item_best_effort_with_metadata_media_path_and_prefetch(
         &self,
         report: &mut MetadataReport,
@@ -97,33 +76,6 @@ impl MetadataEnricher {
         preloaded: Option<PreloadedNfoItemCheck>,
     ) {
         let enriched = match metadata {
-            NfoMetadataLookup::OnDemand => {
-                let metadata = match self.database.find_media_item_metadata(item_id).await {
-                    Ok(metadata) => metadata,
-                    Err(error) => {
-                        let error = MetadataError::Storage(error);
-                        tracing::warn!(
-                            item_id,
-                            %error,
-                            "local NFO metadata lookup failed; continuing with remaining metadata"
-                        );
-                        report.nfo_failed += 1;
-                        report.mark_item_error(item_id, &error);
-                        return;
-                    }
-                };
-                self.enrich_nfo_item_with_metadata_media_path_and_prefetch(
-                    item_id,
-                    nfo_path,
-                    media_path,
-                    metadata,
-                    deferred_actor_credits,
-                    None,
-                    background_cpu_budgeted,
-                    preloaded,
-                )
-                .await
-            }
             NfoMetadataLookup::Snapshot {
                 metadata_by_item,
                 deferred_metadata_updates,
@@ -200,6 +152,7 @@ impl MetadataEnricher {
             .await
     }
 
+    #[cfg(test)]
     pub(in crate::application::metadata) async fn enrich_nfo_item_with_actor_credit_batch(
         &self,
         item_id: &str,
@@ -313,6 +266,7 @@ impl MetadataEnricher {
         Ok(true)
     }
 
+    #[cfg(test)]
     pub(in crate::application::metadata) async fn enrich_nfo_item_with_metadata(
         &self,
         item_id: &str,
@@ -334,6 +288,7 @@ impl MetadataEnricher {
         .await
     }
 
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub(in crate::application::metadata) async fn enrich_nfo_item_with_metadata_and_media_path(
         &self,
@@ -371,12 +326,26 @@ impl MetadataEnricher {
         preloaded: Option<PreloadedNfoItemCheck>,
     ) -> Result<MetadataReport, MetadataError> {
         let mut report = MetadataReport::default();
-        let (preloaded_cached_nfo, preloaded_person_state) = match preloaded {
-            Some(preloaded) => (preloaded.cached_nfo, preloaded.person_index_state),
-            None => (None, None),
+        let (preloaded_cached_nfo, preloaded_person_state, preloaded_complementary_nfo) =
+            match preloaded {
+                Some(preloaded) => (
+                    preloaded.cached_nfo,
+                    preloaded.person_index_state,
+                    preloaded.complementary_nfo_path,
+                ),
+                None => (None, None, None),
+            };
+        let complementary_nfo_path = if metadata
+            .as_ref()
+            .is_some_and(|item| item.item_type == "MOVIE")
+        {
+            match preloaded_complementary_nfo {
+                Some(preloaded) => preloaded,
+                None => movie_complementary_nfo_path(nfo_path, metadata.as_ref()).await,
+            }
+        } else {
+            None
         };
-        let complementary_nfo_path =
-            movie_complementary_nfo_path(nfo_path, metadata.as_ref()).await;
         let fingerprint =
             combined_nfo_fingerprint(nfo_path, complementary_nfo_path.as_deref()).await;
         let already_checked = fingerprint.as_deref().is_some_and(|fingerprint| {
@@ -501,8 +470,38 @@ impl MetadataEnricher {
             report.nfo_skipped = 1;
             return Ok(report);
         }
-        let bytes: Arc<[u8]> = match fs::read(nfo_path).await {
-            Ok(bytes) => Arc::from(bytes),
+        let bytes: Arc<[u8]> = match read_local_nfo_bytes_bounded(nfo_path).await {
+            Ok(bytes) => bytes,
+            Err(NfoError::TooLarge) => {
+                tracing::warn!(
+                    item_id,
+                    nfo_path = %nfo_path.display(),
+                    max_bytes = MAX_LOCAL_NFO_BYTES,
+                    "local NFO exceeds size limit; skipping item"
+                );
+                if let Some(local_nfo) = &self.local_nfo {
+                    local_nfo
+                        .clear_item(item_id)
+                        .await
+                        .map_err(MetadataError::NfoCache)?;
+                }
+                if let Some(fingerprint) = fingerprint.as_deref() {
+                    let indexed_reference_key = metadata
+                        .as_ref()
+                        .is_some_and(|metadata| metadata.item_type == "MOVIE")
+                        .then_some("");
+                    self.database
+                        .mark_media_item_metadata_checked(
+                            item_id,
+                            fingerprint,
+                            indexed_reference_key,
+                        )
+                        .await?;
+                }
+                report.nfo_failed = 1;
+                report.mark_item_non_retryable_failed(item_id);
+                return Ok(report);
+            }
             Err(error) => {
                 tracing::warn!(
                     item_id,
@@ -1094,6 +1093,53 @@ mod tests {
                 .fetch_one(database.pool())
                 .await?;
         assert_eq!(collection_ref_count, 2);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn oversized_local_nfo_is_rejected_without_unbounded_read_and_marked_non_retryable()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let directory = tempfile::tempdir()?;
+        let config_dir = directory.path().join("config");
+        let config = Config {
+            http_addr: "127.0.0.1:8097".parse()?,
+            config_dir,
+        };
+        let database = Database::connect(&config).await?;
+        let library = LibraryService::new(database.clone())
+            .create_library("Movies", LibraryKind::Movie, false)
+            .await?;
+        let item_id = "oversized-nfo-movie";
+        sqlx::query(
+            "INSERT INTO media_items (
+                id, library_id, item_type, title, sort_title, identification_status
+             ) VALUES (?, ?, 'MOVIE', 'Original Title', 'original title', 'PENDING')",
+        )
+        .bind(item_id)
+        .bind(library.id.to_string())
+        .execute(database.pool())
+        .await?;
+
+        let nfo_path = directory.path().join("oversized.nfo");
+        let mut oversized = Vec::with_capacity(MAX_LOCAL_NFO_BYTES + 64);
+        oversized.extend_from_slice(b"<movie><title>Huge</title><plot>");
+        oversized.resize(MAX_LOCAL_NFO_BYTES + 32, b'a');
+        oversized.extend_from_slice(b"</plot></movie>");
+        tokio::fs::write(&nfo_path, &oversized).await?;
+
+        let enricher = MetadataEnricher::new(database.clone())
+            .with_nfo_store(LocalNfoMetadataStore::new(database.clone()));
+        let report = enricher.enrich_nfo_item(item_id, &nfo_path).await?;
+
+        assert_eq!(report.nfo_loaded, 0);
+        assert_eq!(report.nfo_failed, 1);
+        assert_eq!(report.non_retryable_failed_item_ids, vec![item_id]);
+        assert_eq!(report.retryable_failed_item_count(), 0);
+        let title: String = sqlx::query_scalar("SELECT title FROM media_items WHERE id = ?")
+            .bind(item_id)
+            .fetch_one(database.pool())
+            .await?;
+        assert_eq!(title, "Original Title");
         Ok(())
     }
 }

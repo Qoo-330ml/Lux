@@ -27,14 +27,19 @@ fn record_local_image_content_read(path: &Path) {
 }
 
 #[cfg(test)]
-fn local_image_content_reads(path: &Path) -> usize {
+pub(super) fn local_image_content_reads(path: &Path) -> usize {
     let map = LOCAL_IMAGE_CONTENT_READ_COUNTS.get_or_init(|| StdMutex::new(HashMap::new()));
     let guard = map.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     guard.get(path).copied().unwrap_or(0)
 }
 
+#[cfg(test)]
+pub(super) fn remove_from_local_image_stat_cache(path: &Path) {
+    local_image_stat_cache().remove(path);
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-struct LocalImageFileStamp {
+pub(super) struct LocalImageFileStamp {
     file_size: u64,
     modified_at_nanos: u128,
     #[cfg(unix)]
@@ -48,7 +53,7 @@ struct LocalImageFileStamp {
 }
 
 impl LocalImageFileStamp {
-    fn from_metadata(metadata: &std::fs::Metadata) -> Option<Self> {
+    pub(super) fn from_metadata(metadata: &std::fs::Metadata) -> Option<Self> {
         if !metadata.is_file() {
             return None;
         }
@@ -208,7 +213,7 @@ fn local_image_stat_cache() -> &'static LocalImageStatCache {
 }
 
 #[derive(Clone, Debug)]
-struct IndexedLocalImageSnapshot {
+pub(super) struct IndexedLocalImageSnapshot {
     image: StoredItemImage,
     width: Option<i32>,
     height: Option<i32>,
@@ -217,7 +222,7 @@ struct IndexedLocalImageSnapshot {
 }
 
 impl IndexedLocalImageSnapshot {
-    fn from_entry(entry: &IndexedLocalImageEntry) -> Self {
+    pub(super) fn from_entry(entry: &IndexedLocalImageEntry) -> Self {
         Self {
             image: entry.0.clone(),
             width: entry.1,
@@ -238,7 +243,7 @@ impl IndexedLocalImageSnapshot {
     }
 }
 
-fn try_reuse_unchanged_local_image(
+pub(super) fn try_reuse_unchanged_local_image(
     image: &LocalImage,
     stamp: LocalImageFileStamp,
     indexed: &[IndexedLocalImageSnapshot],
@@ -504,47 +509,20 @@ pub(super) async fn prepare_scan_local_movie_image_page(
     for source in sources {
         let media_path = PathBuf::from(&source.root_path).join(&source.relative_path);
         let dir = media_path.parent().unwrap_or(Path::new(".")).to_owned();
-        if !directory_cache.entries.contains_key(&dir) && seen_missing.insert(dir.clone()) {
+        if !directory_cache.contains(&dir) && seen_missing.insert(dir.clone()) {
             missing_dirs.push(dir);
         }
     }
-    let mut directory_errors = HashMap::<PathBuf, MetadataError>::new();
-    if !missing_dirs.is_empty() {
-        let dir_results = run_bounded_tasks_in_order(
-            missing_dirs.clone(),
-            LOCAL_IMAGE_ITEM_PREPARE_CONCURRENCY,
-            |directory| async move { read_directory_paths(&directory).await },
-        )
+    let directory_errors = directory_cache
+        .prewarm(missing_dirs, LOCAL_IMAGE_ITEM_PREPARE_CONCURRENCY)
         .await;
-        for (directory, result) in missing_dirs.into_iter().zip(dir_results) {
-            match result {
-                Ok(Ok(paths)) => {
-                    directory_cache.entries.insert(directory, Arc::new(paths));
-                }
-                Ok(Err(error)) => {
-                    directory_errors.insert(directory, error);
-                }
-                Err(error) => {
-                    directory_errors.insert(
-                        directory.clone(),
-                        MetadataError::Io {
-                            path: directory,
-                            source: std::io::Error::other(format!(
-                                "local movie directory listing task failed: {error}"
-                            )),
-                        },
-                    );
-                }
-            }
-        }
-    }
 
     let mut work_items = Vec::with_capacity(sources.len());
     let mut work_item_ids = Vec::with_capacity(sources.len());
     for source in sources {
         let media_path = PathBuf::from(&source.root_path).join(&source.relative_path);
         let resource_directory = media_path.parent().unwrap_or(Path::new("."));
-        let mut image_paths = if let Some(paths) = directory_cache.entries.get(resource_directory) {
+        let mut image_paths = if let Some(paths) = directory_cache.get_cached(resource_directory) {
             paths.as_ref().clone()
         } else if let Some(error) = directory_errors.get(resource_directory) {
             tracing::warn!(item_id = %source.item_id, %error, "local movie image directory failed");

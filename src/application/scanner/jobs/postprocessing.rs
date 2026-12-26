@@ -108,30 +108,138 @@ fn media_info_sidecar_source_stem(path: &Path) -> Option<&str> {
     Some(source_stem)
 }
 
-async fn safe_changed_sidecar_path(
-    root_path: &Path,
-    relative_path: &Path,
-    max_bytes: u64,
-) -> Option<PathBuf> {
-    if relative_path.is_absolute()
-        || relative_path
-            .components()
-            .any(|component| matches!(component, std::path::Component::ParentDir))
-    {
-        return None;
+fn classify_queued_file_change_kind(path: &Path) -> Option<QueuedFileChangeKind> {
+    if crate::application::probe::is_external_subtitle_path(path) {
+        return Some(QueuedFileChangeKind::ExternalSubtitle);
     }
-    let root_path = tokio::fs::canonicalize(root_path).await.ok()?;
-    let nfo_path = tokio::fs::canonicalize(root_path.join(relative_path))
-        .await
-        .ok()?;
-    if !nfo_path.starts_with(&root_path) {
-        return None;
+    if media_info_sidecar_source_stem(path).is_some() {
+        return Some(QueuedFileChangeKind::MediaInfo);
     }
-    tokio::fs::metadata(&nfo_path)
-        .await
-        .ok()
-        .filter(|metadata| metadata.is_file() && metadata.len() <= max_bytes)
-        .map(|_| nfo_path)
+    let extension = path.extension().and_then(|extension| extension.to_str())?;
+    if extension.eq_ignore_ascii_case("xml") {
+        return Some(QueuedFileChangeKind::Danmaku);
+    }
+    if matches!(
+        extension.to_ascii_lowercase().as_str(),
+        "nfo" | "jpg" | "jpeg" | "png" | "webp" | "edl"
+    ) {
+        return Some(QueuedFileChangeKind::MetadataSidecar);
+    }
+    None
+}
+
+fn clone_scan_local_metadata_sources(
+    sources: &[StoredScanLocalMetadataSource],
+) -> Vec<StoredScanLocalMetadataSource> {
+    sources
+        .iter()
+        .map(|source| StoredScanLocalMetadataSource {
+            source_id: source.source_id.clone(),
+            item_id: source.item_id.clone(),
+            item_type: source.item_type.clone(),
+            probe_status: source.probe_status.clone(),
+            series_id: source.series_id.clone(),
+            season_id: source.season_id.clone(),
+            season_number: source.season_number,
+            root_path: source.root_path.clone(),
+            relative_path: source.relative_path.clone(),
+        })
+        .collect()
+}
+
+fn is_extrafanart_image_relative_path(relative_path: &Path) -> bool {
+    let is_image = relative_path
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| {
+            matches!(
+                extension.to_ascii_lowercase().as_str(),
+                "jpg" | "jpeg" | "png" | "webp"
+            )
+        });
+    is_image
+        && relative_path
+            .parent()
+            .and_then(Path::file_name)
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.eq_ignore_ascii_case("extrafanart"))
+}
+
+#[derive(Default)]
+struct SidecarCanonicalPathCache {
+    roots: HashMap<PathBuf, Option<PathBuf>>,
+    parents: HashMap<(PathBuf, PathBuf), Option<PathBuf>>,
+}
+
+impl SidecarCanonicalPathCache {
+    async fn canonical_root(&mut self, root_path: &Path) -> Option<PathBuf> {
+        if let Some(cached) = self.roots.get(root_path) {
+            return cached.clone();
+        }
+        let resolved = tokio::fs::canonicalize(root_path).await.ok();
+        self.roots.insert(root_path.to_owned(), resolved.clone());
+        resolved
+    }
+
+    async fn canonical_parent(
+        &mut self,
+        canonical_root: &Path,
+        parent_relative: &Path,
+    ) -> Option<PathBuf> {
+        if parent_relative.as_os_str().is_empty() {
+            return Some(canonical_root.to_owned());
+        }
+        let key = (canonical_root.to_owned(), parent_relative.to_owned());
+        if let Some(cached) = self.parents.get(&key) {
+            return cached.clone();
+        }
+        let resolved = tokio::fs::canonicalize(canonical_root.join(parent_relative))
+            .await
+            .ok()
+            .filter(|parent| parent.starts_with(canonical_root));
+        self.parents.insert(key, resolved.clone());
+        resolved
+    }
+
+    async fn safe_changed_sidecar_path(
+        &mut self,
+        root_path: &Path,
+        relative_path: &Path,
+        max_bytes: u64,
+    ) -> Option<PathBuf> {
+        if relative_path.is_absolute()
+            || relative_path.components().any(|component| {
+                matches!(
+                    component,
+                    std::path::Component::ParentDir
+                        | std::path::Component::RootDir
+                        | std::path::Component::Prefix(_)
+                )
+            })
+        {
+            return None;
+        }
+        let file_name = relative_path.file_name()?;
+        let canonical_root = self.canonical_root(root_path).await?;
+        let parent_relative = relative_path.parent().unwrap_or(Path::new(""));
+        let canonical_parent = self
+            .canonical_parent(&canonical_root, parent_relative)
+            .await?;
+        let candidate = canonical_parent.join(file_name);
+        let metadata = tokio::fs::symlink_metadata(&candidate).await.ok()?;
+        if metadata.file_type().is_symlink() {
+            let resolved = tokio::fs::canonicalize(&candidate).await.ok()?;
+            if !resolved.starts_with(&canonical_root) {
+                return None;
+            }
+            return tokio::fs::metadata(&resolved)
+                .await
+                .ok()
+                .filter(|target| target.is_file() && target.len() <= max_bytes)
+                .map(|_| resolved);
+        }
+        (metadata.is_file() && metadata.len() <= max_bytes).then_some(candidate)
+    }
 }
 
 impl ScanJobService {
@@ -188,16 +296,15 @@ impl ScanJobService {
         } else {
             None
         };
-        let result = self
-            .run_to_completion_with_metadata_and_thumbnails_inner(
-                job_id,
-                batch_size,
-                probe,
-                metadata,
-                thumbnails,
-                full_scan_permit,
-            )
-            .await;
+        let result = Box::pin(self.run_to_completion_with_metadata_and_thumbnails_inner(
+            job_id,
+            batch_size,
+            probe,
+            metadata,
+            thumbnails,
+            full_scan_permit,
+        ))
+        .await;
         if result.is_err() {
             match self.database.fail_scan_job_postprocessing(job_id).await {
                 Ok(true) => {
@@ -877,14 +984,13 @@ impl ScanJobService {
             return Ok(());
         }
         Self::stop_local_metadata_worker(local_metadata_worker).await;
-        if self
-            .run_full_scan_probe_and_metadata_stages(
-                job_id,
-                defer_local_metadata_worker,
-                probe,
-                local_metadata_worker,
-            )
-            .await?
+        if Box::pin(self.run_full_scan_probe_and_metadata_stages(
+            job_id,
+            defer_local_metadata_worker,
+            probe,
+            local_metadata_worker,
+        ))
+        .await?
         {
             return Ok(());
         }
@@ -958,35 +1064,58 @@ impl ScanJobService {
         Ok(())
     }
 
-    fn matches_queued_file_change_kind(path: &Path, kind: QueuedFileChangeKind) -> bool {
-        match kind {
-            QueuedFileChangeKind::ExternalSubtitle => {
-                crate::application::probe::is_external_subtitle_path(path)
-            }
-            QueuedFileChangeKind::MediaInfo => media_info_sidecar_source_stem(path).is_some(),
-            QueuedFileChangeKind::Danmaku => path
-                .extension()
-                .and_then(|extension| extension.to_str())
-                .is_some_and(|extension| extension.eq_ignore_ascii_case("xml")),
-            QueuedFileChangeKind::MetadataSidecar => path
-                .extension()
-                .and_then(|extension| extension.to_str())
-                .is_some_and(|extension| {
-                    matches!(
-                        extension.to_ascii_lowercase().as_str(),
-                        "nfo" | "jpg" | "jpeg" | "png" | "webp" | "edl"
-                    )
-                }),
+    async fn claim_queued_file_change(
+        &self,
+        job_id: &str,
+        change: &StoredScanJobPath,
+        cancellation: &AtomicBool,
+    ) -> Result<Option<(i64, bool)>, ScanJobError> {
+        if cancellation.load(Ordering::Acquire) {
+            return Ok(None);
         }
+        let Some(revision) = change.file_change_revision else {
+            return Err(StorageError::Conflict(
+                "scan file change is missing its revision".to_owned(),
+            )
+            .into());
+        };
+        if !self
+            .set_file_change_state(job_id, change, revision, "RUNNING", None)
+            .await?
+        {
+            return Ok(Some((revision, false)));
+        }
+        if cancellation.load(Ordering::Acquire) {
+            self.revert_file_change_to_pending(job_id, change, revision)
+                .await?;
+            return Ok(None);
+        }
+        Ok(Some((revision, true)))
     }
 
-    async fn process_queued_file_changes_of_kind(
+    async fn list_directory_media_sources_cached<'a>(
+        &self,
+        cache: &'a mut HashMap<(String, String), Vec<crate::storage::StoredMediaSourcePath>>,
+        library_root_id: &str,
+        relative_directory: &str,
+    ) -> Result<&'a [crate::storage::StoredMediaSourcePath], ScanJobError> {
+        let key = (library_root_id.to_owned(), relative_directory.to_owned());
+        if !cache.contains_key(&key) {
+            let sources = self
+                .database
+                .list_media_sources_for_external_subtitle(library_root_id, relative_directory)
+                .await?;
+            cache.insert(key.clone(), sources);
+        }
+        Ok(cache.get(&key).map(Vec::as_slice).unwrap_or_default())
+    }
+
+    pub(super) async fn process_queued_external_subtitle_changes(
         &self,
         job_id: &str,
         batch_size: usize,
         cancellation: &AtomicBool,
-        kind: QueuedFileChangeKind,
-    ) -> Result<bool, ScanJobError> {
+    ) -> Result<(), ScanJobError> {
         self.database
             .requeue_running_scan_job_file_changes(job_id)
             .await?;
@@ -998,98 +1127,47 @@ impl ScanJobService {
                 .list_pending_scan_job_file_changes(job_id, after.as_ref(), limit)
                 .await?;
             if changes.is_empty() {
-                return Ok(true);
+                return Ok(());
             }
             let mut restart_from_beginning = false;
+            let mut sources_cache = HashMap::new();
             for change in &changes {
-                if cancellation.load(Ordering::Acquire) {
-                    return Ok(false);
-                }
-                let sidecar_relative_path = Path::new(&change.relative_path);
-                if !Self::matches_queued_file_change_kind(sidecar_relative_path, kind) {
+                if !matches!(
+                    classify_queued_file_change_kind(Path::new(&change.relative_path)),
+                    Some(QueuedFileChangeKind::ExternalSubtitle)
+                ) {
                     continue;
                 }
-                let Some(revision) = change.file_change_revision else {
-                    return Err(StorageError::Conflict(
-                        "scan file change is missing its revision".to_owned(),
-                    )
-                    .into());
-                };
-                if !self
-                    .set_file_change_state(job_id, change, revision, "RUNNING", None)
+                let Some((revision, claimed)) = self
+                    .claim_queued_file_change(job_id, change, cancellation)
                     .await?
-                {
+                else {
+                    return Ok(());
+                };
+                if !claimed {
                     restart_from_beginning = true;
                     continue;
                 }
-                if cancellation.load(Ordering::Acquire) {
-                    self.revert_file_change_to_pending(job_id, change, revision)
-                        .await?;
-                    return Ok(false);
-                }
-                let step = match kind {
-                    QueuedFileChangeKind::ExternalSubtitle => {
-                        self.apply_queued_external_subtitle_change(
-                            job_id,
-                            change,
-                            revision,
-                            cancellation,
-                        )
-                        .await?
-                    }
-                    QueuedFileChangeKind::MediaInfo => {
-                        self.apply_queued_media_info_change(job_id, change, revision, cancellation)
-                            .await?
-                    }
-                    QueuedFileChangeKind::Danmaku => {
-                        self.apply_queued_danmaku_change(job_id, change, revision, cancellation)
-                            .await?
-                    }
-                    QueuedFileChangeKind::MetadataSidecar => {
-                        self.apply_queued_metadata_sidecar_change(
-                            job_id,
-                            change,
-                            revision,
-                            cancellation,
-                        )
-                        .await?
-                    }
-                };
-                match step {
-                    QueuedFileChangeStep::Cancelled => return Ok(false),
+                match self
+                    .apply_queued_external_subtitle_change(
+                        job_id,
+                        change,
+                        revision,
+                        cancellation,
+                        &mut sources_cache,
+                    )
+                    .await?
+                {
+                    QueuedFileChangeStep::Cancelled => return Ok(()),
                     QueuedFileChangeStep::Applied(applied) => restart_from_beginning |= !applied,
                 }
             }
             after = if restart_from_beginning {
                 None
             } else {
-                changes
-                    .last()
-                    .map(|change| crate::storage::StoredScanJobPath {
-                        library_root_id: change.library_root_id.clone(),
-                        relative_path: change.relative_path.clone(),
-                        change_kind: change.change_kind.clone(),
-                        file_change_revision: change.file_change_revision,
-                    })
+                changes.into_iter().last()
             };
         }
-    }
-
-    pub(super) async fn process_queued_external_subtitle_changes(
-        &self,
-        job_id: &str,
-        batch_size: usize,
-        cancellation: &AtomicBool,
-    ) -> Result<(), ScanJobError> {
-        let _ = self
-            .process_queued_file_changes_of_kind(
-                job_id,
-                batch_size,
-                cancellation,
-                QueuedFileChangeKind::ExternalSubtitle,
-            )
-            .await?;
-        Ok(())
     }
 
     pub(super) async fn process_queued_media_info_changes(
@@ -1098,19 +1176,141 @@ impl ScanJobService {
         batch_size: usize,
         cancellation: &AtomicBool,
     ) -> Result<(), ScanJobError> {
-        for kind in [
-            QueuedFileChangeKind::MediaInfo,
-            QueuedFileChangeKind::Danmaku,
-            QueuedFileChangeKind::MetadataSidecar,
-        ] {
-            if !self
-                .process_queued_file_changes_of_kind(job_id, batch_size, cancellation, kind)
-                .await?
-            {
-                return Ok(());
-            }
-        }
+        let _ = Box::pin(self.process_queued_media_info_changes_inner(
+            job_id,
+            batch_size,
+            cancellation,
+        ))
+        .await?;
         Ok(())
+    }
+
+    /// Processes all non-subtitle queued file changes (`MediaInfo`, `Danmaku`, and
+    /// `MetadataSidecar`) in a single paginated scan of `scan_job_file_changes`.
+    ///
+    /// Returns `Ok(Some(saw_external_subtitle))` when the sweep completed without cancellation, or
+    /// `Ok(None)` when cancelled early.
+    async fn process_queued_media_info_changes_inner(
+        &self,
+        job_id: &str,
+        batch_size: usize,
+        cancellation: &AtomicBool,
+    ) -> Result<Option<bool>, ScanJobError> {
+        self.database
+            .requeue_running_scan_job_file_changes(job_id)
+            .await?;
+        let limit = i64::try_from(batch_size.max(1)).unwrap_or(i64::MAX);
+        let enricher = build_local_metadata_enricher(
+            &self.database,
+            self.people.as_ref(),
+            self.local_nfo.as_ref(),
+            &self.resources,
+        );
+        let mut canonical_cache = SidecarCanonicalPathCache::default();
+        let mut saw_external_subtitle = false;
+        let mut after = None;
+        loop {
+            let changes = self
+                .database
+                .list_pending_scan_job_file_changes(job_id, after.as_ref(), limit)
+                .await?;
+            if changes.is_empty() {
+                return Ok(Some(saw_external_subtitle));
+            }
+
+            let mut media_info_changes = Vec::new();
+            let mut danmaku_changes = Vec::new();
+            let mut metadata_sidecar_changes = Vec::new();
+            for change in &changes {
+                match classify_queued_file_change_kind(Path::new(&change.relative_path)) {
+                    Some(QueuedFileChangeKind::ExternalSubtitle) => {
+                        saw_external_subtitle = true;
+                    }
+                    Some(QueuedFileChangeKind::MediaInfo) => media_info_changes.push(change),
+                    Some(QueuedFileChangeKind::Danmaku) => danmaku_changes.push(change),
+                    Some(QueuedFileChangeKind::MetadataSidecar) => {
+                        metadata_sidecar_changes.push(change);
+                    }
+                    None => {}
+                }
+            }
+
+            let mut restart_from_beginning = false;
+            let mut dir_sources_cache = HashMap::new();
+            for change in media_info_changes {
+                let Some((revision, claimed)) = self
+                    .claim_queued_file_change(job_id, change, cancellation)
+                    .await?
+                else {
+                    return Ok(None);
+                };
+                if !claimed {
+                    restart_from_beginning = true;
+                    continue;
+                }
+                match self
+                    .apply_queued_media_info_change(
+                        job_id,
+                        change,
+                        revision,
+                        cancellation,
+                        &mut dir_sources_cache,
+                    )
+                    .await?
+                {
+                    QueuedFileChangeStep::Cancelled => return Ok(None),
+                    QueuedFileChangeStep::Applied(applied) => restart_from_beginning |= !applied,
+                }
+            }
+
+            for change in danmaku_changes {
+                let Some((revision, claimed)) = self
+                    .claim_queued_file_change(job_id, change, cancellation)
+                    .await?
+                else {
+                    return Ok(None);
+                };
+                if !claimed {
+                    restart_from_beginning = true;
+                    continue;
+                }
+                match self
+                    .apply_queued_danmaku_change(
+                        job_id,
+                        change,
+                        revision,
+                        cancellation,
+                        &mut dir_sources_cache,
+                    )
+                    .await?
+                {
+                    QueuedFileChangeStep::Cancelled => return Ok(None),
+                    QueuedFileChangeStep::Applied(applied) => restart_from_beginning |= !applied,
+                }
+            }
+
+            if !metadata_sidecar_changes.is_empty() {
+                match Box::pin(self.process_metadata_sidecar_change_page(
+                    job_id,
+                    &metadata_sidecar_changes,
+                    cancellation,
+                    &enricher,
+                    &mut canonical_cache,
+                ))
+                .await?
+                {
+                    QueuedFileChangeStep::Cancelled => return Ok(None),
+                    QueuedFileChangeStep::Applied(applied) => restart_from_beginning |= !applied,
+                }
+            }
+
+            drop(metadata_sidecar_changes);
+            after = if restart_from_beginning {
+                None
+            } else {
+                changes.into_iter().last()
+            };
+        }
     }
 
     async fn apply_queued_external_subtitle_change(
@@ -1119,6 +1319,7 @@ impl ScanJobService {
         change: &StoredScanJobPath,
         revision: i64,
         cancellation: &AtomicBool,
+        sources_cache: &mut HashMap<(String, String), Vec<crate::storage::StoredMediaSourcePath>>,
     ) -> Result<QueuedFileChangeStep, ScanJobError> {
         let sidecar_relative_path = Path::new(&change.relative_path);
         let relative_directory = sidecar_relative_path
@@ -1126,8 +1327,11 @@ impl ScanJobService {
             .map(|directory| directory.to_string_lossy().into_owned())
             .unwrap_or_default();
         let sources = self
-            .database
-            .list_media_sources_for_external_subtitle(&change.library_root_id, &relative_directory)
+            .list_directory_media_sources_cached(
+                sources_cache,
+                &change.library_root_id,
+                &relative_directory,
+            )
             .await?;
         let mut tracks = Vec::new();
         for source in sources {
@@ -1149,12 +1353,12 @@ impl ScanJobService {
                 "LOCAL_FILE"
             };
             tracks.push(crate::storage::StoredSubtitleStream {
-                media_source_id: source.source_id,
-                item_id: source.item_id,
+                media_source_id: source.source_id.clone(),
+                item_id: source.item_id.clone(),
                 source_kind: source_kind.to_owned(),
-                probe_status: source.probe_status,
-                root_path: source.root_path,
-                relative_path: source.relative_path,
+                probe_status: source.probe_status.clone(),
+                root_path: source.root_path.clone(),
+                relative_path: source.relative_path.clone(),
                 stream_index: -1,
                 stream_type: "SUBTITLE".to_owned(),
                 codec: subtitle.codec,
@@ -1185,6 +1389,7 @@ impl ScanJobService {
         change: &StoredScanJobPath,
         revision: i64,
         cancellation: &AtomicBool,
+        sources_cache: &mut HashMap<(String, String), Vec<crate::storage::StoredMediaSourcePath>>,
     ) -> Result<QueuedFileChangeStep, ScanJobError> {
         let sidecar_relative_path = Path::new(&change.relative_path);
         let Some(sidecar_source_stem) = media_info_sidecar_source_stem(sidecar_relative_path)
@@ -1196,11 +1401,14 @@ impl ScanJobService {
             .map(|directory| directory.to_string_lossy().into_owned())
             .unwrap_or_default();
         let sources = self
-            .database
-            .list_media_sources_for_external_subtitle(&change.library_root_id, &relative_directory)
+            .list_directory_media_sources_cached(
+                sources_cache,
+                &change.library_root_id,
+                &relative_directory,
+            )
             .await?;
         let strm_sources = sources
-            .into_iter()
+            .iter()
             .filter(|source| {
                 let media_relative_path = Path::new(&source.relative_path);
                 let media_path = Path::new(&source.root_path).join(media_relative_path);
@@ -1313,6 +1521,7 @@ impl ScanJobService {
         change: &StoredScanJobPath,
         revision: i64,
         cancellation: &AtomicBool,
+        sources_cache: &mut HashMap<(String, String), Vec<crate::storage::StoredMediaSourcePath>>,
     ) -> Result<QueuedFileChangeStep, ScanJobError> {
         let sidecar_relative_path = Path::new(&change.relative_path);
         let relative_directory = sidecar_relative_path
@@ -1320,11 +1529,14 @@ impl ScanJobService {
             .map(|directory| directory.to_string_lossy().into_owned())
             .unwrap_or_default();
         let sources = self
-            .database
-            .list_media_sources_for_external_subtitle(&change.library_root_id, &relative_directory)
+            .list_directory_media_sources_cached(
+                sources_cache,
+                &change.library_root_id,
+                &relative_directory,
+            )
             .await?;
         let matching_sources = sources
-            .into_iter()
+            .iter()
             .filter(|source| {
                 crate::application::danmaku::danmaku_sidecar_path(Path::new(&source.relative_path))
                     .is_ok_and(|path| path == sidecar_relative_path)
@@ -1399,118 +1611,208 @@ impl ScanJobService {
         Ok(QueuedFileChangeStep::Applied(applied))
     }
 
-    async fn apply_queued_metadata_sidecar_change(
+    async fn process_metadata_sidecar_change_page(
         &self,
         job_id: &str,
-        change: &StoredScanJobPath,
-        revision: i64,
+        changes: &[&StoredScanJobPath],
         cancellation: &AtomicBool,
+        enricher: &MetadataEnricher,
+        canonical_cache: &mut SidecarCanonicalPathCache,
     ) -> Result<QueuedFileChangeStep, ScanJobError> {
-        let relative_path = Path::new(&change.relative_path);
-        let is_nfo = relative_path
-            .extension()
-            .and_then(|extension| extension.to_str())
-            .is_some_and(|extension| extension.eq_ignore_ascii_case("nfo"));
-        let is_unconsumed_edl = relative_path
-            .extension()
-            .and_then(|extension| extension.to_str())
-            .is_some_and(|extension| extension.eq_ignore_ascii_case("edl"));
-        if is_unconsumed_edl {
-            let completed = self
-                .set_file_change_state(job_id, change, revision, "DONE", None)
-                .await?;
-            return Ok(QueuedFileChangeStep::Applied(completed));
+        // Batch-load filesystem entries per root and group NFO/image sidecars by parent directory
+        // so multiple sidecars in the same folder share one media-source lookup and cached canonical
+        // parent resolution.
+        let mut paths_by_root = BTreeMap::<&str, Vec<String>>::new();
+        let mut edl_changes = Vec::new();
+        let mut grouped = BTreeMap::<(String, String, bool), Vec<&StoredScanJobPath>>::new();
+        for change in changes {
+            let relative_path = Path::new(&change.relative_path);
+            let is_unconsumed_edl = relative_path
+                .extension()
+                .and_then(|extension| extension.to_str())
+                .is_some_and(|extension| extension.eq_ignore_ascii_case("edl"));
+            if is_unconsumed_edl {
+                edl_changes.push(*change);
+                continue;
+            }
+            paths_by_root
+                .entry(change.library_root_id.as_str())
+                .or_default()
+                .push(change.relative_path.clone());
+            let parent_dir = relative_path
+                .parent()
+                .map(|parent| parent.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            let is_extrafanart = is_extrafanart_image_relative_path(relative_path);
+            grouped
+                .entry((change.library_root_id.clone(), parent_dir, is_extrafanart))
+                .or_default()
+                .push(*change);
         }
 
-        let Some(entry) = self
-            .database
-            .find_filesystem_entry(&change.library_root_id, &change.relative_path)
-            .await?
-        else {
-            let completed = self
-                .set_file_change_state(job_id, change, revision, "DONE", None)
-                .await?;
-            return Ok(QueuedFileChangeStep::Applied(completed));
-        };
-        let sources = self
-            .database
-            .list_scan_local_metadata_sources_for_file_change(std::slice::from_ref(&entry.id))
-            .await?;
-        if sources.is_empty() {
-            let completed = self
-                .set_file_change_state(job_id, change, revision, "DONE", None)
-                .await?;
-            return Ok(QueuedFileChangeStep::Applied(completed));
-        }
-        let root_path = Path::new(&sources[0].root_path);
-        let sidecar_path = if change.change_kind == "REMOVE" {
-            root_path.join(relative_path)
-        } else {
-            let max_bytes = if is_nfo {
-                1_048_576
-            } else {
-                MAX_CHANGED_LOCAL_IMAGE_BYTES
-            };
-            let Some(path) = safe_changed_sidecar_path(root_path, relative_path, max_bytes).await
+        let mut all_applied = true;
+        for change in edl_changes {
+            let Some((revision, claimed)) = self
+                .claim_queued_file_change(job_id, change, cancellation)
+                .await?
             else {
-                let error = if is_nfo {
-                    "INVALID_NFO"
+                return Ok(QueuedFileChangeStep::Cancelled);
+            };
+            if !claimed {
+                all_applied = false;
+                continue;
+            }
+            let completed = self
+                .set_file_change_state(job_id, change, revision, "DONE", None)
+                .await?;
+            all_applied &= completed;
+        }
+
+        let mut entries_by_root =
+            HashMap::<String, HashMap<String, crate::storage::StoredFilesystemEntry>>::new();
+        for (root_id, mut paths) in paths_by_root {
+            paths.sort_unstable();
+            paths.dedup();
+            let entries = self
+                .database
+                .list_filesystem_entries_for_paths(root_id, &paths)
+                .await?;
+            entries_by_root.insert(root_id.to_owned(), entries);
+        }
+
+        let mut any_home_changed = false;
+        for ((root_id, _, _), group_changes) in grouped {
+            let root_entries = entries_by_root.get(&root_id);
+            let mut group_sources: Option<Vec<crate::storage::StoredScanLocalMetadataSource>> =
+                None;
+            for change in group_changes {
+                let Some((revision, claimed)) = self
+                    .claim_queued_file_change(job_id, change, cancellation)
+                    .await?
+                else {
+                    if any_home_changed {
+                        if let Some(home) = &self.home {
+                            home.invalidate_directory();
+                        }
+                        self.user_events.publish_home_coalesced().await;
+                    }
+                    return Ok(QueuedFileChangeStep::Cancelled);
+                };
+                if !claimed {
+                    all_applied = false;
+                    continue;
+                }
+                let Some(entry) =
+                    root_entries.and_then(|entries| entries.get(&change.relative_path))
+                else {
+                    let completed = self
+                        .set_file_change_state(job_id, change, revision, "DONE", None)
+                        .await?;
+                    all_applied &= completed;
+                    continue;
+                };
+                if group_sources.is_none() {
+                    group_sources = Some(
+                        self.database
+                            .list_scan_local_metadata_sources_for_file_change(std::slice::from_ref(
+                                &entry.id,
+                            ))
+                            .await?,
+                    );
+                }
+                let sources = group_sources.as_deref().unwrap_or_default();
+                if sources.is_empty() {
+                    let completed = self
+                        .set_file_change_state(job_id, change, revision, "DONE", None)
+                        .await?;
+                    all_applied &= completed;
+                    continue;
+                }
+
+                let relative_path = Path::new(&change.relative_path);
+                let is_nfo = relative_path
+                    .extension()
+                    .and_then(|extension| extension.to_str())
+                    .is_some_and(|extension| extension.eq_ignore_ascii_case("nfo"));
+                let root_path = Path::new(&sources[0].root_path);
+                let sidecar_path = if change.change_kind == "REMOVE" {
+                    root_path.join(relative_path)
                 } else {
-                    "INVALID_IMAGE"
+                    let max_bytes = if is_nfo {
+                        1_048_576
+                    } else {
+                        MAX_CHANGED_LOCAL_IMAGE_BYTES
+                    };
+                    let Some(path) = canonical_cache
+                        .safe_changed_sidecar_path(root_path, relative_path, max_bytes)
+                        .await
+                    else {
+                        let error = if is_nfo {
+                            "INVALID_NFO"
+                        } else {
+                            "INVALID_IMAGE"
+                        };
+                        let marked = self
+                            .set_file_change_state(job_id, change, revision, "FAILED", Some(error))
+                            .await?;
+                        all_applied &= marked;
+                        continue;
+                    };
+                    path
+                };
+                if cancellation.load(Ordering::Acquire) {
+                    self.revert_file_change_to_pending(job_id, change, revision)
+                        .await?;
+                    if any_home_changed {
+                        if let Some(home) = &self.home {
+                            home.invalidate_directory();
+                        }
+                        self.user_events.publish_home_coalesced().await;
+                    }
+                    return Ok(QueuedFileChangeStep::Cancelled);
+                }
+
+                let (state, error, changed_result) = if is_nfo {
+                    match enricher
+                        .enrich_scan_local_metadata_file_change_nfo(
+                            clone_scan_local_metadata_sources(sources),
+                            &sidecar_path,
+                        )
+                        .await
+                    {
+                        Ok(result) if result.report.nfo_failed > 0 => {
+                            ("FAILED", Some("NFO_ENRICHMENT_FAILED"), false)
+                        }
+                        Ok(result) => ("DONE", None, result.report.nfo_loaded > 0),
+                        Err(_) => ("FAILED", Some("NFO_PROCESSING_FAILED"), false),
+                    }
+                } else {
+                    match enricher
+                        .index_scan_local_metadata_file_change_image(
+                            sources,
+                            &sidecar_path,
+                            change.change_kind == "REMOVE",
+                        )
+                        .await
+                    {
+                        Ok(changed_count) => ("DONE", None, changed_count > 0),
+                        Err(_) => ("FAILED", Some("IMAGE_PROCESSING_FAILED"), false),
+                    }
                 };
                 let marked = self
-                    .set_file_change_state(job_id, change, revision, "FAILED", Some(error))
+                    .set_file_change_state(job_id, change, revision, state, error)
                     .await?;
-                return Ok(QueuedFileChangeStep::Applied(marked));
-            };
-            path
-        };
-        if cancellation.load(Ordering::Acquire) {
-            self.revert_file_change_to_pending(job_id, change, revision)
-                .await?;
-            return Ok(QueuedFileChangeStep::Cancelled);
+                all_applied &= marked;
+                any_home_changed |= marked && changed_result;
+            }
         }
-
-        let enricher = build_local_metadata_enricher(
-            &self.database,
-            self.people.as_ref(),
-            self.local_nfo.as_ref(),
-            &self.resources,
-        );
-        let (state, error, changed_result) = if is_nfo {
-            match enricher
-                .enrich_scan_local_metadata_file_change_nfo(sources, &sidecar_path)
-                .await
-            {
-                Ok(result) if result.report.nfo_failed > 0 => {
-                    ("FAILED", Some("NFO_ENRICHMENT_FAILED"), false)
-                }
-                Ok(result) => ("DONE", None, result.report.nfo_loaded > 0),
-                Err(_) => ("FAILED", Some("NFO_PROCESSING_FAILED"), false),
-            }
-        } else {
-            match enricher
-                .index_scan_local_metadata_file_change_image(
-                    &sources,
-                    &sidecar_path,
-                    change.change_kind == "REMOVE",
-                )
-                .await
-            {
-                Ok(changed_count) => ("DONE", None, changed_count > 0),
-                Err(_) => ("FAILED", Some("IMAGE_PROCESSING_FAILED"), false),
-            }
-        };
-        let marked = self
-            .set_file_change_state(job_id, change, revision, state, error)
-            .await?;
-        if marked && changed_result {
+        if any_home_changed {
             if let Some(home) = &self.home {
                 home.invalidate_directory();
             }
             self.user_events.publish_home_coalesced().await;
         }
-        Ok(QueuedFileChangeStep::Applied(marked))
+        Ok(QueuedFileChangeStep::Applied(all_applied))
     }
 
     async fn skip_full_scan_metadata_targets(&self, job_id: &str) -> Result<(), ScanJobError> {
@@ -1536,8 +1838,13 @@ impl ScanJobService {
                 .await?;
         }
         let cancellation = self.cancellation_flag(job_id);
-        self.process_queued_media_info_changes(job_id, BACKGROUND_SCAN_BATCH_SIZE, &cancellation)
-            .await?;
+        let saw_external_subtitle = Box::pin(self.process_queued_media_info_changes_inner(
+            job_id,
+            BACKGROUND_SCAN_BATCH_SIZE,
+            &cancellation,
+        ))
+        .await?
+        .unwrap_or(false);
         if self
             .finish_cancellation_if_requested(job_id, local_metadata_worker)
             .await?
@@ -1551,12 +1858,14 @@ impl ScanJobService {
         {
             return Ok(true);
         }
-        self.process_queued_external_subtitle_changes(
-            job_id,
-            BACKGROUND_SCAN_BATCH_SIZE,
-            &cancellation,
-        )
-        .await?;
+        if saw_external_subtitle {
+            self.process_queued_external_subtitle_changes(
+                job_id,
+                BACKGROUND_SCAN_BATCH_SIZE,
+                &cancellation,
+            )
+            .await?;
+        }
         if self
             .finish_cancellation_if_requested(job_id, local_metadata_worker)
             .await?
@@ -2266,5 +2575,92 @@ mod tests {
         assert_eq!(delays, vec![250, 500, 1000, 1000, 1000]);
         // Progress resets the schedule, so the next idle round is quick again.
         assert_eq!(scan_idle_batch_backoff(0).as_millis(), 250);
+    }
+
+    #[test]
+    fn classify_queued_file_change_kind_partitions_every_sidecar_type() {
+        assert!(matches!(
+            classify_queued_file_change_kind(Path::new("Movie/Movie.en.srt")),
+            Some(QueuedFileChangeKind::ExternalSubtitle)
+        ));
+        assert!(matches!(
+            classify_queued_file_change_kind(Path::new("Movie/Movie-mediainfo.json")),
+            Some(QueuedFileChangeKind::MediaInfo)
+        ));
+        assert!(matches!(
+            classify_queued_file_change_kind(Path::new("Movie/Movie.xml")),
+            Some(QueuedFileChangeKind::Danmaku)
+        ));
+        for path in [
+            "Movie/movie.nfo",
+            "Movie/poster.jpg",
+            "Movie/fanart.PNG",
+            "Movie/extrafanart/1.webp",
+            "Movie/Movie.edl",
+        ] {
+            assert!(
+                matches!(
+                    classify_queued_file_change_kind(Path::new(path)),
+                    Some(QueuedFileChangeKind::MetadataSidecar)
+                ),
+                "expected metadata sidecar for {path}"
+            );
+        }
+        assert!(classify_queued_file_change_kind(Path::new("Movie/notes.json")).is_none());
+    }
+
+    #[tokio::test]
+    async fn sidecar_canonical_path_cache_reuses_root_and_parent_and_rejects_escapes()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let temp_dir = tempfile::tempdir()?;
+        let root = temp_dir.path().join("Movies");
+        let movie_dir = root.join("Movie (2024)");
+        let outside = temp_dir.path().join("outside");
+        tokio::fs::create_dir_all(&movie_dir).await?;
+        tokio::fs::create_dir_all(&outside).await?;
+        tokio::fs::write(movie_dir.join("poster.jpg"), b"poster-bytes").await?;
+        tokio::fs::write(movie_dir.join("movie.nfo"), b"<movie />").await?;
+        tokio::fs::write(outside.join("secret.nfo"), b"<movie />").await?;
+
+        let mut cache = SidecarCanonicalPathCache::default();
+        let poster = cache
+            .safe_changed_sidecar_path(&root, Path::new("Movie (2024)/poster.jpg"), 1024)
+            .await
+            .ok_or("regular poster must resolve")?;
+        let nfo = cache
+            .safe_changed_sidecar_path(&root, Path::new("Movie (2024)/movie.nfo"), 1024)
+            .await
+            .ok_or("regular nfo must resolve")?;
+        assert!(poster.ends_with("Movie (2024)/poster.jpg"));
+        assert!(nfo.ends_with("Movie (2024)/movie.nfo"));
+        assert_eq!(cache.roots.len(), 1);
+        assert_eq!(cache.parents.len(), 1);
+
+        // Size limit and parent traversal are still rejected.
+        assert!(
+            cache
+                .safe_changed_sidecar_path(&root, Path::new("Movie (2024)/poster.jpg"), 4)
+                .await
+                .is_none()
+        );
+        assert!(
+            cache
+                .safe_changed_sidecar_path(&root, Path::new("../outside/secret.nfo"), 1024)
+                .await
+                .is_none()
+        );
+
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(outside.join("secret.nfo"), movie_dir.join("escape.nfo"))?;
+            assert!(
+                cache
+                    .safe_changed_sidecar_path(&root, Path::new("Movie (2024)/escape.nfo"), 1024)
+                    .await
+                    .is_none(),
+                "symlink escaping root must remain rejected even with cached parent directory"
+            );
+        }
+        Ok(())
     }
 }

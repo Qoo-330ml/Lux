@@ -99,6 +99,255 @@ const PERSON_LOCKABLE_FIELDS: [&str; 14] = [
 ];
 const MAX_LOCAL_LEGACY_RELATION_DIRECTORY_ENTRIES: usize = 4096;
 const LOCAL_NFO_PERSON_ASSET_BATCH_CONCURRENCY: usize = 4;
+const PERSISTED_PERSON_ASSET_CACHE_MAX_ENTRIES: usize = 8192;
+const PREFETCHED_SOURCE_LOCATOR_CACHE_MAX_ENTRIES: usize = 512;
+const PREFETCHED_SOURCE_LOCATOR_TTL: Duration = Duration::from_secs(60);
+const PREFETCHED_SOURCE_LOCATOR_CONCURRENCY: usize = 8;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct PersonDirStamp {
+    modified_at_nanos: u128,
+    #[cfg(unix)]
+    ctime_secs: i64,
+    #[cfg(unix)]
+    ctime_nanos: i64,
+    #[cfg(unix)]
+    inode: u64,
+    #[cfg(unix)]
+    device: u64,
+}
+
+impl PersonDirStamp {
+    pub(super) fn from_metadata(metadata: &std::fs::Metadata) -> Option<Self> {
+        if !metadata.is_dir() {
+            return None;
+        }
+        let modified_at_nanos = metadata
+            .modified()
+            .ok()?
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()?
+            .as_nanos();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            Some(Self {
+                modified_at_nanos,
+                ctime_secs: metadata.ctime(),
+                ctime_nanos: metadata.ctime_nsec(),
+                inode: metadata.ino(),
+                device: metadata.dev(),
+            })
+        }
+        #[cfg(not(unix))]
+        {
+            Some(Self { modified_at_nanos })
+        }
+    }
+}
+
+#[derive(Clone)]
+struct CachedPersistedPersonAsset {
+    metadata_fingerprint: [u8; 32],
+    person_dir: PathBuf,
+    dir_stamp: PersonDirStamp,
+    result: PersonAssetResult,
+    access_seq: u64,
+}
+
+#[derive(Default)]
+struct PersistedPersonAssetCacheState {
+    entries: HashMap<String, CachedPersistedPersonAsset>,
+    lru_order: BTreeMap<u64, String>,
+    next_seq: u64,
+}
+
+pub(super) struct PersistedPersonAssetCache {
+    state: std::sync::Mutex<PersistedPersonAssetCacheState>,
+    max_entries: usize,
+}
+
+impl Default for PersistedPersonAssetCache {
+    fn default() -> Self {
+        Self::new(PERSISTED_PERSON_ASSET_CACHE_MAX_ENTRIES)
+    }
+}
+
+impl PersistedPersonAssetCache {
+    pub(super) fn new(max_entries: usize) -> Self {
+        Self {
+            state: std::sync::Mutex::new(PersistedPersonAssetCacheState::default()),
+            max_entries,
+        }
+    }
+
+    fn lock_state(&self) -> std::sync::MutexGuard<'_, PersistedPersonAssetCacheState> {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn get(
+        &self,
+        lux_person_id: &str,
+        metadata_fingerprint: &[u8; 32],
+        person_dir: &Path,
+        dir_stamp: PersonDirStamp,
+    ) -> Option<PersonAssetResult> {
+        let mut state = self.lock_state();
+        let (old_seq, result) = {
+            let entry = state.entries.get(lux_person_id)?;
+            if &entry.metadata_fingerprint != metadata_fingerprint
+                || entry.person_dir != person_dir
+                || entry.dir_stamp != dir_stamp
+            {
+                return None;
+            }
+            (entry.access_seq, entry.result.clone())
+        };
+        state.lru_order.remove(&old_seq);
+        state.next_seq = state.next_seq.wrapping_add(1);
+        let new_seq = state.next_seq;
+        if let Some(entry) = state.entries.get_mut(lux_person_id) {
+            entry.access_seq = new_seq;
+        }
+        state.lru_order.insert(new_seq, lux_person_id.to_owned());
+        Some(result)
+    }
+
+    fn insert(
+        &self,
+        lux_person_id: String,
+        metadata_fingerprint: [u8; 32],
+        person_dir: PathBuf,
+        dir_stamp: PersonDirStamp,
+        result: PersonAssetResult,
+    ) {
+        if self.max_entries == 0 {
+            return;
+        }
+        let mut state = self.lock_state();
+        if let Some(previous) = state.entries.remove(&lux_person_id) {
+            state.lru_order.remove(&previous.access_seq);
+        }
+        while state.entries.len() >= self.max_entries {
+            let Some((_, oldest_id)) = state.lru_order.pop_first() else {
+                break;
+            };
+            state.entries.remove(&oldest_id);
+        }
+        state.next_seq = state.next_seq.wrapping_add(1);
+        let seq = state.next_seq;
+        state.lru_order.insert(seq, lux_person_id.clone());
+        state.entries.insert(
+            lux_person_id,
+            CachedPersistedPersonAsset {
+                metadata_fingerprint,
+                person_dir,
+                dir_stamp,
+                result,
+                access_seq: seq,
+            },
+        );
+    }
+
+    pub(super) fn invalidate(&self, lux_person_id: &str) {
+        let mut state = self.lock_state();
+        if let Some(removed) = state.entries.remove(lux_person_id) {
+            state.lru_order.remove(&removed.access_seq);
+        }
+    }
+
+    pub(super) fn clear(&self) {
+        let mut state = self.lock_state();
+        state.entries.clear();
+        state.lru_order.clear();
+    }
+
+    #[cfg(test)]
+    pub(super) fn len(&self) -> usize {
+        self.lock_state().entries.len()
+    }
+}
+
+struct CachedSourceLocatorEntry {
+    locator: Option<crate::storage::StoredItemSourceLocator>,
+    cached_at: Instant,
+    seq: u64,
+}
+
+#[derive(Default)]
+struct PrefetchedSourceLocatorCacheState {
+    entries: HashMap<String, CachedSourceLocatorEntry>,
+    order: BTreeMap<u64, String>,
+    next_seq: u64,
+}
+
+struct PrefetchedSourceLocatorCache {
+    state: std::sync::Mutex<PrefetchedSourceLocatorCacheState>,
+    max_entries: usize,
+    ttl: Duration,
+}
+
+impl Default for PrefetchedSourceLocatorCache {
+    fn default() -> Self {
+        Self {
+            state: std::sync::Mutex::new(PrefetchedSourceLocatorCacheState::default()),
+            max_entries: PREFETCHED_SOURCE_LOCATOR_CACHE_MAX_ENTRIES,
+            ttl: PREFETCHED_SOURCE_LOCATOR_TTL,
+        }
+    }
+}
+
+impl PrefetchedSourceLocatorCache {
+    fn lock_state(&self) -> std::sync::MutexGuard<'_, PrefetchedSourceLocatorCacheState> {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn contains_fresh(&self, item_id: &str) -> bool {
+        let state = self.lock_state();
+        state
+            .entries
+            .get(item_id)
+            .is_some_and(|entry| entry.cached_at.elapsed() < self.ttl)
+    }
+
+    fn insert(&self, item_id: String, locator: Option<crate::storage::StoredItemSourceLocator>) {
+        if self.max_entries == 0 {
+            return;
+        }
+        let mut state = self.lock_state();
+        if let Some(previous) = state.entries.remove(&item_id) {
+            state.order.remove(&previous.seq);
+        }
+        while state.entries.len() >= self.max_entries {
+            let Some((_, oldest_id)) = state.order.pop_first() else {
+                break;
+            };
+            state.entries.remove(&oldest_id);
+        }
+        state.next_seq = state.next_seq.wrapping_add(1);
+        let seq = state.next_seq;
+        state.order.insert(seq, item_id.clone());
+        state.entries.insert(
+            item_id,
+            CachedSourceLocatorEntry {
+                locator,
+                cached_at: Instant::now(),
+                seq,
+            },
+        );
+    }
+
+    fn take(&self, item_id: &str) -> Option<Option<crate::storage::StoredItemSourceLocator>> {
+        let mut state = self.lock_state();
+        let entry = state.entries.remove(item_id)?;
+        state.order.remove(&entry.seq);
+        (entry.cached_at.elapsed() < self.ttl).then_some(entry.locator)
+    }
+}
 
 #[path = "models.rs"]
 mod models;
@@ -138,8 +387,12 @@ pub struct PeopleService {
     manifest_dir_index_scan_lock: Arc<AsyncMutex<()>>,
     rebuild_coordinator: PersonIndexRebuildCoordinator,
     profile_image_cache: Arc<ProfileImageCache>,
+    persisted_asset_cache: Arc<PersistedPersonAssetCache>,
+    prefetched_source_locators: Arc<PrefetchedSourceLocatorCache>,
     #[cfg(test)]
     profile_image_blocking_batches: Arc<AtomicUsize>,
+    #[cfg(test)]
+    persisted_asset_disk_writes: Arc<AtomicUsize>,
 }
 
 #[derive(Clone, Default)]
@@ -290,6 +543,86 @@ impl PeopleService {
         self.profile_image_cache.len()
     }
 
+    pub(crate) fn clear_persisted_asset_cache(&self) {
+        self.persisted_asset_cache.clear();
+    }
+
+    pub(super) fn invalidate_persisted_asset_cache(&self, lux_person_id: &str) {
+        if lux_person_id.starts_with("lux-") {
+            self.persisted_asset_cache.invalidate(lux_person_id);
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn with_persisted_asset_cache_capacity(mut self, max_entries: usize) -> Self {
+        self.persisted_asset_cache = Arc::new(PersistedPersonAssetCache::new(max_entries));
+        self
+    }
+
+    #[cfg(test)]
+    pub(super) fn persisted_asset_cache_len(&self) -> usize {
+        self.persisted_asset_cache.len()
+    }
+
+    #[cfg(test)]
+    pub(super) fn persisted_asset_disk_writes(&self) -> usize {
+        self.persisted_asset_disk_writes.load(Ordering::SeqCst)
+    }
+
+    /// Concurrently prefetches source locators for a page of NFO items before per-item relation
+    /// locks are acquired, storing one-shot entries consumed by `persist_item_actors_with_source_locked`.
+    pub(crate) async fn prefetch_item_source_locators(&self, item_ids: &[String]) {
+        let Some(database) = &self.database else {
+            return;
+        };
+        if item_ids.is_empty() {
+            return;
+        }
+        let mut unique_ids = Vec::with_capacity(item_ids.len());
+        let mut seen = HashSet::with_capacity(item_ids.len());
+        for item_id in item_ids {
+            if seen.insert(item_id.as_str())
+                && !self.prefetched_source_locators.contains_fresh(item_id)
+            {
+                unique_ids.push(item_id.clone());
+            }
+        }
+        if unique_ids.is_empty() {
+            return;
+        }
+        let mut tasks = tokio::task::JoinSet::new();
+        let mut iter = unique_ids.into_iter();
+        for _ in 0..PREFETCHED_SOURCE_LOCATOR_CONCURRENCY {
+            let Some(item_id) = iter.next() else {
+                break;
+            };
+            let db = database.clone();
+            tasks.spawn(async move {
+                let result = db.find_item_source_locator(&item_id).await;
+                (item_id, result)
+            });
+        }
+        while let Some(joined) = tasks.join_next().await {
+            if let Ok((item_id, Ok(locator))) = joined {
+                self.prefetched_source_locators.insert(item_id, locator);
+            }
+            if let Some(item_id) = iter.next() {
+                let db = database.clone();
+                tasks.spawn(async move {
+                    let result = db.find_item_source_locator(&item_id).await;
+                    (item_id, result)
+                });
+            }
+        }
+    }
+
+    pub(super) fn take_prefetched_item_source_locator(
+        &self,
+        item_id: &str,
+    ) -> Option<Option<crate::storage::StoredItemSourceLocator>> {
+        self.prefetched_source_locators.take(item_id)
+    }
+
     fn with_proxy(config_dir: PathBuf, proxy_url: Option<String>) -> Self {
         Self::with_download_config(config_dir, ImageDownloadConfig::default(), proxy_url)
     }
@@ -328,8 +661,12 @@ impl PeopleService {
             manifest_dir_index_scan_lock: Arc::new(AsyncMutex::new(())),
             rebuild_coordinator: PersonIndexRebuildCoordinator::default(),
             profile_image_cache: Arc::new(ProfileImageCache::default()),
+            persisted_asset_cache: Arc::new(PersistedPersonAssetCache::default()),
+            prefetched_source_locators: Arc::new(PrefetchedSourceLocatorCache::default()),
             #[cfg(test)]
             profile_image_blocking_batches: Arc::new(AtomicUsize::new(0)),
+            #[cfg(test)]
+            persisted_asset_disk_writes: Arc::new(AtomicUsize::new(0)),
         }
     }
 
@@ -676,85 +1013,180 @@ impl PeopleService {
         let resolved_images = self
             .resolve_profile_images_batch(actor_identities.iter().cloned())
             .await;
-        let mut views = Vec::with_capacity(actors.len());
-        for (actor, (provider, id)) in actors.into_iter().zip(actor_identities) {
-            let lookup_id = actor.lux_person_id.clone().unwrap_or_else(|| id.clone());
-            let cache_key = ProfileImageCacheKey::for_provider(provider.as_deref(), &id);
-            let image_url = resolved_images
-                .get(&cache_key)
-                .is_some_and(Option::is_some)
-                .then(|| {
-                    provider
-                        .as_deref()
-                        .and_then(|provider| actor_image_url(provider, &id))
-                        .unwrap_or_else(|| format!("/api/v1/people/{id}/image"))
-                });
-            views.push(ActorView {
-                id,
-                lookup_id,
-                provider,
-                name: actor.name,
-                character: actor.character,
-                is_favorite: false,
-                date_created: None,
-                image_url,
-                biography: actor
-                    .person
-                    .as_ref()
-                    .and_then(|person| person.biography.clone()),
-                birthday: actor
-                    .person
-                    .as_ref()
-                    .and_then(|person| person.birthday.clone()),
-                deathday: actor
-                    .person
-                    .as_ref()
-                    .and_then(|person| person.deathday.clone()),
-                known_for_department: actor
-                    .person
-                    .as_ref()
-                    .and_then(|person| person.known_for_department.clone()),
-                place_of_birth: actor
-                    .person
-                    .as_ref()
-                    .and_then(|person| person.place_of_birth.clone()),
-                provider_ids: actor
-                    .person
-                    .as_ref()
-                    .map(|person| person.provider_ids.clone())
-                    .unwrap_or_default(),
-                genres: actor
-                    .person
-                    .as_ref()
-                    .map(|person| person.genres.clone())
-                    .unwrap_or_default(),
-                tags: actor
-                    .person
-                    .as_ref()
-                    .map(|person| person.tags.clone())
-                    .unwrap_or_default(),
-                production_locations: actor
-                    .person
-                    .as_ref()
-                    .map(|person| person.production_locations.clone())
-                    .unwrap_or_default(),
-                premiere_date: actor
-                    .person
-                    .as_ref()
-                    .and_then(|person| person.premiere_date.clone()),
-                production_year: actor
-                    .person
-                    .as_ref()
-                    .and_then(|person| person.production_year.map(i64::from)),
-                taglines: actor
-                    .person
-                    .as_ref()
-                    .map(|person| person.taglines.clone())
-                    .unwrap_or_default(),
-            });
-        }
-        Ok(views)
+        Ok(build_actor_views_from_stored(
+            actors,
+            actor_identities,
+            &resolved_images,
+        ))
     }
+
+    // Consumed by Wave 3 API-8 emby listing batch.
+    #[allow(dead_code)]
+    pub(crate) async fn list_items_actors(
+        &self,
+        item_ids: &[String],
+    ) -> Result<HashMap<String, Vec<ActorView>>, PeopleError> {
+        if item_ids.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let mut unique_items = Vec::with_capacity(item_ids.len());
+        let mut seen = HashSet::with_capacity(item_ids.len());
+        let legacy_dir = self.legacy_people_dir().join(LEGACY_ITEMS_DIR);
+        for item_id in item_ids {
+            if !seen.insert(item_id.as_str()) {
+                continue;
+            }
+            let new_path = library_item_directory(&self.config_dir, item_id)
+                .map_err(PeopleError::from)?
+                .join("people.json");
+            let legacy_path = legacy_dir.join(format!("{item_id}.json"));
+            unique_items.push((item_id.clone(), new_path, legacy_path));
+        }
+        let error_path = unique_items
+            .first()
+            .map(|(_, path, _)| path.clone())
+            .unwrap_or_else(|| self.config_dir.clone());
+        let loaded_relations = tokio::task::spawn_blocking(move || {
+            let mut results = Vec::with_capacity(unique_items.len());
+            for (item_id, new_path, legacy_path) in unique_items {
+                let bytes = match read_people_file_sync(&new_path)? {
+                    Some(bytes) => Some(bytes),
+                    None => read_people_file_sync(&legacy_path)?,
+                };
+                let relation = match bytes {
+                    Some(bytes) => Some(parse_relation(&bytes)?),
+                    None => None,
+                };
+                results.push((item_id, relation));
+            }
+            Ok::<_, PeopleError>(results)
+        })
+        .await
+        .map_err(|source| PeopleError::Io {
+            path: error_path,
+            source: std::io::Error::other(source.to_string()),
+        })??;
+
+        let mut per_item_actors = Vec::with_capacity(loaded_relations.len());
+        let mut all_actor_identities = Vec::new();
+        for (item_id, relation) in loaded_relations {
+            let actors = relation
+                .map(|relation| {
+                    relation
+                        .actors
+                        .into_iter()
+                        .take(MAX_ACTORS)
+                        .filter(|actor| !actor.name.trim().is_empty())
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default();
+            let identities = actors
+                .iter()
+                .map(|actor| {
+                    let id = actor_id_from_stored_actor(actor);
+                    let provider = actor_provider_from_stored_actor(actor);
+                    (provider, id)
+                })
+                .collect::<Vec<_>>();
+            all_actor_identities.extend(identities.iter().cloned());
+            per_item_actors.push((item_id, actors, identities));
+        }
+        let resolved_images = self
+            .resolve_profile_images_batch(all_actor_identities)
+            .await;
+
+        let mut views_by_item = HashMap::with_capacity(per_item_actors.len());
+        for (item_id, actors, identities) in per_item_actors {
+            let views = build_actor_views_from_stored(actors, identities, &resolved_images);
+            views_by_item.insert(item_id, views);
+        }
+        Ok(views_by_item)
+    }
+}
+
+fn build_actor_views_from_stored(
+    actors: Vec<StoredActor>,
+    actor_identities: Vec<(Option<String>, String)>,
+    resolved_images: &HashMap<ProfileImageCacheKey, Option<PersonImage>>,
+) -> Vec<ActorView> {
+    let mut views = Vec::with_capacity(actors.len());
+    for (actor, (provider, id)) in actors.into_iter().zip(actor_identities) {
+        let lookup_id = actor.lux_person_id.clone().unwrap_or_else(|| id.clone());
+        let cache_key = ProfileImageCacheKey::for_provider(provider.as_deref(), &id);
+        let image_url = resolved_images
+            .get(&cache_key)
+            .is_some_and(Option::is_some)
+            .then(|| {
+                provider
+                    .as_deref()
+                    .and_then(|provider| actor_image_url(provider, &id))
+                    .unwrap_or_else(|| format!("/api/v1/people/{id}/image"))
+            });
+        views.push(ActorView {
+            id,
+            lookup_id,
+            provider,
+            name: actor.name,
+            character: actor.character,
+            is_favorite: false,
+            date_created: None,
+            image_url,
+            biography: actor
+                .person
+                .as_ref()
+                .and_then(|person| person.biography.clone()),
+            birthday: actor
+                .person
+                .as_ref()
+                .and_then(|person| person.birthday.clone()),
+            deathday: actor
+                .person
+                .as_ref()
+                .and_then(|person| person.deathday.clone()),
+            known_for_department: actor
+                .person
+                .as_ref()
+                .and_then(|person| person.known_for_department.clone()),
+            place_of_birth: actor
+                .person
+                .as_ref()
+                .and_then(|person| person.place_of_birth.clone()),
+            provider_ids: actor
+                .person
+                .as_ref()
+                .map(|person| person.provider_ids.clone())
+                .unwrap_or_default(),
+            genres: actor
+                .person
+                .as_ref()
+                .map(|person| person.genres.clone())
+                .unwrap_or_default(),
+            tags: actor
+                .person
+                .as_ref()
+                .map(|person| person.tags.clone())
+                .unwrap_or_default(),
+            production_locations: actor
+                .person
+                .as_ref()
+                .map(|person| person.production_locations.clone())
+                .unwrap_or_default(),
+            premiere_date: actor
+                .person
+                .as_ref()
+                .and_then(|person| person.premiere_date.clone()),
+            production_year: actor
+                .person
+                .as_ref()
+                .and_then(|person| person.production_year.map(i64::from)),
+            taglines: actor
+                .person
+                .as_ref()
+                .map(|person| person.taglines.clone())
+                .unwrap_or_default(),
+        });
+    }
+    views
 }
 
 #[derive(Debug)]
@@ -1063,6 +1495,244 @@ mod relation_snapshot_tests {
             assert!(matches!(error, PeopleError::Symlink(_)));
         }
 
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn persisted_person_asset_lru_cache_skips_repeat_disk_io_and_invalidates_on_mutations()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let temp_dir = tempfile::tempdir()?;
+        let config_dir = temp_dir.path().join("config");
+        let service = PeopleService::new(config_dir.clone()).with_persisted_asset_cache_capacity(2);
+        let identities = [PersonIdentity {
+            provider: "tmdb".to_owned(),
+            id: "1001".to_owned(),
+        }];
+        let actor_a = ActorCredit {
+            id: "1001".to_owned(),
+            provider: Some("tmdb".to_owned()),
+            identities: identities.to_vec(),
+            name: "Actor One".to_owned(),
+            character: None,
+            order: Some(0),
+            profile_url: None,
+            person: None,
+        };
+
+        // First persist writes to disk and caches entry.
+        let first = service
+            .persist_person_assets(&actor_a, "tmdb", "1001", Some("lux-000001"), &identities)
+            .await;
+        assert_eq!(service.persisted_asset_disk_writes(), 1);
+        assert_eq!(service.persisted_asset_cache_len(), 1);
+
+        // Repeat appearance across pages skips disk I/O completely.
+        let second = service
+            .persist_person_assets(&actor_a, "tmdb", "1001", Some("lux-000001"), &identities)
+            .await;
+        assert_eq!(second.image_file, first.image_file);
+        assert_eq!(second.pending_assets, first.pending_assets);
+        assert_eq!(
+            service.persisted_asset_disk_writes(),
+            1,
+            "identical repeat lux_person_id must hit in-memory LRU cache without disk persistence"
+        );
+
+        // Metadata change alters fingerprint and forces disk update.
+        let updated_actor_a = ActorCredit {
+            person: Some(PersonMetadata {
+                biography: Some("Updated bio".to_owned()),
+                ..PersonMetadata::default()
+            }),
+            ..actor_a.clone()
+        };
+        service
+            .persist_person_assets(
+                &updated_actor_a,
+                "tmdb",
+                "1001",
+                Some("lux-000001"),
+                &identities,
+            )
+            .await;
+        assert_eq!(service.persisted_asset_disk_writes(), 2);
+
+        // Explicit invalidation (e.g., edit/merge/locks) forces next call to re-persist.
+        service.invalidate_persisted_asset_cache("lux-000001");
+        assert_eq!(service.persisted_asset_cache_len(), 0);
+        service
+            .persist_person_assets(
+                &updated_actor_a,
+                "tmdb",
+                "1001",
+                Some("lux-000001"),
+                &identities,
+            )
+            .await;
+        assert_eq!(service.persisted_asset_disk_writes(), 3);
+
+        // Explicit clear_persisted_asset_cache empties the cache cleanly.
+        service.clear_persisted_asset_cache();
+        assert_eq!(service.persisted_asset_cache_len(), 0);
+        service
+            .persist_person_assets(
+                &updated_actor_a,
+                "tmdb",
+                "1001",
+                Some("lux-000001"),
+                &identities,
+            )
+            .await;
+        assert_eq!(service.persisted_asset_disk_writes(), 4);
+
+        // Avatar upload via update_person_image invalidates negative profile cache and forces refresh.
+        let png_1x1: &[u8] = &[
+            0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48,
+            0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00,
+            0x00, 0x1f, 0x15, 0xc4, 0x89, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x44, 0x41, 0x54, 0x78,
+            0x9c, 0x63, 0x00, 0x01, 0x00, 0x00, 0x05, 0x00, 0x01, 0x0d, 0x0a, 0x2d, 0xb4, 0x00,
+            0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
+        ];
+        service
+            .update_person_image(
+                "1001",
+                "Actor One",
+                Some("tmdb"),
+                Some("image/png"),
+                png_1x1,
+            )
+            .await?;
+        let after_upload = service
+            .persist_person_assets(
+                &updated_actor_a,
+                "tmdb",
+                "1001",
+                Some("lux-000001"),
+                &identities,
+            )
+            .await;
+        assert_eq!(service.persisted_asset_disk_writes(), 5);
+        assert!(after_upload.image_file.is_some());
+
+        // LRU capacity (2) evicts oldest entry cleanly.
+        for (lux_id, provider_id, name) in [
+            ("lux-000002", "1002", "Actor Two"),
+            ("lux-000003", "1003", "Actor Three"),
+        ] {
+            let ids = [PersonIdentity {
+                provider: "tmdb".to_owned(),
+                id: provider_id.to_owned(),
+            }];
+            let actor = ActorCredit {
+                id: provider_id.to_owned(),
+                provider: Some("tmdb".to_owned()),
+                identities: ids.to_vec(),
+                name: name.to_owned(),
+                character: None,
+                order: Some(0),
+                profile_url: None,
+                person: None,
+            };
+            service
+                .persist_person_assets(&actor, "tmdb", provider_id, Some(lux_id), &ids)
+                .await;
+        }
+        assert_eq!(service.persisted_asset_cache_len(), 2);
+        // lux-000001 was evicted, so persisting it again hits disk.
+        let writes_before = service.persisted_asset_disk_writes();
+        service
+            .persist_person_assets(
+                &updated_actor_a,
+                "tmdb",
+                "1001",
+                Some("lux-000001"),
+                &identities,
+            )
+            .await;
+        assert_eq!(service.persisted_asset_disk_writes(), writes_before + 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn list_items_actors_reads_in_single_batch_and_deduplicates_profile_lookups()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let temp_dir = tempfile::tempdir()?;
+        let config_dir = temp_dir.path().join("config");
+        let writer = PeopleService::new(config_dir.clone());
+        let png_1x1: &[u8] = &[
+            0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48,
+            0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00,
+            0x00, 0x1f, 0x15, 0xc4, 0x89, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x44, 0x41, 0x54, 0x78,
+            0x9c, 0x63, 0x00, 0x01, 0x00, 0x00, 0x05, 0x00, 0x01, 0x0d, 0x0a, 0x2d, 0xb4, 0x00,
+            0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
+        ];
+        let shared_dir = people_directory(&config_dir, "Shared Star", "tmdb", "501")?;
+        tokio::fs::create_dir_all(&shared_dir).await?;
+        tokio::fs::write(shared_dir.join("folder.png"), png_1x1).await?;
+
+        let shared_actor = ActorCredit {
+            id: "501".to_owned(),
+            provider: Some("tmdb".to_owned()),
+            identities: Vec::new(),
+            name: "Shared Star".to_owned(),
+            character: Some("Lead".to_owned()),
+            order: Some(0),
+            profile_url: None,
+            person: None,
+        };
+        let unique_actor = ActorCredit {
+            id: "502".to_owned(),
+            provider: Some("tmdb".to_owned()),
+            identities: Vec::new(),
+            name: "No Avatar Actor".to_owned(),
+            character: Some("Support".to_owned()),
+            order: Some(1),
+            profile_url: None,
+            person: None,
+        };
+        writer
+            .persist_item_actors(
+                "batch-item-1",
+                "tmdb",
+                &[shared_actor.clone(), unique_actor.clone()],
+            )
+            .await?;
+        writer
+            .persist_item_actors("batch-item-2", "tmdb", &[shared_actor])
+            .await?;
+
+        let reader = PeopleService::new(config_dir);
+        let ids = vec![
+            "batch-item-1".to_owned(),
+            "batch-item-2".to_owned(),
+            "batch-item-empty".to_owned(),
+            "batch-item-1".to_owned(),
+        ];
+        let batch_result = reader.list_items_actors(&ids).await?;
+        assert_eq!(
+            reader.profile_image_blocking_batches(),
+            1,
+            "all actors across all requested items must resolve in one deduplicated profile batch"
+        );
+        assert_eq!(batch_result.len(), 3);
+        assert_eq!(
+            batch_result["batch-item-1"],
+            reader.list_item_actors("batch-item-1").await?
+        );
+        assert_eq!(
+            batch_result["batch-item-2"],
+            reader.list_item_actors("batch-item-2").await?
+        );
+        assert!(batch_result["batch-item-empty"].is_empty());
+        assert_eq!(
+            batch_result["batch-item-1"][0].image_url.as_deref(),
+            Some("/api/v1/people/501/image")
+        );
+        assert_eq!(batch_result["batch-item-1"][1].image_url, None);
+        assert_eq!(
+            batch_result["batch-item-2"][0].image_url.as_deref(),
+            Some("/api/v1/people/501/image")
+        );
         Ok(())
     }
 }

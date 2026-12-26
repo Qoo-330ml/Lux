@@ -37,6 +37,9 @@ impl PeopleService {
         person_id: &str,
         display_name: &str,
     ) -> Result<PathBuf, PeopleError> {
+        // Callers of `find_person_manifest_path` mutate person metadata, field locks, identities,
+        // or merged artifacts; invalidate any cached persisted-asset entry up front.
+        self.invalidate_persisted_asset_cache(person_id);
         if let Some(path) = self
             .find_existing_person_manifest_path(person_id, display_name)
             .await?
@@ -52,6 +55,7 @@ impl PeopleService {
         if !person_id.starts_with("lux-") {
             return;
         }
+        self.invalidate_persisted_asset_cache(person_id);
         let mut cache = self.manifest_dir_index.lock().await;
         if let Some(index) = cache.as_mut() {
             if index.is_fresh() {
@@ -66,6 +70,7 @@ impl PeopleService {
 
     pub(super) async fn clear_manifest_dir_index(&self) {
         *self.manifest_dir_index.lock().await = None;
+        self.clear_persisted_asset_cache();
     }
 
     pub(super) async fn cached_person_manifest_path(
@@ -676,10 +681,75 @@ impl PeopleService {
             if item_ids.is_empty() {
                 break;
             }
+            let loaded_relations = self
+                .read_person_relations_batch_with_paths(&item_ids)
+                .await?;
+            let existing_states = database
+                .list_person_index_item_states_by_ids(&item_ids)
+                .await
+                .map_err(|error| PeopleError::Storage(error.to_string()))?;
+
+            // Validate media source presence concurrently across the batch to avoid N+1 serial RTT.
+            let mut source_check_indices = Vec::new();
+            for (index, loaded) in loaded_relations.iter().enumerate() {
+                if let Ok(Some((_, relation, _))) = loaded
+                    && relation.source_root.is_some()
+                    && relation.source_relative_path.is_some()
+                {
+                    source_check_indices.push(index);
+                }
+            }
+            let mut matching_media_source = vec![true; loaded_relations.len()];
+            if !source_check_indices.is_empty() {
+                let mut check_tasks = tokio::task::JoinSet::new();
+                let mut check_iter = source_check_indices.into_iter();
+                for _ in 0..PREFETCHED_SOURCE_LOCATOR_CONCURRENCY {
+                    let Some(index) = check_iter.next() else {
+                        break;
+                    };
+                    if let Ok(Some((_, relation, _))) = &loaded_relations[index] {
+                        let service = self.clone();
+                        let db = database.clone();
+                        let relation = relation.clone();
+                        check_tasks.spawn(async move {
+                            let matched = service
+                                .relation_has_matching_media_source(&db, &relation)
+                                .await;
+                            (index, matched)
+                        });
+                    }
+                }
+                while let Some(joined) = check_tasks.join_next().await {
+                    let (index, matched) = joined.map_err(|source| {
+                        PeopleError::Storage(format!(
+                            "person index rebuild source check task failed: {source}"
+                        ))
+                    })?;
+                    matching_media_source[index] = matched?;
+                    if let Some(next_index) = check_iter.next()
+                        && let Ok(Some((_, relation, _))) = &loaded_relations[next_index]
+                    {
+                        let service = self.clone();
+                        let db = database.clone();
+                        let relation = relation.clone();
+                        check_tasks.spawn(async move {
+                            let matched = service
+                                .relation_has_matching_media_source(&db, &relation)
+                                .await;
+                            (next_index, matched)
+                        });
+                    }
+                }
+            }
+
             let mut pending = Vec::new();
             let mut identities = BTreeSet::new();
-            for item_id in &item_ids {
-                let relation = match self.read_person_relation_with_path(item_id).await {
+            for ((item_id, relation_result), media_source_matches) in item_ids
+                .iter()
+                .zip(loaded_relations)
+                .zip(matching_media_source)
+            {
+                let relation = match relation_result {
                     Ok(relation) => relation,
                     Err(PeopleError::Serialization(message)) => {
                         tracing::warn!(item_id, %message, "skipping malformed people relation during index rebuild");
@@ -690,16 +760,18 @@ impl PeopleService {
                     Err(error) => return Err(error),
                 };
                 let Some((relation_path, relation, relation_checksum)) = relation else {
-                    let cleared = database
-                        .clear_person_credits(item_id)
-                        .await
-                        .map_err(|error| PeopleError::Storage(error.to_string()))?;
-                    if cleared > 0 {
-                        tracing::debug!(
-                            item_id,
-                            cleared,
-                            "cleared person credits because relation snapshot is missing"
-                        );
+                    if force_rebuild || existing_states.contains_key(item_id) {
+                        let cleared = database
+                            .clear_person_credits(item_id)
+                            .await
+                            .map_err(|error| PeopleError::Storage(error.to_string()))?;
+                        if cleared > 0 {
+                            tracing::debug!(
+                                item_id,
+                                cleared,
+                                "cleared person credits because relation snapshot is missing"
+                            );
+                        }
                     }
                     processed_count += 1;
                     cursor_id = Some(item_id.clone());
@@ -707,9 +779,7 @@ impl PeopleService {
                 };
                 if relation.source_root.is_some()
                     && relation.source_relative_path.is_some()
-                    && !self
-                        .relation_has_matching_media_source(database, &relation)
-                        .await?
+                    && !media_source_matches
                 {
                     if self
                         .quarantine_person_relation_snapshot(&relation_path)
@@ -735,16 +805,25 @@ impl PeopleService {
                     cursor_id = Some(item_id.clone());
                     continue;
                 }
-                if !force_rebuild
-                    && database
-                        .person_index_item_state_matches_snapshot(
-                            item_id,
-                            relation.source_fingerprint.as_deref(),
-                            Some(&relation_checksum),
-                        )
-                        .await
-                        .map_err(|error| PeopleError::Storage(error.to_string()))?
-                {
+                let snapshot_matches = !force_rebuild
+                    && relation.source_fingerprint.as_deref().is_some_and(
+                        |expected_source_fingerprint| {
+                            existing_states.get(item_id).is_some_and(
+                                |(
+                                    stored_source_fingerprint,
+                                    stored_schema_version,
+                                    stored_checksum,
+                                )| {
+                                    stored_source_fingerprint.as_deref()
+                                        == Some(expected_source_fingerprint)
+                                        && stored_checksum.as_deref()
+                                            == Some(relation_checksum.as_str())
+                                        && *stored_schema_version == 2
+                                },
+                            )
+                        },
+                    );
+                if snapshot_matches {
                     processed_count += 1;
                     cursor_id = Some(item_id.clone());
                     continue;
@@ -774,150 +853,154 @@ impl PeopleService {
                 cursor_id = Some(item_id.clone());
             }
 
-            let mut identity_lookup = database
-                .find_canonical_people_by_identities(&identities.into_iter().collect::<Vec<_>>())
-                .await
-                .map_err(|error| PeopleError::Storage(error.to_string()))?
-                .into_iter()
-                .map(|(provider, provider_id, person_id)| ((provider, provider_id), person_id))
-                .collect::<BTreeMap<_, _>>();
-            let mut merged_people = Vec::new();
-            for (item_id, relation, _) in &pending {
-                for actor in &relation.actors {
-                    let effective_identities = if !actor.identities.is_empty() {
-                        actor
-                            .identities
-                            .iter()
-                            .map(|identity| (identity.provider.clone(), identity.id.clone()))
-                            .collect::<Vec<_>>()
-                    } else if let (Some(provider), Some(id)) = (
-                        actor_provider_from_stored_actor(actor),
-                        actor.id.as_deref().filter(|id| is_valid_person_id(id)),
-                    ) && !id.starts_with("local-")
-                    {
-                        vec![(provider, id.to_owned())]
-                    } else {
-                        Vec::new()
-                    };
-                    let mut distinct_person_ids = Vec::new();
-                    let mut seen_person_ids = HashSet::new();
-                    for pair in &effective_identities {
-                        if let Some(person_id) = identity_lookup.get(pair)
-                            && seen_person_ids.insert(person_id.clone())
+            if !pending.is_empty() {
+                let mut identity_lookup = database
+                    .find_canonical_people_by_identities(
+                        &identities.into_iter().collect::<Vec<_>>(),
+                    )
+                    .await
+                    .map_err(|error| PeopleError::Storage(error.to_string()))?
+                    .into_iter()
+                    .map(|(provider, provider_id, person_id)| ((provider, provider_id), person_id))
+                    .collect::<BTreeMap<_, _>>();
+                let mut merged_people = Vec::new();
+                for (item_id, relation, _) in &pending {
+                    for actor in &relation.actors {
+                        let effective_identities = if !actor.identities.is_empty() {
+                            actor
+                                .identities
+                                .iter()
+                                .map(|identity| (identity.provider.clone(), identity.id.clone()))
+                                .collect::<Vec<_>>()
+                        } else if let (Some(provider), Some(id)) = (
+                            actor_provider_from_stored_actor(actor),
+                            actor.id.as_deref().filter(|id| is_valid_person_id(id)),
+                        ) && !id.starts_with("local-")
                         {
-                            distinct_person_ids.push(person_id.clone());
-                        }
-                    }
-                    if distinct_person_ids.len() <= 1 {
-                        continue;
-                    }
-                    let target_person_id = database
-                        .choose_preferred_canonical_person(&distinct_person_ids)
-                        .await
-                        .map_err(|error| PeopleError::Storage(error.to_string()))?;
-                    let evidence_json = serde_json::json!({
-                        "method": "rebuild-multi-identity-collision",
-                        "itemId": item_id,
-                        "actor": actor.name,
-                        "identities": effective_identities
-                            .iter()
-                            .map(|(provider, id)| format!("{provider}:{id}"))
-                            .collect::<Vec<_>>(),
-                    })
-                    .to_string();
-                    for source_person_id in &distinct_person_ids {
-                        if source_person_id == &target_person_id {
-                            continue;
-                        }
-                        let merged = database
-                            .merge_canonical_person(
-                                source_person_id,
-                                &target_person_id,
-                                "REBUILD_AUTO_MERGE",
-                                Some(1.0),
-                                &evidence_json,
-                            )
-                            .await
-                            .map_err(|error| PeopleError::Storage(error.to_string()))?;
-                        for mapped_person_id in identity_lookup.values_mut() {
-                            if *mapped_person_id == merged.source_person_id {
-                                *mapped_person_id = merged.target_person_id.clone();
+                            vec![(provider, id.to_owned())]
+                        } else {
+                            Vec::new()
+                        };
+                        let mut distinct_person_ids = Vec::new();
+                        let mut seen_person_ids = HashSet::new();
+                        for pair in &effective_identities {
+                            if let Some(person_id) = identity_lookup.get(pair)
+                                && seen_person_ids.insert(person_id.clone())
+                            {
+                                distinct_person_ids.push(person_id.clone());
                             }
                         }
-                        merged_people.push((merged, evidence_json.clone()));
+                        if distinct_person_ids.len() <= 1 {
+                            continue;
+                        }
+                        let target_person_id = database
+                            .choose_preferred_canonical_person(&distinct_person_ids)
+                            .await
+                            .map_err(|error| PeopleError::Storage(error.to_string()))?;
+                        let evidence_json = serde_json::json!({
+                            "method": "rebuild-multi-identity-collision",
+                            "itemId": item_id,
+                            "actor": actor.name,
+                            "identities": effective_identities
+                                .iter()
+                                .map(|(provider, id)| format!("{provider}:{id}"))
+                                .collect::<Vec<_>>(),
+                        })
+                        .to_string();
+                        for source_person_id in &distinct_person_ids {
+                            if source_person_id == &target_person_id {
+                                continue;
+                            }
+                            let merged = database
+                                .merge_canonical_person(
+                                    source_person_id,
+                                    &target_person_id,
+                                    "REBUILD_AUTO_MERGE",
+                                    Some(1.0),
+                                    &evidence_json,
+                                )
+                                .await
+                                .map_err(|error| PeopleError::Storage(error.to_string()))?;
+                            for mapped_person_id in identity_lookup.values_mut() {
+                                if *mapped_person_id == merged.source_person_id {
+                                    *mapped_person_id = merged.target_person_id.clone();
+                                }
+                            }
+                            merged_people.push((merged, evidence_json.clone()));
+                        }
                     }
                 }
-            }
-            for (merged, evidence_json) in &merged_people {
-                self.sync_merged_canonical_person_artifacts(
-                    merged,
-                    "REBUILD_AUTO_MERGE",
-                    evidence_json,
-                )
-                .await?;
-            }
-            let mut local_id_migrations = Vec::new();
-            let mut seen_local_migrations = HashSet::new();
-            for (_, relation, _) in &pending {
-                for actor in relation.actors.iter().take(MAX_ACTORS) {
-                    if actor.name.trim().is_empty() || !actor_id_is_name_derived(actor) {
-                        continue;
-                    }
-                    let old_local_id =
-                        legacy_local_actor_id(&actor.name, actor.character.as_deref());
-                    let new_local_id = local_actor_id(&actor.name);
-                    if old_local_id != new_local_id
-                        && seen_local_migrations
-                            .insert((old_local_id.clone(), new_local_id.clone()))
-                    {
-                        local_id_migrations.push((
-                            old_local_id,
-                            new_local_id,
-                            actor.name.trim().to_owned(),
-                        ));
+                for (merged, evidence_json) in &merged_people {
+                    self.sync_merged_canonical_person_artifacts(
+                        merged,
+                        "REBUILD_AUTO_MERGE",
+                        evidence_json,
+                    )
+                    .await?;
+                }
+                let mut local_id_migrations = Vec::new();
+                let mut seen_local_migrations = HashSet::new();
+                for (_, relation, _) in &pending {
+                    for actor in relation.actors.iter().take(MAX_ACTORS) {
+                        if actor.name.trim().is_empty() || !actor_id_is_name_derived(actor) {
+                            continue;
+                        }
+                        let old_local_id =
+                            legacy_local_actor_id(&actor.name, actor.character.as_deref());
+                        let new_local_id = local_actor_id(&actor.name);
+                        if old_local_id != new_local_id
+                            && seen_local_migrations
+                                .insert((old_local_id.clone(), new_local_id.clone()))
+                        {
+                            local_id_migrations.push((
+                                old_local_id,
+                                new_local_id,
+                                actor.name.trim().to_owned(),
+                            ));
+                        }
                     }
                 }
-            }
-            if !local_id_migrations.is_empty() {
-                let favorite_pairs = local_id_migrations
+                if !local_id_migrations.is_empty() {
+                    let favorite_pairs = local_id_migrations
+                        .iter()
+                        .map(|(old_id, new_id, _)| (old_id.clone(), new_id.clone()))
+                        .collect::<Vec<_>>();
+                    database
+                        .migrate_person_favorite_ids(&favorite_pairs)
+                        .await
+                        .map_err(|error| PeopleError::Storage(error.to_string()))?;
+                    self.migrate_legacy_local_actor_assets(&local_id_migrations)
+                        .await?;
+                }
+                let credit_replacements = pending
+                    .into_iter()
+                    .map(|(item_id, relation, relation_checksum)| {
+                        let credits = self
+                            .person_credits_from_relation_with_lookup(&relation, &identity_lookup);
+                        (
+                            item_id,
+                            credits,
+                            relation.source_fingerprint,
+                            relation_checksum,
+                        )
+                    })
+                    .collect::<Vec<_>>();
+                let credit_replacement_refs = credit_replacements
                     .iter()
-                    .map(|(old_id, new_id, _)| (old_id.clone(), new_id.clone()))
+                    .map(|(item_id, credits, fingerprint, relation_checksum)| {
+                        (
+                            item_id.as_str(),
+                            credits.as_slice(),
+                            fingerprint.as_deref(),
+                            Some(relation_checksum.as_str()),
+                        )
+                    })
                     .collect::<Vec<_>>();
                 database
-                    .migrate_person_favorite_ids(&favorite_pairs)
+                    .replace_person_credits_batch_with_relation_checksum(&credit_replacement_refs)
                     .await
                     .map_err(|error| PeopleError::Storage(error.to_string()))?;
-                self.migrate_legacy_local_actor_assets(&local_id_migrations)
-                    .await?;
             }
-            let credit_replacements = pending
-                .into_iter()
-                .map(|(item_id, relation, relation_checksum)| {
-                    let credits =
-                        self.person_credits_from_relation_with_lookup(&relation, &identity_lookup);
-                    (
-                        item_id,
-                        credits,
-                        relation.source_fingerprint,
-                        relation_checksum,
-                    )
-                })
-                .collect::<Vec<_>>();
-            let credit_replacement_refs = credit_replacements
-                .iter()
-                .map(|(item_id, credits, fingerprint, relation_checksum)| {
-                    (
-                        item_id.as_str(),
-                        credits.as_slice(),
-                        fingerprint.as_deref(),
-                        Some(relation_checksum.as_str()),
-                    )
-                })
-                .collect::<Vec<_>>();
-            database
-                .replace_person_credits_batch_with_relation_checksum(&credit_replacement_refs)
-                .await
-                .map_err(|error| PeopleError::Storage(error.to_string()))?;
             if let Some(cursor_id) = cursor_id.as_deref()
                 && database
                     .update_person_index_rebuild_progress(
@@ -1452,32 +1535,59 @@ impl PeopleService {
         credits
     }
 
-    async fn read_person_relation_with_path(
+    #[allow(clippy::type_complexity)]
+    async fn read_person_relations_batch_with_paths(
         &self,
-        item_id: &str,
-    ) -> Result<Option<(PathBuf, StoredPeopleRelation, String)>, PeopleError> {
-        let new_path = library_item_directory(&self.config_dir, item_id)
-            .map_err(PeopleError::from)?
-            .join("people.json");
-        let legacy_path = self
-            .legacy_people_dir()
-            .join(LEGACY_ITEMS_DIR)
-            .join(format!("{item_id}.json"));
-        match read_people_file(&new_path).await? {
-            Some(bytes) => {
-                let relation = parse_relation(&bytes)?;
-                let checksum = relation_snapshot_checksum(&bytes);
-                Ok(Some((new_path, relation, checksum)))
-            }
-            None => match read_people_file(&legacy_path).await? {
-                Some(bytes) => {
-                    let relation = parse_relation(&bytes)?;
-                    let checksum = relation_snapshot_checksum(&bytes);
-                    Ok(Some((legacy_path, relation, checksum)))
-                }
-                None => Ok(None),
-            },
+        item_ids: &[String],
+    ) -> Result<
+        Vec<Result<Option<(PathBuf, StoredPeopleRelation, String)>, PeopleError>>,
+        PeopleError,
+    > {
+        if item_ids.is_empty() {
+            return Ok(Vec::new());
         }
+        let legacy_dir = self.legacy_people_dir().join(LEGACY_ITEMS_DIR);
+        let mut paths = Vec::with_capacity(item_ids.len());
+        for item_id in item_ids {
+            let new_path = library_item_directory(&self.config_dir, item_id)
+                .map_err(PeopleError::from)?
+                .join("people.json");
+            let legacy_path = legacy_dir.join(format!("{item_id}.json"));
+            paths.push((new_path, legacy_path));
+        }
+        let error_path = paths
+            .first()
+            .map(|(path, _)| path.clone())
+            .unwrap_or_else(|| self.config_dir.clone());
+        tokio::task::spawn_blocking(move || {
+            paths
+                .into_iter()
+                .map(
+                    |(new_path, legacy_path)| match read_people_file_sync(&new_path) {
+                        Ok(Some(bytes)) => {
+                            let relation = parse_relation(&bytes)?;
+                            let checksum = relation_snapshot_checksum(&bytes);
+                            Ok(Some((new_path, relation, checksum)))
+                        }
+                        Ok(None) => match read_people_file_sync(&legacy_path) {
+                            Ok(Some(bytes)) => {
+                                let relation = parse_relation(&bytes)?;
+                                let checksum = relation_snapshot_checksum(&bytes);
+                                Ok(Some((legacy_path, relation, checksum)))
+                            }
+                            Ok(None) => Ok(None),
+                            Err(error) => Err(error),
+                        },
+                        Err(error) => Err(error),
+                    },
+                )
+                .collect::<Vec<_>>()
+        })
+        .await
+        .map_err(|source| PeopleError::Io {
+            path: error_path,
+            source: std::io::Error::other(source.to_string()),
+        })
     }
 }
 
@@ -1724,6 +1834,122 @@ impl PeopleService {
         }
 
         self.invalidate_profile_image_cache_all();
+        self.clear_persisted_asset_cache();
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        application::libraries::LibraryService, config::Config, library::LibraryKind,
+        storage::Database,
+    };
+
+    #[tokio::test]
+    async fn run_person_index_rebuild_job_batches_item_state_checks_in_constant_queries()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let temp_dir = tempfile::tempdir()?;
+        let config = Config {
+            http_addr: "127.0.0.1:8097".parse()?,
+            config_dir: temp_dir.path().join("config"),
+        };
+        let database = Database::connect(&config).await?;
+        let library = LibraryService::new(database.clone())
+            .create_library("Movies", LibraryKind::Movie, false)
+            .await?;
+        let service = PeopleService::new(config.config_dir.clone()).with_database(database.clone());
+
+        for idx in 0..12 {
+            let item_id = format!("item-rebuild-batch-{idx:02}");
+            sqlx::query(
+                "INSERT INTO media_items (
+                    id, library_id, item_type, title, sort_title, identification_status
+                 ) VALUES (?, ?, 'MOVIE', ?, ?, 'LOCAL_CONFIRMED')",
+            )
+            .bind(&item_id)
+            .bind(library.id.to_string())
+            .bind(format!("Movie {idx}"))
+            .bind(format!("movie {idx:02}"))
+            .execute(database.pool())
+            .await?;
+            let actors = vec![ActorCredit {
+                id: format!("{}", 500 + idx),
+                provider: Some("tmdb".to_owned()),
+                identities: Vec::new(),
+                name: format!("Actor {idx}"),
+                character: Some(format!("Role {idx}")),
+                order: Some(0),
+                profile_url: None,
+                person: None,
+            }];
+            let mut source_fingerprint = [0_u8; 32];
+            source_fingerprint[0] = idx as u8;
+            service
+                .persist_nfo_item_actors(&item_id, "tmdb", &actors, &source_fingerprint)
+                .await?;
+        }
+
+        service.rebuild_person_credit_index().await?;
+        sqlx::query("UPDATE person_index_item_state SET updated_at = 1")
+            .execute(database.pool())
+            .await?;
+        sqlx::query(
+            "UPDATE person_index_rebuild_jobs
+             SET status = 'RUNNING', run_token = ?, cursor_id = NULL,
+                 processed_count = 12, total_count = 12, cancel_requested = 0
+             WHERE library_id = ?",
+        )
+        .bind("batch-test-token")
+        .bind(library.id.to_string())
+        .execute(database.pool())
+        .await?;
+
+        let job = StoredPersonIndexRebuildJob {
+            library_id: library.id.to_string(),
+            status: "RUNNING".to_owned(),
+            cursor_id: None,
+            processed_count: 12,
+            total_count: 12,
+            cancel_requested: false,
+        };
+        database.reset_query_count();
+        let processed = service
+            .run_person_index_rebuild_job(&database, &job, "batch-test-token", false)
+            .await?;
+        assert_eq!(processed, 12);
+        assert_eq!(
+            database.query_count(),
+            5,
+            "unchanged batch rebuild must use O(1) batched state lookup instead of N+1 queries"
+        );
+
+        let untouched_count: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM person_index_item_state WHERE updated_at = 1")
+                .fetch_one(database.pool())
+                .await?;
+        assert_eq!(untouched_count, 12);
+
+        // Mutate one people.json snapshot and verify only that item is rewritten.
+        let relation_path = library_item_directory(&config.config_dir, "item-rebuild-batch-03")?
+            .join("people.json");
+        let relation_bytes = tokio::fs::read(&relation_path).await?;
+        let mut relation: serde_json::Value = serde_json::from_slice(&relation_bytes)?;
+        relation["actors"][0]["name"] = serde_json::Value::String("Updated Actor 3".to_owned());
+        tokio::fs::write(&relation_path, serde_json::to_vec_pretty(&relation)?).await?;
+
+        let processed_after_change = service
+            .run_person_index_rebuild_job(&database, &job, "batch-test-token", false)
+            .await?;
+        assert_eq!(processed_after_change, 12);
+        let updated_count: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM person_index_item_state WHERE updated_at > 1")
+                .fetch_one(database.pool())
+                .await?;
+        assert_eq!(updated_count, 1);
+
+        database.close().await;
         Ok(())
     }
 }

@@ -678,6 +678,14 @@ impl PeopleService {
         let manifest_restore_once = ManifestRestoreOnce::new();
         for index in &changed_indices {
             let actor = &relation.actors[*index];
+            if let Some(lux_id) = actor
+                .lux_person_id
+                .as_deref()
+                .or(actor.person_key.as_deref())
+                .filter(|key| key.starts_with("lux-"))
+            {
+                self.invalidate_persisted_asset_cache(lux_id);
+            }
             self.write_person_nfo_for_actor(actor).await?;
             if let Some(person_key) = actor
                 .person_key
@@ -769,7 +777,11 @@ impl PeopleService {
         online_profiles_checked: bool,
     ) -> Result<ActorPersistReport, PeopleError> {
         let previous_relation = read_relation(relation_path).await?;
-        let source_locator = if let Some(database) = &self.database {
+        let source_locator = if let Some(prefetched) =
+            self.take_prefetched_item_source_locator(item_id)
+        {
+            prefetched
+        } else if let Some(database) = &self.database {
             match database.find_item_source_locator(item_id).await {
                 Ok(locator) => locator,
                 Err(error) => {
@@ -1450,15 +1462,63 @@ impl PeopleService {
         deferred_restore_pending: Option<&DeferredNfoActorCredits>,
         manifest_restore_once: Option<&ManifestRestoreOnce>,
     ) -> PersonAssetResult {
-        let lock_key = person_key
-            .filter(|key| key.starts_with("lux-"))
+        let lux_person_key = person_key.filter(|key| key.starts_with("lux-"));
+        let lux_cache_key = if let Some(lux_key) = lux_person_key {
+            lux_person_directory(&self.config_dir, &actor.name, lux_key)
+                .ok()
+                .map(|person_dir| {
+                    let fingerprint = person_asset_metadata_fingerprint(
+                        lux_key,
+                        &actor.name,
+                        provider,
+                        provider_id,
+                        identities,
+                        actor.person.as_ref(),
+                        actor.profile_url.as_deref(),
+                        &person_dir,
+                    );
+                    (lux_key, person_dir, fingerprint)
+                })
+        } else {
+            None
+        };
+        if let Some((lux_key, ref person_dir, fingerprint)) = lux_cache_key
+            && let Some(cached) = self
+                .try_reuse_cached_persisted_person_asset(
+                    lux_key,
+                    &fingerprint,
+                    person_dir,
+                    provider,
+                    provider_id,
+                )
+                .await
+        {
+            return cached;
+        }
+
+        let lock_key = lux_person_key
             .map(str::to_owned)
             .unwrap_or_else(|| format!("{provider}:{provider_id}"));
         let person_asset_lock = self.person_asset_lock_for(&lock_key).await;
         let _person_asset_guard = person_asset_lock.lock().await;
-        let mut pending_assets = Vec::new();
-        let person_dir = if let Some(person_key) = person_key.filter(|key| key.starts_with("lux-"))
+        if let Some((lux_key, ref person_dir, fingerprint)) = lux_cache_key
+            && let Some(cached) = self
+                .try_reuse_cached_persisted_person_asset(
+                    lux_key,
+                    &fingerprint,
+                    person_dir,
+                    provider,
+                    provider_id,
+                )
+                .await
         {
+            return cached;
+        }
+        #[cfg(test)]
+        self.persisted_asset_disk_writes
+            .fetch_add(1, Ordering::SeqCst);
+        let mut pending_assets = Vec::new();
+        let person_dir = if let Some(person_key) = lux_person_key {
             match lux_person_directory(&self.config_dir, &actor.name, person_key) {
                 Ok(person_dir) => person_dir,
                 Err(error) => {
@@ -1708,11 +1768,50 @@ impl PeopleService {
             self.invalidate_profile_image_cache_for(&invalidated_ids, Some(&person_dir));
         }
 
-        PersonAssetResult {
+        let result = PersonAssetResult {
             image_file,
             pending_assets,
             profile_download_failed,
+        };
+        if let Some((lux_key, cache_person_dir, fingerprint)) = lux_cache_key
+            && person_asset_result_is_cacheable(&result, actor.profile_url.is_some())
+            && let Ok(metadata) = fs::symlink_metadata(&cache_person_dir).await
+            && let Some(dir_stamp) = PersonDirStamp::from_metadata(&metadata)
+        {
+            self.persisted_asset_cache.insert(
+                lux_key.to_owned(),
+                fingerprint,
+                cache_person_dir,
+                dir_stamp,
+                result.clone(),
+            );
         }
+        result
+    }
+
+    async fn try_reuse_cached_persisted_person_asset(
+        &self,
+        lux_person_id: &str,
+        fingerprint: &[u8; 32],
+        person_dir: &Path,
+        provider: &str,
+        provider_id: &str,
+    ) -> Option<PersonAssetResult> {
+        let metadata = fs::symlink_metadata(person_dir).await.ok()?;
+        let dir_stamp = PersonDirStamp::from_metadata(&metadata)?;
+        let cached =
+            self.persisted_asset_cache
+                .get(lux_person_id, fingerprint, person_dir, dir_stamp)?;
+        // When the cached entry had no local image yet, verify the profile image negative cache
+        // was not invalidated (e.g., by `update_person_image` uploading an avatar).
+        if cached.image_file.is_none() {
+            let key = ProfileImageCacheKey::for_provider(Some(provider), provider_id);
+            match self.profile_image_cache.get(&key) {
+                Some(None) => {}
+                _ => return None,
+            }
+        }
+        Some(cached)
     }
 
     pub(super) async fn migrate_legacy_person_assets(
@@ -1926,6 +2025,67 @@ impl PeopleService {
         }
         .await
     }
+}
+
+fn person_asset_result_is_cacheable(result: &PersonAssetResult, has_profile_url: bool) -> bool {
+    !result.profile_download_failed
+        && !result
+            .pending_assets
+            .iter()
+            .any(|asset| asset != PENDING_PROFILE_IMAGE)
+        && !(has_profile_url && result.image_file.is_none())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn person_asset_metadata_fingerprint(
+    lux_person_id: &str,
+    display_name: &str,
+    provider: &str,
+    provider_id: &str,
+    identities: &[PersonIdentity],
+    metadata: Option<&PersonMetadata>,
+    profile_url: Option<&str>,
+    person_dir: &Path,
+) -> [u8; 32] {
+    let mut sorted_identities = identities
+        .iter()
+        .map(|identity| (identity.provider.as_str(), identity.id.as_str()))
+        .collect::<Vec<_>>();
+    sorted_identities.sort_unstable();
+    sorted_identities.dedup();
+    let mut hasher = Sha256::new();
+    hasher.update(lux_person_id.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(display_name.trim().as_bytes());
+    hasher.update(b"\0");
+    hasher.update(provider.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(provider_id.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(person_dir.to_string_lossy().as_bytes());
+    hasher.update(b"\0");
+    if let Some(url) = profile_url {
+        hasher.update(b"1");
+        hasher.update(url.as_bytes());
+    } else {
+        hasher.update(b"0");
+    }
+    hasher.update(b"\0");
+    for (id_provider, id_value) in sorted_identities {
+        hasher.update(id_provider.as_bytes());
+        hasher.update(b":");
+        hasher.update(id_value.as_bytes());
+        hasher.update(b"\0");
+    }
+    if let Some(metadata) = metadata
+        && let Ok(bytes) = serde_json::to_vec(metadata)
+    {
+        hasher.update(b"m1");
+        hasher.update(bytes);
+    } else {
+        hasher.update(b"m0");
+    }
+    hasher.finalize().into()
 }
 
 fn resolve_merged_redirect(redirects: &HashMap<String, String>, person_id: &str) -> Option<String> {

@@ -1,4 +1,5 @@
 use super::super::*;
+use super::local_images;
 use super::nfo_item::{PreloadedNfoBatchChecks, PreloadedNfoItemCheck};
 
 impl MetadataEnricher {
@@ -35,7 +36,16 @@ impl MetadataEnricher {
             SeriesEnrichmentOptions::new(SeriesEnrichmentMode::ImagesOnly, true),
         )
         .await;
-        Ok(ScanLocalMetadataImageBatch { report, sources })
+        directory_cache.merge_from(series_context.directory_cache);
+        #[cfg(test)]
+        let test_directory_cache = directory_cache.clone();
+        store_scan_batch_directory_cache(&sources, directory_cache);
+        Ok(ScanLocalMetadataImageBatch {
+            report,
+            sources,
+            #[cfg(test)]
+            directory_cache: test_directory_cache,
+        })
     }
 
     pub(crate) async fn index_scan_local_metadata_file_change_image(
@@ -154,8 +164,8 @@ impl MetadataEnricher {
             .collect::<Vec<_>>();
         item_ids.sort_unstable();
         item_ids.dedup();
-        let indexed_images = self.database.list_item_images_by_ids(&item_ids).await?;
         if remove {
+            let indexed_images = self.database.list_item_images_by_ids(&item_ids).await?;
             let mut removed_count = 0_usize;
             let changed_path = image_path.to_string_lossy();
             for (item_id, image) in candidates {
@@ -180,33 +190,73 @@ impl MetadataEnricher {
             return Ok(removed_count);
         }
 
+        let indexed_images = self
+            .database
+            .list_item_images_with_metadata_by_ids(&item_ids)
+            .await?;
+        let file_metadata = fs::metadata(image_path)
+            .await
+            .map_err(|source| MetadataError::Io {
+                path: image_path.to_owned(),
+                source,
+            })?;
+        let file_stamp = local_images::LocalImageFileStamp::from_metadata(&file_metadata);
+        type PreparedDiskImage = (i64, String, Option<(i32, i32)>);
+        let mut prepared_from_disk: Option<PreparedDiskImage> = None;
         let mut inserts_by_item = BTreeMap::<String, ItemImageBatchInsert>::new();
         let mut assigned_indexes = BTreeMap::<String, BTreeMap<&'static str, BTreeSet<i64>>>::new();
         for (item_id, image) in candidates {
-            let indexed = indexed_images
+            let indexed_entries = indexed_images
                 .get(&item_id)
                 .map(Vec::as_slice)
                 .unwrap_or_default();
             if image.image_type == ImageType::Thumb
-                && indexed.iter().any(|existing| {
+                && indexed_entries.iter().any(|(existing, ..)| {
                     existing.image_type.eq_ignore_ascii_case("FANART")
                         && Path::new(&existing.local_path) == image.path
                 })
             {
                 continue;
             }
-            let prepared = prepare_local_image(image.clone(), true)
-                .await
-                .map_err(|error| MetadataError::Io {
-                    path: error.path,
-                    source: error.error,
-                })?;
-            let local_path = prepared.image.path.to_string_lossy().into_owned();
+            let snapshots = indexed_entries
+                .iter()
+                .map(local_images::IndexedLocalImageSnapshot::from_entry)
+                .collect::<Vec<_>>();
+            if let Some(stamp) = file_stamp
+                && local_images::try_reuse_unchanged_local_image(&image, stamp, &snapshots)
+                    .is_some()
+            {
+                continue;
+            }
+            let (file_size, content_tag, dimensions) =
+                if let Some((file_size, content_tag, dimensions)) = prepared_from_disk.as_ref() {
+                    (*file_size, content_tag.clone(), *dimensions)
+                } else {
+                    let prepared =
+                        prepare_local_image(image.clone(), true)
+                            .await
+                            .map_err(|error| MetadataError::Io {
+                                path: error.path,
+                                source: error.error,
+                            })?;
+                    let result = (
+                        prepared.file_size,
+                        prepared.content_tag,
+                        prepared.dimensions,
+                    );
+                    prepared_from_disk = Some(result.clone());
+                    result
+                };
+            let local_path = image.path.to_string_lossy().into_owned();
+            let stored_images = indexed_entries
+                .iter()
+                .map(|(stored, ..)| stored.clone())
+                .collect::<Vec<_>>();
             let item_assigned = assigned_indexes.entry(item_id.clone()).or_default();
             let image_index = next_local_image_index(
                 image.image_type,
-                &prepared.image.path,
-                indexed,
+                &image.path,
+                &stored_images,
                 item_assigned,
             );
             let insert =
@@ -223,18 +273,28 @@ impl MetadataEnricher {
                 image_type: image.image_type.as_str().to_owned(),
                 image_index,
                 local_path,
-                file_size: prepared.file_size,
-                width: prepared.dimensions.map(|(width, _)| width),
-                height: prepared.dimensions.map(|(_, height)| height),
-                content_tag: prepared.content_tag,
+                file_size,
+                width: dimensions.map(|(width, _)| width),
+                height: dimensions.map(|(_, height)| height),
+                content_tag,
                 source: "LOCAL".to_owned(),
                 source_url: None,
             });
         }
-        self.database
-            .insert_item_images_batch_at_indices(&inserts_by_item.into_values().collect::<Vec<_>>())
-            .await
-            .map_err(MetadataError::Storage)
+        if inserts_by_item.is_empty() {
+            return Ok(0);
+        }
+        let inserts = inserts_by_item.into_values().collect::<Vec<_>>();
+        let mut total_inserted = 0_usize;
+        for chunk in inserts.chunks(LOCAL_IMAGE_ITEM_BATCH_SIZE) {
+            total_inserted = total_inserted.saturating_add(
+                self.database
+                    .insert_item_images_batch_at_indices(chunk)
+                    .await
+                    .map_err(MetadataError::Storage)?,
+            );
+        }
+        Ok(total_inserted)
     }
 
     pub(in crate::application::metadata) async fn index_scan_local_movie_image_page(
@@ -252,7 +312,7 @@ impl MetadataEnricher {
             .database
             .list_item_images_with_metadata_by_ids(&item_ids)
             .await?;
-        let items = super::local_images::prepare_scan_local_movie_image_page(
+        let items = local_images::prepare_scan_local_movie_image_page(
             sources,
             &indexed_images,
             directory_cache,
@@ -323,6 +383,11 @@ impl MetadataEnricher {
         excluded_item_ids: &[String],
         changed_nfo_path: Option<&Path>,
     ) -> Result<ScanLocalMetadataNfoBatch, MetadataError> {
+        let handoff_cache = if changed_nfo_path.is_none() {
+            take_scan_batch_directory_cache(&source_snapshot)
+        } else {
+            None
+        };
         let excluded_item_ids = excluded_item_ids
             .iter()
             .map(String::as_str)
@@ -342,7 +407,31 @@ impl MetadataEnricher {
             .into_iter()
             .collect::<HashSet<_>>();
         sources.retain(|source| current_item_ids.contains(&source.item_id));
-        let mut nfo_snapshot = scan_local_metadata_nfo_paths(&sources).await;
+        let mut directory_cache = handoff_cache.unwrap_or_default();
+        let mut missing_dirs = Vec::new();
+        for source in &sources {
+            let root = Path::new(&source.root_path);
+            let media_path = root.join(&source.relative_path);
+            if let Some(parent) = media_path.parent()
+                && !directory_cache.contains(parent)
+            {
+                missing_dirs.push(parent.to_owned());
+            }
+            if source.item_type == "EPISODE"
+                && let Some(series_dir) = series_directory(root, &source.relative_path)
+                && !directory_cache.contains(&series_dir)
+            {
+                missing_dirs.push(series_dir);
+            }
+        }
+        if !missing_dirs.is_empty() {
+            let _ = directory_cache
+                .prewarm(missing_dirs, LOCAL_NFO_PATH_DISCOVERY_CONCURRENCY)
+                .await;
+        }
+        let mut nfo_snapshot =
+            scan_local_metadata_nfo_paths_with_directory_cache(&sources, Some(&directory_cache))
+                .await;
         #[cfg(test)]
         if let Some(gate) = self
             .scan_local_movie_nfo_concurrency_probe
@@ -375,6 +464,9 @@ impl MetadataEnricher {
             nfo_snapshot
                 .nfo_paths_by_item
                 .retain(|item_id, _| affected_item_ids.contains(item_id));
+            nfo_snapshot
+                .complementary_nfo_paths_by_item
+                .retain(|item_id, _| affected_item_ids.contains(item_id));
             sources.retain(|source| {
                 affected_item_ids.contains(&source.item_id)
                     || source
@@ -397,39 +489,15 @@ impl MetadataEnricher {
             .database
             .list_media_item_metadata_by_ids(&metadata_item_ids)
             .await?;
-        let mut preloaded_batch = PreloadedNfoBatchChecks::default();
-        if let Some(local_nfo) = &self.local_nfo
-            && !metadata_item_ids.is_empty()
-        {
-            match local_nfo
-                .read_items_if_usable_with_fingerprint(&metadata_item_ids)
-                .await
-            {
-                Ok(cached) => preloaded_batch.cached_nfo_by_item = Some(cached),
-                Err(error) => {
-                    tracing::warn!(
-                        %error,
-                        "batch local NFO cache lookup failed; falling back to per-item reads"
-                    );
-                }
-            }
-        }
-        if let Some(people) = &self.people
-            && !metadata_item_ids.is_empty()
-        {
-            match people
-                .load_person_index_item_states_by_ids(&metadata_item_ids)
-                .await
-            {
-                Ok(states) => preloaded_batch.person_index_states_by_item = states,
-                Err(error) => {
-                    tracing::warn!(
-                        %error,
-                        "batch person index state lookup failed; falling back to per-item checks"
-                    );
-                }
-            }
-        }
+        let mut preloaded_batch = self.preload_nfo_batch_checks(&metadata_item_ids).await;
+        preloaded_batch.complementary_nfo_by_item =
+            std::mem::take(&mut nfo_snapshot.complementary_nfo_paths_by_item);
+        self.prefetch_people_source_locators_for_nfo_page(
+            &metadata_item_ids,
+            &nfo_snapshot.metadata_by_item,
+            &preloaded_batch,
+        )
+        .await;
         let source_identities = sources
             .iter()
             .map(|source| (source.item_id.clone(), source.source_id.clone()))
@@ -531,6 +599,92 @@ impl MetadataEnricher {
         )
         .await;
         let deferred_metadata_updates = &nfo_snapshot.deferred_metadata_updates;
+        self.flush_deferred_nfo_page(
+            &mut report,
+            deferred_metadata_updates,
+            deferred_actor_credits.as_ref(),
+        )
+        .await;
+        Ok(ScanLocalMetadataNfoBatch {
+            report,
+            source_identities,
+        })
+    }
+
+    pub(super) async fn preload_nfo_batch_checks(
+        &self,
+        metadata_item_ids: &[String],
+    ) -> PreloadedNfoBatchChecks {
+        let mut preloaded_batch = PreloadedNfoBatchChecks::default();
+        if metadata_item_ids.is_empty() {
+            return preloaded_batch;
+        }
+        if let Some(local_nfo) = &self.local_nfo {
+            match local_nfo
+                .read_items_if_usable_with_fingerprint(metadata_item_ids)
+                .await
+            {
+                Ok(cached) => preloaded_batch.cached_nfo_by_item = Some(cached),
+                Err(error) => {
+                    tracing::warn!(
+                        %error,
+                        "batch local NFO cache lookup failed; falling back to per-item reads"
+                    );
+                }
+            }
+        }
+        if let Some(people) = &self.people {
+            match people
+                .load_person_index_item_states_by_ids(metadata_item_ids)
+                .await
+            {
+                Ok(states) => preloaded_batch.person_index_states_by_item = states,
+                Err(error) => {
+                    tracing::warn!(
+                        %error,
+                        "batch person index state lookup failed; falling back to per-item checks"
+                    );
+                }
+            }
+        }
+        preloaded_batch
+    }
+
+    pub(super) async fn prefetch_people_source_locators_for_nfo_page(
+        &self,
+        metadata_item_ids: &[String],
+        metadata_by_item: &HashMap<String, StoredMediaMetadata>,
+        preloaded_batch: &PreloadedNfoBatchChecks,
+    ) {
+        let Some(people) = &self.people else {
+            return;
+        };
+        let Some(person_states) = preloaded_batch.person_index_states_by_item.as_ref() else {
+            return;
+        };
+        let locator_item_ids = metadata_item_ids
+            .iter()
+            .filter(|item_id| {
+                !person_states.contains_key(*item_id)
+                    && metadata_by_item
+                        .get(*item_id)
+                        .is_none_or(|meta| !matches!(meta.item_type.as_str(), "SERIES" | "SEASON"))
+            })
+            .cloned()
+            .collect::<Vec<_>>();
+        if !locator_item_ids.is_empty() {
+            people
+                .prefetch_item_source_locators(&locator_item_ids)
+                .await;
+        }
+    }
+
+    pub(super) async fn flush_deferred_nfo_page(
+        &self,
+        report: &mut MetadataReport,
+        deferred_metadata_updates: &DeferredLocalNfoMetadataUpdates,
+        deferred_actor_credits: Option<&DeferredNfoActorCredits>,
+    ) {
         self.flush_deferred_local_nfo_metadata_updates(deferred_metadata_updates)
             .await;
         for failure in deferred_metadata_updates.take_failures().await {
@@ -550,8 +704,7 @@ impl MetadataEnricher {
             report.nfo_failed += 1;
             report.mark_item_failed(&failure.item_id);
         }
-        if let (Some(people), Some(deferred_actor_credits)) =
-            (&self.people, deferred_actor_credits.as_ref())
+        if let (Some(people), Some(deferred_actor_credits)) = (&self.people, deferred_actor_credits)
         {
             for failure in people
                 .flush_deferred_nfo_actor_credits_with_metrics(
@@ -570,10 +723,6 @@ impl MetadataEnricher {
                 }
             }
         }
-        Ok(ScanLocalMetadataNfoBatch {
-            report,
-            source_identities,
-        })
     }
 
     pub(in crate::application::metadata) async fn flush_deferred_local_nfo_metadata_updates(
@@ -764,5 +913,197 @@ impl MetadataEnricher {
             update_offset = update_end;
             repair_offset = repair_end;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        application::{libraries::LibraryService, scanner::LibraryScanner},
+        config::Config,
+        library::LibraryKind,
+    };
+
+    fn encode_png(rgba: [u8; 4]) -> Vec<u8> {
+        let mut cursor = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(1, 1, image::Rgba(rgba)))
+            .write_to(&mut cursor, image::ImageFormat::Png)
+            .expect("encode png");
+        cursor.into_inner()
+    }
+
+    #[tokio::test]
+    async fn file_change_image_chunks_more_than_16_matched_items_and_reuses_stat_cache()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let directory = tempfile::tempdir()?;
+        let config = Config {
+            http_addr: "127.0.0.1:8097".parse()?,
+            config_dir: directory.path().join("config"),
+        };
+        let media_root = directory.path().join("FlatMovies");
+        tokio::fs::create_dir_all(&media_root).await?;
+        let shared_poster = media_root.join("poster.png");
+        tokio::fs::write(&shared_poster, encode_png([255, 0, 128, 255])).await?;
+
+        let database = Database::connect(&config).await?;
+        let library = LibraryService::new(database.clone())
+            .create_library("FlatMovies", LibraryKind::Movie, false)
+            .await?;
+        let root_path = media_root.to_string_lossy().into_owned();
+        let mut sources = Vec::with_capacity(20);
+        for index in 0..20 {
+            let item_id = format!("flat-movie-{index:02}");
+            let file_name = format!("Movie.{index:02}.2024.mkv");
+            tokio::fs::write(media_root.join(&file_name), b"video").await?;
+            sqlx::query(
+                "INSERT INTO media_items (
+                     id, library_id, item_type, title, sort_title, identification_status
+                 ) VALUES (?, ?, 'MOVIE', ?, ?, 'PENDING')",
+            )
+            .bind(&item_id)
+            .bind(library.id.to_string())
+            .bind(format!("Movie {index:02}"))
+            .bind(format!("movie {index:02}"))
+            .execute(database.pool())
+            .await?;
+            sources.push(StoredScanLocalMetadataSource {
+                source_id: format!("src-{index:02}"),
+                item_id,
+                item_type: "MOVIE".to_owned(),
+                probe_status: "READY".to_owned(),
+                series_id: None,
+                season_id: None,
+                season_number: None,
+                root_path: root_path.clone(),
+                relative_path: file_name,
+            });
+        }
+
+        let enricher = MetadataEnricher::new(database.clone());
+        let reads_before = local_images::local_image_content_reads(&shared_poster);
+        let inserted = enricher
+            .index_scan_local_metadata_file_change_image(&sources, &shared_poster, false)
+            .await?;
+        assert_eq!(inserted, 20);
+        assert_eq!(
+            local_images::local_image_content_reads(&shared_poster) - reads_before,
+            1,
+            "all 20 matched items must share a single disk read and chunk cleanly across >16 items"
+        );
+
+        // Second pass with unchanged poster hits stat cache: zero file reads and zero DB writes.
+        database.reset_query_count();
+        let repeated = enricher
+            .index_scan_local_metadata_file_change_image(&sources, &shared_poster, false)
+            .await?;
+        assert_eq!(repeated, 0);
+        assert_eq!(
+            local_images::local_image_content_reads(&shared_poster) - reads_before,
+            1,
+            "already-indexed unchanged poster must skip reading and hashing"
+        );
+        assert_eq!(
+            database.query_count(),
+            1,
+            "unchanged file-change image should only run the batch read and issue zero write transactions"
+        );
+
+        // Modified poster invalidates cache and re-reads once across all 20 items.
+        local_images::remove_from_local_image_stat_cache(&shared_poster);
+        tokio::fs::write(&shared_poster, encode_png([0, 255, 64, 255])).await?;
+        let future_mtime = std::time::SystemTime::now() + std::time::Duration::from_secs(30);
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&shared_poster)?
+            .set_modified(future_mtime)?;
+        let updated = enricher
+            .index_scan_local_metadata_file_change_image(&sources, &shared_poster, false)
+            .await?;
+        assert_eq!(updated, 20);
+        assert_eq!(
+            local_images::local_image_content_reads(&shared_poster) - reads_before,
+            2
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn shared_directory_path_cache_resolves_flat_movie_and_series_nfos_without_rescanning()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let directory = tempfile::tempdir()?;
+        let config = Config {
+            http_addr: "127.0.0.1:8097".parse()?,
+            config_dir: directory.path().join("config"),
+        };
+        let media_root = directory.path().join("Movies");
+        let flat_dir = media_root.join("Collection");
+        tokio::fs::create_dir_all(&flat_dir).await?;
+        tokio::fs::write(flat_dir.join("Movie.One.2024.mkv"), b"video").await?;
+        tokio::fs::write(
+            flat_dir.join("Movie.One.2024.nfo"),
+            "<movie><title>One From NFO</title><year>2024</year></movie>",
+        )
+        .await?;
+        tokio::fs::write(flat_dir.join("Movie.Two.2024.mkv"), b"video").await?;
+        tokio::fs::write(
+            flat_dir.join("movie.nfo"),
+            "<movie><title>Shared Movie NFO</title><year>2024</year></movie>",
+        )
+        .await?;
+
+        let database = Database::connect(&config).await?;
+        let libraries = LibraryService::new(database.clone());
+        let library = libraries
+            .create_library("Movies", LibraryKind::Movie, false)
+            .await?;
+        libraries
+            .add_root(
+                library.id,
+                media_root.to_str().ok_or("non-UTF8 media root")?,
+            )
+            .await?;
+        LibraryScanner::new(database.clone())
+            .scan_movie_library(library.id)
+            .await?;
+
+        let entry_ids: Vec<String> = sqlx::query_scalar(
+            "SELECT id FROM filesystem_entries WHERE relative_path LIKE 'Collection/%.mkv' ORDER BY relative_path",
+        )
+        .fetch_all(database.pool())
+        .await?;
+        assert_eq!(entry_ids.len(), 2);
+
+        let enricher = MetadataEnricher::new(database.clone());
+        let image_batch = enricher
+            .index_scan_local_metadata_batch_images(&entry_ids)
+            .await?;
+        assert!(image_batch.directory_cache.contains(&flat_dir));
+
+        // Remove movie.nfo? No — verify direct cache-backed lookup works in-memory even if a new
+        // sibling NFO is written after the snapshot (proving the handed-off cache was reused).
+        let late_nfo = flat_dir.join("Movie.Two.2024.nfo");
+        tokio::fs::write(
+            &late_nfo,
+            "<movie><title>Late Uncached NFO</title><year>2024</year></movie>",
+        )
+        .await?;
+
+        let nfo_batch = enricher
+            .enrich_scan_local_metadata_batch_nfo(image_batch.sources, &[])
+            .await?;
+        assert_eq!(nfo_batch.report.nfo_loaded, 2);
+        let titles: Vec<String> = sqlx::query_scalar(
+            "SELECT title FROM media_items WHERE library_id = ? AND item_type = 'MOVIE' ORDER BY title",
+        )
+        .bind(library.id.to_string())
+        .fetch_all(database.pool())
+        .await?;
+        assert_eq!(
+            titles,
+            vec!["One From NFO".to_owned(), "Shared Movie NFO".to_owned()],
+            "NFO discovery must reuse the DirectoryPathCache handed off from image enrichment"
+        );
+        Ok(())
     }
 }

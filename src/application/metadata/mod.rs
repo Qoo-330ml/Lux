@@ -1162,6 +1162,7 @@ struct SeriesEnrichmentContext {
     last_season_id: Option<String>,
     last_episode_id: Option<String>,
     directory_cache: DirectoryPathCache,
+    series_paths_cache: HashMap<PathBuf, Arc<Vec<PathBuf>>>,
 }
 
 impl SeriesEnrichmentContext {
@@ -1277,6 +1278,7 @@ fn split_scan_local_metadata_sources(
 #[derive(Default)]
 struct ScanLocalMetadataNfoSnapshot {
     nfo_paths_by_item: HashMap<String, PathBuf>,
+    complementary_nfo_paths_by_item: HashMap<String, Option<PathBuf>>,
     nfo_errors_by_item: HashMap<String, MetadataError>,
     metadata_by_item: HashMap<String, StoredMediaMetadata>,
     deferred_metadata_updates: DeferredLocalNfoMetadataUpdates,
@@ -1524,7 +1526,7 @@ struct SeriesNfoRequest {
     item_id: String,
     nfo_path: PathBuf,
     metadata: Option<StoredMediaMetadata>,
-    on_demand: bool,
+    is_episode: bool,
     background_cpu_budgeted: bool,
     deferred_metadata_updates: Option<DeferredLocalNfoMetadataUpdates>,
 }
@@ -1555,13 +1557,13 @@ struct ScanNfoPathDiscoveryRequest {
 struct ScanNfoPathDiscoveryResult {
     item_id: String,
     item_nfo_path: Option<PathBuf>,
+    complementary_nfo_path: Option<Option<PathBuf>>,
     item_error: Option<MetadataError>,
     series_lookup: Option<(String, Option<PathBuf>)>,
     season_lookup: Option<(String, Option<PathBuf>)>,
 }
 
 enum NfoMetadataLookup<'a> {
-    OnDemand,
     Snapshot {
         metadata_by_item: &'a mut HashMap<String, StoredMediaMetadata>,
         deferred_metadata_updates: Option<DeferredLocalNfoMetadataUpdates>,
@@ -1572,8 +1574,16 @@ enum NfoMetadataLookup<'a> {
     },
 }
 
+#[cfg(test)]
 async fn scan_local_metadata_nfo_paths(
     sources: &[StoredScanLocalMetadataSource],
+) -> ScanLocalMetadataNfoSnapshot {
+    scan_local_metadata_nfo_paths_with_directory_cache(sources, None).await
+}
+
+async fn scan_local_metadata_nfo_paths_with_directory_cache(
+    sources: &[StoredScanLocalMetadataSource],
+    directory_cache: Option<&DirectoryPathCache>,
 ) -> ScanLocalMetadataNfoSnapshot {
     let mut snapshot = ScanLocalMetadataNfoSnapshot::default();
     let mut seen_series = HashSet::<&str>::new();
@@ -1615,6 +1625,31 @@ async fn scan_local_metadata_nfo_paths(
         });
     }
 
+    // Even without an incoming image-stage cache, pre-warm unique movie directories once so
+    // flat movie directories resolve NFOs in O(N) instead of O(N^2) `read_dir` storms.
+    let shared_cache = match directory_cache {
+        Some(cache) => Arc::new(cache.clone()),
+        None => {
+            let mut movie_cache = DirectoryPathCache::default();
+            let mut movie_dirs = Vec::new();
+            let mut seen_movie_dirs = HashSet::new();
+            for request in &requests {
+                if matches!(request.kind, ScanNfoPathSourceKind::Movie)
+                    && let Some(parent) = request.media_path.parent()
+                    && seen_movie_dirs.insert(parent.to_owned())
+                {
+                    movie_dirs.push(parent.to_owned());
+                }
+            }
+            if !movie_dirs.is_empty() {
+                let _ = movie_cache
+                    .prewarm(movie_dirs, LOCAL_NFO_PATH_DISCOVERY_CONCURRENCY)
+                    .await;
+            }
+            Arc::new(movie_cache)
+        }
+    };
+
     let sidecar_existence = Arc::new(NfoSidecarExistenceCache::default());
     let item_ids = requests
         .iter()
@@ -1626,9 +1661,14 @@ async fn scan_local_metadata_nfo_paths(
         .collect::<Vec<_>>();
     let results = run_bounded_tasks_in_order(requests, LOCAL_NFO_PATH_DISCOVERY_CONCURRENCY, {
         let sidecar_existence = Arc::clone(&sidecar_existence);
+        let shared_cache = Arc::clone(&shared_cache);
         move |request| {
             let sidecar_existence = Arc::clone(&sidecar_existence);
-            async move { discover_scan_nfo_paths(request, sidecar_existence.as_ref()).await }
+            let shared_cache = Arc::clone(&shared_cache);
+            async move {
+                discover_scan_nfo_paths(request, sidecar_existence.as_ref(), shared_cache.as_ref())
+                    .await
+            }
         }
     })
     .await;
@@ -1652,6 +1692,11 @@ async fn scan_local_metadata_nfo_paths(
             snapshot
                 .nfo_paths_by_item
                 .insert(discovery.item_id.clone(), path);
+        }
+        if let Some(complementary) = discovery.complementary_nfo_path {
+            snapshot
+                .complementary_nfo_paths_by_item
+                .insert(discovery.item_id.clone(), complementary);
         }
         if let Some(error) = discovery.item_error {
             snapshot
@@ -1682,47 +1727,73 @@ async fn scan_local_metadata_nfo_paths(
 async fn discover_scan_nfo_paths(
     request: ScanNfoPathDiscoveryRequest,
     sidecar_existence: &NfoSidecarExistenceCache,
+    directory_cache: &DirectoryPathCache,
 ) -> ScanNfoPathDiscoveryResult {
     let mut result = ScanNfoPathDiscoveryResult {
         item_id: request.item_id,
         item_nfo_path: None,
+        complementary_nfo_path: None,
         item_error: None,
         series_lookup: None,
         season_lookup: None,
     };
     match request.kind {
         ScanNfoPathSourceKind::Movie => {
-            result.item_nfo_path = find_nfo_path(&request.media_path).await;
+            let nfo_path = match directory_cache.find_nfo_path_cached(&request.media_path) {
+                Some(found) => found,
+                None => find_nfo_path(&request.media_path).await,
+            };
+            if let Some(nfo_path) = nfo_path {
+                result.complementary_nfo_path =
+                    directory_cache.find_movie_complementary_nfo_cached(&nfo_path);
+                result.item_nfo_path = Some(nfo_path);
+            }
         }
         ScanNfoPathSourceKind::Video => {
-            let path = request.media_path.with_extension("nfo");
-            match fs::try_exists(&path).await {
-                Ok(true) => result.item_nfo_path = Some(path),
-                Ok(false) => {}
-                Err(source) => result.item_error = Some(MetadataError::Io { path, source }),
+            if let Some(found) = directory_cache.find_video_nfo_cached(&request.media_path) {
+                result.item_nfo_path = found;
+            } else {
+                let path = request.media_path.with_extension("nfo");
+                match fs::try_exists(&path).await {
+                    Ok(true) => result.item_nfo_path = Some(path),
+                    Ok(false) => {}
+                    Err(source) => result.item_error = Some(MetadataError::Io { path, source }),
+                }
             }
         }
         ScanNfoPathSourceKind::Episode => {
-            result.item_nfo_path =
-                find_episode_nfo_with_cache(&request.media_path, sidecar_existence).await;
+            result.item_nfo_path = match directory_cache
+                .find_episode_nfo_cached(&request.media_path)
+            {
+                Some(found) => found,
+                None => find_episode_nfo_with_cache(&request.media_path, sidecar_existence).await,
+            };
             if let Some((series_id, series_dir)) = request.series_lookup {
-                result.series_lookup = Some((
-                    series_id,
-                    find_tvshow_nfo_with_cache(&series_dir, sidecar_existence).await,
-                ));
+                let path = match directory_cache.find_tvshow_nfo_cached(&series_dir) {
+                    Some(found) => found,
+                    None => find_tvshow_nfo_with_cache(&series_dir, sidecar_existence).await,
+                };
+                result.series_lookup = Some((series_id, path));
             }
             if let Some((season_id, series_dir, season_dir, season_number)) = request.season_lookup
             {
-                result.season_lookup = Some((
-                    season_id,
-                    find_season_nfo_with_cache(
-                        &series_dir,
-                        &season_dir,
-                        season_number,
-                        sidecar_existence,
-                    )
-                    .await,
-                ));
+                let path = match directory_cache.find_season_nfo_cached(
+                    &series_dir,
+                    &season_dir,
+                    season_number,
+                ) {
+                    Some(found) => found,
+                    None => {
+                        find_season_nfo_with_cache(
+                            &series_dir,
+                            &season_dir,
+                            season_number,
+                            sidecar_existence,
+                        )
+                        .await
+                    }
+                };
+                result.season_lookup = Some((season_id, path));
             }
         }
     }
@@ -1755,6 +1826,8 @@ pub(crate) struct ScanLocalMetadataImageBatch {
     pub(crate) report: MetadataReport,
     // Reused by NFO processing after a lightweight preferred-source validation.
     pub(crate) sources: Vec<StoredScanLocalMetadataSource>,
+    #[cfg(test)]
+    pub(in crate::application::metadata) directory_cache: DirectoryPathCache,
 }
 
 impl MetadataReport {
@@ -1883,12 +1956,28 @@ async fn combined_nfo_fingerprint(
     Some(hasher.finalize().to_vec())
 }
 
+async fn read_local_nfo_bytes_bounded(path: &Path) -> Result<Arc<[u8]>, NfoError> {
+    use tokio::io::AsyncReadExt;
+
+    let file = fs::File::open(path).await.map_err(NfoError::Io)?;
+    let max_bytes = MAX_LOCAL_NFO_BYTES;
+    let mut bytes = Vec::new();
+    file.take((max_bytes as u64).saturating_add(1))
+        .read_to_end(&mut bytes)
+        .await
+        .map_err(NfoError::Io)?;
+    if bytes.len() > max_bytes {
+        return Err(NfoError::TooLarge);
+    }
+    Ok(Arc::from(bytes))
+}
+
 async fn read_complementary_movie_nfo_bytes(path: &Path) -> Option<Arc<[u8]>> {
     let metadata = fs::metadata(path).await.ok()?;
     if !metadata.is_file() || metadata.len() > MAX_LOCAL_NFO_BYTES as u64 {
         return None;
     }
-    fs::read(path).await.ok().map(Arc::from)
+    read_local_nfo_bytes_bounded(path).await.ok()
 }
 
 fn combined_content_fingerprint(
@@ -2044,7 +2133,14 @@ async fn find_directory_nfo(directory: &Path) -> Option<PathBuf> {
     candidates.into_iter().next()
 }
 
-async fn read_directory_paths(directory: &Path) -> Result<Vec<PathBuf>, MetadataError> {
+#[derive(Clone)]
+struct CachedDirectoryEntries {
+    paths: Arc<Vec<PathBuf>>,
+    nfo_exact_paths: Arc<HashSet<PathBuf>>,
+    regular_nfo_files: Arc<Vec<PathBuf>>,
+}
+
+async fn read_directory_entries(directory: &Path) -> Result<CachedDirectoryEntries, MetadataError> {
     let mut entries = fs::read_dir(directory)
         .await
         .map_err(|source| MetadataError::Io {
@@ -2052,6 +2148,8 @@ async fn read_directory_paths(directory: &Path) -> Result<Vec<PathBuf>, Metadata
             source,
         })?;
     let mut paths = Vec::new();
+    let mut nfo_exact_paths = HashSet::new();
+    let mut regular_nfo_files = Vec::new();
     while let Some(entry) = entries
         .next_entry()
         .await
@@ -2060,32 +2158,333 @@ async fn read_directory_paths(directory: &Path) -> Result<Vec<PathBuf>, Metadata
             source,
         })?
     {
-        paths.push(entry.path());
+        let path = entry.path();
+        let is_nfo_ext = path
+            .extension()
+            .and_then(|extension| extension.to_str())
+            .is_some_and(|extension| extension.eq_ignore_ascii_case("nfo"));
+        if is_nfo_ext {
+            match entry.file_type().await {
+                Ok(file_type) if file_type.is_file() => {
+                    nfo_exact_paths.insert(path.clone());
+                    regular_nfo_files.push(path.clone());
+                }
+                Ok(file_type) if file_type.is_symlink() => {
+                    if fs::try_exists(&path).await.ok() == Some(true) {
+                        nfo_exact_paths.insert(path.clone());
+                    }
+                }
+                Ok(file_type) if !file_type.is_dir() => {
+                    nfo_exact_paths.insert(path.clone());
+                }
+                Ok(_) => {}
+                Err(_) => {
+                    if fs::metadata(&path)
+                        .await
+                        .ok()
+                        .is_some_and(|metadata| !metadata.is_dir())
+                    {
+                        nfo_exact_paths.insert(path.clone());
+                    }
+                }
+            }
+        }
+        paths.push(path);
     }
     paths.sort();
-    Ok(paths)
+    regular_nfo_files.sort_by(|left, right| left.file_name().cmp(&right.file_name()));
+    Ok(CachedDirectoryEntries {
+        paths: Arc::new(paths),
+        nfo_exact_paths: Arc::new(nfo_exact_paths),
+        regular_nfo_files: Arc::new(regular_nfo_files),
+    })
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct DirectoryPathCache {
-    entries: HashMap<PathBuf, Arc<Vec<PathBuf>>>,
+    entries: HashMap<PathBuf, CachedDirectoryEntries>,
 }
 
 impl DirectoryPathCache {
     async fn get(&mut self, directory: &Path) -> Result<Arc<Vec<PathBuf>>, MetadataError> {
-        if let Some(paths) = self.entries.get(directory) {
-            return Ok(Arc::clone(paths));
+        if let Some(entry) = self.entries.get(directory) {
+            return Ok(Arc::clone(&entry.paths));
         }
-        let paths = Arc::new(read_directory_paths(directory).await?);
-        self.entries
-            .insert(directory.to_owned(), Arc::clone(&paths));
+        let entry = read_directory_entries(directory).await?;
+        let paths = Arc::clone(&entry.paths);
+        self.entries.insert(directory.to_owned(), entry);
         Ok(paths)
+    }
+
+    fn get_cached(&self, directory: &Path) -> Option<Arc<Vec<PathBuf>>> {
+        self.entries
+            .get(directory)
+            .map(|entry| Arc::clone(&entry.paths))
+    }
+
+    fn contains(&self, directory: &Path) -> bool {
+        self.entries.contains_key(directory)
+    }
+
+    fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    fn merge_from(&mut self, other: Self) {
+        self.entries.extend(other.entries);
+    }
+
+    async fn prewarm(
+        &mut self,
+        directories: Vec<PathBuf>,
+        concurrency: usize,
+    ) -> HashMap<PathBuf, MetadataError> {
+        let mut missing_dirs = Vec::new();
+        let mut seen = HashSet::new();
+        for directory in directories {
+            if !self.entries.contains_key(&directory) && seen.insert(directory.clone()) {
+                missing_dirs.push(directory);
+            }
+        }
+        let mut directory_errors = HashMap::new();
+        if missing_dirs.is_empty() {
+            return directory_errors;
+        }
+        let results =
+            run_bounded_tasks_in_order(missing_dirs.clone(), concurrency, |directory| async move {
+                read_directory_entries(&directory).await
+            })
+            .await;
+        for (directory, result) in missing_dirs.into_iter().zip(results) {
+            match result {
+                Ok(Ok(entry)) => {
+                    self.entries.insert(directory, entry);
+                }
+                Ok(Err(error)) => {
+                    directory_errors.insert(directory, error);
+                }
+                Err(error) => {
+                    directory_errors.insert(
+                        directory.clone(),
+                        MetadataError::Io {
+                            path: directory,
+                            source: std::io::Error::other(format!(
+                                "local metadata directory listing task failed: {error}"
+                            )),
+                        },
+                    );
+                }
+            }
+        }
+        directory_errors
+    }
+
+    fn find_nfo_path_cached(&self, media_path: &Path) -> Option<Option<PathBuf>> {
+        let directory = media_path.parent()?;
+        let entry = self.entries.get(directory)?;
+        let same_name = media_path.with_extension("nfo");
+        if entry.nfo_exact_paths.contains(&same_name) {
+            return Some(Some(same_name));
+        }
+        let movie_nfo = directory.join("movie.nfo");
+        if entry.nfo_exact_paths.contains(&movie_nfo) {
+            return Some(Some(movie_nfo));
+        }
+        Some(entry.regular_nfo_files.first().cloned())
+    }
+
+    fn find_movie_complementary_nfo_cached(&self, nfo_path: &Path) -> Option<Option<PathBuf>> {
+        if nfo_path.file_name() == Some(std::ffi::OsStr::new("movie.nfo")) {
+            return Some(None);
+        }
+        let directory = nfo_path.parent()?;
+        let entry = self.entries.get(directory)?;
+        let movie_nfo = directory.join("movie.nfo");
+        Some(
+            entry
+                .nfo_exact_paths
+                .contains(&movie_nfo)
+                .then_some(movie_nfo),
+        )
+    }
+
+    fn find_video_nfo_cached(&self, media_path: &Path) -> Option<Option<PathBuf>> {
+        let directory = media_path.parent()?;
+        let entry = self.entries.get(directory)?;
+        let same_name = media_path.with_extension("nfo");
+        Some(
+            entry
+                .nfo_exact_paths
+                .contains(&same_name)
+                .then_some(same_name),
+        )
+    }
+
+    fn find_tvshow_nfo_cached(&self, series_dir: &Path) -> Option<Option<PathBuf>> {
+        let entry = self.entries.get(series_dir)?;
+        let path = series_dir.join("tvshow.nfo");
+        Some(entry.nfo_exact_paths.contains(&path).then_some(path))
+    }
+
+    fn find_season_nfo_cached(
+        &self,
+        series_dir: &Path,
+        season_dir: &Path,
+        season_number: i64,
+    ) -> Option<Option<PathBuf>> {
+        let names = if season_number == 0 {
+            vec!["season00.nfo".to_owned(), "specials.nfo".to_owned()]
+        } else {
+            vec![
+                format!("season{season_number:02}.nfo"),
+                format!("season{season_number}.nfo"),
+            ]
+        };
+        let mut candidates = Vec::with_capacity(5);
+        for name in names {
+            candidates.push((season_dir, season_dir.join(&name)));
+            candidates.push((series_dir, series_dir.join(&name)));
+        }
+        candidates.push((season_dir, season_dir.join("season.nfo")));
+        for (dir, candidate) in candidates {
+            let entry = self.entries.get(dir)?;
+            if entry.nfo_exact_paths.contains(&candidate) {
+                return Some(Some(candidate));
+            }
+        }
+        Some(None)
+    }
+
+    fn find_episode_nfo_cached(&self, media_path: &Path) -> Option<Option<PathBuf>> {
+        let directory = media_path.parent()?;
+        let entry = self.entries.get(directory)?;
+        let same_name = media_path.with_extension("nfo");
+        if entry.nfo_exact_paths.contains(&same_name) {
+            return Some(Some(same_name));
+        }
+        let episode_nfo = directory.join("episode.nfo");
+        Some(
+            entry
+                .nfo_exact_paths
+                .contains(&episode_nfo)
+                .then_some(episode_nfo),
+        )
     }
 
     #[cfg(test)]
     fn len(&self) -> usize {
         self.entries.len()
     }
+}
+
+const SCAN_BATCH_DIRECTORY_HANDOFF_MAX_ENTRIES: usize = 64;
+const SCAN_BATCH_DIRECTORY_HANDOFF_TTL: std::time::Duration = std::time::Duration::from_secs(60);
+
+struct ScanBatchDirectoryHandoffEntry {
+    cache: DirectoryPathCache,
+    stored_at: Instant,
+    seq: u64,
+}
+
+#[derive(Default)]
+struct ScanBatchDirectoryHandoffState {
+    entries: HashMap<[u8; 32], ScanBatchDirectoryHandoffEntry>,
+    order: BTreeMap<u64, [u8; 32]>,
+    next_seq: u64,
+}
+
+static SCAN_BATCH_DIRECTORY_HANDOFF: OnceLock<std::sync::Mutex<ScanBatchDirectoryHandoffState>> =
+    OnceLock::new();
+
+fn scan_batch_directory_handoff_key(sources: &[StoredScanLocalMetadataSource]) -> [u8; 32] {
+    let mut identities = sources
+        .iter()
+        .map(|source| {
+            (
+                source.item_id.as_str(),
+                source.source_id.as_str(),
+                source.root_path.as_str(),
+                source.relative_path.as_str(),
+            )
+        })
+        .collect::<Vec<_>>();
+    identities.sort_unstable();
+    let mut hasher = Sha256::new();
+    for (item_id, source_id, root_path, relative_path) in identities {
+        hasher.update(item_id.as_bytes());
+        hasher.update(b"\0");
+        hasher.update(source_id.as_bytes());
+        hasher.update(b"\0");
+        hasher.update(root_path.as_bytes());
+        hasher.update(b"\0");
+        hasher.update(relative_path.as_bytes());
+        hasher.update(b"\n");
+    }
+    hasher.finalize().into()
+}
+
+fn store_scan_batch_directory_cache(
+    sources: &[StoredScanLocalMetadataSource],
+    cache: DirectoryPathCache,
+) {
+    if sources.is_empty() || cache.is_empty() {
+        return;
+    }
+    let key = scan_batch_directory_handoff_key(sources);
+    let state_lock = SCAN_BATCH_DIRECTORY_HANDOFF
+        .get_or_init(|| std::sync::Mutex::new(ScanBatchDirectoryHandoffState::default()));
+    let mut state = state_lock
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let now = Instant::now();
+    let expired_keys = state
+        .entries
+        .iter()
+        .filter(|(_, entry)| {
+            now.duration_since(entry.stored_at) >= SCAN_BATCH_DIRECTORY_HANDOFF_TTL
+        })
+        .map(|(entry_key, entry)| (*entry_key, entry.seq))
+        .collect::<Vec<_>>();
+    for (expired_key, seq) in expired_keys {
+        state.entries.remove(&expired_key);
+        state.order.remove(&seq);
+    }
+    if let Some(previous) = state.entries.remove(&key) {
+        state.order.remove(&previous.seq);
+    }
+    while state.entries.len() >= SCAN_BATCH_DIRECTORY_HANDOFF_MAX_ENTRIES {
+        let Some((_, oldest_key)) = state.order.pop_first() else {
+            break;
+        };
+        state.entries.remove(&oldest_key);
+    }
+    state.next_seq = state.next_seq.wrapping_add(1);
+    let seq = state.next_seq;
+    state.order.insert(seq, key);
+    state.entries.insert(
+        key,
+        ScanBatchDirectoryHandoffEntry {
+            cache,
+            stored_at: now,
+            seq,
+        },
+    );
+}
+
+fn take_scan_batch_directory_cache(
+    sources: &[StoredScanLocalMetadataSource],
+) -> Option<DirectoryPathCache> {
+    if sources.is_empty() {
+        return None;
+    }
+    let key = scan_batch_directory_handoff_key(sources);
+    let state_lock = SCAN_BATCH_DIRECTORY_HANDOFF.get()?;
+    let mut state = state_lock
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let entry = state.entries.remove(&key)?;
+    state.order.remove(&entry.seq);
+    (entry.stored_at.elapsed() < SCAN_BATCH_DIRECTORY_HANDOFF_TTL).then_some(entry.cache)
 }
 
 async fn append_extrafanart_image_paths(
