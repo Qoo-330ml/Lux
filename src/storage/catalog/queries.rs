@@ -100,34 +100,14 @@ impl Database {
         claimed_until: i64,
         limit: i64,
     ) -> Result<Vec<StoredThumbnailScraperRetry>, StorageError> {
-        // Lock-free fast path: the scheduler polls every 15 s and the queue is almost always
-        // empty, so avoid taking the metadata write lock or starting BEGIN IMMEDIATE when no
-        // row is due.
-        let has_due = self
-            .query_scalar::<i64>(
-                "SELECT 1
-                 FROM thumbnail_scraper_retries
-                 WHERE (status = 'PENDING' AND next_retry_at <= ?)
-                    OR (status = 'RUNNING' AND claimed_until <= ?)
-                 LIMIT 1",
-            )
-            .bind(now)
-            .bind(now)
-            .fetch_optional(&self.pool)
-            .await
-            .map_err(self.sqlx_err())?
-            .is_some();
-        if !has_due {
-            return Ok(Vec::new());
-        }
-
-        let _write_guard = self
-            .acquire_metadata_write_lock_without_outbox_signal("thumbnail_scraper_retries")
-            .await;
-        let mut transaction = self.begin_metadata_write_transaction().await?;
-        let rows = self
-            .query_as::<ThumbnailScraperRetryRow>(
-                "SELECT item_id, status, attempt_count, first_attempt_at, next_retry_at
+        // Lock-free candidate read: the scheduler polls every 15 s and the queue is almost
+        // always empty, so return immediately without taking the metadata write lock or
+        // starting BEGIN IMMEDIATE when no row is due. When rows are due, pass the bounded
+        // candidate IDs straight into one conditional UPDATE ... RETURNING inside the write
+        // transaction so the non-empty path also stays within 2 queries total.
+        let candidate_ids = self
+            .query_scalar::<String>(
+                "SELECT item_id
                  FROM thumbnail_scraper_retries
                  WHERE (status = 'PENDING' AND next_retry_at <= ?)
                     OR (status = 'RUNNING' AND claimed_until <= ?)
@@ -137,43 +117,49 @@ impl Database {
             .bind(now)
             .bind(now)
             .bind(limit.clamp(1, 100))
-            .fetch_all(&mut *transaction)
+            .fetch_all(&self.pool)
             .await
             .map_err(self.sqlx_err())?;
-        let mut claimed = Vec::with_capacity(rows.len());
-        if !rows.is_empty() {
-            let placeholders = sql_placeholders(rows.len());
-            let mut update = self.query_scalar_dynamic::<String>(sqlx::AssertSqlSafe(format!(
+        if candidate_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let _write_guard = self
+            .acquire_metadata_write_lock_without_outbox_signal("thumbnail_scraper_retries")
+            .await;
+        let mut transaction = self.begin_metadata_write_transaction().await?;
+        let placeholders = sql_placeholders(candidate_ids.len());
+        let mut update =
+            self.query_as_dynamic::<ThumbnailScraperRetryRow>(sqlx::AssertSqlSafe(format!(
                 "UPDATE thumbnail_scraper_retries
                  SET status = 'RUNNING', claimed_until = ?, updated_at = ?
                  WHERE item_id IN ({placeholders}) AND (
                      (status = 'PENDING' AND next_retry_at <= ?)
                      OR (status = 'RUNNING' AND claimed_until <= ?)
                  )
-                 RETURNING item_id"
+                 RETURNING item_id, status, attempt_count, first_attempt_at, next_retry_at"
             )));
-            update = update.bind(claimed_until).bind(now);
-            for row in &rows {
-                update = update.bind(&row.item_id);
-            }
-            let claimed_ids = update
-                .bind(now)
-                .bind(now)
-                .fetch_all(&mut *transaction)
-                .await
-                .map_err(self.sqlx_err())?
-                .into_iter()
-                .collect::<std::collections::HashSet<_>>();
-            // RETURNING has no ordering guarantee; retain the original due-time order.
-            for row in rows {
-                if claimed_ids.contains(&row.item_id) {
-                    let mut retry = StoredThumbnailScraperRetry::from(row);
-                    retry.status = "RUNNING".to_owned();
-                    claimed.push(retry);
-                }
+        update = update.bind(claimed_until).bind(now);
+        for item_id in &candidate_ids {
+            update = update.bind(item_id);
+        }
+        let mut claimed_by_id = update
+            .bind(now)
+            .bind(now)
+            .fetch_all(&mut *transaction)
+            .await
+            .map_err(self.sqlx_err())?
+            .into_iter()
+            .map(|row| (row.item_id.clone(), StoredThumbnailScraperRetry::from(row)))
+            .collect::<std::collections::HashMap<_, _>>();
+        transaction.commit().await.map_err(self.sqlx_err())?;
+        // RETURNING has no ordering guarantee; retain the original due-time order.
+        let mut claimed = Vec::with_capacity(claimed_by_id.len());
+        for item_id in candidate_ids {
+            if let Some(retry) = claimed_by_id.remove(&item_id) {
+                claimed.push(retry);
             }
         }
-        transaction.commit().await.map_err(self.sqlx_err())?;
         Ok(claimed)
     }
 
