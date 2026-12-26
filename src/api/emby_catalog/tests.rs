@@ -1737,3 +1737,622 @@ mod concurrent_enrichment_tests {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod streaming_view_tests {
+    use std::collections::{BTreeMap, HashMap};
+    use std::fmt;
+
+    use serde::de::{self, Deserialize, Deserializer, MapAccess, SeqAccess, Visitor};
+    use serde_json::{Map, Value, json};
+
+    use super::{
+        EmbyCatalogItemView, EmbyFieldSet, EmbyItemJsonOptions, EmbyMediaSourceStreamView,
+        EmbyMediaSourceView, EmbyMediaStreamView,
+        emby_catalog_item_json_with_state_and_aspect_ratio, emby_media_source_json_with_resolver,
+        emby_media_source_stream_json, emby_media_stream_json, emby_public_source_id,
+    };
+    use crate::{
+        application::{
+            catalog::{CatalogChapter, CatalogItem, CatalogSource, CatalogStream},
+            nfo::{LocalNfoCredit, LocalNfoDetails},
+            people::ActorView,
+        },
+        storage::{StoredMediaChapter, StoredUserItemState},
+    };
+
+    /// Parses JSON into `serde_json::Value` while failing if any JSON object at
+    /// any nesting depth emits a duplicate key.
+    struct UniqueKeyValue(Value);
+
+    impl<'de> Deserialize<'de> for UniqueKeyValue {
+        fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+            struct UniqueVisitor;
+
+            impl<'de> Visitor<'de> for UniqueVisitor {
+                type Value = UniqueKeyValue;
+
+                fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                    formatter.write_str("any valid JSON value with unique object keys")
+                }
+
+                fn visit_bool<E>(self, value: bool) -> Result<Self::Value, E> {
+                    Ok(UniqueKeyValue(Value::Bool(value)))
+                }
+
+                fn visit_i64<E>(self, value: i64) -> Result<Self::Value, E> {
+                    Ok(UniqueKeyValue(Value::from(value)))
+                }
+
+                fn visit_u64<E>(self, value: u64) -> Result<Self::Value, E> {
+                    Ok(UniqueKeyValue(Value::from(value)))
+                }
+
+                fn visit_f64<E: de::Error>(self, value: f64) -> Result<Self::Value, E> {
+                    let number = serde_json::Number::from_f64(value)
+                        .ok_or_else(|| de::Error::custom("non-finite float"))?;
+                    Ok(UniqueKeyValue(Value::Number(number)))
+                }
+
+                fn visit_str<E>(self, value: &str) -> Result<Self::Value, E> {
+                    Ok(UniqueKeyValue(Value::String(value.to_owned())))
+                }
+
+                fn visit_string<E>(self, value: String) -> Result<Self::Value, E> {
+                    Ok(UniqueKeyValue(Value::String(value)))
+                }
+
+                fn visit_none<E>(self) -> Result<Self::Value, E> {
+                    Ok(UniqueKeyValue(Value::Null))
+                }
+
+                fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                    Ok(UniqueKeyValue(Value::Null))
+                }
+
+                fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                    let mut values = Vec::new();
+                    while let Some(item) = seq.next_element::<UniqueKeyValue>()? {
+                        values.push(item.0);
+                    }
+                    Ok(UniqueKeyValue(Value::Array(values)))
+                }
+
+                fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                    let mut object = Map::new();
+                    while let Some((key, value)) = map.next_entry::<String, UniqueKeyValue>()? {
+                        if object.contains_key(&key) {
+                            return Err(de::Error::custom(format!("duplicate JSON key: {key}")));
+                        }
+                        object.insert(key, value.0);
+                    }
+                    Ok(UniqueKeyValue(Value::Object(object)))
+                }
+            }
+
+            deserializer.deserialize_any(UniqueVisitor)
+        }
+    }
+
+    fn parse_unique_json(raw: &str) -> Value {
+        serde_json::from_str::<UniqueKeyValue>(raw)
+            .unwrap_or_else(|err| panic!("expected unique-key JSON, got error {err}: {raw}"))
+            .0
+    }
+
+    fn sample_actor() -> ActorView {
+        ActorView {
+            id: "actor-1".to_owned(),
+            lookup_id: "actor-1".to_owned(),
+            provider: Some("tmdb".to_owned()),
+            name: "Jane Doe".to_owned(),
+            character: Some("Lead".to_owned()),
+            is_favorite: false,
+            date_created: Some(1_700_000_000),
+            image_url: Some("https://img.example.invalid/actor.jpg".to_owned()),
+            biography: Some("Actor bio".to_owned()),
+            birthday: Some("1990-01-01".to_owned()),
+            deathday: None,
+            known_for_department: Some("Acting".to_owned()),
+            place_of_birth: Some("Tokyo".to_owned()),
+            provider_ids: BTreeMap::from([("Tmdb".to_owned(), "42".to_owned())]),
+            genres: vec!["Drama".to_owned()],
+            tags: vec!["Featured".to_owned()],
+            production_locations: vec!["JP".to_owned()],
+            premiere_date: None,
+            production_year: Some(1990),
+            taglines: vec!["Star".to_owned()],
+        }
+    }
+
+    fn sample_nfo() -> LocalNfoDetails {
+        LocalNfoDetails {
+            rating: Some(9.1),
+            tagline: Some("A new horizon".to_owned()),
+            premiered: Some("2025-05-01".to_owned()),
+            runtime: Some(48),
+            status: Some("Ended".to_owned()),
+            original_language: Some("ja".to_owned()),
+            last_air_date: Some("2025-07-01".to_owned()),
+            website: Some("https://example.invalid/show".to_owned()),
+            certification: Some("TV-14".to_owned()),
+            genres: vec!["Sci-Fi".to_owned(), "Drama".to_owned()],
+            studios: vec!["Studio A".to_owned()],
+            provider_ids: BTreeMap::from([("imdb".to_owned(), "tt7654321".to_owned())]),
+            directors: vec![LocalNfoCredit {
+                provider_id: String::new(),
+                name: "Director One".to_owned(),
+            }],
+            writers: vec![LocalNfoCredit {
+                provider_id: "writer-ext-9".to_owned(),
+                name: "Writer Two".to_owned(),
+            }],
+            trailers: vec!["https://example.invalid/trailer.mp4".to_owned()],
+            ..LocalNfoDetails::default()
+        }
+    }
+
+    fn sample_episode_item() -> (CatalogItem, String) {
+        let strm_source_id = "0195f0a2-7c3b-7d21-9e44-0a1b2c3d4e5f".to_owned();
+        let local_source = CatalogSource {
+            id: "source-local-1".to_owned(),
+            source_kind: "LOCAL_FILE".to_owned(),
+            file_name: Some("Show.S01E01.2160p.mkv".to_owned()),
+            container: Some("matroska,webm".to_owned()),
+            size: Some(4_500_000_000),
+            external_url: None,
+            edition_name: Some("Remux".to_owned()),
+            quality_label: Some("2160p".to_owned()),
+            bitrate: Some(18_000_000),
+            duration_ticks: Some(28_800_000_000),
+            is_default: true,
+            probe_status: "READY".to_owned(),
+            streams: vec![
+                CatalogStream {
+                    index: 0,
+                    stream_type: "VIDEO".to_owned(),
+                    codec: Some("hevc".to_owned()),
+                    language: None,
+                    title: None,
+                    is_external: false,
+                    is_default: true,
+                    is_forced: false,
+                    details: BTreeMap::from([
+                        ("Index".to_owned(), json!(999)),
+                        ("Type".to_owned(), json!("FakeType")),
+                        ("DisplayTitle".to_owned(), json!("Stale Display")),
+                        ("Title".to_owned(), json!("Main Feature")),
+                        ("AttachmentSize".to_owned(), json!(42)),
+                        ("Width".to_owned(), json!("3840")),
+                        ("Height".to_owned(), json!(2160)),
+                        ("BitDepth".to_owned(), json!(10)),
+                        ("VideoRange".to_owned(), json!("HDR 10")),
+                        ("AverageFrameRate".to_owned(), json!("24000/1001")),
+                        ("IsInterlaced".to_owned(), json!("false")),
+                        ("AspectRatio".to_owned(), json!("   ")),
+                        ("Profile".to_owned(), json!("Main 10")),
+                    ]),
+                },
+                CatalogStream {
+                    index: 1,
+                    stream_type: "AUDIO".to_owned(),
+                    codec: Some("eac3".to_owned()),
+                    language: Some("zh-cn".to_owned()),
+                    title: None,
+                    is_external: false,
+                    is_default: true,
+                    is_forced: false,
+                    details: BTreeMap::from([
+                        ("DisplayLanguage".to_owned(), json!("zh-cn")),
+                        ("Channels".to_owned(), json!(6)),
+                        ("ChannelLayout".to_owned(), json!("5.1")),
+                        ("BitRate".to_owned(), json!("768000")),
+                    ]),
+                },
+                CatalogStream {
+                    index: 2,
+                    stream_type: "SUBTITLE".to_owned(),
+                    codec: Some("subrip".to_owned()),
+                    language: Some("eng".to_owned()),
+                    title: None,
+                    is_external: true,
+                    is_default: false,
+                    is_forced: true,
+                    details: BTreeMap::from([
+                        ("DeliveryMethod".to_owned(), json!("StaleMethod")),
+                        ("DeliveryUrl".to_owned(), json!("/stale/url")),
+                        ("IsExternalUrl".to_owned(), json!(true)),
+                        ("SubtitleLocationType".to_owned(), json!("StaleLocation")),
+                        ("IsHearingImpaired".to_owned(), json!("true")),
+                        ("Title".to_owned(), json!("English SDH")),
+                    ]),
+                },
+            ],
+            chapters: vec![
+                CatalogChapter {
+                    start_position_ticks: 0,
+                    name: Some("Intro".to_owned()),
+                    marker_type: "INTRO_START".to_owned(),
+                    chapter_index: 0,
+                },
+                CatalogChapter {
+                    start_position_ticks: 25_000_000_000,
+                    name: None,
+                    marker_type: "CREDITS_START".to_owned(),
+                    chapter_index: 1,
+                },
+            ],
+        };
+        let strm_source = CatalogSource {
+            id: strm_source_id.clone(),
+            source_kind: "STRM_URL".to_owned(),
+            file_name: Some("Show.S01E01.strm".to_owned()),
+            container: Some("mkv".to_owned()),
+            size: Some(256),
+            external_url: Some("https://cdn.example.invalid/show/s01e01.mkv".to_owned()),
+            edition_name: None,
+            quality_label: Some("1080p".to_owned()),
+            bitrate: Some(8_000_000),
+            duration_ticks: Some(28_800_000_000),
+            is_default: false,
+            probe_status: "READY".to_owned(),
+            streams: Vec::new(),
+            chapters: Vec::new(),
+        };
+
+        let item = CatalogItem {
+            id: "0195f0a2-7c3b-7d21-9e44-111122223333".to_owned(),
+            library_id: "0195f0a2-7c3b-7d21-9e44-000000000001".to_owned(),
+            item_type: "EPISODE".to_owned(),
+            parent_id: Some("0195f0a2-7c3b-7d21-9e44-000000000002".to_owned()),
+            series_id: Some("0195f0a2-7c3b-7d21-9e44-000000000003".to_owned()),
+            series_name: Some("Starlight".to_owned()),
+            season_number: Some(1),
+            episode_number: Some(1),
+            title: "Pilot".to_owned(),
+            sort_title: "Pilot".to_owned(),
+            original_title: Some("Original Pilot".to_owned()),
+            overview: Some("Episode overview".to_owned()),
+            premiere_date: Some("2025-04-01".to_owned()),
+            last_air_date: None,
+            status: None,
+            original_language: Some("en".to_owned()),
+            provider_ids: BTreeMap::from([("tmdb".to_owned(), "12345".to_owned())]),
+            season_count: None,
+            episode_count: None,
+            production_year: Some(2025),
+            rating: Some(8.2),
+            rating_source: Some("tmdb".to_owned()),
+            runtime_ticks: Some(28_800_000_000),
+            added_at: 1_700_000_000,
+            updated_at: 1_700_000_500,
+            poster_image_tag: None,
+            series_primary_image_tag: Some("series-poster".to_owned()),
+            series_fanart_image_tags: vec!["series-fanart-0".to_owned()],
+            series_logo_image_tag: Some("series-logo".to_owned()),
+            series_thumb_image_tag: Some("series-thumb".to_owned()),
+            fanart_image_tag: Some("ep-fanart-0".to_owned()),
+            fanart_image_tags: vec!["ep-fanart-0".to_owned(), "ep-fanart-1".to_owned()],
+            thumb_image_tag: Some("ep-thumb".to_owned()),
+            logo_image_tag: Some("ep-logo".to_owned()),
+            banner_image_tag: Some("ep-banner".to_owned()),
+            disc_image_tag: Some("ep-disc".to_owned()),
+            art_image_tag: Some("ep-art".to_owned()),
+            wallpaper_image_tag: Some("ep-wallpaper".to_owned()),
+            media_sources: vec![local_source, strm_source],
+            has_recent_playback: false,
+            recent_arrival_rank: None,
+        };
+        (item, strm_source_id)
+    }
+
+    #[test]
+    fn unique_key_deserializer_rejects_duplicate_keys() {
+        assert!(serde_json::from_str::<UniqueKeyValue>(r#"{"a":1,"a":2}"#).is_err());
+        assert!(serde_json::from_str::<UniqueKeyValue>(r#"{"a":{"b":1,"b":2}}"#).is_err());
+        assert!(serde_json::from_str::<UniqueKeyValue>(r#"{"a":1,"b":2}"#).is_ok());
+    }
+
+    #[test]
+    fn streaming_media_stream_and_source_stream_emit_unique_keys_with_exact_precedence() {
+        let (item, _) = sample_episode_item();
+        let source = &item.media_sources[0];
+
+        // Video stream with overlapping base keys and details.
+        let video = &source.streams[0];
+        let raw_video =
+            serde_json::to_string(&EmbyMediaStreamView::new(video)).expect("serialize video view");
+        let parsed_video = parse_unique_json(&raw_video);
+        assert_eq!(parsed_video, emby_media_stream_json(video));
+        assert_eq!(parsed_video["Index"], 0);
+        assert_eq!(parsed_video["Type"], "Video");
+        assert_eq!(parsed_video["AttachmentSize"], 0);
+        assert_eq!(parsed_video["DisplayTitle"], "2160p HEVC HDR10 10bit");
+        assert_eq!(parsed_video["Title"], "Main Feature");
+        assert_eq!(parsed_video["VideoRange"], "HDR10");
+        assert_eq!(parsed_video["IsInterlaced"], false);
+        assert_eq!(parsed_video["Profile"], "Main 10");
+        assert!(parsed_video.get("AspectRatio").is_none());
+
+        // External subtitle stream with conflicting delivery keys in details.
+        let ext_sub = &source.streams[2];
+        let raw_ext_sub =
+            serde_json::to_string(&EmbyMediaSourceStreamView::new(&item.id, source, ext_sub))
+                .expect("serialize external subtitle view");
+        let parsed_ext_sub = parse_unique_json(&raw_ext_sub);
+        assert_eq!(
+            parsed_ext_sub,
+            emby_media_source_stream_json(&item.id, source, ext_sub)
+        );
+        assert_eq!(parsed_ext_sub["DeliveryMethod"], "External");
+        assert_eq!(parsed_ext_sub["SubtitleLocationType"], "ExternalFile");
+        assert_eq!(parsed_ext_sub["IsExternalUrl"], false);
+        assert_eq!(parsed_ext_sub["IsHearingImpaired"], true);
+        assert!(
+            parsed_ext_sub["DeliveryUrl"]
+                .as_str()
+                .is_some_and(|url| url.ends_with("/Subtitles/2/Stream.srt"))
+        );
+
+        // Embedded subtitle with conflicting delivery keys in details.
+        let embedded_sub = CatalogStream {
+            index: 3,
+            stream_type: "SUBTITLE".to_owned(),
+            codec: Some("ass".to_owned()),
+            language: Some("und".to_owned()),
+            title: None,
+            is_external: false,
+            is_default: false,
+            is_forced: false,
+            details: BTreeMap::from([
+                ("DeliveryMethod".to_owned(), json!("External")),
+                ("IsExternalUrl".to_owned(), json!(true)),
+                ("SubtitleLocationType".to_owned(), json!("ExternalFile")),
+                ("DisplayLanguage".to_owned(), json!("und")),
+                ("CustomTag".to_owned(), json!("kept")),
+            ]),
+        };
+        let raw_embedded = serde_json::to_string(&EmbyMediaSourceStreamView::new(
+            &item.id,
+            source,
+            &embedded_sub,
+        ))
+        .expect("serialize embedded subtitle view");
+        let parsed_embedded = parse_unique_json(&raw_embedded);
+        assert_eq!(
+            parsed_embedded,
+            emby_media_source_stream_json(&item.id, source, &embedded_sub)
+        );
+        assert_eq!(parsed_embedded["DeliveryMethod"], "Embed");
+        assert_eq!(parsed_embedded["SubtitleLocationType"], "InternalStream");
+        assert_eq!(parsed_embedded["IsExternalUrl"], false);
+        assert_eq!(parsed_embedded["CustomTag"], "kept");
+        assert!(parsed_embedded.get("DeliveryUrl").is_none());
+    }
+
+    #[test]
+    fn streaming_media_source_view_matches_value_wrapper_with_external_subtitles_and_chapters() {
+        let (item, _) = sample_episode_item();
+        let source = &item.media_sources[0];
+        let raw = serde_json::to_string(&EmbyMediaSourceView::for_resolver_test(
+            &item.id, source, true, false, true,
+        ))
+        .expect("serialize media source view");
+        let parsed = parse_unique_json(&raw);
+        assert_eq!(
+            parsed,
+            emby_media_source_json_with_resolver(&item.id, source, true, false)
+        );
+        assert_eq!(parsed["DefaultAudioStreamIndex"], 1);
+        assert!(parsed["Path"].is_string());
+        assert_eq!(parsed["Chapters"].as_array().map(Vec::len), Some(2));
+        assert_eq!(parsed["MediaStreams"].as_array().map(Vec::len), Some(3));
+    }
+
+    #[test]
+    fn streaming_catalog_item_view_matches_value_wrapper_across_overlays() {
+        let (item, strm_source_id) = sample_episode_item();
+        let nfo = sample_nfo();
+        let actor = sample_actor();
+        let actors = vec![actor];
+        let user_state = StoredUserItemState {
+            position_ticks: 14_400_000_000,
+            is_played: false,
+            is_favorite: true,
+            hide_from_resume: false,
+            play_count: 2,
+            last_played_at: Some(1_700_001_000),
+            version: 1,
+        };
+        let chapters_by_source = HashMap::from([(
+            item.media_sources[0].id.clone(),
+            vec![StoredMediaChapter {
+                source_id: item.media_sources[0].id.clone(),
+                start_position_ticks: 50_000_000,
+                name: Some("Cold Open".to_owned()),
+                marker_type: "INTRO_START".to_owned(),
+                chapter_index: 0,
+            }],
+        )]);
+
+        // 1. Full field set (Fields=None) with NFO, chapters, streams, user state, aspect ratio.
+        let full_view = EmbyCatalogItemView::new(
+            &item,
+            "server-1",
+            Some(&user_state),
+            EmbyItemJsonOptions {
+                nfo: Some(&nfo),
+                can_download: true,
+                can_delete: true,
+                field_set: EmbyFieldSet::parse(None),
+                primary_image_aspect_ratio: Some(1.7777),
+                include_top_level_media_streams: true,
+                unplayed_item_count: None,
+                image_tags: None,
+                chapters_by_source: Some(&chapters_by_source),
+            },
+        );
+        let full_raw = serde_json::to_string(&full_view).expect("serialize full item view");
+        let full_parsed = parse_unique_json(&full_raw);
+        let full_expected = emby_catalog_item_json_with_state_and_aspect_ratio(
+            &item,
+            "server-1",
+            Some(&user_state),
+            EmbyItemJsonOptions {
+                nfo: Some(&nfo),
+                can_download: true,
+                can_delete: true,
+                field_set: EmbyFieldSet::parse(None),
+                primary_image_aspect_ratio: Some(1.7777),
+                include_top_level_media_streams: true,
+                unplayed_item_count: None,
+                image_tags: None,
+                chapters_by_source: Some(&chapters_by_source),
+            },
+        );
+        assert_eq!(full_parsed, full_expected);
+        assert_eq!(full_parsed["MediaType"], "Video");
+        assert_eq!(full_parsed["ImageTags"]["Primary"], "ep-thumb");
+        assert_eq!(full_parsed["Chapters"][0]["Name"], "Cold Open");
+        assert_eq!(full_parsed["CommunityRating"], 9.1);
+        assert_eq!(full_parsed["OfficialRating"], "TV-14");
+        assert_eq!(full_parsed["UserData"]["PlayedPercentage"], 50.0);
+
+        // 2. Explicit narrow field set including NFO, People, Genres, GenreItems, dates, chapters.
+        let projected_fields = EmbyFieldSet::parse(Some(
+            "Overview,Path,MediaSources,MediaStreams,Chapters,People,Genres,GenreItems,ChildCount,RecursiveItemCount,PremiereDate,EndDate,DateCreated,DateModified,DateLastSaved,BasicSyncInfo,PrimaryImageAspectRatio",
+        ));
+        let projected_view = EmbyCatalogItemView::new(
+            &item,
+            "server-1",
+            Some(&user_state),
+            EmbyItemJsonOptions {
+                nfo: Some(&nfo),
+                can_download: true,
+                can_delete: false,
+                field_set: projected_fields,
+                primary_image_aspect_ratio: Some(1.5),
+                include_top_level_media_streams: true,
+                unplayed_item_count: None,
+                image_tags: None,
+                chapters_by_source: Some(&chapters_by_source),
+            },
+        );
+        let projected_raw =
+            serde_json::to_string(&projected_view).expect("serialize projected item view");
+        let projected_parsed = parse_unique_json(&projected_raw);
+        let projected_expected = emby_catalog_item_json_with_state_and_aspect_ratio(
+            &item,
+            "server-1",
+            Some(&user_state),
+            EmbyItemJsonOptions {
+                nfo: Some(&nfo),
+                can_download: true,
+                can_delete: false,
+                field_set: projected_fields,
+                primary_image_aspect_ratio: Some(1.5),
+                include_top_level_media_streams: true,
+                unplayed_item_count: None,
+                image_tags: None,
+                chapters_by_source: Some(&chapters_by_source),
+            },
+        );
+        assert_eq!(projected_parsed, projected_expected);
+
+        // 3. Explicit Fields=Genres (without GenreItems): Genres populated, GenreItems empty, no duplicates.
+        let genres_only_view = EmbyCatalogItemView::new(
+            &item,
+            "server-1",
+            None,
+            EmbyItemJsonOptions {
+                nfo: Some(&nfo),
+                can_download: false,
+                can_delete: false,
+                field_set: EmbyFieldSet::parse(Some("Genres")),
+                primary_image_aspect_ratio: None,
+                include_top_level_media_streams: false,
+                unplayed_item_count: None,
+                image_tags: None,
+                chapters_by_source: None,
+            },
+        );
+        let genres_only_parsed = parse_unique_json(
+            &serde_json::to_string(&genres_only_view).expect("serialize genres-only view"),
+        );
+        assert_eq!(genres_only_parsed["Genres"], json!(["Sci-Fi", "Drama"]));
+        assert_eq!(genres_only_parsed["GenreItems"], json!([]));
+
+        // 4. SEASON with explicit Fields=ChildCount emits ChildCount once and omits MediaType.
+        let mut season = item.clone();
+        season.item_type = "SEASON".to_owned();
+        season.episode_count = Some(12);
+        season.media_sources.clear();
+        let season_view = EmbyCatalogItemView::new(
+            &season,
+            "server-1",
+            Some(&user_state),
+            EmbyItemJsonOptions {
+                nfo: None,
+                can_download: false,
+                can_delete: false,
+                field_set: EmbyFieldSet::parse(Some("ChildCount,Overview")),
+                primary_image_aspect_ratio: None,
+                include_top_level_media_streams: false,
+                unplayed_item_count: Some(5),
+                image_tags: None,
+                chapters_by_source: None,
+            },
+        );
+        let season_parsed =
+            parse_unique_json(&serde_json::to_string(&season_view).expect("serialize season view"));
+        assert_eq!(season_parsed["ChildCount"], 12);
+        assert_eq!(season_parsed["UserData"]["UnplayedItemCount"], 5);
+        assert!(season_parsed.get("MediaType").is_none());
+
+        // 5. Overlays: STRM path, preferred STRM source reordering, People (actors + NFO crew),
+        //    count/folder overrides, and EnableUserData=false.
+        let strm_public_id = emby_public_source_id(&strm_source_id, "STRM_URL");
+        let overlay_view = EmbyCatalogItemView::new(
+            &item,
+            "server-1",
+            Some(&user_state),
+            EmbyItemJsonOptions {
+                nfo: Some(&nfo),
+                can_download: true,
+                can_delete: true,
+                field_set: EmbyFieldSet::parse(Some("Path,MediaSources,People,ChildCount")),
+                primary_image_aspect_ratio: None,
+                include_top_level_media_streams: false,
+                unplayed_item_count: None,
+                image_tags: None,
+                chapters_by_source: Some(&chapters_by_source),
+            },
+        )
+        .with_include_user_data(false)
+        .with_strm_path(Some("/mnt/library/Show/S01E01.strm"))
+        .with_preferred_source_id(Some(&strm_public_id))
+        .with_people(Some(&actors))
+        .with_count_overrides(Some(7), Some(9))
+        .with_is_folder_override(Some(true));
+        let overlay_raw =
+            serde_json::to_string(&overlay_view).expect("serialize overlay item view");
+        let overlay_parsed = parse_unique_json(&overlay_raw);
+        assert!(overlay_parsed.get("UserData").is_none());
+        assert_eq!(overlay_parsed["Path"], "/mnt/library/Show/S01E01.strm");
+        assert_eq!(overlay_parsed["MediaSources"][0]["Id"], strm_public_id);
+        assert_eq!(overlay_parsed["ChildCount"], 7);
+        assert_eq!(overlay_parsed["RecursiveItemCount"], 9);
+        assert_eq!(overlay_parsed["IsFolder"], true);
+        let people = overlay_parsed["People"]
+            .as_array()
+            .expect("People is an array");
+        assert_eq!(people.len(), 3);
+        assert_eq!(people[0]["Type"], "Actor");
+        assert_eq!(people[0]["Name"], "Jane Doe");
+        assert_eq!(people[0]["Role"], "Lead");
+        assert_eq!(people[1]["Type"], "Director");
+        assert_eq!(people[1]["Name"], "Director One");
+        assert_eq!(people[2]["Type"], "Writer");
+        assert_eq!(people[2]["Id"], "writer-ext-9");
+    }
+}

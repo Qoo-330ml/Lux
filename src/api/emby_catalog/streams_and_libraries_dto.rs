@@ -1,117 +1,209 @@
+use std::borrow::Cow;
+
+use serde::ser::SerializeMap;
+
 use super::*;
+
+pub(super) struct EmbyMediaStreamView<'a> {
+    stream: &'a crate::application::catalog::CatalogStream,
+}
+
+impl<'a> EmbyMediaStreamView<'a> {
+    pub(super) fn new(stream: &'a crate::application::catalog::CatalogStream) -> Self {
+        Self { stream }
+    }
+}
+
+impl Serialize for EmbyMediaStreamView<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serialize_emby_media_stream(self.stream, None, serializer)
+    }
+}
+
+pub(super) struct EmbyMediaSourceStreamView<'a> {
+    item_id: &'a str,
+    source: &'a crate::application::catalog::CatalogSource,
+    stream: &'a crate::application::catalog::CatalogStream,
+}
+
+impl<'a> EmbyMediaSourceStreamView<'a> {
+    pub(super) fn new(
+        item_id: &'a str,
+        source: &'a crate::application::catalog::CatalogSource,
+        stream: &'a crate::application::catalog::CatalogStream,
+    ) -> Self {
+        Self {
+            item_id,
+            source,
+            stream,
+        }
+    }
+}
+
+impl Serialize for EmbyMediaSourceStreamView<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serialize_emby_media_stream(self.stream, Some((self.item_id, self.source)), serializer)
+    }
+}
+
+fn serialize_emby_media_stream<S: serde::Serializer>(
+    stream: &crate::application::catalog::CatalogStream,
+    source_context: Option<(&str, &crate::application::catalog::CatalogSource)>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    let language = emby_language_code_cow(stream.language.as_deref());
+    let stream_type = emby_stream_type(&stream.stream_type);
+    let base_title = emby_media_stream_base_title(stream);
+    let base_display_title = base_title.as_deref().unwrap_or(stream_type);
+    let display_title = if let Some((_, source)) = source_context
+        && stream_type == "Video"
+        && let Some(quality_label) = source
+            .quality_label
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+    {
+        if base_display_title.eq_ignore_ascii_case("Video") {
+            Cow::Borrowed(quality_label)
+        } else if emby_title_has_resolution(base_display_title) {
+            // The probed frame size already produced a resolution; the filename label can disagree
+            // with the real file, so do not stack a second one.
+            Cow::Borrowed(base_display_title)
+        } else if !contains_ascii_case_insensitive(base_display_title, quality_label) {
+            Cow::Owned(format!("{quality_label} {base_display_title}"))
+        } else {
+            Cow::Borrowed(base_display_title)
+        }
+    } else {
+        Cow::Borrowed(base_display_title)
+    };
+    let display_language = emby_stream_display_language_cow(stream);
+    let title = emby_media_stream_title_borrowed(stream, base_title.as_deref());
+    let is_source_subtitle = source_context.is_some() && stream_type == "Subtitle";
+    let is_source_external_subtitle = is_source_subtitle && stream.is_external;
+
+    let mut map = serializer.serialize_map(None)?;
+    map.serialize_entry("Index", &stream.index)?;
+    map.serialize_entry("Type", stream_type)?;
+    map.serialize_entry("Codec", &stream.codec)?;
+    map.serialize_entry("Language", language.as_ref())?;
+    map.serialize_entry("DisplayTitle", display_title.as_ref())?;
+    map.serialize_entry("AttachmentSize", &0_i64)?;
+    map.serialize_entry("IsAnamorphic", &false)?;
+    map.serialize_entry("Protocol", if stream.is_external { "Http" } else { "File" })?;
+    map.serialize_entry("SupportsExternalStream", &stream.is_external)?;
+    map.serialize_entry("IsExternal", &stream.is_external)?;
+    map.serialize_entry("IsDefault", &stream.is_default)?;
+    map.serialize_entry("IsForced", &stream.is_forced)?;
+    if let Some(display_language) = display_language.as_deref() {
+        map.serialize_entry("DisplayLanguage", display_language)?;
+    }
+    if let Some(title) = title {
+        map.serialize_entry("Title", title)?;
+    }
+    if let Some((item_id, source)) = source_context
+        && stream_type == "Subtitle"
+    {
+        // Emby delivery metadata for subtitle tracks. External files are fetched through the
+        // subtitle route (a relative URL without credentials; clients append their own token);
+        // embedded tracks stay inside the container.
+        map.serialize_entry("IsExternalUrl", &false)?;
+        if !stream.is_external {
+            map.serialize_entry("DeliveryMethod", "Embed")?;
+            map.serialize_entry("SubtitleLocationType", "InternalStream")?;
+        } else {
+            map.serialize_entry("DeliveryMethod", "External")?;
+            map.serialize_entry("SubtitleLocationType", "ExternalFile")?;
+            let suffix = emby_subtitle_delivery_extension_suffix(stream.codec.as_deref());
+            let delivery_url = format!(
+                "/Videos/{}/{}/Subtitles/{}/Stream{suffix}",
+                percent_encode_filename(&emby_public_id(item_id)),
+                percent_encode_filename(&emby_public_source_id(&source.id, &source.source_kind)),
+                stream.index,
+            );
+            map.serialize_entry("DeliveryUrl", &delivery_url)?;
+        }
+    }
+    for (key, detail) in &stream.details {
+        if is_emby_stream_emitted_key(
+            key,
+            display_language.is_some(),
+            title.is_some(),
+            is_source_subtitle,
+            is_source_external_subtitle,
+        ) {
+            continue;
+        }
+        let Some(detail) = normalize_emby_media_stream_detail_borrowed(key, detail) else {
+            continue;
+        };
+        map.serialize_entry(key.as_str(), &detail)?;
+    }
+    map.end()
+}
+
+fn is_emby_stream_emitted_key(
+    key: &str,
+    has_display_language: bool,
+    has_title: bool,
+    is_source_subtitle: bool,
+    is_source_external_subtitle: bool,
+) -> bool {
+    matches!(
+        key,
+        "Index"
+            | "Type"
+            | "Codec"
+            | "Language"
+            | "DisplayTitle"
+            | "AttachmentSize"
+            | "IsAnamorphic"
+            | "Protocol"
+            | "SupportsExternalStream"
+            | "IsExternal"
+            | "IsDefault"
+            | "IsForced"
+    ) || (has_display_language && key == "DisplayLanguage")
+        || (has_title && key == "Title")
+        || (is_source_subtitle
+            && matches!(
+                key,
+                "IsExternalUrl" | "DeliveryMethod" | "SubtitleLocationType"
+            ))
+        || (is_source_external_subtitle && key == "DeliveryUrl")
+}
 
 pub(in super::super) fn emby_media_stream_json(
     stream: &crate::application::catalog::CatalogStream,
 ) -> Value {
-    let language = emby_language_code(stream.language.as_deref());
-    let stream_type = emby_stream_type(&stream.stream_type);
-    let base_title = emby_media_stream_base_title(stream);
-    let display_title = base_title.clone().unwrap_or_else(|| stream_type.to_owned());
-    let mut value = json!({
-        "Index": stream.index,
-        "Type": stream_type,
-        "Codec": stream.codec,
-        "Language": language,
-        "DisplayTitle": display_title,
-        "AttachmentSize": 0,
-        "IsAnamorphic": false,
-        "Protocol": if stream.is_external { "Http" } else { "File" },
-        "SupportsExternalStream": stream.is_external,
-        "IsExternal": stream.is_external,
-        "IsDefault": stream.is_default,
-        "IsForced": stream.is_forced,
-    });
-    if let Some(display_language) = emby_stream_display_language(stream) {
-        value["DisplayLanguage"] = Value::String(display_language);
-    }
-    if let Some(title) = emby_media_stream_title(stream, base_title.as_deref()) {
-        value["Title"] = Value::String(title);
-    }
-    if let Value::Object(object) = &mut value {
-        for (key, detail) in &stream.details {
-            let Some(detail) = normalize_emby_media_stream_detail(key, detail) else {
-                continue;
-            };
-            object.entry(key.clone()).or_insert(detail);
-        }
-    }
-    value
+    serde_json::to_value(EmbyMediaStreamView::new(stream)).unwrap_or(Value::Null)
 }
 
-/// Subtitle file extension for the `Stream.<ext>` delivery route. Unknown codecs get no extension
-/// so the URL keeps pointing at the extensionless route instead of promising a format.
-fn emby_subtitle_delivery_extension(codec: Option<&str>) -> Option<&'static str> {
-    match codec?.trim().to_ascii_lowercase().as_str() {
-        "srt" | "subrip" => Some("srt"),
-        "ass" | "ssa" => Some("ass"),
-        "vtt" | "webvtt" => Some("vtt"),
-        _ => None,
+/// Subtitle file extension suffix for the `Stream.<ext>` delivery route. Unknown codecs get no
+/// extension so the URL keeps pointing at the extensionless route instead of promising a format.
+fn emby_subtitle_delivery_extension_suffix(codec: Option<&str>) -> &'static str {
+    let Some(codec) = codec.map(str::trim) else {
+        return "";
+    };
+    if codec.eq_ignore_ascii_case("srt") || codec.eq_ignore_ascii_case("subrip") {
+        ".srt"
+    } else if codec.eq_ignore_ascii_case("ass") || codec.eq_ignore_ascii_case("ssa") {
+        ".ass"
+    } else if codec.eq_ignore_ascii_case("vtt") || codec.eq_ignore_ascii_case("webvtt") {
+        ".vtt"
+    } else {
+        ""
     }
 }
 
-/// Emby delivery metadata for subtitle tracks. External files are fetched through the subtitle
-/// route (a relative URL without credentials; clients append their own token); embedded tracks
-/// stay inside the container.
-fn emby_insert_subtitle_delivery(
-    value: &mut Value,
-    item_id: &str,
-    source: &crate::application::catalog::CatalogSource,
-    stream: &crate::application::catalog::CatalogStream,
-) {
-    value["IsExternalUrl"] = Value::Bool(false);
-    if !stream.is_external {
-        value["DeliveryMethod"] = Value::String("Embed".to_owned());
-        value["SubtitleLocationType"] = Value::String("InternalStream".to_owned());
-        return;
-    }
-    value["DeliveryMethod"] = Value::String("External".to_owned());
-    value["SubtitleLocationType"] = Value::String("ExternalFile".to_owned());
-    let suffix = emby_subtitle_delivery_extension(stream.codec.as_deref())
-        .map(|extension| format!(".{extension}"))
-        .unwrap_or_default();
-    value["DeliveryUrl"] = Value::String(format!(
-        "/Videos/{}/{}/Subtitles/{}/Stream{suffix}",
-        percent_encode_filename(&emby_public_id(item_id)),
-        percent_encode_filename(&emby_public_source_id(&source.id, &source.source_kind)),
-        stream.index,
-    ));
-}
-
+#[cfg(test)]
 pub(super) fn emby_media_source_stream_json(
     item_id: &str,
     source: &crate::application::catalog::CatalogSource,
     stream: &crate::application::catalog::CatalogStream,
 ) -> Value {
-    let stream_type = emby_stream_type(&stream.stream_type);
-    let mut value = emby_media_stream_json(stream);
-    if stream_type == "Subtitle" {
-        emby_insert_subtitle_delivery(&mut value, item_id, source, stream);
-    }
-    if stream_type != "Video" {
-        return value;
-    }
-    let Some(quality_label) = source
-        .quality_label
-        .as_deref()
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-    else {
-        return value;
-    };
-
-    let current_title = value
-        .get("DisplayTitle")
-        .and_then(Value::as_str)
-        .unwrap_or("Video");
-    if current_title.eq_ignore_ascii_case("Video") {
-        value["DisplayTitle"] = Value::String(quality_label.to_owned());
-    } else if emby_title_has_resolution(current_title) {
-        // The probed frame size already produced a resolution; the filename label can disagree
-        // with the real file, so do not stack a second one.
-    } else if !contains_ascii_case_insensitive(current_title, quality_label) {
-        value["DisplayTitle"] = Value::String(format!("{quality_label} {current_title}"));
-    }
-    value
+    serde_json::to_value(EmbyMediaSourceStreamView::new(item_id, source, stream))
+        .unwrap_or(Value::Null)
 }
 
 fn contains_ascii_case_insensitive(haystack: &str, needle: &str) -> bool {
@@ -154,19 +246,17 @@ fn emby_media_stream_base_title(
 /// `Title` is the human readable track name. Probe metadata already stores the plugin's `Title`
 /// for new rows; older rows only have the legacy probe `DisplayTitle`, which is exactly the base
 /// descriptor and therefore still worth exposing.
-fn emby_media_stream_title(
-    stream: &crate::application::catalog::CatalogStream,
-    base_title: Option<&str>,
-) -> Option<String> {
+fn emby_media_stream_title_borrowed<'a>(
+    stream: &'a crate::application::catalog::CatalogStream,
+    base_title: Option<&'a str>,
+) -> Option<&'a str> {
     let probed = stream
         .details
         .get("Title")
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|value| !value.is_empty());
-    probed
-        .map(str::to_owned)
-        .or_else(|| base_title.map(str::to_owned))
+    probed.or(base_title)
 }
 
 /// Legacy probe rows stored the plugin's `DisplayTitle` (for example `4K HDR 10 HEVC`) in both
@@ -234,8 +324,7 @@ fn emby_stream_dimension(stream: &crate::application::catalog::CatalogStream, ke
     stream
         .details
         .get(key)
-        .and_then(emby_integer_value)
-        .and_then(|value| value.as_i64())
+        .and_then(emby_integer_i64)
         .unwrap_or(0)
 }
 
@@ -260,8 +349,7 @@ fn emby_video_stream_title(stream: &crate::application::catalog::CatalogStream) 
     if let Some(depth) = stream
         .details
         .get("BitDepth")
-        .and_then(emby_integer_value)
-        .and_then(|value| value.as_i64())
+        .and_then(emby_integer_i64)
         .filter(|value| *value > 0)
     {
         parts.push(format!("{depth}bit"));
@@ -280,11 +368,7 @@ fn emby_audio_stream_title(stream: &crate::application::catalog::CatalogStream) 
     if let Some(codec) = emby_stream_codec(stream) {
         parts.push(codec);
     }
-    let mut channels = stream
-        .details
-        .get("Channels")
-        .and_then(emby_integer_value)
-        .and_then(|value| value.as_i64());
+    let mut channels = stream.details.get("Channels").and_then(emby_integer_i64);
     if let Some(layout) = stream
         .details
         .get("ChannelLayout")
@@ -356,8 +440,7 @@ fn emby_subtitle_markers(stream: &crate::application::catalog::CatalogStream) ->
     if stream
         .details
         .get("IsHearingImpaired")
-        .and_then(emby_boolean_value)
-        .and_then(|value| value.as_bool())
+        .and_then(emby_boolean_bool)
         .unwrap_or(false)
     {
         markers.push("SDH".to_owned());
@@ -544,88 +627,151 @@ fn emby_language_entry(value: &str) -> Option<(&'static str, &'static str)> {
     if value.is_empty() {
         return None;
     }
-    let value = value.to_ascii_lowercase();
     EMBY_LANGUAGE_TABLE
         .iter()
         .find_map(|(code, aliases, name)| {
-            (*code == value || aliases.contains(&value.as_str())).then_some((*code, *name))
+            (code.eq_ignore_ascii_case(value)
+                || aliases
+                    .iter()
+                    .any(|alias| alias.eq_ignore_ascii_case(value)))
+            .then_some((*code, *name))
         })
+}
+
+fn emby_language_display_cow(language: Option<&str>) -> Option<Cow<'_, str>> {
+    let language = language?.trim();
+    if language.is_empty() || language.eq_ignore_ascii_case("und") {
+        return None;
+    }
+    if let Some((_, name)) = EMBY_LANGUAGE_VARIANT_NAMES.iter().find(|(aliases, _)| {
+        aliases
+            .iter()
+            .any(|alias| alias.eq_ignore_ascii_case(language))
+    }) {
+        return Some(Cow::Borrowed(*name));
+    }
+    Some(
+        emby_language_entry(language)
+            .map(|(_, name)| Cow::Borrowed(name))
+            .unwrap_or_else(|| Cow::Borrowed(language)),
+    )
 }
 
 /// Human readable language label for `DisplayLanguage` and stream `DisplayTitle`.
 ///
 /// Probe metadata wins because it already carries the variant a plugin recognised; a language
 /// code outside the table is kept verbatim instead of being guessed.
+#[cfg(test)]
 pub(super) fn emby_language_display(language: Option<&str>) -> Option<String> {
-    let language = language?.trim();
-    if language.is_empty() || language.eq_ignore_ascii_case("und") {
-        return None;
-    }
-    let normalized = language.to_ascii_lowercase();
-    if let Some((_, name)) = EMBY_LANGUAGE_VARIANT_NAMES
-        .iter()
-        .find(|(aliases, _)| aliases.contains(&normalized.as_str()))
-    {
-        return Some((*name).to_owned());
-    }
-    Some(
-        emby_language_entry(language)
-            .map(|(_, name)| name.to_owned())
-            .unwrap_or_else(|| language.to_owned()),
-    )
+    emby_language_display_cow(language).map(Cow::into_owned)
+}
+
+fn emby_stream_display_language_cow(
+    stream: &crate::application::catalog::CatalogStream,
+) -> Option<Cow<'_, str>> {
+    stream
+        .details
+        .get("DisplayLanguage")
+        .and_then(Value::as_str)
+        .and_then(|value| emby_language_display_cow(Some(value)))
+        .or_else(|| emby_language_display_cow(stream.language.as_deref()))
 }
 
 fn emby_stream_display_language(
     stream: &crate::application::catalog::CatalogStream,
 ) -> Option<String> {
-    stream
-        .details
-        .get("DisplayLanguage")
-        .and_then(Value::as_str)
-        .and_then(|value| emby_language_display(Some(value)))
-        .or_else(|| emby_language_display(stream.language.as_deref()))
+    emby_stream_display_language_cow(stream).map(Cow::into_owned)
+}
+
+fn emby_language_code_cow(language: Option<&str>) -> Cow<'_, str> {
+    let Some(language) = language.map(str::trim).filter(|value| !value.is_empty()) else {
+        return Cow::Borrowed("und");
+    };
+    if language.eq_ignore_ascii_case("und") {
+        return Cow::Borrowed("und");
+    }
+    emby_language_entry(language)
+        .map(|(code, _)| Cow::Borrowed(code))
+        .unwrap_or_else(|| Cow::Borrowed(language))
 }
 
 /// Emby clients expect an ISO 639-2/B code in `Language`; values outside the table are kept
 /// verbatim so unusual tracks are not mislabelled as undetermined.
+#[cfg(test)]
 pub(super) fn emby_language_code(language: Option<&str>) -> String {
-    let Some(language) = language.map(str::trim).filter(|value| !value.is_empty()) else {
-        return "und".to_owned();
-    };
-    if language.eq_ignore_ascii_case("und") {
-        return "und".to_owned();
+    emby_language_code_cow(language).into_owned()
+}
+
+fn eq_compact_ascii_case(raw: &str, target_lower: &str) -> bool {
+    let mut target = target_lower.bytes();
+    for ch in raw.chars() {
+        if ch.is_whitespace() {
+            continue;
+        }
+        if !ch.is_ascii() {
+            return false;
+        }
+        let Some(expected) = target.next() else {
+            return false;
+        };
+        if (ch as u8).to_ascii_lowercase() != expected {
+            return false;
+        }
     }
-    emby_language_entry(language)
-        .map(|(code, _)| code.to_owned())
-        .unwrap_or_else(|| language.to_owned())
+    target.next().is_none()
+}
+
+fn emby_video_range_borrowed(value: &str) -> &str {
+    let value = value.trim();
+    if value.is_empty() {
+        return "";
+    }
+    if eq_compact_ascii_case(value, "sdr") {
+        "SDR"
+    } else if eq_compact_ascii_case(value, "hdr10") {
+        "HDR10"
+    } else if eq_compact_ascii_case(value, "hdr10+") || eq_compact_ascii_case(value, "hdr10plus") {
+        "HDR10+"
+    } else if eq_compact_ascii_case(value, "hlg") {
+        "HLG"
+    } else if eq_compact_ascii_case(value, "dolbyvision") || eq_compact_ascii_case(value, "dovi") {
+        "Dolby Vision"
+    } else {
+        value
+    }
 }
 
 /// Emby clients compare `VideoRange` against a fixed vocabulary (`SDR`, `HDR10`, `HDR10+`,
 /// `HLG`, `Dolby Vision`); probe plugins report spellings such as `HDR 10`, so normalize the
 /// known values and keep everything else verbatim instead of guessing.
 pub(in super::super) fn emby_video_range(value: &str) -> String {
-    let value = value.trim();
-    if value.is_empty() {
-        return String::new();
-    }
-    let compact: String = value
-        .chars()
-        .filter(|character| !character.is_whitespace())
-        .collect();
-    match compact.to_ascii_lowercase().as_str() {
-        "sdr" => "SDR".to_owned(),
-        "hdr10" => "HDR10".to_owned(),
-        "hdr10+" | "hdr10plus" => "HDR10+".to_owned(),
-        "hlg" => "HLG".to_owned(),
-        "dolbyvision" | "dovi" => "Dolby Vision".to_owned(),
-        _ => value.to_owned(),
+    emby_video_range_borrowed(value).to_owned()
+}
+
+enum NormalizedStreamDetail<'a> {
+    Borrowed(&'a Value),
+    Str(&'a str),
+    Int(i64),
+    Float(f64),
+    Bool(bool),
+}
+
+impl Serialize for NormalizedStreamDetail<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::Borrowed(value) => value.serialize(serializer),
+            Self::Str(value) => serializer.serialize_str(value),
+            Self::Int(value) => serializer.serialize_i64(*value),
+            Self::Float(value) => serializer.serialize_f64(*value),
+            Self::Bool(value) => serializer.serialize_bool(*value),
+        }
     }
 }
 
-pub(in super::super) fn normalize_emby_media_stream_detail(
+fn normalize_emby_media_stream_detail_borrowed<'a>(
     key: &str,
-    value: &Value,
-) -> Option<Value> {
+    value: &'a Value,
+) -> Option<NormalizedStreamDetail<'a>> {
     const INTEGER_FIELDS: [&str; 9] = [
         "BitRate",
         "BitDepth",
@@ -644,26 +790,26 @@ pub(in super::super) fn normalize_emby_media_stream_detail(
         .iter()
         .any(|field| key.eq_ignore_ascii_case(field))
     {
-        return emby_integer_value(value);
+        return emby_integer_i64(value).map(NormalizedStreamDetail::Int);
     }
     if FLOAT_FIELDS
         .iter()
         .any(|field| key.eq_ignore_ascii_case(field))
     {
-        return emby_frame_rate_value(value);
+        return emby_frame_rate_detail(value);
     }
     if BOOLEAN_FIELDS
         .iter()
         .any(|field| key.eq_ignore_ascii_case(field))
     {
-        return emby_boolean_value(value);
+        return emby_boolean_bool(value).map(NormalizedStreamDetail::Bool);
     }
     if key.eq_ignore_ascii_case("VideoRange") {
         let Value::String(raw) = value else {
-            return (!value.is_null()).then(|| value.clone());
+            return (!value.is_null()).then_some(NormalizedStreamDetail::Borrowed(value));
         };
-        let normalized = emby_video_range(raw);
-        return (!normalized.is_empty()).then_some(Value::String(normalized));
+        let normalized = emby_video_range_borrowed(raw);
+        return (!normalized.is_empty()).then_some(NormalizedStreamDetail::Str(normalized));
     }
     // Emby clients render blank text as an empty line; probe plugins can store whitespace-only
     // values, so drop them instead of emitting `""`.
@@ -672,18 +818,18 @@ pub(in super::super) fn normalize_emby_media_stream_detail(
     {
         return None;
     }
-    (!value.is_null()).then(|| value.clone())
+    (!value.is_null()).then_some(NormalizedStreamDetail::Borrowed(value))
 }
 
-pub(in super::super) fn emby_integer_value(value: &Value) -> Option<Value> {
+fn emby_integer_i64(value: &Value) -> Option<i64> {
     match value {
-        Value::Number(value) if value.as_i64().is_some() => Some(Value::Number(value.clone())),
-        Value::String(value) => value.trim().parse::<i64>().ok().map(Value::from),
+        Value::Number(value) => value.as_i64(),
+        Value::String(value) => value.trim().parse::<i64>().ok(),
         _ => None,
     }
 }
 
-pub(in super::super) fn emby_frame_rate_value(value: &Value) -> Option<Value> {
+fn emby_frame_rate_detail(value: &Value) -> Option<NormalizedStreamDetail<'static>> {
     let number = match value {
         Value::Number(value) => value.as_f64()?,
         Value::String(value) => {
@@ -705,18 +851,18 @@ pub(in super::super) fn emby_frame_rate_value(value: &Value) -> Option<Value> {
         return None;
     }
     if number.fract() == 0.0 && number <= i64::MAX as f64 {
-        return Some(Value::from(number as i64));
+        return Some(NormalizedStreamDetail::Int(number as i64));
     }
-    serde_json::Number::from_f64(number).map(Value::Number)
+    Some(NormalizedStreamDetail::Float(number))
 }
 
-pub(in super::super) fn emby_boolean_value(value: &Value) -> Option<Value> {
+fn emby_boolean_bool(value: &Value) -> Option<bool> {
     match value {
-        Value::Bool(value) => Some(Value::Bool(*value)),
-        Value::Number(value) => value.as_i64().map(|value| Value::Bool(value != 0)),
+        Value::Bool(value) => Some(*value),
+        Value::Number(value) => value.as_i64().map(|value| value != 0),
         Value::String(value) => match value.trim().to_ascii_lowercase().as_str() {
-            "true" | "1" | "yes" => Some(Value::Bool(true)),
-            "false" | "0" | "no" => Some(Value::Bool(false)),
+            "true" | "1" | "yes" => Some(true),
+            "false" | "0" | "no" => Some(false),
             _ => None,
         },
         _ => None,

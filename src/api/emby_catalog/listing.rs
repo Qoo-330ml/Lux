@@ -1,3 +1,5 @@
+use serde::ser::{SerializeMap, SerializeSeq};
+
 use super::*;
 
 pub(in super::super) async fn emby_user_resume(
@@ -83,47 +85,57 @@ pub(in super::super) async fn emby_user_latest(
                 Ok(result) => result,
                 Err(status) => return status.into_response(),
             };
-        let mut items = match emby_catalog_items_for_user(
+        let ctx = match load_emby_catalog_batch_context(
             &state,
             &user_id,
-            &grouped_page,
+            &grouped_page.items,
             query.fields.as_deref(),
-            auth_principal.can_download(),
-            auth_principal.can_manage_server(),
         )
         .await
         {
-            Ok(items) => items,
+            Ok(ctx) => ctx,
             Err(status) => return status.into_response(),
         };
-        for item in &mut items {
-            let Some(item_id) = item.get("Id").and_then(Value::as_str) else {
-                continue;
-            };
-            let internal_item_id = emby_internal_id(item_id);
-            let Some(child_count) = group_counts.get(&internal_item_id) else {
-                continue;
-            };
-            if let Value::Object(object) = item {
-                object.insert("ChildCount".to_owned(), json!(child_count));
-                object.insert("RecursiveItemCount".to_owned(), json!(child_count));
-            }
-        }
-        return Json(items).into_response();
+        return Json(EmbyCatalogItemsSliceView {
+            items: &grouped_page.items,
+            ctx: &ctx,
+            render: EmbyCatalogBatchRenderOptions {
+                server_id: &state.server_id,
+                can_download: auth_principal.can_download(),
+                can_delete: auth_principal.can_manage_server(),
+                preferred_source_id: None,
+                group_counts: Some(&group_counts),
+                member_counts: None,
+                force_is_folder: false,
+            },
+        })
+        .into_response();
     }
-    match emby_catalog_items_for_user(
+    let ctx = match load_emby_catalog_batch_context(
         &state,
         &user_id,
-        &page,
+        &page.items,
         query.fields.as_deref(),
-        auth_principal.can_download(),
-        auth_principal.can_manage_server(),
     )
     .await
     {
-        Ok(items) => Json(items).into_response(),
-        Err(status) => status.into_response(),
-    }
+        Ok(ctx) => ctx,
+        Err(status) => return status.into_response(),
+    };
+    Json(EmbyCatalogItemsSliceView {
+        items: &page.items,
+        ctx: &ctx,
+        render: EmbyCatalogBatchRenderOptions {
+            server_id: &state.server_id,
+            can_download: auth_principal.can_download(),
+            can_delete: auth_principal.can_manage_server(),
+            preferred_source_id: None,
+            group_counts: None,
+            member_counts: None,
+            force_is_folder: false,
+        },
+    })
+    .into_response()
 }
 
 pub(in super::super) async fn emby_user_favorites(
@@ -582,6 +594,117 @@ pub(in super::super) struct EmbyCatalogPageOptions<'a> {
     pub(in super::super) include_start_index: bool,
 }
 
+struct EmbyItemsResponseView<T> {
+    items: T,
+    total_record_count: i64,
+    start_index: Option<i64>,
+}
+
+impl<T: Serialize> Serialize for EmbyItemsResponseView<T> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut map =
+            serializer.serialize_map(Some(2 + usize::from(self.start_index.is_some())))?;
+        map.serialize_entry("Items", &self.items)?;
+        map.serialize_entry("TotalRecordCount", &self.total_record_count)?;
+        if let Some(start_index) = self.start_index {
+            map.serialize_entry("StartIndex", &start_index)?;
+        }
+        map.end()
+    }
+}
+
+pub(super) struct EmbyCatalogBatchContext {
+    field_set: EmbyFieldSet,
+    include_people: bool,
+    include_top_level_media_streams: bool,
+    user_states: HashMap<String, crate::storage::StoredUserItemState>,
+    stored_image_tags: HashMap<String, Vec<crate::storage::StoredCatalogImageTag>>,
+    unplayed_item_counts: HashMap<String, i64>,
+    chapters_by_source: Option<HashMap<String, Vec<crate::storage::StoredMediaChapter>>>,
+    strm_paths: HashMap<String, String>,
+    extras: Vec<(
+        Option<LocalNfoDetails>,
+        Vec<crate::application::people::ActorView>,
+    )>,
+}
+
+pub(super) struct EmbyCatalogBatchRenderOptions<'a> {
+    pub(super) server_id: &'a str,
+    pub(super) can_download: bool,
+    pub(super) can_delete: bool,
+    pub(super) preferred_source_id: Option<&'a str>,
+    pub(super) group_counts: Option<&'a HashMap<String, i64>>,
+    pub(super) member_counts: Option<&'a [i64]>,
+    pub(super) force_is_folder: bool,
+}
+
+impl EmbyCatalogBatchContext {
+    pub(super) fn item_view<'a>(
+        &'a self,
+        item: &'a CatalogItem,
+        index: usize,
+        options: &EmbyCatalogBatchRenderOptions<'a>,
+    ) -> EmbyCatalogItemView<'a> {
+        const EMPTY_ACTORS: &[crate::application::people::ActorView] = &[];
+        let (nfo, actors) = match self.extras.get(index) {
+            Some((nfo, actors)) => (nfo.as_ref(), actors.as_slice()),
+            None => (None, EMPTY_ACTORS),
+        };
+        let count_override = options
+            .member_counts
+            .and_then(|counts| counts.get(index).copied())
+            .or_else(|| {
+                options
+                    .group_counts
+                    .and_then(|counts| counts.get(&item.id).copied())
+            });
+        EmbyCatalogItemView::new(
+            item,
+            options.server_id,
+            self.user_states.get(&item.id),
+            EmbyItemJsonOptions {
+                nfo,
+                can_download: options.can_download,
+                can_delete: options.can_delete,
+                field_set: self.field_set,
+                primary_image_aspect_ratio: None,
+                // List responses project the top-level MediaStreams only when the caller names it
+                // explicitly: an absent Fields parameter keeps the compact default response. The
+                // data already rides along with the media sources, so this adds no query.
+                include_top_level_media_streams: self.include_top_level_media_streams,
+                unplayed_item_count: self.unplayed_item_counts.get(&item.id).copied(),
+                image_tags: Some(EmbyItemImageTags::from_item_and_stored(
+                    item,
+                    &self.stored_image_tags,
+                )),
+                chapters_by_source: self.chapters_by_source.as_ref(),
+            },
+        )
+        .with_preferred_source_id(options.preferred_source_id)
+        .with_people(self.include_people.then_some(actors))
+        .with_strm_path(self.strm_paths.get(&item.id).map(String::as_str))
+        .with_count_overrides(count_override, count_override)
+        .with_is_folder_override(options.force_is_folder.then_some(true))
+    }
+}
+
+struct EmbyCatalogItemsSliceView<'a> {
+    items: &'a [CatalogItem],
+    ctx: &'a EmbyCatalogBatchContext,
+    render: EmbyCatalogBatchRenderOptions<'a>,
+}
+
+impl Serialize for EmbyCatalogItemsSliceView<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut seq = serializer.serialize_seq(Some(self.items.len()))?;
+        for (index, item) in self.items.iter().enumerate() {
+            let view = self.ctx.item_view(item, index, &self.render);
+            seq.serialize_element(&view)?;
+        }
+        seq.end()
+    }
+}
+
 pub(in super::super) async fn emby_catalog_page_for_user_with_preferred_source_and_options(
     state: &ReadyAppState,
     user_id: &str,
@@ -590,29 +713,25 @@ pub(in super::super) async fn emby_catalog_page_for_user_with_preferred_source_a
     can_download: bool,
     options: EmbyCatalogPageOptions<'_>,
 ) -> Response {
-    match emby_catalog_items_for_user_with_preferred_source(
-        state,
-        user_id,
-        page,
-        fields,
-        can_download,
-        options.can_delete,
-        options.preferred_source_id,
-    )
-    .await
-    {
-        Ok(items) => {
-            let mut body = json!({
-                "Items": items,
-                "TotalRecordCount": page.total,
-            });
-            if options.include_start_index
-                && let Value::Object(object) = &mut body
-            {
-                object.insert("StartIndex".to_owned(), json!(page.offset));
-            }
-            Json(body).into_response()
-        }
+    match load_emby_catalog_batch_context(state, user_id, &page.items, fields).await {
+        Ok(ctx) => Json(EmbyItemsResponseView {
+            items: EmbyCatalogItemsSliceView {
+                items: &page.items,
+                ctx: &ctx,
+                render: EmbyCatalogBatchRenderOptions {
+                    server_id: &state.server_id,
+                    can_download,
+                    can_delete: options.can_delete,
+                    preferred_source_id: options.preferred_source_id,
+                    group_counts: None,
+                    member_counts: None,
+                    force_is_folder: false,
+                },
+            },
+            total_record_count: page.total,
+            start_index: options.include_start_index.then_some(page.offset),
+        })
+        .into_response(),
         Err(status) => status.into_response(),
     }
 }
@@ -646,38 +765,51 @@ pub(in super::super) async fn emby_catalog_items_for_user_with_preferred_source(
     can_delete: bool,
     preferred_source_id: Option<&str>,
 ) -> Result<Vec<Value>, StatusCode> {
-    emby_catalog_items_slice_for_user_with_preferred_source(
-        state,
-        user_id,
-        &page.items,
-        fields,
+    let ctx = load_emby_catalog_batch_context(state, user_id, &page.items, fields).await?;
+    let render = EmbyCatalogBatchRenderOptions {
+        server_id: &state.server_id,
         can_download,
         can_delete,
         preferred_source_id,
-    )
-    .await
+        group_counts: None,
+        member_counts: None,
+        force_is_folder: false,
+    };
+    let mut items = Vec::with_capacity(page.items.len());
+    for (index, item) in page.items.iter().enumerate() {
+        let view = ctx.item_view(item, index, &render);
+        items.push(serde_json::to_value(view).unwrap_or(Value::Null));
+    }
+    Ok(items)
 }
 
-async fn emby_catalog_items_slice_for_user_with_preferred_source(
+pub(super) async fn load_emby_catalog_batch_context(
     state: &ReadyAppState,
     user_id: &str,
     catalog_items: &[CatalogItem],
     fields: Option<&str>,
-    can_download: bool,
-    can_delete: bool,
-    preferred_source_id: Option<&str>,
-) -> Result<Vec<Value>, StatusCode> {
+) -> Result<EmbyCatalogBatchContext, StatusCode> {
+    let field_set = EmbyFieldSet::parse(fields);
+    let include_people = field_set.explicitly_includes(EmbyField::People);
+    let include_top_level_media_streams = field_set.explicitly_includes(EmbyField::MediaStreams);
     if catalog_items.is_empty() {
-        return Ok(Vec::new());
+        return Ok(EmbyCatalogBatchContext {
+            field_set,
+            include_people,
+            include_top_level_media_streams,
+            user_states: HashMap::new(),
+            stored_image_tags: HashMap::new(),
+            unplayed_item_counts: HashMap::new(),
+            chapters_by_source: None,
+            strm_paths: HashMap::new(),
+            extras: Vec::new(),
+        });
     }
     let database = state.database();
     let catalog = state.catalog();
-    let field_set = EmbyFieldSet::parse(fields);
     let include_chapters = field_set.includes(EmbyField::Chapters);
     let include_path = field_set.includes(EmbyField::Path);
     let include_nfo = field_set.nfo_fields_requested();
-    let include_people = field_set.explicitly_includes(EmbyField::People);
-    let include_top_level_media_streams = field_set.explicitly_includes(EmbyField::MediaStreams);
     let item_ids = catalog_items
         .iter()
         .map(|item| item.id.clone())
@@ -728,53 +860,17 @@ async fn emby_catalog_items_slice_for_user_with_preferred_source(
         },
     )?;
 
-    let mut items = Vec::with_capacity(catalog_items.len());
-    for (item, (nfo, actors)) in catalog_items.iter().zip(extras) {
-        let mut value = emby_catalog_item_json_with_state_and_aspect_ratio(
-            item,
-            &state.server_id,
-            user_states.get(&item.id),
-            EmbyItemJsonOptions {
-                nfo: nfo.as_ref(),
-                can_download,
-                can_delete,
-                field_set,
-                primary_image_aspect_ratio: None,
-                // List responses project the top-level MediaStreams only when the caller names it
-                // explicitly: an absent Fields parameter keeps the compact default response. The
-                // data already rides along with the media sources, so this adds no query.
-                include_top_level_media_streams,
-                unplayed_item_count: unplayed_item_counts.get(&item.id).copied(),
-                image_tags: Some(EmbyItemImageTags::from_item_and_stored(
-                    item,
-                    &stored_image_tags,
-                )),
-                chapters_by_source: chapters_by_source.as_ref(),
-            },
-        );
-        if let Some(source_id) = preferred_source_id
-            && let Some(Value::Array(sources)) = value.get_mut("MediaSources")
-            && let Some(index) = sources
-                .iter()
-                .position(|source| source.get("Id").and_then(Value::as_str) == Some(source_id))
-        {
-            let source = sources.remove(index);
-            sources.insert(0, source);
-        }
-        if include_people && let Value::Object(object) = &mut value {
-            let mut people = actors
-                .into_iter()
-                .map(|actor| emby_credit_person_json(actor, &state.server_id))
-                .collect::<Vec<_>>();
-            if let Some(nfo) = nfo.as_ref() {
-                people.extend(emby_nfo_crew_json(nfo));
-            }
-            object.insert("People".to_owned(), Value::Array(people));
-        }
-        items.push(value);
-    }
-    emby_apply_strm_item_paths(catalog_items, &strm_paths, &mut items);
-    Ok(items)
+    Ok(EmbyCatalogBatchContext {
+        field_set,
+        include_people,
+        include_top_level_media_streams,
+        user_states,
+        stored_image_tags,
+        unplayed_item_counts,
+        chapters_by_source,
+        strm_paths,
+        extras,
+    })
 }
 
 pub(in super::super) async fn load_emby_item_image_tags(
@@ -837,24 +933,6 @@ pub(in super::super) async fn load_emby_strm_item_paths(
         .strm_item_filesystem_paths(items)
         .await
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)
-}
-
-pub(super) fn emby_apply_strm_item_paths(
-    items: &[CatalogItem],
-    filesystem_paths: &HashMap<String, String>,
-    values: &mut [Value],
-) {
-    if filesystem_paths.is_empty() {
-        return;
-    }
-    for (item, value) in items.iter().zip(values) {
-        if let Some(path) = filesystem_paths.get(&item.id)
-            && let Value::Object(object) = value
-            && object.contains_key("Path")
-        {
-            object.insert("Path".to_owned(), json!(path));
-        }
-    }
 }
 
 async fn emby_unplayed_episode_counts(
@@ -1134,29 +1212,19 @@ pub(in super::super) async fn emby_list_items(
             let user_id = principal.user_id_string();
             let include_start_index = emby_query_include_types_requests_series_children(query)
                 || parent_is_series_or_collection;
-            match emby_catalog_items_for_user_with_preferred_source(
+            emby_catalog_page_for_user_with_preferred_source_and_options(
                 state,
                 &user_id,
                 &page,
                 query.fields.as_deref(),
                 can_download,
-                can_delete,
-                preferred_source_id,
+                EmbyCatalogPageOptions {
+                    can_delete,
+                    preferred_source_id,
+                    include_start_index,
+                },
             )
             .await
-            {
-                Ok(items) => {
-                    let mut body = json!({
-                        "Items": items,
-                        "TotalRecordCount": page.total,
-                    });
-                    if include_start_index && let Value::Object(object) = &mut body {
-                        object.insert("StartIndex".to_owned(), json!(page.offset));
-                    }
-                    Json(body).into_response()
-                }
-                Err(status) => status.into_response(),
-            }
         }
         Err(status) => status.into_response(),
     }
@@ -1189,32 +1257,30 @@ async fn emby_global_collection_root_items_response(
         member_counts.push(card.member_count);
         card_items.push(card.item);
     }
-    let mut items = match emby_catalog_items_slice_for_user_with_preferred_source(
-        state,
-        user_id,
-        &card_items,
-        query.fields.as_deref(),
-        can_download,
-        can_delete,
-        None,
-    )
-    .await
-    {
-        Ok(items) => items,
-        Err(status) => return status.into_response(),
-    };
-    for (item, member_count) in items.iter_mut().zip(member_counts) {
-        if let Value::Object(object) = item {
-            object.insert("ChildCount".to_owned(), json!(member_count));
-            object.insert("RecursiveItemCount".to_owned(), json!(member_count));
-            object.insert("IsFolder".to_owned(), Value::Bool(true));
-        }
-    }
-    Json(json!({
-        "Items": items,
-        "TotalRecordCount": total,
-        "StartIndex": offset,
-    }))
+    let ctx =
+        match load_emby_catalog_batch_context(state, user_id, &card_items, query.fields.as_deref())
+            .await
+        {
+            Ok(ctx) => ctx,
+            Err(status) => return status.into_response(),
+        };
+    Json(EmbyItemsResponseView {
+        items: EmbyCatalogItemsSliceView {
+            items: &card_items,
+            ctx: &ctx,
+            render: EmbyCatalogBatchRenderOptions {
+                server_id: &state.server_id,
+                can_download,
+                can_delete,
+                preferred_source_id: None,
+                group_counts: None,
+                member_counts: Some(&member_counts),
+                force_is_folder: true,
+            },
+        },
+        total_record_count: total,
+        start_index: Some(offset),
+    })
     .into_response()
 }
 
@@ -1360,7 +1426,7 @@ pub(in super::super) async fn emby_single_id_lookup_response(
         Err(status) => return Some(status.into_response()),
     };
 
-    let mut item_json = emby_catalog_item_json_with_state_and_aspect_ratio(
+    let item_view = EmbyCatalogItemView::new(
         &item,
         &state.server_id,
         user_state.as_ref(),
@@ -1377,41 +1443,16 @@ pub(in super::super) async fn emby_single_id_lookup_response(
                 .map(|tags| EmbyItemImageTags::from_item_and_stored(&item, tags)),
             chapters_by_source: chapters_by_source.as_ref(),
         },
-    );
-    if let Some(source_id) = preferred_source_id
-        && let Some(Value::Array(sources)) = item_json.get_mut("MediaSources")
-        && let Some(index) = sources.iter().position(|source| {
-            // The DTO may carry the 32 hex public id for STRM sources while the request named the
-            // stored UUID (or the other way around), so compare on the stored identifier.
-            source
-                .get("Id")
-                .and_then(Value::as_str)
-                .is_some_and(|id| id == source_id || emby_internal_source_id(id) == source_id)
-        })
-    {
-        let source = sources.remove(index);
-        sources.insert(0, source);
-    }
-    emby_apply_strm_item_paths(
-        item_slice,
-        &strm_paths,
-        std::slice::from_mut(&mut item_json),
-    );
-    if need_people && let Value::Object(object) = &mut item_json {
-        let mut people = actors
-            .into_iter()
-            .map(|actor| emby_credit_person_json(actor, &state.server_id))
-            .collect::<Vec<_>>();
-        if let Some(nfo) = nfo.as_ref() {
-            people.extend(emby_nfo_crew_json(nfo));
-        }
-        object.insert("People".to_owned(), Value::Array(people));
-    }
+    )
+    .with_preferred_source_id(preferred_source_id.as_deref())
+    .with_strm_path(strm_paths.get(&item.id).map(String::as_str))
+    .with_people(need_people.then_some(actors.as_slice()));
     Some(
-        Json(json!({
-            "Items": [item_json],
-            "TotalRecordCount": 1,
-        }))
+        Json(EmbyItemsResponseView {
+            items: std::slice::from_ref(&item_view),
+            total_record_count: 1,
+            start_index: None,
+        })
         .into_response(),
     )
 }

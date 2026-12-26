@@ -1,4 +1,18 @@
+use std::borrow::Cow;
+
+use serde::ser::{SerializeMap, SerializeSeq};
+
 use super::*;
+
+const EMPTY_STR_SLICE: &[&str] = &[];
+
+struct EmptyObject;
+
+impl Serialize for EmptyObject {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_map(Some(0))?.end()
+    }
+}
 
 pub(in super::super) struct EmbyItemImageTags<'a> {
     pub(super) poster: Option<&'a str>,
@@ -138,823 +152,928 @@ pub(in super::super) struct EmbyItemJsonOptions<'a> {
         Option<&'a HashMap<String, Vec<crate::storage::StoredMediaChapter>>>,
 }
 
+pub(super) struct EmbyCatalogItemView<'a> {
+    item: &'a CatalogItem,
+    server_id: &'a str,
+    user_state: Option<&'a crate::storage::StoredUserItemState>,
+    options: EmbyItemJsonOptions<'a>,
+    include_user_data: bool,
+    strm_path: Option<&'a str>,
+    preferred_source_id: Option<&'a str>,
+    people: Option<&'a [crate::application::people::ActorView]>,
+    child_count_override: Option<i64>,
+    recursive_item_count_override: Option<i64>,
+    is_folder_override: Option<bool>,
+}
+
+impl<'a> EmbyCatalogItemView<'a> {
+    pub(super) fn new(
+        item: &'a CatalogItem,
+        server_id: &'a str,
+        user_state: Option<&'a crate::storage::StoredUserItemState>,
+        options: EmbyItemJsonOptions<'a>,
+    ) -> Self {
+        Self {
+            item,
+            server_id,
+            user_state,
+            options,
+            include_user_data: true,
+            strm_path: None,
+            preferred_source_id: None,
+            people: None,
+            child_count_override: None,
+            recursive_item_count_override: None,
+            is_folder_override: None,
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn with_include_user_data(mut self, include_user_data: bool) -> Self {
+        self.include_user_data = include_user_data;
+        self
+    }
+
+    pub(super) fn with_strm_path(mut self, strm_path: Option<&'a str>) -> Self {
+        self.strm_path = strm_path;
+        self
+    }
+
+    pub(super) fn with_preferred_source_id(mut self, preferred_source_id: Option<&'a str>) -> Self {
+        self.preferred_source_id = preferred_source_id;
+        self
+    }
+
+    pub(super) fn with_people(
+        mut self,
+        people: Option<&'a [crate::application::people::ActorView]>,
+    ) -> Self {
+        self.people = people;
+        self
+    }
+
+    pub(super) fn with_count_overrides(
+        mut self,
+        child_count: Option<i64>,
+        recursive_item_count: Option<i64>,
+    ) -> Self {
+        self.child_count_override = child_count;
+        self.recursive_item_count_override = recursive_item_count;
+        self
+    }
+
+    pub(super) fn with_is_folder_override(mut self, is_folder: Option<bool>) -> Self {
+        self.is_folder_override = is_folder;
+        self
+    }
+}
+
+struct EmbyImageTagsView<'a, 'b> {
+    item_type: &'a str,
+    tags: &'b EmbyItemImageTags<'a>,
+}
+
+impl Serialize for EmbyImageTagsView<'_, '_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut map = serializer.serialize_map(None)?;
+        if let Some(tag) = self.tags.poster {
+            map.serialize_entry("Primary", tag)?;
+        } else if self.item_type == "EPISODE"
+            && let Some(tag) = self.tags.thumb
+        {
+            // Filmly requests episode thumbnails through the standard Primary
+            // image tag. A local Kodi-style `-thumb` image is the episode's
+            // primary artwork when no dedicated poster exists.
+            map.serialize_entry("Primary", tag)?;
+        }
+        if let Some(tag) = self.tags.logo {
+            map.serialize_entry("Logo", tag)?;
+        }
+        if let Some(tag) = self.tags.thumb {
+            map.serialize_entry("Thumb", tag)?;
+        }
+        if let Some(tag) = self.tags.banner {
+            map.serialize_entry("Banner", tag)?;
+        }
+        if let Some(tag) = self.tags.disc {
+            map.serialize_entry("Disc", tag)?;
+        }
+        if let Some(tag) = self.tags.art {
+            map.serialize_entry("Art", tag)?;
+        }
+        if let Some(tag) = self.tags.wallpaper {
+            map.serialize_entry("Wallpaper", tag)?;
+        }
+        if let Some(tag) = self.tags.fanart_tags.first().copied().or(self.tags.fanart) {
+            // Emby exposes the first backdrop through `ImageTags` as well as the
+            // full list in `BackdropImageTags`. Filmly derives its backdrop tag
+            // from `ImageTags["Backdrop"]`, so an item without this key renders no
+            // background even though `BackdropImageTags` is populated.
+            map.serialize_entry("Backdrop", tag)?;
+        }
+        map.end()
+    }
+}
+
+struct EmbyBackdropTagsView<'a> {
+    fanart: Option<&'a str>,
+    fanart_tags: &'a [&'a str],
+}
+
+impl Serialize for EmbyBackdropTagsView<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        if self.fanart_tags.is_empty() {
+            match self.fanart {
+                Some(tag) => {
+                    let mut seq = serializer.serialize_seq(Some(1))?;
+                    seq.serialize_element(tag)?;
+                    seq.end()
+                }
+                None => serializer.serialize_seq(Some(0))?.end(),
+            }
+        } else {
+            self.fanart_tags.serialize(serializer)
+        }
+    }
+}
+
+struct EmbyUserDataView<'a> {
+    user_state: Option<&'a crate::storage::StoredUserItemState>,
+    played_percentage: Option<f64>,
+    unplayed_item_count: Option<i64>,
+    is_series_or_season: bool,
+}
+
+impl Serialize for EmbyUserDataView<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut map = serializer.serialize_map(None)?;
+        map.serialize_entry(
+            "PlaybackPositionTicks",
+            &self
+                .user_state
+                .map(|state| state.position_ticks)
+                .unwrap_or_default(),
+        )?;
+        map.serialize_entry(
+            "PlayCount",
+            &self
+                .user_state
+                .map(|state| state.play_count)
+                .unwrap_or_default(),
+        )?;
+        map.serialize_entry(
+            "IsFavorite",
+            &self
+                .user_state
+                .map(|state| state.is_favorite)
+                .unwrap_or(false),
+        )?;
+        map.serialize_entry(
+            "Played",
+            &self
+                .user_state
+                .map(|state| state.is_played)
+                .unwrap_or(false),
+        )?;
+        map.serialize_entry(
+            "HideFromResume",
+            &self
+                .user_state
+                .map(|state| state.hide_from_resume)
+                .unwrap_or(false),
+        )?;
+        if let Some(played_percentage) = self.played_percentage {
+            map.serialize_entry("PlayedPercentage", &played_percentage)?;
+        }
+        if let Some(last_played_at) = self.user_state.and_then(|state| state.last_played_at)
+            && let Some(last_played_date) = emby_timestamp(last_played_at)
+        {
+            map.serialize_entry("LastPlayedDate", &last_played_date)?;
+        }
+        if let Some(unplayed_item_count) = self.unplayed_item_count
+            && self.is_series_or_season
+        {
+            map.serialize_entry("UnplayedItemCount", &unplayed_item_count)?;
+        }
+        map.end()
+    }
+}
+
+struct EmbyNamedItemsSeq<'a> {
+    kind: &'static str,
+    names: &'a [String],
+}
+
+struct EmbyNamedItemView<'a> {
+    kind: &'static str,
+    name: &'a str,
+}
+
+impl Serialize for EmbyNamedItemView<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut map = serializer.serialize_map(Some(2))?;
+        map.serialize_entry("Name", self.name)?;
+        map.serialize_entry("Id", &emby_stable_named_id(self.kind, self.name))?;
+        map.end()
+    }
+}
+
+impl Serialize for EmbyNamedItemsSeq<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut seq = serializer.serialize_seq(Some(self.names.len()))?;
+        for name in self.names {
+            seq.serialize_element(&EmbyNamedItemView {
+                kind: self.kind,
+                name: name.as_str(),
+            })?;
+        }
+        seq.end()
+    }
+}
+
+struct EmbyRemoteTrailersSeq<'a>(&'a [String]);
+
+struct EmbyRemoteTrailerView<'a> {
+    index: usize,
+    url: &'a str,
+}
+
+impl Serialize for EmbyRemoteTrailerView<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut map = serializer.serialize_map(Some(2))?;
+        map.serialize_entry("Url", self.url)?;
+        map.serialize_entry("Name", &format!("Trailer {}", self.index + 1))?;
+        map.end()
+    }
+}
+
+impl Serialize for EmbyRemoteTrailersSeq<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut seq = serializer.serialize_seq(Some(self.0.len()))?;
+        for (index, url) in self.0.iter().enumerate() {
+            seq.serialize_element(&EmbyRemoteTrailerView {
+                index,
+                url: url.as_str(),
+            })?;
+        }
+        seq.end()
+    }
+}
+
+struct EmbyWebsiteExternalUrlSeq<'a>(&'a str);
+
+struct EmbyWebsiteExternalUrlView<'a>(&'a str);
+
+impl Serialize for EmbyWebsiteExternalUrlView<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut map = serializer.serialize_map(Some(2))?;
+        map.serialize_entry("Name", "Website")?;
+        map.serialize_entry("Url", self.0)?;
+        map.end()
+    }
+}
+
+impl Serialize for EmbyWebsiteExternalUrlSeq<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut seq = serializer.serialize_seq(Some(1))?;
+        seq.serialize_element(&EmbyWebsiteExternalUrlView(self.0))?;
+        seq.end()
+    }
+}
+
+struct EmbyItemMediaSourcesSeq<'a> {
+    item: &'a CatalogItem,
+    public_item_id: &'a str,
+    include_media_streams: bool,
+    include_chapters: bool,
+    chapters_by_source: Option<&'a HashMap<String, Vec<crate::storage::StoredMediaChapter>>>,
+    preferred_source_id: Option<&'a str>,
+}
+
+impl<'a> EmbyItemMediaSourcesSeq<'a> {
+    fn source_view(&self, source: &'a CatalogSource) -> EmbyMediaSourceView<'a> {
+        EmbyMediaSourceView {
+            item_id: &self.item.id,
+            public_item_id: Some(self.public_item_id),
+            source,
+            media_source_path: emby_safe_media_source_path_cow(self.item, source),
+            runtime_ticks: emby_source_runtime_ticks(self.item, source),
+            include_media_streams: self.include_media_streams,
+            strm_resolver_available: false,
+            include_chapters: self.include_chapters,
+            chapters_by_source: self.chapters_by_source,
+        }
+    }
+}
+
+impl Serialize for EmbyItemMediaSourcesSeq<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let preferred_index = self.preferred_source_id.and_then(|preferred| {
+            let preferred_internal = emby_internal_source_id(preferred);
+            self.item.media_sources.iter().position(|source| {
+                source.id == preferred
+                    || source.id == preferred_internal
+                    || emby_public_source_id(&source.id, &source.source_kind) == preferred
+            })
+        });
+        let mut seq = serializer.serialize_seq(Some(self.item.media_sources.len()))?;
+        if let Some(preferred_index) = preferred_index
+            && let Some(source) = self.item.media_sources.get(preferred_index)
+        {
+            seq.serialize_element(&self.source_view(source))?;
+        }
+        for (index, source) in self.item.media_sources.iter().enumerate() {
+            if Some(index) == preferred_index {
+                continue;
+            }
+            seq.serialize_element(&self.source_view(source))?;
+        }
+        seq.end()
+    }
+}
+
+struct EmbyItemPeopleSeq<'a> {
+    actors: &'a [crate::application::people::ActorView],
+    nfo: Option<&'a LocalNfoDetails>,
+    server_id: &'a str,
+}
+
+impl Serialize for EmbyItemPeopleSeq<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let crew_len = self
+            .nfo
+            .map_or(0, |nfo| nfo.directors.len() + nfo.writers.len());
+        let mut seq = serializer.serialize_seq(Some(self.actors.len() + crew_len))?;
+        for actor in self.actors {
+            seq.serialize_element(&EmbyPersonView::credit(actor, self.server_id))?;
+        }
+        if let Some(nfo) = self.nfo {
+            for (person_type, credits) in [("Director", &nfo.directors), ("Writer", &nfo.writers)] {
+                for credit in credits {
+                    seq.serialize_element(&EmbyNfoCrewCreditView::new(person_type, credit))?;
+                }
+            }
+        }
+        seq.end()
+    }
+}
+
+impl Serialize for EmbyCatalogItemView<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let item = self.item;
+        let field_set = self.options.field_set;
+        let nfo = self.options.nfo;
+        let computed_tags;
+        let tags: &EmbyItemImageTags<'_> = match self.options.image_tags.as_ref() {
+            Some(tags) => tags,
+            None => {
+                computed_tags = EmbyItemImageTags::from_item(item);
+                &computed_tags
+            }
+        };
+        let public_item_id = emby_public_id(&item.id);
+        let default_source = item
+            .media_sources
+            .iter()
+            .find(|source| source.is_default)
+            .or_else(|| item.media_sources.first());
+        let base_runtime_ticks = emby_item_runtime_ticks(item);
+        let played_percentage = self.user_state.and_then(|state| {
+            if state.position_ticks <= 0 {
+                return None;
+            }
+            let runtime_ticks = base_runtime_ticks.filter(|value| *value > 0)?;
+            Some(
+                (state.position_ticks.max(0) as f64 * 100.0 / runtime_ticks as f64)
+                    .clamp(0.0, 100.0),
+            )
+        });
+        let parent_id = emby_public_id(item.parent_id.as_deref().unwrap_or(&item.library_id));
+        let child_count = match item.item_type.as_str() {
+            "SERIES" => item.season_count,
+            "SEASON" => item.episode_count,
+            _ => None,
+        };
+        let recursive_item_count = match item.item_type.as_str() {
+            "SERIES" | "SEASON" => item.episode_count,
+            _ => None,
+        };
+        let index_number = if item.item_type == "SEASON" {
+            item.season_number
+        } else {
+            item.episode_number
+        };
+        let season_id = if item.item_type == "EPISODE" {
+            item.parent_id.as_deref().map(emby_public_id)
+        } else {
+            None
+        };
+        // Emby always exposes the series relationship on season and episode DTOs.
+        // Filmly uses the season's SeriesId to construct the subsequent Episodes URL.
+        let series_id = item
+            .series_id
+            .as_deref()
+            .or_else(|| (item.item_type == "SEASON").then_some(item.parent_id.as_deref())?)
+            .map(emby_public_id);
+        let season_name: Option<Cow<'_, str>> = if item.item_type == "SEASON" {
+            Some(Cow::Borrowed(item.title.as_str()))
+        } else if item.item_type == "EPISODE" {
+            item.season_number
+                .map(|number| Cow::Owned(format!("Season {number:02}")))
+        } else {
+            None
+        };
+        let is_folder = matches!(
+            item.item_type.as_str(),
+            "SERIES" | "SEASON" | "BOX_SET" | "FOLDER"
+        );
+        // Emby advertises sync capability on item details for playable media and
+        // series containers. The list projection intentionally keeps the legacy
+        // compact capability shape used by existing clients.
+        let basic_sync_requested = field_set.explicitly_includes(EmbyField::BasicSyncInfo);
+        let supports_sync = (!is_folder || item.item_type == "SERIES")
+            && (self.options.include_top_level_media_streams
+                || (basic_sync_requested && item.item_type == "EPISODE"));
+        let is_season_or_episode = matches!(item.item_type.as_str(), "SEASON" | "EPISODE");
+
+        let mut map = serializer.serialize_map(None)?;
+        map.serialize_entry("Name", &item.title)?;
+        map.serialize_entry("Id", &public_item_id)?;
+        map.serialize_entry("ServerId", self.server_id)?;
+        map.serialize_entry("Type", emby_item_type(&item.item_type))?;
+        map.serialize_entry("IsFolder", &self.is_folder_override.unwrap_or(is_folder))?;
+        map.serialize_entry("ParentId", &parent_id)?;
+        map.serialize_entry(
+            "ImageTags",
+            &EmbyImageTagsView {
+                item_type: &item.item_type,
+                tags,
+            },
+        )?;
+        map.serialize_entry(
+            "BackdropImageTags",
+            &EmbyBackdropTagsView {
+                fanart: tags.fanart,
+                fanart_tags: tags.fanart_tags.as_slice(),
+            },
+        )?;
+        if self.include_user_data {
+            map.serialize_entry(
+                "UserData",
+                &EmbyUserDataView {
+                    user_state: self.user_state,
+                    played_percentage,
+                    unplayed_item_count: self.options.unplayed_item_count,
+                    is_series_or_season: matches!(item.item_type.as_str(), "SERIES" | "SEASON"),
+                },
+            )?;
+        }
+        // Emby reports a media type only for playable items; folders, series and box sets leave it
+        // null so clients do not treat them as videos.
+        if let Some(media_type) = emby_media_type(&item.item_type) {
+            map.serialize_entry("MediaType", media_type)?;
+        }
+
+        if field_set.is_all() {
+            map.serialize_entry("SortName", &item.sort_title)?;
+            map.serialize_entry("ForcedSortName", &item.sort_title)?;
+            map.serialize_entry(
+                "OriginalTitle",
+                item.original_title.as_deref().unwrap_or(""),
+            )?;
+            map.serialize_entry("LockData", &false)?;
+            map.serialize_entry("LockedFields", EMPTY_STR_SLICE)?;
+            map.serialize_entry("TagItems", EMPTY_STR_SLICE)?;
+            map.serialize_entry("LocalTrailerCount", &0_i64)?;
+            map.serialize_entry("Etag", &emby_item_etag(&item.id))?;
+            map.serialize_entry("DisplayPreferencesId", &public_item_id)?;
+            map.serialize_entry("PresentationUniqueKey", &public_item_id)?;
+        }
+        if field_set.includes(EmbyField::BasicSyncInfo) {
+            map.serialize_entry("SupportsSync", &supports_sync)?;
+        }
+        if field_set.includes(EmbyField::CanDelete) {
+            map.serialize_entry("CanDelete", &self.options.can_delete)?;
+        }
+        if field_set.includes(EmbyField::CanDownload) {
+            map.serialize_entry("CanDownload", &(self.options.can_download && !is_folder))?;
+        }
+        if field_set.is_all() || is_season_or_episode {
+            map.serialize_entry(
+                "ParentBackdropImageTags",
+                tags.series_fanart_tags.as_slice(),
+            )?;
+        }
+
+        if let Some(website) = nfo
+            .filter(|_| {
+                field_set.includes(EmbyField::ExternalUrls)
+                    || field_set.includes(EmbyField::HomePageUrl)
+            })
+            .and_then(|nfo| nfo.website.as_deref())
+        {
+            map.serialize_entry("ExternalUrls", &EmbyWebsiteExternalUrlSeq(website))?;
+        } else if field_set.is_all() {
+            map.serialize_entry("ExternalUrls", EMPTY_STR_SLICE)?;
+        }
+        if let Some(trailers) = nfo
+            .filter(|_| field_set.includes(EmbyField::RemoteTrailers))
+            .map(|nfo| nfo.trailers.as_slice())
+            .filter(|trailers| !trailers.is_empty())
+        {
+            map.serialize_entry("RemoteTrailers", &EmbyRemoteTrailersSeq(trailers))?;
+        } else if field_set.is_all() {
+            map.serialize_entry("RemoteTrailers", EMPTY_STR_SLICE)?;
+        }
+        if let Some(tagline) = nfo
+            .filter(|_| field_set.includes(EmbyField::Taglines))
+            .and_then(|nfo| nfo.tagline.as_deref())
+            .filter(|tagline| !tagline.is_empty())
+        {
+            map.serialize_entry("Taglines", std::slice::from_ref(&tagline))?;
+        } else if field_set.is_all() {
+            map.serialize_entry("Taglines", EMPTY_STR_SLICE)?;
+        }
+        if field_set.includes(EmbyField::Genres) {
+            if let Some(genres) = nfo
+                .map(|nfo| nfo.genres.as_slice())
+                .filter(|genres| !genres.is_empty())
+            {
+                map.serialize_entry("Genres", genres)?;
+            } else {
+                map.serialize_entry("Genres", EMPTY_STR_SLICE)?;
+            }
+        }
+        if let Some(genres) = nfo
+            .filter(|_| field_set.includes(EmbyField::GenreItems))
+            .map(|nfo| nfo.genres.as_slice())
+            .filter(|genres| !genres.is_empty())
+        {
+            map.serialize_entry(
+                "GenreItems",
+                &EmbyNamedItemsSeq {
+                    kind: "genre",
+                    names: genres,
+                },
+            )?;
+        } else if field_set.includes(EmbyField::Genres) || field_set.includes(EmbyField::GenreItems)
+        {
+            map.serialize_entry("GenreItems", EMPTY_STR_SLICE)?;
+        }
+        if let Some(studios) = nfo
+            .filter(|_| field_set.includes(EmbyField::Studios))
+            .map(|nfo| nfo.studios.as_slice())
+            .filter(|studios| !studios.is_empty())
+        {
+            map.serialize_entry(
+                "Studios",
+                &EmbyNamedItemsSeq {
+                    kind: "studio",
+                    names: studios,
+                },
+            )?;
+        } else if field_set.is_all() {
+            map.serialize_entry("Studios", EMPTY_STR_SLICE)?;
+        }
+        if field_set.includes(EmbyField::ProviderIds) {
+            match nfo.filter(|nfo| !nfo.provider_ids.is_empty()) {
+                Some(nfo) if item.provider_ids.is_empty() => {
+                    map.serialize_entry("ProviderIds", &emby_provider_ids(&nfo.provider_ids))?;
+                }
+                Some(nfo) => {
+                    let mut provider_ids = item.provider_ids.clone();
+                    provider_ids.extend(
+                        nfo.provider_ids
+                            .iter()
+                            .map(|(key, value)| (key.clone(), value.clone())),
+                    );
+                    map.serialize_entry("ProviderIds", &emby_provider_ids(&provider_ids))?;
+                }
+                None if item.provider_ids.is_empty() => {
+                    map.serialize_entry("ProviderIds", &EmptyObject)?;
+                }
+                None => {
+                    map.serialize_entry("ProviderIds", &emby_provider_ids(&item.provider_ids))?;
+                }
+            }
+        }
+
+        // Emby always emits the item's creation/modification timestamps and a
+        // filesystem path on detail DTOs. Lux ids are UUIDv7, so the embedded
+        // timestamp is the real item creation time; the path is a stable
+        // placeholder unless the authorized Emby STRM projection can supply
+        // the indexed `.strm` file path.
+        if field_set.is_all() {
+            if let Some(created) = emby_timestamp(item.added_at) {
+                map.serialize_entry("DateCreated", &created)?;
+            }
+            if let Some(saved) = emby_timestamp(item.updated_at) {
+                map.serialize_entry("DateLastSaved", &saved)?;
+                map.serialize_entry("DateModified", &saved)?;
+            }
+        } else {
+            let want_date_modified = field_set.includes(EmbyField::DateModified);
+            let want_date_created = field_set.includes(EmbyField::DateCreated);
+            let want_date_last_saved = field_set.includes(EmbyField::DateLastSaved);
+            let updated_timestamp = (want_date_modified || want_date_last_saved)
+                .then(|| emby_timestamp(item.updated_at))
+                .flatten();
+            if want_date_modified && let Some(modified) = updated_timestamp.as_deref() {
+                map.serialize_entry("DateModified", modified)?;
+            }
+            if (want_date_created || want_date_last_saved)
+                && let Some(created) = emby_timestamp(item.added_at)
+            {
+                if want_date_created {
+                    map.serialize_entry("DateCreated", &created)?;
+                }
+                if want_date_last_saved {
+                    map.serialize_entry(
+                        "DateLastSaved",
+                        updated_timestamp.as_deref().unwrap_or(created.as_str()),
+                    )?;
+                }
+            }
+        }
+        if field_set.includes(EmbyField::Path) {
+            if let Some(strm_path) = self.strm_path {
+                map.serialize_entry("Path", strm_path)?;
+            } else {
+                map.serialize_entry("Path", &emby_safe_path(item, default_source))?;
+            }
+        }
+
+        let official_rating = nfo
+            .filter(|_| field_set.includes(EmbyField::OfficialRating))
+            .and_then(|nfo| nfo.certification.as_deref())
+            .or_else(|| {
+                (field_set.is_all() && matches!(item.item_type.as_str(), "MOVIE" | "SERIES"))
+                    .then_some("")
+            });
+        if let Some(official_rating) = official_rating {
+            map.serialize_entry("OfficialRating", official_rating)?;
+        }
+        if field_set.is_all() && item.item_type == "SERIES" {
+            map.serialize_entry("AirDays", EMPTY_STR_SLICE)?;
+            map.serialize_entry("DisplayOrder", "Aired")?;
+        }
+        let status = nfo
+            .filter(|_| field_set.includes(EmbyField::Status))
+            .and_then(|nfo| nfo.status.as_deref())
+            .or_else(|| {
+                (field_set.is_all() && item.item_type == "SERIES")
+                    .then_some(item.status.as_deref())
+                    .flatten()
+            });
+        if let Some(status) = status {
+            map.serialize_entry("Status", status)?;
+        }
+        if let Some(language) = nfo
+            .filter(|_| field_set.includes(EmbyField::OriginalLanguage))
+            .and_then(|nfo| nfo.original_language.as_deref())
+        {
+            map.serialize_entry("OriginalLanguage", language)?;
+        }
+        if field_set.is_all() {
+            let file_name = emby_file_name_cow(item, default_source);
+            map.serialize_entry("FileName", file_name.as_ref())?;
+        }
+        if field_set.is_all() && !is_folder {
+            if let Some(source) = default_source {
+                map.serialize_entry(
+                    "PartCount",
+                    &crate::application::catalog::catalog_source_part_count(
+                        &item.media_sources,
+                        source,
+                    ),
+                )?;
+            }
+            if let Some(width) = emby_video_stream_dimension(default_source, "Width") {
+                map.serialize_entry("Width", &width)?;
+            }
+            if let Some(height) = emby_video_stream_dimension(default_source, "Height") {
+                map.serialize_entry("Height", &height)?;
+            }
+        }
+        if ((field_set.is_all() && !is_folder)
+            || (!field_set.is_all()
+                && (field_set.includes(EmbyField::Container)
+                    || field_set.includes(EmbyField::MediaSources))))
+            && let Some(container) = default_source
+                .and_then(|source| source.container.as_deref())
+                .map(emby_container_name)
+        {
+            map.serialize_entry("Container", container)?;
+        }
+        if ((field_set.is_all() && !is_folder)
+            || (!field_set.is_all() && field_set.includes(EmbyField::Size)))
+            && let Some(size) = default_source.and_then(|source| source.size)
+        {
+            map.serialize_entry("Size", &size)?;
+        }
+        if ((field_set.is_all() && !is_folder)
+            || (!field_set.is_all()
+                && (field_set.includes(EmbyField::Bitrate)
+                    || field_set.includes(EmbyField::MediaSources))))
+            && let Some(bitrate) = default_source.and_then(|source| source.bitrate)
+        {
+            map.serialize_entry("Bitrate", &bitrate)?;
+        }
+        if field_set.is_all() && item.item_type == "BOX_SET" {
+            map.serialize_entry("CollectionType", "movies")?;
+        }
+        if field_set.is_all() && tags.poster.is_some() {
+            map.serialize_entry("PrimaryImageItemId", &public_item_id)?;
+        }
+        if field_set.is_all() || is_season_or_episode {
+            if let Some(series_id) = series_id.as_deref() {
+                map.serialize_entry("SeriesId", series_id)?;
+            }
+            if let Some(series_name) = item.series_name.as_deref() {
+                map.serialize_entry("SeriesName", series_name)?;
+            }
+            if let Some(tag) = tags.series_primary {
+                map.serialize_entry("SeriesPrimaryImageTag", tag)?;
+            }
+            if let Some(season_name) = season_name.as_deref() {
+                map.serialize_entry("SeasonName", season_name)?;
+            }
+            if let Some(series_id) = series_id.as_deref() {
+                map.serialize_entry("ParentLogoItemId", series_id)?;
+                map.serialize_entry("ParentBackdropItemId", series_id)?;
+            }
+            if let Some(index_number) = index_number {
+                map.serialize_entry("IndexNumber", &index_number)?;
+            }
+        }
+        if field_set.is_all() || item.item_type == "EPISODE" {
+            if let Some(season_id) = season_id.as_deref() {
+                map.serialize_entry("SeasonId", season_id)?;
+            }
+            if let Some(season_number) = item.season_number {
+                map.serialize_entry("ParentIndexNumber", &season_number)?;
+            }
+            if let Some(episode_number) = item.episode_number {
+                map.serialize_entry("Index", &episode_number)?;
+            }
+        }
+        if field_set.includes(EmbyField::ProductionYear)
+            && let Some(production_year) = item.production_year
+        {
+            map.serialize_entry("ProductionYear", &production_year)?;
+        }
+        if let Some(nfo) = nfo
+            && field_set.includes(EmbyField::PremiereDate)
+            && let Some(date) = nfo
+                .premiered
+                .as_deref()
+                .or(nfo.release_date.as_deref())
+                .or(nfo.aired.as_deref())
+                .or(item.premiere_date.as_deref())
+        {
+            match emby_datetime_str(Some(date)) {
+                Some(datetime) => map.serialize_entry("PremiereDate", datetime.as_ref())?,
+                None => map.serialize_entry("PremiereDate", &None::<&str>)?,
+            }
+        } else if (field_set.includes(EmbyField::PremiereDate)
+            || (item.item_type == "EPISODE" && field_set.includes(EmbyField::MediaSources)))
+            && let Some(datetime) = emby_datetime_str(item.premiere_date.as_deref())
+        {
+            map.serialize_entry("PremiereDate", datetime.as_ref())?;
+        }
+        if let Some(nfo) = nfo
+            && field_set.includes(EmbyField::EndDate)
+            && let Some(date) = nfo.last_air_date.as_deref()
+        {
+            match emby_datetime_str(Some(date)) {
+                Some(datetime) => map.serialize_entry("EndDate", datetime.as_ref())?,
+                None => map.serialize_entry("EndDate", &None::<&str>)?,
+            }
+        }
+        if field_set.includes(EmbyField::CommunityRating)
+            && let Some(rating) = nfo.and_then(|nfo| nfo.rating).or(item.rating)
+        {
+            map.serialize_entry("CommunityRating", &rating)?;
+        }
+        if field_set.includes(EmbyField::Overview)
+            && let Some(overview) = item.overview.as_deref()
+        {
+            map.serialize_entry("Overview", overview)?;
+        }
+        if field_set.includes(EmbyField::RunTimeTicks) {
+            let nfo_runtime_ticks = nfo.and_then(|nfo| nfo.runtime).and_then(|runtime| {
+                i64::from(runtime)
+                    .checked_mul(60)
+                    .and_then(|value| value.checked_mul(10_000_000))
+            });
+            if let Some(runtime_ticks) = nfo_runtime_ticks.or(base_runtime_ticks) {
+                map.serialize_entry("RunTimeTicks", &runtime_ticks)?;
+            }
+        }
+        let effective_child_count = self.child_count_override.or_else(|| {
+            (field_set.is_all()
+                || is_season_or_episode
+                || field_set.includes(EmbyField::ChildCount))
+            .then_some(child_count)
+            .flatten()
+        });
+        if let Some(count) = effective_child_count {
+            map.serialize_entry("ChildCount", &count)?;
+        }
+        let effective_recursive_item_count = self.recursive_item_count_override.or_else(|| {
+            field_set
+                .includes(EmbyField::RecursiveItemCount)
+                .then_some(recursive_item_count)
+                .flatten()
+        });
+        if let Some(count) = effective_recursive_item_count {
+            map.serialize_entry("RecursiveItemCount", &count)?;
+        }
+        if item.item_type == "EPISODE" {
+            if let Some(tag) = tags.series_logo {
+                map.serialize_entry("ParentLogoImageTag", tag)?;
+            }
+            if let Some(tag) = tags.series_thumb {
+                map.serialize_entry("ParentThumbImageTag", tag)?;
+            }
+            if let Some(series_id) = series_id.as_deref() {
+                map.serialize_entry("ParentThumbItemId", series_id)?;
+            }
+        }
+        if field_set.includes(EmbyField::PrimaryImageAspectRatio)
+            && let Some(aspect_ratio) = self.options.primary_image_aspect_ratio
+        {
+            map.serialize_entry("PrimaryImageAspectRatio", &aspect_ratio)?;
+        }
+
+        let include_media_streams = !is_folder
+            && (field_set.is_all()
+                || field_set.includes(EmbyField::MediaStreams)
+                || field_set.includes(EmbyField::MediaSources));
+        if !is_folder && field_set.includes(EmbyField::MediaSources) {
+            let include_chapters = field_set.includes(EmbyField::Chapters);
+            map.serialize_entry(
+                "MediaSources",
+                &EmbyItemMediaSourcesSeq {
+                    item,
+                    public_item_id: &public_item_id,
+                    include_media_streams,
+                    include_chapters,
+                    chapters_by_source: self.options.chapters_by_source,
+                    preferred_source_id: self.preferred_source_id,
+                },
+            )?;
+        }
+        if !is_folder && self.options.include_top_level_media_streams {
+            match default_source {
+                Some(source) => map.serialize_entry(
+                    "MediaStreams",
+                    &EmbyMediaSourceStreamsSeq {
+                        item_id: &item.id,
+                        source,
+                    },
+                )?,
+                None => map.serialize_entry("MediaStreams", EMPTY_STR_SLICE)?,
+            }
+        }
+        if !is_folder && field_set.includes(EmbyField::Chapters) {
+            let chapters = default_source
+                .map(|source| {
+                    EmbySourceChaptersView::from_source(source, self.options.chapters_by_source)
+                })
+                .unwrap_or(EmbySourceChaptersView::Empty);
+            map.serialize_entry("Chapters", &chapters)?;
+        }
+        if let Some(actors) = self.people {
+            map.serialize_entry(
+                "People",
+                &EmbyItemPeopleSeq {
+                    actors,
+                    nfo,
+                    server_id: self.server_id,
+                },
+            )?;
+        } else if !field_set.is_all() && field_set.includes(EmbyField::People) {
+            // Catalog pages do not load the potentially large people snapshot;
+            // preserve Emby's non-null collection contract for clients that
+            // map this field eagerly. Full item details add the populated list.
+            map.serialize_entry("People", EMPTY_STR_SLICE)?;
+        }
+        map.end()
+    }
+}
+
+#[cfg(test)]
 pub(in super::super) fn emby_catalog_item_json_with_state_and_aspect_ratio(
     item: &CatalogItem,
     server_id: &str,
     user_state: Option<&crate::storage::StoredUserItemState>,
     options: EmbyItemJsonOptions<'_>,
 ) -> Value {
-    let EmbyItemJsonOptions {
-        nfo,
-        can_download,
-        can_delete,
-        field_set,
-        primary_image_aspect_ratio,
-        include_top_level_media_streams,
-        unplayed_item_count,
-        image_tags: image_tags_override,
-        chapters_by_source,
-    } = options;
-    let tags = image_tags_override.unwrap_or_else(|| EmbyItemImageTags::from_item(item));
-    let public_item_id = emby_public_id(&item.id);
-    let default_source = item
-        .media_sources
-        .iter()
-        .find(|source| source.is_default)
-        .or_else(|| item.media_sources.first());
-    let runtime_ticks = emby_item_runtime_ticks(item);
-    let played_percentage = user_state.and_then(|state| {
-        if state.position_ticks <= 0 {
-            return None;
-        }
-        let runtime_ticks = runtime_ticks.filter(|value| *value > 0)?;
-        Some((state.position_ticks.max(0) as f64 * 100.0 / runtime_ticks as f64).clamp(0.0, 100.0))
-    });
-    let mut image_tags = serde_json::Map::new();
-    if let Some(tag) = tags.poster {
-        image_tags.insert("Primary".to_owned(), Value::String(tag.to_owned()));
-    } else if item.item_type == "EPISODE"
-        && let Some(tag) = tags.thumb
-    {
-        // Filmly requests episode thumbnails through the standard Primary
-        // image tag. A local Kodi-style `-thumb` image is the episode's
-        // primary artwork when no dedicated poster exists.
-        image_tags.insert("Primary".to_owned(), Value::String(tag.to_owned()));
-    }
-    if let Some(tag) = tags.logo {
-        image_tags.insert("Logo".to_owned(), Value::String(tag.to_owned()));
-    }
-    if let Some(tag) = tags.thumb {
-        image_tags.insert("Thumb".to_owned(), Value::String(tag.to_owned()));
-    }
-    if let Some(tag) = tags.banner {
-        image_tags.insert("Banner".to_owned(), Value::String(tag.to_owned()));
-    }
-    if let Some(tag) = tags.disc {
-        image_tags.insert("Disc".to_owned(), Value::String(tag.to_owned()));
-    }
-    if let Some(tag) = tags.art {
-        image_tags.insert("Art".to_owned(), Value::String(tag.to_owned()));
-    }
-    if let Some(tag) = tags.wallpaper {
-        image_tags.insert("Wallpaper".to_owned(), Value::String(tag.to_owned()));
-    }
-    if let Some(tag) = tags.fanart_tags.first().copied().or(tags.fanart) {
-        // Emby exposes the first backdrop through `ImageTags` as well as the
-        // full list in `BackdropImageTags`. Filmly derives its backdrop tag
-        // from `ImageTags["Backdrop"]`, so an item without this key renders no
-        // background even though `BackdropImageTags` is populated.
-        image_tags.insert("Backdrop".to_owned(), Value::String(tag.to_owned()));
-    }
-    let parent_id = emby_public_id(item.parent_id.as_deref().unwrap_or(&item.library_id));
-    let child_count = match item.item_type.as_str() {
-        "SERIES" => item.season_count,
-        "SEASON" => item.episode_count,
-        _ => None,
-    };
-    let recursive_item_count = match item.item_type.as_str() {
-        "SERIES" | "SEASON" => item.episode_count,
-        _ => None,
-    };
-    let index_number = if item.item_type == "SEASON" {
-        item.season_number
-    } else {
-        item.episode_number
-    };
-    let season_id = if item.item_type == "EPISODE" {
-        item.parent_id.as_deref().map(emby_public_id)
-    } else {
-        None
-    };
-    // Emby always exposes the series relationship on season and episode DTOs.
-    // Filmly uses the season's SeriesId to construct the subsequent Episodes URL.
-    let series_id = item
-        .series_id
-        .as_deref()
-        .or_else(|| (item.item_type == "SEASON").then_some(item.parent_id.as_deref())?)
-        .map(emby_public_id);
-    let season_name = if item.item_type == "SEASON" {
-        Some(item.title.clone())
-    } else if item.item_type == "EPISODE" {
-        item.season_number
-            .map(|number| format!("Season {number:02}"))
-    } else {
-        None
-    };
-    let is_folder = matches!(
-        item.item_type.as_str(),
-        "SERIES" | "SEASON" | "BOX_SET" | "FOLDER"
-    );
-    // Emby advertises sync capability on item details for playable media and
-    // series containers. The list projection intentionally keeps the legacy
-    // compact capability shape used by existing clients.
-    let basic_sync_requested = field_set.explicitly_includes(EmbyField::BasicSyncInfo);
-    let supports_sync = (!is_folder || item.item_type == "SERIES")
-        && (include_top_level_media_streams
-            || (basic_sync_requested && item.item_type == "EPISODE"));
-    let mut user_data = serde_json::Map::from_iter([
-        (
-            "PlaybackPositionTicks".to_owned(),
-            Value::from(
-                user_state
-                    .map(|state| state.position_ticks)
-                    .unwrap_or_default(),
-            ),
-        ),
-        (
-            "PlayCount".to_owned(),
-            Value::from(user_state.map(|state| state.play_count).unwrap_or_default()),
-        ),
-        (
-            "IsFavorite".to_owned(),
-            Value::Bool(user_state.map(|state| state.is_favorite).unwrap_or(false)),
-        ),
-        (
-            "Played".to_owned(),
-            Value::Bool(user_state.map(|state| state.is_played).unwrap_or(false)),
-        ),
-        (
-            "HideFromResume".to_owned(),
-            Value::Bool(
-                user_state
-                    .map(|state| state.hide_from_resume)
-                    .unwrap_or(false),
-            ),
-        ),
-    ]);
-    if let Some(played_percentage) = played_percentage {
-        user_data.insert(
-            "PlayedPercentage".to_owned(),
-            Value::from(played_percentage),
-        );
-    }
-    if let Some(last_played_at) = user_state.and_then(|state| state.last_played_at)
-        && let Some(last_played_date) = emby_timestamp(last_played_at)
-    {
-        user_data.insert("LastPlayedDate".to_owned(), Value::String(last_played_date));
-    }
-    if let Some(unplayed_item_count) = unplayed_item_count
-        && matches!(item.item_type.as_str(), "SERIES" | "SEASON")
-    {
-        user_data.insert(
-            "UnplayedItemCount".to_owned(),
-            Value::from(unplayed_item_count),
-        );
-    }
-
-    let backdrop_image_tags = if tags.fanart_tags.is_empty() {
-        match tags.fanart {
-            Some(tag) => Value::Array(vec![Value::String(tag.to_owned())]),
-            None => Value::Array(Vec::new()),
-        }
-    } else {
-        Value::Array(
-            tags.fanart_tags
-                .iter()
-                .map(|tag| Value::String((*tag).to_owned()))
-                .collect(),
-        )
-    };
-    let mut object = serde_json::Map::from_iter([
-        ("Name".to_owned(), Value::String(item.title.clone())),
-        ("Id".to_owned(), Value::String(public_item_id.clone())),
-        ("ServerId".to_owned(), Value::String(server_id.to_owned())),
-        (
-            "Type".to_owned(),
-            Value::String(emby_item_type(&item.item_type).to_owned()),
-        ),
-        ("IsFolder".to_owned(), Value::Bool(is_folder)),
-        ("ParentId".to_owned(), Value::String(parent_id)),
-        ("ImageTags".to_owned(), Value::Object(image_tags)),
-        ("BackdropImageTags".to_owned(), backdrop_image_tags),
-        ("UserData".to_owned(), Value::Object(user_data)),
-    ]);
-    // Emby reports a media type only for playable items; folders, series and box sets leave it
-    // null so clients do not treat them as videos.
-    if let Some(media_type) = emby_media_type(&item.item_type) {
-        object.insert("MediaType".to_owned(), Value::String(media_type.to_owned()));
-    }
-
-    if field_set.is_all() {
-        object.extend([
-            (
-                "SortName".to_owned(),
-                Value::String(item.sort_title.clone()),
-            ),
-            (
-                "ForcedSortName".to_owned(),
-                Value::String(item.sort_title.clone()),
-            ),
-            (
-                "OriginalTitle".to_owned(),
-                Value::String(item.original_title.clone().unwrap_or_default()),
-            ),
-            ("SupportsSync".to_owned(), Value::Bool(supports_sync)),
-            ("CanDelete".to_owned(), Value::Bool(can_delete)),
-            ("LockData".to_owned(), Value::Bool(false)),
-            ("LockedFields".to_owned(), Value::Array(Vec::new())),
-            ("ExternalUrls".to_owned(), Value::Array(Vec::new())),
-            ("RemoteTrailers".to_owned(), Value::Array(Vec::new())),
-            ("Taglines".to_owned(), Value::Array(Vec::new())),
-            ("Genres".to_owned(), Value::Array(Vec::new())),
-            ("GenreItems".to_owned(), Value::Array(Vec::new())),
-            ("Studios".to_owned(), Value::Array(Vec::new())),
-            ("TagItems".to_owned(), Value::Array(Vec::new())),
-            ("LocalTrailerCount".to_owned(), Value::from(0)),
-            ("Etag".to_owned(), Value::String(emby_item_etag(&item.id))),
-            (
-                "DisplayPreferencesId".to_owned(),
-                Value::String(public_item_id.clone()),
-            ),
-            (
-                "PresentationUniqueKey".to_owned(),
-                Value::String(public_item_id.clone()),
-            ),
-            (
-                "ParentBackdropImageTags".to_owned(),
-                Value::Array(
-                    tags.series_fanart_tags
-                        .iter()
-                        .map(|tag| Value::String((*tag).to_owned()))
-                        .collect(),
-                ),
-            ),
-            (
-                "ProviderIds".to_owned(),
-                json!(emby_provider_ids(&item.provider_ids)),
-            ),
-            (
-                "CanDownload".to_owned(),
-                Value::Bool(can_download && !is_folder),
-            ),
-        ]);
-        // Emby always emits the item's creation/modification timestamps and a
-        // filesystem path on detail DTOs. Lux ids are UUIDv7, so the embedded
-        // timestamp is the real item creation time; the path is a stable
-        // placeholder unless the authorized Emby STRM projection can supply
-        // the indexed `.strm` file path.
-        if let Some(created) = emby_timestamp(item.added_at) {
-            object.insert("DateCreated".to_owned(), Value::String(created));
-        }
-        if let Some(saved) = emby_timestamp(item.updated_at) {
-            object.insert("DateLastSaved".to_owned(), Value::String(saved.clone()));
-            object.insert("DateModified".to_owned(), Value::String(saved));
-        }
-        object.insert(
-            "Path".to_owned(),
-            Value::String(emby_safe_path(item, default_source)),
-        );
-        if matches!(item.item_type.as_str(), "MOVIE" | "SERIES") {
-            object.insert("OfficialRating".to_owned(), Value::String(String::new()));
-        }
-        if item.item_type == "SERIES" {
-            object.extend([
-                ("AirDays".to_owned(), Value::Array(Vec::new())),
-                ("DisplayOrder".to_owned(), Value::String("Aired".to_owned())),
-            ]);
-            emby_insert_optional(&mut object, "Status", item.status.clone().map(Value::from));
-        }
-        if let Some(file_name) = emby_file_name(item, default_source) {
-            object.insert("FileName".to_owned(), Value::String(file_name));
-        }
-        if !is_folder {
-            emby_insert_optional(
-                &mut object,
-                "PartCount",
-                default_source.map(|source| {
-                    Value::from(crate::application::catalog::catalog_source_part_count(
-                        &item.media_sources,
-                        source,
-                    ))
-                }),
-            );
-            emby_insert_optional(
-                &mut object,
-                "Container",
-                default_source
-                    .and_then(|source| source.container.as_deref())
-                    .map(|value| Value::String(emby_container_name(value).to_owned())),
-            );
-            emby_insert_optional(
-                &mut object,
-                "Size",
-                default_source
-                    .and_then(|source| source.size)
-                    .map(Value::from),
-            );
-            emby_insert_optional(
-                &mut object,
-                "Bitrate",
-                default_source
-                    .and_then(|source| source.bitrate)
-                    .map(Value::from),
-            );
-            if let Some(width) = emby_video_stream_dimension(default_source, "Width") {
-                object.insert("Width".to_owned(), Value::from(width));
-            }
-            if let Some(height) = emby_video_stream_dimension(default_source, "Height") {
-                object.insert("Height".to_owned(), Value::from(height));
-            }
-        }
-        emby_insert_optional(
-            &mut object,
-            "CollectionType",
-            (item.item_type == "BOX_SET").then(|| Value::String("movies".to_owned())),
-        );
-        emby_insert_optional(
-            &mut object,
-            "PrimaryImageItemId",
-            tags.poster.map(|_| Value::String(public_item_id)),
-        );
-        emby_insert_optional(
-            &mut object,
-            "SeriesId",
-            series_id.as_ref().map(|value| Value::String(value.clone())),
-        );
-        emby_insert_optional(
-            &mut object,
-            "SeriesName",
-            item.series_name.clone().map(Value::String),
-        );
-        emby_insert_optional(
-            &mut object,
-            "SeriesPrimaryImageTag",
-            tags.series_primary.map(|tag| Value::String(tag.to_owned())),
-        );
-        emby_insert_optional(&mut object, "SeasonName", season_name.map(Value::String));
-        emby_insert_optional(
-            &mut object,
-            "ParentLogoItemId",
-            series_id.as_ref().map(|value| Value::String(value.clone())),
-        );
-        emby_insert_optional(
-            &mut object,
-            "ParentBackdropItemId",
-            series_id.as_ref().map(|value| Value::String(value.clone())),
-        );
-        emby_insert_optional(&mut object, "SeasonId", season_id.map(Value::String));
-        emby_insert_optional(&mut object, "IndexNumber", index_number.map(Value::from));
-        emby_insert_optional(
-            &mut object,
-            "ParentIndexNumber",
-            item.season_number.map(Value::from),
-        );
-        emby_insert_optional(&mut object, "Index", item.episode_number.map(Value::from));
-        emby_insert_optional(
-            &mut object,
-            "ProductionYear",
-            item.production_year.map(Value::from),
-        );
-        emby_insert_optional(
-            &mut object,
-            "PremiereDate",
-            emby_datetime(item.premiere_date.as_deref()),
-        );
-        emby_insert_optional(&mut object, "CommunityRating", item.rating.map(Value::from));
-        emby_insert_optional(
-            &mut object,
-            "Overview",
-            item.overview.clone().map(Value::String),
-        );
-        emby_insert_optional(&mut object, "RunTimeTicks", runtime_ticks.map(Value::from));
-        emby_insert_optional(&mut object, "ChildCount", child_count.map(Value::from));
-        emby_insert_optional(
-            &mut object,
-            "RecursiveItemCount",
-            recursive_item_count.map(Value::from),
-        );
-        if item.item_type == "EPISODE" {
-            emby_insert_optional(
-                &mut object,
-                "ParentLogoImageTag",
-                tags.series_logo.map(|tag| Value::String(tag.to_owned())),
-            );
-            emby_insert_optional(
-                &mut object,
-                "ParentThumbImageTag",
-                tags.series_thumb.map(|tag| Value::String(tag.to_owned())),
-            );
-            emby_insert_optional(
-                &mut object,
-                "ParentThumbItemId",
-                series_id.map(Value::String),
-            );
-        }
-        if let Some(aspect_ratio) = primary_image_aspect_ratio {
-            object.insert(
-                "PrimaryImageAspectRatio".to_owned(),
-                Value::from(aspect_ratio),
-            );
-        }
-    } else {
-        if matches!(item.item_type.as_str(), "SEASON" | "EPISODE") {
-            emby_insert_optional(
-                &mut object,
-                "SeriesId",
-                series_id.as_ref().map(|value| Value::String(value.clone())),
-            );
-            emby_insert_optional(
-                &mut object,
-                "SeriesName",
-                item.series_name.clone().map(Value::String),
-            );
-            emby_insert_optional(
-                &mut object,
-                "SeriesPrimaryImageTag",
-                tags.series_primary.map(|tag| Value::String(tag.to_owned())),
-            );
-            emby_insert_optional(&mut object, "SeasonName", season_name.map(Value::String));
-            emby_insert_optional(
-                &mut object,
-                "ParentLogoItemId",
-                series_id.as_ref().map(|value| Value::String(value.clone())),
-            );
-            emby_insert_optional(
-                &mut object,
-                "ParentBackdropItemId",
-                series_id.as_ref().map(|value| Value::String(value.clone())),
-            );
-            object.insert(
-                "ParentBackdropImageTags".to_owned(),
-                Value::Array(
-                    tags.series_fanart_tags
-                        .iter()
-                        .map(|tag| Value::String((*tag).to_owned()))
-                        .collect(),
-                ),
-            );
-            emby_insert_optional(&mut object, "IndexNumber", index_number.map(Value::from));
-            emby_insert_optional(&mut object, "ChildCount", child_count.map(Value::from));
-            if item.item_type == "EPISODE" {
-                emby_insert_optional(&mut object, "SeasonId", season_id.map(Value::String));
-                emby_insert_optional(
-                    &mut object,
-                    "ParentIndexNumber",
-                    item.season_number.map(Value::from),
-                );
-                emby_insert_optional(&mut object, "Index", item.episode_number.map(Value::from));
-            }
-        }
-        if field_set.includes(EmbyField::BasicSyncInfo) {
-            object.insert("SupportsSync".to_owned(), Value::Bool(supports_sync));
-        }
-        let want_date_modified = field_set.includes(EmbyField::DateModified);
-        let want_date_created = field_set.includes(EmbyField::DateCreated);
-        let want_date_last_saved = field_set.includes(EmbyField::DateLastSaved);
-        let updated_timestamp = (want_date_modified || want_date_last_saved)
-            .then(|| emby_timestamp(item.updated_at))
-            .flatten();
-        if want_date_modified && let Some(modified) = updated_timestamp.as_ref() {
-            object.insert("DateModified".to_owned(), Value::String(modified.clone()));
-        }
-        if (want_date_created || want_date_last_saved)
-            && let Some(created) = emby_timestamp(item.added_at)
-        {
-            if want_date_created {
-                object.insert("DateCreated".to_owned(), Value::String(created.clone()));
-            }
-            if want_date_last_saved {
-                object.insert(
-                    "DateLastSaved".to_owned(),
-                    Value::String(updated_timestamp.unwrap_or(created)),
-                );
-            }
-        }
-        if field_set.includes(EmbyField::Path) {
-            object.insert(
-                "Path".to_owned(),
-                Value::String(emby_safe_path(item, default_source)),
-            );
-        }
-        if field_set.includes(EmbyField::CanDownload) {
-            object.insert(
-                "CanDownload".to_owned(),
-                Value::Bool(can_download && !is_folder),
-            );
-        }
-        if field_set.includes(EmbyField::CanDelete) {
-            object.insert("CanDelete".to_owned(), Value::Bool(can_delete));
-        }
-        if field_set.includes(EmbyField::Overview) {
-            emby_insert_optional(
-                &mut object,
-                "Overview",
-                item.overview.clone().map(Value::String),
-            );
-        }
-        if field_set.includes(EmbyField::PremiereDate)
-            || (item.item_type == "EPISODE" && field_set.includes(EmbyField::MediaSources))
-        {
-            emby_insert_optional(
-                &mut object,
-                "PremiereDate",
-                emby_datetime(item.premiere_date.as_deref()),
-            );
-        }
-        if field_set.includes(EmbyField::ProviderIds) {
-            object.insert(
-                "ProviderIds".to_owned(),
-                json!(emby_provider_ids(&item.provider_ids)),
-            );
-        }
-        if field_set.includes(EmbyField::People) {
-            // Catalog pages do not load the potentially large people snapshot;
-            // preserve Emby's non-null collection contract for clients that
-            // map this field eagerly. Full item details add the populated list.
-            object.insert("People".to_owned(), Value::Array(Vec::new()));
-        }
-        if field_set.includes(EmbyField::Genres) {
-            object.insert("Genres".to_owned(), Value::Array(Vec::new()));
-            object.insert("GenreItems".to_owned(), Value::Array(Vec::new()));
-        } else if field_set.includes(EmbyField::GenreItems) {
-            object.insert("GenreItems".to_owned(), Value::Array(Vec::new()));
-        }
-        if field_set.includes(EmbyField::ProductionYear) {
-            emby_insert_optional(
-                &mut object,
-                "ProductionYear",
-                item.production_year.map(Value::from),
-            );
-        }
-        if field_set.includes(EmbyField::CommunityRating) {
-            emby_insert_optional(&mut object, "CommunityRating", item.rating.map(Value::from));
-        }
-        if field_set.includes(EmbyField::RunTimeTicks) {
-            emby_insert_optional(&mut object, "RunTimeTicks", runtime_ticks.map(Value::from));
-        }
-        if field_set.includes(EmbyField::ChildCount) {
-            emby_insert_optional(&mut object, "ChildCount", child_count.map(Value::from));
-        }
-        if field_set.includes(EmbyField::RecursiveItemCount) {
-            emby_insert_optional(
-                &mut object,
-                "RecursiveItemCount",
-                recursive_item_count.map(Value::from),
-            );
-        }
-        if field_set.includes(EmbyField::Container) || field_set.includes(EmbyField::MediaSources) {
-            emby_insert_optional(
-                &mut object,
-                "Container",
-                default_source
-                    .and_then(|source| source.container.as_deref())
-                    .map(|value| Value::String(emby_container_name(value).to_owned())),
-            );
-        }
-        if field_set.includes(EmbyField::Size) {
-            emby_insert_optional(
-                &mut object,
-                "Size",
-                default_source
-                    .and_then(|source| source.size)
-                    .map(Value::from),
-            );
-        }
-        if field_set.includes(EmbyField::Bitrate) || field_set.includes(EmbyField::MediaSources) {
-            emby_insert_optional(
-                &mut object,
-                "Bitrate",
-                default_source
-                    .and_then(|source| source.bitrate)
-                    .map(Value::from),
-            );
-        }
-        if item.item_type == "EPISODE" {
-            emby_insert_optional(
-                &mut object,
-                "ParentLogoImageTag",
-                tags.series_logo.map(|tag| Value::String(tag.to_owned())),
-            );
-            emby_insert_optional(
-                &mut object,
-                "ParentThumbImageTag",
-                tags.series_thumb.map(|tag| Value::String(tag.to_owned())),
-            );
-            emby_insert_optional(
-                &mut object,
-                "ParentThumbItemId",
-                series_id.map(Value::String),
-            );
-        }
-        if field_set.includes(EmbyField::PrimaryImageAspectRatio) {
-            emby_insert_optional(
-                &mut object,
-                "PrimaryImageAspectRatio",
-                primary_image_aspect_ratio.map(Value::from),
-            );
-        }
-    }
-    let mut value = Value::Object(object);
-    let include_media_streams = !is_folder
-        && (field_set.is_all()
-            || field_set.includes(EmbyField::MediaStreams)
-            || field_set.includes(EmbyField::MediaSources));
-    if !is_folder
-        && field_set.includes(EmbyField::MediaSources)
-        && let Value::Object(object) = &mut value
-    {
-        let include_chapters = field_set.includes(EmbyField::Chapters);
-        object.insert(
-            "MediaSources".to_owned(),
-            Value::Array(
-                item.media_sources
-                    .iter()
-                    .map(|source| {
-                        let mut value = emby_media_source_json_for_item_with_chapters(
-                            item,
-                            source,
-                            include_media_streams,
-                            false,
-                            include_chapters,
-                            chapters_by_source,
-                        );
-                        if let Value::Object(object) = &mut value {
-                            object.insert(
-                                "RunTimeTicks".to_owned(),
-                                emby_source_runtime_ticks(item, source)
-                                    .map(Value::from)
-                                    .unwrap_or(Value::Null),
-                            );
-                        }
-                        value
-                    })
-                    .collect(),
-            ),
-        );
-    }
-    if !is_folder
-        && include_top_level_media_streams
-        && let Value::Object(object) = &mut value
-    {
-        object.insert(
-            "MediaStreams".to_owned(),
-            Value::Array(
-                default_source
-                    .map(|source| {
-                        source
-                            .streams
-                            .iter()
-                            .map(|stream| emby_media_source_stream_json(&item.id, source, stream))
-                            .collect()
-                    })
-                    .unwrap_or_default(),
-            ),
-        );
-    }
-    if !is_folder
-        && field_set.includes(EmbyField::Chapters)
-        && let Value::Object(object) = &mut value
-    {
-        object.insert(
-            "Chapters".to_owned(),
-            Value::Array(
-                default_source
-                    .map(|source| emby_source_chapters_json(source, chapters_by_source))
-                    .unwrap_or_default(),
-            ),
-        );
-    }
-    apply_emby_nfo_details_with_field_set(&mut value, item, nfo, field_set);
-    value
-}
-
-fn apply_emby_nfo_details_with_field_set(
-    value: &mut Value,
-    item: &CatalogItem,
-    nfo: Option<&LocalNfoDetails>,
-    field_set: EmbyFieldSet,
-) {
-    let Some(nfo) = nfo else {
-        return;
-    };
-    let Some(object) = value.as_object_mut() else {
-        return;
-    };
-
-    if field_set.includes(EmbyField::CommunityRating)
-        && let Some(rating) = nfo.rating
-    {
-        object.insert("CommunityRating".to_owned(), json!(rating));
-    }
-    if field_set.includes(EmbyField::PremiereDate)
-        && let Some(date) = nfo
-            .premiered
-            .as_deref()
-            .or(nfo.release_date.as_deref())
-            .or(nfo.aired.as_deref())
-            .or(item.premiere_date.as_deref())
-    {
-        object.insert(
-            "PremiereDate".to_owned(),
-            emby_datetime(Some(date)).unwrap_or(Value::Null),
-        );
-    }
-    if field_set.includes(EmbyField::EndDate)
-        && let Some(date) = nfo.last_air_date.as_deref()
-    {
-        object.insert(
-            "EndDate".to_owned(),
-            emby_datetime(Some(date)).unwrap_or(Value::Null),
-        );
-    }
-    if field_set.includes(EmbyField::RunTimeTicks)
-        && let Some(runtime) = nfo.runtime
-        && let Some(runtime_ticks) = i64::from(runtime)
-            .checked_mul(60)
-            .and_then(|value| value.checked_mul(10_000_000))
-    {
-        object.insert("RunTimeTicks".to_owned(), json!(runtime_ticks));
-    }
-    if field_set.includes(EmbyField::OriginalLanguage)
-        && let Some(language) = nfo.original_language.as_deref()
-    {
-        object.insert("OriginalLanguage".to_owned(), json!(language));
-    }
-    if field_set.includes(EmbyField::Status)
-        && let Some(status) = nfo.status.as_deref()
-    {
-        object.insert("Status".to_owned(), json!(status));
-    }
-    if field_set.includes(EmbyField::OfficialRating)
-        && let Some(certification) = nfo.certification.as_deref()
-    {
-        object.insert("OfficialRating".to_owned(), json!(certification));
-    }
-    if field_set.includes(EmbyField::ProviderIds) {
-        let mut provider_ids = item.provider_ids.clone();
-        provider_ids.extend(nfo.provider_ids.clone());
-        object.insert(
-            "ProviderIds".to_owned(),
-            json!(emby_provider_ids(&provider_ids)),
-        );
-    }
-    if field_set.includes(EmbyField::Taglines)
-        && !nfo.tagline.as_deref().unwrap_or_default().is_empty()
-    {
-        object.insert("Taglines".to_owned(), json!([nfo.tagline]));
-    }
-    if field_set.includes(EmbyField::Genres) && !nfo.genres.is_empty() {
-        object.insert("Genres".to_owned(), json!(nfo.genres));
-    }
-    if field_set.includes(EmbyField::GenreItems) && !nfo.genres.is_empty() {
-        object.insert(
-            "GenreItems".to_owned(),
-            json!(
-                nfo.genres
-                    .iter()
-                    .map(|name| {
-                        json!({
-                            "Name": name,
-                            "Id": emby_stable_named_id("genre", name),
-                        })
-                    })
-                    .collect::<Vec<_>>()
-            ),
-        );
-    }
-    if field_set.includes(EmbyField::Studios) && !nfo.studios.is_empty() {
-        object.insert(
-            "Studios".to_owned(),
-            json!(
-                nfo.studios
-                    .iter()
-                    .map(|name| {
-                        json!({
-                            "Name": name,
-                            "Id": emby_stable_named_id("studio", name),
-                        })
-                    })
-                    .collect::<Vec<_>>()
-            ),
-        );
-    }
-    if field_set.includes(EmbyField::RemoteTrailers) && !nfo.trailers.is_empty() {
-        let trailers = nfo
-            .trailers
-            .iter()
-            .enumerate()
-            .map(|(index, url)| json!({ "Url": url, "Name": format!("Trailer {}", index + 1) }))
-            .collect::<Vec<_>>();
-        object.insert("RemoteTrailers".to_owned(), json!(trailers));
-    }
-    if (field_set.includes(EmbyField::ExternalUrls) || field_set.includes(EmbyField::HomePageUrl))
-        && let Some(website) = nfo.website.as_deref()
-    {
-        object.insert(
-            "ExternalUrls".to_owned(),
-            json!([{ "Name": "Website", "Url": website }]),
-        );
-    }
-}
-
-pub(in super::super) fn emby_insert_optional(
-    object: &mut serde_json::Map<String, Value>,
-    key: &str,
-    value: Option<Value>,
-) {
-    if let Some(value) = value {
-        object.insert(key.to_owned(), value);
-    }
+    serde_json::to_value(EmbyCatalogItemView::new(
+        item, server_id, user_state, options,
+    ))
+    .unwrap_or(Value::Null)
 }
 
 /// Lowercase hex encoder using a single pre-sized allocation instead of
@@ -1006,21 +1125,21 @@ pub(in super::super) fn emby_timestamp(unix_seconds: i64) -> Option<String> {
 
 /// Emby exposes a display filename on every item DTO. Lux does not store source
 /// file names, so derive a stable, harmless label from the title and container.
-pub(in super::super) fn emby_file_name(
-    item: &CatalogItem,
+fn emby_file_name_cow<'a>(
+    item: &'a CatalogItem,
     default_source: Option<&CatalogSource>,
-) -> Option<String> {
+) -> Cow<'a, str> {
     if matches!(
         item.item_type.as_str(),
         "SERIES" | "SEASON" | "BOX_SET" | "FOLDER"
     ) {
-        return Some(item.title.clone());
+        return Cow::Borrowed(item.title.as_str());
     }
     let container = default_source
         .and_then(|source| source.container.as_deref())
         .filter(|value| !value.is_empty())
         .unwrap_or("strm");
-    Some(format!("{}.{}", item.title, container))
+    Cow::Owned(format!("{}.{}", item.title, container))
 }
 
 /// Emby clients use `mkv` for Matroska media, while ffprobe reports the
@@ -1104,20 +1223,20 @@ fn emby_safe_media_source_file_name(raw: &str) -> Option<&str> {
         .filter(|value| !value.is_empty() && !matches!(*value, "." | ".."))
 }
 
-fn emby_synthetic_media_source_path(
+fn emby_synthetic_media_source_path<'a>(
     scope_id: &str,
-    source: &CatalogSource,
+    source: &'a CatalogSource,
     preferred_fallback_label: Option<&str>,
-) -> Option<String> {
+) -> Option<Cow<'a, str>> {
     if source.source_kind != "LOCAL_FILE" {
-        return source.external_url.clone();
+        return source.external_url.as_deref().map(Cow::Borrowed);
     }
     if let Some(file_name) = source
         .file_name
         .as_deref()
         .and_then(emby_safe_media_source_file_name)
     {
-        return Some(format!("/media/{scope_id}/{file_name}"));
+        return Some(Cow::Owned(format!("/media/{scope_id}/{file_name}")));
     }
     let label = preferred_fallback_label
         .and_then(emby_safe_media_source_file_name)
@@ -1136,10 +1255,17 @@ fn emby_synthetic_media_source_path(
             .get(label.len().saturating_sub(suffix.len())..)
             .is_some_and(|tail| tail.eq_ignore_ascii_case(&suffix));
         if !already_suffixed {
-            return Some(format!("/media/{scope_id}/{label}.{container}"));
+            return Some(Cow::Owned(format!("/media/{scope_id}/{label}.{container}")));
         }
     }
-    Some(format!("/media/{scope_id}/{label}"))
+    Some(Cow::Owned(format!("/media/{scope_id}/{label}")))
+}
+
+fn emby_safe_media_source_path_cow<'a>(
+    item: &CatalogItem,
+    source: &'a CatalogSource,
+) -> Option<Cow<'a, str>> {
+    emby_synthetic_media_source_path(&item.library_id, source, Some(item.title.as_str()))
 }
 
 /// Builds the Emby `MediaSourceInfo.Path` value for an item's media source.
@@ -1150,11 +1276,12 @@ fn emby_synthetic_media_source_path(
 /// Filmly) to fail while deserializing episode and playback payloads. Reuse the
 /// synthetic `/media/{library_id}/...` shape so host filesystem paths stay
 /// hidden and unprobed local files never receive a misleading `.strm` suffix.
+#[cfg(test)]
 pub(in super::super) fn emby_safe_media_source_path(
     item: &CatalogItem,
     source: &CatalogSource,
 ) -> Option<String> {
-    emby_synthetic_media_source_path(&item.library_id, source, Some(item.title.as_str()))
+    emby_safe_media_source_path_cow(item, source).map(Cow::into_owned)
 }
 
 /// Reads a video stream dimension (Width or Height) from the default source's
@@ -1213,17 +1340,16 @@ pub(in super::super) async fn emby_primary_image_aspect_ratio(
     Some(f64::from(width) / f64::from(height))
 }
 
-pub(in super::super) fn emby_datetime(value: Option<&str>) -> Option<Value> {
+fn emby_datetime_str(value: Option<&str>) -> Option<Cow<'_, str>> {
     let value = value?.trim();
     if value.is_empty() {
         return None;
     }
-    let value = if value.contains('T') {
-        value.to_owned()
+    if value.contains('T') {
+        Some(Cow::Borrowed(value))
     } else {
-        format!("{value}T00:00:00.0000000Z")
-    };
-    Some(json!(value))
+        Some(Cow::Owned(format!("{value}T00:00:00.0000000Z")))
+    }
 }
 
 pub(in super::super) fn emby_provider_ids(
@@ -1292,6 +1418,185 @@ pub(in super::super) fn emby_source_runtime_ticks(
         .or_else(|| emby_item_runtime_ticks(item))
 }
 
+struct EmbyMediaSourceStreamsSeq<'a> {
+    item_id: &'a str,
+    source: &'a CatalogSource,
+}
+
+impl Serialize for EmbyMediaSourceStreamsSeq<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut seq = serializer.serialize_seq(Some(self.source.streams.len()))?;
+        for stream in &self.source.streams {
+            seq.serialize_element(&EmbyMediaSourceStreamView::new(
+                self.item_id,
+                self.source,
+                stream,
+            ))?;
+        }
+        seq.end()
+    }
+}
+
+pub(super) struct EmbyMediaSourceView<'a> {
+    item_id: &'a str,
+    public_item_id: Option<&'a str>,
+    source: &'a CatalogSource,
+    media_source_path: Option<Cow<'a, str>>,
+    runtime_ticks: Option<i64>,
+    include_media_streams: bool,
+    strm_resolver_available: bool,
+    include_chapters: bool,
+    chapters_by_source: Option<&'a HashMap<String, Vec<crate::storage::StoredMediaChapter>>>,
+}
+
+#[cfg(test)]
+impl<'a> EmbyMediaSourceView<'a> {
+    pub(super) fn for_resolver_test(
+        item_id: &'a str,
+        source: &'a CatalogSource,
+        include_media_streams: bool,
+        strm_resolver_available: bool,
+        include_chapters: bool,
+    ) -> Self {
+        let public_item_id = emby_public_id(item_id);
+        let media_source_path = emby_synthetic_media_source_path(&public_item_id, source, None);
+        Self {
+            item_id,
+            public_item_id: None,
+            source,
+            media_source_path,
+            runtime_ticks: source.duration_ticks,
+            include_media_streams,
+            strm_resolver_available,
+            include_chapters,
+            chapters_by_source: None,
+        }
+    }
+}
+
+impl Serialize for EmbyMediaSourceView<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let source = self.source;
+        let public_item_id = match self.public_item_id {
+            Some(id) => Cow::Borrowed(id),
+            None => Cow::Owned(emby_public_id(self.item_id)),
+        };
+        let strm_target_kind = (source.source_kind == "STRM_URL").then(|| {
+            source
+                .external_url
+                .as_deref()
+                .map(classify_strm_target)
+                .map_or(StrmTargetKind::Empty, |target| target.kind)
+        });
+        // External Emby proxies consume the raw Path for both URL and path STRM
+        // targets. Keep their wire representation identical while preserving the
+        // URL resolver as Lux's direct-play fallback when no proxy takes over.
+        let is_proxy_compatible_strm_target = emby_source_needs_proxy_identity(source);
+        let is_resolver_target = self.strm_resolver_available
+            && matches!(
+                strm_target_kind,
+                Some(StrmTargetKind::Smb | StrmTargetKind::Ftp)
+            );
+        let direct_stream_url = if source.source_kind == "LOCAL_FILE"
+            || is_proxy_compatible_strm_target
+            || is_resolver_target
+        {
+            Some(emby_media_source_stream_url(self.item_id, source))
+        } else {
+            None
+        };
+        let is_remote_playback =
+            is_resolver_target || matches!(strm_target_kind, Some(StrmTargetKind::Url));
+        let is_playable = source.source_kind == "LOCAL_FILE"
+            || is_proxy_compatible_strm_target
+            || is_remote_playback;
+        let default_audio_stream_index = source
+            .streams
+            .iter()
+            .find(|stream| stream.stream_type == "AUDIO" && stream.is_default)
+            .or_else(|| {
+                source
+                    .streams
+                    .iter()
+                    .find(|stream| stream.stream_type == "AUDIO")
+            })
+            .map(|stream| stream.index)
+            .unwrap_or(-1);
+        let media_source_name = emby_media_source_display_name(source);
+        let container = source
+            .container
+            .as_deref()
+            .map(emby_playback_container_name);
+
+        let mut map = serializer.serialize_map(None)?;
+        map.serialize_entry(
+            "Id",
+            &emby_public_source_id(&source.id, &source.source_kind),
+        )?;
+        map.serialize_entry("ItemId", public_item_id.as_ref())?;
+        map.serialize_entry("Name", media_source_name)?;
+        map.serialize_entry("Edition", &source.edition_name)?;
+        map.serialize_entry("Quality", &source.quality_label)?;
+        map.serialize_entry("VideoType", &source.quality_label)?;
+        map.serialize_entry("Container", &container)?;
+        map.serialize_entry("Size", &source.size)?;
+        map.serialize_entry("Bitrate", &source.bitrate)?;
+        map.serialize_entry("RunTimeTicks", &self.runtime_ticks)?;
+        map.serialize_entry("Path", &self.media_source_path.as_deref())?;
+        map.serialize_entry("IsDefault", &source.is_default)?;
+        map.serialize_entry("Protocol", if is_remote_playback { "Http" } else { "File" })?;
+        map.serialize_entry("Type", "Default")?;
+        map.serialize_entry("IsRemote", &is_remote_playback)?;
+        map.serialize_entry("SupportsDirectPlay", &is_playable)?;
+        map.serialize_entry("SupportsDirectStream", &is_playable)?;
+        map.serialize_entry(
+            "SupportsProbing",
+            &(!source.probe_status.eq_ignore_ascii_case("FAILED")),
+        )?;
+        // Emby advertises transcoding capability for external URL/path STRM
+        // sources even when the external playback proxy owns the actual
+        // fallback. Lux still does not create a local HLS session for these
+        // sources; the capability bit keeps the external Emby contract
+        // compatible with the upstream response.
+        map.serialize_entry("SupportsTranscoding", &is_proxy_compatible_strm_target)?;
+        map.serialize_entry("DirectStreamUrl", &direct_stream_url)?;
+        // Android clients deserialize this compatibility field as a number,
+        // even while a source is waiting for media probing and has no audio
+        // stream yet. Keep the wire type numeric without selecting a video
+        // stream as audio.
+        map.serialize_entry("DefaultAudioStreamIndex", &default_audio_stream_index)?;
+        map.serialize_entry("Formats", EMPTY_STR_SLICE)?;
+        map.serialize_entry("HasMixedProtocols", &false)?;
+        map.serialize_entry("IsInfiniteStream", &false)?;
+        map.serialize_entry("ReadAtNativeFramerate", &false)?;
+        map.serialize_entry("RequiredHttpHeaders", &EmptyObject)?;
+        map.serialize_entry("RequiresClosing", &false)?;
+        map.serialize_entry("RequiresOpening", &false)?;
+        map.serialize_entry("RequiresLooping", &false)?;
+        // Some Android clients use an independent media request stack and
+        // drop the Emby auth headers sent to PlaybackInfo. This standard Emby
+        // flag tells them to append the current API key to the direct URL,
+        // while keeping the long-lived token out of the response URL itself.
+        map.serialize_entry("AddApiKeyToDirectStreamUrl", &true)?;
+        if self.include_chapters {
+            map.serialize_entry(
+                "Chapters",
+                &EmbySourceChaptersView::from_source(source, self.chapters_by_source),
+            )?;
+        }
+        if self.include_media_streams {
+            map.serialize_entry(
+                "MediaStreams",
+                &EmbyMediaSourceStreamsSeq {
+                    item_id: self.item_id,
+                    source,
+                },
+            )?;
+        }
+        map.end()
+    }
+}
+
 pub(in super::super) fn emby_media_source_json_for_item(
     item: &CatalogItem,
     source: &crate::application::catalog::CatalogSource,
@@ -1299,25 +1604,7 @@ pub(in super::super) fn emby_media_source_json_for_item(
     strm_resolver_available: bool,
     include_chapters: bool,
 ) -> Value {
-    emby_media_source_json_for_item_with_chapters(
-        item,
-        source,
-        include_media_streams,
-        strm_resolver_available,
-        include_chapters,
-        None,
-    )
-}
-
-fn emby_media_source_json_for_item_with_chapters(
-    item: &CatalogItem,
-    source: &crate::application::catalog::CatalogSource,
-    include_media_streams: bool,
-    strm_resolver_available: bool,
-    include_chapters: bool,
-    chapters_by_source: Option<&HashMap<String, Vec<crate::storage::StoredMediaChapter>>>,
-) -> Value {
-    let media_source_path = emby_safe_media_source_path(item, source);
+    let media_source_path = emby_safe_media_source_path_cow(item, source);
     emby_media_source_json_with_path(
         &item.id,
         source,
@@ -1325,7 +1612,7 @@ fn emby_media_source_json_for_item_with_chapters(
         include_media_streams,
         strm_resolver_available,
         include_chapters,
-        chapters_by_source,
+        None,
     )
 }
 
@@ -1353,121 +1640,24 @@ pub(in super::super) fn emby_media_source_json_with_resolver_and_chapters(
 fn emby_media_source_json_with_path(
     item_id: &str,
     source: &crate::application::catalog::CatalogSource,
-    media_source_path: Option<String>,
+    media_source_path: Option<Cow<'_, str>>,
     include_media_streams: bool,
     strm_resolver_available: bool,
     include_chapters: bool,
     chapters_by_source: Option<&HashMap<String, Vec<crate::storage::StoredMediaChapter>>>,
 ) -> Value {
-    let public_item_id = emby_public_id(item_id);
-    let strm_target_kind = (source.source_kind == "STRM_URL").then(|| {
-        source
-            .external_url
-            .as_deref()
-            .map(classify_strm_target)
-            .map_or(StrmTargetKind::Empty, |target| target.kind)
-    });
-    // External Emby proxies consume the raw Path for both URL and path STRM
-    // targets. Keep their wire representation identical while preserving the
-    // URL resolver as Lux's direct-play fallback when no proxy takes over.
-    let is_proxy_compatible_strm_target = emby_source_needs_proxy_identity(source);
-    let is_resolver_target = strm_resolver_available
-        && matches!(
-            strm_target_kind,
-            Some(StrmTargetKind::Smb | StrmTargetKind::Ftp)
-        );
-    let direct_stream_url = if source.source_kind == "LOCAL_FILE"
-        || is_proxy_compatible_strm_target
-        || is_resolver_target
-    {
-        Some(emby_media_source_stream_url(item_id, source))
-    } else {
-        None
-    };
-    let is_remote_playback =
-        is_resolver_target || matches!(strm_target_kind, Some(StrmTargetKind::Url));
-    let is_playable =
-        source.source_kind == "LOCAL_FILE" || is_proxy_compatible_strm_target || is_remote_playback;
-    let default_audio_stream_index = source
-        .streams
-        .iter()
-        .find(|stream| stream.stream_type == "AUDIO" && stream.is_default)
-        .or_else(|| {
-            source
-                .streams
-                .iter()
-                .find(|stream| stream.stream_type == "AUDIO")
-        })
-        .map(|stream| stream.index)
-        .unwrap_or(-1);
-    let media_source_name = emby_media_source_display_name(source);
-    let mut value = json!({
-        "Id": emby_public_source_id(&source.id, &source.source_kind),
-        "ItemId": public_item_id,
-        "Name": media_source_name,
-        "Edition": source.edition_name,
-        "Quality": source.quality_label,
-        "VideoType": source.quality_label,
-        "Container": source
-            .container
-            .as_deref()
-            .map(emby_playback_container_name),
-        "Size": source.size,
-        "Bitrate": source.bitrate,
-        "RunTimeTicks": source.duration_ticks,
-        "Path": media_source_path,
-        "IsDefault": source.is_default,
-        "Protocol": if is_remote_playback { "Http" } else { "File" },
-        "Type": "Default",
-        "IsRemote": is_remote_playback,
-        "SupportsDirectPlay": is_playable,
-        "SupportsDirectStream": is_playable,
-        "SupportsProbing": !source.probe_status.eq_ignore_ascii_case("FAILED"),
-        // Emby advertises transcoding capability for external URL/path STRM
-        // sources even when the external playback proxy owns the actual
-        // fallback. Lux still does not create a local HLS session for these
-        // sources; the capability bit keeps the external Emby contract
-        // compatible with the upstream response.
-        "SupportsTranscoding": is_proxy_compatible_strm_target,
-        "DirectStreamUrl": direct_stream_url,
-        // Android clients deserialize this compatibility field as a number,
-        // even while a source is waiting for media probing and has no audio
-        // stream yet. Keep the wire type numeric without selecting a video
-        // stream as audio.
-        "DefaultAudioStreamIndex": default_audio_stream_index,
-        "Formats": [],
-        "HasMixedProtocols": false,
-        "IsInfiniteStream": false,
-        "ReadAtNativeFramerate": false,
-        "RequiredHttpHeaders": {},
-        "RequiresClosing": false,
-        "RequiresOpening": false,
-        "RequiresLooping": false,
-        // Some Android clients use an independent media request stack and
-        // drop the Emby auth headers sent to PlaybackInfo. This standard Emby
-        // flag tells them to append the current API key to the direct URL,
-        // while keeping the long-lived token out of the response URL itself.
-        "AddApiKeyToDirectStreamUrl": true,
-    });
-    if include_chapters && let Value::Object(object) = &mut value {
-        object.insert(
-            "Chapters".to_owned(),
-            Value::Array(emby_source_chapters_json(source, chapters_by_source)),
-        );
-    }
-    if include_media_streams && let Value::Object(object) = &mut value {
-        object.insert(
-            "MediaStreams".to_owned(),
-            Value::Array(
-                source
-                    .streams
-                    .iter()
-                    .map(|stream| emby_media_source_stream_json(item_id, source, stream))
-                    .collect(),
-            ),
-        );
-    }
-    value
+    serde_json::to_value(EmbyMediaSourceView {
+        item_id,
+        public_item_id: None,
+        source,
+        media_source_path,
+        runtime_ticks: source.duration_ticks,
+        include_media_streams,
+        strm_resolver_available,
+        include_chapters,
+        chapters_by_source,
+    })
+    .unwrap_or(Value::Null)
 }
 
 pub(in super::super) fn emby_source_needs_strm_resolver(
@@ -1606,64 +1796,86 @@ pub(in super::super) fn emby_signed_direct_stream_url_parts(
     Some(url)
 }
 
-fn emby_chapter_parts_json(
+struct EmbyChapterView<'a> {
     start_position_ticks: i64,
-    name: Option<&str>,
-    marker_type: &str,
+    name: Option<&'a str>,
+    marker_type: &'a str,
     chapter_index: i64,
-) -> Value {
-    let mut value = json!({
-        "StartPositionTicks": start_position_ticks,
-        "MarkerType": match marker_type {
-            "INTRO_START" => "IntroStart",
-            "INTRO_END" => "IntroEnd",
-            "CREDITS_START" => "CreditsStart",
-            _ => "Chapter",
-        },
-        "ChapterIndex": chapter_index,
-    });
-    if let Some(name) = name.filter(|name| !name.is_empty())
-        && let Value::Object(object) = &mut value
-    {
-        object.insert("Name".to_owned(), json!(name));
-    }
-    value
 }
 
-fn emby_source_chapters_json(
-    source: &crate::application::catalog::CatalogSource,
-    chapters_by_source: Option<&HashMap<String, Vec<crate::storage::StoredMediaChapter>>>,
-) -> Vec<Value> {
-    match chapters_by_source {
-        Some(by_source) => by_source
-            .get(&source.id)
-            .map(|chapters| {
-                chapters
-                    .iter()
-                    .map(|chapter| {
-                        emby_chapter_parts_json(
-                            chapter.start_position_ticks,
-                            chapter.name.as_deref(),
-                            &chapter.marker_type,
-                            chapter.chapter_index,
-                        )
-                    })
-                    .collect()
-            })
-            .unwrap_or_default(),
-        None => source.chapters.iter().map(emby_chapter_json).collect(),
+impl Serialize for EmbyChapterView<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let name = self.name.filter(|name| !name.is_empty());
+        let mut map = serializer.serialize_map(Some(3 + usize::from(name.is_some())))?;
+        map.serialize_entry("StartPositionTicks", &self.start_position_ticks)?;
+        map.serialize_entry(
+            "MarkerType",
+            match self.marker_type {
+                "INTRO_START" => "IntroStart",
+                "INTRO_END" => "IntroEnd",
+                "CREDITS_START" => "CreditsStart",
+                _ => "Chapter",
+            },
+        )?;
+        map.serialize_entry("ChapterIndex", &self.chapter_index)?;
+        if let Some(name) = name {
+            map.serialize_entry("Name", name)?;
+        }
+        map.end()
     }
 }
 
-pub(in super::super) fn emby_chapter_json(
-    chapter: &crate::application::catalog::CatalogChapter,
-) -> Value {
-    emby_chapter_parts_json(
-        chapter.start_position_ticks,
-        chapter.name.as_deref(),
-        &chapter.marker_type,
-        chapter.chapter_index,
-    )
+enum EmbySourceChaptersView<'a> {
+    Stored(&'a [crate::storage::StoredMediaChapter]),
+    Catalog(&'a [crate::application::catalog::CatalogChapter]),
+    Empty,
+}
+
+impl<'a> EmbySourceChaptersView<'a> {
+    fn from_source(
+        source: &'a crate::application::catalog::CatalogSource,
+        chapters_by_source: Option<&'a HashMap<String, Vec<crate::storage::StoredMediaChapter>>>,
+    ) -> Self {
+        match chapters_by_source {
+            Some(by_source) => match by_source.get(&source.id) {
+                Some(chapters) => Self::Stored(chapters.as_slice()),
+                None => Self::Empty,
+            },
+            None => Self::Catalog(source.chapters.as_slice()),
+        }
+    }
+}
+
+impl Serialize for EmbySourceChaptersView<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::Stored(chapters) => {
+                let mut seq = serializer.serialize_seq(Some(chapters.len()))?;
+                for chapter in *chapters {
+                    seq.serialize_element(&EmbyChapterView {
+                        start_position_ticks: chapter.start_position_ticks,
+                        name: chapter.name.as_deref(),
+                        marker_type: &chapter.marker_type,
+                        chapter_index: chapter.chapter_index,
+                    })?;
+                }
+                seq.end()
+            }
+            Self::Catalog(chapters) => {
+                let mut seq = serializer.serialize_seq(Some(chapters.len()))?;
+                for chapter in *chapters {
+                    seq.serialize_element(&EmbyChapterView {
+                        start_position_ticks: chapter.start_position_ticks,
+                        name: chapter.name.as_deref(),
+                        marker_type: &chapter.marker_type,
+                        chapter_index: chapter.chapter_index,
+                    })?;
+                }
+                seq.end()
+            }
+            Self::Empty => serializer.serialize_seq(Some(0))?.end(),
+        }
+    }
 }
 
 pub(in super::super) fn is_http_strm_target(value: &str) -> bool {

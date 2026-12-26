@@ -1,3 +1,5 @@
+use serde::ser::SerializeMap;
+
 use super::*;
 
 pub(in super::super) async fn emby_item(
@@ -186,12 +188,15 @@ pub(in super::super) async fn emby_update_item(
         Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
     }
     match people.find_person(&library_ids, "Actor", &item_id).await {
-        Ok(Some(person)) => Json(emby_person_json_with_fields(
-            person,
-            &state.server_id,
-            emby_detail_fields(query.fields.as_deref()).as_deref(),
-        ))
-        .into_response(),
+        Ok(Some(person)) => {
+            let fields = emby_detail_fields(query.fields.as_deref());
+            Json(EmbyPersonView::person(
+                &person,
+                &state.server_id,
+                EmbyFieldSet::parse(fields.as_deref()),
+            ))
+            .into_response()
+        }
         Ok(None) | Err(PeopleError::InvalidComponent(_)) => StatusCode::NOT_FOUND.into_response(),
         Err(_) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
     }
@@ -635,7 +640,7 @@ pub(in super::super) async fn emby_item_response(
                 Ok(result) => result,
                 Err(status) => return status.into_response(),
             };
-            let mut item_json = emby_catalog_item_json_with_state_and_aspect_ratio(
+            let item_view = EmbyCatalogItemView::new(
                 &item,
                 &state.server_id,
                 None,
@@ -650,13 +655,9 @@ pub(in super::super) async fn emby_item_response(
                     image_tags: None,
                     chapters_by_source: None,
                 },
-            );
-            emby_apply_strm_item_paths(
-                item_slice,
-                &strm_paths,
-                std::slice::from_mut(&mut item_json),
-            );
-            Json(item_json).into_response()
+            )
+            .with_strm_path(strm_paths.get(&item.id).map(String::as_str));
+            Json(item_view).into_response()
         }
         Some(item) => {
             let database = state.database();
@@ -730,7 +731,7 @@ pub(in super::super) async fn emby_item_response(
                 Ok(result) => result,
                 Err(status) => return status.into_response(),
             };
-            let mut item_json = emby_catalog_item_json_with_state_and_aspect_ratio(
+            let item_view = EmbyCatalogItemView::new(
                 &item,
                 &state.server_id,
                 user_state.as_ref(),
@@ -747,25 +748,10 @@ pub(in super::super) async fn emby_item_response(
                         .map(|tags| EmbyItemImageTags::from_item_and_stored(&item, tags)),
                     chapters_by_source: None,
                 },
-            );
-            emby_apply_strm_item_paths(
-                item_slice,
-                &strm_paths,
-                std::slice::from_mut(&mut item_json),
-            );
-            if work_plan.read_people
-                && let Value::Object(object) = &mut item_json
-            {
-                let mut people = actors
-                    .into_iter()
-                    .map(|actor| emby_credit_person_json(actor, &state.server_id))
-                    .collect::<Vec<_>>();
-                if let Some(nfo) = nfo.as_ref() {
-                    people.extend(emby_nfo_crew_json(nfo));
-                }
-                object.insert("People".to_owned(), Value::Array(people));
-            }
-            Json(item_json).into_response()
+            )
+            .with_strm_path(strm_paths.get(&item.id).map(String::as_str))
+            .with_people(work_plan.read_people.then_some(actors.as_slice()));
+            Json(item_view).into_response()
         }
         None => {
             let access = state.access();
@@ -775,10 +761,10 @@ pub(in super::super) async fn emby_item_response(
             };
             let people = state.people();
             match people.find_person(&library_ids, "Actor", item_id).await {
-                Ok(Some(person)) => Json(emby_person_json_with_fields(
-                    person,
+                Ok(Some(person)) => Json(EmbyPersonView::person(
+                    &person,
                     &state.server_id,
-                    fields,
+                    EmbyFieldSet::parse(fields),
                 ))
                 .into_response(),
                 Ok(None) | Err(PeopleError::InvalidComponent(_)) => {
@@ -811,29 +797,29 @@ async fn emby_global_collection_item_detail(
             return StatusCode::NOT_FOUND.into_response();
         }
     };
-    let page = CatalogPage::new(vec![card.item], 1, 0, 1);
-    let mut items = match emby_catalog_items_for_user(
+    let item_slice = std::slice::from_ref(&card.item);
+    let ctx = match load_emby_catalog_batch_context(
         state,
         &principal.user_id_string(),
-        &page,
+        item_slice,
         fields,
-        can_download,
-        can_delete,
     )
     .await
     {
-        Ok(items) => items,
+        Ok(ctx) => ctx,
         Err(status) => return status.into_response(),
     };
-    let Some(item) = items.first_mut() else {
-        return StatusCode::NOT_FOUND.into_response();
+    let member_counts = [card.member_count];
+    let render = EmbyCatalogBatchRenderOptions {
+        server_id: &state.server_id,
+        can_download,
+        can_delete,
+        preferred_source_id: None,
+        group_counts: None,
+        member_counts: Some(&member_counts),
+        force_is_folder: true,
     };
-    if let Value::Object(object) = item {
-        object.insert("ChildCount".to_owned(), json!(card.member_count));
-        object.insert("RecursiveItemCount".to_owned(), json!(card.member_count));
-        object.insert("IsFolder".to_owned(), Value::Bool(true));
-    }
-    Json(item).into_response()
+    Json(ctx.item_view(&card.item, 0, &render)).into_response()
 }
 
 pub(in super::super) async fn emby_person_image(
@@ -892,25 +878,144 @@ pub(in super::super) async fn emby_person_image_response(
     .await
 }
 
-pub(in super::super) fn emby_person_json(
-    actor: crate::application::people::ActorView,
-    server_id: &str,
-) -> Value {
-    emby_person_json_with_fields(actor, server_id, None)
+struct EmbyPrimaryImageTagMapView<'a>(Option<&'a str>);
+
+impl Serialize for EmbyPrimaryImageTagMapView<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self.0 {
+            Some(tag) => {
+                let mut map = serializer.serialize_map(Some(1))?;
+                map.serialize_entry("Primary", tag)?;
+                map.end()
+            }
+            None => serializer.serialize_map(Some(0))?.end(),
+        }
+    }
 }
 
-/// A cast credit inside a media item. Emby's `BaseItemPerson.Type` is the
-/// credit type (`Actor`), not the person item type (`Person`); the standalone
-/// `/Persons` entries keep using [`emby_person_json`].
-pub(in super::super) fn emby_credit_person_json(
-    actor: crate::application::people::ActorView,
-    server_id: &str,
-) -> Value {
-    let mut value = emby_person_json(actor, server_id);
-    if let Value::Object(object) = &mut value {
-        object.insert("Type".to_owned(), json!("Actor"));
+pub(super) struct EmbyPersonView<'a> {
+    actor: &'a crate::application::people::ActorView,
+    server_id: &'a str,
+    person_type: &'static str,
+    field_set: EmbyFieldSet,
+}
+
+impl<'a> EmbyPersonView<'a> {
+    pub(super) fn person(
+        actor: &'a crate::application::people::ActorView,
+        server_id: &'a str,
+        field_set: EmbyFieldSet,
+    ) -> Self {
+        Self {
+            actor,
+            server_id,
+            person_type: "Person",
+            field_set,
+        }
     }
-    value
+
+    /// A cast credit inside a media item. Emby's `BaseItemPerson.Type` is the
+    /// credit type (`Actor`), not the person item type (`Person`); the standalone
+    /// `/Persons` entries keep using [`Self::person`].
+    pub(super) fn credit(
+        actor: &'a crate::application::people::ActorView,
+        server_id: &'a str,
+    ) -> Self {
+        Self {
+            actor,
+            server_id,
+            person_type: "Actor",
+            field_set: EmbyFieldSet::parse(None),
+        }
+    }
+}
+
+impl Serialize for EmbyPersonView<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        const EMPTY_BACKDROPS: &[&str] = &[];
+        let actor = self.actor;
+        let field_set = self.field_set;
+        let image_tag = actor
+            .image_url
+            .as_ref()
+            .map(|_| emby_person_image_tag(&actor.id));
+        let mut map = serializer.serialize_map(None)?;
+        map.serialize_entry("Name", &actor.name)?;
+        map.serialize_entry("ServerId", self.server_id)?;
+        map.serialize_entry("Id", &actor.id)?;
+        map.serialize_entry("Type", self.person_type)?;
+        map.serialize_entry(
+            "ImageTags",
+            &EmbyPrimaryImageTagMapView(image_tag.as_deref()),
+        )?;
+        map.serialize_entry("BackdropImageTags", EMPTY_BACKDROPS)?;
+        if field_set.includes(EmbyField::Role)
+            && let Some(role) = actor.character.as_deref()
+        {
+            map.serialize_entry("Role", role)?;
+        }
+        if field_set.includes(EmbyField::PrimaryImageTag)
+            && let Some(image_tag) = image_tag.as_deref()
+        {
+            map.serialize_entry("PrimaryImageTag", image_tag)?;
+        }
+        if field_set.includes(EmbyField::Overview)
+            && let Some(overview) = actor.biography.as_deref()
+        {
+            map.serialize_entry("Overview", overview)?;
+        }
+        if field_set.includes(EmbyField::BirthDate)
+            && let Some(birthday) = actor.birthday.as_deref()
+        {
+            map.serialize_entry("BirthDate", birthday)?;
+        }
+        if field_set.includes(EmbyField::DeathDate)
+            && let Some(deathday) = actor.deathday.as_deref()
+        {
+            map.serialize_entry("DeathDate", deathday)?;
+        }
+        if field_set.includes(EmbyField::KnownForDepartment)
+            && let Some(known_for_department) = actor.known_for_department.as_deref()
+        {
+            map.serialize_entry("KnownForDepartment", known_for_department)?;
+        }
+        if field_set.includes(EmbyField::PlaceOfBirth)
+            && let Some(place_of_birth) = actor.place_of_birth.as_deref()
+        {
+            map.serialize_entry("PlaceOfBirth", place_of_birth)?;
+        }
+        if field_set.includes(EmbyField::ProviderIds) {
+            map.serialize_entry("ProviderIds", &actor.provider_ids)?;
+        }
+        if field_set.includes(EmbyField::Genres) {
+            map.serialize_entry("Genres", &actor.genres)?;
+        }
+        if field_set.includes(EmbyField::Tags) {
+            map.serialize_entry("Tags", &actor.tags)?;
+        }
+        if field_set.includes(EmbyField::ProductionLocations) {
+            map.serialize_entry("ProductionLocations", &actor.production_locations)?;
+        }
+        if field_set.includes(EmbyField::PremiereDate)
+            && let Some(premiere_date) = actor.premiere_date.as_deref()
+        {
+            map.serialize_entry("PremiereDate", premiere_date)?;
+        }
+        if field_set.includes(EmbyField::ProductionYear)
+            && let Some(production_year) = actor.production_year
+        {
+            map.serialize_entry("ProductionYear", &production_year)?;
+        }
+        if field_set.includes(EmbyField::Taglines) {
+            map.serialize_entry("Taglines", &actor.taglines)?;
+        }
+        if field_set.includes(EmbyField::DateCreated)
+            && let Some(date_created) = actor.date_created.and_then(emby_timestamp)
+        {
+            map.serialize_entry("DateCreated", &date_created)?;
+        }
+        map.end()
+    }
 }
 
 pub(in super::super) fn emby_person_json_with_fields(
@@ -926,91 +1031,8 @@ pub(super) fn emby_person_json_with_field_set(
     server_id: &str,
     field_set: EmbyFieldSet,
 ) -> Value {
-    let image_tag = actor
-        .image_url
-        .as_ref()
-        .map(|_| emby_person_image_tag(&actor.id));
-    let image_tags = image_tag
-        .clone()
-        .map(|tag| json!({"Primary": tag}))
-        .unwrap_or_else(|| json!({}));
-    let mut object = serde_json::Map::from_iter([
-        ("Name".to_owned(), json!(actor.name)),
-        ("ServerId".to_owned(), json!(server_id)),
-        ("Id".to_owned(), json!(actor.id)),
-        ("Type".to_owned(), json!("Person")),
-        ("ImageTags".to_owned(), image_tags),
-        ("BackdropImageTags".to_owned(), json!([])),
-    ]);
-    if field_set.includes(EmbyField::Role)
-        && let Some(role) = actor.character
-    {
-        object.insert("Role".to_owned(), json!(role));
-    }
-    if field_set.includes(EmbyField::PrimaryImageTag)
-        && let Some(image_tag) = image_tag
-    {
-        object.insert("PrimaryImageTag".to_owned(), json!(image_tag));
-    }
-    if field_set.includes(EmbyField::Overview)
-        && let Some(overview) = actor.biography
-    {
-        object.insert("Overview".to_owned(), json!(overview));
-    }
-    if field_set.includes(EmbyField::BirthDate)
-        && let Some(birthday) = actor.birthday
-    {
-        object.insert("BirthDate".to_owned(), json!(birthday));
-    }
-    if field_set.includes(EmbyField::DeathDate)
-        && let Some(deathday) = actor.deathday
-    {
-        object.insert("DeathDate".to_owned(), json!(deathday));
-    }
-    if field_set.includes(EmbyField::KnownForDepartment)
-        && let Some(known_for_department) = actor.known_for_department
-    {
-        object.insert("KnownForDepartment".to_owned(), json!(known_for_department));
-    }
-    if field_set.includes(EmbyField::PlaceOfBirth)
-        && let Some(place_of_birth) = actor.place_of_birth
-    {
-        object.insert("PlaceOfBirth".to_owned(), json!(place_of_birth));
-    }
-    if field_set.includes(EmbyField::ProviderIds) {
-        object.insert("ProviderIds".to_owned(), json!(actor.provider_ids));
-    }
-    if field_set.includes(EmbyField::Genres) {
-        object.insert("Genres".to_owned(), json!(actor.genres));
-    }
-    if field_set.includes(EmbyField::Tags) {
-        object.insert("Tags".to_owned(), json!(actor.tags));
-    }
-    if field_set.includes(EmbyField::ProductionLocations) {
-        object.insert(
-            "ProductionLocations".to_owned(),
-            json!(actor.production_locations),
-        );
-    }
-    if field_set.includes(EmbyField::PremiereDate)
-        && let Some(premiere_date) = actor.premiere_date
-    {
-        object.insert("PremiereDate".to_owned(), json!(premiere_date));
-    }
-    if field_set.includes(EmbyField::ProductionYear)
-        && let Some(production_year) = actor.production_year
-    {
-        object.insert("ProductionYear".to_owned(), json!(production_year));
-    }
-    if field_set.includes(EmbyField::Taglines) {
-        object.insert("Taglines".to_owned(), json!(actor.taglines));
-    }
-    if field_set.includes(EmbyField::DateCreated)
-        && let Some(date_created) = actor.date_created.and_then(emby_timestamp)
-    {
-        object.insert("DateCreated".to_owned(), Value::String(date_created));
-    }
-    Value::Object(object)
+    serde_json::to_value(EmbyPersonView::person(&actor, server_id, field_set))
+        .unwrap_or(Value::Null)
 }
 
 pub(in super::super) fn emby_stable_named_id(kind: &str, name: &str) -> String {
@@ -1022,23 +1044,38 @@ pub(in super::super) fn emby_stable_named_id(kind: &str, name: &str) -> String {
     encode_lower_hex_with_prefix(kind, &digest.finalize())
 }
 
-pub(in super::super) fn emby_nfo_crew_json(nfo: &LocalNfoDetails) -> Vec<Value> {
-    let mut people = Vec::with_capacity(nfo.directors.len() + nfo.writers.len());
-    for (person_type, credits) in [("Director", &nfo.directors), ("Writer", &nfo.writers)] {
-        for credit in credits {
-            let person = json!({
-                "Name": credit.name,
-                "Id": if credit.provider_id.is_empty() {
-                    emby_stable_named_id(person_type, &credit.name)
-                } else {
-                    credit.provider_id.clone()
-                },
-                "Type": person_type,
-            });
-            people.push(person);
+pub(super) struct EmbyNfoCrewCreditView<'a> {
+    person_type: &'static str,
+    credit: &'a crate::application::nfo::LocalNfoCredit,
+}
+
+impl<'a> EmbyNfoCrewCreditView<'a> {
+    pub(super) fn new(
+        person_type: &'static str,
+        credit: &'a crate::application::nfo::LocalNfoCredit,
+    ) -> Self {
+        Self {
+            person_type,
+            credit,
         }
     }
-    people
+}
+
+impl Serialize for EmbyNfoCrewCreditView<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut map = serializer.serialize_map(Some(3))?;
+        map.serialize_entry("Name", &self.credit.name)?;
+        if self.credit.provider_id.is_empty() {
+            map.serialize_entry(
+                "Id",
+                &emby_stable_named_id(self.person_type, &self.credit.name),
+            )?;
+        } else {
+            map.serialize_entry("Id", &self.credit.provider_id)?;
+        }
+        map.serialize_entry("Type", self.person_type)?;
+        map.end()
+    }
 }
 
 pub(in super::super) async fn read_local_nfo_details(

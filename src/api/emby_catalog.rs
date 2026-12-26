@@ -34,15 +34,19 @@ pub(super) use query::*;
 pub(super) use streams_and_libraries_dto::*;
 pub(super) use views_and_facets::*;
 
-use item_detail::emby_person_json_with_field_set;
+use item_detail::{EmbyNfoCrewCreditView, EmbyPersonView, emby_person_json_with_field_set};
+use item_dto::{EmbyCatalogItemView, encode_lower_hex, encode_lower_hex_with_prefix};
 #[cfg(test)]
-use item_dto::emby_media_type;
-use item_dto::{encode_lower_hex, encode_lower_hex_with_prefix};
-use listing::{emby_apply_strm_item_paths, emby_unplayed_episode_count};
+use item_dto::{EmbyMediaSourceView, emby_media_type};
+use listing::{
+    EmbyCatalogBatchRenderOptions, emby_unplayed_episode_count, load_emby_catalog_batch_context,
+};
 use query::emby_catalog_items_page_params;
+use streams_and_libraries_dto::{EmbyMediaSourceStreamView, emby_selectable_media_folder_json};
 #[cfg(test)]
-use streams_and_libraries_dto::{emby_language_code, emby_language_display};
-use streams_and_libraries_dto::{emby_media_source_stream_json, emby_selectable_media_folder_json};
+use streams_and_libraries_dto::{
+    EmbyMediaStreamView, emby_language_code, emby_language_display, emby_media_source_stream_json,
+};
 use views_and_facets::emby_global_collection_library_detail;
 #[cfg(test)]
 use views_and_facets::emby_library_root_paths;
