@@ -46,9 +46,18 @@ export function MediaMergeSourcesDialog({ item, onClose }: MediaMergeSourcesDial
       await Promise.all([
         queryClient.invalidateQueries({ queryKey: queryKeys.adminItemMerges(item.id) }),
         queryClient.invalidateQueries({ queryKey: queryKeys.item(item.id) }),
+        queryClient.invalidateQueries({ queryKey: queryKeys.item(record.mergedItemId) }),
         queryClient.invalidateQueries({ queryKey: queryKeys.libraries }),
         queryClient.invalidateQueries({ queryKey: queryKeys.libraryRoot }),
         queryClient.invalidateQueries({ queryKey: queryKeys.home }),
+        queryClient.invalidateQueries({ queryKey: queryKeys.favorites }),
+        queryClient.invalidateQueries({ queryKey: queryKeys.watchHistory }),
+        queryClient.invalidateQueries({ queryKey: queryKeys.collectionRoot }),
+        queryClient.invalidateQueries({ queryKey: queryKeys.personRoot }),
+        queryClient.invalidateQueries({ queryKey: queryKeys.searchRoot }),
+        ...(item.itemType === "SERIES" || result.itemType === "SERIES"
+          ? [queryClient.invalidateQueries({ queryKey: queryKeys.childrenRoot })]
+          : []),
       ]);
     },
   });

@@ -216,4 +216,59 @@ describe("MediaMergeSourcesDialog in detail action menu", () => {
     });
     expect(document.body.querySelector('[role="dialog"].lux-merge-dialog')).toBeNull();
   });
+
+  it("invalidates cross-view caches and merged item cache when unmerging a series", async () => {
+    mockSession(true);
+    vi.spyOn(api, "adminItemMerges").mockResolvedValue({
+      records: [{ ...mergeRecord, itemType: "SERIES" }],
+    });
+    vi.spyOn(api, "unmergeAdminItems").mockResolvedValue({
+      primaryItemId: "primary-item",
+      mergedItemId: "merged-item",
+      libraryId: "library-1",
+      itemType: "SERIES",
+      restoredItemIds: ["merged-item"],
+      restoredSourceCount: 2,
+      userStateRestored: false,
+    });
+    vi.spyOn(api, "item").mockResolvedValue(detailItem("SERIES"));
+
+    const rendered = document.createElement("div");
+    container = rendered;
+    document.body.append(rendered);
+    root = createRoot(rendered);
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const invalidateSpy = vi.spyOn(queryClient, "invalidateQueries");
+
+    await act(async () => {
+      root?.render(
+        <QueryClientProvider client={queryClient}>
+          <MemoryRouter initialEntries={["/items/primary-item"]}>
+            <Routes>
+              <Route path="items/:itemId" element={<MediaDetailPage />} />
+            </Routes>
+          </MemoryRouter>
+        </QueryClientProvider>,
+      );
+    });
+    await flush();
+
+    await openMoreMenu(rendered);
+    await act(async () => {
+      document.body.querySelector<HTMLButtonElement>('[data-action="merge-sources"]')?.click();
+    });
+    const dialog = await waitForMergeDialog();
+    await act(async () => dialog.querySelector<HTMLButtonElement>('[data-action="unmerge-item"]')?.click());
+    await act(async () => dialog.querySelector<HTMLButtonElement>('[data-action="confirm-unmerge"]')?.click());
+    await flush();
+
+    const invalidatedKeys = invalidateSpy.mock.calls.map(([arg]) => (arg as { queryKey?: readonly unknown[] })?.queryKey);
+    expect(invalidatedKeys).toContainEqual(["item", "merged-item"]);
+    expect(invalidatedKeys).toContainEqual(["favorites"]);
+    expect(invalidatedKeys).toContainEqual(["watch-history"]);
+    expect(invalidatedKeys).toContainEqual(["collection"]);
+    expect(invalidatedKeys).toContainEqual(["person"]);
+    expect(invalidatedKeys).toContainEqual(["search"]);
+    expect(invalidatedKeys).toContainEqual(["children"]);
+  });
 });

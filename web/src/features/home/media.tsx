@@ -86,7 +86,21 @@ export const MediaCard = memo(function MediaCard({ item, landscape = false, meta
   const scan = useCallback(() => void scanLibrary(), [scanLibrary]);
   const lockMetadata = useCallback(() => void setMetadataLock(true), [setMetadataLock]);
   const unlockMetadata = useCallback(() => void setMetadataLock(false), [setMetadataLock]);
-  const visual = useMemo(() => <MediaCardVisual item={item} landscape={landscape} href={item.itemType === "FOLDER" ? folderHref : detailHref} />, [detailHref, folderHref, item, landscape]);
+  const canTogglePosterSelection = selectionMode && !readOnly && item.itemType !== "FOLDER" && Boolean(onSelectionChange);
+  const togglePosterSelection = useCallback(() => {
+    onSelectionChange?.(item.id, !selected);
+  }, [item.id, onSelectionChange, selected]);
+  const visual = useMemo(
+    () => (
+      <MediaCardVisual
+        item={item}
+        landscape={landscape}
+        href={item.itemType === "FOLDER" ? folderHref : detailHref}
+        selectionToggle={canTogglePosterSelection ? { selected, onToggle: togglePosterSelection } : undefined}
+      />
+    ),
+    [canTogglePosterSelection, detailHref, folderHref, item, landscape, selected, togglePosterSelection],
+  );
   if (deleted) return null;
 
   function openContextMenu(event: MouseEvent<HTMLElement>) {

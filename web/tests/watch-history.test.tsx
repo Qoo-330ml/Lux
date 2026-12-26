@@ -278,4 +278,37 @@ describe("WatchHistoryPage", () => {
     expect(imgSrc).not.toContain("w=480");
     expect(imgSrc).toContain("w=720");
   });
+
+  it("clamps an out-of-range page back to the last valid page instead of showing a contradictory empty state", async () => {
+    const view = await render();
+
+    vi.mocked(api.watchHistory)
+      .mockResolvedValueOnce({
+        items: [],
+        page: 2,
+        pageSize: 24,
+        total: 20,
+        hasNext: false,
+      })
+      .mockResolvedValueOnce({
+        items: [movie],
+        page: 1,
+        pageSize: 24,
+        total: 20,
+        hasNext: false,
+      });
+
+    const headerNext = view.querySelector<HTMLButtonElement>("[aria-label='观看历史顶部翻页'] button:last-of-type");
+    act(() => headerNext?.click());
+
+    await vi.waitFor(async () => {
+      await settle();
+      expect(api.watchHistory).toHaveBeenLastCalledWith(1);
+      expect(view.textContent).toContain("已看完的电影");
+      expect(view.textContent).toContain("第 1 / 1 页 · 共 20 项");
+    });
+
+    expect(vi.mocked(api.watchHistory).mock.calls).toEqual([[1], [2], [1]]);
+    expect(view.textContent).not.toContain("还没有观看记录。");
+  });
 });

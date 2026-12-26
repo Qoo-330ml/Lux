@@ -1,7 +1,14 @@
 import { createContext, memo, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import type { MediaItem, MediaSource, MediaStream } from "../../lib/api/types";
 import { LuxSelect } from "../../components/ui";
-import { defaultStreamIndex, streamsOfType, versionSelectableSources, sourceLabel, streamLabel } from "./media-source";
+import {
+  defaultStreamIndex,
+  streamsOfType,
+  supportsAudioTrackSelection,
+  versionSelectableSources,
+  sourceLabel,
+  streamLabel,
+} from "./media-source";
 
 type SourceSelection = {
   sources: MediaSource[];
@@ -64,7 +71,9 @@ export function useMediaSource() {
 export const MediaSourcePanel = memo(function MediaSourcePanel() {
   const selection = useMediaSource();
   const { sources, source } = selection;
-  if (sources.length <= 1 && !streamsOfType(source, "AUDIO").length && !streamsOfType(source, "SUBTITLE").length) return null;
+  const versionSources = versionSelectableSources(sources);
+  const hasAudioSelector = supportsAudioTrackSelection(source) && streamsOfType(source, "AUDIO").length > 0;
+  if (versionSources.length <= 1 && !hasAudioSelector && !streamsOfType(source, "SUBTITLE").length) return null;
   return <MediaSourceSelector {...selection} selectedSourceId={source?.id} />;
 });
 
@@ -86,7 +95,7 @@ function MediaSourceSelector({
   onSubtitleSelect: (streamIndex: string) => void;
 }) {
   const selectedSource = sources.find((source) => source.id === selectedSourceId) ?? sources[0];
-  const audioStreams = streamsOfType(selectedSource, "AUDIO");
+  const audioStreams = supportsAudioTrackSelection(selectedSource) ? streamsOfType(selectedSource, "AUDIO") : [];
   const subtitleStreams = streamsOfType(selectedSource, "SUBTITLE");
   const versionSources = versionSelectableSources(sources);
   const options = versionSources.map((source, index) => ({

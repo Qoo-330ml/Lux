@@ -87,6 +87,8 @@ export const HeroCarousel = memo(function HeroCarousel({
   const [incomingTint, setIncomingTint] = useState<LuxRgb | undefined>(undefined);
   const [dragSeam, setDragSeam] = useState<DragSeamState | null>(null);
   const [wipeTransition, setWipeTransition] = useState<SeamWipeTransition | null>(null);
+  const [settledBackdropId, setSettledBackdropId] = useState<string | null>(null);
+  const [settledCopyId, setSettledCopyId] = useState<string | null>(null);
   const documentHidden = useDocumentHidden();
   const slideKey = useMemo(() => items.map((item) => item.id).join("|"), [items]);
   const [slideKeyState, setSlideKeyState] = useState(slideKey);
@@ -99,6 +101,8 @@ export const HeroCarousel = memo(function HeroCarousel({
     setPausedByDot(false);
     setDragSeam(null);
     setWipeTransition(null);
+    setSettledBackdropId(items[0]?.id && items[0].id === settledBackdropId ? settledBackdropId : null);
+    setSettledCopyId(items[0]?.id && items[0].id === settledCopyId ? settledCopyId : null);
   }
 
   const safeIndex = items.length ? activeIndex % items.length : 0;
@@ -110,12 +114,30 @@ export const HeroCarousel = memo(function HeroCarousel({
   const backdropRef = useRef<HTMLImageElement>(null);
   const dragRef = useRef<DragTracker | null>(null);
   const suppressCardClickRef = useRef(false);
+  const suppressClickTimerRef = useRef<number | null>(null);
   const wipeTokenRef = useRef(0);
   const orientation = useHeroOrientation(heroRef);
   const image = orientation ? heroBackdropUrl(item, enabled, orientation) : undefined;
   const incomingItem = dragSeam && items.length > 1 ? items[dragSeam.targetIndex] : undefined;
   const incomingImage = incomingItem && orientation ? heroBackdropUrl(incomingItem, enabled, orientation) : undefined;
   useHeroBackdropPreload({ items, activeIndex: safeIndex, variantsEnabled: enabled, orientation });
+
+  const clearSuppressClickTimer = useCallback(() => {
+    if (suppressClickTimerRef.current !== null) {
+      window.clearTimeout(suppressClickTimerRef.current);
+      suppressClickTimerRef.current = null;
+    }
+  }, []);
+
+  const scheduleClearSuppressClick = useCallback(() => {
+    clearSuppressClickTimer();
+    suppressClickTimerRef.current = window.setTimeout(() => {
+      suppressClickTimerRef.current = null;
+      suppressCardClickRef.current = false;
+    }, 0);
+  }, [clearSuppressClickTimer]);
+
+  useEffect(() => clearSuppressClickTimer, [clearSuppressClickTimer]);
 
   const commitSlideChange = useCallback((targetIndex: number, direction: SeamDirection, startProgress = 0) => {
     if (!items.length) return;
@@ -131,9 +153,12 @@ export const HeroCarousel = memo(function HeroCarousel({
         startProgress,
         token: wipeTokenRef.current,
       });
+      setSettledBackdropId(targetItem.id);
     } else {
       setWipeTransition(null);
+      setSettledBackdropId(null);
     }
+    setSettledCopyId(null);
     setPausedByDot(false);
     setActiveIndex(wrappedIndex);
   }, [image, item?.id, items, safeIndex]);
@@ -239,6 +264,16 @@ export const HeroCarousel = memo(function HeroCarousel({
     }
   };
 
+  const cancelActiveDrag = (target: HTMLElement | null, pointerId: number, hadHorizontalDrag: boolean) => {
+    dragRef.current = null;
+    releaseDrag(target, pointerId);
+    setDragSeam(null);
+    onTintChange(activeTint);
+    if (hadHorizontalDrag || suppressCardClickRef.current) {
+      scheduleClearSuppressClick();
+    }
+  };
+
   const handlePointerDown = (event: PointerEvent<HTMLElement>) => {
     if (items.length < 2) return;
     if (event.pointerType === "mouse" && event.button !== 0) return;
@@ -254,12 +289,17 @@ export const HeroCarousel = memo(function HeroCarousel({
       width: rectWidth,
       lock: "undecided",
     };
+    clearSuppressClickTimer();
     suppressCardClickRef.current = false;
   };
 
   const handlePointerMove = (event: PointerEvent<HTMLElement>) => {
     const tracker = dragRef.current;
     if (!tracker || tracker.pointerId !== event.pointerId || items.length < 2) return;
+    if (event.pointerType === "mouse" && (event.buttons & 1) === 0) {
+      cancelActiveDrag(event.currentTarget, event.pointerId, tracker.lock === "horizontal");
+      return;
+    }
     const deltaX = event.clientX - tracker.startX;
     const deltaY = event.clientY - tracker.startY;
 
@@ -272,6 +312,7 @@ export const HeroCarousel = memo(function HeroCarousel({
       if (lock === "undecided") return;
       tracker.lock = "horizontal";
       suppressCardClickRef.current = true;
+      setSettledCopyId(item?.id ?? null);
       setWipeTransition(null);
       try {
         event.currentTarget.setPointerCapture?.(event.pointerId);
@@ -301,6 +342,7 @@ export const HeroCarousel = memo(function HeroCarousel({
     releaseDrag(event.currentTarget, event.pointerId);
     if (items.length < 2) {
       setDragSeam(null);
+      if (suppressCardClickRef.current) scheduleClearSuppressClick();
       return;
     }
 
@@ -318,18 +360,23 @@ export const HeroCarousel = memo(function HeroCarousel({
       const targetIndex = (safeIndex + (direction === "next" ? 1 : -1) + items.length) % items.length;
       const startProgress = tracker.lock === "horizontal" ? clampSeamProgress(Math.abs(deltaX), tracker.width) : 0;
       commitSlideChange(targetIndex, direction, startProgress);
+      scheduleClearSuppressClick();
     } else if (tracker.lock === "horizontal") {
       onTintChange(activeTint);
+      scheduleClearSuppressClick();
     }
   };
 
   const handlePointerCancel = (event: PointerEvent<HTMLElement>) => {
     const tracker = dragRef.current;
     if (!tracker || tracker.pointerId !== event.pointerId) return;
-    dragRef.current = null;
-    releaseDrag(event.currentTarget, event.pointerId);
-    setDragSeam(null);
-    onTintChange(activeTint);
+    cancelActiveDrag(event.currentTarget, event.pointerId, tracker.lock === "horizontal");
+  };
+
+  const handleLostPointerCapture = (event: PointerEvent<HTMLElement>) => {
+    const tracker = dragRef.current;
+    if (!tracker || tracker.pointerId !== event.pointerId) return;
+    cancelActiveDrag(event.currentTarget, event.pointerId, tracker.lock === "horizontal");
   };
 
   const handleKeyDown = (event: KeyboardEvent<HTMLElement>) => {
@@ -346,6 +393,7 @@ export const HeroCarousel = memo(function HeroCarousel({
 
   const handleCardLinkClick = (event: MouseEvent<HTMLAnchorElement>) => {
     if (suppressCardClickRef.current) {
+      clearSuppressClickTimer();
       suppressCardClickRef.current = false;
       event.preventDefault();
     }
@@ -363,7 +411,9 @@ export const HeroCarousel = memo(function HeroCarousel({
     "lux-hero-backdrop",
     activeSeamMode
       ? `lux-hero-backdrop-seam lux-hero-backdrop-seam--${activeSeamMode.direction}`
-      : "lux-hero-backdrop-animated",
+      : settledBackdropId === item?.id
+        ? ""
+        : "lux-hero-backdrop-animated",
     isPortrait ? "lux-hero-backdrop-portrait" : "",
   ].filter(Boolean).join(" ");
   const activeBackdropStyle = activeSeamMode
@@ -402,6 +452,7 @@ export const HeroCarousel = memo(function HeroCarousel({
       onPointerMove={handlePointerMove}
       onPointerUp={handlePointerUp}
       onPointerCancel={handlePointerCancel}
+      onLostPointerCapture={handleLostPointerCapture}
       onKeyDown={handleKeyDown}
       onPointerEnter={(event) => {
         if (event.pointerType === "mouse") setHovered(true);
@@ -511,7 +562,11 @@ export const HeroCarousel = memo(function HeroCarousel({
       {item || showEmptyState ? (
         <div
           key={item?.id ?? "empty"}
-          className={dragSeam ? "lux-hero-copy is-dragging" : "lux-hero-copy lux-hero-copy-animated"}
+          className={dragSeam
+            ? "lux-hero-copy is-dragging"
+            : settledCopyId === item?.id
+              ? "lux-hero-copy"
+              : "lux-hero-copy lux-hero-copy-animated"}
           style={copyDragStyle}
           role="group"
           aria-roledescription="slide"

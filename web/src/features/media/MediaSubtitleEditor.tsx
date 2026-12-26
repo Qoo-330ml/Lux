@@ -15,6 +15,9 @@ import { LuxButton, LuxCheckbox, LuxSelectField, LuxTextField } from "../../comp
 type MediaSubtitleEditorProps = {
   item: MediaItem;
   sourceId?: string;
+  sourcesLoading?: boolean;
+  sourcesError?: string;
+  onRetrySources?: () => void;
   onClose: () => void;
   onSaved?: () => void;
 };
@@ -28,9 +31,61 @@ type SubtitleDraft = {
 
 type EditorTab = "manage" | "search";
 
-export function MediaSubtitleEditor({ item, sourceId, onClose, onSaved }: MediaSubtitleEditorProps) {
+export function MediaSubtitleEditor({
+  item,
+  sourceId,
+  sourcesLoading = false,
+  sourcesError,
+  onRetrySources,
+  onClose,
+  onSaved,
+}: MediaSubtitleEditorProps) {
   const closeRef = useRef<HTMLButtonElement>(null);
-  const source = useMemo(() => findSource(item.mediaSources, sourceId), [item.mediaSources, sourceId]);
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
+  const sourceLoadIdRef = useRef(0);
+  const [fetchedSources, setFetchedSources] = useState<MediaSource[] | undefined>();
+  const [selfLoadingSources, setSelfLoadingSources] = useState(false);
+  const [selfSourcesError, setSelfSourcesError] = useState<string>();
+
+  const loadItemSources = useCallback(() => {
+    const requestId = ++sourceLoadIdRef.current;
+    setSelfLoadingSources(true);
+    setSelfSourcesError(undefined);
+    void api.item(item.id)
+      .then((loaded) => {
+        if (requestId !== sourceLoadIdRef.current) return;
+        setFetchedSources(loaded.mediaSources ?? []);
+      })
+      .catch((cause) => {
+        if (requestId !== sourceLoadIdRef.current) return;
+        setSelfSourcesError(cause instanceof Error ? cause.message : "读取媒体版本与外挂字幕信息失败，请重试。");
+      })
+      .finally(() => {
+        if (requestId === sourceLoadIdRef.current) setSelfLoadingSources(false);
+      });
+  }, [item.id]);
+
+  useEffect(() => {
+    setFetchedSources(undefined);
+    setSelfSourcesError(undefined);
+  }, [item.id]);
+
+  useEffect(() => {
+    if (item.mediaSources !== undefined || sourcesLoading || sourcesError) {
+      return;
+    }
+    loadItemSources();
+    return () => {
+      sourceLoadIdRef.current += 1;
+    };
+  }, [item.mediaSources, loadItemSources, sourcesError, sourcesLoading]);
+
+  const resolvedSources = item.mediaSources ?? fetchedSources;
+  const isLoadingSources = sourcesLoading || selfLoadingSources;
+  const effectiveSourcesError = sourcesError ?? selfSourcesError;
+  const retrySources = onRetrySources ?? loadItemSources;
+  const source = useMemo(() => findSource(resolvedSources, sourceId), [resolvedSources, sourceId]);
   const subtitles = useMemo(() => source?.streams?.filter(isExternalSubtitle) ?? [], [source]);
   const [tab, setTab] = useState<EditorTab>("manage");
   const [selectedIndex, setSelectedIndex] = useState<number>();
@@ -56,18 +111,20 @@ export function MediaSubtitleEditor({ item, sourceId, onClose, onSaved }: MediaS
   const [downloadNotice, setDownloadNotice] = useState<string>();
 
   useEffect(() => {
+    const trigger = document.activeElement instanceof HTMLElement ? document.activeElement : undefined;
     closeRef.current?.focus();
     const previousOverflow = document.body.style.overflow;
     document.body.style.overflow = "hidden";
     const closeOnEscape = (event: KeyboardEvent) => {
-      if (event.key === "Escape") onClose();
+      if (event.key === "Escape") onCloseRef.current();
     };
     document.addEventListener("keydown", closeOnEscape);
     return () => {
       document.removeEventListener("keydown", closeOnEscape);
       document.body.style.overflow = previousOverflow;
+      if (trigger?.isConnected) trigger.focus({ preventScroll: true });
     };
-  }, [onClose]);
+  }, []);
 
   useEffect(() => {
     const nextIndex = subtitles.some((stream) => stream.index === selectedIndex)
@@ -227,7 +284,14 @@ export function MediaSubtitleEditor({ item, sourceId, onClose, onSaved }: MediaS
           {source ? <p className="lux-muted-copy">当前版本：{sourceLabel(source)}</p> : null}
           {tab === "manage" ? (
             <>
-              {subtitles.length ? (
+              {isLoadingSources ? (
+                <div className="lux-image-result-state" role="status">正在读取当前版本的字幕列表…</div>
+              ) : effectiveSourcesError ? (
+                <div className="lux-subtitle-search-error-box" role="alert">
+                  <p className="lux-editor-error">{effectiveSourcesError}</p>
+                  <LuxButton tone="secondary" size="touch" type="button" onClick={retrySources}>重试</LuxButton>
+                </div>
+              ) : subtitles.length ? (
                 <div className="lux-subtitle-list" role="list" aria-label="外挂字幕列表">
                   {subtitles.map((stream) => (
                     <button

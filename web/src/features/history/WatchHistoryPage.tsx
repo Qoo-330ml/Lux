@@ -1,8 +1,8 @@
 import "../library/libraries-and-favorites.css";
 import "./watch-history.css";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { Link } from "react-router-dom";
-import { useQuery } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Check, Clock, Play } from "lucide-react";
 import { api } from "../../lib/api/client";
 import { queryKeys } from "../../lib/api/query-keys";
@@ -24,11 +24,26 @@ const HISTORY_PAGE_SIZE = 24;
 const SKELETON_CARD_COUNT = 6;
 
 export function WatchHistoryPage() {
+  const queryClient = useQueryClient();
   const [page, setPage] = useState(1);
   const history = useQuery({
     queryKey: [...queryKeys.watchHistory, page],
     queryFn: () => api.watchHistory(page),
   });
+
+  const dataTotal = history.data?.total ?? 0;
+  const dataPageSize = Math.max(1, history.data?.pageSize ?? HISTORY_PAGE_SIZE);
+  const dataTotalPages = Math.max(1, Math.ceil(dataTotal / dataPageSize));
+  const isOutOfRangePage = Boolean(history.data)
+    && (history.data?.items?.length ?? 0) === 0
+    && page > dataTotalPages;
+
+  useEffect(() => {
+    if (isOutOfRangePage) {
+      void queryClient.invalidateQueries({ queryKey: [...queryKeys.watchHistory, dataTotalPages] });
+      setPage(dataTotalPages);
+    }
+  }, [dataTotalPages, isOutOfRangePage, queryClient]);
 
   if (history.isPending) return <WatchHistoryLoadingState />;
   if (history.error) {
@@ -44,12 +59,13 @@ export function WatchHistoryPage() {
       </section>
     );
   }
+  if (isOutOfRangePage) return <WatchHistoryLoadingState />;
 
   const items = history.data.items ?? [];
-  const total = history.data.total ?? 0;
-  const pageSize = history.data.pageSize ?? HISTORY_PAGE_SIZE;
-  const currentPage = history.data.page ?? page;
-  const totalPages = Math.max(1, Math.ceil(total / pageSize));
+  const total = dataTotal;
+  const pageSize = dataPageSize;
+  const currentPage = Math.min(history.data.page ?? page, dataTotalPages);
+  const totalPages = dataTotalPages;
   const hasPrevious = currentPage > 1;
   const hasNext = history.data.hasNext ?? currentPage * pageSize < total;
   const groups = groupWatchHistoryByDay(items);

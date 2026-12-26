@@ -1367,6 +1367,7 @@ describe("HomePage shelves", () => {
     document.body.append(container);
     root = createRoot(container);
     const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const invalidateSpy = vi.spyOn(queryClient, "invalidateQueries");
 
     await act(async () => {
       root?.render(
@@ -1395,6 +1396,7 @@ describe("HomePage shelves", () => {
       firstRemove?.click();
     });
     expect(removeSpy).toHaveBeenCalledWith("cw-1");
+    expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: queryKeys.watchHistory });
     await waitForHomeUpdate(() => {
       expect(container?.querySelectorAll(".lux-continue-card")).toHaveLength(1);
       expect(container?.querySelector(".lux-continue-card")?.textContent).toContain("第二部电影");

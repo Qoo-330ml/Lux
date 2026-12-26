@@ -1367,6 +1367,8 @@ describe("MediaDetailPage series hierarchy", () => {
     expect(subtitleSelect?.textContent).toContain("English");
     expect(audioSelect?.disabled).toBe(false);
     expect(subtitleSelect?.disabled).toBe(false);
+    expect(container.querySelector<HTMLAnchorElement>("a.lux-button-primary")?.getAttribute("href"))
+      .toBe("/watch/episode-1?sourceId=source-alternate&subtitleStreamIndex=3");
     await act(async () => audioSelect?.click());
     expect(document.querySelector(".lux-select-menu.lux-track-select-menu")).not.toBeNull();
     const chineseAudioOption = [...document.querySelectorAll<HTMLButtonElement>("[role=option]")]
@@ -1377,7 +1379,7 @@ describe("MediaDetailPage series hierarchy", () => {
       .find((button) => button.textContent?.includes("简体中文"));
     await act(async () => chineseSubtitleOption?.click());
     expect(container.querySelector<HTMLAnchorElement>("a.lux-button-primary")?.getAttribute("href"))
-      .toBe("/watch/episode-1?sourceId=source-alternate&subtitleStreamIndex=4");
+      .toBe("/watch/episode-1?sourceId=source-alternate&audioStreamIndex=1&subtitleStreamIndex=4");
   });
 
   it("shows source metadata and detailed video, audio, and subtitle tracks", async () => {
@@ -1872,5 +1874,112 @@ describe("MediaDetailPage series hierarchy", () => {
     expect(
       renderedWithCollection.querySelector<HTMLAnchorElement>("a.lux-media-nfo-collection-card")?.getAttribute("href"),
     ).toBe("/collections/col-uuid-1");
+  });
+
+  it("hides audio track selection and omits audioStreamIndex for STRM sources", async () => {
+    const strmMovie: MediaItem = {
+      id: "movie-strm-multi-audio",
+      title: "远程流电影",
+      itemType: "MOVIE",
+      mediaSources: [{
+        id: "source-strm-1",
+        sourceKind: "STRM_URL",
+        externalUrl: "https://example.invalid/multi-audio.mkv",
+        isDefault: true,
+        streams: [
+          { index: 0, type: "VIDEO", codec: "h264" },
+          { index: 1, type: "AUDIO", codec: "aac", title: "国语", language: "zho" },
+          { index: 2, type: "AUDIO", codec: "aac", title: "英语", language: "eng", isDefault: true },
+          { index: 3, type: "SUBTITLE", codec: "subrip", title: "中文字幕", language: "zho", isDefault: true },
+        ],
+      }],
+    };
+    const rendered = await renderDetail(strmMovie, []);
+    expect(rendered.querySelector("[data-track-selector=audio]")).toBeNull();
+    expect(rendered.querySelector("[data-track-selector=subtitle]")).not.toBeNull();
+    expect(rendered.querySelector<HTMLAnchorElement>("a.lux-button-primary")?.getAttribute("href"))
+      .toBe("/watch/movie-strm-multi-audio?sourceId=source-strm-1&subtitleStreamIndex=3");
+  });
+
+  it("shows the targeted sourceLabel when deleting one version of a multi-version detail item", async () => {
+    vi.spyOn(api, "me").mockResolvedValue({
+      user: { id: "admin-1", usernameNormalized: "admin", canManageServer: true, canDownload: true },
+    });
+    const multiVersionMovie: MediaItem = {
+      id: "movie-multi-ver",
+      title: "多版本电影",
+      itemType: "MOVIE",
+      mediaSources: [
+        { id: "src-1080", qualityLabel: "1080p", container: "mkv", isDefault: true },
+        { id: "src-4k", qualityLabel: "2160p HDR10", container: "mkv", isDefault: false },
+      ],
+    };
+    const rendered = await renderDetail(multiVersionMovie, []);
+
+    const sourceSelect = rendered.querySelector<HTMLButtonElement>(".lux-source-selector [role=combobox]");
+    await act(async () => sourceSelect?.click());
+    const fourKOption = [...document.querySelectorAll<HTMLButtonElement>("[role=option]")]
+      .find((button) => button.textContent?.includes("2160p"));
+    await act(async () => fourKOption?.click());
+
+    await act(async () => rendered.querySelector<HTMLButtonElement>(".lux-detail-inline-menu .lux-media-actions-trigger")?.click());
+    await act(async () => {
+      document.body.querySelector<HTMLButtonElement>('[data-action="delete"]')?.click();
+    });
+    await vi.waitFor(() => {
+      const dialogText = document.body.querySelector('[role="alertdialog"]')?.textContent ?? "";
+      expect(dialogText).toContain("将删除版本：");
+      expect(dialogText).toContain("2160p");
+      expect(dialogText).toContain("共 2 个版本，仅删除此版本");
+    });
+  });
+
+  it("invalidates cross-view caches when toggling played state on an episode", async () => {
+    vi.spyOn(api, "playback").mockResolvedValue({ isFavorite: false, isPlayed: false });
+    vi.spyOn(api, "setPlayed").mockResolvedValue({ isFavorite: false, isPlayed: true });
+    vi.spyOn(api, "item").mockResolvedValue({
+      id: "ep-cache-1",
+      title: "第一集",
+      itemType: "EPISODE",
+      libraryId: "lib-tv",
+      seriesId: "series-1",
+      parentId: "season-1",
+      mediaSources: [{ id: "src-ep-1", isDefault: true }],
+    });
+
+    container = document.createElement("div");
+    document.body.append(container);
+    root = createRoot(container);
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const invalidateSpy = vi.spyOn(queryClient, "invalidateQueries");
+
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <MemoryRouter initialEntries={["/items/ep-cache-1"]}>
+            <Routes>
+              <Route path="items/:itemId" element={<MediaDetailPage />} />
+            </Routes>
+          </MemoryRouter>
+        </QueryClientProvider>,
+      );
+    });
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+
+    await act(async () => {
+      container.querySelector<HTMLButtonElement>('[data-action="toggle-played"]')?.click();
+    });
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+
+    const invalidatedKeys = invalidateSpy.mock.calls.map(([arg]) => (arg as { queryKey?: readonly unknown[] })?.queryKey);
+    expect(invalidatedKeys).toContainEqual(["watch-history"]);
+    expect(invalidatedKeys).toContainEqual(["library", "lib-tv"]);
+    expect(invalidatedKeys).toContainEqual(["collection"]);
+    expect(invalidatedKeys).toContainEqual(["person"]);
+    expect(invalidatedKeys).toContainEqual(["children"]);
   });
 });

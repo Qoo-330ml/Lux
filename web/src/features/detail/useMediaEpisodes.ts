@@ -55,7 +55,8 @@ export function useMediaEpisodes(item: MediaItem) {
     refetchInterval,
     refetchIntervalInBackground: false,
   });
-  const episodeItems = episodes.data?.pages.flatMap((page) => page.items ?? []) ?? [];
+  const episodePages = Array.isArray(episodes.data?.pages) ? episodes.data.pages : [];
+  const episodeItems = episodePages.flatMap((page) => page.items ?? []);
   const episodeQueryEnabled = Boolean(episodeSeriesId && episodeSeasonId && (isSeries || isSeason || isEpisode));
   const pending = (isSeries && seasons.isPending) || (episodes.isPending && episodeQueryEnabled);
   return {

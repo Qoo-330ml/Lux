@@ -101,9 +101,9 @@
 
 .lux-hero-arrow:hover { background: color-mix(in srgb, var(--lux-hero-tint-top) 78%, rgba(255,255,255,.16)); transform: scale(1.06); }
 
-.lux-hero-copy { position: relative; z-index: 3; display: flex; flex-direction: column; align-items: center; width: min(680px, calc(100% - 48px)); box-sizing: border-box; margin: 0 auto 10px; padding: 0 20px; text-align: center; gap: 9px; pointer-events: none; }
+.lux-hero-copy { position: relative; z-index: 3; display: flex; flex-direction: column; align-items: center; width: min(680px, calc(100% - 48px)); box-sizing: border-box; margin: 0 auto 10px; padding: 0 20px; text-align: center; gap: 9px; pointer-events: none; transition: transform .22s var(--lux-ease), opacity .22s ease; }
 
-.lux-hero-copy.is-dragging { animation: none; will-change: transform, opacity; }
+.lux-hero-copy.is-dragging { animation: none; transition: none; will-change: transform, opacity; }
 
 .lux-hero-copy-animated { animation: lux-hero-copy-in .38s ease both; }
 
@@ -322,6 +322,10 @@
 .lux-media-card:hover { transform: translateY(-3px); }
 
 .lux-media-card-link { display: block; }
+
+button.lux-media-card-link { width: 100%; padding: 0; border: 0; color: inherit; background: transparent; font: inherit; text-align: inherit; cursor: pointer; }
+
+button.lux-media-card-link:focus-visible { outline: 2px solid var(--lux-focus-ring); outline-offset: 3px; border-radius: var(--lux-radius-md); }
 
 .lux-media-card-landscape { flex-basis: 264px; }
 

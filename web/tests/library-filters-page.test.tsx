@@ -3,7 +3,7 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, createElement, type ReactNode } from "react";
 import { createRoot, type Root } from "react-dom/client";
-import { MemoryRouter, Route, Routes, useLocation } from "react-router-dom";
+import { Link, MemoryRouter, Route, Routes, useLocation } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { LibraryPage } from "../src/features/library/LibraryPage";
 import { api } from "../src/lib/api/client";
@@ -578,5 +578,224 @@ describe("LibraryPage filters", () => {
       }));
     });
     expect(locationSearch()).toBe("?type=SERIES");
+  });
+
+  it("stops intersection auto-loading after a next-page error until the user clicks retry", async () => {
+    let activeObserverCallback: IntersectionObserverCallback | null = null;
+    let disconnectCount = 0;
+    vi.stubGlobal("IntersectionObserver", class {
+      private readonly callback: IntersectionObserverCallback;
+
+      constructor(callback: IntersectionObserverCallback) {
+        this.callback = callback;
+        activeObserverCallback = callback;
+      }
+
+      observe() {}
+
+      disconnect() {
+        disconnectCount += 1;
+        if (activeObserverCallback === this.callback) activeObserverCallback = null;
+      }
+    });
+
+    vi.spyOn(api, "libraries").mockResolvedValue({
+      libraries: [{ id: "library-1", name: "电影", kind: "MOVIE" }],
+    });
+    let page2Attempts = 0;
+    const libraryItems = vi.spyOn(api, "libraryItems").mockImplementation(async (_libraryId, page) => {
+      if (page === 1) {
+        return {
+          items: [{ id: "movie-1", title: "第一页电影", itemType: "MOVIE" }],
+          page: 1,
+          pageSize: 24,
+          total: 48,
+        };
+      }
+      page2Attempts += 1;
+      if (page2Attempts === 1) throw new Error("网络异常");
+      return {
+        items: [{ id: "movie-2", title: "第二页电影", itemType: "MOVIE" }],
+        page: 2,
+        pageSize: 24,
+        total: 48,
+      };
+    });
+
+    await renderLibraryPage("/libraries/library-1");
+    await waitForCards(1);
+    expect(activeObserverCallback).not.toBeNull();
+
+    // First intersection triggers page 2, which fails.
+    await act(async () => {
+      activeObserverCallback?.(
+        [{ isIntersecting: true } as IntersectionObserverEntry],
+        {} as IntersectionObserver,
+      );
+      await vi.waitFor(() => expect(container?.textContent).toContain("加载更多失败：网络异常"));
+    });
+
+    expect(libraryItems).toHaveBeenCalledTimes(2);
+    expect(disconnectCount).toBeGreaterThanOrEqual(1);
+    expect(activeObserverCallback).toBeNull();
+
+    const retryButton = [...(container?.querySelectorAll<HTMLButtonElement>("button") ?? [])]
+      .find((button) => button.textContent?.trim() === "重试");
+    expect(retryButton).toBeTruthy();
+
+    await act(async () => {
+      retryButton?.click();
+      await vi.waitFor(() => expect(container?.querySelectorAll(".lux-media-card")).toHaveLength(2));
+    });
+    expect(libraryItems).toHaveBeenCalledTimes(3);
+  });
+
+  it("drops previous library placeholder cards and clears batch notices when switching libraries", async () => {
+    let resolveSecondLibrary: ((value: PageResponse<MediaItem>) => void) | undefined;
+    vi.spyOn(api, "libraries").mockResolvedValue({
+      libraries: [
+        { id: "library-1", name: "电影库", kind: "MOVIE" },
+        { id: "library-2", name: "剧集库", kind: "SERIES" },
+      ],
+    });
+    vi.spyOn(api, "libraryItems").mockImplementation((libraryId) => {
+      if (libraryId === "library-1") {
+        return Promise.resolve({
+          items: [{ id: "movie-1", title: "旧库电影", itemType: "MOVIE", metadataPending: true }],
+          page: 1,
+          pageSize: 24,
+          total: 1,
+        });
+      }
+      return new Promise<PageResponse<MediaItem>>((resolve) => {
+        resolveSecondLibrary = resolve;
+      });
+    });
+    vi.spyOn(api, "confirmAdminMetadata").mockResolvedValue({
+      confirmedCount: 1,
+      failedCount: 0,
+      confirmedItemIds: ["movie-1"],
+      failedItemIds: [],
+    });
+
+    container = document.createElement("div");
+    document.body.append(container);
+    root = createRoot(container);
+    await act(async () => {
+      root?.render(
+        createElement(
+          QueryClientProvider,
+          { client: new QueryClient({ defaultOptions: { queries: { retry: false } } }) },
+          createElement(
+            MemoryRouter,
+            { initialEntries: ["/libraries/library-1"] },
+            createElement(
+              "div",
+              null,
+              createElement(Link, { to: "/libraries/library-2", "data-testid": "switch-to-lib-2" }, "切换剧集库"),
+              createElement(
+                Routes,
+                null,
+                createElement(Route, { path: "/libraries/:libraryId", element: createElement(LibraryPage) }),
+              ),
+            ),
+          ),
+        ),
+      );
+    });
+    await waitForCards(1);
+
+    // Enable selection mode, select item, and confirm metadata so confirmNotice is displayed.
+    await act(async () => {
+      container?.querySelector<HTMLButtonElement>('button[aria-label="开启媒体库多选"]')?.click();
+    });
+    await act(async () => {
+      container?.querySelector<HTMLButtonElement>("button.lux-media-card-select-toggle")?.click();
+    });
+    await act(async () => {
+      container?.querySelector<HTMLButtonElement>('button[data-action="batch-confirm-metadata"]')?.click();
+    });
+    await act(async () => {
+      await vi.waitFor(() => expect(container?.textContent).toContain("已确认 1 项元数据"));
+    });
+
+    // Navigate to library-2 while its request is still pending.
+    await act(async () => {
+      container?.querySelector<HTMLAnchorElement>('[data-testid="switch-to-lib-2"]')?.click();
+    });
+
+    expect(container?.querySelector(".lux-library-page-loading")).not.toBeNull();
+    expect(container?.textContent).not.toContain("旧库电影");
+    expect(container?.textContent).not.toContain("已确认 1 项元数据");
+
+    await act(async () => {
+      resolveSecondLibrary?.({
+        items: [{ id: "series-1", title: "新库剧集", itemType: "SERIES" }],
+        page: 1,
+        pageSize: 24,
+        total: 1,
+      });
+      await vi.waitFor(() => expect(container?.textContent).toContain("新库剧集"));
+    });
+    expect(container?.textContent).not.toContain("旧库电影");
+    expect(container?.textContent).not.toContain("已确认 1 项元数据");
+  });
+
+  it("toggles selection when clicking a poster in selection mode without navigating to item detail", async () => {
+    vi.spyOn(api, "libraries").mockResolvedValue({
+      libraries: [{ id: "library-1", name: "电影库", kind: "MOVIE" }],
+    });
+    vi.spyOn(api, "libraryItems").mockResolvedValue({
+      items: [{ id: "movie-1", title: "可勾选电影", itemType: "MOVIE" }],
+      page: 1,
+      pageSize: 24,
+      total: 1,
+    });
+
+    container = document.createElement("div");
+    document.body.append(container);
+    root = createRoot(container);
+    await act(async () => {
+      root?.render(
+        createElement(
+          QueryClientProvider,
+          { client: new QueryClient({ defaultOptions: { queries: { retry: false } } }) },
+          createElement(
+            MemoryRouter,
+            { initialEntries: ["/libraries/library-1"] },
+            createElement(
+              Routes,
+              null,
+              createElement(Route, { path: "/libraries/:libraryId", element: createElement(LibraryPage) }),
+              createElement(Route, { path: "/items/:itemId", element: createElement("div", { "data-testid": "item-detail" }, "详情页") }),
+            ),
+          ),
+        ),
+      );
+    });
+    await waitForCards(1);
+
+    await act(async () => {
+      container?.querySelector<HTMLButtonElement>('button[aria-label="开启媒体库多选"]')?.click();
+    });
+    expect(container?.textContent).toContain("点击海报勾选条目");
+
+    const posterToggle = container?.querySelector<HTMLButtonElement>("button.lux-media-card-select-toggle");
+    expect(posterToggle).not.toBeNull();
+    expect(posterToggle?.getAttribute("aria-pressed")).toBe("false");
+
+    await act(async () => {
+      posterToggle?.click();
+    });
+    expect(container?.querySelector('[data-testid="item-detail"]')).toBeNull();
+    expect(container?.textContent).toContain("已选 1 项");
+    expect(container?.querySelector<HTMLButtonElement>("button.lux-media-card-select-toggle")?.getAttribute("aria-pressed")).toBe("true");
+    expect(container?.querySelector<HTMLInputElement>(".lux-media-selection-checkbox")?.checked).toBe(true);
+
+    await act(async () => {
+      container?.querySelector<HTMLButtonElement>("button.lux-media-card-select-toggle")?.click();
+    });
+    expect(container?.textContent).toContain("点击海报勾选条目");
+    expect(container?.querySelector<HTMLInputElement>(".lux-media-selection-checkbox")?.checked).toBe(false);
   });
 });

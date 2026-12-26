@@ -154,3 +154,27 @@ it.each(["playback", "stills"])("keeps hero artwork stable during %s query updat
   else expect(container.querySelector("[data-action='toggle-favorite']")?.getAttribute("aria-pressed")).toBe("true");
   expect(poster.mock.calls.length - before).toBe(0);
 });
+
+it("keeps detail infinite episode cache isolated from player episode siblings query", async () => {
+  await renderDetail({ itemType: "SEASON", seriesId: "series-1", parentId: "series-1", mediaSources: [] });
+  client.setQueryData(queryKeys.episodeSiblings("series-1", "movie-1"), {
+    items: [{ id: "ep-sibling", itemType: "EPISODE", title: "来自播放器缓存" }],
+    total: 1,
+    page: 1,
+    pageSize: 100,
+  });
+  await flushQueries();
+
+  const detailEpisodesData = client.getQueryData<{ pages?: unknown[] }>(
+    queryKeys.children("series-1", "EPISODE", "movie-1"),
+  );
+  const playerSiblingsData = client.getQueryData<{ items?: unknown[] }>(
+    queryKeys.episodeSiblings("series-1", "movie-1"),
+  );
+  expect(queryKeys.episodeSiblings("series-1", "movie-1")).not.toEqual(
+    queryKeys.children("series-1", "EPISODE", "movie-1"),
+  );
+  expect(Array.isArray(detailEpisodesData?.pages)).toBe(true);
+  expect(Array.isArray(playerSiblingsData?.items)).toBe(true);
+  expect(container.querySelector(".lux-season-episode-copy")?.textContent).toContain("旧集名");
+});

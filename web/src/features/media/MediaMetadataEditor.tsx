@@ -27,6 +27,8 @@ const fields: Array<{ key: MetadataFieldName; label: string }> = [
 
 export function MediaMetadataEditor({ item, onClose, onSaved }: MediaMetadataEditorProps) {
   const closeRef = useRef<HTMLButtonElement>(null);
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
   const [draft, setDraft] = useState<MetadataDraft>(() => draftFromItem(item));
   const [lockedFields, setLockedFields] = useState<MetadataFieldName[]>([]);
   const [loading, setLoading] = useState(true);
@@ -57,11 +59,12 @@ export function MediaMetadataEditor({ item, onClose, onSaved }: MediaMetadataEdi
   }, [item.id]);
 
   useEffect(() => {
+    const trigger = document.activeElement instanceof HTMLElement ? document.activeElement : undefined;
     closeRef.current?.focus();
     const previousOverflow = document.body.style.overflow;
     document.body.style.overflow = "hidden";
     const closeOnEscape = (event: KeyboardEvent) => {
-      if (event.key === "Escape") onClose();
+      if (event.key === "Escape") onCloseRef.current();
     };
     document.addEventListener("keydown", closeOnEscape);
     loadMetadata();
@@ -69,8 +72,9 @@ export function MediaMetadataEditor({ item, onClose, onSaved }: MediaMetadataEdi
       loadRequestIdRef.current += 1;
       document.removeEventListener("keydown", closeOnEscape);
       document.body.style.overflow = previousOverflow;
+      if (trigger?.isConnected) trigger.focus({ preventScroll: true });
     };
-  }, [loadMetadata, onClose]);
+  }, [loadMetadata]);
 
   function updateField(key: keyof MetadataDraft, value: string) {
     setDraft((current) => ({ ...current, [key]: value }));

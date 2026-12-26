@@ -31,6 +31,7 @@ function useEpisodeData() {
 
 export const MediaEpisodesSection = memo(function MediaEpisodesSection({ item: media, children }: { item: MediaItem; children: ReactNode }) {
   const { seasonItems, activeSeason, selectedSeasonId, selectSeason, singleSeason, episodes, episodeItems } = useEpisodeData();
+  const episodeTotal = Array.isArray(episodes.data?.pages) ? episodes.data.pages[0]?.total : undefined;
   const isSeries = media.itemType === "SERIES";
   const isSeason = media.itemType === "SEASON";
   const isEpisode = media.itemType === "EPISODE";
@@ -41,7 +42,7 @@ export const MediaEpisodesSection = memo(function MediaEpisodesSection({ item: m
         {isSeries && singleSeason ? (
           <SeasonEpisodes
             episodes={episodeItems}
-            total={episodes.data?.pages[0]?.total}
+            total={episodeTotal}
             seasonNumber={singleSeason.parentIndexNumber}
             episodesPending={episodes.isPending}
             hasNextPage={episodes.hasNextPage}
@@ -54,7 +55,7 @@ export const MediaEpisodesSection = memo(function MediaEpisodesSection({ item: m
         {isSeason ? (
           <SeasonEpisodes
             episodes={episodeItems}
-            total={episodes.data?.pages[0]?.total}
+            total={episodeTotal}
             seasonNumber={media.parentIndexNumber}
             episodesPending={episodes.isPending}
             hasNextPage={episodes.hasNextPage}
@@ -79,7 +80,7 @@ export const MediaEpisodesSection = memo(function MediaEpisodesSection({ item: m
         {hasMultiSeasons && activeSeason ? (
           <SeasonEpisodes
             episodes={episodeItems}
-            total={episodes.data?.pages[0]?.total}
+            total={episodeTotal}
             seasonNumber={activeSeason.parentIndexNumber}
             episodesPending={episodes.isPending}
             hasNextPage={episodes.hasNextPage}

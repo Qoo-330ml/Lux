@@ -147,6 +147,7 @@ export function HomePage({ user }: { user: LuxUser }) {
       await api.removeContinueWatching(item.id);
       void queryClient.invalidateQueries({ queryKey: queryKeys.homeContinueWatching });
       void queryClient.invalidateQueries({ queryKey: queryKeys.home });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.watchHistory });
     } catch (cause) {
       if (previous) {
         const previousItems = previous.items ?? EMPTY_MEDIA_ITEMS;

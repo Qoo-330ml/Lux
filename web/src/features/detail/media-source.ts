@@ -30,6 +30,14 @@ export function streamsOfType(source: MediaSource | undefined, type: "AUDIO" | "
   return source?.streams?.filter((stream) => isTrackType(stream, type)) ?? [];
 }
 
+/**
+ * STRM Direct Play ignores `audioStreamIndex`, so the UI must not offer an audio
+ * track selector or append an audio parameter that cannot change playback.
+ */
+export function supportsAudioTrackSelection(source: MediaSource | undefined) {
+  return source?.sourceKind !== "STRM_URL";
+}
+
 function isTrackType(stream: MediaStream, type: "AUDIO" | "SUBTITLE") {
   return stream.type?.toUpperCase() === type;
 }

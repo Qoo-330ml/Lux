@@ -1,5 +1,5 @@
 import "./libraries-and-favorites.css";
-import { keepPreviousData, useInfiniteQuery, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { ArrowDownWideNarrow, ArrowLeft, ArrowUpNarrowWide, ListChecks } from "lucide-react";
 import { Link, useParams, useSearchParams } from "react-router-dom";
 import { useCallback, useEffect, useRef, useState } from "react";
@@ -128,33 +128,45 @@ export function LibraryPage({ serverName }: { serverName?: string | null } = {})
       : "MOVIE,SERIES";
   // 类型筛选直接在请求的 itemType 上收窄，不再叠加第二层类型参数。
   const requestItemTypes = filters.itemType ?? itemTypes;
+  const activeLibraryIdRef = useRef(libraryId);
+  activeLibraryIdRef.current = libraryId;
   const confirmMetadata = useMutation({
-    mutationFn: () => api.confirmAdminMetadata([...selectedIds]),
-    onSuccess: (result) => {
-      setConfirmNotice(result.failedCount > 0
-        ? `已确认 ${result.confirmedCount} 项，${result.failedCount} 项确认失败，请打开单项处理。`
-        : `已确认 ${result.confirmedCount} 项元数据。`);
-      if (result.confirmedCount > 0) {
-        setSelectedIds(new Set());
-        setSelectionMode(false);
+    mutationFn: async (targetLibraryId: string) => ({
+      targetLibraryId,
+      result: await api.confirmAdminMetadata([...selectedIds]),
+    }),
+    onSuccess: ({ targetLibraryId, result }) => {
+      if (activeLibraryIdRef.current === targetLibraryId) {
+        setConfirmNotice(result.failedCount > 0
+          ? `已确认 ${result.confirmedCount} 项，${result.failedCount} 项确认失败，请打开单项处理。`
+          : `已确认 ${result.confirmedCount} 项元数据。`);
+        if (result.confirmedCount > 0) {
+          setSelectedIds(new Set());
+          setSelectionMode(false);
+        }
       }
-      void queryClient.invalidateQueries({ queryKey: queryKeys.libraryPrefix(libraryId) });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.libraryPrefix(targetLibraryId) });
       void queryClient.invalidateQueries({ queryKey: queryKeys.libraries });
       void queryClient.invalidateQueries({ queryKey: queryKeys.home });
     },
   });
   const mergeItems = useMutation({
-    mutationFn: () => {
+    mutationFn: async (targetLibraryId: string) => {
       if (!mergePrimaryId) throw new Error("请选择主条目");
-      return api.mergeAdminItems({ itemIds: [...selectedIds], primaryItemId: mergePrimaryId });
+      return {
+        targetLibraryId,
+        result: await api.mergeAdminItems({ itemIds: [...selectedIds], primaryItemId: mergePrimaryId }),
+      };
     },
-    onSuccess: (result) => {
-      setConfirmNotice(`已合并 ${result.mergedItemIds.length} 个其他版本。`);
-      setMergeOpen(false);
-      setMergePrimaryId(undefined);
-      setSelectedIds(new Set());
-      setSelectionMode(false);
-      void queryClient.invalidateQueries({ queryKey: queryKeys.libraryPrefix(libraryId) });
+    onSuccess: ({ targetLibraryId, result }) => {
+      if (activeLibraryIdRef.current === targetLibraryId) {
+        setConfirmNotice(`已合并 ${result.mergedItemIds.length} 个其他版本。`);
+        setMergeOpen(false);
+        setMergePrimaryId(undefined);
+        setSelectedIds(new Set());
+        setSelectionMode(false);
+      }
+      void queryClient.invalidateQueries({ queryKey: queryKeys.libraryPrefix(targetLibraryId) });
       void queryClient.invalidateQueries({ queryKey: queryKeys.libraries });
       void queryClient.invalidateQueries({ queryKey: queryKeys.home });
       for (const itemId of [result.primaryItemId, ...result.mergedItemIds]) {
@@ -162,6 +174,16 @@ export function LibraryPage({ serverName }: { serverName?: string | null } = {})
       }
     },
   });
+  const resetBatchMutationsRef = useRef<() => void>(() => {});
+  resetBatchMutationsRef.current = () => {
+    confirmMetadata.reset();
+    mergeItems.reset();
+  };
+
+  useEffect(() => {
+    setConfirmNotice(undefined);
+    resetBatchMutationsRef.current();
+  }, [libraryId]);
 
   useEffect(() => {
     setSelectedIds(new Set());
@@ -201,8 +223,13 @@ export function LibraryPage({ serverName }: { serverName?: string | null } = {})
     initialPageParam: 1,
     // 库记录就绪后再请求，避免用未校验的 type 发出一次错误请求。
     enabled: Boolean(libraryId) && Boolean(library),
-    // 切换筛选/排序时保留上一份结果，工具条和年份草稿不会被骨架屏卸载。
-    placeholderData: keepPreviousData,
+    // 同库且同目录内切换筛选/排序时保留上一份结果，工具条和年份草稿不会被骨架屏卸载；
+    // 跨媒体库或切换文件夹时丢弃旧占位数据，避免短暂展示上一个媒体库的卡片。
+    placeholderData: (previousData, previousQuery) => (
+      previousQuery?.queryKey[1] === libraryId && previousQuery?.queryKey[9] === parentId
+        ? previousData
+        : undefined
+    ),
     getNextPageParam: (lastPage) => {
       const page = lastPage.page ?? 1;
       if (typeof lastPage.hasNext === "boolean") return lastPage.hasNext ? page + 1 : undefined;
@@ -215,14 +242,21 @@ export function LibraryPage({ serverName }: { serverName?: string | null } = {})
 
   useEffect(() => {
     const sentinel = loadMoreRef.current;
-    // 占位数据属于上一组筛选，不能在它之上继续翻页。
-    if (!sentinel || !pages.hasNextPage || pages.isFetchingNextPage || pages.isPlaceholderData || typeof IntersectionObserver === "undefined") return;
+    // 占位数据属于上一组筛选，不能在它之上继续翻页；下一页失败时交由“重试”按钮触发，避免死循环。
+    if (
+      !sentinel
+      || !pages.hasNextPage
+      || pages.isFetchingNextPage
+      || pages.isFetchNextPageError
+      || pages.isPlaceholderData
+      || typeof IntersectionObserver === "undefined"
+    ) return;
     const observer = new IntersectionObserver((entries) => {
       if (entries.some((entry) => entry.isIntersecting)) void pages.fetchNextPage();
     }, { rootMargin: "600px 0px" });
     observer.observe(sentinel);
     return () => observer.disconnect();
-  }, [pages.fetchNextPage, pages.hasNextPage, pages.isFetchingNextPage, pages.isPlaceholderData]);
+  }, [pages.fetchNextPage, pages.hasNextPage, pages.isFetchingNextPage, pages.isFetchNextPageError, pages.isPlaceholderData]);
 
   if (pages.error && !pages.data) return <section className="lux-page-state"><h1>媒体库加载失败</h1><p>{pages.error.message}</p></section>;
   if (!library && !libraries.isPending) return <section className="lux-page-state"><h1>媒体库不存在</h1><p>这个媒体库可能已被删除或你没有访问权限。</p></section>;
@@ -525,7 +559,7 @@ export function LibraryPage({ serverName }: { serverName?: string | null } = {})
               setMergePrimaryId(selectedItems[0]?.id);
               setMergeOpen(true);
             }}
-            onConfirmMetadata={() => confirmMetadata.mutate()}
+            onConfirmMetadata={() => confirmMetadata.mutate(libraryId)}
             onExitSelectionMode={toggleSelectionMode}
           />
         ) : null}
@@ -560,7 +594,7 @@ export function LibraryPage({ serverName }: { serverName?: string | null } = {})
             setMergeOpen(false);
             mergeItems.reset();
           }}
-          onConfirm={() => mergeItems.mutate()}
+          onConfirm={() => mergeItems.mutate(libraryId)}
         />
       ) : null}
       {!loadedItems.length ? <div className="lux-empty-card"><span>{isGlobalCollectionLibrary ? "当前没有可见的合集。" : isHomeVideos && folderPath.length ? "此文件夹没有可浏览内容。" : filtersActive ? "没有符合筛选条件的内容。" : "这个媒体库还没有内容。"}</span>{!(isHomeVideos && folderPath.length) ? <Link to="/libraries">返回媒体库</Link> : null}</div> : null}

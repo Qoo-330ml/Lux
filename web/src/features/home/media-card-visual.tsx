@@ -5,9 +5,30 @@ import type { MediaItem } from "../../lib/api/types";
 import { EpisodeCount, MediaPlaceholder, Rating, imageUrl, mediaTitle, mediaTypeLabel, playbackProgress } from "../../lib/media/display";
 import { useImageVariants } from "../../lib/media/image-variants";
 
-type MediaCardLinkProps = { item: MediaItem; href?: string; onActivate?: () => void; children: ReactNode };
+type MediaCardSelectionToggle = { selected: boolean; onToggle: () => void };
 
-function MediaCardLink({ item, href, onActivate, children }: MediaCardLinkProps) {
+type MediaCardLinkProps = {
+  item: MediaItem;
+  href?: string;
+  onActivate?: () => void;
+  selectionToggle?: MediaCardSelectionToggle;
+  children: ReactNode;
+};
+
+function MediaCardLink({ item, href, onActivate, selectionToggle, children }: MediaCardLinkProps) {
+  if (selectionToggle) {
+    return (
+      <button
+        className="lux-media-card-link lux-media-card-select-toggle"
+        type="button"
+        aria-label={selectionToggle.selected ? `取消勾选 ${mediaTitle(item)} 海报` : `勾选 ${mediaTitle(item)} 海报`}
+        aria-pressed={selectionToggle.selected}
+        onClick={selectionToggle.onToggle}
+      >
+        {children}
+      </button>
+    );
+  }
   if (onActivate) return <button className="lux-media-card-link" type="button" aria-label={`查看 ${mediaTitle(item)} 详情`} aria-haspopup="dialog" onClick={onActivate}>{children}</button>;
   const isFolder = item.itemType === "FOLDER";
   if (isFolder && !href) return <div className="lux-media-card-link">{children}</div>;
@@ -18,7 +39,19 @@ function MediaCardLink({ item, href, onActivate, children }: MediaCardLinkProps)
   );
 }
 
-export const MediaCardVisual = memo(function MediaCardVisual({ item, landscape, href, onActivate }: { item: MediaItem; landscape: boolean; href?: string; onActivate?: () => void }) {
+export const MediaCardVisual = memo(function MediaCardVisual({
+  item,
+  landscape,
+  href,
+  onActivate,
+  selectionToggle,
+}: {
+  item: MediaItem;
+  landscape: boolean;
+  href?: string;
+  onActivate?: () => void;
+  selectionToggle?: MediaCardSelectionToggle;
+}) {
   const { enabled } = useImageVariants();
   const image = imageUrl(item, landscape ? "fanart" : "poster", enabled ? 360 : undefined)
     ?? imageUrl(item, "poster", enabled ? 360 : undefined);
@@ -26,7 +59,7 @@ export const MediaCardVisual = memo(function MediaCardVisual({ item, landscape, 
   const isFolder = item.itemType === "FOLDER";
   const isFavorite = Boolean(item.userData?.isFavorite);
   return (
-    <MediaCardLink item={item} href={href} onActivate={onActivate}>
+    <MediaCardLink item={item} href={href} onActivate={onActivate} selectionToggle={selectionToggle}>
       <div className="lux-media-art">
         {image ? <img src={image} alt="" loading="lazy" decoding="async" /> : <MediaPlaceholder item={item} />}
         {!isFolder ? <Rating value={item.rating} placement="card" /> : null}

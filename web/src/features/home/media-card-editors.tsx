@@ -1,9 +1,10 @@
-import { lazy, Suspense, useCallback } from "react";
+import { lazy, useCallback } from "react";
 import { createPortal } from "react-dom";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { api } from "../../lib/api/client";
 import { queryKeys } from "../../lib/api/query-keys";
 import type { MediaItem, MediaSource } from "../../lib/api/types";
+import { MediaEditorBoundary } from "../media/MediaEditorBoundary";
 
 const MetadataEditor = lazy(() => import("../media/MediaMetadataEditor").then((module) => ({ default: module.MediaMetadataEditor })));
 const ImageEditor = lazy(() => import("../media/MediaImageEditor").then((module) => ({ default: module.MediaImageEditor })));
@@ -46,21 +47,32 @@ export function MediaCardEditors({
 }: MediaCardEditorsProps) {
   const queryClient = useQueryClient();
   const isSeries = item.itemType === "SERIES";
-  const needsSourceLookup = deleteOpen && !isSeries && item.mediaSources === undefined;
+  const needsSourceLookup = (deleteOpen || editor === "subtitles") && !isSeries && item.mediaSources === undefined;
   const detailQuery = useQuery({
     queryKey: queryKeys.item(item.id),
     queryFn: () => api.item(item.id),
     enabled: needsSourceLookup,
   });
 
+  const hasHierarchyScope = Boolean(
+    item.seriesId || item.parentId || item.itemType === "SERIES" || item.itemType === "SEASON",
+  );
+  const libraryScopeQueryKey = item.libraryId ? queryKeys.libraryPrefix(item.libraryId) : queryKeys.libraryRoot;
+
   const invalidateItemCaches = useCallback(() => {
     void queryClient.invalidateQueries({ queryKey: queryKeys.item(item.id) });
     void queryClient.invalidateQueries({ queryKey: queryKeys.itemImages(item.id) });
     void queryClient.invalidateQueries({ queryKey: queryKeys.home });
-    if (item.libraryId) {
-      void queryClient.invalidateQueries({ queryKey: queryKeys.libraryPrefix(item.libraryId) });
+    void queryClient.invalidateQueries({ queryKey: queryKeys.favorites });
+    void queryClient.invalidateQueries({ queryKey: queryKeys.watchHistory });
+    void queryClient.invalidateQueries({ queryKey: libraryScopeQueryKey });
+    void queryClient.invalidateQueries({ queryKey: queryKeys.collectionRoot });
+    void queryClient.invalidateQueries({ queryKey: queryKeys.personRoot });
+    void queryClient.invalidateQueries({ queryKey: queryKeys.searchRoot });
+    if (hasHierarchyScope) {
+      void queryClient.invalidateQueries({ queryKey: queryKeys.childrenRoot });
     }
-  }, [item.id, item.libraryId, queryClient]);
+  }, [hasHierarchyScope, item.id, libraryScopeQueryKey, queryClient]);
 
   const invalidateDeleteCaches = useCallback(() => {
     void queryClient.invalidateQueries({ queryKey: queryKeys.item(item.id) });
@@ -70,15 +82,19 @@ export function MediaCardEditors({
     void queryClient.invalidateQueries({ queryKey: queryKeys.favorites });
     void queryClient.invalidateQueries({ queryKey: queryKeys.watchHistory });
     void queryClient.invalidateQueries({ queryKey: queryKeys.libraries });
-    void queryClient.invalidateQueries({
-      queryKey: item.libraryId ? queryKeys.libraryPrefix(item.libraryId) : queryKeys.libraryRoot,
-    });
+    void queryClient.invalidateQueries({ queryKey: libraryScopeQueryKey });
     void queryClient.invalidateQueries({ queryKey: queryKeys.collectionRoot });
     void queryClient.invalidateQueries({ queryKey: queryKeys.personRoot });
-    if (item.seriesId || item.parentId) {
+    void queryClient.invalidateQueries({ queryKey: queryKeys.searchRoot });
+    if (hasHierarchyScope) {
       void queryClient.invalidateQueries({ queryKey: queryKeys.childrenRoot });
     }
-  }, [item.id, item.libraryId, item.parentId, item.seriesId, queryClient]);
+  }, [hasHierarchyScope, item.id, libraryScopeQueryKey, queryClient]);
+
+  const handleBoundaryClose = useCallback(() => {
+    if (deleteOpen) onDeleteClose();
+    if (editor) onClose();
+  }, [deleteOpen, editor, onClose, onDeleteClose]);
 
   if (!editor && !deleteOpen) return null;
 
@@ -95,11 +111,27 @@ export function MediaCardEditors({
     ? `${describeMediaSource(targetSource) ?? "默认版本"}（共 ${resolvedSources?.length ?? 0} 个版本，仅删除此版本）`
     : undefined;
 
+  const subtitleItem = detailQuery.data
+    ? { ...detailQuery.data, mediaSources: detailQuery.data.mediaSources ?? [] }
+    : item;
+  const subtitleSourceError = editor === "subtitles" && needsSourceLookup && detailQuery.error
+    ? (detailQuery.error.message || "无法读取媒体版本与外挂字幕信息，请重试。")
+    : undefined;
+
   return createPortal(
-    <Suspense fallback={null}>
+    <MediaEditorBoundary key={editor ?? (deleteOpen ? "delete" : "none")} onClose={handleBoundaryClose}>
       {editor === "metadata" ? <MetadataEditor item={item} onClose={onClose} onSaved={invalidateItemCaches} /> : null}
       {editor === "images" ? <ImageEditor item={item} onClose={onClose} onSaved={invalidateItemCaches} /> : null}
-      {editor === "subtitles" ? <SubtitleEditor item={item} onClose={onClose} onSaved={invalidateItemCaches} /> : null}
+      {editor === "subtitles" ? (
+        <SubtitleEditor
+          item={subtitleItem}
+          sourcesLoading={needsSourceLookup && detailQuery.isPending}
+          sourcesError={subtitleSourceError}
+          onRetrySources={() => void detailQuery.refetch()}
+          onClose={onClose}
+          onSaved={invalidateItemCaches}
+        />
+      ) : null}
       {editor === "danmaku" ? <DanmakuDialog item={item} onClose={onClose} onSubmitted={onDanmakuSubmitted} /> : null}
       {editor === "identify" ? <Identifier item={item} onClose={onClose} onSaved={invalidateItemCaches} /> : null}
       {deleteOpen ? (
@@ -128,7 +160,7 @@ export function MediaCardEditors({
           }}
         />
       ) : null}
-    </Suspense>,
+    </MediaEditorBoundary>,
     document.body,
   );
 }

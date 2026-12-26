@@ -510,4 +510,85 @@ describe("media editors", () => {
     });
     expect(container.textContent).not.toContain("来自 A 的字幕");
   });
+
+  it("keeps unsaved metadata edits and input focus when onClose identity changes on rerender", async () => {
+    const fetchMeta = vi.spyOn(api, "itemMetadata").mockResolvedValue({
+      title: "原始标题",
+      originalTitle: "Original",
+      overview: "简介",
+      productionYear: 2020,
+      lockedFields: [],
+    });
+    container = document.createElement("div");
+    document.body.append(container);
+    root = createRoot(container);
+
+    await act(async () => {
+      root.render(<MediaMetadataEditor item={{ id: "item-1", title: "原始标题" }} onClose={() => undefined} />);
+    });
+    await act(async () => await Promise.resolve());
+
+    const titleInput = container.querySelector<HTMLInputElement>("#metadata-title");
+    expect(titleInput).not.toBeNull();
+    await act(async () => {
+      titleInput?.focus();
+      const setValue = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set;
+      setValue?.call(titleInput, "未保存新标题");
+      titleInput?.dispatchEvent(new Event("input", { bubbles: true }));
+      titleInput?.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    expect(document.activeElement).toBe(titleInput);
+
+    await act(async () => {
+      root.render(<MediaMetadataEditor item={{ id: "item-1", title: "原始标题" }} onClose={() => undefined} />);
+    });
+    await act(async () => await Promise.resolve());
+
+    expect(fetchMeta).toHaveBeenCalledTimes(1);
+    expect(container.querySelector<HTMLInputElement>("#metadata-title")?.value).toBe("未保存新标题");
+    expect(document.activeElement).toBe(container.querySelector<HTMLInputElement>("#metadata-title"));
+  });
+
+  it("loads media sources on demand in MediaSubtitleEditor and preserves input focus across onClose changes", async () => {
+    const fetchItem = vi.spyOn(api, "item")
+      .mockRejectedValueOnce(new Error("网络异常"))
+      .mockResolvedValueOnce({
+        id: "item-card-1",
+        title: "卡片电影",
+        mediaSources: [{
+          id: "source-loaded",
+          qualityLabel: "1080p",
+          isDefault: true,
+          streams: [
+            { index: 3, type: "SUBTITLE", language: "zho", title: "卡片外挂字幕", isExternal: true },
+          ],
+        }],
+      });
+    container = document.createElement("div");
+    document.body.append(container);
+    root = createRoot(container);
+
+    await act(async () => {
+      root.render(<MediaSubtitleEditor item={{ id: "item-card-1", title: "卡片电影" }} onClose={() => undefined} />);
+    });
+    await act(async () => await Promise.resolve());
+
+    expect(fetchItem).toHaveBeenCalledTimes(1);
+    expect(container.querySelector("[role=alert]")?.textContent).toContain("网络异常");
+    const retryBtn = [...container.querySelectorAll<HTMLButtonElement>("button")]
+      .find((btn) => btn.textContent?.trim() === "重试");
+    await act(async () => retryBtn?.click());
+    await act(async () => await Promise.resolve());
+
+    expect(fetchItem).toHaveBeenCalledTimes(2);
+    expect(container.querySelector("[data-subtitle-index='3']")?.textContent).toContain("卡片外挂字幕");
+    const titleInput = container.querySelector<HTMLInputElement>("#subtitle-title");
+    await act(async () => titleInput?.focus());
+    expect(document.activeElement).toBe(titleInput);
+
+    await act(async () => {
+      root.render(<MediaSubtitleEditor item={{ id: "item-card-1", title: "卡片电影" }} onClose={() => undefined} />);
+    });
+    expect(document.activeElement).toBe(container.querySelector<HTMLInputElement>("#subtitle-title"));
+  });
 });

@@ -11,7 +11,7 @@ import { useItemMetadataRefreshMode } from "../media/useItemMetadataRefreshMode"
 import { MediaEditorBoundary } from "../media/MediaEditorBoundary";
 import { useMediaSource } from "./MediaSourcePanel";
 import { MediaEpisodePlayButton } from "./MediaEpisodesSection";
-import { streamsOfType } from "./media-source";
+import { defaultStreamIndex, sourceLabel, supportsAudioTrackSelection } from "./media-source";
 import { LuxLogo } from "../../components/LuxLogo";
 import { useRealtimeConnectionState } from "../../lib/realtime/connection-context";
 import { LuxButton , luxButtonClass } from "../../components/ui";
@@ -109,12 +109,21 @@ export function MediaDetailActions({ item, pendingReview, children }: {
   const pendingIndex = pendingReviewItems.findIndex((entry) => entry.id === item.id);
   const nextPendingItem = pendingReviewItems[pendingIndex >= 0 ? pendingIndex + 1 : 0];
   const watchQuery = source ? new URLSearchParams({ sourceId: source.id }) : undefined;
-  const firstAudioStreamIndex = streamsOfType(source, "AUDIO")[0]?.index;
-  if (watchQuery && selectedAudioStreamIndex && selectedAudioStreamIndex !== String(firstAudioStreamIndex ?? "")) {
+  const defaultAudioStreamIndex = defaultStreamIndex(source, "AUDIO");
+  if (
+    watchQuery
+    && supportsAudioTrackSelection(source)
+    && selectedAudioStreamIndex
+    && selectedAudioStreamIndex !== defaultAudioStreamIndex
+  ) {
     watchQuery.set("audioStreamIndex", selectedAudioStreamIndex);
   }
   if (watchQuery && selectedSubtitleStreamIndex) watchQuery.set("subtitleStreamIndex", selectedSubtitleStreamIndex);
   const watchHref = source ? `/watch/${item.id}?${watchQuery?.toString()}` : undefined;
+  const hasHierarchyScope = Boolean(
+    item.seriesId || item.parentId || item.itemType === "SERIES" || item.itemType === "SEASON",
+  );
+  const libraryScopeQueryKey = item.libraryId ? queryKeys.libraryPrefix(item.libraryId) : queryKeys.libraryRoot;
 
   async function setMetadataLock(locked: boolean) {
     setError(undefined);
@@ -157,8 +166,15 @@ export function MediaDetailActions({ item, pendingReview, children }: {
       const result = await api.confirmAdminMetadata([item.id]);
       await Promise.all([
         queryClient.invalidateQueries({ queryKey: queryKeys.item(item.id) }),
-        queryClient.invalidateQueries({ queryKey: queryKeys.libraryPrefix(item.libraryId ?? "") }),
+        queryClient.invalidateQueries({ queryKey: libraryScopeQueryKey }),
         queryClient.invalidateQueries({ queryKey: pendingItemsQueryKey }),
+        queryClient.invalidateQueries({ queryKey: queryKeys.home }),
+        queryClient.invalidateQueries({ queryKey: queryKeys.favorites }),
+        queryClient.invalidateQueries({ queryKey: queryKeys.watchHistory }),
+        queryClient.invalidateQueries({ queryKey: queryKeys.collectionRoot }),
+        queryClient.invalidateQueries({ queryKey: queryKeys.personRoot }),
+        queryClient.invalidateQueries({ queryKey: queryKeys.searchRoot }),
+        ...(hasHierarchyScope ? [queryClient.invalidateQueries({ queryKey: queryKeys.childrenRoot })] : []),
       ]);
       if (result.failedCount > 0) setError("当前待确认候选确认失败，请重新搜索候选后再试。");
       else setNotice("元数据已确认。");
@@ -187,6 +203,11 @@ export function MediaDetailActions({ item, pendingReview, children }: {
         queryClient.invalidateQueries({ queryKey: queryKeys.item(item.id) }),
         queryClient.invalidateQueries({ queryKey: queryKeys.home }),
         queryClient.invalidateQueries({ queryKey: queryKeys.favorites }),
+        queryClient.invalidateQueries({ queryKey: queryKeys.watchHistory }),
+        queryClient.invalidateQueries({ queryKey: libraryScopeQueryKey }),
+        queryClient.invalidateQueries({ queryKey: queryKeys.collectionRoot }),
+        queryClient.invalidateQueries({ queryKey: queryKeys.personRoot }),
+        ...(hasHierarchyScope ? [queryClient.invalidateQueries({ queryKey: queryKeys.childrenRoot })] : []),
       ]);
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : "播放状态更新失败，请重试。");
@@ -267,10 +288,16 @@ export function MediaDetailActions({ item, pendingReview, children }: {
     void queryClient.invalidateQueries({ queryKey: queryKeys.item(item.id) });
     void queryClient.invalidateQueries({ queryKey: queryKeys.itemImages(item.id) });
     void queryClient.invalidateQueries({ queryKey: queryKeys.home });
-    if (item.libraryId) {
-      void queryClient.invalidateQueries({ queryKey: queryKeys.libraryPrefix(item.libraryId) });
+    void queryClient.invalidateQueries({ queryKey: queryKeys.favorites });
+    void queryClient.invalidateQueries({ queryKey: queryKeys.watchHistory });
+    void queryClient.invalidateQueries({ queryKey: libraryScopeQueryKey });
+    void queryClient.invalidateQueries({ queryKey: queryKeys.collectionRoot });
+    void queryClient.invalidateQueries({ queryKey: queryKeys.personRoot });
+    void queryClient.invalidateQueries({ queryKey: queryKeys.searchRoot });
+    if (hasHierarchyScope) {
+      void queryClient.invalidateQueries({ queryKey: queryKeys.childrenRoot });
     }
-  }, [item.id, item.libraryId, queryClient]);
+  }, [hasHierarchyScope, item.id, libraryScopeQueryKey, queryClient]);
 
   const invalidateDeleteCaches = useCallback(() => {
     void queryClient.invalidateQueries({ queryKey: queryKeys.item(item.id) });
@@ -280,19 +307,27 @@ export function MediaDetailActions({ item, pendingReview, children }: {
     void queryClient.invalidateQueries({ queryKey: queryKeys.favorites });
     void queryClient.invalidateQueries({ queryKey: queryKeys.watchHistory });
     void queryClient.invalidateQueries({ queryKey: queryKeys.libraries });
-    void queryClient.invalidateQueries({
-      queryKey: item.libraryId ? queryKeys.libraryPrefix(item.libraryId) : queryKeys.libraryRoot,
-    });
+    void queryClient.invalidateQueries({ queryKey: libraryScopeQueryKey });
     void queryClient.invalidateQueries({ queryKey: queryKeys.collectionRoot });
     void queryClient.invalidateQueries({ queryKey: queryKeys.personRoot });
-    if (item.seriesId || item.parentId) {
+    void queryClient.invalidateQueries({ queryKey: queryKeys.searchRoot });
+    if (hasHierarchyScope) {
       void queryClient.invalidateQueries({ queryKey: queryKeys.childrenRoot });
     }
-  }, [item.id, item.libraryId, item.parentId, item.seriesId, queryClient]);
+  }, [hasHierarchyScope, item.id, libraryScopeQueryKey, queryClient]);
 
-  function closeEditor() {
+  const closeEditor = useCallback(() => {
     setEditor(undefined);
-  }
+  }, []);
+
+  const closeDelete = useCallback(() => {
+    setDeleteOpen(false);
+  }, []);
+
+  const closeActiveOverlay = useCallback(() => {
+    setEditor(undefined);
+    setDeleteOpen(false);
+  }, []);
 
   const itemSources = item.mediaSources ?? [];
   const deleteTargetSource = item.itemType === "SERIES"
@@ -301,11 +336,17 @@ export function MediaDetailActions({ item, pendingReview, children }: {
   const deleteKeepsRemainingVersions = item.itemType !== "SERIES"
     && itemSources.length > 1
     && Boolean(deleteTargetSource?.id);
+  const deleteTargetSourceIndex = deleteTargetSource
+    ? Math.max(0, itemSources.findIndex((entry) => entry.id === deleteTargetSource.id))
+    : 0;
+  const deleteSourceLabel = deleteKeepsRemainingVersions && deleteTargetSource
+    ? `${sourceLabel(deleteTargetSource, deleteTargetSourceIndex)}（共 ${itemSources.length} 个版本，仅删除此版本）`
+    : undefined;
 
   return <ActionContext value={value}>
     {children}
     {editor || deleteOpen ? createPortal(
-      <MediaEditorBoundary key={editor ?? "delete"} onClose={() => { closeEditor(); setDeleteOpen(false); }}>
+      <MediaEditorBoundary key={editor ?? "delete"} onClose={closeActiveOverlay}>
         {editor === "metadata" ? <LazyMetadataEditor item={item} onClose={closeEditor} onSaved={invalidateItemCaches} /> : null}
         {editor === "images" ? <LazyImageEditor item={item} onClose={closeEditor} onSaved={invalidateItemCaches} /> : null}
         {editor === "subtitles" ? <LazySubtitleEditor item={item} sourceId={source?.id} onClose={closeEditor} onSaved={invalidateItemCaches} /> : null}
@@ -313,7 +354,8 @@ export function MediaDetailActions({ item, pendingReview, children }: {
         {deleteOpen ? (
           <LazyDeleteDialog
             item={item}
-            onClose={() => setDeleteOpen(false)}
+            sourceLabel={deleteSourceLabel}
+            onClose={closeDelete}
             onConfirm={() => api.deleteItem(item.id, deleteTargetSource?.id)}
             onDeleted={() => {
               invalidateDeleteCaches();
