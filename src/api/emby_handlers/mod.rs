@@ -404,12 +404,11 @@ pub(super) async fn current_emby_server_name(state: &CoreState) -> String {
     }
 }
 
-pub(super) async fn emby_public_system_info(State(state): State<CoreState>) -> Json<Value> {
-    let startup_wizard_completed = match state.database() {
-        Some(database) => database.has_users().await.unwrap_or(false),
-        None => false,
-    };
-    let server_name = current_emby_server_name(&state).await;
+async fn emby_public_system_info_json(
+    state: &CoreState,
+    startup_wizard_completed: bool,
+) -> Json<Value> {
+    let server_name = current_emby_server_name(state).await;
     Json(json!({
         "LocalAddress": "",
         "ServerName": server_name,
@@ -417,6 +416,15 @@ pub(super) async fn emby_public_system_info(State(state): State<CoreState>) -> J
         "Id": state.server_id,
         "StartupWizardCompleted": startup_wizard_completed
     }))
+}
+
+pub(super) async fn emby_public_system_info(State(state): State<SetupState>) -> Json<Value> {
+    let startup_wizard_completed = state.setup().status().await.unwrap_or(false);
+    emby_public_system_info_json(&state, startup_wizard_completed).await
+}
+
+pub(super) async fn emby_public_system_info_unready(State(state): State<CoreState>) -> Json<Value> {
+    emby_public_system_info_json(&state, false).await
 }
 
 pub(super) async fn emby_system_info(

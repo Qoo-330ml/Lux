@@ -209,7 +209,7 @@ fn not_ready_setup_router(core: CoreState) -> Router {
         .merge(core_routes::<CoreState>())
         .route("/api/v1/auth/me", get(users::setup_auth_me))
         .route("/System/Ping", get(emby_ping).post(emby_ping))
-        .route("/System/Info/Public", get(emby_public_system_info))
+        .route("/System/Info/Public", get(emby_public_system_info_unready))
         .route("/Users/Public", get(emby_empty_public_users))
         .fallback_service(spa_service())
         .with_state(core.clone());
@@ -240,7 +240,7 @@ fn not_ready_compat_router(core: CoreState) -> Router {
         // (`emby_ping` 200, `System/Info/Public` with `StartupWizardCompleted: false`,
         // `Users/Public` an empty list), so the pre-split tree already served them unready.
         .route("/System/Ping", get(emby_ping).post(emby_ping))
-        .route("/System/Info/Public", get(emby_public_system_info))
+        .route("/System/Info/Public", get(emby_public_system_info_unready))
         .route("/Users/Public", get(emby_empty_public_users))
         // Synthesised for the frozen tests only (§9.2 #3, #4, #5, #6).
         .route(
