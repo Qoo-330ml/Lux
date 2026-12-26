@@ -196,7 +196,15 @@ export const MediaDetailHero = memo(function MediaDetailHero({ media, collection
   const genres = (media.genres?.length ? media.genres : media.nfo?.genres ?? []).filter(Boolean).slice(0, 3);
   const certification = media.nfo?.certification?.trim();
   const badges = sourceBadges(source, selectedAudioStreamIndex);
-  const detailSubtitle = isSeason ? `第 ${media.parentIndexNumber ?? ""} 季` : isEpisode ? episodeTitle(media) : undefined;
+  const seasonNumber = media.parentIndexNumber ?? media.indexNumber;
+  const seasonName = (media.title || media.name)?.trim();
+  const detailSubtitle = isSeason
+    ? (seasonNumber != null && Number.isFinite(seasonNumber) && seasonNumber >= 0
+      ? `第 ${seasonNumber} 季`
+      : (seasonName && seasonName !== detailTitle ? seasonName : "未知季"))
+    : isEpisode
+      ? episodeTitle(media)
+      : undefined;
   const hasSpecs = Boolean(runtimeText || fileSizeText || badges.length);
   return <>
             {collectionId ? <Link className="lux-detail-collection-return" to={`/collections/${encodeURIComponent(collectionId)}`}><ArrowLeft size={15} aria-hidden="true" /> 返回合集</Link> : null}

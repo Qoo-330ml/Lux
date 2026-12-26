@@ -40,7 +40,11 @@ export function HomePage({ user }: { user: LuxUser }) {
   const cachedCarousel = useMemo(() => readHomeCarouselCache(user.id), [user.id]);
   const carousel = useQuery({
     queryKey: queryKeys.homeCarousel,
-    queryFn: ({ signal }) => api.homeCarousel(signal),
+    queryFn: async ({ signal }) => {
+      const fresh = await api.homeCarousel(signal);
+      if (!signal?.aborted) writeHomeCarouselCache(user.id, fresh);
+      return fresh;
+    },
     initialData: cachedCarousel?.data,
     initialDataUpdatedAt: cachedCarousel?.savedAt,
     staleTime: 30_000,
@@ -82,10 +86,6 @@ export function HomePage({ user }: { user: LuxUser }) {
     }
     return itemsByLibraryId;
   }, [latestLibrariesQuery.data]);
-
-  useEffect(() => {
-    if (carousel.data) writeHomeCarouselCache(user.id, carousel.data);
-  }, [carousel.data, user.id]);
 
   // Open tabs and PWAs disable focus refetching and stop polling while WebSocket is connected.
   // Detect UTC 02:00 batch rollovers both when returning to the tab and right at the boundary so

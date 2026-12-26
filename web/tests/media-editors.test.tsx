@@ -778,4 +778,45 @@ describe("media editors", () => {
     });
     expect(onCloseImage).toHaveBeenCalledOnce();
   });
+
+  it("aligns the subtitle editor loading indicator inside the dialog header actions", async () => {
+    let resolveSave!: (value: { sourceId: string; streamIndex: number; title: string; language: string; isDefault: boolean; isForced: boolean }) => void;
+    vi.spyOn(api, "updateItemSubtitle").mockImplementation(
+      () => new Promise((resolve) => { resolveSave = resolve; }),
+    );
+    container = document.createElement("div");
+    document.body.append(container);
+    root = createRoot(container);
+
+    await act(async () => {
+      root.render(
+        <MediaSubtitleEditor
+          item={{
+            id: "item-1",
+            title: "字幕加载位置测试",
+            mediaSources: [{
+              id: "source-1",
+              isDefault: true,
+              streams: [{ index: 2, type: "SUBTITLE", language: "zho", title: "中文", isExternal: true }],
+            }],
+          }}
+          onClose={() => undefined}
+        />,
+      );
+    });
+    await act(async () => await Promise.resolve());
+
+    await act(async () => {
+      container.querySelector<HTMLFormElement>("#subtitle-editor-form")?.requestSubmit();
+    });
+
+    const headerSpinner = container.querySelector(".lux-media-editor-header .lux-subtitle-editor-header-actions .lux-subtitle-editor-busy .lux-spin");
+    expect(headerSpinner).not.toBeNull();
+    expect(container.querySelector(".lux-subtitle-editor > .lux-spin")).toBeNull();
+
+    await act(async () => {
+      resolveSave({ sourceId: "source-1", streamIndex: 2, title: "中文", language: "zho", isDefault: false, isForced: false });
+      await Promise.resolve();
+    });
+  });
 });

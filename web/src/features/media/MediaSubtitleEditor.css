@@ -1,3 +1,5 @@
+.lux-subtitle-editor-header-actions { display: inline-flex; align-items: center; gap: 10px; flex: 0 0 auto; }
+.lux-subtitle-editor-busy { display: inline-grid; place-items: center; width: 28px; height: 28px; border-radius: 50%; color: var(--lux-accent); background: var(--lux-accent-soft); }
 .lux-subtitle-editor-tabs { display: inline-flex; gap: 3px; margin: 14px 26px 0; padding: 3px; border: 0; border-radius: 10px; background: var(--lux-bg-pill); }
 .lux-subtitle-tab { display: inline-flex; align-items: center; gap: 6px; min-height: 32px; padding: 0 14px; border: 0; border-radius: 8px; color: var(--lux-muted); background: transparent; font-size: .8rem; font-weight: 560; cursor: pointer; transition: color .15s ease, background .15s ease, box-shadow .15s ease; }
 .lux-subtitle-tab:hover { color: var(--lux-text); }

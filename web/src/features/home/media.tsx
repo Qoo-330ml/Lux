@@ -22,6 +22,7 @@ export { EpisodeCount, Rating, episodeTitle, imageUrl, mediaTitle, mediaTypeLabe
 const NON_DOWNLOADABLE_ITEM_TYPES = new Set(["SERIES", "SEASON", "BOX_SET", "FOLDER"]);
 
 export const MediaCard = memo(function MediaCard({ item, landscape = false, metadataAttention = false, detailSearch, selectionMode = false, selected = false, folderHref, detailHref: detailHrefOverride, readOnly = false, artOverlay, onSelectionChange }: { item: MediaItem; landscape?: boolean; metadataAttention?: boolean; detailSearch?: string; selectionMode?: boolean; selected?: boolean; folderHref?: string; detailHref?: string; readOnly?: boolean; artOverlay?: ReactNode; onSelectionChange?: (itemId: string, selected: boolean) => void }) {
+  const queryClient = useContext(QueryClientContext);
   const session = useQuery({
     queryKey: queryKeys.me,
     queryFn: () => api.me(),
@@ -47,10 +48,12 @@ export const MediaCard = memo(function MediaCard({ item, landscape = false, meta
     setActionNotice(undefined);
     try {
       await api.setItemMetadataLock(item.id, locked);
+      setActionNotice(locked ? "已锁定元数据" : "已解锁元数据");
+      void queryClient?.invalidateQueries({ queryKey: queryKeys.item(item.id) });
     } catch (cause) {
       setActionError(cause instanceof Error ? cause.message : "元数据锁定状态更新失败，请重试。");
     }
-  }, [item.id]);
+  }, [item.id, queryClient]);
 
   const refreshMetadata = useCallback(async () => {
     setActionError(undefined);

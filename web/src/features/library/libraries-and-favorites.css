@@ -80,14 +80,38 @@
   font-size: 0.8rem;
   font-weight: 560;
   cursor: pointer;
-  outline: 0;
   transition: color 0.16s ease, background 0.16s ease;
 }
 
-.lux-favorites-sort-select:hover,
+.lux-favorites-sort-select:hover {
+  color: var(--lux-text);
+  background: var(--lux-bg-pill-hover);
+}
+
+.lux-favorites-sort-select:focus:not(:focus-visible) {
+  outline: none;
+}
+
 .lux-favorites-sort-select:focus-visible {
   color: var(--lux-text);
   background: var(--lux-bg-pill-hover);
+  outline: 2px solid var(--lux-focus-ring);
+  outline-offset: 2px;
+}
+
+.lux-browse-inline-alert {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px 14px;
+  margin: 0 0 18px;
+  padding: 10px 14px;
+  border: 1px solid color-mix(in srgb, var(--lux-status-danger) 42%, transparent);
+  border-radius: 12px;
+  color: var(--lux-status-danger);
+  background: color-mix(in srgb, var(--lux-status-danger) 8%, transparent);
+  font-size: 0.82rem;
 }
 
 /* ==================== Libraries Gallery (Plan A) ==================== */

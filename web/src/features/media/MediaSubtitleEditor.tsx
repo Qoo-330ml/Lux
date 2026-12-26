@@ -298,7 +298,14 @@ export function MediaSubtitleEditor({
             <h2 id="lux-subtitle-editor-title">编辑字幕</h2>
             <p>{mediaTitle(item)} · 管理外挂字幕属性或通过字幕插件在线下载</p>
           </div>
-          <button ref={closeRef} className="lux-media-editor-close" type="button" aria-label="关闭字幕编辑" disabled={isBusy} onClick={handleClose}><X size={18} /></button>
+          <div className="lux-subtitle-editor-header-actions">
+            {saving || searching || downloadingId ? (
+              <span className="lux-subtitle-editor-busy" role="status" aria-label="正在处理字幕请求">
+                <LoaderCircle className="lux-spin" size={16} aria-hidden="true" />
+              </span>
+            ) : null}
+            <button ref={closeRef} className="lux-media-editor-close" type="button" aria-label="关闭字幕编辑" disabled={isBusy} onClick={handleClose}><X size={18} /></button>
+          </div>
         </header>
         <div className="lux-subtitle-editor-tabs" role="tablist" aria-label="字幕管理视图">
           <button
@@ -487,7 +494,6 @@ export function MediaSubtitleEditor({
             </div>
           )}
         </div>
-        {saving || searching || downloadingId ? <LoaderCircle className="lux-spin" aria-label="正在处理字幕请求" /> : null}
       </section>
     </div>
   );

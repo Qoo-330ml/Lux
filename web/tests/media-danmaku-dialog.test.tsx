@@ -179,4 +179,68 @@ describe("MediaDanmakuDialog", () => {
     expect(container.textContent).toContain("新结果");
     expect(container.textContent).not.toContain("旧结果");
   });
+
+  it("scopes candidate/episode keys by provider and disables search controls while submitting a match", async () => {
+    const consoleError = vi.spyOn(console, "error");
+    vi.spyOn(api, "manualDanmakuSearch").mockResolvedValue({
+      supported: true,
+      items: [
+        {
+          animeId: "shared-anime",
+          animeTitle: "同名动画",
+          provider: "provider-a",
+          episodes: [{ episodeId: "ep-1", title: "第 1 话" }],
+        },
+        {
+          animeId: "shared-anime",
+          animeTitle: "同名动画",
+          provider: "provider-b",
+          episodes: [{ episodeId: "ep-1", title: "第 1 话" }],
+        },
+      ],
+    });
+    let resolveMatch!: (value: { job: { id: string; libraryId: string; status: string; totalCount: number; processedCount: number } }) => void;
+    vi.spyOn(api, "startManualDanmakuMatch").mockImplementationOnce(
+      () => new Promise((resolve) => { resolveMatch = resolve; }),
+    );
+    const onClose = vi.fn();
+
+    container = document.createElement("div");
+    document.body.append(container);
+    root = createRoot(container);
+
+    await act(async () => {
+      root.render(
+        <MediaDanmakuDialog item={{ id: "movie-dup", itemType: "MOVIE", title: "同名动画" }} onClose={onClose} />,
+      );
+    });
+    await act(async () => await Promise.resolve());
+
+    // No React duplicate-key warning across providers sharing animeId/episodeId.
+    const keyWarnings = consoleError.mock.calls.filter((args) =>
+      args.some((arg) => typeof arg === "string" && arg.includes("same key")),
+    );
+    expect(keyWarnings).toHaveLength(0);
+
+    const matchButtons = [...container.querySelectorAll<HTMLButtonElement>("[data-action=danmaku-match]")];
+    expect(matchButtons).toHaveLength(2);
+
+    await act(async () => {
+      matchButtons[1]?.click();
+    });
+
+    // Only provider-b's button shows the submitting spinner, and search input + button are disabled.
+    expect(matchButtons[0]?.querySelector(".lux-spin")).toBeNull();
+    expect(matchButtons[1]?.querySelector(".lux-spin")).not.toBeNull();
+    expect(container.querySelector<HTMLInputElement>("#danmaku-query-movie-dup")?.disabled).toBe(true);
+    expect(container.querySelector<HTMLButtonElement>("[data-action=danmaku-search]")?.disabled).toBe(true);
+
+    await act(async () => {
+      resolveMatch({
+        job: { id: "job-dup", libraryId: "lib-1", status: "PENDING", totalCount: 1, processedCount: 0 },
+      });
+      await Promise.resolve();
+    });
+    expect(onClose).toHaveBeenCalledOnce();
+  });
 });

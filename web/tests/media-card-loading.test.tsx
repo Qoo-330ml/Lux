@@ -6,11 +6,19 @@ import { MemoryRouter } from "react-router-dom";
 import { afterEach, expect, it, vi } from "vitest";
 import { MediaCard } from "../src/features/home/media";
 import { api } from "../src/lib/api/client";
+import { queryKeys } from "../src/lib/api/query-keys";
 
 const loaded = vi.hoisted(() => [] as string[]);
 vi.mock("../src/features/media/MediaMetadataEditor", () => {
   loaded.push("metadata");
-  return { MediaMetadataEditor: ({ onClose }: { onClose: () => void }) => <button role="dialog" onClick={onClose}>metadata</button> };
+  return {
+    MediaMetadataEditor: ({ onClose, onSaved }: { onClose: () => void; onSaved?: () => void }) => (
+      <div role="dialog">
+        <button data-save-metadata onClick={() => { onSaved?.(); onClose(); }}>metadata</button>
+        <button onClick={onClose}>close</button>
+      </div>
+    ),
+  };
 });
 vi.mock("../src/features/media/MediaImageEditor", () => {
   loaded.push("images");
@@ -59,8 +67,12 @@ it("loads only the requested editor, unmounts on close, and keeps multi-version 
     await act(async () => { await vi.waitFor(() => expect(document.querySelector('[role="dialog"]')).not.toBeNull()); });
     expect(loaded).toEqual([...previouslyLoaded, editor]);
     if (editor !== "delete") {
-      expect(document.querySelector('[role="dialog"]')?.textContent).toBe(editor);
-      await act(async () => document.querySelector<HTMLButtonElement>('[role="dialog"]')?.click());
+      expect(document.querySelector('[role="dialog"]')?.textContent).toContain(editor);
+      await act(async () => {
+        const dialog = document.querySelector<HTMLElement>('[role="dialog"]');
+        const closeTrigger = dialog?.tagName === "BUTTON" ? dialog : dialog?.querySelector<HTMLButtonElement>("button:last-child");
+        closeTrigger?.click();
+      });
       expect(document.querySelector('[role="dialog"]')).toBeNull();
     } else {
       await act(async () => document.querySelector<HTMLButtonElement>('[role="dialog"] button:last-child')?.click());
@@ -124,4 +136,81 @@ it("blocks card delete when source lookup fails to avoid wiping all versions", a
   });
   expect(document.querySelector<HTMLButtonElement>('[role="dialog"] button:last-child')?.disabled).toBe(true);
   expect(deletion).not.toHaveBeenCalled();
+});
+
+it("shows user feedback when locking or unlocking metadata on MediaCard succeeds or fails", async () => {
+  container = document.createElement("div");
+  document.body.append(container);
+  root = createRoot(container);
+  const lockSpy = vi.spyOn(api, "setItemMetadataLock")
+    .mockResolvedValueOnce({ itemId: "movie-lock", metadataLocked: true })
+    .mockResolvedValueOnce({ itemId: "movie-lock", metadataLocked: false })
+    .mockRejectedValueOnce(new Error("锁定服务暂不可用"));
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  const invalidateSpy = vi.spyOn(client, "invalidateQueries");
+
+  await act(async () => root?.render(
+    <QueryClientProvider client={client}>
+      <MemoryRouter>
+        <MediaCard item={{ id: "movie-lock", title: "锁定测试电影", itemType: "MOVIE" }} />
+      </MemoryRouter>
+    </QueryClientProvider>,
+  ));
+
+  await act(async () => container.querySelector<HTMLButtonElement>(".lux-media-actions-trigger")?.click());
+  await act(async () => document.querySelector<HTMLButtonElement>('[data-action="lock-metadata"]')?.click());
+  expect(lockSpy).toHaveBeenLastCalledWith("movie-lock", true);
+  expect(container.querySelector('[role="status"]')?.textContent).toContain("已锁定元数据");
+  expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: queryKeys.item("movie-lock") });
+
+  await act(async () => container.querySelector<HTMLButtonElement>(".lux-media-actions-trigger")?.click());
+  await act(async () => document.querySelector<HTMLButtonElement>('[data-action="unlock-metadata"]')?.click());
+  expect(lockSpy).toHaveBeenLastCalledWith("movie-lock", false);
+  expect(container.querySelector('[role="status"]')?.textContent).toContain("已解锁元数据");
+
+  await act(async () => container.querySelector<HTMLButtonElement>(".lux-media-actions-trigger")?.click());
+  await act(async () => document.querySelector<HTMLButtonElement>('[data-action="lock-metadata"]')?.click());
+  expect(container.querySelector('[role="alert"]')?.textContent).toContain("锁定服务暂不可用");
+});
+
+it("invalidates search, favorites, collection, and person caches on card edit and delete", async () => {
+  container = document.createElement("div");
+  document.body.append(container);
+  root = createRoot(container);
+  vi.spyOn(api, "deleteItem").mockResolvedValue(undefined);
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  const invalidateSpy = vi.spyOn(client, "invalidateQueries");
+
+  await act(async () => root?.render(
+    <QueryClientProvider client={client}>
+      <MemoryRouter>
+        <MediaCard item={{
+          id: "movie-cache",
+          libraryId: "lib-1",
+          title: "缓存刷新测试",
+          itemType: "MOVIE",
+          mediaSources: [{ id: "src-1", isDefault: true }],
+        }} />
+      </MemoryRouter>
+    </QueryClientProvider>,
+  ));
+
+  await act(async () => container.querySelector<HTMLButtonElement>(".lux-media-actions-trigger")?.click());
+  await act(async () => document.querySelector<HTMLButtonElement>('[data-action="edit-metadata"]')?.click());
+  await act(async () => { await vi.waitFor(() => expect(document.querySelector('[data-save-metadata]')).not.toBeNull()); });
+  await act(async () => document.querySelector<HTMLButtonElement>('[data-save-metadata]')?.click());
+
+  for (const queryKey of [queryKeys.searchRoot, queryKeys.favorites, queryKeys.collectionRoot, queryKeys.personRoot]) {
+    expect(invalidateSpy).toHaveBeenCalledWith({ queryKey });
+  }
+
+  invalidateSpy.mockClear();
+  await act(async () => container.querySelector<HTMLButtonElement>(".lux-media-actions-trigger")?.click());
+  await act(async () => document.querySelector<HTMLButtonElement>('[data-action="delete"]')?.click());
+  await act(async () => { await vi.waitFor(() => expect(document.querySelector('[role="dialog"] button:last-child')).not.toBeNull()); });
+  await act(async () => document.querySelector<HTMLButtonElement>('[role="dialog"] button:last-child')?.click());
+
+  for (const queryKey of [queryKeys.searchRoot, queryKeys.favorites, queryKeys.collectionRoot, queryKeys.personRoot]) {
+    expect(invalidateSpy).toHaveBeenCalledWith({ queryKey });
+  }
 });

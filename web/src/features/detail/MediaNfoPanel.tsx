@@ -32,12 +32,17 @@ export function MediaNfoPanel({
     details?.setName,
     details?.setId ? `ID ${details.setId}` : undefined,
   ].filter((value): value is string => Boolean(value)).join(" · ");
-  const providerIds = Object.entries(details?.providerIds ?? {});
+  const providerIds = Object.entries(details?.providerIds ?? {})
+    .filter(([provider, id]) => provider.trim().length > 0 && id.trim().length > 0);
+  const safeWebsite = details?.website && isHttpUrl(details.website) ? details.website : undefined;
+  const safeTrailers = (details?.trailers ?? []).filter(isHttpUrl);
+  const hasSafeLinks = Boolean(safeWebsite || safeTrailers.length > 0);
   const headingSource = hasNfoDetails ? "来自本地 NFO" : "媒体技术信息";
   const lastAirDate = details?.lastAirDate ?? mediaInfo?.lastAirDate;
   const status = details?.status ?? mediaInfo?.status;
   const originalLanguage = details?.originalLanguage ?? mediaInfo?.originalLanguage;
-  const hasRating = details?.rating != null;
+  const ratingValue = details?.rating != null && Number.isFinite(details.rating) ? details.rating : undefined;
+  const hasRating = ratingValue != null;
 
 
   const isSameDate = details?.premiered && details?.releaseDate && details.premiered === details.releaseDate;
@@ -55,10 +60,10 @@ export function MediaNfoPanel({
     subValue: undefined
   } : undefined));
 
-  const runtimeCard = details?.runtime != null ? {
+  const runtimeCard = details?.runtime != null && Number.isFinite(details.runtime) && details.runtime > 0 ? {
     label: "运行时长",
     value: `${details.runtime} 分钟`,
-    subValue: `${Math.floor(details.runtime / 60)}h ${details.runtime % 60}m`
+    subValue: formatRuntimeSubValue(details.runtime),
   } : undefined;
 
   const statusCard = status ? {
@@ -141,7 +146,7 @@ export function MediaNfoPanel({
                   <span>综合评分</span>
                   <div className="lux-media-nfo-rating-val">
                     <strong>
-                      {details?.rating}
+                      {ratingValue.toFixed(1)}
                       <small> / 10</small>
                     </strong>
                     {details?.votes != null ? (
@@ -278,46 +283,48 @@ export function MediaNfoPanel({
           ) : null}
 
           {/* External Database IDs & Links */}
-          {providerIds.length || details?.website || details?.trailers?.length ? (
+          {providerIds.length > 0 || hasSafeLinks ? (
             <div className="lux-media-nfo-external-row">
-              <div className="lux-media-nfo-providers">
-                <span className="lux-media-nfo-providers-label">外部条目:</span>
-                {providerIds.map(([provider, id]) => {
-                  const externalUrl = providerExternalUrl(provider, id, resolvedItemType);
-                  return externalUrl ? (
-                    <a
-                      key={`${provider}-${id}`}
-                      href={externalUrl}
-                      target="_blank"
-                      rel="noreferrer"
-                      className="lux-badge-pill lux-media-nfo-provider-badge"
-                    >
-                      <strong>{provider.toUpperCase()}</strong>
-                      <span>{id}</span>
-                    </a>
-                  ) : (
-                    <span
-                      key={`${provider}-${id}`}
-                      className="lux-badge-pill lux-media-nfo-provider-badge"
-                    >
-                      <strong>{provider.toUpperCase()}</strong>
-                      <span>{id}</span>
-                    </span>
-                  );
-                })}
-              </div>
+              {providerIds.length > 0 ? (
+                <div className="lux-media-nfo-providers">
+                  <span className="lux-media-nfo-providers-label">外部条目:</span>
+                  {providerIds.map(([provider, id]) => {
+                    const externalUrl = providerExternalUrl(provider, id, resolvedItemType);
+                    return externalUrl ? (
+                      <a
+                        key={`${provider}-${id}`}
+                        href={externalUrl}
+                        target="_blank"
+                        rel="noreferrer"
+                        className="lux-badge-pill lux-media-nfo-provider-badge"
+                      >
+                        <strong>{provider.toUpperCase()}</strong>
+                        <span>{id}</span>
+                      </a>
+                    ) : (
+                      <span
+                        key={`${provider}-${id}`}
+                        className="lux-badge-pill lux-media-nfo-provider-badge"
+                      >
+                        <strong>{provider.toUpperCase()}</strong>
+                        <span>{id}</span>
+                      </span>
+                    );
+                  })}
+                </div>
+              ) : null}
 
-              {details?.website || details?.trailers?.length ? (
+              {hasSafeLinks ? (
                 <div className="lux-media-nfo-links" aria-label="本地 NFO 链接">
                   <span className="lux-media-nfo-links-label lux-visually-hidden">更多来源</span>
                   <div className="lux-media-nfo-links-list">
-                    {details?.website && isHttpUrl(details.website) ? (
-                      <a href={details.website} target="_blank" rel="noreferrer" className="lux-badge-pill" aria-label="官方网站">
+                    {safeWebsite ? (
+                      <a href={safeWebsite} target="_blank" rel="noreferrer" className="lux-badge-pill" aria-label="官方网站">
                         <span>官方网站</span>
                         <span className="lux-media-nfo-link-arrow">↗</span>
                       </a>
                     ) : null}
-                    {(details?.trailers ?? []).filter(isHttpUrl).map((trailer, index) => (
+                    {safeTrailers.map((trailer, index) => (
                       <a href={trailer} target="_blank" rel="noreferrer" className="lux-badge-pill" aria-label={`预告片 ${index + 1}`} key={trailer}>
                         <span>预告片 {index + 1}</span>
                         <span className="lux-media-nfo-link-arrow">↗</span>
@@ -350,18 +357,18 @@ export function MediaNfoPanel({
 
 function hasDetails(details: MediaNfoDetails) {
   return Boolean(
-    details.rating != null
+    (details.rating != null && Number.isFinite(details.rating))
     || details.votes != null
     || details.premiered
     || details.releaseDate
     || details.aired
     || details.lastAirDate
-    || details.runtime != null
+    || (details.runtime != null && Number.isFinite(details.runtime) && details.runtime > 0)
     || details.genres?.length
     || details.studios?.length
     || details.countries?.length
     || details.tagline
-    || details.website
+    || (details.website && isHttpUrl(details.website))
     || details.setName
     || details.setId
     || details.certification
@@ -369,9 +376,16 @@ function hasDetails(details: MediaNfoDetails) {
     || details.episodeNumber != null
     || details.directors?.length
     || details.writers?.length
-    || details.trailers?.length
-    || Object.keys(details.providerIds ?? {}).length,
+    || (details.trailers ?? []).some(isHttpUrl)
+    || Object.entries(details.providerIds ?? {}).some(([provider, id]) => provider.trim().length > 0 && id.trim().length > 0),
   );
+}
+
+function formatRuntimeSubValue(minutes: number) {
+  const totalMinutes = Math.round(minutes);
+  const hours = Math.floor(totalMinutes / 60);
+  const remainingMinutes = totalMinutes % 60;
+  return hours > 0 ? `${hours}h ${remainingMinutes}m` : `${remainingMinutes}m`;
 }
 
 function formatSeasonEpisode(seasonNumber?: number | null, episodeNumber?: number | null) {

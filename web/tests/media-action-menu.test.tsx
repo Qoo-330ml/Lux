@@ -521,4 +521,34 @@ describe("MediaActionMenu", () => {
     expect(document.body.querySelector("[role=menu]")).toBeNull();
     expect(document.activeElement).toBe(trigger);
   });
+
+  it("renders the menu header poster via imageUrl preserving tag and posterItemId", async () => {
+    container = document.createElement("div");
+    document.body.append(container);
+    root = createRoot(container);
+
+    act(() => {
+      root.render(
+        <MemoryRouter>
+          <MediaActionMenu
+            item={{
+              id: "episode-1",
+              posterItemId: "series-parent-9",
+              title: "示例单集",
+              itemType: "EPISODE",
+              imageTags: { poster: "tag-v42" },
+            }}
+            onEditMetadata={() => undefined}
+          />
+        </MemoryRouter>,
+      );
+    });
+
+    await act(async () => {
+      container.querySelector<HTMLButtonElement>(".lux-media-actions-trigger")?.click();
+    });
+
+    const headerPoster = document.body.querySelector<HTMLImageElement>(".lux-media-action-menu-heading img");
+    expect(headerPoster?.getAttribute("src")).toBe("/api/v1/items/series-parent-9/images/poster?tag=tag-v42");
+  });
 });

@@ -84,7 +84,7 @@ export function LibrariesPage() {
   );
 
   if (libraries.isPending) return <LibrariesLoadingSkeleton />;
-  if (libraries.error) {
+  if (libraries.error && !libraries.data) {
     return (
       <section className="lux-page lux-page-narrow">
         <BrowsePageHeader title="媒体库" />
@@ -121,6 +121,13 @@ export function LibrariesPage() {
           </div>
         ) : undefined}
       />
+
+      {libraries.error ? (
+        <div className="lux-browse-inline-alert" role="alert">
+          <span>媒体库刷新失败：{libraries.error.message}</span>
+          <LuxButton tone="secondary" size="compact" type="button" onClick={() => void libraries.refetch()}>重试</LuxButton>
+        </div>
+      ) : null}
 
       {visibleItems.length > 0 ? (
         <div className="lux-libraries-gallery">

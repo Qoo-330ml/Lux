@@ -1,12 +1,21 @@
 import type { QueryClient } from "@tanstack/react-query";
 import { api } from "../../lib/api/client";
 import { queryKeys } from "../../lib/api/query-keys";
-import type { Library, MediaItem, PageResponse } from "../../lib/api/types";
+import { GLOBAL_COLLECTION_LIBRARY_ID, type Library, type MediaItem, type PageResponse } from "../../lib/api/types";
 import { readLibrarySortPreference } from "./librarySort";
 
 export function prefetchLibraryPage(queryClient: QueryClient, library: Library) {
-  const itemTypes = library.kind === "HOMEVIDEOS" ? undefined : "MOVIE,SERIES";
-  const parentId = library.kind === "HOMEVIDEOS" ? "root" : undefined;
+  const normalizedKind = String(library.kind ?? "").toUpperCase();
+  const isGlobalCollectionLibrary = library.id === GLOBAL_COLLECTION_LIBRARY_ID
+    || normalizedKind === "COLLECTIONS"
+    || normalizedKind === "BOXSETS";
+  const isHomeVideos = !isGlobalCollectionLibrary && library.kind === "HOMEVIDEOS";
+  const itemTypes = isGlobalCollectionLibrary
+    ? "BOX_SET"
+    : isHomeVideos
+      ? undefined
+      : "MOVIE,SERIES";
+  const parentId = isHomeVideos ? "root" : undefined;
   const { sortBy, sortOrder } = readLibrarySortPreference(library.id);
   const libraryQueryKey = queryKeys.library(library.id, 1, itemTypes, sortBy, sortOrder, "all");
   return queryClient.prefetchInfiniteQuery({

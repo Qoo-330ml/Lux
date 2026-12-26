@@ -13,6 +13,32 @@ export function versionSelectableSources(sources: MediaSource[]) {
   );
 }
 
+/**
+ * Resolve the selectable version option ID representing `selectedSource`.
+ * When a non-first segment/part (e.g. cd2) is active, map it to its version's
+ * representative entry in `versionSelectableSources(sources)` so the version
+ * dropdown stays matched instead of showing an unmatched value.
+ */
+export function selectedVersionSourceId(
+  sources: MediaSource[],
+  selectedSource: MediaSource | undefined,
+  versionSources = versionSelectableSources(sources),
+): string {
+  if (!versionSources.length) return "";
+  if (selectedSource) {
+    if (versionSources.some((entry) => entry.id === selectedSource.id)) {
+      return selectedSource.id;
+    }
+    if (selectedSource.partIndex != null) {
+      const sibling = versionSources.find(
+        (entry) => entry.versionKey === selectedSource.versionKey && entry.partIndex != null,
+      );
+      if (sibling) return sibling.id;
+    }
+  }
+  return versionSources[0]?.id ?? "";
+}
+
 export function sourceLabel(source: MediaSource, index: number) {
   const videoStream = source.streams?.find((stream) => (stream.type ?? "").toUpperCase() === "VIDEO");
   const qualityTokens = splitSourceInfo(source.qualityLabel);

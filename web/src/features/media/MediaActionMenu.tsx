@@ -2,6 +2,7 @@ import { Download, Ellipsis, Image as ImageIcon, Lock, MessageSquareText, Pencil
 import { createPortal } from "react-dom";
 import { useCallback, useEffect, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from "react";
 import type { MediaItem, MetadataRefreshMode } from "../../lib/api/types";
+import { imageUrl } from "../../lib/media/display";
 import { usePopoverPosition } from "./usePopoverPosition";
 
 type MediaActionMenuProps = {
@@ -175,9 +176,7 @@ export function MediaActionMenu({ item, canDownload = true, onEditMetadata, onEd
     || Boolean(onLockMetadata)
     || Boolean(onUnlockMetadata)
     || Boolean(onManageMergeSources);
-  const posterUrl = item.imageTags?.poster
-    ? `/api/v1/items/${encodeURIComponent(item.id)}/images/poster`
-    : undefined;
+  const posterUrl = imageUrl(item, "poster");
   const downloadUrl = mediaDownloadUrl(item, sourceId);
   const refreshLabel = refreshMode === "FULL_REFRESH"
     ? "全量刷新元数据"

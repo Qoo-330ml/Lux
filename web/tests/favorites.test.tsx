@@ -1,5 +1,7 @@
 // @vitest-environment jsdom
 
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
@@ -321,5 +323,12 @@ describe("FavoritesPage", () => {
     });
     expect(favoritesSpy).toHaveBeenCalledWith(2);
     expect(container.textContent).not.toContain("还没有收藏内容");
+  });
+
+  it("keeps a visible keyboard focus ring on the favorites sort dropdown", () => {
+    const css = readFileSync(resolve(process.cwd(), "src/features/library/libraries-and-favorites.css"), "utf8");
+    const focusRule = css.match(/\.lux-favorites-sort-select:focus-visible\s*\{([^}]*)\}/)?.[1] ?? "";
+    expect(focusRule).toMatch(/outline:\s*2px solid var\(--lux-focus-ring\)/);
+    expect(focusRule).toMatch(/outline-offset:\s*2px/);
   });
 });

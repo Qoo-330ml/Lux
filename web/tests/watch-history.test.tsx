@@ -1,5 +1,7 @@
 // @vitest-environment jsdom
 
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
@@ -11,6 +13,7 @@ import {
   watchHistoryClockLabel,
   watchHistoryDayGroup,
   watchHistoryProgressLabel,
+  watchHistoryProgressPercent,
   watchHistorySubtitle,
   watchHistoryTimeLabel,
   watchHistoryTitle,
@@ -115,6 +118,17 @@ describe("watch history formatting", () => {
     expect(watchHistoryTitle(movie)).toBe("已看完的电影");
     expect(watchHistorySubtitle(movie)).toBe("2021");
     expect(watchHistoryProgressLabel(movie)).toBe("已看完");
+
+    // An unplayed item at 99.6% must clamp to 99% rather than rounding up to "已看完".
+    const nearEndUnplayed: MediaItem = {
+      id: "movie-996",
+      itemType: "MOVIE",
+      title: "差一点看完",
+      runtimeTicks: 1000,
+      userData: { isPlayed: false, positionTicks: 996 },
+    };
+    expect(watchHistoryProgressPercent(nearEndUnplayed)).toBe(99);
+    expect(watchHistoryProgressLabel(nearEndUnplayed)).toBe("已看 99%");
   });
 });
 
@@ -329,5 +343,90 @@ describe("WatchHistoryPage", () => {
     });
     expect(view.querySelector(".lux-history-art img")).toBeNull();
     expect(view.querySelector(".lux-history-art .lux-media-placeholder")?.textContent).toContain("已看完的电影");
+    expect(view.querySelector(".lux-history-poster-shell.is-placeholder")).not.toBeNull();
+  });
+
+  it("keeps existing history visible with an inline retry notice when a background refetch fails", async () => {
+    const watchHistorySpy = vi.mocked(api.watchHistory)
+      .mockResolvedValueOnce({
+        items: [episode],
+        page: 1,
+        pageSize: 24,
+        total: 1,
+        hasNext: false,
+      })
+      .mockRejectedValueOnce(new Error("历史刷新失败"))
+      .mockResolvedValueOnce({
+        items: [episode],
+        page: 1,
+        pageSize: 24,
+        total: 1,
+        hasNext: false,
+      });
+
+    container = document.createElement("div");
+    document.body.append(container);
+    root = createRoot(container);
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    await act(async () => {
+      root?.render(
+        <QueryClientProvider client={queryClient}>
+          <MemoryRouter>
+            <WatchHistoryPage />
+          </MemoryRouter>
+        </QueryClientProvider>,
+      );
+    });
+    await settle();
+    expect(container.querySelector(".lux-history-title")?.textContent).toBe("示例剧集");
+
+    await act(async () => {
+      await queryClient.refetchQueries({ queryKey: ["watch-history", 1] });
+    });
+
+    await act(async () => {
+      await vi.waitFor(() => {
+        expect(container?.querySelector(".lux-browse-inline-alert[role='alert']")?.textContent).toContain("历史刷新失败");
+      });
+    });
+    expect(container.querySelector(".lux-browse-empty-stage")).toBeNull();
+    expect(container.querySelector(".lux-history-title")?.textContent).toBe("示例剧集");
+    const alert = container.querySelector<HTMLElement>(".lux-browse-inline-alert[role='alert']");
+
+    await act(async () => {
+      alert?.querySelector<HTMLButtonElement>("button")?.click();
+    });
+    await vi.waitFor(() => {
+      expect(watchHistorySpy).toHaveBeenCalledTimes(3);
+      expect(container?.querySelector(".lux-browse-inline-alert")).toBeNull();
+    });
+  });
+
+  it("keeps an unplayed 99.6% item in watching state with 99% progress bar and touch/contrast styles", async () => {
+    vi.mocked(api.watchHistory).mockResolvedValueOnce({
+      items: [{
+        id: "near-end-1",
+        itemType: "MOVIE",
+        title: "差一点看完的电影",
+        runtimeTicks: 1000,
+        userData: { isPlayed: false, positionTicks: 996, lastPlayedAt: nowSeconds },
+      }],
+      page: 1,
+      pageSize: 24,
+      total: 1,
+      hasNext: false,
+    });
+    const view = await render();
+    const card = view.querySelector(".lux-history-card");
+    expect(card?.querySelector(".lux-history-status.is-watching")?.textContent).toContain("已看 99%");
+    expect(card?.querySelector(".lux-history-status.is-done")).toBeNull();
+    expect(card?.querySelector<HTMLElement>(".lux-history-progress span")?.style.width).toBe("99%");
+    expect(card?.querySelector(".lux-history-resume")?.textContent).toContain("继续播放");
+    expect(card?.querySelector(".lux-history-poster-shell.is-placeholder")).not.toBeNull();
+
+    const css = readFileSync(resolve(process.cwd(), "src/features/history/watch-history.css"), "utf8");
+    const mobileBlock = css.match(/@media\s*\(max-width:\s*640px\)\s*\{([\s\S]*?)\n\}/)?.[1] ?? "";
+    expect(mobileBlock).toMatch(/\.lux-history-resume\s*\{[^}]*min-height:\s*var\(--lux-button-height-touch\)/);
+    expect(css).toMatch(/html\[data-lux-theme="light"\]\s+\.lux-history-poster-shell\.is-placeholder\s+\.lux-history-progress\s+span/);
   });
 });

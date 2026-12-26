@@ -27,6 +27,10 @@ export function defaultDanmakuQuery(item: MediaItem) {
   return item.title || item.name || "";
 }
 
+function danmakuEpisodeKey(candidate: ManualDanmakuCandidate, episode: ManualDanmakuEpisode) {
+  return `${candidate.provider ?? "provider"}:${candidate.animeId}:${episode.episodeId}`;
+}
+
 export function MediaDanmakuDialog({ item, sourceId, onClose, onSubmitted }: MediaDanmakuDialogProps) {
   const closeRef = useRef<HTMLButtonElement>(null);
   const [query, setQuery] = useState(() => defaultDanmakuQuery(item));
@@ -95,11 +99,13 @@ export function MediaDanmakuDialog({ item, sourceId, onClose, onSubmitted }: Med
 
   function submitSearch(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
+    if (submitting) return;
     void runSearch(query);
   }
 
   async function match(candidate: ManualDanmakuCandidate, episode: ManualDanmakuEpisode) {
-    const key = `${candidate.animeId}:${episode.episodeId}`;
+    if (submitting) return;
+    const key = danmakuEpisodeKey(candidate, episode);
     setSubmitting(key);
     setError(undefined);
     try {
@@ -130,8 +136,8 @@ export function MediaDanmakuDialog({ item, sourceId, onClose, onSubmitted }: Med
           <button ref={closeRef} className="lux-media-editor-close" type="button" aria-label="关闭弹幕刮削" disabled={Boolean(submitting)} onClick={onClose}><X size={18} /></button>
         </header>
         <form className="lux-danmaku-search" onSubmit={submitSearch}>
-          <label htmlFor={`danmaku-query-${item.id}`}>名称<LuxTextField id={`danmaku-query-${item.id}`} value={query} onChange={(event) => setQuery(event.target.value)} disabled={!matchable || searching} /></label>
-          <LuxButton tone="primary" data-action="danmaku-search" type="submit" disabled={!matchable || searching}><Search size={16} /> {searching ? "搜索中…" : "搜索"}</LuxButton>
+          <label htmlFor={`danmaku-query-${item.id}`}>名称<LuxTextField id={`danmaku-query-${item.id}`} value={query} onChange={(event) => setQuery(event.target.value)} disabled={!matchable || searching || Boolean(submitting)} /></label>
+          <LuxButton tone="primary" data-action="danmaku-search" type="submit" disabled={!matchable || searching || Boolean(submitting)}><Search size={16} /> {searching ? "搜索中…" : "搜索"}</LuxButton>
           <label className="lux-danmaku-overwrite">
             <input type="checkbox" checked={overwrite} onChange={(event) => setOverwrite(event.target.checked)} disabled={Boolean(submitting)} />
             <span>覆盖已有弹幕</span>
@@ -144,23 +150,23 @@ export function MediaDanmakuDialog({ item, sourceId, onClose, onSubmitted }: Med
           {loading || searching ? <div className="lux-danmaku-state"><LoaderCircle className="lux-spin" size={20} /> 正在读取候选…</div> : null}
           {!loading && !searching && !candidates.length && !error ? <div className="lux-danmaku-state">没有候选结果，请调整名称后重新搜索。</div> : null}
           <div className="lux-danmaku-candidate-list">
-            {candidates.map((candidate) => (
-              <section className="lux-danmaku-candidate" key={`${candidate.provider ?? "provider"}:${candidate.animeId}`}>
+            {candidates.map((candidate, candidateIndex) => (
+              <section className="lux-danmaku-candidate" key={`${candidate.provider ?? "provider"}:${candidate.animeId}:${candidateIndex}`}>
                 <div className="lux-danmaku-candidate-heading">
                   <strong title={candidate.animeTitle}>{candidate.animeTitle}</strong>
                   <small>{candidate.provider || "弹幕源"} · {candidate.episodes.length} 集</small>
                 </div>
                 {candidate.episodes.length ? (
                   <div className="lux-danmaku-episodes">
-                    {candidate.episodes.map((episode) => {
-                      const key = `${candidate.animeId}:${episode.episodeId}`;
+                    {candidate.episodes.map((episode, episodeIndex) => {
+                      const key = danmakuEpisodeKey(candidate, episode);
                       return (
                         <button
                           className="lux-danmaku-episode"
                           data-action="danmaku-match"
                           data-episode-id={episode.episodeId}
                           type="button"
-                          key={key}
+                          key={`${key}:${episodeIndex}`}
                           disabled={Boolean(submitting)}
                           aria-label={`匹配 ${candidate.animeTitle} ${episode.title}`}
                           onClick={() => void match(candidate, episode)}

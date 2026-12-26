@@ -1453,4 +1453,54 @@ describe("HomePage shelves", () => {
       vi.unstubAllGlobals();
     }
   });
+
+  it("does not rewrite cached carousel savedAt on mount and only stamps savedAt on fresh network fetches", async () => {
+    const initialSavedAt = Date.now() - 60_000;
+    const cacheKey = "lux.home-carousel.v2:user-1";
+    sessionStorage.setItem(cacheKey, JSON.stringify({
+      version: 2,
+      savedAt: initialSavedAt,
+      data: { recommended: [{ id: "cached-1", title: "缓存轮播", itemType: "MOVIE" }] },
+    }));
+
+    let resolveFresh!: (value: { recommended: Array<{ id: string; title: string; itemType: string }> }) => void;
+    vi.spyOn(api, "homeCarousel").mockImplementationOnce(
+      () => new Promise((resolve) => { resolveFresh = resolve; }),
+    );
+    vi.spyOn(api, "homeLibraries").mockResolvedValue({ libraries: [] });
+    vi.spyOn(api, "homeContinueWatching").mockResolvedValue({ items: [], total: 0 });
+
+    container = document.createElement("div");
+    document.body.append(container);
+    root = createRoot(container);
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+
+    await act(async () => {
+      root?.render(
+        <QueryClientProvider client={queryClient}>
+          <MemoryRouter>
+            <HomePage user={user} />
+          </MemoryRouter>
+        </QueryClientProvider>,
+      );
+    });
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+
+    // Hydrating from cache must not extend savedAt while the fresh fetch has not completed.
+    expect(container.querySelector(".lux-hero-title-text")?.textContent).toContain("缓存轮播");
+    const whilePending = JSON.parse(sessionStorage.getItem(cacheKey) ?? "{}");
+    expect(whilePending.savedAt).toBe(initialSavedAt);
+
+    // Once fresh data arrives from the network, savedAt is stamped with a newer timestamp.
+    await act(async () => {
+      resolveFresh({ recommended: [{ id: "fresh-1", title: "最新轮播", itemType: "MOVIE" }] });
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    await waitForHomeUpdate(() => expect(container.querySelector(".lux-hero-title-text")?.textContent).toContain("最新轮播"));
+    const afterFetch = JSON.parse(sessionStorage.getItem(cacheKey) ?? "{}");
+    expect(afterFetch.savedAt).toBeGreaterThan(initialSavedAt);
+    expect(afterFetch.data.recommended[0]?.id).toBe("fresh-1");
+  });
 });

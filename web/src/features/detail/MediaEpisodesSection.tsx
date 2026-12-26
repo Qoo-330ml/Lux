@@ -396,11 +396,14 @@ function EpisodeRail({
   const { enabled } = useImageVariants();
   const otherEpisodes = episodes.filter((episode) => episode.id !== currentEpisodeId);
   if (episodesPending || !otherEpisodes.length) return null;
+  const railHeading = seasonNumber != null && Number.isFinite(seasonNumber) && seasonNumber >= 0
+    ? `更多来自第 ${seasonNumber} 季`
+    : "更多同季单集";
   return (
     <section className="lux-episode-rail" aria-labelledby="episode-rail-heading">
       <div className="lux-section-heading">
         <div className="lux-heading-lead">
-          <h2 id="episode-rail-heading">更多来自第 {seasonNumber ?? ""} 季</h2>
+          <h2 id="episode-rail-heading">{railHeading}</h2>
         </div>
         <span>{otherEpisodes.length} 集</span>
       </div>

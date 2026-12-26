@@ -108,7 +108,8 @@
   height: 3px;
   overflow: hidden;
   border-radius: 999px;
-  background: rgba(255, 255, 255, .28);
+  background: rgba(15, 15, 20, .42);
+  box-shadow: 0 0 0 1px rgba(0, 0, 0, .14);
   pointer-events: none;
 }
 
@@ -297,9 +298,9 @@
   .lux-history-resume {
     grid-column: 1 / -1;
     justify-self: start;
-    min-height: 34px;
-    padding: 0 14px;
-    font-size: .76rem;
+    min-height: var(--lux-button-height-touch);
+    padding: 0 16px;
+    font-size: .78rem;
   }
 
   .lux-history-pagination {
@@ -310,6 +311,11 @@
   .lux-history-pagination-actions {
     display: grid;
     grid-template-columns: 1fr 1fr;
+  }
+
+  .lux-history-pagination-actions .lux-browse-pill,
+  .lux-browse-pager .lux-browse-pill {
+    min-height: var(--lux-button-height-touch);
   }
 }
 
@@ -323,6 +329,17 @@
 /* Light theme refinements */
 html[data-lux-theme="light"] .lux-history-poster-shell {
   background: #eef0f4;
+}
+
+html[data-lux-theme="light"] .lux-history-poster-shell.is-placeholder .lux-history-progress,
+html[data-lux-theme="light"] .lux-history-poster-shell:not(:has(img)) .lux-history-progress {
+  background: rgba(24, 24, 32, .18);
+  box-shadow: none;
+}
+
+html[data-lux-theme="light"] .lux-history-poster-shell.is-placeholder .lux-history-progress span,
+html[data-lux-theme="light"] .lux-history-poster-shell:not(:has(img)) .lux-history-progress span {
+  background: var(--lux-accent);
 }
 
 html[data-lux-theme="light"] .lux-history-title {

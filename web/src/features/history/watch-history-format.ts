@@ -83,12 +83,23 @@ export function groupWatchHistoryByDay(items: MediaItem[], now = new Date()): Wa
   return groups;
 }
 
+/**
+ * Display progress percentage for a history item. Unplayed items are clamped to at most 99% so
+ * rounding (e.g. 99.6% -> 100%) never misclassifies an unwatched entry as finished.
+ */
+export function watchHistoryProgressPercent(item: MediaItem): number {
+  if (item.userData?.isPlayed) return 100;
+  const progress = playbackProgress(item);
+  if (progress <= 0) return 0;
+  return Math.min(99, progress);
+}
+
 /** What a history row says about watching progress: finished, a percentage, or nothing yet. */
 export function watchHistoryProgressLabel(item: MediaItem): string {
   if (item.userData?.isPlayed) return "已看完";
-  const progress = playbackProgress(item);
+  const progress = watchHistoryProgressPercent(item);
   if (progress <= 0) return "";
-  return progress >= 100 ? "已看完" : `已看 ${progress}%`;
+  return `已看 ${progress}%`;
 }
 
 /** Row title: an episode stays grouped under its series, a movie uses its own title. */

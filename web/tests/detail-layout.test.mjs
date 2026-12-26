@@ -380,17 +380,20 @@ test("mobile detail sections put hierarchy before cast and metadata", () => {
   assert.match(stylesheet, /@media \(max-width: 560px\) \{\s*html\[data-lux-theme="light"\] \.lux-detail-poster\s*\{[^}]*border:\s*0[^}]*box-shadow:\s*none/);
 });
 
-test("mobile detail actions stack a full-width play CTA above a balanced icon row", () => {
+test("mobile detail actions stack a full-width play CTA above a flexible balanced icon row", () => {
   const stylesheet = allStyles;
   const mobileStyles = mediaStyles("@media (max-width: 560px)");
   const actionRule = mobileStyles.match(/\.lux-detail-copy\s*>\s*\.lux-hero-actions\s*\{([^}]*)\}/)?.[1] ?? "";
   const primaryRule = mobileStyles.match(/\.lux-detail-copy\s*>\s*\.lux-hero-actions\s*>\s*\.lux-button-primary\s*\{([^}]*)\}/)?.[1] ?? "";
   const hierarchyRule = mobileStyles.match(/\.lux-detail-hierarchy\s*>\s*\.lux-series-children,\s*\.lux-detail-hierarchy\s*>\s*\.lux-season-episodes,\s*\.lux-detail-hierarchy\s*>\s*\.lux-episode-rail\s*\{([^}]*)\}/)?.[1] ?? "";
 
-  assert.match(actionRule, /grid-template-columns:\s*repeat\(4,\s*minmax\(0,\s*1fr\)\)/);
+  assert.match(actionRule, /display:\s*flex/);
+  assert.match(actionRule, /flex-wrap:\s*wrap/);
+  assert.match(actionRule, /justify-content:\s*center/);
+  assert.doesNotMatch(actionRule, /repeat\(4,/);
   assert.match(actionRule, /column-gap:\s*8px/);
   assert.match(actionRule, /row-gap:\s*14px/);
-  assert.match(primaryRule, /grid-column:\s*1\s*\/\s*-1/);
+  assert.match(primaryRule, /flex:\s*1\s+0\s+100%/);
   assert.match(primaryRule, /width:\s*100%/);
   assert.match(primaryRule, /border-radius:\s*999px/);
   assert.match(hierarchyRule, /margin-top:\s*0/);
@@ -408,9 +411,17 @@ test("mobile detail actions fit a compact more action beside favorite and watche
 
   assert.match(source, /className="lux-detail-inline-menu"/);
   assert.match(source, /showLabel/);
-  assert.match(actionRule, /grid-template-columns:\s*repeat\(4,\s*minmax\(0,\s*1fr\)\)/);
+  assert.match(actionRule, /display:\s*flex/);
   assert.match(actionRule, /column-gap:\s*8px/);
   assert.match(inlineMenuRule, /display:\s*flex/);
+});
+
+test("light-theme mobile detail brand switches to dark text when no poster artwork is present", () => {
+  const stylesheet = allStyles;
+  assert.match(
+    stylesheet,
+    /html\[data-lux-theme="light"\]\s+\.lux-detail-page:not\(:has\(\.lux-detail-poster img\)\)\s+\.lux-detail-mobile-brand\s*\{[^}]*color:\s*var\(--lux-text\)[^}]*text-shadow:\s*none/,
+  );
 });
 
 test("mobile detail lower sections use tighter vertical spacing", () => {

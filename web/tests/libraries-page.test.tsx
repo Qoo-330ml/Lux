@@ -122,4 +122,46 @@ describe("LibrariesPage", () => {
     expect(container.textContent).toContain("还没有可访问的媒体库");
     expect(container.querySelector('.lux-browse-empty-stage a[href="/"]')).not.toBeNull();
   });
+
+  it("keeps existing libraries visible with an inline retry notice when a background refetch fails", async () => {
+    const librariesSpy = vi.spyOn(api, "libraries")
+      .mockResolvedValueOnce({
+        libraries: [{ id: "lib-movie", name: "电影典藏", kind: "MOVIE" }],
+      })
+      .mockRejectedValueOnce(new Error("后台刷新超时"))
+      .mockResolvedValueOnce({
+        libraries: [{ id: "lib-movie", name: "电影典藏", kind: "MOVIE" }],
+      });
+    vi.spyOn(api, "homeLibrariesLatest").mockResolvedValue({ libraries: [] });
+
+    const { container, queryClient } = renderPage();
+    await act(async () => {
+      await vi.waitFor(() => {
+        expect(container.querySelector(".lux-libraries-gallery .lux-library-card strong")?.textContent).toBe("电影典藏");
+      });
+    });
+
+    await act(async () => {
+      await queryClient.refetchQueries({ queryKey: ["libraries"] });
+    });
+
+    await act(async () => {
+      await vi.waitFor(() => {
+        expect(container.querySelector(".lux-browse-inline-alert[role='alert']")?.textContent).toContain("后台刷新超时");
+      });
+    });
+    expect(container.querySelector(".lux-browse-empty-stage")).toBeNull();
+    expect(container.querySelector(".lux-libraries-gallery .lux-library-card strong")?.textContent).toBe("电影典藏");
+    const alert = container.querySelector<HTMLElement>(".lux-browse-inline-alert[role='alert']");
+
+    await act(async () => {
+      alert?.querySelector<HTMLButtonElement>("button")?.click();
+    });
+    await act(async () => {
+      await vi.waitFor(() => {
+        expect(librariesSpy).toHaveBeenCalledTimes(3);
+        expect(container.querySelector(".lux-browse-inline-alert")).toBeNull();
+      });
+    });
+  });
 });

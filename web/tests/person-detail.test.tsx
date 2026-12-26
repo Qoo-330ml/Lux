@@ -1,5 +1,7 @@
 // @vitest-environment jsdom
 
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
@@ -503,5 +505,65 @@ describe("person detail", () => {
     expect(container?.querySelector("[role='alert']")).toBeNull();
     expect(container?.querySelector("#person-name")).not.toBeNull();
     expect(container?.querySelector<HTMLInputElement>("#person-name")?.value).toBe("演员乙");
+  });
+
+  it("renders load-more errors inline beside the retry button and preserves modal scroll containment on the dossier dialog", async () => {
+    vi.spyOn(api, "person").mockResolvedValue({
+      id: "person-more",
+      name: "多页演员",
+      biography: "简介",
+    });
+    vi.spyOn(api, "personItems")
+      .mockResolvedValueOnce({
+        items: [{ id: "m-1", title: "第一页电影", itemType: "MOVIE" }],
+        total: 2,
+        page: 1,
+        pageSize: 1,
+      })
+      .mockRejectedValueOnce(new Error("加载下一页超时"))
+      .mockResolvedValueOnce({
+        items: [{ id: "m-2", title: "第二页电影", itemType: "MOVIE" }],
+        total: 2,
+        page: 2,
+        pageSize: 1,
+      });
+
+    root = createRoot(container!);
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+
+    await act(async () => {
+      root?.render(
+        <QueryClientProvider client={queryClient}>
+          <MemoryRouter initialEntries={["/people/person-more"]}>
+            <Routes>
+              <Route path="people/:personId" element={<PersonDetailPage />} />
+            </Routes>
+          </MemoryRouter>
+        </QueryClientProvider>,
+      );
+    });
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
+
+    const loadMoreBtn = () => container?.querySelector<HTMLButtonElement>(".lux-person-works-actions button");
+    expect(loadMoreBtn()?.textContent).toBe("加载更多");
+
+    await act(async () => loadMoreBtn()?.click());
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
+
+    const actionsArea = container?.querySelector(".lux-person-works-actions");
+    const alerts = container?.querySelectorAll("[role='alert']") ?? [];
+    expect(alerts).toHaveLength(1);
+    expect(actionsArea?.contains(alerts[0])).toBe(true);
+    expect(alerts[0]?.textContent).toContain("加载下一页超时");
+    expect(loadMoreBtn()?.textContent).toBe("重试加载");
+
+    await act(async () => loadMoreBtn()?.click());
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
+    expect(container?.textContent).toContain("第二页电影");
+    expect(container?.querySelector("[role='alert']")).toBeNull();
+
+    const detailCss = readFileSync(resolve(process.cwd(), "src/features/detail/detail.css"), "utf8");
+    expect(detailCss).toMatch(/dialog\.lux-person-dossier-dialog:modal\s*\{[^}]*overscroll-behavior:\s*contain/);
+    expect(detailCss).toMatch(/dialog\.lux-person-dossier-dialog::backdrop\s*\{[^}]*overflow:\s*hidden[^}]*overscroll-behavior:\s*contain/);
   });
 });

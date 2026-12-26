@@ -3,6 +3,7 @@ import type { MediaItem, MediaSource, MediaStream } from "../../lib/api/types";
 import { LuxSelect } from "../../components/ui";
 import {
   defaultStreamIndex,
+  selectedVersionSourceId,
   streamsOfType,
   supportsAudioTrackSelection,
   versionSelectableSources,
@@ -98,6 +99,8 @@ function MediaSourceSelector({
   const audioStreams = supportsAudioTrackSelection(selectedSource) ? streamsOfType(selectedSource, "AUDIO") : [];
   const subtitleStreams = streamsOfType(selectedSource, "SUBTITLE");
   const versionSources = versionSelectableSources(sources);
+  if (versionSources.length <= 1 && !audioStreams.length && !subtitleStreams.length) return null;
+  const activeVersionId = selectedVersionSourceId(sources, selectedSource, versionSources);
   const options = versionSources.map((source, index) => ({
     value: source.id,
     label: (
@@ -122,7 +125,7 @@ function MediaSourceSelector({
           </div>
           <div className="lux-source-select lux-track-select">
             <LuxSelect
-              value={selectedSourceId ?? sources[0]?.id ?? ""}
+              value={activeVersionId}
               options={options}
               menuClassName="lux-track-select-menu"
               onChange={onSelect}

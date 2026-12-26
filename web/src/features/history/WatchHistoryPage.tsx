@@ -9,12 +9,13 @@ import { queryKeys } from "../../lib/api/query-keys";
 import type { MediaItem } from "../../lib/api/types";
 import { BrowsePageHeader } from "../../components/layout/BrowsePageHeader";
 import { LuxButton } from "../../components/ui";
-import { MediaPlaceholder, imageUrl, playbackProgress, remainingRuntimeLabel } from "../../lib/media/display";
+import { MediaPlaceholder, imageUrl, remainingRuntimeLabel } from "../../lib/media/display";
 import { useImageVariants } from "../../lib/media/image-variants";
 import {
   groupWatchHistoryByDay,
   watchHistoryClockLabel,
   watchHistoryProgressLabel,
+  watchHistoryProgressPercent,
   watchHistorySubtitle,
   watchHistoryTimeLabel,
   watchHistoryTitle,
@@ -46,7 +47,7 @@ export function WatchHistoryPage() {
   }, [dataTotalPages, isOutOfRangePage, queryClient]);
 
   if (history.isPending) return <WatchHistoryLoadingState />;
-  if (history.error) {
+  if (history.error && !history.data) {
     return (
       <section className="lux-page lux-page-narrow">
         <BrowsePageHeader title="观看历史" />
@@ -59,7 +60,7 @@ export function WatchHistoryPage() {
       </section>
     );
   }
-  if (isOutOfRangePage) return <WatchHistoryLoadingState />;
+  if (!history.data || isOutOfRangePage) return <WatchHistoryLoadingState />;
 
   const items = history.data.items ?? [];
   const total = dataTotal;
@@ -104,6 +105,12 @@ export function WatchHistoryPage() {
           </div>
         ) : undefined}
       />
+      {history.error ? (
+        <div className="lux-browse-inline-alert" role="alert">
+          <span>观看历史刷新失败：{history.error.message}</span>
+          <LuxButton tone="secondary" size="compact" type="button" onClick={() => void history.refetch()}>重试</LuxButton>
+        </div>
+      ) : null}
       {groups.length ? (
         <div className="lux-history-groups">
           {groups.map((group) => {
@@ -171,16 +178,16 @@ function WatchHistoryCard({ item }: { item: MediaItem }) {
   const subtitle = watchHistorySubtitle(item);
   const watchedAt = watchHistoryTimeLabel(item.userData?.lastPlayedAt);
   const clockLabel = watchHistoryClockLabel(item.userData?.lastPlayedAt);
+  const isFinished = Boolean(item.userData?.isPlayed);
+  const progress = watchHistoryProgressPercent(item);
   const progressLabel = watchHistoryProgressLabel(item);
-  const progress = playbackProgress(item);
-  const isFinished = Boolean(item.userData?.isPlayed) || progress >= 100;
   const remaining = !isFinished && progress > 0 ? remainingRuntimeLabel(item) : undefined;
   const resumeLabel = isFinished ? "重新播放" : "继续播放";
   const secondaryMeta = [subtitle, remaining ? `剩余 ${remaining}` : undefined].filter(Boolean).join(" · ");
 
   return (
     <li className="lux-history-card">
-      <div className="lux-history-poster-shell">
+      <div className={`lux-history-poster-shell${showImage ? "" : " is-placeholder"}`}>
         <Link className="lux-history-art" to={detailHref} aria-label={`查看 ${title} 详情`}>
           {showImage ? (
             <img

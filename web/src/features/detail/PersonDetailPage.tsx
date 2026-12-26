@@ -519,7 +519,7 @@ export function PersonDetailPage({ user }: PersonDetailPageProps) {
         </div>
 
         {works.isPending ? <PersonWorksSkeleton /> : null}
-        {works.error ? <p className="lux-error-copy" role="alert">参演作品加载失败：{works.error.message}</p> : null}
+        {works.error && !works.isFetchNextPageError ? <p className="lux-error-copy" role="alert">参演作品加载失败：{works.error.message}</p> : null}
         {!works.isPending && !works.error && !workItems.length ? <p className="lux-muted-copy">暂无已入库的参演电影或剧集。</p> : null}
 
         {worksView === "grid" && sortedGridWorks.length > 0 ? (
@@ -546,11 +546,16 @@ export function PersonDetailPage({ user }: PersonDetailPageProps) {
           </div>
         ) : null}
 
-        {works.hasNextPage ? (
+        {works.hasNextPage || works.isFetchNextPageError ? (
           <div className="lux-person-works-actions">
-            <LuxButton tone="secondary" type="button" onClick={() => void works.fetchNextPage()} disabled={works.isFetchingNextPage}>
-              {works.isFetchingNextPage ? "加载中…" : "加载更多"}
-            </LuxButton>
+            {works.isFetchNextPageError ? (
+              <p className="lux-error-copy" role="alert">加载更多参演作品失败：{works.error?.message || "请重试"}</p>
+            ) : null}
+            {works.hasNextPage ? (
+              <LuxButton tone="secondary" type="button" onClick={() => void works.fetchNextPage()} disabled={works.isFetchingNextPage}>
+                {works.isFetchingNextPage ? "加载中…" : works.isFetchNextPageError ? "重试加载" : "加载更多"}
+              </LuxButton>
+            ) : null}
           </div>
         ) : null}
       </section>

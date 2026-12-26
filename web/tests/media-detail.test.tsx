@@ -2244,4 +2244,146 @@ describe("MediaDetailPage series hierarchy", () => {
       expect(link?.getAttribute("href")).toBe("/watch/ep-2");
     });
   });
+
+  it("hides MediaSourcePanel for single multi-part version without tracks and matches non-first part in multi-version selector", async () => {
+    const singleVersionMultiPart: MediaItem = {
+      id: "movie-single-parts",
+      title: "单版本多分段电影",
+      itemType: "MOVIE",
+      mediaSources: [
+        { id: "v1-cd1", editionName: "4K cd1", versionKey: "4k", partIndex: 1, isDefault: true, streams: [] },
+        { id: "v1-cd2", editionName: "4K cd2", versionKey: "4k", partIndex: 2, streams: [] },
+      ],
+    };
+    const singleRendered = await renderDetail(singleVersionMultiPart, []);
+    expect(singleRendered.querySelector(".lux-source-selector")).toBeNull();
+
+    const multiVersionMultiPart: MediaItem = {
+      id: "movie-multi-parts",
+      title: "多版本分段电影",
+      itemType: "MOVIE",
+      mediaSources: [
+        { id: "a-cd1", editionName: "4K 典藏 cd1", qualityLabel: "2160p", versionKey: "4k", partIndex: 1, isDefault: true },
+        { id: "a-cd2", editionName: "4K 典藏 cd2", qualityLabel: "2160p", versionKey: "4k", partIndex: 2 },
+        { id: "b-1", editionName: "1080p", qualityLabel: "1080p", versionKey: "1080p", partIndex: null },
+      ],
+    };
+    const part2Rendered = await renderDetail(multiVersionMultiPart, [], "/items/movie-multi-parts?sourceId=a-cd2");
+    expect(part2Rendered.querySelector("#media-source-heading + span")?.textContent).toBe("2 个版本");
+    const trigger = part2Rendered.querySelector<HTMLButtonElement>(".lux-source-select .lux-select-trigger");
+    expect(trigger?.textContent).toContain("4K 典藏 cd1");
+    await act(async () => trigger?.click());
+    const selectedOption = document.body.querySelector<HTMLElement>('.lux-track-select-menu [role="option"][aria-selected="true"]');
+    expect(selectedOption?.dataset.value).toBe("a-cd1");
+  });
+
+  it("omits empty external provider labels when only unsafe links exist, formats NFO ratings to 1 decimal, and omits 0h for short runtimes", async () => {
+    const nfoMovie: MediaItem = {
+      id: "movie-nfo-format",
+      title: "短片",
+      itemType: "MOVIE",
+      nfo: {
+        rating: 8,
+        runtime: 45,
+        website: "javascript:alert(1)",
+        trailers: ["ftp://example.invalid/trailer.mp4"],
+      },
+      mediaSources: [{ id: "src-short", isDefault: true, container: "mp4" }],
+    };
+    const rendered = await renderDetail(nfoMovie, []);
+    const nfoText = rendered.querySelector(".lux-media-nfo")?.textContent ?? "";
+    expect(nfoText).not.toContain("外部条目:");
+    expect(rendered.querySelector(".lux-media-nfo-external-row")).toBeNull();
+    expect(rendered.querySelector(".lux-media-nfo-rating-val strong")?.textContent).toBe("8.0 / 10");
+    expect(nfoText).toContain("45 分钟");
+    expect(nfoText).toContain("45m");
+    expect(nfoText).not.toContain("0h 45m");
+  });
+
+  it("never renders empty season numbers like '第  季' on season hero or episode rail", async () => {
+    const seasonWithoutNumber: MediaItem = {
+      id: "season-no-num",
+      title: "特别篇",
+      itemType: "SEASON",
+      seriesId: "series-parent",
+      parentIndexNumber: null,
+      mediaSources: [],
+    };
+    vi.spyOn(api, "item").mockImplementation(async (id) => (
+      id === "series-parent"
+        ? { id: "series-parent", title: "示例剧集", itemType: "SERIES", mediaSources: [] }
+        : seasonWithoutNumber
+    ));
+    vi.spyOn(api, "playback").mockResolvedValue({});
+    vi.spyOn(api, "children").mockResolvedValue({ items: [], total: 0, page: 1, pageSize: 60 });
+
+    if (root) act(() => root?.unmount());
+    container?.remove();
+    container = document.createElement("div");
+    document.body.append(container);
+    root = createRoot(container);
+    const seasonClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    await act(async () => {
+      root?.render(
+        <QueryClientProvider client={seasonClient}>
+          <MemoryRouter initialEntries={["/items/season-no-num"]}>
+            <Routes>
+              <Route path="items/:itemId" element={<MediaDetailPage />} />
+            </Routes>
+          </MemoryRouter>
+        </QueryClientProvider>,
+      );
+    });
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
+    expect(container.querySelector(".lux-detail-subtitle")?.textContent).toBe("特别篇");
+    expect(container.textContent).not.toContain("第  季");
+
+    // Episode without parentIndexNumber should fall back in EpisodeRail heading cleanly.
+    const episodeWithoutSeason: MediaItem = {
+      id: "ep-no-season-1",
+      title: "独立集一",
+      itemType: "EPISODE",
+      seriesId: "series-parent",
+      parentId: "season-no-num",
+      parentIndexNumber: null,
+      indexNumber: 1,
+      mediaSources: [],
+    };
+    vi.mocked(api.item).mockImplementation(async (id) => (
+      id === "series-parent"
+        ? { id: "series-parent", title: "示例剧集", itemType: "SERIES", mediaSources: [] }
+        : episodeWithoutSeason
+    ));
+    vi.mocked(api.children).mockResolvedValue({
+      items: [
+        episodeWithoutSeason,
+        { id: "ep-no-season-2", title: "独立集二", itemType: "EPISODE", indexNumber: 2 },
+      ],
+      total: 2,
+      page: 1,
+      pageSize: 60,
+    });
+    if (root) act(() => root?.unmount());
+    container?.remove();
+    container = document.createElement("div");
+    document.body.append(container);
+    root = createRoot(container);
+    const epClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    await act(async () => {
+      root?.render(
+        <QueryClientProvider client={epClient}>
+          <MemoryRouter initialEntries={["/items/ep-no-season-1"]}>
+            <Routes>
+              <Route path="items/:itemId" element={<MediaDetailPage />} />
+            </Routes>
+          </MemoryRouter>
+        </QueryClientProvider>,
+      );
+    });
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
+    expect(container.querySelector("#episode-rail-heading")?.textContent).toBe("更多同季单集");
+    expect(container.textContent).not.toContain("第  季");
+  });
 });
