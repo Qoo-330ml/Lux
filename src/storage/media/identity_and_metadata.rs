@@ -364,6 +364,23 @@ impl Database {
         Ok(metadata.remove(item_id))
     }
 
+    pub(crate) async fn find_media_item_provider_ids_json(
+        &self,
+        item_id: &str,
+    ) -> Result<Option<String>, StorageError> {
+        self.query_scalar::<Option<String>>(
+            "SELECT provider_ids_json
+             FROM media_items
+             WHERE id = ?
+             LIMIT 1",
+        )
+        .bind(item_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map(Option::flatten)
+        .map_err(self.sqlx_err())
+    }
+
     pub(crate) async fn find_media_item_metadata_with_active_state(
         &self,
         item_id: &str,

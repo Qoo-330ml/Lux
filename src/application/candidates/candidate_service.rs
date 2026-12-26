@@ -1215,48 +1215,72 @@ impl MetadataCandidateService {
                 _ => continue,
             };
             let selected_child_provider_id = selected_scraper_provider_id(current, scraper);
-            let metadata = if plan.needs_metadata || selected_child_provider_id.is_none() {
-                match scraper.get_generic(request).await {
-                    Ok(metadata) => metadata,
-                    Err(error) => {
-                        last_error = Some(error);
-                        continue;
+            let metadata_fetched = plan.needs_metadata || selected_child_provider_id.is_none();
+            let (metadata_result, mut images_response) = tokio::join!(
+                async {
+                    if metadata_fetched {
+                        scraper.get_generic(request).await
+                    } else {
+                        Ok(ScraperMetadata {
+                            item_type: Some(item_type.as_str().to_owned()),
+                            title: Some(current.title.clone()),
+                            original_title: current.original_title.clone(),
+                            overview: current.overview.clone(),
+                            production_year: current
+                                .production_year
+                                .and_then(|value| i32::try_from(value).ok()),
+                            premiere_date: current.premiere_date.clone(),
+                            original_language: current.original_language.clone(),
+                            provider_ids: current_provider_ids(current),
+                            ..ScraperMetadata::default()
+                        })
+                    }
+                },
+                async {
+                    if plan.needs_images {
+                        let mut image_request =
+                            ScraperImageRequest::new(item_type, &parent.provider_id, "zh-CN");
+                        image_request.original_language = current.original_language.clone();
+                        image_request.season_number = Some(season_number);
+                        image_request.episode_number = episode_number;
+                        scraper.images_generic(image_request).await.ok()
+                    } else {
+                        None
                     }
                 }
-            } else {
-                ScraperMetadata {
-                    item_type: Some(item_type.as_str().to_owned()),
-                    title: Some(current.title.clone()),
-                    original_title: current.original_title.clone(),
-                    overview: current.overview.clone(),
-                    production_year: current
-                        .production_year
-                        .and_then(|value| i32::try_from(value).ok()),
-                    premiere_date: current.premiere_date.clone(),
-                    original_language: current.original_language.clone(),
-                    provider_ids: current_provider_ids(current),
-                    ..ScraperMetadata::default()
+            );
+            let metadata = match metadata_result {
+                Ok(metadata) => metadata,
+                Err(error) => {
+                    last_error = Some(error);
+                    continue;
                 }
             };
-            let metadata_fetched = plan.needs_metadata || selected_child_provider_id.is_none();
             let Some(provider_id) = selected_child_provider_id
                 .or_else(|| selected_metadata_provider_id(&metadata, &parent.provider))
             else {
                 continue;
             };
-            let images_response = if plan.needs_images {
+            if plan.needs_images
+                && current.original_language.is_none()
+                && images_response
+                    .as_ref()
+                    .is_some_and(|response| response.original_language_mode)
+                && let Some(discovered_language) = metadata
+                    .original_language
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+            {
                 let mut image_request =
                     ScraperImageRequest::new(item_type, &parent.provider_id, "zh-CN");
-                image_request.original_language = current
-                    .original_language
-                    .clone()
-                    .or_else(|| metadata.original_language.clone());
+                image_request.original_language = Some(discovered_language.to_owned());
                 image_request.season_number = Some(season_number);
                 image_request.episode_number = episode_number;
-                scraper.images_generic(image_request).await.ok()
-            } else {
-                None
-            };
+                if let Ok(refreshed) = scraper.images_generic(image_request).await {
+                    images_response = Some(refreshed);
+                }
+            }
             if images_response
                 .as_ref()
                 .is_some_and(|response| response.images.is_empty())
@@ -1347,8 +1371,13 @@ impl MetadataCandidateService {
     ) -> Result<Vec<ParentProvider>, MetadataCandidateError> {
         if let (Some(provider), Some(provider_id)) = (
             current.series_provider_name.as_deref(),
-            current.series_provider_id.as_deref(),
-        ) {
+            current
+                .series_provider_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty()),
+        ) && provider_matches_scraper(provider, scraper)
+        {
             return Ok(vec![ParentProvider {
                 provider: provider.to_owned(),
                 provider_id: provider_id.to_owned(),
@@ -1356,13 +1385,42 @@ impl MetadataCandidateService {
             }]);
         }
         if let Some(series_item_id) = current.series_item_id.as_deref() {
+            if let Some(series_provider_ids_json) = self
+                .database
+                .find_media_item_provider_ids_json(series_item_id)
+                .await?
+            {
+                let series_provider_ids =
+                    crate::application::metadata::parse_normalized_provider_ids_json(Some(
+                        &series_provider_ids_json,
+                    ));
+                if let Some(provider_id) =
+                    provider_id_for_key(&series_provider_ids, scraper.provider_key())
+                        .map(str::trim)
+                        .filter(|value| !value.is_empty())
+                {
+                    let canonical_provider = provider_key_from_plugin_id(scraper.provider_key());
+                    let provider = if canonical_provider.is_empty() {
+                        scraper.provider_key().to_owned()
+                    } else {
+                        canonical_provider
+                    };
+                    return Ok(vec![ParentProvider {
+                        provider,
+                        provider_id: provider_id.to_owned(),
+                        score: 100.0,
+                    }]);
+                }
+            }
             let candidates = self
                 .database
                 .list_pending_metadata_candidates_for_item(series_item_id, None, 0, 20)
                 .await?;
-            // Keep each child bounded to one parent identity; alternatives remain on the series.
+            // Keep each child bounded to one parent identity matching the active scraper;
+            // alternatives remain on the series.
             if let Some(candidate) = candidates
                 .into_iter()
+                .filter(|candidate| provider_matches_scraper(&candidate.provider, scraper))
                 .max_by(|left, right| left.score.total_cmp(&right.score))
             {
                 return Ok(vec![ParentProvider {
@@ -2289,4 +2347,367 @@ pub(super) fn valid_person_id(id: &str) -> bool {
         && id
             .chars()
             .all(|character| character.is_ascii_alphanumeric() || matches!(character, '-' | '_'))
+}
+
+fn provider_matches_scraper(provider: &str, scraper: &ScraperProvider) -> bool {
+    let provider = provider.trim();
+    if provider.is_empty() {
+        return false;
+    }
+    if scraper.matches_scraper_id(provider) {
+        return true;
+    }
+    let scraper_key = provider_key_from_plugin_id(scraper.provider_key());
+    let candidate_key = provider_key_from_plugin_id(provider);
+    !scraper_key.is_empty() && candidate_key == scraper_key
+}
+
+#[cfg(test)]
+mod child_scrape_tests {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    use super::*;
+    use crate::{
+        application::scraper::{
+            ScraperAdapter, ScraperCreditsResponse, ScraperExternalIdsResponse, ScraperFuture,
+            ScraperImage, ScraperImagesResponse, ScraperMetadataBundle, ScraperSearchRequest,
+            ScraperTrailersResponse,
+        },
+        config::Config,
+    };
+
+    struct DoubanSeriesSearchAdapter {
+        search_calls: Arc<AtomicUsize>,
+        series_id: String,
+    }
+
+    impl ScraperAdapter for DoubanSeriesSearchAdapter {
+        fn provider_key(&self) -> &str {
+            "douban"
+        }
+
+        fn search(
+            &self,
+            request: ScraperSearchRequest,
+        ) -> ScraperFuture<'_, Result<ScraperSearchResponse, ScraperError>> {
+            self.search_calls.fetch_add(1, Ordering::SeqCst);
+            let series_id = self.series_id.clone();
+            Box::pin(async move {
+                assert_eq!(request.item_type, ScraperItemType::Series);
+                Ok(ScraperSearchResponse {
+                    items: vec![ScraperSearchResult {
+                        item_type: Some("Series".to_owned()),
+                        title: Some("三体".to_owned()),
+                        production_year: Some(2023),
+                        provider_ids: BTreeMap::from([("douban".to_owned(), series_id)]),
+                        ..ScraperSearchResult::default()
+                    }],
+                })
+            })
+        }
+
+        fn get(
+            &self,
+            _request: ScraperGetRequest,
+        ) -> ScraperFuture<'_, Result<ScraperMetadata, ScraperError>> {
+            Box::pin(std::future::ready(Ok(ScraperMetadata::default())))
+        }
+
+        fn bundle(
+            &self,
+            _request: ScraperGetRequest,
+        ) -> ScraperFuture<'_, Result<ScraperMetadataBundle, ScraperError>> {
+            Box::pin(std::future::ready(Ok(ScraperMetadataBundle::default())))
+        }
+
+        fn images(
+            &self,
+            _request: ScraperImageRequest,
+        ) -> ScraperFuture<'_, Result<ScraperImagesResponse, ScraperError>> {
+            Box::pin(std::future::ready(Ok(ScraperImagesResponse::default())))
+        }
+
+        fn credits(
+            &self,
+            _request: ScraperGetRequest,
+        ) -> ScraperFuture<'_, Result<ScraperCreditsResponse, ScraperError>> {
+            Box::pin(std::future::ready(Ok(ScraperCreditsResponse::default())))
+        }
+
+        fn external_ids(
+            &self,
+            _request: ScraperGetRequest,
+        ) -> ScraperFuture<'_, Result<ScraperExternalIdsResponse, ScraperError>> {
+            Box::pin(std::future::ready(
+                Ok(ScraperExternalIdsResponse::default()),
+            ))
+        }
+
+        fn trailers(
+            &self,
+            _request: ScraperGetRequest,
+        ) -> ScraperFuture<'_, Result<ScraperTrailersResponse, ScraperError>> {
+            Box::pin(std::future::ready(Ok(ScraperTrailersResponse::default())))
+        }
+    }
+
+    struct ConcurrentEpisodeAdapter {
+        barrier: Arc<tokio::sync::Barrier>,
+        active: Arc<AtomicUsize>,
+        max_active: Arc<AtomicUsize>,
+    }
+
+    impl ScraperAdapter for ConcurrentEpisodeAdapter {
+        fn provider_key(&self) -> &str {
+            "tmdb"
+        }
+
+        fn search(
+            &self,
+            _request: ScraperSearchRequest,
+        ) -> ScraperFuture<'_, Result<ScraperSearchResponse, ScraperError>> {
+            Box::pin(std::future::ready(Ok(ScraperSearchResponse::default())))
+        }
+
+        fn get(
+            &self,
+            request: ScraperGetRequest,
+        ) -> ScraperFuture<'_, Result<ScraperMetadata, ScraperError>> {
+            let barrier = Arc::clone(&self.barrier);
+            let active = Arc::clone(&self.active);
+            let max_active = Arc::clone(&self.max_active);
+            Box::pin(async move {
+                let current = active.fetch_add(1, Ordering::SeqCst) + 1;
+                max_active.fetch_max(current, Ordering::SeqCst);
+                barrier.wait().await;
+                active.fetch_sub(1, Ordering::SeqCst);
+                Ok(ScraperMetadata {
+                    item_type: Some("Episode".to_owned()),
+                    title: Some("第一集".to_owned()),
+                    original_language: Some("zh".to_owned()),
+                    provider_ids: BTreeMap::from([(
+                        "tmdb".to_owned(),
+                        format!("{}-ep1", request.provider_id),
+                    )]),
+                    ..ScraperMetadata::default()
+                })
+            })
+        }
+
+        fn bundle(
+            &self,
+            _request: ScraperGetRequest,
+        ) -> ScraperFuture<'_, Result<ScraperMetadataBundle, ScraperError>> {
+            Box::pin(std::future::ready(Ok(ScraperMetadataBundle::default())))
+        }
+
+        fn images(
+            &self,
+            _request: ScraperImageRequest,
+        ) -> ScraperFuture<'_, Result<ScraperImagesResponse, ScraperError>> {
+            let barrier = Arc::clone(&self.barrier);
+            let active = Arc::clone(&self.active);
+            let max_active = Arc::clone(&self.max_active);
+            Box::pin(async move {
+                let current = active.fetch_add(1, Ordering::SeqCst) + 1;
+                max_active.fetch_max(current, Ordering::SeqCst);
+                barrier.wait().await;
+                active.fetch_sub(1, Ordering::SeqCst);
+                Ok(ScraperImagesResponse {
+                    images: vec![ScraperImage {
+                        image_type: "Backdrop".to_owned(),
+                        url: "https://images.example.test/still.jpg".to_owned(),
+                        ..ScraperImage::default()
+                    }],
+                    original_language_mode: false,
+                })
+            })
+        }
+
+        fn credits(
+            &self,
+            _request: ScraperGetRequest,
+        ) -> ScraperFuture<'_, Result<ScraperCreditsResponse, ScraperError>> {
+            Box::pin(std::future::ready(Ok(ScraperCreditsResponse::default())))
+        }
+
+        fn external_ids(
+            &self,
+            _request: ScraperGetRequest,
+        ) -> ScraperFuture<'_, Result<ScraperExternalIdsResponse, ScraperError>> {
+            Box::pin(std::future::ready(
+                Ok(ScraperExternalIdsResponse::default()),
+            ))
+        }
+
+        fn trailers(
+            &self,
+            _request: ScraperGetRequest,
+        ) -> ScraperFuture<'_, Result<ScraperTrailersResponse, ScraperError>> {
+            Box::pin(std::future::ready(Ok(ScraperTrailersResponse::default())))
+        }
+    }
+
+    #[tokio::test]
+    async fn parent_providers_does_not_pass_tmdb_id_to_douban_scraper()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let directory = tempfile::tempdir()?;
+        let config = Config {
+            http_addr: "127.0.0.1:8097".parse()?,
+            config_dir: directory.path().join("config"),
+        };
+        let database = Database::connect(&config).await?;
+        sqlx::query("INSERT INTO libraries (id, name, kind) VALUES ('lib-s', 'Shows', 'SERIES')")
+            .execute(database.pool())
+            .await?;
+        sqlx::query(
+            "INSERT INTO media_items (
+                 id, library_id, item_type, title, sort_title, production_year,
+                 provider_ids_json, metadata_scraper_id, identification_status, has_available_source
+             ) VALUES (
+                 'series-tmdb-only', 'lib-s', 'SERIES', '三体', '三体', 2023,
+                 '{\"tmdb\":\"207468\"}', 'org.lux.tmdb', 'ONLINE_CONFIRMED', 1
+             )",
+        )
+        .execute(database.pool())
+        .await?;
+        sqlx::query(
+            "INSERT INTO media_items (
+                 id, library_id, item_type, series_id, season_number, episode_number,
+                 title, sort_title, identification_status, has_available_source
+             ) VALUES (
+                 'episode-1', 'lib-s', 'EPISODE', 'series-tmdb-only', 1, 1,
+                 '第 1 集', '第 1 集', 'LOCAL_CONFIRMED', 1
+             )",
+        )
+        .execute(database.pool())
+        .await?;
+
+        let service = MetadataCandidateService::new(database.clone());
+        let current = database
+            .find_media_item_metadata("episode-1")
+            .await?
+            .ok_or("episode metadata missing")?;
+        assert_eq!(current.series_provider_name.as_deref(), Some("tmdb"));
+        assert_eq!(current.series_provider_id.as_deref(), Some("207468"));
+
+        // Series only has a TMDb ID: a Douban backup/supplemental scraper must NOT receive the
+        // TMDb ID "207468" and must fall through to searching Douban for the series.
+        let search_calls = Arc::new(AtomicUsize::new(0));
+        let douban_scraper = ScraperProvider::from_adapter(DoubanSeriesSearchAdapter {
+            search_calls: Arc::clone(&search_calls),
+            series_id: "26647087".to_owned(),
+        });
+        let parents = service
+            .parent_providers(&current, &douban_scraper, "三体", Some(2023), false)
+            .await?;
+        assert_eq!(search_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(parents.len(), 1);
+        assert_eq!(parents[0].provider, "douban");
+        assert_eq!(parents[0].provider_id, "26647087");
+
+        // Once the series also records a Douban ID alongside TMDb, `parent_providers` resolves the
+        // Douban ID directly from `series_provider_ids_json` without running a search.
+        sqlx::query(
+            "UPDATE media_items
+             SET provider_ids_json = '{\"tmdb\":\"207468\",\"douban\":\"26647087\"}'
+             WHERE id = 'series-tmdb-only'",
+        )
+        .execute(database.pool())
+        .await?;
+        let parents_from_series = service
+            .parent_providers(&current, &douban_scraper, "三体", Some(2023), false)
+            .await?;
+        assert_eq!(
+            search_calls.load(Ordering::SeqCst),
+            1,
+            "matching series provider id should avoid an extra series search"
+        );
+        assert_eq!(parents_from_series.len(), 1);
+        assert_eq!(parents_from_series[0].provider, "douban");
+        assert_eq!(parents_from_series[0].provider_id, "26647087");
+
+        database.close().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn search_child_and_store_overlaps_metadata_get_and_images_rpc()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let directory = tempfile::tempdir()?;
+        let config = Config {
+            http_addr: "127.0.0.1:8097".parse()?,
+            config_dir: directory.path().join("config"),
+        };
+        let database = Database::connect(&config).await?;
+        sqlx::query("INSERT INTO libraries (id, name, kind) VALUES ('lib-ep', 'Shows', 'SERIES')")
+            .execute(database.pool())
+            .await?;
+        sqlx::query(
+            "INSERT INTO media_items (
+                 id, library_id, item_type, title, sort_title, production_year,
+                 provider_ids_json, metadata_scraper_id, identification_status, has_available_source
+             ) VALUES (
+                 'series-ep', 'lib-ep', 'SERIES', '三体', '三体', 2023,
+                 '{\"tmdb\":\"207468\"}', 'org.lux.tmdb', 'ONLINE_CONFIRMED', 1
+             )",
+        )
+        .execute(database.pool())
+        .await?;
+        sqlx::query(
+            "INSERT INTO media_items (
+                 id, library_id, item_type, series_id, season_number, episode_number,
+                 title, sort_title, identification_status, has_available_source
+             ) VALUES (
+                 'episode-join', 'lib-ep', 'EPISODE', 'series-ep', 1, 1,
+                 '第 1 集', '第 1 集', 'LOCAL_CONFIRMED', 1
+             )",
+        )
+        .execute(database.pool())
+        .await?;
+
+        let current = database
+            .find_media_item_metadata("episode-join")
+            .await?
+            .ok_or("episode metadata missing")?;
+        let active = Arc::new(AtomicUsize::new(0));
+        let max_active = Arc::new(AtomicUsize::new(0));
+        // A 2-party barrier only completes if `get_generic` and `images_generic` run concurrently.
+        let scraper = ScraperProvider::from_adapter(ConcurrentEpisodeAdapter {
+            barrier: Arc::new(tokio::sync::Barrier::new(2)),
+            active: Arc::clone(&active),
+            max_active: Arc::clone(&max_active),
+        });
+        let service = MetadataCandidateService::new(database.clone());
+        let page = tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            service.search_child_and_store(
+                "episode-join",
+                "三体",
+                Some(2023),
+                &scraper,
+                CandidateSearchContext {
+                    current: &current,
+                    plan: MetadataRequestPlan::full(),
+                    reuse_current_snapshot: true,
+                    automatic_match: true,
+                },
+            ),
+        )
+        .await??;
+
+        assert_eq!(max_active.load(Ordering::SeqCst), 2);
+        assert_eq!(page.items.len(), 1);
+        assert_eq!(page.items[0].provider_id, "207468-ep1");
+        assert_eq!(
+            page.items[0].candidate["images"]["FANART"][0],
+            "https://images.example.test/still.jpg"
+        );
+
+        database.close().await;
+        Ok(())
+    }
 }

@@ -729,60 +729,89 @@ impl PluginService {
     /// Lightweight availability check for hot paths that only need `configured` / `available`.
     ///
     /// Avoids `supervisor.status()`, `PluginView` allocations, redundant `list_libraries()` DB
-    /// queries (when library-selector fields are optional multi-selects), and disk re-parses.
+    /// queries (when library-selector fields are optional multi-selects), and disk re-parses, and
+    /// caches the result in [`PluginRuntimeCache`] keyed by config stamp and generation counters.
     pub(super) async fn plugin_availability(
         &self,
         plugin: &DiscoveredPlugin,
         installed: bool,
         enabled: bool,
     ) -> Result<PluginAvailability, PluginServiceError> {
-        let disabled_by_other_ip_provider = plugin.manifest.id == IP138_PLUGIN_ID
-            && !self.installed_other_ip_location_plugins().await?.is_empty();
-        let enabled = installed && enabled && !disabled_by_other_ip_provider;
-        if !enabled {
+        if !installed || !enabled {
             return Ok(PluginAvailability {
                 configured: false,
                 available: false,
             });
         }
-        let configured = if is_notification_plugin(plugin) {
-            true
+        let needs_config_stamp = !is_notification_plugin(plugin)
+            && (!plugin.manifest.config_fields.is_empty() || is_media_probe_plugin(plugin));
+        let config_stamp = if needs_config_stamp {
+            Some(config_file_stamp(&self.config_dir, &plugin.manifest.id).await?)
         } else {
-            let mut fields = base_config_fields_for_plugin(plugin);
-            if fields.is_empty() {
-                true
-            } else {
-                if config_fields_require_libraries_for_validation(plugin, &fields) {
-                    let libraries = self.database.list_libraries().await?;
-                    populate_library_options(plugin, &mut fields, &libraries);
-                }
-                let cached_values = self.read_plugin_config_cached(&plugin.manifest.id).await?;
-                let mut stored_values = (*cached_values).clone();
-                if is_chapter_detector_plugin(plugin) {
-                    stored_values.remove("libraryIds");
-                }
-                let config_values = normalize_plugin_config_for_fields(
-                    plugin,
-                    &fields,
-                    merge_default_config_values(&fields, stored_values),
-                );
-                validate_config_values(&fields, &config_values).is_ok()
-                    && validate_dynamic_plugin_config(plugin, &config_values).is_ok()
+            None
+        };
+        let observed_generations = {
+            let cache = self.runtime_cache.read().await;
+            match cache.get_availability(&plugin.manifest.id, config_stamp) {
+                Ok(availability) => return Ok(availability),
+                Err(generations) => generations,
             }
         };
-        let declared_host_api = &plugin.manifest.permissions.host_api;
-        let requires_permission_approval = if !declared_host_api.is_empty() {
-            let granted_host_api = self.cached_granted_host_api(&plugin.manifest.id).await?;
-            declared_host_api
-                .iter()
-                .any(|permission| !granted_host_api.iter().any(|entry| entry == permission))
+
+        let disabled_by_other_ip_provider = plugin.manifest.id == IP138_PLUGIN_ID
+            && !self.installed_other_ip_location_plugins().await?.is_empty();
+        let availability = if disabled_by_other_ip_provider {
+            PluginAvailability {
+                configured: false,
+                available: false,
+            }
         } else {
-            false
+            let configured = if is_notification_plugin(plugin) {
+                true
+            } else {
+                let mut fields = base_config_fields_for_plugin(plugin);
+                if fields.is_empty() {
+                    true
+                } else {
+                    if config_fields_require_libraries_for_validation(plugin, &fields) {
+                        let libraries = self.database.list_libraries().await?;
+                        populate_library_options(plugin, &mut fields, &libraries);
+                    }
+                    let cached_values = self.read_plugin_config_cached(&plugin.manifest.id).await?;
+                    let mut stored_values = (*cached_values).clone();
+                    if is_chapter_detector_plugin(plugin) {
+                        stored_values.remove("libraryIds");
+                    }
+                    let config_values = normalize_plugin_config_for_fields(
+                        plugin,
+                        &fields,
+                        merge_default_config_values(&fields, stored_values),
+                    );
+                    validate_config_values(&fields, &config_values).is_ok()
+                        && validate_dynamic_plugin_config(plugin, &config_values).is_ok()
+                }
+            };
+            let declared_host_api = &plugin.manifest.permissions.host_api;
+            let requires_permission_approval = if !declared_host_api.is_empty() {
+                let granted_host_api = self.cached_granted_host_api(&plugin.manifest.id).await?;
+                declared_host_api
+                    .iter()
+                    .any(|permission| !granted_host_api.iter().any(|entry| entry == permission))
+            } else {
+                false
+            };
+            PluginAvailability {
+                configured,
+                available: configured && !requires_permission_approval,
+            }
         };
-        Ok(PluginAvailability {
-            configured,
-            available: configured && !requires_permission_approval,
-        })
+        self.runtime_cache.write().await.insert_availability(
+            plugin.manifest.id.clone(),
+            availability,
+            config_stamp,
+            observed_generations,
+        );
+        Ok(availability)
     }
 
     pub(super) async fn dynamic_view(

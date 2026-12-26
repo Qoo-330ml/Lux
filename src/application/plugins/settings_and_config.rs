@@ -845,7 +845,7 @@ async fn stat_optional_file(path: &Path) -> Result<Option<FileMetaStamp>, Plugin
     }
 }
 
-async fn config_file_stamp(
+pub(super) async fn config_file_stamp(
     config_dir: &Path,
     plugin_id: &str,
 ) -> Result<ConfigFileStamp, PluginServiceError> {

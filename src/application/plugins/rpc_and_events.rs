@@ -241,17 +241,19 @@ impl PluginService {
             if statuses.get(plugin_id).copied() != Some(true) {
                 continue;
             }
-            let Ok(_permit) = Arc::clone(&self.event_dispatch_semaphore).try_acquire_owned() else {
-                tracing::warn!(
-                    plugin_id = %plugin_id,
-                    event_type = %event_type,
-                    "dropping plugin event dispatch because concurrency queue is full"
-                );
-                continue;
-            };
             let mut ok = false;
             for attempt in 0..3u32 {
-                match self
+                let Ok(permit) = Arc::clone(&self.event_dispatch_semaphore).try_acquire_owned()
+                else {
+                    tracing::warn!(
+                        plugin_id = %plugin_id,
+                        event_type = %event_type,
+                        attempt,
+                        "dropping plugin event dispatch because concurrency queue is full"
+                    );
+                    break;
+                };
+                let result = self
                     .supervisor
                     .call_with_timeout(
                         plugin_id,
@@ -259,8 +261,9 @@ impl PluginService {
                         request_params.clone(),
                         Duration::from_secs(5),
                     )
-                    .await
-                {
+                    .await;
+                drop(permit);
+                match result {
                     Ok(_) => {
                         ok = true;
                         break;
@@ -595,6 +598,130 @@ impl PluginService {
         if !installed || !enabled {
             return Err(PluginServiceError::Unavailable(plugin_id));
         }
+        Ok(())
+    }
+}
+
+#[cfg(all(test, unix))]
+mod event_dispatch_tests {
+    use std::os::unix::fs::PermissionsExt;
+
+    use super::*;
+    use crate::config::Config;
+
+    #[tokio::test]
+    async fn dispatch_event_releases_semaphore_permit_during_retry_sleep()
+    -> Result<(), Box<dyn std::error::Error>> {
+        const PLUGIN_ID: &str = "org.example.v2-event-retry";
+        let root = tempfile::tempdir()?;
+        let config_dir = root.path().join("config");
+        let plugin_dir = config_dir.join(format!("plugins/{PLUGIN_ID}"));
+        let binaries_dir = plugin_dir.join("binaries");
+        tokio::fs::create_dir_all(&binaries_dir).await?;
+        let attempt_log = root.path().join("attempts.log");
+        let entrypoint = binaries_dir.join("plugin");
+        let script = r#"#!/bin/sh
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
+  case "$line" in
+    *'"plugin.hello"'*)
+      printf '{"id":"%s","result":{"protocolVersion":2,"supportsBidirectionalRpc":false,"supportsConfigReload":false}}\n' "$id"
+      ;;
+    *'"plugin.shutdown"'*)
+      printf '{"id":"%s","result":{}}\n' "$id"
+      exit 0
+      ;;
+    *'"event.dispatch"'*)
+      printf 'attempt\n' >> "__ATTEMPT_LOG__"
+      count=$(wc -l < "__ATTEMPT_LOG__" | tr -d ' ')
+      if [ "$count" -eq 1 ]; then
+        printf '{"id":"%s","error":{"code":"PLUGIN_INTERNAL_ERROR","message":"transient"}}\n' "$id"
+      else
+        printf '{"id":"%s","result":{"ok":true}}\n' "$id"
+      fi
+      ;;
+    *)
+      printf '{"id":"%s","result":{}}\n' "$id"
+      ;;
+  esac
+done
+"#
+        .replace(
+            "__ATTEMPT_LOG__",
+            attempt_log.to_str().ok_or("utf8 attempt log path")?,
+        );
+        tokio::fs::write(&entrypoint, script).await?;
+        std::fs::set_permissions(&entrypoint, std::fs::Permissions::from_mode(0o700))?;
+        tokio::fs::write(
+            plugin_dir.join("manifest.json"),
+            serde_json::to_vec_pretty(&json!({
+                "formatVersion": 1,
+                "id": PLUGIN_ID,
+                "name": "Event Retry Test",
+                "version": "1.0.0",
+                "apiVersion": 2,
+                "runtime": {"kind": "process", "entrypoint": "binaries/plugin"},
+                "type": "general",
+                "category": "AUTOMATION",
+                "capabilities": ["events.subscribe"],
+                "subscribedEvents": ["PLAYBACK_STOPPED"],
+                "permissions": {"network": [], "filesystem": []},
+                "files": []
+            }))?,
+        )
+        .await?;
+
+        let config = Config {
+            http_addr: "127.0.0.1:8097".parse()?,
+            config_dir: config_dir.clone(),
+        };
+        let database = Database::connect(&config).await?;
+        let service = PluginService::new_without_login_background_worker_for_test(
+            database.clone(),
+            config_dir,
+        );
+        service.install(PLUGIN_ID).await?;
+        let initial_permits = service.event_dispatch_semaphore.available_permits();
+
+        let dispatch_service = service.clone();
+        let dispatch_task = tokio::spawn(async move {
+            dispatch_service
+                .dispatch_event_now("PLAYBACK_STOPPED", "evt-1", 100, json!({"ok": true}))
+                .await
+        });
+
+        // Wait until attempt 1 has failed and entered the 200ms retry sleep.
+        let started = Instant::now();
+        loop {
+            let attempts = tokio::fs::read_to_string(&attempt_log)
+                .await
+                .map(|contents| contents.lines().count())
+                .unwrap_or(0);
+            if attempts >= 1 {
+                break;
+            }
+            assert!(
+                started.elapsed() < Duration::from_secs(3),
+                "timed out waiting for first event.dispatch attempt"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert_eq!(
+            service.event_dispatch_semaphore.available_permits(),
+            initial_permits,
+            "semaphore permit must be released during retry backoff sleep"
+        );
+
+        let delivered = dispatch_task.await?;
+        assert_eq!(delivered, 1);
+        assert_eq!(
+            service.event_dispatch_semaphore.available_permits(),
+            initial_permits
+        );
+
+        service.stop_all().await;
+        database.close().await;
         Ok(())
     }
 }

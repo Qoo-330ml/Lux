@@ -569,10 +569,33 @@ impl PluginService {
                 serde_json::to_value(request).map_err(|_| PluginServiceError::InvalidResponse)?;
             let value = match self
                 .supervisor
-                .call_isolated(&plugin_id, STRM_RESOLVE_METHOD, params)
+                .call_with_timeout(
+                    &plugin_id,
+                    STRM_RESOLVE_METHOD,
+                    params.clone(),
+                    STRM_RESOLVE_CALL_TIMEOUT,
+                )
                 .await
             {
                 Ok(value) => value,
+                Err(error) if is_exited_reused_process_error(&error) => match self
+                    .supervisor
+                    .call_with_timeout(
+                        &plugin_id,
+                        STRM_RESOLVE_METHOD,
+                        params,
+                        STRM_RESOLVE_CALL_TIMEOUT,
+                    )
+                    .await
+                {
+                    Ok(value) => value,
+                    Err(error) => {
+                        if first_error.is_none() {
+                            first_error = Some(PluginServiceError::Runtime(error));
+                        }
+                        continue;
+                    }
+                },
                 Err(error) => {
                     if first_error.is_none() {
                         first_error = Some(PluginServiceError::Runtime(error));
@@ -799,6 +822,7 @@ impl PluginService {
         let capabilities = Some(plugin.manifest.capabilities.clone());
         let aliases = plugin.manifest.aliases.clone();
         let supported_item_types = plugin.manifest.supported_item_types.clone();
+        let scraper_backoff = Arc::clone(&self.runtime_cache.read().await.scraper_backoff);
         Ok(
             crate::application::scraper::ScraperPluginClient::new_with_provider_key_and_capabilities(
                 self.clone(),
@@ -808,6 +832,7 @@ impl PluginService {
                 capabilities,
                 self.provider_cache(),
             )
+            .with_backoff_registry(scraper_backoff)
             .with_supported_item_types(supported_item_types),
         )
     }
@@ -828,5 +853,14 @@ impl PluginService {
         let plugin_id = self.canonical_plugin_id(scraper_id, &catalog);
         let name = catalog.get(&plugin_id)?.manifest.name.trim();
         (!name.is_empty()).then(|| name.to_owned())
+    }
+}
+
+fn is_exited_reused_process_error(error: &PluginRuntimeError) -> bool {
+    match error {
+        PluginRuntimeError::Exited => true,
+        PluginRuntimeError::Io(io_error) => io_error.kind() == io::ErrorKind::BrokenPipe,
+        PluginRuntimeError::Protocol(message) => message == "plugin process exited",
+        _ => false,
     }
 }

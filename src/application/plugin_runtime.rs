@@ -934,6 +934,12 @@ fn should_recycle_after_timeout(available_permits: usize) -> bool {
     available_permits.saturating_add(1) >= MAX_PLUGIN_INFLIGHT
 }
 
+/// A timed-out waiter (holding no permit) may recycle the plugin only when no active callers
+/// hold permits.
+fn should_recycle_after_acquire_timeout(available_permits: usize) -> bool {
+    available_permits >= MAX_PLUGIN_INFLIGHT
+}
+
 struct PluginProcess {
     plugin_id: String,
     api_version: u32,
@@ -965,50 +971,50 @@ impl PluginProcess {
         params: serde_json::Value,
         call_timeout: Duration,
     ) -> Result<serde_json::Value, PluginRuntimeError> {
+        if self.is_terminated() {
+            return Err(PluginRuntimeError::Exited);
+        }
         let deadline = Instant::now() + call_timeout;
         let permit = match timeout_at(deadline, self.inflight.acquire()).await {
             Ok(Ok(permit)) => permit,
             Ok(Err(_)) => return Err(PluginRuntimeError::Exited),
             Err(_) => {
-                self.stop().await;
+                if should_recycle_after_acquire_timeout(self.inflight.available_permits()) {
+                    self.stop().await;
+                }
                 return Err(PluginRuntimeError::Timeout);
             }
         };
-        let child_status = timeout_at(deadline, async {
-            let mut child = self.child.lock().await;
-            child.try_wait().map_err(PluginRuntimeError::Io)
-        })
-        .await;
-        match child_status {
-            Ok(Ok(Some(_))) => {
-                self.terminated.store(true, Ordering::Release);
-                drop(permit);
-                return Err(PluginRuntimeError::Exited);
-            }
-            Ok(Ok(None)) => {}
-            Ok(Err(error)) => {
-                drop(permit);
-                self.stop().await;
-                return Err(error);
-            }
-            Err(_) => {
-                drop(permit);
-                self.stop().await;
-                return Err(PluginRuntimeError::Timeout);
-            }
+        if self.is_terminated() {
+            drop(permit);
+            return Err(PluginRuntimeError::Exited);
         }
         let request = PluginRequest::new(Uuid::now_v7().to_string(), method, params);
         let request_id = request.id.clone();
         let (sender, receiver) = oneshot::channel();
-        if timeout_at(deadline, async {
-            self.pending.lock().await.insert(request_id.clone(), sender);
+        let registered = timeout_at(deadline, async {
+            let mut pending = self.pending.lock().await;
+            if self.is_terminated() {
+                return Err(PluginRuntimeError::Exited);
+            }
+            pending.insert(request_id.clone(), sender);
+            Ok(())
         })
-        .await
-        .is_err()
-        {
-            drop(permit);
-            self.stop().await;
-            return Err(PluginRuntimeError::Timeout);
+        .await;
+        match registered {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => {
+                drop(permit);
+                return Err(error);
+            }
+            Err(_) => {
+                let recycle = should_recycle_after_timeout(self.inflight.available_permits());
+                drop(permit);
+                if recycle {
+                    self.stop().await;
+                }
+                return Err(PluginRuntimeError::Timeout);
+            }
         }
 
         let write_result = timeout_at(deadline, async {
@@ -1942,6 +1948,139 @@ mod tests {
         assert!(should_recycle_after_timeout(MAX_PLUGIN_INFLIGHT - 1));
         assert!(!should_recycle_after_timeout(MAX_PLUGIN_INFLIGHT - 2));
         assert!(!should_recycle_after_timeout(0));
+    }
+
+    #[test]
+    fn a_timed_out_waiter_only_recycles_when_no_permits_are_held() {
+        assert!(should_recycle_after_acquire_timeout(MAX_PLUGIN_INFLIGHT));
+        assert!(!should_recycle_after_acquire_timeout(
+            MAX_PLUGIN_INFLIGHT - 1
+        ));
+        assert!(!should_recycle_after_acquire_timeout(0));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn timed_out_waiter_does_not_kill_inflight_sibling_requests() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = tempfile::tempdir().expect("temp dir");
+        let ready_file = root.path().join("ready.log");
+        let release_file = root.path().join("release.flag");
+        let plugin_dir = root.path().join("org.example.concurrent");
+        let binaries_dir = plugin_dir.join("binaries");
+        fs::create_dir_all(&binaries_dir).expect("create binaries dir");
+        let entrypoint = binaries_dir.join("plugin");
+        let script = r#"#!/bin/sh
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
+  case "$line" in
+    *'"plugin.shutdown"'*)
+      printf '{"id":"%s","result":{}}\n' "$id"
+      exit 0
+      ;;
+  esac
+  printf '%s\n' "$id" >> "__READY_FILE__"
+  (
+    while [ ! -f "__RELEASE_FILE__" ]; do
+      sleep 0.02
+    done
+    printf '{"id":"%s","result":{"ok":true}}\n' "$id"
+  ) &
+done
+wait
+"#
+        .replace(
+            "__READY_FILE__",
+            ready_file.to_str().expect("utf8 ready path"),
+        )
+        .replace(
+            "__RELEASE_FILE__",
+            release_file.to_str().expect("utf8 release path"),
+        );
+        fs::write(&entrypoint, script).expect("write entrypoint");
+        fs::set_permissions(&entrypoint, fs::Permissions::from_mode(0o700))
+            .expect("chmod entrypoint");
+        fs::write(
+            plugin_dir.join("manifest.json"),
+            serde_json::to_vec(&json!({
+                "formatVersion": 1,
+                "id": "org.example.concurrent",
+                "name": "Concurrent",
+                "version": "1.0.0",
+                "apiVersion": 1,
+                "runtime": {"kind": "process", "entrypoint": "binaries/plugin"},
+                "type": "metadata",
+                "category": "SCRAPER",
+                "capabilities": ["metadata.search"],
+                "files": []
+            }))
+            .expect("serialize manifest"),
+        )
+        .expect("write manifest");
+
+        let supervisor = PluginSupervisor::new(PluginCatalog::discover(root.path()));
+        let mut inflight_tasks = JoinSet::new();
+        for _ in 0..MAX_PLUGIN_INFLIGHT {
+            let supervisor = supervisor.clone();
+            inflight_tasks.spawn(async move {
+                supervisor
+                    .call_with_timeout(
+                        "org.example.concurrent",
+                        "plugin.health",
+                        json!({}),
+                        Duration::from_secs(5),
+                    )
+                    .await
+            });
+        }
+
+        let wait_started = Instant::now();
+        loop {
+            let count = fs::read_to_string(&ready_file)
+                .map(|contents| contents.lines().count())
+                .unwrap_or(0);
+            if count >= MAX_PLUGIN_INFLIGHT {
+                break;
+            }
+            assert!(
+                wait_started.elapsed() < Duration::from_secs(3),
+                "expected all {MAX_PLUGIN_INFLIGHT} inflight calls to reach plugin, saw {count}"
+            );
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+
+        // All permits are occupied: an extra caller timing out on permit acquisition must NOT
+        // stop or kill the shared plugin process.
+        let waiter_result = supervisor
+            .call_with_timeout(
+                "org.example.concurrent",
+                "plugin.health",
+                json!({}),
+                Duration::from_millis(50),
+            )
+            .await;
+        assert!(
+            matches!(waiter_result, Err(PluginRuntimeError::Timeout)),
+            "expected waiter timeout, got {waiter_result:?}"
+        );
+        assert!(
+            supervisor.status("org.example.concurrent").await.running,
+            "timed-out waiter must leave the plugin process running for active siblings"
+        );
+
+        fs::write(&release_file, b"go").expect("release inflight calls");
+        let mut completed = 0usize;
+        while let Some(joined) = inflight_tasks.join_next().await {
+            let value = joined
+                .expect("inflight task should not panic")
+                .expect("inflight sibling request must still succeed");
+            assert_eq!(value["ok"], true);
+            completed += 1;
+        }
+        assert_eq!(completed, MAX_PLUGIN_INFLIGHT);
+
+        supervisor.stop_all().await;
     }
 
     #[tokio::test]

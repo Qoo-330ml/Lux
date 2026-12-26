@@ -3,7 +3,10 @@ use std::{
     fmt,
     future::Future,
     pin::Pin,
-    sync::Arc,
+    sync::{
+        Arc, Mutex as StdMutex,
+        atomic::{AtomicU64, Ordering},
+    },
     time::Instant,
 };
 
@@ -31,6 +34,142 @@ use crate::{
 
 const SCRAPER_MAX_RETRIES: u32 = 2;
 const SCRAPER_RETRY_DELAY: Duration = Duration::from_millis(300);
+const SCRAPER_BACKOFF_BASE: Duration = Duration::from_millis(500);
+const SCRAPER_BACKOFF_MAX: Duration = Duration::from_secs(12);
+const MAX_HYDRATED_SEASON_EPISODES: usize = 500;
+
+#[derive(Debug)]
+struct ScraperUpstreamBackoff {
+    consecutive_failures: u32,
+    cooldown_until: Option<Instant>,
+}
+
+/// Shared per-plugin rate-limit / upstream-timeout backoff coordinator across concurrent
+/// [`ScraperPluginClient`] calls.
+pub(crate) struct ScraperBackoffRegistry {
+    entries: StdMutex<HashMap<String, ScraperUpstreamBackoff>>,
+    jitter_counter: AtomicU64,
+    base_delay: Duration,
+    max_delay: Duration,
+}
+
+impl Default for ScraperBackoffRegistry {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ScraperBackoffRegistry {
+    pub(crate) fn new() -> Self {
+        Self::with_delays(SCRAPER_BACKOFF_BASE, SCRAPER_BACKOFF_MAX)
+    }
+
+    pub(crate) fn with_delays(base_delay: Duration, max_delay: Duration) -> Self {
+        Self {
+            entries: StdMutex::new(HashMap::new()),
+            jitter_counter: AtomicU64::new(1),
+            base_delay,
+            max_delay,
+        }
+    }
+
+    fn lock_entries(&self) -> std::sync::MutexGuard<'_, HashMap<String, ScraperUpstreamBackoff>> {
+        self.entries
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    pub(crate) fn pending_wait(&self, plugin_id: &str, now: Instant) -> Option<Duration> {
+        let mut entries = self.lock_entries();
+        let entry = entries.get_mut(plugin_id)?;
+        let until = entry.cooldown_until?;
+        if now >= until {
+            entry.cooldown_until = None;
+            return None;
+        }
+        Some(until.saturating_duration_since(now))
+    }
+
+    pub(crate) fn record_success(&self, plugin_id: &str) {
+        self.lock_entries().remove(plugin_id);
+    }
+
+    pub(crate) fn record_upstream_backoff(
+        &self,
+        plugin_id: &str,
+        now: Instant,
+        retry_after: Option<Duration>,
+    ) -> Duration {
+        let nonce = self.jitter_counter.fetch_add(1, Ordering::Relaxed);
+        let mut entries = self.lock_entries();
+        let entry = entries
+            .entry(plugin_id.to_owned())
+            .or_insert(ScraperUpstreamBackoff {
+                consecutive_failures: 0,
+                cooldown_until: None,
+            });
+        entry.consecutive_failures = entry.consecutive_failures.saturating_add(1);
+        let shift = entry.consecutive_failures.saturating_sub(1).min(5);
+        let multiplier = 1_u32.checked_shl(shift).unwrap_or(32);
+        let exponential = self
+            .base_delay
+            .saturating_mul(multiplier)
+            .min(self.max_delay);
+        let delay = match retry_after {
+            Some(hint) => hint.min(self.max_delay),
+            None => jitter_delay(exponential, self.max_delay, nonce),
+        };
+        let until = now + delay;
+        if entry.cooldown_until.is_none_or(|existing| until > existing) {
+            entry.cooldown_until = Some(until);
+        }
+        delay
+    }
+
+    pub(crate) fn clear(&self, plugin_id: Option<&str>) {
+        let mut entries = self.lock_entries();
+        match plugin_id {
+            Some(plugin_id) => {
+                entries.remove(plugin_id);
+            }
+            None => entries.clear(),
+        }
+    }
+}
+
+fn jitter_delay(base: Duration, max_delay: Duration, nonce: u64) -> Duration {
+    let mut mixed = nonce.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    mixed = (mixed ^ (mixed >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    mixed = (mixed ^ (mixed >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    mixed ^= mixed >> 31;
+    let factor_permille = 800 + (mixed % 401);
+    let millis = u64::try_from(base.as_millis()).unwrap_or(u64::MAX);
+    let jittered_ms = millis.saturating_mul(factor_permille) / 1000;
+    Duration::from_millis(jittered_ms.max(1)).min(max_delay)
+}
+
+fn parse_retry_after_hint(message: &str) -> Option<Duration> {
+    let lower = message.to_ascii_lowercase();
+    for marker in ["retry-after", "retry_after", "retry after"] {
+        let Some(pos) = lower.find(marker) else {
+            continue;
+        };
+        let rest = &lower[pos + marker.len()..];
+        let trimmed = rest.trim_start_matches(|ch: char| {
+            ch.is_ascii_whitespace() || matches!(ch, ':' | '=' | '"' | '\'')
+        });
+        let digits_len = trimmed.bytes().take_while(u8::is_ascii_digit).count();
+        if digits_len == 0 {
+            continue;
+        }
+        if let Ok(seconds) = trimmed[..digits_len].parse::<u64>()
+            && seconds > 0
+        {
+            return Some(Duration::from_secs(seconds).min(SCRAPER_BACKOFF_MAX));
+        }
+    }
+    None
+}
 
 /// Stable item types understood by the scraper RPC contract.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -901,12 +1040,338 @@ mod tests {
         assert!(retryable_scraper_error(&ScraperError::Plugin(
             PluginServiceError::Runtime(PluginRuntimeError::Exited),
         )));
+        assert!(retryable_scraper_error(&ScraperError::Plugin(
+            PluginServiceError::Runtime(PluginRuntimeError::Plugin {
+                code: "PLUGIN_RATE_LIMITED".to_owned(),
+                message: "429 Retry-After: 2".to_owned(),
+            }),
+        )));
+        assert!(retryable_scraper_error(&ScraperError::Plugin(
+            PluginServiceError::Runtime(PluginRuntimeError::Plugin {
+                code: "PLUGIN_TIMEOUT".to_owned(),
+                message: "upstream timed out".to_owned(),
+            }),
+        )));
+        for fail_fast_code in [
+            "PLUGIN_AUTH_FAILED",
+            "PLUGIN_PROVIDER_NOT_FOUND",
+            "PLUGIN_INVALID_CONFIG",
+            "PLUGIN_NOT_SUPPORTED",
+        ] {
+            assert!(
+                !retryable_scraper_error(&ScraperError::Plugin(PluginServiceError::Runtime(
+                    PluginRuntimeError::Plugin {
+                        code: fail_fast_code.to_owned(),
+                        message: "permanent failure".to_owned(),
+                    },
+                ))),
+                "{fail_fast_code} must fail fast without retries"
+            );
+        }
         assert!(!retryable_scraper_error(&ScraperError::Provider(
             "rate limited".to_owned(),
         )));
         assert!(!retryable_scraper_error(&ScraperError::InvalidResponse(
             "invalid payload".to_owned(),
         )));
+    }
+
+    #[test]
+    fn scraper_backoff_registry_coordinates_429_jitter_retry_after_and_success_reset() {
+        let registry = super::ScraperBackoffRegistry::with_delays(
+            std::time::Duration::from_millis(100),
+            std::time::Duration::from_secs(5),
+        );
+        let now = std::time::Instant::now();
+        assert_eq!(registry.pending_wait("org.lux.tmdb", now), None);
+
+        let first = registry.record_upstream_backoff("org.lux.tmdb", now, None);
+        assert!(first >= std::time::Duration::from_millis(80));
+        assert!(first <= std::time::Duration::from_millis(120));
+        assert!(registry.pending_wait("org.lux.tmdb", now).is_some());
+        assert_eq!(registry.pending_wait("org.lux.douban", now), None);
+
+        // Retry-After hint is respected and capped at max_delay.
+        let hinted = registry.record_upstream_backoff(
+            "org.lux.tmdb",
+            now,
+            super::parse_retry_after_hint("429 Too Many Requests; Retry-After: 3"),
+        );
+        assert_eq!(hinted, std::time::Duration::from_secs(3));
+        let capped = registry.record_upstream_backoff(
+            "org.lux.tmdb",
+            now,
+            super::parse_retry_after_hint("retry_after=999"),
+        );
+        assert_eq!(capped, std::time::Duration::from_secs(5));
+
+        registry.record_success("org.lux.tmdb");
+        assert_eq!(registry.pending_wait("org.lux.tmdb", now), None);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn scraper_client_retries_rate_limited_and_fails_fast_on_auth_failed()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::os::unix::fs::PermissionsExt;
+
+        const PLUGIN_ID: &str = "org.lux.test-scraper-backoff";
+        let root = tempfile::tempdir()?;
+        let config_dir = root.path().join("config");
+        let plugin_dir = config_dir.join(format!("plugins/{PLUGIN_ID}"));
+        let binaries_dir = plugin_dir.join("binaries");
+        tokio::fs::create_dir_all(&binaries_dir).await?;
+        let call_log = root.path().join("calls.log");
+        let entrypoint = binaries_dir.join("plugin");
+        let script = r#"#!/bin/sh
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
+  case "$line" in
+    *'"plugin.shutdown"'*)
+      printf '{"id":"%s","result":{}}\n' "$id"
+      exit 0
+      ;;
+  esac
+  printf '%s\n' "$line" >> "__CALL_LOG__"
+  case "$line" in
+    *'"providerId":"auth-fail"'*)
+      printf '{"id":"%s","error":{"code":"PLUGIN_AUTH_FAILED","message":"bad key"}}\n' "$id"
+      ;;
+    *'"providerId":"rate-limit"'*)
+      count=$(grep -c '"rate-limit"' "__CALL_LOG__")
+      if [ "$count" -eq 1 ]; then
+        printf '{"id":"%s","error":{"code":"PLUGIN_RATE_LIMITED","message":"429 too many requests"}}\n' "$id"
+      else
+        printf '{"id":"%s","result":{"metadata":{"Name":"Recovered Movie","ProviderIds":{"Tmdb":"rate-limit"}}}}\n' "$id"
+      fi
+      ;;
+    *)
+      printf '{"id":"%s","result":{"metadata":{"Name":"Other","ProviderIds":{"Tmdb":"other"}}}}\n' "$id"
+      ;;
+  esac
+done
+"#
+        .replace(
+            "__CALL_LOG__",
+            call_log.to_str().ok_or("utf8 call log path")?,
+        );
+        tokio::fs::write(&entrypoint, script).await?;
+        std::fs::set_permissions(&entrypoint, std::fs::Permissions::from_mode(0o700))?;
+        tokio::fs::write(
+            plugin_dir.join("manifest.json"),
+            serde_json::to_vec_pretty(&json!({
+                "formatVersion": 1,
+                "id": PLUGIN_ID,
+                "name": "Test Scraper Backoff",
+                "version": "1.0.0",
+                "apiVersion": 1,
+                "runtime": {"kind": "process", "entrypoint": "binaries/plugin"},
+                "type": "metadata",
+                "category": "SCRAPER",
+                "providerKey": "tmdb",
+                "capabilities": ["metadata.search", "metadata.get"],
+                "permissions": {"network": [], "filesystem": []},
+                "files": []
+            }))?,
+        )
+        .await?;
+
+        let config = Config {
+            http_addr: "127.0.0.1:8097".parse()?,
+            config_dir: config_dir.clone(),
+        };
+        let database = Database::connect(&config).await?;
+        let plugins = PluginService::new_without_login_background_worker_for_test(
+            database.clone(),
+            config_dir,
+        );
+        plugins.install(PLUGIN_ID).await?;
+
+        let shared_backoff = Arc::new(super::ScraperBackoffRegistry::with_delays(
+            std::time::Duration::from_millis(40),
+            std::time::Duration::from_millis(200),
+        ));
+        let client = plugins
+            .scraper_client(PLUGIN_ID)
+            .await?
+            .with_backoff_registry(Arc::clone(&shared_backoff));
+
+        // 1) PLUGIN_RATE_LIMITED triggers per-plugin backoff and succeeds on bounded retry.
+        let recovered = client
+            .get(super::ScraperGetRequest::new(
+                super::ScraperItemType::Movie,
+                "rate-limit",
+                "zh-CN",
+            ))
+            .await?;
+        assert_eq!(recovered.title.as_deref(), Some("Recovered Movie"));
+        let log_after_rate_limit = tokio::fs::read_to_string(&call_log).await?;
+        assert_eq!(
+            log_after_rate_limit
+                .lines()
+                .filter(|line| line.contains("\"rate-limit\""))
+                .count(),
+            2,
+            "rate-limited request should retry once and succeed"
+        );
+        assert_eq!(
+            shared_backoff.pending_wait(PLUGIN_ID, std::time::Instant::now()),
+            None,
+            "successful retry must clear plugin backoff"
+        );
+
+        // 2) Sibling client sharing the same registry waits out an active plugin cooldown before
+        // dispatching to the plugin.
+        shared_backoff.record_upstream_backoff(
+            PLUGIN_ID,
+            std::time::Instant::now(),
+            Some(std::time::Duration::from_millis(80)),
+        );
+        let sibling_client = plugins
+            .scraper_client(PLUGIN_ID)
+            .await?
+            .with_backoff_registry(Arc::clone(&shared_backoff));
+        let started = std::time::Instant::now();
+        let other = sibling_client
+            .get(super::ScraperGetRequest::new(
+                super::ScraperItemType::Movie,
+                "other",
+                "zh-CN",
+            ))
+            .await?;
+        assert_eq!(other.title.as_deref(), Some("Other"));
+        assert!(
+            started.elapsed() >= std::time::Duration::from_millis(60),
+            "sibling client must honor shared plugin cooldown before dispatching"
+        );
+
+        // 3) PLUGIN_AUTH_FAILED fails fast with zero retries and does not set backoff.
+        let auth_error = client
+            .get(super::ScraperGetRequest::new(
+                super::ScraperItemType::Movie,
+                "auth-fail",
+                "zh-CN",
+            ))
+            .await
+            .expect_err("auth failure should error");
+        assert_eq!(
+            ScraperFailureCause::from_error(&auth_error),
+            ScraperFailureCause::UpstreamAuthFailed
+        );
+        let log_after_auth = tokio::fs::read_to_string(&call_log).await?;
+        assert_eq!(
+            log_after_auth
+                .lines()
+                .filter(|line| line.contains("\"auth-fail\""))
+                .count(),
+            1,
+            "PLUGIN_AUTH_FAILED must fail fast with 0 retries"
+        );
+        assert_eq!(
+            shared_backoff.pending_wait(PLUGIN_ID, std::time::Instant::now()),
+            None
+        );
+
+        plugins.stop_all().await;
+        database.close().await;
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn season_get_hydrates_episode_provider_response_cache()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::os::unix::fs::PermissionsExt;
+
+        const PLUGIN_ID: &str = "org.lux.test-season-hydrate";
+        let root = tempfile::tempdir()?;
+        let config_dir = root.path().join("config");
+        let plugin_dir = config_dir.join(format!("plugins/{PLUGIN_ID}"));
+        let binaries_dir = plugin_dir.join("binaries");
+        tokio::fs::create_dir_all(&binaries_dir).await?;
+        let call_log = root.path().join("season-calls.log");
+        let entrypoint = binaries_dir.join("plugin");
+        let script = r#"#!/bin/sh
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
+  case "$line" in
+    *'"plugin.shutdown"'*)
+      printf '{"id":"%s","result":{}}\n' "$id"
+      exit 0
+      ;;
+  esac
+  printf '%s\n' "$line" >> "__CALL_LOG__"
+  printf '{"id":"%s","result":{"metadata":{"Type":"Season","Name":"第 1 季","ProviderIds":{"Tmdb":"s1"},"Items":[{"Type":"Episode","EpisodeNumber":1,"Name":"第 1 集","Overview":"首播剧情","ProviderIds":{"Tmdb":"ep1"}},{"Type":"Episode","EpisodeNumber":2,"Name":"第 2 集","PremiereDate":"2023-01-16","ProviderIds":{"Tmdb":"ep2"}}]}}}' "$id"
+  printf '\n'
+done
+"#
+        .replace(
+            "__CALL_LOG__",
+            call_log.to_str().ok_or("utf8 call log path")?,
+        );
+        tokio::fs::write(&entrypoint, script).await?;
+        std::fs::set_permissions(&entrypoint, std::fs::Permissions::from_mode(0o700))?;
+        tokio::fs::write(
+            plugin_dir.join("manifest.json"),
+            serde_json::to_vec_pretty(&json!({
+                "formatVersion": 1,
+                "id": PLUGIN_ID,
+                "name": "Test Season Hydrate",
+                "version": "1.0.0",
+                "apiVersion": 1,
+                "runtime": {"kind": "process", "entrypoint": "binaries/plugin"},
+                "type": "metadata",
+                "category": "SCRAPER",
+                "providerKey": "tmdb",
+                "capabilities": ["metadata.search", "metadata.get"],
+                "permissions": {"network": [], "filesystem": []},
+                "files": []
+            }))?,
+        )
+        .await?;
+
+        let config = Config {
+            http_addr: "127.0.0.1:8097".parse()?,
+            config_dir: config_dir.clone(),
+        };
+        let database = Database::connect(&config).await?;
+        let plugins = PluginService::new_without_login_background_worker_for_test(
+            database.clone(),
+            config_dir,
+        );
+        plugins.install(PLUGIN_ID).await?;
+        let client = plugins.scraper_client(PLUGIN_ID).await?;
+
+        let season = client
+            .get(super::ScraperGetRequest::for_season("207468", 1, "zh-CN"))
+            .await?;
+        assert_eq!(season.title.as_deref(), Some("第 1 季"));
+
+        let ep1 = client
+            .get(super::ScraperGetRequest::for_episode(
+                "207468", 1, 1, "zh-CN",
+            ))
+            .await?;
+        let ep2 = client
+            .get(super::ScraperGetRequest::for_episode(
+                "207468", 1, 2, "zh-CN",
+            ))
+            .await?;
+        assert_eq!(ep1.title.as_deref(), Some("第 1 集"));
+        assert_eq!(ep1.overview.as_deref(), Some("首播剧情"));
+        assert_eq!(ep1.provider_id("tmdb"), Some("ep1"));
+        assert_eq!(ep2.title.as_deref(), Some("第 2 集"));
+        assert_eq!(ep2.premiere_date.as_deref(), Some("2023-01-16"));
+
+        let calls = tokio::fs::read_to_string(&call_log).await?.lines().count();
+        assert_eq!(
+            calls, 1,
+            "episode gets should be served from the season-hydrated response cache"
+        );
+
+        plugins.stop_all().await;
+        database.close().await;
+        Ok(())
     }
 
     #[test]
@@ -1334,6 +1799,7 @@ pub struct ScraperPluginClient {
     supported_item_types: Vec<String>,
     capability_cache: Arc<OnceCell<Option<Vec<String>>>>,
     response_cache: ProviderResponseCache,
+    backoff: Arc<ScraperBackoffRegistry>,
     resources: Option<ResourceMetrics>,
 }
 
@@ -1358,8 +1824,14 @@ impl ScraperPluginClient {
             supported_item_types: Vec::new(),
             capability_cache,
             response_cache,
+            backoff: Arc::new(ScraperBackoffRegistry::new()),
             resources: None,
         }
+    }
+
+    pub(crate) fn with_backoff_registry(mut self, backoff: Arc<ScraperBackoffRegistry>) -> Self {
+        self.backoff = backoff;
+        self
     }
 
     pub(crate) fn with_supported_item_types(mut self, supported_item_types: Vec<String>) -> Self {
@@ -1514,6 +1986,9 @@ impl ScraperPluginClient {
                 CacheLookup::Owner(owner) => break owner,
             }
         };
+        let season_hydration_params = (method == "metadata.get"
+            && params.get("itemType").and_then(Value::as_str) == Some("Season"))
+        .then(|| params.clone());
         let result = self.call_scraper_with_retry(method, params).await;
         self.record_metadata_call(method, false, started);
         match result {
@@ -1527,6 +2002,10 @@ impl ScraperPluginClient {
                     )
                     .await;
                 cache_owner.finish();
+                if let Some(season_params) = season_hydration_params.as_ref() {
+                    self.hydrate_season_episode_cache(season_params, &value)
+                        .await;
+                }
                 Ok(value)
             }
             Err(error) => {
@@ -1541,6 +2020,101 @@ impl ScraperPluginClient {
         }
     }
 
+    async fn hydrate_season_episode_cache(&self, season_params: &Value, season_response: &Value) {
+        let Some(provider_id) = season_params
+            .get("providerId")
+            .and_then(Value::as_str)
+            .filter(|value| !value.trim().is_empty())
+        else {
+            return;
+        };
+        let Some(language) = season_params
+            .get("language")
+            .and_then(Value::as_str)
+            .filter(|value| !value.trim().is_empty())
+        else {
+            return;
+        };
+        let Some(season_number) = season_params
+            .get("seasonNumber")
+            .and_then(Value::as_i64)
+            .and_then(|value| i32::try_from(value).ok())
+        else {
+            return;
+        };
+        let Some(metadata) = season_response.get("metadata") else {
+            return;
+        };
+        let Some(items) = metadata
+            .get("Items")
+            .or_else(|| metadata.get("items"))
+            .and_then(Value::as_array)
+        else {
+            return;
+        };
+        let ttl = ttl_for_method("metadata.get");
+        for item in items.iter().take(MAX_HYDRATED_SEASON_EPISODES) {
+            let Some(item_object) = item.as_object() else {
+                continue;
+            };
+            let is_episode = item_object
+                .get("Type")
+                .or_else(|| item_object.get("type"))
+                .and_then(Value::as_str)
+                .is_some_and(|item_type| item_type.eq_ignore_ascii_case("Episode"));
+            if !is_episode {
+                continue;
+            }
+            let Some(episode_number) = item_object
+                .get("EpisodeNumber")
+                .or_else(|| item_object.get("episodeNumber"))
+                .or_else(|| item_object.get("IndexNumber"))
+                .or_else(|| item_object.get("indexNumber"))
+                .and_then(Value::as_i64)
+                .and_then(|value| i32::try_from(value).ok())
+                .filter(|value| (0..=10000).contains(value))
+            else {
+                continue;
+            };
+            let has_provider_ids = item_object
+                .get("ProviderIds")
+                .or_else(|| item_object.get("providerIds"))
+                .and_then(Value::as_object)
+                .is_some_and(|ids| !ids.is_empty());
+            let has_episode_details = item_object
+                .get("Overview")
+                .or_else(|| item_object.get("overview"))
+                .or_else(|| item_object.get("PremiereDate"))
+                .or_else(|| item_object.get("premiereDate"))
+                .is_some();
+            if !has_provider_ids || !has_episode_details {
+                continue;
+            }
+            let Ok(episode_params) = serde_json::to_value(ScraperGetRequest::for_episode(
+                provider_id,
+                season_number,
+                episode_number,
+                language,
+            )) else {
+                continue;
+            };
+            let Some(episode_cache_key) =
+                cache_key(&self.plugin_id, "metadata.get", &episode_params)
+            else {
+                continue;
+            };
+            if let CacheLookup::Owner(episode_owner) =
+                self.response_cache.begin(&episode_cache_key).await
+            {
+                let wrapped = Arc::new(serde_json::json!({ "metadata": item }));
+                self.response_cache
+                    .store_shared_for_owner(&episode_owner, wrapped, ttl)
+                    .await;
+                episode_owner.finish();
+            }
+        }
+    }
+
     async fn call_scraper_with_retry(
         &self,
         method: &str,
@@ -1548,22 +2122,47 @@ impl ScraperPluginClient {
     ) -> Result<Value, ScraperError> {
         let mut retry_count = 0;
         loop {
+            if let Some(wait) = self.backoff.pending_wait(&self.plugin_id, Instant::now()) {
+                sleep(wait).await;
+            }
             let result = self
                 .plugins
                 .call_scraper(&self.plugin_id, method, params.clone())
                 .await
                 .map_err(ScraperError::Plugin);
             match result {
-                Err(error)
-                    if retry_count < SCRAPER_MAX_RETRIES && retryable_scraper_error(&error) =>
-                {
-                    retry_count += 1;
-                    if let Some(resources) = &self.resources {
-                        resources.record_metadata_retry(method);
-                    }
-                    sleep(SCRAPER_RETRY_DELAY * retry_count).await;
+                Ok(value) => {
+                    self.backoff.record_success(&self.plugin_id);
+                    return Ok(value);
                 }
-                result => return result,
+                Err(error) => match classify_scraper_retry(&error) {
+                    ScraperRetryDisposition::UpstreamBackoff { retry_after } => {
+                        let delay = self.backoff.record_upstream_backoff(
+                            &self.plugin_id,
+                            Instant::now(),
+                            retry_after,
+                        );
+                        if retry_count < SCRAPER_MAX_RETRIES {
+                            retry_count += 1;
+                            if let Some(resources) = &self.resources {
+                                resources.record_metadata_retry(method);
+                            }
+                            sleep(delay).await;
+                            continue;
+                        }
+                        return Err(error);
+                    }
+                    ScraperRetryDisposition::ProcessRetry if retry_count < SCRAPER_MAX_RETRIES => {
+                        retry_count += 1;
+                        if let Some(resources) = &self.resources {
+                            resources.record_metadata_retry(method);
+                        }
+                        sleep(SCRAPER_RETRY_DELAY * retry_count).await;
+                    }
+                    ScraperRetryDisposition::ProcessRetry | ScraperRetryDisposition::FailFast => {
+                        return Err(error);
+                    }
+                },
             }
         }
     }
@@ -1577,14 +2176,44 @@ impl ScraperPluginClient {
     }
 }
 
-fn retryable_scraper_error(error: &ScraperError) -> bool {
-    matches!(
-        error,
+#[derive(Debug, Eq, PartialEq)]
+enum ScraperRetryDisposition {
+    FailFast,
+    ProcessRetry,
+    UpstreamBackoff { retry_after: Option<Duration> },
+}
+
+fn classify_scraper_retry(error: &ScraperError) -> ScraperRetryDisposition {
+    use crate::application::plugin_runtime::PluginRuntimeError;
+
+    match error {
         ScraperError::Plugin(PluginServiceError::Runtime(
-            crate::application::plugin_runtime::PluginRuntimeError::Io(_)
-                | crate::application::plugin_runtime::PluginRuntimeError::Timeout
-                | crate::application::plugin_runtime::PluginRuntimeError::Exited
-        ))
+            PluginRuntimeError::Io(_) | PluginRuntimeError::Exited,
+        )) => ScraperRetryDisposition::ProcessRetry,
+        ScraperError::Plugin(PluginServiceError::Runtime(PluginRuntimeError::Timeout)) => {
+            ScraperRetryDisposition::UpstreamBackoff { retry_after: None }
+        }
+        ScraperError::Plugin(PluginServiceError::Runtime(PluginRuntimeError::Plugin {
+            code,
+            message,
+        })) => match code.trim().to_ascii_uppercase().as_str() {
+            "PLUGIN_RATE_LIMITED" => ScraperRetryDisposition::UpstreamBackoff {
+                retry_after: parse_retry_after_hint(message),
+            },
+            "PLUGIN_TIMEOUT" => ScraperRetryDisposition::UpstreamBackoff { retry_after: None },
+            // Fail fast on PLUGIN_AUTH_FAILED, PLUGIN_PROVIDER_NOT_FOUND, PLUGIN_INVALID_CONFIG,
+            // PLUGIN_NOT_SUPPORTED, and any other non-transient plugin error code.
+            _ => ScraperRetryDisposition::FailFast,
+        },
+        _ => ScraperRetryDisposition::FailFast,
+    }
+}
+
+#[cfg(test)]
+fn retryable_scraper_error(error: &ScraperError) -> bool {
+    !matches!(
+        classify_scraper_retry(error),
+        ScraperRetryDisposition::FailFast
     )
 }
 

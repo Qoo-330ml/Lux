@@ -100,6 +100,7 @@ const MEDIA_INFO_EXISTING_INFO_POLICY_OVERWRITE: &str = "OVERWRITE";
 /// Must exceed the plugin's own worst case (ffprobe 30s + duration ffprobe 30s + ffmpeg 60s) so the
 /// plugin reports its classified error instead of being killed mid-probe by the host.
 const MEDIA_PROBE_CALL_TIMEOUT: Duration = Duration::from_secs(130);
+const STRM_RESOLVE_CALL_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_MEDIA_PROBE_THUMBNAIL_BYTES: usize = 8 * 1024 * 1024;
 pub const DEFAULT_STRM_THUMBNAIL_POSITION_PERCENT: i64 = 30;
 pub const MIN_STRM_THUMBNAIL_POSITION_PERCENT: i64 = 1;
@@ -208,9 +209,19 @@ pub(super) struct PluginAvailability {
     pub(super) available: bool,
 }
 
-/// Bounded TTL for cached `installed_plugins` status and host API grants so multi-instance or
-/// out-of-band database edits become visible quickly while intra-instance writes invalidate
-/// synchronously.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct CachedPluginAvailability {
+    pub(super) loaded_at: Instant,
+    pub(super) config_generation: u64,
+    pub(super) installation_generation: u64,
+    pub(super) grants_generation: u64,
+    pub(super) config_stamp: Option<ConfigFileStamp>,
+    pub(super) availability: PluginAvailability,
+}
+
+/// Bounded TTL for cached `installed_plugins` status, host API grants, and availability so
+/// multi-instance or out-of-band database edits become visible quickly while intra-instance writes
+/// invalidate synchronously.
 const PLUGIN_RUNTIME_CACHE_TTL: Duration = Duration::from_secs(5);
 
 /// Revision-invalidated cache shared between [`PluginService`] and [`host_api::PluginHostApiHandler`].
@@ -225,6 +236,8 @@ pub(crate) struct PluginRuntimeCache {
     pub(super) granted_host_api: HashMap<String, (Instant, Arc<[String]>)>,
     pub(super) config_generation: u64,
     pub(super) config_values: HashMap<String, CachedPluginConfig>,
+    pub(super) availabilities: HashMap<String, CachedPluginAvailability>,
+    pub(super) scraper_backoff: Arc<crate::application::scraper::ScraperBackoffRegistry>,
 }
 
 impl PluginRuntimeCache {
@@ -269,29 +282,83 @@ impl PluginRuntimeCache {
         }
     }
 
+    pub(super) fn get_availability(
+        &self,
+        plugin_id: &str,
+        config_stamp: Option<ConfigFileStamp>,
+    ) -> Result<PluginAvailability, (u64, u64, u64)> {
+        if let Some(cached) = self.availabilities.get(plugin_id)
+            && cached.loaded_at.elapsed() < PLUGIN_RUNTIME_CACHE_TTL
+            && cached.config_generation == self.config_generation
+            && cached.installation_generation == self.installation_generation
+            && cached.grants_generation == self.grants_generation
+            && cached.config_stamp == config_stamp
+        {
+            return Ok(cached.availability);
+        }
+        Err((
+            self.config_generation,
+            self.installation_generation,
+            self.grants_generation,
+        ))
+    }
+
+    pub(super) fn insert_availability(
+        &mut self,
+        plugin_id: String,
+        availability: PluginAvailability,
+        config_stamp: Option<ConfigFileStamp>,
+        observed_generations: (u64, u64, u64),
+    ) {
+        let (config_generation, installation_generation, grants_generation) = observed_generations;
+        if self.config_generation == config_generation
+            && self.installation_generation == installation_generation
+            && self.grants_generation == grants_generation
+        {
+            self.availabilities.insert(
+                plugin_id,
+                CachedPluginAvailability {
+                    loaded_at: Instant::now(),
+                    config_generation,
+                    installation_generation,
+                    grants_generation,
+                    config_stamp,
+                    availability,
+                },
+            );
+        }
+    }
+
     pub(super) fn invalidate_installation_and_grants(&mut self, plugin_id: Option<&str>) {
         self.installation_generation = self.installation_generation.wrapping_add(1);
         self.grants_generation = self.grants_generation.wrapping_add(1);
+        self.scraper_backoff.clear(plugin_id);
         match plugin_id {
             Some(plugin_id) => {
                 self.installation_statuses.remove(plugin_id);
                 self.granted_host_api.remove(plugin_id);
+                self.availabilities.remove(plugin_id);
+                self.availabilities.remove(IP138_PLUGIN_ID);
             }
             None => {
                 self.installation_statuses.clear();
                 self.granted_host_api.clear();
+                self.availabilities.clear();
             }
         }
     }
 
     pub(super) fn invalidate_config(&mut self, plugin_id: Option<&str>) {
         self.config_generation = self.config_generation.wrapping_add(1);
+        self.scraper_backoff.clear(plugin_id);
         match plugin_id {
             Some(plugin_id) => {
                 self.config_values.remove(plugin_id);
+                self.availabilities.remove(plugin_id);
             }
             None => {
                 self.config_values.clear();
+                self.availabilities.clear();
             }
         }
     }
@@ -1069,3 +1136,66 @@ use service::*;
 use settings_and_config::*;
 #[cfg(test)]
 mod plugins_tests;
+
+#[cfg(test)]
+mod availability_cache_tests {
+    use super::*;
+
+    #[test]
+    fn runtime_cache_stores_and_invalidates_plugin_availability() {
+        let mut cache = PluginRuntimeCache::default();
+        let stamp_a = Some(ConfigFileStamp {
+            primary: None,
+            legacy: None,
+        });
+        let generations = cache
+            .get_availability("org.lux.tmdb", stamp_a)
+            .expect_err("cold cache should miss");
+        let expected = PluginAvailability {
+            configured: true,
+            available: true,
+        };
+        cache.insert_availability("org.lux.tmdb".to_owned(), expected, stamp_a, generations);
+
+        assert_eq!(
+            cache.get_availability("org.lux.tmdb", stamp_a),
+            Ok(expected)
+        );
+
+        // Direct on-disk edit changes the stamp and forces a cache miss.
+        let stamp_b = Some(ConfigFileStamp {
+            primary: Some(FileMetaStamp {
+                len: 42,
+                modified: None,
+                #[cfg(unix)]
+                ino: 7,
+                #[cfg(unix)]
+                ctime: 1,
+                #[cfg(unix)]
+                ctime_nsec: 2,
+            }),
+            legacy: None,
+        });
+        assert!(cache.get_availability("org.lux.tmdb", stamp_b).is_err());
+
+        // Config invalidation evicts the entry and rejects stale writes from older generations.
+        cache.invalidate_config(Some("org.lux.tmdb"));
+        assert!(cache.get_availability("org.lux.tmdb", stamp_a).is_err());
+        cache.insert_availability("org.lux.tmdb".to_owned(), expected, stamp_a, generations);
+        assert!(cache.get_availability("org.lux.tmdb", stamp_a).is_err());
+
+        // Installation/grant invalidation clears availability as well.
+        let fresh_generations = cache
+            .get_availability(IP138_PLUGIN_ID, None)
+            .expect_err("cold cache should miss");
+        cache.insert_availability(
+            IP138_PLUGIN_ID.to_owned(),
+            expected,
+            None,
+            fresh_generations,
+        );
+        assert_eq!(cache.get_availability(IP138_PLUGIN_ID, None), Ok(expected));
+        cache.invalidate_installation_and_grants(Some(IP_HIOFD_PLUGIN_ID));
+        assert!(cache.get_availability(IP138_PLUGIN_ID, None).is_err());
+    }
+}

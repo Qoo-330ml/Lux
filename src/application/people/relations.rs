@@ -1,4 +1,7 @@
-use std::collections::{HashMap, HashSet};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::atomic::{AtomicBool, Ordering},
+};
 
 use crate::observability::resources::ResourceMetrics;
 use crate::storage::{
@@ -7,6 +10,22 @@ use crate::storage::{
 };
 
 use super::*;
+
+const ONLINE_PERSON_ASSET_BATCH_CONCURRENCY: usize = 6;
+
+struct ManifestRestoreOnce {
+    marked: Arc<AtomicBool>,
+    lock: AsyncMutex<()>,
+}
+
+impl ManifestRestoreOnce {
+    fn new() -> Self {
+        Self {
+            marked: Arc::new(AtomicBool::new(false)),
+            lock: AsyncMutex::new(()),
+        }
+    }
+}
 
 #[derive(Clone)]
 struct ResolvedNfoActor {
@@ -206,18 +225,33 @@ impl CanonicalPersonWriter<'_, '_> {
     }
 }
 
-fn spawn_nfo_person_asset_task(
+fn spawn_person_asset_task(
     tasks: &mut tokio::task::JoinSet<(usize, PersonAssetResult)>,
     service: PeopleService,
     actor: ResolvedNfoActor,
-    deferred_assets: DeferredNfoActorCredits,
-    index: usize,
+    deferred_assets: Option<DeferredNfoActorCredits>,
+    manifest_restore_once: Option<Arc<ManifestRestoreOnce>>,
+    group_index: usize,
 ) {
     tasks.spawn(async move {
-        let result = service
-            .persist_nfo_person_assets_for_page(&actor, &deferred_assets)
-            .await;
-        (index, result)
+        let result = if let Some(deferred_assets) = deferred_assets {
+            service
+                .persist_nfo_person_assets_for_page(&actor, &deferred_assets)
+                .await
+        } else {
+            service
+                .persist_person_assets_inner(
+                    &actor.actor,
+                    &actor.actor_provider,
+                    &actor.actor_id,
+                    actor.person_key.as_deref(),
+                    &actor.identities,
+                    None,
+                    manifest_restore_once.as_deref(),
+                )
+                .await
+        };
+        (group_index, result)
     });
 }
 
@@ -641,6 +675,7 @@ impl PeopleService {
             return Ok(0);
         }
 
+        let manifest_restore_once = ManifestRestoreOnce::new();
         for index in &changed_indices {
             let actor = &relation.actors[*index];
             self.write_person_nfo_for_actor(actor).await?;
@@ -651,7 +686,7 @@ impl PeopleService {
             {
                 let actor_provider = actor_provider_from_stored_actor(actor)
                     .unwrap_or_else(|| provider.trim().to_ascii_lowercase());
-                self.persist_person_manifest(
+                self.persist_person_manifest_inner(
                     &lux_person_directory(&self.config_dir, &actor.name, person_key)
                         .map_err(PeopleError::from)?,
                     person_key,
@@ -662,6 +697,7 @@ impl PeopleService {
                         metadata: actor.person.as_ref(),
                         deferred_restore_pending: None,
                     },
+                    Some(&manifest_restore_once),
                 )
                 .await?;
             }
@@ -1199,72 +1235,104 @@ impl PeopleService {
         actors: &[ResolvedNfoActor],
         deferred_assets: Option<&DeferredNfoActorCredits>,
     ) -> Vec<PersonAssetResult> {
-        let Some(deferred_assets) = deferred_assets else {
-            let mut results = Vec::with_capacity(actors.len());
-            for actor in actors {
-                let result = if actor.person_key.is_some() {
-                    self.persist_person_assets(
-                        &actor.actor,
-                        &actor.actor_provider,
-                        &actor.actor_id,
-                        actor.person_key.as_deref(),
-                        &actor.identities,
-                    )
-                    .await
-                } else {
-                    PersonAssetResult::default()
-                };
-                results.push(result);
+        // Deduplicate by `person_key` within the single item while preserving every original
+        // actor index so downstream credit/relation ordering stays deterministic.
+        let mut grouped: Vec<(ResolvedNfoActor, Vec<usize>)> = Vec::new();
+        let mut group_by_person_key: HashMap<String, usize> = HashMap::new();
+        for (index, actor) in actors.iter().enumerate() {
+            let Some(person_key) = actor.person_key.as_deref() else {
+                continue;
+            };
+            if let Some(&group_index) = group_by_person_key.get(person_key) {
+                let (representative, indices) = &mut grouped[group_index];
+                indices.push(index);
+                if representative.actor.profile_url.is_none() && actor.actor.profile_url.is_some() {
+                    representative.actor.profile_url = actor.actor.profile_url.clone();
+                }
+                if let Some(incoming_person) = actor.actor.person.as_ref().or(actor.person.as_ref())
+                {
+                    let merged = match representative
+                        .actor
+                        .person
+                        .take()
+                        .or_else(|| representative.person.take())
+                    {
+                        Some(existing) => existing.supplement_missing_from(incoming_person.clone()),
+                        None => incoming_person.clone(),
+                    };
+                    representative.actor.person = Some(merged.clone());
+                    representative.person = Some(merged);
+                }
+                for identity in &actor.identities {
+                    if !representative.identities.contains(identity) {
+                        representative.identities.push(identity.clone());
+                    }
+                }
+            } else {
+                let group_index = grouped.len();
+                group_by_person_key.insert(person_key.to_owned(), group_index);
+                grouped.push((actor.clone(), vec![index]));
             }
-            return results;
+        }
+
+        if grouped.is_empty() {
+            return vec![PersonAssetResult::default(); actors.len()];
+        }
+
+        let concurrency = if deferred_assets.is_some() {
+            LOCAL_NFO_PERSON_ASSET_BATCH_CONCURRENCY
+        } else {
+            ONLINE_PERSON_ASSET_BATCH_CONCURRENCY
         };
-
-        let mut results = vec![None; actors.len()];
+        let manifest_restore_once = deferred_assets
+            .is_none()
+            .then(|| Arc::new(ManifestRestoreOnce::new()));
+        let mut group_results: Vec<Option<PersonAssetResult>> = vec![None; grouped.len()];
         let mut tasks = tokio::task::JoinSet::new();
-        let mut request_indices = actors
-            .iter()
-            .enumerate()
-            .filter_map(|(index, actor)| actor.person_key.as_ref().map(|_| index));
+        let mut next_group = 0usize;
 
-        while tasks.len() < LOCAL_NFO_PERSON_ASSET_BATCH_CONCURRENCY
-            && let Some(index) = request_indices.next()
-        {
-            spawn_nfo_person_asset_task(
+        while tasks.len() < concurrency && next_group < grouped.len() {
+            let group_index = next_group;
+            next_group += 1;
+            spawn_person_asset_task(
                 &mut tasks,
                 self.clone(),
-                actors[index].clone(),
-                deferred_assets.clone(),
-                index,
+                grouped[group_index].0.clone(),
+                deferred_assets.cloned(),
+                manifest_restore_once.clone(),
+                group_index,
             );
         }
 
         while let Some(result) = tasks.join_next().await {
             match result {
-                Ok((index, assets)) => results[index] = Some(assets),
+                Ok((group_index, assets)) => group_results[group_index] = Some(assets),
                 Err(error) => {
-                    tracing::warn!(%error, "local NFO person asset task failed");
+                    tracing::warn!(%error, "person asset persistence task failed");
                 }
             }
-            if let Some(index) = request_indices.next() {
-                spawn_nfo_person_asset_task(
+            if next_group < grouped.len() {
+                let group_index = next_group;
+                next_group += 1;
+                spawn_person_asset_task(
                     &mut tasks,
                     self.clone(),
-                    actors[index].clone(),
-                    deferred_assets.clone(),
-                    index,
+                    grouped[group_index].0.clone(),
+                    deferred_assets.cloned(),
+                    manifest_restore_once.clone(),
+                    group_index,
                 );
             }
         }
 
+        let mut results = vec![PersonAssetResult::default(); actors.len()];
+        for ((_, indices), group_result) in grouped.into_iter().zip(group_results) {
+            let assets = group_result.unwrap_or_else(PersonAssetResult::failed);
+            for index in indices {
+                results[index] = assets.clone();
+            }
+        }
         results
-            .into_iter()
-            .enumerate()
-            .map(|(index, result)| match result {
-                Some(result) => result,
-                None if actors[index].person_key.is_some() => PersonAssetResult::failed(),
-                None => PersonAssetResult::default(),
-            })
-            .collect()
     }
 
     async fn persist_nfo_person_assets_for_page(
@@ -1358,6 +1426,29 @@ impl PeopleService {
         person_key: Option<&str>,
         identities: &[PersonIdentity],
         deferred_restore_pending: Option<&DeferredNfoActorCredits>,
+    ) -> PersonAssetResult {
+        self.persist_person_assets_inner(
+            actor,
+            provider,
+            provider_id,
+            person_key,
+            identities,
+            deferred_restore_pending,
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn persist_person_assets_inner(
+        &self,
+        actor: &ActorCredit,
+        provider: &str,
+        provider_id: &str,
+        person_key: Option<&str>,
+        identities: &[PersonIdentity],
+        deferred_restore_pending: Option<&DeferredNfoActorCredits>,
+        manifest_restore_once: Option<&ManifestRestoreOnce>,
     ) -> PersonAssetResult {
         let lock_key = person_key
             .filter(|key| key.starts_with("lux-"))
@@ -1479,9 +1570,9 @@ impl PeopleService {
             pending_assets.push(PENDING_PERSON_NFO.to_owned());
         }
 
-        if let Some(person_key) = person_key.filter(|key| key.starts_with("lux-")) {
-            if let Err(error) = self
-                .persist_person_manifest(
+        if let Some(person_key) = person_key.filter(|key| key.starts_with("lux-"))
+            && let Err(error) = self
+                .persist_person_manifest_inner(
                     &person_dir,
                     person_key,
                     &actor.name,
@@ -1491,12 +1582,12 @@ impl PeopleService {
                         metadata: actor.person.as_ref(),
                         deferred_restore_pending,
                     },
+                    manifest_restore_once,
                 )
                 .await
-            {
-                tracing::warn!(person_id = %provider_id, %error, "actor person manifest was not cached");
-                pending_assets.push(PENDING_PERSON_MANIFEST.to_owned());
-            }
+        {
+            tracing::warn!(person_id = %provider_id, %error, "actor person manifest was not cached");
+            pending_assets.push(PENDING_PERSON_MANIFEST.to_owned());
         }
 
         let mut profile_download_failed = false;
@@ -1669,6 +1760,32 @@ impl PeopleService {
         Ok(())
     }
 
+    async fn ensure_manifest_restore_pending_once(
+        &self,
+        deferred: Option<&DeferredNfoActorCredits>,
+        manifest_restore_once: Option<&ManifestRestoreOnce>,
+    ) -> Result<(), PeopleError> {
+        if let Some(deferred) = deferred {
+            return self
+                .ensure_person_manifest_restore_pending(Some(deferred))
+                .await;
+        }
+        if let Some(once) = manifest_restore_once {
+            if once.marked.load(Ordering::Acquire) {
+                return Ok(());
+            }
+            let _guard = once.lock.lock().await;
+            if once.marked.load(Ordering::Acquire) {
+                return Ok(());
+            }
+            self.mark_person_manifest_restore_pending().await?;
+            once.marked.store(true, Ordering::Release);
+            return Ok(());
+        }
+        self.ensure_person_manifest_restore_pending(None).await
+    }
+
+    #[cfg(test)]
     pub(super) async fn persist_person_manifest(
         &self,
         person_dir: &Path,
@@ -1677,6 +1794,29 @@ impl PeopleService {
         source_provider: &str,
         identities: &[PersonIdentity],
         options: PersonManifestWriteOptions<'_>,
+    ) -> Result<(), PeopleError> {
+        self.persist_person_manifest_inner(
+            person_dir,
+            lux_person_id,
+            display_name,
+            source_provider,
+            identities,
+            options,
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn persist_person_manifest_inner(
+        &self,
+        person_dir: &Path,
+        lux_person_id: &str,
+        display_name: &str,
+        source_provider: &str,
+        identities: &[PersonIdentity],
+        options: PersonManifestWriteOptions<'_>,
+        manifest_restore_once: Option<&ManifestRestoreOnce>,
     ) -> Result<(), PeopleError> {
         let manifest_path = person_dir.join(PERSON_MANIFEST);
         let _manifest_lock_guard = acquire_person_manifest_lock(&manifest_path).await?;
@@ -1774,8 +1914,11 @@ impl PeopleService {
             manifest.checksum = digest.iter().map(|byte| format!("{byte:02x}")).collect();
             let bytes = serde_json::to_vec_pretty(&manifest)
                 .map_err(|source| PeopleError::Serialization(source.to_string()))?;
-            self.ensure_person_manifest_restore_pending(options.deferred_restore_pending)
-                .await?;
+            self.ensure_manifest_restore_pending_once(
+                options.deferred_restore_pending,
+                manifest_restore_once,
+            )
+            .await?;
             write_atomically(&manifest_path, &bytes).await?;
             self.record_person_manifest_path(lux_person_id, &manifest_path)
                 .await;
@@ -1900,4 +2043,145 @@ fn unix_now_seconds() -> i64 {
         .map_or(0, |duration| {
             i64::try_from(duration.as_secs()).unwrap_or(i64::MAX)
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::Config;
+
+    #[tokio::test]
+    async fn online_person_asset_persistence_marks_manifest_restore_once_and_deduplicates_keys()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let directory = tempfile::tempdir()?;
+        let config = Config {
+            http_addr: "127.0.0.1:8097".parse()?,
+            config_dir: directory.path().join("config"),
+        };
+        let database = Database::connect(&config).await?;
+        let service = PeopleService::new(config.config_dir.clone()).with_database(database.clone());
+
+        let mut actors = Vec::new();
+        for index in 1..=6 {
+            let provider_id = format!("person-{index}");
+            let identities = vec![PersonIdentity {
+                provider: "tmdb".to_owned(),
+                id: provider_id.clone(),
+            }];
+            let actor = ActorCredit {
+                id: provider_id.clone(),
+                provider: Some("tmdb".to_owned()),
+                identities: identities.clone(),
+                name: format!("演员{index}"),
+                character: Some(format!("角色{index}")),
+                order: Some(index),
+                profile_url: None,
+                person: None,
+            };
+            actors.push(ResolvedNfoActor {
+                actor,
+                actor_id: provider_id,
+                actor_provider: "tmdb".to_owned(),
+                identities,
+                person_key: Some(format!("lux-{index:06}")),
+                person: None,
+            });
+        }
+        // Duplicate `person_key` (same person playing a second role with extra metadata/identity)
+        // plus an actor without a stable `person_key` to verify deterministic slot preservation.
+        let extra_person = PersonMetadata {
+            biography: Some("补充简介".to_owned()),
+            ..PersonMetadata::default()
+        };
+        let duplicate_identities = vec![
+            PersonIdentity {
+                provider: "tmdb".to_owned(),
+                id: "person-1".to_owned(),
+            },
+            PersonIdentity {
+                provider: "douban".to_owned(),
+                id: "db-1".to_owned(),
+            },
+        ];
+        actors.push(ResolvedNfoActor {
+            actor: ActorCredit {
+                id: "person-1".to_owned(),
+                provider: Some("tmdb".to_owned()),
+                identities: duplicate_identities.clone(),
+                name: "演员1".to_owned(),
+                character: Some("角色1B".to_owned()),
+                order: Some(7),
+                profile_url: None,
+                person: Some(extra_person.clone()),
+            },
+            actor_id: "person-1".to_owned(),
+            actor_provider: "tmdb".to_owned(),
+            identities: duplicate_identities,
+            person_key: Some("lux-000001".to_owned()),
+            person: Some(extra_person),
+        });
+        actors.push(ResolvedNfoActor {
+            actor: ActorCredit {
+                id: String::new(),
+                provider: None,
+                identities: Vec::new(),
+                name: "无编号演员".to_owned(),
+                character: None,
+                order: Some(8),
+                profile_url: None,
+                person: None,
+            },
+            actor_id: String::new(),
+            actor_provider: String::new(),
+            identities: Vec::new(),
+            person_key: None,
+            person: None,
+        });
+
+        database.reset_query_count();
+        let results = service
+            .persist_resolved_nfo_person_assets(&actors, None)
+            .await;
+
+        assert_eq!(results.len(), actors.len());
+        assert_eq!(
+            database.query_count(),
+            1,
+            "online person asset persistence should mark person manifest restore pending at most once per item"
+        );
+        for (index, result) in results.iter().enumerate().take(7) {
+            assert!(
+                !result
+                    .pending_assets
+                    .iter()
+                    .any(|asset| asset == PENDING_PERSON_MANIFEST),
+                "manifest for actor index {index} should have persisted"
+            );
+        }
+        assert_eq!(results[0].image_file, results[6].image_file);
+        assert_eq!(results[0].pending_assets, results[6].pending_assets);
+        assert!(results[7].image_file.is_none());
+        assert!(results[7].pending_assets.is_empty());
+
+        let manifest_path =
+            lux_person_directory(&config.config_dir, "演员1", "lux-000001")?.join(PERSON_MANIFEST);
+        let manifest: PersonManifest =
+            serde_json::from_slice(&tokio::fs::read(&manifest_path).await?)?;
+        assert_eq!(
+            manifest
+                .person
+                .as_ref()
+                .and_then(|person| person.biography.as_deref()),
+            Some("补充简介")
+        );
+        assert!(
+            manifest
+                .identities
+                .iter()
+                .any(|identity| identity.provider == "douban" && identity.id == "db-1")
+        );
+
+        database.close().await;
+        Ok(())
+    }
 }
