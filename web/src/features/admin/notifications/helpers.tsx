@@ -72,7 +72,15 @@ export function providerSecretField(plugin: AdminPlugin) {
 }
 
 export function defaultProviderConfig(plugin: AdminPlugin) {
-  return Object.fromEntries(plugin.configFields.filter((field) => field.defaultValue !== undefined).map((field) => [field.key, field.defaultValue]));
+  const config: Record<string, unknown> = {};
+  for (const field of plugin.configFields) {
+    if (field.defaultValue !== undefined) {
+      config[field.key] = field.defaultValue;
+    } else if (field.type === "select" && !field.multiple && field.required && field.options?.length) {
+      config[field.key] = field.options[0].value;
+    }
+  }
+  return config;
 }
 
 export function initialProviderConfig(destination: AdminWebhookDestination, providers: AdminPlugin[]) {
@@ -88,9 +96,25 @@ export function cleanProviderConfig(plugin: AdminPlugin | null | undefined, valu
   const cleaned: Record<string, unknown> = {};
   for (const [key, value] of Object.entries(values)) {
     const field = fieldsByKey.get(key);
-    if (field?.type === "number") {
+    if (!field) continue;
+    if (field.type === "number") {
       if (value === "" || value === null || value === undefined) continue;
       if (typeof value === "number" && Number.isFinite(value)) cleaned[key] = value;
+      continue;
+    }
+    if (field.type === "select") {
+      if (field.multiple) {
+        if (Array.isArray(value)) cleaned[key] = value.map(String);
+      } else if (typeof value === "string" && value !== "") {
+        cleaned[key] = value;
+      }
+      continue;
+    }
+    if (field.type === "text" || field.type === "textarea" || field.type === "password") {
+      if (typeof value !== "string") continue;
+      const normalized = field.type === "password" ? value : value.trim();
+      if (normalized === "" && !field.required) continue;
+      cleaned[key] = normalized;
       continue;
     }
     if (value !== undefined) cleaned[key] = value;

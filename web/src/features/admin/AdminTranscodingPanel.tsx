@@ -109,9 +109,32 @@ export function AdminTranscodingPanel({ settings }: { settings: AdminSettings })
     onError: () => setSaved(false),
   });
   const probe = useMutation({
-    mutationFn: () => api.probeAdminTranscoding(),
-    onSuccess: (data) => {
-      setStatus(data.transcodingStatus);
+    mutationFn: async (saveFirst?: AdminTranscodingSettings) => {
+      if (saveFirst) {
+        const savedSettings = await api.updateAdminSettings({ transcoding: saveFirst });
+        const probed = await api.probeAdminTranscoding();
+        return {
+          savedSettings,
+          savedInput: saveFirst,
+          transcodingStatus: probed.transcodingStatus,
+        };
+      }
+      const probed = await api.probeAdminTranscoding();
+      return {
+        savedSettings: null,
+        savedInput: null,
+        transcodingStatus: probed.transcodingStatus,
+      };
+    },
+    onSuccess: ({ savedSettings, savedInput, transcodingStatus }) => {
+      if (savedSettings && savedInput) {
+        dirtyRef.current = false;
+        setDraft(savedSettings.transcoding ?? savedInput);
+        setNumericDrafts({});
+        setValidationError(null);
+        setSaved(true);
+      }
+      setStatus(transcodingStatus);
       void queryClient.invalidateQueries({ queryKey: queryKeys.adminSettings });
     },
   });
@@ -131,6 +154,12 @@ export function AdminTranscodingPanel({ settings }: { settings: AdminSettings })
   const presetValues = options?.softwarePresets ?? ["ultrafast", "superfast", "veryfast", "faster", "fast", "medium"];
   const hasRawNumericChanges = Object.keys(numericDrafts).length > 0;
   const dirty = hasRawNumericChanges || JSON.stringify(draft) !== JSON.stringify(current);
+  const hardwareConfigDirty = Boolean(
+    current && (
+      draft.hardwareEncoder !== current.hardwareEncoder
+      || draft.hardwareDevice.trim() !== current.hardwareDevice.trim()
+    ),
+  );
   dirtyRef.current = dirty;
   const edit = (patch: Partial<AdminTranscodingSettings>) => {
     dirtyRef.current = true;
@@ -138,7 +167,7 @@ export function AdminTranscodingPanel({ settings }: { settings: AdminSettings })
     setValidationError(null);
     setDraft((previous) => (previous ? { ...previous, ...patch } : previous));
   };
-  const submitSave = () => {
+  const validateDraft = (): AdminTranscodingSettings | null => {
     const nextDraft: AdminTranscodingSettings = { ...draft };
     for (const [rawKey, rawValue] of Object.entries(numericDrafts)) {
       const key = rawKey as NumericKey;
@@ -146,17 +175,31 @@ export function AdminTranscodingPanel({ settings }: { settings: AdminSettings })
       const trimmed = (rawValue ?? "").trim();
       if (!trimmed || !/^-?\d+$/.test(trimmed)) {
         setValidationError(`${bounds.label}需要填写 ${bounds.min} – ${bounds.max} 之间的整数`);
-        return;
+        return null;
       }
       const parsed = Number.parseInt(trimmed, 10);
       if (!Number.isFinite(parsed) || parsed < bounds.min || parsed > bounds.max) {
         setValidationError(`${bounds.label}必须在 ${bounds.min} – ${bounds.max} 之间`);
-        return;
+        return null;
       }
       nextDraft[key] = parsed;
     }
     setValidationError(null);
+    return nextDraft;
+  };
+  const submitSave = () => {
+    const nextDraft = validateDraft();
+    if (!nextDraft) return;
     save.mutate(nextDraft);
+  };
+  const triggerProbe = () => {
+    if (!hardwareConfigDirty) {
+      probe.mutate(undefined);
+      return;
+    }
+    const nextDraft = validateDraft();
+    if (!nextDraft) return;
+    probe.mutate(nextDraft);
   };
   const numeric = (
     key: NumericKey,
@@ -229,14 +272,14 @@ export function AdminTranscodingPanel({ settings }: { settings: AdminSettings })
         </label>
 
         <div className="lux-admin-transcoding-status" role="status" aria-label="硬件编码器自检">
-          <TranscodingStatusLine status={status} encoder={draft.hardwareEncoder} />
+          <TranscodingStatusLine status={status} encoder={draft.hardwareEncoder} hardwareConfigDirty={hardwareConfigDirty} />
           <LuxButton tone="secondary"
             type="button"
-            disabled={probe.isPending || draft.hardwareEncoder === "NONE"}
-            onClick={() => probe.mutate()}
+            disabled={probe.isPending || save.isPending || draft.hardwareEncoder === "NONE"}
+            onClick={triggerProbe}
           >
             <RefreshCw size={14} className={probe.isPending ? "is-spinning" : undefined} />
-            {probe.isPending ? "检测中…" : "重新检测"}
+            {probe.isPending ? "检测中…" : hardwareConfigDirty ? "保存并检测" : "重新检测"}
           </LuxButton>
         </div>
         {probe.error ? <p className="lux-error-copy">{probe.error.message}</p> : null}
@@ -319,7 +362,7 @@ export function AdminTranscodingPanel({ settings }: { settings: AdminSettings })
         </span>
         <LuxButton tone="primary" className="lux-settings-save"
           type="button"
-          disabled={save.isPending}
+          disabled={save.isPending || probe.isPending}
           onClick={submitSave}
         >
           <Save size={16} /> {save.isPending ? "保存中…" : "保存转码设置"}
@@ -334,12 +377,17 @@ export function AdminTranscodingPanel({ settings }: { settings: AdminSettings })
 function TranscodingStatusLine({
   status,
   encoder,
+  hardwareConfigDirty,
 }: {
   status: AdminTranscodingStatus | null;
   encoder: string;
+  hardwareConfigDirty: boolean;
 }) {
   if (encoder === "NONE") {
     return <span className="lux-admin-transcoding-state">未启用硬件编码，仅使用软件转码。</span>;
+  }
+  if (hardwareConfigDirty) {
+    return <span className="lux-admin-transcoding-state">硬件编码配置有未保存修改，点击“保存并检测”或保存设置后执行自检。</span>;
   }
   if (!status || status.encoder !== encoder) {
     return <span className="lux-admin-transcoding-state">尚未检测，保存设置或点击“重新检测”。</span>;

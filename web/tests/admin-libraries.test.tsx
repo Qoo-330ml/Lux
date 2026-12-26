@@ -1511,4 +1511,60 @@ describe("AdminLibrariesPage library cards", () => {
     expect(invalidate).toHaveBeenCalledWith({ queryKey: ["libraries"] });
     expect(invalidate).toHaveBeenCalledWith({ queryKey: ["home"] });
   });
+
+  it("hides chapter source clear button on unsupported draft kinds, defers chapter source writes until save, and rolls back failed immediate clears", async () => {
+    vi.mocked(api.adminChapterSources).mockResolvedValue({
+      sources: [{
+        id: "org.lux.intro-outro-detector",
+        name: "片头片尾检测",
+        description: "检测片头片尾",
+        version: "1.0.0",
+        capabilities: ["chapters.detect"],
+        lookup: false,
+        supportedMediaSourceKinds: ["LOCAL_FILE"],
+      }],
+    });
+    vi.mocked(api.adminLibraries).mockResolvedValue({
+      libraries: [{ ...library, kind: "MIXED", chapterSourceId: "org.lux.intro-outro-detector" }],
+    });
+    const updateLibrary = vi.spyOn(api, "updateAdminLibrary").mockRejectedValueOnce(new Error("保存失败"));
+    await renderPage();
+
+    await act(async () => container.querySelector<HTMLButtonElement>("[aria-label='编辑 01每日更新 媒体库']")?.click());
+    const dialog = document.querySelector('[role="dialog"]');
+
+    // Immediate clear when kind is unchanged must roll back on failure
+    const clearButton = dialog?.querySelector<HTMLButtonElement>("[aria-label='清除片头片尾数据源配置']");
+    expect(clearButton).toBeTruthy();
+    await act(async () => {
+      clearButton?.click();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    expect(updateLibrary).toHaveBeenCalledWith("library-1", { chapterSourceId: null });
+    expect(dialog?.querySelector<HTMLButtonElement>("[aria-label='片头片尾数据源']")?.textContent).toContain("片头片尾检测");
+    expect(dialog?.querySelector('[role="alert"]')?.textContent).toContain("保存失败");
+
+    // Switching kind to MOVIE hides the clear button so unsupported kind cannot mutate server prematurely
+    const kindSelect = dialog?.querySelector<HTMLButtonElement>("[aria-label='01每日更新 媒体库类型']");
+    await act(async () => kindSelect?.click());
+    await act(async () => document.querySelector<HTMLButtonElement>("[data-value='MOVIE']")?.click());
+    expect(dialog?.querySelector("[aria-label='清除片头片尾数据源配置']")).toBeNull();
+
+    // Switching kind to SERIES and clearing chapter source must defer until Save (no immediate kind mutation)
+    updateLibrary.mockClear();
+    await act(async () => kindSelect?.click());
+    await act(async () => document.querySelector<HTMLButtonElement>("[data-value='SERIES']")?.click());
+    await act(async () => {
+      dialog?.querySelector<HTMLButtonElement>("[aria-label='清除片头片尾数据源配置']")?.click();
+    });
+    expect(updateLibrary).not.toHaveBeenCalled();
+
+    // Cancelling leaves server untouched
+    await act(async () => {
+      [...(dialog?.querySelectorAll<HTMLButtonElement>("button") ?? [])]
+        .find((button) => button.textContent?.trim() === "取消")
+        ?.click();
+    });
+    expect(updateLibrary).not.toHaveBeenCalled();
+  });
 });

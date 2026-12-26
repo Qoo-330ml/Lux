@@ -2,6 +2,7 @@ import { useMutation } from "@tanstack/react-query";
 import { Check, Copy, RotateCcw, X } from "lucide-react";
 import { useState } from "react";
 import { api } from "../../../lib/api/client";
+import { copyTextToClipboard } from "../../../lib/clipboard";
 import type { AdminWebhookDelivery, AdminWebhookDestination } from "../../../lib/api/types";
 import { LuxButton, LuxIconButton, LuxSelectField } from "../../../components/ui";
 import { DELIVERY_STATUS_FILTERS, deliveryStatusLabel, eventLabel, formatDeliveryTime } from "./helpers";
@@ -132,13 +133,11 @@ export function DeliveryList({ deliveries, total, page, pageSize, status, destin
 
 export function SecretNotice({ secret, onClose }: { secret: string; onClose: () => void }) {
   const [copied, setCopied] = useState(false);
+  const [copyError, setCopyError] = useState<string | null>(null);
   const copy = async () => {
-    try {
-      await navigator.clipboard.writeText(secret);
-      setCopied(true);
-    } catch {
-      setCopied(false);
-    }
+    const ok = await copyTextToClipboard(secret);
+    setCopied(ok);
+    setCopyError(ok ? null : "自动复制失败，请手动选中上方 Secret 复制。");
   };
   return (
     <div className="lux-notification-secret-backdrop" role="presentation">
@@ -153,6 +152,7 @@ export function SecretNotice({ secret, onClose }: { secret: string; onClose: () 
           </LuxIconButton>
         </div>
         <code>{secret}</code>
+        {copyError ? <p className="lux-error-copy" role="alert">{copyError}</p> : null}
         <div className="lux-notification-secret-actions">
           <LuxButton tone="secondary" type="button" onClick={() => void copy()}>
             {copied ? <Check size={15} /> : <Copy size={15} />}{copied ? "已复制" : "复制 Secret"}

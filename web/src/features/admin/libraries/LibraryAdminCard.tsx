@@ -72,6 +72,7 @@ export function LibraryAdminCard({
   const [directoryPickerOpen, setDirectoryPickerOpen] = useState(false);
   directoryPickerOpenRef.current = directoryPickerOpen;
   const [scrapers, setScrapers] = useState(() => normalizeLibraryScrapers(library));
+  const [scrapersDirty, setScrapersDirty] = useState(false);
   const [chapterSourceId, setChapterSourceId] = useState(library.chapterSourceId ?? "");
   const [menuOpen, setMenuOpen] = useState(false);
   const [editOpen, setEditOpen] = useState(false);
@@ -87,13 +88,20 @@ export function LibraryAdminCard({
     editReturnFocusRef.current?.focus();
   }, []);
   const update = useMutation({
-    mutationFn: ({ values }: { values: Record<string, unknown>; close?: boolean }) => api.updateAdminLibrary(library.id, values),
+    mutationFn: ({ values }: { values: Record<string, unknown>; close?: boolean; onRollback?: () => void }) =>
+      api.updateAdminLibrary(library.id, values),
     onSuccess: (_data, variables) => {
-      if (variables.close) closeEditDialog();
+      if (variables.close) {
+        setScrapersDirty(false);
+        closeEditDialog();
+      }
       setEditError("");
       void queryClient.invalidateQueries({ queryKey: queryKeys.adminLibraries });
       void queryClient.invalidateQueries({ queryKey: queryKeys.libraries });
       void queryClient.invalidateQueries({ queryKey: queryKeys.home });
+    },
+    onError: (_error, variables) => {
+      variables.onRollback?.();
     },
   });
   const uploadCover = useMutation({
@@ -221,6 +229,7 @@ export function LibraryAdminCard({
     setRootPath("");
     setDirectoryPickerOpen(false);
     setScrapers(normalizeLibraryScrapers(library));
+    setScrapersDirty(false);
     setChapterSourceId(library.chapterSourceId ?? "");
     update.reset();
     addRoot.reset();
@@ -234,16 +243,24 @@ export function LibraryAdminCard({
     addRoot.mutate(trimmed);
   };
   const updateScrapers = (value: AdminLibraryScraper[]) => {
+    const previous = scrapers;
     setScrapers(value);
-    update.mutate({ values: { scrapers: value.map(({ scraperId, role }) => ({ scraperId, role })) } });
+    if (editKind !== library.kind) {
+      setScrapersDirty(true);
+      return;
+    }
+    update.mutate({
+      values: { scrapers: value.map(({ scraperId, role }) => ({ scraperId, role })) },
+      onRollback: () => setScrapers(previous),
+    });
   };
   const updateChapterSource = (value: string) => {
+    const previous = chapterSourceId;
     setChapterSourceId(value);
+    if (editKind !== library.kind) return;
     update.mutate({
-      values: {
-        ...(editKind !== library.kind ? { kind: editKind } : {}),
-        chapterSourceId: value || null,
-      },
+      values: { chapterSourceId: value || null },
+      onRollback: () => setChapterSourceId(previous),
     });
   };
   const saveDetails = (event: FormEvent) => {
@@ -259,7 +276,11 @@ export function LibraryAdminCard({
         name: nextName,
         kind: editKind,
         chapterSourceId: supportsChapterSource(editKind) ? chapterSourceId || null : null,
-        ...(editKind === "HOMEVIDEOS" ? { scrapers: [], realtimeMetadataAutoMatchEnabled: false } : {}),
+        ...(editKind === "HOMEVIDEOS"
+          ? { scrapers: [], realtimeMetadataAutoMatchEnabled: false }
+          : scrapersDirty
+            ? { scrapers: scrapers.map(({ scraperId, role }) => ({ scraperId, role })) }
+            : {}),
       },
       close: true,
     });

@@ -99,25 +99,12 @@ export function AdminUserRegistrationsPanel() {
           </LuxButton>
         </div>
       ) : null}
-      {libraries.isPending && requests.some((request) => request.permissions.libraryAccessMode === "SELECTED") ? (
-        <p className="lux-admin-muted" role="status">正在读取可分配媒体库…</p>
-      ) : null}
-      {libraries.error && requests.some((request) => request.permissions.libraryAccessMode === "SELECTED") ? (
-        <div className="lux-admin-user-registration-error" role="alert">
-          <p>媒体库信息暂不可用；指定媒体库权限暂不能批准。</p>
-          <LuxButton tone="secondary" size="compact" type="button" disabled={libraries.isFetching} onClick={() => void libraries.refetch()}>
-            {libraries.isFetching ? "正在重试…" : "重新加载媒体库"}
-          </LuxButton>
-        </div>
-      ) : null}
-
       {!registrations.isPending && !registrations.error && totalCount === 0 ? (
         <p className="lux-admin-muted" role="status">目前没有待审批申请。</p>
       ) : null}
       {!registrations.isPending && !registrations.error && totalCount > 0 && requests.length === 0 ? (
         <p className="lux-admin-muted" role="status">此页没有待审批申请。</p>
       ) : null}
-
       {requests.length > 0 ? (
         <div className="lux-admin-user-registration-list" aria-label="待审批申请列表">
           {requests.map((request) => (
@@ -125,7 +112,10 @@ export function AdminUserRegistrationsPanel() {
               key={request.id}
               request={request}
               libraries={allLibraries}
-              librariesUnavailable={libraries.isPending || libraries.isError}
+              librariesLoading={libraries.isPending}
+              librariesError={libraries.isError}
+              librariesFetching={libraries.isFetching}
+              onRetryLibraries={() => void libraries.refetch()}
               busy={busy}
               onApprove={approveRequest}
               onReject={rejectRequest}
@@ -148,18 +138,25 @@ export function AdminUserRegistrationsPanel() {
 function RegistrationReviewCard({
   request,
   libraries,
-  librariesUnavailable,
+  librariesLoading,
+  librariesError,
+  librariesFetching,
+  onRetryLibraries,
   busy,
   onApprove,
   onReject,
 }: {
   request: AdminUserRegistration;
   libraries: AdminLibrary[];
-  librariesUnavailable: boolean;
+  librariesLoading: boolean;
+  librariesError: boolean;
+  librariesFetching: boolean;
+  onRetryLibraries: () => void;
   busy: boolean;
   onApprove: (request: AdminUserRegistration, permissions: NewUserPermissions) => void;
   onReject: (request: AdminUserRegistration) => void;
 }) {
+  const librariesUnavailable = librariesLoading || librariesError;
   const [permissions, setPermissions] = useState<NewUserPermissions>(() => ({
     ...request.permissions,
     libraryIds: [...request.permissions.libraryIds],
@@ -229,8 +226,17 @@ function RegistrationReviewCard({
         {permissions.libraryAccessMode === "SELECTED" ? (
           <fieldset className="lux-admin-user-registration-libraries">
             <legend>指定媒体库</legend>
-            {libraryOptions.length ? libraryOptions.map((library) => (
-              <LuxCheckbox key={library.id} aria-label={`媒体库 ${library.name} ${request.recipientEmail}`} checked={permissions.libraryIds.includes(library.id)} disabled={busy || librariesUnavailable} onChange={(event) => changeLibrary(library.id, event.target.checked)} label=<>{library.name}{library.unavailable ? "（当前不可用）" : ""}</> />
+            {librariesLoading ? (
+              <p className="lux-admin-muted" role="status">正在读取可分配媒体库…</p>
+            ) : librariesError ? (
+              <div className="lux-admin-user-registration-error" role="alert">
+                <p>媒体库信息加载失败，暂不能按指定媒体库批准。</p>
+                <LuxButton tone="secondary" size="compact" type="button" disabled={librariesFetching} onClick={onRetryLibraries}>
+                  {librariesFetching ? "正在重试…" : "重新加载媒体库"}
+                </LuxButton>
+              </div>
+            ) : libraryOptions.length ? libraryOptions.map((library) => (
+              <LuxCheckbox key={library.id} aria-label={`媒体库 ${library.name} ${request.recipientEmail}`} checked={permissions.libraryIds.includes(library.id)} disabled={busy} onChange={(event) => changeLibrary(library.id, event.target.checked)} label=<>{library.name}{library.unavailable ? "（当前不可用）" : ""}</> />
             )) : <p className="lux-admin-muted">暂无可选媒体库。</p>}
           </fieldset>
         ) : null}

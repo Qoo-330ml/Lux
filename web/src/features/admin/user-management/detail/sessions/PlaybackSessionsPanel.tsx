@@ -29,6 +29,13 @@ export function AdminUserPlaybackSessionsPanel({ user }: { user: AdminUser }) {
           queryKey: queryKeys.adminUserPlaybackSessionsRoot(user.id),
         }),
         queryClient.invalidateQueries({
+          queryKey: queryKeys.adminUser(user.id),
+          exact: true,
+        }),
+        queryClient.invalidateQueries({
+          queryKey: queryKeys.adminUsers,
+        }),
+        queryClient.invalidateQueries({
           queryKey: queryKeys.adminDashboard,
         }),
         queryClient.invalidateQueries({

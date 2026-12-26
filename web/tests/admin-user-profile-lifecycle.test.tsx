@@ -7,6 +7,7 @@ import { MemoryRouter, Route, Routes, useLocation } from "react-router-dom";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { AdminUserDetailPage } from "../src/features/admin/AdminUserManagementPage";
 import { api } from "../src/lib/api/client";
+import { queryKeys } from "../src/lib/api/query-keys";
 import type { AdminSettings, AdminUser } from "../src/lib/api/types";
 
 (globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -261,13 +262,78 @@ describe("AdminUserDetailPage account lifecycle", () => {
     expect(container.querySelector(".lux-users-detail-tags")?.textContent).toContain("播放中 2 路");
   });
 
-  function renderDetail(user: AdminUser, userDeletionGraceDays = 7) {
+  it("removes user and access caches after purging a deleted account without refetching the deleted user", async () => {
+    const queryClient = renderDetail(
+      makeUser({ isDisabled: true, deletedAt: 1_800_000_000, deletionPurgeAt: 1_800_604_800 }),
+      7,
+      (client) => {
+        client.setQueryData(queryKeys.adminUserAccess("user-1"), { libraryAccessMode: "ALL", libraryIds: [] });
+      },
+    );
+    const purge = vi.spyOn(api, "purgeAdminUser").mockResolvedValue(undefined);
+    vi.spyOn(window, "confirm").mockReturnValue(true);
+    await waitForUser();
+
+    openDisclosure("账号操作");
+    await act(async () => {
+      findButton("彻底删除").click();
+      await vi.waitFor(() => expect(purge).toHaveBeenCalledWith("user-1"));
+    });
+
+    await vi.waitFor(() => expect(container.querySelector("[data-location]")?.textContent).toBe("/admin/users?view=deleted"));
+    expect(vi.mocked(api.adminUser)).toHaveBeenCalledTimes(1);
+    expect(queryClient.getQueryData(queryKeys.adminUser("user-1"))).toBeUndefined();
+    expect(queryClient.getQueryData(queryKeys.adminUserAccess("user-1"))).toBeUndefined();
+  });
+
+  it("prevents the signed-in admin from self-demoting/disabling/deleting and requires confirmation for self-password reset", async () => {
+    const queryClient = renderDetail(
+      makeUser({ isAdmin: true, canManageServer: true }),
+      7,
+      (client) => {
+        client.setQueryData(queryKeys.me, { user: { id: "user-1", usernameNormalized: "viewer", canManageServer: true } });
+      },
+    );
+    const invalidateSpy = vi.spyOn(queryClient, "invalidateQueries");
+    const updatePassword = vi.spyOn(api, "updateAdminUser").mockResolvedValue({ user: makeUser({ isAdmin: true, canManageServer: true }) });
+    const confirm = vi.spyOn(window, "confirm").mockReturnValueOnce(false).mockReturnValueOnce(true);
+    await waitForUser();
+
+    openDisclosure("账号操作");
+    const adminSwitch = container.querySelector<HTMLInputElement>('.lux-admin-user-lifecycle-panel input[role="switch"]');
+    expect(adminSwitch?.disabled).toBe(true);
+    expect(findButton("禁用账号").disabled).toBe(true);
+    expect(findButton("移入回收站").disabled).toBe(true);
+    expect(container.textContent).toContain("当前登录的管理员账号不可在此自行降权、禁用或移入回收站");
+
+    openDisclosure("修改密码");
+    const passwordInput = container.querySelector<HTMLInputElement>('.lux-admin-user-password-panel input[type="password"]');
+    expect(passwordInput).toBeTruthy();
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set?.call(passwordInput, "AdminPass123456!");
+      passwordInput!.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    await act(async () => {
+      findButton("保存新密码").click();
+    });
+    expect(confirm).toHaveBeenCalledTimes(1);
+    expect(updatePassword).not.toHaveBeenCalled();
+
+    await act(async () => {
+      findButton("保存新密码").click();
+      await vi.waitFor(() => expect(updatePassword).toHaveBeenCalledWith("user-1", { password: "AdminPass123456!" }));
+    });
+    expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: queryKeys.me });
+  });
+
+  function renderDetail(user: AdminUser, userDeletionGraceDays = 7, seed?: (queryClient: QueryClient) => void) {
     vi.spyOn(api, "adminUser").mockResolvedValue({ user });
     vi.spyOn(api, "adminSettings").mockResolvedValue({ userDeletionGraceDays } as AdminSettings);
     container = document.createElement("div");
     document.body.append(container);
     root = createRoot(container);
     const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    seed?.(queryClient);
     act(() => root.render(
       <QueryClientProvider client={queryClient}>
         <MemoryRouter initialEntries={["/admin/users/user-1"]}>

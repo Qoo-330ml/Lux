@@ -26,9 +26,14 @@ export function AdminUserWebSessionsPanel({ user }: { user: AdminUser }) {
       if (page > 1 && sessionsQuery.data?.sessions.length === 1) {
         setPage((currentPage) => Math.max(1, currentPage - 1));
       }
-      await queryClient.invalidateQueries({
-        queryKey: queryKeys.adminUserWebSessionsRoot(user.id),
-      });
+      await Promise.all([
+        queryClient.invalidateQueries({
+          queryKey: queryKeys.adminUserWebSessionsRoot(user.id),
+        }),
+        queryClient.invalidateQueries({
+          queryKey: queryKeys.adminUserDevicesRoot(user.id),
+        }),
+      ]);
     },
     onError: (cause) => {
       setNotice("");

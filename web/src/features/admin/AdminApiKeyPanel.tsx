@@ -3,6 +3,7 @@ import { Copy, KeyRound, RefreshCw, Trash2 } from "lucide-react";
 import { useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { api } from "../../lib/api/client";
+import { copyTextToClipboard } from "../../lib/clipboard";
 import { queryKeys } from "../../lib/api/query-keys";
 import { LuxButton, useLuxConfirm } from "../../components/ui";
 
@@ -32,16 +33,9 @@ export function AdminApiKeyPanel() {
   const busy = apiKey.isPending || rotate.isPending || revoke.isPending;
 
   const copyKey = async () => {
-    if (!currentKey || !navigator.clipboard) {
-      setNotice("当前浏览器不支持复制，请手动复制 Key。");
-      return;
-    }
-    try {
-      await navigator.clipboard.writeText(currentKey);
-      setNotice("API Key 已复制到剪贴板。");
-    } catch {
-      setNotice("复制失败，请手动复制 Key。");
-    }
+    if (!currentKey) return;
+    const copied = await copyTextToClipboard(currentKey);
+    setNotice(copied ? "API Key 已复制到剪贴板。" : "复制失败，请手动选中并复制 Key。");
   };
 
   const rotateKey = async () => {

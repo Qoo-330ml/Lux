@@ -1,5 +1,7 @@
 // @vitest-environment jsdom
 
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
@@ -92,6 +94,14 @@ describe("admin user management page composition", () => {
     });
     expect(settingsHeadings()).toEqual(["注册与邀请", "SMTP 服务", "SMTP 身份验证", "连接检查"]);
     expect(container.querySelectorAll("#lux-admin-mail-settings-title, #lux-admin-mail-credentials-title, #lux-admin-mail-connection-title")).toHaveLength(3);
+  });
+
+  it("loads user-management.css directly from AdminUsersPage for standalone route entry", () => {
+    const source = readFileSync(
+      resolve(__dirname, "../src/features/admin/AdminUsersPage.tsx"),
+      "utf8",
+    );
+    expect(source).toMatch(/^\s*import\s+["']\.\/user-management\.css["'];/m);
   });
 
   function detailHeadings() {

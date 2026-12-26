@@ -121,7 +121,7 @@ export function ChapterSourceSelect({ id, kind, value, sources, onChange }: { id
   return <label className="lux-admin-scraper-field" htmlFor={id}>
     片头片尾数据源
     <LuxSelect id={id} value={supported ? value : ""} options={options} placeholder={supported ? "不使用片头片尾数据源" : "仅剧集或混合媒体库可用"} disabled={!supported || options.length === 0} onChange={onChange} aria-label="片头片尾数据源" />
-    {value ? <button className="lux-library-dialog-icon" type="button" aria-label="清除片头片尾数据源配置" onClick={() => onChange("")}>清除配置</button> : null}
+    {supported && value ? <button className="lux-library-dialog-icon" type="button" aria-label="清除片头片尾数据源配置" onClick={() => onChange("")}>清除配置</button> : null}
     <small>{supported ? "选择后，该媒体库的检测任务和章节输出只使用此来源。" : "电影库不支持片头片尾数据源。"}</small>
   </label>;
 }

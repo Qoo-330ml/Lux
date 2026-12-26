@@ -426,4 +426,72 @@ describe("EmbyMigrationPluginConfig", () => {
       expect(invalidate).toHaveBeenCalledWith({ queryKey: ["admin", "emby-migration", "job-2", "imports"] });
     });
   });
+
+  it("omits apiKey when a configured Emby API key input is edited and cleared back to empty", async () => {
+    const updateConfig = vi.spyOn(api, "updateAdminPluginConfig").mockResolvedValue({ plugin: {} as AdminPlugin });
+    vi.spyOn(api, "testAdminEmbyMigration").mockResolvedValue({
+      serverName: "家庭 Emby",
+      productName: "Emby Server",
+      version: "4.8.10",
+      serverId: "server-1",
+      historyCapability: "ITEM_STATE",
+    });
+    vi.spyOn(api, "adminEmbyMigrationSourceUsers").mockResolvedValue({ users: [], total: 0, page: 1, pageSize: 100 });
+    const plugin: AdminPlugin = {
+      id: "org.lux.emby-migration",
+      name: "Emby 迁移助手",
+      description: "仅支持 Emby 到 Lux。",
+      category: "MIGRATION",
+      version: "1.0.0",
+      runtime: "process",
+      capabilities: ["migration.emby"],
+      status: "READY",
+      running: true,
+      lastError: null,
+      installed: true,
+      enabled: true,
+      configured: true,
+      available: true,
+      configurable: true,
+      configFields: [
+        { key: "baseUrl", label: "Emby 地址", type: "text", required: true, sensitive: false },
+        { key: "apiKey", label: "Emby API Key", type: "password", required: true, sensitive: true },
+        { key: "allowPrivateNetwork", label: "允许连接局域网地址", type: "toggle", required: false, sensitive: false },
+      ],
+      configValues: { baseUrl: "http://emby.local:8096", allowPrivateNetwork: false },
+      configSource: "PLUGIN_CONFIG",
+    };
+
+    container = document.createElement("div");
+    document.body.appendChild(container);
+    root = createRoot(container);
+    act(() => {
+      root.render(
+        <QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}>
+          <MemoryRouter><EmbyMigrationPluginConfig plugin={plugin} /></MemoryRouter>
+        </QueryClientProvider>,
+      );
+    });
+    await vi.waitFor(() => expect(container.querySelector("#emby-plugin-api-key")).not.toBeNull());
+
+    const keyInput = container.querySelector<HTMLInputElement>("#emby-plugin-api-key")!;
+    const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set;
+    act(() => {
+      setter?.call(keyInput, "temp-key");
+      keyInput.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    act(() => {
+      setter?.call(keyInput, "   ");
+      keyInput.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    act(() => {
+      container.querySelector<HTMLButtonElement>('button[aria-label="保存并测试 Emby 连接"]')?.click();
+    });
+
+    await vi.waitFor(() => expect(updateConfig).toHaveBeenCalledTimes(1));
+    expect(updateConfig).toHaveBeenCalledWith("org.lux.emby-migration", {
+      baseUrl: "http://emby.local:8096",
+      allowPrivateNetwork: false,
+    });
+  });
 });

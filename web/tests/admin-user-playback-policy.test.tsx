@@ -124,6 +124,29 @@ describe("AdminUserDetailPage playback policy", () => {
     });
   });
 
+  it("resets an unsaved local draft when the server playback policy changes externally", async () => {
+    const presetPolicy = { ...defaultPolicy, maxSimultaneousPlaybacks: 1, allowRemux: false };
+    vi.spyOn(api, "adminUserPlaybackPolicy").mockResolvedValue({ policy: defaultPolicy });
+    const queryClient = renderDetail();
+    await waitForPolicyForm();
+
+    await act(async () => {
+      changeInput(findLimit(), "5");
+      findCheckbox("允许视频转码").click();
+    });
+    expect(findLimit().value).toBe("5");
+    expect(findCheckbox("允许视频转码").checked).toBe(false);
+
+    await act(async () => {
+      queryClient.setQueryData(["admin", "user", "user-1", "playback-policy"], { policy: presetPolicy });
+    });
+    await vi.waitFor(() => {
+      expect(findLimit().value).toBe("1");
+      expect(findCheckbox("允许封装转换").checked).toBe(false);
+      expect(findCheckbox("允许视频转码").checked).toBe(true);
+    });
+  });
+
   function renderDetail(user = makeUser()) {
     vi.spyOn(api, "adminUser").mockResolvedValue({ user });
     if (!vi.isMockFunction(api.adminUserPermissionPresets)) vi.spyOn(api, "adminUserPermissionPresets").mockResolvedValue({ presets: [] });

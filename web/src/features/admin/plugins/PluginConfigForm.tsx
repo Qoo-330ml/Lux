@@ -78,6 +78,7 @@ export function PluginConfigForm({ plugin, onClose }: { plugin: AdminPlugin; onC
       const selected = configStringValue(values, field.key);
       const gateEnabled = !pair.gate || values[pair.gate.key] === true;
       const detailId = configFieldDomId(plugin.id, pair.detail, true);
+      const detailSensitive = isSensitiveConfigField(pair.detail);
       return (
         <Fragment key={field.key}>
           <label htmlFor={id}>
@@ -88,7 +89,17 @@ export function PluginConfigForm({ plugin, onClose }: { plugin: AdminPlugin; onC
           {selected === pair.customOption.value ? (
             <label htmlFor={detailId}>
               {pair.detail.label}
-              <LuxTextField id={detailId} type="url" value={configStringValue(values, pair.detail.key)} disabled={!gateEnabled} onChange={(event) => updateField(pair.detail, event.target.value)} placeholder="https://example.com" autoComplete="url" />
+              <LuxTextField
+                id={detailId}
+                type={pair.detail.type === "password" ? "password" : "url"}
+                value={configStringValue(values, pair.detail.key)}
+                disabled={!gateEnabled}
+                onChange={(event) => updateField(pair.detail, event.target.value)}
+                placeholder={detailSensitive
+                  ? (plugin.configured ? "留空保留已保存的地址" : "https://example.com")
+                  : "https://example.com"}
+                autoComplete={pair.detail.type === "password" ? "new-password" : "url"}
+              />
               {pair.detail.description ? <small>{pair.detail.description}</small> : null}
             </label>
           ) : null}

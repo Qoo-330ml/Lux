@@ -7,7 +7,7 @@ import { LuxButton, LuxCheckbox, LuxRadio, LuxSwitch } from "../../../../compone
 import { AdminUserManagementState } from "../AdminUserManagementState";
 import { useLibraryAccessForm } from "./useLibraryAccessForm";
 
-export function AdminUserLibraryAccessEditor({ user }: { user: AdminUser }) {
+export function AdminUserLibraryAccessEditor({ user, resetToken = 0 }: { user: AdminUser; resetToken?: number }) {
   const {
     accessQuery,
     librariesQuery,
@@ -23,7 +23,7 @@ export function AdminUserLibraryAccessEditor({ user }: { user: AdminUser }) {
     hasChanges,
     update,
     toggleLibrary,
-  } = useLibraryAccessForm(user);
+  } = useLibraryAccessForm(user, resetToken);
 
   if (accessQuery.isPending || librariesQuery.isPending) {
     return <AdminUserManagementState label="正在读取媒体库权限…" />;

@@ -2,7 +2,15 @@ import type { AdminUser } from "../../../../lib/api/types";
 import { AdminUserLibraryAccessEditor } from "./LibraryAccessEditor";
 import { AdminUserPermissionPresetEditor } from "./PermissionPresetEditor";
 
-export function AdminUserPermissionsSection({ user }: { user: AdminUser }) {
+export function AdminUserPermissionsSection({
+  user,
+  presetRevision = 0,
+  onPresetApplied,
+}: {
+  user: AdminUser;
+  presetRevision?: number;
+  onPresetApplied?: () => void;
+}) {
   if (user.deletedAt != null) {
     return (
       <section className="lux-admin-panel lux-admin-user-permissions" aria-labelledby="lux-admin-user-permissions-title">
@@ -13,8 +21,8 @@ export function AdminUserPermissionsSection({ user }: { user: AdminUser }) {
   }
   return (
     <>
-      <AdminUserPermissionPresetEditor user={user} />
-      <AdminUserLibraryAccessEditor user={user} />
+      <AdminUserPermissionPresetEditor user={user} onPresetApplied={onPresetApplied} />
+      <AdminUserLibraryAccessEditor user={user} resetToken={presetRevision} />
     </>
   );
 }

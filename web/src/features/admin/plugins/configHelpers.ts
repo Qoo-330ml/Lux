@@ -127,9 +127,14 @@ export function buildPluginConfigPayload(fields: AdminPluginConfigField[], pairs
       const selected = configStringValue(values, field.key);
       payload[field.key] = selected;
       const selectedOption = field.options?.find((option) => option.value === selected);
-      payload[pair.detail.key] = selected === pair.customOption.value
-        ? String(values[pair.detail.key] ?? "").trim()
-        : selectedOption?.label ?? "";
+      if (selected === pair.customOption.value) {
+        if (!isSensitiveConfigField(pair.detail) || dirtyFields.has(pair.detail.key)) {
+          const raw = String(values[pair.detail.key] ?? "");
+          payload[pair.detail.key] = pair.detail.type === "password" ? raw : raw.trim();
+        }
+      } else {
+        payload[pair.detail.key] = selectedOption?.label ?? "";
+      }
       continue;
     }
     if (isSensitiveConfigField(field)) {
@@ -169,9 +174,14 @@ export function pluginConfigRequiredMissing(plugin: AdminPlugin, fields: AdminPl
     }
     const pair = pairs.get(field.key);
     if (pair) {
+      if (pair.gate && values[pair.gate.key] !== true) return false;
       const selected = configStringValue(values, field.key);
       if (field.required && selected === "") return true;
-      return pair.detail.required && selected === pair.customOption.value && String(values[pair.detail.key] ?? "").trim() === "";
+      if (pair.detail.required && selected === pair.customOption.value) {
+        if (isSensitiveConfigField(pair.detail) && plugin.configured) return false;
+        return String(values[pair.detail.key] ?? "").trim() === "";
+      }
+      return false;
     }
     if (field.type === "toggle") return false;
     const value = values[field.key];

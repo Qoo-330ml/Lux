@@ -822,4 +822,139 @@ describe("AdminNotificationsPage", () => {
     await openDeliveriesTab();
     await vi.waitFor(() => expect(api.adminWebhookDeliveries).toHaveBeenLastCalledWith({ page: 1, pageSize: 20 }));
   });
+
+  it("initializes required single-select provider fields without defaultValue and omits blank optional fields", async () => {
+    vi.mocked(api.adminNotificationProviders).mockResolvedValueOnce({
+      plugins: [{
+        id: "org.lux.custom-push",
+        name: "自定义推送",
+        description: "测试通知器",
+        category: "NOTIFICATION",
+        version: "0.1.0",
+        runtime: "process",
+        capabilities: ["notification.send"],
+        status: "READY",
+        running: true,
+        installed: true,
+        enabled: true,
+        configured: true,
+        available: true,
+        configurable: true,
+        configFields: [
+          {
+            key: "region",
+            label: "节点区域",
+            type: "select",
+            required: true,
+            sensitive: false,
+            options: [{ value: "cn", label: "中国" }, { value: "us", label: "美国" }],
+          },
+          {
+            key: "sound",
+            label: "提示音",
+            type: "select",
+            required: false,
+            sensitive: false,
+            options: [{ value: "bell", label: "铃声" }, { value: "chime", label: "风铃" }],
+          },
+          {
+            key: "group",
+            label: "分组",
+            type: "text",
+            required: false,
+            sensitive: false,
+          },
+        ],
+        configSource: "PLUGIN_DEFAULT",
+      }],
+      total: 1,
+      page: 1,
+      pageSize: 50,
+    });
+
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    await act(async () => {
+      root.render(createElement(
+        QueryClientProvider,
+        { client: queryClient },
+        createElement(MemoryRouter, null, createElement(AdminNotificationsPage)),
+      ));
+    });
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
+    await act(async () => {
+      (container.querySelector('button[aria-label="新建通知"]') as HTMLButtonElement).click();
+    });
+
+    const regionCombobox = container.querySelector<HTMLButtonElement>('[data-name="notification-config-region"]');
+    expect(regionCombobox?.dataset.value).toBe("cn");
+    const soundCombobox = container.querySelector<HTMLButtonElement>('[data-name="notification-config-sound"]');
+    expect(soundCombobox?.dataset.value).toBe("");
+
+    const groupInput = container.querySelector<HTMLInputElement>('input[name="notification-config-group"]');
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set?.call(groupInput, "   ");
+      groupInput!.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    await act(async () => {
+      container.querySelector<HTMLFormElement>(".lux-notification-form")!.dispatchEvent(
+        new Event("submit", { bubbles: true, cancelable: true }),
+      );
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+
+    expect(api.createAdminWebhookDestination).toHaveBeenCalledWith(
+      expect.objectContaining({
+        providerPluginId: "org.lux.custom-push",
+        providerConfig: { region: "cn" },
+      }),
+    );
+  });
+
+  it("falls back to execCommand when copying a one-time secret without Clipboard API and alerts on failure", async () => {
+    const originalClipboard = navigator.clipboard;
+    Object.defineProperty(navigator, "clipboard", { configurable: true, value: undefined });
+    const execCommand = vi.fn().mockReturnValueOnce(true).mockReturnValueOnce(false);
+    Object.defineProperty(document, "execCommand", { configurable: true, value: execCommand });
+
+    try {
+      const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+      await act(async () => {
+        root.render(createElement(
+          QueryClientProvider,
+          { client: queryClient },
+          createElement(MemoryRouter, null, createElement(AdminNotificationsPage)),
+        ));
+      });
+      await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
+
+      await act(async () => {
+        container.querySelector<HTMLButtonElement>('button[aria-label="更多操作：本地接收器"]')?.click();
+      });
+      const rotateItem = [...container.querySelectorAll<HTMLButtonElement>('[role="menuitem"]')]
+        .find((item) => item.textContent?.includes("轮换 Secret"));
+      await act(async () => {
+        rotateItem!.click();
+        await new Promise((resolve) => setTimeout(resolve, 0));
+      });
+
+      const copyButton = [...container.querySelectorAll<HTMLButtonElement>(".lux-notification-secret button")]
+        .find((button) => button.textContent?.includes("复制 Secret"));
+      expect(copyButton).toBeTruthy();
+
+      await act(async () => {
+        copyButton!.click();
+        await Promise.resolve();
+      });
+      expect(execCommand).toHaveBeenCalledWith("copy");
+      expect(container.querySelector(".lux-notification-secret")?.textContent).toContain("已复制");
+
+      await act(async () => {
+        copyButton!.click();
+        await Promise.resolve();
+      });
+      expect(container.querySelector('.lux-notification-secret [role="alert"]')?.textContent).toContain("自动复制失败");
+    } finally {
+      Object.defineProperty(navigator, "clipboard", { configurable: true, value: originalClipboard });
+    }
+  });
 });

@@ -290,4 +290,47 @@ describe("AdminTranscodingPanel", () => {
     expect(update).not.toHaveBeenCalled();
     expect(container.querySelector('[role="alert"]')?.textContent).toContain("音频码率");
   });
+
+  it("saves unsaved hardware encoder or device edits before running a self-test", async () => {
+    const update = vi.spyOn(api, "updateAdminSettings").mockResolvedValue({
+      ...SETTINGS,
+      transcoding: {
+        ...TRANSCODING,
+        hardwareEncoder: "h264_vaapi",
+        hardwareDevice: "/dev/dri/renderD129",
+      },
+    });
+    const probe = vi.spyOn(api, "probeAdminTranscoding").mockResolvedValue({
+      transcodingStatus: {
+        encoder: "h264_vaapi",
+        available: true,
+        checkedAt: Date.UTC(2026, 9, 25, 2, 0, 0),
+        error: null,
+      },
+    });
+    await render(SETTINGS);
+
+    await chooseLuxOption(container, "硬件编码器", "VAAPI");
+    await type("硬件设备路径", "/dev/dri/renderD129");
+    expect(container.textContent).toContain("硬件编码配置有未保存修改");
+
+    const probeButton = [...container.querySelectorAll<HTMLButtonElement>("button")]
+      .find((button) => button.textContent?.includes("保存并检测"));
+    expect(probeButton).toBeTruthy();
+    expect(probeButton?.disabled).toBe(false);
+
+    await act(async () => {
+      probeButton?.click();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+
+    expect(update).toHaveBeenCalledWith({
+      transcoding: expect.objectContaining({
+        hardwareEncoder: "h264_vaapi",
+        hardwareDevice: "/dev/dri/renderD129",
+      }),
+    });
+    expect(probe).toHaveBeenCalledTimes(1);
+    expect(update.mock.invocationCallOrder[0]).toBeLessThan(probe.mock.invocationCallOrder[0]);
+  });
 });

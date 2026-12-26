@@ -201,7 +201,7 @@ describe("AdminOperationsPage", () => {
     });
     act(() => container.querySelector<HTMLButtonElement>('button[aria-label="编辑夜间校验"]')?.click());
 
-    const dialog = container.querySelector<HTMLElement>('.lux-dialog[role="dialog"]');
+    const dialog = document.querySelector<HTMLElement>('.lux-dialog[role="dialog"]');
     expect(dialog).not.toBeNull();
     const nameInput = dialog?.querySelector<HTMLInputElement>('input[aria-label="计划名称"]');
     expect(nameInput).not.toBeNull();
@@ -365,14 +365,14 @@ describe("AdminOperationsPage", () => {
 
     // Open edit dialog and clear Cron schedule (must not be blocked by required={!globalPlan})
     act(() => container.querySelector<HTMLButtonElement>('button[aria-label="编辑夜间校验"]')?.click());
-    const cronInput = container.querySelector<HTMLInputElement>('.lux-dialog input[aria-label="Cron 执行计划"]');
+    const cronInput = document.querySelector<HTMLInputElement>('.lux-dialog input[aria-label="Cron 执行计划"]');
     expect(cronInput?.required).toBe(false);
     act(() => {
       Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set?.call(cronInput, "");
       cronInput?.dispatchEvent(new Event("input", { bubbles: true }));
     });
     await act(async () => {
-      container.querySelector<HTMLButtonElement>('.lux-dialog button[type="submit"]')?.click();
+      document.querySelector<HTMLButtonElement>('.lux-dialog button[type="submit"]')?.click();
       await vi.waitFor(() => expect(updatePlan).toHaveBeenCalledWith("plan-night", {
         name: "夜间校验",
         schedule: null,
@@ -428,12 +428,12 @@ describe("AdminOperationsPage", () => {
     expect(topCreate?.disabled).toBe(false);
     act(() => topCreate?.click());
 
-    const taskSelect = container.querySelector<HTMLButtonElement>('.lux-dialog button[role="combobox"][aria-label="执行计划任务类型"]');
+    const taskSelect = document.querySelector<HTMLButtonElement>('.lux-dialog button[role="combobox"][aria-label="执行计划任务类型"]');
     expect(taskSelect).not.toBeNull();
     await act(async () => taskSelect?.click());
     expect(document.querySelector('[role="option"][data-value="RECONCILIATION_SCAN"]')).not.toBeNull();
     expect(document.querySelector('[role="option"][data-value="CHAPTER_DETECTION"]')).toBeNull();
-    act(() => container.querySelector<HTMLButtonElement>('.lux-dialog button[aria-label="关闭"]')?.click());
+    act(() => document.querySelector<HTMLButtonElement>('.lux-dialog button[aria-label="关闭"]')?.click());
 
     // When only global tasks exist, top-level create button is disabled
     act(() => { root.unmount(); container.remove(); });
@@ -597,15 +597,15 @@ describe("AdminOperationsPage", () => {
 
     // Out-of-range cron validation blocks submit before API call
     act(() => container.querySelector<HTMLButtonElement>('button[aria-label="编辑夜间校验"]')?.click());
-    const cronInput = container.querySelector<HTMLInputElement>('.lux-dialog input[aria-label="Cron 执行计划"]');
+    const cronInput = document.querySelector<HTMLInputElement>('.lux-dialog input[aria-label="Cron 执行计划"]');
     for (const badCron of ["60 3 * * *", "0 25 * * *", "0 3 * * 8", "*/0 * * * *"]) {
       act(() => {
         Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set?.call(cronInput, badCron);
         cronInput?.dispatchEvent(new Event("input", { bubbles: true }));
       });
-      expect(container.querySelector(".lux-plan-cron-preview.is-invalid")).not.toBeNull();
+      expect(document.querySelector(".lux-plan-cron-preview.is-invalid")).not.toBeNull();
     }
-    act(() => container.querySelector<HTMLButtonElement>('.lux-dialog button[type="submit"]')?.click());
+    act(() => document.querySelector<HTMLButtonElement>('.lux-dialog button[type="submit"]')?.click());
     expect(updatePlan).not.toHaveBeenCalled();
   });
 

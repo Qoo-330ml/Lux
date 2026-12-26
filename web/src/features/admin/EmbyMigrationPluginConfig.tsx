@@ -70,7 +70,7 @@ export function EmbyMigrationPluginConfig({ plugin }: { plugin: AdminPlugin }) {
     mutationFn: async () => {
       await api.updateAdminPluginConfig(plugin.id, {
         baseUrl: baseUrl.trim(),
-        ...(apiKeyDirty ? { apiKey } : {}),
+        ...(apiKeyDirty && apiKey.trim() !== "" ? { apiKey } : {}),
         allowPrivateNetwork,
       });
       return api.testAdminEmbyMigration();
@@ -129,7 +129,7 @@ export function EmbyMigrationPluginConfig({ plugin }: { plugin: AdminPlugin }) {
             <form className="lux-emby-plugin-settings-form" autoComplete="off" onSubmit={(event) => { event.preventDefault(); saveAndTest.mutate(); }}>
               <div className="lux-emby-connection-fields">
                 {baseUrlField ? <label htmlFor="emby-plugin-base-url">{baseUrlField.label}<LuxTextField id="emby-plugin-base-url" type="url" required={baseUrlField.required} value={baseUrl} onChange={(event) => { setBaseUrl(event.target.value); markConnectionDirty(); }} placeholder="http://emby.local:8096" autoComplete="url" /><small>{baseUrlField.description}</small></label> : null}
-                {apiKeyField ? <label htmlFor="emby-plugin-api-key">{apiKeyField.label}<LuxTextField id="emby-plugin-api-key" type="password" required={apiKeyField.required && !plugin.configured} value={apiKey} onChange={(event) => { setApiKey(event.target.value); setApiKeyDirty(true); markConnectionDirty(); }} placeholder="留空保留已保存的 API Key" autoComplete="new-password" /><small>{apiKeyField.description}</small></label> : null}
+                {apiKeyField ? <label htmlFor="emby-plugin-api-key">{apiKeyField.label}<LuxTextField id="emby-plugin-api-key" type="password" required={apiKeyField.required && !plugin.configured} value={apiKey} onChange={(event) => { const next = event.target.value; setApiKey(next); setApiKeyDirty(next.trim() !== ""); markConnectionDirty(); }} placeholder="留空保留已保存的 API Key" autoComplete="new-password" /><small>{apiKeyField.description}</small></label> : null}
               </div>
               {privateNetworkField ? <LuxSwitch className="lux-admin-toggle lux-emby-private-toggle" checked={allowPrivateNetwork} onChange={(event) => { setAllowPrivateNetwork(event.target.checked); markConnectionDirty(); }} label=<>{privateNetworkField.label}</> description=<>{privateNetworkField.description}</> /> : null}
               <div className="lux-emby-wizard-actions">

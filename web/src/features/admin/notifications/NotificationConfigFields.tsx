@@ -40,9 +40,12 @@ function ConfigField({ field, value, onChange }: { field: AdminPluginConfigField
           id={id}
           name={id}
           multiple={field.multiple}
+          required={field.required}
+          placeholder={field.required ? "请选择" : "未设置（默认）"}
           value={field.multiple ? (Array.isArray(value) ? value.map(String) : []) : String(value ?? "")}
           onChange={(event) => onChange(field.multiple ? Array.from(event.target.selectedOptions, (option) => option.value) : event.target.value)}
         >
+          {!field.multiple && !field.required ? <option value="">未设置（默认）</option> : null}
           {field.options?.map((option) => <option key={option.value} value={option.value}>{option.label}</option>)}
         </LuxSelectField>
         {description}

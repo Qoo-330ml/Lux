@@ -284,6 +284,42 @@ describe("AdminUserDetailPage library access scope", () => {
     });
   });
 
+  it("enables saving immediately when SELECTED mode still references a disabled library", async () => {
+    mockAdminData("SELECTED", ["library-2", "library-disabled"]);
+    const update = vi.spyOn(api, "updateAdminUserLibraryAccess").mockResolvedValue({
+      userId: "user-1",
+      libraryAccessMode: "SELECTED",
+      libraryIds: ["library-2"],
+    });
+    renderPermissions();
+    await waitForAccessEditor();
+
+    const saveButton = findButton("保存媒体库权限");
+    expect(saveButton.disabled).toBe(false);
+
+    await act(async () => {
+      saveButton.click();
+      await vi.waitFor(() => expect(update).toHaveBeenCalledWith("user-1", {
+        libraryAccessMode: "SELECTED",
+        libraryIds: ["library-2"],
+      }));
+    });
+  });
+
+  it("blocks applying a non-admin permission preset to the currently signed-in administrator", async () => {
+    mockAdminData("ALL", [], { id: "user-1", isAdmin: true, canManageServer: true });
+    const apply = vi.spyOn(api, "applyAdminUserPermissionPreset").mockResolvedValue(undefined);
+    renderPermissions((client) => {
+      client.setQueryData(queryKeys.me, { user: { id: "user-1", usernameNormalized: "viewer", canManageServer: true } });
+    });
+    await waitForAccessEditor();
+
+    await chooseLuxOptionByValue(container, "选择角色预设", "preset-family");
+    expect(container.querySelector('[role="alert"]')?.textContent).toContain("不能对当前登录的管理员账号应用非管理员预设");
+    expect(findButton("应用所选预设").disabled).toBe(true);
+    expect(apply).not.toHaveBeenCalled();
+  });
+
   function renderWithRemoteAccess(canRemoteAccess: boolean) {
     mockAdminData("ALL", [], {
       canRemoteAccess,
@@ -319,11 +355,12 @@ describe("AdminUserDetailPage library access scope", () => {
     ] });
   }
 
-  function renderPermissions() {
+  function renderPermissions(seed?: (queryClient: QueryClient) => void) {
     container = document.createElement("div");
     document.body.append(container);
     root = createRoot(container);
     const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    seed?.(queryClient);
     act(() => root.render(
       <QueryClientProvider client={queryClient}>
         <MemoryRouter initialEntries={["/admin/users/user-1?section=permissions"]}>

@@ -210,6 +210,41 @@ describe("admin user registration review", () => {
     expect(button("批准 person@example.test").disabled).toBe(true);
   });
 
+  it("shows a retryable library load error when switching an ALL request to SELECTED after adminLibraries fails", async () => {
+    const allRegistration: AdminUserRegistration = {
+      ...registration,
+      permissions: { ...permissions, libraryAccessMode: "ALL", libraryIds: [] },
+    };
+    vi.mocked(api.adminUserRegistrations).mockResolvedValue({
+      requests: [allRegistration],
+      page: 1,
+      pageSize: 20,
+      totalCount: 1,
+    });
+    vi.mocked(api.adminLibraries)
+      .mockRejectedValueOnce(new Error("library service down"))
+      .mockResolvedValueOnce({
+        libraries: [{ id: "library-1", name: "电影库", isEnabled: true } as AdminLibrary],
+      });
+    renderPage();
+
+    await act(async () => {
+      await vi.waitFor(() => expect(container.textContent).toContain("person@example.test"));
+    });
+    expect(button("批准 person@example.test").disabled).toBe(false);
+
+    await setSelect("媒体库访问范围 person@example.test", "SELECTED");
+    await vi.waitFor(() => expect(container.textContent).toContain("媒体库信息加载失败，暂不能按指定媒体库批准。"));
+    expect(container.textContent).not.toContain("暂无可选媒体库。");
+    expect(button("批准 person@example.test").disabled).toBe(true);
+
+    await act(async () => {
+      button("重新加载媒体库").click();
+      await vi.waitFor(() => expect(container.querySelector('input[aria-label="媒体库 电影库 person@example.test"]')).not.toBeNull());
+    });
+    expect(button("批准 person@example.test").disabled).toBe(false);
+  });
+
   function renderPage(initialEntry = "/admin/users?view=pending") {
     act(() => root.render(
       <QueryClientProvider client={queryClient}>

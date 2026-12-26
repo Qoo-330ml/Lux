@@ -425,6 +425,39 @@ describe("AdminUserDetailPage Web session management", () => {
     });
   });
 
+  it("invalidates device caches when revoking a Web session and user/list caches when stopping playback", async () => {
+    vi.spyOn(api, "adminUserWebSessions").mockResolvedValue({
+      sessions: [makeSession("other-session")],
+      page: 1,
+      pageSize: 20,
+      totalCount: 1,
+    });
+    vi.spyOn(api, "adminUserPlaybackSessions").mockResolvedValue({
+      sessions: [makePlaybackSession("hls-playback", { canStop: true, playbackPlan: "SERVER_HLS" })],
+      page: 1,
+      pageSize: 20,
+      totalCount: 1,
+    });
+    vi.spyOn(api, "revokeAdminUserWebSession").mockResolvedValue(undefined);
+    vi.spyOn(api, "stopAdminUserPlaybackSession").mockResolvedValue(undefined);
+    vi.spyOn(window, "confirm").mockReturnValue(true);
+    const queryClient = renderDevices();
+    const invalidateSpy = vi.spyOn(queryClient, "invalidateQueries");
+    await waitForSessionTable();
+    await waitForPlaybackTable();
+
+    await act(async () => {
+      findButton("撤销登录", ".lux-admin-user-web-sessions").click();
+      await vi.waitFor(() => expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ["admin", "user", "user-1", "devices"] }));
+    });
+
+    await act(async () => {
+      findButton("停止播放", ".lux-admin-user-playback-sessions").click();
+      await vi.waitFor(() => expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ["admin", "user", "user-1"], exact: true }));
+      await vi.waitFor(() => expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ["admin", "users"] }));
+    });
+  });
+
   function renderDevices() {
     vi.spyOn(api, "adminUser").mockResolvedValue({ user: makeUser() });
     if (!vi.isMockFunction(api.adminUserWebSessions)) {

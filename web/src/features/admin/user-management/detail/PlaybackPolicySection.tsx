@@ -3,7 +3,7 @@ import { LuxButton, LuxSwitch, LuxTextField } from "../../../../components/ui";
 import { AdminUserManagementState } from "../AdminUserManagementState";
 import { usePlaybackPolicyForm } from "./usePlaybackPolicyForm";
 
-export function AdminUserPlaybackPolicySection({ user }: { user: AdminUser }) {
+export function AdminUserPlaybackPolicySection({ user, resetToken = 0 }: { user: AdminUser; resetToken?: number }) {
   if (user.deletedAt != null) {
     return (
       <section className="lux-admin-panel lux-admin-user-profile-panel" aria-labelledby="lux-admin-user-playback-title">
@@ -12,10 +12,10 @@ export function AdminUserPlaybackPolicySection({ user }: { user: AdminUser }) {
       </section>
     );
   }
-  return <AdminUserPlaybackPolicyEditor user={user} />;
+  return <AdminUserPlaybackPolicyEditor user={user} resetToken={resetToken} />;
 }
 
-function AdminUserPlaybackPolicyEditor({ user }: { user: AdminUser }) {
+function AdminUserPlaybackPolicyEditor({ user, resetToken = 0 }: { user: AdminUser; resetToken?: number }) {
   const {
     policyQuery,
     currentDraft,
@@ -28,7 +28,7 @@ function AdminUserPlaybackPolicyEditor({ user }: { user: AdminUser }) {
     error,
     save,
     submit,
-  } = usePlaybackPolicyForm(user);
+  } = usePlaybackPolicyForm(user, resetToken);
 
   if (policyQuery.isPending) return <AdminUserManagementState label="正在读取播放策略…" />;
   if (policyQuery.error) return <AdminUserManagementState label={policyQuery.error.message || "暂时无法读取播放策略。"} error />;

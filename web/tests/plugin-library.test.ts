@@ -1364,4 +1364,66 @@ describe("AdminPluginsPage plugin cards", () => {
       expect(invalidate).toHaveBeenCalledWith({ queryKey });
     }
   });
+
+  it("preserves sensitive paired custom endpoint values on blank submit and ignores disabled gate pairs in required checks", async () => {
+    currentPlugin = {
+      ...configuredPlugin,
+      id: "org.example.paired-endpoint",
+      name: "自定义接口插件",
+      capabilities: ["utility.example"],
+      configured: true,
+      configValues: {
+        customEndpointEnabled: false,
+        endpointPreset: "custom",
+      },
+      configFields: [
+        { key: "customEndpointEnabled", label: "启用自定义接口", type: "toggle", required: false, sensitive: false, defaultValue: false },
+        {
+          key: "endpointPreset",
+          label: "接口预设",
+          type: "select",
+          required: true,
+          sensitive: false,
+          options: [
+            { value: "official", label: "https://official.example.test" },
+            { value: "custom", label: "自定义" },
+          ],
+        },
+        {
+          key: "endpointUrl",
+          label: "自定义接口地址",
+          type: "text",
+          required: true,
+          sensitive: true,
+        },
+      ],
+    };
+    await renderPage();
+
+    await act(async () => {
+      container.querySelector<HTMLButtonElement>('[aria-label="配置 自定义接口插件"]')?.click();
+    });
+    const dialog = document.querySelector<HTMLElement>('[role="dialog"]');
+    const submitButton = dialog?.querySelector<HTMLButtonElement>('button[type="submit"]');
+    const detailInput = dialog?.querySelector<HTMLInputElement>('[id$="-endpoint-url"]');
+    expect(submitButton?.disabled).toBe(false);
+    expect(detailInput?.disabled).toBe(true);
+    expect(detailInput?.placeholder).toBe("留空保留已保存的地址");
+
+    // Enabling the gate still allows submitting without re-typing the configured sensitive endpoint
+    const gateToggle = dialog?.querySelector<HTMLInputElement>('input[type="checkbox"]');
+    await act(async () => {
+      gateToggle?.click();
+    });
+    expect(detailInput?.disabled).toBe(false);
+    expect(submitButton?.disabled).toBe(false);
+
+    await act(async () => {
+      submitButton?.click();
+    });
+    expect(api.updateAdminPluginConfig).toHaveBeenCalledWith("org.example.paired-endpoint", {
+      customEndpointEnabled: true,
+      endpointPreset: "custom",
+    });
+  });
 });

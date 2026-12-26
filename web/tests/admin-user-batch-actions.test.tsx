@@ -7,6 +7,7 @@ import { MemoryRouter } from "react-router-dom";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { AdminUsersPage } from "../src/features/admin/AdminUsersPage";
 import { api } from "../src/lib/api/client";
+import { queryKeys } from "../src/lib/api/query-keys";
 import { chooseLuxOptionByValue, luxCombobox, luxOptions } from "./lux-select-helpers";
 import type { AdminLibrary, AdminSettings, AdminUser, AdminUserPermissionPreset } from "../src/lib/api/types";
 
@@ -357,11 +358,128 @@ describe("AdminUsersPage batch user actions", () => {
     expect(apply).not.toHaveBeenCalled();
   });
 
-  function renderPage() {
+  it("keeps the search input mounted and focused across refetches and shows inline retryable errors", async () => {
+    const alice = user("user-a", "alice", "爱丽丝");
+    const bob = user("user-b", "bob", "鲍勃");
+    let rejectSearch!: (error: Error) => void;
+    const list = vi.spyOn(api, "adminUsers")
+      .mockResolvedValueOnce({ users: [alice], page: 1, pageSize: 20, totalCount: 1 })
+      .mockImplementationOnce(() => new Promise((_resolve, reject) => { rejectSearch = reject; }))
+      .mockResolvedValueOnce({ users: [bob], page: 1, pageSize: 20, totalCount: 1 });
+    vi.spyOn(api, "adminUserPermissionPresets").mockResolvedValue({ presets: [preset] });
+    vi.spyOn(api, "adminSettings").mockResolvedValue({ userDeletionGraceDays: 7 } as AdminSettings);
+    renderPage();
+
+    await act(async () => {
+      await vi.waitFor(() => expect(container.textContent).toContain("爱丽丝"));
+    });
+
+    const searchInput = container.querySelector<HTMLInputElement>('input[aria-label="搜索用户"]');
+    expect(searchInput).toBeTruthy();
+    searchInput!.focus();
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set?.call(searchInput, "bob");
+      searchInput!.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+
+    await vi.waitFor(() => expect(list).toHaveBeenCalledTimes(2));
+    expect(container.querySelector('input[aria-label="搜索用户"]')).toBe(searchInput);
+    expect(document.activeElement).toBe(searchInput);
+    expect(container.textContent).toContain("爱丽丝");
+
+    await act(async () => {
+      rejectSearch(new Error("搜索超时"));
+      await vi.waitFor(() => expect(container.querySelector('[role="alert"]')?.textContent).toContain("搜索超时"));
+    });
+    expect(container.querySelector('input[aria-label="搜索用户"]')).toBe(searchInput);
+
+    const retryButton = [...container.querySelectorAll<HTMLButtonElement>("button")].find((item) => item.textContent?.includes("重试"));
+    expect(retryButton).toBeTruthy();
+    await act(async () => {
+      retryButton!.click();
+      await vi.waitFor(() => expect(container.textContent).toContain("鲍勃"));
+    });
+  });
+
+  it("invalidates adminUserAccessRoot after batch preset apply", async () => {
+    const alice = user("user-a", "alice", "爱丽丝");
+    vi.spyOn(api, "adminUsers").mockResolvedValue({ users: [alice], page: 1, pageSize: 20, totalCount: 1 });
+    vi.spyOn(api, "adminUserPermissionPresets").mockResolvedValue({ presets: [preset] });
+    vi.spyOn(api, "adminSettings").mockResolvedValue({ userDeletionGraceDays: 7 } as AdminSettings);
+    vi.spyOn(api, "applyAdminUserPermissionPresetBatch").mockResolvedValue({
+      preset: { id: preset.id, name: preset.name, version: preset.version },
+      results: [{ userId: alice.id, success: true, errorCode: null }],
+    });
+    vi.spyOn(window, "confirm").mockReturnValue(true);
+    const queryClient = renderPage((client) => {
+      client.setQueryData(queryKeys.adminUserAccess(alice.id), { libraryAccessMode: "ALL", libraryIds: [] });
+    });
+    const invalidateSpy = vi.spyOn(queryClient, "invalidateQueries");
+
+    await act(async () => {
+      await vi.waitFor(() => expect(container.textContent).toContain("爱丽丝"));
+      container.querySelector<HTMLInputElement>('input[aria-label="选择爱丽丝"]')?.click();
+      await vi.waitFor(() => expect(luxCombobox(container, "批量角色预设")?.hasAttribute("disabled")).toBe(false));
+    });
+    await chooseLuxOptionByValue(container, "批量角色预设", preset.id);
+    await act(async () => {
+      container.querySelector<HTMLButtonElement>('button[aria-label="批量应用角色预设"]')?.click();
+      await vi.waitFor(() => expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: queryKeys.adminUserAccessRoot }));
+    });
+    expect(queryClient.getQueryState(queryKeys.adminUserAccess(alice.id))?.isInvalidated).toBe(true);
+  });
+
+  it("excludes the signed-in admin from batch selection/self-disable/self-delete and prunes single-row disabled users from selection", async () => {
+    const selfAdmin: AdminUser = { ...user("admin-self", "admin", "管理员"), isAdmin: true, canManageServer: true };
+    const alice = user("user-a", "alice", "爱丽丝");
+    const bob = user("user-b", "bob", "鲍勃");
+    vi.spyOn(api, "adminUsers").mockResolvedValue({ users: [selfAdmin, alice, bob], page: 1, pageSize: 20, totalCount: 3 });
+    vi.spyOn(api, "adminUserPermissionPresets").mockResolvedValue({ presets: [preset] });
+    vi.spyOn(api, "adminSettings").mockResolvedValue({ userDeletionGraceDays: 7 } as AdminSettings);
+    const disable = vi.spyOn(api, "disableAdminUser").mockResolvedValue({ user: { ...alice, isDisabled: true } });
+    vi.spyOn(window, "confirm").mockReturnValue(true);
+
+    renderPage((client) => {
+      client.setQueryData(queryKeys.me, { user: { id: selfAdmin.id, usernameNormalized: "admin", canManageServer: true } });
+    });
+
+    await act(async () => {
+      await vi.waitFor(() => expect(container.textContent).toContain("鲍勃"));
+    });
+
+    expect(container.textContent).toContain("当前账号");
+    const selfCheckbox = container.querySelector<HTMLInputElement>('input[aria-label="当前登录账号管理员不可批量选择"]');
+    expect(selfCheckbox?.disabled).toBe(true);
+
+    await act(async () => {
+      container.querySelector<HTMLInputElement>('input[aria-label="全选本页"]')?.click();
+    });
+    expect(container.textContent).toContain("当前页已选 2 人");
+    expect(selfCheckbox?.checked).toBe(false);
+
+    await act(async () => {
+      container.querySelector<HTMLButtonElement>('button[aria-label="更多操作：管理员"]')?.click();
+    });
+    expect(container.querySelector<HTMLButtonElement>('button[aria-label="禁用管理员账户"]')?.disabled).toBe(true);
+    expect(container.querySelector<HTMLButtonElement>('button[aria-label="删除管理员账户"]')?.disabled).toBe(true);
+
+    await act(async () => {
+      container.querySelector<HTMLButtonElement>('button[aria-label="更多操作：爱丽丝"]')?.click();
+    });
+    await act(async () => {
+      container.querySelector<HTMLButtonElement>('button[aria-label="禁用爱丽丝账户"]')?.click();
+      await vi.waitFor(() => expect(disable).toHaveBeenCalledWith(alice.id));
+    });
+    await vi.waitFor(() => expect(container.textContent).toContain("当前页已选 1 人"));
+  });
+
+  function renderPage(seed?: (queryClient: QueryClient) => void) {
     container = document.createElement("div");
     document.body.append(container);
     root = createRoot(container);
     const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    seed?.(queryClient);
     act(() => root.render(<QueryClientProvider client={queryClient}><MemoryRouter initialEntries={["/admin/users"]}><AdminUsersPage /></MemoryRouter></QueryClientProvider>));
+    return queryClient;
   }
 });

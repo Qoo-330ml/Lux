@@ -461,4 +461,37 @@ describe("AdminSettingsPage network proxy", () => {
     expect(update).toHaveBeenCalledWith(expect.objectContaining({ resumeMinTicks: 1_800_000_000 }));
     expect(proxyInput?.value).toBe("http://10.0.0.5:7890");
   });
+
+  it("falls back to execCommand when copying the shared API key on non-HTTPS origins", async () => {
+    vi.spyOn(api, "adminApiKey").mockResolvedValue({ configured: true, apiKey: "lux_lan_key" });
+    const originalClipboard = navigator.clipboard;
+    Object.defineProperty(navigator, "clipboard", { configurable: true, value: undefined });
+    const execCommand = vi.fn().mockReturnValue(true);
+    Object.defineProperty(document, "execCommand", { configurable: true, value: execCommand });
+
+    try {
+      const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+      await act(async () => {
+        root.render(
+          <QueryClientProvider client={queryClient}>
+            <MemoryRouter>
+              <AdminSettingsPage />
+            </MemoryRouter>
+          </QueryClientProvider>,
+        );
+      });
+      await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
+
+      await act(async () => {
+        [...container.querySelectorAll<HTMLButtonElement>("button")]
+          .find((button) => button.textContent?.includes("复制 Key"))
+          ?.click();
+        await Promise.resolve();
+      });
+      expect(execCommand).toHaveBeenCalledWith("copy");
+      expect(container.textContent).toContain("API Key 已复制到剪贴板");
+    } finally {
+      Object.defineProperty(navigator, "clipboard", { configurable: true, value: originalClipboard });
+    }
+  });
 });

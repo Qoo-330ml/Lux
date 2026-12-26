@@ -35,6 +35,9 @@ export function AdminOperationsPage() {
   const jobsFallbackInterval = adminRealtimeState === "connected"
     ? queryRefreshIntervals.adminJobsConnected
     : queryRefreshIntervals.adminJobs;
+  const realtimeJobsFallbackInterval = adminRealtimeState === "connected"
+    ? false
+    : queryRefreshIntervals.adminJobs;
   const [tab, setTab] = useState<OperationsTab>("registered");
   const [status, setStatus] = useState("");
   const [logLevel, setLogLevel] = useState("");
@@ -73,6 +76,7 @@ export function AdminOperationsPage() {
       ? api.adminJobs(undefined, { hasPostprocessingIssues: true })
       : api.adminJobs(status || undefined),
     enabled: status !== "DEFERRED",
+    refetchInterval: realtimeJobsFallbackInterval,
   });
   // The pending aggregation only feeds the "低匹配 N 项" link on the runtime records rows, so it is
   // requested only while that tab is on screen; the badge counts need no pending number.
@@ -86,6 +90,7 @@ export function AdminOperationsPage() {
     // Switching to the runtime records keeps the rows already on screen while the pending
     // counts arrive, instead of replacing them with a full loading state.
     placeholderData: includePendingMetadataJobs ? keepPreviousData : undefined,
+    refetchInterval: realtimeJobsFallbackInterval,
   });
   const strmJobs = useQuery({
     queryKey: queryKeys.adminStrmProbeJobs(status),

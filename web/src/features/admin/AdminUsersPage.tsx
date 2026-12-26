@@ -2,6 +2,7 @@ import { useQuery } from "@tanstack/react-query";
 import { Plus, RotateCcw, Search, Trash2 } from "lucide-react";
 import { FormEvent, useEffect, useRef, useState } from "react";
 import { Link, useSearchParams } from "react-router-dom";
+import "./user-management.css";
 import { api } from "../../lib/api/client";
 import { queryKeys } from "../../lib/api/query-keys";
 import { useDebouncedValue } from "../../lib/hooks/useDebouncedValue";
@@ -15,6 +16,7 @@ import { UserBatchResultsPanel, type BatchPresetResultState, type BatchStatusRes
 import { accessTags, ActiveUserRow, avatarInitial, UserMenu, UserStatusBadge } from "./users/UserRowAndMenu";
 import { UserSelectionBar } from "./users/UserSelectionBar";
 import { useAdminUsersActions } from "./users/useAdminUsersActions";
+import { useCurrentUserId } from "./users/useCurrentUserId";
 import { UsersWorkspace, type UsersViewKey } from "./users/UsersWorkspace";
 import { formatRelativeTime, formatTimestamp } from "./users/format";
 import { LuxButton, LuxSelectField, LuxTextField, luxButtonClass } from "../../components/ui";
@@ -54,9 +56,10 @@ export function AdminUsersPage() {
   const [batchError, setBatchError] = useState("");
   const [batchStatusResults, setBatchStatusResults] = useState<BatchStatusResultState | null>(null);
   const [batchStatusError, setBatchStatusError] = useState("");
-  const [copyDialogOpen, setCopyDialogOpen] = useState(false);
-  const [permissionCopyDialogOpen, setPermissionCopyDialogOpen] = useState(false);
-  const anyCopyDialogOpen = copyDialogOpen || permissionCopyDialogOpen;
+  const [copyTargets, setCopyTargets] = useState<AdminUser[] | null>(null);
+  const [permissionCopyTargets, setPermissionCopyTargets] = useState<AdminUser[] | null>(null);
+  const anyCopyDialogOpen = copyTargets !== null || permissionCopyTargets !== null;
+  const currentUserId = useCurrentUserId();
   const permissionCopyButtonRef = useRef<HTMLButtonElement>(null);
   const createButtonRef = useRef<HTMLButtonElement>(null);
   const createFirstFieldRef = useRef<HTMLInputElement>(null);
@@ -107,6 +110,12 @@ export function AdminUsersPage() {
     queryKey: queryKeys.adminUsersPage(page, pageSize, search, queryStatus, sortBy, sortOrder),
     queryFn: () => api.adminUsers({ page, pageSize, search, status: queryStatus, sortBy, sortOrder }),
     enabled: view === "users" || view === "deleted",
+    placeholderData: (previousData, previousQuery) => {
+      const previousStatus = previousQuery?.queryKey[5] ?? "all";
+      const previousDeleted = previousStatus === "deleted";
+      const currentDeleted = queryStatus === "deleted";
+      return previousDeleted === currentDeleted ? previousData : undefined;
+    },
   });
   const settings = useQuery({ queryKey: queryKeys.adminSettings, queryFn: () => api.adminSettings(), enabled: view === "users" || view === "deleted" });
   const permissionPresets = useQuery({
@@ -122,8 +131,10 @@ export function AdminUsersPage() {
   useEffect(() => {
     if (users.data && page > totalPages) setPage(totalPages);
   }, [page, totalPages, users.data]);
-  const selectedOnCurrentPage = items.filter((user) => selectedUserIds.includes(user.id));
-  const allCurrentPageSelected = items.length > 0 && selectedOnCurrentPage.length === items.length;
+  const isCurrentUser = (user: AdminUser) => Boolean(currentUserId && user.id === currentUserId);
+  const selectableItems = items.filter((user) => !isCurrentUser(user));
+  const selectedOnCurrentPage = selectableItems.filter((user) => selectedUserIds.includes(user.id));
+  const allCurrentPageSelected = selectableItems.length > 0 && selectedOnCurrentPage.length === selectableItems.length;
   const presets = permissionPresets.data?.presets ?? [];
 
   const {
@@ -159,10 +170,8 @@ export function AdminUsersPage() {
     presets,
     deletionGraceDays,
     anyCopyDialogOpen,
+    currentUserId,
   });
-
-  if ((view === "users" || view === "deleted") && users.error && !users.data) return <AdminUserState label={users.error.message || "用户数据加载失败"} error />;
-  if ((view === "users" || view === "deleted") && users.isPending) return <AdminUserState label="正在读取用户列表…" />;
 
   function changeView(next: UsersViewKey) {
     setPage(1);
@@ -186,6 +195,7 @@ export function AdminUsersPage() {
   }
 
   function toggleUserSelection(userId: string, selected: boolean) {
+    if (currentUserId && userId === currentUserId) return;
     setSelectedUserIds((current) => selected
       ? current.includes(userId) ? current : [...current, userId]
       : current.filter((id) => id !== userId));
@@ -197,10 +207,10 @@ export function AdminUsersPage() {
 
   function toggleCurrentPageSelection() {
     if (allCurrentPageSelected) {
-      const pageIds = new Set(items.map((user) => user.id));
+      const pageIds = new Set(selectableItems.map((user) => user.id));
       setSelectedUserIds((current) => current.filter((id) => !pageIds.has(id)));
     } else {
-      setSelectedUserIds((current) => [...new Set([...current, ...items.map((user) => user.id)])]);
+      setSelectedUserIds((current) => [...new Set([...current, ...selectableItems.map((user) => user.id)])]);
     }
     setBatchError("");
     setBatchStatusError("");
@@ -209,19 +219,17 @@ export function AdminUsersPage() {
   }
 
   function openPermissionCopy(user: AdminUser) {
-    setSelectedUserIds([user.id]);
     setOpenMenuId(null);
-    setPermissionCopyDialogOpen(true);
+    setPermissionCopyTargets([user]);
   }
 
   function openPreferenceCopy(user: AdminUser) {
-    setSelectedUserIds([user.id]);
     setOpenMenuId(null);
-    setCopyDialogOpen(true);
+    setCopyTargets([user]);
   }
 
   function closePermissionCopyDialog() {
-    setPermissionCopyDialogOpen(false);
+    setPermissionCopyTargets(null);
     window.requestAnimationFrame(() => {
       if (permissionCopyButtonRef.current && !permissionCopyButtonRef.current.disabled) permissionCopyButtonRef.current.focus();
       else if (batchPanelHeadingRef.current) batchPanelHeadingRef.current.focus();
@@ -274,12 +282,28 @@ export function AdminUsersPage() {
                 </div>
               ) : null}
             </section>
-            <section className="lux-users-card lux-users-table-card" aria-labelledby="lux-users-list-title">
+            <section className="lux-users-card lux-users-table-card" aria-labelledby="lux-users-list-title" aria-busy={users.isFetching}>
               <h2 className="lux-visually-hidden" id="lux-users-list-title" ref={listHeadingRef} tabIndex={-1}>{view === "deleted" ? "已删除用户" : "全部用户"}</h2>
               {view === "deleted" ? <p className="lux-users-note">账号会保留 {deletionGraceDays ?? "配置的"} 天后自动清理。</p> : null}
               {actionError ? <p className="lux-error-copy" role="alert" style={{ padding: "10px 20px 0" }}>{actionError}</p> : null}
-              {users.error ? <p className="lux-error-copy" role="alert" style={{ padding: "10px 20px 0" }}>列表更新失败：{users.error.message}</p> : null}
-              {items.length ? (
+              {users.error && users.data ? (
+                <div className="lux-error-copy" role="alert" style={{ padding: "10px 20px 0", display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
+                  <span>列表更新失败：{users.error.message}</span>
+                  <LuxButton tone="secondary" size="compact" type="button" disabled={users.isFetching} onClick={() => void users.refetch()}>
+                    {users.isFetching ? "正在重试…" : "重试"}
+                  </LuxButton>
+                </div>
+              ) : null}
+              {users.isPending && !users.data ? (
+                <p className="lux-users-empty" role="status">正在读取用户列表…</p>
+              ) : users.error && !users.data ? (
+                <div className="lux-users-empty" role="alert">
+                  <p>用户数据加载失败：{users.error.message || "请稍后重试"}</p>
+                  <LuxButton tone="secondary" size="compact" type="button" disabled={users.isFetching} onClick={() => void users.refetch()}>
+                    {users.isFetching ? "正在重试…" : "重试"}
+                  </LuxButton>
+                </div>
+              ) : items.length ? (
                 <>
                   <div className="lux-users-table-scroll">
                     <table className="lux-users-table" aria-label={view === "deleted" ? "已删除用户列表" : "用户列表"}>
@@ -291,7 +315,7 @@ export function AdminUsersPage() {
                                 type="checkbox"
                                 aria-label={allCurrentPageSelected ? "取消本页全选" : "全选本页"}
                                 checked={allCurrentPageSelected}
-                                disabled={!items.length || actionsDisabled}
+                                disabled={!selectableItems.length || actionsDisabled}
                                 onChange={toggleCurrentPageSelection}
                               />
                             </th>
@@ -338,7 +362,8 @@ export function AdminUsersPage() {
                             user={user}
                             sortBy={sortBy}
                             graceDays={deletionGraceDays}
-                            selected={selectedUserIds.includes(user.id)}
+                            selected={!isCurrentUser(user) && selectedUserIds.includes(user.id)}
+                            isCurrentUser={isCurrentUser(user)}
                             disabled={actionsDisabled}
                             menuOpen={openMenuId === user.id}
                             onSelect={(selected) => toggleUserSelection(user.id, selected)}
@@ -382,9 +407,10 @@ export function AdminUsersPage() {
                         <div className="lux-users-card-item-head">
                           <input
                             type="checkbox"
-                            aria-label={`选择${user.displayName || user.usernameNormalized}`}
-                            checked={selectedUserIds.includes(user.id)}
-                            disabled={actionsDisabled}
+                            aria-label={isCurrentUser(user) ? `当前登录账号${user.displayName || user.usernameNormalized}不可批量选择` : `选择${user.displayName || user.usernameNormalized}`}
+                            title={isCurrentUser(user) ? "当前登录账号不可参与批量操作" : undefined}
+                            checked={!isCurrentUser(user) && selectedUserIds.includes(user.id)}
+                            disabled={actionsDisabled || isCurrentUser(user)}
                             onChange={(event) => toggleUserSelection(user.id, event.target.checked)}
                           />
                           <Link className="lux-users-avatar" to={`/admin/users/${encodeURIComponent(user.id)}`} tabIndex={-1} aria-hidden="true">{avatarInitial(user)}</Link>
@@ -392,10 +418,11 @@ export function AdminUsersPage() {
                             <Link className="lux-users-account-name" to={`/admin/users/${encodeURIComponent(user.id)}`}>{user.displayName || user.usernameNormalized}</Link>
                             <span className="lux-users-account-meta"><Link className="lux-users-account-username" to={`/admin/users/${encodeURIComponent(user.id)}`} tabIndex={-1} aria-hidden="true">@{user.usernameNormalized}</Link></span>
                           </div>
-                          <UserStatusBadge user={user} />
+                          <UserStatusBadge user={user} isCurrentUser={isCurrentUser(user)} />
                           <UserMenu
                             user={user}
                             graceDays={deletionGraceDays}
+                            isCurrentUser={isCurrentUser(user)}
                             open={openMenuId === user.id}
                             disabled={actionsDisabled}
                             onToggle={() => setOpenMenuId((current) => current === user.id ? null : user.id)}
@@ -457,8 +484,8 @@ export function AdminUsersPage() {
                 batchStatusError={batchStatusError}
                 onChangeBatchPresetId={setBatchPresetId}
                 onConfirmBatchStatus={confirmBatchUserStatus}
-                onOpenCopyPreference={() => setCopyDialogOpen(true)}
-                onOpenCopyPermission={() => setPermissionCopyDialogOpen(true)}
+                onOpenCopyPreference={() => setCopyTargets(selectedOnCurrentPage)}
+                onOpenCopyPermission={() => setPermissionCopyTargets(selectedOnCurrentPage)}
                 onConfirmBatchPreset={confirmBatchPreset}
                 onClearSelection={() => setSelectedUserIds([])}
               />
@@ -477,16 +504,16 @@ export function AdminUsersPage() {
           onSubmit={submit}
         />
       ) : null}
-      {copyDialogOpen ? <AdminUserPreferenceCopyDialog
-        targets={selectedOnCurrentPage.map((user) => ({ id: user.id, name: user.displayName || user.usernameNormalized }))}
-        onClose={() => setCopyDialogOpen(false)}
+      {copyTargets ? <AdminUserPreferenceCopyDialog
+        targets={copyTargets.map((user) => ({ id: user.id, name: user.displayName || user.usernameNormalized }))}
+        onClose={() => setCopyTargets(null)}
         onApplied={() => {
           setSelectedUserIds([]);
           void invalidateUsers();
         }}
       /> : null}
-      {permissionCopyDialogOpen ? <AdminUserPermissionCopyDialog
-        targets={selectedOnCurrentPage.map((user) => ({ id: user.id, name: user.displayName || user.usernameNormalized }))}
+      {permissionCopyTargets ? <AdminUserPermissionCopyDialog
+        targets={permissionCopyTargets.map((user) => ({ id: user.id, name: user.displayName || user.usernameNormalized }))}
         onClose={closePermissionCopyDialog}
         onApplied={() => {
           setSelectedUserIds([]);
@@ -495,8 +522,4 @@ export function AdminUsersPage() {
       /> : null}
     </div>
   );
-}
-
-function AdminUserState({ label, error = false }: { label: string; error?: boolean }) {
-  return <section className="lux-admin-page-state" role={error ? "alert" : "status"}><h1>{error ? "用户数据加载失败" : "正在加载用户"}</h1><p>{label}</p></section>;
 }

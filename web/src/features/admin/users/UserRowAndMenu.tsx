@@ -5,11 +5,12 @@ import type { AdminUser, AdminUserSortBy } from "../../../lib/api/types";
 import { LuxIconButton, luxButtonClass } from "../../../components/ui";
 import { formatRelativeTime } from "./format";
 
-export function ActiveUserRow({ user, sortBy = "lastActivityAt", graceDays, selected, disabled, menuOpen, onSelect, onToggleMenu, onDisable, onEnable, onDelete, onCopyPermission, onCopyPreference }: {
+export function ActiveUserRow({ user, sortBy = "lastActivityAt", graceDays, selected, isCurrentUser = false, disabled, menuOpen, onSelect, onToggleMenu, onDisable, onEnable, onDelete, onCopyPermission, onCopyPreference }: {
   user: AdminUser;
   sortBy?: AdminUserSortBy;
   graceDays?: number;
   selected: boolean;
+  isCurrentUser?: boolean;
   disabled: boolean;
   menuOpen: boolean;
   onSelect: (selected: boolean) => void;
@@ -30,8 +31,14 @@ export function ActiveUserRow({ user, sortBy = "lastActivityAt", graceDays, sele
   return (
     <tr className={`lux-users-row${selected ? " is-selected" : ""}${user.isDisabled ? " is-disabled" : ""}`}>
       <td className="lux-users-col-check">
-        <label className="lux-admin-user-select">
-          <input type="checkbox" aria-label={`选择${displayName}`} checked={selected} disabled={disabled} onChange={(event) => onSelect(event.target.checked)} />
+        <label className="lux-admin-user-select" title={isCurrentUser ? "当前登录账号不可参与批量操作" : undefined}>
+          <input
+            type="checkbox"
+            aria-label={isCurrentUser ? `当前登录账号${displayName}不可批量选择` : `选择${displayName}`}
+            checked={selected}
+            disabled={disabled || isCurrentUser}
+            onChange={(event) => onSelect(event.target.checked)}
+          />
           <span className="lux-visually-hidden">选择账户参与当前页批量操作</span>
         </label>
       </td>
@@ -48,12 +55,13 @@ export function ActiveUserRow({ user, sortBy = "lastActivityAt", graceDays, sele
         <div className="lux-users-tags">{accessTags(user)}</div>
       </td>
       <td><RelativeTime value={timestamp} /></td>
-      <td><UserStatusBadge user={user} /></td>
+      <td><UserStatusBadge user={user} isCurrentUser={isCurrentUser} /></td>
       <td className="lux-users-col-actions">
         <Link className={luxButtonClass({ tone: "secondary", size: "compact" })} to={`/admin/users/${encodeURIComponent(user.id)}`}>管理</Link>
         <UserMenu
           user={user}
           graceDays={graceDays}
+          isCurrentUser={isCurrentUser}
           open={menuOpen}
           disabled={disabled}
           onToggle={onToggleMenu}
@@ -68,9 +76,10 @@ export function ActiveUserRow({ user, sortBy = "lastActivityAt", graceDays, sele
   );
 }
 
-export function UserMenu({ user, graceDays, open, disabled, onToggle, onDisable, onEnable, onDelete, onCopyPermission, onCopyPreference }: {
+export function UserMenu({ user, graceDays, isCurrentUser = false, open, disabled, onToggle, onDisable, onEnable, onDelete, onCopyPermission, onCopyPreference }: {
   user: AdminUser;
   graceDays?: number;
+  isCurrentUser?: boolean;
   open: boolean;
   disabled: boolean;
   onToggle: () => void;
@@ -130,21 +139,41 @@ export function UserMenu({ user, graceDays, open, disabled, onToggle, onDisable,
           {user.isDisabled ? (
             <button role="menuitem" type="button" aria-label={`启用${displayName}账户`} onClick={onEnable}><UserCheck size={14} aria-hidden="true" />启用用户</button>
           ) : (
-            <button role="menuitem" type="button" aria-label={`禁用${displayName}账户`} onClick={onDisable}><Ban size={14} aria-hidden="true" />禁用用户</button>
+            <button
+              role="menuitem"
+              type="button"
+              aria-label={`禁用${displayName}账户`}
+              disabled={isCurrentUser}
+              title={isCurrentUser ? "不能禁用当前登录的管理员账号" : undefined}
+              onClick={onDisable}
+            >
+              <Ban size={14} aria-hidden="true" />禁用用户
+            </button>
           )}
-          <button role="menuitem" className="is-danger" type="button" aria-label={`删除${displayName}账户`} title={graceDays === undefined ? "按当前服务端设置移入回收站" : `移入回收站，保留 ${graceDays} 天`} onClick={onDelete}><Trash2 size={14} aria-hidden="true" />移入回收站</button>
+          <button
+            role="menuitem"
+            className="is-danger"
+            type="button"
+            aria-label={`删除${displayName}账户`}
+            disabled={isCurrentUser}
+            title={isCurrentUser ? "不能将当前登录的管理员账号移入回收站" : graceDays === undefined ? "按当前服务端设置移入回收站" : `移入回收站，保留 ${graceDays} 天`}
+            onClick={onDelete}
+          >
+            <Trash2 size={14} aria-hidden="true" />移入回收站
+          </button>
         </div>
       ) : null}
     </div>
   );
 }
 
-export function UserStatusBadge({ user }: { user: AdminUser }) {
+export function UserStatusBadge({ user, isCurrentUser = false }: { user: AdminUser; isCurrentUser?: boolean }) {
   return (
     <span className="lux-users-status">
       {user.isDisabled
         ? <span className="lux-user-badge is-warn">已禁用</span>
         : <span className="lux-user-badge is-ok">正常</span>}
+      {isCurrentUser ? <span className="lux-user-badge">当前账号</span> : null}
       {(user.currentPlaybackCount ?? 0) > 0 ? <span className="lux-user-badge">播放中 {user.currentPlaybackCount}</span> : null}
     </span>
   );

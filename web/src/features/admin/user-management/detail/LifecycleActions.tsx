@@ -7,11 +7,14 @@ import type { AdminUser } from "../../../../lib/api/types";
 import { LuxButton, LuxSwitch, useLuxConfirm } from "../../../../components/ui";
 import { DetailDisclosure } from "../../users/DetailDisclosure";
 import { formatTimestamp } from "../../users/format";
+import { useCurrentUserId } from "../../users/useCurrentUserId";
 
 export function AdminUserLifecycleActions({ user }: { user: AdminUser }) {
   const confirm = useLuxConfirm();
   const navigate = useNavigate();
   const queryClient = useQueryClient();
+  const currentUserId = useCurrentUserId();
+  const isCurrentUser = Boolean(currentUserId && currentUserId === user.id);
   const [error, setError] = useState("");
   const settings = useQuery({ queryKey: queryKeys.adminSettings, queryFn: () => api.adminSettings() });
   const graceDays = settings.data?.userDeletionGraceDays;
@@ -37,9 +40,12 @@ export function AdminUserLifecycleActions({ user }: { user: AdminUser }) {
   const purge = useMutation({
     mutationFn: () => api.purgeAdminUser(user.id),
     onSuccess: () => {
+      navigate("/admin/users?view=deleted");
+      void queryClient.cancelQueries({ queryKey: queryKeys.adminUser(user.id) });
+      queryClient.removeQueries({ queryKey: queryKeys.adminUser(user.id) });
+      queryClient.removeQueries({ queryKey: queryKeys.adminUserAccess(user.id) });
       void queryClient.invalidateQueries({ queryKey: queryKeys.adminUsers });
       void queryClient.invalidateQueries({ queryKey: queryKeys.adminDashboard });
-      navigate("/admin/users?view=deleted");
     },
     onError: (cause) => setError(cause.message),
   });
@@ -48,6 +54,10 @@ export function AdminUserLifecycleActions({ user }: { user: AdminUser }) {
   const displayName = user.displayName || user.usernameNormalized;
 
   async function confirmDisable() {
+    if (isCurrentUser) {
+      setError("不能禁用当前登录的管理员账号。");
+      return;
+    }
     if (pending || !(await confirm(`禁用“${displayName}”后会撤销登录凭证并停止播放，账号资料仍会保留。确定继续吗？`))) return;
     setError("");
     disable.mutate();
@@ -60,6 +70,10 @@ export function AdminUserLifecycleActions({ user }: { user: AdminUser }) {
   }
 
   async function confirmDelete() {
+    if (isCurrentUser) {
+      setError("不能将当前登录的管理员账号移入回收站。");
+      return;
+    }
     const retention = graceDays === undefined ? "按服务器当前配置的期限保留" : `保留 ${graceDays} 天`;
     if (pending || !(await confirm(`将“${displayName}”移入回收站会撤销凭证并停止播放，账号会${retention}，可在期限内恢复。确定继续吗？`))) return;
     setError("");
@@ -67,6 +81,10 @@ export function AdminUserLifecycleActions({ user }: { user: AdminUser }) {
   }
 
   async function confirmPurge() {
+    if (isCurrentUser) {
+      setError("不能彻底删除当前登录的管理员账号。");
+      return;
+    }
     if (pending || !(await confirm(`彻底删除“${displayName}”将永久删除账号、头像、权限设置、偏好、播放记录和设备关联，媒体文件不受影响，且无法恢复。确定继续吗？`))) return;
     setError("");
     purge.mutate();
@@ -74,6 +92,10 @@ export function AdminUserLifecycleActions({ user }: { user: AdminUser }) {
 
   async function confirmManageServer(next: boolean) {
     if (pending || user.deletedAt != null) return;
+    if (isCurrentUser && !next) {
+      setError("不能取消当前登录管理员自身的管理权限。");
+      return;
+    }
     const prompt = next
       ? `将“${displayName}”设为服务器管理员？该用户可以管理媒体库、插件、服务器设置与其他用户。`
       : `取消“${displayName}”的服务器管理员权限？该用户将不能再管理服务器。`;
@@ -100,17 +122,20 @@ export function AdminUserLifecycleActions({ user }: { user: AdminUser }) {
         hint="禁用、移入回收站、恢复与彻底删除只在需要时展开。"
       >
         {user.deletedAt == null ? (
-          <LuxSwitch className="lux-admin-toggle" style={{ marginBottom: 14 }} checked={user.canManageServer} disabled={pending} onChange={(event) => confirmManageServer(event.target.checked)} label="服务器管理员" />
+          <LuxSwitch className="lux-admin-toggle" style={{ marginBottom: 14 }} checked={user.canManageServer} disabled={pending || (isCurrentUser && user.canManageServer)} onChange={(event) => confirmManageServer(event.target.checked)} label="服务器管理员" />
+        ) : null}
+        {isCurrentUser ? (
+          <p className="lux-admin-muted" style={{ marginBottom: 12 }}>当前登录的管理员账号不可在此自行降权、禁用或移入回收站。</p>
         ) : null}
         <div className="lux-admin-user-profile-actions">
           {user.deletedAt != null ? <>
             <LuxButton tone="secondary" type="button" onClick={() => restore.mutate()} disabled={pending}>{restore.isPending ? "恢复中…" : "恢复账号"}</LuxButton>
-            <LuxButton tone="secondary" className="lux-admin-purge-user" type="button" onClick={confirmPurge} disabled={pending}>{purge.isPending ? "删除中…" : "彻底删除"}</LuxButton>
+            <LuxButton tone="secondary" className="lux-admin-purge-user" type="button" onClick={confirmPurge} disabled={pending || isCurrentUser}>{purge.isPending ? "删除中…" : "彻底删除"}</LuxButton>
           </> : <>
             {user.isDisabled
               ? <LuxButton tone="secondary" type="button" onClick={confirmEnable} disabled={pending}>{enable.isPending ? "启用中…" : "启用账号"}</LuxButton>
-              : <LuxButton tone="secondary" type="button" onClick={confirmDisable} disabled={pending}>{disable.isPending ? "禁用中…" : "禁用账号"}</LuxButton>}
-            <LuxButton tone="secondary" className="lux-admin-purge-user" type="button" onClick={confirmDelete} disabled={pending}>{remove.isPending ? "移入回收站…" : "移入回收站"}</LuxButton>
+              : <LuxButton tone="secondary" type="button" onClick={confirmDisable} disabled={pending || isCurrentUser}>{disable.isPending ? "禁用中…" : "禁用账号"}</LuxButton>}
+            <LuxButton tone="secondary" className="lux-admin-purge-user" type="button" onClick={confirmDelete} disabled={pending || isCurrentUser}>{remove.isPending ? "移入回收站…" : "移入回收站"}</LuxButton>
           </>}
           {error ? <span role="alert">操作失败：{error}</span> : null}
         </div>

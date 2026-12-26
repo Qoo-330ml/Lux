@@ -8,7 +8,7 @@ import type { AdminUser, AdminUserLibraryAccessMode } from "../../../../lib/api/
  * 「权限 · 媒体库访问范围」表单状态：草稿、脏值判断、保存与勾选顺序维护。
  * 已停用的媒体库不计入保存结果，但保留在草稿里以便提示。
  */
-export function useLibraryAccessForm(user: AdminUser) {
+export function useLibraryAccessForm(user: AdminUser, resetToken = 0) {
   const queryClient = useQueryClient();
   const queryKey = queryKeys.adminUserAccess(user.id);
   const accessQuery = useQuery({
@@ -38,13 +38,14 @@ export function useLibraryAccessForm(user: AdminUser) {
     ? "NONE"
     : draftMode;
   const saveLibraryIds = saveMode === "SELECTED" ? enabledDraftIds : [];
-  const savedLibraryIds = storedMode === "SELECTED"
-    ? storedLibraryIds.filter((id) => enabledLibraryIds.has(id))
-    : [];
-  const hasChanges = storedMode != null && (
-    saveMode !== storedMode
-    || saveLibraryIds.length !== savedLibraryIds.length
-    || saveLibraryIds.some((id, index) => id !== savedLibraryIds[index])
+  const storedSelectedIds = storedMode === "SELECTED" ? storedLibraryIds : [];
+  const storedSelectedSet = new Set(storedSelectedIds);
+  const saveLibrarySet = new Set(saveLibraryIds);
+  const selectedIdsChanged = saveLibrarySet.size !== storedSelectedSet.size
+    || [...saveLibrarySet].some((id) => !storedSelectedSet.has(id))
+    || saveLibraryIds.length !== storedSelectedIds.length;
+  const hasChanges = storedMode != null && librariesQuery.data != null && (
+    saveMode !== storedMode || selectedIdsChanged
   );
   const update = useMutation({
     mutationFn: () => api.updateAdminUserLibraryAccess(user.id, {
@@ -67,7 +68,7 @@ export function useLibraryAccessForm(user: AdminUser) {
     if (!accessQuery.data) return;
     setModeDraft(accessQuery.data.libraryAccessMode);
     setLibraryDraft(accessQuery.data.libraryIds);
-  }, [accessQuery.data, user.id]);
+  }, [accessQuery.data, user.id, resetToken]);
 
   function toggleLibrary(libraryId: string, checked: boolean) {
     setLibraryDraft((current) => {

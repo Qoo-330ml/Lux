@@ -1,6 +1,7 @@
 import "../../user-management.css";
 import { ArrowLeft } from "lucide-react";
 import { useQuery } from "@tanstack/react-query";
+import { useState } from "react";
 import { Link, useParams, useSearchParams } from "react-router-dom";
 import { api } from "../../../../lib/api/client";
 import { queryKeys } from "../../../../lib/api/query-keys";
@@ -41,6 +42,7 @@ const detailSectionAliases: Record<string, DetailSectionId> = {
 export function AdminUserDetailPage() {
   const { userId = "" } = useParams();
   const [searchParams, setSearchParams] = useSearchParams();
+  const [presetRevision, setPresetRevision] = useState(0);
   const requestedSection = searchParams.get("section") ?? "overview";
   const sectionId: DetailSectionId = detailSectionAliases[requestedSection] ?? "overview";
   const userQuery = useQuery({
@@ -105,8 +107,13 @@ export function AdminUserDetailPage() {
           </>
         ) : sectionId === "access" ? (
           <>
-            <AdminUserPermissionsSection key={`permissions-${user.id}`} user={user} />
-            <AdminUserPlaybackPolicySection key={`playback-${user.id}`} user={user} />
+            <AdminUserPermissionsSection
+              key={`permissions-${user.id}`}
+              user={user}
+              presetRevision={presetRevision}
+              onPresetApplied={() => setPresetRevision((current) => current + 1)}
+            />
+            <AdminUserPlaybackPolicySection key={`playback-${user.id}`} user={user} resetToken={presetRevision} />
             <AdminUserContentRestrictionSection key={`content-${user.id}`} user={user} />
           </>
         ) : sectionId === "devices" ? (

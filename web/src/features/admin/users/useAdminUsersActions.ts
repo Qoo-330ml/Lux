@@ -25,6 +25,7 @@ type UseAdminUsersActionsOptions = {
   presets: readonly AdminUserPermissionPreset[];
   deletionGraceDays?: number;
   anyCopyDialogOpen: boolean;
+  currentUserId?: string;
 };
 
 export function useAdminUsersActions({
@@ -45,6 +46,7 @@ export function useAdminUsersActions({
   presets,
   deletionGraceDays,
   anyCopyDialogOpen,
+  currentUserId,
 }: UseAdminUsersActionsOptions) {
   const confirm = useLuxConfirm();
   const queryClient = useQueryClient();
@@ -52,6 +54,7 @@ export function useAdminUsersActions({
   const invalidateUsers = () => Promise.all([
     queryClient.invalidateQueries({ queryKey: queryKeys.adminUsers }),
     queryClient.invalidateQueries({ queryKey: queryKeys.adminUserRoot }),
+    queryClient.invalidateQueries({ queryKey: queryKeys.adminUserAccessRoot }),
   ]);
 
   const create = useMutation({
@@ -68,7 +71,11 @@ export function useAdminUsersActions({
 
   const disableUser = useMutation({
     mutationFn: (userId: string) => api.disableAdminUser(userId),
-    onSuccess: () => { setOpenMenuId(null); void invalidateUsers(); },
+    onSuccess: (_result, userId) => {
+      setOpenMenuId(null);
+      setSelectedUserIds((current) => current.filter((id) => id !== userId));
+      void invalidateUsers();
+    },
     onError: (error) => setActionError(`禁用失败：${error.message}`),
   });
 
@@ -80,7 +87,11 @@ export function useAdminUsersActions({
 
   const deleteUser = useMutation({
     mutationFn: (userId: string) => api.deleteAdminUser(userId),
-    onSuccess: () => { setOpenMenuId(null); void invalidateUsers(); },
+    onSuccess: (_result, userId) => {
+      setOpenMenuId(null);
+      setSelectedUserIds((current) => current.filter((id) => id !== userId));
+      void invalidateUsers();
+    },
     onError: (error) => setActionError(`删除失败：${error.message}`),
   });
 
@@ -92,7 +103,13 @@ export function useAdminUsersActions({
 
   const purgeUser = useMutation({
     mutationFn: (userId: string) => api.purgeAdminUser(userId),
-    onSuccess: () => { setOpenMenuId(null); void invalidateUsers(); },
+    onSuccess: (_result, userId) => {
+      setOpenMenuId(null);
+      setSelectedUserIds((current) => current.filter((id) => id !== userId));
+      queryClient.removeQueries({ queryKey: queryKeys.adminUser(userId) });
+      queryClient.removeQueries({ queryKey: queryKeys.adminUserAccess(userId) });
+      void invalidateUsers();
+    },
     onError: (error) => setActionError(`彻底删除失败：${error.message}`),
   });
 
@@ -136,7 +153,7 @@ export function useAdminUsersActions({
 
   async function confirmBatchPreset() {
     const preset = presets.find((candidate) => candidate.id === batchPresetId);
-    const targets = selectedOnCurrentPage;
+    const targets = selectedOnCurrentPage.filter((user) => !currentUserId || user.id !== currentUserId);
     if (!preset || targets.length === 0 || applyBatchPreset.isPending || anyCopyDialogOpen) return;
     const names = targets.map((user) => user.displayName || user.usernameNormalized).join("、");
     if (!(await confirm(`仅对当前页已选的 ${targets.length} 个用户应用角色预设“${preset.name}”吗？\n${names}`))) return;
@@ -153,7 +170,7 @@ export function useAdminUsersActions({
   }
 
   async function confirmBatchUserStatus(isDisabled: boolean) {
-    const targets = selectedOnCurrentPage;
+    const targets = selectedOnCurrentPage.filter((user) => !currentUserId || user.id !== currentUserId);
     if (targets.length === 0 || batchActionPending || anyCopyDialogOpen) return;
     const names = targets.map((user) => user.displayName || user.usernameNormalized).join("、");
     const action = isDisabled ? "禁用" : "启用";
@@ -175,6 +192,10 @@ export function useAdminUsersActions({
   async function confirmDisable(user: AdminUser) {
     const displayName = user.displayName || user.usernameNormalized;
     if (actionsDisabled || user.isDisabled) return;
+    if (currentUserId && user.id === currentUserId) {
+      setActionError("不能禁用当前登录的管理员账号。");
+      return;
+    }
     if (!(await confirm(`确定要禁用账户“${displayName}”吗？账户数据会保留，但用户将无法登录。`))) return;
     setActionError("");
     disableUser.mutate(user.id);
@@ -192,6 +213,10 @@ export function useAdminUsersActions({
     const displayName = user.displayName || user.usernameNormalized;
     const retention = deletionGraceDays === undefined ? "按服务器当前配置的期限保留" : `保留 ${deletionGraceDays} 天`;
     if (actionsDisabled) return;
+    if (currentUserId && user.id === currentUserId) {
+      setActionError("不能将当前登录的管理员账号移入回收站。");
+      return;
+    }
     if (!(await confirm(`确定将账户“${displayName}”移入回收站吗？账号会${retention}，你可以在期限内恢复。`))) return;
     setActionError("");
     deleteUser.mutate(user.id);
@@ -200,6 +225,10 @@ export function useAdminUsersActions({
   async function confirmPurge(user: AdminUser) {
     const displayName = user.displayName || user.usernameNormalized;
     if (actionsDisabled) return;
+    if (currentUserId && user.id === currentUserId) {
+      setActionError("不能彻底删除当前登录的管理员账号。");
+      return;
+    }
     if (!(await confirm(`彻底删除“${displayName}”将永久移除账号、头像、权限设置、偏好、播放记录和设备关联，无法恢复。媒体文件不会删除。确定继续吗？`))) return;
     setActionError("");
     purgeUser.mutate(user.id);
