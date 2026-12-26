@@ -1,5 +1,8 @@
 import type { QueryClient } from "@tanstack/react-query";
 import { queryKeys } from "./query-keys";
+import { csrfCookie, writeClientCookie, writeStoredCsrfToken } from "./transport";
+
+export const SESSION_LOGOUT_STORAGE_KEY = "lux_session_logout_at";
 
 /**
  * Query roots that outlive a session.
@@ -38,12 +41,39 @@ export function clearUserCaches(queryClient: QueryClient) {
   });
 }
 
+export function clearLocalAuthTokens() {
+  writeStoredCsrfToken(null);
+  writeClientCookie(csrfCookie, "", 0);
+}
+
+export function broadcastSessionLogout() {
+  if (typeof window === "undefined") return;
+  try {
+    window.localStorage.setItem(SESSION_LOGOUT_STORAGE_KEY, `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`);
+  } catch {
+    // Restricted storage policies should not prevent local logout.
+  }
+}
+
+export function subscribeCrossTabLogout(onLogout: () => void): () => void {
+  if (typeof window === "undefined") return () => {};
+  const handleStorage = (event: StorageEvent) => {
+    if (event.key !== SESSION_LOGOUT_STORAGE_KEY || !event.newValue) return;
+    onLogout();
+  };
+  window.addEventListener("storage", handleStorage);
+  return () => window.removeEventListener("storage", handleStorage);
+}
+
 /**
  * The full sign-out: drop the account's caches, then invalidate `me` so its observer re-reads the
  * session, gets `401` and hands the UI to the login page. Shared by the explicit logout and the
  * realtime "session revoked" path.
  */
-export function clearSessionCaches(queryClient: QueryClient) {
+export function clearSessionCaches(queryClient: QueryClient, options: { broadcast?: boolean } = {}) {
   clearUserCaches(queryClient);
+  if (options.broadcast !== false) {
+    broadcastSessionLogout();
+  }
   void queryClient.invalidateQueries({ queryKey: queryKeys.me });
 }

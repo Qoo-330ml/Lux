@@ -3,9 +3,11 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { StrictMode, act } from "react";
 import { createRoot, type Root } from "react-dom/client";
-import { BrowserRouter } from "react-router-dom";
+import { BrowserRouter, MemoryRouter } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { App } from "../src/app/App";
+import { RegisterPage } from "../src/features/auth/RegisterPage";
+import { resolvePublicSitePaths } from "../src/features/auth/public-site-path";
 import { ApiError, api } from "../src/lib/api/client";
 
 globalThis.IS_REACT_ACT_ENVIRONMENT = true;
@@ -152,5 +154,44 @@ describe("public user registration", () => {
     expect(container.innerHTML).not.toContain("private account detail");
     expect(container.querySelector("form")).not.toBeNull();
     expect(container.querySelector<HTMLInputElement>("#registration-password")?.value).toBe("");
+  });
+
+  it("sanitizes protocol-relative and traversal site paths to same-origin root links", async () => {
+    const pattern = /\/register(?:\/verify-email)?$/;
+    expect(resolvePublicSitePaths("/proxy/lux/register/", pattern)).toEqual({
+      sitePath: "/proxy/lux",
+      loginPath: "/proxy/lux/",
+      registerPath: "/proxy/lux/register",
+    });
+    for (const unsafePath of [
+      "//evil.com/register",
+      "//evil.com/register/verify-email",
+      "///register",
+      "/proxy/..//register",
+      "/proxy\\evil/register",
+    ]) {
+      expect(resolvePublicSitePaths(unsafePath, pattern)).toEqual({
+        sitePath: "",
+        loginPath: "/",
+        registerPath: "/register",
+      });
+    }
+
+    await act(async () => {
+      root.render(
+        <StrictMode>
+          <QueryClientProvider client={queryClient}>
+            <MemoryRouter initialEntries={[{ pathname: "//evil.com/register/verify-email", hash: `#token=${token}` }]}>
+              <RegisterPage />
+            </MemoryRouter>
+          </QueryClientProvider>
+        </StrictMode>,
+      );
+    });
+    await act(async () => new Promise((resolve) => setTimeout(resolve, 0)));
+
+    expect(api.verifyPublicUserRegistrationEmail).toHaveBeenCalledWith({ token }, "");
+    const loginLink = container.querySelector<HTMLAnchorElement>("a");
+    expect(loginLink?.getAttribute("href")).toBe("/");
   });
 });

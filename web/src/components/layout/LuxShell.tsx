@@ -34,6 +34,11 @@ import {
   saveAccountSettings,
   type LuxTheme,
 } from "../../features/account/account-settings";
+import {
+  advanceKnownAccountPreferencesVersion,
+  enqueueAccountPreferencesWrite,
+  getKnownAccountPreferencesVersion,
+} from "../../features/account/preferences-coordinator";
 import { ScanActivityPopover } from "../../features/activity/ScanActivityPopover";
 import { useUserEvents } from "../../features/activity/useUserEvents";
 import { prefetchLibraryPage } from "../../features/library/prefetchLibrary";
@@ -63,7 +68,7 @@ export function LuxShell({ user, serverName }: LuxShellProps) {
   const queryClient = useQueryClient();
   const searchInputRef = useRef<HTMLInputElement>(null);
   const pendingSearchFocusRef = useRef(false);
-  const themeSyncQueueRef = useRef<Promise<void>>(Promise.resolve());
+  const themeToggleSeqRef = useRef(0);
 
   const preload = (to: string) => {
     preloadShellRoute(to);
@@ -275,6 +280,7 @@ export function LuxShell({ user, serverName }: LuxShellProps) {
   };
 
   const handleToggleTheme = () => {
+    const seq = ++themeToggleSeqRef.current;
     const nextTheme: LuxTheme = theme === "light" ? "dark" : "light";
     const current = readAccountSettings(user.id);
     const updated = { ...current, theme: nextTheme };
@@ -286,25 +292,27 @@ export function LuxShell({ user, serverName }: LuxShellProps) {
       return;
     }
 
-    themeSyncQueueRef.current = themeSyncQueueRef.current
-      .catch(() => undefined)
-      .then(async () => {
-        const prefKey = queryKeys.accountPreferences(user.id);
-        const cached = queryClient.getQueryData<AccountPreferences>(prefKey);
-        const base = cached ?? await api.accountPreferences();
-        const saved = await api.updateAccountPreferences({
-          expectedVersion: base.version,
-          theme: nextTheme,
-          accentColor: base.accentColor,
-          showMediaLibraries: base.showMediaLibraries,
-          showContinueWatching: base.showContinueWatching,
-          audioLanguage: base.audioLanguage,
-          subtitleLanguage: base.subtitleLanguage,
-          autoPlayNextEpisode: base.autoPlayNextEpisode,
-          libraryOrder: base.libraryOrder,
-          playedPercent: base.playedPercent,
-        });
-        queryClient.setQueryData(prefKey, saved);
+    void enqueueAccountPreferencesWrite(queryClient, user.id, async () => {
+      const prefKey = queryKeys.accountPreferences(user.id);
+      const cached = queryClient.getQueryData<AccountPreferences>(prefKey);
+      const base = cached ?? await api.accountPreferences();
+      const knownVersion = getKnownAccountPreferencesVersion(queryClient, user.id);
+      const expectedVersion = knownVersion !== null ? Math.max(knownVersion, base.version) : base.version;
+      const saved = await api.updateAccountPreferences({
+        expectedVersion,
+        theme: nextTheme,
+        accentColor: base.accentColor,
+        showMediaLibraries: base.showMediaLibraries,
+        showContinueWatching: base.showContinueWatching,
+        audioLanguage: base.audioLanguage,
+        subtitleLanguage: base.subtitleLanguage,
+        autoPlayNextEpisode: base.autoPlayNextEpisode,
+        libraryOrder: base.libraryOrder,
+        playedPercent: base.playedPercent,
+      });
+      advanceKnownAccountPreferencesVersion(queryClient, user.id, saved.version);
+      queryClient.setQueryData(prefKey, saved);
+      if (themeToggleSeqRef.current === seq) {
         saveAccountSettings(
           {
             ...readAccountSettings(user.id),
@@ -313,10 +321,10 @@ export function LuxShell({ user, serverName }: LuxShellProps) {
           },
           user.id,
         );
-      })
-      .catch(() => {
-        // Keep the local theme applied if offline or version-conflicted.
-      });
+      }
+    }).catch(() => {
+      // Keep the local theme applied if offline or version-conflicted.
+    });
   };
 
   const collapsedTitle = useMemo(

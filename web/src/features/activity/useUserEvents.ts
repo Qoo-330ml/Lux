@@ -58,6 +58,7 @@ export function useUserEvents() {
       // 10s report is what the server-side per-user filtering exists to avoid.
       if (event.scope === "progress") {
         refreshQueries(queryKeys.homeContinueWatching);
+        refreshQueries(queryKeys.watchHistory);
         refreshQueries(event.itemId ? queryKeys.playback(event.itemId) : queryKeys.playbackRoot);
         return;
       }
@@ -77,7 +78,7 @@ export function useUserEvents() {
         itemId ? queryKeys.item(itemId) : queryKeys.itemRoot,
         itemId ? queryKeys.itemImages(itemId) : queryKeys.itemImagesRoot,
         itemId ? queryKeys.playback(itemId) : queryKeys.playbackRoot,
-        queryKeys.childrenRoot, queryKeys.favorites, queryKeys.collectionRoot, queryKeys.personRoot,
+        queryKeys.childrenRoot, queryKeys.favorites, queryKeys.watchHistory, queryKeys.collectionRoot, queryKeys.personRoot,
       ];
       for (const key of keys) refreshQueries(key);
     };

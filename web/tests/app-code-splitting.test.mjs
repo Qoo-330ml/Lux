@@ -31,7 +31,7 @@ test("production JavaScript and assets use content-hashed filenames", () => {
 
 test("failed lazy imports show a reload path instead of leaving a blank page", () => {
   assert.match(appSource, /class RouteErrorBoundary extends Component/);
-  assert.match(appSource, /<RouteErrorBoundary>\s*<Suspense/s);
+  assert.match(appSource, /<RouteErrorBoundary\b[^>]*>\s*<Suspense/s);
   assert.match(appSource, /页面加载失败/);
   assert.match(appSource, /window\.location\.reload\(\)/);
 });

@@ -817,4 +817,97 @@ describe("LoginPage session state", () => {
     });
     expect(container.textContent).not.toContain("A 的继续观看");
   });
+
+  it("keeps the authenticated shell mounted when a background setup or me refetch hits a transient 502", async () => {
+    const userA = { id: "user-a", usernameNormalized: "a", canManageServer: false };
+    let failTransient = false;
+
+    vi.spyOn(api, "setupStatus").mockImplementation(async () => {
+      if (failTransient) throw new ApiError("网关错误", { status: 502 });
+      return { initialized: true };
+    });
+    vi.spyOn(api, "me").mockImplementation(async () => {
+      if (failTransient) throw new ApiError("网关错误", { status: 502 });
+      return { user: userA, serverName: "客厅 Lux" };
+    });
+    vi.spyOn(api, "homeCarousel").mockResolvedValue({ recommended: [] });
+    vi.spyOn(api, "homeLibraries").mockResolvedValue({ libraries: [] });
+    vi.spyOn(api, "homeLibrariesLatest").mockResolvedValue({ libraries: [] });
+    vi.spyOn(api, "homeContinueWatching").mockResolvedValue({
+      items: [{
+        id: "resume-a",
+        title: "A 的继续观看",
+        itemType: "MOVIE",
+        runtimeTicks: 3_600_000_000,
+        userData: { positionTicks: 1_800_000_000 },
+      }],
+      total: 1,
+    });
+
+    container = document.createElement("div");
+    document.body.append(container);
+    root = createRoot(container);
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false, staleTime: 60_000, refetchOnWindowFocus: false } },
+    });
+
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <MemoryRouter initialEntries={["/"]}>
+            <App />
+          </MemoryRouter>
+        </QueryClientProvider>,
+      );
+    });
+    await act(async () => {
+      await vi.waitFor(() => expect(container.textContent).toContain("A 的继续观看"));
+    });
+
+    failTransient = true;
+    await act(async () => {
+      await queryClient.invalidateQueries({ queryKey: queryKeys.setup });
+      await queryClient.invalidateQueries({ queryKey: queryKeys.me });
+    });
+
+    expect(container.textContent).toContain("A 的继续观看");
+    expect(container.textContent).not.toContain("暂时无法连接服务器");
+  });
+
+  it("scopes ErrorScreen retry invalidation to setup and me queries only", async () => {
+    vi.spyOn(api, "setupStatus").mockRejectedValueOnce(new ApiError("服务启动中", { status: 503 }));
+    vi.spyOn(api, "me").mockRejectedValue(new ApiError("需要登录", { status: 401 }));
+
+    container = document.createElement("div");
+    document.body.append(container);
+    root = createRoot(container);
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    queryClient.setQueryData(["unrelated-cache-entry"], { keep: true });
+    const invalidateSpy = vi.spyOn(queryClient, "invalidateQueries");
+
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <MemoryRouter initialEntries={["/"]}>
+            <App />
+          </MemoryRouter>
+        </QueryClientProvider>,
+      );
+    });
+    await act(async () => {
+      await vi.waitFor(() => expect(container.textContent).toContain("暂时无法连接服务器"));
+    });
+
+    vi.mocked(api.setupStatus).mockImplementation(() => new Promise(() => undefined));
+    const retryButton = [...container.querySelectorAll<HTMLButtonElement>("button")]
+      .find((button) => button.textContent?.trim() === "重试");
+    expect(retryButton).toBeTruthy();
+
+    await act(async () => retryButton?.click());
+
+    expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: queryKeys.setup });
+    expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: queryKeys.me });
+    expect(invalidateSpy).not.toHaveBeenCalledWith();
+    expect(queryClient.getQueryState(["unrelated-cache-entry"])?.isInvalidated).toBe(false);
+  });
 });

@@ -3,6 +3,7 @@ import { useLocation, useNavigate } from "react-router-dom";
 import { LuxLogo } from "../../components/LuxLogo";
 import { ApiError, api } from "../../lib/api/client";
 import { LuxButton, LuxLinkButton, LuxTextField } from "../../components/ui";
+import { resolvePublicSitePaths } from "./public-site-path";
 
 function invitationErrorMessage(error: unknown): string {
   if (error instanceof ApiError) {
@@ -16,8 +17,10 @@ function invitationErrorMessage(error: unknown): string {
 export function AcceptInvitationPage() {
   const location = useLocation();
   const navigate = useNavigate();
-  const sitePath = location.pathname.replace(/\/register\/invitation\/*$/, "");
-  const loginPath = sitePath ? "/" + sitePath.replace(/^\/+/, "") + "/" : "/";
+  const { sitePath, loginPath } = resolvePublicSitePaths(
+    location.pathname,
+    /\/register\/invitation$/,
+  );
   const [token, setToken] = useState(() => {
     const tokens = new URLSearchParams(location.hash.slice(1)).getAll("token");
     return tokens.length === 1 && /^[A-Za-z0-9_-]{1,128}$/.test(tokens[0]) ? tokens[0] : "";

@@ -161,6 +161,56 @@ describe("SetupPage database restart", () => {
     expect(testDb).not.toHaveBeenCalled();
     expect(container.querySelector('[role="alert"]')?.textContent).toContain("端口");
   });
+
+  it("locks database backend and PostgreSQL inputs while a connection test is in flight", async () => {
+    vi.spyOn(api, "setupDatabaseStatus").mockResolvedValue({
+      configured: false,
+      currentBackend: "SQLITE",
+      restartRequired: false,
+    });
+    let resolveTest!: (value: { ok: boolean; backend: "POSTGRES" }) => void;
+    vi.spyOn(api, "testDatabase").mockImplementation(
+      () => new Promise((resolve) => {
+        resolveTest = resolve;
+      }),
+    );
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+
+    await act(async () => {
+      root.render(
+        <MemoryRouter>
+          <QueryClientProvider client={queryClient}>
+            <SetupPage />
+          </QueryClientProvider>
+        </MemoryRouter>,
+      );
+    });
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    });
+
+    const radios = [...container.querySelectorAll<HTMLInputElement>('input[type="radio"]')];
+    await act(async () => { radios[1]?.click(); });
+    const testButton = [...container.querySelectorAll<HTMLButtonElement>("button")]
+      .find((btn) => btn.textContent?.includes("测试连接"));
+    await act(async () => { testButton?.click(); });
+
+    expect(radios[0]?.disabled).toBe(true);
+    expect(radios[1]?.disabled).toBe(true);
+    expect(container.querySelector<HTMLInputElement>("#setup-pg-host")?.disabled).toBe(true);
+    expect(container.querySelector<HTMLInputElement>("#setup-pg-port")?.disabled).toBe(true);
+    expect(container.querySelector<HTMLButtonElement>("#setup-pg-ssl")?.disabled).toBe(true);
+    expect(testButton?.disabled).toBe(true);
+    expect(testButton?.textContent).toContain("正在测试");
+
+    await act(async () => {
+      resolveTest({ ok: true, backend: "POSTGRES" });
+    });
+    await vi.waitFor(() => {
+      expect(container.textContent).toContain("连接测试成功");
+      expect(radios[0]?.disabled).toBe(false);
+    });
+  });
 });
 
 function setInputValue(target: HTMLElement, selector: string, value: string) {

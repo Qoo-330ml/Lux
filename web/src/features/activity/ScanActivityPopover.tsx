@@ -36,7 +36,14 @@ export function ScanActivityPopover() {
   const activity = useQuery({
     queryKey: queryKeys.adminTaskActivity,
     queryFn: () => api.adminTaskActivity(),
-    refetchInterval: open ? 5_000 : false,
+    refetchInterval: open
+      ? 5_000
+      : (query) => {
+          const hasActiveJobs = (query.state.data?.activities ?? []).some((job) =>
+            isActiveActivityJob(job),
+          );
+          return hasActiveJobs ? 15_000 : 30_000;
+        },
     refetchIntervalInBackground: false,
   });
   const jobs = useMemo(() => {

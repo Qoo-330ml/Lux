@@ -28,7 +28,7 @@ import type {
   UserPlaybackSettings,
   UserPlaybackSettingsUpdate,
 } from "../types";
-import { LuxApiTransport, csrfCookie, publicAuthEndpointPath, writeClientCookie, writeStoredCsrfToken } from "../transport";
+import { ApiError, LuxApiTransport, csrfCookie, publicAuthEndpointPath, writeClientCookie, writeStoredCsrfToken } from "../transport";
 
 export class AuthApiClient extends LuxApiTransport {
   setupStatus(options: { signal?: AbortSignal } = {}) {
@@ -173,10 +173,17 @@ export class AuthApiClient extends LuxApiTransport {
   }
 
   logout() {
-    return this.request<void>("/api/v1/auth/logout", { method: "POST" }).then(() => {
-      writeStoredCsrfToken(null);
-      writeClientCookie(csrfCookie, "", 0);
-    });
+    return this.request<void>("/api/v1/auth/logout", { method: "POST" })
+      .catch((error: unknown) => {
+        if (error instanceof ApiError && error.status === 401) {
+          return;
+        }
+        throw error;
+      })
+      .then(() => {
+        writeStoredCsrfToken(null);
+        writeClientCookie(csrfCookie, "", 0);
+      });
   }
 
   me() {

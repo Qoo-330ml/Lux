@@ -15,6 +15,7 @@ type LuxSelectCommonProps = {
   menuClassName?: string;
   placeholder?: string;
   disabled?: boolean;
+  required?: boolean;
   title?: string;
   /** 表单字段名，仅作为 data-name 暴露给测试与埋点。 */
   name?: string;
@@ -43,6 +44,7 @@ export function LuxSelect(props: LuxSelectProps) {
     menuClassName,
     placeholder = "请选择",
     disabled = false,
+    required = false,
     title,
     name,
     "aria-label": ariaLabel,
@@ -50,6 +52,9 @@ export function LuxSelect(props: LuxSelectProps) {
   } = props;
   const multiple = props.multiple === true;
   const selectedValues = multiple ? props.value : [props.value];
+  const serializedValue = multiple ? selectedValues.join(",") : props.value;
+  const hasValue = multiple ? selectedValues.some((entry) => entry.length > 0) : props.value.length > 0;
+  const isMissingRequired = required && !disabled && !hasValue;
   const generatedId = useId();
   const triggerId = id ?? `lux-select-${generatedId}`;
   const listboxId = `${triggerId}-listbox`;
@@ -58,6 +63,7 @@ export function LuxSelect(props: LuxSelectProps) {
   const initialActiveIndex = selectedIndex >= 0 && !options[selectedIndex]?.disabled ? selectedIndex : firstEnabledIndex;
   const [open, setOpen] = useState(false);
   const [activeIndex, setActiveIndex] = useState(initialActiveIndex);
+  const [touchedInvalid, setTouchedInvalid] = useState(false);
   const [menuPosition, setMenuPosition] = useState<CSSProperties>();
   const triggerRef = useRef<HTMLButtonElement>(null);
   const menuRef = useRef<HTMLDivElement>(null);
@@ -124,6 +130,12 @@ export function LuxSelect(props: LuxSelectProps) {
       setOpen(false);
     }
   }, [disabled, open]);
+
+  useEffect(() => {
+    if (!isMissingRequired && touchedInvalid) {
+      setTouchedInvalid(false);
+    }
+  }, [isMissingRequired, touchedInvalid]);
 
   useEffect(() => {
     if (!open || !options[activeIndex]?.disabled) {
@@ -213,7 +225,7 @@ export function LuxSelect(props: LuxSelectProps) {
         return (
           <button
             className={active ? "lux-select-option is-active" : "lux-select-option"}
-            key={option.value}
+            key={`${index}-${option.value}`}
             id={`${listboxId}-option-${index}`}
             type="button"
             role="option"
@@ -232,11 +244,13 @@ export function LuxSelect(props: LuxSelectProps) {
     </div>
   ) : null;
 
+  const showInvalid = touchedInvalid && isMissingRequired;
+
   return (
     <div className={rootClassName} data-lux-select>
       <button
         ref={triggerRef}
-        className="lux-select-trigger"
+        className={showInvalid ? "lux-select-trigger is-invalid" : "lux-select-trigger"}
         id={triggerId}
         type="button"
         role="combobox"
@@ -244,11 +258,13 @@ export function LuxSelect(props: LuxSelectProps) {
         aria-expanded={open}
         aria-controls={listboxId}
         aria-activedescendant={open && activeIndex >= 0 ? `${listboxId}-option-${activeIndex}` : undefined}
+        aria-required={required || undefined}
+        aria-invalid={showInvalid ? "true" : undefined}
         aria-label={ariaLabel}
         aria-labelledby={ariaLabelledBy}
         title={title}
         data-name={name}
-        data-value={multiple ? selectedValues.join(",") : props.value}
+        data-value={serializedValue}
         disabled={disabled}
         onClick={() => (open ? setOpen(false) : openMenu())}
         onKeyDown={handleKeyDown}
@@ -256,6 +272,21 @@ export function LuxSelect(props: LuxSelectProps) {
         <span className="lux-select-value">{selectedLabel}</span>
         <ChevronDown className={open ? "lux-select-chevron is-open" : "lux-select-chevron"} size={16} aria-hidden="true" />
       </button>
+      {required && !disabled ? (
+        <input
+          className="lux-select-validity-proxy"
+          type="text"
+          tabIndex={-1}
+          aria-hidden="true"
+          required
+          value={serializedValue}
+          onChange={() => {}}
+          onInvalid={() => {
+            setTouchedInvalid(true);
+            triggerRef.current?.focus();
+          }}
+        />
+      ) : null}
       {typeof document === "undefined" || !menu ? null : createPortal(menu, document.body)}
     </div>
   );

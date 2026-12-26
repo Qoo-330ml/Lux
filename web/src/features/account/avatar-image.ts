@@ -19,10 +19,24 @@ export const DEFAULT_AVATAR_CROP: AvatarCrop = {
 };
 
 export const AVATAR_CROP_OUTPUT_SIZE = 512;
+export const MAX_AVATAR_INPUT_BYTES = 20 * 1024 * 1024;
 
 const MAX_AVATAR_BYTES = 5 * 1024 * 1024;
 const MAX_AVATAR_ZOOM = 3;
 const SUPPORTED_AVATAR_TYPES = new Set(["image/jpeg", "image/png", "image/webp"]);
+
+export function validateAvatarFile(file: File): string | null {
+  if (!SUPPORTED_AVATAR_TYPES.has(file.type)) {
+    return "头像格式无效，仅支持 JPEG、PNG 或 WebP。";
+  }
+  if (file.size <= 0) {
+    return "头像文件为空，请重新选择图片。";
+  }
+  if (file.size > MAX_AVATAR_INPUT_BYTES) {
+    return "头像原图超过 20 MiB，请选择更小的图片。";
+  }
+  return null;
+}
 
 export function calculateAvatarCrop(width: number, height: number, crop: AvatarCrop): AvatarCropRect {
   if (!Number.isFinite(width) || !Number.isFinite(height) || width <= 0 || height <= 0) {

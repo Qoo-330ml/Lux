@@ -1,5 +1,5 @@
 import { useMutation, useQueryClient } from "@tanstack/react-query";
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { api } from "../../lib/api/client";
 import { queryKeys } from "../../lib/api/query-keys";
 import type { DatabaseSetupInput, SetupDatabaseBackend } from "../../lib/api/types";
@@ -32,6 +32,7 @@ export function DatabaseSetupPanel({ onSelected }: DatabaseSetupPanelProps) {
   });
   const [tested, setTested] = useState(false);
   const [validationError, setValidationError] = useState("");
+  const requestSeqRef = useRef(0);
 
   function buildValidatedInput(): DatabaseSetupInput | null {
     if (backend === "SQLITE") {
@@ -71,13 +72,20 @@ export function DatabaseSetupPanel({ onSelected }: DatabaseSetupPanelProps) {
   }
 
   const test = useMutation({
-    mutationFn: (payload: DatabaseSetupInput) => api.testDatabase(payload),
-    onSuccess: () => setTested(true),
-    onError: () => setTested(false),
+    mutationFn: ({ payload }: { payload: DatabaseSetupInput; seq: number }) => api.testDatabase(payload),
+    onSuccess: (_result, { seq }) => {
+      if (seq !== requestSeqRef.current) return;
+      setTested(true);
+    },
+    onError: (_error, { seq }) => {
+      if (seq !== requestSeqRef.current) return;
+      setTested(false);
+    },
   });
   const select = useMutation({
-    mutationFn: (payload: DatabaseSetupInput) => api.selectDatabase(payload),
-    onSuccess: (result) => {
+    mutationFn: ({ payload }: { payload: DatabaseSetupInput; seq: number }) => api.selectDatabase(payload),
+    onSuccess: (result, { seq }) => {
+      if (seq !== requestSeqRef.current) return;
       queryClient.setQueryData(queryKeys.setupDatabase, {
         configured: true,
         backend: result.backend,
@@ -88,7 +96,11 @@ export function DatabaseSetupPanel({ onSelected }: DatabaseSetupPanelProps) {
     },
   });
 
+  const busy = test.isPending || select.isPending;
+
   function switchBackend(next: SetupDatabaseBackend) {
+    if (busy) return;
+    requestSeqRef.current += 1;
     setBackend(next);
     setTested(false);
     setValidationError("");
@@ -97,6 +109,8 @@ export function DatabaseSetupPanel({ onSelected }: DatabaseSetupPanelProps) {
   }
 
   function updatePostgres(field: keyof typeof postgres, value: string) {
+    if (busy) return;
+    requestSeqRef.current += 1;
     setTested(false);
     setValidationError("");
     test.reset();
@@ -105,16 +119,24 @@ export function DatabaseSetupPanel({ onSelected }: DatabaseSetupPanelProps) {
   }
 
   function handleTest() {
+    if (busy) return;
     const payload = buildValidatedInput();
     if (!payload) return;
-    test.mutate(payload);
+    const seq = ++requestSeqRef.current;
+    setTested(false);
+    test.mutate({ payload, seq });
   }
 
   function handleSelect() {
+    if (busy || !tested) return;
     const payload = buildValidatedInput();
     if (!payload) return;
-    select.mutate(payload);
+    const seq = ++requestSeqRef.current;
+    select.mutate({ payload, seq });
   }
+
+  const testError = test.error && test.variables?.seq === requestSeqRef.current ? test.error : null;
+  const selectError = select.error && select.variables?.seq === requestSeqRef.current ? select.error : null;
 
   return (
     <section className="lux-auth-card lux-setup-card">
@@ -123,25 +145,25 @@ export function DatabaseSetupPanel({ onSelected }: DatabaseSetupPanelProps) {
       <p>选择 Lux 保存用户、媒体索引、播放进度和后台任务的位置。安装后不能直接切换数据库。</p>
       <fieldset className="lux-setup-database-options">
         <legend>数据库后端</legend>
-        <LuxRadio name="database-backend" checked={backend === "SQLITE"} onChange={() => switchBackend("SQLITE")} label="内置 SQLite" description="适合单个 NAS 实例，无需额外服务。" />
-        <LuxRadio name="database-backend" checked={backend === "POSTGRESQL"} onChange={() => switchBackend("POSTGRESQL")} label="外部 PostgreSQL" description="需要提前准备可访问的 PostgreSQL 数据库。" />
+        <LuxRadio name="database-backend" checked={backend === "SQLITE"} disabled={busy} onChange={() => switchBackend("SQLITE")} label="内置 SQLite" description="适合单个 NAS 实例，无需额外服务。" />
+        <LuxRadio name="database-backend" checked={backend === "POSTGRESQL"} disabled={busy} onChange={() => switchBackend("POSTGRESQL")} label="外部 PostgreSQL" description="需要提前准备可访问的 PostgreSQL 数据库。" />
       </fieldset>
       {backend === "POSTGRESQL" ? <div className="lux-setup-optional lux-setup-postgres-fields">
-        <label htmlFor="setup-pg-host">主机<LuxTextField id="setup-pg-host" value={postgres.host} onChange={(event) => updatePostgres("host", event.target.value)} required /></label>
-        <label htmlFor="setup-pg-port">端口<LuxTextField id="setup-pg-port" value={postgres.port} onChange={(event) => updatePostgres("port", event.target.value)} inputMode="numeric" required /></label>
-        <label htmlFor="setup-pg-database">数据库名<LuxTextField id="setup-pg-database" value={postgres.database} onChange={(event) => updatePostgres("database", event.target.value)} required /></label>
-        <label htmlFor="setup-pg-username">用户名<LuxTextField id="setup-pg-username" value={postgres.username} onChange={(event) => updatePostgres("username", event.target.value)} required /></label>
-        <label htmlFor="setup-pg-password">密码<LuxTextField id="setup-pg-password" value={postgres.password} onChange={(event) => updatePostgres("password", event.target.value)} type="password" autoComplete="new-password" /></label>
-        <label htmlFor="setup-pg-ssl">SSL 模式<LuxSelect id="setup-pg-ssl" value={postgres.sslMode} options={sslModes.map(([value, label]) => ({ value, label }))} onChange={(value) => updatePostgres("sslMode", value as typeof postgres.sslMode)} aria-label="SSL 模式" /></label>
+        <label htmlFor="setup-pg-host">主机<LuxTextField id="setup-pg-host" value={postgres.host} disabled={busy} onChange={(event) => updatePostgres("host", event.target.value)} required /></label>
+        <label htmlFor="setup-pg-port">端口<LuxTextField id="setup-pg-port" value={postgres.port} disabled={busy} onChange={(event) => updatePostgres("port", event.target.value)} inputMode="numeric" required /></label>
+        <label htmlFor="setup-pg-database">数据库名<LuxTextField id="setup-pg-database" value={postgres.database} disabled={busy} onChange={(event) => updatePostgres("database", event.target.value)} required /></label>
+        <label htmlFor="setup-pg-username">用户名<LuxTextField id="setup-pg-username" value={postgres.username} disabled={busy} onChange={(event) => updatePostgres("username", event.target.value)} required /></label>
+        <label htmlFor="setup-pg-password">密码<LuxTextField id="setup-pg-password" value={postgres.password} disabled={busy} onChange={(event) => updatePostgres("password", event.target.value)} type="password" autoComplete="new-password" /></label>
+        <label htmlFor="setup-pg-ssl">SSL 模式<LuxSelect id="setup-pg-ssl" value={postgres.sslMode} disabled={busy} options={sslModes.map(([value, label]) => ({ value, label }))} onChange={(value) => updatePostgres("sslMode", value as typeof postgres.sslMode)} aria-label="SSL 模式" /></label>
       </div> : null}
       <div className="lux-setup-database-actions">
-        <LuxButton tone="secondary" type="button" onClick={handleTest} disabled={test.isPending || select.isPending}>{test.isPending ? "正在测试…" : "测试连接"}</LuxButton>
-        <LuxButton tone="primary" type="button" onClick={handleSelect} disabled={!tested || select.isPending}>{select.isPending ? "正在保存…" : "使用此数据库"}</LuxButton>
+        <LuxButton tone="secondary" type="button" onClick={handleTest} disabled={busy}>{test.isPending ? "正在测试…" : "测试连接"}</LuxButton>
+        <LuxButton tone="primary" type="button" onClick={handleSelect} disabled={!tested || busy}>{select.isPending ? "正在保存…" : "使用此数据库"}</LuxButton>
       </div>
       {validationError ? <p className="lux-error-copy" role="alert">{validationError}</p> : null}
-      {test.isSuccess ? <p className="lux-success-copy" role="status">连接测试成功，可以继续。</p> : null}
-      {test.error ? <p className="lux-error-copy" role="alert">{test.error.message}</p> : null}
-      {select.error ? <p className="lux-error-copy" role="alert">{select.error.message}</p> : null}
+      {tested && test.isSuccess ? <p className="lux-success-copy" role="status">连接测试成功，可以继续。</p> : null}
+      {testError ? <p className="lux-error-copy" role="alert">{testError.message}</p> : null}
+      {selectError ? <p className="lux-error-copy" role="alert">{selectError.message}</p> : null}
     </section>
   );
 }

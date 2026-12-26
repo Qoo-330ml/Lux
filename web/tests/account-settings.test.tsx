@@ -796,10 +796,14 @@ describe("account settings", () => {
 
     await act(async () => {
       input?.dispatchEvent(new Event("change", { bubbles: true }));
-      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    await vi.waitFor(async () => {
+      await act(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      });
+      expect(container.querySelector('[aria-label="头像裁切预览"]')).not.toBeNull();
     });
 
-    expect(container.querySelector('[aria-label="头像裁切预览"]')).not.toBeNull();
     expect(container.querySelector<HTMLInputElement>('[aria-label="头像缩放"]')?.type).toBe("range");
     expect(container.querySelector<HTMLInputElement>('[aria-label="头像水平位置"]')?.type).toBe("range");
     expect(container.querySelector<HTMLInputElement>('[aria-label="头像垂直位置"]')?.type).toBe("range");
@@ -978,5 +982,351 @@ describe("account settings", () => {
       await new Promise((resolve) => setTimeout(resolve, 0));
     });
     expect(updateProfile).toHaveBeenCalledWith({ displayName: "新昵称" });
+  });
+
+  it("rejects unsupported avatar file types and oversized files with an error alert before reading", async () => {
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <MemoryRouter>
+            <AccountPage user={user} />
+          </MemoryRouter>
+        </QueryClientProvider>,
+      );
+    });
+    await waitForPreferencesLoaded();
+
+    const input = container.querySelector<HTMLInputElement>('input[type="file"]');
+    expect(input).not.toBeNull();
+
+    const gif = new File(["gif"], "avatar.gif", { type: "image/gif" });
+    Object.defineProperty(input, "files", { configurable: true, value: [gif] });
+    await act(async () => {
+      input?.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+
+    expect(container.querySelector('[role="alert"]')?.textContent).toContain("JPEG、PNG 或 WebP");
+    expect(container.querySelector('[aria-label="头像裁切预览"]')).toBeNull();
+
+    const oversized = new File(["png"], "huge.png", { type: "image/png" });
+    Object.defineProperty(oversized, "size", { configurable: true, value: 21 * 1024 * 1024 });
+    Object.defineProperty(input, "files", { configurable: true, value: [oversized] });
+    await act(async () => {
+      input?.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+
+    expect(container.querySelector('[role="alert"]')?.textContent).toContain("20 MiB");
+    expect(container.querySelector('[aria-label="头像裁切预览"]')).toBeNull();
+  });
+
+  it("recovers cleanly from zero-dimension or broken avatar previews without hiding the saved avatar", async () => {
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <MemoryRouter initialEntries={["/account"]}>
+            <Routes>
+              <Route element={<LuxShell user={user} />}>
+                <Route path="/account" element={<AccountPage user={user} />} />
+              </Route>
+            </Routes>
+          </MemoryRouter>
+        </QueryClientProvider>,
+      );
+    });
+    await waitForPreferencesLoaded();
+
+    const savedSrc = container.querySelector<HTMLImageElement>(".lux-settings-avatar img")?.getAttribute("src");
+    expect(savedSrc).toBe("/api/v1/auth/avatar");
+
+    const input = container.querySelector<HTMLInputElement>('input[type="file"]');
+    const selectValidPng = async (name: string) => {
+      const file = new File(["png"], name, { type: "image/png" });
+      Object.defineProperty(input, "files", { configurable: true, value: [file] });
+      await act(async () => {
+        input?.dispatchEvent(new Event("change", { bubbles: true }));
+      });
+      await vi.waitFor(async () => {
+        await act(async () => {
+          await new Promise((resolve) => setTimeout(resolve, 10));
+        });
+        expect(container.querySelector(".lux-avatar-crop-preview img")).not.toBeNull();
+      });
+    };
+
+    await selectValidPng("zero.png");
+    const previewImg = container.querySelector<HTMLImageElement>(".lux-avatar-crop-preview img");
+    expect(previewImg).not.toBeNull();
+    Object.defineProperty(previewImg, "naturalWidth", { configurable: true, value: 0 });
+    Object.defineProperty(previewImg, "naturalHeight", { configurable: true, value: 0 });
+    await act(async () => {
+      previewImg?.dispatchEvent(new Event("load"));
+    });
+
+    expect(container.querySelector('[role="alert"]')?.textContent).toContain("头像图片尺寸无效");
+    expect(container.querySelector('[aria-label="头像裁切预览"]')).toBeNull();
+    expect(container.querySelector<HTMLImageElement>(".lux-settings-avatar img")?.getAttribute("src"))
+      .toBe("/api/v1/auth/avatar");
+
+    await selectValidPng("corrupt.png");
+    const corruptPreview = container.querySelector<HTMLImageElement>(".lux-avatar-crop-preview img");
+    expect(corruptPreview).not.toBeNull();
+    await act(async () => {
+      corruptPreview?.dispatchEvent(new Event("error"));
+    });
+
+    expect(container.querySelector('[role="alert"]')?.textContent).toContain("头像图片无法预览");
+    expect(container.querySelector('[aria-label="头像裁切预览"]')).toBeNull();
+    expect(container.querySelector<HTMLImageElement>(".lux-settings-avatar img")?.getAttribute("src"))
+      .toBe("/api/v1/auth/avatar");
+  });
+
+  it("ignores stale FileReader completions when a newer avatar file is selected", async () => {
+    type ControlledReader = {
+      result: string | ArrayBuffer | null;
+      onload: (() => void) | null;
+      onerror: (() => void) | null;
+      onabort: (() => void) | null;
+      abort: ReturnType<typeof vi.fn>;
+      readAsDataURL: (file: File) => void;
+    };
+    const readers: ControlledReader[] = [];
+    vi.stubGlobal("FileReader", class {
+      result: string | ArrayBuffer | null = null;
+      onload: (() => void) | null = null;
+      onerror: (() => void) | null = null;
+      onabort: (() => void) | null = null;
+      abort = vi.fn(() => { this.onabort?.(); });
+      readAsDataURL = vi.fn();
+
+      constructor() {
+        readers.push(this);
+      }
+    });
+
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <MemoryRouter>
+            <AccountPage user={user} />
+          </MemoryRouter>
+        </QueryClientProvider>,
+      );
+    });
+    await waitForPreferencesLoaded();
+
+    const input = container.querySelector<HTMLInputElement>('input[type="file"]');
+    const pick = async (name: string) => {
+      const file = new File([name], name, { type: "image/png" });
+      Object.defineProperty(input, "files", { configurable: true, value: [file] });
+      await act(async () => {
+        input?.dispatchEvent(new Event("change", { bubbles: true }));
+      });
+    };
+
+    await pick("first.png");
+    await pick("second.png");
+    expect(readers).toHaveLength(2);
+    expect(readers[0].abort).toHaveBeenCalledOnce();
+
+    await act(async () => {
+      readers[1].result = "data:image/png;base64,SECOND";
+      readers[1].onload?.();
+    });
+    expect(container.querySelector<HTMLImageElement>(".lux-avatar-crop-preview img")?.getAttribute("src"))
+      .toBe("data:image/png;base64,SECOND");
+
+    await act(async () => {
+      readers[0].result = "data:image/png;base64,FIRST";
+      readers[0].onload?.();
+    });
+    expect(container.querySelector<HTMLImageElement>(".lux-avatar-crop-preview img")?.getAttribute("src"))
+      .toBe("data:image/png;base64,SECOND");
+
+    vi.unstubAllGlobals();
+  });
+
+  it("preserves queued edits and unsaved playedPercent drafts while earlier saves resolve", async () => {
+    const pendingResolvers: Array<(preferences: AccountPreferences) => void> = [];
+    vi.mocked(api.updateAccountPreferences).mockImplementation((input: AccountPreferencesUpdate) => new Promise((resolve) => {
+      pendingResolvers.push((prefs) => resolve(prefs));
+      void input;
+    }));
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <MemoryRouter>
+            <AccountPage user={user} />
+          </MemoryRouter>
+        </QueryClientProvider>,
+      );
+    });
+    await waitForPreferencesLoaded();
+
+    const percentInput = container.querySelector<HTMLInputElement>('[aria-label="自动标记已看百分比"]')!;
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set?.call(percentInput, "88");
+      percentInput.dispatchEvent(new Event("input", { bubbles: true }));
+      percentInput.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+
+    await act(async () => {
+      container.querySelector<HTMLButtonElement>('[aria-label="切换到浅色模式"]')?.click();
+      container.querySelector<HTMLButtonElement>('[aria-label="选择强调色 莓果"]')?.click();
+    });
+    expect(api.updateAccountPreferences).toHaveBeenCalledTimes(1);
+
+    await act(async () => {
+      pendingResolvers[0]({
+        ...defaultServerPreferences,
+        theme: "light",
+        accentColor: "podcast",
+        version: 1,
+        updatedAt: 1_792_382_400,
+      });
+    });
+
+    // While save B is in flight, UI must still show berry and unsaved playedPercent draft "88".
+    expect(container.querySelector<HTMLButtonElement>('[aria-label="选择强调色 莓果"]')?.getAttribute("aria-pressed")).toBe("true");
+    expect(percentInput.value).toBe("88");
+
+    await act(async () => {
+      container.querySelector<HTMLButtonElement>('[aria-label="选择强调色 琥珀"]')?.click();
+    });
+
+    await vi.waitFor(() => expect(pendingResolvers.length).toBe(2));
+    expect(vi.mocked(api.updateAccountPreferences).mock.calls[1]?.[0]).toMatchObject({
+      expectedVersion: 1,
+      theme: "light",
+      accentColor: "berry",
+    });
+
+    await act(async () => {
+      pendingResolvers[1]({
+        ...defaultServerPreferences,
+        theme: "light",
+        accentColor: "berry",
+        version: 2,
+        updatedAt: 1_792_382_401,
+      });
+    });
+    await vi.waitFor(() => expect(pendingResolvers.length).toBe(3));
+    expect(vi.mocked(api.updateAccountPreferences).mock.calls[2]?.[0]).toMatchObject({
+      expectedVersion: 2,
+      theme: "light",
+      accentColor: "amber",
+    });
+
+    await act(async () => {
+      pendingResolvers[2]({
+        ...defaultServerPreferences,
+        theme: "light",
+        accentColor: "amber",
+        version: 3,
+        updatedAt: 1_792_382_402,
+      });
+    });
+    await waitForLocalAccent("amber");
+    expect(percentInput.value).toBe("88");
+  });
+
+  it("serializes LuxShell theme toggles with AccountPage preference mutations and recovers from 409 via inline refresh", async () => {
+    let resolveAccent!: (preferences: AccountPreferences) => void;
+    vi.mocked(api.updateAccountPreferences)
+      .mockImplementationOnce(() => new Promise((resolve) => {
+        resolveAccent = resolve;
+      }))
+      .mockResolvedValueOnce({
+        ...defaultServerPreferences,
+        accentColor: "ocean",
+        theme: "light",
+        version: 2,
+        updatedAt: 1_792_382_401,
+      })
+      .mockRejectedValueOnce(
+        new ApiError("账户偏好已在其他页面更新", { code: "VERSION_CONFLICT", status: 409 }),
+      )
+      .mockResolvedValueOnce({
+        ...defaultServerPreferences,
+        accentColor: "mint",
+        theme: "light",
+        version: 6,
+        updatedAt: 1_792_382_405,
+      });
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <MemoryRouter initialEntries={["/account"]}>
+            <Routes>
+              <Route element={<LuxShell user={user} />}>
+                <Route path="/account" element={<AccountPage user={user} />} />
+              </Route>
+            </Routes>
+          </MemoryRouter>
+        </QueryClientProvider>,
+      );
+    });
+    await waitForPreferencesLoaded();
+
+    await act(async () => {
+      container.querySelector<HTMLButtonElement>('[aria-label="选择强调色 海蓝"]')?.click();
+      container.querySelector<HTMLButtonElement>('[aria-label="切换到浅色外观"]')?.click();
+    });
+    expect(api.updateAccountPreferences).toHaveBeenCalledTimes(1);
+
+    await act(async () => {
+      resolveAccent({
+        ...defaultServerPreferences,
+        accentColor: "ocean",
+        version: 1,
+        updatedAt: 1_792_382_400,
+      });
+    });
+    await waitForPreferenceUpdateCalls(2);
+    expect(vi.mocked(api.updateAccountPreferences).mock.calls[1]?.[0]).toMatchObject({
+      expectedVersion: 1,
+      accentColor: "ocean",
+      theme: "light",
+    });
+
+    // Trigger an external 409 conflict, then recover via the inline refresh button without page reload.
+    vi.mocked(api.accountPreferences).mockResolvedValue({
+      ...defaultServerPreferences,
+      accentColor: "ocean",
+      theme: "light",
+      version: 5,
+      updatedAt: 1_792_382_404,
+    });
+    await act(async () => {
+      container.querySelector<HTMLButtonElement>('[aria-label="选择强调色 琥珀"]')?.click();
+    });
+    await waitForText("偏好已在其他设备更新，请刷新账户设置后再保存");
+    expect(container.querySelector<HTMLButtonElement>('[aria-label="选择强调色 薄荷"]')?.disabled).toBe(true);
+
+    const refreshButton = [...container.querySelectorAll<HTMLButtonElement>("button")]
+      .find((btn) => btn.textContent?.includes("刷新账户设置"));
+    expect(refreshButton).toBeTruthy();
+
+    await act(async () => {
+      refreshButton?.click();
+    });
+    await vi.waitFor(() => {
+      expect(container.querySelector<HTMLButtonElement>('[aria-label="选择强调色 薄荷"]')?.disabled).toBe(false);
+    });
+
+    await act(async () => {
+      container.querySelector<HTMLButtonElement>('[aria-label="选择强调色 薄荷"]')?.click();
+    });
+    await waitForPreferenceUpdateCalls(4);
+    expect(vi.mocked(api.updateAccountPreferences).mock.calls[3]?.[0]).toMatchObject({
+      expectedVersion: 5,
+      accentColor: "mint",
+    });
   });
 });

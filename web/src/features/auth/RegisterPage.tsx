@@ -5,6 +5,7 @@ import { LuxLogo } from "../../components/LuxLogo";
 import { ApiError, api } from "../../lib/api/client";
 import { queryKeys } from "../../lib/api/query-keys";
 import { LuxButton, LuxLinkButton, LuxTextField } from "../../components/ui";
+import { resolvePublicSitePaths } from "./public-site-path";
 
 type RegistrationStatus = "editing" | "submitting" | "submitted";
 type VerificationStatus = "pending" | "success" | "error" | "invalid";
@@ -39,9 +40,10 @@ export function RegisterPage() {
   const navigate = useNavigate();
   const pathname = location.pathname.replace(/\/+$/, "");
   const verificationRoute = pathname.endsWith("/register/verify-email");
-  const sitePath = pathname.replace(/\/register(?:\/verify-email)?$/, "");
-  const loginPath = sitePath ? `${sitePath}/` : "/";
-  const registerPath = `${sitePath}/register`;
+  const { sitePath, loginPath, registerPath } = resolvePublicSitePaths(
+    pathname,
+    /\/register(?:\/verify-email)?$/,
+  );
   const verificationToken = useRef<string | null>(null);
   const [hasVerificationToken] = useState(() => {
     verificationToken.current = verificationRoute ? readFragmentToken(location.hash) : null;

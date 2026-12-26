@@ -43,11 +43,14 @@ export function AccountPage({ user }: { user: LuxUser }) {
     accountPreferencesDisabled,
     accountPreferencesNotice,
     updateSettings,
+    enqueuePreferencesMutation,
     getExpectedVersion,
     setPreferencesVersion,
     syncPlayedPercentSetting,
     markVersionConflict,
+    refreshPreferences,
   } = useAccountPreferencesSync(user.id, setPlayedPercent);
+  const [refreshingPreferences, setRefreshingPreferences] = useState(false);
   const [pendingLibraryOrder, setPendingLibraryOrder] = useState<string[] | null>(null);
   const [draggedLibraryId, setDraggedLibraryId] = useState<string | null>(null);
   const [avatarImageFailed, setAvatarImageFailed] = useState(false);
@@ -134,13 +137,21 @@ export function AccountPage({ user }: { user: LuxUser }) {
   });
 
   const savePlaybackSettings = useMutation({
-    mutationFn: () => api.updateUserSettings({ playedPercent: Number(playedPercent), expectedVersion: getExpectedVersion() }),
+    mutationFn: (nextPlayedPercent: number) =>
+      enqueuePreferencesMutation(async () => {
+        const data = await api.updateUserSettings({
+          playedPercent: nextPlayedPercent,
+          expectedVersion: getExpectedVersion(),
+        });
+        setPreferencesVersion(data.preferencesVersion);
+        queryClient.setQueryData<AccountPreferences>(queryKeys.accountPreferences(user.id), (current) => current
+          ? { ...current, playedPercent: data.playedPercent, version: data.preferencesVersion ?? current.version }
+          : current);
+        return data;
+      }),
     onSuccess: (data) => {
       setPlayedPercent(String(data.playedPercent));
       syncPlayedPercentSetting(data.playedPercent, data.preferencesVersion);
-      queryClient.setQueryData<AccountPreferences>(queryKeys.accountPreferences(user.id), (current) => current
-        ? { ...current, playedPercent: data.playedPercent, version: data.preferencesVersion ?? current.version }
-        : current);
       setPlayedPercentNotice("播放阈值已保存");
       void queryClient.invalidateQueries({ queryKey: queryKeys.userSettings });
     },
@@ -156,16 +167,23 @@ export function AccountPage({ user }: { user: LuxUser }) {
 
   const saveLibraryOrder = useMutation({
     mutationFn: ({ libraryOrder }: { libraryOrder: string[]; previousOrder: string[] }) =>
-      api.updateLibraryOrder({ libraryOrder, expectedVersion: getExpectedVersion() }),
+      enqueuePreferencesMutation(async () => {
+        const data = await api.updateLibraryOrder({
+          libraryOrder,
+          expectedVersion: getExpectedVersion(),
+        });
+        setPreferencesVersion(data.preferencesVersion);
+        queryClient.setQueryData<AccountPreferences>(queryKeys.accountPreferences(user.id), (current) => current
+          ? { ...current, libraryOrder: data.libraryOrder, version: data.preferencesVersion ?? current.version }
+          : current);
+        return data;
+      }),
     onSuccess: (data) => {
       setPendingLibraryOrder(data.libraryOrder);
       setPreferencesVersion(data.preferencesVersion);
       updateSettings({ libraryOrder: data.libraryOrder });
       setLibraryOrderNotice("媒体库顺序已保存");
       queryClient.setQueryData(queryKeys.libraryOrder, data);
-      queryClient.setQueryData<AccountPreferences>(queryKeys.accountPreferences(user.id), (current) => current
-        ? { ...current, libraryOrder: data.libraryOrder, version: data.preferencesVersion ?? current.version }
-        : current);
       void queryClient.invalidateQueries({ queryKey: queryKeys.libraries });
       void queryClient.invalidateQueries({ queryKey: queryKeys.home });
     },
@@ -180,6 +198,22 @@ export function AccountPage({ user }: { user: LuxUser }) {
       setLibraryOrderNotice(error instanceof Error ? `媒体库顺序保存失败：${error.message}` : "媒体库顺序保存失败，请重试。");
     },
   });
+
+  const handleRefreshPreferences = async () => {
+    if (refreshingPreferences) return;
+    setRefreshingPreferences(true);
+    setPlayedPercentNotice(null);
+    setLibraryOrderNotice(null);
+    try {
+      await Promise.all([
+        refreshPreferences(),
+        playbackSettings.refetch(),
+        libraries.refetch(),
+      ]);
+    } finally {
+      setRefreshingPreferences(false);
+    }
+  };
 
   const saveLibraryOrderPreference = useMutation({
     mutationFn: (useAdminLibraryOrder: boolean) => api.updateUserSettings({ useAdminLibraryOrder }),
@@ -313,7 +347,13 @@ export function AccountPage({ user }: { user: LuxUser }) {
         <aside className="lux-account-settings-sidebar" aria-label="账户资料">
           <div className="lux-account-profile-card">
             <div className="lux-settings-avatar" aria-hidden="true">
-              {displayedAvatarUrl ? <img src={displayedAvatarUrl} alt="" onError={() => setAvatarImageFailed(true)} /> : initials}
+              {displayedAvatarUrl ? (
+                <img
+                  src={displayedAvatarUrl}
+                  alt=""
+                  onError={pendingAvatarUrl ? undefined : () => setAvatarImageFailed(true)}
+                />
+              ) : initials}
             </div>
             <div className="lux-account-profile-meta">
               <div className="lux-account-profile-title">
@@ -332,6 +372,7 @@ export function AccountPage({ user }: { user: LuxUser }) {
             >
               <LogOut size={14} />{logout.isPending ? "正在退出…" : "退出登录"}
             </LuxButton>
+            {logout.error ? <p className="lux-error-copy lux-account-logout-error" role="alert">{logout.error.message}</p> : null}
           </div>
         </aside>
 
@@ -374,9 +415,23 @@ export function AccountPage({ user }: { user: LuxUser }) {
             </p>
           ) : null}
           {accountPreferencesNotice ? (
-            <p className={accountPreferencesBlocked || accountPreferencesNotice.startsWith("账户偏好保存失败") ? "lux-error-copy" : "lux-account-notice"}
-              role={accountPreferencesBlocked || accountPreferencesNotice.startsWith("账户偏好保存失败") ? "alert" : "status"}>
+            <p className={accountPreferencesBlocked || accountPreferencesNotice.startsWith("账户偏好保存失败") || accountPreferencesNotice.startsWith("账户偏好刷新失败") ? "lux-error-copy" : "lux-account-notice"}
+              role={accountPreferencesBlocked || accountPreferencesNotice.startsWith("账户偏好保存失败") || accountPreferencesNotice.startsWith("账户偏好刷新失败") ? "alert" : "status"}>
               {accountPreferencesNotice}
+              {accountPreferencesBlocked ? (
+                <>
+                  {" "}
+                  <LuxButton
+                    tone="secondary"
+                    size="compact"
+                    type="button"
+                    onClick={() => void handleRefreshPreferences()}
+                    disabled={refreshingPreferences}
+                  >
+                    {refreshingPreferences ? "正在刷新…" : "刷新账户设置"}
+                  </LuxButton>
+                </>
+              ) : null}
             </p>
           ) : null}
           <SettingsSection id="appearance" icon={<Palette size={18} />} title="主题">
@@ -525,7 +580,7 @@ export function AccountPage({ user }: { user: LuxUser }) {
                     setPlayedPercentNotice("请输入 1 到 100 之间的整数");
                     return;
                   }
-                  savePlaybackSettings.mutate();
+                  savePlaybackSettings.mutate(parsed);
                 }}
               >
                 <div className="lux-admin-input-with-suffix">
@@ -578,8 +633,6 @@ export function AccountPage({ user }: { user: LuxUser }) {
             <div className="lux-setting-divider" />
             <PasswordChangeForm usernameNormalized={user.usernameNormalized} />
           </SettingsSection>
-
-          {logout.error ? <p className="lux-error-copy">{logout.error.message}</p> : null}
         </div>
       </div>
     </section>

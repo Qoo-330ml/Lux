@@ -247,10 +247,86 @@ describe("Lux UI controls", () => {
     expect(input?.getAttribute("aria-invalid")).toBe("true");
     expect(input?.className).toContain("is-invalid");
 
-    const titles = [...container.querySelectorAll(".lux-dialog-title")];
+    const titles = [...document.body.querySelectorAll(".lux-dialog-title")];
+    expect(container.querySelector(".lux-dialog")).toBeNull();
     expect(titles).toHaveLength(2);
     expect(titles[0]?.id).toBeTruthy();
     expect(titles[0]?.id).not.toBe(titles[1]?.id);
+  });
+
+  it("portals LuxDialog to document.body and restores body scroll after out-of-order nested unmounts", () => {
+    document.body.style.overflow = "auto";
+    const renderDialogs = (showFirst: boolean, showSecond: boolean) => {
+      act(() => {
+        root.render(
+          <div style={{ isolation: "isolate" }}>
+            {showFirst ? <LuxDialog title="外层弹窗"><p>A</p></LuxDialog> : null}
+            {showSecond ? <LuxDialog title="内层弹窗" role="alertdialog"><p>B</p></LuxDialog> : null}
+          </div>,
+        );
+      });
+    };
+
+    renderDialogs(true, false);
+    expect(container.querySelector(".lux-dialog")).toBeNull();
+    expect(document.body.querySelectorAll(".lux-dialog")).toHaveLength(1);
+    expect(document.body.style.overflow).toBe("hidden");
+
+    renderDialogs(true, true);
+    expect(document.body.querySelectorAll(".lux-dialog")).toHaveLength(2);
+    expect(document.body.style.overflow).toBe("hidden");
+
+    // Unmount the outer dialog first while the inner dialog remains mounted.
+    renderDialogs(false, true);
+    expect(document.body.querySelectorAll(".lux-dialog")).toHaveLength(1);
+    expect(document.body.style.overflow).toBe("hidden");
+
+    // Unmounting the remaining dialog must restore the original overflow value.
+    renderDialogs(false, false);
+    expect(document.body.querySelectorAll(".lux-dialog")).toHaveLength(0);
+    expect(document.body.style.overflow).toBe("auto");
+    document.body.style.overflow = "";
+  });
+
+  it("forwards required validation on LuxSelectField and falls back to option text when value is omitted", async () => {
+    const onChange = vi.fn();
+    const onSubmit = vi.fn((event: { preventDefault: () => void }) => event.preventDefault());
+    const renderForm = (value: string) => {
+      act(() => {
+        root.render(
+          <form onSubmit={onSubmit}>
+            <LuxSelectField aria-label="角色预设" required value={value} onChange={onChange}>
+              <option value="">请选择</option>
+              <option>管理员</option>
+              <option>成员</option>
+            </LuxSelectField>
+            <button type="submit">提交</button>
+          </form>,
+        );
+      });
+    };
+
+    renderForm("");
+    const trigger = container.querySelector<HTMLButtonElement>("[role='combobox']")!;
+    expect(trigger.getAttribute("aria-required")).toBe("true");
+    expect(trigger.getAttribute("aria-invalid")).toBeNull();
+
+    const form = container.querySelector("form")!;
+    act(() => {
+      expect(form.checkValidity()).toBe(false);
+    });
+    expect(trigger.getAttribute("aria-invalid")).toBe("true");
+    expect(trigger.className).toContain("is-invalid");
+
+    await act(async () => trigger.click());
+    const memberOption = [...document.querySelectorAll<HTMLElement>("[role='option']")].find((item) => item.textContent?.includes("成员"));
+    expect(memberOption?.dataset.value).toBe("成员");
+    await act(async () => memberOption?.click());
+    expect(onChange.mock.calls[0]?.[1]).toBe("成员");
+
+    renderForm("成员");
+    expect(form.checkValidity()).toBe(true);
+    expect(trigger.getAttribute("aria-invalid")).toBeNull();
   });
 });
 

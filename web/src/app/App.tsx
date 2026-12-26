@@ -1,9 +1,9 @@
 import { useQuery, useQueryClient, type UseQueryResult } from "@tanstack/react-query";
-import { Route, Routes, Navigate, useLocation, useParams } from "react-router-dom";
+import { Route, Routes, Navigate, useLocation, useNavigationType, useParams } from "react-router-dom";
 import { Component, lazy, Suspense, useEffect, useMemo, useRef } from "react";
 import type { ReactNode } from "react";
 import { api, ApiError } from "../lib/api/client";
-import { clearUserCaches } from "../lib/api/session";
+import { clearLocalAuthTokens, clearSessionCaches, clearUserCaches, subscribeCrossTabLogout } from "../lib/api/session";
 import { queryKeys } from "../lib/api/query-keys";
 import type { LuxUser } from "../lib/api/types";
 import { LuxShell } from "../components/layout/LuxShell";
@@ -55,24 +55,50 @@ const AdminUserSettingsPage = lazy(() => import("../features/admin/user-manageme
 export function App() {
   const location = useLocation();
   const pathname = location.pathname.replace(/\/+$/, "");
+  const resetKey = `${location.key}:${location.pathname}:${location.search}`;
+  let content: ReactNode;
   if (pathname.endsWith("/register/invitation")) {
-    return (
+    content = (
       <Suspense fallback={<LoadingScreen label="正在打开页面" />}>
         <AcceptInvitationPage />
       </Suspense>
     );
-  }
-  if (pathname.endsWith("/register") || pathname.endsWith("/register/verify-email")) {
-    return (
+  } else if (pathname.endsWith("/register") || pathname.endsWith("/register/verify-email")) {
+    content = (
       <Suspense fallback={<LoadingScreen label="正在打开页面" />}>
         <RegisterPage />
       </Suspense>
     );
+  } else {
+    content = <ServerApp />;
   }
-  return <ServerApp />;
+  return (
+    <RouteErrorBoundary resetKey={resetKey}>
+      <ScrollToTop />
+      {content}
+    </RouteErrorBoundary>
+  );
+}
+
+function ScrollToTop() {
+  const location = useLocation();
+  const navigationType = useNavigationType();
+  const previousPathRef = useRef(location.pathname);
+
+  useEffect(() => {
+    if (previousPathRef.current === location.pathname) return;
+    previousPathRef.current = location.pathname;
+    if (navigationType === "POP" || location.hash) return;
+    if (typeof window !== "undefined" && typeof window.scrollTo === "function") {
+      window.scrollTo(0, 0);
+    }
+  }, [location.hash, location.pathname, navigationType]);
+
+  return null;
 }
 
 function ServerApp() {
+  const queryClient = useQueryClient();
   const setup = useQuery({
     queryKey: queryKeys.setup,
     queryFn: () => api.setupStatus(),
@@ -85,6 +111,11 @@ function ServerApp() {
     queryFn: () => api.me(),
     retry: false,
   });
+
+  useEffect(() => subscribeCrossTabLogout(() => {
+    clearLocalAuthTokens();
+    clearSessionCaches(queryClient, { broadcast: false });
+  }), [queryClient]);
 
   const prevSetupInitializedRef = useRef<boolean | undefined>(undefined);
   const retriedAfterSetupInitRef = useRef(false);
@@ -109,8 +140,8 @@ function ServerApp() {
   }, [me.error, me.isError, me.refetch, setup.data?.initialized]);
 
   if (setup.isPending) return <LoadingScreen label="正在启动 Lux" />;
-  if (setup.error) return <ErrorScreen error={setup.error} />;
-  if (!setup.data.initialized) {
+  if (setup.error && !setup.data) return <ErrorScreen error={setup.error} />;
+  if (!setup.data?.initialized) {
     return (
       <Suspense fallback={<LoadingScreen label="正在启动 Lux" />}>
         <SetupPage />
@@ -147,7 +178,7 @@ function SessionRoutes({ me }: { me: UseQueryResult<Awaited<ReturnType<typeof ap
   }, [queryClient, unauthorized]);
 
   if (me.isPending) return <LoadingScreen label="正在恢复会话" />;
-  if (me.error && !unauthorized) {
+  if (me.error && !unauthorized && !me.data) {
     return <ErrorScreen error={me.error} />;
   }
   // A revoked session can surface while the shell is already mounted: the realtime client
@@ -172,10 +203,11 @@ function SessionRoutes({ me }: { me: UseQueryResult<Awaited<ReturnType<typeof ap
 
 function AuthenticatedRoutes({ user, serverName }: { user: LuxUser; serverName?: string | null }) {
   const queryClient = useQueryClient();
+  const location = useLocation();
   // Snapshot on purpose: a cold entry into the console should start the page chunk and its data
   // once, in parallel with the AdminLayout chunk. In-app navigation is covered by the hover
   // prefetch in LuxShell, so this must not re-run when the location changes later.
-  const entryPath = useRef(adminEntryPath(useLocation().pathname));
+  const entryPath = useRef(adminEntryPath(location.pathname));
   useEffect(() => attachTouchCardHoverTracking(document, window), []);
   useEffect(() => {
     if (user.canManageServer && entryPath.current) {
@@ -184,7 +216,7 @@ function AuthenticatedRoutes({ user, serverName }: { user: LuxUser; serverName?:
   }, [queryClient, user.canManageServer]);
 
   return (
-    <RouteErrorBoundary>
+    <RouteErrorBoundary resetKey={`${location.key}:${location.pathname}:${location.search}`}>
       <Suspense fallback={<LoadingScreen label="正在打开页面" />}>
         <Routes>
           <Route path="watch/:itemId" element={<PlayerPage />} />
@@ -242,11 +274,22 @@ function PageSkeleton() {
   );
 }
 
-class RouteErrorBoundary extends Component<{ children: ReactNode }, { hasError: boolean }> {
+type RouteErrorBoundaryProps = {
+  children: ReactNode;
+  resetKey?: string;
+};
+
+export class RouteErrorBoundary extends Component<RouteErrorBoundaryProps, { hasError: boolean }> {
   state = { hasError: false };
 
   static getDerivedStateFromError() {
     return { hasError: true };
+  }
+
+  componentDidUpdate(prevProps: RouteErrorBoundaryProps) {
+    if (this.state.hasError && prevProps.resetKey !== this.props.resetKey) {
+      this.setState({ hasError: false });
+    }
   }
 
   render() {
@@ -293,7 +336,10 @@ function ErrorScreen({ error }: { error: Error }) {
       <p>{error.message}</p>
       <LuxButton tone="secondary"
         type="button"
-        onClick={() => void queryClient.invalidateQueries()}
+        onClick={() => {
+          void queryClient.invalidateQueries({ queryKey: queryKeys.setup });
+          void queryClient.invalidateQueries({ queryKey: queryKeys.me });
+        }}
       >
         重试
       </LuxButton>

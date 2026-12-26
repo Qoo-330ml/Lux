@@ -1,6 +1,28 @@
 import { X } from "lucide-react";
+import { createPortal } from "react-dom";
 import { useEffect, useId, useRef, type KeyboardEvent as ReactKeyboardEvent, type ReactNode } from "react";
 import { cx } from "./cx";
+
+let bodyScrollLockCount = 0;
+let savedBodyOverflow: string | null = null;
+
+function lockBodyScroll() {
+  if (typeof document === "undefined") return;
+  if (bodyScrollLockCount === 0) {
+    savedBodyOverflow = document.body.style.overflow;
+    document.body.style.overflow = "hidden";
+  }
+  bodyScrollLockCount += 1;
+}
+
+function unlockBodyScroll() {
+  if (typeof document === "undefined" || bodyScrollLockCount === 0) return;
+  bodyScrollLockCount -= 1;
+  if (bodyScrollLockCount === 0) {
+    document.body.style.overflow = savedBodyOverflow ?? "";
+    savedBodyOverflow = null;
+  }
+}
 
 export type LuxDialogProps = {
   title: ReactNode;
@@ -45,10 +67,9 @@ export function LuxDialog({
     if (panel && !panel.contains(document.activeElement)) {
       panel.focus();
     }
-    const { overflow } = document.body.style;
-    document.body.style.overflow = "hidden";
+    lockBodyScroll();
     return () => {
-      document.body.style.overflow = overflow;
+      unlockBodyScroll();
       if (previous instanceof HTMLElement && previous.isConnected && !panel?.contains(previous)) {
         previous.focus();
       }
@@ -83,7 +104,7 @@ export function LuxDialog({
     }
   };
 
-  return (
+  const dialog = (
     <div
       className="lux-dialog-backdrop"
       role="presentation"
@@ -123,4 +144,6 @@ export function LuxDialog({
       </div>
     </div>
   );
+
+  return typeof document === "undefined" ? dialog : createPortal(dialog, document.body);
 }

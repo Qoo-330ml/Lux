@@ -1,9 +1,15 @@
 import { useMutation } from "@tanstack/react-query";
 import { UserRound } from "lucide-react";
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { LuxButton } from "../../../components/ui";
 import { api } from "../../../lib/api/client";
-import { calculateAvatarCrop, cropAvatarImage, DEFAULT_AVATAR_CROP, type AvatarCrop } from "../avatar-image";
+import {
+  calculateAvatarCrop,
+  cropAvatarImage,
+  DEFAULT_AVATAR_CROP,
+  validateAvatarFile,
+  type AvatarCrop,
+} from "../avatar-image";
 
 export function AvatarEditorSection({
   displayName,
@@ -26,41 +32,82 @@ export function AvatarEditorSection({
   const [avatarReading, setAvatarReading] = useState(false);
   const [avatarPreparing, setAvatarPreparing] = useState(false);
   const [avatarNotice, setAvatarNotice] = useState<string | null>(null);
+  const [avatarNoticeIsError, setAvatarNoticeIsError] = useState(false);
+  const readSeqRef = useRef(0);
+  const activeReaderRef = useRef<FileReader | null>(null);
+
+  useEffect(() => () => {
+    readSeqRef.current += 1;
+    activeReaderRef.current?.abort();
+    activeReaderRef.current = null;
+  }, []);
 
   const avatarUpload = useMutation({
     mutationFn: (file: File) => api.uploadAvatar(file),
     onSuccess: () => {
       onAvatarUploaded(api.avatarUrl(String(Date.now())));
       setPendingAvatarFile(null);
+      setPendingAvatarDimensions(null);
       setAvatarNotice("头像已保存");
+      setAvatarNoticeIsError(false);
     },
     onError: (error) => {
       setAvatarNotice(error instanceof Error ? `头像保存失败：${error.message}` : "头像保存失败，请重试。");
+      setAvatarNoticeIsError(true);
     },
   });
 
+  const resetPendingAvatar = (errorMessage: string) => {
+    setPendingAvatarFile(null);
+    setPendingAvatarDimensions(null);
+    onPendingAvatarUrlChange(null);
+    setAvatarReading(false);
+    setAvatarNotice(errorMessage);
+    setAvatarNoticeIsError(true);
+  };
+
   const selectAvatar = (file: File | undefined) => {
     if (!file) return;
+    readSeqRef.current += 1;
+    const readSeq = readSeqRef.current;
+    activeReaderRef.current?.abort();
+    activeReaderRef.current = null;
+
+    const validationError = validateAvatarFile(file);
+    if (validationError) {
+      resetPendingAvatar(validationError);
+      return;
+    }
+
     setAvatarNotice(null);
+    setAvatarNoticeIsError(false);
     setPendingAvatarFile(file);
     setPendingAvatarDimensions(null);
+    onPendingAvatarUrlChange(null);
     setAvatarCrop(DEFAULT_AVATAR_CROP);
     setAvatarReading(true);
     const reader = new FileReader();
+    activeReaderRef.current = reader;
     reader.onload = () => {
+      if (readSeq !== readSeqRef.current) return;
+      if (activeReaderRef.current === reader) activeReaderRef.current = null;
       const result = typeof reader.result === "string" ? reader.result : null;
+      if (!result) {
+        resetPendingAvatar("头像读取失败，请重试。");
+        return;
+      }
       onPendingAvatarUrlChange(result);
       setAvatarReading(false);
-      if (!result) {
-        setPendingAvatarFile(null);
-        setAvatarNotice("头像读取失败，请重试。");
-      }
     };
     reader.onerror = () => {
-      onPendingAvatarUrlChange(null);
-      setPendingAvatarFile(null);
+      if (readSeq !== readSeqRef.current) return;
+      if (activeReaderRef.current === reader) activeReaderRef.current = null;
+      resetPendingAvatar("头像读取失败，请重试。");
+    };
+    reader.onabort = () => {
+      if (readSeq !== readSeqRef.current) return;
+      if (activeReaderRef.current === reader) activeReaderRef.current = null;
       setAvatarReading(false);
-      setAvatarNotice("头像读取失败，请重试。");
     };
     reader.readAsDataURL(file);
   };
@@ -72,6 +119,7 @@ export function AvatarEditorSection({
       avatarUpload.mutate(await cropAvatarImage(pendingAvatarFile, avatarCrop));
     } catch (error) {
       setAvatarNotice(error instanceof Error ? `头像处理失败：${error.message}` : "头像图片处理失败，请重试。");
+      setAvatarNoticeIsError(true);
     } finally {
       setAvatarPreparing(false);
     }
@@ -79,6 +127,8 @@ export function AvatarEditorSection({
 
   const cropPreviewSize = 144;
   const cropPreviewStyle = pendingAvatarDimensions
+    && pendingAvatarDimensions.width > 0
+    && pendingAvatarDimensions.height > 0
     ? (() => {
       const crop = calculateAvatarCrop(pendingAvatarDimensions.width, pendingAvatarDimensions.height, avatarCrop);
       const scale = cropPreviewSize / crop.size;
@@ -95,7 +145,13 @@ export function AvatarEditorSection({
     <div className="lux-account-profile-editor">
       <div className="lux-account-profile-editor-main">
         <div className="lux-settings-avatar lux-settings-avatar-large">
-          {displayedAvatarUrl ? <img src={displayedAvatarUrl} alt={`${displayName} 的头像`} onError={onAvatarImageFailed} /> : <UserRound size={27} />}
+          {displayedAvatarUrl ? (
+            <img
+              src={displayedAvatarUrl}
+              alt={`${displayName} 的头像`}
+              onError={pendingAvatarUrl ? undefined : onAvatarImageFailed}
+            />
+          ) : <UserRound size={27} />}
         </div>
         <div className="lux-account-profile-editor-copy">
           <strong>头像</strong>
@@ -107,6 +163,7 @@ export function AvatarEditorSection({
             <input
               type="file"
               accept="image/jpeg,image/png,image/webp"
+              disabled={avatarPreparing || avatarUpload.isPending}
               onChange={(event) => {
                 selectAvatar(event.target.files?.[0]);
                 event.currentTarget.value = "";
@@ -130,10 +187,25 @@ export function AvatarEditorSection({
             <img
               src={pendingAvatarUrl}
               alt=""
-              onLoad={(event) => setPendingAvatarDimensions({
-                width: event.currentTarget.naturalWidth,
-                height: event.currentTarget.naturalHeight,
-              })}
+              onLoad={(event) => {
+                const { naturalWidth, naturalHeight } = event.currentTarget;
+                if (
+                  !Number.isFinite(naturalWidth)
+                  || !Number.isFinite(naturalHeight)
+                  || naturalWidth <= 0
+                  || naturalHeight <= 0
+                ) {
+                  resetPendingAvatar("头像图片尺寸无效，请选择有效的 JPEG、PNG 或 WebP 文件。");
+                  return;
+                }
+                setPendingAvatarDimensions({
+                  width: naturalWidth,
+                  height: naturalHeight,
+                });
+              }}
+              onError={() => {
+                resetPendingAvatar("头像图片无法预览，请选择有效的 JPEG、PNG 或 WebP 文件。");
+              }}
               style={cropPreviewStyle}
             />
           </div>
@@ -186,7 +258,9 @@ export function AvatarEditorSection({
           </div>
         </div>
       ) : null}
-      {avatarNotice ? <p className="lux-account-notice" role="status">{avatarNotice}</p> : null}
+      {avatarNotice ? (
+        <p className="lux-account-notice" role={avatarNoticeIsError ? "alert" : "status"}>{avatarNotice}</p>
+      ) : null}
     </div>
   );
 }

@@ -11,6 +11,12 @@ import {
   saveAccountSettings,
   type AccountSettings,
 } from "../account-settings";
+import {
+  advanceKnownAccountPreferencesVersion,
+  enqueueAccountPreferencesWrite,
+  getKnownAccountPreferencesVersion,
+  setKnownAccountPreferencesVersion,
+} from "../preferences-coordinator";
 
 function accountPreferencesUpdateFor(settings: AccountSettings, expectedVersion: number): AccountPreferencesUpdate {
   return {
@@ -55,54 +61,81 @@ export function useAccountPreferencesSync(
   const accountPreferencesVersion = useRef<number | null>(null);
   const accountPreferencesInitialized = useRef(false);
   const accountPreferencesWriteBlocked = useRef(false);
-  const accountPreferencesWriteQueue = useRef<Promise<void>>(Promise.resolve());
   const pendingAccountPreferenceWrites = useRef(0);
+  const writeSeqRef = useRef(0);
+  const lastSyncedPlayedPercentRef = useRef<number | null>(null);
   const [accountPreferencesReady, setAccountPreferencesReady] = useState(false);
   const [accountPreferencesSaving, setAccountPreferencesSaving] = useState(false);
   const [accountPreferencesBlocked, setAccountPreferencesBlocked] = useState(false);
   const [accountPreferencesNotice, setAccountPreferencesNotice] = useState<string | null>(null);
 
-  const queueAccountPreferencesSave = (snapshot: AccountSettings): Promise<AccountPreferences | null> => {
+  const getExpectedVersion = () => {
+    const known = getKnownAccountPreferencesVersion(queryClient, userId);
+    const cached = queryClient.getQueryData<AccountPreferences>(queryKeys.accountPreferences(userId))?.version;
+    const local = accountPreferencesVersion.current;
+    const candidates = [known, cached, local].filter((value): value is number => typeof value === "number");
+    return candidates.length ? Math.max(...candidates) : 0;
+  };
+
+  const setPreferencesVersion = (version: number | undefined) => {
+    if (typeof version !== "number") return;
+    accountPreferencesVersion.current = version;
+    advanceKnownAccountPreferencesVersion(queryClient, userId, version);
+  };
+
+  const enqueuePreferencesMutation = <T,>(task: () => Promise<T>): Promise<T> => {
     pendingAccountPreferenceWrites.current += 1;
     setAccountPreferencesSaving(true);
+    return enqueueAccountPreferencesWrite(queryClient, userId, task).finally(() => {
+      pendingAccountPreferenceWrites.current = Math.max(0, pendingAccountPreferenceWrites.current - 1);
+      setAccountPreferencesSaving(pendingAccountPreferenceWrites.current > 0);
+    });
+  };
+
+  const queueAccountPreferencesSave = (patch: Partial<AccountSettings>): Promise<AccountPreferences | null> => {
+    const mySeq = ++writeSeqRef.current;
     setAccountPreferencesNotice(null);
-    const queuedWrite = accountPreferencesWriteQueue.current
-      .catch(() => undefined)
-      .then(async () => {
-        if (accountPreferencesWriteBlocked.current) return null;
-        const expectedVersion = accountPreferencesVersion.current;
-        if (expectedVersion === null) throw new Error("账户偏好尚未加载");
-        const saved = await api.updateAccountPreferences(accountPreferencesUpdateFor(snapshot, expectedVersion));
-        accountPreferencesVersion.current = saved.version;
-        queryClient.setQueryData(queryKeys.accountPreferences(userId), saved);
-        const syncedSettings = accountSettingsFromPreferences(saved);
+    return enqueuePreferencesMutation(async () => {
+      if (accountPreferencesWriteBlocked.current) return null;
+      if (accountPreferencesVersion.current === null && getKnownAccountPreferencesVersion(queryClient, userId) === null) {
+        throw new Error("账户偏好尚未加载");
+      }
+      const expectedVersion = getExpectedVersion();
+      const cached = queryClient.getQueryData<AccountPreferences>(queryKeys.accountPreferences(userId));
+      const base = cached ? accountSettingsFromPreferences(cached) : settingsRef.current;
+      const snapshot = { ...base, ...patch };
+      const saved = await api.updateAccountPreferences(accountPreferencesUpdateFor(snapshot, expectedVersion));
+      setPreferencesVersion(saved.version);
+      queryClient.setQueryData(queryKeys.accountPreferences(userId), saved);
+      const syncedSettings = accountSettingsFromPreferences(saved);
+      const isLatestWrite = mySeq === writeSeqRef.current;
+      if (isLatestWrite) {
         settingsRef.current = syncedSettings;
         setSettings(syncedSettings);
-        onSyncedPlayedPercent(String(saved.playedPercent));
         saveAccountSettings(syncedSettings, userId);
-        void queryClient.invalidateQueries({ queryKey: queryKeys.home });
+      }
+      if (saved.playedPercent !== lastSyncedPlayedPercentRef.current) {
+        lastSyncedPlayedPercentRef.current = saved.playedPercent;
+        onSyncedPlayedPercent(String(saved.playedPercent));
+      }
+      void queryClient.invalidateQueries({ queryKey: queryKeys.home });
+      if (isLatestWrite) {
         setAccountPreferencesNotice("账户偏好已同步到此账户");
-        return saved;
-      })
-      .catch((error: unknown) => {
-        if (error instanceof ApiError && error.code === "VERSION_CONFLICT") {
-          accountPreferencesWriteBlocked.current = true;
-          setAccountPreferencesBlocked(true);
-          setAccountPreferencesNotice("偏好已在其他设备更新，请刷新账户设置后再保存");
-          void accountPreferences.refetch();
-        } else {
-          setAccountPreferencesNotice(
-            error instanceof Error ? `账户偏好保存失败：${error.message}` : "账户偏好保存失败，请重试。",
-          );
-        }
-        return null;
-      })
-      .finally(() => {
-        pendingAccountPreferenceWrites.current = Math.max(0, pendingAccountPreferenceWrites.current - 1);
-        setAccountPreferencesSaving(pendingAccountPreferenceWrites.current > 0);
-      });
-    accountPreferencesWriteQueue.current = queuedWrite.then(() => undefined);
-    return queuedWrite;
+      }
+      return saved;
+    }).catch((error: unknown) => {
+      if (error instanceof ApiError && error.code === "VERSION_CONFLICT") {
+        accountPreferencesWriteBlocked.current = true;
+        setAccountPreferencesBlocked(true);
+        setAccountPreferencesNotice("偏好已在其他设备更新，请刷新账户设置后再保存");
+        void accountPreferences.refetch();
+      } else {
+        setAccountPreferencesNotice(
+          error instanceof Error ? `账户偏好保存失败：${error.message}` : "账户偏好保存失败，请重试。",
+        );
+      }
+      return null;
+    });
   };
 
   useEffect(() => {
@@ -114,6 +147,8 @@ export function useAccountPreferencesSync(
     ) return;
     accountPreferencesInitialized.current = true;
     accountPreferencesVersion.current = accountPreferences.data.version;
+    advanceKnownAccountPreferencesVersion(queryClient, userId, accountPreferences.data.version);
+    lastSyncedPlayedPercentRef.current = accountPreferences.data.playedPercent;
     onSyncedPlayedPercent(String(accountPreferences.data.playedPercent));
     const currentSettings = settingsRef.current;
     if (accountPreferences.data.version > 0) {
@@ -147,19 +182,23 @@ export function useAccountPreferencesSync(
     settingsRef.current = serverDefaults;
     setSettings(serverDefaults);
     setAccountPreferencesReady(true);
-  }, [accountPreferences.data, accountPreferences.isFetching, accountPreferences.isSuccess, userId]);
+  }, [accountPreferences.data, accountPreferences.isFetching, accountPreferences.isSuccess, queryClient, userId]);
 
   useEffect(() => {
     if (!accountPreferencesInitialized.current || !accountPreferences.data) return;
     if (pendingAccountPreferenceWrites.current > 0) return;
     if (accountPreferences.data.version <= (accountPreferencesVersion.current ?? -1)) return;
     accountPreferencesVersion.current = accountPreferences.data.version;
+    advanceKnownAccountPreferencesVersion(queryClient, userId, accountPreferences.data.version);
     const synced = accountSettingsFromPreferences(accountPreferences.data);
     settingsRef.current = synced;
     setSettings(synced);
-    onSyncedPlayedPercent(String(accountPreferences.data.playedPercent));
+    if (accountPreferences.data.playedPercent !== lastSyncedPlayedPercentRef.current) {
+      lastSyncedPlayedPercentRef.current = accountPreferences.data.playedPercent;
+      onSyncedPlayedPercent(String(accountPreferences.data.playedPercent));
+    }
     saveAccountSettings(synced, userId);
-  }, [accountPreferences.data, userId]);
+  }, [accountPreferences.data, queryClient, userId]);
 
   useEffect(() => {
     if (!accountPreferencesReady) return;
@@ -176,18 +215,13 @@ export function useAccountPreferencesSync(
       return;
     }
     if (accountPreferencesReady && !accountPreferencesBlocked) {
-      void queueAccountPreferencesSave(nextSettings);
+      void queueAccountPreferencesSave(patch);
     }
-  };
-
-  const getExpectedVersion = () => accountPreferencesVersion.current ?? 0;
-
-  const setPreferencesVersion = (version: number | undefined) => {
-    if (typeof version === "number") accountPreferencesVersion.current = version;
   };
 
   const syncPlayedPercentSetting = (playedPercent: number, preferencesVersion?: number) => {
     setPreferencesVersion(preferencesVersion);
+    lastSyncedPlayedPercentRef.current = playedPercent;
     const nextSettings = { ...settingsRef.current, playedPercent };
     settingsRef.current = nextSettings;
     setSettings(nextSettings);
@@ -197,6 +231,31 @@ export function useAccountPreferencesSync(
   const markVersionConflict = () => {
     accountPreferencesWriteBlocked.current = true;
     setAccountPreferencesBlocked(true);
+    setAccountPreferencesNotice("偏好已在其他设备更新，请刷新账户设置后再保存");
+  };
+
+  const refreshPreferences = async () => {
+    setAccountPreferencesNotice(null);
+    const result = await accountPreferences.refetch();
+    if (!result.data) {
+      setAccountPreferencesNotice(
+        result.error instanceof Error
+          ? `账户偏好刷新失败：${result.error.message}`
+          : "账户偏好刷新失败，请重试。",
+      );
+      return false;
+    }
+    accountPreferencesVersion.current = result.data.version;
+    setKnownAccountPreferencesVersion(queryClient, userId, result.data.version);
+    const fresh = accountSettingsFromPreferences(result.data);
+    settingsRef.current = fresh;
+    setSettings(fresh);
+    lastSyncedPlayedPercentRef.current = result.data.playedPercent;
+    onSyncedPlayedPercent(String(result.data.playedPercent));
+    saveAccountSettings(fresh, userId);
+    accountPreferencesWriteBlocked.current = false;
+    setAccountPreferencesBlocked(false);
+    return true;
   };
 
   const accountPreferencesDisabled = !accountPreferencesReady || accountPreferencesBlocked;
@@ -210,9 +269,11 @@ export function useAccountPreferencesSync(
     accountPreferencesDisabled,
     accountPreferencesNotice,
     updateSettings,
+    enqueuePreferencesMutation,
     getExpectedVersion,
     setPreferencesVersion,
     syncPlayedPercentSetting,
     markVersionConflict,
+    refreshPreferences,
   };
 }

@@ -1,6 +1,13 @@
 import { Children, isValidElement, type ChangeEvent, type ReactNode } from "react";
 import { LuxSelect, type LuxSelectOption } from "./LuxSelect";
 
+function extractOptionText(node: ReactNode): string {
+  if (typeof node === "string" || typeof node === "number") return String(node);
+  if (Array.isArray(node)) return node.map(extractOptionText).join("");
+  if (isValidElement<{ children?: ReactNode }>(node)) return extractOptionText(node.props.children);
+  return "";
+}
+
 /**
  * 把 `<option>` / `<optgroup>` 子节点折叠为 LuxSelect 的选项列表，
  * 让历史页面不必重写 options 数组即可切换到自研下拉。
@@ -10,7 +17,8 @@ function collectOptions(node: ReactNode, into: LuxSelectOption[] = []): LuxSelec
     if (!isValidElement(child)) return;
     if (typeof child.type === "string" && child.type === "option") {
       const props = child.props as { value?: string | number; disabled?: boolean; children?: ReactNode };
-      into.push({ value: String(props.value ?? ""), label: props.children, disabled: props.disabled });
+      const value = props.value !== undefined ? String(props.value) : extractOptionText(props.children).trim();
+      into.push({ value, label: props.children, disabled: props.disabled });
       return;
     }
     const nested = (child.props as { children?: ReactNode }).children;
@@ -68,6 +76,7 @@ export function LuxSelectField({
   menuClassName,
   placeholder,
   disabled,
+  required,
   title,
   ...aria
 }: LuxSelectFieldProps) {
@@ -88,6 +97,7 @@ export function LuxSelectField({
         menuClassName={menuClassName}
         placeholder={placeholder}
         disabled={disabled}
+        required={required}
         title={title}
         value={selected}
         options={items}
@@ -106,6 +116,7 @@ export function LuxSelectField({
       menuClassName={menuClassName}
       placeholder={placeholder}
       disabled={disabled}
+      required={required}
       title={title}
       value={String(value ?? "")}
       options={items}

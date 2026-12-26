@@ -14,6 +14,7 @@ export const queryKeys = {
   homeLatestLibraries: (libraryIds: readonly string[]) => ["home", "latest-libraries", [...libraryIds]] as const,
   favorites: ["favorites"] as const,
   watchHistory: ["watch-history"] as const,
+  searchRoot: ["search"] as const,
   search: (query: string) => ["search", query] as const,
   peopleSearchRoot: ["people-search"] as const,
   peopleSearch: (query: string) => ["people-search", query] as const,
@@ -45,6 +46,8 @@ export const queryKeys = {
   childrenRoot: ["children"] as const,
   children: (itemId: string, itemType?: string, seasonId?: string) =>
     ["children", itemId, itemType ?? "default", seasonId ?? "all"] as const,
+  episodeSiblings: (seriesId: string, seasonId?: string) =>
+    ["children", seriesId, "EPISODE", seasonId ?? "all", "siblings"] as const,
   playbackRoot: ["playback"] as const,
   playback: (itemId: string) => ["playback", itemId] as const,
   // Key layout: prefix, item, source, audioStreamIndex, subtitleStreamIndex,

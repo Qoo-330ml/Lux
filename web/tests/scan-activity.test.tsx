@@ -326,4 +326,55 @@ describe("ScanActivityPopover", () => {
     expect(container.querySelector('[role="dialog"]')).toBeNull();
   });
 
+  it("polls adaptively while collapsed so active jobs clear and new background jobs appear", async () => {
+    vi.useFakeTimers();
+    try {
+      const activity = vi.spyOn(api, "adminTaskActivity")
+        .mockResolvedValueOnce({
+          activities: [{
+            id: "scan-job-bg",
+            kind: "scan",
+            taskType: "INCREMENTAL_SCAN",
+            libraryId: "library-1",
+            status: "RUNNING",
+            processedCount: 1,
+            totalCount: 2,
+          }],
+        })
+        .mockResolvedValueOnce({ activities: [] })
+        .mockResolvedValueOnce({
+          activities: [{
+            id: "scan-job-new",
+            kind: "scan",
+            taskType: "INCREMENTAL_SCAN",
+            libraryId: "library-1",
+            status: "RUNNING",
+            processedCount: 0,
+            totalCount: 3,
+          }],
+        });
+      vi.spyOn(api, "adminLibraries").mockResolvedValue({
+        libraries: [{ id: "library-1", name: "电影库" }],
+      });
+      container = document.createElement("div");
+      document.body.append(container);
+      root = mountPopover(container);
+
+      await act(async () => { await vi.advanceTimersByTimeAsync(10); });
+      expect(container.querySelector("button[aria-label*='后台任务活动']")).not.toBeNull();
+
+      // Active job polls at 15s while collapsed and clears once finished.
+      await act(async () => { await vi.advanceTimersByTimeAsync(15_000); });
+      expect(activity).toHaveBeenCalledTimes(2);
+      expect(container.querySelector("button[aria-label*='后台任务活动']")).toBeNull();
+
+      // Idle state polls at 30s while collapsed and surfaces newly started background jobs.
+      await act(async () => { await vi.advanceTimersByTimeAsync(30_000); });
+      expect(activity).toHaveBeenCalledTimes(3);
+      expect(container.querySelector("button[aria-label*='后台任务活动']")).not.toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
 });

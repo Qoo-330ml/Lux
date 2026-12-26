@@ -209,6 +209,32 @@ describe("admin fallback polling", () => {
     for (const key of jobKeys) expect(intervalOf(key)).toBe(queryRefreshIntervals.adminJobs);
   });
 
+  it("polls scan and metadata jobs only while the admin channel is disconnected", () => {
+    vi.spyOn(api, "adminScheduledTasks").mockReturnValue(new Promise(() => {}));
+    vi.spyOn(api, "adminScheduledTaskPlans").mockReturnValue(new Promise(() => {}));
+    vi.spyOn(api, "adminLibraries").mockReturnValue(new Promise(() => {}));
+    vi.spyOn(api, "adminJobs").mockReturnValue(new Promise(() => {}));
+    vi.spyOn(api, "adminMetadataReidentifyJobs").mockReturnValue(new Promise(() => {}));
+    vi.spyOn(api, "adminStrmProbeJobs").mockReturnValue(new Promise(() => {}));
+    vi.spyOn(api, "adminChapterDetectionJobs").mockReturnValue(new Promise(() => {}));
+    vi.spyOn(api, "adminDanmakuMatchJobs").mockReturnValue(new Promise(() => {}));
+    vi.spyOn(api, "adminLibraryCoverJobs").mockReturnValue(new Promise(() => {}));
+    vi.spyOn(api, "adminLogs").mockReturnValue(new Promise(() => {}));
+
+    renderPage(<AdminOperationsPage />, { connection: true });
+    const realtimeJobKeys = [
+      queryKeys.adminJobs(""),
+      queryKeys.adminMetadataJobs("", false),
+    ];
+    for (const key of realtimeJobKeys) expect(intervalOf(key)).toBe(queryRefreshIntervals.adminJobs);
+
+    act(() => socket().ready());
+    for (const key of realtimeJobKeys) expect(intervalOf(key)).toBe(false);
+
+    act(() => socket().serverClose(1006));
+    for (const key of realtimeJobKeys) expect(intervalOf(key)).toBe(queryRefreshIntervals.adminJobs);
+  });
+
   it("does not let a jobs frame refetch the task activity query on a user page", async () => {
     // The popover is mounted by the user shell for administrators, but the shell subscribes only to
     // the user channel: no admin frame may reach `adminTaskActivity` outside the console.

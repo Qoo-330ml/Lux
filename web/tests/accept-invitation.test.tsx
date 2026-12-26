@@ -3,9 +3,10 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { StrictMode, act } from "react";
 import { createRoot, type Root } from "react-dom/client";
-import { BrowserRouter } from "react-router-dom";
+import { BrowserRouter, MemoryRouter } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { App } from "../src/app/App";
+import { AcceptInvitationPage } from "../src/features/auth/AcceptInvitationPage";
 import { ApiError, api } from "../src/lib/api/client";
 
 globalThis.IS_REACT_ACT_ENVIRONMENT = true;
@@ -117,4 +118,31 @@ describe("invited account creation", () => {
     expect(api.acceptUserInvitation).toHaveBeenLastCalledWith(expect.objectContaining({ token, password: "retry-password" }), "");
     expect(container.textContent).toContain("账户创建成功");
   });
+
+  it.each(["//evil.com/register/invitation", "///register/invitation"])(
+    "rejects unsafe protocol-relative prefix %s and keeps the login link on the root origin",
+    async (unsafePathname) => {
+      await act(async () => {
+        root.render(
+          <StrictMode>
+            <QueryClientProvider client={queryClient}>
+              <MemoryRouter initialEntries={[{ pathname: unsafePathname, hash: `#token=${token}` }]}>
+                <AcceptInvitationPage />
+              </MemoryRouter>
+            </QueryClientProvider>
+          </StrictMode>,
+        );
+      });
+      await act(async () => new Promise((resolve) => setTimeout(resolve, 0)));
+
+      await fillAccount();
+      await act(async () => submit());
+
+      expect(api.acceptUserInvitation).toHaveBeenCalledWith(
+        expect.objectContaining({ token, username: "invited-user" }),
+        "",
+      );
+      expect(container.querySelector<HTMLAnchorElement>("a")?.getAttribute("href")).toBe("/");
+    },
+  );
 });
