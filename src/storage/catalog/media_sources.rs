@@ -1,6 +1,144 @@
 use super::*;
 use crate::storage::sql_helpers::{DEFAULT_SQL_IN_CHUNK_SIZE, SqlWhereBuilder};
 
+const RATINGS_SYNC_ITEMS_FIRST_PAGE_SQL: &str =
+    "SELECT mi.id, mi.title, mi.provider_ids_json, mi.production_year,
+            mi.season_number, mi.episode_number, mi.series_id, mi.parent_id
+     FROM media_items mi
+     WHERE mi.library_id = ? AND mi.item_type = ? AND mi.removed_at IS NULL
+       AND mi.merged_into_item_id IS NULL
+     ORDER BY mi.id
+     LIMIT ?";
+
+const RATINGS_SYNC_ITEMS_AFTER_ID_SQL: &str =
+    "SELECT mi.id, mi.title, mi.provider_ids_json, mi.production_year,
+            mi.season_number, mi.episode_number, mi.series_id, mi.parent_id
+     FROM media_items mi
+     WHERE mi.library_id = ? AND mi.item_type = ? AND mi.removed_at IS NULL
+       AND mi.merged_into_item_id IS NULL
+       AND mi.id > ?
+     ORDER BY mi.id
+     LIMIT ?";
+
+/// Row of the `SERIES` branch of `list_container_strm_episode_source_paths`: carries `is_default`
+/// alongside the representative source path so the two index-driven `UNION ALL` branches
+/// (`series_id = req.container_id` and `parent_id = req.container_id`) merge with the exact
+/// `(is_default DESC, relative_path ASC, source_id ASC)` tie-breaker.
+#[derive(Debug, sqlx::FromRow)]
+struct SeriesContainerMediaSourcePathRow {
+    container_id: String,
+    is_default: i64,
+    #[sqlx(flatten)]
+    source: StoredMediaSourcePath,
+}
+
+fn series_container_strm_episode_source_paths_sql(placeholders: &str) -> String {
+    format!(
+        "WITH requested_series AS MATERIALIZED (
+             SELECT mi.id AS container_id
+             FROM media_items mi
+             WHERE mi.item_type = 'SERIES'
+               AND mi.removed_at IS NULL
+               AND mi.id IN ({placeholders})
+         )
+         SELECT req.container_id,
+                ms.id AS source_id, ms.item_id, ms.probe_status,
+                lr.canonical_path AS root_path, fe.relative_path,
+                ms.is_default
+         FROM requested_series req
+         JOIN media_sources ms ON ms.id = (
+             SELECT episode_source.id
+             FROM media_items episode
+             JOIN media_sources episode_source
+               ON episode_source.item_id = episode.id
+             JOIN filesystem_entries episode_fe
+               ON episode_fe.id = episode_source.filesystem_entry_id
+             WHERE episode.item_type = 'EPISODE'
+               AND episode.removed_at IS NULL
+               AND episode.has_available_source = 1
+               AND episode.merged_into_item_id IS NULL
+               AND episode.series_id IS NOT NULL
+               AND episode.series_id = req.container_id
+               AND episode_source.source_kind = 'STRM_URL'
+               AND episode_fe.is_missing = 0
+             ORDER BY episode_source.is_default DESC, episode_fe.relative_path ASC, episode_source.id ASC
+             LIMIT 1
+         )
+         JOIN filesystem_entries fe ON fe.id = ms.filesystem_entry_id
+         JOIN library_roots lr ON lr.id = fe.library_root_id
+         UNION ALL
+         SELECT req.container_id,
+                ms.id AS source_id, ms.item_id, ms.probe_status,
+                lr.canonical_path AS root_path, fe.relative_path,
+                ms.is_default
+         FROM requested_series req
+         JOIN media_sources ms ON ms.id = (
+             SELECT episode_source.id
+             FROM media_items episode
+             JOIN media_sources episode_source
+               ON episode_source.item_id = episode.id
+             JOIN filesystem_entries episode_fe
+               ON episode_fe.id = episode_source.filesystem_entry_id
+             WHERE episode.item_type = 'EPISODE'
+               AND episode.removed_at IS NULL
+               AND episode.has_available_source = 1
+               AND episode.merged_into_item_id IS NULL
+               AND episode.parent_id IS NOT NULL
+               AND episode.parent_id = req.container_id
+               AND episode_source.source_kind = 'STRM_URL'
+               AND episode_fe.is_missing = 0
+             ORDER BY episode_source.is_default DESC, episode_fe.relative_path ASC, episode_source.id ASC
+             LIMIT 1
+         )
+         JOIN filesystem_entries fe ON fe.id = ms.filesystem_entry_id
+         JOIN library_roots lr ON lr.id = fe.library_root_id"
+    )
+}
+
+fn authorized_playback_source_sql(is_admin: bool, has_source_id: bool) -> &'static str {
+    fn build(is_admin: bool, has_source_id: bool) -> String {
+        let access_filter = if is_admin {
+            String::new()
+        } else {
+            format!("AND {}", user_library_access_filter("mi.library_id", false))
+        };
+        let source_filter = if has_source_id { "AND ms.id = ?" } else { "" };
+        format!(
+            "SELECT ms.id AS source_id, ms.source_kind, ms.container, ms.external_url,
+                    ms.bitrate,
+                    (SELECT vs.details_json FROM media_streams vs
+                      WHERE vs.media_source_id = ms.id AND vs.stream_type = 'VIDEO'
+                      ORDER BY vs.stream_index
+                      LIMIT 1) AS video_stream_details_json,
+                    lr.canonical_path AS root_path, fe.relative_path
+             FROM media_sources ms
+             JOIN media_items mi ON mi.id = ms.item_id
+             JOIN libraries l ON l.id = mi.library_id AND l.is_enabled = 1
+             JOIN filesystem_entries fe ON fe.id = ms.filesystem_entry_id
+             JOIN library_roots lr ON lr.id = fe.library_root_id
+             WHERE mi.id = ? AND mi.removed_at IS NULL
+               {access_filter}
+               {source_filter}
+               AND ms.source_kind IN ('LOCAL_FILE', 'STRM_URL')
+               AND fe.is_missing = 0
+             ORDER BY ms.is_default DESC, ms.id
+             LIMIT 1"
+        )
+    }
+
+    static ADMIN_DEFAULT: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    static ADMIN_BY_SOURCE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    static USER_DEFAULT: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    static USER_BY_SOURCE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+    match (is_admin, has_source_id) {
+        (true, false) => ADMIN_DEFAULT.get_or_init(|| build(true, false)).as_str(),
+        (true, true) => ADMIN_BY_SOURCE.get_or_init(|| build(true, true)).as_str(),
+        (false, false) => USER_DEFAULT.get_or_init(|| build(false, false)).as_str(),
+        (false, true) => USER_BY_SOURCE.get_or_init(|| build(false, true)).as_str(),
+    }
+}
+
 impl Database {
     pub(crate) async fn insert_media_item(
         &self,
@@ -826,24 +964,26 @@ impl Database {
         after_id: Option<&str>,
         limit: i64,
     ) -> Result<Vec<StoredRatingsSyncItem>, StorageError> {
-        self.query_as::<StoredRatingsSyncItem>(
-            "SELECT mi.id, mi.title, mi.provider_ids_json, mi.production_year,
-                    mi.season_number, mi.episode_number, mi.series_id, mi.parent_id
-             FROM media_items mi
-             WHERE mi.library_id = ? AND mi.item_type = ? AND mi.removed_at IS NULL
-               AND mi.merged_into_item_id IS NULL
-               AND (? IS NULL OR mi.id > ?)
-             ORDER BY mi.id
-             LIMIT ?",
-        )
-        .bind(library_id)
-        .bind(item_type)
-        .bind(after_id)
-        .bind(after_id)
-        .bind(limit)
-        .fetch_all(&self.pool)
-        .await
-        .map_err(self.sqlx_err())
+        let rows = match after_id {
+            Some(after_id) => {
+                self.query_as::<StoredRatingsSyncItem>(RATINGS_SYNC_ITEMS_AFTER_ID_SQL)
+                    .bind(library_id)
+                    .bind(item_type)
+                    .bind(after_id)
+                    .bind(limit)
+                    .fetch_all(&self.pool)
+                    .await
+            }
+            None => {
+                self.query_as::<StoredRatingsSyncItem>(RATINGS_SYNC_ITEMS_FIRST_PAGE_SQL)
+                    .bind(library_id)
+                    .bind(item_type)
+                    .bind(limit)
+                    .fetch_all(&self.pool)
+                    .await
+            }
+        };
+        rows.map_err(self.sqlx_err())
     }
 
     pub(crate) async fn find_movie_nfo_writeback_context(
@@ -945,41 +1085,79 @@ impl Database {
         season_ids: &[String],
     ) -> Result<HashMap<String, StoredMediaSourcePath>, StorageError> {
         let mut paths = HashMap::with_capacity(series_ids.len() + season_ids.len());
-        self.collect_container_strm_episode_source_paths(
-            "SERIES",
-            "(episode.series_id = mi.id OR episode.parent_id = mi.id)",
-            series_ids,
-            &mut paths,
-        )
-        .await?;
-        self.collect_container_strm_episode_source_paths(
-            "SEASON",
-            "episode.parent_id = mi.id",
-            season_ids,
-            &mut paths,
-        )
-        .await?;
+        self.collect_series_strm_episode_source_paths(series_ids, &mut paths)
+            .await?;
+        self.collect_season_strm_episode_source_paths(season_ids, &mut paths)
+            .await?;
         Ok(paths)
     }
 
-    async fn collect_container_strm_episode_source_paths(
+    async fn collect_series_strm_episode_source_paths(
         &self,
-        item_type: &str,
-        episode_link_predicate: &str,
-        item_ids: &[String],
+        series_ids: &[String],
         paths: &mut HashMap<String, StoredMediaSourcePath>,
     ) -> Result<(), StorageError> {
-        if item_ids.is_empty() {
+        if series_ids.is_empty() {
             return Ok(());
         }
-        let mut unique_ids = item_ids.to_vec();
+        let mut unique_ids = series_ids.to_vec();
+        unique_ids.sort();
+        unique_ids.dedup();
+        let mut best_by_series: HashMap<String, (bool, StoredMediaSourcePath)> =
+            HashMap::with_capacity(unique_ids.len());
+        for row in self
+            .fetch_all_by_chunked_ids::<SeriesContainerMediaSourcePathRow, _>(
+                &unique_ids,
+                DEFAULT_SQL_IN_CHUNK_SIZE,
+                series_container_strm_episode_source_paths_sql,
+            )
+            .await?
+        {
+            let is_default = row.is_default != 0;
+            let candidate = row.source;
+            match best_by_series.entry(row.container_id) {
+                std::collections::hash_map::Entry::Vacant(entry) => {
+                    entry.insert((is_default, candidate));
+                }
+                std::collections::hash_map::Entry::Occupied(mut entry) => {
+                    let (existing_default, existing) = entry.get();
+                    let candidate_wins = (
+                        !is_default,
+                        candidate.relative_path.as_str(),
+                        candidate.source_id.as_str(),
+                    ) < (
+                        !*existing_default,
+                        existing.relative_path.as_str(),
+                        existing.source_id.as_str(),
+                    );
+                    if candidate_wins {
+                        entry.insert((is_default, candidate));
+                    }
+                }
+            }
+        }
+        for (container_id, (_, path)) in best_by_series {
+            paths.insert(container_id, path);
+        }
+        Ok(())
+    }
+
+    async fn collect_season_strm_episode_source_paths(
+        &self,
+        season_ids: &[String],
+        paths: &mut HashMap<String, StoredMediaSourcePath>,
+    ) -> Result<(), StorageError> {
+        if season_ids.is_empty() {
+            return Ok(());
+        }
+        let mut unique_ids = season_ids.to_vec();
         unique_ids.sort();
         unique_ids.dedup();
         for row in self
             .fetch_all_by_chunked_ids_with_prefix_binds::<ContainerMediaSourcePathRow, _>(
                 &unique_ids,
                 DEFAULT_SQL_IN_CHUNK_SIZE,
-                &[item_type],
+                &["SEASON"],
                 |placeholders| {
                     format!(
                         "SELECT mi.id AS container_id,
@@ -995,8 +1173,10 @@ impl Database {
                                ON episode_fe.id = episode_source.filesystem_entry_id
                              WHERE episode.item_type = 'EPISODE'
                                AND episode.removed_at IS NULL
+                               AND episode.has_available_source = 1
                                AND episode.merged_into_item_id IS NULL
-                               AND {episode_link_predicate}
+                               AND episode.parent_id IS NOT NULL
+                               AND episode.parent_id = mi.id
                                AND episode_source.source_kind = 'STRM_URL'
                                AND episode_fe.is_missing = 0
                              ORDER BY episode_source.is_default DESC, episode_fe.relative_path ASC, episode_source.id ASC
@@ -1026,42 +1206,38 @@ impl Database {
         is_admin: bool,
     ) -> Result<Option<StoredPlaybackSource>, StorageError> {
         // Administrators bypass per-user modes; other principals use the stored explicit mode.
-        let access_filter = if is_admin {
-            String::new()
-        } else {
-            format!("AND {}", user_library_access_filter("mi.library_id", false))
+        let sql = authorized_playback_source_sql(is_admin, source_id.is_some());
+        let row = match (is_admin, source_id) {
+            (true, None) => {
+                self.query_as::<PlaybackSourceRow>(sql)
+                    .bind(item_id)
+                    .fetch_optional(&self.pool)
+                    .await
+            }
+            (true, Some(source_id)) => {
+                self.query_as::<PlaybackSourceRow>(sql)
+                    .bind(item_id)
+                    .bind(source_id)
+                    .fetch_optional(&self.pool)
+                    .await
+            }
+            (false, None) => {
+                self.query_as::<PlaybackSourceRow>(sql)
+                    .bind(item_id)
+                    .bind(user_id)
+                    .fetch_optional(&self.pool)
+                    .await
+            }
+            (false, Some(source_id)) => {
+                self.query_as::<PlaybackSourceRow>(sql)
+                    .bind(item_id)
+                    .bind(user_id)
+                    .bind(source_id)
+                    .fetch_optional(&self.pool)
+                    .await
+            }
         };
-        let query = format!(
-            "SELECT ms.id AS source_id, ms.source_kind, ms.container, ms.external_url,
-                    ms.bitrate,
-                    (SELECT vs.details_json FROM media_streams vs
-                      WHERE vs.media_source_id = ms.id AND vs.stream_type = 'VIDEO'
-                      ORDER BY vs.stream_index
-                      LIMIT 1) AS video_stream_details_json,
-                    lr.canonical_path AS root_path, fe.relative_path
-             FROM media_sources ms
-             JOIN media_items mi ON mi.id = ms.item_id
-             JOIN libraries l ON l.id = mi.library_id AND l.is_enabled = 1
-             JOIN filesystem_entries fe ON fe.id = ms.filesystem_entry_id
-             JOIN library_roots lr ON lr.id = fe.library_root_id
-             WHERE mi.id = ? AND mi.removed_at IS NULL
-               {access_filter}
-               AND (? IS NULL OR ms.id = ?)
-               AND ms.source_kind IN ('LOCAL_FILE', 'STRM_URL')
-               AND fe.is_missing = 0
-             ORDER BY ms.is_default DESC, ms.id
-             LIMIT 1"
-        );
-        let mut statement = self.query_as::<PlaybackSourceRow>(sqlx::AssertSqlSafe(query));
-        statement = statement.bind(item_id);
-        if !is_admin {
-            statement = statement.bind(user_id);
-        }
-        statement = statement.bind(source_id).bind(source_id);
-        statement
-            .fetch_optional(&self.pool)
-            .await
-            .map(|row| row.map(StoredPlaybackSource::from))
+        row.map(|row| row.map(StoredPlaybackSource::from))
             .map_err(self.sqlx_err())
     }
 
@@ -2384,6 +2560,261 @@ mod tests {
                 (0, 0, Some("Intro".to_owned())),
                 (1, 900_000_000, Some("Main".to_owned())),
             ]
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn list_ratings_sync_items_after_id_seeks_visible_index()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (_temp_dir, database) = crate::storage::test_database().await?;
+        let plan: Vec<String> = database
+            .query(sqlx::AssertSqlSafe(format!(
+                "EXPLAIN QUERY PLAN {RATINGS_SYNC_ITEMS_AFTER_ID_SQL}"
+            )))
+            .bind("lib-1")
+            .bind("MOVIE")
+            .bind("item-a")
+            .bind(50_i64)
+            .fetch_all(database.pool())
+            .await?
+            .into_iter()
+            .map(|row| row.get::<String, _>("detail"))
+            .collect();
+        assert!(
+            plan.iter().any(|detail| {
+                detail.contains("idx_media_items_library_type_visible") && detail.contains("id>?")
+            }),
+            "ratings sync keyset query must seek on idx_media_items_library_type_visible(library_id, item_type, id>?): {plan:?}"
+        );
+        assert!(
+            plan.iter()
+                .all(|detail| !detail.contains("USE TEMP B-TREE")),
+            "ratings sync keyset query must not require a filesort: {plan:?}"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn list_container_strm_episode_source_paths_splits_series_or_and_preserves_tie_breaking()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (_temp_dir, database) = crate::storage::test_database().await?;
+        database
+            .query(
+                "INSERT INTO libraries (id, name, kind) VALUES ('s-lib', 'Shows', 'SERIES');
+                 INSERT INTO library_roots (
+                     id, library_id, canonical_path, display_path, is_available, is_writable
+                 ) VALUES ('s-root', 's-lib', '/media/strm', '/media/strm', 1, 1);
+                 INSERT INTO media_items (
+                     id, library_id, item_type, parent_id, series_id,
+                     title, sort_title, identification_status, has_available_source
+                 ) VALUES
+                     ('series-parent-wins', 's-lib', 'SERIES', NULL, NULL,
+                      'Show A', 'show a', 'LOCAL_CONFIRMED', 1),
+                     ('season-a', 's-lib', 'SEASON', 'series-parent-wins', 'series-parent-wins',
+                      'S1', 's1', 'LOCAL_CONFIRMED', 1),
+                     ('ep-via-series-nondef', 's-lib', 'EPISODE', 'season-a', 'series-parent-wins',
+                      'Ep 1', 'ep 1', 'LOCAL_CONFIRMED', 1),
+                     ('ep-via-parent-def', 's-lib', 'EPISODE', 'series-parent-wins', NULL,
+                      'Direct Ep', 'direct ep', 'LOCAL_CONFIRMED', 1),
+                     ('series-tiebreak', 's-lib', 'SERIES', NULL, NULL,
+                      'Show B', 'show b', 'LOCAL_CONFIRMED', 1),
+                     ('season-b', 's-lib', 'SEASON', 'series-tiebreak', 'series-tiebreak',
+                      'S1', 's1', 'LOCAL_CONFIRMED', 1),
+                     ('ep-b-series', 's-lib', 'EPISODE', 'season-b', 'series-tiebreak',
+                      'Ep B1', 'ep b1', 'LOCAL_CONFIRMED', 1),
+                     ('ep-b-parent', 's-lib', 'EPISODE', 'series-tiebreak', NULL,
+                      'Ep B2', 'ep b2', 'LOCAL_CONFIRMED', 1);
+                 INSERT INTO filesystem_entries (
+                     id, library_root_id, relative_path, entry_kind, size, modified_at,
+                     last_seen_generation, is_missing
+                 ) VALUES
+                     ('fe-a-series', 's-root', 'A/00-first.strm', 'FILE', 1, 1, 'g1', 0),
+                     ('fe-a-parent', 's-root', 'A/99-last.strm', 'FILE', 1, 1, 'g1', 0),
+                     ('fe-b-series', 's-root', 'B/ep-01.strm', 'FILE', 1, 1, 'g1', 0),
+                     ('fe-b-parent', 's-root', 'B/ep-02.strm', 'FILE', 1, 1, 'g1', 0);
+                 INSERT INTO media_sources (
+                     id, item_id, source_kind, filesystem_entry_id, external_url, is_default, probe_status
+                 ) VALUES
+                     ('ms-a-series', 'ep-via-series-nondef', 'STRM_URL', 'fe-a-series', 'https://example.invalid/a1', 0, 'READY'),
+                     ('ms-a-parent', 'ep-via-parent-def', 'STRM_URL', 'fe-a-parent', 'https://example.invalid/a2', 1, 'READY'),
+                     ('ms-b-series-z', 'ep-b-series', 'STRM_URL', 'fe-b-series', 'https://example.invalid/b1', 1, 'READY'),
+                     ('ms-b-parent-a', 'ep-b-parent', 'STRM_URL', 'fe-b-parent', 'https://example.invalid/b2', 1, 'READY');",
+            )
+            .execute(database.pool())
+            .await?;
+
+        let resolved = database
+            .list_container_strm_episode_source_paths(
+                &[
+                    "series-parent-wins".to_owned(),
+                    "series-tiebreak".to_owned(),
+                ],
+                &[],
+            )
+            .await?;
+        assert_eq!(
+            resolved
+                .get("series-parent-wins")
+                .map(|p| p.source_id.as_str()),
+            Some("ms-a-parent"),
+            "is_default=1 on parent_id branch must beat is_default=0 on series_id branch"
+        );
+        assert_eq!(
+            resolved
+                .get("series-tiebreak")
+                .map(|p| p.source_id.as_str()),
+            Some("ms-b-series-z"),
+            "tied is_default must break by relative_path ASC across both branches"
+        );
+
+        let explain_sql = format!(
+            "EXPLAIN QUERY PLAN {}",
+            series_container_strm_episode_source_paths_sql("?, ?")
+        );
+        let plan: Vec<String> = database
+            .query(sqlx::AssertSqlSafe(explain_sql))
+            .bind("series-parent-wins")
+            .bind("series-tiebreak")
+            .fetch_all(database.pool())
+            .await?
+            .into_iter()
+            .map(|row| row.get::<String, _>("detail"))
+            .collect();
+        assert!(
+            plan.iter().any(|d| {
+                d.contains("idx_media_items_series_episode_latest")
+                    || d.contains("idx_media_items_series_available")
+            }),
+            "branch 1 must use a series_id index: {plan:?}"
+        );
+        assert!(
+            plan.iter().any(|d| {
+                d.contains("idx_media_items_parent_episode_latest")
+                    || d.contains("idx_media_items_parent_available")
+            }),
+            "branch 2 must use a parent_id index: {plan:?}"
+        );
+        assert!(
+            plan.iter().all(|d| !d.contains("MULTI-INDEX OR")
+                && !d.contains("idx_media_items_migration_title")
+                && !d.contains("SCAN episode")
+                && !d.contains("SCAN ms")),
+            "split UNION ALL must avoid MULTI-INDEX OR, migration title scans, and table scans: {plan:?}"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn find_authorized_playback_source_dispatches_all_variants_and_seeks_by_source_id()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (_temp_dir, database) = crate::storage::test_database().await?;
+        database
+            .query(
+                "INSERT INTO libraries (id, name, kind) VALUES ('pb-lib', 'Movies', 'MOVIE');
+                 INSERT INTO library_roots (
+                     id, library_id, canonical_path, display_path, is_available, is_writable
+                 ) VALUES ('pb-root', 'pb-lib', '/media/pb', '/media/pb', 1, 1);
+                 INSERT INTO users (
+                     id, username_normalized, display_name, password_hash, library_access_mode
+                 ) VALUES
+                     ('user-allowed', 'allowed', 'Allowed', 'hash', 'SELECTED'),
+                     ('user-denied', 'denied', 'Denied', 'hash', 'SELECTED');
+                 INSERT INTO user_library_access (user_id, library_id, can_view)
+                 VALUES ('user-allowed', 'pb-lib', 1);
+                 INSERT INTO media_items (
+                     id, library_id, item_type, title, sort_title, identification_status,
+                     has_available_source
+                 ) VALUES ('pb-movie', 'pb-lib', 'MOVIE', 'PB', 'pb', 'LOCAL_CONFIRMED', 1);
+                 INSERT INTO filesystem_entries (
+                     id, library_root_id, relative_path, entry_kind, size, modified_at,
+                     last_seen_generation, is_missing
+                 ) VALUES
+                     ('pb-fe-1', 'pb-root', 'movie-1080p.mkv', 'FILE', 100, 1, 'g1', 0),
+                     ('pb-fe-2', 'pb-root', 'movie-4k.mkv', 'FILE', 200, 1, 'g1', 0);
+                 INSERT INTO media_sources (
+                     id, item_id, source_kind, filesystem_entry_id, is_default, probe_status
+                 ) VALUES
+                     ('pb-src-default', 'pb-movie', 'LOCAL_FILE', 'pb-fe-1', 1, 'READY'),
+                     ('pb-src-alt', 'pb-movie', 'LOCAL_FILE', 'pb-fe-2', 0, 'READY');",
+            )
+            .execute(database.pool())
+            .await?;
+
+        // Admin default & explicit source_id
+        assert_eq!(
+            database
+                .find_authorized_playback_source("pb-movie", None, "admin", true)
+                .await?
+                .map(|s| s.source_id),
+            Some("pb-src-default".to_owned())
+        );
+        assert_eq!(
+            database
+                .find_authorized_playback_source("pb-movie", Some("pb-src-alt"), "admin", true)
+                .await?
+                .map(|s| s.source_id),
+            Some("pb-src-alt".to_owned())
+        );
+
+        // Authorized non-admin default & explicit source_id
+        assert_eq!(
+            database
+                .find_authorized_playback_source("pb-movie", None, "user-allowed", false)
+                .await?
+                .map(|s| s.source_id),
+            Some("pb-src-default".to_owned())
+        );
+        assert_eq!(
+            database
+                .find_authorized_playback_source(
+                    "pb-movie",
+                    Some("pb-src-alt"),
+                    "user-allowed",
+                    false
+                )
+                .await?
+                .map(|s| s.source_id),
+            Some("pb-src-alt".to_owned())
+        );
+
+        // Unauthorized non-admin gets None for both None and Some(source_id)
+        assert!(
+            database
+                .find_authorized_playback_source("pb-movie", None, "user-denied", false)
+                .await?
+                .is_none()
+        );
+        assert!(
+            database
+                .find_authorized_playback_source(
+                    "pb-movie",
+                    Some("pb-src-alt"),
+                    "user-denied",
+                    false
+                )
+                .await?
+                .is_none()
+        );
+
+        let sql = authorized_playback_source_sql(true, true);
+        assert!(!sql.contains("IS NULL OR"));
+        let plan: Vec<String> = database
+            .query(sqlx::AssertSqlSafe(format!("EXPLAIN QUERY PLAN {sql}")))
+            .bind("pb-movie")
+            .bind("pb-src-alt")
+            .fetch_all(database.pool())
+            .await?
+            .into_iter()
+            .map(|row| row.get::<String, _>("detail"))
+            .collect();
+        assert!(
+            plan.iter().any(|d| d.contains("SEARCH ms USING INDEX")),
+            "explicit source_id lookup must seek media_sources by primary key: {plan:?}"
+        );
+        assert!(
+            plan.iter().all(|d| !d.contains("USE TEMP B-TREE")),
+            "explicit source_id lookup must not sort: {plan:?}"
         );
         Ok(())
     }

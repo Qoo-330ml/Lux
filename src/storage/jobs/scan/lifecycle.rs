@@ -1,5 +1,54 @@
 use super::*;
 
+const SHUTDOWN_INTERRUPTED_FIRST_SCAN_LIBRARIES_FIRST_PAGE_SQL: &str = "SELECT jobs.library_id
+     FROM scan_jobs jobs
+     JOIN libraries lib ON lib.id = jobs.library_id
+     WHERE jobs.job_type = 'RECONCILE_LIBRARY'
+       AND jobs.status = 'CANCELLED'
+       AND jobs.error = 'SERVER_SHUTDOWN'
+       AND lib.is_enabled = 1
+       AND lib.last_scan_at IS NULL
+       AND EXISTS (SELECT 1 FROM library_roots root WHERE root.library_id = lib.id)
+       AND NOT EXISTS (
+           SELECT 1 FROM scan_jobs newer
+           WHERE newer.library_id = jobs.library_id
+             AND newer.job_type = 'RECONCILE_LIBRARY'
+             AND (newer.created_at, newer.id) > (jobs.created_at, jobs.id)
+       )
+       AND NOT EXISTS (
+           SELECT 1 FROM scan_jobs active
+           WHERE active.library_id = jobs.library_id
+             AND active.status IN ('PENDING', 'RUNNING')
+       )
+     GROUP BY jobs.library_id
+     ORDER BY jobs.library_id
+     LIMIT ?";
+
+const SHUTDOWN_INTERRUPTED_FIRST_SCAN_LIBRARIES_AFTER_ID_SQL: &str = "SELECT jobs.library_id
+     FROM scan_jobs jobs
+     JOIN libraries lib ON lib.id = jobs.library_id
+     WHERE jobs.job_type = 'RECONCILE_LIBRARY'
+       AND jobs.status = 'CANCELLED'
+       AND jobs.error = 'SERVER_SHUTDOWN'
+       AND lib.is_enabled = 1
+       AND lib.last_scan_at IS NULL
+       AND EXISTS (SELECT 1 FROM library_roots root WHERE root.library_id = lib.id)
+       AND NOT EXISTS (
+           SELECT 1 FROM scan_jobs newer
+           WHERE newer.library_id = jobs.library_id
+             AND newer.job_type = 'RECONCILE_LIBRARY'
+             AND (newer.created_at, newer.id) > (jobs.created_at, jobs.id)
+       )
+       AND NOT EXISTS (
+           SELECT 1 FROM scan_jobs active
+           WHERE active.library_id = jobs.library_id
+             AND active.status IN ('PENDING', 'RUNNING')
+       )
+       AND jobs.library_id > ?
+     GROUP BY jobs.library_id
+     ORDER BY jobs.library_id
+     LIMIT ?";
+
 impl Database {
     pub(crate) async fn create_scan_job(
         &self,
@@ -359,38 +408,22 @@ impl Database {
         after_library_id: Option<&str>,
         limit: i64,
     ) -> Result<Vec<String>, StorageError> {
-        self.query_scalar(
-            "SELECT jobs.library_id
-             FROM scan_jobs jobs
-             JOIN libraries lib ON lib.id = jobs.library_id
-             WHERE jobs.job_type = 'RECONCILE_LIBRARY'
-               AND jobs.status = 'CANCELLED'
-               AND jobs.error = 'SERVER_SHUTDOWN'
-               AND lib.is_enabled = 1
-               AND lib.last_scan_at IS NULL
-               AND EXISTS (SELECT 1 FROM library_roots root WHERE root.library_id = lib.id)
-               AND NOT EXISTS (
-                   SELECT 1 FROM scan_jobs newer
-                   WHERE newer.library_id = jobs.library_id
-                     AND newer.job_type = 'RECONCILE_LIBRARY'
-                     AND (newer.created_at, newer.id) > (jobs.created_at, jobs.id)
-               )
-               AND NOT EXISTS (
-                   SELECT 1 FROM scan_jobs active
-                   WHERE active.library_id = jobs.library_id
-                     AND active.status IN ('PENDING', 'RUNNING')
-               )
-               AND (? IS NULL OR jobs.library_id > ?)
-             GROUP BY jobs.library_id
-             ORDER BY jobs.library_id
-             LIMIT ?",
-        )
-        .bind(after_library_id)
-        .bind(after_library_id)
-        .bind(limit)
-        .fetch_all(&self.pool)
-        .await
-        .map_err(self.sqlx_err())
+        let rows = match after_library_id {
+            Some(after_library_id) => {
+                self.query_scalar(SHUTDOWN_INTERRUPTED_FIRST_SCAN_LIBRARIES_AFTER_ID_SQL)
+                    .bind(after_library_id)
+                    .bind(limit)
+                    .fetch_all(&self.pool)
+                    .await
+            }
+            None => {
+                self.query_scalar(SHUTDOWN_INTERRUPTED_FIRST_SCAN_LIBRARIES_FIRST_PAGE_SQL)
+                    .bind(limit)
+                    .fetch_all(&self.pool)
+                    .await
+            }
+        };
+        rows.map_err(self.sqlx_err())
     }
 
     pub(crate) async fn has_running_scan_job_type(
@@ -848,6 +881,85 @@ mod active_full_scan_job_tests {
         )
         .await?;
         assert_eq!(database.find_active_full_scan_job().await?, Some((4, 30)));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn list_shutdown_interrupted_first_scan_library_ids_paginates_by_index_seek()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use super::SHUTDOWN_INTERRUPTED_FIRST_SCAN_LIBRARIES_AFTER_ID_SQL;
+        use sqlx::Row;
+
+        let (_temp, database) = test_database().await?;
+        for (library_id, root_id, job_id) in [
+            ("lib-a", "root-a", "job-a"),
+            ("lib-b", "root-b", "job-b"),
+            ("lib-c", "root-c", "job-c"),
+        ] {
+            database
+                .query("INSERT INTO libraries (id, name, kind) VALUES (?, ?, 'MOVIE')")
+                .bind(library_id)
+                .bind(library_id)
+                .execute(database.pool())
+                .await?;
+            database
+                .query(
+                    "INSERT INTO library_roots (
+                         id, library_id, canonical_path, display_path, is_available, is_writable
+                     ) VALUES (?, ?, '/media/test', '/media/test', 1, 1)",
+                )
+                .bind(root_id)
+                .bind(library_id)
+                .execute(database.pool())
+                .await?;
+            database
+                .query(
+                    "INSERT INTO scan_jobs (
+                         id, library_id, job_type, status, generation, error, created_at, updated_at
+                     ) VALUES (?, ?, 'RECONCILE_LIBRARY', 'CANCELLED', 'gen-1', 'SERVER_SHUTDOWN', 100, 100)",
+                )
+                .bind(job_id)
+                .bind(library_id)
+                .execute(database.pool())
+                .await?;
+        }
+
+        let page1 = database
+            .list_shutdown_interrupted_first_scan_library_ids(None, 2)
+            .await?;
+        assert_eq!(page1, vec!["lib-a", "lib-b"]);
+
+        let page2 = database
+            .list_shutdown_interrupted_first_scan_library_ids(Some("lib-b"), 2)
+            .await?;
+        assert_eq!(page2, vec!["lib-c"]);
+
+        let page3 = database
+            .list_shutdown_interrupted_first_scan_library_ids(Some("lib-c"), 2)
+            .await?;
+        assert!(page3.is_empty());
+
+        let plan: Vec<String> = database
+            .query(sqlx::AssertSqlSafe(format!(
+                "EXPLAIN QUERY PLAN {SHUTDOWN_INTERRUPTED_FIRST_SCAN_LIBRARIES_AFTER_ID_SQL}"
+            )))
+            .bind("lib-a")
+            .bind(2_i64)
+            .fetch_all(database.pool())
+            .await?
+            .into_iter()
+            .map(|row| row.get::<String, _>("detail"))
+            .collect();
+        assert!(
+            plan.iter()
+                .any(|d| d.contains("idx_scan_jobs_library_status") && d.contains("library_id>?")),
+            "after_library_id query must seek scan_jobs by library_id>?: {plan:?}"
+        );
+        assert!(
+            plan.iter()
+                .all(|d| !d.contains("SCAN jobs") && !d.contains("SCAN scan_jobs")),
+            "after_library_id query must not full-scan scan_jobs: {plan:?}"
+        );
         Ok(())
     }
 }

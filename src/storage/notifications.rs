@@ -15,6 +15,73 @@ use uuid::Uuid;
 // Three bind parameters per delivery keep each statement below SQLite's conservative limit.
 const MAX_NOTIFICATION_DELIVERY_INSERT_BATCH_SIZE: usize = 100;
 
+const NOTIFICATION_DELIVERIES_LIST_ALL_SQL: &str =
+    "SELECT d.id, d.event_id, d.destination_id, d.status, d.attempt_count,
+            d.next_attempt_at, d.claimed_until, d.last_http_status, d.last_error,
+            d.delivered_at, d.created_at, d.updated_at,
+            e.event_type, e.schema_version, e.occurred_at, e.payload_json,
+            n.name, n.url, n.allow_private_network,
+            n.provider_plugin_id, n.provider_config_json
+     FROM notification_deliveries d
+     JOIN notification_events e ON e.id = d.event_id
+     JOIN notification_destinations n ON n.id = d.destination_id
+     ORDER BY d.created_at DESC, d.id DESC
+     LIMIT ? OFFSET ?";
+
+const NOTIFICATION_DELIVERIES_LIST_BY_STATUS_SQL: &str =
+    "SELECT d.id, d.event_id, d.destination_id, d.status, d.attempt_count,
+            d.next_attempt_at, d.claimed_until, d.last_http_status, d.last_error,
+            d.delivered_at, d.created_at, d.updated_at,
+            e.event_type, e.schema_version, e.occurred_at, e.payload_json,
+            n.name, n.url, n.allow_private_network,
+            n.provider_plugin_id, n.provider_config_json
+     FROM notification_deliveries d
+     JOIN notification_events e ON e.id = d.event_id
+     JOIN notification_destinations n ON n.id = d.destination_id
+     WHERE d.status = ?
+     ORDER BY d.created_at DESC, d.id DESC
+     LIMIT ? OFFSET ?";
+
+const NOTIFICATION_DELIVERIES_LIST_BY_DESTINATION_SQL: &str =
+    "SELECT d.id, d.event_id, d.destination_id, d.status, d.attempt_count,
+            d.next_attempt_at, d.claimed_until, d.last_http_status, d.last_error,
+            d.delivered_at, d.created_at, d.updated_at,
+            e.event_type, e.schema_version, e.occurred_at, e.payload_json,
+            n.name, n.url, n.allow_private_network,
+            n.provider_plugin_id, n.provider_config_json
+     FROM notification_deliveries d
+     JOIN notification_events e ON e.id = d.event_id
+     JOIN notification_destinations n ON n.id = d.destination_id
+     WHERE d.destination_id = ?
+     ORDER BY d.created_at DESC, d.id DESC
+     LIMIT ? OFFSET ?";
+
+const NOTIFICATION_DELIVERIES_LIST_BY_STATUS_AND_DESTINATION_SQL: &str =
+    "SELECT d.id, d.event_id, d.destination_id, d.status, d.attempt_count,
+            d.next_attempt_at, d.claimed_until, d.last_http_status, d.last_error,
+            d.delivered_at, d.created_at, d.updated_at,
+            e.event_type, e.schema_version, e.occurred_at, e.payload_json,
+            n.name, n.url, n.allow_private_network,
+            n.provider_plugin_id, n.provider_config_json
+     FROM notification_deliveries d
+     JOIN notification_events e ON e.id = d.event_id
+     JOIN notification_destinations n ON n.id = d.destination_id
+     WHERE d.status = ? AND d.destination_id = ?
+     ORDER BY d.created_at DESC, d.id DESC
+     LIMIT ? OFFSET ?";
+
+const NOTIFICATION_DELIVERIES_COUNT_ALL_SQL: &str =
+    "SELECT COUNT(*) FROM notification_deliveries d";
+
+const NOTIFICATION_DELIVERIES_COUNT_BY_STATUS_SQL: &str =
+    "SELECT COUNT(*) FROM notification_deliveries d WHERE d.status = ?";
+
+const NOTIFICATION_DELIVERIES_COUNT_BY_DESTINATION_SQL: &str =
+    "SELECT COUNT(*) FROM notification_deliveries d WHERE d.destination_id = ?";
+
+const NOTIFICATION_DELIVERIES_COUNT_BY_STATUS_AND_DESTINATION_SQL: &str =
+    "SELECT COUNT(*) FROM notification_deliveries d WHERE d.status = ? AND d.destination_id = ?";
+
 /// Borrowed view of the notification tables.
 ///
 /// The repo holds a shared borrow of `Database` and issues statements through the same helpers as
@@ -202,7 +269,7 @@ impl NotificationsRepo<'_> {
                 sql.push_str(&values);
                 sql.push_str(" ON CONFLICT(event_id, destination_id) DO NOTHING");
 
-                let mut statement = self.db.query(sqlx::AssertSqlSafe(sql));
+                let mut statement = self.db.query_dynamic(sqlx::AssertSqlSafe(sql));
                 for destination_id in batch {
                     statement = statement
                         .bind(Uuid::now_v7().to_string())
@@ -308,30 +375,47 @@ impl NotificationsRepo<'_> {
         status: Option<&str>,
         destination_id: Option<&str>,
     ) -> Result<Vec<StoredNotificationDelivery>, StorageError> {
-        self.db
-            .query(
-                "SELECT d.id, d.event_id, d.destination_id, d.status, d.attempt_count,
-                    d.next_attempt_at, d.claimed_until, d.last_http_status, d.last_error,
-                    d.delivered_at, d.created_at, d.updated_at,
-                    e.event_type, e.schema_version, e.occurred_at, e.payload_json,
-                    n.name, n.url, n.allow_private_network,
-                    n.provider_plugin_id, n.provider_config_json
-             FROM notification_deliveries d
-             JOIN notification_events e ON e.id = d.event_id
-             JOIN notification_destinations n ON n.id = d.destination_id
-             WHERE (? IS NULL OR d.status = ?) AND (? IS NULL OR d.destination_id = ?)
-             ORDER BY d.created_at DESC, d.id DESC
-             LIMIT ? OFFSET ?",
-            )
-            .bind(status)
-            .bind(status)
-            .bind(destination_id)
-            .bind(destination_id)
-            .bind(limit.clamp(1, MAX_BACKGROUND_PAGE_SIZE))
-            .bind(offset.max(0))
-            .fetch_all(&self.db.pool)
-            .await
-            .map_err(self.db.sqlx_err())?
+        let clamped_limit = limit.clamp(1, MAX_BACKGROUND_PAGE_SIZE);
+        let clamped_offset = offset.max(0);
+        let rows = match (status, destination_id) {
+            (None, None) => {
+                self.db
+                    .query(NOTIFICATION_DELIVERIES_LIST_ALL_SQL)
+                    .bind(clamped_limit)
+                    .bind(clamped_offset)
+                    .fetch_all(&self.db.pool)
+                    .await
+            }
+            (Some(status), None) => {
+                self.db
+                    .query(NOTIFICATION_DELIVERIES_LIST_BY_STATUS_SQL)
+                    .bind(status)
+                    .bind(clamped_limit)
+                    .bind(clamped_offset)
+                    .fetch_all(&self.db.pool)
+                    .await
+            }
+            (None, Some(destination_id)) => {
+                self.db
+                    .query(NOTIFICATION_DELIVERIES_LIST_BY_DESTINATION_SQL)
+                    .bind(destination_id)
+                    .bind(clamped_limit)
+                    .bind(clamped_offset)
+                    .fetch_all(&self.db.pool)
+                    .await
+            }
+            (Some(status), Some(destination_id)) => {
+                self.db
+                    .query(NOTIFICATION_DELIVERIES_LIST_BY_STATUS_AND_DESTINATION_SQL)
+                    .bind(status)
+                    .bind(destination_id)
+                    .bind(clamped_limit)
+                    .bind(clamped_offset)
+                    .fetch_all(&self.db.pool)
+                    .await
+            }
+        };
+        rows.map_err(self.db.sqlx_err())?
             .into_iter()
             .map(stored_notification_delivery)
             .collect::<Result<Vec<_>, _>>()
@@ -343,18 +427,37 @@ impl NotificationsRepo<'_> {
         status: Option<&str>,
         destination_id: Option<&str>,
     ) -> Result<i64, StorageError> {
-        self.db
-            .query_scalar(
-                "SELECT COUNT(*) FROM notification_deliveries d
-             WHERE (? IS NULL OR d.status = ?) AND (? IS NULL OR d.destination_id = ?)",
-            )
-            .bind(status)
-            .bind(status)
-            .bind(destination_id)
-            .bind(destination_id)
-            .fetch_one(&self.db.pool)
-            .await
-            .map_err(self.db.sqlx_err())
+        let count = match (status, destination_id) {
+            (None, None) => {
+                self.db
+                    .query_scalar(NOTIFICATION_DELIVERIES_COUNT_ALL_SQL)
+                    .fetch_one(&self.db.pool)
+                    .await
+            }
+            (Some(status), None) => {
+                self.db
+                    .query_scalar(NOTIFICATION_DELIVERIES_COUNT_BY_STATUS_SQL)
+                    .bind(status)
+                    .fetch_one(&self.db.pool)
+                    .await
+            }
+            (None, Some(destination_id)) => {
+                self.db
+                    .query_scalar(NOTIFICATION_DELIVERIES_COUNT_BY_DESTINATION_SQL)
+                    .bind(destination_id)
+                    .fetch_one(&self.db.pool)
+                    .await
+            }
+            (Some(status), Some(destination_id)) => {
+                self.db
+                    .query_scalar(NOTIFICATION_DELIVERIES_COUNT_BY_STATUS_AND_DESTINATION_SQL)
+                    .bind(status)
+                    .bind(destination_id)
+                    .fetch_one(&self.db.pool)
+                    .await
+            }
+        };
+        count.map_err(self.db.sqlx_err())
     }
 
     pub(crate) async fn claim_notification_delivery(
@@ -441,5 +544,237 @@ impl NotificationsRepo<'_> {
             .await
             .map(|result| result.rows_affected() == 1)
             .map_err(self.db.sqlx_err())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::storage::test_database;
+    use sqlx::Row;
+
+    #[tokio::test]
+    async fn notification_deliveries_support_all_four_filter_combinations_with_index_seeks()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (_temp_dir, database) = test_database().await?;
+        let repo = database.notifications();
+
+        for (id, name) in [("dest-a", "Dest A"), ("dest-b", "Dest B")] {
+            repo.create_notification_destination(NewNotificationDestination {
+                id,
+                name,
+                url: "https://example.test/hook",
+                enabled: true,
+                allow_private_network: false,
+                event_types_json: "[\"SCAN_COMPLETED\"]",
+                payload_format: "LUX",
+                provider_plugin_id: "builtin.webhook",
+                provider_config_json: "{}",
+            })
+            .await?;
+        }
+
+        let all_dests = vec!["dest-a".to_owned(), "dest-b".to_owned()];
+        for (event_id, dedupe_key, occurred_at) in [
+            ("evt-1", "dedupe-1", 1_800_000_001_i64),
+            ("evt-2", "dedupe-2", 1_800_000_002_i64),
+        ] {
+            repo.insert_notification_event_with_deliveries(
+                NewNotificationEvent {
+                    id: event_id,
+                    event_type: "SCAN_COMPLETED",
+                    schema_version: 1,
+                    occurred_at,
+                    dedupe_key,
+                    payload_json: "{}",
+                },
+                &all_dests,
+            )
+            .await?;
+        }
+
+        let initial = repo.list_notification_deliveries(0, 20, None, None).await?;
+        assert_eq!(initial.len(), 4);
+        let dest_a_evt1 = initial
+            .iter()
+            .find(|d| d.destination_id == "dest-a" && d.event_id == "evt-1")
+            .expect("dest-a evt-1 delivery");
+        let dest_b_evt2 = initial
+            .iter()
+            .find(|d| d.destination_id == "dest-b" && d.event_id == "evt-2")
+            .expect("dest-b evt-2 delivery");
+        repo.mark_notification_delivered(&dest_a_evt1.id, 200)
+            .await?;
+        repo.mark_notification_retry(&dest_b_evt2.id, "FAILED", Some(500), "boom", 1_900_000_000)
+            .await?;
+
+        // 1. (None, None)
+        assert_eq!(repo.count_notification_deliveries(None, None).await?, 4);
+        assert_eq!(
+            repo.list_notification_deliveries(0, 20, None, None)
+                .await?
+                .len(),
+            4
+        );
+
+        // 2. (Some(status), None)
+        assert_eq!(
+            repo.count_notification_deliveries(Some("PENDING"), None)
+                .await?,
+            2
+        );
+        let pending = repo
+            .list_notification_deliveries(0, 20, Some("PENDING"), None)
+            .await?;
+        assert_eq!(pending.len(), 2);
+        assert!(pending.iter().all(|d| d.status == "PENDING"));
+
+        // 3. (None, Some(destination_id))
+        assert_eq!(
+            repo.count_notification_deliveries(None, Some("dest-a"))
+                .await?,
+            2
+        );
+        let dest_a = repo
+            .list_notification_deliveries(0, 20, None, Some("dest-a"))
+            .await?;
+        assert_eq!(dest_a.len(), 2);
+        assert!(dest_a.iter().all(|d| d.destination_id == "dest-a"));
+
+        // 4. (Some(status), Some(destination_id))
+        assert_eq!(
+            repo.count_notification_deliveries(Some("DELIVERED"), Some("dest-a"))
+                .await?,
+            1
+        );
+        let delivered_a = repo
+            .list_notification_deliveries(0, 20, Some("DELIVERED"), Some("dest-a"))
+            .await?;
+        assert_eq!(delivered_a.len(), 1);
+        assert_eq!(delivered_a[0].id, dest_a_evt1.id);
+
+        // Verify SQLite EXPLAIN QUERY PLAN seeks indexes without full-table SCAN when filtered.
+        let list_by_dest_plan: Vec<String> = database
+            .query(sqlx::AssertSqlSafe(format!(
+                "EXPLAIN QUERY PLAN {NOTIFICATION_DELIVERIES_LIST_BY_DESTINATION_SQL}"
+            )))
+            .bind("dest-a")
+            .bind(20_i64)
+            .bind(0_i64)
+            .fetch_all(database.pool())
+            .await?
+            .into_iter()
+            .map(|row| row.get::<String, _>("detail"))
+            .collect();
+        assert!(
+            list_by_dest_plan
+                .iter()
+                .any(|d| d.contains("idx_notification_deliveries_destination")),
+            "destination-filtered list must use destination index: {list_by_dest_plan:?}"
+        );
+        assert!(
+            list_by_dest_plan.iter().all(|d| !d.contains("SCAN d")
+                && !d.contains("SCAN notification_deliveries")
+                && !d.contains("USE TEMP B-TREE")),
+            "destination-filtered list must avoid full scan and filesort: {list_by_dest_plan:?}"
+        );
+
+        let list_by_status_plan: Vec<String> = database
+            .query(sqlx::AssertSqlSafe(format!(
+                "EXPLAIN QUERY PLAN {NOTIFICATION_DELIVERIES_LIST_BY_STATUS_SQL}"
+            )))
+            .bind("PENDING")
+            .bind(20_i64)
+            .bind(0_i64)
+            .fetch_all(database.pool())
+            .await?
+            .into_iter()
+            .map(|row| row.get::<String, _>("detail"))
+            .collect();
+        assert!(
+            list_by_status_plan
+                .iter()
+                .any(|d| d.contains("idx_notification_deliveries_ready")),
+            "status-filtered list must use status index: {list_by_status_plan:?}"
+        );
+        assert!(
+            list_by_status_plan
+                .iter()
+                .all(|d| !d.contains("SCAN d") && !d.contains("SCAN notification_deliveries")),
+            "status-filtered list must not scan notification_deliveries: {list_by_status_plan:?}"
+        );
+
+        let list_by_both_plan: Vec<String> = database
+            .query(sqlx::AssertSqlSafe(format!(
+                "EXPLAIN QUERY PLAN {NOTIFICATION_DELIVERIES_LIST_BY_STATUS_AND_DESTINATION_SQL}"
+            )))
+            .bind("PENDING")
+            .bind("dest-a")
+            .bind(20_i64)
+            .bind(0_i64)
+            .fetch_all(database.pool())
+            .await?
+            .into_iter()
+            .map(|row| row.get::<String, _>("detail"))
+            .collect();
+        assert!(
+            list_by_both_plan
+                .iter()
+                .all(|d| !d.contains("SCAN d") && !d.contains("SCAN notification_deliveries")),
+            "status+destination list must not scan notification_deliveries: {list_by_both_plan:?}"
+        );
+
+        let count_by_dest_plan: Vec<String> = database
+            .query(sqlx::AssertSqlSafe(format!(
+                "EXPLAIN QUERY PLAN {NOTIFICATION_DELIVERIES_COUNT_BY_DESTINATION_SQL}"
+            )))
+            .bind("dest-a")
+            .fetch_all(database.pool())
+            .await?
+            .into_iter()
+            .map(|row| row.get::<String, _>("detail"))
+            .collect();
+        assert!(
+            count_by_dest_plan
+                .iter()
+                .any(|d| d.contains("idx_notification_deliveries_destination")),
+            "destination-filtered count must use destination index: {count_by_dest_plan:?}"
+        );
+
+        let count_by_status_plan: Vec<String> = database
+            .query(sqlx::AssertSqlSafe(format!(
+                "EXPLAIN QUERY PLAN {NOTIFICATION_DELIVERIES_COUNT_BY_STATUS_SQL}"
+            )))
+            .bind("PENDING")
+            .fetch_all(database.pool())
+            .await?
+            .into_iter()
+            .map(|row| row.get::<String, _>("detail"))
+            .collect();
+        assert!(
+            count_by_status_plan
+                .iter()
+                .any(|d| d.contains("idx_notification_deliveries_ready")),
+            "status-filtered count must use status index: {count_by_status_plan:?}"
+        );
+
+        let count_by_both_plan: Vec<String> = database
+            .query(sqlx::AssertSqlSafe(format!(
+                "EXPLAIN QUERY PLAN {NOTIFICATION_DELIVERIES_COUNT_BY_STATUS_AND_DESTINATION_SQL}"
+            )))
+            .bind("PENDING")
+            .bind("dest-a")
+            .fetch_all(database.pool())
+            .await?
+            .into_iter()
+            .map(|row| row.get::<String, _>("detail"))
+            .collect();
+        assert!(
+            count_by_both_plan
+                .iter()
+                .all(|d| !d.contains("SCAN d") && !d.contains("SCAN notification_deliveries")),
+            "status+destination count must not scan notification_deliveries: {count_by_both_plan:?}"
+        );
+        Ok(())
     }
 }

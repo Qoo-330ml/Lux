@@ -2,6 +2,31 @@ use super::*;
 
 const AUTOMATIC_FILL_MISSING_DISPATCH_PAGE_MAX: i64 = 100;
 
+const SHUTDOWN_INTERRUPTED_METADATA_REIDENTIFY_JOBS_FIRST_PAGE_SQL: &str = "SELECT jobs.id
+     FROM metadata_reidentify_jobs jobs
+     WHERE jobs.status = 'CANCELLED'
+       AND jobs.error = 'SERVER_SHUTDOWN'
+       AND EXISTS (
+           SELECT 1 FROM metadata_reidentify_job_items items
+           WHERE items.job_id = jobs.id
+             AND (items.status IN ('PENDING', 'RUNNING')
+                  OR (items.status = 'FAILED' AND items.error = 'SERVER_SHUTDOWN'))
+       )
+     ORDER BY jobs.id LIMIT ?";
+
+const SHUTDOWN_INTERRUPTED_METADATA_REIDENTIFY_JOBS_AFTER_ID_SQL: &str = "SELECT jobs.id
+     FROM metadata_reidentify_jobs jobs
+     WHERE jobs.status = 'CANCELLED'
+       AND jobs.error = 'SERVER_SHUTDOWN'
+       AND jobs.id > ?
+       AND EXISTS (
+           SELECT 1 FROM metadata_reidentify_job_items items
+           WHERE items.job_id = jobs.id
+             AND (items.status IN ('PENDING', 'RUNNING')
+                  OR (items.status = 'FAILED' AND items.error = 'SERVER_SHUTDOWN'))
+       )
+     ORDER BY jobs.id LIMIT ?";
+
 /// Metadata job page without the pending aggregation: `pending_count` stays `NULL`.
 const METADATA_REIDENTIFY_JOBS_PAGE_SQL: &str = "SELECT id, status, processed_count, total_count,
             error, created_at, updated_at, started_at, finished_at, mode,
@@ -116,7 +141,7 @@ impl Database {
                      (job_id, item_id, status, priority)
                  VALUES {values}"
             );
-            let mut statement = self.query(sqlx::AssertSqlSafe(query));
+            let mut statement = self.query_dynamic(sqlx::AssertSqlSafe(query));
             for item_id in chunk {
                 statement = statement.bind(job_id).bind(item_id).bind(item_id);
             }
@@ -623,26 +648,22 @@ impl Database {
         after_job_id: Option<&str>,
         limit: i64,
     ) -> Result<Vec<String>, StorageError> {
-        self.query_scalar(
-            "SELECT jobs.id
-             FROM metadata_reidentify_jobs jobs
-             WHERE jobs.status = 'CANCELLED'
-               AND jobs.error = 'SERVER_SHUTDOWN'
-               AND (? IS NULL OR jobs.id > ?)
-               AND EXISTS (
-                   SELECT 1 FROM metadata_reidentify_job_items items
-                   WHERE items.job_id = jobs.id
-                     AND (items.status IN ('PENDING', 'RUNNING')
-                          OR (items.status = 'FAILED' AND items.error = 'SERVER_SHUTDOWN'))
-               )
-             ORDER BY jobs.id LIMIT ?",
-        )
-        .bind(after_job_id)
-        .bind(after_job_id)
-        .bind(limit)
-        .fetch_all(&self.pool)
-        .await
-        .map_err(self.sqlx_err())
+        let rows = match after_job_id {
+            Some(after_job_id) => {
+                self.query_scalar(SHUTDOWN_INTERRUPTED_METADATA_REIDENTIFY_JOBS_AFTER_ID_SQL)
+                    .bind(after_job_id)
+                    .bind(limit)
+                    .fetch_all(&self.pool)
+                    .await
+            }
+            None => {
+                self.query_scalar(SHUTDOWN_INTERRUPTED_METADATA_REIDENTIFY_JOBS_FIRST_PAGE_SQL)
+                    .bind(limit)
+                    .fetch_all(&self.pool)
+                    .await
+            }
+        };
+        rows.map_err(self.sqlx_err())
     }
 
     pub(crate) async fn resume_metadata_reidentify_job_after_shutdown(
@@ -850,5 +871,71 @@ impl Database {
             })
             .collect();
         Ok((failed_count, samples))
+    }
+}
+
+#[cfg(test)]
+mod shutdown_interrupted_tests {
+    use super::*;
+    use crate::storage::test_database;
+
+    #[tokio::test]
+    async fn list_shutdown_interrupted_metadata_reidentify_job_ids_paginates_by_keyset_seek()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (_temp_dir, database) = test_database().await?;
+        database
+            .query(
+                "INSERT INTO libraries (id, name, kind) VALUES ('mr-lib', 'Movies', 'MOVIE');
+                 INSERT INTO media_items (
+                     id, library_id, item_type, title, sort_title, identification_status
+                 ) VALUES ('mr-item', 'mr-lib', 'MOVIE', 'Movie', 'movie', 'LOCAL_CONFIRMED');
+                 INSERT INTO metadata_reidentify_jobs (
+                     id, status, total_count, error, mode, library_id, job_scope
+                 ) VALUES
+                     ('mr-job-a', 'CANCELLED', 1, 'SERVER_SHUTDOWN', 'REIDENTIFY', 'mr-lib', 'ITEMS'),
+                     ('mr-job-b', 'CANCELLED', 1, 'SERVER_SHUTDOWN', 'REIDENTIFY', 'mr-lib', 'ITEMS'),
+                     ('mr-job-c', 'CANCELLED', 1, 'SERVER_SHUTDOWN', 'REIDENTIFY', 'mr-lib', 'ITEMS');
+                 INSERT INTO metadata_reidentify_job_items (
+                     job_id, item_id, status, priority
+                 ) VALUES
+                     ('mr-job-a', 'mr-item', 'PENDING', 0),
+                     ('mr-job-b', 'mr-item', 'PENDING', 0),
+                     ('mr-job-c', 'mr-item', 'PENDING', 0);",
+            )
+            .execute(database.pool())
+            .await?;
+
+        let page1 = database
+            .list_shutdown_interrupted_metadata_reidentify_job_ids(None, 2)
+            .await?;
+        assert_eq!(page1, vec!["mr-job-a", "mr-job-b"]);
+
+        let page2 = database
+            .list_shutdown_interrupted_metadata_reidentify_job_ids(Some("mr-job-b"), 2)
+            .await?;
+        assert_eq!(page2, vec!["mr-job-c"]);
+
+        let page3 = database
+            .list_shutdown_interrupted_metadata_reidentify_job_ids(Some("mr-job-c"), 2)
+            .await?;
+        assert!(page3.is_empty());
+
+        let plan: Vec<String> = database
+            .query(sqlx::AssertSqlSafe(format!(
+                "EXPLAIN QUERY PLAN {SHUTDOWN_INTERRUPTED_METADATA_REIDENTIFY_JOBS_AFTER_ID_SQL}"
+            )))
+            .bind("mr-job-a")
+            .bind(2_i64)
+            .fetch_all(database.pool())
+            .await?
+            .into_iter()
+            .map(|row| row.get::<String, _>("detail"))
+            .collect();
+        assert!(
+            plan.iter()
+                .any(|d| d.contains("SEARCH jobs") && d.contains("id>?")),
+            "after_job_id query must seek metadata_reidentify_jobs by primary key id>?: {plan:?}"
+        );
+        Ok(())
     }
 }

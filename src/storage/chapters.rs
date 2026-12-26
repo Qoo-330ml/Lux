@@ -4,6 +4,61 @@ use crate::storage::sql_helpers::SqlWhereBuilder;
 const CHAPTER_DETECTION_JOB_ITEM_INSERT_BATCH_SIZE: usize = 100;
 const MEDIA_CHAPTER_INSERT_BATCH_SIZE: usize = 100;
 
+fn list_chapter_detection_sources_page_sql(
+    require_fingerprint: bool,
+    has_after_source_id: bool,
+    source_kind_count: usize,
+) -> String {
+    let source_kind_placeholders = if source_kind_count == 0 {
+        "NULL".to_owned()
+    } else {
+        sql_placeholders(source_kind_count)
+    };
+    let mut fingerprint_builder = SqlWhereBuilder::new();
+    fingerprint_builder.push_if(require_fingerprint, "fe.fingerprint IS NOT NULL");
+    let fingerprint_clause = fingerprint_builder.to_and_clause();
+    let after_clause = if has_after_source_id {
+        "\n               AND ms.id > ?"
+    } else {
+        ""
+    };
+    format!(
+        "SELECT ms.id AS source_id, episode.id AS item_id, season.id AS season_id,
+                fe.fingerprint, fe.relative_path, fe.size, fe.modified_at,
+                fe.device, fe.inode, ms.duration_ticks,
+                episode.provider_ids_json,
+                series.provider_ids_json AS series_provider_ids_json,
+                episode.season_number, episode.episode_number,
+                states.input_fingerprint AS state_input_fingerprint,
+                states.status AS state_status,
+                states.last_checked_at AS state_last_checked_at,
+                states.next_retry_at AS state_next_retry_at,
+                states.intro_fingerprint AS state_intro_fingerprint,
+                states.credits_fingerprint AS state_credits_fingerprint
+         FROM media_sources ms
+         JOIN media_items episode ON episode.id = ms.item_id
+         JOIN media_items season ON season.id = episode.parent_id
+         JOIN media_items series ON series.id = episode.series_id
+         JOIN filesystem_entries fe ON fe.id = ms.filesystem_entry_id
+         JOIN library_roots lr ON lr.id = fe.library_root_id
+         LEFT JOIN chapter_detection_source_states states
+           ON states.source_id = ms.id AND states.plugin_id = ?
+         WHERE episode.library_id = ?
+           AND episode.item_type = 'EPISODE'
+           AND season.item_type = 'SEASON'
+           AND series.item_type = 'SERIES'
+           AND ms.source_kind IN ({source_kind_placeholders})
+           AND episode.removed_at IS NULL
+           AND fe.is_missing = 0{fingerprint_clause}
+           AND (ms.is_default = 1 OR NOT EXISTS (
+               SELECT 1 FROM media_sources preferred
+               WHERE preferred.item_id = episode.id AND preferred.is_default = 1
+           )){after_clause}
+         ORDER BY ms.id
+         LIMIT ?"
+    )
+}
+
 /// Row of `list_chapter_detection_sources_page`: one eligible episode source plus whatever the
 /// per-plugin detection state already records. Every `state_*` column comes from a `LEFT JOIN`, so
 /// a source without a state row decodes with `state_status = None` and the other state columns
@@ -117,49 +172,10 @@ impl Database {
         require_fingerprint: bool,
         supported_media_source_kinds: &[String],
     ) -> Result<Vec<StoredChapterDetectionSource>, StorageError> {
-        let source_kind_placeholders = if supported_media_source_kinds.is_empty() {
-            "NULL".to_owned()
-        } else {
-            sql_placeholders(supported_media_source_kinds.len())
-        };
-        let mut fingerprint_builder = SqlWhereBuilder::new();
-        fingerprint_builder.push_if(require_fingerprint, "fe.fingerprint IS NOT NULL");
-        let fingerprint_clause = fingerprint_builder.to_and_clause();
-        let query_sql = format!(
-            "SELECT ms.id AS source_id, episode.id AS item_id, season.id AS season_id,
-                    fe.fingerprint, fe.relative_path, fe.size, fe.modified_at,
-                    fe.device, fe.inode, ms.duration_ticks,
-                    episode.provider_ids_json,
-                    series.provider_ids_json AS series_provider_ids_json,
-                    episode.season_number, episode.episode_number,
-                    states.input_fingerprint AS state_input_fingerprint,
-                    states.status AS state_status,
-                    states.last_checked_at AS state_last_checked_at,
-                    states.next_retry_at AS state_next_retry_at,
-                    states.intro_fingerprint AS state_intro_fingerprint,
-                    states.credits_fingerprint AS state_credits_fingerprint
-             FROM media_sources ms
-             JOIN media_items episode ON episode.id = ms.item_id
-             JOIN media_items season ON season.id = episode.parent_id
-             JOIN media_items series ON series.id = episode.series_id
-             JOIN filesystem_entries fe ON fe.id = ms.filesystem_entry_id
-             JOIN library_roots lr ON lr.id = fe.library_root_id
-             LEFT JOIN chapter_detection_source_states states
-               ON states.source_id = ms.id AND states.plugin_id = ?
-             WHERE episode.library_id = ?
-               AND episode.item_type = 'EPISODE'
-               AND season.item_type = 'SEASON'
-               AND series.item_type = 'SERIES'
-               AND ms.source_kind IN ({source_kind_placeholders})
-               AND episode.removed_at IS NULL
-               AND fe.is_missing = 0{fingerprint_clause}
-               AND (ms.is_default = 1 OR NOT EXISTS (
-                   SELECT 1 FROM media_sources preferred
-                   WHERE preferred.item_id = episode.id AND preferred.is_default = 1
-               ))
-               AND (? IS NULL OR ms.id > ?)
-               ORDER BY ms.id
-             LIMIT ?"
+        let query_sql = list_chapter_detection_sources_page_sql(
+            require_fingerprint,
+            after_source_id.is_some(),
+            supported_media_source_kinds.len(),
         );
         let limit = limit.clamp(1, MAX_BACKGROUND_PAGE_SIZE);
         let mut query = self
@@ -169,12 +185,10 @@ impl Database {
         for source_kind in supported_media_source_kinds {
             query = query.bind(source_kind);
         }
-        let rows = query
-            .bind(after_source_id)
-            .bind(after_source_id)
-            .bind(limit)
-            .fetch_all(&self.pool)
-            .await;
+        if let Some(after_source_id) = after_source_id {
+            query = query.bind(after_source_id);
+        }
+        let rows = query.bind(limit).fetch_all(&self.pool).await;
         rows.map_err(self.sqlx_err()).map(|rows| {
             rows.into_iter()
                 .map(StoredChapterDetectionSource::from)
@@ -288,7 +302,7 @@ impl Database {
                     input_fingerprint, is_context, status
                  ) VALUES {values}"
             );
-            let mut statement = self.query(sqlx::AssertSqlSafe(query));
+            let mut statement = self.query_dynamic(sqlx::AssertSqlSafe(query));
             for item in batch {
                 statement = statement
                     .bind(item.job_id)
@@ -343,7 +357,7 @@ impl Database {
                  updated_at = unixepoch()
              WHERE job_id = ? AND source_id IN ({source_placeholders})"
         );
-        let mut status_statement = self.query(sqlx::AssertSqlSafe(status_query));
+        let mut status_statement = self.query_dynamic(sqlx::AssertSqlSafe(status_query));
         for update in updates {
             status_statement = status_statement
                 .bind(&update.source_id)
@@ -430,7 +444,7 @@ impl Database {
                     credits_fingerprint = excluded.credits_fingerprint,
                     updated_at = unixepoch()"
             );
-            let mut source_statement = self.query(sqlx::AssertSqlSafe(source_query));
+            let mut source_statement = self.query_dynamic(sqlx::AssertSqlSafe(source_query));
             for update in source_updates {
                 let Some(source_state) = update.source_state.as_ref() else {
                     continue;
@@ -763,7 +777,7 @@ impl Database {
                     chapter_index, provider_id, confidence
                  ) VALUES {values}"
             );
-            let mut statement = self.query(sqlx::AssertSqlSafe(query));
+            let mut statement = self.query_dynamic(sqlx::AssertSqlSafe(query));
             for marker in chunk {
                 statement = statement
                     .bind(Uuid::now_v7().to_string())
@@ -782,5 +796,131 @@ impl Database {
         }
         transaction.commit().await.map_err(self.sqlx_err())?;
         Ok(true)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::storage::test_database;
+
+    #[tokio::test]
+    async fn list_chapter_detection_sources_page_supports_keyset_pagination_without_nullable_or()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (_temp_dir, database) = test_database().await?;
+        database
+            .query(
+                "INSERT INTO libraries (id, name, kind)
+                 VALUES ('ch-page-lib', 'Shows', 'SERIES');
+                 INSERT INTO library_roots (
+                     id, library_id, canonical_path, display_path, is_available, is_writable
+                 ) VALUES ('ch-page-root', 'ch-page-lib', '/media/shows', '/media/shows', 1, 1);
+                 INSERT INTO media_items (
+                     id, library_id, item_type, title, sort_title, identification_status,
+                     has_available_source
+                 ) VALUES
+                     ('ch-series', 'ch-page-lib', 'SERIES', 'Show', 'show', 'LOCAL_CONFIRMED', 1),
+                     ('ch-season', 'ch-page-lib', 'SEASON', 'Season 1', 'season 1',
+                      'LOCAL_CONFIRMED', 1),
+                     ('ch-ep-1', 'ch-page-lib', 'EPISODE', 'Ep 1', 'ep 1', 'LOCAL_CONFIRMED', 1),
+                     ('ch-ep-2', 'ch-page-lib', 'EPISODE', 'Ep 2', 'ep 2', 'LOCAL_CONFIRMED', 1),
+                     ('ch-ep-3', 'ch-page-lib', 'EPISODE', 'Ep 3', 'ep 3', 'LOCAL_CONFIRMED', 1);
+                 UPDATE media_items
+                 SET series_id = 'ch-series', season_number = 1
+                 WHERE id = 'ch-season';
+                 UPDATE media_items
+                 SET series_id = 'ch-series', parent_id = 'ch-season', season_number = 1
+                 WHERE id IN ('ch-ep-1', 'ch-ep-2', 'ch-ep-3');
+                 INSERT INTO filesystem_entries (
+                     id, library_root_id, relative_path, entry_kind, size, modified_at,
+                     last_seen_generation, is_missing, fingerprint
+                 ) VALUES
+                     ('ch-fe-1', 'ch-page-root', 'S01E01.mkv', 'FILE', 100, 10, 'gen', 0, X'01'),
+                     ('ch-fe-2', 'ch-page-root', 'S01E02.mkv', 'FILE', 100, 10, 'gen', 0, X'02'),
+                     ('ch-fe-3', 'ch-page-root', 'S01E03.mkv', 'FILE', 100, 10, 'gen', 0, X'03');
+                 INSERT INTO media_sources (
+                     id, item_id, source_kind, filesystem_entry_id, is_default
+                 ) VALUES
+                     ('src-a', 'ch-ep-1', 'LOCAL_FILE', 'ch-fe-1', 1),
+                     ('src-b', 'ch-ep-2', 'LOCAL_FILE', 'ch-fe-2', 1),
+                     ('src-c', 'ch-ep-3', 'LOCAL_FILE', 'ch-fe-3', 1);",
+            )
+            .execute(database.pool())
+            .await?;
+
+        let kinds = vec!["LOCAL_FILE".to_owned()];
+        let page1 = database
+            .list_chapter_detection_sources_page("ch-page-lib", "plugin-a", None, 2, true, &kinds)
+            .await?;
+        assert_eq!(
+            page1
+                .iter()
+                .map(|row| row.source_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["src-a", "src-b"]
+        );
+
+        let page2 = database
+            .list_chapter_detection_sources_page(
+                "ch-page-lib",
+                "plugin-a",
+                Some("src-b"),
+                2,
+                true,
+                &kinds,
+            )
+            .await?;
+        assert_eq!(
+            page2
+                .iter()
+                .map(|row| row.source_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["src-c"]
+        );
+
+        let page3 = database
+            .list_chapter_detection_sources_page(
+                "ch-page-lib",
+                "plugin-a",
+                Some("src-c"),
+                2,
+                true,
+                &kinds,
+            )
+            .await?;
+        assert!(page3.is_empty());
+
+        let first_sql = list_chapter_detection_sources_page_sql(true, false, 1);
+        let next_sql = list_chapter_detection_sources_page_sql(true, true, 1);
+        assert!(!first_sql.contains("IS NULL OR"));
+        assert!(!next_sql.contains("IS NULL OR"));
+        assert!(!first_sql.contains("ms.id > ?"));
+        assert!(next_sql.contains("AND ms.id > ?"));
+
+        let plan_rows = database
+            .query(sqlx::AssertSqlSafe(format!(
+                "EXPLAIN QUERY PLAN {next_sql}"
+            )))
+            .bind("plugin-a")
+            .bind("ch-page-lib")
+            .bind("LOCAL_FILE")
+            .bind("src-b")
+            .bind(2_i64)
+            .fetch_all(database.pool())
+            .await?;
+        let details: Vec<String> = plan_rows
+            .into_iter()
+            .map(|row| row.get::<String, _>("detail"))
+            .collect();
+        assert!(
+            details.iter().all(|detail| {
+                !detail.contains("SCAN ms")
+                    && !detail.contains("SCAN episode")
+                    && !detail.contains("SCAN media_sources")
+                    && !detail.contains("SCAN media_items")
+            }),
+            "chapter detection source page must seek by index without full scans: {details:?}"
+        );
+        Ok(())
     }
 }
