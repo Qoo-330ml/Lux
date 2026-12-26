@@ -118,15 +118,16 @@ describe("account email verification", () => {
     expect(container.textContent).not.toContain("邮箱已验证");
   });
 
-  it("removes a verification token from the URL fragment before rendering the account", async () => {
+  it("removes a verification token from the URL fragment before rendering the account without clobbering router history state", async () => {
     const token = "unverified-token-value";
+    const routerHistoryState = { idx: 3, key: "account-entry", usr: { from: "email" } };
     let fragmentWhenRequested: string | undefined;
     vi.mocked(api.verifyAccountEmail).mockImplementation(async (input) => {
       fragmentWhenRequested = window.location.hash;
       expect(input).toEqual({ token });
       return { verified: true };
     });
-    window.history.replaceState(null, "", `/account/user-1?from=email#token=${token}`);
+    window.history.replaceState(routerHistoryState, "", `/account/user-1?from=email#token=${token}`);
 
     const queryClient = await renderAccount();
     await waitForText("邮箱验证成功。");
@@ -134,6 +135,7 @@ describe("account email verification", () => {
     expect(window.location.pathname).toBe("/account/user-1");
     expect(window.location.search).toBe("?from=email");
     expect(window.location.hash).toBe("");
+    expect(window.history.state).toEqual(routerHistoryState);
     expect(fragmentWhenRequested).toBe("");
     expect(window.localStorage.getItem("lux.account.emailVerificationToken")).toBeNull();
     const cachedProfile = queryClient.getQueryCache().getAll().map(({ state }) => state.data);

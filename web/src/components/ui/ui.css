@@ -200,6 +200,9 @@ html[data-lux-theme="light"] .lux-button-danger:focus-visible {
 }
 
 /* ---------- 开关（Apple iOS / macOS Switch） ---------- */
+.lux-switch .lux-choice-description {
+  padding-left: 55px;
+}
 .lux-switch-input {
   position: absolute;
   width: 1px;

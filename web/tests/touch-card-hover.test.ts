@@ -25,7 +25,7 @@ function createFrameScheduler() {
 }
 
 function pointerEvent(
-  type: "pointermove" | "pointerdown" | "pointerup",
+  type: "pointermove" | "pointerdown" | "pointerup" | "pointercancel",
   { pointerType = "touch", isPrimary = true, x = 0, y = 0 }: {
     pointerType?: string;
     isPrimary?: boolean;
@@ -132,5 +132,74 @@ describe("touch card hover tracking", () => {
     expect(firstCard.classList.contains("is-touch-hovered")).toBe(false);
     document.dispatchEvent(pointerEvent("pointermove", { x: 2 }));
     expect(scheduler.requestAnimationFrame).toHaveBeenCalledTimes(2);
+  });
+
+  it("clears hover state and cancels pending frame on primary touch pointercancel", () => {
+    firstCard = document.createElement("div");
+    firstCard.className = "lux-media-art-shell";
+    document.body.append(firstCard);
+    const elementFromPoint = vi.fn(() => firstCard);
+    const previousDescriptor = Object.getOwnPropertyDescriptor(document, "elementFromPoint");
+    Object.defineProperty(document, "elementFromPoint", { configurable: true, value: elementFromPoint });
+    restoreElementFromPoint = () => {
+      if (previousDescriptor) Object.defineProperty(document, "elementFromPoint", previousDescriptor);
+      else Reflect.deleteProperty(document, "elementFromPoint");
+    };
+    const scheduler = createFrameScheduler();
+    dispose = attachTouchCardHoverTracking(document, scheduler);
+
+    document.dispatchEvent(pointerEvent("pointermove", { x: 5, y: 5 }));
+    scheduler.flush();
+    expect(firstCard.classList.contains("is-touch-hovered")).toBe(true);
+
+    // Non-touch or non-primary pointercancel must not clear active touch card.
+    document.dispatchEvent(pointerEvent("pointercancel", { pointerType: "mouse" }));
+    document.dispatchEvent(pointerEvent("pointercancel", { isPrimary: false }));
+    expect(firstCard.classList.contains("is-touch-hovered")).toBe(true);
+
+    // Queue a pending frame, then cancel the touch pointer.
+    document.dispatchEvent(pointerEvent("pointermove", { x: 10, y: 10 }));
+    document.dispatchEvent(pointerEvent("pointercancel", { x: 10, y: 10 }));
+    expect(scheduler.cancelAnimationFrame).toHaveBeenCalledWith(17);
+    expect(firstCard.classList.contains("is-touch-hovered")).toBe(false);
+  });
+
+  it("does not retain detached cards after unmount and cleans up hover class", () => {
+    firstCard = document.createElement("div");
+    firstCard.className = "lux-media-art-shell";
+    secondCard = document.createElement("div");
+    secondCard.className = "lux-media-art-shell";
+    document.body.append(firstCard, secondCard);
+    let target: HTMLElement | null = firstCard;
+    const elementFromPoint = vi.fn(() => target);
+    const previousDescriptor = Object.getOwnPropertyDescriptor(document, "elementFromPoint");
+    Object.defineProperty(document, "elementFromPoint", { configurable: true, value: elementFromPoint });
+    restoreElementFromPoint = () => {
+      if (previousDescriptor) Object.defineProperty(document, "elementFromPoint", previousDescriptor);
+      else Reflect.deleteProperty(document, "elementFromPoint");
+    };
+    const scheduler = createFrameScheduler();
+    dispose = attachTouchCardHoverTracking(document, scheduler);
+
+    document.dispatchEvent(pointerEvent("pointermove", { x: 5, y: 5 }));
+    scheduler.flush();
+    expect(firstCard.classList.contains("is-touch-hovered")).toBe(true);
+
+    // Simulate route unmount detaching the previously hovered card.
+    firstCard.remove();
+    expect(firstCard.isConnected).toBe(false);
+
+    // Touching a new card clears the detached card cleanly and activates the connected one.
+    target = secondCard;
+    document.dispatchEvent(pointerEvent("pointermove", { x: 20, y: 20 }));
+    scheduler.flush();
+    expect(firstCard.classList.contains("is-touch-hovered")).toBe(false);
+    expect(secondCard.classList.contains("is-touch-hovered")).toBe(true);
+
+    // Disposing after detaching secondCard still strips the class cleanly.
+    secondCard.remove();
+    dispose();
+    dispose = undefined;
+    expect(secondCard.classList.contains("is-touch-hovered")).toBe(false);
   });
 });

@@ -1,7 +1,7 @@
 /* Route-scoped styles moved from react.css (LUX-835). */
 .lux-account-card { display: flex; align-items: center; gap: 17px; max-width: 640px; padding: 20px; border: 0; border-radius: 14px; background: var(--lux-canvas-card); }
 
-.lux-account-avatar { display: grid; place-items: center; width: 58px; height: 58px; border-radius: 50%; color: #fff; background: linear-gradient(145deg, var(--lux-accent), color-mix(in srgb, var(--lux-accent) 68%, #1d1d22)); }
+.lux-account-avatar { display: grid; place-items: center; width: 58px; height: 58px; border-radius: 50%; color: var(--lux-avatar-fg); background: linear-gradient(145deg, var(--lux-avatar-bg-start), var(--lux-avatar-bg-end)); }
 
 .lux-account-card h2 { margin: 0 0 5px; font-size: 1.1rem; }
 
@@ -94,6 +94,11 @@
   border: 0;
   border-radius: 16px;
   background: var(--lux-canvas-card);
+}
+
+.lux-account-page .lux-settings-avatar {
+  color: var(--lux-avatar-fg);
+  background: linear-gradient(145deg, var(--lux-avatar-bg-start), var(--lux-avatar-bg-end));
 }
 
 .lux-account-profile-card .lux-settings-avatar {
@@ -367,6 +372,7 @@
   align-items: baseline;
   gap: 10px;
   min-width: 0;
+  overflow: hidden;
 }
 
 .lux-account-library-copy strong,
@@ -378,12 +384,14 @@
 }
 
 .lux-account-library-copy strong {
+  min-width: 0;
   color: var(--lux-text);
   font-size: .85rem;
   font-weight: 600;
 }
 
 .lux-account-library-copy span {
+  flex: 0 0 auto;
   margin-top: 0;
   color: var(--lux-subtle);
   font-size: .74rem;
@@ -546,6 +554,10 @@ html[data-lux-theme="light"] .lux-account-library-skeleton {
   line-height: 1.5;
 }
 
+.lux-password-footer .lux-error-copy {
+  margin: 0;
+}
+
 /* Light-theme subtle card depth */
 html[data-lux-theme="light"] .lux-account-settings-section,
 html[data-lux-theme="light"] .lux-account-profile-card,
@@ -609,7 +621,11 @@ html[data-lux-theme="light"] .lux-setting-switch {
   .lux-account-logout-button { grid-column: 1 / -1; justify-self: start; }
   .lux-account-settings-section-heading { padding: 15px 16px; }
   .lux-account-settings-section-body { padding: 2px 16px 16px; }
+  .lux-setting-block-heading { flex-wrap: wrap; gap: 8px 12px; }
   .lux-setting-row { flex-direction: column; align-items: flex-start; gap: 12px; }
   .lux-accent-options { justify-content: flex-start; }
-  .lux-account-library-copy { flex-direction: column; gap: 2px; }
+  .lux-account-library-row { grid-template-columns: 16px 24px minmax(0, 1fr) auto; gap: 8px; padding: 8px 10px; }
+  .lux-account-library-copy { flex-direction: column; align-items: stretch; gap: 2px; overflow: hidden; }
+  .lux-account-library-copy strong,
+  .lux-account-library-copy span { max-width: 100%; }
 }

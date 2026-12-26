@@ -13,7 +13,7 @@ import {
   UserRound,
 } from "lucide-react";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { useNavigate } from "react-router-dom";
+import { useLocation, useNavigate } from "react-router-dom";
 import { LuxButton, LuxSelect, LuxTextField } from "../../components/ui";
 import { ApiError, api } from "../../lib/api/client";
 import { queryKeys } from "../../lib/api/query-keys";
@@ -27,6 +27,7 @@ import { PasswordChangeForm } from "./sections/PasswordChangeForm";
 import { useAccountPreferencesSync } from "./sections/useAccountPreferencesSync";
 
 export function AccountPage({ user }: { user: LuxUser }) {
+  const location = useLocation();
   const navigate = useNavigate();
   const queryClient = useQueryClient();
   const accountProfile = useQuery({ queryKey: queryKeys.accountProfile, queryFn: () => api.accountProfile() });
@@ -229,8 +230,9 @@ export function AccountPage({ user }: { user: LuxUser }) {
   });
 
   const saveProfile = useMutation({
-    mutationFn: () => {
+    mutationFn: async () => {
       const profileUser = accountProfile.data?.user;
+      const previousPendingEmail = profileUser?.pendingEmail ?? null;
       const currentEmail = (profileUser?.pendingEmail ?? profileUser?.email ?? "").trim();
       const nextEmail = profileEmail.trim();
       const currentName = profileUser?.displayName || profileUser?.usernameNormalized || user.displayName || user.usernameNormalized;
@@ -239,16 +241,20 @@ export function AccountPage({ user }: { user: LuxUser }) {
         && !profileUser?.emailVerifiedAt
         && nextEmail.length > 0
         && profileName === currentName;
-      return api.updateAccountProfile(
-        emailChanged || wantsUnverifiedEmailResend
+      const emailSubmitted = emailChanged || wantsUnverifiedEmailResend;
+      const result = await api.updateAccountProfile(
+        emailSubmitted
           ? { displayName: profileName, email: profileEmail }
           : { displayName: profileName },
       );
+      return { ...result, emailSubmitted, previousPendingEmail };
     },
-    onSuccess: ({ user: updatedUser }) => {
+    onSuccess: ({ user: updatedUser, emailSubmitted, previousPendingEmail }) => {
       setProfileName(updatedUser.displayName || updatedUser.usernameNormalized);
       setProfileEmail(updatedUser.pendingEmail ?? updatedUser.email ?? "");
-      setProfileNotice(updatedUser.pendingEmail ? "账户资料已保存，验证邮件已发送。" : "账户资料已保存");
+      const verificationEmailSent = Boolean(updatedUser.pendingEmail)
+        && (emailSubmitted || updatedUser.pendingEmail !== previousPendingEmail);
+      setProfileNotice(verificationEmailSent ? "账户资料已保存，验证邮件已发送。" : "账户资料已保存");
       queryClient.setQueryData(queryKeys.accountProfile, { user: updatedUser });
       queryClient.setQueryData<AuthSession>(queryKeys.me, (current) => current
         ? { ...current, user: { ...current.user, ...updatedUser } }
@@ -269,11 +275,27 @@ export function AccountPage({ user }: { user: LuxUser }) {
 
   useLayoutEffect(() => {
     if (emailVerificationHandled.current) return;
-    const token = new URLSearchParams(window.location.hash.slice(1)).get("token");
+    const windowToken = typeof window !== "undefined"
+      ? new URLSearchParams(window.location.hash.slice(1)).get("token")
+      : null;
+    const routerToken = new URLSearchParams(location.hash.slice(1)).get("token");
+    const token = windowToken || routerToken;
     if (!token) return;
 
     emailVerificationHandled.current = true;
-    window.history.replaceState(null, "", `${window.location.pathname}${window.location.search}`);
+    if (windowToken && typeof window !== "undefined") {
+      window.history.replaceState(
+        window.history.state,
+        "",
+        `${window.location.pathname}${window.location.search}`,
+      );
+    }
+    if (routerToken) {
+      navigate(
+        { pathname: location.pathname, search: location.search, hash: "" },
+        { replace: true, state: location.state },
+      );
+    }
     setEmailVerificationNotice({ kind: "pending", message: "正在验证邮箱…" });
     void api.verifyAccountEmail({ token })
       .then(() => {
@@ -286,7 +308,7 @@ export function AccountPage({ user }: { user: LuxUser }) {
           message: error instanceof Error ? `邮箱验证失败：${error.message}` : "邮箱验证失败，请检查链接后重试。",
         });
       });
-  }, [queryClient]);
+  }, [location.hash, location.pathname, location.search, location.state, navigate, queryClient]);
 
   useEffect(() => {
     const profileUser = accountProfile.data?.user;

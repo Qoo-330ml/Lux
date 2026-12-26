@@ -87,7 +87,7 @@ describe("ScanActivityPopover", () => {
     expect(dialog?.textContent).toContain("电视剧库");
     expect(dialog?.textContent).toContain("3/10");
 
-    act(() => dialog?.querySelector<HTMLButtonElement>("button[aria-label='取消元数据刮削']")?.click());
+    act(() => dialog?.querySelector<HTMLButtonElement>("button[aria-label='取消：电视剧库，元数据刮削']")?.click());
     await act(async () => {
       await vi.waitFor(() => expect(cancel).toHaveBeenCalledWith("metadata-job-1"));
     });
@@ -326,7 +326,7 @@ describe("ScanActivityPopover", () => {
     expect(dialog?.textContent).toContain("索引已完成，后处理进行中");
     expect(dialog?.textContent).toContain("媒体探测");
     expect(dialog?.textContent).not.toContain("100%");
-    expect(dialog?.querySelector<HTMLButtonElement>("button[aria-label='取消全量校验']")).toBeNull();
+    expect(dialog?.querySelector<HTMLButtonElement>("button[aria-label='取消：电影库，全量校验']")).toBeNull();
     expect(cancel).not.toHaveBeenCalled();
   });
 
@@ -351,7 +351,7 @@ describe("ScanActivityPopover", () => {
     root = mountPopover(container);
 
     await openPopover(container);
-    act(() => getDialog()?.querySelector<HTMLButtonElement>("button[aria-label='取消元数据刮削']")?.click());
+    act(() => getDialog()?.querySelector<HTMLButtonElement>("button[aria-label='取消：电影库，元数据刮削']")?.click());
     await vi.waitFor(() => expect(getDialog()?.querySelector('[role="alert"]')?.textContent).toContain("取消请求被拒绝"));
 
     act(() => document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true })));
@@ -407,6 +407,133 @@ describe("ScanActivityPopover", () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it("handles null libraryId as global task, renders all >3 active jobs in deterministic order, and keeps document listeners stable", async () => {
+    vi.spyOn(api, "adminTaskActivity").mockResolvedValue({
+      activities: [
+        {
+          id: "job-queued-old",
+          kind: "scan",
+          taskType: "INCREMENTAL_SCAN",
+          libraryId: "lib-b",
+          status: "PENDING",
+          processedCount: 0,
+          totalCount: 10,
+          createdAt: 9,
+        },
+        {
+          id: "job-running-old",
+          kind: "scan",
+          taskType: "INCREMENTAL_SCAN",
+          libraryId: "lib-a",
+          status: "RUNNING",
+          processedCount: 1,
+          totalCount: 10,
+          createdAt: 9,
+        },
+        {
+          id: "job-running-new",
+          kind: "scan",
+          taskType: "INCREMENTAL_SCAN",
+          libraryId: "lib-b",
+          status: "RUNNING",
+          processedCount: 2,
+          totalCount: 10,
+          createdAt: 10,
+        },
+        {
+          id: "job-global",
+          kind: "metadata",
+          taskType: "REIDENTIFY",
+          libraryId: null,
+          status: "RUNNING",
+          processedCount: 3,
+          totalCount: 10,
+          createdAt: 10,
+          cancelRequested: true,
+        },
+        {
+          id: "job-post",
+          kind: "scan",
+          taskType: "RECONCILE_LIBRARY",
+          libraryId: "lib-a",
+          status: "COMPLETED",
+          scanPhase: "POSTPROCESSING",
+          createdAt: 20,
+        },
+      ],
+    });
+    vi.spyOn(api, "adminLibraries").mockResolvedValue({
+      libraries: [
+        { id: "lib-a", name: "电影库" },
+        { id: "lib-b", name: "剧集库" },
+      ],
+    });
+    const addListenerSpy = vi.spyOn(document, "addEventListener");
+    const removeListenerSpy = vi.spyOn(document, "removeEventListener");
+
+    container = document.createElement("div");
+    document.body.append(container);
+    root = mountPopover(container);
+    await openPopover(container);
+
+    const dialog = getDialog()!;
+    expect(dialog.querySelector(".lux-scan-activity-heading strong")?.textContent).toBe("5");
+
+    const rows = [...dialog.querySelectorAll<HTMLElement>(".lux-scan-activity-row")];
+    // All 5 active tasks must be visible (no silent >3 truncation).
+    expect(rows).toHaveLength(5);
+
+    // Deterministic order: RUNNING (createdAt 10: id 'job-global' < 'job-running-new', then createdAt 9 'job-running-old'),
+    // then POSTPROCESSING ('job-post'), then PENDING ('job-queued-old').
+    expect(rows.map((row) => row.querySelector(".lux-scan-activity-row-heading strong")?.textContent)).toEqual([
+      "全局任务",
+      "剧集库",
+      "电影库",
+      "电影库",
+      "剧集库",
+    ]);
+    expect(dialog.textContent).not.toContain("未知媒体库");
+
+    // Cancel buttons carry disambiguated library + task names matching visible button text.
+    expect(dialog.querySelector("button[aria-label='停止中：全局任务，元数据匹配']")).not.toBeNull();
+    expect(dialog.querySelector("button[aria-label='取消：剧集库，实时扫描']")).not.toBeNull();
+    expect(dialog.querySelector("button[aria-label='取消：电影库，实时扫描']")).not.toBeNull();
+    expect(rows[0]?.querySelector('[role="progressbar"]')?.getAttribute("aria-label")).toBe("全局任务 · 元数据匹配进度");
+
+    // Triggering a cancel error re-renders while open; document pointerdown/keydown listeners must stay attached without churn.
+    const pointerAddsBefore = addListenerSpy.mock.calls.filter(([type]) => type === "pointerdown").length;
+    const pointerRemovesBefore = removeListenerSpy.mock.calls.filter(([type]) => type === "pointerdown").length;
+    vi.spyOn(api, "cancelAdminJob").mockRejectedValueOnce(new Error("取消失败"));
+    act(() => dialog.querySelector<HTMLButtonElement>("button[aria-label='取消：电影库，实时扫描']")?.click());
+    await vi.waitFor(() => expect(dialog.querySelector('[role="alert"]')?.textContent).toContain("取消失败"));
+    expect(addListenerSpy.mock.calls.filter(([type]) => type === "pointerdown").length).toBe(pointerAddsBefore);
+    expect(removeListenerSpy.mock.calls.filter(([type]) => type === "pointerdown").length).toBe(pointerRemovesBefore);
+  });
+
+  it("skips adminLibraries fetch when only global null-libraryId tasks are active", async () => {
+    vi.spyOn(api, "adminTaskActivity").mockResolvedValue({
+      activities: [{
+        id: "global-only",
+        kind: "metadata",
+        taskType: "FILL_MISSING",
+        libraryId: null,
+        status: "RUNNING",
+        processedCount: 1,
+        totalCount: 4,
+      }],
+    });
+    const libsSpy = vi.spyOn(api, "adminLibraries").mockResolvedValue({ libraries: [] });
+
+    container = document.createElement("div");
+    document.body.append(container);
+    root = mountPopover(container);
+    await openPopover(container);
+
+    expect(getDialog()?.textContent).toContain("全局任务");
+    expect(getDialog()?.textContent).not.toContain("未知媒体库");
+    expect(libsSpy).not.toHaveBeenCalled();
   });
 
 });

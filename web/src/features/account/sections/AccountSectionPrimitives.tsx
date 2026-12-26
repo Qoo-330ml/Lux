@@ -84,5 +84,6 @@ export function AccentOption({
 export function libraryKindLabel(kind: Library["kind"]): string {
   if (kind === "MOVIE") return "电影库";
   if (kind === "SERIES") return "剧集库";
+  if (kind === "HOMEVIDEOS") return "其他视频库";
   return "混合媒体库";
 }

@@ -94,35 +94,39 @@ export function stillImageUrl(url: string, width?: number) {
 }
 
 export function runtimeLabel(ticks?: number | null) {
-  if (!ticks) return undefined;
+  if (ticks == null || !Number.isFinite(ticks) || ticks <= 0) return undefined;
   const minutes = Math.round(ticks / 10_000_000 / 60);
-  if (!minutes) return undefined;
+  if (!Number.isFinite(minutes) || minutes <= 0) return undefined;
   const hours = Math.floor(minutes / 60);
   return hours ? `${hours}h ${minutes % 60}m` : `${minutes}m`;
 }
 
 export function playbackPositionTicks(item: MediaItem) {
-  return item.userData?.positionTicks ?? item.userData?.playbackPositionTicks ?? 0;
+  const raw = item.userData?.positionTicks ?? item.userData?.playbackPositionTicks ?? 0;
+  return Number.isFinite(raw) && raw > 0 ? raw : 0;
 }
 
 function runtimeTicks(item: MediaItem) {
-  return item.runtimeTicks
+  const raw = item.runtimeTicks
     ?? item.defaultDurationTicks
     ?? item.mediaSources?.find((source) => source.isDefault)?.durationTicks
     ?? item.mediaSources?.[0]?.durationTicks
     ?? 0;
+  return Number.isFinite(raw) && raw > 0 ? raw : 0;
 }
 
 export function playbackProgress(item: MediaItem) {
   const duration = runtimeTicks(item);
   const position = playbackPositionTicks(item);
-  return duration > 0 ? Math.min(100, Math.round((position / duration) * 100)) : 0;
+  if (duration <= 0 || position <= 0) return 0;
+  const percent = Math.round((position / duration) * 100);
+  return Number.isFinite(percent) ? Math.min(100, Math.max(0, percent)) : 0;
 }
 
 export function remainingRuntimeLabel(item: MediaItem) {
   const duration = runtimeTicks(item);
   const remaining = duration - playbackPositionTicks(item);
-  return remaining > 0 ? runtimeLabel(remaining) : undefined;
+  return Number.isFinite(remaining) && remaining > 0 ? runtimeLabel(remaining) : undefined;
 }
 
 export function EpisodeCount({ item }: { item: MediaItem }) {

@@ -21,7 +21,7 @@ import {
 } from "lucide-react";
 import { useQueryClient } from "@tanstack/react-query";
 import { type FormEvent, useEffect, useMemo, useRef, useState } from "react";
-import { NavLink, Outlet, useLocation, useNavigate } from "react-router-dom";
+import { Link, NavLink, Outlet, useLocation, useNavigate } from "react-router-dom";
 import { adminNav } from "../../features/admin/admin-nav-items";
 import { adminEntryPath, prefetchAdminPage } from "../../features/admin/admin-navigation";
 import { api } from "../../lib/api/client";
@@ -337,6 +337,16 @@ export function LuxShell({ user, serverName }: LuxShellProps) {
     [location.pathname, libraries],
   );
 
+  const isAdminConsoleActive = isAdminConsoleRoute(location.pathname);
+
+  const handleBackNavigation = () => {
+    if (hasInAppBackHistory(location.key)) {
+      navigate(-1);
+      return;
+    }
+    navigate("/");
+  };
+
   const displayName = user.displayName || user.usernameNormalized || "Lux";
   const initialLetter = displayName.slice(0, 1).toUpperCase();
   const isRealtimeConnected = realtimeConnectionState === "connected";
@@ -441,16 +451,16 @@ export function LuxShell({ user, serverName }: LuxShellProps) {
               {user.canManageServer ? (
                 <>
                   <div className="lux-sidebar-group-label lux-sidebar-group-spaced">服务端</div>
-                  <NavLink
-                    className={({ isActive }) => (isActive || isAdminSubrouteWithoutSidebarShortcut(location.pathname) ? "lux-nav-link is-active" : "lux-nav-link")}
+                  <Link
+                    className={isAdminConsoleActive ? "lux-nav-link is-active" : "lux-nav-link"}
+                    aria-current={isAdminConsoleActive ? "page" : undefined}
                     to="/admin"
-                    end
                     onPointerEnter={() => preload("/admin")}
                     onFocus={() => preload("/admin")}
                   >
                     <LayoutDashboard size={16} strokeWidth={1.85} aria-hidden="true" />
                     <span>控制台</span>
-                  </NavLink>
+                  </Link>
                   <NavLink className={navClass} to="/admin/libraries" onPointerEnter={() => preload("/admin/libraries")} onFocus={() => preload("/admin/libraries")}>
                     <FolderCog size={16} strokeWidth={1.85} aria-hidden="true" />
                     <span>媒体库管理</span>
@@ -511,7 +521,7 @@ export function LuxShell({ user, serverName }: LuxShellProps) {
                 className="lux-back-button"
                 type="button"
                 aria-label="返回上一页"
-                onClick={() => navigate(-1)}
+                onClick={handleBackNavigation}
               >
                 <ChevronLeft size={19} strokeWidth={2.1} />
               </LuxIconButton>
@@ -625,12 +635,24 @@ function librarySidebarIcon(library: LuxLibrary) {
   return FolderOpen;
 }
 
-function isAdminSubrouteWithoutSidebarShortcut(pathname: string): boolean {
-  if (!pathname.startsWith("/admin/")) return false;
+function hasInAppBackHistory(locationKey: string): boolean {
+  if (typeof window !== "undefined") {
+    const state = window.history.state as { idx?: unknown } | null;
+    if (typeof state?.idx === "number") {
+      return state.idx > 0;
+    }
+  }
+  return locationKey !== "default";
+}
+
+function isAdminConsoleRoute(pathname: string): boolean {
+  const normalized = pathname.toLowerCase();
+  if (normalized === "/admin" || normalized === "/admin/") return true;
+  if (!normalized.startsWith("/admin/")) return false;
   return !(
-    pathname === "/admin/libraries" || pathname.startsWith("/admin/libraries/")
-    || pathname === "/admin/plugins" || pathname.startsWith("/admin/plugins/")
-    || pathname === "/admin/settings" || pathname.startsWith("/admin/settings/")
+    normalized === "/admin/libraries" || normalized.startsWith("/admin/libraries/")
+    || normalized === "/admin/plugins" || normalized.startsWith("/admin/plugins/")
+    || normalized === "/admin/settings" || normalized.startsWith("/admin/settings/")
   );
 }
 

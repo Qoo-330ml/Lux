@@ -65,3 +65,10 @@ test("account settings uses one compact height for action buttons", () => {
   assert.doesNotMatch(accountStyles, /\.lux-account-password-button\s*\{[^}]*min-height:\s*37px/);
   assert.doesNotMatch(accountStyles, /\.lux-account-footer-card \.lux-button\s*\{[^}]*min-height:\s*36px/);
 });
+
+test("narrow-screen library rows constrain headings so text never overlaps reorder arrows", () => {
+  const mobileBlock = accountStyles.match(/@media \(max-width: 560px\) \{([\s\S]*)\}\s*$/)?.[1] ?? "";
+  assert.match(mobileBlock, /\.lux-account-library-copy\s*\{[^}]*flex-direction:\s*column;[^}]*align-items:\s*stretch;[^}]*overflow:\s*hidden;/);
+  assert.match(mobileBlock, /\.lux-account-library-copy strong,\s*\.lux-account-library-copy span\s*\{[^}]*max-width:\s*100%/);
+  assert.match(accountStyles, /\.lux-password-footer \.lux-error-copy\s*\{[^}]*margin:\s*0;/);
+});

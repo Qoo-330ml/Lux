@@ -37,3 +37,8 @@ test("text field rules do not reshape checkbox controls", async () => {
 test("checked checkbox keeps its rotated checkmark", () => {
   assert.match(css, /:where\(input\[type="checkbox"\]\):checked::after\s*\{[^}]*transform:\s*translateY\(-1px\) rotate\(-45deg\) scale\(1\)/s);
 });
+
+test("switch description aligns with the 46px track plus 9px horizontal gap", () => {
+  assert.match(css, /\.lux-switch-track\s*\{[^}]*width:\s*46px;/s);
+  assert.match(css, /\.lux-switch \.lux-choice-description\s*\{[^}]*padding-left:\s*55px;/s);
+});

@@ -4,18 +4,30 @@ export function attachTouchCardHoverTracking(
   documentRef: Document,
   scheduler: TouchHoverFrameScheduler,
 ): () => void {
-  let activeCard: HTMLElement | null = null;
+  let activeCardRef: WeakRef<HTMLElement> | null = null;
   let pendingPointer: { x: number; y: number } | null = null;
   let pendingFrame: number | undefined;
 
   const cardAt = (x: number, y: number) => documentRef.elementFromPoint(x, y)
     ?.closest<HTMLElement>(".lux-media-art-shell, .lux-library-card-cover-shell") ?? null;
 
+  const getActiveCard = () => {
+    const current = activeCardRef?.deref() ?? null;
+    if (!current || !current.isConnected) {
+      current?.classList.remove("is-touch-hovered");
+      activeCardRef = null;
+      return null;
+    }
+    return current;
+  };
+
   const setActiveCard = (nextCard: HTMLElement | null) => {
-    if (activeCard === nextCard) return;
-    activeCard?.classList.remove("is-touch-hovered");
-    activeCard = nextCard;
-    activeCard?.classList.add("is-touch-hovered");
+    const current = getActiveCard();
+    const connectedNext = nextCard?.isConnected ? nextCard : null;
+    if (current === connectedNext) return;
+    current?.classList.remove("is-touch-hovered");
+    activeCardRef = connectedNext ? new WeakRef(connectedNext) : null;
+    connectedNext?.classList.add("is-touch-hovered");
   };
 
   const cancelPendingFrame = () => {
@@ -41,15 +53,24 @@ export function attachTouchCardHoverTracking(
   const clearCardWhenTouchingElsewhere = (event: PointerEvent) => {
     if (event.pointerType !== "touch" || !event.isPrimary) return;
     cancelPendingFrame();
-    if (cardAt(event.clientX, event.clientY) !== activeCard) setActiveCard(null);
+    const current = getActiveCard();
+    if (!current || cardAt(event.clientX, event.clientY) !== current) setActiveCard(null);
+  };
+
+  const clearCardOnPointerCancel = (event: PointerEvent) => {
+    if (event.pointerType !== "touch" || !event.isPrimary) return;
+    cancelPendingFrame();
+    setActiveCard(null);
   };
 
   documentRef.addEventListener("pointermove", revealCardAtPointer, { passive: true });
   documentRef.addEventListener("pointerdown", clearCardWhenTouchingElsewhere, { passive: true });
+  documentRef.addEventListener("pointercancel", clearCardOnPointerCancel, { passive: true });
 
   return () => {
     documentRef.removeEventListener("pointermove", revealCardAtPointer);
     documentRef.removeEventListener("pointerdown", clearCardWhenTouchingElsewhere);
+    documentRef.removeEventListener("pointercancel", clearCardOnPointerCancel);
     cancelPendingFrame();
     setActiveCard(null);
   };

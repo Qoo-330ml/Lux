@@ -1,5 +1,5 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { FormEvent, type CSSProperties, useEffect, useState } from "react";
+import { FormEvent, type CSSProperties, useEffect, useRef, useState } from "react";
 import { api } from "../../lib/api/client";
 import { queryKeys } from "../../lib/api/query-keys";
 import type { PluginLoginBackgroundResponse } from "../../lib/api/types";
@@ -21,6 +21,11 @@ export function LoginPage() {
   const [password, setPassword] = useState("");
   const [showPassword, setShowPassword] = useState(false);
   const [failedBackgroundKey, setFailedBackgroundKey] = useState<string | null>(null);
+  const [failedPosterState, setFailedPosterState] = useState<{ key: string; indices: number[] }>({
+    key: "",
+    indices: [],
+  });
+  const loginInFlightRef = useRef(false);
 
   const login = useMutation({
     mutationFn: () => api.login(username, password),
@@ -31,10 +36,15 @@ export function LoginPage() {
         retry: false,
       });
     },
+    onSettled: () => {
+      loginInFlightRef.current = false;
+    },
   });
 
   function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
+    if (login.isPending || loginInFlightRef.current) return;
+    loginInFlightRef.current = true;
     login.mutate();
   }
 
@@ -77,9 +87,22 @@ export function LoginPage() {
         || pluginItems.some((item) => item.imageUrl.startsWith("https://image.tmdb.org/"))));
   const showStaticPosterWall = background !== undefined || loginBackground.isError;
   const markBackgroundFailed = () => setFailedBackgroundKey(backgroundKey);
-  const posterColumns = posterImages.reduce<Array<Array<{ image: string; index: number }>>>(
-    (columns, image, index) => {
-      columns[index % POSTER_COLUMN_COUNT].push({ image, index });
+  const failedPosterIndices = failedPosterState.key === backgroundKey
+    ? new Set(failedPosterState.indices)
+    : null;
+  const visiblePosters = posterImages
+    .map((image, index) => ({ image, index }))
+    .filter(({ index }) => !failedPosterIndices?.has(index));
+  const markPosterTileFailed = (tileIndex: number) => {
+    setFailedPosterState((current) => {
+      const existing = current.key === backgroundKey ? current.indices : [];
+      if (existing.includes(tileIndex)) return current;
+      return { key: backgroundKey, indices: [...existing, tileIndex] };
+    });
+  };
+  const posterColumns = visiblePosters.reduce<Array<Array<{ image: string; index: number }>>>(
+    (columns, entry) => {
+      columns[entry.index % POSTER_COLUMN_COUNT].push(entry);
       return columns;
     },
     Array.from({ length: POSTER_COLUMN_COUNT }, () => []),
@@ -154,7 +177,7 @@ export function LoginPage() {
               copyrightNotice={pluginBackground?.copyrightNotice}
             />
           </>
-        ) : posterImages.length > 0 ? (
+        ) : visiblePosters.length > 0 ? (
           <div
             className="lux-auth-poster-waterfall"
             style={{ "--lux-auth-poster-column-width": posterColumnWidth } as CSSProperties}
@@ -167,7 +190,7 @@ export function LoginPage() {
                     src={image}
                     alt=""
                     loading={index < 6 ? "eager" : "lazy"}
-                    onError={markBackgroundFailed}
+                    onError={() => markPosterTileFailed(index)}
                   />
                 ))}
               </div>

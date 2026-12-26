@@ -982,6 +982,8 @@ describe("account settings", () => {
       await new Promise((resolve) => setTimeout(resolve, 0));
     });
     expect(updateProfile).toHaveBeenCalledWith({ displayName: "新昵称" });
+    expect(container.textContent).toContain("账户资料已保存");
+    expect(container.textContent).not.toContain("验证邮件已发送");
   });
 
   it("rejects unsupported avatar file types and oversized files with an error alert before reading", async () => {
@@ -1361,5 +1363,104 @@ describe("account settings", () => {
       theme: "light",
     });
     expect(payload).not.toHaveProperty("libraryOrder");
+  });
+
+  it("labels HOMEVIDEOS libraries accurately instead of falling back to 混合媒体库", async () => {
+    vi.mocked(api.libraries).mockResolvedValueOnce({
+      libraries: [
+        { id: "movies", name: "电影", kind: "MOVIE" },
+        { id: "home-vids", name: "生活记录", kind: "HOMEVIDEOS" },
+      ],
+    });
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <MemoryRouter>
+            <AccountPage user={user} />
+          </MemoryRouter>
+        </QueryClientProvider>,
+      );
+    });
+    await waitForPreferencesLoaded();
+
+    const rows = [...container.querySelectorAll(".lux-account-library-row")];
+    const homeRow = rows.find((row) => row.textContent?.includes("生活记录"));
+    expect(homeRow?.textContent).toContain("其他视频库");
+    expect(homeRow?.textContent).not.toContain("混合媒体库");
+  });
+
+  it("enforces maxLength=1024 on password fields and distinguishes alert errors from status notices", async () => {
+    vi.spyOn(api, "updatePassword").mockRejectedValueOnce(new Error("当前密码错误"));
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <MemoryRouter>
+            <AccountPage user={user} />
+          </MemoryRouter>
+        </QueryClientProvider>,
+      );
+    });
+    await waitForPreferencesLoaded();
+
+    const passwordInputs = [...container.querySelectorAll<HTMLInputElement>(".lux-password-panel input[type='password']")];
+    expect(passwordInputs).toHaveLength(3);
+    for (const input of passwordInputs) {
+      expect(input.maxLength).toBe(1024);
+    }
+
+    const setValue = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set;
+    const fillPasswords = async (currentVal: string, nextVal: string, confirmVal: string) => {
+      await act(async () => {
+        setValue?.call(passwordInputs[0], currentVal);
+        passwordInputs[0].dispatchEvent(new Event("input", { bubbles: true }));
+        setValue?.call(passwordInputs[1], nextVal);
+        passwordInputs[1].dispatchEvent(new Event("input", { bubbles: true }));
+        setValue?.call(passwordInputs[2], confirmVal);
+        passwordInputs[2].dispatchEvent(new Event("input", { bubbles: true }));
+      });
+    };
+
+    // Client validation mismatch -> role="alert" + lux-error-copy.
+    await fillPasswords("old-pass", "new-pass-1", "new-pass-2");
+    await act(async () => {
+      container.querySelector<HTMLFormElement>(".lux-password-panel")?.dispatchEvent(
+        new Event("submit", { bubbles: true, cancelable: true }),
+      );
+    });
+    const mismatchFeedback = container.querySelector<HTMLElement>(".lux-password-footer p");
+    expect(mismatchFeedback?.getAttribute("role")).toBe("alert");
+    expect(mismatchFeedback?.className).toContain("lux-error-copy");
+    expect(mismatchFeedback?.textContent).toContain("两次输入的新密码不一致");
+
+    // Server error -> role="alert" + lux-error-copy.
+    await fillPasswords("wrong-pass", "new-pass-1", "new-pass-1");
+    await act(async () => {
+      container.querySelector<HTMLFormElement>(".lux-password-panel")?.dispatchEvent(
+        new Event("submit", { bubbles: true, cancelable: true }),
+      );
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    const serverErrorFeedback = container.querySelector<HTMLElement>(".lux-password-footer p");
+    expect(serverErrorFeedback?.getAttribute("role")).toBe("alert");
+    expect(serverErrorFeedback?.className).toContain("lux-error-copy");
+    expect(serverErrorFeedback?.textContent).toContain("当前密码错误");
+
+    // Success -> role="status" + lux-account-notice.
+    vi.mocked(api.updatePassword).mockResolvedValueOnce();
+    await fillPasswords("old-pass", "new-pass-1", "new-pass-1");
+    await act(async () => {
+      container.querySelector<HTMLFormElement>(".lux-password-panel")?.dispatchEvent(
+        new Event("submit", { bubbles: true, cancelable: true }),
+      );
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    const successFeedback = container.querySelector<HTMLElement>(".lux-password-footer p");
+    expect(successFeedback?.getAttribute("role")).toBe("status");
+    expect(successFeedback?.className).toContain("lux-account-notice");
+    expect(successFeedback?.textContent).toContain("密码已修改");
   });
 });

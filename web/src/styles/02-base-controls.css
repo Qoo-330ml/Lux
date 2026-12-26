@@ -212,7 +212,7 @@ button:disabled { cursor: not-allowed; opacity: 0.55; }
 
 .lux-sidebar-user-mini.is-active { background: color-mix(in srgb, var(--lux-accent) 12%, transparent); }
 
-.lux-sidebar-user-avatar { display: inline-grid; place-items: center; flex: 0 0 auto; width: 28px; height: 28px; overflow: hidden; border-radius: 50%; color: #fff; background: linear-gradient(145deg, var(--lux-accent), #3a3a44); font-size: .74rem; font-weight: 660; }
+.lux-sidebar-user-avatar { display: inline-grid; place-items: center; flex: 0 0 auto; width: 28px; height: 28px; overflow: hidden; border-radius: 50%; color: var(--lux-avatar-fg); background: linear-gradient(145deg, var(--lux-avatar-bg-start), var(--lux-avatar-bg-end)); font-size: .74rem; font-weight: 660; }
 
 .lux-sidebar-user-avatar img { display: block; width: 100%; height: 100%; object-fit: cover; }
 
@@ -278,6 +278,6 @@ button:disabled { cursor: not-allowed; opacity: 0.55; }
 
 .lux-user-button { padding: 2px; }
 
-.lux-avatar { display: inline-grid; place-items: center; width: 28px; height: 28px; border-radius: 50%; color: #fff; background: linear-gradient(145deg, var(--lux-accent), #3a3a44); font-size: .76rem; font-weight: 660; }
+.lux-avatar { display: inline-grid; place-items: center; width: 28px; height: 28px; border-radius: 50%; color: var(--lux-avatar-fg); background: linear-gradient(145deg, var(--lux-avatar-bg-start), var(--lux-avatar-bg-end)); font-size: .76rem; font-weight: 660; }
 
 .lux-avatar img { display: block; width: 100%; height: 100%; border-radius: inherit; object-fit: cover; }

@@ -56,10 +56,11 @@ export function ScanActivityPopover() {
     return active.sort(compareJobs);
   }, [activity.data?.activities]);
   const primary = jobs[0];
+  const hasLibraryScopedJob = jobs.some((job) => Boolean(job.libraryId?.trim()));
   const libraries = useQuery({
     queryKey: queryKeys.adminLibraries,
     queryFn: () => api.adminLibraries(),
-    enabled: jobs.length > 0,
+    enabled: hasLibraryScopedJob,
     staleTime: 60_000,
   });
   const cancel = useMutation({
@@ -70,6 +71,9 @@ export function ScanActivityPopover() {
   });
   const resetCancelRef = useRef(cancel.reset);
   resetCancelRef.current = cancel.reset;
+  const resetCancel = useCallback(() => {
+    resetCancelRef.current();
+  }, []);
 
   const updatePopoverPosition = useCallback(() => {
     if (typeof window === "undefined") return;
@@ -120,14 +124,14 @@ export function ScanActivityPopover() {
         && !popoverRef.current?.contains(target)
       ) {
         setOpen(false);
-        resetCancelRef.current();
+        resetCancel();
       }
     };
     const closeOnEscape = (event: KeyboardEvent) => {
       if (event.key !== "Escape") return;
       event.stopPropagation();
       setOpen(false);
-      resetCancelRef.current();
+      resetCancel();
       triggerRef.current?.focus();
     };
     document.addEventListener("pointerdown", closeOnOutsidePointer);
@@ -136,14 +140,14 @@ export function ScanActivityPopover() {
       document.removeEventListener("pointerdown", closeOnOutsidePointer);
       document.removeEventListener("keydown", closeOnEscape);
     };
-  }, [open]);
+  }, [open, resetCancel]);
 
   useEffect(() => {
     if (!jobs.length && open) {
       setOpen(false);
-      resetCancelRef.current();
+      resetCancel();
     }
-  }, [jobs.length, open]);
+  }, [jobs.length, open, resetCancel]);
 
   if (!primary) return null;
 
@@ -156,27 +160,39 @@ export function ScanActivityPopover() {
       style={popoverStyle}
     >
       <div className="lux-scan-activity-heading">
-        <span><FileClock size={16} /> 正在处理</span>
+        <span><FileClock size={16} aria-hidden="true" /> 正在处理</span>
         <strong>{jobs.length || 0}</strong>
       </div>
       {cancel.error ? <p className="lux-error-copy lux-scan-activity-error" role="alert">{cancel.error.message}</p> : null}
       <div className="lux-scan-activity-list">
-        {jobs.slice(0, 3).map((job) => {
+        {jobs.map((job) => {
           const libName = libraryLabel(job, libraries.data?.libraries);
+          const taskLabel = activityLabel(job);
+          const progress = progressValue(job);
+          const cancelAriaLabel = job.cancelRequested
+            ? `停止中：${libName}，${taskLabel}`
+            : `取消：${libName}，${taskLabel}`;
           return (
             <article key={job.id} className="lux-scan-activity-row">
               <div className="lux-scan-activity-row-heading">
                 <strong title={libName}>{libName}</strong>
-                <span>{activityLabel(job)} · {progressLabel(job, libraries.data?.libraries)}</span>
+                <span>{taskLabel} · {progressLabel(job, libraries.data?.libraries)}</span>
               </div>
               <p>{phaseLabel(job)}{job.currentItem ? ` · ${job.currentItem}` : ""}</p>
-              <div className="lux-scan-activity-progress" role="progressbar" aria-valuemin={0} aria-valuemax={100} aria-valuenow={progressValue(job) ?? undefined}>
-                <span style={progressValue(job) == null ? undefined : { width: `${progressValue(job)}%` }} />
+              <div
+                className="lux-scan-activity-progress"
+                role="progressbar"
+                aria-label={`${libName} · ${taskLabel}进度`}
+                aria-valuemin={0}
+                aria-valuemax={100}
+                aria-valuenow={progress ?? undefined}
+              >
+                <span style={progress == null ? undefined : { width: `${progress}%` }} />
               </div>
               <div className="lux-scan-activity-actions">
                 <Link to="/admin/jobs" onClick={() => setOpen(false)}>任务与日志</Link>
-                {!isPostprocessingActivityJob(job) && job.kind !== "cover" ? <button type="button" aria-label={`取消${activityLabel(job)}`} disabled={cancel.isPending || job.cancelRequested} onClick={() => cancel.mutate(job)}>
-                  <StopCircle size={14} /> {job.cancelRequested ? "停止中" : "取消"}
+                {!isPostprocessingActivityJob(job) && job.kind !== "cover" ? <button type="button" aria-label={cancelAriaLabel} disabled={cancel.isPending || job.cancelRequested} onClick={() => cancel.mutate(job)}>
+                  <StopCircle size={14} aria-hidden="true" /> {job.cancelRequested ? "停止中" : "取消"}
                 </button> : null}
               </div>
             </article>
@@ -196,11 +212,11 @@ export function ScanActivityPopover() {
         aria-expanded={open}
         title="后台任务活动"
         onClick={() => {
-          cancel.reset();
+          resetCancel();
           setOpen((value) => !value);
         }}
       >
-        <Activity size={18} />
+        <Activity size={18} aria-hidden="true" />
         <span className="lux-scan-activity-dot" aria-hidden="true" />
       </button>
       {typeof document === "undefined" || !popover ? null : createPortal(popover, document.body)}
@@ -213,7 +229,9 @@ function activityLabel(job: AdminTaskActivity) {
 }
 
 function libraryLabel(job: AdminTaskActivity, libraries?: Array<{ id: string; name: string }>) {
-  return libraries?.find((library) => library.id === job.libraryId)?.name ?? "未知媒体库";
+  if (!job.libraryId?.trim()) return "全局任务";
+  if (!libraries) return "媒体库";
+  return libraries.find((library) => library.id === job.libraryId)?.name ?? "未知媒体库";
 }
 
 function phaseLabel(job: AdminTaskActivity) {
@@ -227,8 +245,11 @@ function progressValue(job: AdminTaskActivity) {
   if (isFullLibraryScan(job)) return null;
   if (isPostprocessingActivityJob(job)) return null;
   if (job.kind === "scan" && job.discoveryCompleted === false) return null;
-  if (!job.totalCount || job.totalCount <= 0) return null;
-  return Math.min(100, Math.round(((job.processedCount ?? 0) / job.totalCount) * 100));
+  if (!job.totalCount || !Number.isFinite(job.totalCount) || job.totalCount <= 0) return null;
+  const processed = typeof job.processedCount === "number" && Number.isFinite(job.processedCount)
+    ? Math.max(0, job.processedCount)
+    : 0;
+  return Math.min(100, Math.round((processed / job.totalCount) * 100));
 }
 
 function progressLabel(job: AdminTaskActivity, libraries?: Array<{ id: string; kind?: AdminLibrary["kind"] }>) {
@@ -255,9 +276,30 @@ function formatProcessedMediaCount(count: number | null | undefined, kind?: Admi
   return `已处理 ${formattedCount} 项媒体`;
 }
 
+function jobStatusRank(job: AdminTaskActivity): number {
+  if (job.status === "RUNNING") return 0;
+  if (isPostprocessingActivityJob(job)) return 1;
+  if (job.status === "PENDING" || job.status === "QUEUED") return 2;
+  return 3;
+}
+
+function parseCreatedAtMs(value: AdminTaskActivity["createdAt"]): number {
+  if (typeof value === "number") return Number.isFinite(value) ? value : 0;
+  if (typeof value === "string" && value.trim().length > 0) {
+    const numeric = Number(value);
+    if (Number.isFinite(numeric)) return numeric;
+    const parsed = Date.parse(value);
+    if (Number.isFinite(parsed)) return parsed;
+  }
+  return 0;
+}
+
 function compareJobs(left: AdminTaskActivity, right: AdminTaskActivity) {
-  const status = Number(isActiveActivityJob(right)) - Number(isActiveActivityJob(left));
-  return status || String(right.createdAt ?? "").localeCompare(String(left.createdAt ?? ""));
+  const rankDiff = jobStatusRank(left) - jobStatusRank(right);
+  if (rankDiff !== 0) return rankDiff;
+  const timeDiff = parseCreatedAtMs(right.createdAt) - parseCreatedAtMs(left.createdAt);
+  if (timeDiff !== 0) return timeDiff;
+  return left.id.localeCompare(right.id) || left.kind.localeCompare(right.kind);
 }
 
 function isPostprocessingActivityJob(job: AdminTaskActivity) {

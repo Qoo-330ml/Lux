@@ -910,4 +910,124 @@ describe("LoginPage session state", () => {
     expect(invalidateSpy).not.toHaveBeenCalledWith();
     expect(queryClient.getQueryState(["unrelated-cache-entry"])?.isInvalidated).toBe(false);
   });
+
+  it("hides only the failed poster tile in a multi-poster waterfall and falls back only when all posters fail", async () => {
+    vi.mocked(api.loginBackground).mockResolvedValue({
+      source: "RECENTLY_ADDED",
+      images: [
+        "/emby/Items/1/Images/Primary?tag=ok-1",
+        "/emby/Items/2/Images/Primary?tag=broken",
+        "/emby/Items/3/Images/Primary?tag=ok-3",
+      ],
+    });
+    container = document.createElement("div");
+    document.body.append(container);
+    root = createRoot(container);
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <LoginPage />
+        </QueryClientProvider>,
+      );
+    });
+    await vi.waitFor(() => {
+      expect(container.querySelectorAll(".lux-auth-poster-waterfall img")).toHaveLength(3);
+    });
+
+    // Break only the second image; the remaining two posters must stay in the waterfall.
+    const brokenImg = [...container.querySelectorAll<HTMLImageElement>(".lux-auth-poster-waterfall img")]
+      .find((img) => img.src.includes("tag=broken"));
+    expect(brokenImg).toBeTruthy();
+    await act(async () => {
+      brokenImg?.dispatchEvent(new Event("error"));
+    });
+
+    const surviving = [...container.querySelectorAll<HTMLImageElement>(".lux-auth-poster-waterfall img")];
+    expect(surviving).toHaveLength(2);
+    expect(surviving.map((img) => img.getAttribute("src"))).toEqual([
+      "/emby/Items/1/Images/Primary?tag=ok-1",
+      "/emby/Items/3/Images/Primary?tag=ok-3",
+    ]);
+    expect(container.querySelector(".lux-auth-poster-wall")).toBeNull();
+
+    // If all remaining posters also fail, fall back cleanly to the static poster wall.
+    for (const img of surviving) {
+      await act(async () => {
+        img.dispatchEvent(new Event("error"));
+      });
+    }
+    expect(container.querySelector(".lux-auth-poster-waterfall")).toBeNull();
+    expect(container.querySelector<HTMLImageElement>(".lux-auth-poster-wall")?.getAttribute("src"))
+      .toBe("/lux-poster-wall.jpg");
+  });
+
+  it("ignores duplicate form submit events while login is already pending and allows retry after error", async () => {
+    let rejectFirstLogin!: (reason: Error) => void;
+    const loginSpy = vi.spyOn(api, "login")
+      .mockImplementationOnce(
+        () => new Promise((_, reject) => { rejectFirstLogin = reject; }),
+      )
+      .mockResolvedValueOnce({ id: "user-1", usernameNormalized: "admin" });
+    vi.spyOn(api, "me").mockResolvedValue({
+      user: { id: "user-1", usernameNormalized: "admin" },
+      serverName: "Lux",
+    });
+
+    container = document.createElement("div");
+    document.body.append(container);
+    root = createRoot(container);
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+
+    act(() => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <LoginPage />
+        </QueryClientProvider>,
+      );
+    });
+
+    const username = container.querySelector<HTMLInputElement>("input[autocomplete='username']")!;
+    const password = container.querySelector<HTMLInputElement>("input[autocomplete='current-password']")!;
+    const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set;
+    act(() => {
+      setter?.call(username, "admin");
+      username.dispatchEvent(new Event("input", { bubbles: true }));
+      setter?.call(password, "secret");
+      password.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+
+    const form = container.querySelector<HTMLFormElement>("form.lux-auth-form")!;
+    // Rapid same-tick double submit AND post-render pending submit must only fire once.
+    await act(async () => {
+      form.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+      form.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+      await Promise.resolve();
+    });
+    expect(loginSpy).toHaveBeenCalledTimes(1);
+
+    await vi.waitFor(() => {
+      expect(container.querySelector<HTMLButtonElement>("button[type='submit']")?.disabled).toBe(true);
+    });
+    await act(async () => {
+      form.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+      await Promise.resolve();
+    });
+    expect(loginSpy).toHaveBeenCalledTimes(1);
+
+    // After failure settles, retrying submit succeeds.
+    await act(async () => {
+      rejectFirstLogin(new Error("用户名或密码错误"));
+      await Promise.resolve();
+    });
+    await vi.waitFor(() => {
+      expect(container.querySelector('[role="alert"]')?.textContent).toContain("用户名或密码错误");
+    });
+
+    await act(async () => {
+      form.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+      await vi.waitFor(() => expect(loginSpy).toHaveBeenCalledTimes(2));
+    });
+  });
 });

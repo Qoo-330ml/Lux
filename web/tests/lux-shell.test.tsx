@@ -821,4 +821,90 @@ describe("LuxShell user control", () => {
     expect(document.activeElement).toBe(modalBtn);
     expect(document.activeElement).not.toBe(searchInput);
   });
+
+  it("falls back to home when clicking back on a direct detail landing and uses history when navigated in-app", () => {
+    container = document.createElement("div");
+    document.body.append(container);
+    root = createRoot(container);
+
+    // Direct landing with no in-app history: back button must fall back to "/".
+    window.history.replaceState({ idx: 0 }, "", "/items/item-1");
+    act(() => {
+      renderWithProviders(root,
+        <MemoryRouter initialEntries={["/items/item-1"]}>
+          <Routes>
+            <Route element={<LuxShell user={{ id: "user-1", usernameNormalized: "test" }} />}>
+              <Route index element={<LocationFixture />} />
+              <Route path="items/:itemId" element={<LocationFixture />} />
+            </Route>
+          </Routes>
+        </MemoryRouter>,
+      );
+    });
+    expect(container.querySelector("[data-testid=location]")?.textContent).toBe("/items/item-1");
+    act(() => container.querySelector<HTMLButtonElement>(".lux-back-button")?.click());
+    expect(container.querySelector("[data-testid=location]")?.textContent).toBe("/");
+
+    // In-app navigation: back button must return to the previous in-app route.
+    window.history.replaceState(null, "", "/");
+    act(() => root.unmount());
+    root = createRoot(container);
+    act(() => {
+      renderWithProviders(root,
+        <MemoryRouter initialEntries={["/libraries/movies", "/items/item-1"]}>
+          <Routes>
+            <Route element={<LuxShell user={{ id: "user-1", usernameNormalized: "test" }} />}>
+              <Route index element={<LocationFixture />} />
+              <Route path="libraries/:libraryId" element={<LocationFixture />} />
+              <Route path="items/:itemId" element={<LocationFixture />} />
+            </Route>
+          </Routes>
+        </MemoryRouter>,
+      );
+    });
+    expect(container.querySelector("[data-testid=location]")?.textContent).toBe("/items/item-1");
+    act(() => container.querySelector<HTMLButtonElement>(".lux-back-button")?.click());
+    expect(container.querySelector("[data-testid=location]")?.textContent).toBe("/libraries/movies");
+  });
+
+  it("sets aria-current='page' on the sidebar console link for active admin sub-routes", () => {
+    container = document.createElement("div");
+    document.body.append(container);
+    root = createRoot(container);
+
+    act(() => {
+      renderWithProviders(root,
+        <MemoryRouter initialEntries={["/admin/users"]}>
+          <Routes>
+            <Route element={<LuxShell user={{ id: "admin-1", usernameNormalized: "admin", canManageServer: true }} />}>
+              <Route path="admin/*" element={<div>admin-users</div>} />
+            </Route>
+          </Routes>
+        </MemoryRouter>,
+      );
+    });
+
+    const consoleLink = container.querySelector<HTMLAnchorElement>('.lux-sidebar a[href="/admin"]');
+    expect(consoleLink?.className).toContain("is-active");
+    expect(consoleLink?.getAttribute("aria-current")).toBe("page");
+    expect(container.querySelector('.lux-sidebar a[href="/admin/libraries"]')?.getAttribute("aria-current")).toBeNull();
+
+    // Dedicated admin sidebar shortcuts take over aria-current on their own routes.
+    act(() => root.unmount());
+    root = createRoot(container);
+    act(() => {
+      renderWithProviders(root,
+        <MemoryRouter initialEntries={["/admin/libraries"]}>
+          <Routes>
+            <Route element={<LuxShell user={{ id: "admin-1", usernameNormalized: "admin", canManageServer: true }} />}>
+              <Route path="admin/*" element={<div>admin-libraries</div>} />
+            </Route>
+          </Routes>
+        </MemoryRouter>,
+      );
+    });
+
+    expect(container.querySelector('.lux-sidebar a[href="/admin"]')?.getAttribute("aria-current")).toBeNull();
+    expect(container.querySelector('.lux-sidebar a[href="/admin/libraries"]')?.getAttribute("aria-current")).toBe("page");
+  });
 });

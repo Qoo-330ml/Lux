@@ -14,8 +14,9 @@ export type LuxProgressProps = {
 
 /** 进度条：role="progressbar" + Lux 轨道/填充。 */
 export function LuxProgress({ value, max = 100, label, size = "default", className, hint, indeterminate = false }: LuxProgressProps) {
-  const clampedMax = max > 0 ? max : 100;
-  const clamped = Math.min(Math.max(value, 0), clampedMax);
+  const clampedMax = Number.isFinite(max) && max > 0 ? max : 100;
+  const safeValue = Number.isFinite(value) ? value : 0;
+  const clamped = Math.min(Math.max(safeValue, 0), clampedMax);
   const percent = indeterminate ? 0 : Math.round((clamped / clampedMax) * 1000) / 10;
 
   return (

@@ -126,6 +126,39 @@ describe("Lux UI controls", () => {
     expect(container.querySelector<HTMLElement>(".lux-progress-fill")?.style.width).toBe("45%");
   });
 
+  it("clamps NaN, negative, and infinite values cleanly on LuxProgress", () => {
+    act(() => {
+      root.render(
+        <div>
+          <LuxProgress value={Number.NaN} max={100} label="nan" />
+          <LuxProgress value={-25} max={100} label="neg" />
+          <LuxProgress value={Number.POSITIVE_INFINITY} max={100} label="inf" />
+          <LuxProgress value={Number.NEGATIVE_INFINITY} max={100} label="neg-inf" />
+          <LuxProgress value={50} max={Number.POSITIVE_INFINITY} label="inf-max" />
+          <LuxProgress value={50} max={Number.NaN} label="nan-max" />
+          <LuxProgress value={50} max={-10} label="neg-max" />
+        </div>,
+      );
+    });
+
+    const bars = [...container.querySelectorAll<HTMLElement>("[role='progressbar']")];
+    expect(bars.map((bar) => ({
+      label: bar.getAttribute("aria-label"),
+      now: bar.getAttribute("aria-valuenow"),
+      max: bar.getAttribute("aria-valuemax"),
+      text: bar.getAttribute("aria-valuetext"),
+      width: bar.querySelector<HTMLElement>(".lux-progress-fill")?.style.width,
+    }))).toEqual([
+      { label: "nan", now: "0", max: "100", text: "0%", width: "0%" },
+      { label: "neg", now: "0", max: "100", text: "0%", width: "0%" },
+      { label: "inf", now: "0", max: "100", text: "0%", width: "0%" },
+      { label: "neg-inf", now: "0", max: "100", text: "0%", width: "0%" },
+      { label: "inf-max", now: "50", max: "100", text: "50%", width: "50%" },
+      { label: "nan-max", now: "50", max: "100", text: "50%", width: "50%" },
+      { label: "neg-max", now: "50", max: "100", text: "50%", width: "50%" },
+    ]);
+  });
+
   it("renders disclosure sections with Lux summary chrome", () => {
     act(() => {
       root.render(<LuxDisclosure summary="高级选项"><p>内容</p></LuxDisclosure>);
