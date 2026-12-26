@@ -494,11 +494,19 @@ done
             "the library list and scraper associations should be loaded once per page"
         );
         database.reset_query_count();
+        let cached_page = service.list_installed(0, 20).await?;
+        assert_eq!(cached_page.plugins.len(), 2);
+        assert_eq!(
+            database.query_count(),
+            2,
+            "cached installation statuses avoid repeating the plugin status query"
+        );
+        database.reset_query_count();
         service.sync_manifest_scheduled_tasks().await?;
         assert_eq!(
             database.query_count(),
-            13,
-            "scheduled task sync should reuse one library options snapshot"
+            12,
+            "scheduled task sync should reuse cached installation statuses and one library options snapshot"
         );
         Ok(())
     }
@@ -558,6 +566,16 @@ done
             database.query_count(),
             1,
             "resolver availability should batch installation status reads"
+        );
+        database.reset_query_count();
+        assert_eq!(
+            service.available_strm_resolver_ids().await?,
+            vec![FIRST_PLUGIN_ID, SECOND_PLUGIN_ID]
+        );
+        assert_eq!(
+            database.query_count(),
+            0,
+            "warm resolver availability cache should require zero database queries"
         );
         Ok(())
     }
@@ -639,8 +657,8 @@ done
         service.migrate_legacy_chapter_source_selections().await?;
         assert_eq!(
             database.query_count(),
-            2,
-            "legacy chapter migration should batch library source updates"
+            1,
+            "legacy chapter migration should reuse cached plugin status and batch library source updates"
         );
         for library_id in [first.id, second.id] {
             let source: Option<String> =
@@ -1025,5 +1043,286 @@ done
             validate_chapter_lookup_result(&request, &bad_retry),
             Err(PluginServiceError::InvalidResponse)
         ));
+    }
+
+    #[test]
+    fn json_encoded_size_within_enforces_exact_byte_limits() {
+        let empty = json!({});
+        assert!(super::json_encoded_size_within(&empty, 2));
+        assert!(!super::json_encoded_size_within(&empty, 1));
+        assert!(!super::json_encoded_size_within(&empty, 0));
+
+        let payload = json!({
+            "items": ["alpha", "beta", "gamma"],
+            "nested": { "count": 42, "ok": true }
+        });
+        let exact_len = serde_json::to_vec(&payload)
+            .expect("payload should serialize")
+            .len();
+        assert!(super::json_encoded_size_within(&payload, exact_len));
+        assert!(!super::json_encoded_size_within(&payload, exact_len - 1));
+    }
+
+    #[tokio::test]
+    async fn catalog_snapshot_returns_shared_arc_without_cloning()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let root = tempdir()?;
+        let config = Config {
+            http_addr: "127.0.0.1:8097".parse()?,
+            config_dir: root.path().join("config"),
+        };
+        let database = Database::connect(&config).await?;
+        let service = PluginService::new_without_login_background_worker_for_test(
+            database,
+            config.config_dir,
+        );
+        let first = service.catalog_snapshot().await;
+        let second = service.catalog_snapshot().await;
+        assert!(std::sync::Arc::ptr_eq(&first, &second));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn event_subscribers_fast_path_and_invalidation() -> Result<(), Box<dyn std::error::Error>>
+    {
+        const PLUGIN_ID: &str = "org.example.v2-events";
+        let root = tempdir()?;
+        let config_dir = root.path().join("config");
+        let plugin_dir = config_dir.join(format!("plugins/{PLUGIN_ID}/binaries"));
+        tokio::fs::create_dir_all(&plugin_dir).await?;
+        tokio::fs::write(plugin_dir.join("plugin"), b"placeholder").await?;
+        tokio::fs::write(
+            config_dir.join(format!("plugins/{PLUGIN_ID}/manifest.json")),
+            serde_json::to_vec_pretty(&json!({
+                "formatVersion": 1,
+                "id": PLUGIN_ID,
+                "name": "Event Subscriber",
+                "version": "1.0.0",
+                "apiVersion": 2,
+                "runtime": {"kind": "process", "entrypoint": "binaries/plugin"},
+                "type": "general",
+                "category": "AUTOMATION",
+                "capabilities": ["events.subscribe"],
+                "subscribedEvents": ["PLAYBACK_STOPPED"],
+                "permissions": {"network": [], "filesystem": [], "hostApi": ["kv.self"]},
+                "files": []
+            }))?,
+        )
+        .await?;
+
+        let config = Config {
+            http_addr: "127.0.0.1:8097".parse()?,
+            config_dir: config_dir.clone(),
+        };
+        let database = Database::connect(&config).await?;
+        let service = PluginService::new_without_login_background_worker_for_test(
+            database.clone(),
+            config_dir,
+        );
+
+        // Unsubscribed event never touches DB.
+        database.reset_query_count();
+        assert!(!service.has_event_subscribers("SCAN_COMPLETED").await);
+        assert_eq!(database.query_count(), 0);
+
+        // Subscribed event checks installation status once, then hits cache.
+        database.reset_query_count();
+        assert!(!service.has_event_subscribers("PLAYBACK_STOPPED").await);
+        assert_eq!(database.query_count(), 1);
+        database.reset_query_count();
+        assert!(!service.has_event_subscribers("PLAYBACK_STOPPED").await);
+        assert_eq!(database.query_count(), 0);
+
+        // Installing a plugin declaring hostApi leaves it disabled until approved.
+        service.install(PLUGIN_ID).await?;
+        assert!(!service.has_event_subscribers("PLAYBACK_STOPPED").await);
+
+        // Enabling with approval synchronously invalidates (and refreshes via view_for_id) the cache.
+        service
+            .set_enabled_with_approval(PLUGIN_ID, true, Some(&["kv.self".to_owned()]))
+            .await?;
+        database.reset_query_count();
+        assert!(service.has_event_subscribers("PLAYBACK_STOPPED").await);
+        assert_eq!(database.query_count(), 0);
+
+        // Disabling synchronously invalidates the cache.
+        service.set_enabled(PLUGIN_ID, false).await?;
+        database.reset_query_count();
+        assert!(!service.has_event_subscribers("PLAYBACK_STOPPED").await);
+        assert_eq!(database.query_count(), 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn danmaku_availability_avoids_library_queries_and_detects_disk_edits()
+    -> Result<(), Box<dyn std::error::Error>> {
+        const PLUGIN_ID: &str = super::DANMAKU_PLUGIN_ID;
+        let root = tempdir()?;
+        let config_dir = root.path().join("config");
+        let plugin_dir = config_dir.join(format!("plugins/{PLUGIN_ID}/binaries"));
+        tokio::fs::create_dir_all(&plugin_dir).await?;
+        tokio::fs::write(plugin_dir.join("plugin"), b"placeholder").await?;
+        tokio::fs::write(
+            config_dir.join(format!("plugins/{PLUGIN_ID}/manifest.json")),
+            serde_json::to_vec_pretty(&json!({
+                "formatVersion": 1,
+                "id": PLUGIN_ID,
+                "name": "Test danmaku",
+                "version": "1.0.0",
+                "apiVersion": 1,
+                "runtime": {"kind": "process", "entrypoint": "binaries/plugin"},
+                "type": "danmaku",
+                "category": "MEDIA",
+                "capabilities": ["danmaku.match"],
+                "configFields": [
+                    {"key": "providerBaseUrl", "label": "Provider", "type": "text", "required": true},
+                    {"key": "libraryIds", "label": "Libraries", "type": "select", "multiple": true, "optionsSource": "media-libraries"},
+                    {"key": "schedule", "label": "Schedule", "type": "text", "required": true, "defaultValue": "0 6 * * *"}
+                ],
+                "permissions": {"network": [], "filesystem": []},
+                "files": []
+            }))?,
+        )
+        .await?;
+
+        let config = Config {
+            http_addr: "127.0.0.1:8097".parse()?,
+            config_dir: config_dir.clone(),
+        };
+        let database = Database::connect(&config).await?;
+        let service = PluginService::new_without_login_background_worker_for_test(
+            database.clone(),
+            config_dir.clone(),
+        );
+        service.install(PLUGIN_ID).await?;
+        service
+            .update_dynamic_config(
+                PLUGIN_ID,
+                Map::from_iter([(
+                    "providerBaseUrl".to_owned(),
+                    json!("https://danmu.example.test"),
+                )]),
+            )
+            .await?;
+
+        // Even with a cold installation cache, availability must never call `list_libraries()`.
+        service.invalidate_installation_cache(None).await;
+        database.reset_query_count();
+        assert!(service.has_available_danmaku().await?);
+        assert_eq!(database.query_count(), 1);
+
+        // Subsequent per-episode availability checks hit cache with zero DB queries.
+        database.reset_query_count();
+        assert!(service.has_available_danmaku().await?);
+        assert_eq!(database.query_count(), 0);
+
+        // Direct on-disk config edit (bypassing `write_plugin_config`) is detected via metadata stamp.
+        tokio::fs::write(
+            config_dir.join(format!("plugin-config/{PLUGIN_ID}.json")),
+            br#"{"providerBaseUrl":"","schedule":"0 6 * * *"}"#,
+        )
+        .await?;
+        assert!(!service.has_available_danmaku().await?);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn host_api_permissions_cache_and_invalidate_synchronously()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use crate::application::{
+            plugin_protocol::{HOST_KV_GET_METHOD, HOST_PERMISSION_DENIED_CODE},
+            plugin_runtime::HostRpcHandler,
+        };
+
+        const PLUGIN_ID: &str = "org.example.v2-host-api";
+        let root = tempdir()?;
+        let config_dir = root.path().join("config");
+        let plugin_dir = config_dir.join(format!("plugins/{PLUGIN_ID}/binaries"));
+        tokio::fs::create_dir_all(&plugin_dir).await?;
+        tokio::fs::write(plugin_dir.join("plugin"), b"placeholder").await?;
+        tokio::fs::write(
+            config_dir.join(format!("plugins/{PLUGIN_ID}/manifest.json")),
+            serde_json::to_vec_pretty(&json!({
+                "formatVersion": 1,
+                "id": PLUGIN_ID,
+                "name": "Host API Plugin",
+                "version": "1.0.0",
+                "apiVersion": 2,
+                "runtime": {"kind": "process", "entrypoint": "binaries/plugin"},
+                "type": "general",
+                "category": "AUTOMATION",
+                "capabilities": ["events.subscribe"],
+                "subscribedEvents": ["PLAYBACK_STOPPED"],
+                "permissions": {"network": [], "filesystem": [], "hostApi": ["kv.self"]},
+                "files": []
+            }))?,
+        )
+        .await?;
+
+        let config = Config {
+            http_addr: "127.0.0.1:8097".parse()?,
+            config_dir: config_dir.clone(),
+        };
+        let database = Database::connect(&config).await?;
+        let service = PluginService::new_without_login_background_worker_for_test(
+            database.clone(),
+            config_dir,
+        );
+        service.install(PLUGIN_ID).await?;
+
+        let handler = super::host_api::PluginHostApiHandler::new(
+            database.clone(),
+            service.catalog.clone(),
+            service.task_tracker.clone(),
+            service.runtime_cache.clone(),
+        );
+
+        // Cold grants cache: denied with 1 DB query; repeat call hits cache with 0 DB queries.
+        service.invalidate_installation_cache(None).await;
+        database.reset_query_count();
+        let denied = handler
+            .handle(PLUGIN_ID, HOST_KV_GET_METHOD, json!({"key": "cursor"}))
+            .await
+            .expect_err("unapproved permission must be denied");
+        assert_eq!(denied.code, HOST_PERMISSION_DENIED_CODE);
+        assert_eq!(database.query_count(), 1);
+
+        database.reset_query_count();
+        let denied_again = handler
+            .handle(PLUGIN_ID, HOST_KV_GET_METHOD, json!({"key": "cursor"}))
+            .await
+            .expect_err("cached denial must still be enforced");
+        assert_eq!(denied_again.code, HOST_PERMISSION_DENIED_CODE);
+        assert_eq!(database.query_count(), 0);
+
+        // Granting permission synchronously invalidates the shared cache so the new grant is
+        // visible immediately without re-querying grants on every reverse RPC.
+        service
+            .set_enabled_with_approval(PLUGIN_ID, true, Some(&["kv.self".to_owned()]))
+            .await?;
+        database.reset_query_count();
+        let first_ok = handler
+            .handle(PLUGIN_ID, HOST_KV_GET_METHOD, json!({"key": "cursor"}))
+            .await
+            .expect("approved host.kv.get should succeed");
+        assert_eq!(first_ok["found"], false);
+        assert_eq!(
+            database.query_count(),
+            1,
+            "shared grants cache should execute only the KV query after approval"
+        );
+
+        database.reset_query_count();
+        let second_ok = handler
+            .handle(PLUGIN_ID, HOST_KV_GET_METHOD, json!({"key": "cursor"}))
+            .await
+            .expect("cached permission should allow repeat host.kv.get");
+        assert_eq!(second_ok["found"], false);
+        assert_eq!(
+            database.query_count(),
+            1,
+            "cached hostApi grants should execute only the KV query"
+        );
+        Ok(())
     }
 }

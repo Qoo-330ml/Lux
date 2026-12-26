@@ -1,5 +1,5 @@
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashSet},
     io,
     net::{IpAddr, SocketAddr},
     path::{Path, PathBuf},
@@ -15,7 +15,11 @@ use serde::Serialize;
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
-use tokio::{fs, sync::Mutex, task::JoinSet};
+use tokio::{
+    fs,
+    sync::{Mutex, RwLock},
+    task::JoinSet,
+};
 use url::Url;
 
 use crate::application::{
@@ -139,6 +143,77 @@ impl_display_error! {
     }
 }
 
+#[derive(Clone, Debug)]
+struct CachedEnabledDestination {
+    id: String,
+    event_types: Option<Vec<String>>,
+    external: bool,
+    payload_format: Option<WebhookPayloadFormat>,
+}
+
+impl CachedEnabledDestination {
+    fn matches(&self, event_type: &str) -> bool {
+        self.event_types.as_ref().is_some_and(|event_types| {
+            event_types.is_empty() || event_types.iter().any(|value| value == event_type)
+        })
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+struct CachedEnabledDestinations {
+    destinations: Vec<CachedEnabledDestination>,
+    has_wildcard: bool,
+    subscribed_events: HashSet<String>,
+}
+
+impl CachedEnabledDestinations {
+    fn from_rows(rows: Vec<StoredNotificationDestination>) -> Self {
+        let mut destinations = Vec::with_capacity(rows.len());
+        let mut has_wildcard = false;
+        let mut subscribed_events = HashSet::new();
+        for destination in rows {
+            let event_types = event_types_from_json(&destination.event_types_json).ok();
+            if let Some(ref selected) = event_types {
+                if selected.is_empty() {
+                    has_wildcard = true;
+                } else {
+                    for event in selected {
+                        subscribed_events.insert(event.clone());
+                    }
+                }
+            }
+            let external = destination.provider_plugin_id != BUILTIN_WEBHOOK_PROVIDER_ID;
+            let payload_format = if external {
+                // External providers receive the provider-neutral Lux event.
+                Some(WebhookPayloadFormat::Lux)
+            } else {
+                WebhookPayloadFormat::from_wire_name(&destination.payload_format)
+            };
+            destinations.push(CachedEnabledDestination {
+                id: destination.id,
+                event_types,
+                external,
+                payload_format,
+            });
+        }
+        Self {
+            destinations,
+            has_wildcard,
+            subscribed_events,
+        }
+    }
+
+    fn matches_any(&self, event_type: &str) -> bool {
+        self.has_wildcard || self.subscribed_events.contains(event_type)
+    }
+}
+
+#[derive(Default)]
+struct EnabledDestinationsCache {
+    generation: u64,
+    snapshot: Option<Arc<CachedEnabledDestinations>>,
+}
+
 #[derive(Clone)]
 pub struct WebhookService {
     database: Database,
@@ -151,6 +226,8 @@ pub struct WebhookService {
     delivery_notify: Arc<tokio::sync::Notify>,
     /// Shared literal client + bounded LRU of DNS-pinned delivery clients.
     http_clients: WebhookHttpClients,
+    /// Cached snapshot of enabled destinations, synchronously invalidated on destination mutations.
+    enabled_destinations_cache: Arc<RwLock<EnabledDestinationsCache>>,
 }
 
 mod delivery;
@@ -186,7 +263,56 @@ impl WebhookService {
             worker: super::background_loop::BackgroundLoopHandle::empty(),
             delivery_notify: Arc::new(tokio::sync::Notify::new()),
             http_clients: WebhookHttpClients::default(),
+            enabled_destinations_cache: Arc::new(RwLock::new(EnabledDestinationsCache::default())),
         })
+    }
+
+    async fn invalidate_enabled_destinations_cache(&self) {
+        let mut cache = self.enabled_destinations_cache.write().await;
+        cache.generation = cache.generation.wrapping_add(1);
+        cache.snapshot = None;
+    }
+
+    async fn enabled_destinations_snapshot(
+        &self,
+    ) -> Result<Arc<CachedEnabledDestinations>, WebhookError> {
+        let observed_generation = {
+            let cache = self.enabled_destinations_cache.read().await;
+            if let Some(snapshot) = cache.snapshot.as_ref() {
+                return Ok(Arc::clone(snapshot));
+            }
+            cache.generation
+        };
+        let rows = self
+            .database
+            .notifications()
+            .list_enabled_notification_destinations()
+            .await?;
+        let snapshot = Arc::new(CachedEnabledDestinations::from_rows(rows));
+        let mut cache = self.enabled_destinations_cache.write().await;
+        if cache.generation == observed_generation {
+            cache.snapshot = Some(Arc::clone(&snapshot));
+        }
+        Ok(snapshot)
+    }
+
+    /// Returns `true` if at least one enabled notification destination or enabled v2 plugin
+    /// subscribes to `event_type`.
+    ///
+    /// Callers on hot paths (playback, metadata refresh, scanner) check this before hydrating
+    /// database metadata and allocating JSON payloads.
+    pub(crate) async fn has_subscribers(&self, event_type: &str) -> bool {
+        match self.enabled_destinations_snapshot().await {
+            Ok(snapshot) if snapshot.matches_any(event_type) => return true,
+            Ok(_) => {}
+            Err(_) => return true,
+        }
+        if let Some(plugins) = self.plugins.as_ref()
+            && plugins.has_event_subscribers(event_type).await
+        {
+            return true;
+        }
+        false
     }
 
     pub fn with_plugins(mut self, plugins: PluginService) -> Self {
@@ -294,6 +420,7 @@ impl WebhookService {
             let _ = self.set_secret(&id, None).await;
             return Err(error.into());
         }
+        self.invalidate_enabled_destinations_cache().await;
         let destination = self.view_by_id(&id).await?.ok_or(WebhookError::NotFound)?;
         Ok((destination, secret))
     }
@@ -529,6 +656,7 @@ impl WebhookService {
             Ok(())
         })
         .await?;
+        self.invalidate_enabled_destinations_cache().await;
         self.view_by_id(id).await?.ok_or(WebhookError::NotFound)
     }
 
@@ -541,6 +669,7 @@ impl WebhookService {
         {
             return Err(WebhookError::NotFound);
         }
+        self.invalidate_enabled_destinations_cache().await;
         self.set_secret(id, None).await
     }
 
@@ -586,37 +715,24 @@ impl WebhookService {
         occurred_at: i64,
         data: Value,
     ) -> Result<Option<String>, WebhookError> {
-        let destinations = self
-            .database
-            .notifications()
-            .list_enabled_notification_destinations()
-            .await?;
+        let destinations = self.enabled_destinations_snapshot().await?;
+        let event_name = event_type.as_str();
         // Keyed by payload format and whether the target is an external plugin: plugins receive
         // the Lux envelope with the host-built Emby object, which native targets must not see.
         let mut destination_groups = BTreeMap::<(WebhookPayloadFormat, bool), Vec<String>>::new();
-        for destination in destinations {
-            let selected = event_types_from_json(&destination.event_types_json)
-                .ok()
-                .is_some_and(|event_types| {
-                    event_types.is_empty()
-                        || event_types.iter().any(|value| value == event_type.as_str())
-                });
-            if !selected {
-                continue;
+        if destinations.matches_any(event_name) {
+            for destination in &destinations.destinations {
+                if !destination.matches(event_name) {
+                    continue;
+                }
+                let payload_format = destination.payload_format.ok_or_else(|| {
+                    WebhookError::Invalid("unknown webhook payload format".to_owned())
+                })?;
+                destination_groups
+                    .entry((payload_format, destination.external))
+                    .or_default()
+                    .push(destination.id.clone());
             }
-            let external = destination.provider_plugin_id != BUILTIN_WEBHOOK_PROVIDER_ID;
-            let payload_format = if external {
-                // External providers receive the provider-neutral Lux event.
-                WebhookPayloadFormat::Lux
-            } else {
-                WebhookPayloadFormat::from_wire_name(&destination.payload_format).ok_or_else(
-                    || WebhookError::Invalid("unknown webhook payload format".to_owned()),
-                )?
-            };
-            destination_groups
-                .entry((payload_format, external))
-                .or_default()
-                .push(destination.id);
         }
         let destination_groups_was_empty = destination_groups.is_empty();
         let mut first_event_id = None;
@@ -676,7 +792,7 @@ impl WebhookService {
                 .insert_notification_event_with_deliveries(
                     NewNotificationEvent {
                         id: &event_id,
-                        event_type: event_type.as_str(),
+                        event_type: event_name,
                         schema_version: 1,
                         occurred_at,
                         dedupe_key: &event_dedupe_key,
@@ -694,17 +810,18 @@ impl WebhookService {
                 }
             }
         }
-        if any_inserted || destination_groups_was_empty {
-            if let Some(plugins) = self.plugins.as_ref() {
-                plugins.dispatch_event_async(
-                    event_type.as_str(),
-                    first_event_id
-                        .clone()
-                        .unwrap_or_else(|| uuid::Uuid::now_v7().to_string()),
-                    occurred_at,
-                    data,
-                );
-            }
+        if (any_inserted || destination_groups_was_empty)
+            && let Some(plugins) = self.plugins.as_ref()
+            && plugins.has_event_subscribers(event_name).await
+        {
+            plugins.dispatch_event_async(
+                event_name,
+                first_event_id
+                    .clone()
+                    .unwrap_or_else(|| uuid::Uuid::now_v7().to_string()),
+                occurred_at,
+                data,
+            );
         }
         Ok(first_event_id)
     }
@@ -989,5 +1106,186 @@ impl WebhookEventType {
         Self::ALL
             .into_iter()
             .find(|event_type| event_type.as_str() == value)
+    }
+}
+
+#[cfg(test)]
+mod subscriber_cache_tests {
+    use serde_json::json;
+
+    use super::{WebhookEventType, WebhookService};
+    use crate::{application::plugins::PluginService, config::Config, storage::Database};
+
+    #[tokio::test]
+    async fn has_subscribers_caches_destinations_and_invalidates_on_mutations()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let temp_dir = tempfile::tempdir()?;
+        let config_dir = temp_dir.path().join("config");
+        let config = Config {
+            http_addr: "127.0.0.1:8097".parse()?,
+            config_dir: config_dir.clone(),
+        };
+        let database = Database::connect(&config).await?;
+        let service = WebhookService::new(database.clone(), config_dir)?;
+
+        // Cold cache performs 1 query; warm cache performs 0 queries on both check and publish.
+        database.reset_query_count();
+        assert!(
+            !service
+                .has_subscribers(WebhookEventType::PlaybackStopped.as_str())
+                .await
+        );
+        assert_eq!(database.query_count(), 1);
+
+        database.reset_query_count();
+        assert!(
+            !service
+                .has_subscribers(WebhookEventType::PlaybackStopped.as_str())
+                .await
+        );
+        assert!(
+            service
+                .publish(
+                    WebhookEventType::PlaybackStopped,
+                    "zero-sub-1",
+                    1_700_000_000,
+                    json!({"itemId": "item-1"}),
+                )
+                .await?
+                .is_none()
+        );
+        assert_eq!(database.query_count(), 0);
+
+        // Creating a destination synchronously invalidates the cache.
+        let (destination, _) = service
+            .create_destination(
+                "Playback hook",
+                "http://127.0.0.1:8787/hook",
+                true,
+                true,
+                &["PLAYBACK_STOPPED".to_owned()],
+                None,
+            )
+            .await?;
+        database.reset_query_count();
+        assert!(
+            service
+                .has_subscribers(WebhookEventType::PlaybackStopped.as_str())
+                .await
+        );
+        assert!(
+            !service
+                .has_subscribers(WebhookEventType::ScanCompleted.as_str())
+                .await
+        );
+        assert_eq!(database.query_count(), 1);
+
+        // Disabling synchronously invalidates the cache.
+        service
+            .update_destination(&destination.id, None, None, Some(false), None, None)
+            .await?;
+        assert!(
+            !service
+                .has_subscribers(WebhookEventType::PlaybackStopped.as_str())
+                .await
+        );
+
+        // Re-enabling with wildcard (empty event list) subscribes to all events.
+        service
+            .update_destination(&destination.id, None, None, Some(true), None, Some(&[]))
+            .await?;
+        assert!(
+            service
+                .has_subscribers(WebhookEventType::ScanCompleted.as_str())
+                .await
+        );
+
+        // Deleting synchronously invalidates the cache.
+        service.delete_destination(&destination.id).await?;
+        assert!(
+            !service
+                .has_subscribers(WebhookEventType::ScanCompleted.as_str())
+                .await
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn has_subscribers_accounts_for_enabled_v2_event_plugins()
+    -> Result<(), Box<dyn std::error::Error>> {
+        const PLUGIN_ID: &str = "org.example.webhook-event-sub";
+        let temp_dir = tempfile::tempdir()?;
+        let config_dir = temp_dir.path().join("config");
+        let plugin_dir = config_dir.join(format!("plugins/{PLUGIN_ID}/binaries"));
+        tokio::fs::create_dir_all(&plugin_dir).await?;
+        tokio::fs::write(plugin_dir.join("plugin"), b"placeholder").await?;
+        tokio::fs::write(
+            config_dir.join(format!("plugins/{PLUGIN_ID}/manifest.json")),
+            serde_json::to_vec_pretty(&json!({
+                "formatVersion": 1,
+                "id": PLUGIN_ID,
+                "name": "Webhook Event Sub",
+                "version": "1.0.0",
+                "apiVersion": 2,
+                "runtime": {"kind": "process", "entrypoint": "binaries/plugin"},
+                "type": "general",
+                "category": "AUTOMATION",
+                "capabilities": ["events.subscribe"],
+                "subscribedEvents": ["METADATA_UPDATED"],
+                "permissions": {"network": [], "filesystem": [], "hostApi": ["kv.self"]},
+                "files": []
+            }))?,
+        )
+        .await?;
+
+        let config = Config {
+            http_addr: "127.0.0.1:8097".parse()?,
+            config_dir: config_dir.clone(),
+        };
+        let database = Database::connect(&config).await?;
+        let plugins = PluginService::new_without_login_background_worker_for_test(
+            database.clone(),
+            config_dir.clone(),
+        );
+        plugins.install(PLUGIN_ID).await?;
+        let service =
+            WebhookService::new(database.clone(), config_dir)?.with_plugins(plugins.clone());
+
+        // Installed but disabled (pending hostApi approval): no subscriber.
+        assert!(
+            !service
+                .has_subscribers(WebhookEventType::MetadataUpdated.as_str())
+                .await
+        );
+        database.reset_query_count();
+        assert!(
+            !service
+                .has_subscribers(WebhookEventType::ScanCompleted.as_str())
+                .await
+        );
+        assert_eq!(database.query_count(), 0);
+
+        // Once approved and enabled, has_subscribers returns true for subscribed event only.
+        plugins
+            .set_enabled_with_approval(PLUGIN_ID, true, Some(&["kv.self".to_owned()]))
+            .await?;
+        assert!(
+            service
+                .has_subscribers(WebhookEventType::MetadataUpdated.as_str())
+                .await
+        );
+        assert!(
+            !service
+                .has_subscribers(WebhookEventType::ScanCompleted.as_str())
+                .await
+        );
+
+        plugins.set_enabled(PLUGIN_ID, false).await?;
+        assert!(
+            !service
+                .has_subscribers(WebhookEventType::MetadataUpdated.as_str())
+                .await
+        );
+        Ok(())
     }
 }

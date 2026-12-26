@@ -1355,9 +1355,10 @@ mod tests {
         database.reset_query_count();
         let jobs = service.create_configured_jobs().await?;
         assert_eq!(jobs.len(), 2);
-        // 3 queries for `danmaku_settings` (capability lookup + `list_libraries`), 3 for
-        // `has_available_danmaku` (reused across libraries), and 7 per library.
-        assert_eq!(database.query_count(), 20);
+        // 3 queries for `danmaku_settings` (capability lookup + `list_libraries`), 0 for
+        // `has_available_danmaku` (served from the cached plugin availability state), and 7 per
+        // library.
+        assert_eq!(database.query_count(), 17);
         Ok(())
     }
 }

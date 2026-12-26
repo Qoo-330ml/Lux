@@ -39,14 +39,16 @@ impl PluginService {
         config_dir: PathBuf,
         proxy_url: Option<String>,
     ) -> Self {
-        let catalog = Arc::new(RwLock::new(PluginCatalog::discover(
+        let catalog = Arc::new(RwLock::new(Arc::new(PluginCatalog::discover(
             &config_dir.join("plugins"),
-        )));
+        ))));
+        let runtime_cache = Arc::new(RwLock::new(PluginRuntimeCache::default()));
         let task_tracker = Arc::new(host_api::PluginTaskTracker::default());
         let host_api_handler = Arc::new(host_api::PluginHostApiHandler::new(
             database.clone(),
             catalog.clone(),
             task_tracker.clone(),
+            runtime_cache.clone(),
         ));
         let proxy_bypass = crate::application::settings::read_plugin_proxy_bypass(&config_dir);
         let supervisor = PluginSupervisor::new_with_shared_catalog(catalog.clone())
@@ -60,6 +62,7 @@ impl PluginService {
             database,
             config_dir: config_dir.clone(),
             catalog,
+            runtime_cache,
             catalog_refresh_lock: Arc::new(Mutex::new(())),
             scraper_client_revision: Arc::new(AtomicU64::new(0)),
             dynamic_plugin_config_update_lock: Arc::new(Mutex::new(())),
@@ -112,15 +115,136 @@ impl PluginService {
         self.supervisor.stop_all().await;
     }
 
-    pub(super) async fn catalog_snapshot(&self) -> PluginCatalog {
-        self.catalog.read().await.clone()
+    pub(super) async fn catalog_snapshot(&self) -> Arc<PluginCatalog> {
+        Arc::clone(&*self.catalog.read().await)
+    }
+
+    pub(super) async fn invalidate_installation_cache(&self, plugin_id: Option<&str>) {
+        self.runtime_cache
+            .write()
+            .await
+            .invalidate_installation_and_grants(plugin_id);
+    }
+
+    pub(super) async fn invalidate_config_cache(&self, plugin_id: Option<&str>) {
+        self.runtime_cache
+            .write()
+            .await
+            .invalidate_config(plugin_id);
+    }
+
+    pub(super) async fn invalidate_all_runtime_caches(&self) {
+        self.runtime_cache.write().await.invalidate_all();
+    }
+
+    pub(super) async fn cached_installation_status(
+        &self,
+        plugin_id: &str,
+    ) -> Result<Option<bool>, PluginServiceError> {
+        let observed_generation = {
+            let cache = self.runtime_cache.read().await;
+            if let Some(status) = cache.get_installation_status(plugin_id) {
+                return Ok(status);
+            }
+            cache.installation_generation
+        };
+        let status = self.database.plugin_installation_status(plugin_id).await?;
+        let mut cache = self.runtime_cache.write().await;
+        cache.insert_installation_status(plugin_id.to_owned(), status, observed_generation);
+        Ok(status)
+    }
+
+    pub(super) async fn cached_installation_statuses(
+        &self,
+        plugin_ids: &[String],
+    ) -> Result<HashMap<String, bool>, PluginServiceError> {
+        if plugin_ids.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let mut result = HashMap::with_capacity(plugin_ids.len());
+        let mut missing = Vec::new();
+        let observed_generation = {
+            let cache = self.runtime_cache.read().await;
+            for plugin_id in plugin_ids {
+                match cache.get_installation_status(plugin_id) {
+                    Some(Some(enabled)) => {
+                        result.insert(plugin_id.clone(), enabled);
+                    }
+                    Some(None) => {}
+                    None => {
+                        if !missing.contains(plugin_id) {
+                            missing.push(plugin_id.clone());
+                        }
+                    }
+                }
+            }
+            cache.installation_generation
+        };
+        if missing.is_empty() {
+            return Ok(result);
+        }
+        let fetched = self
+            .database
+            .list_plugin_installation_statuses_by_ids(&missing)
+            .await?;
+        for (plugin_id, enabled) in &fetched {
+            result.insert(plugin_id.clone(), *enabled);
+        }
+        let mut cache = self.runtime_cache.write().await;
+        if cache.installation_generation == observed_generation {
+            for plugin_id in missing {
+                let status = fetched.get(&plugin_id).copied();
+                cache.insert_installation_status(plugin_id, status, observed_generation);
+            }
+        }
+        Ok(result)
+    }
+
+    pub(super) async fn cached_granted_host_api(
+        &self,
+        plugin_id: &str,
+    ) -> Result<Arc<[String]>, PluginServiceError> {
+        let observed_generation = {
+            let cache = self.runtime_cache.read().await;
+            match cache.get_granted_host_api(plugin_id) {
+                Ok(grants) => return Ok(grants),
+                Err(generation) => generation,
+            }
+        };
+        let grants = self.database.plugin_granted_host_api(plugin_id).await?;
+        let shared: Arc<[String]> = Arc::from(grants);
+        let mut cache = self.runtime_cache.write().await;
+        cache.insert_granted_host_api(
+            plugin_id.to_owned(),
+            Arc::clone(&shared),
+            observed_generation,
+        );
+        Ok(shared)
+    }
+
+    /// Returns `true` if at least one installed and enabled v2 plugin subscribes to `event_type`.
+    ///
+    /// Short-circuits in O(1) without touching the database whenever no discovered v2 plugin
+    /// declares `events.subscribe` for `event_type`.
+    pub(crate) async fn has_event_subscribers(&self, event_type: &str) -> bool {
+        let catalog = self.catalog_snapshot().await;
+        if !catalog.has_any_event_subscriber(event_type) {
+            return false;
+        }
+        let subscriber_ids = catalog.event_subscriber_ids(event_type);
+        match self.cached_installation_statuses(subscriber_ids).await {
+            Ok(statuses) => subscriber_ids
+                .iter()
+                .any(|plugin_id| statuses.get(plugin_id).copied() == Some(true)),
+            Err(_) => true,
+        }
     }
 
     pub(super) async fn plugin_state(
         &self,
         plugin_id: &str,
     ) -> Result<(bool, bool), PluginServiceError> {
-        let status = self.database.plugin_installation_status(plugin_id).await?;
+        let status = self.cached_installation_status(plugin_id).await?;
         Ok((status.is_some(), status == Some(true)))
     }
 

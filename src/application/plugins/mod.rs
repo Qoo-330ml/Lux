@@ -7,7 +7,7 @@ use std::{
         Arc,
         atomic::{AtomicU64, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant, SystemTime},
 };
 
 /// A plugin-backed Emby route must answer inside a normal HTTP request budget.
@@ -40,27 +40,26 @@ use crate::{
             DANMAKU_SEARCH_CAPABILITY, DANMAKU_SEARCH_METHOD, DanmakuFetchResult,
             DanmakuFetchRpcRequest, DanmakuMatchRpcRequest, DanmakuMatchRpcResult,
             DanmakuMatchStatus, DanmakuSearchResult, DanmakuSearchRpcRequest,
-            EMBY_MIGRATION_CAPABILITY, EVENT_DISPATCH_METHOD, EVENTS_SUBSCRIBE_CAPABILITY,
-            EventDispatchRpcRequest, IP_LOCATION_CAPABILITY, IpLocationRpcRequest,
-            IpLocationRpcResult, LOGIN_BACKGROUND_GET_CAPABILITY, LOGIN_BACKGROUND_GET_METHOD,
-            LoginBackgroundRpcResult, MAX_SUBTITLE_BYTES, MEDIA_PROBE_CAPABILITY,
-            METADATA_SEARCH_CAPABILITY, MediaProbeRpcResult, MediaProbeRpcStreamType,
-            NOTIFICATION_SEND_CAPABILITY, NOTIFICATION_SEND_METHOD, NotificationSendRpcResult,
-            PLUGIN_API_VERSION, PLUGIN_API_VERSION_V2, PLUGIN_CATEGORY_MEDIA,
-            PLUGIN_CATEGORY_MIGRATION, PLUGIN_CATEGORY_NETWORK, PLUGIN_CATEGORY_NOTIFICATION,
-            PLUGIN_CATEGORY_SCRAPER, PLUGIN_CATEGORY_UTILITY, PLUGIN_TYPE_CHAPTER_DETECTOR,
-            PLUGIN_TYPE_DANMAKU, PLUGIN_TYPE_DATA_MIGRATION, PLUGIN_TYPE_IP_LOCATION,
-            PLUGIN_TYPE_LOGIN_BACKGROUND, PLUGIN_TYPE_MEDIA_PROBE, PLUGIN_TYPE_NOTIFICATION,
-            PLUGIN_TYPE_STRM_RESOLVER, PLUGIN_TYPE_SUBTITLE, PluginConfigField, PluginConfigOption,
-            PluginEmbyRouteRequest, PluginEmbyRouteResponse, SECRET_CONFIG_FIELD_KEY,
-            STRM_RESOLVE_CAPABILITY, STRM_RESOLVE_METHOD, SUBTITLE_DOWNLOAD_CAPABILITY,
-            SUBTITLE_DOWNLOAD_METHOD, SUBTITLE_SEARCH_CAPABILITY, SUBTITLE_SEARCH_METHOD,
-            StrmResolveRpcRequest, StrmResolveRpcResult, StrmResolveStatus,
-            SubtitleDownloadRpcRequest, SubtitleDownloadRpcResult, SubtitleSearchRpcRequest,
-            SubtitleSearchRpcResult, TASK_CANCEL_METHOD, TASK_RUN_METHOD, TASKS_RUN_CAPABILITY,
-            TaskCancelRpcRequest, TaskCancelRpcResult, TaskRunRpcRequest,
-            declares_danmaku_manual_match, is_plugin_custom_task_type,
-            is_valid_login_background_asset_id,
+            EMBY_MIGRATION_CAPABILITY, EVENT_DISPATCH_METHOD, EventDispatchRpcRequest,
+            IP_LOCATION_CAPABILITY, IpLocationRpcRequest, IpLocationRpcResult,
+            LOGIN_BACKGROUND_GET_CAPABILITY, LOGIN_BACKGROUND_GET_METHOD, LoginBackgroundRpcResult,
+            MAX_SUBTITLE_BYTES, MEDIA_PROBE_CAPABILITY, METADATA_SEARCH_CAPABILITY,
+            MediaProbeRpcResult, MediaProbeRpcStreamType, NOTIFICATION_SEND_CAPABILITY,
+            NOTIFICATION_SEND_METHOD, NotificationSendRpcResult, PLUGIN_API_VERSION,
+            PLUGIN_API_VERSION_V2, PLUGIN_CATEGORY_MEDIA, PLUGIN_CATEGORY_MIGRATION,
+            PLUGIN_CATEGORY_NETWORK, PLUGIN_CATEGORY_NOTIFICATION, PLUGIN_CATEGORY_SCRAPER,
+            PLUGIN_CATEGORY_UTILITY, PLUGIN_TYPE_CHAPTER_DETECTOR, PLUGIN_TYPE_DANMAKU,
+            PLUGIN_TYPE_DATA_MIGRATION, PLUGIN_TYPE_IP_LOCATION, PLUGIN_TYPE_LOGIN_BACKGROUND,
+            PLUGIN_TYPE_MEDIA_PROBE, PLUGIN_TYPE_NOTIFICATION, PLUGIN_TYPE_STRM_RESOLVER,
+            PLUGIN_TYPE_SUBTITLE, PluginConfigField, PluginConfigOption, PluginEmbyRouteRequest,
+            PluginEmbyRouteResponse, SECRET_CONFIG_FIELD_KEY, STRM_RESOLVE_CAPABILITY,
+            STRM_RESOLVE_METHOD, SUBTITLE_DOWNLOAD_CAPABILITY, SUBTITLE_DOWNLOAD_METHOD,
+            SUBTITLE_SEARCH_CAPABILITY, SUBTITLE_SEARCH_METHOD, StrmResolveRpcRequest,
+            StrmResolveRpcResult, StrmResolveStatus, SubtitleDownloadRpcRequest,
+            SubtitleDownloadRpcResult, SubtitleSearchRpcRequest, SubtitleSearchRpcResult,
+            TASK_CANCEL_METHOD, TASK_RUN_METHOD, TASKS_RUN_CAPABILITY, TaskCancelRpcRequest,
+            TaskCancelRpcResult, TaskRunRpcRequest, declares_danmaku_manual_match,
+            is_plugin_custom_task_type, is_valid_login_background_asset_id,
         },
         plugin_runtime::{
             DiscoveredPlugin, PluginCatalog, PluginHealthReport, PluginLogEntry,
@@ -156,11 +155,205 @@ struct LoginBackgroundRefreshFailure {
     code: &'static str,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct FileMetaStamp {
+    len: u64,
+    modified: Option<SystemTime>,
+    #[cfg(unix)]
+    ino: u64,
+    #[cfg(unix)]
+    ctime: i64,
+    #[cfg(unix)]
+    ctime_nsec: i64,
+}
+
+impl FileMetaStamp {
+    pub(super) fn from_metadata(metadata: &std::fs::Metadata) -> Self {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            Self {
+                len: metadata.len(),
+                modified: metadata.modified().ok(),
+                ino: metadata.ino(),
+                ctime: metadata.ctime(),
+                ctime_nsec: metadata.ctime_nsec(),
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            Self {
+                len: metadata.len(),
+                modified: metadata.modified().ok(),
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct ConfigFileStamp {
+    pub(super) primary: Option<FileMetaStamp>,
+    pub(super) legacy: Option<FileMetaStamp>,
+}
+
+#[derive(Clone)]
+pub(super) struct CachedPluginConfig {
+    pub(super) stamp: ConfigFileStamp,
+    pub(super) values: Arc<Map<String, Value>>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct PluginAvailability {
+    pub(super) configured: bool,
+    pub(super) available: bool,
+}
+
+/// Bounded TTL for cached `installed_plugins` status and host API grants so multi-instance or
+/// out-of-band database edits become visible quickly while intra-instance writes invalidate
+/// synchronously.
+const PLUGIN_RUNTIME_CACHE_TTL: Duration = Duration::from_secs(5);
+
+/// Revision-invalidated cache shared between [`PluginService`] and [`host_api::PluginHostApiHandler`].
+///
+/// Every entry is validated against a monotonic generation counter so an in-flight DB/disk read
+/// started before a mutation can never overwrite newer invalidated state.
+#[derive(Default)]
+pub(crate) struct PluginRuntimeCache {
+    pub(super) installation_generation: u64,
+    pub(super) installation_statuses: HashMap<String, (Instant, Option<bool>)>,
+    pub(super) grants_generation: u64,
+    pub(super) granted_host_api: HashMap<String, (Instant, Arc<[String]>)>,
+    pub(super) config_generation: u64,
+    pub(super) config_values: HashMap<String, CachedPluginConfig>,
+}
+
+impl PluginRuntimeCache {
+    pub(super) fn get_installation_status(&self, plugin_id: &str) -> Option<Option<bool>> {
+        self.installation_statuses
+            .get(plugin_id)
+            .and_then(|(loaded_at, status)| {
+                (loaded_at.elapsed() < PLUGIN_RUNTIME_CACHE_TTL).then_some(*status)
+            })
+    }
+
+    pub(super) fn insert_installation_status(
+        &mut self,
+        plugin_id: String,
+        status: Option<bool>,
+        observed_generation: u64,
+    ) {
+        if self.installation_generation == observed_generation {
+            self.installation_statuses
+                .insert(plugin_id, (Instant::now(), status));
+        }
+    }
+
+    pub(super) fn get_granted_host_api(&self, plugin_id: &str) -> Result<Arc<[String]>, u64> {
+        match self.granted_host_api.get(plugin_id) {
+            Some((loaded_at, grants)) if loaded_at.elapsed() < PLUGIN_RUNTIME_CACHE_TTL => {
+                Ok(Arc::clone(grants))
+            }
+            _ => Err(self.grants_generation),
+        }
+    }
+
+    pub(super) fn insert_granted_host_api(
+        &mut self,
+        plugin_id: String,
+        grants: Arc<[String]>,
+        observed_generation: u64,
+    ) {
+        if self.grants_generation == observed_generation {
+            self.granted_host_api
+                .insert(plugin_id, (Instant::now(), grants));
+        }
+    }
+
+    pub(super) fn invalidate_installation_and_grants(&mut self, plugin_id: Option<&str>) {
+        self.installation_generation = self.installation_generation.wrapping_add(1);
+        self.grants_generation = self.grants_generation.wrapping_add(1);
+        match plugin_id {
+            Some(plugin_id) => {
+                self.installation_statuses.remove(plugin_id);
+                self.granted_host_api.remove(plugin_id);
+            }
+            None => {
+                self.installation_statuses.clear();
+                self.granted_host_api.clear();
+            }
+        }
+    }
+
+    pub(super) fn invalidate_config(&mut self, plugin_id: Option<&str>) {
+        self.config_generation = self.config_generation.wrapping_add(1);
+        match plugin_id {
+            Some(plugin_id) => {
+                self.config_values.remove(plugin_id);
+            }
+            None => {
+                self.config_values.clear();
+            }
+        }
+    }
+
+    pub(super) fn invalidate_all(&mut self) {
+        self.invalidate_installation_and_grants(None);
+        self.invalidate_config(None);
+    }
+}
+
+/// Zero-allocation [`io::Write`] sink that counts serialized bytes and short-circuits as soon as
+/// `limit` is exceeded.
+struct LimitedCountingWriter {
+    written: usize,
+    limit: usize,
+}
+
+impl LimitedCountingWriter {
+    fn new(limit: usize) -> Self {
+        Self { written: 0, limit }
+    }
+}
+
+impl io::Write for LimitedCountingWriter {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let Some(next) = self.written.checked_add(buf.len()) else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "serialized payload exceeds byte limit",
+            ));
+        };
+        if next > self.limit {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "serialized payload exceeds byte limit",
+            ));
+        }
+        self.written = next;
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Returns `true` if `value` serializes to valid JSON within `limit` bytes without allocating a
+/// buffer for the serialized output.
+pub(super) fn json_encoded_size_within<T: serde::Serialize + ?Sized>(
+    value: &T,
+    limit: usize,
+) -> bool {
+    let mut writer = LimitedCountingWriter::new(limit);
+    serde_json::to_writer(&mut writer, value).is_ok()
+}
+
 #[derive(Clone)]
 pub struct PluginService {
     database: Database,
     config_dir: PathBuf,
-    catalog: Arc<RwLock<PluginCatalog>>,
+    catalog: Arc<RwLock<Arc<PluginCatalog>>>,
+    runtime_cache: Arc<RwLock<PluginRuntimeCache>>,
     catalog_refresh_lock: Arc<Mutex<()>>,
     scraper_client_revision: Arc<AtomicU64>,
     dynamic_plugin_config_update_lock: Arc<Mutex<()>>,
@@ -423,9 +616,7 @@ fn media_probe_output(response: MediaProbeRpcResult) -> Option<MediaProbeOutput>
                     .as_ref()
                     .is_some_and(|value| value.len() > 256)
                 || stream.title.as_ref().is_some_and(|value| value.len() > 512)
-                || serde_json::to_vec(&stream.details)
-                    .ok()
-                    .is_none_or(|value| value.len() > 512 * 1024)
+                || !json_encoded_size_within(&stream.details, 512 * 1024)
             {
                 return None;
             }

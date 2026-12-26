@@ -946,20 +946,20 @@ impl MetadataReidentifyService {
             tracing::error!(job_id, %error, "metadata refresh job status could not be recorded");
             return;
         }
-        if status == "FAILED" {
-            let (library_name, failed_count, failed_samples) = if self.webhooks.is_some() {
-                let library_name = self
-                    .notification_library_name_for_id(job.library_id.as_deref())
-                    .await;
-                let (failed_count, failed_samples) = self
-                    .database
-                    .summarize_metadata_reidentify_job_failures(job_id, 5)
-                    .await
-                    .unwrap_or_default();
-                (library_name, failed_count, failed_samples)
-            } else {
-                (None, 0, Vec::new())
-            };
+        if status == "FAILED"
+            && let Some(webhooks) = self.webhooks.as_ref()
+            && webhooks
+                .has_subscribers(WebhookEventType::JobFailed.as_str())
+                .await
+        {
+            let library_name = self
+                .notification_library_name_for_id(job.library_id.as_deref())
+                .await;
+            let (failed_count, failed_samples) = self
+                .database
+                .summarize_metadata_reidentify_job_failures(job_id, 5)
+                .await
+                .unwrap_or_default();
             let mut payload = json!({
                 "jobId": job_id,
                 "jobType": "METADATA_REIDENTIFY",
@@ -1168,27 +1168,28 @@ impl MetadataReidentifyService {
                     }
                 }
                 self.publish_job_progress(job_id);
-                if emit_webhook && !matches!(mode, MetadataRefreshMode::Reidentify) {
-                    let (item_title, library_name, metadata) = if self.webhooks.is_some() {
-                        let library_name = match job_library_name {
-                            Some(library_name) => library_name,
-                            None => self.notification_library_name_for_item(item_id).await,
-                        };
-                        let metadata = self
-                            .database
-                            .find_media_item_metadata(item_id)
-                            .await
-                            .ok()
-                            .flatten();
-                        let resolved_title = metadata
-                            .as_ref()
-                            .map(|item| bounded_display_text(&item.title))
-                            .filter(|value| !value.is_empty())
-                            .or(item_title);
-                        (resolved_title, library_name, metadata)
-                    } else {
-                        (None, None, None)
+                if emit_webhook
+                    && !matches!(mode, MetadataRefreshMode::Reidentify)
+                    && let Some(webhooks) = self.webhooks.as_ref()
+                    && webhooks
+                        .has_subscribers(WebhookEventType::MetadataUpdated.as_str())
+                        .await
+                {
+                    let library_name = match job_library_name {
+                        Some(library_name) => library_name,
+                        None => self.notification_library_name_for_item(item_id).await,
                     };
+                    let metadata = self
+                        .database
+                        .find_media_item_metadata(item_id)
+                        .await
+                        .ok()
+                        .flatten();
+                    let item_title = metadata
+                        .as_ref()
+                        .map(|item| bounded_display_text(&item.title))
+                        .filter(|value| !value.is_empty())
+                        .or(item_title);
                     let item_type = metadata.as_ref().map(|item| item.item_type.as_str());
                     let production_year = metadata
                         .as_ref()

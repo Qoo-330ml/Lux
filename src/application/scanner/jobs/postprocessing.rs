@@ -215,36 +215,48 @@ impl ScanJobService {
         Ok(())
     }
 
+    async fn has_webhook_subscribers(&self, event_type: WebhookEventType) -> bool {
+        let Some(webhooks) = self.webhooks.as_ref() else {
+            return false;
+        };
+        webhooks.has_subscribers(event_type.as_str()).await
+    }
+
     pub(in crate::application::scanner) async fn publish_webhook_event(
         &self,
         job: &StoredScanJob,
         event_type: WebhookEventType,
         error_code: Option<&str>,
     ) {
-        self.publish_webhook_event_with_data(job, event_type, error_code, json!({}))
+        if !self.has_webhook_subscribers(event_type).await {
+            return;
+        }
+        self.publish_webhook_event_with_data(job, event_type, error_code, Value::Null)
             .await;
     }
 
     async fn publish_media_added_event(&self, job: &StoredScanJob, added_count: usize) {
-        if added_count > 0 {
-            let since = job.started_at.unwrap_or(job.created_at).saturating_sub(1);
-            let sample_titles = if self.webhooks.is_some() {
-                self.database
-                    .list_recent_library_added_titles(&job.library_id, since, 10)
-                    .await
-                    .unwrap_or_default()
-            } else {
-                Vec::new()
-            };
-            let mut extra = json!({ "addedCount": added_count });
-            if !sample_titles.is_empty()
-                && let Some(object) = extra.as_object_mut()
-            {
-                object.insert("sampleTitles".to_owned(), json!(sample_titles));
-            }
-            self.publish_webhook_event_with_data(job, WebhookEventType::MediaAdded, None, extra)
-                .await;
+        if added_count == 0
+            || !self
+                .has_webhook_subscribers(WebhookEventType::MediaAdded)
+                .await
+        {
+            return;
         }
+        let since = job.started_at.unwrap_or(job.created_at).saturating_sub(1);
+        let sample_titles = self
+            .database
+            .list_recent_library_added_titles(&job.library_id, since, 10)
+            .await
+            .unwrap_or_default();
+        let mut extra = json!({ "addedCount": added_count });
+        if !sample_titles.is_empty()
+            && let Some(object) = extra.as_object_mut()
+        {
+            object.insert("sampleTitles".to_owned(), json!(sample_titles));
+        }
+        self.publish_webhook_event_with_data(job, WebhookEventType::MediaAdded, None, extra)
+            .await;
     }
 
     pub(in crate::application::scanner) async fn publish_media_removed_event(
@@ -252,18 +264,19 @@ impl ScanJobService {
         job: &StoredScanJob,
         removed_count: usize,
     ) {
-        if removed_count == 0 {
+        if removed_count == 0
+            || !self
+                .has_webhook_subscribers(WebhookEventType::MediaRemoved)
+                .await
+        {
             return;
         }
         let since = job.started_at.unwrap_or(job.created_at).saturating_sub(1);
-        let sample_titles = if self.webhooks.is_some() {
-            self.database
-                .list_recent_library_removed_titles(&job.library_id, since, 10)
-                .await
-                .unwrap_or_default()
-        } else {
-            Vec::new()
-        };
+        let sample_titles = self
+            .database
+            .list_recent_library_removed_titles(&job.library_id, since, 10)
+            .await
+            .unwrap_or_default();
         let mut extra = json!({
             "removedCount": removed_count,
             "removedSource": "SCAN",
@@ -287,6 +300,9 @@ impl ScanJobService {
         let Some(webhooks) = self.webhooks.as_ref() else {
             return;
         };
+        if !webhooks.has_subscribers(event_type.as_str()).await {
+            return;
+        }
         let occurred_at = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .ok()

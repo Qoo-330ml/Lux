@@ -118,10 +118,7 @@ impl PluginService {
             .call_without_config_access(&plugin_id, NOTIFICATION_SEND_METHOD, params)
             .await
             .map_err(PluginServiceError::Runtime)?;
-        if serde_json::to_vec(&value)
-            .ok()
-            .is_none_or(|bytes| bytes.len() > 256 * 1024)
-        {
+        if !json_encoded_size_within(&value, 256 * 1024) {
             return Err(PluginServiceError::InvalidResponse);
         }
         serde_json::from_value(value).map_err(|_| PluginServiceError::InvalidResponse)
@@ -221,32 +218,11 @@ impl PluginService {
         payload: Value,
     ) -> usize {
         let catalog = self.catalog_snapshot().await;
-        let subscribed_ids = catalog
-            .plugins
-            .iter()
-            .filter(|plugin| {
-                plugin.manifest.api_version >= PLUGIN_API_VERSION_V2
-                    && plugin
-                        .manifest
-                        .capabilities
-                        .iter()
-                        .any(|cap| cap == EVENTS_SUBSCRIBE_CAPABILITY)
-                    && plugin
-                        .manifest
-                        .subscribed_events
-                        .iter()
-                        .any(|ev| ev == event_type)
-            })
-            .map(|plugin| plugin.manifest.id.clone())
-            .collect::<Vec<_>>();
+        let subscribed_ids = catalog.event_subscriber_ids(event_type);
         if subscribed_ids.is_empty() {
             return 0;
         }
-        let statuses = match self
-            .database
-            .list_plugin_installation_statuses_by_ids(&subscribed_ids)
-            .await
-        {
+        let statuses = match self.cached_installation_statuses(subscribed_ids).await {
             Ok(statuses) => statuses,
             Err(_) => return 0,
         };
@@ -262,7 +238,7 @@ impl PluginService {
         };
         let mut delivered = 0usize;
         for plugin_id in subscribed_ids {
-            if statuses.get(&plugin_id).copied() != Some(true) {
+            if statuses.get(plugin_id).copied() != Some(true) {
                 continue;
             }
             let Ok(_permit) = Arc::clone(&self.event_dispatch_semaphore).try_acquire_owned() else {
@@ -278,7 +254,7 @@ impl PluginService {
                 match self
                     .supervisor
                     .call_with_timeout(
-                        &plugin_id,
+                        plugin_id,
                         EVENT_DISPATCH_METHOD,
                         request_params.clone(),
                         Duration::from_secs(5),
@@ -459,10 +435,7 @@ impl PluginService {
             .iter()
             .map(|plugin| plugin.manifest.id.clone())
             .collect::<Vec<_>>();
-        let statuses = self
-            .database
-            .list_plugin_installation_statuses_by_ids(&candidate_ids)
-            .await?;
+        let statuses = self.cached_installation_statuses(&candidate_ids).await?;
 
         let select_from_tier =
             |want_installed: bool, want_enabled: bool| -> Option<DiscoveredPlugin> {
@@ -555,10 +528,7 @@ impl PluginService {
             .call_without_config_access(plugin_id, method, params)
             .await
             .map_err(PluginServiceError::Runtime)?;
-        if serde_json::to_vec(&value)
-            .ok()
-            .is_none_or(|bytes| bytes.len() > 4 * 1024 * 1024)
-        {
+        if !json_encoded_size_within(&value, 4 * 1024 * 1024) {
             return Err(PluginServiceError::InvalidResponse);
         }
         Ok(value)

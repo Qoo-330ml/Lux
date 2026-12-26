@@ -1753,17 +1753,130 @@ pub enum PluginWireMessage {
 
 impl PluginWireMessage {
     pub fn from_slice(bytes: &[u8]) -> Result<Self, serde_json::Error> {
-        let value: Value = serde_json::from_slice(bytes)?;
-        let is_request = value
-            .as_object()
-            .and_then(|object| object.get("method"))
-            .and_then(Value::as_str)
-            .is_some();
-        if is_request {
-            serde_json::from_value(value).map(Self::Request)
-        } else {
-            serde_json::from_value(value).map(Self::Response)
+        serde_json::from_slice::<DecodedWireMessage>(bytes).map(|decoded| decoded.0)
+    }
+}
+
+#[derive(Default)]
+struct WireMethodField(Option<String>);
+
+impl<'de> Deserialize<'de> for WireMethodField {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct MethodVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for MethodVisitor {
+            type Value = WireMethodField;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a JSON value")
+            }
+
+            fn visit_str<E>(self, value: &str) -> Result<Self::Value, E> {
+                Ok(WireMethodField(Some(value.to_owned())))
+            }
+
+            fn visit_string<E>(self, value: String) -> Result<Self::Value, E> {
+                Ok(WireMethodField(Some(value)))
+            }
+
+            fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(WireMethodField(None))
+            }
+
+            fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(WireMethodField(None))
+            }
+
+            fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(WireMethodField(None))
+            }
+
+            fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(WireMethodField(None))
+            }
+
+            fn visit_none<E>(self) -> Result<Self::Value, E> {
+                Ok(WireMethodField(None))
+            }
+
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(WireMethodField(None))
+            }
+
+            fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::SeqAccess<'de>,
+            {
+                while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+                Ok(WireMethodField(None))
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::MapAccess<'de>,
+            {
+                while map
+                    .next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?
+                    .is_some()
+                {}
+                Ok(WireMethodField(None))
+            }
         }
+
+        deserializer.deserialize_any(MethodVisitor)
+    }
+}
+
+fn deserialize_present_value<'de, D>(deserializer: D) -> Result<Option<Value>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Value::deserialize(deserializer).map(Some)
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawWireMessage {
+    id: String,
+    #[serde(default)]
+    method: WireMethodField,
+    #[serde(default, deserialize_with = "deserialize_present_value")]
+    params: Option<Value>,
+    #[serde(default)]
+    result: Option<Value>,
+    #[serde(default)]
+    error: Option<PluginRpcError>,
+}
+
+struct DecodedWireMessage(PluginWireMessage);
+
+impl<'de> Deserialize<'de> for DecodedWireMessage {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let raw = RawWireMessage::deserialize(deserializer)?;
+        let message = match raw.method.0 {
+            Some(method) => {
+                let params = raw
+                    .params
+                    .ok_or_else(|| serde::de::Error::missing_field("params"))?;
+                PluginWireMessage::Request(PluginRequest {
+                    id: raw.id,
+                    method,
+                    params,
+                })
+            }
+            None => PluginWireMessage::Response(PluginResponse {
+                id: raw.id,
+                result: raw.result,
+                error: raw.error,
+            }),
+        };
+        Ok(Self(message))
     }
 }
 
@@ -3285,6 +3398,7 @@ mod tests {
             PluginWireMessage::Request(req) => {
                 assert_eq!(req.id, "h-1");
                 assert_eq!(req.method, HOST_KV_GET_METHOD);
+                assert_eq!(req.params, json!({"key": "cursor"}));
                 assert_eq!(
                     required_host_api_permission(&req.method),
                     Some(HOST_API_KV_SELF)
@@ -3293,14 +3407,67 @@ mod tests {
             PluginWireMessage::Response(_) => panic!("expected request frame"),
         }
 
+        // Explicit `null` params on a request must remain valid (distinct from missing `params`).
+        let null_params_req = br#"{"id":"h-2","method":"host.library.list","params":null}"#;
+        match PluginWireMessage::from_slice(null_params_req).expect("null params request") {
+            PluginWireMessage::Request(req) => {
+                assert_eq!(req.id, "h-2");
+                assert_eq!(req.method, "host.library.list");
+                assert_eq!(req.params, serde_json::Value::Null);
+            }
+            PluginWireMessage::Response(_) => panic!("expected request frame"),
+        }
+
         let resp_bytes = br#"{"id":"p-1","result":{"handled":true}}"#;
         match PluginWireMessage::from_slice(resp_bytes).expect("response should parse") {
             PluginWireMessage::Response(resp) => {
                 assert_eq!(resp.id, "p-1");
+                assert_eq!(resp.result, Some(json!({"handled": true})));
                 assert!(resp.error.is_none());
             }
             PluginWireMessage::Request(_) => panic!("expected response frame"),
         }
+
+        let err_resp_bytes =
+            br#"{"id":"p-2","error":{"code":"HOST_PERMISSION_DENIED","message":"denied"}}"#;
+        match PluginWireMessage::from_slice(err_resp_bytes).expect("error response should parse") {
+            PluginWireMessage::Response(resp) => {
+                assert_eq!(resp.id, "p-2");
+                assert!(resp.result.is_none());
+                let error = resp.error.expect("error payload must be present");
+                assert_eq!(error.code, "HOST_PERMISSION_DENIED");
+                assert_eq!(error.message, "denied");
+            }
+            PluginWireMessage::Request(_) => panic!("expected error response frame"),
+        }
+
+        // Non-string `method` values (number, null, bool, array, object) fall back to Response.
+        for non_string_method in [
+            br#"{"id":"p-3","method":123,"result":{"ok":true}}"#.as_slice(),
+            br#"{"id":"p-3","method":null,"result":{"ok":true}}"#.as_slice(),
+            br#"{"id":"p-3","method":true,"result":{"ok":true}}"#.as_slice(),
+            br#"{"id":"p-3","method":[1,"a"],"result":{"ok":true}}"#.as_slice(),
+            br#"{"id":"p-3","method":{"nested":1},"result":{"ok":true}}"#.as_slice(),
+        ] {
+            match PluginWireMessage::from_slice(non_string_method)
+                .expect("non-string method should parse as response")
+            {
+                PluginWireMessage::Response(resp) => {
+                    assert_eq!(resp.id, "p-3");
+                    assert_eq!(resp.result, Some(json!({"ok": true})));
+                    assert!(resp.error.is_none());
+                }
+                PluginWireMessage::Request(_) => panic!("expected response fallback"),
+            }
+        }
+
+        // Missing required fields and malformed JSON must fail.
+        assert!(PluginWireMessage::from_slice(br#"{"id":"h-3","method":"host.kv.get"}"#).is_err());
+        assert!(PluginWireMessage::from_slice(br#"{"method":"host.kv.get","params":{}}"#).is_err());
+        assert!(PluginWireMessage::from_slice(br#"{"result":{"ok":true}}"#).is_err());
+        assert!(PluginWireMessage::from_slice(br#"{"id":"p-4","error":"not-an-object"}"#).is_err());
+        assert!(PluginWireMessage::from_slice(br#"[1, 2, 3]"#).is_err());
+        assert!(PluginWireMessage::from_slice(br#"{invalid json"#).is_err());
     }
 
     #[test]

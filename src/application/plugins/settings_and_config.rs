@@ -372,8 +372,7 @@ impl PluginService {
             .map(|plugin| plugin.manifest.id.clone())
             .collect::<Vec<_>>();
         let installation_statuses = self
-            .database
-            .list_plugin_installation_statuses_by_ids(&detector_plugin_ids)
+            .cached_installation_statuses(&detector_plugin_ids)
             .await?;
         let mut selected = std::collections::HashMap::<String, String>::new();
         let mut settings_by_plugin = HashMap::new();
@@ -505,8 +504,7 @@ impl PluginService {
             .map(|plugin| plugin.manifest.id.clone())
             .collect::<Vec<_>>();
         let installation_statuses = self
-            .database
-            .list_plugin_installation_statuses_by_ids(&scheduled_plugin_ids)
+            .cached_installation_statuses(&scheduled_plugin_ids)
             .await?;
         let mut library_options = None;
         for plugin in scheduled_plugins {
@@ -628,35 +626,7 @@ impl PluginService {
         plugin: &DiscoveredPlugin,
         libraries: Option<&[StoredLibrary]>,
     ) -> Result<Vec<PluginConfigField>, PluginServiceError> {
-        let mut fields = plugin.manifest.config_fields.clone();
-        if is_media_probe_plugin(plugin) && !fields.iter().any(|field| field.key == "schedule") {
-            // Older STRM media-info manifests predate host-managed scheduling. Keep their
-            // persisted configuration editable from the task page and migrate the schedule
-            // into the same plugin config file when it is first changed.
-            fields.push(PluginConfigField {
-                key: "schedule".to_owned(),
-                label: "执行计划".to_owned(),
-                input_type: "text".to_owned(),
-                required: true,
-                sensitive: false,
-                description: None,
-                multiple: false,
-                options: Vec::new(),
-                options_source: None,
-                default_value: Some(Value::String(DEFAULT_STRM_MEDIA_INFO_SCHEDULE.to_owned())),
-                minimum: None,
-                maximum: None,
-            });
-        }
-        if is_chapter_detector_plugin(plugin) {
-            fields.retain(|field| field.key != "libraryIds");
-        }
-        if is_notification_plugin(plugin) {
-            // The notification target credential is not plugin-level configuration: the host keeps
-            // it per destination and hands it to the plugin through the controlled RPC `secret`
-            // field, so it must not appear in the plugin config form or its completion check.
-            fields.retain(|field| field.key != SECRET_CONFIG_FIELD_KEY);
-        }
+        let mut fields = base_config_fields_for_plugin(plugin);
         if fields.iter().any(|field| {
             field.options_source.as_deref() == Some(CONFIG_OPTIONS_SOURCE_MEDIA_LIBRARIES)
         }) {
@@ -668,30 +638,30 @@ impl PluginService {
                     &loaded_libraries
                 }
             };
-            let options = libraries
-                .iter()
-                .filter(|library| {
-                    library.is_enabled
-                        && (!is_chapter_detector_plugin(plugin) || library.kind != "MOVIE")
-                })
-                .map(|library| PluginConfigOption {
-                    value: library.id.clone(),
-                    label: library.name.clone(),
-                })
-                .collect::<Vec<_>>();
-            for field in &mut fields {
-                if field.options_source.as_deref() == Some(CONFIG_OPTIONS_SOURCE_MEDIA_LIBRARIES) {
-                    field.options = options.clone();
-                }
-            }
+            populate_library_options(plugin, &mut fields, libraries);
         }
         Ok(fields)
     }
 
-    pub(super) async fn read_plugin_config(
+    pub(super) async fn read_plugin_config_cached(
         &self,
         plugin_id: &str,
-    ) -> Result<Map<String, Value>, PluginServiceError> {
+    ) -> Result<Arc<Map<String, Value>>, PluginServiceError> {
+        let stamp = config_file_stamp(&self.config_dir, plugin_id).await?;
+        if stamp.primary.is_none() && stamp.legacy.is_none() {
+            return Ok(Arc::new(Map::new()));
+        }
+        let observed_generation = if stamp.primary.is_some() {
+            let cache = self.runtime_cache.read().await;
+            if let Some(cached) = cache.config_values.get(plugin_id)
+                && cached.stamp == stamp
+            {
+                return Ok(Arc::clone(&cached.values));
+            }
+            Some(cache.config_generation)
+        } else {
+            None
+        };
         let path = plugin_config_path(&self.config_dir, plugin_id);
         let (contents, should_migrate) = match fs::read_to_string(&path).await {
             Ok(contents) => (Some(contents), false),
@@ -713,15 +683,36 @@ impl PluginService {
             Err(error) => return Err(PluginServiceError::ConfigIo(error)),
         };
         let Some(contents) = contents else {
-            return Ok(Map::new());
+            return Ok(Arc::new(Map::new()));
         };
         let values =
             serde_json::from_str(&contents).map_err(|_| PluginServiceError::InvalidConfig)?;
         let values = normalize_plugin_config(plugin_id, values);
         if should_migrate {
             self.write_plugin_config(plugin_id, &values).await?;
+            return Ok(Arc::new(values));
         }
-        Ok(values)
+        let shared = Arc::new(values);
+        if let Some(observed_generation) = observed_generation {
+            let mut cache = self.runtime_cache.write().await;
+            if cache.config_generation == observed_generation {
+                cache.config_values.insert(
+                    plugin_id.to_owned(),
+                    CachedPluginConfig {
+                        stamp,
+                        values: Arc::clone(&shared),
+                    },
+                );
+            }
+        }
+        Ok(shared)
+    }
+
+    pub(super) async fn read_plugin_config(
+        &self,
+        plugin_id: &str,
+    ) -> Result<Map<String, Value>, PluginServiceError> {
+        Ok((*self.read_plugin_config_cached(plugin_id).await?).clone())
     }
 
     pub(super) async fn write_plugin_config(
@@ -764,12 +755,107 @@ impl PluginService {
         fs::rename(&temporary, &path)
             .await
             .map_err(PluginServiceError::ConfigIo)?;
+        self.invalidate_config_cache(Some(plugin_id)).await;
         self.invalidate_scraper_client_cache();
         // The response cache key carries the plugin id but not its configuration, so a saved
         // config would otherwise keep serving the previous plugin output until the TTL expires.
         self.provider_cache.clear_provider(plugin_id).await;
         Ok(())
     }
+}
+
+pub(super) fn base_config_fields_for_plugin(plugin: &DiscoveredPlugin) -> Vec<PluginConfigField> {
+    let mut fields = plugin.manifest.config_fields.clone();
+    if is_media_probe_plugin(plugin) && !fields.iter().any(|field| field.key == "schedule") {
+        // Older STRM media-info manifests predate host-managed scheduling. Keep their
+        // persisted configuration editable from the task page and migrate the schedule
+        // into the same plugin config file when it is first changed.
+        fields.push(PluginConfigField {
+            key: "schedule".to_owned(),
+            label: "执行计划".to_owned(),
+            input_type: "text".to_owned(),
+            required: true,
+            sensitive: false,
+            description: None,
+            multiple: false,
+            options: Vec::new(),
+            options_source: None,
+            default_value: Some(Value::String(DEFAULT_STRM_MEDIA_INFO_SCHEDULE.to_owned())),
+            minimum: None,
+            maximum: None,
+        });
+    }
+    if is_chapter_detector_plugin(plugin) {
+        fields.retain(|field| field.key != "libraryIds");
+    }
+    if is_notification_plugin(plugin) {
+        // The notification target credential is not plugin-level configuration: the host keeps
+        // it per destination and hands it to the plugin through the controlled RPC `secret`
+        // field, so it must not appear in the plugin config form or its completion check.
+        fields.retain(|field| field.key != SECRET_CONFIG_FIELD_KEY);
+    }
+    fields
+}
+
+pub(super) fn populate_library_options(
+    plugin: &DiscoveredPlugin,
+    fields: &mut [PluginConfigField],
+    libraries: &[StoredLibrary],
+) {
+    let options = libraries
+        .iter()
+        .filter(|library| {
+            library.is_enabled && (!is_chapter_detector_plugin(plugin) || library.kind != "MOVIE")
+        })
+        .map(|library| PluginConfigOption {
+            value: library.id.clone(),
+            label: library.name.clone(),
+        })
+        .collect::<Vec<_>>();
+    for field in fields {
+        if field.options_source.as_deref() == Some(CONFIG_OPTIONS_SOURCE_MEDIA_LIBRARIES) {
+            field.options = options.clone();
+        }
+    }
+}
+
+pub(super) fn config_fields_require_libraries_for_validation(
+    plugin: &DiscoveredPlugin,
+    fields: &[PluginConfigField],
+) -> bool {
+    fields.iter().any(|field| {
+        let is_library_selector = field.options_source.as_deref()
+            == Some(CONFIG_OPTIONS_SOURCE_MEDIA_LIBRARIES)
+            || (is_danmaku_plugin(plugin) && field.key == "libraryIds");
+        if !is_library_selector {
+            return false;
+        }
+        // Optional multi-select library fields strip unknown library IDs during normalization and
+        // accept an empty list, so validity depends only on the stored value being absent or a
+        // JSON array, never on the current library table.
+        !(field.input_type == "select" && field.multiple && !field.required)
+    })
+}
+
+async fn stat_optional_file(path: &Path) -> Result<Option<FileMetaStamp>, PluginServiceError> {
+    match fs::metadata(path).await {
+        Ok(metadata) => Ok(Some(FileMetaStamp::from_metadata(&metadata))),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(PluginServiceError::ConfigIo(error)),
+    }
+}
+
+async fn config_file_stamp(
+    config_dir: &Path,
+    plugin_id: &str,
+) -> Result<ConfigFileStamp, PluginServiceError> {
+    let primary = stat_optional_file(&plugin_config_path(config_dir, plugin_id)).await?;
+    let legacy = if primary.is_none() && plugin_id == MEDIA_INFO_PLUGIN_ID {
+        stat_optional_file(&plugin_config_path(config_dir, MEDIA_INFO_LEGACY_PLUGIN_ID)).await?
+    } else {
+        None
+    };
+    Ok(ConfigFileStamp { primary, legacy })
 }
 
 pub(super) fn plugin_uses_library_options(plugin: &DiscoveredPlugin) -> bool {

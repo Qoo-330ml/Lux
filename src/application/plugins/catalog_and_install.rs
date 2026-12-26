@@ -28,10 +28,7 @@ impl PluginService {
             .iter()
             .map(|plugin| plugin.manifest.id.clone())
             .collect::<Vec<_>>();
-        let installation_statuses = self
-            .database
-            .list_plugin_installation_statuses_by_ids(&plugin_ids)
-            .await?;
+        let installation_statuses = self.cached_installation_statuses(&plugin_ids).await?;
         let mut library_options = None;
         let mut views = Vec::new();
         for plugin in notification_plugins {
@@ -81,10 +78,7 @@ impl PluginService {
                 status_ids.push(plugin.manifest.id.clone());
             }
         }
-        let installation_statuses = self
-            .database
-            .list_plugin_installation_statuses_by_ids(&status_ids)
-            .await?;
+        let installation_statuses = self.cached_installation_statuses(&status_ids).await?;
         let mut library_options = None;
         let mut listed_ids = HashSet::new();
         for entry in &store_index.plugins {
@@ -188,6 +182,7 @@ impl PluginService {
             self.database.install_plugin(&plugin_id).await?;
             true
         };
+        self.invalidate_installation_cache(Some(&plugin_id)).await;
         self.invalidate_scraper_client_cache();
         self.provider_cache.clear_provider(&plugin_id).await;
         if initial_enabled
@@ -230,6 +225,7 @@ impl PluginService {
         remove_plugin_config(&self.config_dir, &plugin_id)
             .await
             .map_err(PluginServiceError::ConfigIo)?;
+        self.invalidate_config_cache(Some(&plugin_id)).await;
         self.invalidate_scraper_client_cache();
         self.provider_cache.clear_provider(&plugin_id).await;
         let _catalog_refresh_guard = self.catalog_refresh_lock.lock().await;
@@ -246,6 +242,7 @@ impl PluginService {
             self.clear_login_background_cache(&plugin_id).await;
         }
         self.database.uninstall_plugin(&plugin_id).await?;
+        self.invalidate_installation_cache(Some(&plugin_id)).await;
         self.invalidate_scraper_client_cache();
         if is_media_probe_plugin(plugin) {
             self.sync_media_info_scheduled_task().await?;
@@ -254,7 +251,8 @@ impl PluginService {
         }
         self.sync_manifest_scheduled_tasks().await?;
         let catalog = discover_plugin_catalog(self.config_dir.join("plugins"), None).await?;
-        *self.catalog.write().await = catalog;
+        *self.catalog.write().await = Arc::new(catalog);
+        self.invalidate_all_runtime_caches().await;
         self.invalidate_scraper_client_cache();
         Ok(())
     }
@@ -370,7 +368,7 @@ impl PluginService {
         if let Some(updated_plugin) = current_catalog.get(&plugin_id)
             && !updated_plugin.manifest.permissions.host_api.is_empty()
         {
-            let granted = self.database.plugin_granted_host_api(&plugin_id).await?;
+            let granted = self.cached_granted_host_api(&plugin_id).await?;
             let missing = updated_plugin
                 .manifest
                 .permissions
@@ -379,6 +377,7 @@ impl PluginService {
                 .any(|permission| !granted.iter().any(|entry| entry == permission));
             if missing {
                 self.database.set_plugin_enabled(&plugin_id, false).await?;
+                self.invalidate_installation_cache(Some(&plugin_id)).await;
                 self.supervisor.stop(&plugin_id).await;
             }
         }
@@ -394,11 +393,7 @@ impl PluginService {
             self.sync_chapter_detection_scheduled_tasks().await?;
         }
         self.sync_manifest_scheduled_tasks().await?;
-        let enabled = self
-            .database
-            .plugin_installation_status(&plugin_id)
-            .await?
-            .unwrap_or(false);
+        let (_, enabled) = self.plugin_state(&plugin_id).await?;
         self.view_for_id(&plugin_id, true, enabled).await
     }
 
@@ -422,7 +417,8 @@ impl PluginService {
         let catalog = self.catalog_snapshot().await;
         let plugin_id = self.canonical_plugin_id(plugin_id, &catalog);
         self.ensure_known_plugin(&plugin_id, &catalog)?;
-        if !self.database.has_plugin_installation(&plugin_id).await? {
+        let (installed, _) = self.plugin_state(&plugin_id).await?;
+        if !installed {
             return Err(PluginServiceError::Unavailable(plugin_id));
         }
         let declared_host_api = catalog
@@ -430,7 +426,7 @@ impl PluginService {
             .map(|plugin| plugin.manifest.permissions.host_api.clone())
             .unwrap_or_default();
         let grants_to_persist = if enabled && !declared_host_api.is_empty() {
-            let existing = self.database.plugin_granted_host_api(&plugin_id).await?;
+            let existing = self.cached_granted_host_api(&plugin_id).await?;
             let already_approved = declared_host_api
                 .iter()
                 .all(|permission| existing.iter().any(|entry| entry == permission));
@@ -459,6 +455,7 @@ impl PluginService {
         self.database
             .set_plugin_enabled_with_grants(&plugin_id, enabled, grants_to_persist.as_deref())
             .await?;
+        self.invalidate_installation_cache(Some(&plugin_id)).await;
         self.invalidate_scraper_client_cache();
         self.provider_cache.clear_provider(&plugin_id).await;
         if !enabled {
@@ -498,18 +495,20 @@ impl PluginService {
         };
         let catalog = self.catalog_snapshot().await;
         let scraper_id = self.canonical_plugin_id(scraper_id, &catalog);
-        self.ensure_known_plugin(&scraper_id, &catalog)?;
+        let plugin = catalog
+            .get(&scraper_id)
+            .ok_or_else(|| PluginServiceError::UnknownPlugin(scraper_id.clone()))?;
         if !self.database.is_plugin_installed(&scraper_id).await? {
             return Err(PluginServiceError::Unavailable(scraper_id));
         }
-        let view = self.view_for_id(&scraper_id, true, true).await?;
-        if view.category != PLUGIN_CATEGORY_SCRAPER || !view.available {
+        let availability = self.plugin_availability(plugin, true, true).await?;
+        if plugin.manifest.category != PLUGIN_CATEGORY_SCRAPER || !availability.available {
             return Err(PluginServiceError::Unavailable(scraper_id));
         }
         // A `type: metadata` plugin without `metadata.search` cannot answer a single scraper call.
         // The ratings plugin is exactly that: read-only, in the SCRAPER category, and never a
         // metadata source for a library.
-        if !crate::application::scraper::declares_metadata_search(&view.capabilities) {
+        if !crate::application::scraper::declares_metadata_search(&plugin.manifest.capabilities) {
             return Err(PluginServiceError::Unsupported(METADATA_SEARCH_CAPABILITY));
         }
         Ok(())
@@ -672,7 +671,8 @@ impl PluginService {
             }
         }
         let _ = fs::remove_dir_all(&validation_dir).await;
-        *self.catalog.write().await = catalog;
+        *self.catalog.write().await = Arc::new(catalog);
+        self.invalidate_all_runtime_caches().await;
         self.invalidate_scraper_client_cache();
         self.provider_cache.clear_provider(&entry.id).await;
         Ok(())
@@ -717,16 +717,72 @@ impl PluginService {
                 candidate_ids.push(plugin.manifest.id.clone());
             }
         }
-        let installation_statuses = self
-            .database
-            .list_plugin_installation_statuses_by_ids(&candidate_ids)
-            .await?;
+        let installation_statuses = self.cached_installation_statuses(&candidate_ids).await?;
         for plugin_id in candidate_ids {
             if installation_statuses.get(&plugin_id) == Some(&true) {
                 plugin_ids.push(plugin_id);
             }
         }
         Ok(plugin_ids)
+    }
+
+    /// Lightweight availability check for hot paths that only need `configured` / `available`.
+    ///
+    /// Avoids `supervisor.status()`, `PluginView` allocations, redundant `list_libraries()` DB
+    /// queries (when library-selector fields are optional multi-selects), and disk re-parses.
+    pub(super) async fn plugin_availability(
+        &self,
+        plugin: &DiscoveredPlugin,
+        installed: bool,
+        enabled: bool,
+    ) -> Result<PluginAvailability, PluginServiceError> {
+        let disabled_by_other_ip_provider = plugin.manifest.id == IP138_PLUGIN_ID
+            && !self.installed_other_ip_location_plugins().await?.is_empty();
+        let enabled = installed && enabled && !disabled_by_other_ip_provider;
+        if !enabled {
+            return Ok(PluginAvailability {
+                configured: false,
+                available: false,
+            });
+        }
+        let configured = if is_notification_plugin(plugin) {
+            true
+        } else {
+            let mut fields = base_config_fields_for_plugin(plugin);
+            if fields.is_empty() {
+                true
+            } else {
+                if config_fields_require_libraries_for_validation(plugin, &fields) {
+                    let libraries = self.database.list_libraries().await?;
+                    populate_library_options(plugin, &mut fields, &libraries);
+                }
+                let cached_values = self.read_plugin_config_cached(&plugin.manifest.id).await?;
+                let mut stored_values = (*cached_values).clone();
+                if is_chapter_detector_plugin(plugin) {
+                    stored_values.remove("libraryIds");
+                }
+                let config_values = normalize_plugin_config_for_fields(
+                    plugin,
+                    &fields,
+                    merge_default_config_values(&fields, stored_values),
+                );
+                validate_config_values(&fields, &config_values).is_ok()
+                    && validate_dynamic_plugin_config(plugin, &config_values).is_ok()
+            }
+        };
+        let declared_host_api = &plugin.manifest.permissions.host_api;
+        let requires_permission_approval = if !declared_host_api.is_empty() {
+            let granted_host_api = self.cached_granted_host_api(&plugin.manifest.id).await?;
+            declared_host_api
+                .iter()
+                .any(|permission| !granted_host_api.iter().any(|entry| entry == permission))
+        } else {
+            false
+        };
+        Ok(PluginAvailability {
+            configured,
+            available: configured && !requires_permission_approval,
+        })
     }
 
     pub(super) async fn dynamic_view(
@@ -795,9 +851,9 @@ impl PluginService {
                 && validate_dynamic_plugin_config(plugin, &config_values).is_ok());
         let declared_host_api = plugin.manifest.permissions.host_api.clone();
         let granted_host_api = if installed && !declared_host_api.is_empty() {
-            self.database
-                .plugin_granted_host_api(&plugin.manifest.id)
+            self.cached_granted_host_api(&plugin.manifest.id)
                 .await?
+                .to_vec()
         } else {
             Vec::new()
         };

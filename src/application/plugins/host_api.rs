@@ -194,21 +194,46 @@ impl PluginTaskTracker {
 /// Host-side handler for v2 Plugin -> Host reverse JSON-RPC calls.
 pub(crate) struct PluginHostApiHandler {
     database: Database,
-    catalog: Arc<RwLock<PluginCatalog>>,
+    catalog: Arc<RwLock<Arc<PluginCatalog>>>,
     task_tracker: Arc<PluginTaskTracker>,
+    runtime_cache: Arc<RwLock<super::PluginRuntimeCache>>,
 }
 
 impl PluginHostApiHandler {
     pub(crate) fn new(
         database: Database,
-        catalog: Arc<RwLock<PluginCatalog>>,
+        catalog: Arc<RwLock<Arc<PluginCatalog>>>,
         task_tracker: Arc<PluginTaskTracker>,
+        runtime_cache: Arc<RwLock<super::PluginRuntimeCache>>,
     ) -> Self {
         Self {
             database,
             catalog,
             task_tracker,
+            runtime_cache,
         }
+    }
+
+    async fn cached_granted_host_api(&self, plugin_id: &str) -> Arc<[String]> {
+        let observed_generation = {
+            let cache = self.runtime_cache.read().await;
+            match cache.get_granted_host_api(plugin_id) {
+                Ok(grants) => return grants,
+                Err(generation) => generation,
+            }
+        };
+        let Ok(grants) = self.database.plugin_granted_host_api(plugin_id).await else {
+            // Fail closed on transient storage errors without poisoning the cache.
+            return Arc::from([]);
+        };
+        let shared: Arc<[String]> = Arc::from(grants);
+        let mut cache = self.runtime_cache.write().await;
+        cache.insert_granted_host_api(
+            plugin_id.to_owned(),
+            Arc::clone(&shared),
+            observed_generation,
+        );
+        shared
     }
 
     async fn effective_permissions(&self, plugin_id: &str) -> Vec<String> {
@@ -222,11 +247,7 @@ impl PluginHostApiHandler {
         if declared.is_empty() {
             return Vec::new();
         }
-        let granted = self
-            .database
-            .plugin_granted_host_api(plugin_id)
-            .await
-            .unwrap_or_default();
+        let granted = self.cached_granted_host_api(plugin_id).await;
         declared
             .into_iter()
             .filter(|permission| granted.iter().any(|entry| entry == permission))
@@ -244,8 +265,25 @@ impl PluginHostApiHandler {
                 format!("unknown host RPC method: {method}"),
             ));
         };
-        let effective = self.effective_permissions(plugin_id).await;
-        if effective.iter().any(|permission| permission == required) {
+        let is_declared = {
+            let catalog = self.catalog.read().await;
+            catalog.get(plugin_id).is_some_and(|plugin| {
+                plugin
+                    .manifest
+                    .permissions
+                    .host_api
+                    .iter()
+                    .any(|permission| permission == required)
+            })
+        };
+        if !is_declared {
+            return Err(rpc_error(
+                HOST_PERMISSION_DENIED_CODE,
+                format!("missing approved hostApi permission '{required}' for {method}"),
+            ));
+        }
+        let granted = self.cached_granted_host_api(plugin_id).await;
+        if granted.iter().any(|permission| permission == required) {
             Ok(())
         } else {
             Err(rpc_error(

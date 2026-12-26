@@ -12,11 +12,7 @@ impl PluginService {
         let query_ip = ip.to_string();
         let mut plugin_ids = self.installed_other_ip_location_plugins().await?;
         if plugin_ids.is_empty()
-            && self
-                .database
-                .plugin_installation_status(IP138_PLUGIN_ID)
-                .await?
-                != Some(false)
+            && self.cached_installation_status(IP138_PLUGIN_ID).await? != Some(false)
         {
             plugin_ids.push(IP138_PLUGIN_ID.to_owned());
         }
@@ -50,10 +46,7 @@ impl PluginService {
                     continue;
                 }
             };
-            if serde_json::to_vec(&value)
-                .ok()
-                .is_none_or(|bytes| bytes.len() > 64 * 1024)
-            {
+            if !json_encoded_size_within(&value, 64 * 1024) {
                 continue;
             }
             let Ok(result) = serde_json::from_value::<IpLocationRpcResult>(value) else {
@@ -116,8 +109,11 @@ impl PluginService {
         if !installed || !enabled {
             return Err(PluginServiceError::Unavailable(plugin_id));
         }
-        let view = self.dynamic_view(&plugin, installed, enabled).await?;
-        if !view.available {
+        if !self
+            .plugin_availability(&plugin, installed, enabled)
+            .await?
+            .available
+        {
             return Err(PluginServiceError::Unavailable(plugin_id));
         }
         let value = self
@@ -160,7 +156,7 @@ impl PluginService {
             return Ok(false);
         }
         Ok(self
-            .dynamic_view(&plugin, installed, enabled)
+            .plugin_availability(&plugin, installed, enabled)
             .await?
             .available)
     }
@@ -185,8 +181,8 @@ impl PluginService {
             return false;
         }
         matches!(
-            self.dynamic_view(&plugin, installed, enabled).await,
-            Ok(view) if view.available
+            self.plugin_availability(&plugin, installed, enabled).await,
+            Ok(availability) if availability.available
         )
     }
 
@@ -281,11 +277,13 @@ impl PluginService {
         if !installed || !enabled {
             return Err(PluginServiceError::Unavailable(plugin_id));
         }
-        let view = self.dynamic_view(&plugin, installed, enabled).await?;
-        if !view.configured {
+        let availability = self
+            .plugin_availability(&plugin, installed, enabled)
+            .await?;
+        if !availability.configured {
             return Err(PluginServiceError::InvalidConfig);
         }
-        if !view.available {
+        if !availability.available {
             return Err(PluginServiceError::Unavailable(plugin_id));
         }
         Ok(plugin_id)
@@ -325,10 +323,7 @@ impl PluginService {
             .iter()
             .map(|plugin| plugin.manifest.id.clone())
             .collect::<Vec<_>>();
-        let states = self
-            .database
-            .list_plugin_installation_statuses_by_ids(&plugin_ids)
-            .await?;
+        let states = self.cached_installation_statuses(&plugin_ids).await?;
         let mut views = Vec::new();
         for plugin in subtitle_plugins {
             if states.get(&plugin.manifest.id).copied() != Some(true) {
@@ -467,7 +462,7 @@ impl PluginService {
             return Ok(false);
         }
         Ok(self
-            .dynamic_view(plugin, installed, enabled)
+            .plugin_availability(plugin, installed, enabled)
             .await?
             .available)
     }
@@ -488,25 +483,24 @@ impl PluginService {
             .map(|plugin| plugin.manifest.id.clone())
             .collect::<Vec<_>>();
         let installation_statuses = self
-            .database
-            .list_plugin_installation_statuses_by_ids(&detector_plugin_ids)
+            .cached_installation_statuses(&detector_plugin_ids)
             .await?;
-        let mut library_options = None;
         let mut sources = Vec::new();
         for plugin in detector_plugins {
             if installation_statuses.get(&plugin.manifest.id) != Some(&true) {
                 continue;
             }
-            let view = self
-                .dynamic_view_with_library_options(plugin, true, true, &mut library_options)
-                .await?;
-            if view.available {
+            if self
+                .plugin_availability(plugin, true, true)
+                .await?
+                .available
+            {
                 sources.push(ChapterSourceView {
-                    id: view.id,
-                    name: view.name,
-                    description: view.description,
-                    version: view.version,
-                    capabilities: view.capabilities,
+                    id: plugin.manifest.id.clone(),
+                    name: plugin.manifest.name.clone(),
+                    description: plugin.manifest.description.clone().unwrap_or_default(),
+                    version: Some(plugin.manifest.version.clone()),
+                    capabilities: plugin.manifest.capabilities.clone(),
                     lookup: is_chapter_lookup_plugin(plugin),
                     supported_media_source_kinds: plugin
                         .manifest
@@ -638,16 +632,16 @@ impl PluginService {
             .iter()
             .map(|plugin| plugin.manifest.id.clone())
             .collect::<Vec<_>>();
-        let installation_statuses = self
-            .database
-            .list_plugin_installation_statuses_by_ids(&resolver_ids)
-            .await?;
+        let installation_statuses = self.cached_installation_statuses(&resolver_ids).await?;
         for plugin in resolver_plugins {
             if installation_statuses.get(&plugin.manifest.id) != Some(&true) {
                 continue;
             }
-            let view = self.dynamic_view(plugin, true, true).await?;
-            if view.available {
+            if self
+                .plugin_availability(plugin, true, true)
+                .await?
+                .available
+            {
                 plugin_ids.push(plugin.manifest.id.clone());
             }
         }
@@ -731,7 +725,7 @@ impl PluginService {
         }
         let (installed, enabled) = self.plugin_state(plugin_id).await?;
         if !self
-            .dynamic_view(plugin, installed, enabled)
+            .plugin_availability(plugin, installed, enabled)
             .await?
             .available
         {
@@ -765,7 +759,7 @@ impl PluginService {
         }
         let (installed, enabled) = self.plugin_state(plugin_id).await?;
         if !self
-            .dynamic_view(plugin, installed, enabled)
+            .plugin_availability(plugin, installed, enabled)
             .await?
             .available
         {
@@ -791,29 +785,20 @@ impl PluginService {
     ) -> Result<crate::application::scraper::ScraperPluginClient, PluginServiceError> {
         let catalog = self.catalog_snapshot().await;
         let plugin_id = self.canonical_plugin_id(scraper_id, &catalog);
-        self.ensure_known_plugin(&plugin_id, &catalog)?;
+        let plugin = catalog
+            .get(&plugin_id)
+            .ok_or_else(|| PluginServiceError::UnknownPlugin(plugin_id.clone()))?;
         let (installed, enabled) = self.plugin_state(&plugin_id).await?;
-        let view = self.view_for_id(&plugin_id, installed, enabled).await?;
-        if view.category != PLUGIN_CATEGORY_SCRAPER || !view.available {
+        let availability = self.plugin_availability(plugin, installed, enabled).await?;
+        if plugin.manifest.category != PLUGIN_CATEGORY_SCRAPER || !availability.available {
             return Err(PluginServiceError::Unavailable(plugin_id));
         }
-        let provider_key = catalog
-            .get(&plugin_id)
-            .and_then(|plugin| plugin.manifest.provider_key.clone())
-            .unwrap_or_else(|| {
-                crate::application::scraper::provider_key_from_plugin_id(&plugin_id)
-            });
-        let capabilities = catalog
-            .get(&plugin_id)
-            .map(|plugin| plugin.manifest.capabilities.clone());
-        let aliases = catalog
-            .get(&plugin_id)
-            .map(|plugin| plugin.manifest.aliases.clone())
-            .unwrap_or_default();
-        let supported_item_types = catalog
-            .get(&plugin_id)
-            .map(|plugin| plugin.manifest.supported_item_types.clone())
-            .unwrap_or_default();
+        let provider_key = plugin.manifest.provider_key.clone().unwrap_or_else(|| {
+            crate::application::scraper::provider_key_from_plugin_id(&plugin_id)
+        });
+        let capabilities = Some(plugin.manifest.capabilities.clone());
+        let aliases = plugin.manifest.aliases.clone();
+        let supported_item_types = plugin.manifest.supported_item_types.clone();
         Ok(
             crate::application::scraper::ScraperPluginClient::new_with_provider_key_and_capabilities(
                 self.clone(),

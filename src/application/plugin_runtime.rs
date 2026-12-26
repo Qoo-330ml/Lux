@@ -26,12 +26,12 @@ use uuid::Uuid;
 use zip::ZipArchive;
 
 use super::plugin_protocol::{
-    ALL_HOST_API_PERMISSIONS, HOST_RPC_BUSY_CODE, HOST_RPC_NOT_ENABLED_CODE, PLUGIN_API_VERSION_V2,
-    PLUGIN_CONFIG_CHANGED_METHOD, PLUGIN_HEALTH_METHOD, PLUGIN_HELLO_METHOD,
-    PLUGIN_SHUTDOWN_METHOD, PLUGIN_TYPE_DATA_MIGRATION, PLUGIN_TYPE_NOTIFICATION,
-    PluginConfigChangedRpcRequest, PluginHealthRpcResult, PluginHelloRpcRequest,
-    PluginHelloRpcResult, PluginManifest, PluginManifestError, PluginRequest, PluginResponse,
-    PluginRpcError, PluginWireMessage,
+    ALL_HOST_API_PERMISSIONS, EVENTS_SUBSCRIBE_CAPABILITY, HOST_RPC_BUSY_CODE,
+    HOST_RPC_NOT_ENABLED_CODE, PLUGIN_API_VERSION_V2, PLUGIN_CONFIG_CHANGED_METHOD,
+    PLUGIN_HEALTH_METHOD, PLUGIN_HELLO_METHOD, PLUGIN_SHUTDOWN_METHOD, PLUGIN_TYPE_DATA_MIGRATION,
+    PLUGIN_TYPE_NOTIFICATION, PluginConfigChangedRpcRequest, PluginHealthRpcResult,
+    PluginHelloRpcRequest, PluginHelloRpcResult, PluginManifest, PluginManifestError,
+    PluginRequest, PluginResponse, PluginRpcError, PluginWireMessage,
 };
 
 const MAX_PLUGIN_ARCHIVE_BYTES: u64 = 128 * 1024 * 1024;
@@ -125,6 +125,7 @@ pub struct PluginCatalog {
     pub plugins: Vec<DiscoveredPlugin>,
     pub failures: Vec<PluginDiscoveryFailure>,
     shared_by_id: HashMap<String, Arc<DiscoveredPlugin>>,
+    event_subscribers_by_type: HashMap<String, Vec<String>>,
 }
 
 impl PluginCatalog {
@@ -209,7 +210,42 @@ impl PluginCatalog {
             .iter()
             .map(|plugin| (plugin.manifest.id.clone(), Arc::new(plugin.clone())))
             .collect();
+        let mut event_subscribers_by_type: HashMap<String, Vec<String>> = HashMap::new();
+        for plugin in &catalog.plugins {
+            if plugin.manifest.api_version >= PLUGIN_API_VERSION_V2
+                && plugin
+                    .manifest
+                    .capabilities
+                    .iter()
+                    .any(|capability| capability == EVENTS_SUBSCRIBE_CAPABILITY)
+            {
+                for event_type in &plugin.manifest.subscribed_events {
+                    let entry = event_subscribers_by_type
+                        .entry(event_type.clone())
+                        .or_default();
+                    if !entry.contains(&plugin.manifest.id) {
+                        entry.push(plugin.manifest.id.clone());
+                    }
+                }
+            }
+        }
+        catalog.event_subscribers_by_type = event_subscribers_by_type;
         catalog
+    }
+
+    /// Returns the discovered v2 plugin IDs declaring `events.subscribe` for `event_type`.
+    pub(crate) fn event_subscriber_ids(&self, event_type: &str) -> &[String] {
+        self.event_subscribers_by_type
+            .get(event_type)
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+    }
+
+    /// Returns `true` if at least one discovered v2 plugin subscribes to `event_type`.
+    pub(crate) fn has_any_event_subscriber(&self, event_type: &str) -> bool {
+        self.event_subscribers_by_type
+            .get(event_type)
+            .is_some_and(|ids| !ids.is_empty())
     }
 
     pub fn get(&self, plugin_id: &str) -> Option<&DiscoveredPlugin> {
@@ -282,7 +318,7 @@ type PluginProcessSlot = Arc<Mutex<Option<Arc<PluginProcess>>>>;
 
 #[derive(Clone)]
 pub struct PluginSupervisor {
-    catalog: Arc<RwLock<PluginCatalog>>,
+    catalog: Arc<RwLock<Arc<PluginCatalog>>>,
     processes: Arc<RwLock<HashMap<String, PluginProcessSlot>>>,
     last_errors: Arc<Mutex<HashMap<String, String>>>,
     stderr_logs: PluginStderrLogStore,
@@ -296,10 +332,10 @@ pub struct PluginSupervisor {
 
 impl PluginSupervisor {
     pub fn new(catalog: PluginCatalog) -> Self {
-        Self::new_with_shared_catalog(Arc::new(RwLock::new(catalog)))
+        Self::new_with_shared_catalog(Arc::new(RwLock::new(Arc::new(catalog))))
     }
 
-    pub fn new_with_shared_catalog(catalog: Arc<RwLock<PluginCatalog>>) -> Self {
+    pub fn new_with_shared_catalog(catalog: Arc<RwLock<Arc<PluginCatalog>>>) -> Self {
         Self {
             catalog,
             processes: Arc::new(RwLock::new(HashMap::new())),
@@ -365,7 +401,7 @@ impl PluginSupervisor {
     }
 
     pub async fn catalog(&self) -> PluginCatalog {
-        self.catalog.read().await.clone()
+        self.catalog.read().await.as_ref().clone()
     }
 
     pub async fn call(
@@ -2115,5 +2151,86 @@ mod tests {
             .get_shared("org.example.demo")
             .expect("second handle");
         assert!(Arc::ptr_eq(&first, &second));
+    }
+
+    #[test]
+    fn discovered_catalog_precomputes_v2_event_subscriber_index() {
+        let root = tempfile::tempdir().expect("temp dir");
+        for (id, manifest) in [
+            (
+                "org.example.v2-sub-a",
+                json!({
+                    "formatVersion": 1,
+                    "id": "org.example.v2-sub-a",
+                    "name": "V2 Sub A",
+                    "version": "1.0.0",
+                    "apiVersion": 2,
+                    "runtime": {"kind": "process", "entrypoint": "binaries/plugin"},
+                    "type": "general",
+                    "category": "AUTOMATION",
+                    "capabilities": ["events.subscribe"],
+                    "subscribedEvents": ["PLAYBACK_STOPPED", "MEDIA_ADDED"],
+                    "files": []
+                }),
+            ),
+            (
+                "org.example.v2-sub-b",
+                json!({
+                    "formatVersion": 1,
+                    "id": "org.example.v2-sub-b",
+                    "name": "V2 Sub B",
+                    "version": "1.0.0",
+                    "apiVersion": 2,
+                    "runtime": {"kind": "process", "entrypoint": "binaries/plugin"},
+                    "type": "general",
+                    "category": "AUTOMATION",
+                    "capabilities": ["events.subscribe"],
+                    "subscribedEvents": ["PLAYBACK_STOPPED"],
+                    "files": []
+                }),
+            ),
+            (
+                "org.example.v1-non-sub",
+                json!({
+                    "formatVersion": 1,
+                    "id": "org.example.v1-non-sub",
+                    "name": "V1 Non Sub",
+                    "version": "1.0.0",
+                    "apiVersion": 1,
+                    "runtime": {"kind": "process", "entrypoint": "binaries/plugin"},
+                    "type": "metadata",
+                    "category": "SCRAPER",
+                    "capabilities": ["metadata.search"],
+                    "files": []
+                }),
+            ),
+        ] {
+            let plugin_dir = root.path().join(id);
+            let binaries_dir = plugin_dir.join("binaries");
+            fs::create_dir_all(&binaries_dir).expect("create binaries dir");
+            fs::write(binaries_dir.join("plugin"), b"#!/bin/sh\n").expect("write entrypoint");
+            fs::write(
+                plugin_dir.join("manifest.json"),
+                serde_json::to_vec(&manifest).expect("serialize manifest"),
+            )
+            .expect("write manifest");
+        }
+
+        let catalog = PluginCatalog::discover(root.path());
+        assert!(catalog.has_any_event_subscriber("PLAYBACK_STOPPED"));
+        assert!(catalog.has_any_event_subscriber("MEDIA_ADDED"));
+        assert!(!catalog.has_any_event_subscriber("SCAN_COMPLETED"));
+        assert_eq!(
+            catalog.event_subscriber_ids("PLAYBACK_STOPPED"),
+            &[
+                "org.example.v2-sub-a".to_owned(),
+                "org.example.v2-sub-b".to_owned()
+            ]
+        );
+        assert_eq!(
+            catalog.event_subscriber_ids("MEDIA_ADDED"),
+            &["org.example.v2-sub-a".to_owned()]
+        );
+        assert!(catalog.event_subscriber_ids("SCAN_COMPLETED").is_empty());
     }
 }

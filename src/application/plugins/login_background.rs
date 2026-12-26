@@ -194,21 +194,24 @@ impl PluginService {
         if !is_login_background_plugin(plugin) {
             return Err("PLUGIN_UNAVAILABLE");
         }
-        let (installed, enabled) = self
-            .plugin_state(plugin_id)
+        let status = self
+            .database
+            .plugin_installation_status(plugin_id)
             .await
             .map_err(|_| "PLUGIN_UNAVAILABLE")?;
+        let installed = status.is_some();
+        let enabled = status == Some(true);
         if !installed {
             return Err("PLUGIN_NOT_INSTALLED");
         }
         if !enabled {
             return Err("PLUGIN_DISABLED");
         }
-        let view = self
-            .dynamic_view(plugin, installed, enabled)
+        let availability = self
+            .plugin_availability(plugin, installed, enabled)
             .await
             .map_err(|_| "PLUGIN_UNAVAILABLE")?;
-        if !view.available {
+        if !availability.available {
             return Err("PLUGIN_UNAVAILABLE");
         }
         Ok(plugin.clone())
