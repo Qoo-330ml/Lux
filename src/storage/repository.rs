@@ -592,27 +592,6 @@ async fn acquire_write_lock_after(
     }
 }
 
-/// Returns a future so `#[track_caller]` can capture the real call site (async fns ignore it).
-#[track_caller]
-fn acquire_write_lock(
-    lock: &Arc<AsyncMutex<()>>,
-    operation: &'static str,
-    outbox_signals: Arc<OutboxSignals>,
-) -> impl std::future::Future<Output = WriteLockGuard> {
-    let caller = std::panic::Location::caller();
-    let lock = lock.clone();
-    async move {
-        acquire_write_lock_after(
-            &lock,
-            operation,
-            WRITE_LOCK_WAIT_LOG_THRESHOLD,
-            caller,
-            Some(outbox_signals),
-        )
-        .await
-    }
-}
-
 /// Serialises a writer whose tables do not feed any outbox trigger, so releasing the lock never
 /// wakes the derived-data outbox consumers.
 #[track_caller]
@@ -1006,6 +985,42 @@ impl Database {
                     acquired_at: Instant::now(),
                     outbox_signals: Some(outbox_signals),
                 })
+            }
+        }
+    }
+
+    /// Serialises a writer against `metadata_write_lock` on SQLite without signalling the
+    /// derived-data outbox consumers when the guard drops.
+    ///
+    /// Use only for writers whose touched tables do not feed `catalog_outbox`, `search_outbox`,
+    /// `collection_sync_outbox`, or `identity_merge` (job queues, attempts, completeness
+    /// bookkeeping, and person-only metadata).
+    #[track_caller]
+    pub(crate) fn acquire_metadata_write_lock_without_outbox_signal(
+        &self,
+        operation: &'static str,
+    ) -> impl std::future::Future<Output = WriteLockGuard> {
+        let caller = std::panic::Location::caller();
+        let backend = self.backend;
+        let lock = self.metadata_write_lock.clone();
+        async move {
+            if is_sqlite_backend(backend) {
+                acquire_write_lock_after(
+                    &lock,
+                    operation,
+                    WRITE_LOCK_WAIT_LOG_THRESHOLD,
+                    caller,
+                    None,
+                )
+                .await
+            } else {
+                WriteLockGuard {
+                    _guard: None,
+                    operation,
+                    caller,
+                    acquired_at: Instant::now(),
+                    outbox_signals: None,
+                }
             }
         }
     }
@@ -1653,4 +1668,70 @@ async fn sqlite_has_legacy_timestamp_migration_checksum(
     .fetch_optional(pool)
     .await?;
     Ok(checksum.as_deref() == Some(LEGACY_SQLITE_MIGRATION_0126_CHECKSUM))
+}
+
+#[cfg(test)]
+mod outbox_lock_tests {
+    use super::*;
+    use crate::storage::test_database;
+
+    #[tokio::test]
+    async fn metadata_write_lock_without_outbox_signal_does_not_wake_consumers_but_signalling_lock_does()
+     {
+        let (_temp, database) = test_database().await.expect("test database");
+        let signals = database.outbox_signals();
+        // Drain any permit left behind during test database bootstrap.
+        let _ =
+            tokio::time::timeout(Duration::from_millis(20), signals.notified_catalog_items()).await;
+        let _ = tokio::time::timeout(Duration::from_millis(20), signals.notified_search_reindex())
+            .await;
+        let _ =
+            tokio::time::timeout(Duration::from_millis(20), signals.notified_collections()).await;
+        let _ = tokio::time::timeout(Duration::from_millis(20), signals.notified_identity_merge())
+            .await;
+
+        let catalog = signals.notified_catalog_items();
+        tokio::pin!(catalog);
+        catalog.as_mut().enable();
+        let search = signals.notified_search_reindex();
+        tokio::pin!(search);
+        search.as_mut().enable();
+        let collections = signals.notified_collections();
+        tokio::pin!(collections);
+        collections.as_mut().enable();
+        let identity = signals.notified_identity_merge();
+        tokio::pin!(identity);
+        identity.as_mut().enable();
+
+        {
+            let _guard = database
+                .acquire_metadata_write_lock_without_outbox_signal("test_non_outbox_write")
+                .await;
+        }
+
+        tokio::select! {
+            _ = catalog.as_mut() => panic!("non-outbox lock must not wake catalog consumer"),
+            _ = search.as_mut() => panic!("non-outbox lock must not wake search consumer"),
+            _ = collections.as_mut() => panic!("non-outbox lock must not wake collection consumer"),
+            _ = identity.as_mut() => panic!("non-outbox lock must not wake identity merge consumer"),
+            _ = tokio::time::sleep(Duration::from_millis(100)) => {}
+        }
+
+        // Acquiring the signalling metadata write lock must still wake every consumer on drop.
+        {
+            let _guard = database.acquire_metadata_write_lock().await;
+        }
+        tokio::time::timeout(Duration::from_secs(1), catalog)
+            .await
+            .expect("signalling lock must wake catalog consumer");
+        tokio::time::timeout(Duration::from_secs(1), search)
+            .await
+            .expect("signalling lock must wake search consumer");
+        tokio::time::timeout(Duration::from_secs(1), collections)
+            .await
+            .expect("signalling lock must wake collection consumer");
+        tokio::time::timeout(Duration::from_secs(1), identity)
+            .await
+            .expect("signalling lock must wake identity merge consumer");
+    }
 }

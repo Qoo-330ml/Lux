@@ -121,21 +121,30 @@ impl Database {
         name: &str,
         applied_seq: i64,
     ) -> Result<(), StorageError> {
-        self.query(
-            "INSERT INTO catalog_consumers (name, applied_seq)
-             VALUES (?, ?)
-             ON CONFLICT(name) DO UPDATE SET
-                 applied_seq = excluded.applied_seq,
-                 updated_at = unixepoch(),
-                 last_error = NULL
-             WHERE catalog_consumers.applied_seq < excluded.applied_seq",
-        )
-        .bind(name)
-        .bind(applied_seq)
-        .execute(&self.pool)
-        .await
-        .map(|_| ())
-        .map_err(self.sqlx_err())
+        self.query(ADVANCE_CATALOG_CONSUMER_SQL)
+            .bind(name)
+            .bind(applied_seq)
+            .execute(&self.pool)
+            .await
+            .map(|_| ())
+            .map_err(self.sqlx_err())
+    }
+
+    /// Advances a consumer watermark inside an existing transaction so derived-row writes and
+    /// watermark progression commit atomically in one WAL fsync.
+    pub(crate) async fn advance_catalog_consumer_in_transaction(
+        &self,
+        transaction: &mut sqlx::Transaction<'_, Any>,
+        name: &str,
+        applied_seq: i64,
+    ) -> Result<(), StorageError> {
+        self.query(ADVANCE_CATALOG_CONSUMER_SQL)
+            .bind(name)
+            .bind(applied_seq)
+            .execute(&mut **transaction)
+            .await
+            .map(|_| ())
+            .map_err(self.sqlx_err())
     }
 
     pub(crate) async fn record_catalog_consumer_error(
@@ -217,6 +226,7 @@ impl Database {
     /// Returns `(applied_seq, oldest_remaining_seq)` when the next expected sequence is gone, so the
     /// caller can schedule a full rebuild instead of silently skipping derived rows. Both numbers are
     /// ids of the same stream, which is what makes the comparison meaningful.
+    #[cfg(test)]
     pub(crate) async fn outbox_gap(
         &self,
         consumer: &str,
@@ -227,6 +237,14 @@ impl Database {
             .await?
             .map(|state| state.applied_seq)
             .unwrap_or(0);
+        self.outbox_gap_for_applied_seq(stream, applied_seq).await
+    }
+
+    async fn outbox_gap_for_applied_seq(
+        &self,
+        stream: OutboxStream,
+        applied_seq: i64,
+    ) -> Result<Option<(i64, i64)>, StorageError> {
         let oldest = self
             .query_scalar::<Option<i64>>(sqlx::AssertSqlSafe(format!(
                 "SELECT MIN(id) FROM {table} WHERE kind = ?",
@@ -305,13 +323,16 @@ impl Database {
     /// not in its cooldown and the stream is not already over capacity. Either way the watermark
     /// is moved to just below the oldest remaining event, so the same hole is never detected again:
     /// re-detecting it every tick is what turned one repair into an unbounded write loop.
-    pub(crate) async fn repair_outbox_gap(
+    async fn repair_outbox_gap_at(
         &self,
         consumer: &str,
         stream: OutboxStream,
-    ) -> Result<(), StorageError> {
-        let Some((applied_seq, oldest_remaining)) = self.outbox_gap(consumer, stream).await? else {
-            return Ok(());
+        applied_seq: i64,
+    ) -> Result<Option<i64>, StorageError> {
+        let Some((applied_seq, oldest_remaining)) =
+            self.outbox_gap_for_applied_seq(stream, applied_seq).await?
+        else {
+            return Ok(None);
         };
         match self
             .full_requeue_decision(consumer, stream, OUTBOX_MAX_PENDING_ROWS)
@@ -342,8 +363,50 @@ impl Database {
                 "outbox gap on an over-capacity queue; refusing a full re-queue"
             ),
         }
-        self.advance_catalog_consumer(consumer, oldest_remaining.saturating_sub(1))
-            .await
+        let repaired_seq = oldest_remaining.saturating_sub(1);
+        self.advance_catalog_consumer(consumer, repaired_seq)
+            .await?;
+        Ok(Some(repaired_seq))
+    }
+
+    /// Reads one deduplicated outbox batch, checking for a trimmed gap only when the first unread
+    /// sequence is non-contiguous (`first_seq > applied_seq + 1`).
+    ///
+    /// When the queue is empty or caught up, `read_outbox_after` returns empty immediately, which
+    /// also guarantees `MIN(id) <= applied_seq` (no gap). When the first row is `applied_seq + 1`,
+    /// `MIN(id) <= applied_seq + 1` holds automatically, so the `MIN(id)` probe is skipped.
+    pub(crate) async fn read_outbox_batch_with_gap_repair(
+        &self,
+        consumer: &str,
+        stream: OutboxStream,
+        batch: i64,
+    ) -> Result<Option<(Vec<String>, i64)>, StorageError> {
+        let applied_seq = self
+            .catalog_consumer(consumer)
+            .await?
+            .map(|state| state.applied_seq)
+            .unwrap_or(0);
+        let mut entries = self.read_outbox_after(stream, applied_seq, batch).await?;
+        let Some(first_seq) = entries.first().map(|entry| entry.id) else {
+            return Ok(None);
+        };
+        if first_seq > applied_seq.saturating_add(1)
+            && let Some(repaired_seq) = self
+                .repair_outbox_gap_at(consumer, stream, applied_seq)
+                .await?
+        {
+            entries = self.read_outbox_after(stream, repaired_seq, batch).await?;
+        }
+        let Some(last_seq) = entries.last().map(|entry| entry.id) else {
+            return Ok(None);
+        };
+        let mut item_ids = entries
+            .into_iter()
+            .map(|entry| entry.item_id)
+            .collect::<Vec<_>>();
+        item_ids.sort_unstable();
+        item_ids.dedup();
+        Ok(Some((item_ids, last_seq)))
     }
 
     /// Queues every authoritative item once into the stream.
@@ -443,6 +506,7 @@ impl Database {
     ///
     /// Returns the number of affected rows; an item that no longer exists is handled by
     /// [`Self::delete_orphaned_catalog_items`].
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) async fn upsert_catalog_items_by_ids(
         &self,
         item_ids: &[String],
@@ -465,10 +529,34 @@ impl Database {
             .map_err(self.sqlx_err())
     }
 
+    async fn upsert_catalog_items_by_ids_in_transaction(
+        &self,
+        transaction: &mut sqlx::Transaction<'_, Any>,
+        item_ids: &[String],
+    ) -> Result<u64, StorageError> {
+        if item_ids.is_empty() {
+            return Ok(0);
+        }
+        let placeholders = sql_placeholders(item_ids.len());
+        let sql = format!(
+            "{CATALOG_ITEM_UPSERT_SELECT}mi.id IN ({placeholders}){CATALOG_ITEM_UPSERT_CONFLICT}"
+        );
+        let mut statement = self.query(sqlx::AssertSqlSafe(sql));
+        for item_id in item_ids {
+            statement = statement.bind(item_id);
+        }
+        statement
+            .execute(&mut **transaction)
+            .await
+            .map(|result| result.rows_affected())
+            .map_err(self.sqlx_err())
+    }
+
     /// Removes derived rows whose authoritative item is gone, so a deletion disappears from the
     /// read-model paths on the next consumer pass instead of waiting for a rebuild.
-    pub(crate) async fn delete_orphaned_catalog_items(
+    async fn delete_orphaned_catalog_items_in_transaction(
         &self,
+        transaction: &mut sqlx::Transaction<'_, Any>,
         item_ids: &[String],
     ) -> Result<u64, StorageError> {
         if item_ids.is_empty() {
@@ -487,7 +575,7 @@ impl Database {
             statement = statement.bind(item_id);
         }
         statement
-            .execute(&self.pool)
+            .execute(&mut **transaction)
             .await
             .map(|result| result.rows_affected())
             .map_err(self.sqlx_err())
@@ -495,35 +583,38 @@ impl Database {
 
     /// Applies at most `batch` queued `kind = 'catalog'` events, oldest first, and returns how many
     /// distinct items were refreshed. Callers drain until it returns zero.
+    ///
+    /// The read-model upsert, orphan deletion, and consumer watermark advance share one transaction
+    /// so every batch pays one WAL commit and never advances the cursor without persisting the
+    /// derived rows.
     pub(crate) async fn drain_catalog_items_incremental(
         &self,
         batch: i64,
     ) -> Result<usize, StorageError> {
-        self.repair_outbox_gap(CATALOG_ITEMS_INCREMENTAL_CONSUMER, CATALOG_OUTBOX)
-            .await?;
-        let applied_seq = self
-            .catalog_consumer(CATALOG_ITEMS_INCREMENTAL_CONSUMER)
+        let Some((item_ids, last_seq)) = self
+            .read_outbox_batch_with_gap_repair(
+                CATALOG_ITEMS_INCREMENTAL_CONSUMER,
+                CATALOG_OUTBOX,
+                batch,
+            )
             .await?
-            .map(|state| state.applied_seq)
-            .unwrap_or(0);
-        let entries = self
-            .read_outbox_after(CATALOG_OUTBOX, applied_seq, batch)
-            .await?;
-        let Some(last_seq) = entries.last().map(|entry| entry.id) else {
+        else {
             return Ok(0);
         };
-        let mut item_ids = entries
-            .into_iter()
-            .map(|entry| entry.item_id)
-            .collect::<Vec<_>>();
-        item_ids.sort_unstable();
-        item_ids.dedup();
+        let mut transaction = self.pool.begin().await.map_err(self.sqlx_err())?;
         if !item_ids.is_empty() {
-            self.upsert_catalog_items_by_ids(&item_ids).await?;
-            self.delete_orphaned_catalog_items(&item_ids).await?;
+            self.upsert_catalog_items_by_ids_in_transaction(&mut transaction, &item_ids)
+                .await?;
+            self.delete_orphaned_catalog_items_in_transaction(&mut transaction, &item_ids)
+                .await?;
         }
-        self.advance_catalog_consumer(CATALOG_ITEMS_INCREMENTAL_CONSUMER, last_seq)
-            .await?;
+        self.advance_catalog_consumer_in_transaction(
+            &mut transaction,
+            CATALOG_ITEMS_INCREMENTAL_CONSUMER,
+            last_seq,
+        )
+        .await?;
+        transaction.commit().await.map_err(self.sqlx_err())?;
         Ok(item_ids.len())
     }
 
@@ -1260,6 +1351,15 @@ const CATALOG_ITEM_UPSERT_SELECT: &str = "INSERT INTO catalog_items (
                  FROM media_items mi
                  WHERE ";
 
+/// Shared watermark-advance statement used by both standalone and in-transaction callers.
+const ADVANCE_CATALOG_CONSUMER_SQL: &str = "INSERT INTO catalog_consumers (name, applied_seq)
+             VALUES (?, ?)
+             ON CONFLICT(name) DO UPDATE SET
+                 applied_seq = excluded.applied_seq,
+                 updated_at = unixepoch(),
+                 last_error = NULL
+             WHERE catalog_consumers.applied_seq < excluded.applied_seq";
+
 const CATALOG_ITEM_UPSERT_CONFLICT: &str = " ON CONFLICT(item_id) DO UPDATE SET
                      library_id = excluded.library_id,
                      item_type = excluded.item_type,
@@ -1307,3 +1407,190 @@ const CATALOG_ITEM_UPSERT_CONFLICT: &str = " ON CONFLICT(item_id) DO UPDATE SET
                     OR catalog_items.logo_tag IS DISTINCT FROM excluded.logo_tag
                     OR catalog_items.latest_added_at IS DISTINCT FROM excluded.latest_added_at
                     OR catalog_items.recent_added_at IS DISTINCT FROM excluded.recent_added_at";
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::storage::test_database;
+
+    async fn insert_movie_fixture(database: &Database, item_id: &str, title: &str) {
+        sqlx::query(
+            "INSERT OR IGNORE INTO libraries (id, name, kind, is_enabled)
+             VALUES ('outbox-lib', 'Outbox', 'MOVIE', 1)",
+        )
+        .execute(database.pool())
+        .await
+        .expect("library fixture");
+        sqlx::query(
+            "INSERT INTO media_items (
+                 id, library_id, item_type, title, sort_title,
+                 identification_status, has_available_source
+             ) VALUES (?, 'outbox-lib', 'MOVIE', ?, ?, 'LOCAL_CONFIRMED', 1)",
+        )
+        .bind(item_id)
+        .bind(title)
+        .bind(title.to_lowercase())
+        .execute(database.pool())
+        .await
+        .expect("movie fixture");
+    }
+
+    #[tokio::test]
+    async fn drain_catalog_items_combines_upsert_delete_and_cursor_and_skips_contiguous_gap_check()
+    {
+        let (_temp, database) = test_database().await.expect("test database");
+        // Empty outbox: only reads consumer state + outbox batch (no MIN(id) probe).
+        database.reset_query_count();
+        assert_eq!(
+            database
+                .drain_catalog_items_incremental(100)
+                .await
+                .expect("empty drain"),
+            0
+        );
+        assert_eq!(
+            database.query_count(),
+            2,
+            "idle drain must only read applied_seq once and probe outbox once"
+        );
+
+        insert_movie_fixture(&database, "movie-keep", "Keep Me").await;
+        insert_movie_fixture(&database, "movie-drop", "Drop Me").await;
+
+        // First drain materializes both movies with contiguous ids starting at applied_seq + 1.
+        database.reset_query_count();
+        assert_eq!(
+            database
+                .drain_catalog_items_incremental(100)
+                .await
+                .expect("initial drain"),
+            2
+        );
+        // 1 consumer read + 1 outbox read + 1 upsert + 1 orphan delete + 1 consumer advance = 5.
+        assert_eq!(
+            database.query_count(),
+            5,
+            "contiguous drain must skip MIN(id) gap check and read applied_seq only once"
+        );
+        assert_eq!(database.catalog_items_count().await.expect("count"), 2);
+
+        // Update one item and delete the other, then drain both in a single consolidated batch.
+        sqlx::query("UPDATE media_items SET title = 'Keep Updated' WHERE id = 'movie-keep'")
+            .execute(database.pool())
+            .await
+            .expect("update keep");
+        sqlx::query("DELETE FROM media_items WHERE id = 'movie-drop'")
+            .execute(database.pool())
+            .await
+            .expect("delete drop");
+
+        database.reset_query_count();
+        assert_eq!(
+            database
+                .drain_catalog_items_incremental(100)
+                .await
+                .expect("mixed upsert+delete drain"),
+            2
+        );
+        assert_eq!(
+            database.query_count(),
+            5,
+            "contiguous mixed upsert/delete drain must run in 5 statements without a gap check"
+        );
+        assert_eq!(
+            database
+                .catalog_items_count()
+                .await
+                .expect("count after delete"),
+            1
+        );
+        let title: String =
+            sqlx::query_scalar("SELECT title FROM catalog_items WHERE item_id = 'movie-keep'")
+                .fetch_one(database.pool())
+                .await
+                .expect("updated title");
+        assert_eq!(title, "Keep Updated");
+        let consumer = database
+            .catalog_consumer(CATALOG_ITEMS_INCREMENTAL_CONSUMER)
+            .await
+            .expect("consumer")
+            .expect("consumer row exists");
+        let max_outbox_id: i64 =
+            sqlx::query_scalar("SELECT MAX(id) FROM catalog_outbox WHERE kind = 'catalog'")
+                .fetch_one(database.pool())
+                .await
+                .expect("max outbox id");
+        assert_eq!(consumer.applied_seq, max_outbox_id);
+    }
+
+    #[tokio::test]
+    async fn drain_catalog_items_still_detects_and_repairs_genuine_outbox_gap() {
+        let (_temp, database) = test_database().await.expect("test database");
+        insert_movie_fixture(&database, "movie-a", "Movie A").await;
+        insert_movie_fixture(&database, "movie-b", "Movie B").await;
+        while database
+            .drain_catalog_items_incremental(100)
+            .await
+            .expect("initial drain")
+            > 0
+        {}
+
+        // Delete every existing outbox row and append two new rows, then delete the first of
+        // those so `first_id > applied_seq + 1` AND `MIN(id) > applied_seq + 1` (a true gap).
+        sqlx::query("DELETE FROM catalog_outbox")
+            .execute(database.pool())
+            .await
+            .expect("clear outbox");
+        let lost_seq = database
+            .append_catalog_outbox(CATALOG_OUTBOX.kind, "movie-a", None)
+            .await
+            .expect("append lost");
+        let kept_seq = database
+            .append_catalog_outbox(CATALOG_OUTBOX.kind, "movie-b", None)
+            .await
+            .expect("append kept");
+        sqlx::query("DELETE FROM catalog_outbox WHERE id = ?")
+            .bind(lost_seq)
+            .execute(database.pool())
+            .await
+            .expect("create gap");
+        // Drop the derived row for movie-a to prove the gap repair re-queues and restores it.
+        database
+            .truncate_catalog_read_model()
+            .await
+            .expect("truncate read model");
+
+        assert!(
+            database
+                .outbox_gap(CATALOG_ITEMS_INCREMENTAL_CONSUMER, CATALOG_OUTBOX)
+                .await
+                .expect("gap check")
+                .is_some(),
+            "gap must exist before drain"
+        );
+
+        let drained = database
+            .drain_catalog_items_incremental(100)
+            .await
+            .expect("gap drain");
+        assert_eq!(
+            drained, 2,
+            "gap repair must re-queue and rebuild both items"
+        );
+        assert_eq!(database.catalog_items_count().await.expect("count"), 2);
+        assert!(
+            database
+                .outbox_gap(CATALOG_ITEMS_INCREMENTAL_CONSUMER, CATALOG_OUTBOX)
+                .await
+                .expect("gap after repair")
+                .is_none(),
+            "gap must be closed after repair"
+        );
+        let consumer = database
+            .catalog_consumer(CATALOG_ITEMS_INCREMENTAL_CONSUMER)
+            .await
+            .expect("consumer")
+            .expect("consumer row");
+        assert!(consumer.applied_seq >= kept_seq);
+    }
+}

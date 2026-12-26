@@ -138,7 +138,9 @@ impl Database {
             return Ok((Vec::new(), Vec::new()));
         }
 
-        let _write_guard = self.acquire_metadata_write_lock().await;
+        let _write_guard = self
+            .acquire_metadata_write_lock_without_outbox_signal("metadata_completeness_claim")
+            .await;
         let mut transaction = self.begin_metadata_write_transaction().await?;
         let item_ids = checks
             .iter()
@@ -466,7 +468,9 @@ impl Database {
         let mut candidate_ids = unique_candidates.into_iter().collect::<Vec<_>>();
         candidate_ids.sort_unstable();
 
-        let _write_guard = self.acquire_metadata_write_lock().await;
+        let _write_guard = self
+            .acquire_metadata_write_lock_without_outbox_signal("metadata_completeness_commit")
+            .await;
         let mut transaction = self.begin_metadata_write_transaction().await?;
         self.ensure_metadata_completeness_library_locked(&mut transaction, library_id)
             .await?;
@@ -820,7 +824,9 @@ impl Database {
         eligible_ids.sort_unstable();
         eligible_ids.dedup();
 
-        let _write_guard = self.acquire_metadata_write_lock().await;
+        let _write_guard = self
+            .acquire_metadata_write_lock_without_outbox_signal("metadata_completeness_complete")
+            .await;
         let mut transaction = self.begin_metadata_write_transaction().await?;
         self.ensure_metadata_completeness_library_locked(&mut transaction, library_id)
             .await?;
@@ -1000,7 +1006,9 @@ impl Database {
         input_fingerprint: &[u8],
     ) -> Result<bool, StorageError> {
         validate_item_metadata_completeness_key(item_id, capability, input_fingerprint)?;
-        let _write_guard = self.acquire_metadata_write_lock().await;
+        let _write_guard = self
+            .acquire_metadata_write_lock_without_outbox_signal("metadata_completeness_prepare")
+            .await;
         let mut transaction = self.begin_metadata_write_transaction().await?;
         let item_ids = vec![item_id.to_owned()];
         self.lock_media_items_for_update(&mut transaction, &item_ids)
@@ -1085,7 +1093,9 @@ impl Database {
         input_fingerprint: &[u8],
     ) -> Result<bool, StorageError> {
         validate_item_metadata_completeness_key(item_id, capability, input_fingerprint)?;
-        let _write_guard = self.acquire_metadata_write_lock().await;
+        let _write_guard = self
+            .acquire_metadata_write_lock_without_outbox_signal("metadata_completeness_claim_one")
+            .await;
         let mut transaction = self.begin_metadata_write_transaction().await?;
         let changed = self
             .query_scalar::<String>(
@@ -1116,7 +1126,9 @@ impl Database {
         checked_at: i64,
     ) -> Result<bool, StorageError> {
         validate_item_metadata_completeness_key(item_id, capability, input_fingerprint)?;
-        let _write_guard = self.acquire_metadata_write_lock().await;
+        let _write_guard = self
+            .acquire_metadata_write_lock_without_outbox_signal("metadata_completeness_finish_one")
+            .await;
         let mut transaction = self.begin_metadata_write_transaction().await?;
         let changed = self
             .query_scalar::<String>(
@@ -1154,7 +1166,9 @@ impl Database {
                 "item metadata completeness error exceeds the storage limit".into(),
             ));
         }
-        let _write_guard = self.acquire_metadata_write_lock().await;
+        let _write_guard = self
+            .acquire_metadata_write_lock_without_outbox_signal("metadata_completeness_fail_one")
+            .await;
         let mut transaction = self.begin_metadata_write_transaction().await?;
         let changed = self
             .query_scalar::<String>(
@@ -1194,7 +1208,9 @@ impl Database {
         input_fingerprint: &[u8],
     ) -> Result<bool, StorageError> {
         validate_item_metadata_completeness_key(item_id, capability, input_fingerprint)?;
-        let _write_guard = self.acquire_metadata_write_lock().await;
+        let _write_guard = self
+            .acquire_metadata_write_lock_without_outbox_signal("metadata_completeness_cancel_one")
+            .await;
         let mut transaction = self.begin_metadata_write_transaction().await?;
         let changed = self
             .query_scalar::<String>(
@@ -1219,7 +1235,9 @@ impl Database {
     pub(crate) async fn requeue_interrupted_item_metadata_completeness_checks(
         &self,
     ) -> Result<u64, StorageError> {
-        let _write_guard = self.acquire_metadata_write_lock().await;
+        let _write_guard = self
+            .acquire_metadata_write_lock_without_outbox_signal("metadata_completeness_requeue")
+            .await;
         let mut transaction = self.begin_metadata_write_transaction().await?;
         let result = self
             .query(
@@ -1481,7 +1499,9 @@ impl Database {
             }
         }
 
-        let _write_guard = self.acquire_metadata_write_lock().await;
+        let _write_guard = self
+            .acquire_metadata_write_lock_without_outbox_signal("metadata_candidates_insert")
+            .await;
         let mut transaction = self.begin_metadata_write_transaction().await?;
         for chunk in unique_candidates.chunks(100) {
             let values = std::iter::repeat_n("(?, ?, ?, ?, ?, ?, 'PENDING', ?)", chunk.len())
@@ -1535,7 +1555,9 @@ impl Database {
         candidate_id: &str,
         candidate_json: &str,
     ) -> Result<bool, StorageError> {
-        let _write_guard = self.acquire_metadata_write_lock().await;
+        let _write_guard = self
+            .acquire_metadata_write_lock_without_outbox_signal("metadata_candidate_update")
+            .await;
         let mut transaction = self.begin_metadata_write_transaction().await?;
         let result = self
             .query(
@@ -1688,7 +1710,9 @@ impl Database {
         if results.is_empty() {
             return Ok(());
         }
-        let _write_guard = self.acquire_metadata_write_lock().await;
+        let _write_guard = self
+            .acquire_metadata_write_lock_without_outbox_signal("metadata_capability_results")
+            .await;
         let mut transaction = self.begin_metadata_write_transaction().await?;
         self.write_metadata_capability_results_in_transaction(
             &mut transaction,
@@ -1720,7 +1744,9 @@ impl Database {
         {
             return Ok(());
         }
-        let _write_guard = self.acquire_metadata_write_lock().await;
+        let _write_guard = self
+            .acquire_metadata_write_lock_without_outbox_signal("metadata_capability_writes")
+            .await;
         let mut transaction = self.begin_metadata_write_transaction().await?;
         for write in writes {
             if !write.results.is_empty() {
@@ -1826,7 +1852,9 @@ impl Database {
         if capabilities.is_empty() {
             return Ok(());
         }
-        let _write_guard = self.acquire_metadata_write_lock().await;
+        let _write_guard = self
+            .acquire_metadata_write_lock_without_outbox_signal("metadata_capability_failures")
+            .await;
         let mut transaction = self.begin_metadata_write_transaction().await?;
         self.write_metadata_capability_failures_in_transaction(
             &mut transaction,

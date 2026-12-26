@@ -132,7 +132,11 @@ impl Database {
             ));
         }
         let limit = limit.clamp(1, FILL_MISSING_RETRY_PAGE_MAX);
-        let _write_guard = self.acquire_metadata_write_lock().await;
+        let _write_guard = self
+            .acquire_metadata_write_lock_without_outbox_signal(
+                "metadata_fill_missing_retry_enqueue",
+            )
+            .await;
         let mut transaction = self.begin_metadata_write_transaction().await?;
         let rows = self
             .query(
@@ -229,7 +233,9 @@ impl Database {
                 "invalid fill-missing job request".to_owned(),
             ));
         }
-        let _write_guard = self.acquire_metadata_write_lock().await;
+        let _write_guard = self
+            .acquire_metadata_write_lock_without_outbox_signal("metadata_fill_missing_job_create")
+            .await;
         let mut transaction = self.begin_metadata_write_transaction().await?;
         self.lock_media_items_for_update(&mut transaction, item_ids)
             .await?;

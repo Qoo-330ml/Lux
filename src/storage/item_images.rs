@@ -39,7 +39,9 @@ impl Database {
         claimed_until: i64,
         force: bool,
     ) -> Result<bool, StorageError> {
-        let _write_guard = self.acquire_metadata_write_lock().await;
+        let _write_guard = self
+            .acquire_metadata_write_lock_without_outbox_signal("metadata_image_attempt_claim")
+            .await;
         let mut transaction = self.begin_metadata_write_transaction().await?;
         let result = self
             .query(
@@ -126,7 +128,9 @@ impl Database {
             }
         }
 
-        let _write_guard = self.acquire_metadata_write_lock().await;
+        let _write_guard = self
+            .acquire_metadata_write_lock_without_outbox_signal("metadata_image_attempt_unavailable")
+            .await;
         let mut transaction = self.begin_metadata_write_transaction().await?;
         for chunk in unique.chunks(100) {
             let values = std::iter::repeat_n(
@@ -173,7 +177,9 @@ impl Database {
         &self,
         update: MetadataImageAttemptUpdate<'_>,
     ) -> Result<bool, StorageError> {
-        let _write_guard = self.acquire_metadata_write_lock().await;
+        let _write_guard = self
+            .acquire_metadata_write_lock_without_outbox_signal("metadata_image_attempt_finish")
+            .await;
         let mut transaction = self.begin_metadata_write_transaction().await?;
         let finished = self
             .finish_metadata_image_attempt_in_transaction(&mut transaction, update)

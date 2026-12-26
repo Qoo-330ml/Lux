@@ -10,7 +10,9 @@ impl Database {
         &self,
         batch: NewScanLocalMetadataBatch<'_>,
     ) -> Result<bool, StorageError> {
-        let _write_guard = self.acquire_metadata_write_lock().await;
+        let _write_guard = self
+            .acquire_metadata_write_lock_without_outbox_signal("scan_local_metadata_batch_enqueue")
+            .await;
         let mut transaction = self.begin_metadata_write_transaction().await?;
         let inserted = self
             .enqueue_scan_local_metadata_batch_in_transaction(&mut transaction, batch)
@@ -315,7 +317,9 @@ impl Database {
     pub(crate) async fn claim_next_scan_local_metadata_batch(
         &self,
     ) -> Result<Option<StoredScanLocalMetadataBatch>, StorageError> {
-        let _write_guard = self.acquire_metadata_write_lock().await;
+        let _write_guard = self
+            .acquire_metadata_write_lock_without_outbox_signal("scan_local_metadata_batch_claim")
+            .await;
         let mut transaction = self.begin_metadata_write_transaction().await?;
         let next_id = self
             .query_scalar::<String>(
@@ -375,7 +379,9 @@ impl Database {
             non_retryable_item_ids,
             MAX_SCAN_LOCAL_METADATA_BATCH_SOURCES,
         )?;
-        let _write_guard = self.acquire_metadata_write_lock().await;
+        let _write_guard = self
+            .acquire_metadata_write_lock_without_outbox_signal("scan_local_metadata_batch_complete")
+            .await;
         let result = self
             .query(
                 "UPDATE scan_local_metadata_batches
@@ -423,7 +429,9 @@ impl Database {
             non_retryable_item_ids,
             MAX_SCAN_LOCAL_METADATA_BATCH_SOURCES,
         )?;
-        let _write_guard = self.acquire_metadata_write_lock().await;
+        let _write_guard = self
+            .acquire_metadata_write_lock_without_outbox_signal("scan_local_metadata_batch_fail")
+            .await;
         let result = self
             .query(
                 "UPDATE scan_local_metadata_batches
@@ -447,7 +455,11 @@ impl Database {
         next_attempt_at: Option<i64>,
         error: Option<&str>,
     ) -> Result<bool, StorageError> {
-        let _write_guard = self.acquire_metadata_write_lock().await;
+        let _write_guard = self
+            .acquire_metadata_write_lock_without_outbox_signal(
+                "scan_local_metadata_batch_transition",
+            )
+            .await;
         let mut transaction = self.begin_metadata_write_transaction().await?;
         let result = if let Some(error) = error {
             self.query(
@@ -480,7 +492,9 @@ impl Database {
         &self,
         job_id: &str,
     ) -> Result<u64, StorageError> {
-        let _write_guard = self.acquire_metadata_write_lock().await;
+        let _write_guard = self
+            .acquire_metadata_write_lock_without_outbox_signal("scan_local_metadata_batch_cancel")
+            .await;
         let mut transaction = self.begin_metadata_write_transaction().await?;
         let result = self
             .query(

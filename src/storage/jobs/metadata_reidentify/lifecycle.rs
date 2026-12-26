@@ -84,7 +84,9 @@ impl Database {
         item_ids: &[String],
         mode: &str,
     ) -> Result<(), StorageError> {
-        let _write_guard = self.acquire_metadata_write_lock().await;
+        let _write_guard = self
+            .acquire_metadata_write_lock_without_outbox_signal("metadata_reidentify_job_create")
+            .await;
         let mut transaction = self.begin_metadata_write_transaction().await?;
         self.lock_media_items_for_update(&mut transaction, item_ids)
             .await?;
@@ -151,7 +153,11 @@ impl Database {
         library_id: &str,
         mode: &str,
     ) -> Result<i64, StorageError> {
-        let _write_guard = self.acquire_metadata_write_lock().await;
+        let _write_guard = self
+            .acquire_metadata_write_lock_without_outbox_signal(
+                "metadata_reidentify_library_job_create",
+            )
+            .await;
         let mut transaction = self.begin_metadata_write_transaction().await?;
         self.query(
             "INSERT INTO metadata_reidentify_jobs (
@@ -338,7 +344,9 @@ impl Database {
         &self,
         job_id: &str,
     ) -> Result<bool, StorageError> {
-        let _write_guard = self.acquire_metadata_write_lock().await;
+        let _write_guard = self
+            .acquire_metadata_write_lock_without_outbox_signal("metadata_reidentify_job_claim")
+            .await;
         let mut transaction = self.begin_metadata_write_transaction().await?;
         let result = self
             .query(
@@ -489,7 +497,9 @@ impl Database {
         status: &str,
         error: Option<&str>,
     ) -> Result<(), StorageError> {
-        let _write_guard = self.acquire_metadata_write_lock().await;
+        let _write_guard = self
+            .acquire_metadata_write_lock_without_outbox_signal("metadata_reidentify_job_finish")
+            .await;
         let mut transaction = self.begin_metadata_write_transaction().await?;
         let cancel_requested: i64 = self
             .query_scalar("SELECT cancel_requested FROM metadata_reidentify_jobs WHERE id = ?")
@@ -545,7 +555,9 @@ impl Database {
         &self,
         job_id: &str,
     ) -> Result<bool, StorageError> {
-        let _write_guard = self.acquire_metadata_write_lock().await;
+        let _write_guard = self
+            .acquire_metadata_write_lock_without_outbox_signal("metadata_reidentify_job_cancel")
+            .await;
         let mut transaction = self.begin_metadata_write_transaction().await?;
         let result = self
             .query(
@@ -565,7 +577,9 @@ impl Database {
         &self,
         job_id: &str,
     ) -> Result<bool, StorageError> {
-        let _write_guard = self.acquire_metadata_write_lock().await;
+        let _write_guard = self
+            .acquire_metadata_write_lock_without_outbox_signal("metadata_reidentify_job_retry")
+            .await;
         let mut transaction = self.begin_metadata_write_transaction().await?;
         let result = self
             .query(
@@ -635,7 +649,9 @@ impl Database {
         &self,
         job_id: &str,
     ) -> Result<bool, StorageError> {
-        let _write_guard = self.acquire_metadata_write_lock().await;
+        let _write_guard = self
+            .acquire_metadata_write_lock_without_outbox_signal("metadata_reidentify_job_resume")
+            .await;
         let mut transaction = self.begin_metadata_write_transaction().await?;
         let result = self
             .query(

@@ -207,7 +207,9 @@ impl Database {
         if limit == 0 {
             return Ok(Vec::new());
         }
-        let _write_guard = self.acquire_metadata_write_lock().await;
+        let _write_guard = self
+            .acquire_metadata_write_lock_without_outbox_signal("metadata_reidentify_item_claim")
+            .await;
         let mut transaction = self.begin_metadata_write_transaction().await?;
         let mut claimed = self
             .query_scalar::<String>(
@@ -266,7 +268,9 @@ impl Database {
         candidate_count: i64,
         error: Option<&str>,
     ) -> Result<(), StorageError> {
-        let _write_guard = self.acquire_metadata_write_lock().await;
+        let _write_guard = self
+            .acquire_metadata_write_lock_without_outbox_signal("metadata_reidentify_item_finish")
+            .await;
         let mut transaction = self.begin_metadata_write_transaction().await?;
         let query = "WITH changed_metadata_fill_request AS (
                          SELECT item.job_id, item.item_id
@@ -378,7 +382,9 @@ impl Database {
         job_id: &str,
         error: &str,
     ) -> Result<i64, StorageError> {
-        let _write_guard = self.acquire_metadata_write_lock().await;
+        let _write_guard = self
+            .acquire_metadata_write_lock_without_outbox_signal("metadata_reidentify_item_fail")
+            .await;
         let mut transaction = self.begin_metadata_write_transaction().await?;
         let result = self
             .query(
@@ -415,7 +421,9 @@ impl Database {
         &self,
         job_id: &str,
     ) -> Result<u64, StorageError> {
-        let _write_guard = self.acquire_metadata_write_lock().await;
+        let _write_guard = self
+            .acquire_metadata_write_lock_without_outbox_signal("metadata_reidentify_item_requeue")
+            .await;
         let mut transaction = self.begin_metadata_write_transaction().await?;
         let result = self
             .query(
