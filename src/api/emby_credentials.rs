@@ -24,43 +24,77 @@ impl QueryCredential {
 }
 
 #[derive(Default)]
-struct QueryCredentials {
+struct QueryCredentials<'a> {
     emby: QueryCredential,
     api_key: QueryCredential,
     legacy_api_key: QueryCredential,
     legacy_media_browser: QueryCredential,
-    remaining: String,
+    remaining: std::borrow::Cow<'a, str>,
+    stripped_any: bool,
 }
 
-impl QueryCredentials {
-    fn parse(raw: &str) -> Self {
+enum CredentialSlot {
+    Emby,
+    ApiKey,
+    LegacyApiKey,
+    LegacyMediaBrowser,
+}
+
+impl<'a> QueryCredentials<'a> {
+    fn parse(raw: &'a str) -> Self {
         let mut credentials = Self::default();
-        let mut remaining = Vec::new();
+        let mut remaining: Option<Vec<&'a str>> = None;
+        let mut part_index = 0usize;
         for part in raw.split('&') {
             let Some((name, value)) = url::form_urlencoded::parse(part.as_bytes()).next() else {
-                remaining.push(part);
+                if let Some(retained) = remaining.as_mut() {
+                    retained.push(part);
+                }
+                part_index += 1;
                 continue;
             };
-            let source = if name.eq_ignore_ascii_case("X-Emby-Token") {
-                Some(&mut credentials.emby)
+            let slot = if name.eq_ignore_ascii_case("X-Emby-Token") {
+                Some(CredentialSlot::Emby)
             } else if name.eq_ignore_ascii_case("api_key") {
-                Some(&mut credentials.api_key)
+                Some(CredentialSlot::ApiKey)
             } else if name.eq_ignore_ascii_case("apiKey") {
-                Some(&mut credentials.legacy_api_key)
+                Some(CredentialSlot::LegacyApiKey)
             } else if name.eq_ignore_ascii_case("X-MediaBrowser-Token") {
-                Some(&mut credentials.legacy_media_browser)
+                Some(CredentialSlot::LegacyMediaBrowser)
             } else {
                 None
             };
-            if let Some(source) = source {
-                source.add(value.into_owned());
-            } else {
+            if let Some(slot) = slot {
+                if remaining.is_none() {
+                    let mut retained = Vec::with_capacity(part_index);
+                    retained.extend(raw.split('&').take(part_index));
+                    remaining = Some(retained);
+                }
+                credentials.stripped_any = true;
+                let value = value.into_owned();
+                match slot {
+                    CredentialSlot::Emby => credentials.emby.add(value),
+                    CredentialSlot::ApiKey => credentials.api_key.add(value),
+                    CredentialSlot::LegacyApiKey => credentials.legacy_api_key.add(value),
+                    CredentialSlot::LegacyMediaBrowser => {
+                        credentials.legacy_media_browser.add(value)
+                    }
+                }
+            } else if let Some(retained) = remaining.as_mut() {
                 // Retain exact encoding and order, including repeated non-auth parameters.
-                remaining.push(part);
+                retained.push(part);
             }
+            part_index += 1;
         }
-        credentials.remaining = remaining.join("&");
+        credentials.remaining = match remaining {
+            Some(retained) => std::borrow::Cow::Owned(retained.join("&")),
+            None => std::borrow::Cow::Borrowed(raw),
+        };
         credentials
+    }
+
+    fn select_from_headers(headers: &HeaderMap) -> Result<Option<String>, StatusCode> {
+        Self::default().select(headers)
     }
 
     fn select(&self, headers: &HeaderMap) -> Result<Option<String>, StatusCode> {
@@ -91,10 +125,20 @@ impl QueryCredentials {
 
 pub(super) async fn normalize_credentials(mut request: Request<Body>, next: Next) -> Response {
     request.headers_mut().remove(NORMALIZED_CREDENTIAL_HEADER);
-    let query = QueryCredentials::parse(request.uri().query().unwrap_or_default());
-    let token = match query.select(request.headers()) {
-        Ok(token) => token,
-        Err(status) => return status.into_response(),
+    let (token, stripped_remaining) = match request.uri().query() {
+        None => match QueryCredentials::select_from_headers(request.headers()) {
+            Ok(token) => (token, None),
+            Err(status) => return status.into_response(),
+        },
+        Some(raw_query) => {
+            let query = QueryCredentials::parse(raw_query);
+            let token = match query.select(request.headers()) {
+                Ok(token) => token,
+                Err(status) => return status.into_response(),
+            };
+            let stripped_remaining = query.stripped_any.then(|| query.remaining.into_owned());
+            (token, stripped_remaining)
+        }
     };
     if let Some(token) = token {
         // A playback-only token can appear in a media URL, which ends up in browser history and
@@ -112,21 +156,23 @@ pub(super) async fn normalize_credentials(mut request: Request<Body>, next: Next
             .headers_mut()
             .insert(NORMALIZED_CREDENTIAL_HEADER, value);
     }
-    // Query DTOs receive only non-credential data, preventing Serde alias collisions.
-    let path_and_query = if query.remaining.is_empty() {
-        request.uri().path().to_owned()
-    } else {
-        format!("{}?{}", request.uri().path(), query.remaining)
-    };
-    let Ok(path_and_query) = path_and_query.parse() else {
-        return StatusCode::BAD_REQUEST.into_response();
-    };
-    let mut parts = request.uri().clone().into_parts();
-    parts.path_and_query = Some(path_and_query);
-    let Ok(uri) = axum::http::Uri::from_parts(parts) else {
-        return StatusCode::BAD_REQUEST.into_response();
-    };
-    *request.uri_mut() = uri;
+    if let Some(remaining) = stripped_remaining {
+        // Query DTOs receive only non-credential data, preventing Serde alias collisions.
+        let path_and_query = if remaining.is_empty() {
+            request.uri().path().to_owned()
+        } else {
+            format!("{}?{}", request.uri().path(), remaining)
+        };
+        let Ok(path_and_query) = path_and_query.parse() else {
+            return StatusCode::BAD_REQUEST.into_response();
+        };
+        let mut parts = request.uri().clone().into_parts();
+        parts.path_and_query = Some(path_and_query);
+        let Ok(uri) = axum::http::Uri::from_parts(parts) else {
+            return StatusCode::BAD_REQUEST.into_response();
+        };
+        *request.uri_mut() = uri;
+    }
     next.run(request).await
 }
 
@@ -217,7 +263,7 @@ fn is_playable_media_endpoint(endpoint: &str) -> bool {
         Some((name, container)) => (name, Some(container)),
         None => (endpoint, None),
     };
-    if !matches!(name.to_ascii_lowercase().as_str(), "stream" | "original") {
+    if !name.eq_ignore_ascii_case("stream") && !name.eq_ignore_ascii_case("original") {
         return false;
     }
     container.is_none_or(|container| {
@@ -347,5 +393,124 @@ mod tests {
         ] {
             assert!(!is_playback_allow_listed_path(path), "{path}");
         }
+    }
+
+    #[test]
+    fn query_parse_borrows_unchanged_query_when_no_credential_params_present() {
+        let raw = "Fields=Path%2CMediaSources&Limit=50&SortBy=SortName";
+        let query = QueryCredentials::parse(raw);
+        assert!(!query.stripped_any);
+        assert!(matches!(query.remaining, std::borrow::Cow::Borrowed(s) if s == raw));
+        assert_eq!(query.select(&HeaderMap::new()), Ok(None));
+    }
+
+    #[tokio::test]
+    async fn normalize_credentials_fast_paths_no_query_and_non_credential_query() {
+        use axum::{Router, middleware::from_fn, routing::get};
+        use tower::ServiceExt;
+
+        let router = Router::new()
+            .route(
+                "/emby/Items",
+                get(|request: Request<Body>| async move {
+                    let normalized = request
+                        .headers()
+                        .get(NORMALIZED_CREDENTIAL_HEADER)
+                        .and_then(|value| value.to_str().ok())
+                        .unwrap_or("")
+                        .to_owned();
+                    let uri = request.uri().to_string();
+                    format!("{normalized}|{uri}")
+                }),
+            )
+            .layer(from_fn(normalize_credentials));
+
+        // 1. No query string + header auth: URI untouched, header normalized.
+        let response = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/emby/Items")
+                    .header("X-Emby-Token", "hdr-token")
+                    .body(Body::empty())
+                    .expect("request"),
+            )
+            .await
+            .expect("response");
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .expect("body");
+        assert_eq!(body.as_ref(), b"hdr-token|/emby/Items");
+
+        // 2. Non-credential query string + header auth: query preserved verbatim without rebuild.
+        let response = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/emby/Items?Fields=Overview%2CPath&Limit=25")
+                    .header("X-Emby-Token", "hdr-token")
+                    .body(Body::empty())
+                    .expect("request"),
+            )
+            .await
+            .expect("response");
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .expect("body");
+        assert_eq!(
+            body.as_ref(),
+            b"hdr-token|/emby/Items?Fields=Overview%2CPath&Limit=25"
+        );
+
+        // 3. Query credential is stripped while retaining non-credential query params.
+        let response = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/emby/Items?Fields=Overview&api_key=q-token&Limit=10")
+                    .body(Body::empty())
+                    .expect("request"),
+            )
+            .await
+            .expect("response");
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .expect("body");
+        assert_eq!(
+            body.as_ref(),
+            b"q-token|/emby/Items?Fields=Overview&Limit=10"
+        );
+
+        // 4. Only query credential removes the `?` suffix completely.
+        let response = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/emby/Items?api_key=only-token")
+                    .body(Body::empty())
+                    .expect("request"),
+            )
+            .await
+            .expect("response");
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .expect("body");
+        assert_eq!(body.as_ref(), b"only-token|/emby/Items");
+
+        // 5. Duplicate query credential is still rejected with 401.
+        let response = router
+            .oneshot(
+                Request::builder()
+                    .uri("/emby/Items?api_key=a&API_KEY=b")
+                    .body(Body::empty())
+                    .expect("request"),
+            )
+            .await
+            .expect("response");
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
     }
 }

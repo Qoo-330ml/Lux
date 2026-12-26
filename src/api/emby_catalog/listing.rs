@@ -71,8 +71,8 @@ pub(in super::super) async fn emby_user_latest(
     }
     query.sort_by = Some("DateCreated".to_owned());
     query.sort_order = Some("Descending".to_owned());
-    let page = match emby_catalog_page_from_query(&state, principal, &query).await {
-        Ok(page) => page,
+    let (page, _) = match emby_catalog_page_from_query(&state, principal, &query).await {
+        Ok(result) => result,
         Err(status) => return status.into_response(),
     };
     if group_items && emby_latest_groups_children(&query) {
@@ -161,16 +161,25 @@ pub(in super::super) async fn emby_parent_is_library(
     emby_parent_library_kind(state, parent_id).await.is_some()
 }
 
-async fn emby_parent_library_kind(state: &ReadyAppState, parent_id: &str) -> Option<LibraryKind> {
+async fn emby_parent_library(
+    state: &ReadyAppState,
+    parent_id: &str,
+) -> Option<(crate::domain::ids::LibraryId, LibraryKind)> {
     let internal_id = emby_internal_id(parent_id);
     let Ok(library_id) = internal_id.parse::<crate::domain::ids::LibraryId>() else {
         return None;
     };
     let libraries = state.libraries();
     match libraries.get_library(library_id).await {
-        Ok(library) if library.is_enabled => Some(library.kind),
+        Ok(library) if library.is_enabled => Some((library_id, library.kind)),
         _ => None,
     }
+}
+
+async fn emby_parent_library_kind(state: &ReadyAppState, parent_id: &str) -> Option<LibraryKind> {
+    emby_parent_library(state, parent_id)
+        .await
+        .map(|(_, kind)| kind)
 }
 
 pub(in super::super) fn emby_latest_groups_children(query: &EmbyItemsQuery) -> bool {
@@ -1120,22 +1129,22 @@ pub(in super::super) async fn emby_list_items(
         return response;
     }
     match emby_catalog_page_from_query(state, principal, query).await {
-        Ok(page) => {
+        Ok((page, parent_is_series_or_collection)) => {
             let preferred_source_id = emby_compat_media_source_id(query.ids.as_deref(), &page);
             let user_id = principal.user_id_string();
-            let (items_result, include_start_index) = tokio::join!(
-                emby_catalog_items_for_user_with_preferred_source(
-                    state,
-                    &user_id,
-                    &page,
-                    query.fields.as_deref(),
-                    can_download,
-                    can_delete,
-                    preferred_source_id,
-                ),
-                emby_query_requests_series_children(state, principal, query),
-            );
-            match items_result {
+            let include_start_index = emby_query_include_types_requests_series_children(query)
+                || parent_is_series_or_collection;
+            match emby_catalog_items_for_user_with_preferred_source(
+                state,
+                &user_id,
+                &page,
+                query.fields.as_deref(),
+                can_download,
+                can_delete,
+                preferred_source_id,
+            )
+            .await
+            {
                 Ok(items) => {
                     let mut body = json!({
                         "Items": items,
@@ -1407,35 +1416,18 @@ pub(in super::super) async fn emby_single_id_lookup_response(
     )
 }
 
-pub(in super::super) async fn emby_query_requests_series_children(
-    state: &ReadyAppState,
-    principal: AccessPrincipal,
-    query: &EmbyItemsQuery,
-) -> bool {
-    if query.include_item_types.as_deref().is_some_and(|types| {
+fn emby_query_include_types_requests_series_children(query: &EmbyItemsQuery) -> bool {
+    query.include_item_types.as_deref().is_some_and(|types| {
         types.split(',').any(|item_type| {
-            matches!(
-                item_type.trim().to_ascii_lowercase().as_str(),
-                "season" | "episode"
-            )
+            let item_type = item_type.trim();
+            item_type.eq_ignore_ascii_case("season") || item_type.eq_ignore_ascii_case("episode")
         })
-    }) {
-        return true;
-    }
-    // Emby infers the child type from ParentId when IncludeItemTypes is omitted.
-    // VidHub uses this compact form on the series detail screen.
-    let Some(parent_id) = query.parent_id.as_deref() else {
-        return false;
-    };
-    let catalog = state.catalog();
-    let parent_id = emby_internal_id(parent_id);
-    matches!(
-        catalog.find_item(principal, &parent_id).await,
-        Ok(Some(item))
-            if matches!(item.item_type.as_str(), "SERIES" | "SEASON")
-                || (item.item_type == "BOX_SET"
-                    && item.library_id == GLOBAL_COLLECTION_LIBRARY_ID)
-    )
+    })
+}
+
+fn is_series_or_global_collection_parent(item: &CatalogItem) -> bool {
+    matches!(item.item_type.as_str(), "SERIES" | "SEASON")
+        || (item.item_type == "BOX_SET" && item.library_id == GLOBAL_COLLECTION_LIBRARY_ID)
 }
 
 pub(in super::super) fn emby_query_targets_user_root_views(
@@ -1521,6 +1513,33 @@ pub(in super::super) async fn emby_scoped_search_page(
     limit: i64,
     include_total: bool,
 ) -> Result<CatalogPage, StatusCode> {
+    emby_scoped_search_page_with_parent_kind(
+        state,
+        principal,
+        parent_id,
+        include_item_types,
+        search_query,
+        like_query,
+        offset,
+        limit,
+        include_total,
+    )
+    .await
+    .map(|(page, _)| page)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn emby_scoped_search_page_with_parent_kind(
+    state: &ReadyAppState,
+    principal: AccessPrincipal,
+    parent_id: Option<&str>,
+    include_item_types: Option<&str>,
+    search_query: &str,
+    like_query: &str,
+    offset: i64,
+    limit: i64,
+    include_total: bool,
+) -> Result<(CatalogPage, bool), StatusCode> {
     let catalog = state.catalog();
     let normalized_parent_id = parent_id
         .map(str::trim)
@@ -1535,41 +1554,51 @@ pub(in super::super) async fn emby_scoped_search_page(
                 .collect::<Vec<_>>()
         });
     let user_root_id = principal.user_id_string();
-    let (scope, default_item_types) = match normalized_parent_id.as_deref() {
-        None => (
-            CatalogSearchScope::AllAccessible,
-            vec!["MOVIE".to_owned(), "SERIES".to_owned()],
-        ),
-        Some(id) if id == user_root_id => (
-            CatalogSearchScope::AllAccessible,
-            vec!["MOVIE".to_owned(), "SERIES".to_owned()],
-        ),
-        Some(id) => {
-            if let Some(library_kind) = emby_parent_library_kind(state, id).await {
-                let default_types = match library_kind {
-                    LibraryKind::HomeVideos => vec!["VIDEO".to_owned()],
-                    _ => vec!["MOVIE".to_owned(), "SERIES".to_owned()],
-                };
-                (CatalogSearchScope::Library(id.to_owned()), default_types)
-            } else {
-                let Some(parent_item) = catalog
-                    .find_item(principal, id)
-                    .await
-                    .map_err(emby_catalog_error_status)?
-                else {
-                    return Err(StatusCode::NOT_FOUND);
-                };
-                let default_types =
-                    default_emby_scoped_search_item_types(state, &parent_item).await;
-                (
-                    CatalogSearchScope::ParentItem(parent_item.id),
-                    default_types,
-                )
+    let (scope, default_item_types, parent_is_series_or_collection) =
+        match normalized_parent_id.as_deref() {
+            None => (
+                CatalogSearchScope::AllAccessible,
+                vec!["MOVIE".to_owned(), "SERIES".to_owned()],
+                false,
+            ),
+            Some(id) if id == user_root_id => (
+                CatalogSearchScope::AllAccessible,
+                vec!["MOVIE".to_owned(), "SERIES".to_owned()],
+                false,
+            ),
+            Some(id) => {
+                if let Some(library_kind) = emby_parent_library_kind(state, id).await {
+                    let default_types = match library_kind {
+                        LibraryKind::HomeVideos => vec!["VIDEO".to_owned()],
+                        _ => vec!["MOVIE".to_owned(), "SERIES".to_owned()],
+                    };
+                    (
+                        CatalogSearchScope::Library(id.to_owned()),
+                        default_types,
+                        false,
+                    )
+                } else {
+                    let Some(parent_item) = catalog
+                        .find_item(principal, id)
+                        .await
+                        .map_err(emby_catalog_error_status)?
+                    else {
+                        return Err(StatusCode::NOT_FOUND);
+                    };
+                    let parent_is_series_or_collection =
+                        is_series_or_global_collection_parent(&parent_item);
+                    let default_types =
+                        default_emby_scoped_search_item_types(state, &parent_item).await;
+                    (
+                        CatalogSearchScope::ParentItem(parent_item.id),
+                        default_types,
+                        parent_is_series_or_collection,
+                    )
+                }
             }
-        }
-    };
+        };
     let item_types = explicit_item_types.unwrap_or(default_item_types);
-    catalog
+    let page = catalog
         .search_items_scoped(
             principal,
             scope,
@@ -1581,14 +1610,15 @@ pub(in super::super) async fn emby_scoped_search_page(
             include_total,
         )
         .await
-        .map_err(emby_catalog_error_status)
+        .map_err(emby_catalog_error_status)?;
+    Ok((page, parent_is_series_or_collection))
 }
 
 pub(in super::super) async fn emby_catalog_page_from_query(
     state: &ReadyAppState,
     principal: AccessPrincipal,
     query: &EmbyItemsQuery,
-) -> Result<std::sync::Arc<CatalogPage>, StatusCode> {
+) -> Result<(std::sync::Arc<CatalogPage>, bool), StatusCode> {
     let (offset, limit) = match emby_catalog_items_page_params(query) {
         Ok(params) => params,
         Err(status) => return Err(status),
@@ -1607,14 +1637,21 @@ pub(in super::super) async fn emby_catalog_page_from_query(
             normalize_search_query(raw_query),
             normalize_search_like_query(raw_query),
         ) else {
-            return Ok(std::sync::Arc::new(CatalogPage::new(
-                Vec::new(),
-                0,
-                offset,
-                limit,
-            )));
+            let parent_is_series_or_collection = match parent_id.as_deref() {
+                Some(parent_id) if emby_parent_library(state, parent_id).await.is_none() => {
+                    matches!(
+                        catalog.find_item(principal, parent_id).await,
+                        Ok(Some(item)) if is_series_or_global_collection_parent(&item)
+                    )
+                }
+                _ => false,
+            };
+            return Ok((
+                std::sync::Arc::new(CatalogPage::new(Vec::new(), 0, offset, limit)),
+                parent_is_series_or_collection,
+            ));
         };
-        return emby_scoped_search_page(
+        let (page, parent_is_series_or_collection) = emby_scoped_search_page_with_parent_kind(
             state,
             principal,
             query.parent_id.as_deref(),
@@ -1625,13 +1662,14 @@ pub(in super::super) async fn emby_catalog_page_from_query(
             limit,
             query.enable_total_record_count.unwrap_or(true),
         )
-        .await
-        .map(std::sync::Arc::new);
+        .await?;
+        return Ok((std::sync::Arc::new(page), parent_is_series_or_collection));
     }
-    let parent_library_kind = match parent_id.as_deref() {
-        Some(parent_id) => emby_parent_library_kind(state, parent_id).await,
+    let parent_library = match parent_id.as_deref() {
+        Some(parent_id) => emby_parent_library(state, parent_id).await,
         None => None,
     };
+    let parent_library_kind = parent_library.map(|(_, kind)| kind);
     let mut filter = catalog_filter_from_emby(query);
     let root_scope = parent_id.is_none() || parent_library_kind.is_some();
     if root_scope && !query.recursive.unwrap_or(false) && query.include_item_types.is_none() {
@@ -1640,44 +1678,30 @@ pub(in super::super) async fn emby_catalog_page_from_query(
             _ => vec!["MOVIE".to_owned(), "SERIES".to_owned()],
         };
     }
-    let page = match parent_id.as_deref() {
-        Some(parent_id) => {
-            if let Ok(library_id) = parent_id.parse::<crate::domain::ids::LibraryId>() {
-                match catalog
-                    .list_library_items_filtered_shared(
-                        principal,
-                        &library_id.to_string(),
-                        &filter,
-                        offset,
-                        limit,
-                    )
-                    .await
-                {
-                    Ok(page) => Ok(page),
-                    Err(CatalogError::LibraryNotFound) => emby_catalog_page_for_item_parent(
-                        state, catalog, principal, parent_id, query, offset, limit,
-                    )
-                    .await
-                    .map(std::sync::Arc::new),
-                    Err(error) => Err(error),
-                }
-            } else {
-                emby_catalog_page_for_item_parent(
-                    state, catalog, principal, parent_id, query, offset, limit,
-                )
-                .await
-                .map(std::sync::Arc::new)
-            }
-        }
-        None => catalog
+    let page = match (parent_id.as_deref(), parent_library) {
+        (Some(_), Some((library_id, _))) => catalog
+            .list_library_items_filtered_shared(
+                principal,
+                &library_id.to_string(),
+                &filter,
+                offset,
+                limit,
+            )
+            .await
+            .map(|page| (page, false)),
+        (Some(parent_id), None) => emby_catalog_page_for_item_parent(
+            state, catalog, principal, parent_id, query, offset, limit,
+        )
+        .await
+        .map(|(page, parent_is_series_or_collection)| {
+            (std::sync::Arc::new(page), parent_is_series_or_collection)
+        }),
+        (None, _) => catalog
             .list_all_items_filtered(principal, &filter, offset, limit)
             .await
-            .map(std::sync::Arc::new),
+            .map(|page| (std::sync::Arc::new(page), false)),
     };
-    match page {
-        Ok(page) => Ok(page),
-        Err(error) => Err(emby_catalog_error_status(error)),
-    }
+    page.map_err(emby_catalog_error_status)
 }
 
 pub(in super::super) async fn emby_catalog_page_for_item_parent(
@@ -1688,72 +1712,81 @@ pub(in super::super) async fn emby_catalog_page_for_item_parent(
     query: &EmbyItemsQuery,
     offset: i64,
     limit: i64,
-) -> Result<CatalogPage, CatalogError> {
+) -> Result<(CatalogPage, bool), CatalogError> {
     let Some(parent) = catalog.find_item(principal, parent_id).await? else {
         return Err(CatalogError::LibraryNotFound);
     };
+    let parent_is_series_or_collection = is_series_or_global_collection_parent(&parent);
     let season_id = query.season_id.as_deref().map(emby_internal_id);
     let requested_types = catalog_filter_from_emby(query).item_types;
     let requested_type = requested_types.first().map(String::as_str);
-    if parent.item_type == "SERIES"
+    let page = if parent.item_type == "SERIES"
         && requested_type == Some("EPISODE")
         && (query.recursive.unwrap_or(false) || query.group_items == Some(false))
     {
-        return catalog
+        catalog
             .list_series_episodes(principal, parent_id, season_id.as_deref(), offset, limit)
-            .await;
-    }
-    if parent.item_type == "BOX_SET" {
-        return catalog
+            .await?
+    } else if parent.item_type == "BOX_SET" {
+        catalog
             .list_collection_items(principal, parent_id, offset, limit)
-            .await;
-    }
-    let child_types = if !requested_types.is_empty() {
-        requested_types.join(",")
-    } else if parent.item_type == "FOLDER" {
-        let is_home_videos = {
-            let libraries = state.libraries();
-            libraries
-                .get_library(
-                    parent
-                        .library_id
-                        .parse::<crate::domain::ids::LibraryId>()
-                        .map_err(|_| CatalogError::LibraryNotFound)?,
-                )
-                .await
-                .is_ok_and(|library| library.kind == LibraryKind::HomeVideos)
-        };
-        if is_home_videos {
-            "FOLDER,VIDEO".to_owned()
-        } else {
-            return Ok(CatalogPage::new(Vec::new(), 0, offset, limit));
-        }
+            .await?
     } else {
-        let child_type = match parent.item_type.as_str() {
-            "SERIES" => "SEASON",
-            "SEASON" => "EPISODE",
-            _ => {
-                return Ok(CatalogPage::new(Vec::new(), 0, offset, limit));
+        let child_types = if !requested_types.is_empty() {
+            requested_types.join(",")
+        } else if parent.item_type == "FOLDER" {
+            let is_home_videos = {
+                let libraries = state.libraries();
+                libraries
+                    .get_library(
+                        parent
+                            .library_id
+                            .parse::<crate::domain::ids::LibraryId>()
+                            .map_err(|_| CatalogError::LibraryNotFound)?,
+                    )
+                    .await
+                    .is_ok_and(|library| library.kind == LibraryKind::HomeVideos)
+            };
+            if is_home_videos {
+                "FOLDER,VIDEO".to_owned()
+            } else {
+                return Ok((
+                    CatalogPage::new(Vec::new(), 0, offset, limit),
+                    parent_is_series_or_collection,
+                ));
             }
+        } else {
+            let child_type = match parent.item_type.as_str() {
+                "SERIES" => "SEASON",
+                "SEASON" => "EPISODE",
+                _ => {
+                    return Ok((
+                        CatalogPage::new(Vec::new(), 0, offset, limit),
+                        parent_is_series_or_collection,
+                    ));
+                }
+            };
+            child_type.to_owned()
         };
-        child_type.to_owned()
+        if parent.item_type == "FOLDER" && query.sort_by.is_some() {
+            let filter = catalog_filter_from_emby(query);
+            catalog
+                .list_children_with_sort(
+                    principal,
+                    parent_id,
+                    &child_types,
+                    (filter.sort_by, filter.descending),
+                    offset,
+                    limit,
+                )
+                .await?
+        } else {
+            catalog
+                .list_children(principal, parent_id, &child_types, offset, limit)
+                .await?
+        }
     };
-    if parent.item_type == "FOLDER" && query.sort_by.is_some() {
-        let filter = catalog_filter_from_emby(query);
-        return catalog
-            .list_children_with_sort(
-                principal,
-                parent_id,
-                &child_types,
-                (filter.sort_by, filter.descending),
-                offset,
-                limit,
-            )
-            .await;
-    }
-    catalog
-        .list_children(principal, parent_id, &child_types, offset, limit)
-        .await
+    Ok((page, parent_is_series_or_collection))
 }
 
 pub(in super::super) fn emby_catalog_error_status(error: CatalogError) -> StatusCode {

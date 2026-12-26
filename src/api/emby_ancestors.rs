@@ -92,68 +92,77 @@ pub(super) async fn emby_item_ancestors(
         }
     };
 
-    let mut ancestors = if ancestor_items.is_empty() {
-        Vec::with_capacity(1)
-    } else {
+    let user_id = principal.user_id_string();
+    let render_ancestors = async {
+        if ancestor_items.is_empty() {
+            return Ok(Vec::with_capacity(1));
+        }
         let page_len = ancestor_items.len() as i64;
         let ancestor_page = CatalogPage::new(ancestor_items, page_len, 0, page_len);
-        match emby_catalog_items_for_user(
+        emby_catalog_items_for_user(
             &state,
-            &principal.user_id_string(),
+            &user_id,
             &ancestor_page,
             query.fields.as_deref(),
             auth_principal.can_download(),
             auth_principal.can_manage_server(),
         )
         .await
-        {
-            Ok(items) => items,
-            Err(status) => return status.into_response(),
+    };
+    let resolve_library_node = async {
+        if item.library_id == GLOBAL_COLLECTION_LIBRARY_ID {
+            let content_restrictions = catalog
+                .content_restrictions_for_principal(principal)
+                .await
+                .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+            let collection_count = catalog
+                .count_global_collection_cards_with_restrictions(
+                    principal,
+                    content_restrictions.as_ref(),
+                )
+                .await
+                .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+            Ok(Some(emby_global_collection_library_json(
+                &state.server_id,
+                collection_count,
+            )))
+        } else if let Ok(library_id) = item.library_id.parse::<crate::domain::ids::LibraryId>() {
+            let libraries = state.libraries();
+            let (library, counts) = tokio::try_join!(
+                async {
+                    match libraries.get_library(library_id).await {
+                        Ok(library) if library.is_enabled => Ok(library),
+                        Ok(_) | Err(LibraryServiceError::LibraryNotFound) => {
+                            Err(StatusCode::NOT_FOUND)
+                        }
+                        Err(_) => Err(StatusCode::SERVICE_UNAVAILABLE),
+                    }
+                },
+                async {
+                    catalog
+                        .count_library_root_items(std::slice::from_ref(&item.library_id))
+                        .await
+                        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)
+                },
+            )?;
+            let child_count = library_root_count(counts.get(&item.library_id), library.kind);
+            Ok(Some(emby_library_view_json(
+                &library,
+                &state.server_id,
+                child_count,
+            )))
+        } else {
+            Ok(None)
         }
     };
 
-    if item.library_id == GLOBAL_COLLECTION_LIBRARY_ID {
-        let content_restrictions = match catalog.content_restrictions_for_principal(principal).await
-        {
-            Ok(restrictions) => restrictions,
-            Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+    let (mut ancestors, library_node) =
+        match tokio::try_join!(render_ancestors, resolve_library_node) {
+            Ok(result) => result,
+            Err(status) => return status.into_response(),
         };
-        let collection_count = match catalog
-            .count_global_collection_cards_with_restrictions(
-                principal,
-                content_restrictions.as_ref(),
-            )
-            .await
-        {
-            Ok(count) => count,
-            Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
-        };
-        ancestors.push(emby_global_collection_library_json(
-            &state.server_id,
-            collection_count,
-        ));
-    } else if let Ok(library_id) = item.library_id.parse::<crate::domain::ids::LibraryId>() {
-        let libraries = state.libraries();
-        let library = match libraries.get_library(library_id).await {
-            Ok(library) if library.is_enabled => library,
-            Ok(_) | Err(LibraryServiceError::LibraryNotFound) => {
-                return StatusCode::NOT_FOUND.into_response();
-            }
-            Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
-        };
-        let counts = match catalog
-            .count_library_root_items(std::slice::from_ref(&item.library_id))
-            .await
-        {
-            Ok(counts) => counts,
-            Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
-        };
-        let child_count = library_root_count(counts.get(&item.library_id), library.kind);
-        ancestors.push(emby_library_view_json(
-            &library,
-            &state.server_id,
-            child_count,
-        ));
+    if let Some(library_node) = library_node {
+        ancestors.push(library_node);
     }
 
     Json(ancestors).into_response()

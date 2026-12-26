@@ -8,10 +8,18 @@ pub(super) fn is_catalog_aggregation_path(path: &str) -> bool {
         .strip_prefix("/emby/")
         .or_else(|| path.strip_prefix('/'))
         .unwrap_or(path);
-    let segments = route.split('/').collect::<Vec<_>>();
+    let mut segments = [""; 5];
+    let mut len = 0;
+    for segment in route.split('/') {
+        if len == segments.len() {
+            return false;
+        }
+        segments[len] = segment;
+        len += 1;
+    }
 
     matches!(
-        segments.as_slice(),
+        &segments[..len],
         [
             "api",
             "v1",
@@ -39,18 +47,35 @@ fn is_lux_binary_media_path(path: &str) -> bool {
     let Some(rest) = path.strip_prefix("/api/v1/") else {
         return false;
     };
-    let segments = rest.split('/').collect::<Vec<_>>();
+    let mut segments = rest.split('/');
+    let first = segments.next();
+    let second = segments.next();
+    let third = segments.next();
+    let fourth = segments.next();
+    let has_more = segments.next().is_some();
+
     matches!(
-        segments.as_slice(),
-        ["playback", "sessions", _, "direct" | "range"]
-            | ["playback", "sessions", _, "hls", ..]
-            | ["items", _, "stream" | "download"]
-            | ["items", _, "images", _, ..]
-            | ["items", _, "subtitles", ..]
-            | ["items", _, "danmaku", "raw"]
-            | ["libraries", _, "cover"]
-            | ["people", _, "image"]
-            | ["people", _, _, "image"]
+        (first, second, third, fourth, has_more),
+        (
+            Some("playback"),
+            Some("sessions"),
+            Some(_),
+            Some("direct" | "range"),
+            false
+        ) | (Some("playback"), Some("sessions"), Some(_), Some("hls"), _)
+            | (
+                Some("items"),
+                Some(_),
+                Some("stream" | "download"),
+                None,
+                false
+            )
+            | (Some("items"), Some(_), Some("images"), Some(_), _)
+            | (Some("items"), Some(_), Some("subtitles"), _, _)
+            | (Some("items"), Some(_), Some("danmaku"), Some("raw"), false)
+            | (Some("libraries"), Some(_), Some("cover"), None, false)
+            | (Some("people"), Some(_), Some("image"), None, false)
+            | (Some("people"), Some(_), Some(_), Some("image"), false)
     )
 }
 
@@ -136,16 +161,21 @@ pub(super) fn safe_trace_path(uri: &axum::http::Uri) -> &str {
     uri.path()
 }
 
+fn matched_emby_playback_callback_path(path: &str) -> Option<&'static str> {
+    match path {
+        "/Sessions/Playing" => Some("/Sessions/Playing"),
+        "/Sessions/Playing/Progress" => Some("/Sessions/Playing/Progress"),
+        "/Sessions/Playing/Stopped" => Some("/Sessions/Playing/Stopped"),
+        "/emby/Sessions/Playing" => Some("/emby/Sessions/Playing"),
+        "/emby/Sessions/Playing/Progress" => Some("/emby/Sessions/Playing/Progress"),
+        "/emby/Sessions/Playing/Stopped" => Some("/emby/Sessions/Playing/Stopped"),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
 pub(super) fn is_emby_playback_callback_path(path: &str) -> bool {
-    matches!(
-        path,
-        "/Sessions/Playing"
-            | "/Sessions/Playing/Progress"
-            | "/Sessions/Playing/Stopped"
-            | "/emby/Sessions/Playing"
-            | "/emby/Sessions/Playing/Progress"
-            | "/emby/Sessions/Playing/Stopped"
-    )
+    matched_emby_playback_callback_path(path).is_some()
 }
 
 pub(super) fn emby_playback_info_item_id(path: &str) -> Option<&str> {
@@ -186,10 +216,9 @@ pub(super) fn is_emby_media_stream_segment(segment: &str) -> bool {
 }
 
 pub(super) async fn trace_emby_playback_callback(request: Request<Body>, next: Next) -> Response {
-    let path = request.uri().path().to_owned();
-    if !is_emby_playback_callback_path(&path) {
+    let Some(path) = matched_emby_playback_callback_path(request.uri().path()) else {
         return next.run(request).await;
-    }
+    };
     let method = request.method().clone();
     let request_id = request
         .headers()
@@ -342,11 +371,69 @@ pub(super) fn is_registered_emby_video_path(path: &str) -> bool {
         || is_emby_transcoding_path(path)
 }
 
+fn emby_authorization_token_str(value: &str) -> Option<&str> {
+    let parameters = value
+        .split_once(' ')
+        .map_or(value, |(_, parameters)| parameters);
+    parameters.split(',').find_map(|part| {
+        let (key, value) = part.trim().split_once('=')?;
+        if !key.trim().eq_ignore_ascii_case("Token") {
+            return None;
+        }
+        let token = value.trim().trim_matches('"');
+        (!token.is_empty()).then_some(token)
+    })
+}
+
+fn emby_token_header_str(value: &str) -> Option<&str> {
+    let value = value.trim();
+    if let Some(token) = value.strip_prefix("Bearer ") {
+        return (!token.is_empty()).then_some(token);
+    }
+    emby_authorization_token_str(value).or_else(|| (!value.is_empty()).then_some(value))
+}
+
+fn emby_token_from_headers_str(headers: &HeaderMap) -> Option<&str> {
+    if let Some(value) = headers.get(emby::NORMALIZED_CREDENTIAL_HEADER) {
+        return value.to_str().ok();
+    }
+    headers
+        .get("X-Lux-Api-Key")
+        .and_then(|value| value.to_str().ok())
+        .and_then(emby_token_header_str)
+        .or_else(|| {
+            headers
+                .get("X-Emby-Token")
+                .or_else(|| headers.get("X-MediaBrowser-Token"))
+                .and_then(|value| value.to_str().ok())
+                .and_then(emby_token_header_str)
+        })
+        .or_else(|| {
+            headers
+                .get("X-Emby-Authorization")
+                .and_then(|value| value.to_str().ok())
+                .and_then(emby_authorization_token_str)
+        })
+        .or_else(|| {
+            headers
+                .get("X-Emby-Authentication")
+                .and_then(|value| value.to_str().ok())
+                .and_then(emby_authorization_token_str)
+        })
+        .or_else(|| {
+            headers
+                .get("Authorization")
+                .and_then(|value| value.to_str().ok())
+                .and_then(emby_token_header_str)
+        })
+}
+
 /// Credential exactly as the client sent it, for layers that run before normalization.
-pub(super) fn emby_credential_from_request(request: &Request<Body>) -> Option<String> {
-    let headers = request.headers();
-    if let Some(token) = emby_token_from_headers(headers) {
-        return Some(token);
+pub(super) fn emby_credential_from_request(
+    request: &Request<Body>,
+) -> Option<std::borrow::Cow<'_, str>> {
+    if let Some(token) = emby_token_from_headers_str(request.headers()) {
+        return Some(std::borrow::Cow::Borrowed(token));
     }
     // Nested routers may have rewritten the URI by the time a later layer sees it.
     let uri = request
@@ -355,12 +442,11 @@ pub(super) fn emby_credential_from_request(request: &Request<Body>) -> Option<St
         .map_or(request.uri(), |original| &original.0);
     let query = uri.query()?;
     url::form_urlencoded::parse(query.as_bytes()).find_map(|(name, value)| {
-        let name = name.to_ascii_lowercase();
-        let is_credential = name == "api_key"
-            || name == "apikey"
-            || name == "x-emby-token"
-            || name == "x-mediabrowser-token";
-        (is_credential && !value.is_empty()).then(|| value.into_owned())
+        let is_credential = name.eq_ignore_ascii_case("api_key")
+            || name.eq_ignore_ascii_case("apikey")
+            || name.eq_ignore_ascii_case("x-emby-token")
+            || name.eq_ignore_ascii_case("x-mediabrowser-token");
+        (is_credential && !value.is_empty()).then_some(value)
     })
 }
 
@@ -377,20 +463,20 @@ pub(super) async fn reject_playback_token_outside_allow_list(
 ) -> Response {
     // This layer runs before `normalize_credentials`, so the credential is read from wherever
     // the client put it rather than from the normalized header.
-    let Some(token) = emby_credential_from_request(&request) else {
-        return next.run(request).await;
+    let is_disallowed = match emby_credential_from_request(&request) {
+        Some(token) if crate::auth::emby::is_playback_token(&token) => {
+            let path = request
+                .extensions()
+                .get::<axum::extract::OriginalUri>()
+                .map_or_else(|| request.uri().path(), |original| original.0.path());
+            !emby::path_accepts_playback_token(&token, path)
+        }
+        _ => false,
     };
-    if !crate::auth::emby::is_playback_token(&token) {
-        return next.run(request).await;
+    if is_disallowed {
+        return StatusCode::UNAUTHORIZED.into_response();
     }
-    let is_allowed = match request.extensions().get::<axum::extract::OriginalUri>() {
-        Some(original) => emby::path_accepts_playback_token(&token, original.0.path()),
-        None => emby::path_accepts_playback_token(&token, request.uri().path()),
-    };
-    if is_allowed {
-        return next.run(request).await;
-    }
-    StatusCode::UNAUTHORIZED.into_response()
+    next.run(request).await
 }
 
 pub(super) async fn reject_unmatched_emby_video_path(
@@ -691,4 +777,130 @@ pub(super) fn login_attempt_key(headers: &HeaderMap, identity: &str) -> String {
         header_str(headers, "x-lux-peer-ip").unwrap_or("local"),
         crate::auth::users::normalize_login_identity(identity)
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use std::borrow::Cow;
+
+    use super::*;
+
+    #[test]
+    fn catalog_aggregation_path_matches_exact_segments_without_allocating() {
+        for path in [
+            "/api/v1/favorites",
+            "/api/v1/search",
+            "/api/v1/home",
+            "/api/v1/continue-watching",
+            "/api/v1/home/carousel",
+            "/api/v1/tags",
+            "/api/v1/libraries/lib-1/items",
+            "/api/v1/libraries/lib-1/latest",
+            "/api/v1/items/item-1/children",
+            "/api/v1/items/item-1/similar",
+            "/api/v1/collections/col-1",
+            "/Users/u1/Items",
+            "/emby/Users/u1/Items/Resume",
+            "/emby/Shows/NextUp",
+            "/Shows/s1/Episodes",
+            "/Items",
+            "/Items/Counts",
+            "/Items/Root",
+            "/Search/Hints",
+            "/emby/Items/item-1/Children",
+        ] {
+            assert!(is_catalog_aggregation_path(path), "{path}");
+        }
+
+        for path in [
+            "/api/v1/items/item-1",
+            "/api/v1/items/item-1/children/extra",
+            "/api/v1/libraries/lib-1/items/extra/deep",
+            "/emby/Users/u1/Items/item-1",
+            "/emby/Users/u1/Items/Resume/extra",
+            "/health/live",
+        ] {
+            assert!(!is_catalog_aggregation_path(path), "{path}");
+        }
+    }
+
+    #[test]
+    fn lux_binary_media_path_matches_fixed_and_variable_depth_routes() {
+        for path in [
+            "/api/v1/playback/sessions/s1/direct",
+            "/api/v1/playback/sessions/s1/range",
+            "/api/v1/playback/sessions/s1/hls",
+            "/api/v1/playback/sessions/s1/hls/master.m3u8",
+            "/api/v1/playback/sessions/s1/hls/video/0001.m4s",
+            "/api/v1/items/i1/stream",
+            "/api/v1/items/i1/download",
+            "/api/v1/items/i1/images/poster",
+            "/api/v1/items/i1/images/poster/variant/wide",
+            "/api/v1/items/i1/subtitles",
+            "/api/v1/items/i1/subtitles/0",
+            "/api/v1/items/i1/subtitles/0/track/raw",
+            "/api/v1/items/i1/danmaku/raw",
+            "/api/v1/libraries/l1/cover",
+            "/api/v1/people/p1/image",
+            "/api/v1/people/tmdb/12345/image",
+        ] {
+            assert!(is_lux_binary_media_path(path), "{path}");
+        }
+
+        for path in [
+            "/emby/Videos/i1/stream",
+            "/api/v1/playback/sessions/s1/direct/extra",
+            "/api/v1/playback/sessions/s1/range/extra",
+            "/api/v1/items/i1/stream/extra",
+            "/api/v1/items/i1/download/extra",
+            "/api/v1/items/i1/images",
+            "/api/v1/items/i1/danmaku",
+            "/api/v1/items/i1/danmaku/raw/extra",
+            "/api/v1/libraries/l1/cover/extra",
+            "/api/v1/people/p1/image/extra",
+            "/api/v1/people/a/b/c/image",
+        ] {
+            assert!(!is_lux_binary_media_path(path), "{path}");
+        }
+    }
+
+    #[test]
+    fn emby_credential_from_request_borrows_headers_and_unencoded_query_tokens() {
+        let header_request = Request::builder()
+            .uri("/emby/Items?api_key=query-token")
+            .header(
+                "X-Emby-Authorization",
+                r#"MediaBrowser Client="Infuse", Token="header-token""#,
+            )
+            .body(Body::empty())
+            .expect("request");
+        assert!(matches!(
+            emby_credential_from_request(&header_request),
+            Some(Cow::Borrowed("header-token"))
+        ));
+
+        let query_request = Request::builder()
+            .uri("/emby/Items?Fields=Overview&API_KEY=luxpb_123_abc")
+            .body(Body::empty())
+            .expect("request");
+        assert!(matches!(
+            emby_credential_from_request(&query_request),
+            Some(Cow::Borrowed("luxpb_123_abc"))
+        ));
+
+        let empty_then_valid = Request::builder()
+            .uri("/emby/Items?api_key=&X-MediaBrowser-Token=fallback-token")
+            .body(Body::empty())
+            .expect("request");
+        assert!(matches!(
+            emby_credential_from_request(&empty_then_valid),
+            Some(Cow::Borrowed("fallback-token"))
+        ));
+
+        let no_credential = Request::builder()
+            .uri("/emby/Items?Fields=Overview&Limit=20")
+            .body(Body::empty())
+            .expect("request");
+        assert!(emby_credential_from_request(&no_credential).is_none());
+    }
 }

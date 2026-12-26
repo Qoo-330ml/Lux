@@ -2,6 +2,11 @@ use std::{
     collections::{HashMap, HashSet},
     fmt,
     path::Path,
+    sync::{
+        Arc, LazyLock, RwLock,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::{Duration, Instant},
 };
 
 use tokio::sync::watch;
@@ -27,6 +32,81 @@ use crate::{
 const MAX_PROBE_CONCURRENCY: i64 = MAX_EFFECTIVE_PROBE_CONCURRENCY as i64;
 const MAX_SCHEDULE_LENGTH: usize = 128;
 const MAX_LIBRARY_SCRAPERS: usize = 16;
+const LIBRARY_CACHE_TTL: Duration = Duration::from_secs(5);
+
+static GLOBAL_COLLECTION_LIBRARY_UUID: LazyLock<Option<LibraryId>> =
+    LazyLock::new(|| crate::storage::GLOBAL_COLLECTION_LIBRARY_ID.parse().ok());
+
+struct CachedLibraries {
+    local_generation: u64,
+    access_global_epoch: u64,
+    loaded_at: Instant,
+    by_id: HashMap<LibraryId, LibraryRecord>,
+}
+
+#[derive(Default)]
+struct LibraryCache {
+    generation: AtomicU64,
+    snapshot: RwLock<Option<CachedLibraries>>,
+}
+
+impl LibraryCache {
+    fn invalidate(&self) {
+        self.generation.fetch_add(1, Ordering::AcqRel);
+        let mut snapshot = self
+            .snapshot
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *snapshot = None;
+    }
+
+    fn current_generation(&self) -> u64 {
+        self.generation.load(Ordering::Acquire)
+    }
+
+    fn lookup(
+        &self,
+        library_id: LibraryId,
+        access_global_epoch: u64,
+        now: Instant,
+    ) -> Option<Option<LibraryRecord>> {
+        let local_generation = self.current_generation();
+        let snapshot = self
+            .snapshot
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let cached = snapshot.as_ref()?;
+        if cached.local_generation != local_generation
+            || cached.access_global_epoch != access_global_epoch
+            || now.saturating_duration_since(cached.loaded_at) >= LIBRARY_CACHE_TTL
+        {
+            return None;
+        }
+        Some(cached.by_id.get(&library_id).cloned())
+    }
+
+    fn store_if_current(
+        &self,
+        expected_local_generation: u64,
+        access_global_epoch: u64,
+        loaded_at: Instant,
+        by_id: HashMap<LibraryId, LibraryRecord>,
+    ) {
+        let mut snapshot = self
+            .snapshot
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if self.current_generation() != expected_local_generation {
+            return;
+        }
+        *snapshot = Some(CachedLibraries {
+            local_generation: expected_local_generation,
+            access_global_epoch,
+            loaded_at,
+            by_id,
+        });
+    }
+}
 
 #[derive(Debug)]
 struct NormalizedScraperSettings {
@@ -66,6 +146,7 @@ impl Default for LibraryChangeNotifier {
 pub struct LibraryService {
     database: Database,
     change_notifier: LibraryChangeNotifier,
+    library_cache: Arc<LibraryCache>,
     default_scan_concurrency: i64,
 }
 
@@ -74,6 +155,7 @@ impl LibraryService {
         Self {
             database,
             change_notifier: LibraryChangeNotifier::new(),
+            library_cache: Arc::new(LibraryCache::default()),
             default_scan_concurrency: scan_concurrency_from_env()
                 .unwrap_or(DEFAULT_SCAN_CONCURRENCY),
         }
@@ -84,7 +166,13 @@ impl LibraryService {
     }
 
     pub(crate) fn notify_library_changed(&self) {
+        self.invalidate_library_cache();
         self.change_notifier.notify();
+    }
+
+    fn invalidate_library_cache(&self) {
+        self.library_cache.invalidate();
+        self.database.access_changes().invalidate_all();
     }
 
     pub async fn create_library(
@@ -208,7 +296,7 @@ impl LibraryService {
             .await?
             .ok_or(LibraryServiceError::LibraryNotFound)?;
         let library = stored_library(stored)?;
-        self.change_notifier.notify();
+        self.notify_library_changed();
         Ok(library)
     }
 
@@ -419,12 +507,48 @@ impl LibraryService {
         &self,
         library_id: LibraryId,
     ) -> Result<LibraryRecord, LibraryServiceError> {
-        let stored = self
-            .database
-            .find_library(&library_id.to_string())
-            .await?
-            .ok_or(LibraryServiceError::LibraryNotFound)?;
-        stored_library(stored)
+        if Some(library_id) == *GLOBAL_COLLECTION_LIBRARY_UUID {
+            let stored = self
+                .database
+                .find_library(&library_id.to_string())
+                .await?
+                .ok_or(LibraryServiceError::LibraryNotFound)?;
+            return stored_library(stored);
+        }
+        let access_global_epoch = self.database.access_changes().snapshot("").global;
+        let now = Instant::now();
+        if let Some(cached) = self
+            .library_cache
+            .lookup(library_id, access_global_epoch, now)
+        {
+            return cached.ok_or(LibraryServiceError::LibraryNotFound);
+        }
+
+        let local_generation = self.library_cache.current_generation();
+        let read_access_epoch = self.database.access_changes().snapshot("").global;
+        let stored_libraries = self.database.list_libraries().await?;
+        let target_id = library_id.to_string();
+        let mut by_id = HashMap::with_capacity(stored_libraries.len());
+        for stored in stored_libraries {
+            let is_target = stored.id == target_id;
+            match stored_library(stored) {
+                Ok(record) => {
+                    by_id.insert(record.id, record);
+                }
+                Err(error) if is_target => return Err(error),
+                Err(_) => {}
+            }
+        }
+        let result = by_id.get(&library_id).cloned();
+        if self.database.access_changes().snapshot("").global == read_access_epoch {
+            self.library_cache.store_if_current(
+                local_generation,
+                read_access_epoch,
+                Instant::now(),
+                by_id,
+            );
+        }
+        result.ok_or(LibraryServiceError::LibraryNotFound)
     }
 
     pub async fn update_settings(
@@ -518,7 +642,7 @@ impl LibraryService {
             .into_iter()
             .map(stored_library_root)
             .collect::<Result<Vec<_>, _>>()?;
-        self.change_notifier.notify();
+        self.notify_library_changed();
         Ok(LibraryView { library, roots })
     }
 
@@ -597,6 +721,7 @@ impl LibraryService {
             .await?
             .ok_or(LibraryServiceError::RootNotFoundAfterInsert)
             .and_then(stored_library_root)?;
+        self.library_cache.invalidate();
         self.change_notifier.notify();
         Ok(AddRootResult { root, warnings })
     }
@@ -613,6 +738,7 @@ impl LibraryService {
         {
             return Err(LibraryServiceError::RootNotFound);
         }
+        self.library_cache.invalidate();
         self.change_notifier.notify();
         Ok(())
     }
@@ -630,7 +756,7 @@ impl LibraryService {
         if !self.database.delete_library(&library_id_text).await? {
             return Err(LibraryServiceError::LibraryNotFound);
         }
-        self.change_notifier.notify();
+        self.notify_library_changed();
         Ok(())
     }
 }
@@ -1220,5 +1346,97 @@ mod tests {
         )
         .expect_err("HOMEVIDEOS cannot accept a scraper");
         assert!(matches!(error, LibraryServiceError::InvalidScraperId));
+    }
+
+    #[tokio::test]
+    async fn get_library_caches_hits_and_misses_and_invalidates_immediately_on_writes()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use super::{LibraryId, LibrarySettingsPatch};
+        use crate::storage::{GLOBAL_COLLECTION_LIBRARY_ID, LibrarySettingsUpdate};
+
+        let temp_dir = tempfile::tempdir()?;
+        let config = Config {
+            http_addr: "127.0.0.1:8097".parse()?,
+            config_dir: temp_dir.path().join("config"),
+        };
+        let database = Database::connect(&config).await?;
+        let service = LibraryService::new(database.clone());
+        let peer_service = LibraryService::new(database.clone());
+
+        let movies = service
+            .create_library("Movies", LibraryKind::Movie, false)
+            .await?;
+
+        // Warm the cache with one lookup, then verify both positive hits and negative lookups
+        // (such as media item UUIDs probed as potential libraries) execute zero SQL queries.
+        assert_eq!(service.get_library(movies.id).await?.name, "Movies");
+        database.reset_query_count();
+        assert_eq!(service.get_library(movies.id).await?.name, "Movies");
+        assert!(matches!(
+            service.get_library(LibraryId::new()).await,
+            Err(LibraryServiceError::LibraryNotFound)
+        ));
+        assert_eq!(
+            database.query_count(),
+            0,
+            "warm LibraryService cache must serve both hits and unknown UUIDs with zero queries"
+        );
+
+        // Mutations on the same LibraryService invalidate synchronously before returning.
+        service
+            .update_settings(
+                movies.id,
+                LibrarySettingsPatch {
+                    name: Some("Films".to_owned()),
+                    ..Default::default()
+                },
+            )
+            .await?;
+        assert_eq!(service.get_library(movies.id).await?.name, "Films");
+
+        // Mutations through a separate LibraryService clone/instance on the same Database
+        // immediately invalidate via AccessChangeEpochs.
+        let shows = peer_service
+            .create_library("Shows", LibraryKind::Series, false)
+            .await?;
+        assert_eq!(service.get_library(shows.id).await?.name, "Shows");
+
+        // Direct Database visibility writes (e.g. disable / delete) also invalidate immediately.
+        database
+            .update_library_settings(
+                &movies.id.to_string(),
+                LibrarySettingsUpdate {
+                    name: None,
+                    kind: None,
+                    is_enabled: Some(false),
+                    realtime_watch_enabled: None,
+                    realtime_metadata_auto_match_enabled: None,
+                    reconciliation_schedule: None,
+                    metadata_schedule: None,
+                    scraper_id: None,
+                    scrapers: None,
+                    chapter_source_id: None,
+                    media_strategy_json: None,
+                    scan_concurrency: None,
+                    probe_concurrency: None,
+                },
+            )
+            .await?;
+        assert!(!service.get_library(movies.id).await?.is_enabled);
+
+        service.delete_library(shows.id).await?;
+        assert!(matches!(
+            service.get_library(shows.id).await,
+            Err(LibraryServiceError::LibraryNotFound)
+        ));
+
+        // The system global collections library is excluded from `list_libraries()` but must
+        // remain resolvable via `get_library()`.
+        let global_id: LibraryId = GLOBAL_COLLECTION_LIBRARY_ID.parse()?;
+        let global_library = service.get_library(global_id).await?;
+        assert_eq!(global_library.id, global_id);
+
+        database.close().await;
+        Ok(())
     }
 }

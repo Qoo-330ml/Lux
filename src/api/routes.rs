@@ -682,19 +682,34 @@ fn normalize_emby_request_path(uri: &mut axum::http::Uri, path_patterns: &EmbyRo
     if candidates.is_empty() {
         return;
     }
-    let Some(normalized_route_path) = candidates
-        .iter()
-        .find_map(|template| normalize_route_path(route_path, template))
+    let Some((matched_template, match_kind)) =
+        candidates.iter().find_map(
+            |template| match classify_route_match(route_path, template) {
+                RouteTemplateMatch::NoMatch => None,
+                kind => Some((template.as_str(), kind)),
+            },
+        )
     else {
         return;
     };
-    if normalized_route_path == route_path && emby_prefix.is_none_or(|raw| raw == "/emby") {
+    let prefix_exact = emby_prefix.is_none_or(|raw| raw == "/emby");
+    if match_kind == RouteTemplateMatch::ExactCase && prefix_exact {
         return;
     }
-    let normalized_path = if prefix.is_empty() {
-        normalized_route_path
-    } else {
-        format!("{prefix}{normalized_route_path}")
+    let normalized_path = match match_kind {
+        RouteTemplateMatch::ExactCase => format!("{prefix}{route_path}"),
+        RouteTemplateMatch::NeedsRewrite => {
+            let Some(normalized_route_path) = normalize_route_path(route_path, matched_template)
+            else {
+                return;
+            };
+            if prefix.is_empty() {
+                normalized_route_path
+            } else {
+                format!("{prefix}{normalized_route_path}")
+            }
+        }
+        RouteTemplateMatch::NoMatch => return,
     };
     if normalized_path == path {
         return;
@@ -711,6 +726,109 @@ fn normalize_emby_request_path(uri: &mut axum::http::Uri, path_patterns: &EmbyRo
     parts.path_and_query = Some(path_and_query);
     if let Ok(normalized_uri) = axum::http::Uri::from_parts(parts) {
         *uri = normalized_uri;
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum RouteTemplateMatch {
+    NoMatch,
+    ExactCase,
+    NeedsRewrite,
+}
+
+fn classify_route_match(path: &str, template: &str) -> RouteTemplateMatch {
+    let mut path_segments = path.split('/');
+    let mut template_segments = template.split('/');
+    let mut needs_rewrite = false;
+    loop {
+        match (path_segments.next(), template_segments.next()) {
+            (Some(path_segment), Some(template_segment)) => {
+                match classify_route_segment_match(path_segment, template_segment) {
+                    RouteTemplateMatch::NoMatch => return RouteTemplateMatch::NoMatch,
+                    RouteTemplateMatch::ExactCase => {}
+                    RouteTemplateMatch::NeedsRewrite => needs_rewrite = true,
+                }
+            }
+            (None, None) => {
+                return if needs_rewrite {
+                    RouteTemplateMatch::NeedsRewrite
+                } else {
+                    RouteTemplateMatch::ExactCase
+                };
+            }
+            _ => return RouteTemplateMatch::NoMatch,
+        }
+    }
+}
+
+fn classify_route_segment_match(path: &str, template: &str) -> RouteTemplateMatch {
+    let mut path_offset = 0;
+    let mut template_offset = 0;
+    let mut needs_rewrite = false;
+
+    while template_offset < template.len() {
+        let template_remaining = &template[template_offset..];
+        let Some(parameter_start) = template_remaining.find('{') else {
+            let static_suffix = template_remaining;
+            let Some(path_suffix) = path.get(path_offset..) else {
+                return RouteTemplateMatch::NoMatch;
+            };
+            if !path_suffix.eq_ignore_ascii_case(static_suffix) {
+                return RouteTemplateMatch::NoMatch;
+            }
+            if path_suffix != static_suffix {
+                needs_rewrite = true;
+            }
+            path_offset = path.len();
+            template_offset = template.len();
+            continue;
+        };
+
+        let static_prefix = &template_remaining[..parameter_start];
+        let Some(path_static_prefix) = path.get(path_offset..path_offset + static_prefix.len())
+        else {
+            return RouteTemplateMatch::NoMatch;
+        };
+        if !path_static_prefix.eq_ignore_ascii_case(static_prefix) {
+            return RouteTemplateMatch::NoMatch;
+        }
+        if path_static_prefix != static_prefix {
+            needs_rewrite = true;
+        }
+        path_offset += static_prefix.len();
+        template_offset += parameter_start;
+
+        let Some(rel_end) = template[template_offset + 1..].find('}') else {
+            return RouteTemplateMatch::NoMatch;
+        };
+        let parameter_end = rel_end + template_offset + 1;
+        let suffix_start = parameter_end + 1;
+        let static_suffix = &template[suffix_start..];
+        let Some(path_remaining) = path.get(path_offset..) else {
+            return RouteTemplateMatch::NoMatch;
+        };
+        let parameter_length = if static_suffix.is_empty() {
+            path_remaining.len()
+        } else {
+            let Some(len) = find_ascii_case_insensitive(path_remaining, static_suffix) else {
+                return RouteTemplateMatch::NoMatch;
+            };
+            len
+        };
+        if parameter_length == 0 || path_remaining.get(..parameter_length).is_none() {
+            return RouteTemplateMatch::NoMatch;
+        }
+        path_offset += parameter_length;
+        template_offset = suffix_start;
+    }
+
+    if path_offset != path.len() {
+        return RouteTemplateMatch::NoMatch;
+    }
+    if needs_rewrite {
+        RouteTemplateMatch::NeedsRewrite
+    } else {
+        RouteTemplateMatch::ExactCase
     }
 }
 
@@ -909,8 +1027,49 @@ async fn security_response_headers(request: Request<Body>, next: Next) -> Respon
     response
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum WebAssetPathPolicy {
+    Bypass,
+    HtmlOnly,
+    Asset(&'static str),
+}
+
+fn classify_web_asset_path(path: &str) -> WebAssetPathPolicy {
+    if is_api_or_emby_namespace_path(path) {
+        return WebAssetPathPolicy::Bypass;
+    }
+    if !path.starts_with("/assets/") {
+        return WebAssetPathPolicy::HtmlOnly;
+    }
+    if has_content_hash(path) {
+        WebAssetPathPolicy::Asset("public, max-age=31536000, immutable")
+    } else {
+        WebAssetPathPolicy::Asset("no-cache")
+    }
+}
+
+fn web_asset_cache_control_for_policy(
+    path_policy: WebAssetPathPolicy,
+    content_type: &str,
+) -> Option<&'static str> {
+    match path_policy {
+        WebAssetPathPolicy::Bypass => None,
+        WebAssetPathPolicy::HtmlOnly => content_type.starts_with("text/html").then_some("no-store"),
+        WebAssetPathPolicy::Asset(policy) => {
+            if content_type.starts_with("text/html") {
+                Some("no-store")
+            } else {
+                Some(policy)
+            }
+        }
+    }
+}
+
 async fn web_asset_cache_policy(request: Request<Body>, next: Next) -> Response {
-    let path = request.uri().path().to_owned();
+    let path_policy = classify_web_asset_path(request.uri().path());
+    if path_policy == WebAssetPathPolicy::Bypass {
+        return next.run(request).await;
+    }
     let mut response = next.run(request).await;
     let content_type = response
         .headers()
@@ -918,7 +1077,7 @@ async fn web_asset_cache_policy(request: Request<Body>, next: Next) -> Response 
         .and_then(|value| value.to_str().ok())
         .unwrap_or_default();
 
-    if let Some(policy) = web_asset_cache_control(&path, content_type) {
+    if let Some(policy) = web_asset_cache_control_for_policy(path_policy, content_type) {
         response
             .headers_mut()
             .insert(CACHE_CONTROL, HeaderValue::from_static(policy));
@@ -926,22 +1085,9 @@ async fn web_asset_cache_policy(request: Request<Body>, next: Next) -> Response 
     response
 }
 
+#[cfg(test)]
 fn web_asset_cache_control(path: &str, content_type: &str) -> Option<&'static str> {
-    if is_api_or_emby_namespace_path(path) {
-        return None;
-    }
-    if content_type.starts_with("text/html") {
-        return Some("no-store");
-    }
-    if !path.starts_with("/assets/") {
-        return None;
-    }
-
-    if has_content_hash(path) {
-        Some("public, max-age=31536000, immutable")
-    } else {
-        Some("no-cache")
-    }
+    web_asset_cache_control_for_policy(classify_web_asset_path(path), content_type)
 }
 
 fn has_content_hash(path: &str) -> bool {
@@ -1739,5 +1885,108 @@ mod tests {
         }
         assert!(!super::is_non_emby_fast_path("/emby/Users/Me"));
         assert!(!super::is_non_emby_fast_path("/Users/Me"));
+    }
+
+    #[test]
+    fn route_match_classifier_fast_paths_exact_case_and_keeps_static_priority() {
+        assert_eq!(
+            classify_route_match(
+                "/Users/CustomUser/Items/ItemAbc",
+                "/Users/{user_id}/Items/{item_id}"
+            ),
+            RouteTemplateMatch::ExactCase
+        );
+        assert_eq!(
+            classify_route_match(
+                "/users/CustomUser/Items/ItemAbc",
+                "/Users/{user_id}/Items/{item_id}"
+            ),
+            RouteTemplateMatch::NeedsRewrite
+        );
+        assert_eq!(
+            classify_route_match(
+                "/Videos/item-1/src-1/stream.mkv",
+                "/Videos/{item_id}/{media_source_id}/stream.{container}"
+            ),
+            RouteTemplateMatch::ExactCase
+        );
+        assert_eq!(
+            classify_route_match(
+                "/Videos/item-1/src-1/STREAM.mkv",
+                "/Videos/{item_id}/{media_source_id}/stream.{container}"
+            ),
+            RouteTemplateMatch::NeedsRewrite
+        );
+        assert_eq!(
+            classify_route_match("/Items/abc.json", "/Items/{id}.json"),
+            RouteTemplateMatch::ExactCase
+        );
+        assert_eq!(
+            classify_route_match("/Items/abc.JSON", "/Items/{id}.json"),
+            RouteTemplateMatch::NeedsRewrite
+        );
+        assert_eq!(
+            classify_route_match("/Items/abc.txt", "/Items/{id}.json"),
+            RouteTemplateMatch::NoMatch
+        );
+
+        let patterns = EmbyRoutePatterns::new(vec![
+            "/Users/Me".to_owned(),
+            "/Users/{user_id}".to_owned(),
+            "/Videos/{item_id}/{media_source_id}/stream.{container}".to_owned(),
+        ]);
+
+        // Lowercase `/Users/me` must still normalize to `/Users/Me` rather than short-circuiting
+        // as an exact-case match on `/Users/{user_id}`.
+        let mut me_uri: axum::http::Uri = "/Users/me".parse().expect("uri");
+        normalize_emby_request_path(&mut me_uri, &patterns);
+        assert_eq!(me_uri.to_string(), "/Users/Me");
+
+        // Uppercase `/EMBY` prefix with already-canonical route still normalizes the prefix.
+        let mut prefix_only_uri: axum::http::Uri = "/EMBY/Users/Me?Fields=Id".parse().expect("uri");
+        normalize_emby_request_path(&mut prefix_only_uri, &patterns);
+        assert_eq!(prefix_only_uri.to_string(), "/emby/Users/Me?Fields=Id");
+
+        // Canonical path with mixed-case dynamic segments takes the exact-case fast path untouched.
+        let mut exact_uri: axum::http::Uri = "/emby/Videos/Item-Abc/Src-9/stream.MKV?Static=true"
+            .parse()
+            .expect("uri");
+        let expected = exact_uri.clone();
+        normalize_emby_request_path(&mut exact_uri, &patterns);
+        assert_eq!(exact_uri, expected);
+    }
+
+    #[test]
+    fn web_asset_path_classifier_matches_cache_policy_for_all_paths() {
+        assert_eq!(
+            classify_web_asset_path("/api/v1/items"),
+            WebAssetPathPolicy::Bypass
+        );
+        assert_eq!(
+            classify_web_asset_path("/emby/Items"),
+            WebAssetPathPolicy::Bypass
+        );
+        assert_eq!(
+            classify_web_asset_path("/Users/Me"),
+            WebAssetPathPolicy::Bypass
+        );
+        assert_eq!(
+            classify_web_asset_path("/admin/changelog"),
+            WebAssetPathPolicy::HtmlOnly
+        );
+        assert_eq!(
+            classify_web_asset_path("/assets/App-a1b2c3d4.js"),
+            WebAssetPathPolicy::Asset("public, max-age=31536000, immutable")
+        );
+        assert_eq!(
+            classify_web_asset_path("/assets/lux.js"),
+            WebAssetPathPolicy::Asset("no-cache")
+        );
+        // HTML fallback under `/assets/` still receives `no-store`.
+        assert_eq!(
+            web_asset_cache_control("/assets/missing-a1b2c3d4.js", "text/html; charset=utf-8"),
+            Some("no-store")
+        );
+        assert_eq!(web_asset_cache_control("/logo.svg", "image/svg+xml"), None);
     }
 }
