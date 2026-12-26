@@ -190,15 +190,15 @@
 
 .lux-admin-activity-icon.is-pause { color: var(--lux-status-warning); background: rgba(226,163,75,.13); }
 
-.lux-admin-activity-icon.is-stop { color: #eaa1ae; background: rgba(221,106,126,.13); }
+.lux-admin-activity-icon.is-stop { color: var(--lux-status-danger); background: rgba(221,106,126,.13); }
 
-.lux-admin-activity-icon.is-neutral { color: var(--lux-muted); background: rgba(255,255,255,.08); }
+.lux-admin-activity-icon.is-neutral { color: var(--lux-muted); background: var(--lux-bg-pill); }
 
 .lux-admin-activity-copy { min-width: 0; }
 
 .lux-admin-activity-copy p { display: flex; align-items: baseline; flex-wrap: wrap; gap: 0 7px; margin: 0; color: var(--lux-muted); font-size: .78rem; }
 
-.lux-admin-activity-copy p strong { color: #fff; font-weight: 600; }
+.lux-admin-activity-copy p strong { color: var(--lux-text); font-weight: 600; }
 
 .lux-admin-activity-copy p em { overflow: hidden; max-width: 38ch; color: var(--lux-muted); font-style: normal; text-overflow: ellipsis; white-space: nowrap; }
 
@@ -228,7 +228,7 @@
 
 .lux-admin-scraper-field { display: grid; gap: 7px; color: var(--lux-muted); font-size: .74rem; }
 
-.lux-admin-scraper-field select { min-width: 0; min-height: 42px; padding: 0 var(--lux-control-padding-x); border: 1px solid var(--lux-line-soft); border-radius: 8px; outline: 0; color: #fff; background: rgba(255,255,255,.05); }
+.lux-admin-scraper-field select { min-width: 0; min-height: 42px; padding: 0 var(--lux-control-padding-x); border: 1px solid var(--lux-line-soft); border-radius: 8px; outline: 0; color: var(--lux-text); background: var(--lux-bg-pill); }
 
 .lux-admin-scraper-field select:focus { border-color: rgba(255,255,255,.46); box-shadow: 0 0 0 3px rgba(255,255,255,.06); }
 
@@ -601,9 +601,9 @@ html[data-lux-theme="light"] .lux-admin-job-details { background: rgba(28,28,34,
 
 .lux-admin-library-copy small { margin-top: 6px; color: var(--lux-subtle); font-size: .7rem; }
 
-.lux-admin-library-page .lux-library-dialog input:not([type="checkbox"]):not([type="radio"]), .lux-admin-library-page .lux-library-dialog select { min-height: 40px; padding: 0 var(--lux-control-padding-x); border: 0; border-radius: 10px; outline: 0; color: var(--lux-text); background: var(--lux-bg-pill); font-size: .82rem; transition: background .16s ease, box-shadow .16s ease; }
+.lux-library-dialog input:not([type="checkbox"]):not([type="radio"]), .lux-library-dialog select { min-height: 40px; padding: 0 var(--lux-control-padding-x); border: 0; border-radius: 10px; outline: 0; color: var(--lux-text); background: var(--lux-bg-pill); font-size: .82rem; transition: background .16s ease, box-shadow .16s ease; }
 
-.lux-admin-library-page .lux-library-dialog input:not([type="checkbox"]):not([type="radio"]):focus, .lux-admin-library-page .lux-library-dialog select:focus { background: var(--lux-canvas-card); box-shadow: 0 0 0 2px color-mix(in srgb, var(--lux-accent) 44%, transparent); }
+.lux-library-dialog input:not([type="checkbox"]):not([type="radio"]):focus, .lux-library-dialog select:focus { background: var(--lux-canvas-card); box-shadow: 0 0 0 2px color-mix(in srgb, var(--lux-accent) 44%, transparent); }
 
 .lux-library-settings-form .lux-admin-toggle { display: flex; color: var(--lux-muted); }
 
@@ -621,7 +621,9 @@ html[data-lux-theme="light"] .lux-admin-job-details { background: rgba(28,28,34,
 
 .lux-library-dialog-form .lux-admin-toggle input { min-height: 16px; accent-color: var(--lux-accent); }
 
-.lux-admin-library-page .lux-error-copy { color: var(--lux-status-danger); font-size: .75rem; }
+.lux-admin-library-page .lux-error-copy,
+.lux-library-dialog .lux-error-copy,
+.lux-library-delete-dialog .lux-error-copy { color: var(--lux-status-danger); font-size: .75rem; }
 
 @media (max-width: 1100px) {
   .lux-admin-library-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); }

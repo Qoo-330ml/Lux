@@ -75,7 +75,9 @@ export function initialConfigValues(plugin: AdminPlugin, pairs: Map<string, Plug
         ? stored
         : typeof field.defaultValue === "number"
           ? field.defaultValue
-          : typeof field.minimum === "number" ? field.minimum : 0;
+          : field.required
+            ? (typeof field.minimum === "number" ? field.minimum : 0)
+            : "";
     } else if (field.type === "select") {
       if (field.multiple) {
         values[field.key] = Array.isArray(stored)
@@ -140,7 +142,8 @@ export function buildPluginConfigPayload(fields: AdminPluginConfigField[], pairs
     if (field.type === "toggle") {
       payload[field.key] = value === true;
     } else if (field.type === "number") {
-      payload[field.key] = typeof value === "number" && Number.isFinite(value) ? value : 0;
+      if (typeof value === "number" && Number.isFinite(value)) payload[field.key] = value;
+      else if (field.required) payload[field.key] = 0;
     } else if (field.type === "select") {
       if (field.multiple) {
         payload[field.key] = Array.isArray(value) ? value.filter((item): item is string => typeof item === "string") : [];

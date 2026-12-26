@@ -1,5 +1,6 @@
 import { CheckCircle2, Download, PackageOpen, RefreshCw, Settings2, ShieldAlert, Terminal, Trash2, X } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import type { AdminPlugin } from "../../../lib/api/types";
 import { LuxButton, LuxIconButton } from "../../../components/ui";
 import { EmbyMigrationPluginConfig } from "../EmbyMigrationPluginConfig";
@@ -16,50 +17,82 @@ export function PluginCard({ plugin, installing, installedManagement, toggling, 
   uninstalling: boolean;
   updating: boolean;
   onInstall: () => void;
-  onToggleEnabled: (enabled: boolean, approveHostApi?: string[]) => void;
+  onToggleEnabled: (enabled: boolean, approveHostApi?: string[]) => Promise<unknown> | void;
   onUninstall: () => void;
   onUpdate: () => void;
 }) {
   const [open, setOpen] = useState(false);
   const [uninstallDialogOpen, setUninstallDialogOpen] = useState(false);
   const [permissionDialogOpen, setPermissionDialogOpen] = useState(false);
+  const [permissionError, setPermissionError] = useState<string | null>(null);
   const [diagnosticsOpen, setDiagnosticsOpen] = useState(false);
   const closeRef = useRef<HTMLButtonElement>(null);
   const uninstallCancelRef = useRef<HTMLButtonElement>(null);
+  const configTriggerRef = useRef<HTMLButtonElement>(null);
+  const uninstallTriggerRef = useRef<HTMLButtonElement>(null);
+  const diagnosticsTriggerRef = useRef<HTMLButtonElement>(null);
+  const enableSwitchRef = useRef<HTMLButtonElement>(null);
   const isEmbyMigration = plugin.capabilities?.includes("migration.emby") === true;
-  const canConfigure = plugin.installed && plugin.configurable && plugin.configFields.length > 0;
+  const isNotification = plugin.category.trim().toUpperCase() === "NOTIFICATION" || plugin.capabilities?.includes("notification.send") === true;
+  const canConfigure = plugin.installed && plugin.configurable && !isNotification && plugin.configFields.length > 0;
   const toggleBlockedByProvider = plugin.unavailableReason === "OTHER_IP_LOCATION_PLUGIN_INSTALLED";
   const declaredHostApi = plugin.permissions?.hostApi ?? [];
   const needsApproval = Boolean(plugin.requiresPermissionApproval && declaredHostApi.length > 0);
-  const closeDialog = useCallback(() => setOpen(false), []);
-  const closePermissionDialog = useCallback(() => setPermissionDialogOpen(false), []);
-  const closeDiagnosticsDialog = useCallback(() => setDiagnosticsOpen(false), []);
+  const closeDialog = useCallback(() => {
+    setOpen(false);
+    configTriggerRef.current?.focus();
+  }, []);
+  const closeUninstallDialog = useCallback(() => {
+    setUninstallDialogOpen(false);
+    uninstallTriggerRef.current?.focus();
+  }, []);
+  const closePermissionDialog = useCallback(() => {
+    setPermissionError(null);
+    setPermissionDialogOpen(false);
+    enableSwitchRef.current?.focus();
+  }, []);
+  const closeDiagnosticsDialog = useCallback(() => {
+    setDiagnosticsOpen(false);
+    diagnosticsTriggerRef.current?.focus();
+  }, []);
 
   useEffect(() => {
     if (!open) return;
+    const previousOverflow = document.body.style.overflow;
+    document.body.style.overflow = "hidden";
     closeRef.current?.focus();
     const closeOnEscape = (event: KeyboardEvent) => {
-      if (event.key === "Escape") {
+      if (event.key === "Escape" && !event.defaultPrevented) {
         event.preventDefault();
         closeDialog();
       }
     };
     document.addEventListener("keydown", closeOnEscape);
-    return () => document.removeEventListener("keydown", closeOnEscape);
+    return () => {
+      document.body.style.overflow = previousOverflow;
+      document.removeEventListener("keydown", closeOnEscape);
+    };
   }, [closeDialog, open]);
 
   useEffect(() => {
     if (!uninstallDialogOpen) return;
+    const previousOverflow = document.body.style.overflow;
+    document.body.style.overflow = "hidden";
     uninstallCancelRef.current?.focus();
     const closeOnEscape = (event: KeyboardEvent) => {
-      if (event.key === "Escape") {
+      if (event.key === "Escape" && !event.defaultPrevented) {
         event.preventDefault();
-        setUninstallDialogOpen(false);
+        closeUninstallDialog();
       }
     };
     document.addEventListener("keydown", closeOnEscape);
-    return () => document.removeEventListener("keydown", closeOnEscape);
-  }, [uninstallDialogOpen]);
+    return () => {
+      document.body.style.overflow = previousOverflow;
+      document.removeEventListener("keydown", closeOnEscape);
+    };
+  }, [closeUninstallDialog, uninstallDialogOpen]);
+
+  const portalTarget = typeof document !== "undefined" ? document.body : null;
 
   return (
     <article className="lux-admin-plugin-card">
@@ -81,6 +114,7 @@ export function PluginCard({ plugin, installing, installedManagement, toggling, 
           <>
             {plugin.updateAvailable ? <LuxButton tone="secondary" className="lux-admin-plugin-update-button" type="button" aria-label={`更新插件 ${plugin.name}`} disabled={updating || uninstalling} onClick={onUpdate}><RefreshCw size={14} /> {updating ? "更新中…" : "更新插件"}</LuxButton> : null}
             <button
+              ref={enableSwitchRef}
               className={`lux-admin-plugin-enable-switch${plugin.enabled ? " is-enabled" : ""}`}
               type="button"
               role="switch"
@@ -89,26 +123,27 @@ export function PluginCard({ plugin, installing, installedManagement, toggling, 
               disabled={toggling || uninstalling || toggleBlockedByProvider}
               onClick={() => {
                 if (!plugin.enabled && needsApproval) {
+                  setPermissionError(null);
                   setPermissionDialogOpen(true);
                 } else {
-                  onToggleEnabled(!plugin.enabled);
+                  void onToggleEnabled(!plugin.enabled);
                 }
               }}
             >
               <span className="lux-admin-plugin-enable-switch-track" aria-hidden="true"><span /></span>
               <span>{plugin.enabled ? "已启用" : "已禁用"}</span>
             </button>
-            <button className="lux-admin-plugin-config-button" type="button" aria-label={`查看 ${plugin.name} 日志`} onClick={() => setDiagnosticsOpen(true)}><Terminal size={14} /> 日志</button>
-            <button className="lux-admin-plugin-uninstall-button" type="button" aria-label={`卸载 ${plugin.name}`} disabled={uninstalling} onClick={() => setUninstallDialogOpen(true)}><Trash2 size={14} /> 卸载</button>
+            <button ref={diagnosticsTriggerRef} className="lux-admin-plugin-config-button" type="button" aria-label={`查看 ${plugin.name} 日志`} onClick={() => setDiagnosticsOpen(true)}><Terminal size={14} /> 日志</button>
+            <button ref={uninstallTriggerRef} className="lux-admin-plugin-uninstall-button" type="button" aria-label={`卸载 ${plugin.name}`} disabled={uninstalling} onClick={() => setUninstallDialogOpen(true)}><Trash2 size={14} /> 卸载</button>
           </>
         ) : plugin.installed ? (
           <>{plugin.updateAvailable ? <LuxButton tone="secondary" className="lux-admin-plugin-update-button" type="button" aria-label={`更新插件 ${plugin.name}`} disabled={updating} onClick={onUpdate}><RefreshCw size={14} /> {updating ? "更新中…" : "更新插件"}</LuxButton> : <span className="lux-admin-plugin-install-status is-installed" role="status" aria-label="插件状态：已安装"><CheckCircle2 size={15} /> 已安装</span>}</>
         ) : (
           <button className="lux-admin-plugin-install-status is-install" type="button" aria-label={`安装 ${plugin.name}`} disabled={installing} onClick={onInstall}><Download size={15} /> {installing ? "安装中…" : "安装"}</button>
         )}
-        {canConfigure ? <button className="lux-admin-plugin-config-button" type="button" aria-label={`配置 ${plugin.name}`} onClick={() => setOpen(true)}><Settings2 size={15} /> 配置</button> : null}
+        {canConfigure ? <button ref={configTriggerRef} className="lux-admin-plugin-config-button" type="button" aria-label={`配置 ${plugin.name}`} onClick={() => setOpen(true)}><Settings2 size={15} /> 配置</button> : null}
       </div>
-      {open && canConfigure ? (
+      {open && canConfigure && portalTarget ? createPortal(
         <div className="lux-admin-plugin-dialog-backdrop" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) closeDialog(); }}>
           <section className={`lux-admin-plugin-dialog${isEmbyMigration ? " lux-admin-plugin-migration-dialog" : ""}`} role="dialog" aria-modal="true" aria-labelledby={`plugin-config-title-${plugin.id}`}>
             <div className="lux-admin-plugin-dialog-heading">
@@ -117,37 +152,50 @@ export function PluginCard({ plugin, installing, installedManagement, toggling, 
             </div>
             {isEmbyMigration ? <EmbyMigrationPluginConfig plugin={plugin} /> : <PluginConfigForm key={plugin.id} plugin={plugin} onClose={closeDialog} />}
           </section>
-        </div>
+        </div>,
+        portalTarget,
       ) : null}
-      {uninstallDialogOpen ? (
-        <div className="lux-admin-plugin-dialog-backdrop" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) setUninstallDialogOpen(false); }}>
+      {uninstallDialogOpen && portalTarget ? createPortal(
+        <div className="lux-admin-plugin-dialog-backdrop" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) closeUninstallDialog(); }}>
           <section className="lux-admin-plugin-dialog lux-admin-plugin-uninstall-dialog" role="alertdialog" aria-modal="true" aria-labelledby={`plugin-uninstall-title-${plugin.id}`}>
             <div className="lux-admin-plugin-dialog-heading">
               <div><h2 id={`plugin-uninstall-title-${plugin.id}`}>卸载插件</h2><p className="lux-admin-plugin-dialog-copy">确定要卸载 {plugin.name}吗？这会停止插件并移除已安装的插件包。</p></div>
             </div>
             <div className="lux-admin-plugin-dialog-actions">
-              <LuxButton tone="secondary" ref={uninstallCancelRef} type="button" onClick={() => setUninstallDialogOpen(false)}>取消</LuxButton>
-              <LuxButton tone="primary" className="lux-admin-plugin-uninstall-confirm" type="button" aria-label={`确认卸载 ${plugin.name}`} disabled={uninstalling} onClick={() => { setUninstallDialogOpen(false); onUninstall(); }}>{uninstalling ? "卸载中…" : "确认卸载"}</LuxButton>
+              <LuxButton tone="secondary" ref={uninstallCancelRef} type="button" onClick={closeUninstallDialog}>取消</LuxButton>
+              <LuxButton tone="danger" className="lux-admin-plugin-uninstall-confirm" type="button" aria-label={`确认卸载 ${plugin.name}`} disabled={uninstalling} onClick={() => { setUninstallDialogOpen(false); onUninstall(); }}>{uninstalling ? "卸载中…" : "确认卸载"}</LuxButton>
             </div>
           </section>
-        </div>
+        </div>,
+        portalTarget,
       ) : null}
-      {permissionDialogOpen ? (
+      {permissionDialogOpen && portalTarget ? createPortal(
         <PluginPermissionApprovalDialog
           plugin={plugin}
           submitting={toggling}
+          error={permissionError}
           onCancel={closePermissionDialog}
           onApprove={(approvedHostApi) => {
-            setPermissionDialogOpen(false);
-            onToggleEnabled(true, approvedHostApi);
+            setPermissionError(null);
+            const result = onToggleEnabled(true, approvedHostApi);
+            if (result && typeof (result as Promise<unknown>).then === "function") {
+              void (result as Promise<unknown>).then(
+                () => setPermissionDialogOpen(false),
+                (error: unknown) => setPermissionError(error instanceof Error ? error.message : "启用插件失败"),
+              );
+            } else {
+              setPermissionDialogOpen(false);
+            }
           }}
-        />
+        />,
+        portalTarget,
       ) : null}
-      {diagnosticsOpen && plugin.installed ? (
+      {diagnosticsOpen && plugin.installed && portalTarget ? createPortal(
         <PluginDiagnosticsDialog
           plugin={plugin}
           onClose={closeDiagnosticsDialog}
-        />
+        />,
+        portalTarget,
       ) : null}
     </article>
   );

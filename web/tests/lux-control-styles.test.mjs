@@ -31,7 +31,7 @@ test("text field rules do not reshape checkbox controls", async () => {
   assert.doesNotMatch(notificationsCss, /\.lux-notification-form input,\s*\.lux-notification-form select/);
   assert.doesNotMatch(pluginCss, /\.lux-admin-plugin-dialog-form input\s*\{/);
   assert.match(css, /\.lux-admin-form input:not\(\[type="checkbox"\]\):not\(\[type="radio"\]\)/);
-  assert.match(css, /\.lux-admin-library-page \.lux-library-dialog input:not\(\[type="checkbox"\]\):not\(\[type="radio"\]\)/);
+  assert.match(css, /\.lux-library-dialog input:not\(\[type="checkbox"\]\):not\(\[type="radio"\]\)/);
 });
 
 test("checked checkbox keeps its rotated checkmark", () => {

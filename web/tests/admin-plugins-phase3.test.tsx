@@ -92,7 +92,8 @@ describe("PluginCard Phase 3 permission approval & diagnostics UI", () => {
     // Must not enable immediately without explicit approval
     expect(onToggleEnabled).not.toHaveBeenCalled();
 
-    const dialog = container.querySelector('[role="alertdialog"]');
+    expect(container.querySelector('[role="alertdialog"]')).toBeNull();
+    const dialog = document.querySelector('[role="alertdialog"]');
     expect(dialog).not.toBeNull();
     expect(dialog?.textContent).toContain("playback.write");
     expect(dialog?.textContent).toContain("api.trakt.tv");
@@ -165,7 +166,8 @@ describe("PluginCard Phase 3 permission approval & diagnostics UI", () => {
       await new Promise((resolve) => setTimeout(resolve, 20));
     });
 
-    const dialog = container.querySelector('[role="dialog"]');
+    expect(container.querySelector('[role="dialog"]')).toBeNull();
+    const dialog = document.querySelector('[role="dialog"]');
     expect(dialog).not.toBeNull();
     expect(dialog?.textContent).toContain("synced 12 items");
     expect(dialog?.textContent).toContain("进程运行中");

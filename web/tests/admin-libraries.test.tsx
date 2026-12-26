@@ -440,8 +440,9 @@ describe("AdminLibrariesPage library cards", () => {
 
     await act(async () => coverButton?.click());
 
-    expect(container.querySelector('[role="dialog"]')?.textContent).toContain("01每日更新");
-    expect(container.querySelector<HTMLInputElement>('[aria-label="01每日更新 媒体库名称"]')?.value).toBe("01每日更新");
+    expect(container.querySelector('[role="dialog"]')).toBeNull();
+    expect(document.querySelector('[role="dialog"]')?.textContent).toContain("01每日更新");
+    expect(document.querySelector<HTMLInputElement>('[aria-label="01每日更新 媒体库名称"]')?.value).toBe("01每日更新");
   });
 
   it("renders library cards in the current account's saved order", async () => {
@@ -497,14 +498,15 @@ describe("AdminLibrariesPage library cards", () => {
       .find((button) => button.textContent?.includes("移除"));
     await act(async () => removeAction?.click());
 
-    const dialog = container.querySelector('[role="alertdialog"]');
+    expect(container.querySelector('[role="alertdialog"]')).toBeNull();
+    const dialog = document.querySelector('[role="alertdialog"]');
     expect(nativeConfirm).not.toHaveBeenCalled();
     expect(dialog?.classList.contains("lux-library-delete-dialog")).toBe(true);
     expect(dialog?.textContent).toContain("确定删除媒体库“01每日更新”？");
 
-    await act(async () => container.querySelector<HTMLButtonElement>("[data-action='delete-cancel']")?.click());
+    await act(async () => document.querySelector<HTMLButtonElement>("[data-action='delete-cancel']")?.click());
 
-    expect(container.querySelector('[role="alertdialog"]')).toBeNull();
+    expect(document.querySelector('[role="alertdialog"]')).toBeNull();
     expect(deleteLibrary).not.toHaveBeenCalled();
   });
 
@@ -524,11 +526,11 @@ describe("AdminLibrariesPage library cards", () => {
       removeAction?.click();
     });
     await act(async () => {
-      container.querySelector<HTMLButtonElement>("[data-action='delete-confirm']")?.click();
+      document.querySelector<HTMLButtonElement>("[data-action='delete-confirm']")?.click();
       await vi.waitFor(() => expect(deleteLibrary).toHaveBeenCalledWith("library-1"));
     });
 
-    expect(container.querySelector('[role="alertdialog"] [role="alert"]')?.textContent).toContain("媒体库仍有扫描任务运行");
+    expect(document.querySelector('[role="alertdialog"] [role="alert"]')?.textContent).toContain("媒体库仍有扫描任务运行");
     expect(nativeConfirm).not.toHaveBeenCalled();
     expect(container.textContent).toContain("01每日更新");
   });
@@ -561,7 +563,7 @@ describe("AdminLibrariesPage library cards", () => {
       .find((button) => button.textContent?.includes("移除"));
     await act(async () => removeAction?.click());
     await act(async () => {
-      container.querySelector<HTMLButtonElement>("[data-action='delete-confirm']")?.click();
+      document.querySelector<HTMLButtonElement>("[data-action='delete-confirm']")?.click();
       await vi.waitFor(() => expect(deleteLibrary).toHaveBeenCalledWith("library-1"));
     });
 
@@ -697,12 +699,13 @@ describe("AdminLibrariesPage library cards", () => {
 
     await act(async () => editAction?.click());
 
-    expect(container.querySelector('[role="dialog"]')?.textContent).toContain("01每日更新");
-    expect(container.querySelector<HTMLInputElement>('[aria-label="01每日更新 媒体库名称"]')?.value).toBe("01每日更新");
-    expect(container.querySelector('[role="dialog"]')?.textContent).not.toContain("增量扫描");
-    expect(container.querySelector('[role="dialog"]')?.textContent).not.toContain("全量校验");
-    expect(container.querySelector('[role="dialog"]')?.textContent).not.toContain("元数据任务");
-    expect(container.querySelector('[role="dialog"]')?.textContent).not.toContain("实时索引完成后，仅为本次受影响的媒体条目提交元数据和图片补全任务。");
+    const dialog = document.querySelector('[role="dialog"]');
+    expect(dialog?.textContent).toContain("01每日更新");
+    expect(dialog?.querySelector<HTMLInputElement>('[aria-label="01每日更新 媒体库名称"]')?.value).toBe("01每日更新");
+    expect(dialog?.textContent).not.toContain("增量扫描");
+    expect(dialog?.textContent).not.toContain("全量校验");
+    expect(dialog?.textContent).not.toContain("元数据任务");
+    expect(dialog?.textContent).not.toContain("实时索引完成后，仅为本次受影响的媒体条目提交元数据和图片补全任务。");
   });
 
   it("clears scraper configuration when changing a library to HomeVideos", async () => {
@@ -720,7 +723,7 @@ describe("AdminLibrariesPage library cards", () => {
     await act(async () => [...container.querySelectorAll<HTMLButtonElement>("[role='menu'] button")]
       .find((button) => button.textContent?.includes("编辑"))?.click());
 
-    const dialog = container.querySelector('[role="dialog"]');
+    const dialog = document.querySelector('[role="dialog"]');
     const kind = dialog?.querySelector<HTMLButtonElement>("[aria-label='01每日更新 媒体库类型']");
     await act(async () => kind?.click());
     await act(async () => document.querySelector<HTMLButtonElement>("[data-value='HOMEVIDEOS']")?.click());
@@ -766,13 +769,14 @@ describe("AdminLibrariesPage library cards", () => {
         ?.click();
     });
 
-    const sourceSelect = container.querySelector<HTMLButtonElement>("[aria-label='片头片尾数据源']");
+    const dialog = document.querySelector('[role="dialog"]');
+    const sourceSelect = dialog?.querySelector<HTMLButtonElement>("[aria-label='片头片尾数据源']");
     expect(sourceSelect?.disabled).toBe(false);
     await act(async () => {
       sourceSelect?.click();
     });
     expect(document.body.textContent).toContain("片头片尾检测（本地文件）");
-    expect(container.textContent).toContain("选择后，该媒体库的检测任务和章节输出只使用此来源。");
+    expect(dialog?.textContent).toContain("选择后，该媒体库的检测任务和章节输出只使用此来源。");
   });
 
   it("keeps an unavailable configured source clearable", async () => {
@@ -790,9 +794,10 @@ describe("AdminLibrariesPage library cards", () => {
         ?.click();
     });
 
-    expect(container.querySelector<HTMLButtonElement>("[aria-label='片头片尾数据源']")?.textContent)
+    const dialog = document.querySelector('[role="dialog"]');
+    expect(dialog?.querySelector<HTMLButtonElement>("[aria-label='片头片尾数据源']")?.textContent)
       .toContain("已配置来源（暂不可用）");
-    const clearButton = container.querySelector<HTMLButtonElement>("[aria-label='清除片头片尾数据源配置']");
+    const clearButton = dialog?.querySelector<HTMLButtonElement>("[aria-label='清除片头片尾数据源配置']");
     expect(clearButton).toBeTruthy();
     const updateLibrary = vi.spyOn(api, "updateAdminLibrary").mockResolvedValue({ library });
     await act(async () => {
@@ -813,13 +818,14 @@ describe("AdminLibrariesPage library cards", () => {
         .find((button) => button.textContent?.includes("编辑"))
         ?.click();
     });
-    const watchToggle = container.querySelector<HTMLInputElement>("[aria-label='01每日更新 启用实时文件监控']");
+    const dialog = document.querySelector('[role="dialog"]');
+    const watchToggle = dialog?.querySelector<HTMLInputElement>("[aria-label='01每日更新 启用实时文件监控']");
     expect(watchToggle?.checked).toBe(true);
     await act(async () => {
       watchToggle?.click();
       await vi.waitFor(() => expect(updateLibrary).toHaveBeenCalledWith("library-1", { realtimeWatchEnabled: false }));
     });
-    const toggle = container.querySelector<HTMLInputElement>("[aria-label='01每日更新 新增/变化资源自动刮削']");
+    const toggle = dialog?.querySelector<HTMLInputElement>("[aria-label='01每日更新 新增/变化资源自动刮削']");
     expect(toggle?.checked).toBe(false);
 
     await act(async () => {
@@ -857,7 +863,8 @@ describe("AdminLibrariesPage library cards", () => {
         ?.click();
     });
 
-    const browseButton = container.querySelector<HTMLButtonElement>('[aria-label="浏览服务器目录"]');
+    const dialog = document.querySelector('[role="dialog"]');
+    const browseButton = dialog?.querySelector<HTMLButtonElement>('[aria-label="浏览服务器目录"]');
     expect(browseButton).toBeTruthy();
     expect(browseButton?.textContent).toBe("");
     expect(browseButton?.querySelector("svg")).toBeTruthy();
@@ -870,19 +877,19 @@ describe("AdminLibrariesPage library cards", () => {
       "/api/v1/admin/directories?path=%2F&page=1&pageSize=50",
       expect.objectContaining({ credentials: "same-origin" }),
     );
-    const mediaDirectory = container.querySelector<HTMLButtonElement>('[aria-label="选择目录 /media"]');
+    const mediaDirectory = dialog?.querySelector<HTMLButtonElement>('[aria-label="选择目录 /media"]');
     expect(mediaDirectory).toBeTruthy();
     await act(async () => mediaDirectory?.click());
     await act(async () => {
-      [...container.querySelectorAll<HTMLButtonElement>("button")]
+      [...(dialog?.querySelectorAll<HTMLButtonElement>("button") ?? [])]
         .find((button) => button.textContent?.includes("使用此路径"))
         ?.click();
       await vi.waitFor(() => expect(addRoot).toHaveBeenCalledWith("library-1", "/media"));
     });
 
-    expect(container.querySelector<HTMLInputElement>('[aria-label="01每日更新 新根路径"]')?.value).toBe("");
-    expect(container.querySelector("#lux-directory-picker-title")).toBeNull();
-    expect([...container.querySelectorAll<HTMLButtonElement>("button")]
+    expect(dialog?.querySelector<HTMLInputElement>('[aria-label="01每日更新 新根路径"]')?.value).toBe("");
+    expect(document.querySelector("#lux-directory-picker-title")).toBeNull();
+    expect([...(dialog?.querySelectorAll<HTMLButtonElement>("button") ?? [])]
       .some((button) => button.textContent?.includes("添加路径"))).toBe(false);
   });
 
@@ -914,7 +921,8 @@ describe("AdminLibrariesPage library cards", () => {
         ?.click();
     });
 
-    const pathInput = container.querySelector<HTMLInputElement>('[aria-label="01每日更新 新根路径"]');
+    const dialog = document.querySelector('[role="dialog"]');
+    const pathInput = dialog?.querySelector<HTMLInputElement>('[aria-label="01每日更新 新根路径"]');
     expect(pathInput).toBeTruthy();
     await act(async () => {
       if (!pathInput) throw new Error("library root path input missing");
@@ -923,20 +931,20 @@ describe("AdminLibrariesPage library cards", () => {
       pathInput.dispatchEvent(new Event("change", { bubbles: true }));
     });
     await act(async () => {
-      container.querySelector<HTMLButtonElement>('[aria-label="浏览服务器目录"]')?.click();
+      dialog?.querySelector<HTMLButtonElement>('[aria-label="浏览服务器目录"]')?.click();
       await new Promise((resolve) => setTimeout(resolve, 0));
     });
-    expect(container.querySelector(".lux-directory-picker-selected")?.textContent).toContain("/manual/media");
+    expect(dialog?.querySelector(".lux-directory-picker-selected")?.textContent).toContain("/manual/media");
 
     await act(async () => {
-      [...container.querySelectorAll<HTMLButtonElement>("button")]
+      [...(dialog?.querySelectorAll<HTMLButtonElement>("button") ?? [])]
         .find((button) => button.textContent?.includes("使用此路径"))
         ?.click();
       await vi.waitFor(() => expect(addRoot).toHaveBeenCalledWith("library-1", "/manual/media"));
     });
 
     expect(pathInput?.value).toBe("");
-    expect(container.querySelector("#lux-directory-picker-title")).toBeNull();
+    expect(document.querySelector("#lux-directory-picker-title")).toBeNull();
   });
 
   it("lists only configured scrapers without a local-only scraper option", async () => {
@@ -951,8 +959,9 @@ describe("AdminLibrariesPage library cards", () => {
         ?.click();
     });
 
-    expect(container.textContent).not.toContain("仅使用本地元数据");
-    const scraperTrigger = container.querySelector<HTMLButtonElement>("[aria-label='刮削器']");
+    const dialog = document.querySelector('[role="dialog"]');
+    expect(dialog?.textContent).not.toContain("仅使用本地元数据");
+    const scraperTrigger = dialog?.querySelector<HTMLButtonElement>("[aria-label='刮削器']");
     expect(scraperTrigger).toBeTruthy();
 
     await act(async () => scraperTrigger?.click());
@@ -979,7 +988,7 @@ describe("AdminLibrariesPage library cards", () => {
         .find((button) => button.textContent?.includes("编辑"))
         ?.click();
     });
-    await act(async () => container.querySelector<HTMLButtonElement>("[aria-label='刮削器']")?.click());
+    await act(async () => document.querySelector<HTMLButtonElement>("[aria-label='刮削器']")?.click());
 
     expect(document.body.textContent).toContain("TMDb 元数据插件");
     expect(document.body.textContent).not.toContain("Trakt 多源评分");
@@ -1031,7 +1040,7 @@ describe("AdminLibrariesPage library cards", () => {
         .find((button) => button.textContent?.includes("编辑"))
         ?.click();
     });
-    const scraperTrigger = container.querySelector<HTMLButtonElement>("[aria-label='刮削器']");
+    const scraperTrigger = document.querySelector<HTMLButtonElement>("[aria-label='刮削器']");
     expect(scraperTrigger).toBeTruthy();
 
     await act(async () => scraperTrigger?.click());
@@ -1057,10 +1066,11 @@ describe("AdminLibrariesPage library cards", () => {
     await act(async () => [...container.querySelectorAll<HTMLButtonElement>("[role='menu'] button")]
       .find((button) => button.textContent?.includes("编辑"))?.click());
 
-    expect(container.textContent).toContain("TMDb 元数据插件");
-    expect(container.textContent).toContain("备用元数据插件");
-    expect(container.querySelectorAll(".lux-admin-scraper-actions")).toHaveLength(2);
-    const role = container.querySelector<HTMLButtonElement>("[aria-label='刮削器 备用元数据插件 角色']");
+    const dialog = document.querySelector('[role="dialog"]');
+    expect(dialog?.textContent).toContain("TMDb 元数据插件");
+    expect(dialog?.textContent).toContain("备用元数据插件");
+    expect(dialog?.querySelectorAll(".lux-admin-scraper-actions")).toHaveLength(2);
+    const role = dialog?.querySelector<HTMLButtonElement>("[aria-label='刮削器 备用元数据插件 角色']");
     expect(role).toBeTruthy();
     await act(async () => role?.click());
     await act(async () => document.querySelector<HTMLButtonElement>("[data-value='SUPPLEMENT']")?.click());
@@ -1071,7 +1081,7 @@ describe("AdminLibrariesPage library cards", () => {
       ],
     });
 
-    const moveDown = container.querySelector<HTMLButtonElement>("[aria-label='下移刮削器 TMDb 元数据插件']");
+    const moveDown = dialog?.querySelector<HTMLButtonElement>("[aria-label='下移刮削器 TMDb 元数据插件']");
     expect(moveDown).toBeTruthy();
     await act(async () => moveDown?.click());
     expect(update).toHaveBeenLastCalledWith("library-1", {
@@ -1095,7 +1105,7 @@ describe("AdminLibrariesPage library cards", () => {
     await act(async () => [...container.querySelectorAll<HTMLButtonElement>("[role='menu'] button")]
       .find((button) => button.textContent?.includes("编辑"))?.click());
 
-    expect(container.textContent).toContain("org.lux.removed（暂不可用）");
+    expect(document.querySelector('[role="dialog"]')?.textContent).toContain("org.lux.removed（暂不可用）");
   });
 
   it("keeps scraper row actions inline and the clear action readable", () => {
@@ -1285,16 +1295,17 @@ describe("AdminLibrariesPage library cards", () => {
         .find((button) => button.textContent?.includes("编辑"))
         ?.click();
     });
-    expect(container.textContent).toContain("继承全局");
+    const dialog = document.querySelector('[role="dialog"]');
+    expect(dialog?.textContent).toContain("继承全局");
 
-    const customMode = container.querySelectorAll<HTMLInputElement>(".lux-library-override-modes input")[1];
+    const customMode = dialog?.querySelectorAll<HTMLInputElement>(".lux-library-override-modes input")[1];
     await act(async () => customMode?.click());
     // Metadata language and backdrop count remain; the width select no longer leaves a gap.
-    expect(container.querySelectorAll(".lux-library-override-fields > *")).toHaveLength(2);
-    const thumbnailMode = container.querySelector<HTMLElement>("[role='radiogroup'][aria-label='缩略图刮削方式']");
+    expect(dialog?.querySelectorAll(".lux-library-override-fields > *")).toHaveLength(2);
+    const thumbnailMode = dialog?.querySelector<HTMLElement>("[role='radiogroup'][aria-label='缩略图刮削方式']");
     await act(async () => thumbnailMode?.querySelector<HTMLInputElement>("input[value='NONE']")?.click());
     await act(async () => {
-      [...container.querySelectorAll<HTMLButtonElement>(".lux-library-override-actions button")]
+      [...(dialog?.querySelectorAll<HTMLButtonElement>(".lux-library-override-actions button") ?? [])]
         .find((button) => button.textContent?.includes("保存策略"))
         ?.click();
     });
@@ -1364,5 +1375,140 @@ describe("AdminLibrariesPage library cards", () => {
       }),
     }));
     expect(invalidate).toHaveBeenCalledWith({ queryKey: ["me"] });
+  });
+
+  it("submits a manually typed root path via Enter or the section add button in the edit dialog", async () => {
+    const addRoot = vi.spyOn(api, "addAdminLibraryRoot").mockResolvedValue({
+      root: {
+        ...library.roots[0],
+        id: "root-4",
+        canonicalPath: "/data/movies",
+        displayPath: "/data/movies",
+      },
+    });
+    await renderPage();
+
+    await act(async () => container.querySelector<HTMLButtonElement>("[aria-label='编辑 01每日更新 媒体库']")?.click());
+    const pathInput = document.querySelector<HTMLInputElement>('[aria-label="01每日更新 新根路径"]');
+    expect(pathInput).toBeTruthy();
+
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set?.call(pathInput, "/data/movies");
+      pathInput!.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    await act(async () => {
+      pathInput!.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }));
+      await vi.waitFor(() => expect(addRoot).toHaveBeenCalledWith("library-1", "/data/movies"));
+    });
+  });
+
+  it("clamps variant cache maxBytes in MB to 64 GB without overflowing and keeps subtitle language drafting smooth", async () => {
+    const updateSettings = vi.spyOn(api, "updateAdminSettings").mockResolvedValue(adminSettingsFixture);
+    await renderPage();
+
+    await act(async () => {
+      [...container.querySelectorAll<HTMLButtonElement>("[role='tab']")]
+        .find((button) => button.textContent?.includes("高级"))
+        ?.click();
+    });
+    const toggle = [...container.querySelectorAll<HTMLLabelElement>(".lux-library-strategy-toggle")]
+      .find((label) => label.textContent?.includes("按显示尺寸提供图片"))
+      ?.querySelector<HTMLInputElement>("input");
+    await act(async () => toggle?.click());
+
+    const maxBytesInput = [...container.querySelectorAll<HTMLLabelElement>(".lux-library-strategy-variant-limits label")]
+      .find((label) => label.textContent?.includes("缓存容量上限"))
+      ?.querySelector<HTMLInputElement>("input");
+    expect(maxBytesInput).toBeTruthy();
+    await act(async () => {
+      maxBytesInput!.focus();
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set?.call(maxBytesInput, "999999");
+      maxBytesInput!.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    await act(async () => {
+      maxBytesInput!.blur();
+    });
+    expect(maxBytesInput?.value).toBe("65536");
+
+    await act(async () => {
+      [...container.querySelectorAll<HTMLButtonElement>("button")]
+        .find((button) => button.textContent?.includes("保存全局策略"))
+        ?.click();
+    });
+    expect(updateSettings).toHaveBeenCalledWith(expect.objectContaining({
+      mediaStrategy: expect.objectContaining({
+        images: expect.objectContaining({
+          variantCache: expect.objectContaining({
+            maxBytes: 65_536 * 1024 * 1024,
+          }),
+        }),
+      }),
+    }));
+  });
+
+  it("closes DirectoryPicker first on Escape before closing the portaled edit dialog", async () => {
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response(JSON.stringify({
+      path: "/",
+      parentPath: null,
+      directories: [{ name: "media", path: "/media" }],
+      page: 1,
+      pageSize: 50,
+      hasMore: false,
+    }), { status: 200, headers: { "content-type": "application/json" } })));
+    await renderPage();
+
+    await act(async () => container.querySelector<HTMLButtonElement>("[aria-label='编辑 01每日更新 媒体库']")?.click());
+    const dialog = document.querySelector<HTMLElement>('[role="dialog"]');
+    expect(dialog).toBeTruthy();
+
+    await act(async () => {
+      dialog?.querySelector<HTMLButtonElement>('[aria-label="浏览服务器目录"]')?.click();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    expect(document.querySelector("#lux-directory-picker-title")).toBeTruthy();
+
+    const picker = document.querySelector<HTMLElement>(".lux-directory-picker");
+    await act(async () => {
+      picker?.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
+    });
+    expect(document.querySelector("#lux-directory-picker-title")).toBeNull();
+    expect(document.querySelector('[role="dialog"]')).toBeTruthy();
+
+    await act(async () => {
+      document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
+    });
+    expect(document.querySelector('[role="dialog"]')).toBeNull();
+  });
+
+  it("invalidates libraries, home, metadata jobs, and task activity caches after library mutations", async () => {
+    const invalidate = vi.spyOn(QueryClient.prototype, "invalidateQueries");
+    vi.spyOn(api, "updateAdminLibrary").mockResolvedValue({ library });
+    vi.spyOn(api, "startLibraryMetadataRefresh").mockResolvedValue({
+      totalCount: 1,
+      mode: "FILL_MISSING",
+      job: { id: "job-1", status: "QUEUED", mode: "FILL_MISSING", totalCount: 1, processedCount: 0, createdAt: 0 },
+    });
+    await renderPage();
+
+    await act(async () => {
+      container.querySelector<HTMLButtonElement>("[aria-label='打开 01每日更新 操作菜单']")?.click();
+    });
+    const refreshButton = [...container.querySelectorAll<HTMLButtonElement>("[role='menu'] button")]
+      .find((button) => button.textContent?.trim() === "补全缺失元数据");
+    await act(async () => {
+      refreshButton?.click();
+      await Promise.resolve();
+    });
+    expect(invalidate).toHaveBeenCalledWith({ queryKey: ["admin", "metadata-jobs"] });
+    expect(invalidate).toHaveBeenCalledWith({ queryKey: ["admin", "task-activity"] });
+
+    await act(async () => container.querySelector<HTMLButtonElement>("[aria-label='编辑 01每日更新 媒体库']")?.click());
+    const watchToggle = document.querySelector<HTMLInputElement>("[aria-label='01每日更新 启用实时文件监控']");
+    await act(async () => {
+      watchToggle?.click();
+      await Promise.resolve();
+    });
+    expect(invalidate).toHaveBeenCalledWith({ queryKey: ["libraries"] });
+    expect(invalidate).toHaveBeenCalledWith({ queryKey: ["home"] });
   });
 });

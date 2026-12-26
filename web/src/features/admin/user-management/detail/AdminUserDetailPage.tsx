@@ -107,7 +107,7 @@ export function AdminUserDetailPage() {
           <>
             <AdminUserPermissionsSection key={`permissions-${user.id}`} user={user} />
             <AdminUserPlaybackPolicySection key={`playback-${user.id}`} user={user} />
-            <AdminUserContentRestrictionSection user={user} />
+            <AdminUserContentRestrictionSection key={`content-${user.id}`} user={user} />
           </>
         ) : sectionId === "devices" ? (
           <AdminUserSessionsSection key={`devices-${user.id}`} user={user} />

@@ -190,6 +190,26 @@ describe("admin user registration review", () => {
     expect(container.textContent).toContain("目前没有待审批申请。");
   });
 
+  it("blocks approval when simultaneous playback limit is cleared instead of snapping to 0", async () => {
+    vi.mocked(api.adminUserRegistrations).mockResolvedValue({
+      requests: [registration],
+      page: 1,
+      pageSize: 20,
+      totalCount: 1,
+    });
+    renderPage();
+
+    await act(async () => {
+      await vi.waitFor(() => expect(container.textContent).toContain("person@example.test"));
+      setNumber('input[aria-label="同时播放上限 person@example.test"]', "");
+    });
+
+    const input = container.querySelector<HTMLInputElement>('input[aria-label="同时播放上限 person@example.test"]');
+    expect(input?.value).toBe("");
+    expect(container.textContent).toContain("请输入非负整数。");
+    expect(button("批准 person@example.test").disabled).toBe(true);
+  });
+
   function renderPage(initialEntry = "/admin/users?view=pending") {
     act(() => root.render(
       <QueryClientProvider client={queryClient}>

@@ -1,5 +1,5 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { FormEvent, useRef, useState } from "react";
+import { FormEvent, useEffect, useRef, useState } from "react";
 import { api } from "../../lib/api/client";
 import { queryKeys } from "../../lib/api/query-keys";
 import type {
@@ -64,6 +64,10 @@ export function AdminUserInvitationsPanel() {
   });
   const pageCount = Math.max(1, Math.ceil((invitations.data?.totalCount ?? 0) / PAGE_SIZE));
   const selectedPreset = presets.data?.presets.find((preset) => preset.id === presetId);
+
+  useEffect(() => {
+    if (invitations.data && page > pageCount) setPage(pageCount);
+  }, [invitations.data, page, pageCount]);
 
   const resend = useMutation({
     mutationFn: ({ invitationId, idempotencyKey }: { invitationId: string; idempotencyKey: string }) =>

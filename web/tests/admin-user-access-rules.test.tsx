@@ -416,4 +416,42 @@ describe("global user access blacklist settings", () => {
     expect(api.adminUserAccessBlacklistRules).toHaveBeenCalledTimes(2);
     expect(api.adminUserDevices).toHaveBeenCalledTimes(2);
   });
+
+  it("distinguishes self-lockout 409 conflicts from duplicate conflicts without offering retry and clamps out-of-range pages", async () => {
+    vi.mocked(api.adminGlobalAccessBlacklistRules)
+      .mockResolvedValueOnce(page([ipRule], 1, 21))
+      .mockResolvedValueOnce(page([], 2, 1))
+      .mockResolvedValueOnce(page([ipRule], 1, 1));
+    vi.mocked(api.setAdminGlobalAccessBlacklistRuleEnabled).mockRejectedValueOnce(
+      new ApiError("规则会阻断当前管理员入口", { status: 409, code: "VERSION_CONFLICT" }),
+    );
+    await render();
+    await waitForText("192.0.2.0/24");
+
+    await act(async () => button("启用规则 rule-ip-1").click());
+    await waitForText("该规则会阻断当前管理员入口，或无法安全确认其影响，无法启用。");
+
+    await act(async () => {
+      button("下一页").click();
+    });
+    await vi.waitFor(() => expect(api.adminGlobalAccessBlacklistRules).toHaveBeenLastCalledWith(1, 20));
+    await waitForText("第 1 / 1 页");
+
+    act(() => root.unmount());
+    queryClient.clear();
+    container.remove();
+    container = document.createElement("div");
+    document.body.append(container);
+    root = createRoot(container);
+
+    vi.mocked(api.adminUserAccessBlacklistRules).mockResolvedValue(page([userRule]));
+    vi.mocked(api.setAdminUserAccessBlacklistRuleEnabled).mockRejectedValueOnce(
+      new ApiError("规则会阻断当前管理员入口", { status: 409, code: "VERSION_CONFLICT" }),
+    );
+    await renderUserPanel("user-42");
+    await waitForText("device-42");
+    await act(async () => button("启用规则 rule-user-1").click());
+    await waitForText("该规则会阻断当前管理员入口，或无法安全确认其影响，无法启用。");
+    expect(Array.from(container.querySelectorAll("button")).some((candidate) => candidate.textContent?.trim() === "重试上次失败操作")).toBe(false);
+  });
 });

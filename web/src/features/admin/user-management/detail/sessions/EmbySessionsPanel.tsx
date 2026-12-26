@@ -26,9 +26,14 @@ export function AdminUserEmbySessionsPanel({ user }: { user: AdminUser }) {
       if (page > 1 && sessionsQuery.data?.sessions.length === 1) {
         setPage((currentPage) => Math.max(1, currentPage - 1));
       }
-      await queryClient.invalidateQueries({
-        queryKey: queryKeys.adminUserEmbySessionsRoot(user.id),
-      });
+      await Promise.all([
+        queryClient.invalidateQueries({
+          queryKey: queryKeys.adminUserEmbySessionsRoot(user.id),
+        }),
+        queryClient.invalidateQueries({
+          queryKey: queryKeys.adminUserDevicesRoot(user.id),
+        }),
+      ]);
     },
     onError: (cause) => {
       setNotice("");
@@ -41,9 +46,14 @@ export function AdminUserEmbySessionsPanel({ user }: { user: AdminUser }) {
       setActionError("");
       setNotice("已撤销 " + revokedCount + " 个 Emby 登录凭证。");
       setPage(1);
-      await queryClient.invalidateQueries({
-        queryKey: queryKeys.adminUserEmbySessionsRoot(user.id),
-      });
+      await Promise.all([
+        queryClient.invalidateQueries({
+          queryKey: queryKeys.adminUserEmbySessionsRoot(user.id),
+        }),
+        queryClient.invalidateQueries({
+          queryKey: queryKeys.adminUserDevicesRoot(user.id),
+        }),
+      ]);
     },
     onError: (cause) => {
       setNotice("");
@@ -65,7 +75,7 @@ export function AdminUserEmbySessionsPanel({ user }: { user: AdminUser }) {
       <section className="lux-admin-panel lux-admin-user-sessions" aria-labelledby="lux-admin-user-emby-sessions-title">
         <div className="lux-admin-panel-heading"><div><h2 id="lux-admin-user-emby-sessions-title">Emby 登录</h2></div></div>
         <p role="alert">读取 Emby 登录失败：{sessionsQuery.error.message}</p>
-        <LuxButton type="button" onClick={() => void sessionsQuery.refetch()}>重试</LuxButton>
+        <LuxButton tone="secondary" type="button" onClick={() => void sessionsQuery.refetch()}>重试</LuxButton>
       </section>
     );
   }
@@ -98,7 +108,7 @@ export function AdminUserEmbySessionsPanel({ user }: { user: AdminUser }) {
           <h2 id="lux-admin-user-emby-sessions-title">Emby 登录</h2>
           <p className="lux-admin-user-session-summary">{sessionPage.totalCount} 个有效 Emby 登录凭证</p>
         </div>
-        <LuxButton className="lux-admin-user-session-revoke-all"
+        <LuxButton tone="secondary" className="lux-admin-user-session-revoke-all"
           type="button"
           disabled={isRevoking || sessionsQuery.isFetching || sessionPage.totalCount === 0}
           onClick={requestRevokeAll}
@@ -136,7 +146,7 @@ export function AdminUserEmbySessionsPanel({ user }: { user: AdminUser }) {
                   <td><WebSessionDate value={session.createdAt} /></td>
                   <td>{session.lastSeenAt == null ? "最近活动未知" : <WebSessionDate value={session.lastSeenAt} />}</td>
                   <td>
-                    <LuxButton className="lux-admin-user-session-revoke"
+                    <LuxButton tone="secondary" className="lux-admin-user-session-revoke"
                       type="button"
                       disabled={isRevoking}
                       onClick={() => requestRevoke(session)}
@@ -154,11 +164,13 @@ export function AdminUserEmbySessionsPanel({ user }: { user: AdminUser }) {
         <span>第 {sessionPage.page} / {pageCount} 页</span>
         <div>
           <LuxButton
+            tone="secondary"
             type="button"
             disabled={sessionsQuery.isFetching || sessionPage.page <= 1}
             onClick={() => setPage((currentPage) => Math.max(1, currentPage - 1))}
           >上一页</LuxButton>
           <LuxButton
+            tone="secondary"
             type="button"
             disabled={sessionsQuery.isFetching || sessionPage.page >= pageCount}
             onClick={() => setPage((currentPage) => currentPage + 1)}

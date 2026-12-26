@@ -1875,6 +1875,59 @@ describe("AdminOperationsPage", () => {
     expect(container.querySelector(".lux-admin-job-detail-row")?.textContent).toContain("失败原因");
   });
 
+  it("filters system logs by localized event labels, target types, library names, and item/device metadata", async () => {
+    vi.spyOn(api, "adminScheduledTasks").mockResolvedValue({ scheduledTasks: [], total: 0 });
+    vi.spyOn(api, "adminJobs").mockResolvedValue({ jobs: [] });
+    vi.spyOn(api, "adminMetadataReidentifyJobs").mockResolvedValue({ jobs: [] });
+    vi.spyOn(api, "adminLogs").mockResolvedValue({
+      events: [
+        {
+          id: "audit-meta",
+          eventType: "METADATA_EDITED",
+          actorUsername: "admin",
+          targetType: "media_item",
+          targetId: "item-99",
+          metadata: { libraryId: "library-1", itemTitle: "沙丘 2" },
+          createdAt: 1_700_000_200,
+        },
+        {
+          id: "audit-device",
+          eventType: "USER_DEVICE_DELETED",
+          actorUsername: "admin",
+          targetType: "device",
+          targetId: "dev-1",
+          metadata: { deviceName: "客厅 Apple TV" },
+          createdAt: 1_700_000_100,
+        },
+      ],
+    });
+    renderPage();
+
+    await act(async () => {
+      await vi.waitFor(() => expect(container.textContent).toContain("已注册任务"));
+    });
+    act(() => container.querySelector<HTMLButtonElement>('button[role="tab"]:nth-child(3)')?.click());
+    await act(async () => {
+      await vi.waitFor(() => expect(container.textContent).toContain("编辑元数据"));
+    });
+
+    const searchInput = container.querySelector<HTMLInputElement>('.lux-operations-log-toolbar input[type="search"]');
+    expect(searchInput).not.toBeNull();
+    for (const [query, expected, hidden] of [
+      ["编辑元数据", "沙丘 2", "客厅 Apple TV"],
+      ["电影库", "编辑元数据", "客厅 Apple TV"],
+      ["沙丘 2", "编辑元数据", "客厅 Apple TV"],
+      ["Apple TV", "客厅 Apple TV", "沙丘 2"],
+    ] as const) {
+      act(() => {
+        Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set?.call(searchInput, query);
+        searchInput!.dispatchEvent(new Event("input", { bubbles: true }));
+      });
+      expect(container.textContent).toContain(expected);
+      expect(container.textContent).not.toContain(hidden);
+    }
+  });
+
   function renderPage() {
     container = document.createElement("div");
     document.body.append(container);

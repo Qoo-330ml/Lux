@@ -18,6 +18,7 @@ export function AdminSetupForm({ onRestarting }: { onRestarting?: () => void } =
     libraryKind: "MIXED" as LibraryKind,
     libraryRoot: "",
   });
+  const [validationError, setValidationError] = useState("");
   const setup = useMutation({
     mutationFn: () =>
       api.setup(values),
@@ -36,8 +37,18 @@ export function AdminSetupForm({ onRestarting }: { onRestarting?: () => void } =
     },
   });
 
+  function updateField<K extends keyof typeof values>(key: K, value: (typeof values)[K]) {
+    setValidationError("");
+    setValues((current) => ({ ...current, [key]: value }));
+  }
+
   function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
+    if (values.libraryRoot.trim() && !values.libraryName.trim()) {
+      setValidationError("填写媒体库路径时请同时填写媒体库名称。");
+      return;
+    }
+    setValidationError("");
     setup.mutate();
   }
 
@@ -47,21 +58,21 @@ export function AdminSetupForm({ onRestarting }: { onRestarting?: () => void } =
       <h1>创建管理员</h1>
       <p>数据库已准备好。创建首个服务器管理员，稍后可以继续配置媒体库。</p>
       <form className="lux-auth-form" onSubmit={submit}>
-        <label htmlFor="setup-username">管理员用户名<LuxTextField id="setup-username" value={values.username} onChange={(event) => setValues({ ...values, username: event.target.value })} required /></label>
-        <label htmlFor="setup-display-name">显示名称<LuxTextField id="setup-display-name" value={values.displayName} onChange={(event) => setValues({ ...values, displayName: event.target.value })} /></label>
-        <label htmlFor="setup-password">管理员密码<LuxTextField id="setup-password" value={values.password} onChange={(event) => setValues({ ...values, password: event.target.value })} type="password" autoComplete="new-password" minLength={8} required /></label>
+        <label htmlFor="setup-username">管理员用户名<LuxTextField id="setup-username" value={values.username} onChange={(event) => updateField("username", event.target.value)} required /></label>
+        <label htmlFor="setup-display-name">显示名称<LuxTextField id="setup-display-name" value={values.displayName} onChange={(event) => updateField("displayName", event.target.value)} /></label>
+        <label htmlFor="setup-password">管理员密码<LuxTextField id="setup-password" value={values.password} onChange={(event) => updateField("password", event.target.value)} type="password" autoComplete="new-password" minLength={8} required /></label>
         <LuxDisclosure summary="可选：创建首个媒体库" className="lux-setup-optional-disclosure">
           <div className="lux-setup-optional">
             <label htmlFor="setup-library-name">
               媒体库名称
-              <LuxTextField id="setup-library-name" value={values.libraryName} onChange={(event) => setValues({ ...values, libraryName: event.target.value })} />
+              <LuxTextField id="setup-library-name" value={values.libraryName} onChange={(event) => updateField("libraryName", event.target.value)} invalid={Boolean(validationError)} />
             </label>
             <label htmlFor="setup-library-kind">
               媒体库类型
               <LuxSelectField
                 id="setup-library-kind"
                 value={values.libraryKind}
-                onChange={(event) => setValues({ ...values, libraryKind: event.target.value as LibraryKind })}
+                onChange={(event) => updateField("libraryKind", event.target.value as LibraryKind)}
               >
                 <option value="MIXED">混合</option>
                 <option value="MOVIE">电影</option>
@@ -71,12 +82,13 @@ export function AdminSetupForm({ onRestarting }: { onRestarting?: () => void } =
             </label>
             <label htmlFor="setup-library-root">
               媒体库路径
-              <LuxTextField id="setup-library-root" value={values.libraryRoot} onChange={(event) => setValues({ ...values, libraryRoot: event.target.value })} placeholder="例如 /media/movies" />
+              <LuxTextField id="setup-library-root" value={values.libraryRoot} onChange={(event) => updateField("libraryRoot", event.target.value)} placeholder="例如 /media/movies" />
             </label>
           </div>
         </LuxDisclosure>
         <LuxButton tone="primary" size="large" type="submit" disabled={setup.isPending}>{setup.isPending ? "正在初始化…" : "完成初始化"}</LuxButton>
       </form>
+      {validationError ? <p className="lux-error-copy" role="alert">{validationError}</p> : null}
       {setup.error ? <p className="lux-error-copy" role="alert">{setup.error.message}</p> : null}
     </section>
   );

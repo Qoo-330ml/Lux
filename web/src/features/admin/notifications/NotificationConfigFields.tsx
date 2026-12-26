@@ -68,8 +68,21 @@ function ConfigField({ field, value, onChange }: { field: AdminPluginConfigField
         value={value == null ? "" : String(value)}
         min={field.minimum ?? undefined}
         max={field.maximum ?? undefined}
+        step={field.type === "number" ? 1 : undefined}
         required={field.required}
-        onChange={(event) => onChange(field.type === "number" ? Number(event.target.value) : event.target.value)}
+        onChange={(event) => {
+          if (field.type !== "number") {
+            onChange(event.target.value);
+            return;
+          }
+          const raw = event.target.value.trim();
+          if (raw === "") {
+            onChange("");
+            return;
+          }
+          const parsed = Number(raw);
+          onChange(Number.isFinite(parsed) ? parsed : "");
+        }}
       />
       {description}
     </label>

@@ -257,10 +257,8 @@ html[data-lux-theme="light"] .lux-users-avatar { background: linear-gradient(145
 .lux-users-menu-wrap { position: relative; display: inline-flex; }
 
 .lux-users-menu {
-  position: absolute;
-  z-index: 20;
-  top: calc(100% + 6px);
-  right: 0;
+  position: fixed;
+  z-index: 1100;
   width: 196px;
   padding: 6px;
   border: 1px solid var(--lux-glass-border);
@@ -332,7 +330,7 @@ html[data-lux-theme="light"] .lux-users-avatar { background: linear-gradient(145
   border: 1px solid var(--lux-line-soft);
   border-radius: 8px;
   color: var(--lux-text);
-  background: rgba(255, 255, 255, .05);
+  background: var(--lux-bg-pill);
   font: inherit;
   font-size: .74rem;
 }
@@ -378,7 +376,7 @@ html[data-lux-theme="light"] .lux-users-avatar { background: linear-gradient(145
   border: 1px solid var(--lux-line-soft);
   border-radius: 8px;
   color: var(--lux-text);
-  background: rgba(255, 255, 255, .05);
+  background: var(--lux-bg-pill);
   font: inherit;
   font-size: .72rem;
 }
@@ -468,6 +466,13 @@ html[data-lux-theme="light"] .lux-users-avatar { background: linear-gradient(145
   .lux-users-chips { justify-content: space-between; }
   .lux-users-chips button { flex: 1; }
   .lux-users-toolbar-end { margin-left: 0; justify-content: space-between; }
+}
+
+@media (max-width: 900px) {
+  .lux-users-selection {
+    bottom: calc(86px + env(safe-area-inset-bottom, 0px));
+    z-index: 25;
+  }
 }
 
 @media (max-width: 639px) {

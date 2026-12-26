@@ -18,24 +18,38 @@ function mailSettingsDraft(settings: MailSettings | null): MailSettingsDraft {
 }
 
 function mailSettingsInput(draft: MailSettingsDraft): MailSettings {
-  return { ...draft, port: Number(draft.port) };
+  return {
+    ...draft,
+    host: draft.host.trim(),
+    port: Number(draft.port.trim()),
+    senderName: draft.senderName.trim(),
+    senderEmail: draft.senderEmail.trim(),
+    siteUrl: draft.siteUrl.trim(),
+  };
 }
 
 function isValidMailSettingsDraft(draft: MailSettingsDraft) {
-  const port = Number(draft.port);
+  const host = draft.host.trim();
+  const portText = draft.port.trim();
+  const port = Number(portText);
+  const senderName = draft.senderName.trim();
+  const senderEmail = draft.senderEmail.trim();
+  const trimmedSiteUrl = draft.siteUrl.trim();
   let siteUrl: URL;
   try {
-    siteUrl = new URL(draft.siteUrl);
+    siteUrl = new URL(trimmedSiteUrl);
   } catch {
     return false;
   }
-  return draft.host.trim().length > 0
-    && draft.host.length <= 253
+  return host.length > 0
+    && host.length <= 253
+    && portText.length > 0
     && Number.isInteger(port)
     && port >= 1
     && port <= 65_535
-    && draft.senderName.trim().length > 0
-    && draft.senderEmail.includes("@")
+    && senderName.length > 0
+    && senderEmail.includes("@")
+    && !/\s/.test(senderEmail)
     && (siteUrl.protocol === "http:" || siteUrl.protocol === "https:")
     && !siteUrl.username
     && !siteUrl.password
@@ -167,7 +181,7 @@ export function AdminUserMailSettings() {
         <form className="lux-admin-form lux-admin-user-profile-form" onSubmit={submitCredentials}>
           <label>SMTP 用户名<LuxTextField aria-label="SMTP 用户名" value={username} onChange={(event) => { setUsername(event.target.value); setCredentialsNotice(""); setCredentialsError(false); }} autoComplete="username" maxLength={320} disabled={credentialBusy} /></label>
           <label>SMTP 密码<LuxTextField aria-label="SMTP 密码" type="password" value={password} onChange={(event) => { setPassword(event.target.value); setCredentialsNotice(""); setCredentialsError(false); }} autoComplete="new-password" maxLength={4_096} disabled={credentialBusy} /></label>
-          {hasCredentialInput && !validCredentialPair ? <p className="lux-admin-playback-validation" role="alert">请同时填写 SMTP 用户名和密码。</p> : null}
+          {hasCredentialInput && !validCredentialPair ? <p className="lux-error-copy" role="alert">请同时填写 SMTP 用户名和密码。</p> : null}
           <div className="lux-admin-user-profile-actions">
             <LuxButton tone="primary" type="submit" disabled={!validCredentialPair || credentialBusy}>{savingCredentials ? "保存中…" : "保存 SMTP 凭据"}</LuxButton>
             {credentialsConfigured ? <LuxButton tone="secondary" type="button" onClick={removeCredentials} disabled={credentialBusy}>{deleteCredentials.isPending ? "删除中…" : "删除 SMTP 凭据"}</LuxButton> : null}

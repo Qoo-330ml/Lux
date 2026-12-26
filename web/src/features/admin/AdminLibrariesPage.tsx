@@ -7,7 +7,7 @@ import {
   RefreshCw,
   X,
 } from "lucide-react";
-import { FormEvent, useEffect, useState } from "react";
+import { FormEvent, useCallback, useEffect, useRef, useState } from "react";
 import { LuxSelect, LuxSwitch, LuxTextField } from "../../components/ui";
 import { api } from "../../lib/api/client";
 import { queryKeys } from "../../lib/api/query-keys";
@@ -44,9 +44,38 @@ export function AdminLibrariesPage() {
   const [createRootPath, setCreateRootPath] = useState("");
   const [createRootPaths, setCreateRootPaths] = useState<string[]>([]);
   const [createDirectoryPickerOpen, setCreateDirectoryPickerOpen] = useState(false);
+  const createDirectoryPickerOpenRef = useRef(false);
+  createDirectoryPickerOpenRef.current = createDirectoryPickerOpen;
+  const createTriggerRef = useRef<HTMLButtonElement>(null);
+  const createDialogCloseRef = useRef<HTMLButtonElement>(null);
   const [formError, setFormError] = useState("");
   const [createNotice, setCreateNotice] = useState("");
   const [deletionNotice, setDeletionNotice] = useState("");
+  const closeCreate = useCallback(() => {
+    setCreateDirectoryPickerOpen(false);
+    setCreateOpen(false);
+    createTriggerRef.current?.focus();
+  }, []);
+  useEffect(() => {
+    if (!createOpen) return undefined;
+    const previousOverflow = document.body.style.overflow;
+    document.body.style.overflow = "hidden";
+    createDialogCloseRef.current?.focus();
+    const closeOnEscape = (event: KeyboardEvent) => {
+      if (event.key !== "Escape" || event.defaultPrevented) return;
+      event.preventDefault();
+      if (createDirectoryPickerOpenRef.current) {
+        setCreateDirectoryPickerOpen(false);
+        return;
+      }
+      closeCreate();
+    };
+    document.addEventListener("keydown", closeOnEscape);
+    return () => {
+      document.body.style.overflow = previousOverflow;
+      document.removeEventListener("keydown", closeOnEscape);
+    };
+  }, [closeCreate, createOpen]);
   const saveStrategy = useMutation({
     mutationFn: (next: MediaStrategySettings) => api.updateAdminSettings({ mediaStrategy: next }),
     onSuccess: (data) => {
@@ -68,6 +97,7 @@ export function AdminLibrariesPage() {
     onSuccess: () => {
       void queryClient.invalidateQueries({ queryKey: queryKeys.adminHealth });
       void queryClient.invalidateQueries({ queryKey: queryKeys.adminJobsRoot });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.adminTaskActivity });
     },
   });
   const refreshAll = useMutation({
@@ -76,6 +106,8 @@ export function AdminLibrariesPage() {
     },
     onSuccess: () => {
       void queryClient.invalidateQueries({ queryKey: queryKeys.adminJobsRoot });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.adminMetadataJobsRoot });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.adminTaskActivity });
     },
   });
   function addCreateRootPath(path: string) {
@@ -129,8 +161,12 @@ export function AdminLibrariesPage() {
       setCreateDirectoryPickerOpen(false);
       setFormError("");
       setCreateNotice(rootErrors.length > 0 ? `媒体库已创建，但以下文件夹添加未完成：${rootErrors.join("；")}。请在“编辑”中检查并添加文件夹。` : "");
-      setCreateOpen(false);
+      closeCreate();
       void queryClient.invalidateQueries({ queryKey: queryKeys.adminLibraries });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.libraries });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.home });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.adminScheduledTaskPlansRoot });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.adminTaskActivity });
     },
     onError: (error) => setFormError(error.message),
   });
@@ -203,10 +239,11 @@ export function AdminLibrariesPage() {
           <div className="lux-library-management-toolbar">
             <span>共 {items.length} 个媒体库</span>
             <div>
-              <button className="lux-library-toolbar-button" type="button" onClick={openCreate}><Plus size={16} /> 新增媒体库</button>
+              <button ref={createTriggerRef} className="lux-library-toolbar-button" type="button" onClick={openCreate}><Plus size={16} /> 新增媒体库</button>
               <button className="lux-library-toolbar-button" type="button" onClick={() => scanAll.mutate()} disabled={scanAll.isPending}><RefreshCw size={16} /> {scanAll.isPending ? "扫描中…" : "扫描媒体库文件"}</button>
             </div>
           </div>
+          {scanAll.error ? <p className="lux-error-copy" role="alert">{scanAll.error.message}</p> : null}
           {createNotice ? <p className="lux-error-copy" role="status">{createNotice}</p> : null}
           {deletionNotice ? <p className="lux-admin-muted" role="status">{deletionNotice}</p> : null}
           <AdminLibraryDeletionPanel />
@@ -216,9 +253,9 @@ export function AdminLibrariesPage() {
         settings.isPending ? <AdminLibraryState title="正在加载高级配置" label="正在读取全局策略…" /> : settings.error ? <AdminLibraryState title="高级配置加载失败" label={settings.error.message} error /> : strategy ? <GlobalStrategyPanel strategy={strategy} plugins={pluginItems} saved={strategySaved} saving={saveStrategy.isPending} refreshing={refreshAll.isPending} error={saveStrategy.error?.message || refreshAll.error?.message} onChange={(next) => { setStrategySaved(false); setStrategy(next); }} onSave={(next) => saveStrategy.mutate(next)} onRefresh={(mode) => refreshAll.mutate(mode)} onBack={() => setActiveView("libraries")} /> : <AdminLibraryState title="高级配置不可用" label="全局策略为空，请稍后重试。" error />
       )}
 
-      {createOpen ? <div className="lux-library-dialog-backdrop" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) setCreateOpen(false); }}>
+      {createOpen ? <div className="lux-library-dialog-backdrop" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) closeCreate(); }}>
         <div className="lux-library-dialog lux-library-create-dialog" role="dialog" aria-modal="true" aria-labelledby="new-library-title">
-          <div className="lux-library-dialog-header"><div><h2 id="new-library-title">新增媒体库</h2></div><button className="lux-library-dialog-close" type="button" aria-label="关闭新增媒体库弹窗" onClick={() => setCreateOpen(false)}><X size={20} /></button></div>
+          <div className="lux-library-dialog-header"><div><h2 id="new-library-title">新增媒体库</h2></div><button ref={createDialogCloseRef} className="lux-library-dialog-close" type="button" aria-label="关闭新增媒体库弹窗" onClick={closeCreate}><X size={20} /></button></div>
           <form className="lux-admin-form lux-library-dialog-form" onSubmit={submit}>
             <label htmlFor="new-library-name">名称<LuxTextField id="new-library-name" value={name} onChange={(event) => setName(event.target.value)} placeholder="例如：电影" /></label>
             <label htmlFor="new-library-kind">类型<LuxSelect id="new-library-kind" value={kind} options={libraryKindOptions} onChange={(value) => setKind(value as LibraryKind)} aria-label="媒体库类型" /></label>
@@ -229,12 +266,12 @@ export function AdminLibrariesPage() {
             <section className="lux-library-dialog-section lux-library-create-root-section">
               <div className="lux-library-dialog-section-heading"><div><h3>文件夹</h3><span>创建后自动开始扫描</span></div><Folder size={18} aria-hidden="true" /></div>
               {createRootPaths.length > 0 ? <div className="lux-library-dialog-root-list">{createRootPaths.map((path) => <div className="lux-library-dialog-root-row" key={path}><span title={path}>{path}</span><button className="lux-library-dialog-icon" type="button" aria-label={`移除新媒体库路径 ${path}`} onClick={() => removeCreateRootPath(path)} disabled={create.isPending}><MinusCircle size={18} /></button></div>)}</div> : null}
-              <div className="lux-library-root-form"><LuxTextField id="new-library-root-path" value={createRootPath} onChange={(event) => { setCreateRootPath(event.target.value); setFormError(""); }} placeholder="输入 Docker 内的媒体路径" aria-label="新媒体库根路径" /><button className="lux-library-toolbar-button lux-library-root-browser-button" type="button" aria-label="浏览服务器目录" title="浏览服务器目录" onClick={() => setCreateDirectoryPickerOpen(true)} disabled={create.isPending}><Folder size={17} /></button></div>
+              <div className="lux-library-root-form"><LuxTextField id="new-library-root-path" value={createRootPath} onChange={(event) => { setCreateRootPath(event.target.value); setFormError(""); }} onKeyDown={(event) => { if (event.key === "Enter" && createRootPath.trim()) { event.preventDefault(); addCreateRootPath(createRootPath); } }} placeholder="输入 Docker 内的媒体路径" aria-label="新媒体库根路径" /><button className="lux-library-toolbar-button lux-library-root-browser-button" type="button" aria-label="浏览服务器目录" title="浏览服务器目录" onClick={() => setCreateDirectoryPickerOpen(true)} disabled={create.isPending}><Folder size={17} /></button></div>
               <p className="lux-library-create-root-help">可选。选择或输入路径，创建时会一起保存；可通过文件夹按钮继续添加多个文件夹。</p>
               {createDirectoryPickerOpen ? <DirectoryPicker initialPath={createRootPath.trim()} isSubmitting={create.isPending} onClose={() => setCreateDirectoryPickerOpen(false)} onSelect={addCreateRootPath} /> : null}
             </section>
             {formError ? <p className="lux-error-copy">{formError}</p> : null}
-            <div className="lux-library-dialog-actions"><button className="lux-library-toolbar-button" type="button" onClick={() => setCreateOpen(false)}>取消</button><button className="lux-library-toolbar-button is-primary" type="submit" disabled={create.isPending}><Plus size={16} /> {create.isPending ? "创建中…" : "创建媒体库"}</button></div>
+            <div className="lux-library-dialog-actions"><button className="lux-library-toolbar-button" type="button" onClick={closeCreate}>取消</button><button className="lux-library-toolbar-button is-primary" type="submit" disabled={create.isPending}><Plus size={16} /> {create.isPending ? "创建中…" : "创建媒体库"}</button></div>
           </form>
         </div>
       </div> : null}

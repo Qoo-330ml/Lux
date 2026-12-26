@@ -22,8 +22,8 @@
 }
 
 .lux-admin-plugin-store-trigger:hover {
-  border-color: rgba(255, 255, 255, .4);
-  background: rgba(255, 255, 255, .12);
+  border-color: var(--lux-line);
+  background: var(--lux-surface-hover);
 }
 
 .lux-admin-plugin-store-dialog {
@@ -401,7 +401,7 @@
 
 .lux-admin-plugin-dialog-backdrop {
   position: fixed;
-  z-index: 80;
+  z-index: 1200;
   inset: 0;
   display: grid;
   place-items: center;
@@ -422,6 +422,10 @@
   color: var(--lux-text);
   background: var(--lux-canvas-card);
   box-shadow: 0 28px 80px rgba(0, 0, 0, .48);
+}
+
+.lux-admin-plugin-uninstall-dialog {
+  width: min(100%, 460px);
 }
 
 .lux-admin-plugin-migration-dialog {
@@ -478,6 +482,11 @@
 .lux-admin-plugin-dialog-form input:not([type="checkbox"]):not([type="radio"]):disabled {
   cursor: not-allowed;
   opacity: .55;
+}
+
+.lux-admin-plugin-dialog-form input:not([type="checkbox"]):not([type="radio"]):focus {
+  border-color: var(--lux-accent);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--lux-accent) 18%, transparent);
 }
 
 .lux-admin-plugin-dialog-form textarea {
@@ -554,11 +563,6 @@
   color: var(--lux-text);
   font-size: .8rem;
   font-weight: 650;
-}
-
-.lux-admin-plugin-dialog-form input:not([type="checkbox"]):not([type="radio"]):focus {
-  border-color: rgba(255, 255, 255, .46);
-  box-shadow: 0 0 0 3px rgba(255, 255, 255, .06);
 }
 
 .lux-admin-plugin-dialog-form p {
@@ -922,4 +926,27 @@
 
 .lux-admin-plugin-log-msg {
   color: var(--lux-text);
+}
+
+html[data-lux-theme="light"] .lux-admin-plugin-permission-tier.is-read {
+  color: #0369a1;
+  background: color-mix(in srgb, #0369a1 12%, transparent);
+}
+
+html[data-lux-theme="light"] .lux-admin-plugin-permission-tier.is-write {
+  color: #b45309;
+  background: color-mix(in srgb, #b45309 12%, transparent);
+}
+
+html[data-lux-theme="light"] .lux-admin-plugin-permission-tier.is-new {
+  color: #6d28d9;
+  background: color-mix(in srgb, #6d28d9 12%, transparent);
+}
+
+html[data-lux-theme="light"] .lux-admin-plugin-logs-viewer {
+  background: var(--lux-bg-pill);
+}
+
+html[data-lux-theme="light"] .lux-admin-plugin-log-stream {
+  color: var(--lux-status-warning);
 }

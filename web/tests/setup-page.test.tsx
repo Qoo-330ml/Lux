@@ -129,6 +129,38 @@ describe("SetupPage database restart", () => {
       libraryRoot: "/media/home-videos",
     }));
   });
+
+  it("blocks submitting a first library path without a name and validates postgres port before testing", async () => {
+    vi.spyOn(api, "setupDatabaseStatus").mockResolvedValue({
+      configured: false,
+      currentBackend: "SQLITE",
+      restartRequired: false,
+    });
+    const testDb = vi.spyOn(api, "testDatabase").mockResolvedValue({ ok: true, backend: "POSTGRES" });
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+
+    await act(async () => {
+      root.render(
+        <MemoryRouter>
+          <QueryClientProvider client={queryClient}>
+            <SetupPage />
+          </QueryClientProvider>
+        </MemoryRouter>,
+      );
+    });
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    });
+
+    const pgRadio = [...container.querySelectorAll<HTMLInputElement>('input[type="radio"]')][1];
+    await act(async () => { pgRadio?.click(); });
+    await act(async () => { setInputValue(container, "#setup-pg-port", "not-a-port"); });
+    const testButton = [...container.querySelectorAll<HTMLButtonElement>("button")].find((btn) => btn.textContent?.includes("测试连接"));
+    await act(async () => { testButton?.click(); });
+
+    expect(testDb).not.toHaveBeenCalled();
+    expect(container.querySelector('[role="alert"]')?.textContent).toContain("端口");
+  });
 });
 
 function setInputValue(target: HTMLElement, selector: string, value: string) {

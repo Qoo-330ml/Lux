@@ -1,6 +1,23 @@
+import { ApiError } from "../../../lib/api/client";
 import type { AdminUserAccessBlacklistRuleType } from "../../../lib/api/types";
 
 const CONTROL_CHARACTER_PATTERN = /[\u0000-\u001f\u007f-\u009f]/u;
+
+export function accessBlacklistErrorMessage(
+  error: unknown,
+  fallback: string,
+  options: { allowDuplicate?: boolean } = {},
+): string {
+  if (error instanceof ApiError && error.status === 409) {
+    if (error.code === "VERSION_CONFLICT" || error.message.includes("阻断当前管理员")) {
+      return "该规则会阻断当前管理员入口，或无法安全确认其影响，无法启用。";
+    }
+    if (options.allowDuplicate) {
+      return "相同范围和匹配值的规则已存在，请检查列表。";
+    }
+  }
+  return fallback;
+}
 
 export function ruleTypeLabel(ruleType: AdminUserAccessBlacklistRuleType): string {
   switch (ruleType) {

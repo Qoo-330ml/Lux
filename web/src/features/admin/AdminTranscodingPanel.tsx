@@ -1,6 +1,6 @@
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { Check, RefreshCw, Save, ShieldAlert, ShieldCheck } from "lucide-react";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { api } from "../../lib/api/client";
 import { queryKeys } from "../../lib/api/query-keys";
 import type {
@@ -52,22 +52,17 @@ const ARIA_LABELS: Partial<Record<NumericKey, string>> = {
   minFreeSpaceMb: "最低剩余空间",
 };
 
-function numberInput(
-  value: number,
-  onChange: (value: number) => void,
-  bounds: { min: number; max: number },
-) {
-  return {
-    type: "number" as const,
-    min: bounds.min,
-    max: bounds.max,
-    value: String(Number.isFinite(value) ? value : 0),
-    onChange: (event: { target: { value: string } }) => {
-      const parsed = Number.parseInt(event.target.value, 10);
-      onChange(Number.isFinite(parsed) ? parsed : 0);
-    },
-  };
-}
+const NUMERIC_BOUNDS: Record<NumericKey, { min: number; max: number; label: string }> = {
+  remuxSessions: { min: 0, max: 16, label: "封装转换并发上限" },
+  hardwareSessions: { min: 0, max: 16, label: "硬件转码并发上限" },
+  softwareSessions: { min: 0, max: 16, label: "软件转码并发上限" },
+  sessionQuotaMb: { min: 0, max: 65_536, label: "单会话磁盘配额" },
+  globalBudgetMb: { min: 0, max: 1_048_576, label: "全局磁盘预算" },
+  minFreeSpaceMb: { min: 0, max: 1_048_576, label: "最低剩余空间" },
+  maxVideoBitrateKbps: { min: 0, max: 100_000, label: "视频码率上限" },
+  audioBitrateKbps: { min: 32, max: 512, label: "音频码率" },
+  maxOutputHeight: { min: 0, max: 2160, label: "最大输出分辨率" },
+};
 
 /**
  * Administrator controls for server-side transcoding.
@@ -81,10 +76,16 @@ export function AdminTranscodingPanel({ settings }: { settings: AdminSettings })
   const current = settings.transcoding;
   const options = settings.transcodingOptions;
   const [draft, setDraft] = useState<AdminTranscodingSettings | undefined>(current);
+  const [numericDrafts, setNumericDrafts] = useState<Partial<Record<NumericKey, string>>>({});
+  const [validationError, setValidationError] = useState<string | null>(null);
   const [saved, setSaved] = useState(false);
+  const dirtyRef = useRef(false);
 
   useEffect(() => {
-    setDraft(current);
+    if (!dirtyRef.current) {
+      setDraft(current);
+      setNumericDrafts({});
+    }
   }, [current]);
 
   const [status, setStatus] = useState<AdminTranscodingStatus | null>(
@@ -96,7 +97,11 @@ export function AdminTranscodingPanel({ settings }: { settings: AdminSettings })
 
   const save = useMutation({
     mutationFn: (next: AdminTranscodingSettings) => api.updateAdminSettings({ transcoding: next }),
-    onSuccess: (data) => {
+    onSuccess: (data, variables) => {
+      dirtyRef.current = false;
+      setDraft(data.transcoding ?? variables);
+      setNumericDrafts({});
+      setValidationError(null);
       setSaved(true);
       setStatus(data.transcodingStatus ?? null);
       void queryClient.invalidateQueries({ queryKey: queryKeys.adminSettings });
@@ -117,17 +122,41 @@ export function AdminTranscodingPanel({ settings }: { settings: AdminSettings })
         <header className="lux-tc-card-head">
             <div><h2 id="transcoding-settings-heading">转码设置</h2></div>
         </header>
-        <p className="lux-admin-field-hint">当前服务器版本未返回转码设置。</p>
+        <p className="lux-admin-muted">当前服务器版本未返回转码设置。</p>
       </section>
     );
   }
 
   const encoderValues = ["NONE", ...(options?.hardwareEncoders ?? [])];
   const presetValues = options?.softwarePresets ?? ["ultrafast", "superfast", "veryfast", "faster", "fast", "medium"];
-  const dirty = JSON.stringify(draft) !== JSON.stringify(current);
+  const hasRawNumericChanges = Object.keys(numericDrafts).length > 0;
+  const dirty = hasRawNumericChanges || JSON.stringify(draft) !== JSON.stringify(current);
+  dirtyRef.current = dirty;
   const edit = (patch: Partial<AdminTranscodingSettings>) => {
+    dirtyRef.current = true;
     setSaved(false);
+    setValidationError(null);
     setDraft((previous) => (previous ? { ...previous, ...patch } : previous));
+  };
+  const submitSave = () => {
+    const nextDraft: AdminTranscodingSettings = { ...draft };
+    for (const [rawKey, rawValue] of Object.entries(numericDrafts)) {
+      const key = rawKey as NumericKey;
+      const bounds = NUMERIC_BOUNDS[key];
+      const trimmed = (rawValue ?? "").trim();
+      if (!trimmed || !/^-?\d+$/.test(trimmed)) {
+        setValidationError(`${bounds.label}需要填写 ${bounds.min} – ${bounds.max} 之间的整数`);
+        return;
+      }
+      const parsed = Number.parseInt(trimmed, 10);
+      if (!Number.isFinite(parsed) || parsed < bounds.min || parsed > bounds.max) {
+        setValidationError(`${bounds.label}必须在 ${bounds.min} – ${bounds.max} 之间`);
+        return;
+      }
+      nextDraft[key] = parsed;
+    }
+    setValidationError(null);
+    save.mutate(nextDraft);
   };
   const numeric = (
     key: NumericKey,
@@ -140,7 +169,24 @@ export function AdminTranscodingPanel({ settings }: { settings: AdminSettings })
       <span>{label}</span>
       <div className="lux-admin-input-with-suffix">
         <LuxTextField
-          {...numberInput(draft[key], (value) => edit({ [key]: value }), bounds)}
+          type="number"
+          min={bounds.min}
+          max={bounds.max}
+          step={1}
+          value={numericDrafts[key] ?? String(Number.isFinite(draft[key]) ? draft[key] : 0)}
+          onChange={(event) => {
+            const raw = event.target.value;
+            dirtyRef.current = true;
+            setSaved(false);
+            setValidationError(null);
+            setNumericDrafts((prev) => ({ ...prev, [key]: raw }));
+            if (/^-?\d+$/.test(raw.trim())) {
+              const parsed = Number.parseInt(raw.trim(), 10);
+              if (Number.isFinite(parsed)) {
+                setDraft((previous) => (previous ? { ...previous, [key]: parsed } : previous));
+              }
+            }
+          }}
           aria-label={ARIA_LABELS[key] ?? label}
         />
         <em>{unit}</em>
@@ -274,12 +320,13 @@ export function AdminTranscodingPanel({ settings }: { settings: AdminSettings })
         <LuxButton tone="primary" className="lux-settings-save"
           type="button"
           disabled={save.isPending}
-          onClick={() => save.mutate(draft)}
+          onClick={submitSave}
         >
           <Save size={16} /> {save.isPending ? "保存中…" : "保存转码设置"}
         </LuxButton>
       </footer>
-      {save.error ? <p className="lux-error-copy">{save.error.message}</p> : null}
+      {validationError ? <p className="lux-error-copy" role="alert">{validationError}</p> : null}
+      {save.error ? <p className="lux-error-copy" role="alert">{save.error.message}</p> : null}
     </section>
   );
 }

@@ -215,144 +215,146 @@ export function ImageLevelPolicyEditor({
                 </LuxSelectField>
               </label>
             ) : null}
-            <table className="lux-level-policy-table">
-              <thead>
-                <tr>
-                  <th scope="col">图片类型</th>
-                  <th scope="col">开关</th>
-                  <th scope="col">来源</th>
-                  <th scope="col">覆盖</th>
-                  <th scope="col">张数</th>
-                  <th scope="col">刮削器角色</th>
-                </tr>
-              </thead>
-              <tbody>
-                {artworkTypes.map((type) => {
-                  const policy = levelSettings?.artworks?.[type.key] ?? {};
-                  return (
-                    <tr key={type.key}>
-                      <th scope="row">{type.label}</th>
-                      <td>
-                        <div className="lux-level-policy-switch-cell">
-                          <input
-                            type="checkbox"
-                            role="switch"
-                            className="lux-level-policy-switch"
-                            aria-label={`${level.label}${type.label}开关`}
-                            checked={policy.enabled ?? resolvedEnabled(images, level.key, type.key)}
-                            onChange={(event) =>
-                              onChange(
-                                updateArtworkPolicy(images, level.key, type.key, {
-                                  enabled: event.target.checked,
-                                }),
-                              )
-                            }
-                          />
-                          {policy.enabled === undefined ? (
-                            <small className="lux-level-policy-inherit">{inheritLabel}</small>
-                          ) : (
-                            <button
-                              type="button"
-                              className="lux-level-policy-reset"
-                              aria-label={`${level.label}${type.label}恢复${inheritLabel}`}
-                              onClick={() =>
+            <div className="lux-level-policy-table-wrap">
+              <table className="lux-level-policy-table">
+                <thead>
+                  <tr>
+                    <th scope="col">图片类型</th>
+                    <th scope="col">开关</th>
+                    <th scope="col">来源</th>
+                    <th scope="col">覆盖</th>
+                    <th scope="col">张数</th>
+                    <th scope="col">刮削器角色</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {artworkTypes.map((type) => {
+                    const policy = levelSettings?.artworks?.[type.key] ?? {};
+                    return (
+                      <tr key={type.key}>
+                        <th scope="row">{type.label}</th>
+                        <td data-label="开关">
+                          <div className="lux-level-policy-switch-cell">
+                            <input
+                              type="checkbox"
+                              role="switch"
+                              className="lux-level-policy-switch"
+                              aria-label={`${level.label}${type.label}开关`}
+                              checked={policy.enabled ?? resolvedEnabled(images, level.key, type.key)}
+                              onChange={(event) =>
                                 onChange(
                                   updateArtworkPolicy(images, level.key, type.key, {
-                                    enabled: undefined,
+                                    enabled: event.target.checked,
                                   }),
                                 )
                               }
-                            >
-                              ↺
-                            </button>
-                          )}
-                        </div>
-                      </td>
-                      <td>
-                        <LuxSelectField
-                          aria-label={`${level.label}${type.label}来源`}
-                          value={policy.sources?.join(",") ?? ""}
-                          onChange={(event) =>
-                            onChange(
-                              updateArtworkPolicy(images, level.key, type.key, {
-                                sources: parseSources(event.target.value),
-                              }),
-                            )
-                          }
-                        >
-                          {sourceOptions.map((option) => (
-                            <option key={option.value} value={option.value}>
-                              {optionLabel(option)}
-                            </option>
-                          ))}
-                        </LuxSelectField>
-                      </td>
-                      <td>
-                        <LuxSelectField
-                          aria-label={`${level.label}${type.label}覆盖策略`}
-                          value={policy.overwrite ?? ""}
-                          onChange={(event) =>
-                            onChange(
-                              updateArtworkPolicy(images, level.key, type.key, {
-                                overwrite: (event.target.value ||
-                                  undefined) as MediaArtworkPolicySettings["overwrite"],
-                              }),
-                            )
-                          }
-                        >
-                          {overwriteOptions.map((option) => (
-                            <option key={option.value} value={option.value}>
-                              {optionLabel(option)}
-                            </option>
-                          ))}
-                        </LuxSelectField>
-                      </td>
-                      <td>
-                        <LuxSelectField
-                          aria-label={`${level.label}${type.label}张数`}
-                          value={String(policy.maxCount ?? "")}
-                          onChange={(event) =>
-                            onChange(
-                              updateArtworkPolicy(images, level.key, type.key, {
-                                maxCount:
-                                  event.target.value === ""
-                                    ? undefined
-                                    : Number(event.target.value),
-                              }),
-                            )
-                          }
-                        >
-                          {presetsWithCurrent(countPresets, policy.maxCount).map((option) => (
-                            <option key={option.value} value={option.value}>
-                              {optionLabel(option)}
-                            </option>
-                          ))}
-                        </LuxSelectField>
-                      </td>
-                      <td>
-                        <LuxSelectField
-                          aria-label={`${level.label}${type.label}刮削器角色`}
-                          value={policy.scraperRoles?.join(",") ?? ""}
-                          onChange={(event) =>
-                            onChange(
-                              updateArtworkPolicy(images, level.key, type.key, {
-                                scraperRoles: parseRoles(event.target.value),
-                              }),
-                            )
-                          }
-                        >
-                          {roleOptions.map((option) => (
-                            <option key={option.value} value={option.value}>
-                              {optionLabel(option)}
-                            </option>
-                          ))}
-                        </LuxSelectField>
-                      </td>
-                    </tr>
-                  );
-                })}
-              </tbody>
-            </table>
+                            />
+                            {policy.enabled === undefined ? (
+                              <small className="lux-level-policy-inherit">{inheritLabel}</small>
+                            ) : (
+                              <button
+                                type="button"
+                                className="lux-level-policy-reset"
+                                aria-label={`${level.label}${type.label}恢复${inheritLabel}`}
+                                onClick={() =>
+                                  onChange(
+                                    updateArtworkPolicy(images, level.key, type.key, {
+                                      enabled: undefined,
+                                    }),
+                                  )
+                                }
+                              >
+                                ↺
+                              </button>
+                            )}
+                          </div>
+                        </td>
+                        <td data-label="来源">
+                          <LuxSelectField
+                            aria-label={`${level.label}${type.label}来源`}
+                            value={policy.sources?.join(",") ?? ""}
+                            onChange={(event) =>
+                              onChange(
+                                updateArtworkPolicy(images, level.key, type.key, {
+                                  sources: parseSources(event.target.value),
+                                }),
+                              )
+                            }
+                          >
+                            {sourceOptions.map((option) => (
+                              <option key={option.value} value={option.value}>
+                                {optionLabel(option)}
+                              </option>
+                            ))}
+                          </LuxSelectField>
+                        </td>
+                        <td data-label="覆盖">
+                          <LuxSelectField
+                            aria-label={`${level.label}${type.label}覆盖策略`}
+                            value={policy.overwrite ?? ""}
+                            onChange={(event) =>
+                              onChange(
+                                updateArtworkPolicy(images, level.key, type.key, {
+                                  overwrite: (event.target.value ||
+                                    undefined) as MediaArtworkPolicySettings["overwrite"],
+                                }),
+                              )
+                            }
+                          >
+                            {overwriteOptions.map((option) => (
+                              <option key={option.value} value={option.value}>
+                                {optionLabel(option)}
+                              </option>
+                            ))}
+                          </LuxSelectField>
+                        </td>
+                        <td data-label="张数">
+                          <LuxSelectField
+                            aria-label={`${level.label}${type.label}张数`}
+                            value={String(policy.maxCount ?? "")}
+                            onChange={(event) =>
+                              onChange(
+                                updateArtworkPolicy(images, level.key, type.key, {
+                                  maxCount:
+                                    event.target.value === ""
+                                      ? undefined
+                                      : Number(event.target.value),
+                                }),
+                              )
+                            }
+                          >
+                            {presetsWithCurrent(countPresets, policy.maxCount).map((option) => (
+                              <option key={option.value} value={option.value}>
+                                {optionLabel(option)}
+                              </option>
+                            ))}
+                          </LuxSelectField>
+                        </td>
+                        <td data-label="刮削器角色">
+                          <LuxSelectField
+                            aria-label={`${level.label}${type.label}刮削器角色`}
+                            value={policy.scraperRoles?.join(",") ?? ""}
+                            onChange={(event) =>
+                              onChange(
+                                updateArtworkPolicy(images, level.key, type.key, {
+                                  scraperRoles: parseRoles(event.target.value),
+                                }),
+                              )
+                            }
+                          >
+                            {roleOptions.map((option) => (
+                              <option key={option.value} value={option.value}>
+                                {optionLabel(option)}
+                              </option>
+                            ))}
+                          </LuxSelectField>
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
           </details>
         );
       })}

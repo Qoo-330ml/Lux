@@ -1,11 +1,13 @@
+import { useLayoutEffect, useRef, useState, type CSSProperties } from "react";
 import { Ban, KeyRound, ShieldCheck, Trash2, UserCheck } from "lucide-react";
 import { Link } from "react-router-dom";
-import type { AdminUser } from "../../../lib/api/types";
+import type { AdminUser, AdminUserSortBy } from "../../../lib/api/types";
 import { LuxIconButton, luxButtonClass } from "../../../components/ui";
 import { formatRelativeTime } from "./format";
 
-export function ActiveUserRow({ user, graceDays, selected, disabled, menuOpen, onSelect, onToggleMenu, onDisable, onEnable, onDelete, onCopyPermission, onCopyPreference }: {
+export function ActiveUserRow({ user, sortBy = "lastActivityAt", graceDays, selected, disabled, menuOpen, onSelect, onToggleMenu, onDisable, onEnable, onDelete, onCopyPermission, onCopyPreference }: {
   user: AdminUser;
+  sortBy?: AdminUserSortBy;
   graceDays?: number;
   selected: boolean;
   disabled: boolean;
@@ -20,6 +22,11 @@ export function ActiveUserRow({ user, graceDays, selected, disabled, menuOpen, o
 }) {
   const displayName = user.displayName || user.usernameNormalized;
   const detailHref = `/admin/users/${encodeURIComponent(user.id)}`;
+  const timestamp = sortBy === "lastLoginAt"
+    ? user.lastLoginAt
+    : sortBy === "createdAt"
+      ? user.createdAt
+      : user.lastActivityAt;
   return (
     <tr className={`lux-users-row${selected ? " is-selected" : ""}${user.isDisabled ? " is-disabled" : ""}`}>
       <td className="lux-users-col-check">
@@ -40,7 +47,7 @@ export function ActiveUserRow({ user, graceDays, selected, disabled, menuOpen, o
       <td className="lux-users-col-access">
         <div className="lux-users-tags">{accessTags(user)}</div>
       </td>
-      <td><RelativeTime value={user.lastActivityAt} /></td>
+      <td><RelativeTime value={timestamp} /></td>
       <td><UserStatusBadge user={user} /></td>
       <td className="lux-users-col-actions">
         <Link className={luxButtonClass({ tone: "secondary", size: "compact" })} to={`/admin/users/${encodeURIComponent(user.id)}`}>管理</Link>
@@ -74,13 +81,48 @@ export function UserMenu({ user, graceDays, open, disabled, onToggle, onDisable,
   onCopyPreference: () => void;
 }) {
   const displayName = user.displayName || user.usernameNormalized;
+  const wrapRef = useRef<HTMLDivElement>(null);
+  const [menuStyle, setMenuStyle] = useState<CSSProperties | undefined>(undefined);
+
+  useLayoutEffect(() => {
+    if (!open) {
+      setMenuStyle(undefined);
+      return;
+    }
+    const updatePosition = () => {
+      const trigger = wrapRef.current?.querySelector("button");
+      if (!trigger) return;
+      const rect = trigger.getBoundingClientRect();
+      if (rect.width === 0 && rect.height === 0) return;
+      const menuWidth = 196;
+      const estimatedHeight = 224;
+      const gap = 6;
+      const viewportWidth = window.innerWidth || document.documentElement.clientWidth || 1280;
+      const viewportHeight = window.innerHeight || document.documentElement.clientHeight || 800;
+      const left = Math.min(Math.max(8, rect.right - menuWidth), Math.max(8, viewportWidth - menuWidth - 8));
+      const openUp = rect.bottom + gap + estimatedHeight > viewportHeight && rect.top - gap - estimatedHeight > 8;
+      setMenuStyle(
+        openUp
+          ? { position: "fixed", left, bottom: Math.max(8, viewportHeight - rect.top + gap), top: "auto", right: "auto" }
+          : { position: "fixed", left, top: Math.min(rect.bottom + gap, Math.max(8, viewportHeight - estimatedHeight - 8)), right: "auto", bottom: "auto" },
+      );
+    };
+    updatePosition();
+    window.addEventListener("resize", updatePosition);
+    window.addEventListener("scroll", updatePosition, true);
+    return () => {
+      window.removeEventListener("resize", updatePosition);
+      window.removeEventListener("scroll", updatePosition, true);
+    };
+  }, [open]);
+
   return (
-    <div className="lux-users-menu-wrap" data-user-menu>
+    <div ref={wrapRef} className="lux-users-menu-wrap" data-user-menu>
       <LuxIconButton className="lux-icon-button-small" type="button" aria-label={`更多操作：${displayName}`} aria-expanded={open} aria-haspopup="menu" onClick={onToggle} disabled={disabled}>
         <MenuDots />
       </LuxIconButton>
       {open ? (
-        <div className="lux-users-menu" role="menu">
+        <div className="lux-users-menu" role="menu" style={menuStyle}>
           <Link role="menuitem" to={`/admin/users/${encodeURIComponent(user.id)}`}>查看详情</Link>
           <button role="menuitem" type="button" onClick={onCopyPermission}><ShieldCheck size={14} aria-hidden="true" />复制权限…</button>
           <button role="menuitem" type="button" onClick={onCopyPreference}><KeyRound size={14} aria-hidden="true" />复制偏好…</button>

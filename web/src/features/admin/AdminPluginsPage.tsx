@@ -17,11 +17,15 @@ export function AdminPluginsPage() {
   const installedPlugins = useQuery({ queryKey: queryKeys.adminInstalledPlugins, queryFn: () => api.adminInstalledPlugins() });
   const store = useQuery({ queryKey: queryKeys.adminPluginStore, queryFn: () => api.adminPluginStore() });
   const [storeUrls, setStoreUrls] = useState<string[]>([]);
+  const [storeUrlsDirty, setStoreUrlsDirty] = useState(false);
   const [storeUrlDraft, setStoreUrlDraft] = useState("");
   const [storeUrlError, setStoreUrlError] = useState("");
   const [storeDialogOpen, setStoreDialogOpen] = useState(false);
   const storeDialogCloseRef = useRef<HTMLButtonElement>(null);
-  const closeStoreDialog = useCallback(() => setStoreDialogOpen(false), []);
+  const closeStoreDialog = useCallback(() => {
+    setStoreDialogOpen(false);
+    setStoreUrlsDirty(false);
+  }, []);
   const updateStore = useMutation({
     mutationFn: (urls: string[]) => api.updateAdminPluginStore(urls),
     onSuccess: (data) => {
@@ -34,6 +38,7 @@ export function AdminPluginsPage() {
   });
   const openStoreDialog = useCallback(() => {
     setStoreUrls(store.data?.urls ?? []);
+    setStoreUrlsDirty(false);
     setStoreUrlDraft("");
     setStoreUrlError("");
     updateStore.reset();
@@ -50,11 +55,13 @@ export function AdminPluginsPage() {
       return;
     }
     setStoreUrls((current) => current.includes(source) ? current : [...current, source]);
+    setStoreUrlsDirty(true);
     setStoreUrlDraft("");
     setStoreUrlError("");
     updateStore.reset();
   }, [storeUrlDraft, storeUrls, updateStore]);
   const submitStoreSources = useCallback(() => {
+    if (store.isPending) return;
     let sources = storeUrls;
     const draft = storeUrlDraft.trim();
     if (draft) {
@@ -70,45 +77,39 @@ export function AdminPluginsPage() {
         }
         sources = [...sources, source];
         setStoreUrls(sources);
+        setStoreUrlsDirty(true);
         setStoreUrlDraft("");
       }
     }
     updateStore.mutate(sources);
-  }, [storeUrlDraft, storeUrls, updateStore]);
+  }, [store.isPending, storeUrlDraft, storeUrls, updateStore]);
+  const invalidatePluginDependents = useCallback(() => {
+    void queryClient.invalidateQueries({ queryKey: queryKeys.adminPlugins });
+    void queryClient.invalidateQueries({ queryKey: queryKeys.adminInstalledPlugins });
+    void queryClient.invalidateQueries({ queryKey: queryKeys.adminLibraries });
+    void queryClient.invalidateQueries({ queryKey: queryKeys.adminNotificationProviders });
+    void queryClient.invalidateQueries({ queryKey: queryKeys.adminChapterSources });
+    void queryClient.invalidateQueries({ queryKey: queryKeys.adminScheduledTaskPlansRoot });
+    void queryClient.invalidateQueries({ queryKey: queryKeys.adminScheduledTasksRoot });
+  }, [queryClient]);
   const install = useMutation({
     mutationFn: (pluginId: string) => api.installAdminPlugin(pluginId),
-    onSuccess: () => {
-      void queryClient.invalidateQueries({ queryKey: queryKeys.adminPlugins });
-      void queryClient.invalidateQueries({ queryKey: queryKeys.adminInstalledPlugins });
-      void queryClient.invalidateQueries({ queryKey: queryKeys.adminLibraries });
-    },
+    onSuccess: invalidatePluginDependents,
   });
   const uninstall = useMutation({
     mutationFn: (pluginId: string) => api.uninstallAdminPlugin(pluginId),
-    onSuccess: () => {
-      void queryClient.invalidateQueries({ queryKey: queryKeys.adminPlugins });
-      void queryClient.invalidateQueries({ queryKey: queryKeys.adminInstalledPlugins });
-      void queryClient.invalidateQueries({ queryKey: queryKeys.adminLibraries });
-    },
+    onSuccess: invalidatePluginDependents,
   });
   const toggleEnabled = useMutation({
     mutationFn: ({ pluginId, enabled, approveHostApi }: { pluginId: string; enabled: boolean; approveHostApi?: string[] }) =>
       approveHostApi !== undefined
         ? api.updateAdminPluginEnabled(pluginId, enabled, approveHostApi)
         : api.updateAdminPluginEnabled(pluginId, enabled),
-    onSuccess: () => {
-      void queryClient.invalidateQueries({ queryKey: queryKeys.adminPlugins });
-      void queryClient.invalidateQueries({ queryKey: queryKeys.adminInstalledPlugins });
-      void queryClient.invalidateQueries({ queryKey: queryKeys.adminLibraries });
-    },
+    onSuccess: invalidatePluginDependents,
   });
   const update = useMutation({
     mutationFn: (pluginId: string) => api.updateAdminPlugin(pluginId),
-    onSuccess: () => {
-      void queryClient.invalidateQueries({ queryKey: queryKeys.adminPlugins });
-      void queryClient.invalidateQueries({ queryKey: queryKeys.adminInstalledPlugins });
-      void queryClient.invalidateQueries({ queryKey: queryKeys.adminLibraries });
-    },
+    onSuccess: invalidatePluginDependents,
   });
   const checkUpdates = useMutation({
     mutationFn: async () => {
@@ -117,8 +118,8 @@ export function AdminPluginsPage() {
   });
 
   useEffect(() => {
-    if (!storeDialogOpen && store.data?.urls) setStoreUrls(store.data.urls);
-  }, [store.data, storeDialogOpen]);
+    if (store.data?.urls && (!storeDialogOpen || !storeUrlsDirty)) setStoreUrls(store.data.urls);
+  }, [store.data, storeDialogOpen, storeUrlsDirty]);
 
   useEffect(() => {
     if (!storeDialogOpen) return;
@@ -185,6 +186,7 @@ export function AdminPluginsPage() {
                       <span>{url}</span>
                       <button type="button" aria-label={`移除插件商店来源 ${url}`} onClick={() => {
                         setStoreUrlError("");
+                        setStoreUrlsDirty(true);
                         updateStore.reset();
                         setStoreUrls((current) => current.filter((_, itemIndex) => itemIndex !== index));
                       }}>
@@ -198,7 +200,7 @@ export function AdminPluginsPage() {
               {storeUrlError ? <p className="lux-error-copy" role="alert">{storeUrlError}</p> : null}
               <div className="lux-admin-plugin-dialog-actions">
                 <LuxButton tone="secondary" type="button" onClick={closeStoreDialog}>取消</LuxButton>
-                <LuxButton tone="primary" type="submit" disabled={updateStore.isPending}>{updateStore.isPending ? "保存中…" : "保存来源"}</LuxButton>
+                <LuxButton tone="primary" type="submit" disabled={updateStore.isPending || store.isPending}>{updateStore.isPending ? "保存中…" : "保存来源"}</LuxButton>
               </div>
               {updateStore.error ? <span className="lux-error-copy" role="alert">{updateStore.error.message}</span> : null}
             </form>
@@ -210,7 +212,11 @@ export function AdminPluginsPage() {
         <button className={mode === "installed" ? "is-active" : ""} type="button" aria-pressed={mode === "installed"} onClick={() => setMode("installed")}>已安装管理<span>{installedPlugins.data?.total ?? installedPlugins.data?.plugins?.length ?? 0}</span></button>
       </nav>
       <section className="lux-admin-plugin-grid" aria-label="可用插件">
-        {items.length === 0 ? <div className="lux-admin-empty"><PackageOpen size={24} /><h2>{mode === "store" ? "暂无可用插件" : "还没有已安装插件"}</h2><p>{mode === "store" ? "插件目录为空，请稍后重试。" : "从插件商店安装插件后，会在这里统一配置和管理。"}</p></div> : items.map((plugin) => <PluginCard key={plugin.id} plugin={plugin} installing={install.isPending && install.variables === plugin.id} installedManagement={mode === "installed"} toggling={toggleEnabled.isPending && toggleEnabled.variables?.pluginId === plugin.id} uninstalling={uninstall.isPending && uninstall.variables === plugin.id} updating={update.isPending && update.variables === plugin.id} onInstall={() => install.mutate(plugin.id)} onToggleEnabled={(enabled, approveHostApi) => toggleEnabled.mutate({ pluginId: plugin.id, enabled, approveHostApi })} onUninstall={() => uninstall.mutate(plugin.id)} onUpdate={() => update.mutate(plugin.id)} />)}
+        {items.length === 0 ? <div className="lux-admin-empty"><PackageOpen size={24} /><h2>{mode === "store" ? "暂无可用插件" : "还没有已安装插件"}</h2><p>{mode === "store" ? "插件目录为空，请稍后重试。" : "从插件商店安装插件后，会在这里统一配置和管理。"}</p></div> : items.map((plugin) => <PluginCard key={plugin.id} plugin={plugin} installing={install.isPending && install.variables === plugin.id} installedManagement={mode === "installed"} toggling={toggleEnabled.isPending && toggleEnabled.variables?.pluginId === plugin.id} uninstalling={uninstall.isPending && uninstall.variables === plugin.id} updating={update.isPending && update.variables === plugin.id} onInstall={() => install.mutate(plugin.id)} onToggleEnabled={(enabled, approveHostApi) => {
+          if (approveHostApi !== undefined) return toggleEnabled.mutateAsync({ pluginId: plugin.id, enabled, approveHostApi });
+          toggleEnabled.mutate({ pluginId: plugin.id, enabled });
+          return undefined;
+        }} onUninstall={() => uninstall.mutate(plugin.id)} onUpdate={() => update.mutate(plugin.id)} />)}
       </section>
       {install.error || uninstall.error || toggleEnabled.error || update.error || checkUpdates.error ? <p className="lux-error-copy" role="alert">{install.error?.message || uninstall.error?.message || toggleEnabled.error?.message || update.error?.message || checkUpdates.error?.message}</p> : null}
     </div>

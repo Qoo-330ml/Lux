@@ -164,11 +164,15 @@ function RegistrationReviewCard({
     ...request.permissions,
     libraryIds: [...request.permissions.libraryIds],
   }));
+  const [limitDraft, setLimitDraft] = useState(() => String(request.permissions.maxSimultaneousPlaybacks));
+  const trimmedLimit = limitDraft.trim();
+  const parsedLimit = Number(trimmedLimit);
+  const validLimit = trimmedLimit !== "" && Number.isSafeInteger(parsedLimit) && parsedLimit >= 0;
   const libraryOptions = mergeLibraryOptions(libraries, request.permissions.libraryIds);
   const enabledLibraryIds = new Set(libraries.filter((library) => library.isEnabled).map((library) => library.id));
   const hasUnavailableSelection = permissions.libraryAccessMode === "SELECTED"
     && permissions.libraryIds.some((libraryId) => !enabledLibraryIds.has(libraryId));
-  const approvalBlocked = busy || (permissions.libraryAccessMode === "SELECTED" && (librariesUnavailable || hasUnavailableSelection));
+  const approvalBlocked = busy || !validLimit || (permissions.libraryAccessMode === "SELECTED" && (librariesUnavailable || hasUnavailableSelection));
 
   function changeLibraryMode(libraryAccessMode: AdminUserLibraryAccessMode) {
     setPermissions((current) => ({
@@ -188,11 +192,10 @@ function RegistrationReviewCard({
   }
 
   function changePlaybackLimit(value: string) {
-    if (value === "") {
-      setPermissions((current) => ({ ...current, maxSimultaneousPlaybacks: 0 }));
-      return;
-    }
-    const parsed = Number(value);
+    setLimitDraft(value);
+    const trimmed = value.trim();
+    if (!trimmed) return;
+    const parsed = Number(trimmed);
     if (Number.isSafeInteger(parsed) && parsed >= 0) {
       setPermissions((current) => ({ ...current, maxSimultaneousPlaybacks: parsed }));
     }
@@ -227,7 +230,7 @@ function RegistrationReviewCard({
           <fieldset className="lux-admin-user-registration-libraries">
             <legend>指定媒体库</legend>
             {libraryOptions.length ? libraryOptions.map((library) => (
-              <LuxCheckbox aria-label={`媒体库 ${library.name} ${request.recipientEmail}`} checked={permissions.libraryIds.includes(library.id)} disabled={busy || librariesUnavailable} onChange={(event) => changeLibrary(library.id, event.target.checked)} label=<>{library.name}{library.unavailable ? "（当前不可用）" : ""}</> />
+              <LuxCheckbox key={library.id} aria-label={`媒体库 ${library.name} ${request.recipientEmail}`} checked={permissions.libraryIds.includes(library.id)} disabled={busy || librariesUnavailable} onChange={(event) => changeLibrary(library.id, event.target.checked)} label=<>{library.name}{library.unavailable ? "（当前不可用）" : ""}</> />
             )) : <p className="lux-admin-muted">暂无可选媒体库。</p>}
           </fieldset>
         ) : null}
@@ -238,12 +241,13 @@ function RegistrationReviewCard({
           <LuxCheckbox aria-label={`允许封装转换 ${request.recipientEmail}`} checked={permissions.allowRemux} disabled={busy} onChange={(event) => setPermissions((current) => ({ ...current, allowRemux: event.target.checked }))} label="允许封装转换" />
           <LuxCheckbox aria-label={`允许音频转码 ${request.recipientEmail}`} checked={permissions.allowAudioTranscode} disabled={busy} onChange={(event) => setPermissions((current) => ({ ...current, allowAudioTranscode: event.target.checked }))} label="允许音频转码" />
           <LuxCheckbox aria-label={`允许视频转码 ${request.recipientEmail}`} checked={permissions.allowVideoTranscode} disabled={busy} onChange={(event) => setPermissions((current) => ({ ...current, allowVideoTranscode: event.target.checked }))} label="允许视频转码" />
-          <label className="lux-admin-user-registration-field">同时播放上限（0 表示不限）<LuxTextField type="number" min={0} step={1} aria-label={`同时播放上限 ${request.recipientEmail}`} value={permissions.maxSimultaneousPlaybacks} disabled={busy} onChange={(event) => changePlaybackLimit(event.target.value)} /></label>
+          <label className="lux-admin-user-registration-field">同时播放上限（0 表示不限）<LuxTextField type="number" min={0} step={1} aria-label={`同时播放上限 ${request.recipientEmail}`} aria-invalid={!validLimit} value={limitDraft} disabled={busy} onChange={(event) => changePlaybackLimit(event.target.value)} /></label>
+          {!validLimit ? <p className="lux-admin-user-playback-validation" role="alert">请输入非负整数。</p> : null}
         </fieldset>
       </div>
 
       <div className="lux-admin-user-profile-actions">
-        <LuxButton tone="primary" size="compact" type="button" aria-label={`批准 ${request.recipientEmail}`} disabled={approvalBlocked} onClick={() => onApprove(request, permissions)}>
+        <LuxButton tone="primary" size="compact" type="button" aria-label={`批准 ${request.recipientEmail}`} disabled={approvalBlocked} onClick={() => { if (validLimit) onApprove(request, { ...permissions, maxSimultaneousPlaybacks: parsedLimit }); }}>
           {busy ? "处理中…" : "批准"}
         </LuxButton>
         <LuxButton tone="secondary" size="compact" type="button" aria-label={`拒绝 ${request.recipientEmail}`} disabled={busy} onClick={() => onReject(request)}>

@@ -298,4 +298,32 @@ describe("ScanActivityPopover", () => {
     expect(cancel).not.toHaveBeenCalled();
   });
 
+  it("closes on Escape and shows an alert when cancelling a task fails", async () => {
+    vi.spyOn(api, "adminTaskActivity").mockResolvedValue({
+      activities: [{
+        id: "metadata-job-err",
+        kind: "metadata",
+        taskType: "FILL_MISSING",
+        libraryId: "library-1",
+        status: "RUNNING",
+        processedCount: 1,
+        totalCount: 5,
+      }],
+    });
+    vi.spyOn(api, "adminLibraries").mockResolvedValue({
+      libraries: [{ id: "library-1", name: "电影库" }],
+    });
+    vi.spyOn(api, "cancelMetadataReidentify").mockRejectedValue(new Error("取消请求被拒绝"));
+    container = document.createElement("div");
+    document.body.append(container);
+    root = mountPopover(container);
+
+    await openPopover(container);
+    act(() => container.querySelector<HTMLButtonElement>("button[aria-label='取消元数据刮削']")?.click());
+    await vi.waitFor(() => expect(container.querySelector('[role="alert"]')?.textContent).toContain("取消请求被拒绝"));
+
+    act(() => document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true })));
+    expect(container.querySelector('[role="dialog"]')).toBeNull();
+  });
+
 });

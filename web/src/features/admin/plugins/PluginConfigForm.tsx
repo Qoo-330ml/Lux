@@ -37,7 +37,8 @@ export function PluginConfigForm({ plugin, onClose }: { plugin: AdminPlugin; onC
     updateValue(key, value);
     setDirtyFields((current) => {
       const next = new Set(current);
-      next.add(key);
+      if (String(value ?? "").trim() === "") next.delete(key);
+      else next.add(key);
       return next;
     });
   };
@@ -61,6 +62,8 @@ export function PluginConfigForm({ plugin, onClose }: { plugin: AdminPlugin; onC
     onSuccess: (_result, { fieldKey }) => {
       setUploadedImageFields((current) => ({ ...current, [fieldKey]: true }));
       setImageUploadErrors((current) => ({ ...current, [fieldKey]: "" }));
+      void queryClient.invalidateQueries({ queryKey: queryKeys.adminPlugins });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.adminInstalledPlugins });
     },
     onError: (error, { fieldKey }) => {
       setImageUploadErrors((current) => ({ ...current, [fieldKey]: error.message }));
@@ -169,7 +172,19 @@ export function PluginConfigForm({ plugin, onClose }: { plugin: AdminPlugin; onC
       return (
         <label key={field.key} htmlFor={id}>
           {field.label}
-          <LuxTextField id={id} type="number" min={field.minimum ?? undefined} max={field.maximum ?? undefined} step={1} value={typeof value === "number" && Number.isFinite(value) ? value : ""} required={field.required} onChange={(event) => updateField(field, Number(event.target.value))} />
+          <LuxTextField
+            id={id}
+            type="number"
+            min={field.minimum ?? undefined}
+            max={field.maximum ?? undefined}
+            step={1}
+            value={typeof value === "number" && Number.isFinite(value) ? value : ""}
+            required={field.required}
+            onChange={(event) => {
+              const raw = event.target.value;
+              updateField(field, raw.trim() === "" ? "" : Number(raw));
+            }}
+          />
           {field.description ? <small>{field.description}</small> : null}
         </label>
       );
@@ -184,7 +199,11 @@ export function PluginConfigForm({ plugin, onClose }: { plugin: AdminPlugin; onC
           type={field.type === "password" ? "password" : urlField ? "url" : "text"}
           value={configStringValue(values, field.key)}
           onChange={(event) => updateField(field, event.target.value)}
-          placeholder={sensitive ? (field.type === "password" ? "留空使用插件默认凭据" : "留空保留已保存的地址") : undefined}
+          placeholder={sensitive
+            ? (field.type === "password"
+              ? (field.required ? (plugin.configured ? "已配置，留空保留当前凭据" : "请输入凭据") : "留空使用插件默认凭据")
+              : "留空保留已保存的地址")
+            : undefined}
           autoComplete={field.type === "password" ? "new-password" : urlField ? "url" : undefined}
           required={sensitive ? field.required && !plugin.configured : field.required}
         />

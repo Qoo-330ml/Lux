@@ -68,6 +68,7 @@ export function AdminDashboardPage() {
       queryClient.setQueryData<AdminDashboard>(queryKeys.adminDashboard, (current) => current
         ? { ...current, server: { ...current.server, name: nextName } }
         : current);
+      void queryClient.invalidateQueries({ queryKey: queryKeys.adminSettings });
       closeServerNameEditor();
     },
   });

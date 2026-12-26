@@ -10,6 +10,8 @@ import {
   auditLevel,
   compareOperationsJobs,
   defaultLogDateRange,
+  formatAuditEvent,
+  formatTargetType,
   isActiveJob,
   isEmptyDefaultLibraryPlan,
   isMetadataOnlyJobStatus,
@@ -192,14 +194,39 @@ export function AdminOperationsPage() {
   const registeredPlanTotal = taskPlans.data?.total == null
     ? registeredPlans.length
     : Math.max(registeredPlans.length, taskPlans.data.total - hiddenPlanCount);
+  const libraryNames = useMemo(
+    () => new Map((libraries.data?.libraries ?? []).map((library) => [library.id, library.name])),
+    [libraries.data?.libraries],
+  );
   const logItems = useMemo(() => {
     const query = logSearch.trim().toLowerCase();
     return (logs.data?.events ?? []).filter((log) => {
       const matchesLevel = !logLevel || logLevel === auditLevel(log);
-      const searchable = `${log.eventType} ${log.actorUsername ?? ""} ${log.targetType ?? ""}`.toLowerCase();
-      return matchesLevel && (!query || searchable.includes(query));
+      if (!matchesLevel) return false;
+      if (!query) return true;
+      const targetLibraryName = log.targetType === "library" && log.targetId
+        ? libraryNames.get(log.targetId) ?? ""
+        : "";
+      const metadataLibraryName = typeof log.metadata?.libraryId === "string"
+        ? libraryNames.get(log.metadata.libraryId) ?? log.metadata.libraryId
+        : "";
+      const itemTitle = typeof log.metadata?.itemTitle === "string" ? log.metadata.itemTitle : "";
+      const deviceName = typeof log.metadata?.deviceName === "string" ? log.metadata.deviceName : "";
+      const searchable = [
+        log.eventType,
+        formatAuditEvent(log.eventType),
+        log.actorUsername || "系统",
+        log.targetType ?? "",
+        log.targetType ? formatTargetType(log.targetType) : "",
+        log.targetId ?? "",
+        targetLibraryName,
+        metadataLibraryName,
+        itemTitle,
+        deviceName,
+      ].join(" ").toLowerCase();
+      return searchable.includes(query);
     });
-  }, [logLevel, logSearch, logs.data?.events]);
+  }, [libraryNames, logLevel, logSearch, logs.data?.events]);
 
   const usingPlans = Boolean(taskPlans.data);
   if (!usingPlans && taskPlans.isLoading && tasks.isLoading) return <AdminOperationsState label="正在读取注册任务…" />;
@@ -211,10 +238,10 @@ export function AdminOperationsPage() {
   const enabledCount = usingPlans
     ? registeredPlans.filter((plan) => plan.isEnabled && Boolean(plan.schedule)).length
     : registeredTasks.filter((task) => task.isEnabled && Boolean(task.schedule)).length;
-  const libraryNames = new Map((libraries.data?.libraries ?? []).map((library) => [library.id, library.name]));
   const libraryKinds = new Map((libraries.data?.libraries ?? []).map((library) => [library.id, library.kind]));
   const runtimeLoading = jobs.isLoading || metadataJobs.isLoading || strmJobs.isLoading || chapterJobs.isLoading || danmakuJobs.isLoading || libraryCoverJobs.isLoading;
   const runtimeError = jobs.error || metadataJobs.error || strmJobs.error || chapterJobs.error || danmakuJobs.error || libraryCoverJobs.error;
+  const jobActionError = cancel.error || cancelMetadata.error || cancelStrm.error || cancelChapter.error || cancelDanmaku.error || retry.error || retryMetadata.error || retryStrm.error || retryChapter.error || retryDanmaku.error;
   const logsLoading = logs.isLoading;
   async function exportLogs() {
     setLogExportError("");
@@ -293,6 +320,7 @@ export function AdminOperationsPage() {
       ) : null}
       {tab === "runs" ? (
         runtimeLoading ? <AdminOperationsState label="正在读取运行记录…" /> : <>
+        {jobActionError ? <p className="lux-error-copy" role="alert">任务操作失败：{jobActionError.message}</p> : null}
         <RunsSection
           jobs={jobItems}
           libraryNames={libraryNames}

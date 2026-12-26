@@ -122,8 +122,8 @@ export function DeliveryList({ deliveries, total, page, pageSize, status, destin
       <nav className="lux-notification-pagination" aria-label="投递记录分页">
         <span>第 {page} / {pageCount} 页 · 共 {total} 条</span>
         <div>
-          <LuxButton type="button" aria-label="上一页" disabled={page <= 1} onClick={() => onPage(page - 1)}>上一页</LuxButton>
-          <LuxButton type="button" aria-label="下一页" disabled={page >= pageCount} onClick={() => onPage(page + 1)}>下一页</LuxButton>
+          <LuxButton tone="secondary" type="button" aria-label="上一页" disabled={page <= 1} onClick={() => onPage(page - 1)}>上一页</LuxButton>
+          <LuxButton tone="secondary" type="button" aria-label="下一页" disabled={page >= pageCount} onClick={() => onPage(page + 1)}>下一页</LuxButton>
         </div>
       </nav>
     </section>

@@ -176,6 +176,91 @@ describe("AdminUserDetailPage account lifecycle", () => {
     expect(sectionLabels).not.toContain("模块");
   });
 
+  it("preserves the saved notice after profile updates and invalidates session caches after changing password", async () => {
+    const queryClient = renderDetail(makeUser());
+    const invalidate = vi.spyOn(queryClient, "invalidateQueries");
+    const updateProfile = vi.spyOn(api, "updateAdminUserProfile").mockResolvedValue({
+      user: makeUser({ displayName: "新观众" }),
+    });
+    const updatePassword = vi.spyOn(api, "updateAdminUser").mockResolvedValue({ user: makeUser({ displayName: "新观众" }) });
+    await waitForUser();
+
+    openDisclosure("编辑资料");
+    const nameInput = container.querySelector<HTMLInputElement>('.lux-admin-user-profile-form input:not([type="file"]):not([type="email"])');
+    expect(nameInput).toBeTruthy();
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set?.call(nameInput, "新观众");
+      nameInput!.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    await act(async () => {
+      findButton("保存资料").click();
+      await vi.waitFor(() => expect(updateProfile).toHaveBeenCalledWith("user-1", { displayName: "新观众", email: "viewer@example.com" }));
+    });
+    expect(container.querySelector('.lux-admin-user-profile-form [role="status"]')?.textContent).toBe("账户资料已保存。");
+
+    openDisclosure("修改密码");
+    const passwordInput = container.querySelector<HTMLInputElement>('.lux-admin-user-password-panel input[type="password"]');
+    expect(passwordInput).toBeTruthy();
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set?.call(passwordInput, "NewPass123456!");
+      passwordInput!.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    await act(async () => {
+      findButton("保存新密码").click();
+      await vi.waitFor(() => expect(updatePassword).toHaveBeenCalledWith("user-1", { password: "NewPass123456!" }));
+    });
+    for (const queryKey of [
+      ["admin", "user", "user-1", "web-sessions"],
+      ["admin", "user", "user-1", "emby-sessions"],
+      ["admin", "user", "user-1", "playback-sessions"],
+      ["admin", "user", "user-1", "devices"],
+    ]) {
+      expect(invalidate).toHaveBeenCalledWith({ queryKey });
+    }
+  });
+
+  it("renders createdAt, lastActivityAt, and currentPlaybackCount and keeps them after profile updates", async () => {
+    const nowSeconds = Math.floor(Date.now() / 1000);
+    const initialUser = makeUser({
+      createdAt: 1_700_000_000,
+      lastLoginAt: 1_700_000_100,
+      lastActivityAt: nowSeconds - 120,
+      currentPlaybackCount: 2,
+    });
+    const queryClient = renderDetail(initialUser);
+    const updateProfile = vi.spyOn(api, "updateAdminUserProfile").mockResolvedValue({
+      user: makeUser({ displayName: "活跃观众" }),
+    });
+    await waitForUser();
+
+    const headerFacts = container.querySelector(".lux-users-detail-facts")?.textContent ?? "";
+    const headerTags = container.querySelector(".lux-users-detail-tags")?.textContent ?? "";
+    expect(headerFacts).toContain("加入于");
+    expect(headerFacts).not.toContain("暂无活动");
+    expect(headerTags).toContain("播放中 2 路");
+
+    openDisclosure("编辑资料");
+    const nameInput = container.querySelector<HTMLInputElement>('.lux-admin-user-profile-form input:not([type="file"]):not([type="email"])');
+    expect(nameInput).toBeTruthy();
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set?.call(nameInput, "活跃观众");
+      nameInput!.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    await act(async () => {
+      findButton("保存资料").click();
+      await vi.waitFor(() => expect(updateProfile).toHaveBeenCalledWith("user-1", { displayName: "活跃观众", email: "viewer@example.com" }));
+    });
+
+    const cached = queryClient.getQueryData<{ user: AdminUser }>(["admin", "user", "user-1"])?.user;
+    expect(cached?.displayName).toBe("活跃观众");
+    expect(cached?.createdAt).toBe(1_700_000_000);
+    expect(cached?.lastLoginAt).toBe(1_700_000_100);
+    expect(cached?.lastActivityAt).toBe(nowSeconds - 120);
+    expect(cached?.currentPlaybackCount).toBe(2);
+    expect(container.querySelector(".lux-users-detail-facts")?.textContent).toContain("加入于");
+    expect(container.querySelector(".lux-users-detail-tags")?.textContent).toContain("播放中 2 路");
+  });
+
   function renderDetail(user: AdminUser, userDeletionGraceDays = 7) {
     vi.spyOn(api, "adminUser").mockResolvedValue({ user });
     vi.spyOn(api, "adminSettings").mockResolvedValue({ userDeletionGraceDays } as AdminSettings);

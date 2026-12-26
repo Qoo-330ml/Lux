@@ -49,7 +49,10 @@ export function useAdminUsersActions({
   const confirm = useLuxConfirm();
   const queryClient = useQueryClient();
 
-  const invalidateUsers = () => queryClient.invalidateQueries({ queryKey: queryKeys.adminUsers });
+  const invalidateUsers = () => Promise.all([
+    queryClient.invalidateQueries({ queryKey: queryKeys.adminUsers }),
+    queryClient.invalidateQueries({ queryKey: queryKeys.adminUserRoot }),
+  ]);
 
   const create = useMutation({
     mutationFn: () => api.createAdminUser(form),

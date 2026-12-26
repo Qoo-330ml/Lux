@@ -60,6 +60,13 @@ export function providerOwnsTarget(plugin: AdminPlugin) {
   return plugin.configFields.some((field) => field.key === "url");
 }
 
+export function providerNeedsTargetUrl(pluginId: string, plugin?: AdminPlugin | null) {
+  if (pluginId === "builtin.webhook") return true;
+  if (!plugin) return pluginId === "org.lux.webhook";
+  if (providerOwnsTarget(plugin)) return false;
+  return plugin.permissions?.network?.includes("notification-target") === true || plugin.id === "org.lux.webhook";
+}
+
 export function providerSecretField(plugin: AdminPlugin) {
   return plugin.secretField ?? null;
 }
@@ -75,8 +82,24 @@ export function initialProviderConfig(destination: AdminWebhookDestination, prov
   return config;
 }
 
+export function cleanProviderConfig(plugin: AdminPlugin | null | undefined, values: Record<string, unknown>) {
+  if (!plugin) return values;
+  const fieldsByKey = new Map(plugin.configFields.map((field) => [field.key, field]));
+  const cleaned: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(values)) {
+    const field = fieldsByKey.get(key);
+    if (field?.type === "number") {
+      if (value === "" || value === null || value === undefined) continue;
+      if (typeof value === "number" && Number.isFinite(value)) cleaned[key] = value;
+      continue;
+    }
+    if (value !== undefined) cleaned[key] = value;
+  }
+  return cleaned;
+}
+
 export function fieldValue(field: AdminPluginConfigField, values: Record<string, unknown>) {
-  if (values[field.key] !== undefined) return values[field.key];
+  if (Object.prototype.hasOwnProperty.call(values, field.key)) return values[field.key] ?? "";
   if (field.defaultValue !== undefined) return field.defaultValue;
   return field.multiple ? [] : field.type === "toggle" ? false : "";
 }

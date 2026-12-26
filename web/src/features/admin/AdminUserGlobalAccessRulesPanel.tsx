@@ -1,11 +1,12 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import type { FormEvent } from "react";
-import { useState } from "react";
-import { ApiError, api } from "../../lib/api/client";
+import { useEffect, useState } from "react";
+import { api } from "../../lib/api/client";
 import { queryKeys } from "../../lib/api/query-keys";
 import type { AdminUserAccessBlacklistRule, AdminUserAccessBlacklistRuleType } from "../../lib/api/types";
 import { LuxButton, LuxSelectField, LuxSwitch, LuxTextField, useLuxConfirm } from "../../components/ui";
 import {
+  accessBlacklistErrorMessage,
   normalizeClientName,
   ruleEffectConfirmation,
   ruleTypeLabel,
@@ -32,6 +33,12 @@ export function AdminUserGlobalAccessRulesPanel() {
     retry: false,
   });
 
+  const totalPages = Math.max(1, Math.ceil((rules.data?.totalCount ?? 0) / PAGE_SIZE));
+
+  useEffect(() => {
+    if (rules.data && page > totalPages) setPage(totalPages);
+  }, [page, rules.data, totalPages]);
+
   const createRule = useMutation({
     mutationFn: (input: { ruleType: AdminUserAccessBlacklistRuleType; matchValue: string; isEnabled: boolean }) =>
       api.createAdminGlobalAccessBlacklistRule(input),
@@ -46,9 +53,7 @@ export function AdminUserGlobalAccessRulesPanel() {
     },
     onError: (error) => setNotice({
       kind: "error",
-      message: error instanceof ApiError && error.status === 409
-        ? "相同范围和匹配值的规则已存在，请检查列表。"
-        : "规则创建失败，请核对输入或稍后重试。",
+      message: accessBlacklistErrorMessage(error, "规则创建失败，请核对输入或稍后重试。", { allowDuplicate: true }),
     }),
   });
 
@@ -59,7 +64,10 @@ export function AdminUserGlobalAccessRulesPanel() {
       setNotice({ kind: "success", message: isEnabled ? "规则已启用。" : "规则已停用。" });
       void queryClient.invalidateQueries({ queryKey: globalRulesQueryKey });
     },
-    onError: () => setNotice({ kind: "error", message: "规则状态更新失败，请重试。" }),
+    onError: (error) => setNotice({
+      kind: "error",
+      message: accessBlacklistErrorMessage(error, "规则状态更新失败，请重试。"),
+    }),
   });
 
   const deleteRule = useMutation({
@@ -103,7 +111,6 @@ export function AdminUserGlobalAccessRulesPanel() {
     deleteRule.mutate(rule.id);
   }
 
-  const totalPages = Math.max(1, Math.ceil((rules.data?.totalCount ?? 0) / PAGE_SIZE));
   const mutationPending = createRule.isPending || setRuleEnabled.isPending || deleteRule.isPending;
 
   return (

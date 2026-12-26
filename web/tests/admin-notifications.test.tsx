@@ -592,4 +592,234 @@ describe("AdminNotificationsPage", () => {
     await act(async () => { rotateItem!.click(); });
     expect(api.rotateAdminWebhookSecret).toHaveBeenCalledWith("destination-1", undefined);
   });
+
+  it("shows and submits the target URL input for real org.lux.webhook manifests without a config url field", async () => {
+    vi.mocked(api.adminWebhookDestinations).mockResolvedValueOnce({
+      destinations: [{
+        id: "destination-1",
+        name: "主 Webhook",
+        url: "https://hooks.example.com/lux",
+        payloadFormat: "EMBY",
+        providerPluginId: "org.lux.webhook",
+        providerConfig: { payloadFormat: "EMBY" },
+        enabled: true,
+        allowPrivateNetwork: false,
+        eventTypes: ["MEDIA_ADDED"],
+        secretConfigured: true,
+        createdAt: 1_700_000_000,
+        updatedAt: 1_700_000_100,
+      }],
+      page: 1,
+      pageSize: 50,
+    });
+    vi.mocked(api.adminNotificationProviders).mockResolvedValueOnce({
+      plugins: [{
+        id: "org.lux.webhook",
+        name: "Webhook 通知器",
+        description: "发送标准 Webhook",
+        category: "NOTIFICATION",
+        version: "0.1.0",
+        runtime: "process",
+        capabilities: ["notification.send"],
+        permissions: { network: ["notification-target"] },
+        status: "READY",
+        running: true,
+        installed: true,
+        enabled: true,
+        configured: true,
+        available: true,
+        configurable: true,
+        configFields: [{
+          key: "payloadFormat",
+          label: "Payload 格式",
+          type: "select",
+          required: true,
+          sensitive: false,
+          defaultValue: "LUX",
+          options: [{ value: "LUX", label: "Lux 原生" }, { value: "EMBY", label: "Emby 风格" }],
+        }],
+        configSource: "PLUGIN_DEFAULT",
+      }],
+      total: 1,
+      page: 1,
+      pageSize: 50,
+    });
+
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    await act(async () => {
+      root.render(createElement(
+        QueryClientProvider,
+        { client: queryClient },
+        createElement(MemoryRouter, null, createElement(AdminNotificationsPage)),
+      ));
+    });
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
+
+    // Create dialog should show notification-url
+    await act(async () => {
+      (container.querySelector('button[aria-label="新建通知"]') as HTMLButtonElement).click();
+    });
+    const createUrlInput = container.querySelector<HTMLInputElement>('input[name="notification-url"]');
+    expect(createUrlInput).toBeTruthy();
+    await act(async () => {
+      (container.querySelector('button[aria-label="关闭新建通知"]') as HTMLButtonElement).click();
+    });
+
+    // Edit dialog should show notification-edit-url prefilled with destination.url and submit edits
+    const editButton = [...container.querySelectorAll("button")].find((button) => button.textContent?.includes("编辑"));
+    await act(async () => { editButton!.click(); });
+
+    const editUrlInput = container.querySelector<HTMLInputElement>('input[name="notification-edit-url"]');
+    expect(editUrlInput).toBeTruthy();
+    expect(editUrlInput?.value).toBe("https://hooks.example.com/lux");
+
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set?.call(editUrlInput, "https://hooks.example.com/v2");
+      editUrlInput!.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    await act(async () => {
+      container.querySelector<HTMLFormElement>(".lux-notification-edit-form")!.dispatchEvent(
+        new Event("submit", { bubbles: true, cancelable: true }),
+      );
+    });
+
+    expect(api.updateAdminWebhookDestination).toHaveBeenCalledWith(
+      "destination-1",
+      expect.objectContaining({
+        providerPluginId: "org.lux.webhook",
+        url: "https://hooks.example.com/v2",
+      }),
+    );
+  });
+
+  it("omits cleared optional numeric provider fields and suppresses HMAC secret notice for credential providers", async () => {
+    vi.mocked(api.adminNotificationProviders).mockResolvedValueOnce({
+      plugins: [{
+        id: "org.lux.email",
+        name: "邮件通知器",
+        description: "SMTP 推送",
+        category: "NOTIFICATION",
+        version: "0.1.0",
+        runtime: "process",
+        capabilities: ["notification.send"],
+        status: "READY",
+        running: true,
+        installed: true,
+        enabled: true,
+        configured: true,
+        available: true,
+        configurable: true,
+        secretField: { key: "secret", label: "SMTP 密码", type: "password", required: true, sensitive: true },
+        configFields: [
+          { key: "smtpHost", label: "SMTP 主机", type: "text", required: true, sensitive: false, defaultValue: "smtp.example.com" },
+          { key: "smtpPort", label: "SMTP 端口", type: "number", required: false, sensitive: false, defaultValue: 465, minimum: 1, maximum: 65535 },
+        ],
+        configSource: "PLUGIN_DEFAULT",
+      }],
+      total: 1,
+      page: 1,
+      pageSize: 50,
+    });
+
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    await act(async () => {
+      root.render(createElement(
+        QueryClientProvider,
+        { client: queryClient },
+        createElement(MemoryRouter, null, createElement(AdminNotificationsPage)),
+      ));
+    });
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
+
+    await act(async () => {
+      (container.querySelector('button[aria-label="新建通知"]') as HTMLButtonElement).click();
+    });
+
+    const portInput = container.querySelector<HTMLInputElement>('input[name="notification-config-smtpPort"]');
+    const secretInput = container.querySelector<HTMLInputElement>('input[name="notification-secret"]');
+    expect(portInput?.value).toBe("465");
+
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set?.call(portInput, "");
+      portInput!.dispatchEvent(new Event("input", { bubbles: true }));
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set?.call(secretInput, "mail-pass");
+      secretInput!.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    expect(portInput?.value).toBe("");
+
+    await act(async () => {
+      container.querySelector<HTMLFormElement>(".lux-notification-form")!.dispatchEvent(
+        new Event("submit", { bubbles: true, cancelable: true }),
+      );
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+
+    const payload = vi.mocked(api.createAdminWebhookDestination).mock.calls.at(-1)?.[0];
+    expect(payload?.providerConfig).toEqual({ smtpHost: "smtp.example.com" });
+    expect(container.querySelector(".lux-notification-secret")).toBeNull();
+  });
+
+  it("elevates the open menu card, refreshes destinations after rotating secret, and clears stale delivery destination filters", async () => {
+    let destinations = [{
+      id: "destination-1",
+      name: "本地接收器",
+      url: "http://127.0.0.1:8787/hooks",
+      payloadFormat: "LUX" as const,
+      providerPluginId: "org.lux.webhook",
+      providerConfig: { payloadFormat: "LUX" },
+      enabled: true,
+      allowPrivateNetwork: true,
+      eventTypes: ["MEDIA_ADDED"],
+      secretConfigured: true,
+      createdAt: 1_700_000_000,
+      updatedAt: 1_700_000_100,
+    }];
+    vi.mocked(api.adminWebhookDestinations).mockImplementation(async () => ({ destinations, page: 1, pageSize: 50 }));
+    vi.mocked(api.deleteAdminWebhookDestination).mockImplementation(async (id) => {
+      destinations = destinations.filter((item) => item.id !== id);
+    });
+    vi.spyOn(window, "confirm").mockReturnValue(true);
+
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    await act(async () => {
+      root.render(createElement(
+        QueryClientProvider,
+        { client: queryClient },
+        createElement(MemoryRouter, null, createElement(AdminNotificationsPage)),
+      ));
+    });
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
+
+    const callsBeforeRotate = vi.mocked(api.adminWebhookDestinations).mock.calls.length;
+    const moreButton = container.querySelector<HTMLButtonElement>('button[aria-label="更多操作：本地接收器"]');
+    await act(async () => { moreButton!.click(); });
+    expect(container.querySelector(".lux-notification-destination")?.classList.contains("is-menu-open")).toBe(true);
+
+    const rotateItem = [...container.querySelectorAll<HTMLButtonElement>('[role="menuitem"]')]
+      .find((item) => item.textContent?.includes("轮换 Secret"));
+    await act(async () => {
+      rotateItem!.click();
+    });
+    await vi.waitFor(() => expect(vi.mocked(api.adminWebhookDestinations).mock.calls.length).toBeGreaterThan(callsBeforeRotate));
+
+    await openDeliveriesTab();
+    await chooseLuxOptionByValue(container, "按通知目标筛选", "destination-1");
+    expect(api.adminWebhookDeliveries).toHaveBeenLastCalledWith({ page: 1, pageSize: 20, destinationId: "destination-1" });
+
+    await act(async () => {
+      (container.querySelector('[role="tab"][data-tab="destinations"]') as HTMLButtonElement).click();
+    });
+    await act(async () => {
+      container.querySelector<HTMLButtonElement>('button[aria-label="更多操作：本地接收器"]')?.click();
+    });
+    const deleteItem = [...container.querySelectorAll<HTMLButtonElement>('[role="menuitem"]')]
+      .find((item) => item.textContent?.includes("删除通知"));
+    await act(async () => {
+      deleteItem!.click();
+    });
+    await vi.waitFor(() => expect(api.deleteAdminWebhookDestination).toHaveBeenCalledWith("destination-1"));
+
+    await openDeliveriesTab();
+    await vi.waitFor(() => expect(api.adminWebhookDeliveries).toHaveBeenLastCalledWith({ page: 1, pageSize: 20 }));
+  });
 });

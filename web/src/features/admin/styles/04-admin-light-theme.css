@@ -138,7 +138,6 @@ html[data-lux-theme="light"] .lux-admin-form select,
 html[data-lux-theme="light"] .lux-admin-schedule-field input,
 html[data-lux-theme="light"] .lux-admin-root-form input,
 html[data-lux-theme="light"] .lux-admin-password-row input,
-html[data-lux-theme="light"] .lux-admin-filter-select,
 html[data-lux-theme="light"] .lux-admin-input-with-suffix,
 html[data-lux-theme="light"] .lux-admin-settings-form > label > input[type="url"],
 html[data-lux-theme="light"] .lux-admin-settings-form select { color: var(--lux-text); background: var(--lux-bg-pill); }
@@ -151,10 +150,12 @@ html[data-lux-theme="light"] .lux-admin-root-form input:focus { background: var(
 html[data-lux-theme="light"] .lux-admin-form select,
 html[data-lux-theme="light"] .lux-admin-scraper-field select { color: var(--lux-text); background: var(--lux-bg-pill); }
 
-html[data-lux-theme="light"] .lux-admin-library-page { --lux-library-page-bg: transparent; --lux-library-card-bg: var(--lux-canvas-card); --lux-library-text: var(--lux-text); --lux-library-muted: var(--lux-muted); color-scheme: light; }
+html[data-lux-theme="light"] .lux-admin-library-page,
+html[data-lux-theme="light"] .lux-library-dialog,
+html[data-lux-theme="light"] .lux-library-delete-dialog { --lux-library-page-bg: transparent; --lux-library-card-bg: var(--lux-canvas-card); --lux-library-text: var(--lux-text); --lux-library-muted: var(--lux-muted); color-scheme: light; }
 
-html[data-lux-theme="light"] .lux-admin-library-page .lux-library-dialog input,
-html[data-lux-theme="light"] .lux-admin-library-page .lux-library-dialog select { color: var(--lux-text); background: var(--lux-bg-pill); }
+html[data-lux-theme="light"] .lux-library-dialog input:not([type="checkbox"]):not([type="radio"]),
+html[data-lux-theme="light"] .lux-library-dialog select { color: var(--lux-text); background: var(--lux-bg-pill); }
 
 @media (max-width: 1024px) {
   .lux-bento-card-hero { grid-column: span 6; }
@@ -264,8 +265,14 @@ html[data-lux-theme="light"] .lux-admin-library-page .lux-library-dialog select 
   .lux-library-strategy-grid { grid-template-columns: 1fr; }
   .lux-library-strategy-card-wide { grid-column: auto; }
   .lux-library-strategy-form-grid, .lux-library-strategy-image-limits, .lux-library-strategy-toggle-grid { grid-template-columns: 1fr; }
-  .lux-level-policy-table, .lux-level-policy-table thead, .lux-level-policy-table tbody, .lux-level-policy-table tr, .lux-level-policy-table th, .lux-level-policy-table td { display: block; width: 100%; }
-  .lux-level-policy-table td { padding-left: 0; }
+  .lux-level-policy-table { min-width: 0; }
+  .lux-level-policy-table, .lux-level-policy-table tbody, .lux-level-policy-table tr, .lux-level-policy-table th, .lux-level-policy-table td { display: block; width: 100%; }
+  .lux-level-policy-table thead { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; }
+  .lux-level-policy-table tbody { display: grid; gap: 8px; }
+  .lux-level-policy-table tbody tr { padding: 8px 10px; border: 1px solid var(--lux-border); border-radius: 8px; background: var(--lux-surface); }
+  .lux-level-policy-table tbody th { padding: 0 0 6px; margin-bottom: 4px; border-bottom: 1px solid var(--lux-border); color: var(--lux-text); }
+  .lux-level-policy-table td { display: grid; grid-template-columns: 74px minmax(0, 1fr); align-items: center; gap: 8px; padding: 4px 0; border-bottom: 0; }
+  .lux-level-policy-table td::before { content: attr(data-label); color: var(--lux-muted); font-size: .68rem; font-weight: 600; }
   .lux-level-policy-table td:nth-child(5) { max-width: none; }
   .lux-library-strategy-footer { align-items: stretch; flex-direction: column; }
   .lux-library-strategy-footer-actions { justify-content: stretch; }

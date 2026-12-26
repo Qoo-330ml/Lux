@@ -24,9 +24,17 @@ export function AdminUserPlaybackSessionsPanel({ user }: { user: AdminUser }) {
       if (page > 1 && sessionsQuery.data?.sessions.length === 1) {
         setPage((currentPage) => Math.max(1, currentPage - 1));
       }
-      await queryClient.invalidateQueries({
-        queryKey: queryKeys.adminUserPlaybackSessionsRoot(user.id),
-      });
+      await Promise.all([
+        queryClient.invalidateQueries({
+          queryKey: queryKeys.adminUserPlaybackSessionsRoot(user.id),
+        }),
+        queryClient.invalidateQueries({
+          queryKey: queryKeys.adminDashboard,
+        }),
+        queryClient.invalidateQueries({
+          queryKey: queryKeys.adminTranscodingSessions,
+        }),
+      ]);
     },
     onError: (cause) => {
       setNotice("");
@@ -46,7 +54,7 @@ export function AdminUserPlaybackSessionsPanel({ user }: { user: AdminUser }) {
       <section className="lux-admin-panel lux-admin-user-playback-sessions" aria-labelledby="lux-admin-user-playback-sessions-title">
         <div className="lux-admin-panel-heading"><div><h2 id="lux-admin-user-playback-sessions-title">当前播放</h2></div></div>
         <p role="alert">读取当前播放失败：{sessionsQuery.error.message}</p>
-        <LuxButton type="button" onClick={() => void sessionsQuery.refetch()}>重试</LuxButton>
+        <LuxButton tone="secondary" type="button" onClick={() => void sessionsQuery.refetch()}>重试</LuxButton>
       </section>
     );
   }
@@ -133,7 +141,7 @@ export function AdminUserPlaybackSessionsPanel({ user }: { user: AdminUser }) {
                   <td>{session.isPaused || session.state === "PAUSED" ? "已暂停" : "正在播放"}</td>
                   <td>
                     {session.canStop ? (
-                      <LuxButton className="lux-admin-user-session-revoke lux-admin-user-playback-stop"
+                      <LuxButton tone="secondary" className="lux-admin-user-session-revoke lux-admin-user-playback-stop"
                         type="button"
                         disabled={stopSession.isPending}
                         onClick={() => requestStop(session)}
@@ -153,11 +161,13 @@ export function AdminUserPlaybackSessionsPanel({ user }: { user: AdminUser }) {
           <span>第 {sessionPage.page} / {pageCount} 页</span>
           <div>
             <LuxButton
+              tone="secondary"
               type="button"
               disabled={sessionsQuery.isFetching || sessionPage.page <= 1}
               onClick={() => setPage((currentPage) => Math.max(1, currentPage - 1))}
             >上一页</LuxButton>
             <LuxButton
+              tone="secondary"
               type="button"
               disabled={sessionsQuery.isFetching || sessionPage.page >= pageCount}
               onClick={() => setPage((currentPage) => currentPage + 1)}

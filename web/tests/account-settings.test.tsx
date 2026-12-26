@@ -927,4 +927,56 @@ describe("account settings", () => {
     await waitForPreferencesLoaded();
     expect(container.querySelector('[aria-label="使用优化图片"]')).toBeNull();
   });
+
+  it("validates playedPercent integer range and omits unchanged email when saving display name", async () => {
+    vi.spyOn(api, "accountProfile").mockResolvedValue({
+      user: { ...user, email: null, emailVerifiedAt: null, pendingEmail: "pending@example.test" },
+    });
+    const updateProfile = vi.spyOn(api, "updateAccountProfile").mockResolvedValue({
+      user: { ...user, displayName: "新昵称", email: null, emailVerifiedAt: null, pendingEmail: "pending@example.test" },
+    });
+    const updateSettings = vi.spyOn(api, "updateUserSettings").mockResolvedValue({ playedPercent: 95 });
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <MemoryRouter>
+            <AccountPage user={user} />
+          </MemoryRouter>
+        </QueryClientProvider>,
+      );
+    });
+    await waitForPreferencesLoaded();
+    await waitForText("待验证邮箱：pending@example.test");
+
+    const setValue = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set;
+    const thresholdInput = container.querySelector<HTMLInputElement>('[aria-label="自动标记已看百分比"]');
+    await act(async () => {
+      setValue?.call(thresholdInput, "");
+      thresholdInput?.dispatchEvent(new Event("input", { bubbles: true }));
+      thresholdInput?.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    await act(async () => {
+      container.querySelector<HTMLFormElement>(".lux-account-playback-threshold")?.dispatchEvent(
+        new Event("submit", { bubbles: true, cancelable: true }),
+      );
+    });
+    expect(updateSettings).not.toHaveBeenCalled();
+    expect(container.textContent).toContain("请输入 1 到 100 之间的整数");
+
+    const nameInput = container.querySelector<HTMLInputElement>(".lux-account-profile-form input:not([readonly]):not([type='email'])");
+    await act(async () => {
+      setValue?.call(nameInput, "新昵称");
+      nameInput?.dispatchEvent(new Event("input", { bubbles: true }));
+      nameInput?.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    await act(async () => {
+      container.querySelector<HTMLFormElement>(".lux-account-profile-form")?.dispatchEvent(
+        new Event("submit", { bubbles: true, cancelable: true }),
+      );
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    expect(updateProfile).toHaveBeenCalledWith({ displayName: "新昵称" });
+  });
 });

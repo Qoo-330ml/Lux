@@ -266,4 +266,28 @@ describe("AdminTranscodingPanel", () => {
     await render({ ...SETTINGS, transcoding: undefined, transcodingOptions: undefined });
     expect(container.textContent).toContain("当前服务器版本未返回转码设置");
   });
+
+  it("keeps unsaved transcoding edits intact on prop refresh and rejects blank numeric values before saving", async () => {
+    const update = vi.spyOn(api, "updateAdminSettings").mockResolvedValue(SETTINGS);
+    await render(SETTINGS);
+
+    await type("音频码率", "");
+    expect(input("音频码率")?.value).toBe("");
+
+    // Re-rendering with refreshed settings while dirty must not wipe draft edits
+    await render({
+      ...SETTINGS,
+      transcoding: { ...TRANSCODING },
+      transcodingStatus: { encoder: "NONE", available: true, checkedAt: 1000, error: null },
+    });
+    expect(input("音频码率")?.value).toBe("");
+
+    await act(async () => {
+      [...container.querySelectorAll<HTMLButtonElement>("button")]
+        .find((button) => button.textContent?.includes("保存转码设置"))
+        ?.click();
+    });
+    expect(update).not.toHaveBeenCalled();
+    expect(container.querySelector('[role="alert"]')?.textContent).toContain("音频码率");
+  });
 });

@@ -26,6 +26,12 @@ const VIEW_LABELS: Record<UsersViewKey, string> = {
   deleted: "回收站",
 };
 
+const SORT_BY_LABELS: Record<AdminUserSortBy, string> = {
+  lastActivityAt: "最近活动",
+  lastLoginAt: "最近登录",
+  createdAt: "创建时间",
+};
+
 export function AdminUsersPage() {
   const [searchParams, setSearchParams] = useSearchParams();
   const requestedView = searchParams.get("view");
@@ -112,6 +118,10 @@ export function AdminUsersPage() {
   const items = users.data?.users ?? [];
   const totalCount = users.data?.totalCount ?? 0;
   const totalPages = Math.max(1, Math.ceil(totalCount / pageSize));
+
+  useEffect(() => {
+    if (users.data && page > totalPages) setPage(totalPages);
+  }, [page, totalPages, users.data]);
   const selectedOnCurrentPage = items.filter((user) => selectedUserIds.includes(user.id));
   const allCurrentPageSelected = items.length > 0 && selectedOnCurrentPage.length === items.length;
   const presets = permissionPresets.data?.presets ?? [];
@@ -254,13 +264,15 @@ export function AdminUsersPage() {
               ) : (
                 <span className="lux-users-tag">按删除时间排序</span>
               )}
-              <div className="lux-users-toolbar-end">
-                <LuxSelectField aria-label="排序方式" value={sortBy} onChange={(event) => setSortBy(event.target.value as AdminUserSortBy)}>
-                  <option value="lastActivityAt">最近活动</option>
-                  <option value="lastLoginAt">最近登录</option>
-                  <option value="createdAt">创建时间</option>
-                </LuxSelectField>
-              </div>
+              {view === "users" ? (
+                <div className="lux-users-toolbar-end">
+                  <LuxSelectField aria-label="排序方式" value={sortBy} onChange={(event) => setSortBy(event.target.value as AdminUserSortBy)}>
+                    <option value="lastActivityAt">最近活动</option>
+                    <option value="lastLoginAt">最近登录</option>
+                    <option value="createdAt">创建时间</option>
+                  </LuxSelectField>
+                </div>
+              ) : null}
             </section>
             <section className="lux-users-card lux-users-table-card" aria-labelledby="lux-users-list-title">
               <h2 className="lux-visually-hidden" id="lux-users-list-title" ref={listHeadingRef} tabIndex={-1}>{view === "deleted" ? "已删除用户" : "全部用户"}</h2>
@@ -288,8 +300,8 @@ export function AdminUsersPage() {
                           {view === "users" ? <th scope="col" className="lux-users-col-access">角色与访问</th> : <th scope="col">删除于</th>}
                           {view === "users" ? (
                             <th scope="col">
-                              <button type="button" onClick={() => setSortOrder((order) => order === "desc" ? "asc" : "desc")} aria-label="按最近活动排序">
-                                最近活动 {sortOrder === "desc" ? "↓" : "↑"}
+                              <button type="button" onClick={() => setSortOrder((order) => order === "desc" ? "asc" : "desc")} aria-label={`按${SORT_BY_LABELS[sortBy]}排序`}>
+                                {SORT_BY_LABELS[sortBy]} {sortOrder === "desc" ? "↓" : "↑"}
                               </button>
                             </th>
                           ) : <th scope="col">计划清理</th>}
@@ -324,6 +336,7 @@ export function AdminUsersPage() {
                           <ActiveUserRow
                             key={user.id}
                             user={user}
+                            sortBy={sortBy}
                             graceDays={deletionGraceDays}
                             selected={selectedUserIds.includes(user.id)}
                             disabled={actionsDisabled}
@@ -395,7 +408,7 @@ export function AdminUsersPage() {
                         </div>
                         <div className="lux-users-tags">{accessTags(user)}</div>
                         <div className="lux-users-card-item-foot">
-                          <span>{formatRelativeTime(user.lastActivityAt)}</span>
+                          <span>{formatRelativeTime(sortBy === "lastLoginAt" ? user.lastLoginAt : sortBy === "createdAt" ? user.createdAt : user.lastActivityAt)}</span>
                           <Link className={luxButtonClass({ tone: "secondary", size: "compact" })} to={`/admin/users/${encodeURIComponent(user.id)}`}>管理</Link>
                         </div>
                       </article>

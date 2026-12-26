@@ -6,6 +6,7 @@ import { queryKeys } from "../../lib/api/query-keys";
 import type { AdminUserAccessBlacklistRule, AdminUserAccessBlacklistRuleType, AdminUserDevice } from "../../lib/api/types";
 import { LuxButton, LuxSelectField, LuxSwitch, LuxTextField, useLuxConfirm } from "../../components/ui";
 import {
+  accessBlacklistErrorMessage,
   normalizeClientName,
   ruleEffectConfirmation,
   ruleTypeLabel,
@@ -46,6 +47,17 @@ export function AdminUserAccessRulesPanel({ userId }: { userId: string }) {
     retry: false,
   });
 
+  const totalPages = Math.max(1, Math.ceil((rules.data?.totalCount ?? 0) / RULE_PAGE_SIZE));
+  const deviceTotalPages = Math.max(1, Math.ceil((devices.data?.totalCount ?? 0) / DEVICE_PAGE_SIZE));
+
+  useEffect(() => {
+    if (rules.data && page > totalPages) setPage(totalPages);
+  }, [page, rules.data, totalPages]);
+
+  useEffect(() => {
+    if (devices.data && devicePage > deviceTotalPages) setDevicePage(deviceTotalPages);
+  }, [devicePage, deviceTotalPages, devices.data]);
+
   useEffect(() => {
     if (devices.data && !devices.data.devices.some((device) => device.deviceId === selectedDeviceId)) {
       setSelectedDeviceId("");
@@ -69,9 +81,7 @@ export function AdminUserAccessRulesPanel({ userId }: { userId: string }) {
       setRetryAction(error instanceof ApiError && error.status === 409 ? null : { type: "create", input });
       setNotice({
         kind: "error",
-        message: error instanceof ApiError && error.status === 409
-          ? "相同范围和匹配值的规则已存在，请检查列表。"
-          : "规则创建失败，请重试或检查输入。",
+        message: accessBlacklistErrorMessage(error, "规则创建失败，请重试或检查输入。", { allowDuplicate: true }),
       });
     },
   });
@@ -84,9 +94,12 @@ export function AdminUserAccessRulesPanel({ userId }: { userId: string }) {
       setNotice({ kind: "success", message: isEnabled ? "规则已启用。" : "规则已停用。" });
       void queryClient.invalidateQueries({ queryKey: ruleQueryKey });
     },
-    onError: (_error, input) => {
-      setRetryAction({ type: "toggle", ...input });
-      setNotice({ kind: "error", message: "规则状态更新失败，请重试。" });
+    onError: (error, input) => {
+      setRetryAction(error instanceof ApiError && error.status === 409 ? null : { type: "toggle", ...input });
+      setNotice({
+        kind: "error",
+        message: accessBlacklistErrorMessage(error, "规则状态更新失败，请重试。"),
+      });
     },
   });
 
@@ -151,8 +164,6 @@ export function AdminUserAccessRulesPanel({ userId }: { userId: string }) {
     else deleteRule.mutate(action.ruleId);
   }
 
-  const totalPages = Math.max(1, Math.ceil((rules.data?.totalCount ?? 0) / RULE_PAGE_SIZE));
-  const deviceTotalPages = Math.max(1, Math.ceil((devices.data?.totalCount ?? 0) / DEVICE_PAGE_SIZE));
   const mutationPending = createRule.isPending || setRuleEnabled.isPending || deleteRule.isPending;
 
   return (

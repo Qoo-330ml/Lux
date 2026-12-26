@@ -138,7 +138,9 @@ export function AdminUserPreferenceCopyDialog({ targets, onClose, onApplied }: P
     groups.playback ? "播放" : null,
     groups.libraryOrder ? "媒体库排序" : null,
   ].filter((group): group is string => group !== null);
-  const selectedSourceIsValid = sourceUserId.length > 0 && !targetIds.includes(sourceUserId);
+  const selectedSourceIsValid = sourceUserId.length > 0
+    && !targetIds.includes(sourceUserId)
+    && candidates.some((candidate) => candidate.id === sourceUserId);
   const copyDisabled = apply.isPending || preview.isPending || !preview.data || !selectedSourceIsValid || results !== null;
 
   return (

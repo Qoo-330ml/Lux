@@ -14,7 +14,7 @@
 
 .lux-emby-stepper-copy strong { overflow: hidden; color: inherit; font-size: .7rem; font-weight: 650; text-overflow: ellipsis; white-space: nowrap; }
 
-.lux-emby-stepper li.is-active .lux-emby-stepper-copy strong { color: #fff; }
+.lux-emby-stepper li.is-active .lux-emby-stepper-copy strong { color: var(--lux-text); }
 
 .lux-emby-connection-fields { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
 
@@ -28,7 +28,7 @@
 
 .lux-emby-connection-result div { display: grid; gap: 3px; min-width: 0; }
 
-.lux-emby-connection-result strong { color: #fff; font-size: .76rem; }
+.lux-emby-connection-result strong { color: var(--lux-text); font-size: .76rem; }
 
 .lux-emby-connection-result span { color: var(--lux-subtle); font-size: .67rem; overflow-wrap: anywhere; }
 
@@ -44,7 +44,7 @@
 
 .lux-emby-confirm-summary small { color: var(--lux-subtle); font-size: .63rem; }
 
-.lux-emby-confirm-summary strong { overflow: hidden; color: #fff; font-size: .76rem; text-overflow: ellipsis; white-space: nowrap; }
+.lux-emby-confirm-summary strong { overflow: hidden; color: var(--lux-text); font-size: .76rem; text-overflow: ellipsis; white-space: nowrap; }
 
 .lux-emby-confirm-summary span { color: var(--lux-muted); font-size: .65rem; line-height: 1.4; }
 
@@ -60,13 +60,13 @@
 
 .lux-emby-job-summary > span:last-child { justify-items: end; }
 
-.lux-emby-job-summary strong { overflow: hidden; color: #fff; font-size: .76rem; text-overflow: ellipsis; white-space: nowrap; }
+.lux-emby-job-summary strong { overflow: hidden; color: var(--lux-text); font-size: .76rem; text-overflow: ellipsis; white-space: nowrap; }
 
 .lux-emby-job-summary small { color: var(--lux-subtle); font-size: .66rem; }
 
 .lux-emby-detail-heading { display: flex; align-items: flex-start; justify-content: space-between; gap: 14px; margin-bottom: 16px; }
 
-.lux-emby-detail-heading h3 { margin: 5px 0 0; color: #fff; font-size: .88rem; }
+.lux-emby-detail-heading h3 { margin: 5px 0 0; color: var(--lux-text); font-size: .88rem; }
 
 .lux-emby-detail-heading p { margin: 4px 0 0; color: var(--lux-muted); font-size: .68rem; }
 
@@ -74,7 +74,7 @@
 
 .lux-emby-report-row > div { display: grid; gap: 3px; min-width: 0; }
 
-.lux-emby-report-row strong { overflow: hidden; color: #fff; font-size: .72rem; text-overflow: ellipsis; white-space: nowrap; }
+.lux-emby-report-row strong { overflow: hidden; color: var(--lux-text); font-size: .72rem; text-overflow: ellipsis; white-space: nowrap; }
 
 .lux-emby-report-row small { overflow: hidden; color: var(--lux-subtle); text-overflow: ellipsis; white-space: nowrap; }
 
@@ -301,7 +301,7 @@
 
 .lux-library-toolbar-button { display: inline-flex; align-items: center; justify-content: center; gap: 8px; min-height: var(--lux-button-height-compact); padding: 0 var(--lux-button-padding-x); border: 1px solid var(--lux-line-soft); border-radius: 999px; color: var(--lux-text); background: rgba(255,255,255,.055); font-size: .78rem; font-weight: 600; transition: background .2s ease, color .2s ease, transform .2s var(--lux-ease); }
 
-.lux-library-toolbar-button:hover { color: #fff; border-color: rgba(255,255,255,.3); background: rgba(255,255,255,.1); transform: translateY(-1px); }
+.lux-library-toolbar-button:hover { color: var(--lux-text); border-color: var(--lux-line); background: var(--lux-surface-hover); transform: translateY(-1px); }
 
 .lux-library-toolbar-button.is-primary { border-color: transparent; color: var(--lux-accent-foreground); background: var(--lux-accent); box-shadow: 0 8px 24px color-mix(in srgb, var(--lux-accent) 20%, transparent); }
 
@@ -347,7 +347,9 @@
 
 .lux-level-policy-episode select { max-width: 240px; }
 
-.lux-level-policy-table { width: 100%; border-collapse: collapse; font-size: .72rem; }
+.lux-level-policy-table-wrap { overflow-x: auto; max-width: 100%; }
+
+.lux-level-policy-table { width: 100%; min-width: 560px; border-collapse: collapse; font-size: .72rem; }
 
 .lux-level-policy-table th, .lux-level-policy-table td { padding: 4px 6px; text-align: left; border-bottom: 1px solid var(--lux-border); vertical-align: middle; }
 
@@ -385,7 +387,7 @@
 
 .lux-library-override-modes span { display: grid; gap: 4px; min-width: 0; }
 
-.lux-library-override-modes strong { color: #fff; font-size: .76rem; font-weight: 600; }
+.lux-library-override-modes strong { color: var(--lux-text); font-size: .76rem; font-weight: 600; }
 
 .lux-library-override-modes small, .lux-library-override-inherit-copy { color: var(--lux-subtle); font-size: .68rem; line-height: 1.5; }
 
@@ -401,7 +403,7 @@
 
 .lux-library-override-fields input, .lux-library-override-fields select { min-height: 39px; padding: 0 var(--lux-control-padding-x); border: 1px solid var(--lux-line-soft); border-radius: 8px; outline: 0; color: var(--lux-text); background: rgba(255,255,255,.05); }
 
-.lux-library-override-fields input:focus, .lux-library-override-fields select:focus { border-color: rgba(255,255,255,.46); box-shadow: 0 0 0 3px rgba(255,255,255,.08); }
+.lux-library-override-fields input:focus, .lux-library-override-fields select:focus { border-color: var(--lux-accent); box-shadow: 0 0 0 3px color-mix(in srgb, var(--lux-accent) 18%, transparent); }
 
 .lux-library-root-form .lux-library-toolbar-button.lux-library-root-browser-button { flex: 0 0 40px; width: 40px; min-height: var(--lux-button-height); padding: 0; }
 
@@ -531,7 +533,7 @@ html[data-lux-theme="light"] .lux-library-override-modes label { background: var
 
 .lux-emby-step-caption { display: block; margin-bottom: 2px; color: var(--lux-subtle); font-size: .62rem; }
 
-.lux-emby-step-heading h3 { margin: 0; color: #fff; font-size: .92rem; font-weight: 650; }
+.lux-emby-step-heading h3 { margin: 0; color: var(--lux-text); font-size: .92rem; font-weight: 650; }
 
 .lux-emby-step-heading p { margin: 4px 0 0; color: var(--lux-muted); font-size: .72rem; line-height: 1.45; }
 
@@ -555,7 +557,7 @@ html[data-lux-theme="light"] .lux-library-override-modes label { background: var
 
 .lux-emby-user-option span { display: grid; gap: 3px; min-width: 0; }
 
-.lux-emby-user-option strong { overflow: hidden; color: #fff; font-size: .74rem; text-overflow: ellipsis; white-space: nowrap; }
+.lux-emby-user-option strong { overflow: hidden; color: var(--lux-text); font-size: .74rem; text-overflow: ellipsis; white-space: nowrap; }
 
 .lux-emby-user-option small { color: var(--lux-subtle); font-size: .65rem; }
 
@@ -575,7 +577,7 @@ html[data-lux-theme="light"] .lux-library-override-modes label { background: var
 
 .lux-emby-merge-option span { display: grid; gap: 3px; min-width: 0; }
 
-.lux-emby-merge-option strong { color: #fff; font-size: .73rem; }
+.lux-emby-merge-option strong { color: var(--lux-text); font-size: .73rem; }
 
 .lux-emby-merge-option small { color: var(--lux-subtle); font-size: .64rem; line-height: 1.4; }
 
@@ -591,7 +593,7 @@ html[data-lux-theme="light"] .lux-library-override-modes label { background: var
 
 .lux-emby-scope-option span { display: grid; gap: 3px; min-width: 0; }
 
-.lux-emby-scope-option strong { color: #fff; font-size: .73rem; }
+.lux-emby-scope-option strong { color: var(--lux-text); font-size: .73rem; }
 
 .lux-emby-scope-option small { color: var(--lux-subtle); font-size: .64rem; line-height: 1.4; }
 
@@ -599,7 +601,7 @@ html[data-lux-theme="light"] .lux-library-override-modes label { background: var
 
 .lux-emby-state-fields > div:first-child { display: grid; gap: 3px; }
 
-.lux-emby-state-fields strong { color: #fff; font-size: .73rem; }
+.lux-emby-state-fields strong { color: var(--lux-text); font-size: .73rem; }
 
 .lux-emby-state-fields small { color: var(--lux-subtle); font-size: .64rem; line-height: 1.4; }
 
@@ -615,7 +617,7 @@ html[data-lux-theme="light"] .lux-library-override-modes label { background: var
 
 .lux-emby-history[open] > summary::after { content: "－"; }
 
-.lux-emby-history > summary h3 { margin: 0; color: #fff; font-size: .86rem; font-weight: 650; }
+.lux-emby-history > summary h3 { margin: 0; color: var(--lux-text); font-size: .86rem; font-weight: 650; }
 
 .lux-emby-history > summary > span:last-of-type { color: var(--lux-subtle); font-size: .66rem; }
 
@@ -637,9 +639,9 @@ html[data-lux-theme="light"] .lux-library-override-modes label { background: var
 
 .lux-emby-job-progress > div:first-child { display: flex; justify-content: space-between; gap: 10px; color: var(--lux-subtle); font-size: .68rem; font-variant-numeric: tabular-nums; }
 
-.lux-emby-job-progress strong { color: #fff; font-size: .84rem; }
+.lux-emby-job-progress strong { color: var(--lux-text); font-size: .84rem; }
 
-.lux-emby-progress-track { height: 5px; overflow: hidden; border-radius: 999px; background: rgba(255,255,255,.1); }
+.lux-emby-progress-track { height: 5px; overflow: hidden; border-radius: 999px; background: var(--lux-bg-pill); }
 
 .lux-emby-progress-track span { display: block; height: 100%; border-radius: inherit; background: var(--lux-accent); transition: width .25s ease; }
 
@@ -649,7 +651,7 @@ html[data-lux-theme="light"] .lux-library-override-modes label { background: var
 
 .lux-emby-job-stats small { color: var(--lux-subtle); font-size: .65rem; }
 
-.lux-emby-job-stats strong { color: #fff; font-size: .92rem; font-variant-numeric: tabular-nums; }
+.lux-emby-job-stats strong { color: var(--lux-text); font-size: .92rem; font-variant-numeric: tabular-nums; }
 
 .lux-emby-report-content { margin-top: 13px; }
 
@@ -657,7 +659,7 @@ html[data-lux-theme="light"] .lux-library-override-modes label { background: var
 
 .lux-emby-report-tabs button { min-height: 34px; padding: 0 9px; border: 0; border-bottom: 2px solid transparent; color: var(--lux-subtle); background: transparent; font-size: .7rem; white-space: nowrap; }
 
-.lux-emby-report-tabs button:hover, .lux-emby-report-tabs button.is-active { border-bottom-color: var(--lux-accent); color: #fff; }
+.lux-emby-report-tabs button:hover, .lux-emby-report-tabs button.is-active { border-bottom-color: var(--lux-accent); color: var(--lux-text); }
 
 .lux-emby-report-table { display: grid; }
 

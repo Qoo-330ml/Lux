@@ -155,7 +155,8 @@ export function AccountPage({ user }: { user: LuxUser }) {
   });
 
   const saveLibraryOrder = useMutation({
-    mutationFn: (libraryOrder: string[]) => api.updateLibraryOrder({ libraryOrder, expectedVersion: getExpectedVersion() }),
+    mutationFn: ({ libraryOrder }: { libraryOrder: string[]; previousOrder: string[] }) =>
+      api.updateLibraryOrder({ libraryOrder, expectedVersion: getExpectedVersion() }),
     onSuccess: (data) => {
       setPendingLibraryOrder(data.libraryOrder);
       setPreferencesVersion(data.preferencesVersion);
@@ -168,8 +169,9 @@ export function AccountPage({ user }: { user: LuxUser }) {
       void queryClient.invalidateQueries({ queryKey: queryKeys.libraries });
       void queryClient.invalidateQueries({ queryKey: queryKeys.home });
     },
-    onError: (error) => {
+    onError: (error, variables) => {
       setPendingLibraryOrder(null);
+      updateSettings({ libraryOrder: variables.previousOrder });
       if (error instanceof ApiError && error.code === "VERSION_CONFLICT") {
         markVersionConflict();
         setLibraryOrderNotice("偏好已在其他设备更新，请刷新账户设置后再保存");
@@ -193,7 +195,22 @@ export function AccountPage({ user }: { user: LuxUser }) {
   });
 
   const saveProfile = useMutation({
-    mutationFn: () => api.updateAccountProfile({ displayName: profileName, email: profileEmail }),
+    mutationFn: () => {
+      const profileUser = accountProfile.data?.user;
+      const currentEmail = (profileUser?.pendingEmail ?? profileUser?.email ?? "").trim();
+      const nextEmail = profileEmail.trim();
+      const currentName = profileUser?.displayName || profileUser?.usernameNormalized || user.displayName || user.usernameNormalized;
+      const emailChanged = nextEmail !== currentEmail;
+      const wantsUnverifiedEmailResend = !profileUser?.pendingEmail
+        && !profileUser?.emailVerifiedAt
+        && nextEmail.length > 0
+        && profileName === currentName;
+      return api.updateAccountProfile(
+        emailChanged || wantsUnverifiedEmailResend
+          ? { displayName: profileName, email: profileEmail }
+          : { displayName: profileName },
+      );
+    },
     onSuccess: ({ user: updatedUser }) => {
       setProfileName(updatedUser.displayName || updatedUser.usernameNormalized);
       setProfileEmail(updatedUser.pendingEmail ?? updatedUser.email ?? "");
@@ -246,10 +263,11 @@ export function AccountPage({ user }: { user: LuxUser }) {
 
   const persistLibraryOrder = (libraryOrder: string[]) => {
     if (libraryOrderLocked || accountPreferencesDisabled || saveLibraryOrder.isPending) return;
+    const previousOrder = settings.libraryOrder;
     setLibraryOrderNotice(null);
     setPendingLibraryOrder(libraryOrder);
     updateSettings({ libraryOrder });
-    saveLibraryOrder.mutate(libraryOrder);
+    saveLibraryOrder.mutate({ libraryOrder, previousOrder });
   };
 
   const reorderLibrary = (libraryId: string, direction: "up" | "down") => {
@@ -292,7 +310,7 @@ export function AccountPage({ user }: { user: LuxUser }) {
       </div>
 
       <div className="lux-account-settings-grid">
-        <aside className="lux-account-settings-sidebar" aria-label="账户设置导航">
+        <aside className="lux-account-settings-sidebar" aria-label="账户资料">
           <div className="lux-account-profile-card">
             <div className="lux-settings-avatar" aria-hidden="true">
               {displayedAvatarUrl ? <img src={displayedAvatarUrl} alt="" onError={() => setAvatarImageFailed(true)} /> : initials}
@@ -315,37 +333,38 @@ export function AccountPage({ user }: { user: LuxUser }) {
               <LogOut size={14} />{logout.isPending ? "正在退出…" : "退出登录"}
             </LuxButton>
           </div>
-          <nav className="lux-account-settings-nav">
-            <a
-              href="#appearance"
-              className={activeSection === "appearance" ? "is-active" : undefined}
-              onClick={() => setActiveSection("appearance")}
-            >
-              <Palette size={15} /><span>外观</span>
-            </a>
-            <a
-              href="#home-layout"
-              className={activeSection === "home-layout" ? "is-active" : undefined}
-              onClick={() => setActiveSection("home-layout")}
-            >
-              <Monitor size={15} /><span>首页排版</span>
-            </a>
-            <a
-              href="#playback"
-              className={activeSection === "playback" ? "is-active" : undefined}
-              onClick={() => setActiveSection("playback")}
-            >
-              <PlayCircle size={15} /><span>播放</span>
-            </a>
-            <a
-              href="#account"
-              className={activeSection === "account" ? "is-active" : undefined}
-              onClick={() => setActiveSection("account")}
-            >
-              <UserRound size={15} /><span>账户</span>
-            </a>
-          </nav>
         </aside>
+
+        <nav className="lux-account-settings-nav" aria-label="账户设置导航">
+          <a
+            href="#appearance"
+            className={activeSection === "appearance" ? "is-active" : undefined}
+            onClick={() => setActiveSection("appearance")}
+          >
+            <Palette size={15} /><span>外观</span>
+          </a>
+          <a
+            href="#home-layout"
+            className={activeSection === "home-layout" ? "is-active" : undefined}
+            onClick={() => setActiveSection("home-layout")}
+          >
+            <Monitor size={15} /><span>首页排版</span>
+          </a>
+          <a
+            href="#playback"
+            className={activeSection === "playback" ? "is-active" : undefined}
+            onClick={() => setActiveSection("playback")}
+          >
+            <PlayCircle size={15} /><span>播放</span>
+          </a>
+          <a
+            href="#account"
+            className={activeSection === "account" ? "is-active" : undefined}
+            onClick={() => setActiveSection("account")}
+          >
+            <UserRound size={15} /><span>账户</span>
+          </a>
+        </nav>
 
         <div className="lux-account-settings-content">
           {accountPreferences.error && !accountPreferencesReady ? (
@@ -454,7 +473,7 @@ export function AccountPage({ user }: { user: LuxUser }) {
               title="按照管理员顺序排序"
               description={libraryOrderForced ? "服务器已强制使用管理员保存的媒体库顺序，当前设置不可取消。" : "让首页和媒体库入口使用管理员保存的媒体库顺序。"}
               checked={useAdminLibraryOrder}
-              disabled={libraryOrderForced}
+              disabled={libraryOrderForced || playbackSettings.isPending || saveLibraryOrderPreference.isPending}
               onChange={(checked) => saveLibraryOrderPreference.mutate(checked)}
             />
             <ToggleRow title="显示媒体库区块" description="在首页展示你有权限访问的媒体库。" checked={settings.showMediaLibraries} disabled={accountPreferencesDisabled} onChange={(checked) => updateSettings({ showMediaLibraries: checked })} />
@@ -495,15 +514,28 @@ export function AccountPage({ user }: { user: LuxUser }) {
                 <strong>自动标记已看</strong>
                 <p>播放达到此百分比后，当前电影或单集会自动标记为已看。默认 95%。</p>
               </div>
-              <form className="lux-account-playback-threshold" onSubmit={(event) => { event.preventDefault(); setPlayedPercentNotice(null); savePlaybackSettings.mutate(); }}>
+              <form
+                className="lux-account-playback-threshold"
+                onSubmit={(event) => {
+                  event.preventDefault();
+                  setPlayedPercentNotice(null);
+                  const trimmed = playedPercent.trim();
+                  const parsed = Number(trimmed);
+                  if (!trimmed || !Number.isInteger(parsed) || parsed < 1 || parsed > 100) {
+                    setPlayedPercentNotice("请输入 1 到 100 之间的整数");
+                    return;
+                  }
+                  savePlaybackSettings.mutate();
+                }}
+              >
                 <div className="lux-admin-input-with-suffix">
-                  <LuxTextField aria-label="自动标记已看百分比" type="number" min="1" max="100" value={playedPercent} disabled={accountPreferencesDisabled || savePlaybackSettings.isPending} onChange={(event) => { setPlayedPercentNotice(null); setPlayedPercent(event.target.value); }} />
+                  <LuxTextField aria-label="自动标记已看百分比" type="number" min="1" max="100" step="1" required value={playedPercent} disabled={accountPreferencesDisabled || savePlaybackSettings.isPending} onChange={(event) => { setPlayedPercentNotice(null); setPlayedPercent(event.target.value); }} />
                   <em>%</em>
                 </div>
                 <LuxButton tone="secondary" size="compact" type="submit" disabled={accountPreferencesDisabled || accountPreferencesSaving || savePlaybackSettings.isPending || playbackSettings.isPending}>
                   {savePlaybackSettings.isPending ? "保存中…" : "保存"}
                 </LuxButton>
-                {playedPercentNotice ? <span role="status">{playedPercentNotice}</span> : null}
+                {playedPercentNotice ? <span role={playedPercentNotice.startsWith("请输入") || savePlaybackSettings.isError ? "alert" : "status"}>{playedPercentNotice}</span> : null}
               </form>
             </div>
           </SettingsSection>

@@ -102,7 +102,7 @@ export function AdminUserActivityPanel({ user }: { user: AdminUser }) {
         </label>
         <div className="lux-admin-user-activity-filter-actions">
           <LuxButton tone="primary" type="submit">应用筛选</LuxButton>
-          <LuxButton type="button" onClick={clearFilters}>清除</LuxButton>
+          <LuxButton tone="secondary" type="button" onClick={clearFilters}>清除</LuxButton>
         </div>
       </form>
       {filterError ? <p className="lux-error-copy" role="alert">{filterError}</p> : null}
@@ -111,7 +111,7 @@ export function AdminUserActivityPanel({ user }: { user: AdminUser }) {
       ) : activityQuery.error ? (
         <div className="lux-admin-user-activity-state">
           <p className="lux-error-copy" role="alert">读取活动记录失败：{activityQuery.error.message}</p>
-          <LuxButton type="button" onClick={() => void activityQuery.refetch()}>重试</LuxButton>
+          <LuxButton tone="secondary" type="button" onClick={() => void activityQuery.refetch()}>重试</LuxButton>
         </div>
       ) : !activityPage ? (
         <p className="lux-admin-muted" role="status">暂时无法读取活动记录。</p>
@@ -140,11 +140,13 @@ export function AdminUserActivityPanel({ user }: { user: AdminUser }) {
           <span>共 {activityPage.totalCount} 条</span>
           <div>
             <LuxButton
+              tone="secondary"
               type="button"
               disabled={activityQuery.isFetching || activityPage.page <= 1}
               onClick={() => setPage((currentPage) => Math.max(1, currentPage - 1))}
             >上一页</LuxButton>
             <LuxButton
+              tone="secondary"
               type="button"
               disabled={activityQuery.isFetching || activityPage.page >= pageCount}
               onClick={() => setPage((currentPage) => currentPage + 1)}

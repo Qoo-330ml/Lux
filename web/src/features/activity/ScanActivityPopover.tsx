@@ -31,6 +31,7 @@ const PHASE_LABELS: Record<string, string> = {
 export function ScanActivityPopover() {
   const queryClient = useQueryClient();
   const rootRef = useRef<HTMLDivElement>(null);
+  const triggerRef = useRef<HTMLButtonElement>(null);
   const [open, setOpen] = useState(false);
   const activity = useQuery({
     queryKey: queryKeys.adminTaskActivity,
@@ -62,27 +63,48 @@ export function ScanActivityPopover() {
     if (!open) return undefined;
     const closeOnOutsidePointer = (event: PointerEvent) => {
       const target = event.target;
-      if (target instanceof Node && !rootRef.current?.contains(target)) setOpen(false);
+      if (target instanceof Node && !rootRef.current?.contains(target)) {
+        setOpen(false);
+        cancel.reset();
+      }
+    };
+    const closeOnEscape = (event: KeyboardEvent) => {
+      if (event.key !== "Escape") return;
+      event.stopPropagation();
+      setOpen(false);
+      cancel.reset();
+      triggerRef.current?.focus();
     };
     document.addEventListener("pointerdown", closeOnOutsidePointer);
-    return () => document.removeEventListener("pointerdown", closeOnOutsidePointer);
-  }, [open]);
+    document.addEventListener("keydown", closeOnEscape);
+    return () => {
+      document.removeEventListener("pointerdown", closeOnOutsidePointer);
+      document.removeEventListener("keydown", closeOnEscape);
+    };
+  }, [cancel, open]);
 
   useEffect(() => {
-    if (!jobs.length && open) setOpen(false);
-  }, [jobs.length, open]);
+    if (!jobs.length && open) {
+      setOpen(false);
+      cancel.reset();
+    }
+  }, [cancel, jobs.length, open]);
 
   if (!primary) return null;
 
   return (
     <div ref={rootRef} className="lux-scan-activity">
       <button
+        ref={triggerRef}
         className="lux-scan-activity-trigger is-active"
         type="button"
         aria-label={`后台任务活动：${libraryLabel(primary, libraries.data?.libraries)}，${activityLabel(primary)}`}
         aria-expanded={open}
         title="后台任务活动"
-        onClick={() => setOpen((value) => !value)}
+        onClick={() => {
+          cancel.reset();
+          setOpen((value) => !value);
+        }}
       >
         <Activity size={18} />
         <span className="lux-scan-activity-dot" aria-hidden="true" />
@@ -93,6 +115,7 @@ export function ScanActivityPopover() {
             <span><FileClock size={16} /> 正在处理</span>
             <strong>{jobs.length || 0}</strong>
           </div>
+          {cancel.error ? <p className="lux-error-copy lux-scan-activity-error" role="alert">{cancel.error.message}</p> : null}
           <div className="lux-scan-activity-list">
             {jobs.slice(0, 3).map((job) => (
               <article key={job.id} className="lux-scan-activity-row">

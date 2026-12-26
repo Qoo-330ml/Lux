@@ -3,11 +3,12 @@ import { Globe, Lock, MoreHorizontal, Pencil, RotateCcw, Send, Trash2 } from "lu
 import { api } from "../../../lib/api/client";
 import type { AdminPlugin, AdminWebhookDestination } from "../../../lib/api/types";
 import { LuxButton, LuxIconButton, LuxSwitch, useLuxConfirm } from "../../../components/ui";
-import { destinationDisplayUrl, eventLabel, MAX_VISIBLE_EVENT_CHIPS, providerSecretField, renderProviderIcon } from "./helpers";
+import { destinationDisplayUrl, eventLabel, MAX_VISIBLE_EVENT_CHIPS, providerNeedsTargetUrl, providerSecretField, renderProviderIcon } from "./helpers";
 
 export type DestinationRowProps = {
   destination: AdminWebhookDestination;
   providers: AdminPlugin[];
+  allProviders?: AdminPlugin[];
   menuOpen: boolean;
   onToggleMenu: () => void;
   onCloseMenu: () => void;
@@ -17,11 +18,13 @@ export type DestinationRowProps = {
 };
 
 export function DestinationRow({
-  destination, providers, menuOpen, onToggleMenu, onCloseMenu, onEdit, onSecret, onChanged,
+  destination, providers, allProviders = providers, menuOpen, onToggleMenu, onCloseMenu, onEdit, onSecret, onChanged,
 }: DestinationRowProps) {
   const confirm = useLuxConfirm();
-  const provider = providers.find((item) => item.id === destination.providerPluginId);
+  const provider = providers.find((item) => item.id === destination.providerPluginId)
+    ?? allProviders.find((item) => item.id === destination.providerPluginId);
   const secretField = provider ? providerSecretField(provider) : null;
+  const needsTargetUrl = providerNeedsTargetUrl(destination.providerPluginId, provider);
   const toggle = useMutation({
     mutationFn: (nextEnabled: boolean) => api.updateAdminWebhookDestination(destination.id, { enabled: nextEnabled }),
     onSuccess: onChanged,
@@ -31,6 +34,7 @@ export function DestinationRow({
     mutationFn: () => api.rotateAdminWebhookSecret(destination.id, undefined),
     onSuccess: (result) => {
       onSecret(result.secret);
+      onChanged();
     },
   });
   const remove = useMutation({
@@ -44,7 +48,7 @@ export function DestinationRow({
   const extraEvents = destination.eventTypes.slice(MAX_VISIBLE_EVENT_CHIPS);
 
   return (
-    <article className={`lux-notification-destination ${destination.enabled ? "is-enabled" : "is-disabled"}`}>
+    <article className={`lux-notification-destination ${destination.enabled ? "is-enabled" : "is-disabled"}${menuOpen ? " is-menu-open" : ""}`}>
       <div className="lux-notification-destination-summary">
         <span className="lux-notification-destination-icon" aria-hidden="true">
           {renderProviderIcon(destination.providerPluginId, provider?.name)}
@@ -56,7 +60,7 @@ export function DestinationRow({
             <span className="lux-notification-provider-tag">{provider?.name ?? destination.providerPluginId}</span>
           </div>
           <div className="lux-notification-destination-meta">
-            <span className="lux-notification-endpoint" title={displayUrl || undefined}>{displayUrl || "由通知器配置目标"}</span>
+            <span className="lux-notification-endpoint" title={displayUrl || undefined}>{displayUrl || (needsTargetUrl ? "未配置接收地址" : "由通知器配置目标")}</span>
             {destination.secretConfigured ? (
               <span className="lux-notification-meta-flag"><Lock size={11} aria-hidden="true" />已配置凭据</span>
             ) : null}

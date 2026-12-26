@@ -10,12 +10,14 @@ import { DeliveryList, SecretNotice } from "./notifications/DeliveryList";
 import { DestinationEditDialog } from "./notifications/DestinationEditDialog";
 import { DestinationRow } from "./notifications/DestinationRow";
 import {
+  cleanProviderConfig,
   defaultProviderConfig,
   DELIVERY_PAGE_SIZE,
   destinationDisplayUrl,
   EMPTY_FORM,
   EVENT_OPTIONS,
   invalidateNotificationQueries,
+  providerNeedsTargetUrl,
   providerSecretField,
   toggleEvent,
   type DestinationStatusFilter,
@@ -51,13 +53,14 @@ export function AdminNotificationsPage() {
   const [createOpen, setCreateOpen] = useState(false);
   const createDialogCloseRef = useRef<HTMLButtonElement>(null);
   const [secretNotice, setSecretNotice] = useState<string | null>(null);
-  const closeCreateDialog = useCallback(() => setCreateOpen(false), []);
+  const allProviderItems = useMemo(() => providers.data?.plugins ?? [], [providers.data?.plugins]);
   const providerItems = useMemo(
-    () => (providers.data?.plugins ?? []).filter((plugin) => plugin.installed && plugin.enabled && plugin.available),
-    [providers.data?.plugins],
+    () => allProviderItems.filter((plugin) => plugin.installed && plugin.enabled && plugin.available),
+    [allProviderItems],
   );
   const selectedProvider = providerItems.find((plugin) => plugin.id === form.providerPluginId) ?? null;
   const createSecretField = selectedProvider ? providerSecretField(selectedProvider) : null;
+  const createNeedsTargetUrl = providerNeedsTargetUrl(form.providerPluginId, selectedProvider);
 
   useEffect(() => {
     if (providerItems.length === 0 || providerItems.some((plugin) => plugin.id === form.providerPluginId)) return;
@@ -68,22 +71,27 @@ export function AdminNotificationsPage() {
   const create = useMutation({
     mutationFn: () => api.createAdminWebhookDestination({
       name: form.name.trim(),
-      url: form.providerPluginId === "builtin.webhook" ? form.url.trim() : "",
+      url: createNeedsTargetUrl ? form.url.trim() : "",
       enabled: form.enabled,
       allowPrivateNetwork: form.allowPrivateNetwork,
       eventTypes: form.eventTypes,
       payloadFormat: "LUX",
       providerPluginId: form.providerPluginId,
-      providerConfig: form.providerConfig,
-      ...(form.secret.trim() ? { secret: form.secret.trim() } : {}),
+      providerConfig: cleanProviderConfig(selectedProvider, form.providerConfig),
+      ...(createSecretField && form.secret.trim() ? { secret: form.secret.trim() } : {}),
     }),
     onSuccess: (result) => {
-      closeCreateDialog();
+      setCreateOpen(false);
       setForm({ ...EMPTY_FORM, providerPluginId: selectedProvider?.id ?? "", providerConfig: selectedProvider ? defaultProviderConfig(selectedProvider) : {} });
-      setSecretNotice(result.secret);
+      if (!createSecretField && result.secret) setSecretNotice(result.secret);
       void invalidateNotificationQueries(queryClient);
     },
   });
+  const resetCreateMutation = create.reset;
+  const closeCreateDialog = useCallback(() => {
+    setCreateOpen(false);
+    resetCreateMutation();
+  }, [resetCreateMutation]);
 
   useEffect(() => {
     if (!createOpen) return;
@@ -117,6 +125,21 @@ export function AdminNotificationsPage() {
   }, [openMenuId]);
 
   const destinationItems = destinations.data?.destinations ?? [];
+  const deliveryPageCount = Math.max(1, Math.ceil((deliveries.data?.total ?? 0) / DELIVERY_PAGE_SIZE));
+
+  useEffect(() => {
+    if (deliveries.data && !deliveries.isPlaceholderData && deliveryPage > deliveryPageCount) {
+      setDeliveryPage(deliveryPageCount);
+    }
+  }, [deliveries.data, deliveries.isPlaceholderData, deliveryPage, deliveryPageCount]);
+
+  useEffect(() => {
+    if (!destinations.data || !deliveryDestination) return;
+    if (!(destinations.data.destinations ?? []).some((item) => item.id === deliveryDestination)) {
+      setDeliveryDestination("");
+      setDeliveryPage(1);
+    }
+  }, [deliveryDestination, destinations.data]);
   const enabledCount = useMemo(() => destinationItems.filter((item) => item.enabled).length, [destinationItems]);
   const disabledCount = destinationItems.length - enabledCount;
   const filteredDestinations = useMemo(() => {
@@ -210,7 +233,13 @@ export function AdminNotificationsPage() {
                       value={form.providerPluginId}
                       onChange={(event) => {
                         const provider = providerItems.find((item) => item.id === event.target.value);
-                        setForm({ ...form, providerPluginId: event.target.value, providerConfig: provider ? defaultProviderConfig(provider) : {} });
+                        setForm({
+                          ...form,
+                          providerPluginId: event.target.value,
+                          providerConfig: provider ? defaultProviderConfig(provider) : {},
+                          secret: "",
+                          url: "",
+                        });
                       }}
                     >
                       {providerItems.map((provider) => (
@@ -235,11 +264,12 @@ export function AdminNotificationsPage() {
                     名称
                     <LuxTextField id="notification-name" value={form.name} onChange={(event) => setForm({ ...form, name: event.target.value })} maxLength={128} required />
                   </label>
-                  {form.providerPluginId === "builtin.webhook" ? (
+                  {createNeedsTargetUrl ? (
                     <label htmlFor="notification-url">
                       接收地址
                       <LuxTextField
                         id="notification-url"
+                        name="notification-url"
                         type="url"
                         value={form.url}
                         onChange={(event) => setForm({ ...form, url: event.target.value })}
@@ -420,6 +450,7 @@ export function AdminNotificationsPage() {
                     key={destination.id}
                     destination={destination}
                     providers={providerItems}
+                    allProviders={allProviderItems}
                     menuOpen={openMenuId === destination.id}
                     onToggleMenu={() => setOpenMenuId((current) => (current === destination.id ? null : destination.id))}
                     onCloseMenu={() => setOpenMenuId(null)}
@@ -464,6 +495,7 @@ export function AdminNotificationsPage() {
           key={editingDestination.id}
           destination={editingDestination}
           providers={providerItems}
+          allProviders={allProviderItems}
           onClose={() => setEditingDestination(null)}
           onSaved={() => {
             setEditingDestination(null);

@@ -48,7 +48,7 @@ export function AdminUserWebSessionsPanel({ user }: { user: AdminUser }) {
       <section className="lux-admin-panel lux-admin-user-sessions lux-admin-user-web-sessions" aria-labelledby="lux-admin-user-sessions-title">
         <div className="lux-admin-panel-heading"><div><h2 id="lux-admin-user-sessions-title">Web 登录</h2></div></div>
         <p role="alert">读取登录会话失败：{sessionsQuery.error.message}</p>
-        <LuxButton type="button" onClick={() => void sessionsQuery.refetch()}>重试</LuxButton>
+        <LuxButton tone="secondary" type="button" onClick={() => void sessionsQuery.refetch()}>重试</LuxButton>
       </section>
     );
   }
@@ -105,7 +105,7 @@ export function AdminUserWebSessionsPanel({ user }: { user: AdminUser }) {
                     {session.isCurrent
                       ? <span className="lux-admin-user-session-protected">当前登录不可撤销</span>
                       : (
-                        <LuxButton className="lux-admin-user-session-revoke"
+                        <LuxButton tone="secondary" className="lux-admin-user-session-revoke"
                           type="button"
                           disabled={revokeSession.isPending}
                           onClick={() => requestRevoke(session)}
@@ -124,11 +124,13 @@ export function AdminUserWebSessionsPanel({ user }: { user: AdminUser }) {
         <span>第 {sessionPage.page} / {pageCount} 页</span>
         <div>
           <LuxButton
+            tone="secondary"
             type="button"
             disabled={sessionsQuery.isFetching || sessionPage.page <= 1}
             onClick={() => setPage((currentPage) => Math.max(1, currentPage - 1))}
           >上一页</LuxButton>
           <LuxButton
+            tone="secondary"
             type="button"
             disabled={sessionsQuery.isFetching || sessionPage.page >= pageCount}
             onClick={() => setPage((currentPage) => currentPage + 1)}

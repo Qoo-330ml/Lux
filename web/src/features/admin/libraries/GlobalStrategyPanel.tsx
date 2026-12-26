@@ -1,4 +1,5 @@
 import { HardDrive, Image, Languages, RefreshCw, Save, Settings2, Sparkles } from "lucide-react";
+import { useEffect, useState } from "react";
 import { LuxRadio, LuxSelect, LuxSelectField, LuxTextField } from "../../../components/ui";
 import type { AdminPlugin, MediaImageVariantCacheSettings, MediaStrategySettings, MetadataRefreshMode } from "../../../lib/api/types";
 import { ImageLevelPolicyEditor } from "../ImageLevelPolicyEditor";
@@ -40,8 +41,61 @@ export function GlobalStrategyPanel({
     maxBytes: 2 * 1024 * 1024 * 1024,
     concurrency: 2,
   };
+  const variantMaxBytesMb = Math.round(variantCache.maxBytes / (1024 * 1024));
+  const [maxFilesDraft, setMaxFilesDraft] = useState(String(variantCache.maxFiles));
+  const [maxBytesMbDraft, setMaxBytesMbDraft] = useState(String(variantMaxBytesMb));
+  const [concurrencyDraft, setConcurrencyDraft] = useState(String(variantCache.concurrency));
+  const [subtitleLanguagesDraft, setSubtitleLanguagesDraft] = useState(strategy.subtitles.languages.join(", "));
+  const [editingField, setEditingField] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (editingField !== "maxFiles") setMaxFilesDraft(String(variantCache.maxFiles));
+  }, [editingField, variantCache.maxFiles]);
+  useEffect(() => {
+    if (editingField !== "maxBytes") setMaxBytesMbDraft(String(variantMaxBytesMb));
+  }, [editingField, variantMaxBytesMb]);
+  useEffect(() => {
+    if (editingField !== "concurrency") setConcurrencyDraft(String(variantCache.concurrency));
+  }, [editingField, variantCache.concurrency]);
+  useEffect(() => {
+    if (editingField !== "subtitles") setSubtitleLanguagesDraft(strategy.subtitles.languages.join(", "));
+  }, [editingField, strategy.subtitles.languages]);
+
   const updateVariantCache = (patch: Partial<MediaImageVariantCacheSettings>) => {
     onChange({ ...strategy, images: { ...strategy.images, variantCache: { ...variantCache, ...patch } } });
+  };
+  const clampInt = (raw: string, min: number, max: number, fallback: number) => {
+    const parsed = Number.parseInt(raw, 10);
+    return Number.isFinite(parsed) ? Math.min(max, Math.max(min, parsed)) : fallback;
+  };
+  const handleSave = () => {
+    const nextMaxFiles = clampInt(maxFilesDraft, 100, 1_000_000, variantCache.maxFiles);
+    const nextMaxBytesMb = clampInt(maxBytesMbDraft, 64, 65_536, variantMaxBytesMb);
+    const nextConcurrency = clampInt(concurrencyDraft, 1, 4, variantCache.concurrency);
+    const parsedLanguages = subtitleLanguagesDraft.split(",").map((value) => value.trim()).filter(Boolean).slice(0, 8);
+    const nextLanguages = parsedLanguages.length > 0 ? parsedLanguages : (strategy.subtitles.languages.length > 0 ? strategy.subtitles.languages : ["zh-CN"]);
+    const nextStrategy: MediaStrategySettings = {
+      ...strategy,
+      images: {
+        ...strategy.images,
+        variantCache: {
+          ...variantCache,
+          maxFiles: nextMaxFiles,
+          maxBytes: nextMaxBytesMb * 1024 * 1024,
+          concurrency: nextConcurrency,
+        },
+      },
+      subtitles: {
+        ...strategy.subtitles,
+        languages: nextLanguages,
+      },
+    };
+    setMaxFilesDraft(String(nextMaxFiles));
+    setMaxBytesMbDraft(String(nextMaxBytesMb));
+    setConcurrencyDraft(String(nextConcurrency));
+    setSubtitleLanguagesDraft(nextLanguages.join(", "));
+    onChange(nextStrategy);
+    onSave(nextStrategy);
   };
   const estimate = estimateStrategyStorage(strategy);
 
@@ -100,9 +154,75 @@ export function GlobalStrategyPanel({
               onChange={(enabled) => updateVariantCache({ enabled })}
             />
             <div className="lux-library-strategy-form-grid lux-library-strategy-variant-limits">
-              <label>缓存文件上限<LuxTextField type="number" min="100" max="1000000" step="100" value={variantCache.maxFiles} disabled={!variantCache.enabled} onChange={(event) => updateVariantCache({ maxFiles: Math.min(1000000, Math.max(100, Number(event.target.value) || 100)) })} /><small>100 – 1,000,000 个文件</small></label>
-              <label>缓存容量上限 (MB)<LuxTextField type="number" min="64" max="65536" step="64" value={Math.round(variantCache.maxBytes / (1024 * 1024))} disabled={!variantCache.enabled} onChange={(event) => updateVariantCache({ maxBytes: Math.min(64 * 1024 * 1024 * 1024, Math.max(64, Number(event.target.value) || 64)) * 1024 * 1024 })} /><small>64 MB – 64 GB</small></label>
-              <label>生成并发<LuxTextField type="number" min="1" max="4" value={variantCache.concurrency} disabled={!variantCache.enabled} onChange={(event) => updateVariantCache({ concurrency: Math.min(4, Math.max(1, Number(event.target.value) || 1)) })} /><small>1 – 4，默认 2</small></label>
+              <label>缓存文件上限<LuxTextField
+                type="number"
+                min="100"
+                max="1000000"
+                step="100"
+                value={maxFilesDraft}
+                disabled={!variantCache.enabled}
+                onFocus={() => setEditingField("maxFiles")}
+                onChange={(event) => {
+                  const raw = event.target.value;
+                  setMaxFilesDraft(raw);
+                  const parsed = Number.parseInt(raw, 10);
+                  if (Number.isFinite(parsed) && parsed >= 100 && parsed <= 1_000_000) {
+                    updateVariantCache({ maxFiles: parsed });
+                  }
+                }}
+                onBlur={() => {
+                  setEditingField(null);
+                  const clamped = clampInt(maxFilesDraft, 100, 1_000_000, variantCache.maxFiles);
+                  setMaxFilesDraft(String(clamped));
+                  if (clamped !== variantCache.maxFiles) updateVariantCache({ maxFiles: clamped });
+                }}
+              /><small>100 – 1,000,000 个文件</small></label>
+              <label>缓存容量上限 (MB)<LuxTextField
+                type="number"
+                min="64"
+                max="65536"
+                step="64"
+                value={maxBytesMbDraft}
+                disabled={!variantCache.enabled}
+                onFocus={() => setEditingField("maxBytes")}
+                onChange={(event) => {
+                  const raw = event.target.value;
+                  setMaxBytesMbDraft(raw);
+                  const parsed = Number.parseInt(raw, 10);
+                  if (Number.isFinite(parsed) && parsed >= 64 && parsed <= 65_536) {
+                    updateVariantCache({ maxBytes: parsed * 1024 * 1024 });
+                  }
+                }}
+                onBlur={() => {
+                  setEditingField(null);
+                  const clamped = clampInt(maxBytesMbDraft, 64, 65_536, variantMaxBytesMb);
+                  setMaxBytesMbDraft(String(clamped));
+                  if (clamped * 1024 * 1024 !== variantCache.maxBytes) updateVariantCache({ maxBytes: clamped * 1024 * 1024 });
+                }}
+              /><small>64 MB – 64 GB</small></label>
+              <label>生成并发<LuxTextField
+                type="number"
+                min="1"
+                max="4"
+                step="1"
+                value={concurrencyDraft}
+                disabled={!variantCache.enabled}
+                onFocus={() => setEditingField("concurrency")}
+                onChange={(event) => {
+                  const raw = event.target.value;
+                  setConcurrencyDraft(raw);
+                  const parsed = Number.parseInt(raw, 10);
+                  if (Number.isFinite(parsed) && parsed >= 1 && parsed <= 4) {
+                    updateVariantCache({ concurrency: parsed });
+                  }
+                }}
+                onBlur={() => {
+                  setEditingField(null);
+                  const clamped = clampInt(concurrencyDraft, 1, 4, variantCache.concurrency);
+                  setConcurrencyDraft(String(clamped));
+                  if (clamped !== variantCache.concurrency) updateVariantCache({ concurrency: clamped });
+                }}
+              /><small>1 – 4，默认 2</small></label>
             </div>
           </div>
         </section>
@@ -124,7 +244,24 @@ export function GlobalStrategyPanel({
             <StrategyToggle label="仅下载强制字幕" checked={strategy.subtitles.forcedOnly} onChange={(checked) => updateSubtitles("forcedOnly", checked)} />
             <StrategyToggle label="包含听障字幕" checked={strategy.subtitles.hearingImpaired} onChange={(checked) => updateSubtitles("hearingImpaired", checked)} />
           </div>
-          <label className="lux-library-strategy-language-input">默认语言<LuxTextField value={strategy.subtitles.languages.join(", ")} onChange={(event) => updateSubtitles("languages", event.target.value.split(",").map((value) => value.trim()).filter(Boolean).slice(0, 8))} placeholder="zh-CN, en" /><small>使用逗号分隔，最多 8 种语言。</small></label>
+          <label className="lux-library-strategy-language-input">默认语言<LuxTextField
+            value={subtitleLanguagesDraft}
+            onFocus={() => setEditingField("subtitles")}
+            onChange={(event) => {
+              const raw = event.target.value;
+              setSubtitleLanguagesDraft(raw);
+              const parsed = raw.split(",").map((value) => value.trim()).filter(Boolean).slice(0, 8);
+              if (parsed.length > 0) updateSubtitles("languages", parsed);
+            }}
+            onBlur={() => {
+              setEditingField(null);
+              const parsed = subtitleLanguagesDraft.split(",").map((value) => value.trim()).filter(Boolean).slice(0, 8);
+              const next = parsed.length > 0 ? parsed : ["zh-CN"];
+              setSubtitleLanguagesDraft(next.join(", "));
+              updateSubtitles("languages", next);
+            }}
+            placeholder="zh-CN, en"
+          /><small>使用逗号分隔，最多 8 种语言。</small></label>
         </section>
 
         <section className="lux-library-strategy-card">
@@ -138,7 +275,7 @@ export function GlobalStrategyPanel({
         <span>{saved ? "全局策略已保存" : "保存后，新内容会按此策略处理。"}{error ? ` ${error}` : ""}</span>
         <div className="lux-library-strategy-footer-actions">
           <button className="lux-library-toolbar-button" type="button" onClick={() => onRefresh((strategy.metadataRefreshMode ?? "FILL_MISSING") as MetadataRefreshMode)} disabled={refreshing}><RefreshCw size={15} /> {refreshing ? "提交中…" : "开始全局刮削"}</button>
-          <button className="lux-library-toolbar-button is-primary" type="button" onClick={() => onSave(strategy)} disabled={saving}><Save size={15} /> {saving ? "保存中…" : "保存全局策略"}</button>
+          <button className="lux-library-toolbar-button is-primary" type="button" onClick={handleSave} disabled={saving}><Save size={15} /> {saving ? "保存中…" : "保存全局策略"}</button>
         </div>
       </footer>
     </section>

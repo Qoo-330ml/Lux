@@ -416,4 +416,49 @@ describe("AdminSettingsPage network proxy", () => {
     expect(container.textContent).toContain("TMDb");
     expect(container.textContent).toContain("123 ms");
   });
+
+  it("preserves unsaved proxy edits when saving playback settings and validates blank minimum minutes", async () => {
+    vi.spyOn(api, "adminApiKey").mockResolvedValue({ configured: false, apiKey: null });
+    const update = vi.spyOn(api, "updateAdminSettings").mockResolvedValue({
+      ...settings,
+      resumeMinTicks: 1_800_000_000,
+    });
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <MemoryRouter>
+            <AdminSettingsPage />
+          </MemoryRouter>
+        </QueryClientProvider>,
+      );
+    });
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
+
+    const proxyInput = container.querySelector<HTMLInputElement>("input[aria-label='网络代理地址']");
+    const minutesInput = container.querySelector<HTMLInputElement>("input[type='number']");
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set?.call(proxyInput, "http://10.0.0.5:7890");
+      proxyInput!.dispatchEvent(new Event("input", { bubbles: true }));
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set?.call(minutesInput, "");
+      minutesInput!.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    await act(async () => {
+      container.querySelector<HTMLButtonElement>("button.lux-settings-save")?.click();
+    });
+    expect(update).not.toHaveBeenCalled();
+    expect(container.querySelector('[role="alert"]')?.textContent).toContain("整数分钟数");
+
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set?.call(minutesInput, "3");
+      minutesInput!.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    await act(async () => {
+      container.querySelector<HTMLButtonElement>("button.lux-settings-save")?.click();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    expect(update).toHaveBeenCalledWith(expect.objectContaining({ resumeMinTicks: 1_800_000_000 }));
+    expect(proxyInput?.value).toBe("http://10.0.0.5:7890");
+  });
 });

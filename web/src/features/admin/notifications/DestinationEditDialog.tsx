@@ -5,13 +5,14 @@ import { api } from "../../../lib/api/client";
 import type { AdminPlugin, AdminWebhookDestination } from "../../../lib/api/types";
 import { LuxButton, LuxCheckbox, LuxIconButton, LuxSelectField, LuxSwitch, LuxTextField } from "../../../components/ui";
 import { NotificationConfigFields } from "./NotificationConfigFields";
-import { defaultProviderConfig, EVENT_OPTIONS, initialProviderConfig, providerSecretField, toggleEvent } from "./helpers";
+import { cleanProviderConfig, defaultProviderConfig, EVENT_OPTIONS, initialProviderConfig, providerNeedsTargetUrl, providerSecretField, toggleEvent } from "./helpers";
 
 export function DestinationEditDialog({
-  destination, providers, onClose, onSaved,
+  destination, providers, allProviders = providers, onClose, onSaved,
 }: {
   destination: AdminWebhookDestination;
   providers: AdminPlugin[];
+  allProviders?: AdminPlugin[];
   onClose: () => void;
   onSaved: () => void;
 }) {
@@ -22,21 +23,31 @@ export function DestinationEditDialog({
   const [allowPrivateNetwork, setAllowPrivateNetwork] = useState(destination.allowPrivateNetwork);
   const [eventTypes, setEventTypes] = useState(destination.eventTypes);
   const [providerPluginId, setProviderPluginId] = useState(destination.providerPluginId);
-  const [providerConfig, setProviderConfig] = useState(initialProviderConfig(destination, providers));
+  const [providerConfig, setProviderConfig] = useState(() => initialProviderConfig(destination, allProviders));
   const [secretDraft, setSecretDraft] = useState("");
-  const editingProvider = providers.find((item) => item.id === providerPluginId);
+  const editingProvider = providers.find((item) => item.id === providerPluginId)
+    ?? allProviders.find((item) => item.id === providerPluginId);
   const editingSecretField = editingProvider ? providerSecretField(editingProvider) : null;
+  const editingNeedsTargetUrl = providerNeedsTargetUrl(providerPluginId, editingProvider);
   const providerChanged = providerPluginId !== destination.providerPluginId;
+  const providerOptions = providers.some((item) => item.id === providerPluginId)
+    ? providers
+    : [
+      ...(editingProvider
+        ? [{ ...editingProvider, name: `${editingProvider.name}（不可用）` }]
+        : [{ id: providerPluginId, name: providerPluginId === "builtin.webhook" ? "内置 Webhook" : `${providerPluginId}（不可用）` }]),
+      ...providers,
+    ];
 
   const update = useMutation({
     mutationFn: () => api.updateAdminWebhookDestination(destination.id, {
       name: name.trim(),
-      url: providerPluginId === "builtin.webhook" ? url.trim() : "",
+      url: editingNeedsTargetUrl ? url.trim() : "",
       enabled,
       allowPrivateNetwork,
       eventTypes,
       providerPluginId,
-      providerConfig,
+      providerConfig: cleanProviderConfig(editingProvider, providerConfig),
       ...(editingSecretField && secretDraft.trim() ? { secret: secretDraft.trim() } : {}),
     }),
     onSuccess: () => {
@@ -90,10 +101,18 @@ export function DestinationEditDialog({
                 名称
                 <LuxTextField value={name} onChange={(event) => setName(event.target.value)} maxLength={128} required />
               </label>
-              {providerPluginId === "builtin.webhook" ? (
+              {editingNeedsTargetUrl ? (
                 <label>
                   接收地址
-                  <LuxTextField type="url" value={url} onChange={(event) => setUrl(event.target.value)} maxLength={2048} required={Boolean(url)} />
+                  <LuxTextField
+                    name="notification-edit-url"
+                    type="url"
+                    value={url}
+                    onChange={(event) => setUrl(event.target.value)}
+                    placeholder="https://example.com/lux-hook"
+                    maxLength={2048}
+                    required
+                  />
                 </label>
               ) : null}
               <label htmlFor="notification-edit-provider">
@@ -104,13 +123,14 @@ export function DestinationEditDialog({
                   aria-label="编辑通知器"
                   value={providerPluginId}
                   onChange={(event) => {
-                    const next = providers.find((item) => item.id === event.target.value);
+                    const next = providers.find((item) => item.id === event.target.value)
+                      ?? allProviders.find((item) => item.id === event.target.value);
                     setProviderPluginId(event.target.value);
                     setProviderConfig(next ? defaultProviderConfig(next) : {});
                     setSecretDraft("");
                   }}
                 >
-                  {providers.map((item) => <option key={item.id} value={item.id}>{item.name}</option>)}
+                  {providerOptions.map((item) => <option key={item.id} value={item.id}>{item.name}</option>)}
                 </LuxSelectField>
               </label>
               {editingSecretField ? (

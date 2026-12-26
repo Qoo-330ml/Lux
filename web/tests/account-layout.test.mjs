@@ -1,9 +1,11 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import test from "node:test";
 import { stylesheet as allStyles } from "./style-source.mjs";
 
 const stylesheet = allStyles;
 const accountStyles = stylesheet.slice(stylesheet.indexOf("/* Account settings"));
+const accountPageSource = readFileSync(new URL("../src/features/account/AccountPage.tsx", import.meta.url), "utf8");
 
 test("account settings uses single-column Apple Settings layout without nested sidebar", () => {
   const pageRule = accountStyles.match(/\.lux-account-page\s*\{([^}]*)\}/)?.[1] ?? "";
@@ -42,6 +44,11 @@ test("account settings keeps editorial heading scale and sticky segmented pill n
   assert.match(navRule, /border-radius:\s*999px/);
   assert.match(mobileGridRule, /transform:\s*none/);
   assert.match(mobileSidebarRule, /transform:\s*none/);
+  assert.match(
+    accountPageSource,
+    /<\/aside>\s*<nav className="lux-account-settings-nav"/,
+    "sticky segmented nav must be a direct child of .lux-account-settings-grid instead of trapped inside <aside>",
+  );
 });
 
 test("account settings uses one compact height for action buttons", () => {

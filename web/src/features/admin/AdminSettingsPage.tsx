@@ -1,6 +1,6 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Check, Save, Settings2 } from "lucide-react";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { api } from "../../lib/api/client";
 import { queryKeys } from "../../lib/api/query-keys";
 import { AdminApiKeyPanel } from "./AdminApiKeyPanel";
@@ -31,25 +31,35 @@ export function AdminSettingsPage() {
   const [minimumMinutes, setMinimumMinutes] = useState("2");
   const [showMetadataPending, setShowMetadataPending] = useState(true);
   const [forceAdminLibraryOrder, setForceAdminLibraryOrder] = useState(false);
+  const [playbackError, setPlaybackError] = useState("");
   const [loginBackgroundSource, setLoginBackgroundSource] = useState<LoginBackgroundSource>("STATIC");
   const [proxyUrl, setProxyUrl] = useState("");
   const [saved, setSaved] = useState(false);
   const [loginBackgroundSaved, setLoginBackgroundSaved] = useState(false);
   const [proxySaved, setProxySaved] = useState(false);
   const [proxyDiagnostics, setProxyDiagnostics] = useState<NetworkProxyDiagnostics | null>(null);
+  const playbackDirtyRef = useRef(false);
+  const loginBackgroundDirtyRef = useRef(false);
+  const proxyDirtyRef = useRef(false);
 
   useEffect(() => {
     if (!settings.data) return;
-    setMinimumMinutes(String(Math.round(settings.data.resumeMinTicks / 600000000)));
-    setShowMetadataPending(settings.data.mediaStrategy.showMetadataPending ?? true);
-    setForceAdminLibraryOrder(settings.data.forceAdminLibraryOrder ?? false);
-    setLoginBackgroundSource(settings.data.loginBackgroundSource ?? "STATIC");
-    setProxyUrl(settings.data.networkProxy?.url ?? "");
+    if (!playbackDirtyRef.current) {
+      setMinimumMinutes(String(Math.round(settings.data.resumeMinTicks / 600000000)));
+      setShowMetadataPending(settings.data.mediaStrategy.showMetadataPending ?? true);
+      setForceAdminLibraryOrder(settings.data.forceAdminLibraryOrder ?? false);
+    }
+    if (!loginBackgroundDirtyRef.current) {
+      setLoginBackgroundSource(settings.data.loginBackgroundSource ?? "STATIC");
+    }
+    if (!proxyDirtyRef.current) {
+      setProxyUrl(settings.data.networkProxy?.url ?? "");
+    }
   }, [settings.data]);
 
   const save = useMutation({
-    mutationFn: () => api.updateAdminSettings({
-      resumeMinTicks: Number(minimumMinutes) * 600000000,
+    mutationFn: (minutes: number) => api.updateAdminSettings({
+      resumeMinTicks: minutes * 600000000,
       forceAdminLibraryOrder,
       mediaStrategy: {
         ...settings.data!.mediaStrategy,
@@ -57,6 +67,8 @@ export function AdminSettingsPage() {
       },
     }),
     onSuccess: (data) => {
+      playbackDirtyRef.current = false;
+      setPlaybackError("");
       setMinimumMinutes(String(Math.round(data.resumeMinTicks / 600000000)));
       setSaved(true);
       void queryClient.invalidateQueries({ queryKey: queryKeys.adminSettings });
@@ -64,9 +76,25 @@ export function AdminSettingsPage() {
     onError: () => setSaved(false),
   });
 
+  const submitPlaybackSettings = () => {
+    const trimmed = minimumMinutes.trim();
+    if (!trimmed || !/^\d+$/.test(trimmed)) {
+      setPlaybackError("请输入大于等于 0 的整数分钟数。");
+      return;
+    }
+    const minutes = Number.parseInt(trimmed, 10);
+    if (!Number.isFinite(minutes) || minutes < 0) {
+      setPlaybackError("请输入大于等于 0 的整数分钟数。");
+      return;
+    }
+    setPlaybackError("");
+    save.mutate(minutes);
+  };
+
   const saveProxy = useMutation({
     mutationFn: () => api.updateAdminSettings({ networkProxyUrl: proxyUrl.trim() || null }),
     onSuccess: (data) => {
+      proxyDirtyRef.current = false;
       setProxyUrl(data.networkProxy?.url ?? "");
       setProxyDiagnostics(null);
       setProxySaved(true);
@@ -78,6 +106,7 @@ export function AdminSettingsPage() {
   const saveLoginBackground = useMutation({
     mutationFn: () => api.updateAdminSettings({ loginBackgroundSource }),
     onSuccess: (data) => {
+      loginBackgroundDirtyRef.current = false;
       setLoginBackgroundSource(data.loginBackgroundSource);
       setLoginBackgroundSaved(true);
       void queryClient.invalidateQueries({ queryKey: queryKeys.adminSettings });
@@ -130,20 +159,21 @@ export function AdminSettingsPage() {
             <span>继续观看最小进度</span>
             <small>低于此播放时长的记录不会显示在“继续观看”。</small>
             <div className="lux-admin-input-with-suffix">
-              <LuxTextField type="number" min="0" value={minimumMinutes} onChange={(event) => { setSaved(false); setMinimumMinutes(event.target.value); }} />
+              <LuxTextField type="number" min="0" step={1} required value={minimumMinutes} onChange={(event) => { playbackDirtyRef.current = true; setSaved(false); setPlaybackError(""); setMinimumMinutes(event.target.value); }} />
               <em>分钟</em>
             </div>
           </label>
-          <LuxSwitch className="lux-admin-toggle" aria-label="显示媒体库待确认标记" checked={showMetadataPending} onChange={(event) => { setSaved(false); setShowMetadataPending(event.target.checked); }} label="显示媒体库待确认标记" />
+          <LuxSwitch className="lux-admin-toggle" aria-label="显示媒体库待确认标记" checked={showMetadataPending} onChange={(event) => { playbackDirtyRef.current = true; setSaved(false); setShowMetadataPending(event.target.checked); }} label="显示媒体库待确认标记" />
           <small>关闭后只隐藏卡片上的标记，不会改变待确认状态或待确认筛选。</small>
-          <LuxSwitch className="lux-admin-toggle" aria-label="媒体库顺序强制按照管理员排序" checked={forceAdminLibraryOrder} onChange={(event) => { setSaved(false); setForceAdminLibraryOrder(event.target.checked); }} label="媒体库顺序强制按照管理员排序" />
+          <LuxSwitch className="lux-admin-toggle" aria-label="媒体库顺序强制按照管理员排序" checked={forceAdminLibraryOrder} onChange={(event) => { playbackDirtyRef.current = true; setSaved(false); setForceAdminLibraryOrder(event.target.checked); }} label="媒体库顺序强制按照管理员排序" />
           <small>开启后，普通用户只能按照管理员保存的媒体库顺序浏览。</small>
-          <LuxButton tone="primary" className="lux-settings-save" type="button" disabled={save.isPending} onClick={() => save.mutate()}>
+          <LuxButton tone="primary" className="lux-settings-save" type="button" disabled={save.isPending} onClick={submitPlaybackSettings}>
             <Save size={16} /> {save.isPending ? "保存中…" : "保存设置"}
           </LuxButton>
         </div>
         {saved ? <p className="lux-settings-saved"><Check size={15} /> 设置已保存</p> : null}
-        {save.error ? <p className="lux-error-copy">{save.error.message}</p> : null}
+        {playbackError ? <p className="lux-error-copy" role="alert">{playbackError}</p> : null}
+        {save.error ? <p className="lux-error-copy" role="alert">{save.error.message}</p> : null}
       </section>
 
       <section className="lux-admin-panel lux-admin-settings-panel" aria-labelledby="login-background-heading">
@@ -158,6 +188,7 @@ export function AdminSettingsPage() {
               aria-label="登录页背景来源"
               value={loginBackgroundSource}
               onChange={(event) => {
+                loginBackgroundDirtyRef.current = true;
                 setLoginBackgroundSaved(false);
                 setLoginBackgroundSource(event.target.value as LoginBackgroundSource);
               }}
@@ -215,6 +246,7 @@ export function AdminSettingsPage() {
               placeholder="http://192.168.1.2:7890"
               value={proxyUrl}
               onChange={(event) => {
+                proxyDirtyRef.current = true;
                 setProxySaved(false);
                 setProxyDiagnostics(null);
                 setProxyUrl(event.target.value);

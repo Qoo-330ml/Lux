@@ -16,6 +16,10 @@ export function AdminUserPasswordPanel({ user }: { user: AdminUser }) {
       setPassword("");
       setNotice("密码已更新。");
       void queryClient.invalidateQueries({ queryKey: queryKeys.adminUser(user.id) });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.adminUserWebSessionsRoot(user.id) });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.adminUserEmbySessionsRoot(user.id) });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.adminUserPlaybackSessionsRoot(user.id) });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.adminUserDevicesRoot(user.id) });
     },
     onError: (error) => setNotice(`密码更新失败：${error.message}`),
   });

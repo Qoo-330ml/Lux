@@ -7,11 +7,13 @@ import { hostApiPermissionInfo } from "./configHelpers";
 export function PluginPermissionApprovalDialog({
   plugin,
   submitting,
+  error,
   onCancel,
   onApprove,
 }: {
   plugin: AdminPlugin;
   submitting: boolean;
+  error?: string | null;
   onCancel: () => void;
   onApprove: (approvedHostApi: string[]) => void;
 }) {
@@ -124,6 +126,8 @@ export function PluginPermissionApprovalDialog({
           />
           <span>我已审查上述 Host API 权限范围，确认授权并启用 {plugin.name}</span>
         </label>
+
+        {error ? <p className="lux-error-copy" role="alert">{error}</p> : null}
 
         <div className="lux-admin-plugin-dialog-actions">
           <LuxButton tone="secondary" ref={cancelRef} type="button" onClick={onCancel}>

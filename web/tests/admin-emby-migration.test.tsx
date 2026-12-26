@@ -285,4 +285,145 @@ describe("EmbyMigrationPluginConfig", () => {
     expect(container.querySelector<HTMLInputElement>('input[aria-label="选择 Emby 用户 Alice"]')?.checked).toBe(false);
     expect(container.querySelector<HTMLInputElement>('input[aria-label="选择迁移媒体状态收藏"]')?.checked).toBe(false);
   });
+
+  it("localizes report statuses, distinguishes SKIPPED and DRY_RUN imports, and invalidates reports on job progress", async () => {
+    let currentJob = {
+      id: "job-2",
+      sourceLabel: "emby.local",
+      sourceBaseUrl: "http://emby.local:8096/",
+      status: "RUNNING",
+      phase: "IMPORTING",
+      dryRun: true,
+      mergePolicy: "SKIP",
+      scope: { userProfile: false, libraryAccess: false, itemState: true, itemStateFilters: ["FAVORITE"], personFavorites: false, targetLibraryIds: ["library-a"] },
+      historyCapability: "ITEM_STATE",
+      processedCount: 1,
+      totalCount: 2,
+      matchedCount: 1,
+      skippedCount: 1,
+      failedCount: 0,
+      cancelRequested: false,
+      error: null,
+    };
+    vi.spyOn(api, "updateAdminPluginConfig").mockResolvedValue({ plugin: {} as AdminPlugin });
+    vi.spyOn(api, "testAdminEmbyMigration").mockResolvedValue({
+      serverName: "家庭 Emby",
+      productName: "Emby Server",
+      version: "4.8.10",
+      serverId: "server-1",
+      historyCapability: "ITEM_STATE",
+    });
+    vi.spyOn(api, "adminEmbyMigrationSourceUsers").mockResolvedValue({
+      users: [{ id: "u1", name: "Alice", isDisabled: false, isAdministrator: false }],
+      total: 1,
+      page: 1,
+      pageSize: 100,
+    });
+    vi.spyOn(api, "adminEmbyMigrations").mockResolvedValue({ jobs: [currentJob], total: 1, page: 1, pageSize: 20 });
+    vi.spyOn(api, "adminEmbyMigration").mockImplementation(async () => ({ job: currentJob }));
+    vi.spyOn(api, "adminEmbyMigrationUsers").mockResolvedValue({
+      users: [{ jobId: "job-2", embyUserId: "u1", embyUsername: "Alice", luxUserId: "lux-u1", status: "LINKED", error: null }],
+      page: 1,
+      pageSize: 50,
+    });
+    vi.spyOn(api, "adminEmbyMigrationMatches").mockResolvedValue({ matches: [], page: 1, pageSize: 50 });
+    vi.spyOn(api, "adminEmbyMigrationImports").mockResolvedValue({
+      imports: [
+        { jobId: "job-2", embyUserId: "u1", embyItemId: "item-dry", status: "DRY_RUN", error: null },
+        { jobId: "job-2", embyUserId: "u1", embyItemId: "item-skip", status: "SKIPPED", error: null },
+      ],
+      page: 1,
+      pageSize: 50,
+    });
+    vi.spyOn(api, "adminEmbyMigrationPersonFavorites").mockResolvedValue({ personFavorites: [], page: 1, pageSize: 50 });
+
+    const plugin: AdminPlugin = {
+      id: "org.lux.emby-migration",
+      name: "Emby 迁移助手",
+      description: "仅支持 Emby 到 Lux。",
+      category: "MIGRATION",
+      version: "1.0.0",
+      runtime: "process",
+      capabilities: ["migration.emby"],
+      status: "READY",
+      running: true,
+      lastError: null,
+      installed: true,
+      enabled: true,
+      configured: true,
+      available: true,
+      configurable: true,
+      configFields: [
+        { key: "baseUrl", label: "Emby 地址", type: "text", required: true, sensitive: false },
+        { key: "apiKey", label: "Emby API Key", type: "password", required: true, sensitive: true },
+        { key: "allowPrivateNetwork", label: "允许连接局域网地址", type: "toggle", required: false, sensitive: false },
+      ],
+      configValues: { baseUrl: "http://emby.local:8096", allowPrivateNetwork: false },
+      configSource: "PLUGIN_CONFIG",
+    };
+
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const invalidate = vi.spyOn(queryClient, "invalidateQueries");
+    container = document.createElement("div");
+    document.body.appendChild(container);
+    root = createRoot(container);
+    act(() => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <MemoryRouter><EmbyMigrationPluginConfig plugin={plugin} /></MemoryRouter>
+        </QueryClientProvider>,
+      );
+    });
+
+    await act(async () => {
+      container.querySelector<HTMLButtonElement>('button[aria-label="保存并测试 Emby 连接"]')?.click();
+    });
+    await vi.waitFor(() => expect(container.querySelector<HTMLElement>('[data-testid="emby-migration-step-panel"]')?.dataset.step).toBe("2"));
+
+    await act(async () => {
+      const historySummary = Array.from(container.querySelectorAll("summary")).find((item) => item.textContent?.includes("历史任务"));
+      const historyDetails = historySummary?.closest("details");
+      if (historyDetails) {
+        historyDetails.open = true;
+        historyDetails.dispatchEvent(new Event("toggle", { bubbles: true }));
+      }
+    });
+    await vi.waitFor(() => expect(container.textContent).toContain("emby.local"));
+
+    act(() => {
+      const selectBtn = Array.from(container.querySelectorAll<HTMLButtonElement>("button")).find((btn) => btn.textContent?.includes("emby.local"));
+      selectBtn?.click();
+    });
+    await act(async () => {
+      await vi.waitFor(() => expect(container.textContent).toContain("当前任务"));
+    });
+
+    act(() => {
+      const details = container.querySelector<HTMLDetailsElement>("details.lux-emby-reports");
+      if (details) {
+        details.open = true;
+        details.dispatchEvent(new Event("toggle", { bubbles: true }));
+      }
+    });
+    await act(async () => {
+      await vi.waitFor(() => expect(container.textContent).toContain("已关联"));
+    });
+    expect(container.textContent).not.toContain("LINKED");
+
+    act(() => {
+      const importsTab = Array.from(container.querySelectorAll<HTMLButtonElement>('[role="tab"]')).find((btn) => btn.textContent?.includes("导入结果"));
+      importsTab?.click();
+    });
+    await act(async () => {
+      await vi.waitFor(() => expect(container.textContent).toContain("仅预览，未写入 Lux"));
+    });
+    expect(container.textContent).toContain("已跳过，未修改 Lux");
+    expect(container.textContent).not.toContain("状态已写入 Lux");
+
+    currentJob = { ...currentJob, status: "COMPLETED", processedCount: 2 };
+    queryClient.setQueryData(["admin", "emby-migration", "job-2"], { job: currentJob });
+    await vi.waitFor(() => {
+      expect(invalidate).toHaveBeenCalledWith({ queryKey: ["admin", "emby-migration", "job-2", "imports"] });
+    });
+  });
 });

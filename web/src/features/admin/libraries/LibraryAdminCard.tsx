@@ -17,7 +17,8 @@ import {
   X,
 } from "lucide-react";
 import type { LucideIcon } from "lucide-react";
-import { useEffect, useRef, useState, type ChangeEvent, type FormEvent } from "react";
+import { useCallback, useEffect, useRef, useState, type ChangeEvent, type FormEvent } from "react";
+import { createPortal } from "react-dom";
 import { LuxButton, LuxRadio, LuxSelect, LuxSelectField, LuxSwitch, LuxTextField } from "../../../components/ui";
 import { api } from "../../../lib/api/client";
 import { queryKeys } from "../../../lib/api/query-keys";
@@ -61,12 +62,15 @@ export function LibraryAdminCard({
   const queryClient = useQueryClient();
   const menuRef = useRef<HTMLDivElement>(null);
   const dialogCloseRef = useRef<HTMLButtonElement>(null);
+  const editReturnFocusRef = useRef<HTMLElement | null>(null);
+  const directoryPickerOpenRef = useRef(false);
   const deleteDialogRef = useRef<HTMLElement>(null);
   const deleteCancelRef = useRef<HTMLButtonElement>(null);
   const coverInputRef = useRef<HTMLInputElement>(null);
   const [rootPath, setRootPath] = useState("");
   const [rootError, setRootError] = useState("");
   const [directoryPickerOpen, setDirectoryPickerOpen] = useState(false);
+  directoryPickerOpenRef.current = directoryPickerOpen;
   const [scrapers, setScrapers] = useState(() => normalizeLibraryScrapers(library));
   const [chapterSourceId, setChapterSourceId] = useState(library.chapterSourceId ?? "");
   const [menuOpen, setMenuOpen] = useState(false);
@@ -77,22 +81,48 @@ export function LibraryAdminCard({
   const [editError, setEditError] = useState("");
   const [coverError, setCoverError] = useState("");
   const [removeError, setRemoveError] = useState("");
+  const closeEditDialog = useCallback(() => {
+    setDirectoryPickerOpen(false);
+    setEditOpen(false);
+    editReturnFocusRef.current?.focus();
+  }, []);
   const update = useMutation({
     mutationFn: ({ values }: { values: Record<string, unknown>; close?: boolean }) => api.updateAdminLibrary(library.id, values),
     onSuccess: (_data, variables) => {
-      if (variables.close) setEditOpen(false);
+      if (variables.close) closeEditDialog();
       setEditError("");
       void queryClient.invalidateQueries({ queryKey: queryKeys.adminLibraries });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.libraries });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.home });
     },
   });
-  const uploadCover = useMutation({ mutationFn: (file: File) => api.updateAdminLibraryCover(library.id, file), onSuccess: () => { setCoverError(""); void queryClient.invalidateQueries({ queryKey: queryKeys.adminLibraries }); }, onError: (error) => setCoverError(error.message) });
+  const uploadCover = useMutation({
+    mutationFn: (file: File) => api.updateAdminLibraryCover(library.id, file),
+    onSuccess: () => {
+      setCoverError("");
+      void queryClient.invalidateQueries({ queryKey: queryKeys.adminLibraries });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.libraries });
+    },
+    onError: (error) => setCoverError(error.message),
+  });
   const addRoot = useMutation({ mutationFn: (path: string) => api.addAdminLibraryRoot(library.id, path.trim()), onSuccess: () => { setRootPath(""); setRootError(""); setDirectoryPickerOpen(false); void queryClient.invalidateQueries({ queryKey: queryKeys.adminLibraries }); }, onError: (error) => setRootError(error.message) });
   const removeRoot = useMutation({ mutationFn: (rootId: string) => api.deleteAdminLibraryRoot(library.id, rootId), onSuccess: () => void queryClient.invalidateQueries({ queryKey: queryKeys.adminLibraries }) });
-  const scan = useMutation({ mutationFn: () => api.startAdminScan(library.id), onSuccess: () => { void queryClient.invalidateQueries({ queryKey: queryKeys.adminHealth }); void queryClient.invalidateQueries({ queryKey: queryKeys.adminJobsRoot }); } });
+  const scan = useMutation({
+    mutationFn: () => api.startAdminScan(library.id),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: queryKeys.adminHealth });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.adminJobsRoot });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.adminTaskActivity });
+    },
+  });
   const refreshMode: MetadataRefreshMode = library.mediaStrategy?.metadataRefreshMode ?? globalStrategy?.metadataRefreshMode ?? "FILL_MISSING";
   const refresh = useMutation({
     mutationFn: () => api.startLibraryMetadataRefresh(library.id, refreshMode),
-    onSuccess: () => { void queryClient.invalidateQueries({ queryKey: queryKeys.adminJobsRoot }); },
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: queryKeys.adminJobsRoot });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.adminMetadataJobsRoot });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.adminTaskActivity });
+    },
   });
   const remove = useMutation({
     mutationFn: () => api.deleteAdminLibrary(library.id),
@@ -114,6 +144,10 @@ export function LibraryAdminCard({
         : data);
       void queryClient.invalidateQueries({ queryKey: queryKeys.adminLibraries });
       void queryClient.invalidateQueries({ queryKey: queryKeys.adminLibraryDeletionJobsRoot });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.libraries });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.home });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.adminScheduledTaskPlansRoot });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.adminTaskActivity });
     },
     onError: (error) => setRemoveError(error.message || "删除媒体库失败，请重试"),
   });
@@ -128,8 +162,25 @@ export function LibraryAdminCard({
   }, [menuOpen]);
 
   useEffect(() => {
-    if (editOpen) dialogCloseRef.current?.focus();
-  }, [editOpen]);
+    if (!editOpen) return undefined;
+    const previousOverflow = document.body.style.overflow;
+    document.body.style.overflow = "hidden";
+    dialogCloseRef.current?.focus();
+    const closeOnEscape = (event: KeyboardEvent) => {
+      if (event.key !== "Escape" || event.defaultPrevented) return;
+      event.preventDefault();
+      if (directoryPickerOpenRef.current) {
+        setDirectoryPickerOpen(false);
+        return;
+      }
+      closeEditDialog();
+    };
+    document.addEventListener("keydown", closeOnEscape);
+    return () => {
+      document.body.style.overflow = previousOverflow;
+      document.removeEventListener("keydown", closeOnEscape);
+    };
+  }, [closeEditDialog, editOpen]);
 
   function closeDeleteDialog() {
     if (remove.isPending) return;
@@ -157,18 +208,44 @@ export function LibraryAdminCard({
   }, [deleteOpen, remove.isPending]);
 
   const openEdit = () => {
+    editReturnFocusRef.current = menuOpen
+      ? menuRef.current?.querySelector<HTMLButtonElement>(".lux-admin-library-overflow") ?? null
+      : (document.activeElement instanceof HTMLElement ? document.activeElement : null);
     setMenuOpen(false);
     setEditOpen(true);
     setEditName(library.name);
     setEditKind(library.kind);
+    setEditError("");
+    setRootError("");
+    setCoverError("");
+    setRootPath("");
+    setDirectoryPickerOpen(false);
     setScrapers(normalizeLibraryScrapers(library));
     setChapterSourceId(library.chapterSourceId ?? "");
+    update.reset();
+    addRoot.reset();
+    removeRoot.reset();
+    uploadCover.reset();
+  };
+  const submitRootPath = () => {
+    const trimmed = rootPath.trim();
+    if (!trimmed || addRoot.isPending) return;
+    setRootError("");
+    addRoot.mutate(trimmed);
   };
   const updateScrapers = (value: AdminLibraryScraper[]) => {
     setScrapers(value);
     update.mutate({ values: { scrapers: value.map(({ scraperId, role }) => ({ scraperId, role })) } });
   };
-  const updateChapterSource = (value: string) => { setChapterSourceId(value); update.mutate({ values: { chapterSourceId: value || null } }); };
+  const updateChapterSource = (value: string) => {
+    setChapterSourceId(value);
+    update.mutate({
+      values: {
+        ...(editKind !== library.kind ? { kind: editKind } : {}),
+        chapterSourceId: value || null,
+      },
+    });
+  };
   const saveDetails = (event: FormEvent) => {
     event.preventDefault();
     const nextName = editName.trim();
@@ -198,6 +275,11 @@ export function LibraryAdminCard({
     setDeleteOpen(true);
   };
 
+  const cardError = (removeError && !deleteOpen ? removeError : "") || scan.error?.message || refresh.error?.message || "";
+  const folderError = rootError || removeRoot.error?.message || "";
+  const settingsError = editError || update.error?.message || "";
+  const portalTarget = typeof document !== "undefined" ? document.body : null;
+
   return (
     <article className="lux-admin-library-card" ref={menuRef}>
       <div className="lux-admin-library-cover-wrap">
@@ -207,14 +289,14 @@ export function LibraryAdminCard({
         <button className="lux-admin-library-overflow" type="button" aria-label={`打开 ${library.name} 操作菜单`} aria-haspopup="menu" aria-expanded={menuOpen} onClick={() => setMenuOpen((open) => !open)}><MoreHorizontal size={20} /></button>
       </div>
       <div className="lux-admin-library-copy"><strong>{library.name}</strong><span>{libraryKindLabel(library.kind)}</span><small>{library.roots.length > 1 ? `${library.roots.length}个文件夹` : library.roots[0]?.displayPath ?? "尚未配置根路径"}</small></div>
-      {removeError && !deleteOpen ? <p className="lux-error-copy" role="alert">{removeError}</p> : null}
+      {cardError ? <p className="lux-error-copy" role="alert">{cardError}</p> : null}
       {menuOpen ? <LibraryActionMenu library={library} onEdit={openEdit} onRefresh={() => { setMenuOpen(false); refresh.mutate(); }} refreshMode={refreshMode} refreshing={refresh.isPending} onScan={() => { setMenuOpen(false); scan.mutate(); }} onRemove={deleteLibrary} /> : null}
-      {editOpen ? <div className="lux-library-dialog-backdrop" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) setEditOpen(false); }} onKeyDown={(event) => { if (event.key === "Escape") setEditOpen(false); }}>
+      {editOpen && portalTarget ? createPortal(<div className="lux-library-dialog-backdrop" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) closeEditDialog(); }}>
         <div className="lux-library-dialog" role="dialog" aria-modal="true" aria-labelledby={`edit-library-title-${library.id}`}>
-          <div className="lux-library-dialog-header"><div><h2 id={`edit-library-title-${library.id}`}>{library.name}</h2></div><button ref={dialogCloseRef} className="lux-library-dialog-close" type="button" aria-label={`关闭 ${library.name} 编辑弹窗`} onClick={() => setEditOpen(false)}><X size={20} /></button></div>
+          <div className="lux-library-dialog-header"><div><h2 id={`edit-library-title-${library.id}`}>{library.name}</h2></div><button ref={dialogCloseRef} className="lux-library-dialog-close" type="button" aria-label={`关闭 ${library.name} 编辑弹窗`} onClick={closeEditDialog}><X size={20} /></button></div>
           <div className="lux-library-dialog-scroll">
             <p className="lux-library-warning">如果更改了元数据或媒体图片下载的设置，只适用于之后添加到媒体库的新内容。要将更改应用于现有项目，您需要手动刷新其元数据。</p>
-            <section className="lux-library-dialog-section"><div className="lux-library-dialog-section-heading"><h3>文件夹</h3><button className="lux-library-toolbar-button" type="button" onClick={() => document.getElementById(`library-root-path-${library.id}`)?.focus()}><Plus size={16} /> 添加</button></div>{library.roots.length === 0 ? <p className="lux-admin-muted">尚未配置根路径。</p> : <div className="lux-library-dialog-root-list">{library.roots.map((root) => <div className="lux-library-dialog-root-row" key={root.id}><span title={root.displayPath}>{root.displayPath}</span><button className="lux-library-dialog-icon" type="button" aria-label={`编辑路径 ${root.displayPath}`} disabled><Pencil size={17} /></button><button className="lux-library-dialog-icon" type="button" aria-label={`删除路径 ${root.displayPath}`} onClick={() => removeRoot.mutate(root.id)} disabled={removeRoot.isPending}><MinusCircle size={18} /></button></div>)}</div>}<div className="lux-library-root-form"><LuxTextField id={`library-root-path-${library.id}`} value={rootPath} onChange={(event) => setRootPath(event.target.value)} placeholder="输入 Docker 内的媒体路径" aria-label={`${library.name} 新根路径`} /><button className="lux-library-toolbar-button lux-library-root-browser-button" type="button" aria-label="浏览服务器目录" title="浏览服务器目录" onClick={() => setDirectoryPickerOpen(true)}><Folder size={17} /></button></div>{directoryPickerOpen ? <DirectoryPicker initialPath={rootPath.trim()} isSubmitting={addRoot.isPending} onClose={() => setDirectoryPickerOpen(false)} onSelect={(path) => { setRootPath(path); setRootError(""); addRoot.mutate(path); }} /> : null}{rootError ? <p className="lux-error-copy">{rootError}</p> : null}</section>
+            <section className="lux-library-dialog-section"><div className="lux-library-dialog-section-heading"><h3>文件夹</h3><button className="lux-library-toolbar-button" type="button" disabled={addRoot.isPending} onClick={() => { if (rootPath.trim()) submitRootPath(); else document.getElementById(`library-root-path-${library.id}`)?.focus(); }}><Plus size={16} /> 添加</button></div>{library.roots.length === 0 ? <p className="lux-admin-muted">尚未配置根路径。</p> : <div className="lux-library-dialog-root-list">{library.roots.map((root) => <div className="lux-library-dialog-root-row" key={root.id}><span title={root.displayPath}>{root.displayPath}</span><button className="lux-library-dialog-icon" type="button" aria-label={`编辑路径 ${root.displayPath}`} disabled><Pencil size={17} /></button><button className="lux-library-dialog-icon" type="button" aria-label={`删除路径 ${root.displayPath}`} onClick={() => removeRoot.mutate(root.id)} disabled={removeRoot.isPending}><MinusCircle size={18} /></button></div>)}</div>}<div className="lux-library-root-form"><LuxTextField id={`library-root-path-${library.id}`} value={rootPath} onChange={(event) => { setRootPath(event.target.value); setRootError(""); }} onKeyDown={(event) => { if (event.key === "Enter") { event.preventDefault(); submitRootPath(); } }} placeholder="输入 Docker 内的媒体路径" aria-label={`${library.name} 新根路径`} /><button className="lux-library-toolbar-button lux-library-root-browser-button" type="button" aria-label="浏览服务器目录" title="浏览服务器目录" onClick={() => setDirectoryPickerOpen(true)}><Folder size={17} /></button></div>{directoryPickerOpen ? <DirectoryPicker initialPath={rootPath.trim()} isSubmitting={addRoot.isPending} onClose={() => setDirectoryPickerOpen(false)} onSelect={(path) => { setRootPath(path); setRootError(""); addRoot.mutate(path); }} /> : null}{folderError ? <p className="lux-error-copy" role="alert">{folderError}</p> : null}</section>
             <form className="lux-library-dialog-section lux-library-settings-form" onSubmit={saveDetails}>
               <h3>媒体库设置</h3>
               <label htmlFor={`library-name-${library.id}`}>
@@ -232,18 +314,18 @@ export function LibraryAdminCard({
                 <ScraperListEditor value={scrapers} plugins={plugins} onChange={updateScrapers} />
               </>}
               <ChapterSourceSelect id={`library-chapter-source-${library.id}`} kind={editKind} value={chapterSourceId} sources={chapterSources} onChange={updateChapterSource} />
-              {editError ? <p className="lux-error-copy">{editError}</p> : null}
+              {settingsError ? <p className="lux-error-copy" role="alert">{settingsError}</p> : null}
               <div className="lux-library-dialog-actions">
                 <button className="lux-library-toolbar-button is-primary" type="submit" disabled={update.isPending}><Save size={15} /> 保存修改</button>
-                <button className="lux-library-toolbar-button" type="button" onClick={() => setEditOpen(false)}>取消</button>
+                <button className="lux-library-toolbar-button" type="button" onClick={closeEditDialog}>取消</button>
               </div>
             </form>
             {globalStrategy ? <LibraryStrategyOverride library={library} globalStrategy={globalStrategy} onSave={(value) => update.mutateAsync({ values: { mediaStrategy: value } })} /> : null}
             <section className="lux-library-dialog-section"><div className="lux-library-dialog-section-heading"><h3>媒体库图像</h3><span>JPEG、PNG、WebP，最大 5 MiB</span></div><div className="lux-library-cover-editor"><div className="lux-library-cover-preview">{library.coverImageUrl ? <img src={library.coverImageUrl} alt="" /> : <Image size={24} aria-hidden="true" />}</div><input ref={coverInputRef} className="lux-visually-hidden" type="file" accept="image/jpeg,image/png,image/webp" aria-label={`${library.name} 封面图片`} onChange={selectCover} /><button className="lux-library-toolbar-button" type="button" onClick={() => coverInputRef.current?.click()} disabled={uploadCover.isPending}><Upload size={15} /> {uploadCover.isPending ? "上传中…" : library.coverImageUrl ? "替换封面" : "上传封面"}</button>{coverError ? <p className="lux-error-copy">{coverError}</p> : null}</div></section>
           </div>
         </div>
-      </div> : null}
-      {deleteOpen ? <div className="lux-library-delete-backdrop" role="presentation" onMouseDown={(event) => { if (!remove.isPending && event.target === event.currentTarget) closeDeleteDialog(); }}>
+      </div>, portalTarget) : null}
+      {deleteOpen && portalTarget ? createPortal(<div className="lux-library-delete-backdrop" role="presentation" onMouseDown={(event) => { if (!remove.isPending && event.target === event.currentTarget) closeDeleteDialog(); }}>
         <section
           ref={deleteDialogRef}
           className="lux-library-delete-dialog"
@@ -290,17 +372,20 @@ export function LibraryAdminCard({
             </div>
           </div>
         </section>
-      </div> : null}
+      </div>, portalTarget) : null}
     </article>
   );
 }
 
 function LibraryStrategyOverride({ library, globalStrategy, onSave }: { library: AdminLibrary; globalStrategy: MediaStrategySettings; onSave: (strategy: MediaStrategySettings | null) => Promise<unknown> }) {
   const [mode, setMode] = useState<"inherit" | "custom">(library.mediaStrategy ? "custom" : "inherit");
-  const [draft, setDraft] = useState<MediaStrategySettings>(() => cloneStrategy(library.mediaStrategy ?? globalStrategy));
+  const [draft, setDraft] = useState<MediaStrategySettings>(() => cloneStrategy(library.mediaStrategy ?? { ...globalStrategy, scraperId: null }));
   const [saved, setSaved] = useState(false);
   const [error, setError] = useState("");
-  const updateImages = (key: keyof MediaStrategySettings["images"], value: boolean | number | string) => setDraft((current) => ({ ...current, images: { ...current.images, [key]: value } }));
+  const updateImages = (key: keyof MediaStrategySettings["images"], value: boolean | number | string) => {
+    setSaved(false);
+    setDraft((current) => ({ ...current, images: { ...current.images, [key]: value } }));
+  };
   const save = async () => {
     setError("");
     try {
@@ -332,14 +417,14 @@ function LibraryStrategyOverride({ library, globalStrategy, onSave }: { library:
         onChange={(thumbnailScrapingMode) => updateImages("thumbnailScrapingMode", thumbnailScrapingMode)}
       />
       <div className="lux-library-override-fields">
-        <StrategySelect label="元数据语言" value={draft.metadataLanguage} options={[["zh-CN", "简体中文"], ["en-US", "English"], ["ja-JP", "日本語"]]} onChange={(value) => setDraft((current) => ({ ...current, metadataLanguage: value }))} />
+        <StrategySelect label="元数据语言" value={draft.metadataLanguage} options={[["zh-CN", "简体中文"], ["en-US", "English"], ["ja-JP", "日本語"]]} onChange={(value) => { setSaved(false); setDraft((current) => ({ ...current, metadataLanguage: value })); }} />
         <label>最大背景图数量<LuxSelectField aria-label="媒体库最大背景图数量" value={String(draft.images.maxBackdropCount)} onChange={(event) => updateImages("maxBackdropCount", Number(event.target.value))}>{flatCountOptions(draft.images.maxBackdropCount).map((option) => <option key={option.value} value={option.value}>{option.label}</option>)}</LuxSelectField></label>
       </div>
       <ImageLevelPolicyEditor
         images={draft.images}
         inheritLabel="跟随本库"
         emptySummary="全部跟随本库"
-        onChange={(images) => setDraft((current) => ({ ...current, images }))}
+        onChange={(images) => { setSaved(false); setDraft((current) => ({ ...current, images })); }}
       />
     </> : <p className="lux-admin-muted lux-library-override-inherit-copy">当前使用全局默认：{globalStrategy.metadataLanguage} · {globalStrategy.images.maxBackdropCount} 张背景图。</p>}
     {error ? <p className="lux-error-copy">{error}</p> : null}

@@ -1,5 +1,5 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { FormEvent, useState } from "react";
+import { FormEvent, useEffect, useState } from "react";
 import { api } from "../../../../lib/api/client";
 import { queryKeys } from "../../../../lib/api/query-keys";
 import type { AdminUser, AdminUserPlaybackPolicy } from "../../../../lib/api/types";
@@ -19,11 +19,17 @@ export function usePlaybackPolicyForm(user: AdminUser) {
   const [limitDraft, setLimitDraft] = useState<string | null>(null);
   const [notice, setNotice] = useState("");
   const [error, setError] = useState("");
+  useEffect(() => {
+    setDraft(null);
+    setLimitDraft(null);
+    setNotice("");
+    setError("");
+  }, [user.id]);
   const save = useMutation({
     mutationFn: (policy: AdminUserPlaybackPolicy) => api.updateAdminUserPlaybackPolicy(user.id, policy),
     onSuccess: ({ policy }) => {
-      setDraft(policy);
-      setLimitDraft(String(policy.maxSimultaneousPlaybacks));
+      setDraft(null);
+      setLimitDraft(null);
       setError("");
       setNotice("播放策略已保存。");
       queryClient.setQueryData(queryKey, { policy });

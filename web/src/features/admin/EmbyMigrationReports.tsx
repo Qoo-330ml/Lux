@@ -1,4 +1,5 @@
 import { useQuery } from "@tanstack/react-query";
+import { useEffect } from "react";
 import { api } from "../../lib/api/client";
 import { queryKeys } from "../../lib/api/query-keys";
 import type { AdminEmbyMigrationImport, AdminEmbyMigrationMatch, AdminEmbyMigrationPage, AdminEmbyMigrationPersonFavorite, AdminEmbyMigrationUserLink } from "../../lib/api/types";
@@ -43,6 +44,11 @@ function ReportContent({ tab, data, page, onPageChange }: { tab: ReportTab; data
   const entries = data ? reportEntries(data, tab) : [];
   const currentPage = data?.page ?? page;
   const responsePageSize = data?.pageSize ?? pageSize;
+  useEffect(() => {
+    if (data && entries.length === 0 && currentPage > 1) {
+      onPageChange(currentPage - 1);
+    }
+  }, [currentPage, data, entries.length, onPageChange]);
   if (!entries.length) return <EmptyState label="此报告暂无记录" detail="任务运行后，这里会显示可核对的迁移结果。" />;
   return <>
     <div className="lux-emby-report-table">{entries.map((entry, index) => <ReportRow key={`${entry.jobId}-${index}`} tab={tab} entry={entry} />)}</div>
@@ -61,7 +67,7 @@ function ReportRow({ tab, entry }: { tab: ReportTab; entry: ReportEntry }) {
   }
   if (tab === "imports") {
     const imported = entry as AdminEmbyMigrationImport;
-    return <div className="lux-emby-report-row"><div><strong>{imported.embyItemId}</strong><small>Emby 用户：{imported.embyUserId}</small></div><ReportStatus status={imported.status} /><span>{imported.error ?? "状态已写入 Lux"}</span></div>;
+    return <div className="lux-emby-report-row"><div><strong>{imported.embyItemId}</strong><small>Emby 用户：{imported.embyUserId}</small></div><ReportStatus status={imported.status} /><span>{importDetailLabel(imported)}</span></div>;
   }
   const favorite = entry as AdminEmbyMigrationPersonFavorite;
   return <div className="lux-emby-report-row"><div><strong>{favorite.embyPersonName}</strong><small>Emby 用户：{favorite.embyUserId} · Person ID：{favorite.embyPersonId}</small></div><ReportStatus status={favorite.status} /><span>{favorite.luxPersonId ? `Lux 人物：${favorite.luxPersonId}` : `${favorite.matchMethod}${favorite.confidence == null ? "" : ` · ${favorite.confidence}%`} · ${favorite.error ?? "未匹配"}`}</span></div>;
@@ -86,7 +92,30 @@ export function ReportStatus({ status }: { status: string }) { return <span clas
 function InlineError({ message }: { message: string }) { return <p className="lux-error-copy lux-emby-inline-error" role="alert">{message}</p>; }
 function LoadingState({ label }: { label: string }) { return <div className="lux-emby-state" role="status">{label}</div>; }
 export function EmptyState({ label, detail }: { label: string; detail: string }) { return <div className="lux-emby-empty"><strong>{label}</strong><span>{detail}</span></div>; }
-export function statusLabel(status: string) { return ({ PENDING: "等待中", RUNNING: "进行中", COMPLETED: "已完成", CANCELLED: "已取消", FAILED: "失败" } as Record<string, string>)[status] ?? status; }
+export function statusLabel(status: string) {
+  return ({
+    PENDING: "等待中",
+    RUNNING: "进行中",
+    COMPLETED: "已完成",
+    CANCELLED: "已取消",
+    FAILED: "失败",
+    LINKED: "已关联",
+    UNLINKED: "未关联",
+    MATCHED: "已匹配",
+    UNMATCHED: "未匹配",
+    IMPORTED: "已导入",
+    SKIPPED: "已跳过",
+    DRY_RUN: "仅预览",
+  } as Record<string, string>)[status] ?? status;
+}
+function importDetailLabel(imported: AdminEmbyMigrationImport) {
+  if (imported.error) return imported.error;
+  if (imported.status === "IMPORTED") return "状态已写入 Lux";
+  if (imported.status === "DRY_RUN") return "仅预览，未写入 Lux";
+  if (imported.status === "SKIPPED") return "已跳过，未修改 Lux";
+  if (imported.status === "FAILED") return "导入失败";
+  return statusLabel(imported.status);
+}
 function safeDetail(detail: Record<string, unknown>) { const copy = Object.fromEntries(Object.entries(detail).filter(([key]) => !key.toLowerCase().includes("url") && !key.toLowerCase().includes("token"))); return JSON.stringify(copy); }
 function luxMediaLabel(detail: Record<string, unknown>, luxItemId: string) {
   const title = detailText(detail.luxTitle);

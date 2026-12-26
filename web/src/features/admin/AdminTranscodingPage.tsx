@@ -107,7 +107,7 @@ export function AdminTranscodingPage() {
             </header>
 
             {sessions.isPending ? (
-              <p className="lux-admin-field-hint">正在读取转码会话…</p>
+              <p className="lux-admin-muted">正在读取转码会话…</p>
             ) : sessions.error ? (
               <p className="lux-error-copy">{sessions.error.message}</p>
             ) : list.length === 0 ? (
@@ -152,11 +152,11 @@ export function AdminTranscodingPage() {
               </div>
             </header>
             {history.isPending ? (
-              <p className="lux-admin-field-hint">正在读取转码历史…</p>
+              <p className="lux-admin-muted">正在读取转码历史…</p>
             ) : history.error ? (
               <p className="lux-error-copy">{history.error.message}</p>
             ) : (history.data?.items.length ?? 0) === 0 ? (
-              <p className="lux-admin-field-hint">还没有转码历史。</p>
+              <p className="lux-admin-muted">还没有转码历史。</p>
             ) : (
               <>
                 <div className="lux-tc-history" aria-label="转码历史记录">

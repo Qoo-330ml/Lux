@@ -28,7 +28,7 @@ export function AdminUserDevicePanel({ user }: { user: AdminUser }) {
           <div><h2 id="lux-admin-user-devices-title">设备清单</h2></div>
         </div>
         <p role="alert">读取设备清单失败：{devicesQuery.error.message}</p>
-        <LuxButton type="button" onClick={() => void devicesQuery.refetch()}>重试</LuxButton>
+        <LuxButton tone="secondary" type="button" onClick={() => void devicesQuery.refetch()}>重试</LuxButton>
       </section>
     );
   }
@@ -102,11 +102,13 @@ export function AdminUserDevicePanel({ user }: { user: AdminUser }) {
         <span>第 {devicePage.page} / {pageCount} 页</span>
         <div>
           <LuxButton
+            tone="secondary"
             type="button"
             disabled={devicesQuery.isFetching || devicePage.page <= 1}
             onClick={() => setPage((currentPage) => Math.max(1, currentPage - 1))}
           >上一页</LuxButton>
           <LuxButton
+            tone="secondary"
             type="button"
             disabled={devicesQuery.isFetching || devicePage.page >= pageCount}
             onClick={() => setPage((currentPage) => currentPage + 1)}

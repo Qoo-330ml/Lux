@@ -425,6 +425,11 @@
   animation: lux-shimmer 1.8s ease-in-out infinite;
 }
 
+html[data-lux-theme="light"] .lux-account-library-skeleton {
+  background: linear-gradient(100deg, rgba(28,28,34,.045) 25%, rgba(28,28,34,.09) 50%, rgba(28,28,34,.045) 75%);
+  background-size: 200% 100%;
+}
+
 .lux-account-empty {
   margin-top: 14px;
   padding: 22px;

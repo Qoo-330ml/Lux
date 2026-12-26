@@ -150,6 +150,18 @@ export function useAccountPreferencesSync(
   }, [accountPreferences.data, accountPreferences.isFetching, accountPreferences.isSuccess, userId]);
 
   useEffect(() => {
+    if (!accountPreferencesInitialized.current || !accountPreferences.data) return;
+    if (pendingAccountPreferenceWrites.current > 0) return;
+    if (accountPreferences.data.version <= (accountPreferencesVersion.current ?? -1)) return;
+    accountPreferencesVersion.current = accountPreferences.data.version;
+    const synced = accountSettingsFromPreferences(accountPreferences.data);
+    settingsRef.current = synced;
+    setSettings(synced);
+    onSyncedPlayedPercent(String(accountPreferences.data.playedPercent));
+    saveAccountSettings(synced, userId);
+  }, [accountPreferences.data, userId]);
+
+  useEffect(() => {
     if (!accountPreferencesReady) return;
     applyAccountTheme(settings.theme);
     applyAccountAccent(settings.accentColor);

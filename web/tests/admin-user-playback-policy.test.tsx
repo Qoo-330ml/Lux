@@ -101,6 +101,29 @@ describe("AdminUserDetailPage playback policy", () => {
     expect(container.querySelector(".lux-admin-user-playback-form")).toBeNull();
   });
 
+  it("clears local draft after save so subsequent query updates are immediately reflected", async () => {
+    const savedPolicy = { ...defaultPolicy, maxSimultaneousPlaybacks: 3 };
+    const presetPolicy = { ...defaultPolicy, maxSimultaneousPlaybacks: 1, allowVideoTranscode: false };
+    vi.spyOn(api, "adminUserPlaybackPolicy").mockResolvedValue({ policy: defaultPolicy });
+    vi.spyOn(api, "updateAdminUserPlaybackPolicy").mockResolvedValue({ policy: savedPolicy });
+    const queryClient = renderDetail();
+    await waitForPolicyForm();
+
+    await act(async () => {
+      changeInput(findLimit(), "3");
+      findButton("保存播放策略").click();
+      await vi.waitFor(() => expect(container.querySelector('[role="status"]')?.textContent).toBe("播放策略已保存。"));
+    });
+
+    await act(async () => {
+      queryClient.setQueryData(["admin", "user", "user-1", "playback-policy"], { policy: presetPolicy });
+    });
+    await vi.waitFor(() => {
+      expect(findLimit().value).toBe("1");
+      expect(findCheckbox("允许视频转码").checked).toBe(false);
+    });
+  });
+
   function renderDetail(user = makeUser()) {
     vi.spyOn(api, "adminUser").mockResolvedValue({ user });
     if (!vi.isMockFunction(api.adminUserPermissionPresets)) vi.spyOn(api, "adminUserPermissionPresets").mockResolvedValue({ presets: [] });
@@ -122,6 +145,7 @@ describe("AdminUserDetailPage playback policy", () => {
         </MemoryRouter>
       </QueryClientProvider>,
     ));
+    return queryClient;
   }
 
   async function waitForPolicyForm() {

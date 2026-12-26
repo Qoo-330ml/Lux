@@ -21,7 +21,9 @@ export function AdminUserProfileEditor({ user }: { user: AdminUser }) {
       setDisplayName(updated.displayName ?? "");
       setEmail(updated.email ?? "");
       setNotice("账户资料已保存。");
-      queryClient.setQueryData(["admin", "user", user.id], { user: updated });
+      queryClient.setQueryData<{ user: AdminUser }>(queryKeys.adminUser(user.id), (current) =>
+        current?.user ? { user: { ...current.user, ...updated } } : { user: updated },
+      );
       void queryClient.invalidateQueries({ queryKey: queryKeys.adminUsers });
     },
     onError: (error) => setNotice(error.message || "资料保存失败，请重试。"),
@@ -38,8 +40,13 @@ export function AdminUserProfileEditor({ user }: { user: AdminUser }) {
   useEffect(() => {
     setDisplayName(user.displayName ?? "");
     setEmail(user.email ?? "");
-    setNotice("");
   }, [user.displayName, user.email, user.id]);
+
+  useEffect(() => {
+    setNotice("");
+    setAvatarNotice("");
+    setAvatarFailed(false);
+  }, [user.id]);
 
   const emailStatus = user.email
     ? user.emailVerifiedAt ? "已验证" : "未验证"
@@ -103,11 +110,11 @@ export function AdminUserProfileEditor({ user }: { user: AdminUser }) {
             </div>
             <label>
               显示名称
-              <LuxTextField value={displayName} onChange={(event) => setDisplayName(event.target.value)} maxLength={128} />
+              <LuxTextField value={displayName} onChange={(event) => { setDisplayName(event.target.value); setNotice(""); }} maxLength={128} />
             </label>
             <label>
               邮箱
-              <LuxTextField type="email" value={email} onChange={(event) => setEmail(event.target.value)} autoComplete="email" />
+              <LuxTextField type="email" value={email} onChange={(event) => { setEmail(event.target.value); setNotice(""); }} autoComplete="email" />
             </label>
             <p className="lux-admin-muted">{`邮箱状态：${emailStatus}。管理员修改邮箱会清除验证状态；用户可在账户设置保存当前邮箱以发送验证邮件。`}</p>
             <div className="lux-admin-user-profile-actions">

@@ -135,7 +135,9 @@ export function AdminUserPermissionCopyDialog({ targets, onClose, onApplied }: P
     groups.content ? "内容限制" : null,
     groups.playback ? "播放与下载" : null,
   ].filter((group): group is string => group !== null);
-  const selectedSourceIsValid = sourceUserId.length > 0 && !targetIds.includes(sourceUserId);
+  const selectedSourceIsValid = sourceUserId.length > 0
+    && !targetIds.includes(sourceUserId)
+    && candidates.some((candidate) => candidate.id === sourceUserId);
   const copyDisabled = apply.isPending || preview.isPending || !preview.data || !selectedSourceIsValid || results !== null;
 
   return (

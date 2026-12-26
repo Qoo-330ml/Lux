@@ -352,7 +352,8 @@ describe("AdminPluginsPage plugin cards", () => {
       container.querySelector<HTMLButtonElement>('[aria-label="配置 TMDb 元数据插件"]')?.click();
     });
 
-    const dialog = container.querySelector<HTMLElement>('[role="dialog"]');
+    expect(container.querySelector('[role="dialog"]')).toBeNull();
+    const dialog = document.querySelector<HTMLElement>('[role="dialog"]');
     expect(dialog).toBeTruthy();
     expect(dialog?.getAttribute("aria-modal")).toBe("true");
     expect(dialog?.textContent).toContain("TMDb API Key");
@@ -361,7 +362,7 @@ describe("AdminPluginsPage plugin cards", () => {
     await act(async () => {
       dialog?.querySelector<HTMLButtonElement>('[aria-label="关闭 TMDb 元数据插件配置"]')?.click();
     });
-    expect(container.querySelector('[role="dialog"]')).toBeNull();
+    expect(document.querySelector('[role="dialog"]')).toBeNull();
   });
 
   it("renders and saves danmaku provider, library scope, and title matching settings", async () => {
@@ -411,7 +412,7 @@ describe("AdminPluginsPage plugin cards", () => {
       container.querySelector<HTMLButtonElement>('[aria-label="配置 弹幕匹配"]')?.click();
     });
 
-    const dialog = container.querySelector<HTMLElement>('[role="dialog"]');
+    const dialog = document.querySelector<HTMLElement>('[role="dialog"]');
     expect(dialog?.querySelector<HTMLInputElement>('[id$="-provider-base-url"]')).toBeTruthy();
     expect(dialog?.textContent).toContain("只对选中的媒体库执行弹幕匹配");
     expect(dialog?.textContent).toContain("尝试简繁标题");
@@ -463,7 +464,7 @@ describe("AdminPluginsPage plugin cards", () => {
       container.querySelector<HTMLButtonElement>('[aria-label="配置 Emby 迁移助手"]')?.click();
     });
 
-    const dialog = container.querySelector<HTMLElement>('[role="dialog"]');
+    const dialog = document.querySelector<HTMLElement>('[role="dialog"]');
     expect(dialog?.querySelector<HTMLInputElement>('[id$="-base-url"]')?.value).toBe("http://emby.local:8096");
     expect(dialog?.querySelector<HTMLInputElement>('[id$="-api-key"]')?.type).toBe("password");
     expect(dialog?.textContent).toContain("允许连接局域网地址");
@@ -499,7 +500,7 @@ describe("AdminPluginsPage plugin cards", () => {
       container.querySelector<HTMLButtonElement>('[aria-label="配置 通用配置插件"]')?.click();
     });
 
-    const dialog = container.querySelector<HTMLElement>('[role="dialog"]');
+    const dialog = document.querySelector<HTMLElement>('[role="dialog"]');
     expect(dialog?.textContent).toContain("服务地址");
     expect(dialog?.querySelector<HTMLInputElement>('[id$="-endpoint"]')?.value).toBe("https://api.example.test/v1");
     expect(dialog?.querySelector<HTMLInputElement>('input[type="password"]')?.value).toBe("");
@@ -543,7 +544,7 @@ describe("AdminPluginsPage plugin cards", () => {
     await act(async () => {
       container.querySelector<HTMLButtonElement>('[aria-label="配置 密钥配置插件"]')?.click();
     });
-    let dialog = container.querySelector<HTMLElement>('[role="dialog"]');
+    let dialog = document.querySelector<HTMLElement>('[role="dialog"]');
     await act(async () => {
       dialog?.querySelector<HTMLButtonElement>('button[type="submit"]')?.click();
     });
@@ -552,7 +553,7 @@ describe("AdminPluginsPage plugin cards", () => {
     await act(async () => {
       container.querySelector<HTMLButtonElement>('[aria-label="配置 密钥配置插件"]')?.click();
     });
-    dialog = container.querySelector<HTMLElement>('[role="dialog"]');
+    dialog = document.querySelector<HTMLElement>('[role="dialog"]');
     const token = dialog?.querySelector<HTMLInputElement>('input[type="password"]');
     await act(async () => {
       Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set?.call(token, "secret-token");
@@ -599,7 +600,7 @@ describe("AdminPluginsPage plugin cards", () => {
     await act(async () => {
       container.querySelector<HTMLButtonElement>('[aria-label="配置 网关配置插件"]')?.click();
     });
-    const dialog = container.querySelector<HTMLElement>('[role="dialog"]');
+    const dialog = document.querySelector<HTMLElement>('[role="dialog"]');
     const gate = dialog?.querySelector<HTMLInputElement>('input[type="checkbox"]');
     const select = dialog?.querySelector<HTMLButtonElement>("[role='combobox']");
     expect(gate?.checked).toBe(true);
@@ -731,7 +732,7 @@ describe("AdminPluginsPage plugin cards", () => {
       container.querySelector<HTMLButtonElement>('[aria-label="配置 TMDb 元数据插件"]')?.click();
     });
 
-    const dialog = container.querySelector<HTMLElement>('[role="dialog"]');
+    const dialog = document.querySelector<HTMLElement>('[role="dialog"]');
     const selects = Array.from(dialog?.querySelectorAll<HTMLButtonElement>("[role='combobox']") ?? []);
     expect(selects[0]?.textContent).toContain("简体中文");
     expect(selects[1]?.textContent).toContain("繁體中文");
@@ -789,7 +790,7 @@ describe("AdminPluginsPage plugin cards", () => {
     await act(async () => {
       container.querySelector<HTMLButtonElement>('[aria-label="配置 TMDb 元数据插件"]')?.click();
     });
-    const dialog = container.querySelector<HTMLElement>('[role="dialog"]');
+    const dialog = document.querySelector<HTMLElement>('[role="dialog"]');
     await act(async () => {
       dialog?.querySelector<HTMLButtonElement>('button[type="submit"]')?.click();
     });
@@ -829,7 +830,7 @@ describe("AdminPluginsPage plugin cards", () => {
       container.querySelector<HTMLButtonElement>('[aria-label="配置 TMDb 日榜横幅背景"]')?.click();
     });
 
-    const dialog = container.querySelector<HTMLElement>('[role="dialog"]');
+    const dialog = document.querySelector<HTMLElement>('[role="dialog"]');
     expect(dialog?.textContent).toContain("我已核对 TMDb 非商业使用许可");
     expect(dialog?.textContent).toContain("请确认当前部署符合许可。");
     expect(dialog?.querySelector<HTMLButtonElement>("[role='combobox']")?.textContent).toContain("请选择");
@@ -895,7 +896,7 @@ describe("AdminPluginsPage plugin cards", () => {
       container.querySelector<HTMLButtonElement>('[aria-label="配置 统一登录背景"]')?.click();
     });
 
-    const dialog = container.querySelector<HTMLElement>('[role="dialog"]');
+    const dialog = document.querySelector<HTMLElement>('[role="dialog"]');
     expect(dialog?.textContent).toContain("必应个人用途确认");
     expect(dialog?.textContent).toContain("TMDb 非商业许可确认");
     expect(dialog?.textContent).toContain("自定义图片公开展示权确认");
@@ -934,7 +935,7 @@ describe("AdminPluginsPage plugin cards", () => {
     await act(async () => {
       container.querySelector<HTMLButtonElement>('[aria-label="配置 统一登录背景"]')?.click();
     });
-    const dialog = container.querySelector<HTMLElement>('[role="dialog"]');
+    const dialog = document.querySelector<HTMLElement>('[role="dialog"]');
     const consents = dialog?.querySelectorAll<HTMLInputElement>('input[type="checkbox"]');
     expect(consents?.[0]?.checked).toBe(false);
     expect(consents?.[1]?.checked).toBe(false);
@@ -973,7 +974,7 @@ describe("AdminPluginsPage plugin cards", () => {
     await act(async () => {
       container.querySelector<HTMLButtonElement>('[aria-label="配置 统一登录背景"]')?.click();
     });
-    const dialog = container.querySelector<HTMLElement>('[role="dialog"]');
+    const dialog = document.querySelector<HTMLElement>('[role="dialog"]');
     const input = dialog?.querySelector<HTMLInputElement>('input[type="file"]');
     const file = new File(["png-bytes"], "background.png", { type: "image/png" });
     if (!input) throw new Error("image field should render a file picker");
@@ -1007,7 +1008,7 @@ describe("AdminPluginsPage plugin cards", () => {
     await act(async () => {
       container.querySelector<HTMLButtonElement>('[aria-label="配置 统一登录背景"]')?.click();
     });
-    const dialog = container.querySelector<HTMLElement>('[role="dialog"]');
+    const dialog = document.querySelector<HTMLElement>('[role="dialog"]');
     const input = dialog?.querySelector<HTMLInputElement>('input[type="file"]');
     const file = new File(["new-image"], "replacement.webp", { type: "image/webp" });
     if (!input) throw new Error("image field should render a file picker");
@@ -1038,7 +1039,7 @@ describe("AdminPluginsPage plugin cards", () => {
     await act(async () => {
       container.querySelector<HTMLButtonElement>('[aria-label="配置 统一登录背景"]')?.click();
     });
-    const dialog = container.querySelector<HTMLElement>('[role="dialog"]');
+    const dialog = document.querySelector<HTMLElement>('[role="dialog"]');
     const input = dialog?.querySelector<HTMLInputElement>('input[type="file"]');
     const oversized = new File([new Uint8Array(5 * 1024 * 1024 + 1)], "too-large.png", { type: "image/png" });
     if (!input) throw new Error("image field should render a file picker");
@@ -1135,12 +1136,16 @@ describe("AdminPluginsPage plugin cards", () => {
     expect(uninstall).toBeTruthy();
     await act(async () => uninstall?.click());
 
-    const dialog = container.querySelector<HTMLElement>('[role="alertdialog"]');
+    expect(container.querySelector('[role="alertdialog"]')).toBeNull();
+    const dialog = document.querySelector<HTMLElement>('[role="alertdialog"]');
     expect(dialog?.textContent).toContain("确定要卸载 TMDb 元数据插件吗？");
     expect(api.uninstallAdminPlugin).not.toHaveBeenCalled();
 
+    const confirmButton = dialog?.querySelector<HTMLButtonElement>('[aria-label="确认卸载 TMDb 元数据插件"]');
+    expect(confirmButton?.classList.contains("lux-button-danger")).toBe(true);
+
     await act(async () => {
-      dialog?.querySelector<HTMLButtonElement>('[aria-label="确认卸载 TMDb 元数据插件"]')?.click();
+      confirmButton?.click();
     });
     expect(api.uninstallAdminPlugin).toHaveBeenCalledWith("org.lux.tmdb");
   });
@@ -1179,7 +1184,7 @@ describe("AdminPluginsPage plugin cards", () => {
     await act(async () => {
       container.querySelector<HTMLButtonElement>('[aria-label="配置 strm媒体信息提取"]')?.click();
     });
-    const dialog = container.querySelector<HTMLElement>('[role="dialog"]');
+    const dialog = document.querySelector<HTMLElement>('[role="dialog"]');
     const selects = Array.from(dialog?.querySelectorAll<HTMLButtonElement>("[role='combobox']") ?? []);
     expect(selects[0]?.textContent).toContain("电影库");
     await act(async () => selects[0]?.click());
@@ -1237,7 +1242,7 @@ describe("AdminPluginsPage plugin cards", () => {
     await act(async () => {
       container.querySelector<HTMLButtonElement>('[aria-label="配置 章节检测插件"]')?.click();
     });
-    const dialog = container.querySelector<HTMLElement>('[role="dialog"]');
+    const dialog = document.querySelector<HTMLElement>('[role="dialog"]');
     const numbers = Array.from(dialog?.querySelectorAll<HTMLInputElement>('input[type="number"]') ?? []);
     expect(numbers.map((input) => input.value)).toEqual(["3", "120", "240", "75"]);
     expect(dialog?.querySelector<HTMLInputElement>('[id$="-schedule"]')?.value).toBe("0 4 * * 0");
@@ -1265,5 +1270,98 @@ describe("AdminPluginsPage plugin cards", () => {
     await renderPage();
 
     expect(container.querySelector('[aria-label="配置 工具插件"]')).toBeNull();
+  });
+
+  it("hides the dead configure action on notification plugins whose settings live in Notifications", async () => {
+    currentPlugin = {
+      ...configuredPlugin,
+      id: "org.lux.webhook",
+      name: "Webhook 通知器",
+      category: "NOTIFICATION",
+      capabilities: ["notification.send"],
+      configurable: true,
+      configFields: [
+        { key: "payloadFormat", label: "Payload 格式", type: "select", required: true, sensitive: false, defaultValue: "LUX" },
+      ],
+    };
+    await renderPage();
+
+    expect(container.querySelector('[aria-label="配置 Webhook 通知器"]')).toBeNull();
+  });
+
+  it("omits cleared optional numbers and cleared touched sensitive fields on submit", async () => {
+    currentPlugin = {
+      ...configuredPlugin,
+      id: "org.example.optional-fields",
+      name: "可选字段插件",
+      capabilities: ["utility.example"],
+      configured: true,
+      configValues: { endpoint: "https://api.example.test", retries: 3 },
+      configFields: [
+        { key: "endpoint", label: "服务地址", type: "text", required: true, sensitive: false },
+        { key: "retries", label: "重试次数", type: "number", required: false, sensitive: false, minimum: 1, maximum: 10 },
+        { key: "accessToken", label: "访问令牌", type: "password", required: true, sensitive: true },
+      ],
+    };
+    await renderPage();
+
+    await act(async () => {
+      container.querySelector<HTMLButtonElement>('[aria-label="配置 可选字段插件"]')?.click();
+    });
+    const dialog = document.querySelector<HTMLElement>('[role="dialog"]');
+    const numberInput = dialog?.querySelector<HTMLInputElement>('input[type="number"]');
+    const secretInput = dialog?.querySelector<HTMLInputElement>('input[type="password"]');
+    expect(secretInput?.placeholder).toBe("已配置，留空保留当前凭据");
+
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set?.call(numberInput, "");
+      numberInput?.dispatchEvent(new Event("input", { bubbles: true }));
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set?.call(secretInput, "temp-secret");
+      secretInput?.dispatchEvent(new Event("input", { bubbles: true }));
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set?.call(secretInput, "");
+      secretInput?.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    expect(numberInput?.value).toBe("");
+
+    await act(async () => {
+      dialog?.querySelector<HTMLButtonElement>('button[type="submit"]')?.click();
+    });
+    expect(api.updateAdminPluginConfig).toHaveBeenCalledWith("org.example.optional-fields", {
+      endpoint: "https://api.example.test",
+    });
+  });
+
+  it("disables saving plugin store sources while the store query is still loading", async () => {
+    vi.mocked(api.adminPluginStore).mockReturnValueOnce(new Promise(() => {}));
+    await renderPage();
+
+    await act(async () => {
+      container.querySelector<HTMLButtonElement>('[aria-label="设置插件商店来源"]')?.click();
+    });
+    const dialog = container.querySelector<HTMLElement>('[role="dialog"]');
+    expect(dialog?.querySelector<HTMLButtonElement>('button[type="submit"]')?.disabled).toBe(true);
+  });
+
+  it("invalidates dependent admin caches after toggling or uninstalling a plugin", async () => {
+    const invalidate = vi.spyOn(QueryClient.prototype, "invalidateQueries");
+    await renderPage();
+
+    await act(async () => {
+      container.querySelector<HTMLButtonElement>('[aria-pressed="false"]')?.click();
+    });
+    await act(async () => {
+      container.querySelector<HTMLButtonElement>('[role="switch"]')?.click();
+      await Promise.resolve();
+    });
+
+    for (const queryKey of [
+      ["admin", "libraries"],
+      ["admin", "notification-providers"],
+      ["admin", "chapter-sources"],
+      ["admin", "scheduled-task-plans"],
+      ["admin", "scheduled-tasks"],
+    ]) {
+      expect(invalidate).toHaveBeenCalledWith({ queryKey });
+    }
   });
 });

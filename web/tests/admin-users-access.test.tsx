@@ -258,6 +258,32 @@ describe("AdminUserDetailPage library access scope", () => {
     expect(container.querySelector(".lux-users-detail-tags")?.textContent).toContain("允许远程访问");
   });
 
+  it("toggles download access via updateAdminUser and preserves cached profile fields", async () => {
+    const queryClient = renderWithRemoteAccess(false);
+    const update = vi.spyOn(api, "updateAdminUser").mockResolvedValue({
+      user: makeUser({ canDownload: true }),
+    });
+    await waitForAccessEditor();
+
+    const toggle = container.querySelector<HTMLInputElement>('input[role="switch"][aria-label="允许下载"]');
+    expect(toggle, "download access switch").toBeTruthy();
+    expect(toggle!.checked).toBe(false);
+    expect(container.querySelector(".lux-users-detail-tags")?.textContent).toContain("禁止下载");
+
+    await act(async () => {
+      toggle!.click();
+      await vi.waitFor(() => expect(update).toHaveBeenCalledWith("user-1", { canDownload: true }));
+    });
+
+    expect(container.querySelector<HTMLInputElement>('input[role="switch"][aria-label="允许下载"]')?.checked).toBe(true);
+    expect(container.querySelector(".lux-users-detail-tags")?.textContent).toContain("允许下载");
+    expect(queryClient.getQueryData<{ user: AdminUser }>(["admin", "user", "user-1"])?.user).toMatchObject({
+      canDownload: true,
+      email: "viewer@example.com",
+      presetSource: "Family",
+    });
+  });
+
   function renderWithRemoteAccess(canRemoteAccess: boolean) {
     mockAdminData("ALL", [], {
       canRemoteAccess,

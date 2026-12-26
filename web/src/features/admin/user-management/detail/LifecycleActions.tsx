@@ -16,14 +16,33 @@ export function AdminUserLifecycleActions({ user }: { user: AdminUser }) {
   const settings = useQuery({ queryKey: queryKeys.adminSettings, queryFn: () => api.adminSettings() });
   const graceDays = settings.data?.userDeletionGraceDays;
   const refresh = (updated: AdminUser) => {
-    queryClient.setQueryData(["admin", "user", user.id], { user: updated });
+    queryClient.setQueryData<{ user: AdminUser }>(queryKeys.adminUser(user.id), (current) => {
+      if (!current?.user) return { user: updated };
+      const merged: AdminUser = { ...current.user, ...updated };
+      if (updated.deletedAt === undefined) delete merged.deletedAt;
+      if (updated.deletionPurgeAt === undefined) delete merged.deletionPurgeAt;
+      return { user: merged };
+    });
     void queryClient.invalidateQueries({ queryKey: queryKeys.adminUsers });
+    void queryClient.invalidateQueries({ queryKey: queryKeys.adminUserWebSessionsRoot(user.id) });
+    void queryClient.invalidateQueries({ queryKey: queryKeys.adminUserEmbySessionsRoot(user.id) });
+    void queryClient.invalidateQueries({ queryKey: queryKeys.adminUserPlaybackSessionsRoot(user.id) });
+    void queryClient.invalidateQueries({ queryKey: queryKeys.adminUserDevicesRoot(user.id) });
+    void queryClient.invalidateQueries({ queryKey: queryKeys.adminDashboard });
   };
   const disable = useMutation({ mutationFn: () => api.disableAdminUser(user.id), onSuccess: ({ user: updated }) => refresh(updated), onError: (cause) => setError(cause.message) });
   const enable = useMutation({ mutationFn: () => api.updateAdminUser(user.id, { isDisabled: false }), onSuccess: ({ user: updated }) => refresh(updated), onError: (cause) => setError(cause.message) });
   const remove = useMutation({ mutationFn: () => api.deleteAdminUser(user.id), onSuccess: ({ user: updated }) => { refresh(updated); navigate("/admin/users?view=deleted"); }, onError: (cause) => setError(cause.message) });
   const restore = useMutation({ mutationFn: () => api.restoreAdminUser(user.id), onSuccess: ({ user: updated }) => { refresh(updated); navigate("/admin/users"); }, onError: (cause) => setError(cause.message) });
-  const purge = useMutation({ mutationFn: () => api.purgeAdminUser(user.id), onSuccess: () => { void queryClient.invalidateQueries({ queryKey: queryKeys.adminUsers }); navigate("/admin/users?view=deleted"); }, onError: (cause) => setError(cause.message) });
+  const purge = useMutation({
+    mutationFn: () => api.purgeAdminUser(user.id),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: queryKeys.adminUsers });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.adminDashboard });
+      navigate("/admin/users?view=deleted");
+    },
+    onError: (cause) => setError(cause.message),
+  });
   const updateRole = useMutation({ mutationFn: (canManageServer: boolean) => api.updateAdminUser(user.id, { canManageServer }), onSuccess: ({ user: updated }) => refresh(updated), onError: (cause) => setError(cause.message) });
   const pending = disable.isPending || enable.isPending || remove.isPending || restore.isPending || purge.isPending || updateRole.isPending;
   const displayName = user.displayName || user.usernameNormalized;

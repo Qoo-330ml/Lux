@@ -42,6 +42,7 @@ export function AdminUserLibraryAccessEditor({ user }: { user: AdminUser }) {
     <section className="lux-admin-panel lux-admin-user-permissions" aria-labelledby="lux-admin-user-permissions-title">
       <div className="lux-admin-panel-heading"><div><h2 id="lux-admin-user-permissions-title">权限</h2></div></div>
       <RemoteAccessToggle user={user} />
+      <DownloadAccessToggle user={user} />
       <form
         className="lux-admin-form lux-admin-user-access-form"
         onSubmit={(event) => {
@@ -132,6 +133,53 @@ function RemoteAccessToggle({ user }: { user: AdminUser }) {
         }}
         label="允许远程访问"
         description="允许从本地内网和回环地址以外（如公网、Tailscale/CGNAT）访问与播放；关闭后仅限本地网络使用。"
+      />
+      {error ? <p className="lux-admin-user-remote-access-feedback" role="alert">保存失败：{error}</p> : null}
+      {notice ? <p className="lux-admin-user-remote-access-feedback" role="status">{notice}</p> : null}
+    </div>
+  );
+}
+
+/** 立即切换账号是否允许下载原始媒体文件。 */
+function DownloadAccessToggle({ user }: { user: AdminUser }) {
+  const queryClient = useQueryClient();
+  const [notice, setNotice] = useState("");
+  const [error, setError] = useState("");
+
+  useEffect(() => {
+    setNotice("");
+    setError("");
+  }, [user.id]);
+
+  const updateDownloadAccess = useMutation({
+    mutationFn: (canDownload: boolean) => api.updateAdminUser(user.id, { canDownload }),
+    onSuccess: ({ user: updated }) => {
+      queryClient.setQueryData<{ user: AdminUser }>(queryKeys.adminUser(user.id), (current) => ({
+        user: current?.user ? { ...current.user, ...updated } : updated,
+      }));
+      void queryClient.invalidateQueries({ queryKey: queryKeys.adminUsers });
+      setError("");
+      setNotice(updated.canDownload ? "已开启下载权限。" : "已关闭下载权限。");
+    },
+    onError: (cause) => {
+      setNotice("");
+      setError(cause.message || "下载权限更新失败，请重试。");
+    },
+  });
+
+  return (
+    <div className="lux-admin-user-remote-access">
+      <LuxSwitch
+        aria-label="允许下载"
+        checked={Boolean(user.canDownload)}
+        disabled={updateDownloadAccess.isPending}
+        onChange={(event) => {
+          setNotice("");
+          setError("");
+          updateDownloadAccess.mutate(event.currentTarget.checked);
+        }}
+        label="允许下载"
+        description="允许在媒体详情页和操作菜单中下载原始媒体文件。"
       />
       {error ? <p className="lux-admin-user-remote-access-feedback" role="alert">保存失败：{error}</p> : null}
       {notice ? <p className="lux-admin-user-remote-access-feedback" role="status">{notice}</p> : null}
