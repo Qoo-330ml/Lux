@@ -885,14 +885,61 @@ pub(super) async fn directory_has_multiple_media_files(
     Ok(false)
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct DetailedFileStamp {
+    size: u64,
+    modified: Option<(u64, u32)>,
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+    #[cfg(unix)]
+    ctime: i64,
+    #[cfg(unix)]
+    ctime_nsec: i64,
+}
+
+async fn detailed_file_stamp(path: &Path) -> Result<Option<DetailedFileStamp>, ImageWriteError> {
+    let metadata = match fs::symlink_metadata(path).await {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(source) => return Err(image_io_error(path, source)),
+    };
+    if metadata.file_type().is_symlink() {
+        return Err(ImageWriteError::SymlinkTarget(path.to_owned()));
+    }
+    Ok(Some(DetailedFileStamp {
+        size: metadata.len(),
+        modified: modified_stamp(&metadata),
+        #[cfg(unix)]
+        dev: metadata.dev(),
+        #[cfg(unix)]
+        ino: metadata.ino(),
+        #[cfg(unix)]
+        ctime: metadata.ctime(),
+        #[cfg(unix)]
+        ctime_nsec: metadata.ctime_nsec(),
+    }))
+}
+
 pub async fn write_image_atomically(target: &Path, bytes: &[u8]) -> Result<(), ImageWriteError> {
     let parent = target.parent().unwrap_or_else(|| Path::new("."));
-    let before = image_file_stamp(target).await?;
-    let original = match fs::read(target).await {
-        Ok(bytes) => bytes,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
-        Err(source) => return Err(image_io_error(target, source)),
-    };
+    let before = detailed_file_stamp(target).await?;
+    let expected_len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+    if let Some(before_stamp) = before
+        && before_stamp.size == expected_len
+    {
+        // Only read the existing file when lengths match, and read it at most once. Identical
+        // bytes short-circuit as a pure no-op with zero temp file, zero fsync, and zero rename.
+        match fs::read(target).await {
+            Ok(existing) if existing == bytes => return Ok(()),
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Err(ImageWriteError::ConcurrentModification(target.to_owned()));
+            }
+            Err(source) => return Err(image_io_error(target, source)),
+        }
+    }
     let temporary = parent.join(format!(".lux-{}.image.tmp", Uuid::now_v7()));
     register_internal_image_write(&temporary);
     let result = async {
@@ -909,18 +956,8 @@ pub async fn write_image_atomically(target: &Path, bytes: &[u8]) -> Result<(), I
             .await
             .map_err(|source| image_io_error(&temporary, source))?;
         drop(file);
-        let current_stamp = image_file_stamp(target).await?;
-        let current = match fs::read(target).await {
-            Ok(bytes) => Some(bytes),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-            Err(source) => return Err(image_io_error(target, source)),
-        };
-        let unchanged = match (&before, current.as_ref()) {
-            (None, None) => true,
-            (Some(before), Some(current)) => current == &original && current_stamp == Some(*before),
-            _ => false,
-        };
-        if !unchanged {
+        let current_stamp = detailed_file_stamp(target).await?;
+        if current_stamp != before {
             return Err(ImageWriteError::ConcurrentModification(target.to_owned()));
         }
         register_internal_image_write(target);
@@ -942,6 +979,208 @@ pub async fn write_image_atomically(target: &Path, bytes: &[u8]) -> Result<(), I
         let _ = fs::remove_file(&temporary).await;
     }
     result
+}
+
+const MAX_INFLIGHT_IMAGE_DOWNLOADS: usize = 256;
+
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+pub(super) struct DownloadSingleflightKey {
+    pub(super) url: String,
+    pub(super) max_bytes: u64,
+    pub(super) allow_loopback_http: bool,
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct DownloadedRemoteImage {
+    pub(super) format: ImageFormat,
+    pub(super) body: Arc<Vec<u8>>,
+}
+
+#[derive(Clone, Debug)]
+enum SingleflightDownloadError {
+    Download(String),
+    UpstreamStatus { status: u16 },
+    UnsupportedContentType { content_type: String },
+    InvalidContent { content_type: &'static str },
+    TooLarge { size: u64, max: u64 },
+}
+
+impl SingleflightDownloadError {
+    fn from_image_write_error(error: ImageWriteError) -> Self {
+        match error {
+            ImageWriteError::Download(message) => Self::Download(message),
+            ImageWriteError::UpstreamStatus { status } => Self::UpstreamStatus { status },
+            ImageWriteError::UnsupportedContentType { content_type } => {
+                Self::UnsupportedContentType { content_type }
+            }
+            ImageWriteError::InvalidContent { content_type } => {
+                Self::InvalidContent { content_type }
+            }
+            ImageWriteError::TooLarge { size, max } => Self::TooLarge { size, max },
+            other => Self::Download(other.to_string()),
+        }
+    }
+
+    fn into_image_write_error(self) -> ImageWriteError {
+        match self {
+            Self::Download(message) => ImageWriteError::Download(message),
+            Self::UpstreamStatus { status } => ImageWriteError::UpstreamStatus { status },
+            Self::UnsupportedContentType { content_type } => {
+                ImageWriteError::UnsupportedContentType { content_type }
+            }
+            Self::InvalidContent { content_type } => {
+                ImageWriteError::InvalidContent { content_type }
+            }
+            Self::TooLarge { size, max } => ImageWriteError::TooLarge { size, max },
+        }
+    }
+}
+
+#[derive(Clone)]
+enum SingleflightSlotOutcome {
+    Pending,
+    Ready(Result<DownloadedRemoteImage, SingleflightDownloadError>),
+    Cancelled,
+}
+
+struct SingleflightSlot {
+    outcome: StdMutex<SingleflightSlotOutcome>,
+    notify: Arc<Notify>,
+}
+
+struct SingleflightLeaderGuard {
+    inflight: Arc<StdMutex<HashMap<DownloadSingleflightKey, Arc<SingleflightSlot>>>>,
+    key: DownloadSingleflightKey,
+    slot: Arc<SingleflightSlot>,
+    completed: bool,
+}
+
+impl SingleflightLeaderGuard {
+    fn finish(mut self, result: Result<DownloadedRemoteImage, SingleflightDownloadError>) {
+        self.completed = true;
+        {
+            let mut outcome = resolution_lock(&self.slot.outcome);
+            *outcome = SingleflightSlotOutcome::Ready(result);
+        }
+        {
+            let mut inflight = resolution_lock(&self.inflight);
+            if inflight
+                .get(&self.key)
+                .is_some_and(|current| Arc::ptr_eq(current, &self.slot))
+            {
+                inflight.remove(&self.key);
+            }
+        }
+        self.slot.notify.notify_waiters();
+    }
+}
+
+impl Drop for SingleflightLeaderGuard {
+    fn drop(&mut self) {
+        if self.completed {
+            return;
+        }
+        {
+            let mut outcome = resolution_lock(&self.slot.outcome);
+            *outcome = SingleflightSlotOutcome::Cancelled;
+        }
+        {
+            let mut inflight = resolution_lock(&self.inflight);
+            if inflight
+                .get(&self.key)
+                .is_some_and(|current| Arc::ptr_eq(current, &self.slot))
+            {
+                inflight.remove(&self.key);
+            }
+        }
+        self.slot.notify.notify_waiters();
+    }
+}
+
+/// Bounded in-memory singleflight coalescer for concurrent remote image URL downloads.
+///
+/// Simultaneous scrapes requesting the exact same `(url, max_bytes, allow_loopback_http)` share
+/// one HTTP fetch and body validation while each caller still performs its own SSRF/host pin check
+/// beforehand and writes to its own item target afterwards.
+#[derive(Default)]
+pub(super) struct RemoteImageDownloadSingleflight {
+    inflight: Arc<StdMutex<HashMap<DownloadSingleflightKey, Arc<SingleflightSlot>>>>,
+}
+
+impl RemoteImageDownloadSingleflight {
+    pub(super) async fn run<F, Fut>(
+        &self,
+        key: DownloadSingleflightKey,
+        mut fetch: F,
+    ) -> Result<DownloadedRemoteImage, ImageWriteError>
+    where
+        F: FnMut() -> Fut,
+        Fut: std::future::Future<Output = Result<DownloadedRemoteImage, ImageWriteError>>,
+    {
+        loop {
+            enum Action {
+                Leader(SingleflightLeaderGuard),
+                Follow(Arc<SingleflightSlot>),
+                Bypass,
+            }
+            let action = {
+                let mut inflight = resolution_lock(&self.inflight);
+                if let Some(existing) = inflight.get(&key) {
+                    Action::Follow(Arc::clone(existing))
+                } else if inflight.len() >= MAX_INFLIGHT_IMAGE_DOWNLOADS {
+                    Action::Bypass
+                } else {
+                    let slot = Arc::new(SingleflightSlot {
+                        outcome: StdMutex::new(SingleflightSlotOutcome::Pending),
+                        notify: Arc::new(Notify::new()),
+                    });
+                    inflight.insert(key.clone(), Arc::clone(&slot));
+                    Action::Leader(SingleflightLeaderGuard {
+                        inflight: Arc::clone(&self.inflight),
+                        key: key.clone(),
+                        slot,
+                        completed: false,
+                    })
+                }
+            };
+            match action {
+                Action::Bypass => return fetch().await,
+                Action::Leader(guard) => {
+                    let result = fetch()
+                        .await
+                        .map_err(SingleflightDownloadError::from_image_write_error);
+                    guard.finish(result.clone());
+                    return result.map_err(SingleflightDownloadError::into_image_write_error);
+                }
+                Action::Follow(slot) => {
+                    let mut notified = Box::pin(Arc::clone(&slot.notify).notified_owned());
+                    // Enable waiter registration before reading `outcome` so a concurrent finish
+                    // cannot fire `notify_waiters()` before we start awaiting.
+                    notified.as_mut().enable();
+                    let immediate = resolution_lock(&slot.outcome).clone();
+                    match immediate {
+                        SingleflightSlotOutcome::Ready(result) => {
+                            return result
+                                .map_err(SingleflightDownloadError::into_image_write_error);
+                        }
+                        SingleflightSlotOutcome::Cancelled => continue,
+                        SingleflightSlotOutcome::Pending => {}
+                    }
+                    notified.await;
+                    let completed = resolution_lock(&slot.outcome).clone();
+                    match completed {
+                        SingleflightSlotOutcome::Ready(result) => {
+                            return result
+                                .map_err(SingleflightDownloadError::into_image_write_error);
+                        }
+                        SingleflightSlotOutcome::Cancelled | SingleflightSlotOutcome::Pending => {
+                            continue;
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 pub(super) type ImageFileStamp = crate::application::internal_write::FileStamp;
@@ -1239,6 +1478,24 @@ pub(super) fn resolved_image(
     }
 }
 
+fn open_regular_file_nofollow(path: &Path) -> std::io::Result<std::fs::File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW);
+    }
+    options.open(path)
+}
+
+/// A resolved image paired with an already-opened file handle when the caller intends to stream
+/// the original bytes immediately, avoiding a second `spawn_blocking` open on the hot path.
+pub struct OpenedResolvedImage {
+    pub image: ResolvedImage,
+    pub file: Option<fs::File>,
+}
+
 #[derive(Clone)]
 pub struct ImageService {
     database: Database,
@@ -1296,17 +1553,18 @@ impl ImageService {
         Some(canonical)
     }
 
-    /// Returns the cached resolution for `candidate` while it is still trustworthy.
+    /// Returns the cached resolution for `candidate` while it is still trustworthy, combining
+    /// parent canonicalization, file identity verification, and (when `open_file` is true)
+    /// `O_NOFOLLOW` open + `fstat` into one single `spawn_blocking` call.
     ///
-    /// A hit costs one `lstat` plus one `realpath` instead of the full candidate validation. When
-    /// the file cannot be inspected, its identity/stamp changed, or its path no longer resolves to
-    /// the validated location, the entry is dropped and the caller falls back to the full
-    /// canonicalize + containment check, so a deleted, replaced, relocated, or newly escaping path
-    /// is never served from a stale entry.
-    async fn cached_resolution(
+    /// When the file cannot be opened/inspected, its identity/stamp changed, or an ancestor
+    /// directory was replaced by a symlink, the entry is dropped and the caller falls back to the
+    /// full canonicalize + containment check.
+    async fn cached_resolution_for_serving(
         &self,
         candidate: &StoredItemImageCandidate,
-    ) -> Option<ResolvedImage> {
+        open_file: bool,
+    ) -> Option<OpenedResolvedImage> {
         let key = ImageResolutionKey::for_candidate(candidate);
         let cached = {
             let cache = resolution_lock(&self.resolution.cache);
@@ -1315,44 +1573,50 @@ impl ImageService {
                 .filter(|image| image.matches(&candidate.local_path, &candidate.root_path))
                 .cloned()
         }?;
-        let metadata = match fs::symlink_metadata(&cached.canonical_path).await {
-            Ok(metadata) => metadata,
-            Err(_) => {
-                self.forget_resolution(&key);
-                return None;
-            }
-        };
-        if !cached.still_current(&metadata) || !self.cached_path_still_contained(&cached).await {
+        let cached_for_check = cached.clone();
+        let verified = tokio::task::spawn_blocking(
+            move || -> Option<(Option<std::fs::File>, std::fs::Metadata)> {
+                let parent = cached_for_check.canonical_path.parent()?;
+                if std::fs::canonicalize(parent).ok()?.as_path() != parent {
+                    return None;
+                }
+                if open_file {
+                    let file = open_regular_file_nofollow(&cached_for_check.canonical_path).ok()?;
+                    let metadata = file.metadata().ok()?;
+                    if !cached_for_check.still_current(&metadata) {
+                        return None;
+                    }
+                    Some((Some(file), metadata))
+                } else {
+                    let metadata =
+                        std::fs::symlink_metadata(&cached_for_check.canonical_path).ok()?;
+                    if !cached_for_check.still_current(&metadata) {
+                        return None;
+                    }
+                    Some((None, metadata))
+                }
+            },
+        )
+        .await
+        .ok()
+        .flatten();
+        let Some((file, metadata)) = verified else {
             self.forget_resolution(&key);
             return None;
-        }
+        };
         #[cfg(test)]
         self.resolution
             .cache_hits
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        Some(resolved_image(
-            candidate,
-            &cached.canonical_path,
-            cached.content_type,
-            &metadata,
-        ))
-    }
-
-    /// Re-proves that a cached path still resolves inside the roots it was validated against.
-    ///
-    /// The parent directory of a validated canonical path is canonical itself and a prefix of a
-    /// path that passed the containment check, so canonicalizing it again has to return the very
-    /// same path. Any ancestor replaced by a symlink - including directories several levels above
-    /// the file, whose child inode is unchanged - changes that result and forces the caller back
-    /// through the full canonicalize + containment path, so a cache hit can never release a path
-    /// the cold path would reject.
-    async fn cached_path_still_contained(&self, cached: &ResolvedItemImage) -> bool {
-        let Some(parent) = cached.canonical_path.parent() else {
-            return false;
-        };
-        fs::canonicalize(parent)
-            .await
-            .is_ok_and(|resolved| resolved.as_path() == parent)
+        Some(OpenedResolvedImage {
+            image: resolved_image(
+                candidate,
+                &cached.canonical_path,
+                cached.content_type,
+                &metadata,
+            ),
+            file: file.map(fs::File::from_std),
+        })
     }
 
     fn remember_resolution(&self, key: ImageResolutionKey, image: ResolvedItemImage) {
@@ -1395,6 +1659,20 @@ impl ImageService {
         image_type: &str,
         image_index: i64,
     ) -> Result<Option<ResolvedImage>, ImageError> {
+        Ok(self
+            .resolve_for_serving(principal, item_id, image_type, image_index, false)
+            .await?
+            .map(|opened| opened.image))
+    }
+
+    pub async fn resolve_for_serving(
+        &self,
+        principal: AccessPrincipal,
+        item_id: &str,
+        image_type: &str,
+        image_index: i64,
+        open_file: bool,
+    ) -> Result<Option<OpenedResolvedImage>, ImageError> {
         if !self.access.can_view_item(principal, item_id).await? {
             return Ok(None);
         }
@@ -1402,7 +1680,8 @@ impl ImageService {
             .database
             .list_item_image_candidates(item_id, image_type, image_index)
             .await?;
-        self.resolve_candidates(candidates).await
+        self.resolve_candidates_for_serving(candidates, open_file)
+            .await
     }
 
     pub async fn resolve_tagged(
@@ -1412,6 +1691,20 @@ impl ImageService {
         image_index: i64,
         tag: &str,
     ) -> Result<Option<ResolvedImage>, ImageError> {
+        Ok(self
+            .resolve_tagged_for_serving(item_id, image_type, image_index, tag, false)
+            .await?
+            .map(|opened| opened.image))
+    }
+
+    pub async fn resolve_tagged_for_serving(
+        &self,
+        item_id: &str,
+        image_type: &str,
+        image_index: i64,
+        tag: &str,
+        open_file: bool,
+    ) -> Result<Option<OpenedResolvedImage>, ImageError> {
         let candidates = self
             .database
             .list_item_image_candidates(item_id, image_type, image_index)
@@ -1419,26 +1712,41 @@ impl ImageService {
             .into_iter()
             .filter(|candidate| candidate.id == tag)
             .collect();
-        self.resolve_candidates(candidates).await
+        self.resolve_candidates_for_serving(candidates, open_file)
+            .await
     }
 
-    pub(crate) async fn resolve_filmly_compat(
+    pub(crate) async fn resolve_filmly_compat_for_serving(
         &self,
         item_id: &str,
         image_type: &str,
         image_index: i64,
-    ) -> Result<Option<ResolvedImage>, ImageError> {
+        open_file: bool,
+    ) -> Result<Option<OpenedResolvedImage>, ImageError> {
         let candidates = self
             .database
             .list_item_image_candidates(item_id, image_type, image_index)
             .await?;
-        self.resolve_candidates(candidates).await
+        self.resolve_candidates_for_serving(candidates, open_file)
+            .await
     }
 
+    #[cfg(test)]
     pub(super) async fn resolve_candidates(
         &self,
         candidates: Vec<StoredItemImageCandidate>,
     ) -> Result<Option<ResolvedImage>, ImageError> {
+        Ok(self
+            .resolve_candidates_for_serving(candidates, false)
+            .await?
+            .map(|opened| opened.image))
+    }
+
+    pub(super) async fn resolve_candidates_for_serving(
+        &self,
+        candidates: Vec<StoredItemImageCandidate>,
+        open_file: bool,
+    ) -> Result<Option<OpenedResolvedImage>, ImageError> {
         if candidates.is_empty() {
             return Ok(None);
         }
@@ -1448,8 +1756,11 @@ impl ImageService {
         let mut canonical_paths = HashMap::<PathBuf, Option<PathBuf>>::new();
         let mut saw_outside_root = false;
         for candidate in candidates {
-            if let Some(image) = self.cached_resolution(&candidate).await {
-                return Ok(Some(image));
+            if let Some(opened) = self
+                .cached_resolution_for_serving(&candidate, open_file)
+                .await
+            {
+                return Ok(Some(opened));
             }
             let path = PathBuf::from(&candidate.local_path);
             let canonical_path = if let Some(canonical_path) = canonical_paths.get(&path) {
@@ -1492,13 +1803,35 @@ impl ImageService {
                 saw_outside_root = true;
                 continue;
             }
-            let metadata =
-                fs::metadata(&canonical_path)
-                    .await
-                    .map_err(|source| ImageError::Io {
-                        path: canonical_path.clone(),
-                        source,
-                    })?;
+            let (opened_file, metadata) = if open_file {
+                let open_path = canonical_path.clone();
+                let (file, metadata) = tokio::task::spawn_blocking(
+                    move || -> std::io::Result<(std::fs::File, std::fs::Metadata)> {
+                        let file = open_regular_file_nofollow(&open_path)?;
+                        let metadata = file.metadata()?;
+                        Ok((file, metadata))
+                    },
+                )
+                .await
+                .map_err(|error| ImageError::Io {
+                    path: canonical_path.clone(),
+                    source: std::io::Error::other(error),
+                })?
+                .map_err(|source| ImageError::Io {
+                    path: canonical_path.clone(),
+                    source,
+                })?;
+                (Some(fs::File::from_std(file)), metadata)
+            } else {
+                let metadata =
+                    fs::metadata(&canonical_path)
+                        .await
+                        .map_err(|source| ImageError::Io {
+                            path: canonical_path.clone(),
+                            source,
+                        })?;
+                (None, metadata)
+            };
             if !metadata.is_file() {
                 return Ok(None);
             }
@@ -1513,8 +1846,7 @@ impl ImageService {
             };
             // Only a candidate that just passed the root containment checks is cached. The entry
             // records the file identity so a later hit can prove the path still resolves to the
-            // file that was validated, and [`Self::cached_path_still_contained`] re-proves the
-            // containment itself.
+            // file that was validated and its parent remains canonical.
             self.remember_resolution(
                 ImageResolutionKey::for_candidate(&candidate),
                 ResolvedItemImage {
@@ -1528,12 +1860,10 @@ impl ImageService {
                     modified: modified_stamp(&metadata),
                 },
             );
-            return Ok(Some(resolved_image(
-                &candidate,
-                &canonical_path,
-                content_type,
-                &metadata,
-            )));
+            return Ok(Some(OpenedResolvedImage {
+                image: resolved_image(&candidate, &canonical_path, content_type, &metadata),
+                file: opened_file,
+            }));
         }
 
         if saw_outside_root {
@@ -1991,4 +2321,216 @@ pub(super) fn image_download_retry_delay(retry_count: u32) -> Duration {
         .checked_mul(factor)
         .unwrap_or(IMAGE_RETRY_MAX_DELAY)
         .min(IMAGE_RETRY_MAX_DELAY)
+}
+
+#[cfg(test)]
+mod optimization_tests {
+    use super::*;
+    use std::sync::atomic::Ordering;
+
+    #[tokio::test]
+    async fn write_image_atomically_is_a_noop_when_bytes_are_identical()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let temp = tempfile::tempdir()?;
+        let target = temp.path().join("poster.jpg");
+        let payload = b"\xff\xd8\xff\xe0identical-image-payload";
+
+        write_image_atomically(&target, payload).await?;
+        let before = detailed_file_stamp(&target)
+            .await?
+            .ok_or("target must exist")?;
+
+        // Rewriting the exact same bytes must skip temp file creation, fsync, and rename, leaving
+        // the inode and timestamps untouched.
+        write_image_atomically(&target, payload).await?;
+        let after = detailed_file_stamp(&target)
+            .await?
+            .ok_or("target must still exist")?;
+        assert_eq!(before, after);
+
+        let entries = std::fs::read_dir(temp.path())?
+            .filter_map(Result::ok)
+            .collect::<Vec<_>>();
+        assert_eq!(entries.len(), 1, "no temporary files should be left behind");
+
+        // Writing different bytes with the same length replaces the file atomically.
+        let replaced = b"\xff\xd8\xff\xe0replaced!-image-payload";
+        assert_eq!(replaced.len(), payload.len());
+        write_image_atomically(&target, replaced).await?;
+        assert_eq!(tokio::fs::read(&target).await?, replaced);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn remote_image_download_singleflight_coalesces_and_recovers_from_leader_cancel()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let singleflight = Arc::new(RemoteImageDownloadSingleflight::default());
+        let calls = Arc::new(AtomicUsize::new(0));
+        let release = Arc::new(Notify::new());
+        let entered = Arc::new(Notify::new());
+        let key = DownloadSingleflightKey {
+            url: "https://images.example/poster.jpg".to_owned(),
+            max_bytes: 1024,
+            allow_loopback_http: false,
+        };
+
+        let mut tasks = Vec::new();
+        for _ in 0..4 {
+            let sf = Arc::clone(&singleflight);
+            let calls = Arc::clone(&calls);
+            let release = Arc::clone(&release);
+            let entered = Arc::clone(&entered);
+            let key = key.clone();
+            tasks.push(tokio::spawn(async move {
+                sf.run(key, || {
+                    let calls = Arc::clone(&calls);
+                    let release = Arc::clone(&release);
+                    let entered = Arc::clone(&entered);
+                    async move {
+                        calls.fetch_add(1, Ordering::AcqRel);
+                        entered.notify_waiters();
+                        release.notified().await;
+                        Ok(DownloadedRemoteImage {
+                            format: ImageFormat::Jpeg,
+                            body: Arc::new(b"\xff\xd8\xffshared".to_vec()),
+                        })
+                    }
+                })
+                .await
+            }));
+        }
+        entered.notified().await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        release.notify_waiters();
+        for task in tasks {
+            let downloaded = task.await??;
+            assert_eq!(downloaded.body.as_slice(), b"\xff\xd8\xffshared");
+        }
+        assert_eq!(
+            calls.load(Ordering::Acquire),
+            1,
+            "four concurrent requests for the same URL must execute one fetch"
+        );
+
+        // Leader cancellation must wake followers so a follower takes over and succeeds.
+        let calls2 = Arc::new(AtomicUsize::new(0));
+        let leader_started = Arc::new(Notify::new());
+        let key2 = DownloadSingleflightKey {
+            url: "https://images.example/cancel.jpg".to_owned(),
+            max_bytes: 1024,
+            allow_loopback_http: false,
+        };
+        let leader_sf = Arc::clone(&singleflight);
+        let leader_calls = Arc::clone(&calls2);
+        let leader_flag = Arc::clone(&leader_started);
+        let leader_key = key2.clone();
+        let leader = tokio::spawn(async move {
+            leader_sf
+                .run(leader_key, || {
+                    let calls = Arc::clone(&leader_calls);
+                    let flag = Arc::clone(&leader_flag);
+                    async move {
+                        calls.fetch_add(1, Ordering::AcqRel);
+                        flag.notify_waiters();
+                        std::future::pending::<Result<DownloadedRemoteImage, ImageWriteError>>()
+                            .await
+                    }
+                })
+                .await
+        });
+        leader_started.notified().await;
+        let follower_sf = Arc::clone(&singleflight);
+        let follower_calls = Arc::clone(&calls2);
+        let follower = tokio::spawn(async move {
+            follower_sf
+                .run(key2, || {
+                    let calls = Arc::clone(&follower_calls);
+                    async move {
+                        calls.fetch_add(1, Ordering::AcqRel);
+                        Ok(DownloadedRemoteImage {
+                            format: ImageFormat::Png,
+                            body: Arc::new(b"\x89PNG\r\n\x1a\nfallback".to_vec()),
+                        })
+                    }
+                })
+                .await
+        });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        leader.abort();
+        let recovered = follower.await??;
+        assert_eq!(recovered.body.as_slice(), b"\x89PNG\r\n\x1a\nfallback");
+        assert_eq!(calls2.load(Ordering::Acquire), 2);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn resolve_candidates_for_serving_cache_hit_opens_file_and_rejects_symlink_escape()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use tokio::io::AsyncReadExt;
+
+        let temp = tempfile::tempdir()?;
+        let config = crate::config::Config {
+            http_addr: "127.0.0.1:0".parse()?,
+            config_dir: temp.path().join("config"),
+        };
+        let database = Database::connect(&config).await?;
+        let access = MediaAccessService::new(database.clone());
+        let service = ImageService::new(database, access, config.config_dir);
+
+        let root = temp.path().join("library");
+        let movie_dir = root.join("Movie");
+        tokio::fs::create_dir_all(&movie_dir).await?;
+        let poster_path = movie_dir.join("poster.jpg");
+        let payload = b"\xff\xd8\xff\xe0cached-open-poster";
+        tokio::fs::write(&poster_path, payload).await?;
+
+        let candidate = StoredItemImageCandidate {
+            id: "img-open-1".to_owned(),
+            image_type: "POSTER".to_owned(),
+            local_path: poster_path.to_str().ok_or("utf8 poster")?.to_owned(),
+            root_path: root.to_str().ok_or("utf8 root")?.to_owned(),
+            content_tag: Some(content_tag(payload)),
+            width: Some(1000),
+            height: Some(1500),
+        };
+
+        // Cold resolve with open_file = true opens and caches.
+        let cold = service
+            .resolve_candidates_for_serving(vec![candidate.clone()], true)
+            .await?
+            .ok_or("cold resolve must succeed")?;
+        assert!(cold.file.is_some());
+        assert_eq!(service.path_validation_count(), 1);
+        assert_eq!(service.cache_hit_count(), 0);
+
+        // Warm cache hit with open_file = true returns an already-opened handle in one blocking
+        // hop without re-running full path canonicalization.
+        let warm = service
+            .resolve_candidates_for_serving(vec![candidate.clone()], true)
+            .await?
+            .ok_or("warm resolve must succeed")?;
+        assert_eq!(service.path_validation_count(), 1);
+        assert_eq!(service.cache_hit_count(), 1);
+        let mut file = warm.file.ok_or("warm cache hit should carry opened file")?;
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes).await?;
+        assert_eq!(bytes, payload);
+
+        // Relocating the parent directory outside root and symlinking it back must still be
+        // rejected with Forbidden even though the poster file inode did not change.
+        #[cfg(unix)]
+        {
+            let outside = temp.path().join("outside-movie");
+            tokio::fs::rename(&movie_dir, &outside).await?;
+            std::os::unix::fs::symlink(&outside, &movie_dir)?;
+            let escaped = service
+                .resolve_candidates_for_serving(vec![candidate], true)
+                .await;
+            assert!(
+                matches!(escaped, Err(ImageError::Forbidden)),
+                "symlinked parent escape must be rejected"
+            );
+        }
+        Ok(())
+    }
 }

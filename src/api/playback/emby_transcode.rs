@@ -363,33 +363,80 @@ fn record_emby_hls_asset_response(
     }
 }
 
-struct EmbyTranscodingAssetUrlOptions<'a> {
+struct EmbyManifestRewriteOptions<'a> {
     item_id: &'a str,
     source_id: &'a str,
     session_id: &'a str,
     play_session_id: &'a str,
-    asset: &'a str,
     segment_container: HlsSegmentContainer,
     expires_at: i64,
 }
 
-fn emby_transcoding_asset_url(
+fn rewrite_emby_vod_manifest(
     service: &WebPlaybackSessionService,
-    options: EmbyTranscodingAssetUrlOptions<'_>,
+    manifest: &str,
+    options: EmbyManifestRewriteOptions<'_>,
 ) -> Option<String> {
-    let resource = emby_hls_resource(options.segment_container, options.asset);
-    let signature = service.sign_resource(options.session_id, &resource, options.expires_at)?;
-    Some(format!(
-        "/Videos/{}/transcoding/{}/{}?MediaSourceId={}&PlaySessionId={}&SegmentContainer={}&luxPlaybackExpires={}&luxPlaybackSignature={}",
-        emby_public_id(options.item_id),
-        options.session_id,
-        options.asset,
-        options.source_id,
-        percent_encode_filename(options.play_session_id),
-        options.segment_container.emby_container(),
-        signature.expires_at,
-        signature.signature,
-    ))
+    let public_item_id = emby_public_id(options.item_id);
+    let encoded_play_session_id = percent_encode_filename(options.play_session_id);
+    let container = options.segment_container.emby_container();
+    let url_prefix = format!(
+        "/Videos/{public_item_id}/transcoding/{}/",
+        options.session_id
+    );
+    let url_suffix = format!(
+        "?MediaSourceId={}&PlaySessionId={encoded_play_session_id}&SegmentContainer={container}&luxPlaybackExpires={}&luxPlaybackSignature=",
+        options.source_id, options.expires_at,
+    );
+    // Size the buffer up front so a 4-hour fMP4 VOD manifest (3,600 segments + 3,600 init maps)
+    // is built in one allocation without thousands of intermediate String rewrites.
+    let per_asset_overhead = url_prefix.len() + url_suffix.len() + 48;
+    let estimated_assets = manifest.bytes().filter(|&b| b == b'\n').count() + 2;
+    let mut output = String::with_capacity(
+        manifest
+            .len()
+            .saturating_add(estimated_assets.saturating_mul(per_asset_overhead)),
+    );
+    let prepared_signer =
+        service.prepare_resource_signer(options.session_id, options.expires_at)?;
+    let mut resource_buf = String::with_capacity(4 + container.len() + 1 + 32);
+    resource_buf.push_str("hls:");
+    resource_buf.push_str(container);
+    resource_buf.push(':');
+    let resource_prefix_len = resource_buf.len();
+
+    let mut write_signed_url = |out: &mut String, asset: &str| {
+        resource_buf.truncate(resource_prefix_len);
+        resource_buf.push_str(asset);
+        out.push_str(&url_prefix);
+        out.push_str(asset);
+        out.push_str(&url_suffix);
+        prepared_signer.sign_into(&resource_buf, out);
+    };
+
+    for line in manifest.lines() {
+        if let Some(uri_start) = line.find("URI=\"") {
+            let value_start = uri_start + 5;
+            let value_end = line[value_start..].find('\"')? + value_start;
+            let asset = &line[value_start..value_end];
+            output.push_str(&line[..value_start]);
+            write_signed_url(&mut output, asset);
+            output.push_str(&line[value_end..]);
+        } else {
+            let trimmed = line.trim();
+            if !trimmed.starts_with('#') && !trimmed.is_empty() {
+                let leading_len = line.len() - line.trim_start().len();
+                let asset_end = leading_len + trimmed.len();
+                output.push_str(&line[..leading_len]);
+                write_signed_url(&mut output, trimmed);
+                output.push_str(&line[asset_end..]);
+            } else {
+                output.push_str(line);
+            }
+        }
+        output.push('\n');
+    }
+    Some(output)
 }
 
 fn emby_hls_resource(segment_container: HlsSegmentContainer, asset: &str) -> String {
@@ -597,20 +644,18 @@ async fn serve_emby_transcoding_asset(
             }
             Err(error) => return emby_playback_session_error_status(error).into_response(),
         };
-        let Some(manifest) = rewrite_hls_manifest(&manifest, |asset| {
-            emby_transcoding_asset_url(
-                service,
-                EmbyTranscodingAssetUrlOptions {
-                    item_id: &session.item_id,
-                    source_id,
-                    session_id: &session.id,
-                    play_session_id: &session.play_session_id,
-                    asset,
-                    segment_container,
-                    expires_at: web_playback_resource_expiry(),
-                },
-            )
-        }) else {
+        let Some(manifest) = rewrite_emby_vod_manifest(
+            service,
+            &manifest,
+            EmbyManifestRewriteOptions {
+                item_id: &session.item_id,
+                source_id,
+                session_id: &session.id,
+                play_session_id: &session.play_session_id,
+                segment_container,
+                expires_at: web_playback_resource_expiry(),
+            },
+        ) else {
             return StatusCode::BAD_GATEWAY.into_response();
         };
         if method == Method::GET
@@ -753,4 +798,65 @@ fn is_emby_logical_init_asset(asset: &str) -> bool {
         return false;
     };
     value.len() == 6 && value.bytes().all(|byte| byte.is_ascii_digit())
+}
+
+#[cfg(test)]
+mod manifest_rewrite_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn rewrite_emby_vod_manifest_matches_generic_rewriter_byte_for_byte()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let temp_dir = tempfile::tempdir()?;
+        let config = crate::config::Config {
+            http_addr: "127.0.0.1:8097".parse()?,
+            config_dir: temp_dir.path().join("config"),
+        };
+        let database = crate::storage::Database::connect(&config).await?;
+        let service = WebPlaybackSessionService::new(database, config.config_dir);
+        let item_id = uuid::Uuid::now_v7().to_string();
+        let source_id = "source-abc";
+        let session_id = "session-123";
+        let play_session_id = "lux-emby:session-123 with space";
+        let expires_at = 1_900_000_000_i64;
+        let manifest = "#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-PLAYLIST-TYPE:VOD\n\
+#EXT-X-MAP:URI=\"init_000000.mp4\"\n#EXTINF:4.000000,\nsegment_000000.m4s\n\
+#EXT-X-MAP:URI=\"init_000001.mp4\"\n#EXTINF:4.000000,\n  segment_000001.m4s  \n\
+#EXT-X-ENDLIST\n";
+
+        let expected = rewrite_hls_manifest(manifest, |asset| {
+            let resource = emby_hls_resource(HlsSegmentContainer::FragmentedMp4, asset);
+            let signature = service.sign_resource(session_id, &resource, expires_at)?;
+            Some(format!(
+                "/Videos/{}/transcoding/{}/{}?MediaSourceId={}&PlaySessionId={}&SegmentContainer={}&luxPlaybackExpires={}&luxPlaybackSignature={}",
+                emby_public_id(&item_id),
+                session_id,
+                asset,
+                source_id,
+                percent_encode_filename(play_session_id),
+                HlsSegmentContainer::FragmentedMp4.emby_container(),
+                signature.expires_at,
+                signature.signature,
+            ))
+        })
+        .ok_or("generic manifest rewrite failed")?;
+
+        let actual = rewrite_emby_vod_manifest(
+            &service,
+            manifest,
+            EmbyManifestRewriteOptions {
+                item_id: &item_id,
+                source_id,
+                session_id,
+                play_session_id,
+                segment_container: HlsSegmentContainer::FragmentedMp4,
+                expires_at,
+            },
+        )
+        .ok_or("fast manifest rewrite failed")?;
+
+        assert_eq!(actual, expected);
+        service.shutdown().await;
+        Ok(())
+    }
 }

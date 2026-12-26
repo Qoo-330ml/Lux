@@ -9,6 +9,7 @@ pub struct ImageWriteService {
     config_dir: Option<PathBuf>,
     download_permits: Arc<ImagePermitPool>,
     write_permits: Arc<ImagePermitPool>,
+    download_singleflight: Arc<RemoteImageDownloadSingleflight>,
     resources: Option<ResourceMetrics>,
     /// Resolves an image hostname to every candidate address. Injectable so tests can change the
     /// DNS answer between lookups without touching the system resolver.
@@ -165,6 +166,7 @@ impl ImageWriteService {
             config_dir,
             download_permits,
             write_permits,
+            download_singleflight: Arc::new(RemoteImageDownloadSingleflight::default()),
             resources: None,
             host_lookup: Arc::new(SystemHostResolver),
         })
@@ -900,19 +902,22 @@ impl ImageWriteService {
                 }
                 if image_type == "FANART" {
                     // Replace the requested backdrop slot instead of appending to `max + 1`.
-                    (image_index, true)
+                    (Some(image_index), true)
                 } else if image_index > 0 {
                     // Single-slot image types only have index 0.
                     return Err(ImageWriteError::ItemNotFound);
                 } else {
-                    (0, true)
+                    (Some(0), true)
                 }
             }
             None => {
+                // Passing `None` for FANART lets `store_item_image_bytes` derive the next index
+                // from the single `list_item_images` query it already executes under the per-item
+                // write lock.
                 let image_index = if image_type == "FANART" {
-                    self.next_image_index(item_id, image_type).await?
+                    None
                 } else {
-                    0
+                    Some(0)
                 };
                 (image_index, image_type != "FANART")
             }
@@ -968,69 +973,98 @@ impl ImageWriteService {
             .checked_request_client_with(&url, self.allow_loopback_http, self.host_lookup.as_ref())
             .await?;
 
-        let _download_permit = self
-            .download_permits
-            .acquire(self.resources.clone(), "image_download_queue")
-            .await;
-        let download_started = std::time::Instant::now();
-        let response = self.fetch_image(&url, request_client).await;
-        if let Some(resources) = &self.resources {
-            resources.record_metadata_stage("image_download", download_started.elapsed());
-        }
-        let response = response?;
-        let status = response.status();
-        if !status.is_success() {
-            return Err(ImageWriteError::UpstreamStatus {
-                status: status.as_u16(),
-            });
-        }
-        if response
-            .content_length()
-            .is_some_and(|size| size > self.max_bytes)
-        {
-            return Err(ImageWriteError::TooLarge {
-                size: response.content_length().unwrap_or_default(),
-                max: self.max_bytes,
-            });
-        }
-        let content_type = response
-            .headers()
-            .get(CONTENT_TYPE)
-            .and_then(|value| value.to_str().ok())
-            .and_then(|value| value.split(';').next())
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-            .ok_or_else(|| ImageWriteError::UnsupportedContentType {
-                content_type: "missing".to_owned(),
-            })?;
-        let format = ImageFormat::from_content_type(content_type).ok_or_else(|| {
-            ImageWriteError::UnsupportedContentType {
-                content_type: content_type.to_owned(),
-            }
-        })?;
-        let body = read_response_body_limited(response, self.max_bytes)
-            .await
-            .map_err(|error| match error {
-                LimitedBodyError::Download(error) => ImageWriteError::Download(error),
-                LimitedBodyError::TooLarge { observed, max } => ImageWriteError::TooLarge {
-                    size: observed,
-                    max,
+        let downloaded = self
+            .download_singleflight
+            .run(
+                DownloadSingleflightKey {
+                    url: url.as_str().to_owned(),
+                    max_bytes: self.max_bytes,
+                    allow_loopback_http: self.allow_loopback_http,
                 },
-            })?;
-        let size = u64::try_from(body.len()).unwrap_or(u64::MAX);
-        if size > self.max_bytes {
-            return Err(ImageWriteError::TooLarge {
-                size,
-                max: self.max_bytes,
-            });
-        }
-        validate_image_payload(format, &body)?;
-        drop(_download_permit);
+                || {
+                    let url = url.clone();
+                    let request_client = request_client.clone();
+                    async move {
+                        let _download_permit = self
+                            .download_permits
+                            .acquire(self.resources.clone(), "image_download_queue")
+                            .await;
+                        let download_started = std::time::Instant::now();
+                        let response = self.fetch_image(&url, request_client).await;
+                        if let Some(resources) = &self.resources {
+                            resources.record_metadata_stage(
+                                "image_download",
+                                download_started.elapsed(),
+                            );
+                        }
+                        let response = response?;
+                        let status = response.status();
+                        if !status.is_success() {
+                            return Err(ImageWriteError::UpstreamStatus {
+                                status: status.as_u16(),
+                            });
+                        }
+                        if response
+                            .content_length()
+                            .is_some_and(|size| size > self.max_bytes)
+                        {
+                            return Err(ImageWriteError::TooLarge {
+                                size: response.content_length().unwrap_or_default(),
+                                max: self.max_bytes,
+                            });
+                        }
+                        let content_type = response
+                            .headers()
+                            .get(CONTENT_TYPE)
+                            .and_then(|value| value.to_str().ok())
+                            .and_then(|value| value.split(';').next())
+                            .map(str::trim)
+                            .filter(|value| !value.is_empty())
+                            .ok_or_else(|| ImageWriteError::UnsupportedContentType {
+                                content_type: "missing".to_owned(),
+                            })?;
+                        let format =
+                            ImageFormat::from_content_type(content_type).ok_or_else(|| {
+                                ImageWriteError::UnsupportedContentType {
+                                    content_type: content_type.to_owned(),
+                                }
+                            })?;
+                        let body = read_response_body_limited(response, self.max_bytes)
+                            .await
+                            .map_err(|error| match error {
+                                LimitedBodyError::Download(error) => {
+                                    ImageWriteError::Download(error)
+                                }
+                                LimitedBodyError::TooLarge { observed, max } => {
+                                    ImageWriteError::TooLarge {
+                                        size: observed,
+                                        max,
+                                    }
+                                }
+                            })?;
+                        let size = u64::try_from(body.len()).unwrap_or(u64::MAX);
+                        if size > self.max_bytes {
+                            return Err(ImageWriteError::TooLarge {
+                                size,
+                                max: self.max_bytes,
+                            });
+                        }
+                        validate_image_payload(format, &body)?;
+                        Ok(DownloadedRemoteImage {
+                            format,
+                            body: Arc::new(body),
+                        })
+                    }
+                },
+            )
+            .await?;
+        let format = downloaded.format;
+        let body = Arc::try_unwrap(downloaded.body).unwrap_or_else(|shared| (*shared).clone());
 
         self.store_item_image_bytes(
             item_id,
             image_type,
-            image_index,
+            Some(image_index),
             format,
             body,
             source,
@@ -1048,7 +1082,7 @@ impl ImageWriteService {
         &self,
         item_id: &str,
         image_type: &str,
-        image_index: i64,
+        requested_index: Option<i64>,
         format: ImageFormat,
         body: Vec<u8>,
         source: &str,
@@ -1063,6 +1097,19 @@ impl ImageWriteService {
         let _image_write_lock = acquire_image_write_lock(item_id).await;
         let (root, directory, movie_stem, episode_stem) = self.writeback_paths(item_id).await?;
         let indexed_images = self.database.list_item_images(item_id).await?;
+        let image_index = requested_index.unwrap_or_else(|| {
+            if image_type == "FANART" {
+                indexed_images
+                    .iter()
+                    .filter(|image| image.image_type.eq_ignore_ascii_case(image_type))
+                    .map(|image| image.image_index)
+                    .max()
+                    .unwrap_or(-1)
+                    .saturating_add(1)
+            } else {
+                0
+            }
+        });
         let blocked_paths = blocked_image_paths(&indexed_images, image_type, image_index);
         let target = image_target(ImageTargetRequest {
             directory: &directory,
@@ -1077,15 +1124,6 @@ impl ImageWriteService {
         .await?;
         if !target.starts_with(&root) {
             return Err(ImageWriteError::PathOutsideRoot(target));
-        }
-        // The target was chosen from a snapshot taken under the per-item write lock, which the
-        // scanner does not take. Re-read right before writing: if a scan registered the file for
-        // another index of this type in the meantime, do not overwrite it for the wrong row.
-        let latest_images = self.database.list_item_images(item_id).await?;
-        if image_path_is_owned_by_other_row(&latest_images, image_type, image_index, &target)
-            .await?
-        {
-            return Err(ImageWriteError::ConcurrentModification(target));
         }
         let metadata_target = if self.config_dir.is_some()
             && item_metadata_writeback_enabled(&self.database, item_id).await?
@@ -1130,12 +1168,13 @@ impl ImageWriteService {
             size,
             max: i64::MAX as u64,
         })?;
-        let content_tag = tokio::task::spawn_blocking(move || content_tag(&body))
+        // Compute SHA-256 content_tag and image dimensions directly from in-memory `body` in a
+        // single blocking pass instead of discarding `body` and re-opening the file on disk.
+        let (content_tag, dimensions) = image_content_tag_and_dimensions_from_bytes(body)
             .await
             .map_err(|_| {
-                ImageWriteError::InvalidConfiguration("image hash worker stopped".to_owned())
+                ImageWriteError::InvalidConfiguration("image metadata worker stopped".to_owned())
             })?;
-        let dimensions = read_image_dimensions(&target).await;
         let image_metadata = ItemImageMetadata {
             file_size,
             width: dimensions.map(|(width, _)| width),
@@ -1466,5 +1505,112 @@ impl ImageWriteService {
             })
             .flatten();
         Ok((root, directory, movie_stem, episode_stem))
+    }
+}
+
+#[cfg(test)]
+mod write_pipeline_tests {
+    use super::*;
+    use axum::{Router, http::HeaderValue, routing::get};
+    use std::sync::atomic::Ordering;
+
+    #[tokio::test]
+    async fn concurrent_downloads_of_same_url_share_one_http_request_and_index_dimensions()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let temp = tempfile::tempdir()?;
+        let config = crate::config::Config {
+            http_addr: "127.0.0.1:0".parse()?,
+            config_dir: temp.path().join("config"),
+        };
+        let database = Database::connect(&config).await?;
+        let libraries = crate::application::libraries::LibraryService::new(database.clone());
+        let library = libraries
+            .create_library("Movies", crate::library::LibraryKind::Movie, false)
+            .await?;
+        let media_root = temp.path().join("Movies");
+        let movie_a = media_root.join("Movie A (2026)");
+        let movie_b = media_root.join("Movie B (2026)");
+        tokio::fs::create_dir_all(&movie_a).await?;
+        tokio::fs::create_dir_all(&movie_b).await?;
+        tokio::fs::write(movie_a.join("Movie.A.2026.mkv"), b"a").await?;
+        tokio::fs::write(movie_b.join("Movie.B.2026.mkv"), b"b").await?;
+        libraries
+            .add_root(library.id, media_root.to_str().ok_or("utf8 root")?)
+            .await?;
+        crate::application::scanner::LibraryScanner::new(database.clone())
+            .scan_movie_library(library.id)
+            .await?;
+
+        let items: Vec<String> = sqlx::query_scalar(
+            "SELECT id FROM media_items WHERE item_type = 'MOVIE' ORDER BY title",
+        )
+        .fetch_all(database.pool())
+        .await?;
+        assert_eq!(items.len(), 2);
+
+        let mut png_bytes = Vec::new();
+        image::DynamicImage::new_rgb8(16, 24)
+            .write_to(&mut Cursor::new(&mut png_bytes), image::ImageFormat::Png)?;
+        let expected_tag = content_tag(&png_bytes);
+        let shared_bytes = Arc::new(png_bytes);
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_for_route = Arc::clone(&hits);
+        let bytes_for_route = Arc::clone(&shared_bytes);
+        let app = Router::new().route(
+            "/shared.png",
+            get(move || {
+                let hits = Arc::clone(&hits_for_route);
+                let bytes = Arc::clone(&bytes_for_route);
+                async move {
+                    hits.fetch_add(1, Ordering::AcqRel);
+                    tokio::time::sleep(Duration::from_millis(80)).await;
+                    (
+                        [(
+                            axum::http::header::CONTENT_TYPE,
+                            HeaderValue::from_static("image/png"),
+                        )],
+                        (*bytes).clone(),
+                    )
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let writer = ImageWriteService::with_config(
+            database.clone(),
+            ImageDownloadConfig {
+                timeout: Duration::from_secs(5),
+                max_bytes: 1024 * 1024,
+                allow_loopback_http: true,
+                direct_connection_only: true,
+            },
+        )?;
+        let url = format!("http://{addr}/shared.png");
+        let (report_a, report_b) = tokio::try_join!(
+            writer.download_item_image(&items[0], "POSTER", &url),
+            writer.download_item_image(&items[1], "POSTER", &url),
+        )?;
+        assert_eq!(
+            hits.load(Ordering::Acquire),
+            1,
+            "simultaneous downloads of the same URL should share one HTTP fetch"
+        );
+        assert_eq!(report_a.content_tag, expected_tag);
+        assert_eq!(report_b.content_tag, expected_tag);
+
+        let dims: Vec<(Option<i64>, Option<i64>)> = sqlx::query_as(
+            "SELECT width, height FROM item_images WHERE item_id IN (?, ?) ORDER BY item_id",
+        )
+        .bind(&items[0])
+        .bind(&items[1])
+        .fetch_all(database.pool())
+        .await?;
+        assert_eq!(dims, vec![(Some(16), Some(24)), (Some(16), Some(24))]);
+        server.abort();
+        Ok(())
     }
 }

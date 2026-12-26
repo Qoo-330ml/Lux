@@ -1,5 +1,139 @@
 use super::*;
 
+const EMBY_HLS_HEARTBEAT_COALESCE_WINDOW: std::time::Duration = std::time::Duration::from_secs(30);
+const EMBY_SESSION_CACHE_MAX_ENTRIES: usize = 4_096;
+
+type EmbySessionCacheKey = (String, String, String);
+
+#[derive(Clone, Copy)]
+struct CachedEmbyResumeSettings {
+    played_percent: i64,
+    resume_min_ticks: i64,
+    cached_at: std::time::Instant,
+}
+
+static EMBY_HLS_HEARTBEAT_CACHE: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<EmbySessionCacheKey, std::time::Instant>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+
+static EMBY_RESUME_SETTINGS_CACHE: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<EmbySessionCacheKey, CachedEmbyResumeSettings>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+
+fn emby_hls_heartbeat_due(
+    server_id: &str,
+    user_id: &str,
+    session_id: &str,
+    plain_progress_tick: bool,
+    now: std::time::Instant,
+) -> bool {
+    if !plain_progress_tick {
+        return true;
+    }
+    let cache = EMBY_HLS_HEARTBEAT_CACHE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let key = (
+        server_id.to_owned(),
+        user_id.to_owned(),
+        session_id.to_owned(),
+    );
+    cache.get(&key).is_none_or(|last| {
+        now.saturating_duration_since(*last) >= EMBY_HLS_HEARTBEAT_COALESCE_WINDOW
+    })
+}
+
+fn record_emby_hls_heartbeat(
+    server_id: &str,
+    user_id: &str,
+    session_id: &str,
+    now: std::time::Instant,
+) {
+    let mut cache = EMBY_HLS_HEARTBEAT_CACHE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let key = (
+        server_id.to_owned(),
+        user_id.to_owned(),
+        session_id.to_owned(),
+    );
+    if !cache.contains_key(&key) && cache.len() >= EMBY_SESSION_CACHE_MAX_ENTRIES {
+        cache.clear();
+    }
+    cache.insert(key, now);
+}
+
+fn clear_emby_hls_heartbeat(server_id: &str, user_id: &str, session_id: &str) {
+    let mut cache = EMBY_HLS_HEARTBEAT_CACHE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    cache.remove(&(
+        server_id.to_owned(),
+        user_id.to_owned(),
+        session_id.to_owned(),
+    ));
+}
+
+fn cached_emby_resume_settings(
+    server_id: &str,
+    user_id: &str,
+    play_session_id: &str,
+    now: std::time::Instant,
+) -> Option<(i64, i64)> {
+    let cache = EMBY_RESUME_SETTINGS_CACHE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let key = (
+        server_id.to_owned(),
+        user_id.to_owned(),
+        play_session_id.to_owned(),
+    );
+    cache.get(&key).and_then(|entry| {
+        (now.saturating_duration_since(entry.cached_at) < EMBY_HLS_HEARTBEAT_COALESCE_WINDOW)
+            .then_some((entry.played_percent, entry.resume_min_ticks))
+    })
+}
+
+fn store_emby_resume_settings(
+    server_id: &str,
+    user_id: &str,
+    play_session_id: &str,
+    played_percent: i64,
+    resume_min_ticks: i64,
+    now: std::time::Instant,
+) {
+    let mut cache = EMBY_RESUME_SETTINGS_CACHE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let key = (
+        server_id.to_owned(),
+        user_id.to_owned(),
+        play_session_id.to_owned(),
+    );
+    if !cache.contains_key(&key) && cache.len() >= EMBY_SESSION_CACHE_MAX_ENTRIES {
+        cache.clear();
+    }
+    cache.insert(
+        key,
+        CachedEmbyResumeSettings {
+            played_percent,
+            resume_min_ticks,
+            cached_at: now,
+        },
+    );
+}
+
+fn clear_emby_resume_settings(server_id: &str, user_id: &str, play_session_id: &str) {
+    let mut cache = EMBY_RESUME_SETTINGS_CACHE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    cache.remove(&(
+        server_id.to_owned(),
+        user_id.to_owned(),
+        play_session_id.to_owned(),
+    ));
+}
+
 #[derive(Deserialize, Default)]
 pub(in super::super) struct PlaybackEventRequest {
     #[serde(rename = "ItemId", alias = "itemId", alias = "mediaServerItemId")]
@@ -443,6 +577,7 @@ pub(in super::super) async fn handle_emby_playback_event(
     if state_name == "STOPPED"
         && let Some(session_id) = emby_transcode_session_id
     {
+        clear_emby_hls_heartbeat(&state.server_id, &user_id, session_id);
         let service = state.web_playback();
         if let Err(error) = service.stop(session_id, &user_id).await {
             tracing::warn!(
@@ -454,9 +589,30 @@ pub(in super::super) async fn handle_emby_playback_event(
             );
         }
     }
-    let played_percent = match database.user_played_percent(&user_id).await {
-        Ok(value) => value,
-        Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+    let now_instant = std::time::Instant::now();
+    let (played_percent, resume_min_ticks) = if plain_progress_tick
+        && let Some(cached) =
+            cached_emby_resume_settings(&state.server_id, &user_id, &play_session_id, now_instant)
+    {
+        cached
+    } else {
+        let settings = match database.home_resume_settings(&user_id).await {
+            Ok(value) => value,
+            Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+        };
+        if state_name == "STOPPED" {
+            clear_emby_resume_settings(&state.server_id, &user_id, &play_session_id);
+        } else {
+            store_emby_resume_settings(
+                &state.server_id,
+                &user_id,
+                &play_session_id,
+                settings.0,
+                settings.1,
+                now_instant,
+            );
+        }
+        settings
     };
     // A client playing a growing HLS playlist may report the currently
     // available playlist length here. Prefer the canonical duration: on a
@@ -538,22 +694,58 @@ pub(in super::super) async fn handle_emby_playback_event(
             {
                 return web_playback_error(&headers, error);
             }
-            // Progress and played flags only change this user's rails, so every other user's
-            // cached home stays valid.
-            state.home().invalidate_user(&user_id);
-            state.user_events.publish_home_coalesced_for(&user_id).await;
+            // Only invalidate this user's Home cache and notify Home listeners when the event can
+            // actually alter Home rails (start/pause/resume/stop, played flip, resume crossing, or
+            // item not already at the top of Continue Watching).
+            let home_changed = super::lux_web::playback_event_changes_home(
+                super::lux_web::HomeInvalidationCheck {
+                    server_id: &state.server_id,
+                    user_id: &user_id,
+                    item_id: &internal_item_id,
+                    state_name,
+                    previous_state: previous_session
+                        .as_ref()
+                        .map(|session| session.state.as_str()),
+                    previous_position_ticks: previous_session
+                        .as_ref()
+                        .map(|session| session.position_ticks),
+                    position_ticks: request.position_ticks,
+                    resume_min_ticks,
+                    is_played_changed: effects.is_played_changed,
+                    container_scope_changed: effects.container_scope.is_some(),
+                },
+            );
+            if home_changed {
+                state.home().invalidate_user(&user_id);
+                state.user_events.publish_home_coalesced_for(&user_id).await;
+            }
             if state_name != "STOPPED"
                 && let Some(session_id) = emby_transcode_session_id
+                && emby_hls_heartbeat_due(
+                    &state.server_id,
+                    &user_id,
+                    session_id,
+                    plain_progress_tick,
+                    now_instant,
+                )
             {
                 let service = state.web_playback();
-                if let Err(error) = service.heartbeat(session_id, &user_id).await {
-                    tracing::warn!(
-                        event = "emby_transcoding_session_refresh_failed",
-                        session_id = %session_id,
-                        playback_state = state_name,
-                        error = %error,
-                        "failed to refresh Emby transcoding session"
-                    );
+                match service.heartbeat(session_id, &user_id).await {
+                    Ok(_) => record_emby_hls_heartbeat(
+                        &state.server_id,
+                        &user_id,
+                        session_id,
+                        now_instant,
+                    ),
+                    Err(error) => {
+                        tracing::warn!(
+                            event = "emby_transcoding_session_refresh_failed",
+                            session_id = %session_id,
+                            playback_state = state_name,
+                            error = %error,
+                            "failed to refresh Emby transcoding session"
+                        );
+                    }
                 }
             }
             if let Some(event_type) = activity_event {
@@ -1517,18 +1709,22 @@ pub(in super::super) async fn emby_stop_session(
     }
     if let Some(transcode_session_id) =
         emby_transcode_session_id_from_play_session(&session.play_session_id)
-        && let Err(error) = state
+    {
+        clear_emby_hls_heartbeat(&state.server_id, &session.user_id, transcode_session_id);
+        if let Err(error) = state
             .web_playback()
             .stop(transcode_session_id, &session.user_id)
             .await
-    {
-        tracing::warn!(
-            session_id = %session.id,
-            error = %error,
-            "failed to stop Emby web playback session"
-        );
-        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+        {
+            tracing::warn!(
+                session_id = %session.id,
+                error = %error,
+                "failed to stop Emby web playback session"
+            );
+            return StatusCode::SERVICE_UNAVAILABLE.into_response();
+        }
     }
+    clear_emby_resume_settings(&state.server_id, &session.user_id, &session.play_session_id);
     match database
         .stop_playback_session(&session.id, current_unix_timestamp())
         .await
@@ -1953,6 +2149,66 @@ mod notification_context_tests {
             "PAUSED",
             "item-1",
             Some("src-1"),
+        ));
+    }
+
+    #[test]
+    fn emby_hls_heartbeat_throttles_plain_progress_ticks_to_thirty_second_intervals() {
+        use super::{
+            EMBY_HLS_HEARTBEAT_COALESCE_WINDOW, clear_emby_hls_heartbeat, emby_hls_heartbeat_due,
+            record_emby_hls_heartbeat,
+        };
+        use std::time::{Duration, Instant};
+
+        let server_id = format!("emby-hb-{}", uuid::Uuid::now_v7());
+        let start = Instant::now();
+        // Initial tick is always due even if flagged plain.
+        assert!(emby_hls_heartbeat_due(
+            &server_id, "u1", "sess-1", true, start
+        ));
+        record_emby_hls_heartbeat(&server_id, "u1", "sess-1", start);
+
+        // Steady plain progress ticks within 30s are throttled.
+        assert!(!emby_hls_heartbeat_due(
+            &server_id,
+            "u1",
+            "sess-1",
+            true,
+            start + Duration::from_secs(10),
+        ));
+        assert!(!emby_hls_heartbeat_due(
+            &server_id,
+            "u1",
+            "sess-1",
+            true,
+            start + Duration::from_secs(29),
+        ));
+
+        // State transition (`!plain_progress_tick`) refreshes immediately.
+        assert!(emby_hls_heartbeat_due(
+            &server_id,
+            "u1",
+            "sess-1",
+            false,
+            start + Duration::from_secs(10),
+        ));
+
+        // After 30s a plain progress tick is due again.
+        assert!(emby_hls_heartbeat_due(
+            &server_id,
+            "u1",
+            "sess-1",
+            true,
+            start + EMBY_HLS_HEARTBEAT_COALESCE_WINDOW,
+        ));
+
+        clear_emby_hls_heartbeat(&server_id, "u1", "sess-1");
+        assert!(emby_hls_heartbeat_due(
+            &server_id,
+            "u1",
+            "sess-1",
+            true,
+            start + Duration::from_secs(1),
         ));
     }
 }

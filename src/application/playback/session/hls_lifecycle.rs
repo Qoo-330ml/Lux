@@ -395,11 +395,18 @@ impl WebPlaybackSessionService {
             .ok_or(WebPlaybackSessionError::NotFound)?;
         let (progress, latest_segment_bitrate_kbps, directory_bytes) =
             if session.plan == "SERVER_HLS" {
-                (
-                    self.hls.progress(session_id).await,
-                    self.hls.latest_segment_bitrate_kbps(session_id).await,
-                    self.hls.session_bytes(session_id).await.ok().flatten(),
-                )
+                let progress = self.hls.progress(session_id).await;
+                let (directory_bytes, latest_segment_bitrate_kbps) = match self
+                    .hls
+                    .session_directory_stats(session_id)
+                    .await
+                    .ok()
+                    .flatten()
+                {
+                    Some((bytes, bitrate)) => (Some(bytes), bitrate),
+                    None => (None, None),
+                };
+                (progress, latest_segment_bitrate_kbps, directory_bytes)
             } else {
                 (None, None, None)
             };
@@ -467,11 +474,16 @@ impl WebPlaybackSessionService {
         for row in rows {
             let live = row.expires_at > now;
             let (progress, latest_segment_bitrate_kbps, directory_bytes) = if live {
-                (
-                    self.hls.progress(&row.session_id).await,
-                    self.hls.latest_segment_bitrate_kbps(&row.session_id).await,
-                    self.hls.session_bytes_cached(&row.session_id).await,
-                )
+                let progress = self.hls.progress(&row.session_id).await;
+                let (directory_bytes, latest_segment_bitrate_kbps) = match self
+                    .hls
+                    .session_directory_stats_cached(&row.session_id)
+                    .await
+                {
+                    Some((bytes, bitrate)) => (Some(bytes), bitrate),
+                    None => (None, None),
+                };
+                (progress, latest_segment_bitrate_kbps, directory_bytes)
             } else {
                 (None, None, None)
             };

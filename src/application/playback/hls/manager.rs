@@ -1,4 +1,155 @@
+use std::sync::{LazyLock, Mutex as StdMutex, atomic::AtomicI64};
+
 use super::*;
+
+const MAX_TRACKED_HLS_PROCESS_CACHE: usize = 1_024;
+
+#[derive(Clone, Debug)]
+struct SessionDirectoryStats {
+    checked_at: Instant,
+    total_bytes: u64,
+    latest_segment_bytes: Option<u64>,
+}
+
+struct ProcessTrackingState {
+    generation: u64,
+    latest_produced_segment: Arc<AtomicI64>,
+    directory_stats: Option<SessionDirectoryStats>,
+}
+
+static HLS_PROCESS_TRACKING: LazyLock<StdMutex<HashMap<PathBuf, ProcessTrackingState>>> =
+    LazyLock::new(|| StdMutex::new(HashMap::new()));
+
+fn reset_process_tracking(
+    directory: &Path,
+    generation: u64,
+    segment_start_number: i64,
+    preserve_directory_stats: bool,
+) {
+    let mut map = HLS_PROCESS_TRACKING
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let preserved_stats = preserve_directory_stats
+        .then(|| {
+            map.get(directory)
+                .and_then(|entry| entry.directory_stats.clone())
+        })
+        .flatten();
+    if !map.contains_key(directory) && map.len() >= MAX_TRACKED_HLS_PROCESS_CACHE {
+        map.clear();
+    }
+    map.insert(
+        directory.to_path_buf(),
+        ProcessTrackingState {
+            generation,
+            latest_produced_segment: Arc::new(AtomicI64::new(
+                segment_start_number.saturating_sub(1),
+            )),
+            directory_stats: preserved_stats,
+        },
+    );
+}
+
+fn remove_process_tracking(directory: &Path) {
+    HLS_PROCESS_TRACKING
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .remove(directory);
+}
+
+fn tracked_latest_segment(directory: &Path, generation: u64, segment_start_number: i64) -> i64 {
+    let floor = segment_start_number.saturating_sub(1);
+    let map = HLS_PROCESS_TRACKING
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    map.get(directory)
+        .filter(|entry| entry.generation == generation)
+        .map(|entry| entry.latest_produced_segment.load(Ordering::Acquire))
+        .unwrap_or(floor)
+        .max(floor)
+}
+
+fn record_produced_segment(directory: &Path, generation: u64, segment_number: i64) {
+    let mut map = HLS_PROCESS_TRACKING
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(entry) = map.get_mut(directory) {
+        if entry.generation == generation {
+            entry
+                .latest_produced_segment
+                .fetch_max(segment_number, Ordering::AcqRel);
+        } else {
+            entry.generation = generation;
+            entry
+                .latest_produced_segment
+                .store(segment_number, Ordering::Release);
+        }
+        return;
+    }
+    if map.len() >= MAX_TRACKED_HLS_PROCESS_CACHE {
+        map.clear();
+    }
+    map.insert(
+        directory.to_path_buf(),
+        ProcessTrackingState {
+            generation,
+            latest_produced_segment: Arc::new(AtomicI64::new(segment_number)),
+            directory_stats: None,
+        },
+    );
+}
+
+fn cached_directory_stats(directory: &Path, now: Instant) -> Option<SessionDirectoryStats> {
+    let map = HLS_PROCESS_TRACKING
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    map.get(directory).and_then(|entry| {
+        entry
+            .directory_stats
+            .as_ref()
+            .filter(|stats| {
+                now.saturating_duration_since(stats.checked_at) < SESSION_QUOTA_CACHE_TTL
+            })
+            .cloned()
+    })
+}
+
+fn store_directory_stats(
+    directory: &Path,
+    generation: u64,
+    segment_start_number: i64,
+    stats: SessionDirectoryStats,
+) {
+    let mut map = HLS_PROCESS_TRACKING
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(entry) = map.get_mut(directory) {
+        entry.directory_stats = Some(stats);
+        return;
+    }
+    if map.len() >= MAX_TRACKED_HLS_PROCESS_CACHE {
+        map.clear();
+    }
+    map.insert(
+        directory.to_path_buf(),
+        ProcessTrackingState {
+            generation,
+            latest_produced_segment: Arc::new(AtomicI64::new(
+                segment_start_number.saturating_sub(1),
+            )),
+            directory_stats: Some(stats),
+        },
+    );
+}
+
+fn clear_directory_stats(directory: &Path) {
+    let mut map = HLS_PROCESS_TRACKING
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(entry) = map.get_mut(directory) {
+        entry.directory_stats = None;
+    }
+}
 
 impl HlsManager {
     pub(crate) fn new(config_dir: PathBuf) -> Self {
@@ -363,7 +514,7 @@ impl HlsManager {
             None
         };
         let process = Arc::new(HlsProcess {
-            directory,
+            directory: directory.clone(),
             initial_manifest: manifest.clone(),
             runtime_ticks: runtime_ticks.filter(|ticks| *ticks > 0),
             specification,
@@ -393,6 +544,7 @@ impl HlsManager {
         if let Some(previous) = previous {
             stop_hls_process(previous).await;
         }
+        reset_process_tracking(&directory, generation, segment_start_number, false);
         Ok(())
     }
 
@@ -871,6 +1023,15 @@ impl HlsManager {
                 .await
                 .is_ok_and(|metadata| metadata.is_file())
             {
+                if let Some(segment_number) = segment_number
+                    && let Some(schedule) = schedule.as_ref()
+                {
+                    record_produced_segment(
+                        &process.directory,
+                        schedule.generation,
+                        segment_number,
+                    );
+                }
                 return Ok(path);
             }
             let current_process = self
@@ -912,6 +1073,15 @@ impl HlsManager {
                     .await
                     .is_ok_and(|metadata| metadata.is_file())
                 {
+                    if let Some(segment_number) = segment_number
+                        && let Some(schedule) = schedule.as_ref()
+                    {
+                        record_produced_segment(
+                            &process.directory,
+                            schedule.generation,
+                            segment_number,
+                        );
+                    }
                     return Ok(path);
                 }
                 if let Some(segment_number) = generation_segment
@@ -949,6 +1119,125 @@ impl HlsManager {
         }
     }
 
+    async fn try_fast_segment_schedule(
+        &self,
+        session_id: &str,
+        process: &Arc<HlsProcess>,
+        requested_segment: i64,
+        requested_path: &Path,
+        is_init_asset: bool,
+    ) -> Result<Option<SegmentSchedule>, HlsError> {
+        let is_current_process = self
+            .processes
+            .read()
+            .await
+            .get(session_id)
+            .is_some_and(|current| Arc::ptr_eq(current, process));
+        if !is_current_process {
+            return Err(HlsError::NotFound);
+        }
+        let (generation, segment_start_number, bound_generation) = {
+            let mut state = process.state.lock().await;
+            if state.stopping || state.stopped {
+                return Err(HlsError::NotFound);
+            }
+            if !state.started || process.restarting.load(Ordering::Acquire) {
+                return Ok(None);
+            }
+            let finished = match state.child.as_mut() {
+                Some(child) => child.try_wait().map_err(HlsError::Io)?.is_some(),
+                None => true,
+            };
+            let bound_generation = if process.specification.emby_vod {
+                state
+                    .emby_segment_generations
+                    .get(&requested_segment)
+                    .copied()
+            } else {
+                None
+            };
+            if let Some(bound_gen) = bound_generation
+                && bound_gen == state.generation
+                && !finished
+            {
+                return Ok(Some(SegmentSchedule {
+                    generation: bound_gen,
+                    restarted: false,
+                }));
+            }
+            let watermark = tracked_latest_segment(
+                &process.directory,
+                state.generation,
+                state.segment_start_number,
+            );
+            if !finished
+                && requested_segment >= state.segment_start_number
+                && requested_segment.saturating_sub(watermark) <= HLS_SEGMENT_RESTART_GAP
+            {
+                let generation = state.generation;
+                if process.specification.emby_vod {
+                    remember_segment_generation(&mut state, requested_segment, generation);
+                }
+                return Ok(Some(SegmentSchedule {
+                    generation,
+                    restarted: false,
+                }));
+            }
+            (
+                state.generation,
+                state.segment_start_number,
+                bound_generation,
+            )
+        };
+        if let Some(bound_gen) = bound_generation
+            && bound_gen != generation
+        {
+            let bound_path =
+                emby_generation_asset_path(process, bound_gen, requested_segment, is_init_asset);
+            if fs::metadata(bound_path)
+                .await
+                .is_ok_and(|metadata| metadata.is_file())
+            {
+                return Ok(Some(SegmentSchedule {
+                    generation: bound_gen,
+                    restarted: false,
+                }));
+            }
+            return Err(HlsError::Superseded);
+        }
+        if requested_segment >= segment_start_number {
+            let segment_path = if process.specification.emby_vod {
+                emby_generation_asset_path(process, generation, requested_segment, false)
+            } else {
+                requested_path.to_path_buf()
+            };
+            let materialized = fs::metadata(&segment_path)
+                .await
+                .is_ok_and(|metadata| metadata.is_file())
+                && (!is_init_asset
+                    || fs::metadata(requested_path)
+                        .await
+                        .is_ok_and(|metadata| metadata.is_file()));
+            if materialized {
+                record_produced_segment(&process.directory, generation, requested_segment);
+                let mut state = process.state.lock().await;
+                if state.stopping || state.stopped {
+                    return Err(HlsError::NotFound);
+                }
+                if state.generation == generation && !process.restarting.load(Ordering::Acquire) {
+                    if process.specification.emby_vod {
+                        remember_segment_generation(&mut state, requested_segment, generation);
+                    }
+                    return Ok(Some(SegmentSchedule {
+                        generation,
+                        restarted: false,
+                    }));
+                }
+            }
+        }
+        Ok(None)
+    }
+
     async fn restart_for_segment(
         &self,
         session_id: &str,
@@ -956,6 +1245,28 @@ impl HlsManager {
         requested_segment: i64,
         requested_path: &Path,
     ) -> Result<SegmentSchedule, HlsError> {
+        let is_init_asset = process.specification.emby_vod
+            && process
+                .specification
+                .segment_container
+                .uses_initialization_segment()
+            && requested_path
+                .file_name()
+                .and_then(|value| value.to_str())
+                .is_some_and(|value| value.ends_with("_init.mp4") || value == "init.mp4");
+        if !process.restarting.load(Ordering::Acquire)
+            && let Some(schedule) = self
+                .try_fast_segment_schedule(
+                    session_id,
+                    process,
+                    requested_segment,
+                    requested_path,
+                    is_init_asset,
+                )
+                .await?
+        {
+            return Ok(schedule);
+        }
         let _restart = process.restart.lock().await;
         let is_current_process = self
             .processes
@@ -997,50 +1308,94 @@ impl HlsManager {
             }
         };
 
-        let latest_segment = latest_manifest_segment_number(&snapshot.manifest).await?;
-        let current_segment =
-            latest_segment.unwrap_or_else(|| snapshot.segment_start_number.saturating_sub(1));
-        if process.specification.emby_vod {
-            let is_init_asset = process
-                .specification
-                .segment_container
-                .uses_initialization_segment()
-                && requested_path
-                    .file_name()
-                    .and_then(|value| value.to_str())
-                    .is_some_and(|value| value.ends_with("_init.mp4") || value == "init.mp4");
-            if let Some(bound_generation) = snapshot.bound_generation {
-                if bound_generation == snapshot.generation && !snapshot.finished {
+        if process.specification.emby_vod
+            && let Some(bound_generation) = snapshot.bound_generation
+        {
+            if bound_generation == snapshot.generation && !snapshot.finished {
+                return Ok(SegmentSchedule {
+                    generation: bound_generation,
+                    restarted: false,
+                });
+            }
+            if bound_generation != snapshot.generation {
+                let bound_path = emby_generation_asset_path(
+                    process,
+                    bound_generation,
+                    requested_segment,
+                    is_init_asset,
+                );
+                if fs::metadata(bound_path)
+                    .await
+                    .is_ok_and(|metadata| metadata.is_file())
+                {
                     return Ok(SegmentSchedule {
                         generation: bound_generation,
                         restarted: false,
                     });
                 }
-                if bound_generation != snapshot.generation {
-                    let bound_path = emby_generation_asset_path(
-                        process,
-                        bound_generation,
-                        requested_segment,
-                        is_init_asset,
-                    );
-                    if fs::metadata(bound_path)
+                return Err(HlsError::Superseded);
+            }
+            let mut state = process.state.lock().await;
+            if state.stopping || state.stopped {
+                return Err(HlsError::NotFound);
+            }
+            state.emby_segment_generations.remove(&requested_segment);
+        }
+
+        // Check whether the requested media segment is already materialized on disk before
+        // reading & parsing the growing `.m3u8` file.
+        if !snapshot.initial_start && requested_segment >= snapshot.segment_start_number {
+            let segment_path = if process.specification.emby_vod {
+                emby_generation_asset_path(process, snapshot.generation, requested_segment, false)
+            } else {
+                requested_path.to_path_buf()
+            };
+            let materialized = fs::metadata(&segment_path)
+                .await
+                .is_ok_and(|metadata| metadata.is_file())
+                && (!is_init_asset
+                    || fs::metadata(requested_path)
                         .await
-                        .is_ok_and(|metadata| metadata.is_file())
-                    {
-                        return Ok(SegmentSchedule {
-                            generation: bound_generation,
-                            restarted: false,
-                        });
+                        .is_ok_and(|metadata| metadata.is_file()));
+            if materialized {
+                record_produced_segment(&process.directory, snapshot.generation, requested_segment);
+                if process.specification.emby_vod {
+                    let mut state = process.state.lock().await;
+                    if state.stopping || state.stopped {
+                        return Err(HlsError::NotFound);
                     }
-                    return Err(HlsError::Superseded);
+                    remember_segment_generation(&mut state, requested_segment, snapshot.generation);
                 }
-                let mut state = process.state.lock().await;
-                if state.stopping || state.stopped {
-                    return Err(HlsError::NotFound);
-                }
-                state.emby_segment_generations.remove(&requested_segment);
+                return Ok(SegmentSchedule {
+                    generation: snapshot.generation,
+                    restarted: false,
+                });
             }
         }
+
+        let watermark = tracked_latest_segment(
+            &process.directory,
+            snapshot.generation,
+            snapshot.segment_start_number,
+        );
+        // Only parse the growing `.m3u8` manifest on true forward-seek / cache-miss candidates
+        // (or finished init probes) where the atomic watermark does not already cover the request.
+        let needs_manifest_parse = !snapshot.initial_start
+            && requested_segment >= snapshot.segment_start_number
+            && ((!snapshot.finished
+                && requested_segment.saturating_sub(watermark) > HLS_SEGMENT_RESTART_GAP)
+                || (snapshot.finished && is_init_asset));
+        let current_segment = if needs_manifest_parse {
+            match latest_manifest_segment_number(&snapshot.manifest).await? {
+                Some(latest) => {
+                    record_produced_segment(&process.directory, snapshot.generation, latest);
+                    latest.max(watermark)
+                }
+                None => watermark,
+            }
+        } else {
+            watermark
+        };
         let request_is_near_current_generation = requested_segment >= snapshot.segment_start_number
             && requested_segment.saturating_sub(current_segment) <= HLS_SEGMENT_RESTART_GAP;
         if request_is_near_current_generation
@@ -1199,6 +1554,7 @@ impl HlsManager {
                 if process.specification.emby_vod {
                     remember_segment_generation(&mut state, requested_segment, generation);
                 }
+                reset_process_tracking(&process.directory, generation, requested_segment, true);
                 process.restarting.store(false, Ordering::Release);
                 false
             }
@@ -1220,11 +1576,10 @@ impl HlsManager {
             return Err(HlsError::Limit);
         }
         let limit = runtime.session_quota_bytes;
-        let total_bytes = session_directory_bytes(&process.directory, limit).await?;
-        let mut quota = process.quota.lock().await;
-        quota.total_bytes = total_bytes;
-        quota.checked_at = Some(Instant::now());
-        if total_bytes > limit {
+        let stats = self
+            .measure_and_cache_directory_stats(process, Some(limit))
+            .await?;
+        if stats.total_bytes > limit {
             return Err(HlsError::Limit);
         }
         Ok(())
@@ -1304,15 +1659,67 @@ impl HlsManager {
     /// Total bytes written by one session, measured fresh for the statistics response.
     ///
     /// Admission reuses the quota cache, but a one-second panel poll must not report the zero
-    /// bytes that were measured before FFmpeg wrote its first segment.
+    /// bytes that were measured before FFmpeg wrote its first segment. The single-pass scan also
+    /// refreshes the cached latest-segment stats so status polls do not walk the directory twice.
     pub(crate) async fn session_bytes(&self, session_id: &str) -> Result<Option<u64>, HlsError> {
         let Some(process) = self.processes.read().await.get(session_id).cloned() else {
             return Ok(None);
         };
         let limit = self.runtime_snapshot().session_quota_bytes;
-        session_directory_bytes(&process.directory, limit)
+        let stats = self
+            .measure_and_cache_directory_stats(&process, Some(limit))
+            .await?;
+        Ok(Some(stats.total_bytes))
+    }
+
+    /// Fresh single-pass snapshot of `(directory_bytes, latest_segment_bitrate_kbps)` for one
+    /// session.
+    ///
+    /// Both values come from the exact same directory walk so status polls never scan the HLS
+    /// temp directory twice and never mix a fresh byte count with a stale pre-segment bitrate.
+    pub(crate) async fn session_directory_stats(
+        &self,
+        session_id: &str,
+    ) -> Result<Option<(u64, Option<f64>)>, HlsError> {
+        let Some(process) = self.processes.read().await.get(session_id).cloned() else {
+            return Ok(None);
+        };
+        let stats = self
+            .measure_and_cache_directory_stats(&process, None)
+            .await?;
+        Ok(Some((
+            stats.total_bytes,
+            segment_bitrate_kbps(stats.latest_segment_bytes),
+        )))
+    }
+
+    /// Cached single-pass snapshot of `(directory_bytes, latest_segment_bitrate_kbps)` shared
+    /// with quota admission.
+    ///
+    /// Reuses the [`SESSION_QUOTA_CACHE_TTL`] entry once at least one segment has been observed;
+    /// while the session is still waiting for its first segment, refreshes so a pre-segment poll
+    /// never creates a 5-second blind spot for `latestSegmentBitrateKbps`.
+    pub(crate) async fn session_directory_stats_cached(
+        &self,
+        session_id: &str,
+    ) -> Option<(u64, Option<f64>)> {
+        let process = self.processes.read().await.get(session_id).cloned()?;
+        if let Some(stats) = cached_directory_stats(&process.directory, Instant::now())
+            && stats.latest_segment_bytes.is_some()
+        {
+            return Some((
+                stats.total_bytes,
+                segment_bitrate_kbps(stats.latest_segment_bytes),
+            ));
+        }
+        let stats = self
+            .measure_and_cache_directory_stats(&process, None)
             .await
-            .map(Some)
+            .ok()?;
+        Some((
+            stats.total_bytes,
+            segment_bitrate_kbps(stats.latest_segment_bytes),
+        ))
     }
 
     /// Total bytes written by one session, from the quota cache shared with admission.
@@ -1320,6 +1727,7 @@ impl HlsManager {
     /// The cache is refreshed at most every [`SESSION_QUOTA_CACHE_TTL`], so the admin panel's two
     /// second poll does not walk the session directory on every tick; its `directoryBytes` may lag
     /// by up to that interval.
+    #[cfg(test)]
     pub(crate) async fn session_bytes_cached(&self, session_id: &str) -> Option<u64> {
         let process = self.processes.read().await.get(session_id).cloned()?;
         self.cached_session_bytes(&process).await.ok()
@@ -1333,19 +1741,43 @@ impl HlsManager {
                 return Ok(quota.total_bytes);
             }
         }
-        match session_directory_bytes(&process.directory, limit).await {
-            Ok(total) => {
-                let mut quota = process.quota.lock().await;
-                quota.total_bytes = total;
-                quota.checked_at = Some(Instant::now());
-                Ok(total)
-            }
+        match self
+            .measure_and_cache_directory_stats(process, Some(limit))
+            .await
+        {
+            Ok(stats) => Ok(stats.total_bytes),
             Err(error) => {
                 let mut quota = process.quota.lock().await;
                 quota.checked_at = None;
+                clear_directory_stats(&process.directory);
                 Err(error)
             }
         }
+    }
+
+    async fn measure_and_cache_directory_stats(
+        &self,
+        process: &HlsProcess,
+        stop_above_limit: Option<u64>,
+    ) -> Result<SessionDirectoryStats, HlsError> {
+        let extension = process.specification.segment_container.segment_extension();
+        let stats = scan_session_directory(&process.directory, extension, stop_above_limit).await?;
+        {
+            let mut quota = process.quota.lock().await;
+            quota.total_bytes = stats.total_bytes;
+            quota.checked_at = Some(stats.checked_at);
+        }
+        // Only cache the latest-segment bitrate when the walk scanned every file instead of
+        // stopping early after exceeding the byte limit.
+        let truncated = stop_above_limit.is_some_and(|limit| stats.total_bytes > limit);
+        if !truncated {
+            let (generation, start_number) = {
+                let state = process.state.lock().await;
+                (state.generation, state.segment_start_number)
+            };
+            store_directory_stats(&process.directory, generation, start_number, stats.clone());
+        }
+        Ok(stats)
     }
 
     /// The output height cap the running session was started with; `0` means no scaling.
@@ -1362,46 +1794,13 @@ impl HlsManager {
     ///
     /// The HLS muxer reports `bitrate=N/A` through `-progress`, so the encoded bitrate has to be
     /// derived from the segment itself: every segment covers [`HLS_SEGMENT_DURATION_TICKS`].
+    /// Reuses the single-pass directory stats shared with the quota tracker so status polls do
+    /// not walk and `stat` the HLS temp directory twice.
+    #[cfg(test)]
     pub(crate) async fn latest_segment_bitrate_kbps(&self, session_id: &str) -> Option<f64> {
-        let (directory, extension) = {
-            let processes = self.processes.read().await;
-            let process = processes.get(session_id)?;
-            (
-                process.directory.clone(),
-                process.specification.segment_container.segment_extension(),
-            )
-        };
-        let suffix = format!(".{extension}");
-        let bytes = tokio::task::spawn_blocking(move || -> Option<u64> {
-            let mut newest: Option<(i64, u64)> = None;
-            let entries = std::fs::read_dir(&directory).ok()?;
-            for entry in entries.flatten() {
-                let name = entry.file_name();
-                let Some(name) = name.to_str() else {
-                    continue;
-                };
-                if !name.ends_with(&suffix) {
-                    continue;
-                }
-                let Ok(Some(number)) = asset_segment_number(name) else {
-                    continue;
-                };
-                let Ok(metadata) = entry.metadata() else {
-                    continue;
-                };
-                if !metadata.is_file() || metadata.len() == 0 {
-                    continue;
-                }
-                if newest.is_none_or(|(newest_number, _)| number >= newest_number) {
-                    newest = Some((number, metadata.len()));
-                }
-            }
-            newest.map(|(_, bytes)| bytes)
-        })
-        .await
-        .ok()??;
-        let seconds = HLS_SEGMENT_DURATION_TICKS as f64 / 10_000_000.0;
-        (bytes > 0).then(|| bytes as f64 * 8.0 / seconds / 1_000.0)
+        self.session_directory_stats_cached(session_id)
+            .await
+            .and_then(|(_, bitrate)| bitrate)
     }
 
     /// Resolves the per-session directory without ever escaping the HLS root.
@@ -1512,22 +1911,20 @@ impl HlsManager {
             };
             let bytes = match cached {
                 Some(bytes) => bytes,
-                None => {
-                    let bytes = match session_directory_bytes(&process.directory, limit).await {
-                        Ok(bytes) => bytes,
-                        // A registered process whose directory is already gone holds no space.
-                        Err(HlsError::Io(error))
-                            if error.kind() == std::io::ErrorKind::NotFound =>
-                        {
-                            0
-                        }
-                        Err(error) => return Err(error),
-                    };
-                    let mut quota = process.quota.lock().await;
-                    quota.total_bytes = bytes;
-                    quota.checked_at = Some(Instant::now());
-                    bytes
-                }
+                None => match self
+                    .measure_and_cache_directory_stats(&process, Some(limit))
+                    .await
+                {
+                    Ok(stats) => stats.total_bytes,
+                    // A registered process whose directory is already gone holds no space.
+                    Err(HlsError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
+                        let mut quota = process.quota.lock().await;
+                        quota.total_bytes = 0;
+                        quota.checked_at = Some(Instant::now());
+                        0
+                    }
+                    Err(error) => return Err(error),
+                },
             };
             total_bytes = total_bytes.saturating_add(bytes);
             if total_bytes >= limit {
@@ -1617,30 +2014,59 @@ pub(super) async fn stop_hls_process(process: Arc<HlsProcess>) {
     stop_child(&mut child).await;
     // Release the concurrency slot only once the FFmpeg child has actually terminated.
     drop(permit);
+    remove_process_tracking(&process.directory);
     let _ = fs::remove_dir_all(&process.directory).await;
 }
 
-pub(super) async fn session_directory_bytes(directory: &Path, limit: u64) -> Result<u64, HlsError> {
+fn segment_bitrate_kbps(bytes: Option<u64>) -> Option<f64> {
+    let bytes = bytes?;
+    let seconds = HLS_SEGMENT_DURATION_TICKS as f64 / 10_000_000.0;
+    (bytes > 0).then(|| bytes as f64 * 8.0 / seconds / 1_000.0)
+}
+
+/// Walks a session directory in a single blocking pass, collecting total bytes and the newest
+/// non-empty segment size together so quota admission and status polls never walk the directory
+/// twice.
+async fn scan_session_directory(
+    directory: &Path,
+    extension: &'static str,
+    stop_above_limit: Option<u64>,
+) -> Result<SessionDirectoryStats, HlsError> {
     let directory = directory.to_owned();
-    // One blocking hop for the whole walk: per-entry `tokio::fs` calls would schedule a
-    // separate blocking task for every segment file on every quota check.
-    let total = tokio::task::spawn_blocking(move || -> std::io::Result<u64> {
-        let mut total = 0_u64;
-        for entry in std::fs::read_dir(&directory)? {
-            let entry = entry?;
-            if entry.file_type()?.is_file() {
-                total = total.saturating_add(entry.metadata()?.len());
-                if total > limit {
+    let suffix = format!(".{extension}");
+    let (total_bytes, latest_segment_bytes) =
+        tokio::task::spawn_blocking(move || -> std::io::Result<(u64, Option<u64>)> {
+            let mut total = 0_u64;
+            let mut newest: Option<(i64, u64)> = None;
+            for entry in std::fs::read_dir(&directory)? {
+                let entry = entry?;
+                if !entry.file_type()?.is_file() {
+                    continue;
+                }
+                let len = entry.metadata()?.len();
+                total = total.saturating_add(len);
+                if len > 0
+                    && let Some(name) = entry.file_name().to_str()
+                    && name.ends_with(&suffix)
+                    && let Ok(Some(number)) = asset_segment_number(name)
+                    && newest.is_none_or(|(newest_number, _)| number >= newest_number)
+                {
+                    newest = Some((number, len));
+                }
+                if stop_above_limit.is_some_and(|limit| total > limit) {
                     break;
                 }
             }
-        }
-        Ok(total)
+            Ok((total, newest.map(|(_, bytes)| bytes)))
+        })
+        .await
+        .map_err(|error| HlsError::Io(std::io::Error::other(error)))?
+        .map_err(HlsError::Io)?;
+    Ok(SessionDirectoryStats {
+        checked_at: Instant::now(),
+        total_bytes,
+        latest_segment_bytes,
     })
-    .await
-    .map_err(|error| HlsError::Io(std::io::Error::other(error)))?
-    .map_err(HlsError::Io)?;
-    Ok(total)
 }
 
 pub(super) async fn wait_for_previous_init_file(
@@ -1719,4 +2145,225 @@ pub(super) async fn emby_asset_path(process: &HlsProcess, asset: &str) -> PathBu
     }
     let state = process.state.lock().await;
     emby_asset_path_for_generation(process, asset, state.generation)
+}
+
+#[cfg(test)]
+mod manager_optimization_tests {
+    use super::*;
+
+    fn test_emby_process(directory: PathBuf) -> Arc<HlsProcess> {
+        Arc::new(HlsProcess {
+            directory: directory.clone(),
+            initial_manifest: directory.join("generation_000000.m3u8"),
+            runtime_ticks: Some(600 * 10_000_000),
+            specification: HlsProcessSpecification {
+                input: PathBuf::from("/media/movie.mkv"),
+                tier: ServerTier::Remux,
+                video_bitrate: None,
+                audio_stream_index: None,
+                emby_vod: true,
+                segment_container: HlsSegmentContainer::FragmentedMp4,
+                encoding: FfmpegEncodingOptions::default(),
+            },
+            state: Mutex::new(HlsProcessState {
+                child: None,
+                generation: 0,
+                emby_segment_generations: HashMap::new(),
+                init: directory.join("generation_000000_init.mp4"),
+                manifest: directory.join("generation_000000.m3u8"),
+                permit: None,
+                segment_start_number: 0,
+                started: true,
+                stopping: false,
+                stopped: false,
+            }),
+            restart: Mutex::new(()),
+            quota: Mutex::new(SessionQuotaCache::default()),
+            progress: Arc::new(Mutex::new(HlsProgressSnapshot::default())),
+            state_notify: Arc::new(Notify::new()),
+            restarting: Arc::new(AtomicBool::new(false)),
+        })
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn restart_for_segment_fast_path_skips_manifest_parse_using_watermark_and_materialized_file()
+     {
+        let temp_dir = tempfile::tempdir().expect("temp dir");
+        let config_dir = temp_dir.path().join("config");
+        let manager = HlsManager::new_for_tests(config_dir.clone(), "/usr/bin/false".to_owned());
+        let session_dir = config_dir.join("web-playback/watermark-fast-path");
+        std::fs::create_dir_all(&session_dir).expect("session dir");
+        // Make the `.m3u8` path a directory so any attempt to read/parse it would fail with Io.
+        std::fs::create_dir_all(session_dir.join("generation_000000.m3u8"))
+            .expect("manifest directory sentinel");
+        let child = Command::new("/bin/sleep")
+            .arg("60")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .expect("spawn sleeper");
+        let process = test_emby_process(session_dir.clone());
+        process.state.lock().await.child = Some(child);
+        reset_process_tracking(&session_dir, 0, 0, false);
+        manager
+            .processes
+            .write()
+            .await
+            .insert("watermark-fast-path".to_owned(), Arc::clone(&process));
+
+        // Within HLS_SEGMENT_RESTART_GAP of initial watermark (-1) -> fast path skips `.m3u8`.
+        let seg_3_path = session_dir.join("generation_000000_segment_000003.m4s");
+        let schedule = manager
+            .restart_for_segment("watermark-fast-path", &process, 3, &seg_3_path)
+            .await
+            .expect("within watermark gap must not read manifest");
+        assert_eq!(schedule.generation, 0);
+        assert!(!schedule.restarted);
+
+        // Materialized segment beyond the watermark advances the watermark without reading `.m3u8`.
+        let seg_20_path = session_dir.join("generation_000000_segment_000020.m4s");
+        std::fs::write(&seg_20_path, b"segment-20").expect("write segment 20");
+        let schedule = manager
+            .restart_for_segment("watermark-fast-path", &process, 20, &seg_20_path)
+            .await
+            .expect("materialized segment must bypass manifest parse");
+        assert_eq!(schedule.generation, 0);
+        assert!(!schedule.restarted);
+        assert_eq!(tracked_latest_segment(&session_dir, 0, 0), 20);
+
+        // Subsequent segment 25 is now within gap of the advanced watermark (20) -> zero disk I/O.
+        let seg_25_path = session_dir.join("generation_000000_segment_000025.m4s");
+        let schedule = manager
+            .restart_for_segment("watermark-fast-path", &process, 25, &seg_25_path)
+            .await
+            .expect("advanced watermark must cover nearby segment without manifest parse");
+        assert_eq!(schedule.generation, 0);
+        assert!(!schedule.restarted);
+
+        // True forward seek beyond watermark (segment 100, not on disk) MUST fall back to `.m3u8`
+        // (hitting our directory sentinel and returning Io error rather than silently succeeding).
+        let init_path = session_dir.join("generation_000000_init.mp4");
+        std::fs::write(&init_path, b"init-0").expect("write init");
+        let seek_result = manager
+            .restart_for_segment("watermark-fast-path", &process, 100, &init_path)
+            .await;
+        assert!(
+            matches!(seek_result, Err(HlsError::Io(_))),
+            "init_000100.mp4 beyond watermark must not mistake generation_000000_init.mp4 for segment 100"
+        );
+
+        manager.stop("watermark-fast-path").await.expect("stop");
+        assert!(cached_directory_stats(&session_dir, Instant::now()).is_none());
+    }
+
+    #[tokio::test]
+    async fn single_pass_directory_stats_shares_quota_and_bitrate_cache() {
+        let temp_dir = tempfile::tempdir().expect("temp dir");
+        let config_dir = temp_dir.path().join("config");
+        let manager = HlsManager::new_for_tests(config_dir.clone(), "/usr/bin/false".to_owned());
+        let session_dir = config_dir.join("web-playback/shared-stats");
+        std::fs::create_dir_all(&session_dir).expect("session dir");
+        std::fs::write(
+            session_dir.join("generation_000000_segment_000000.m4s"),
+            vec![1_u8; 2_000],
+        )
+        .expect("segment 0");
+        std::fs::write(
+            session_dir.join("generation_000000_segment_000001.m4s"),
+            vec![2_u8; 4_000],
+        )
+        .expect("segment 1");
+        let process = test_emby_process(session_dir.clone());
+        manager
+            .processes
+            .write()
+            .await
+            .insert("shared-stats".to_owned(), Arc::clone(&process));
+
+        // Measuring latest_segment_bitrate_kbps populates BOTH directory stats and process.quota.
+        let bitrate = manager
+            .latest_segment_bitrate_kbps("shared-stats")
+            .await
+            .expect("bitrate");
+        assert!((bitrate - 8.0).abs() < 1e-6, "4000 bytes / 4s = 8 kbps");
+
+        // Writing a new file inside the 5s TTL must NOT be seen by session_bytes_cached because
+        // process.quota was already populated by the single pass above.
+        std::fs::write(
+            session_dir.join("generation_000000_segment_000002.m4s"),
+            vec![3_u8; 8_000],
+        )
+        .expect("segment 2");
+        assert_eq!(
+            manager.session_bytes_cached("shared-stats").await,
+            Some(6_000)
+        );
+
+        // Fresh session_bytes() measures all 14_000 bytes AND updates latest_segment_bitrate_kbps
+        // in the same single pass so the next bitrate read sees 16 kbps without a second walk.
+        assert_eq!(
+            manager
+                .session_bytes("shared-stats")
+                .await
+                .expect("fresh bytes"),
+            Some(14_000)
+        );
+        let refreshed_bitrate = manager
+            .latest_segment_bitrate_kbps("shared-stats")
+            .await
+            .expect("refreshed bitrate");
+        assert!(
+            (refreshed_bitrate - 16.0).abs() < 1e-6,
+            "8000 bytes / 4s = 16 kbps"
+        );
+
+        manager.stop("shared-stats").await.expect("stop");
+    }
+
+    #[tokio::test]
+    async fn single_pass_directory_stats_does_not_cache_missing_first_segment_blind_spot() {
+        let temp_dir = tempfile::tempdir().expect("temp dir");
+        let config_dir = temp_dir.path().join("config");
+        let manager = HlsManager::new_for_tests(config_dir.clone(), "/usr/bin/false".to_owned());
+        let session_dir = config_dir.join("web-playback/pre-first-segment");
+        std::fs::create_dir_all(&session_dir).expect("session dir");
+        let process = test_emby_process(session_dir.clone());
+        manager
+            .processes
+            .write()
+            .await
+            .insert("pre-first-segment".to_owned(), Arc::clone(&process));
+
+        // Polling before FFmpeg writes its first segment sees 0 bytes and no bitrate.
+        let initial = manager
+            .session_directory_stats("pre-first-segment")
+            .await
+            .expect("initial scan")
+            .expect("active session");
+        assert_eq!(initial, (0, None));
+
+        // As soon as the first segment lands inside the 5s TTL, both cached and fresh single-pass
+        // readers must observe it immediately rather than returning a cached `None`.
+        std::fs::write(session_dir.join("segment_000000.m4s"), vec![7_u8; 2_000])
+            .expect("first segment");
+        let (cached_bytes, cached_bitrate) = manager
+            .session_directory_stats_cached("pre-first-segment")
+            .await
+            .expect("cached stats");
+        assert_eq!(cached_bytes, 2_000);
+        assert!((cached_bitrate.expect("first segment bitrate") - 4.0).abs() < 1e-6);
+
+        let (fresh_bytes, fresh_bitrate) = manager
+            .session_directory_stats("pre-first-segment")
+            .await
+            .expect("fresh scan")
+            .expect("active session");
+        assert_eq!(fresh_bytes, 2_000);
+        assert!((fresh_bitrate.expect("fresh segment bitrate") - 4.0).abs() < 1e-6);
+
+        manager.stop("pre-first-segment").await.expect("stop");
+    }
 }

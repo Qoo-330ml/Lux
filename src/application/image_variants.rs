@@ -5,7 +5,7 @@
 //! target width. Every failure path falls back to the original image.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     io::Cursor,
     path::{Path, PathBuf},
     sync::{
@@ -16,8 +16,8 @@ use std::{
 };
 
 use image::{
-    DynamicImage, ExtendedColorType, ImageDecoder, ImageReader, codecs::jpeg::JpegEncoder,
-    imageops::FilterType, metadata::Orientation,
+    DynamicImage, ExtendedColorType, ImageDecoder, ImageReader, RgbImage,
+    codecs::jpeg::JpegEncoder, imageops::FilterType, metadata::Orientation,
 };
 use tokio::{
     sync::{Notify, Semaphore, oneshot},
@@ -39,6 +39,10 @@ const IMAGE_VARIANT_MAX_SOURCE_BYTES: u64 = 30 * 1024 * 1024;
 const IMAGE_VARIANT_MAX_PIXELS: u64 = 40_000_000;
 const MAX_FAILURE_ENTRIES: usize = 4096;
 const CACHE_VERSION_DIRECTORY: &str = "v1";
+const LRU_HIT_COALESCE_INTERVAL: Duration = Duration::from_secs(30);
+const LRU_HIT_COALESCE_MIN_ENTRIES: usize = 16;
+const MAX_PENDING_EVICTION_PATHS: usize = 4_096;
+const EVICTION_BATCH_SIZE: usize = 64;
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 struct VariantKey {
@@ -57,6 +61,7 @@ impl VariantKey {
 struct LruEntry {
     bytes: u64,
     last_hit: u64,
+    last_touched: Instant,
 }
 
 #[derive(Default)]
@@ -70,31 +75,45 @@ struct LruIndex {
 
 impl LruIndex {
     fn record_hit(&mut self, key: &VariantKey, bytes: u64) {
-        self.clock = self.clock.wrapping_add(1);
-        match self.entries.get_mut(key) {
-            Some(entry) => {
-                self.order.remove(&entry.last_hit);
-                self.total_bytes = self
-                    .total_bytes
-                    .saturating_sub(entry.bytes)
-                    .saturating_add(bytes);
-                entry.bytes = bytes;
-                entry.last_hit = self.clock;
-                self.order.insert(self.clock, key.clone());
+        self.record_hit_at(key, bytes, Instant::now());
+    }
+
+    fn record_hit_at(&mut self, key: &VariantKey, bytes: u64, now: Instant) {
+        let entry_count = self.entries.len();
+        if let Some(entry) = self.entries.get_mut(key) {
+            let bytes_changed = entry.bytes != bytes;
+            let already_newest = entry.last_hit == self.clock;
+            let recently_warm = entry_count >= LRU_HIT_COALESCE_MIN_ENTRIES
+                && now.saturating_duration_since(entry.last_touched) < LRU_HIT_COALESCE_INTERVAL
+                && self.clock.saturating_sub(entry.last_hit)
+                    < u64::try_from(entry_count / 4).unwrap_or(u64::MAX);
+            if !bytes_changed && (already_newest || recently_warm) {
+                return;
             }
-            None => {
-                self.entries.insert(
-                    key.clone(),
-                    LruEntry {
-                        bytes,
-                        last_hit: self.clock,
-                    },
-                );
-                self.order.insert(self.clock, key.clone());
-                self.total_files = self.total_files.saturating_add(1);
-                self.total_bytes = self.total_bytes.saturating_add(bytes);
-            }
+            self.clock = self.clock.wrapping_add(1);
+            self.order.remove(&entry.last_hit);
+            self.total_bytes = self
+                .total_bytes
+                .saturating_sub(entry.bytes)
+                .saturating_add(bytes);
+            entry.bytes = bytes;
+            entry.last_hit = self.clock;
+            entry.last_touched = now;
+            self.order.insert(self.clock, key.clone());
+            return;
         }
+        self.clock = self.clock.wrapping_add(1);
+        self.entries.insert(
+            key.clone(),
+            LruEntry {
+                bytes,
+                last_hit: self.clock,
+                last_touched: now,
+            },
+        );
+        self.order.insert(self.clock, key.clone());
+        self.total_files = self.total_files.saturating_add(1);
+        self.total_bytes = self.total_bytes.saturating_add(bytes);
     }
 
     fn eviction_candidates(
@@ -158,6 +177,9 @@ pub(crate) struct ImageVariantService {
     lru: Arc<Mutex<LruIndex>>,
     inflight: Arc<Mutex<HashMap<VariantKey, Arc<Notify>>>>,
     failures: Arc<Mutex<HashMap<VariantKey, Instant>>>,
+    eviction_pending: Arc<Mutex<VecDeque<PathBuf>>>,
+    eviction_running: Arc<AtomicBool>,
+    eviction_idle: Arc<Notify>,
     generation_count: AtomicUsize,
 }
 
@@ -189,6 +211,9 @@ impl ImageVariantService {
             lru: Arc::new(Mutex::new(LruIndex::default())),
             inflight: Arc::new(Mutex::new(HashMap::new())),
             failures: Arc::new(Mutex::new(HashMap::new())),
+            eviction_pending: Arc::new(Mutex::new(VecDeque::new())),
+            eviction_running: Arc::new(AtomicBool::new(false)),
+            eviction_idle: Arc::new(Notify::new()),
             generation_count: AtomicUsize::new(0),
         }
     }
@@ -259,6 +284,56 @@ impl ImageVariantService {
     #[cfg(test)]
     fn generation_count(&self) -> usize {
         self.generation_count.load(Ordering::Acquire)
+    }
+
+    #[cfg(test)]
+    async fn wait_for_evictions(&self) {
+        loop {
+            let notified = self.eviction_idle.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            let done = {
+                let queue = self
+                    .eviction_pending
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                queue.is_empty() && !self.eviction_running.load(Ordering::Acquire)
+            };
+            if done {
+                return;
+            }
+            notified.await;
+        }
+    }
+
+    /// Computes the deterministic strong ETag (`"{content_tag}-w{width}"`) for an eligible
+    /// variant without touching the filesystem or the LRU lock.
+    ///
+    /// Callers can compare `If-None-Match` against this value before calling
+    /// [`Self::resolve_variant`] so conditional 304 responses perform zero disk I/O and zero
+    /// variant-cache locking.
+    pub(crate) fn deterministic_variant_etag(
+        &self,
+        item_id: &str,
+        source: &ResolvedImage,
+        width: u32,
+    ) -> Option<String> {
+        if !self.enabled() || !is_supported_image_type(&source.image_type) {
+            return None;
+        }
+        if !IMAGE_VARIANT_WIDTHS.contains(&width) {
+            return None;
+        }
+        let content_tag = valid_content_tag(source.content_tag.as_deref()?)?;
+        let (source_width, source_height) = source_pixel_dimensions(source)?;
+        if source_width.max(source_height) <= width {
+            return None;
+        }
+        if source.content_length > IMAGE_VARIANT_MAX_SOURCE_BYTES {
+            return None;
+        }
+        let _ = item_relative_directory(item_id).ok()?;
+        Some(format!("\"{content_tag}-w{width}\""))
     }
 
     pub(crate) async fn resolve_variant(
@@ -409,8 +484,7 @@ impl ImageVariantService {
         drop(permit);
         let content_length = result?;
         self.generation_count.fetch_add(1, Ordering::AcqRel);
-        self.record_hit(key, content_length, &target_path, settings)
-            .await;
+        self.record_hit(key, content_length, &target_path, settings);
         tracing::debug!(
             width = key.width,
             elapsed_ms = started.elapsed().as_millis(),
@@ -430,7 +504,7 @@ impl ImageVariantService {
             return None;
         }
         let settings = self.settings();
-        self.record_hit(key, metadata.len(), path, &settings).await;
+        self.record_hit(key, metadata.len(), path, &settings);
         Some(VariantFile {
             path: path.to_path_buf(),
             content_length: metadata.len(),
@@ -438,7 +512,7 @@ impl ImageVariantService {
         })
     }
 
-    async fn record_hit(
+    fn record_hit(
         &self,
         key: &VariantKey,
         bytes: u64,
@@ -453,12 +527,79 @@ impl ImageVariantService {
             lru.record_hit(key, bytes);
             lru.eviction_candidates(settings, key)
         };
-        for evicted_key in evicted {
-            let evicted_path = self.variant_path(&evicted_key);
-            if evicted_path != path {
-                let _ = tokio::fs::remove_file(&evicted_path).await;
+        if evicted.is_empty() {
+            return;
+        }
+        let evicted_paths = evicted
+            .into_iter()
+            .map(|evicted_key| self.variant_path(&evicted_key))
+            .filter(|evicted_path| evicted_path != path)
+            .collect::<Vec<_>>();
+        self.enqueue_evictions(evicted_paths);
+    }
+
+    fn enqueue_evictions(&self, paths: Vec<PathBuf>) {
+        if paths.is_empty() {
+            return;
+        }
+        {
+            let mut pending = self
+                .eviction_pending
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            for path in paths {
+                if pending.len() >= MAX_PENDING_EVICTION_PATHS {
+                    break;
+                }
+                pending.push_back(path);
             }
         }
+        self.ensure_eviction_worker();
+    }
+
+    fn ensure_eviction_worker(&self) {
+        if self
+            .eviction_running
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            self.eviction_running.store(false, Ordering::Release);
+            return;
+        };
+        let pending = Arc::clone(&self.eviction_pending);
+        let running = Arc::clone(&self.eviction_running);
+        let idle = Arc::clone(&self.eviction_idle);
+        handle.spawn(async move {
+            loop {
+                let batch = {
+                    let mut queue = pending
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    let mut batch = Vec::with_capacity(queue.len().min(EVICTION_BATCH_SIZE));
+                    for _ in 0..EVICTION_BATCH_SIZE {
+                        let Some(path) = queue.pop_front() else {
+                            break;
+                        };
+                        batch.push(path);
+                    }
+                    if batch.is_empty() {
+                        running.store(false, Ordering::Release);
+                        idle.notify_waiters();
+                        break;
+                    }
+                    batch
+                };
+                let _ = tokio::task::spawn_blocking(move || {
+                    for path in batch {
+                        let _ = std::fs::remove_file(path);
+                    }
+                })
+                .await;
+            }
+        });
     }
 
     fn in_failure_cooldown(&self, key: &VariantKey) -> bool {
@@ -727,6 +868,13 @@ impl ImageVariantIntent {
         }
     }
 
+    /// True when this request might select a derived variant (before resolving source dimensions).
+    pub(crate) const fn may_select_variant(self) -> bool {
+        !self.overlay
+            && !self.non_jpeg_format
+            && !matches!(self.request, ImageVariantRequest::Original)
+    }
+
     /// Tier this request can be served from, or the reason it keeps the stored image.
     ///
     /// Pure: it depends only on the request shape and the resolved source size, and the precedence
@@ -918,6 +1066,56 @@ fn check_variant_dimensions(
     Ok((width, height))
 }
 
+fn resize_dimensions_preserving_aspect(width: u32, height: u32, max_edge: u32) -> (u32, u32) {
+    let wratio = f64::from(max_edge) / f64::from(width);
+    let hratio = f64::from(max_edge) / f64::from(height);
+    let ratio = wratio.min(hratio);
+    let nw = ((f64::from(width) * ratio).round() as u64).max(1);
+    let nh = ((f64::from(height) * ratio).round() as u64).max(1);
+    if nw > u64::from(u32::MAX) {
+        let ratio = f64::from(u32::MAX) / f64::from(width);
+        (
+            u32::MAX,
+            ((f64::from(height) * ratio).round() as u32).max(1),
+        )
+    } else if nh > u64::from(u32::MAX) {
+        let ratio = f64::from(u32::MAX) / f64::from(height);
+        (((f64::from(width) * ratio).round() as u32).max(1), u32::MAX)
+    } else {
+        (nw as u32, nh as u32)
+    }
+}
+
+fn resize_filter_for_downscale(source_long_edge: u32, target_long_edge: u32) -> FilterType {
+    if u64::from(source_long_edge) > u64::from(target_long_edge).saturating_mul(2) {
+        FilterType::Triangle
+    } else {
+        FilterType::CatmullRom
+    }
+}
+
+/// Resizes `image` into an RGB8 buffer bounded by `target_width` on its long edge.
+///
+/// Opaque `Rgb8` inputs (nearly all decoded JPEGs) resize directly on 3-channel pixels instead of
+/// going through `DynamicImage::resize`'s `Rgb8 -> Rgba8 -> Rgb8` conversion.
+fn resize_to_rgb8(image: DynamicImage, target_width: u32) -> RgbImage {
+    let (src_w, src_h) = (image.width(), image.height());
+    let (dst_w, dst_h) = resize_dimensions_preserving_aspect(src_w, src_h, target_width);
+    let filter = resize_filter_for_downscale(src_w.max(src_h), target_width);
+    match image {
+        DynamicImage::ImageRgb8(rgb) => image::imageops::resize(&rgb, dst_w, dst_h, filter),
+        DynamicImage::ImageLuma8(gray) => {
+            DynamicImage::ImageLuma8(image::imageops::resize(&gray, dst_w, dst_h, filter))
+                .into_rgb8()
+        }
+        DynamicImage::ImageRgba8(rgba) => {
+            DynamicImage::ImageRgba8(image::imageops::resize(&rgba, dst_w, dst_h, filter))
+                .into_rgb8()
+        }
+        other => other.resize(target_width, target_width, filter).into_rgb8(),
+    }
+}
+
 fn generate_variant_blocking(
     source_path: &Path,
     target_path: &Path,
@@ -952,8 +1150,7 @@ fn generate_variant_blocking(
     let mut image =
         DynamicImage::from_decoder(decoder).map_err(|_| VariantGenerationError::Decode)?;
     image.apply_orientation(orientation);
-    let resized = image.resize(target_width, target_width, FilterType::CatmullRom);
-    let rgb = resized.to_rgb8();
+    let rgb = resize_to_rgb8(image, target_width);
     let mut encoded = Vec::new();
     let mut encoder = JpegEncoder::new_with_quality(&mut encoded, IMAGE_VARIANT_JPEG_QUALITY);
     encoder
@@ -1504,6 +1701,7 @@ mod tests {
             .resolve_variant("media-item", &second_image, 360)
             .await
             .expect("second variant");
+        service.wait_for_evictions().await;
         assert!(second_variant.path.exists());
         assert!(!first_variant.path.exists());
     }
@@ -1627,6 +1825,7 @@ mod tests {
             .resolve_variant("media-item", &second_image, 360)
             .await
             .expect("second variant");
+        service.wait_for_evictions().await;
         assert!(second_variant.content_length > 1024);
         assert!(!first_variant.path.exists());
         assert_eq!(service.stats().files, 1);
@@ -1721,6 +1920,7 @@ mod tests {
             .resolve_variant("first-item", &image, 360)
             .await
             .expect("hit");
+        cache.wait_for_evictions().await;
         assert!(first.path.exists());
         assert!(!second.path.exists());
         assert!(!wider.path.exists());
@@ -1835,5 +2035,84 @@ mod tests {
         segment.extend_from_slice(&((payload.len() + 2) as u16).to_be_bytes());
         segment.extend_from_slice(&payload);
         segment
+    }
+
+    #[test]
+    fn deterministic_variant_etag_validates_eligibility_without_disk_access() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let missing_path = temp.path().join("does-not-exist.jpg");
+        let service = service(&temp.path().join("config"), settings(true));
+        let tag = "a".repeat(64);
+        let mut image = source(missing_path, 1600, 2400, tag.clone());
+        image.content_length = 123_456;
+
+        assert_eq!(
+            service.deterministic_variant_etag("media-item", &image, 360),
+            Some(format!("\"{tag}-w360\""))
+        );
+        // Invalid item ID, unsupported type, small source, or disabled switch return None.
+        assert_eq!(
+            service.deterministic_variant_etag("../escape", &image, 360),
+            None
+        );
+        image.width = Some(300);
+        image.height = Some(200);
+        assert_eq!(
+            service.deterministic_variant_etag("media-item", &image, 360),
+            None
+        );
+        image.width = Some(1600);
+        image.height = Some(2400);
+        image.image_type = "LOGO".to_owned();
+        assert_eq!(
+            service.deterministic_variant_etag("media-item", &image, 360),
+            None
+        );
+        image.image_type = "POSTER".to_owned();
+        service.apply_settings(settings(false));
+        assert_eq!(
+            service.deterministic_variant_etag("media-item", &image, 360),
+            None
+        );
+        assert!(!temp.path().join("config").join("image-cache").exists());
+    }
+
+    #[test]
+    fn direct_rgb8_resize_selects_triangle_above_two_x_and_preserves_aspect() {
+        assert_eq!(resize_filter_for_downscale(1600, 360), FilterType::Triangle);
+        assert_eq!(
+            resize_filter_for_downscale(1600, 1280),
+            FilterType::CatmullRom
+        );
+        let rgb = RgbImage::from_pixel(1536, 1024, Rgb([12, 34, 56]));
+        let resized = resize_to_rgb8(DynamicImage::ImageRgb8(rgb), 360);
+        assert_eq!(resized.dimensions(), (360, 240));
+        assert_eq!(*resized.get_pixel(10, 10), Rgb([12, 34, 56]));
+    }
+
+    #[test]
+    fn lru_coalesces_hot_repeat_hits_without_advancing_clock() {
+        let mut lru = LruIndex::default();
+        let now = Instant::now();
+        let make_key = |i: usize| VariantKey {
+            item_directory: PathBuf::from(format!("item-{i}")),
+            content_tag: "a".repeat(64),
+            width: 360,
+        };
+        for i in 0..20 {
+            lru.record_hit_at(&make_key(i), 100, now);
+        }
+        let clock_before = lru.clock;
+        // Hitting the newest entry (19) and a warm top-quartile entry (17) within 30s coalesces.
+        lru.record_hit_at(&make_key(19), 100, now + Duration::from_secs(5));
+        lru.record_hit_at(&make_key(17), 100, now + Duration::from_secs(5));
+        assert_eq!(lru.clock, clock_before);
+        // After the coalesce interval, hitting a warm entry updates the clock.
+        lru.record_hit_at(
+            &make_key(17),
+            100,
+            now + LRU_HIT_COALESCE_INTERVAL + Duration::from_secs(1),
+        );
+        assert_eq!(lru.clock, clock_before + 1);
     }
 }

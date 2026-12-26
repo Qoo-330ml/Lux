@@ -127,12 +127,14 @@ pub(super) use emby_sessions::{
     webhook_event_type_for_playback,
 };
 pub(super) use emby_transcode::{emby_transcoding_asset, emby_transcoding_master};
+#[cfg(test)]
+pub(super) use lux_web::rewrite_hls_manifest;
 pub(super) use lux_web::{
     admit_emby_direct_playback, client_user_agent, lux_create_web_playback_bootstrap,
     lux_create_web_playback_session, lux_delete_web_playback_session, lux_get_playback,
     lux_list_playback_history, lux_post_progress, lux_web_playback_direct, lux_web_playback_event,
     lux_web_playback_heartbeat, lux_web_playback_hls, lux_web_playback_range,
-    lux_web_playback_stats, rewrite_hls_manifest, web_playback_error,
+    lux_web_playback_stats, web_playback_error,
 };
 pub(super) use user_item_flags::{
     LuxFavoriteRequest, emby_mark_favorite, emby_mark_played, emby_unmark_favorite,

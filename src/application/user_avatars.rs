@@ -1,11 +1,15 @@
 use std::{
     borrow::Cow,
+    collections::HashMap,
     fmt,
+    io::{Read, Seek, SeekFrom},
     path::{Path, PathBuf},
+    sync::{Arc, Mutex as StdMutex},
+    time::UNIX_EPOCH,
 };
 
 #[cfg(unix)]
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use image::ImageFormat;
@@ -15,10 +19,30 @@ use crate::domain::ids::UserId;
 
 const USER_AVATAR_DIRECTORY: &str = "user-avatars";
 pub const MAX_USER_AVATAR_BYTES: u64 = 5 * 1024 * 1024;
+const MAX_AVATAR_METADATA_CACHE_ENTRIES: usize = 4_096;
+const AVATAR_MAGIC_SNIFF_BYTES: usize = 32;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct AvatarFileStamp {
+    size: u64,
+    modified: Option<(u64, u32)>,
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+}
+
+#[derive(Clone, Debug)]
+struct CachedAvatarMeta {
+    stamp: AvatarFileStamp,
+    content_type: &'static str,
+    etag: String,
+}
 
 #[derive(Clone)]
 pub struct UserAvatarService {
     directory: PathBuf,
+    metadata_cache: Arc<StdMutex<HashMap<UserId, CachedAvatarMeta>>>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -27,10 +51,25 @@ pub struct StoredUserAvatar {
     pub content_type: &'static str,
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct UserAvatarMetadata {
+    pub content_type: &'static str,
+    pub content_length: u64,
+    pub etag: String,
+}
+
+pub struct UserAvatarStream {
+    pub file: fs::File,
+    pub content_type: &'static str,
+    pub content_length: u64,
+    pub etag: String,
+}
+
 impl UserAvatarService {
     pub fn new(config_dir: PathBuf) -> Self {
         Self {
             directory: config_dir.join(USER_AVATAR_DIRECTORY),
+            metadata_cache: Arc::new(StdMutex::new(HashMap::new())),
         }
     }
 
@@ -53,7 +92,134 @@ impl UserAvatarService {
         let bytes = normalize_avatar_bytes(content_type, bytes)?;
         avatar_content_type(content_type, &bytes)?;
         create_private_dir(&self.directory).await?;
-        write_atomically(&self.avatar_path(user_id), &bytes).await
+        write_atomically(&self.avatar_path(user_id), &bytes).await?;
+        self.invalidate_cached_metadata(user_id);
+        Ok(())
+    }
+
+    /// Reads avatar metadata (`content_type`, `content_length`, and strong `ETag`) without
+    /// reading the full file body.
+    ///
+    /// A warm cache entry serves `HEAD` and conditional `If-None-Match` checks from a single
+    /// `lstat`; a cold entry reads only the first 32 bytes to verify the image format magic.
+    pub async fn inspect(
+        &self,
+        user_id: UserId,
+    ) -> Result<Option<UserAvatarMetadata>, UserAvatarError> {
+        let path = self.avatar_path(user_id);
+        let cache = Arc::clone(&self.metadata_cache);
+        tokio::task::spawn_blocking(
+            move || -> Result<Option<UserAvatarMetadata>, UserAvatarError> {
+                let metadata = match std::fs::symlink_metadata(&path) {
+                    Ok(metadata) => metadata,
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                        remove_cached_meta(&cache, user_id);
+                        return Ok(None);
+                    }
+                    Err(source) => return Err(UserAvatarError::io(path, source)),
+                };
+                if metadata.file_type().is_symlink() || !metadata.is_file() {
+                    return Err(UserAvatarError::InvalidPath(path));
+                }
+                let stamp = avatar_file_stamp(&metadata);
+                if let Some(cached) = lookup_cached_meta(&cache, user_id, stamp) {
+                    return Ok(Some(UserAvatarMetadata {
+                        content_type: cached.content_type,
+                        content_length: stamp.size,
+                        etag: cached.etag,
+                    }));
+                }
+                let mut file = open_avatar_file_nofollow(&path)?;
+                let file_meta = file
+                    .metadata()
+                    .map_err(|source| UserAvatarError::io(path.clone(), source))?;
+                if !file_meta.is_file() {
+                    return Err(UserAvatarError::InvalidPath(path));
+                }
+                let stamp = avatar_file_stamp(&file_meta);
+                let content_type = sniff_avatar_content_type(&mut file, &path)?;
+                let etag = avatar_etag(stamp);
+                store_cached_meta(
+                    &cache,
+                    user_id,
+                    CachedAvatarMeta {
+                        stamp,
+                        content_type,
+                        etag: etag.clone(),
+                    },
+                );
+                Ok(Some(UserAvatarMetadata {
+                    content_type,
+                    content_length: stamp.size,
+                    etag,
+                }))
+            },
+        )
+        .await
+        .map_err(|error| {
+            UserAvatarError::io(self.avatar_path(user_id), std::io::Error::other(error))
+        })?
+    }
+
+    /// Opens an avatar file for streaming via `ReaderStream`, combining `O_NOFOLLOW` open,
+    /// `fstat`, ETag derivation, and (on cold cache) 32-byte format sniffing into one
+    /// `spawn_blocking` call.
+    pub async fn open_stream(
+        &self,
+        user_id: UserId,
+    ) -> Result<Option<UserAvatarStream>, UserAvatarError> {
+        let path = self.avatar_path(user_id);
+        let cache = Arc::clone(&self.metadata_cache);
+        tokio::task::spawn_blocking(
+            move || -> Result<Option<UserAvatarStream>, UserAvatarError> {
+                let mut file = match open_avatar_file_nofollow(&path) {
+                    Ok(file) => file,
+                    Err(UserAvatarError::Io { source, .. })
+                        if source.kind() == std::io::ErrorKind::NotFound =>
+                    {
+                        remove_cached_meta(&cache, user_id);
+                        return Ok(None);
+                    }
+                    Err(error) => return Err(error),
+                };
+                let metadata = file
+                    .metadata()
+                    .map_err(|source| UserAvatarError::io(path.clone(), source))?;
+                if !metadata.is_file() {
+                    return Err(UserAvatarError::InvalidPath(path));
+                }
+                let stamp = avatar_file_stamp(&metadata);
+                let (content_type, etag) =
+                    if let Some(cached) = lookup_cached_meta(&cache, user_id, stamp) {
+                        (cached.content_type, cached.etag)
+                    } else {
+                        let content_type = sniff_avatar_content_type(&mut file, &path)?;
+                        file.seek(SeekFrom::Start(0))
+                            .map_err(|source| UserAvatarError::io(path.clone(), source))?;
+                        let etag = avatar_etag(stamp);
+                        store_cached_meta(
+                            &cache,
+                            user_id,
+                            CachedAvatarMeta {
+                                stamp,
+                                content_type,
+                                etag: etag.clone(),
+                            },
+                        );
+                        (content_type, etag)
+                    };
+                Ok(Some(UserAvatarStream {
+                    file: fs::File::from_std(file),
+                    content_type,
+                    content_length: stamp.size,
+                    etag,
+                }))
+            },
+        )
+        .await
+        .map_err(|error| {
+            UserAvatarError::io(self.avatar_path(user_id), std::io::Error::other(error))
+        })?
     }
 
     pub async fn load(&self, user_id: UserId) -> Result<Option<StoredUserAvatar>, UserAvatarError> {
@@ -80,7 +246,10 @@ impl UserAvatarService {
         let path = self.avatar_path(user_id);
         let metadata = match fs::symlink_metadata(&path).await {
             Ok(metadata) => metadata,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                self.invalidate_cached_metadata(user_id);
+                return Ok(());
+            }
             Err(source) => return Err(UserAvatarError::io(path, source)),
         };
         if metadata.file_type().is_symlink() {
@@ -88,12 +257,114 @@ impl UserAvatarService {
         }
         fs::remove_file(&path)
             .await
-            .map_err(|source| UserAvatarError::io(path, source))
+            .map_err(|source| UserAvatarError::io(path, source))?;
+        self.invalidate_cached_metadata(user_id);
+        Ok(())
+    }
+
+    fn invalidate_cached_metadata(&self, user_id: UserId) {
+        remove_cached_meta(&self.metadata_cache, user_id);
     }
 
     fn avatar_path(&self, user_id: UserId) -> PathBuf {
         self.directory.join(user_id.to_string())
     }
+}
+
+fn avatar_file_stamp(metadata: &std::fs::Metadata) -> AvatarFileStamp {
+    let modified = metadata.modified().ok().and_then(|value| {
+        value
+            .duration_since(UNIX_EPOCH)
+            .ok()
+            .map(|duration| (duration.as_secs(), duration.subsec_nanos()))
+    });
+    AvatarFileStamp {
+        size: metadata.len(),
+        modified,
+        #[cfg(unix)]
+        dev: metadata.dev(),
+        #[cfg(unix)]
+        ino: metadata.ino(),
+    }
+}
+
+fn avatar_etag(stamp: AvatarFileStamp) -> String {
+    let (secs, nanos) = stamp.modified.unwrap_or_default();
+    #[cfg(unix)]
+    {
+        format!("\"{}-{secs}-{nanos}-{}\"", stamp.size, stamp.ino)
+    }
+    #[cfg(not(unix))]
+    {
+        format!("\"{}-{secs}-{nanos}\"", stamp.size)
+    }
+}
+
+fn open_avatar_file_nofollow(path: &Path) -> Result<std::fs::File, UserAvatarError> {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    options.custom_flags(libc::O_NOFOLLOW);
+    options.open(path).map_err(|source| {
+        #[cfg(unix)]
+        if source.raw_os_error() == Some(libc::ELOOP) {
+            return UserAvatarError::InvalidPath(path.to_owned());
+        }
+        UserAvatarError::io(path.to_owned(), source)
+    })
+}
+
+fn sniff_avatar_content_type(
+    file: &mut std::fs::File,
+    path: &Path,
+) -> Result<&'static str, UserAvatarError> {
+    let mut header = [0u8; AVATAR_MAGIC_SNIFF_BYTES];
+    let mut filled = 0;
+    while filled < header.len() {
+        let read = file
+            .read(&mut header[filled..])
+            .map_err(|source| UserAvatarError::io(path.to_owned(), source))?;
+        if read == 0 {
+            break;
+        }
+        filled += read;
+    }
+    detected_content_type(&header[..filled]).ok_or(UserAvatarError::InvalidContent)
+}
+
+fn lookup_cached_meta(
+    cache: &StdMutex<HashMap<UserId, CachedAvatarMeta>>,
+    user_id: UserId,
+    stamp: AvatarFileStamp,
+) -> Option<CachedAvatarMeta> {
+    let guard = cache
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    guard
+        .get(&user_id)
+        .filter(|entry| entry.stamp == stamp)
+        .cloned()
+}
+
+fn store_cached_meta(
+    cache: &StdMutex<HashMap<UserId, CachedAvatarMeta>>,
+    user_id: UserId,
+    meta: CachedAvatarMeta,
+) {
+    let mut guard = cache
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if !guard.contains_key(&user_id) && guard.len() >= MAX_AVATAR_METADATA_CACHE_ENTRIES {
+        guard.clear();
+    }
+    guard.insert(user_id, meta);
+}
+
+fn remove_cached_meta(cache: &StdMutex<HashMap<UserId, CachedAvatarMeta>>, user_id: UserId) {
+    let mut guard = cache
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    guard.remove(&user_id);
 }
 
 fn avatar_content_type(content_type: &str, bytes: &[u8]) -> Result<&'static str, UserAvatarError> {
@@ -321,5 +592,68 @@ mod tests {
                 .await,
             Err(UserAvatarError::TooLarge { .. })
         ));
+    }
+
+    #[tokio::test]
+    async fn inspect_and_open_stream_expose_strong_etag_and_stream_exact_bytes() {
+        use tokio::io::AsyncReadExt;
+
+        let directory = tempdir().expect("temporary directory should be available");
+        let service = UserAvatarService::new(directory.path().to_owned());
+        let user_id = UserId::new();
+        let png = png_bytes();
+
+        service
+            .store(user_id, "image/png", &png)
+            .await
+            .expect("avatar stored");
+
+        let meta_cold = service
+            .inspect(user_id)
+            .await
+            .expect("inspect cold")
+            .expect("avatar meta");
+        let meta_warm = service
+            .inspect(user_id)
+            .await
+            .expect("inspect warm")
+            .expect("avatar meta");
+        assert_eq!(meta_cold, meta_warm);
+        assert_eq!(meta_cold.content_type, "image/png");
+        assert_eq!(meta_cold.content_length, png.len() as u64);
+        assert!(meta_cold.etag.starts_with('"') && meta_cold.etag.ends_with('"'));
+
+        let mut stream = service
+            .open_stream(user_id)
+            .await
+            .expect("open stream")
+            .expect("avatar stream");
+        assert_eq!(stream.etag, meta_cold.etag);
+        assert_eq!(stream.content_length, png.len() as u64);
+        let mut streamed_bytes = Vec::new();
+        stream
+            .file
+            .read_to_end(&mut streamed_bytes)
+            .await
+            .expect("read streamed avatar");
+        assert_eq!(streamed_bytes, png);
+
+        // Replacing the avatar changes the ETag and updates cached content type.
+        let mut jpeg = Cursor::new(Vec::new());
+        DynamicImage::new_rgb8(2, 2)
+            .write_to(&mut jpeg, ImageFormat::Jpeg)
+            .expect("jpeg fixture");
+        let jpeg = jpeg.into_inner();
+        service
+            .store(user_id, "image/jpeg", &jpeg)
+            .await
+            .expect("store replacement");
+        let replaced = service
+            .inspect(user_id)
+            .await
+            .expect("inspect replaced")
+            .expect("replaced meta");
+        assert_eq!(replaced.content_type, "image/jpeg");
+        assert_ne!(replaced.etag, meta_cold.etag);
     }
 }

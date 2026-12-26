@@ -1902,7 +1902,7 @@ impl Database {
             .await
             .map_err(self.sqlx_err())?;
         if inserted.rows_affected() == 0 {
-            transaction.commit().await.map_err(self.sqlx_err())?;
+            transaction.rollback().await.map_err(self.sqlx_err())?;
             return Ok(WebPlaybackEventClaim::Duplicate);
         }
         let updated = self
@@ -2414,6 +2414,93 @@ mod tests {
             states,
             vec![("season-1".to_owned(), 1), ("series-1".to_owned(), 1)]
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn accept_web_playback_event_handles_coalesced_sequence_gaps_and_duplicates()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (_temp_dir, database) = test_database().await?;
+        insert_transcoding_fixtures(&database).await?;
+        database
+            .insert_web_playback_session(NewWebPlaybackSession {
+                id: "coalesce-sess",
+                user_id: "user-a",
+                item_id: "item-a",
+                media_source_id: None,
+                play_session_id: "lux-web:coalesce-sess",
+                tier: 0,
+                plan: "DIRECT",
+                temp_dir: None,
+                is_admin: false,
+                expires_at: 9_999,
+                now: 100,
+            })
+            .await?;
+
+        let first = database
+            .accept_web_playback_event(NewWebPlaybackEvent {
+                session_id: "coalesce-sess",
+                user_id: "user-a",
+                event_id: "evt-1",
+                sequence: 1,
+                state: "PLAYING",
+                position_ticks: 100,
+                duration_ticks: Some(1_000),
+                now: 101,
+            })
+            .await?;
+        assert_eq!(first, WebPlaybackEventClaim::Accepted);
+
+        let dup = database
+            .accept_web_playback_event(NewWebPlaybackEvent {
+                session_id: "coalesce-sess",
+                user_id: "user-a",
+                event_id: "evt-1",
+                sequence: 1,
+                state: "PLAYING",
+                position_ticks: 100,
+                duration_ticks: Some(1_000),
+                now: 102,
+            })
+            .await?;
+        assert_eq!(dup, WebPlaybackEventClaim::Duplicate);
+
+        // Coalesced steady-state ticks skip sequences 2 and 3; sequence 4 persists cleanly.
+        let after_gap = database
+            .accept_web_playback_event(NewWebPlaybackEvent {
+                session_id: "coalesce-sess",
+                user_id: "user-a",
+                event_id: "evt-4",
+                sequence: 4,
+                state: "PLAYING",
+                position_ticks: 400,
+                duration_ticks: Some(1_000),
+                now: 131,
+            })
+            .await?;
+        assert_eq!(after_gap, WebPlaybackEventClaim::Accepted);
+
+        let stale = database
+            .accept_web_playback_event(NewWebPlaybackEvent {
+                session_id: "coalesce-sess",
+                user_id: "user-a",
+                event_id: "evt-3",
+                sequence: 3,
+                state: "PLAYING",
+                position_ticks: 300,
+                duration_ticks: Some(1_000),
+                now: 132,
+            })
+            .await?;
+        assert_eq!(stale, WebPlaybackEventClaim::Stale);
+
+        let stored = database
+            .find_web_playback_session("coalesce-sess")
+            .await?
+            .ok_or("session must exist")?;
+        assert_eq!(stored.last_sequence, 4);
+        assert_eq!(stored.last_heartbeat_at, 131);
         Ok(())
     }
 }

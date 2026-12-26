@@ -6,6 +6,7 @@ pub(in super::super) async fn lux_image(
     method: Method,
     Path((item_id, image_type)): Path<(String, String)>,
     Query(query): Query<LuxImageQuery>,
+    RawQuery(raw_query): RawQuery,
     State(state): State<ReadyAppState>,
 ) -> ApiResult {
     let width = lux_image_variant_width(&state, &headers, query.w.as_deref())?;
@@ -21,6 +22,7 @@ pub(in super::super) async fn lux_image(
             item_id: &item_id,
             image_type: &image_type,
             image_index: 0,
+            requested_tag: query_tag_param(raw_query.as_deref()),
         },
         ImageVariantIntent::exact(
             width.map_or(ImageVariantRequest::Original, ImageVariantRequest::Width),
@@ -36,6 +38,7 @@ pub(in super::super) async fn lux_image_at_index(
     method: Method,
     Path((item_id, image_type, image_index)): Path<(String, String, String)>,
     Query(query): Query<LuxImageQuery>,
+    RawQuery(raw_query): RawQuery,
     State(state): State<ReadyAppState>,
 ) -> ApiResult {
     let image_index = image_index
@@ -54,6 +57,7 @@ pub(in super::super) async fn lux_image_at_index(
             item_id: &item_id,
             image_type: &image_type,
             image_index,
+            requested_tag: query_tag_param(raw_query.as_deref()),
         },
         ImageVariantIntent::exact(
             width.map_or(ImageVariantRequest::Original, ImageVariantRequest::Width),
@@ -61,6 +65,13 @@ pub(in super::super) async fn lux_image_at_index(
     )
     .await
     .response)
+}
+
+fn query_tag_param(raw_query: Option<&str>) -> Option<&str> {
+    raw_query?.split('&').find_map(|pair| {
+        let (key, value) = pair.split_once('=')?;
+        (key.eq_ignore_ascii_case("tag") && !value.is_empty()).then_some(value)
+    })
 }
 
 fn lux_image_variant_width(
@@ -477,6 +488,7 @@ async fn serve_emby_image(
                     item_id: &internal_item_id,
                     image_type: &image_type,
                     image_index,
+                    requested_tag: query.tag.as_deref(),
                 },
                 variant_intent,
             )
@@ -824,10 +836,39 @@ fn emby_item_image_write_error(error: ImageWriteError) -> Response {
     status.into_response()
 }
 
+const IMAGE_IMMUTABLE_PUBLIC_CACHE_CONTROL: &str = "public, max-age=31536000, immutable";
+const IMAGE_VARIANT_PRIVATE_CACHE_CONTROL: &str = "private, max-age=31536000, immutable";
+const IMAGE_ORIGINAL_PRIVATE_CACHE_CONTROL: &str = "private, max-age=3600";
+
+fn has_matching_content_tag(requested_tag: Option<&str>, content_tag: Option<&str>) -> bool {
+    let (Some(requested), Some(actual)) = (
+        requested_tag.filter(|value| !value.is_empty()),
+        content_tag.filter(|value| !value.is_empty()),
+    ) else {
+        return false;
+    };
+    requested == actual
+}
+
+fn image_cache_control(
+    requested_tag: Option<&str>,
+    content_tag: Option<&str>,
+    is_variant: bool,
+) -> &'static str {
+    if has_matching_content_tag(requested_tag, content_tag) {
+        IMAGE_IMMUTABLE_PUBLIC_CACHE_CONTROL
+    } else if is_variant {
+        IMAGE_VARIANT_PRIVATE_CACHE_CONTROL
+    } else {
+        IMAGE_ORIGINAL_PRIVATE_CACHE_CONTROL
+    }
+}
+
 pub(in super::super) struct ServeImageTarget<'a> {
     pub item_id: &'a str,
     pub image_type: &'a str,
     pub image_index: i64,
+    pub requested_tag: Option<&'a str>,
 }
 
 /// One served image response plus the variant decision the Emby diagnostic log reports.
@@ -888,20 +929,30 @@ pub(in super::super) async fn serve_image(
         item_id,
         image_type,
         image_index,
+        requested_tag,
     } = target;
     let Some(image_type) = normalize_image_type(image_type) else {
         return ServedImage::status(StatusCode::NOT_FOUND.into_response());
     };
-    let image = match images
-        .resolve(principal, item_id, image_type, image_index)
+    let want_original_file = *method != Method::HEAD
+        && !headers.contains_key("if-none-match")
+        && !(variants.enabled() && intent.may_select_variant());
+    let opened = match images
+        .resolve_for_serving(
+            principal,
+            item_id,
+            image_type,
+            image_index,
+            want_original_file,
+        )
         .await
     {
-        Ok(Some(image)) => image,
+        Ok(Some(opened)) => opened,
         Ok(None) if image_type == "POSTER" => match images
-            .resolve(principal, item_id, "THUMB", image_index)
+            .resolve_for_serving(principal, item_id, "THUMB", image_index, want_original_file)
             .await
         {
-            Ok(Some(image)) => image,
+            Ok(Some(opened)) => opened,
             Ok(None) => return ServedImage::status(StatusCode::NOT_FOUND.into_response()),
             Err(ImageError::Forbidden | ImageError::TooLarge { .. }) => {
                 return ServedImage::status(StatusCode::FORBIDDEN.into_response());
@@ -924,11 +975,53 @@ pub(in super::super) async fn serve_image(
             return ServedImage::status(StatusCode::SERVICE_UNAVAILABLE.into_response());
         }
     };
+    serve_resolved_image(
+        variants,
+        headers,
+        method,
+        item_id,
+        opened,
+        requested_tag,
+        intent,
+    )
+    .await
+}
+
+async fn serve_resolved_image(
+    variants: &Arc<ImageVariantService>,
+    headers: &HeaderMap,
+    method: &Method,
+    item_id: &str,
+    opened: crate::application::images::OpenedResolvedImage,
+    requested_tag: Option<&str>,
+    intent: ImageVariantIntent,
+) -> ServedImage {
+    let crate::application::images::OpenedResolvedImage {
+        image,
+        file: opened_file,
+    } = opened;
     let selection = match intent.selection(source_pixel_dimensions(&image)) {
         ImageVariantSelection::Variant(width) => {
+            let variant_cache_control =
+                image_cache_control(requested_tag, image.content_tag.as_deref(), true);
+            // Check `If-None-Match` against the deterministic variant ETag before consulting
+            // `resolve_variant`, avoiding disk `stat`, LRU locking, and file open on 304 hits.
+            if let Some(expected_etag) = variants.deterministic_variant_etag(item_id, &image, width)
+                && if_none_match_specific_matches(headers, &expected_etag)
+            {
+                let response = Response::builder()
+                    .status(StatusCode::NOT_MODIFIED)
+                    .header("ETag", &expected_etag)
+                    .header("Cache-Control", variant_cache_control)
+                    .body(Body::empty())
+                    .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
+                return ServedImage::variant(response, width);
+            }
             match variants.resolve_variant(item_id, &image, width).await {
                 Some(variant) => {
-                    if let Some(response) = serve_variant_file(&variant, headers, method).await {
+                    if let Some(response) =
+                        serve_variant_file(&variant, variant_cache_control, headers, method).await
+                    {
                         return ServedImage::variant(response, width);
                     }
                     ImageVariantSelection::Original(OriginalImageReason::VariantUnavailable)
@@ -938,12 +1031,16 @@ pub(in super::super) async fn serve_image(
         }
         original => original,
     };
+    let original_cache_control =
+        image_cache_control(requested_tag, image.content_tag.as_deref(), false);
     ServedImage {
-        response: serve_image_file(
+        response: serve_image_file_with_options(
             &image.path,
+            opened_file,
             image.content_type,
             image.content_length,
             &image.etag,
+            original_cache_control,
             headers,
             method,
         )
@@ -990,16 +1087,19 @@ pub(in super::super) async fn serve_tagged_image(
     let Some(image_type) = normalize_image_type(image_type) else {
         return ServedImage::status(StatusCode::NOT_FOUND.into_response());
     };
-    let image = match images
-        .resolve_tagged(item_id, image_type, image_index, tag)
+    let want_original_file = *method != Method::HEAD
+        && !headers.contains_key("if-none-match")
+        && !(variants.enabled() && intent.may_select_variant());
+    let opened = match images
+        .resolve_tagged_for_serving(item_id, image_type, image_index, tag, want_original_file)
         .await
     {
-        Ok(Some(image)) => image,
+        Ok(Some(opened)) => opened,
         Ok(None) if image_type == "POSTER" => match images
-            .resolve_tagged(item_id, "THUMB", image_index, tag)
+            .resolve_tagged_for_serving(item_id, "THUMB", image_index, tag, want_original_file)
             .await
         {
-            Ok(Some(image)) => image,
+            Ok(Some(opened)) => opened,
             Ok(None) => return ServedImage::status(StatusCode::UNAUTHORIZED.into_response()),
             Err(ImageError::Forbidden | ImageError::TooLarge { .. }) => {
                 return ServedImage::status(StatusCode::FORBIDDEN.into_response());
@@ -1022,32 +1122,16 @@ pub(in super::super) async fn serve_tagged_image(
             return ServedImage::status(StatusCode::SERVICE_UNAVAILABLE.into_response());
         }
     };
-    let selection = match intent.selection(source_pixel_dimensions(&image)) {
-        ImageVariantSelection::Variant(width) => {
-            match variants.resolve_variant(item_id, &image, width).await {
-                Some(variant) => {
-                    if let Some(response) = serve_variant_file(&variant, headers, method).await {
-                        return ServedImage::variant(response, width);
-                    }
-                    ImageVariantSelection::Original(OriginalImageReason::VariantUnavailable)
-                }
-                None => ImageVariantSelection::Original(OriginalImageReason::VariantUnavailable),
-            }
-        }
-        original => original,
-    };
-    ServedImage {
-        response: serve_image_file(
-            &image.path,
-            image.content_type,
-            image.content_length,
-            &image.etag,
-            headers,
-            method,
-        )
-        .await,
-        selection: Some(selection),
-    }
+    serve_resolved_image(
+        variants,
+        headers,
+        method,
+        item_id,
+        opened,
+        Some(tag),
+        intent,
+    )
+    .await
 }
 
 pub(in super::super) async fn serve_filmly_compat_image(
@@ -1061,16 +1145,17 @@ pub(in super::super) async fn serve_filmly_compat_image(
     let Some(image_type) = normalize_image_type(image_type) else {
         return StatusCode::NOT_FOUND.into_response();
     };
-    let image = match images
-        .resolve_filmly_compat(item_id, image_type, image_index)
+    let want_file = *method != Method::HEAD && !headers.contains_key("if-none-match");
+    let opened = match images
+        .resolve_filmly_compat_for_serving(item_id, image_type, image_index, want_file)
         .await
     {
-        Ok(Some(image)) => image,
+        Ok(Some(opened)) => opened,
         Ok(None) if image_type == "POSTER" => match images
-            .resolve_filmly_compat(item_id, "THUMB", image_index)
+            .resolve_filmly_compat_for_serving(item_id, "THUMB", image_index, want_file)
             .await
         {
-            Ok(Some(image)) => image,
+            Ok(Some(opened)) => opened,
             Ok(None) => return StatusCode::NOT_FOUND.into_response(),
             Err(ImageError::Forbidden | ImageError::TooLarge { .. }) => {
                 return StatusCode::FORBIDDEN.into_response();
@@ -1087,11 +1172,13 @@ pub(in super::super) async fn serve_filmly_compat_image(
         Err(ImageError::Io { .. }) => return StatusCode::NOT_FOUND.into_response(),
         Err(ImageError::Storage(_)) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
     };
-    serve_image_file(
-        &image.path,
-        image.content_type,
-        image.content_length,
-        &image.etag,
+    serve_image_file_with_options(
+        &opened.image.path,
+        opened.file,
+        opened.image.content_type,
+        opened.image.content_length,
+        &opened.image.etag,
+        IMAGE_ORIGINAL_PRIVATE_CACHE_CONTROL,
         headers,
         method,
     )
@@ -1175,6 +1262,22 @@ fn strip_weak_prefix(tag: &str) -> &str {
     tag.strip_prefix("W/").unwrap_or(tag)
 }
 
+/// Explicit (non-wildcard) weak ETag match used for early deterministic variant 304 checks so
+/// `If-None-Match: *` never short-circuits before confirming a variant actually exists.
+fn if_none_match_specific_matches(headers: &HeaderMap, etag: &str) -> bool {
+    let Some(value) = headers
+        .get("if-none-match")
+        .and_then(|value| value.to_str().ok())
+    else {
+        return false;
+    };
+    let expected = strip_weak_prefix(etag.trim());
+    value
+        .split(',')
+        .map(str::trim)
+        .any(|candidate| candidate != "*" && strip_weak_prefix(candidate) == expected)
+}
+
 pub(in super::super) async fn serve_image_file(
     path: &FsPath,
     content_type: &str,
@@ -1183,18 +1286,47 @@ pub(in super::super) async fn serve_image_file(
     headers: &HeaderMap,
     method: &Method,
 ) -> Response {
+    serve_image_file_with_options(
+        path,
+        None,
+        content_type,
+        content_length,
+        etag,
+        IMAGE_ORIGINAL_PRIVATE_CACHE_CONTROL,
+        headers,
+        method,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn serve_image_file_with_options(
+    path: &FsPath,
+    opened_file: Option<tokio::fs::File>,
+    content_type: &str,
+    content_length: u64,
+    etag: &str,
+    cache_control: &'static str,
+    headers: &HeaderMap,
+    method: &Method,
+) -> Response {
     if if_none_match_matches(headers, etag) {
         return Response::builder()
             .status(StatusCode::NOT_MODIFIED)
             .header("ETag", etag)
+            .header("Cache-Control", cache_control)
             .body(Body::empty())
             .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
     }
     let body = if method == Method::HEAD {
         Body::empty()
     } else {
-        let Ok(file) = tokio::fs::File::open(path).await else {
-            return StatusCode::NOT_FOUND.into_response();
+        let file = match opened_file {
+            Some(file) => file,
+            None => match tokio::fs::File::open(path).await {
+                Ok(file) => file,
+                Err(_) => return StatusCode::NOT_FOUND.into_response(),
+            },
         };
         crate::api::buffered_reader_body(
             file,
@@ -1207,13 +1339,14 @@ pub(in super::super) async fn serve_image_file(
         .header("Content-Type", content_type)
         .header("Content-Length", content_length)
         .header("ETag", etag)
-        .header("Cache-Control", "private, max-age=3600")
+        .header("Cache-Control", cache_control)
         .body(body)
         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
 
 async fn serve_variant_file(
     variant: &crate::application::image_variants::VariantFile,
+    cache_control: &'static str,
     headers: &HeaderMap,
     method: &Method,
 ) -> Option<Response> {
@@ -1222,7 +1355,7 @@ async fn serve_variant_file(
             Response::builder()
                 .status(StatusCode::NOT_MODIFIED)
                 .header("ETag", &variant.etag)
-                .header("Cache-Control", "private, max-age=31536000, immutable")
+                .header("Cache-Control", cache_control)
                 .body(Body::empty())
                 .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response()),
         );
@@ -1247,7 +1380,7 @@ async fn serve_variant_file(
             .header("Content-Type", "image/jpeg")
             .header("Content-Length", variant.content_length)
             .header("ETag", &variant.etag)
-            .header("Cache-Control", "private, max-age=31536000, immutable")
+            .header("Cache-Control", cache_control)
             .body(body)
             .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response()),
     )
@@ -1391,6 +1524,131 @@ mod tests {
         .await;
         assert_eq!(person_response.status(), StatusCode::SERVICE_UNAVAILABLE);
         app_state.shutdown_background_workers().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn early_variant_304_skips_disk_cache_and_matching_tag_sets_public_immutable_headers()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let temp_dir = tempfile::tempdir()?;
+        let config_dir = temp_dir.path().join("config");
+        let variants = Arc::new(ImageVariantService::new(
+            &config_dir,
+            crate::application::settings::ImageVariantCacheSettings {
+                enabled: true,
+                max_files: 100,
+                max_bytes: 16 * 1024 * 1024,
+                concurrency: 1,
+            },
+        ));
+        let tag = "a".repeat(64);
+        let expected_variant_etag = format!("\"{tag}-w360\"");
+        let source_path = temp_dir.path().join("poster.jpg");
+        tokio::fs::write(&source_path, b"\xff\xd8\xffposter").await?;
+        let resolved = crate::application::images::ResolvedImage {
+            id: "img-1".to_owned(),
+            image_type: "POSTER".to_owned(),
+            path: source_path.clone(),
+            content_type: "image/jpeg",
+            content_length: 10,
+            etag: "\"orig-etag\"".to_owned(),
+            content_tag: Some(tag.clone()),
+            width: Some(1600),
+            height: Some(2400),
+        };
+
+        // Matching If-None-Match on an ungenerated variant returns 304 without creating cache dir!
+        let mut headers = HeaderMap::new();
+        headers.insert("if-none-match", expected_variant_etag.parse()?);
+        let served = serve_resolved_image(
+            &variants,
+            &headers,
+            &Method::GET,
+            "media-item",
+            crate::application::images::OpenedResolvedImage {
+                image: resolved.clone(),
+                file: None,
+            },
+            Some(&tag),
+            ImageVariantIntent::exact(ImageVariantRequest::Width(360)),
+        )
+        .await;
+        assert_eq!(served.response.status(), StatusCode::NOT_MODIFIED);
+        assert_eq!(served.response.headers()["etag"], expected_variant_etag);
+        assert_eq!(
+            served.response.headers()["cache-control"],
+            IMAGE_IMMUTABLE_PUBLIC_CACHE_CONTROL
+        );
+        assert_eq!(served.selection, Some(ImageVariantSelection::Variant(360)));
+        assert!(
+            !config_dir.join("image-cache").exists(),
+            "early deterministic 304 must never touch the variant cache directory"
+        );
+
+        // Without matching content_tag (e.g. untagged or Emby image ID tag), variant 304 keeps
+        // private immutable Cache-Control.
+        let served_private = serve_resolved_image(
+            &variants,
+            &headers,
+            &Method::GET,
+            "media-item",
+            crate::application::images::OpenedResolvedImage {
+                image: resolved.clone(),
+                file: None,
+            },
+            Some("img-1"),
+            ImageVariantIntent::exact(ImageVariantRequest::Width(360)),
+        )
+        .await;
+        assert_eq!(served_private.response.status(), StatusCode::NOT_MODIFIED);
+        assert_eq!(
+            served_private.response.headers()["cache-control"],
+            IMAGE_VARIANT_PRIVATE_CACHE_CONTROL
+        );
+
+        // Original with matching `?tag={content_tag}` gets public immutable on both 200 and 304.
+        let served_original_200 = serve_resolved_image(
+            &variants,
+            &HeaderMap::new(),
+            &Method::GET,
+            "media-item",
+            crate::application::images::OpenedResolvedImage {
+                image: resolved.clone(),
+                file: None,
+            },
+            Some(&tag),
+            ImageVariantIntent::exact(ImageVariantRequest::Original),
+        )
+        .await;
+        assert_eq!(served_original_200.response.status(), StatusCode::OK);
+        assert_eq!(
+            served_original_200.response.headers()["cache-control"],
+            IMAGE_IMMUTABLE_PUBLIC_CACHE_CONTROL
+        );
+
+        let mut orig_headers = HeaderMap::new();
+        orig_headers.insert("if-none-match", "\"orig-etag\"".parse()?);
+        let served_original_304 = serve_resolved_image(
+            &variants,
+            &orig_headers,
+            &Method::GET,
+            "media-item",
+            crate::application::images::OpenedResolvedImage {
+                image: resolved,
+                file: None,
+            },
+            Some(&tag),
+            ImageVariantIntent::exact(ImageVariantRequest::Original),
+        )
+        .await;
+        assert_eq!(
+            served_original_304.response.status(),
+            StatusCode::NOT_MODIFIED
+        );
+        assert_eq!(
+            served_original_304.response.headers()["cache-control"],
+            IMAGE_IMMUTABLE_PUBLIC_CACHE_CONTROL
+        );
         Ok(())
     }
 }

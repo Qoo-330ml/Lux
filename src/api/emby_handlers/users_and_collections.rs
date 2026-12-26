@@ -1192,6 +1192,7 @@ pub(in super::super) async fn emby_update_user_password(
 }
 
 pub(super) async fn emby_user_avatar_response(
+    headers: &HeaderMap,
     image_type: &str,
     user_id: &str,
     index: Option<i32>,
@@ -1208,20 +1209,55 @@ pub(super) async fn emby_user_avatar_response(
     let Some(target_user_id) = user_id.parse::<UserId>().ok() else {
         return StatusCode::BAD_REQUEST.into_response();
     };
-    match avatars.load(target_user_id).await {
+    // HEAD and conditional GET inspect metadata only (stat + cached format/ETag) so 304 and HEAD
+    // responses never read the avatar body into memory.
+    if head_only || headers.contains_key("if-none-match") {
+        match avatars.inspect(target_user_id).await {
+            Ok(Some(metadata)) => {
+                if if_none_match_matches(headers, &metadata.etag) {
+                    return Response::builder()
+                        .status(StatusCode::NOT_MODIFIED)
+                        .header("ETag", &metadata.etag)
+                        .header(CACHE_CONTROL, "private, no-cache")
+                        .body(Body::empty())
+                        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
+                }
+                if head_only {
+                    return Response::builder()
+                        .status(StatusCode::OK)
+                        .header(CONTENT_TYPE, metadata.content_type)
+                        .header(CACHE_CONTROL, "private, no-cache")
+                        .header("ETag", &metadata.etag)
+                        .header("Content-Length", metadata.content_length.to_string())
+                        .body(Body::empty())
+                        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
+                }
+            }
+            Ok(None) => return StatusCode::NOT_FOUND.into_response(),
+            Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+        }
+    }
+    match avatars.open_stream(target_user_id).await {
         Ok(Some(avatar)) => {
-            let builder = Response::builder()
+            if if_none_match_matches(headers, &avatar.etag) {
+                return Response::builder()
+                    .status(StatusCode::NOT_MODIFIED)
+                    .header("ETag", &avatar.etag)
+                    .header(CACHE_CONTROL, "private, no-cache")
+                    .body(Body::empty())
+                    .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
+            }
+            Response::builder()
                 .status(StatusCode::OK)
                 .header(CONTENT_TYPE, avatar.content_type)
                 .header(CACHE_CONTROL, "private, no-cache")
-                .header("Content-Length", avatar.bytes.len().to_string());
-            let body = if head_only {
-                Body::empty()
-            } else {
-                Body::from(avatar.bytes)
-            };
-            builder
-                .body(body)
+                .header("ETag", &avatar.etag)
+                .header("Content-Length", avatar.content_length.to_string())
+                .body(crate::api::buffered_reader_body(
+                    avatar.file,
+                    avatar.content_length,
+                    crate::api::ASSET_STREAM_BUFFER_BYTES,
+                ))
                 .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
         }
         Ok(None) => StatusCode::NOT_FOUND.into_response(),
@@ -1241,7 +1277,7 @@ pub(in super::super) async fn emby_user_avatar(
     {
         return status.into_response();
     }
-    emby_user_avatar_response(&image_type, &user_id, query.index, &state, false).await
+    emby_user_avatar_response(&headers, &image_type, &user_id, query.index, &state, false).await
 }
 
 pub(in super::super) async fn emby_user_avatar_head(
@@ -1255,7 +1291,7 @@ pub(in super::super) async fn emby_user_avatar_head(
     {
         return status.into_response();
     }
-    emby_user_avatar_response(&image_type, &user_id, query.index, &state, true).await
+    emby_user_avatar_response(&headers, &image_type, &user_id, query.index, &state, true).await
 }
 
 pub(super) async fn update_emby_user_avatar(
@@ -1324,19 +1360,37 @@ pub(in super::super) async fn emby_update_user_avatar(
 }
 
 pub(in super::super) async fn emby_user_avatar_at_index(
+    headers: HeaderMap,
     Path((user_id, image_type, image_index)): Path<(String, String, i32)>,
     Query(_query): Query<EmbyUserImageQuery>,
     State(state): State<ReadyAppState>,
 ) -> Response {
-    emby_user_avatar_response(&image_type, &user_id, Some(image_index), &state, false).await
+    emby_user_avatar_response(
+        &headers,
+        &image_type,
+        &user_id,
+        Some(image_index),
+        &state,
+        false,
+    )
+    .await
 }
 
 pub(in super::super) async fn emby_user_avatar_at_index_head(
+    headers: HeaderMap,
     Path((user_id, image_type, image_index)): Path<(String, String, i32)>,
     Query(_query): Query<EmbyUserImageQuery>,
     State(state): State<ReadyAppState>,
 ) -> Response {
-    emby_user_avatar_response(&image_type, &user_id, Some(image_index), &state, true).await
+    emby_user_avatar_response(
+        &headers,
+        &image_type,
+        &user_id,
+        Some(image_index),
+        &state,
+        true,
+    )
+    .await
 }
 
 pub(in super::super) async fn emby_update_user_avatar_at_index(
@@ -1453,4 +1507,77 @@ pub(in super::super) struct EmbyAuthenticateRequest {
 pub(in super::super) struct EmbyAuthenticateUserRequest {
     #[serde(rename = "Pw")]
     pub(super) password: String,
+}
+
+#[cfg(test)]
+mod avatar_streaming_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn emby_user_avatar_supports_head_strong_etag_304_and_streaming_get()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let temp_dir = tempfile::tempdir()?;
+        let config = crate::config::Config {
+            http_addr: "127.0.0.1:0".parse()?,
+            config_dir: temp_dir.path().join("config"),
+        };
+        let database = crate::storage::Database::connect(&config).await?;
+        let setup = crate::application::setup::SetupService::new(database.clone())?;
+        let user = setup.complete("Admin", "Admin", "correct password").await?;
+        let app_state = crate::api::AppState::ready(
+            config,
+            database.clone(),
+            setup,
+            crate::auth::sessions::WebAuthService::new(database.clone())?,
+            crate::auth::emby::EmbyAuthService::new(database.clone())?,
+        );
+        let state = app_state.as_ready().ok_or("ready state")?;
+
+        let mut png = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::new_rgba8(2, 2).write_to(&mut png, image::ImageFormat::Png)?;
+        let png = png.into_inner();
+        state
+            .user_avatars()
+            .store(user.id, "image/png", &png)
+            .await?;
+
+        let user_id = user.id.to_string();
+        let head =
+            emby_user_avatar_response(&HeaderMap::new(), "Primary", &user_id, None, &state, true)
+                .await;
+        assert_eq!(head.status(), StatusCode::OK);
+        let etag = head.headers()["etag"].to_str()?.to_owned();
+        assert_eq!(head.headers()[CONTENT_TYPE], "image/png");
+        assert_eq!(head.headers()["content-length"], png.len().to_string());
+        assert!(to_bytes(head.into_body(), 1024).await?.is_empty());
+
+        let mut conditional_headers = HeaderMap::new();
+        conditional_headers.insert("if-none-match", etag.parse()?);
+        let not_modified = emby_user_avatar_response(
+            &conditional_headers,
+            "Primary",
+            &user_id,
+            None,
+            &state,
+            false,
+        )
+        .await;
+        assert_eq!(not_modified.status(), StatusCode::NOT_MODIFIED);
+        assert_eq!(not_modified.headers()["etag"], etag);
+        assert_eq!(not_modified.headers()[CACHE_CONTROL], "private, no-cache");
+        assert!(to_bytes(not_modified.into_body(), 1024).await?.is_empty());
+
+        let get =
+            emby_user_avatar_response(&HeaderMap::new(), "Primary", &user_id, None, &state, false)
+                .await;
+        assert_eq!(get.status(), StatusCode::OK);
+        assert_eq!(get.headers()["etag"], etag);
+        assert_eq!(
+            to_bytes(get.into_body(), 1024 * 1024).await?.as_ref(),
+            png.as_slice()
+        );
+
+        app_state.shutdown_background_workers().await;
+        Ok(())
+    }
 }

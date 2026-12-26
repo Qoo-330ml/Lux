@@ -193,6 +193,7 @@ fn web_playback_device_id(headers: &HeaderMap) -> Option<String> {
     (device_id.get_version_num() == 4).then(|| device_id.to_string())
 }
 
+#[derive(Clone)]
 struct WebPlaybackClientIdentity {
     device_id: String,
     client: String,
@@ -1519,9 +1520,9 @@ pub(in super::super) async fn lux_web_playback_hls(
             }
             return StatusCode::BAD_GATEWAY.into_response();
         };
-        let Some(manifest) = rewrite_hls_manifest(&manifest, |asset| {
-            web_playback_hls_url(service, &session_id, asset, web_playback_resource_expiry())
-        }) else {
+        let expires_at = web_playback_resource_expiry();
+        let Some(manifest) = rewrite_web_hls_manifest(service, &session_id, &manifest, expires_at)
+        else {
             if method == Method::GET {
                 let _ = service.stop(&session_id, &session.user_id).await;
             }
@@ -1559,8 +1560,22 @@ pub(in super::super) async fn lux_web_playback_hls(
             return web_playback_error(&headers, error);
         }
     };
-    let (quota_result, metadata_result) =
-        tokio::join!(service.hls_within_quota(&session_id), fs::metadata(&path));
+    let (quota_result, asset_open_result) = if method == Method::HEAD {
+        let (quota, metadata) =
+            tokio::join!(service.hls_within_quota(&session_id), fs::metadata(&path));
+        (quota, Ok(metadata.map(|meta| (None, meta))))
+    } else {
+        tokio::join!(
+            service.hls_within_quota(&session_id),
+            tokio::task::spawn_blocking(
+                move || -> std::io::Result<(Option<fs::File>, std::fs::Metadata)> {
+                    let file = std::fs::File::open(&path)?;
+                    let metadata = file.metadata()?;
+                    Ok((Some(fs::File::from_std(file)), metadata))
+                }
+            ),
+        )
+    };
     match quota_result {
         Ok(true) => {}
         Ok(false) => {
@@ -1569,8 +1584,8 @@ pub(in super::super) async fn lux_web_playback_hls(
         }
         Err(error) => return web_playback_error(&headers, error),
     }
-    let metadata = match metadata_result {
-        Ok(metadata) if metadata.is_file() => metadata,
+    let (opened_file, metadata) = match asset_open_result {
+        Ok(Ok((opened_file, metadata))) if metadata.is_file() => (opened_file, metadata),
         _ => {
             if method == Method::GET {
                 let _ = service.stop(&session_id, &session.user_id).await;
@@ -1592,16 +1607,15 @@ pub(in super::super) async fn lux_web_playback_hls(
     };
     let body = if method == Method::HEAD {
         Body::empty()
-    } else {
-        let Ok(file) = fs::File::open(path).await else {
-            let _ = service.stop(&session_id, &session.user_id).await;
-            return StatusCode::NOT_FOUND.into_response();
-        };
+    } else if let Some(file) = opened_file {
         crate::api::buffered_reader_body(
             file,
             metadata.len(),
             crate::api::MEDIA_STREAM_BUFFER_BYTES,
         )
+    } else {
+        let _ = service.stop(&session_id, &session.user_id).await;
+        return StatusCode::NOT_FOUND.into_response();
     };
     Response::builder()
         .status(StatusCode::OK)
@@ -1612,28 +1626,374 @@ pub(in super::super) async fn lux_web_playback_hls(
         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
 
+fn rewrite_web_hls_manifest(
+    service: &WebPlaybackSessionService,
+    session_id: &str,
+    manifest: &str,
+    expires_at: i64,
+) -> Option<String> {
+    let prepared_signer = service.prepare_resource_signer(session_id, expires_at)?;
+    let url_prefix = format!("/api/v1/playback/sessions/{session_id}/hls/");
+    let url_suffix = format!("?expires={expires_at}&signature=");
+    let per_asset_overhead = url_prefix.len() + url_suffix.len() + 48;
+    let estimated_assets = manifest.bytes().filter(|&b| b == b'\n').count() + 2;
+    let mut output = String::with_capacity(
+        manifest
+            .len()
+            .saturating_add(estimated_assets.saturating_mul(per_asset_overhead)),
+    );
+    let mut resource_buf = String::with_capacity(4 + 32);
+    resource_buf.push_str("hls:");
+    let resource_prefix_len = resource_buf.len();
+
+    let mut write_signed_url = |out: &mut String, asset: &str| {
+        resource_buf.truncate(resource_prefix_len);
+        resource_buf.push_str(asset);
+        out.push_str(&url_prefix);
+        out.push_str(asset);
+        out.push_str(&url_suffix);
+        prepared_signer.sign_into(&resource_buf, out);
+    };
+
+    for line in manifest.lines() {
+        if let Some(uri_start) = line.find("URI=\"") {
+            let value_start = uri_start + 5;
+            let value_end = line[value_start..].find('\"')? + value_start;
+            let asset = &line[value_start..value_end];
+            output.push_str(&line[..value_start]);
+            write_signed_url(&mut output, asset);
+            output.push_str(&line[value_end..]);
+        } else if !line.trim_start().starts_with('#') && !line.trim().is_empty() {
+            let trimmed_start = line.trim_start();
+            let leading_len = line.len() - trimmed_start.len();
+            let asset = trimmed_start.trim_end();
+            let trailing_start = leading_len + asset.len();
+            output.push_str(&line[..leading_len]);
+            write_signed_url(&mut output, asset);
+            output.push_str(&line[trailing_start..]);
+        } else {
+            output.push_str(line);
+        }
+        output.push('\n');
+    }
+    Some(output)
+}
+
+#[cfg(test)]
 pub(in super::super) fn rewrite_hls_manifest(
     manifest: &str,
     mut url_for_asset: impl FnMut(&str) -> Option<String>,
 ) -> Option<String> {
-    let mut output = String::with_capacity(manifest.len() + 256);
+    let mut output = String::with_capacity(manifest.len().saturating_mul(3).saturating_add(256));
     for line in manifest.lines() {
-        let mut rewritten = line.to_owned();
         if let Some(uri_start) = line.find("URI=\"") {
             let value_start = uri_start + 5;
             let value_end = line[value_start..].find('\"')? + value_start;
             let asset = &line[value_start..value_end];
             let url = url_for_asset(asset)?;
-            rewritten.replace_range(value_start..value_end, &url);
+            output.push_str(&line[..value_start]);
+            output.push_str(&url);
+            output.push_str(&line[value_end..]);
         } else if !line.trim_start().starts_with('#') && !line.trim().is_empty() {
-            let asset = line.trim();
+            let trimmed_start = line.trim_start();
+            let leading_len = line.len() - trimmed_start.len();
+            let asset = trimmed_start.trim_end();
+            let trailing_start = leading_len + asset.len();
             let url = url_for_asset(asset)?;
-            rewritten = line.replace(asset, &url);
+            output.push_str(&line[..leading_len]);
+            output.push_str(&url);
+            output.push_str(&line[trailing_start..]);
+        } else {
+            output.push_str(line);
         }
-        output.push_str(&rewritten);
         output.push('\n');
     }
     Some(output)
+}
+
+const WEB_PLAYBACK_HEARTBEAT_COALESCE_WINDOW: std::time::Duration =
+    std::time::Duration::from_secs(30);
+const WEB_PLAYBACK_WEBHOOK_PROGRESS_INTERVAL_SECONDS: i64 = 30;
+const WEB_PLAYBACK_EVENT_CACHE_MAX_ENTRIES: usize = 4_096;
+const WEB_PLAYBACK_SEEN_EVENT_IDS_CAP: usize = 32;
+const HOME_TOP_ITEM_CACHE_MAX_ENTRIES: usize = 4_096;
+const PLAYBACK_SEEK_MAX_SPEED_TICKS_PER_SECOND: i64 = 25_000_000;
+const PLAYBACK_SEEK_GRACE_TICKS: i64 = 150_000_000;
+
+type WebPlaybackEventCacheKey = (String, String, String);
+
+#[derive(Clone)]
+struct WebPlaybackEventSnapshot {
+    session: StoredWebPlaybackSession,
+    last_state: &'static str,
+    last_sequence: i64,
+    last_persisted_sequence: i64,
+    seen_event_ids: std::collections::VecDeque<String>,
+    last_position_ticks: i64,
+    last_duration_ticks: Option<i64>,
+    played_percent: i64,
+    resume_min_ticks: i64,
+    identity: WebPlaybackClientIdentity,
+    remote_ip: Option<String>,
+    last_db_event_persisted_at: std::time::Instant,
+    last_admission_renewed_at: std::time::Instant,
+    last_event_unix_secs: i64,
+    last_webhook_progress_unix_secs: i64,
+}
+
+impl WebPlaybackEventSnapshot {
+    fn record_seen_event_id(&mut self, event_id: &str) {
+        if self.seen_event_ids.iter().any(|seen| seen == event_id) {
+            return;
+        }
+        if self.seen_event_ids.len() >= WEB_PLAYBACK_SEEN_EVENT_IDS_CAP {
+            self.seen_event_ids.pop_front();
+        }
+        self.seen_event_ids.push_back(event_id.to_owned());
+    }
+}
+
+static WEB_PLAYBACK_EVENT_CACHE: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<WebPlaybackEventCacheKey, WebPlaybackEventSnapshot>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+
+static HOME_TOP_ITEM_CACHE: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<(String, String), String>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+
+pub(super) struct HomeInvalidationCheck<'a> {
+    pub(super) server_id: &'a str,
+    pub(super) user_id: &'a str,
+    pub(super) item_id: &'a str,
+    pub(super) state_name: &'a str,
+    pub(super) previous_state: Option<&'a str>,
+    pub(super) previous_position_ticks: Option<i64>,
+    pub(super) position_ticks: i64,
+    pub(super) resume_min_ticks: i64,
+    pub(super) is_played_changed: bool,
+    pub(super) container_scope_changed: bool,
+}
+
+/// True when a playback event can change the user's Home rails (Continue Watching / Next Up /
+/// Recently Played), and updates the per-user top Continue Watching item tracker.
+///
+/// Steady-state `PLAYING -> PLAYING` progress ticks for an item already at the top of Continue
+/// Watching that do not flip `is_played` or cross `resume_min_ticks` leave the Home cache warm.
+pub(super) fn playback_event_changes_home(check: HomeInvalidationCheck<'_>) -> bool {
+    let state_changed = check.previous_state != Some(check.state_name);
+    let is_stopped = check.state_name == "STOPPED";
+    let crossed_resume_threshold = check.previous_position_ticks.is_some_and(|previous| {
+        (previous < check.resume_min_ticks) != (check.position_ticks < check.resume_min_ticks)
+    });
+    let mut cache = HOME_TOP_ITEM_CACHE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let key = (check.server_id.to_owned(), check.user_id.to_owned());
+    let already_top = cache
+        .get(&key)
+        .is_some_and(|top_item_id| top_item_id == check.item_id);
+    if check.is_played_changed {
+        cache.remove(&key);
+    } else if !already_top {
+        if cache.len() >= HOME_TOP_ITEM_CACHE_MAX_ENTRIES {
+            cache.clear();
+        }
+        cache.insert(key, check.item_id.to_owned());
+    }
+    state_changed
+        || is_stopped
+        || check.is_played_changed
+        || check.container_scope_changed
+        || crossed_resume_threshold
+        || !already_top
+}
+
+fn is_playback_seek(
+    previous_position_ticks: i64,
+    new_position_ticks: i64,
+    elapsed_secs: i64,
+) -> bool {
+    if new_position_ticks < previous_position_ticks {
+        return true;
+    }
+    let delta = new_position_ticks.saturating_sub(previous_position_ticks);
+    let max_steady_advance = elapsed_secs
+        .max(1)
+        .saturating_mul(PLAYBACK_SEEK_MAX_SPEED_TICKS_PER_SECOND)
+        .saturating_add(PLAYBACK_SEEK_GRACE_TICKS);
+    delta > max_steady_advance
+}
+
+fn can_coalesce_web_playback_heartbeat(
+    snapshot: &WebPlaybackEventSnapshot,
+    request: &WebPlaybackEventRequest,
+    now: std::time::Instant,
+    occurred_at: i64,
+) -> bool {
+    if !matches!(request.state, LuxPlaybackState::Playing) || snapshot.last_state != "PLAYING" {
+        return false;
+    }
+    if occurred_at > snapshot.session.expires_at {
+        return false;
+    }
+    if now.saturating_duration_since(snapshot.last_db_event_persisted_at)
+        >= WEB_PLAYBACK_HEARTBEAT_COALESCE_WINDOW
+    {
+        return false;
+    }
+    if now.saturating_duration_since(snapshot.last_admission_renewed_at)
+        >= WEB_PLAYBACK_HEARTBEAT_COALESCE_WINDOW
+    {
+        return false;
+    }
+    if occurred_at.saturating_sub(snapshot.last_webhook_progress_unix_secs)
+        >= WEB_PLAYBACK_WEBHOOK_PROGRESS_INTERVAL_SECONDS
+    {
+        return false;
+    }
+    if snapshot.last_duration_ticks.is_none() && request.duration_ticks.is_some() {
+        return false;
+    }
+    let elapsed_secs = occurred_at.saturating_sub(snapshot.last_event_unix_secs);
+    if is_playback_seek(
+        snapshot.last_position_ticks,
+        request.position_ticks,
+        elapsed_secs,
+    ) {
+        return false;
+    }
+    let effective_duration = request.duration_ticks.or(snapshot.last_duration_ticks);
+    if effective_duration.is_some_and(|duration| {
+        crate::storage::playback_reached_played_threshold(
+            request.position_ticks,
+            duration,
+            snapshot.played_percent,
+        )
+    }) {
+        return false;
+    }
+    if (snapshot.last_position_ticks < snapshot.resume_min_ticks)
+        != (request.position_ticks < snapshot.resume_min_ticks)
+    {
+        return false;
+    }
+    true
+}
+
+enum FastWebEventDecision {
+    CoalescedAccepted {
+        session: StoredWebPlaybackSession,
+        identity: WebPlaybackClientIdentity,
+        remote_ip: Option<String>,
+        previous_position_ticks: i64,
+        duration_ticks: Option<i64>,
+        played_percent: i64,
+        resume_min_ticks: i64,
+    },
+    Duplicate {
+        session: StoredWebPlaybackSession,
+        needs_admission_renew: bool,
+    },
+    Stale,
+    PersistToDb,
+}
+
+fn try_claim_coalesced_web_playback_event(
+    key: &WebPlaybackEventCacheKey,
+    request: &WebPlaybackEventRequest,
+    now: std::time::Instant,
+    occurred_at: i64,
+) -> FastWebEventDecision {
+    let mut cache = WEB_PLAYBACK_EVENT_CACHE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let Some(entry) = cache.get_mut(key) else {
+        return FastWebEventDecision::PersistToDb;
+    };
+    if occurred_at > entry.session.expires_at {
+        return FastWebEventDecision::PersistToDb;
+    }
+    if entry
+        .seen_event_ids
+        .iter()
+        .any(|seen| seen == &request.event_id)
+    {
+        if matches!(request.state, LuxPlaybackState::Stopped) {
+            return FastWebEventDecision::PersistToDb;
+        }
+        let needs_admission_renew = now.saturating_duration_since(entry.last_admission_renewed_at)
+            >= WEB_PLAYBACK_HEARTBEAT_COALESCE_WINDOW;
+        return FastWebEventDecision::Duplicate {
+            session: entry.session.clone(),
+            needs_admission_renew,
+        };
+    }
+    if request.sequence <= entry.last_sequence {
+        return if request.sequence > entry.last_persisted_sequence {
+            FastWebEventDecision::Stale
+        } else {
+            FastWebEventDecision::PersistToDb
+        };
+    }
+    if !can_coalesce_web_playback_heartbeat(entry, request, now, occurred_at) {
+        return FastWebEventDecision::PersistToDb;
+    }
+    let previous_position_ticks = entry.last_position_ticks;
+    let duration_ticks = request.duration_ticks.or(entry.last_duration_ticks);
+    entry.last_sequence = request.sequence;
+    entry.record_seen_event_id(&request.event_id);
+    entry.last_position_ticks = entry.last_position_ticks.max(request.position_ticks);
+    entry.last_duration_ticks = duration_ticks;
+    entry.last_event_unix_secs = occurred_at;
+    FastWebEventDecision::CoalescedAccepted {
+        session: entry.session.clone(),
+        identity: entry.identity.clone(),
+        remote_ip: entry.remote_ip.clone(),
+        previous_position_ticks,
+        duration_ticks,
+        played_percent: entry.played_percent,
+        resume_min_ticks: entry.resume_min_ticks,
+    }
+}
+
+fn remove_web_playback_event_snapshot(server_id: &str, user_id: &str, session_id: &str) {
+    let mut cache = WEB_PLAYBACK_EVENT_CACHE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    cache.remove(&(
+        server_id.to_owned(),
+        user_id.to_owned(),
+        session_id.to_owned(),
+    ));
+}
+
+fn mark_web_playback_admission_renewed(
+    key: &WebPlaybackEventCacheKey,
+    renewed_at: std::time::Instant,
+    expires_at: Option<i64>,
+) {
+    let mut cache = WEB_PLAYBACK_EVENT_CACHE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(entry) = cache.get_mut(key) {
+        entry.last_admission_renewed_at = renewed_at;
+        if let Some(expires_at) = expires_at {
+            entry.session.expires_at = entry.session.expires_at.max(expires_at);
+        }
+    }
+}
+
+fn web_playback_duplicate_needs_admission_renew(
+    key: &WebPlaybackEventCacheKey,
+    now: std::time::Instant,
+) -> bool {
+    let cache = WEB_PLAYBACK_EVENT_CACHE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    cache.get(key).is_none_or(|entry| {
+        now.saturating_duration_since(entry.last_admission_renewed_at)
+            >= WEB_PLAYBACK_HEARTBEAT_COALESCE_WINDOW
+    })
 }
 
 #[derive(Debug, Deserialize)]
@@ -1665,11 +2025,112 @@ pub(in super::super) async fn lux_web_playback_event(
     State(state): State<ReadyAppState>,
     Json(request): Json<WebPlaybackEventRequest>,
 ) -> JsonResult {
+    if request.event_id.is_empty()
+        || request.sequence < 0
+        || request.position_ticks < 0
+        || request.duration_ticks.is_some_and(|value| value < 0)
+    {
+        return Err(ApiError::from(web_playback_error(
+            &headers,
+            WebPlaybackSessionError::Invalid("invalid web playback event".to_owned()),
+        )));
+    }
     let service = state.web_playback();
+    let user_id = user.id.to_string();
+    let cache_key = (state.server_id.clone(), user_id.clone(), session_id.clone());
+    let now = std::time::Instant::now();
+    let occurred_at = current_unix_timestamp();
+
+    match try_claim_coalesced_web_playback_event(&cache_key, &request, now, occurred_at) {
+        FastWebEventDecision::CoalescedAccepted {
+            session,
+            identity,
+            remote_ip,
+            previous_position_ticks,
+            duration_ticks,
+            played_percent,
+            resume_min_ticks,
+        } => {
+            let effects = state
+                .playback_progress()
+                .record(NewPlaybackEvent {
+                    user_id: &session.user_id,
+                    item_id: &session.item_id,
+                    media_source_id: session.media_source_id.as_deref(),
+                    play_session_id: &session.play_session_id,
+                    device_id: &identity.device_id,
+                    client: Some(&identity.client),
+                    device_name: identity.device_name.as_deref(),
+                    client_version: identity.client_version.as_deref(),
+                    device_type: identity.device_type.as_deref(),
+                    remote_ip: remote_ip.as_deref(),
+                    state: request.state.as_str(),
+                    position_ticks: request.position_ticks,
+                    duration_ticks,
+                    played_percent,
+                    is_paused: false,
+                    previous_state: Some("PLAYING"),
+                    previous_position_ticks: Some(previous_position_ticks),
+                    renew_admission: false,
+                })
+                .await
+                .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+            let home_changed = playback_event_changes_home(HomeInvalidationCheck {
+                server_id: &state.server_id,
+                user_id: &session.user_id,
+                item_id: &session.item_id,
+                state_name: request.state.as_str(),
+                previous_state: Some("PLAYING"),
+                previous_position_ticks: Some(previous_position_ticks),
+                position_ticks: request.position_ticks,
+                resume_min_ticks,
+                is_played_changed: effects.is_played_changed,
+                container_scope_changed: effects.container_scope.is_some(),
+            });
+            if home_changed {
+                state.home().invalidate_user(&session.user_id);
+            }
+            state
+                .user_events
+                .publish_progress_coalesced(&session.user_id, &session.item_id)
+                .await;
+            return Ok(Json(json!({
+                "accepted": true,
+                "duplicate": false,
+                "stale": false,
+            })));
+        }
+        FastWebEventDecision::Duplicate {
+            session,
+            needs_admission_renew,
+        } => {
+            if needs_admission_renew {
+                service
+                    .renew_playback_session_admission(&session.user_id, &session.play_session_id)
+                    .await
+                    .api_err(&headers)?;
+                mark_web_playback_admission_renewed(&cache_key, now, None);
+            }
+            return Ok(Json(json!({
+                "accepted": false,
+                "duplicate": true,
+                "stale": false,
+            })));
+        }
+        FastWebEventDecision::Stale => {
+            return Ok(Json(json!({
+                "accepted": false,
+                "duplicate": false,
+                "stale": true,
+            })));
+        }
+        FastWebEventDecision::PersistToDb => {}
+    }
+
     let (claim, session) = service
         .claim_event(WebPlaybackEvent {
             session_id: &session_id,
-            user_id: &user.id.to_string(),
+            user_id: &user_id,
             event_id: &request.event_id,
             sequence: request.sequence,
             state: request.state.as_str(),
@@ -1679,10 +2140,10 @@ pub(in super::super) async fn lux_web_playback_event(
         .await
         .api_err(&headers)?;
     let session = session.ok_or(StatusCode::NOT_FOUND)?;
+    let mut admission_renewed_in_record = false;
     if claim == WebPlaybackEventClaim::Accepted {
         let database = state.database();
-        let user_id = user.id.to_string();
-        let (previous_session, remote_ip, identity, played_percent) = tokio::try_join!(
+        let (previous_session, remote_ip, identity, (played_percent, resume_min_ticks)) = tokio::try_join!(
             async {
                 state
                     .playback_progress()
@@ -1694,7 +2155,7 @@ pub(in super::super) async fn lux_web_playback_event(
             resolve_web_playback_client_identity(&headers, &state),
             async {
                 database
-                    .user_played_percent(&user_id)
+                    .home_resume_settings(&user_id)
                     .await
                     .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)
             },
@@ -1702,7 +2163,6 @@ pub(in super::super) async fn lux_web_playback_event(
         let activity_event =
             playback_activity_event_type(previous_session.as_ref(), request.state.as_str());
         let resumed = playback_resumed(previous_session.as_ref(), request.state.as_str());
-        let occurred_at = current_unix_timestamp();
         let webhook_event = webhook_event_type_for_playback(
             activity_event,
             should_publish_playback_progress(
@@ -1717,6 +2177,24 @@ pub(in super::super) async fn lux_web_playback_event(
                 .as_ref()
                 .and_then(|session| session.remote_ip.as_deref())
         });
+        let previous_state = previous_session
+            .as_ref()
+            .map(|previous| previous.state.as_str());
+        let previous_position_ticks = previous_session
+            .as_ref()
+            .map(|previous| previous.position_ticks);
+        let will_flush_progress_immediately = !matches!(request.state, LuxPlaybackState::Stopped)
+            && (previous_state != Some(request.state.as_str())
+                || request.duration_ticks.is_some_and(|duration| {
+                    crate::storage::playback_reached_played_threshold(
+                        request.position_ticks,
+                        duration,
+                        played_percent,
+                    )
+                })
+                || previous_position_ticks.is_some_and(|previous| {
+                    (previous < resume_min_ticks) != (request.position_ticks < resume_min_ticks)
+                }));
         let effects = state
             .playback_progress()
             .record(NewPlaybackEvent {
@@ -1735,16 +2213,13 @@ pub(in super::super) async fn lux_web_playback_event(
                 duration_ticks: request.duration_ticks,
                 played_percent,
                 is_paused: matches!(request.state, LuxPlaybackState::Paused),
-                previous_state: previous_session
-                    .as_ref()
-                    .map(|previous| previous.state.as_str()),
-                previous_position_ticks: previous_session
-                    .as_ref()
-                    .map(|previous| previous.position_ticks),
-                renew_admission: false,
+                previous_state,
+                previous_position_ticks,
+                renew_admission: will_flush_progress_immediately,
             })
             .await
             .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+        admission_renewed_in_record = will_flush_progress_immediately;
         if effects.is_played_changed
             && let Some(scope) = effects.container_scope.as_ref()
         {
@@ -1768,9 +2243,22 @@ pub(in super::super) async fn lux_web_playback_event(
                 client_user_agent(&headers),
             );
         }
-        // Progress and played flags only change this user's rails; other users keep their cached
-        // home snapshots.
-        state.home().invalidate_user(&session.user_id);
+        // Only invalidate this user's Home cache when the event can actually alter Home rails.
+        let home_changed = playback_event_changes_home(HomeInvalidationCheck {
+            server_id: &state.server_id,
+            user_id: &session.user_id,
+            item_id: &session.item_id,
+            state_name: request.state.as_str(),
+            previous_state,
+            previous_position_ticks,
+            position_ticks: request.position_ticks,
+            resume_min_ticks,
+            is_played_changed: effects.is_played_changed,
+            container_scope_changed: effects.container_scope.is_some(),
+        });
+        if home_changed {
+            state.home().invalidate_user(&session.user_id);
+        }
         state
             .user_events
             .publish_progress_coalesced(&session.user_id, &session.item_id)
@@ -1828,21 +2316,81 @@ pub(in super::super) async fn lux_web_playback_event(
             )
             .await;
         }
+        if matches!(request.state, LuxPlaybackState::Stopped) {
+            remove_web_playback_event_snapshot(&state.server_id, &user_id, &session_id);
+        } else {
+            let mut cache = WEB_PLAYBACK_EVENT_CACHE
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let mut seen_event_ids = cache
+                .get(&cache_key)
+                .map(|existing| existing.seen_event_ids.clone())
+                .unwrap_or_default();
+            if !seen_event_ids.iter().any(|seen| seen == &request.event_id) {
+                if seen_event_ids.len() >= WEB_PLAYBACK_SEEN_EVENT_IDS_CAP {
+                    seen_event_ids.pop_front();
+                }
+                seen_event_ids.push_back(request.event_id.clone());
+            }
+            let last_webhook_progress_unix_secs =
+                if webhook_event == Some(WebhookEventType::PlaybackProgress) {
+                    occurred_at
+                } else {
+                    previous_session
+                        .as_ref()
+                        .map(|previous| previous.last_event_at)
+                        .unwrap_or(occurred_at)
+                };
+            if !cache.contains_key(&cache_key)
+                && cache.len() >= WEB_PLAYBACK_EVENT_CACHE_MAX_ENTRIES
+            {
+                cache.clear();
+            }
+            cache.insert(
+                cache_key.clone(),
+                WebPlaybackEventSnapshot {
+                    session: session.clone(),
+                    last_state: request.state.as_str(),
+                    last_sequence: request.sequence,
+                    last_persisted_sequence: request.sequence,
+                    seen_event_ids,
+                    last_position_ticks: request.position_ticks,
+                    last_duration_ticks: request.duration_ticks.or_else(|| {
+                        previous_session
+                            .as_ref()
+                            .and_then(|previous| previous.duration_ticks)
+                    }),
+                    played_percent,
+                    resume_min_ticks,
+                    identity,
+                    remote_ip,
+                    last_db_event_persisted_at: now,
+                    last_admission_renewed_at: now,
+                    last_event_unix_secs: occurred_at,
+                    last_webhook_progress_unix_secs,
+                },
+            );
+        }
     }
     if matches!(
         claim,
         WebPlaybackEventClaim::Accepted | WebPlaybackEventClaim::Duplicate
     ) {
         if matches!(request.state, LuxPlaybackState::Stopped) {
+            remove_web_playback_event_snapshot(&state.server_id, &user_id, &session_id);
             service
                 .stop(&session.id, &session.user_id)
                 .await
                 .api_err(&headers)?;
-        } else {
+        } else if !admission_renewed_in_record
+            && (claim == WebPlaybackEventClaim::Accepted
+                || web_playback_duplicate_needs_admission_renew(&cache_key, now))
+        {
             service
                 .renew_playback_session_admission(&session.user_id, &session.play_session_id)
                 .await
                 .api_err(&headers)?;
+            mark_web_playback_admission_renewed(&cache_key, now, None);
         }
     }
     Ok(Json(json!({
@@ -1871,11 +2419,17 @@ pub(in super::super) async fn lux_web_playback_heartbeat(
     Path(session_id): Path<String>,
     State(state): State<ReadyAppState>,
 ) -> JsonResult {
+    let user_id = user.id.to_string();
     let expires_at = state
         .web_playback()
-        .heartbeat(&session_id, &user.id.to_string())
+        .heartbeat(&session_id, &user_id)
         .await
         .api_err(&headers)?;
+    mark_web_playback_admission_renewed(
+        &(state.server_id.clone(), user_id, session_id.clone()),
+        std::time::Instant::now(),
+        Some(expires_at),
+    );
     Ok(Json(json!({
         "sessionId": session_id,
         "expiresAt": expires_at,
@@ -1954,9 +2508,11 @@ pub(in super::super) async fn lux_delete_web_playback_session(
     Path(session_id): Path<String>,
     State(state): State<ReadyAppState>,
 ) -> ApiResult<StatusCode> {
+    let user_id = user.id.to_string();
+    remove_web_playback_event_snapshot(&state.server_id, &user_id, &session_id);
     state
         .web_playback()
-        .stop(&session_id, &user.id.to_string())
+        .stop(&session_id, &user_id)
         .await
         .api_err(&headers)?;
     Ok(StatusCode::NO_CONTENT)
@@ -2016,7 +2572,7 @@ pub(in super::super) async fn lux_post_progress(
     let user_id = user.id.to_string();
     let play_session_id = format!("lux-web:{user_id}:{item_id}");
     let playback_state = request.state;
-    let (previous_session, remote_ip, identity, played_percent) = tokio::try_join!(
+    let (previous_session, remote_ip, identity, (played_percent, resume_min_ticks)) = tokio::try_join!(
         async {
             state
                 .playback_progress()
@@ -2028,7 +2584,7 @@ pub(in super::super) async fn lux_post_progress(
         resolve_web_playback_client_identity(&headers, &state),
         async {
             database
-                .user_played_percent(&user_id)
+                .home_resume_settings(&user_id)
                 .await
                 .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)
         },
@@ -2087,8 +2643,26 @@ pub(in super::super) async fn lux_post_progress(
             .await
             .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
     }
-    state.home().invalidate_user(&user_id);
-    state.user_events.publish_home_coalesced_for(&user_id).await;
+    let home_changed = playback_event_changes_home(HomeInvalidationCheck {
+        server_id: &state.server_id,
+        user_id: &user_id,
+        item_id: &item_id,
+        state_name: playback_state.as_str(),
+        previous_state: previous_session
+            .as_ref()
+            .map(|previous| previous.state.as_str()),
+        previous_position_ticks: previous_session
+            .as_ref()
+            .map(|previous| previous.position_ticks),
+        position_ticks: request.position_ticks,
+        resume_min_ticks,
+        is_played_changed: effects.is_played_changed,
+        container_scope_changed: effects.container_scope.is_some(),
+    });
+    if home_changed {
+        state.home().invalidate_user(&user_id);
+        state.user_events.publish_home_coalesced_for(&user_id).await;
+    }
     if let Some(event_type) = activity_event {
         record_activity_event(
             Some(database),
@@ -2345,5 +2919,223 @@ mod tests {
 
         app_state.shutdown_background_workers().await;
         Ok(())
+    }
+
+    #[test]
+    fn rewrite_hls_manifest_rewrites_uri_and_segment_lines_preserving_whitespace() {
+        let manifest = concat!(
+            "#EXTM3U\n",
+            "#EXT-X-VERSION:7\n",
+            "#EXT-X-MAP:URI=\"init.mp4\"\n",
+            "#EXTINF:4.000,\n",
+            "  segment_000001.m4s  \n",
+            "\n",
+            "#EXT-X-ENDLIST\n",
+        );
+        let rewritten =
+            super::rewrite_hls_manifest(manifest, |asset| Some(format!("/signed/{asset}?sig=ok")))
+                .expect("manifest rewrite");
+        assert_eq!(
+            rewritten,
+            concat!(
+                "#EXTM3U\n",
+                "#EXT-X-VERSION:7\n",
+                "#EXT-X-MAP:URI=\"/signed/init.mp4?sig=ok\"\n",
+                "#EXTINF:4.000,\n",
+                "  /signed/segment_000001.m4s?sig=ok  \n",
+                "\n",
+                "#EXT-X-ENDLIST\n",
+            )
+        );
+    }
+
+    #[test]
+    fn web_playback_heartbeat_coalescing_throttles_steady_ticks_but_persists_transitions_and_seeks()
+    {
+        use super::{
+            HomeInvalidationCheck, LuxPlaybackState, WEB_PLAYBACK_HEARTBEAT_COALESCE_WINDOW,
+            WebPlaybackClientIdentity, WebPlaybackEventRequest, WebPlaybackEventSnapshot,
+            can_coalesce_web_playback_heartbeat, playback_event_changes_home,
+        };
+        use crate::storage::StoredWebPlaybackSession;
+        use std::{
+            collections::VecDeque,
+            time::{Duration, Instant},
+        };
+
+        let now = Instant::now();
+        let snapshot = WebPlaybackEventSnapshot {
+            session: StoredWebPlaybackSession {
+                id: "sess-1".to_owned(),
+                user_id: "user-1".to_owned(),
+                item_id: "item-1".to_owned(),
+                media_source_id: Some("src-1".to_owned()),
+                play_session_id: "lux-web:sess-1".to_owned(),
+                tier: 0,
+                plan: "DIRECT".to_owned(),
+                state: "ACTIVE".to_owned(),
+                temp_dir: None,
+                is_admin: false,
+                expires_at: 2_000,
+                last_heartbeat_at: 1_000,
+                last_sequence: 1,
+                video_codec: None,
+                audio_codec: None,
+                video_bitrate: None,
+                audio_bitrate: None,
+                transcoding_container: None,
+                created_at: 1_000,
+                updated_at: 1_000,
+            },
+            last_state: "PLAYING",
+            last_sequence: 1,
+            last_persisted_sequence: 1,
+            seen_event_ids: VecDeque::from(["evt-1".to_owned()]),
+            last_position_ticks: 1_500_000_000,
+            last_duration_ticks: Some(10_000_000_000),
+            played_percent: 90,
+            resume_min_ticks: 1_200_000_000,
+            identity: WebPlaybackClientIdentity::web_default(),
+            remote_ip: None,
+            last_db_event_persisted_at: now,
+            last_admission_renewed_at: now,
+            last_event_unix_secs: 1_000,
+            last_webhook_progress_unix_secs: 1_000,
+        };
+
+        // Steady-state 10s PLAYING tick -> coalesced.
+        let steady = WebPlaybackEventRequest {
+            event_id: "evt-2".to_owned(),
+            sequence: 2,
+            state: LuxPlaybackState::Playing,
+            position_ticks: 1_600_000_000,
+            duration_ticks: Some(10_000_000_000),
+        };
+        assert!(can_coalesce_web_playback_heartbeat(
+            &snapshot,
+            &steady,
+            now + Duration::from_secs(10),
+            1_010
+        ));
+
+        // After 30s -> must persist to DB.
+        assert!(!can_coalesce_web_playback_heartbeat(
+            &snapshot,
+            &steady,
+            now + WEB_PLAYBACK_HEARTBEAT_COALESCE_WINDOW,
+            1_030
+        ));
+
+        // State transition (PAUSE / STOP) -> must persist immediately.
+        let paused = WebPlaybackEventRequest {
+            event_id: "evt-pause".to_owned(),
+            sequence: 2,
+            state: LuxPlaybackState::Paused,
+            position_ticks: 1_600_000_000,
+            duration_ticks: Some(10_000_000_000),
+        };
+        assert!(!can_coalesce_web_playback_heartbeat(
+            &snapshot,
+            &paused,
+            now + Duration::from_secs(5),
+            1_005
+        ));
+
+        // Backward seek -> must persist immediately.
+        let seek_back = WebPlaybackEventRequest {
+            event_id: "evt-seek-back".to_owned(),
+            sequence: 2,
+            state: LuxPlaybackState::Playing,
+            position_ticks: 1_300_000_000,
+            duration_ticks: Some(10_000_000_000),
+        };
+        assert!(!can_coalesce_web_playback_heartbeat(
+            &snapshot,
+            &seek_back,
+            now + Duration::from_secs(5),
+            1_005
+        ));
+
+        // Large forward seek -> must persist immediately.
+        let seek_forward = WebPlaybackEventRequest {
+            event_id: "evt-seek-fwd".to_owned(),
+            sequence: 2,
+            state: LuxPlaybackState::Playing,
+            position_ticks: 5_000_000_000,
+            duration_ticks: Some(10_000_000_000),
+        };
+        assert!(!can_coalesce_web_playback_heartbeat(
+            &snapshot,
+            &seek_forward,
+            now + Duration::from_secs(5),
+            1_005
+        ));
+
+        // Reaching played threshold -> must persist immediately.
+        let near_end = WebPlaybackEventRequest {
+            event_id: "evt-end".to_owned(),
+            sequence: 2,
+            state: LuxPlaybackState::Playing,
+            position_ticks: 9_100_000_000,
+            duration_ticks: Some(10_000_000_000),
+        };
+        assert!(!can_coalesce_web_playback_heartbeat(
+            &snapshot,
+            &near_end,
+            now + Duration::from_secs(5),
+            1_005
+        ));
+
+        // Selective Home invalidation: first start invalidates, steady-state tick skips, pause &
+        // item switch invalidate.
+        let server_id = format!("srv-home-test-{}", uuid::Uuid::now_v7());
+        assert!(playback_event_changes_home(HomeInvalidationCheck {
+            server_id: &server_id,
+            user_id: "u1",
+            item_id: "item-a",
+            state_name: "PLAYING",
+            previous_state: None,
+            previous_position_ticks: None,
+            position_ticks: 1_500_000_000,
+            resume_min_ticks: 1_200_000_000,
+            is_played_changed: false,
+            container_scope_changed: false,
+        }));
+        assert!(!playback_event_changes_home(HomeInvalidationCheck {
+            server_id: &server_id,
+            user_id: "u1",
+            item_id: "item-a",
+            state_name: "PLAYING",
+            previous_state: Some("PLAYING"),
+            previous_position_ticks: Some(1_500_000_000),
+            position_ticks: 1_600_000_000,
+            resume_min_ticks: 1_200_000_000,
+            is_played_changed: false,
+            container_scope_changed: false,
+        }));
+        assert!(playback_event_changes_home(HomeInvalidationCheck {
+            server_id: &server_id,
+            user_id: "u1",
+            item_id: "item-a",
+            state_name: "PAUSED",
+            previous_state: Some("PLAYING"),
+            previous_position_ticks: Some(1_600_000_000),
+            position_ticks: 1_650_000_000,
+            resume_min_ticks: 1_200_000_000,
+            is_played_changed: false,
+            container_scope_changed: false,
+        }));
+        assert!(playback_event_changes_home(HomeInvalidationCheck {
+            server_id: &server_id,
+            user_id: "u1",
+            item_id: "item-b",
+            state_name: "PLAYING",
+            previous_state: Some("PLAYING"),
+            previous_position_ticks: Some(1_500_000_000),
+            position_ticks: 1_600_000_000,
+            resume_min_ticks: 1_200_000_000,
+            is_played_changed: false,
+            container_scope_changed: false,
+        }));
     }
 }
